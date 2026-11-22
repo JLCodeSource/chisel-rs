@@ -1,0 +1,70 @@
+package harness
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"testing"
+)
+
+var buildOnce sync.Once
+var builtBin string
+var buildErr error
+
+// ServerBin resolves CHISEL_SERVER_BIN or builds the Go chisel from the repo root.
+func ServerBin(t testing.TB) string { t.Helper(); return resolve(t, "CHISEL_SERVER_BIN") }
+
+// ClientBin resolves CHISEL_CLIENT_BIN or builds the Go chisel from the repo root.
+func ClientBin(t testing.TB) string { t.Helper(); return resolve(t, "CHISEL_CLIENT_BIN") }
+
+func resolve(t testing.TB, env string) string {
+	t.Helper()
+	if p := os.Getenv(env); p != "" {
+		return p
+	}
+	buildOnce.Do(func() { builtBin, buildErr = buildGo() })
+	if buildErr != nil {
+		t.Fatalf("%s unset and building Go chisel failed: %v", env, buildErr)
+	}
+	return builtBin
+}
+
+func repoRoot() (string, error) {
+	dir, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	for {
+		if b, err := os.ReadFile(filepath.Join(dir, "go.mod")); err == nil &&
+			bytes.HasPrefix(b, []byte("module github.com/jpillora/chisel\n")) {
+			return dir, nil
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", errors.New("chisel repo root not found")
+		}
+		dir = parent
+	}
+}
+
+func buildGo() (string, error) {
+	root, err := repoRoot()
+	if err != nil {
+		return "", err
+	}
+	dir, err := os.MkdirTemp("", "chisel-conformance-")
+	if err != nil {
+		return "", err
+	}
+	out := filepath.Join(dir, "chisel")
+	cmd := exec.Command("go", "build", "-o", out, ".")
+	cmd.Dir = root
+	if b, err := cmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("%v\n%s", err, b)
+	}
+	return out, nil
+}
