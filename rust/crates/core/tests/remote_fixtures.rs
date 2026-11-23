@@ -107,3 +107,8 @@ fn check_group(want: &str) {
 fn forward_tcp_cases() {
     check_group("forward-tcp");
 }
+
+#[test]
+fn reverse_and_udp_cases() {
+    check_group("reverse-udp");
+}
