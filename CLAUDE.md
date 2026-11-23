@@ -25,11 +25,13 @@ Rules:
 
 ## Beads (issue tracking)
 Beads (`bd`) is the source of truth for work. `.beads/issues.jsonl` is committed; the Dolt DB is not.
+**Only the orchestrator writes `.beads/issues.jsonl`.** Workers never commit changes to it; concurrent edits to that file lost beads in rebases.
 - Setup in a fresh clone: `npm i -g @beads/bd && bd bootstrap && git config beads.role maintainer`
 - `bd show <id>`: read your bead, including acceptance criteria and dependencies.
-- Discovered work: `bd create "<title>" -t task -l <phase label> --deps discovered-from:<your-id> -d "..." --acceptance "..."`. Don't widen your own scope.
-- Done: `bd close <id> --reason "<summary, commit SHAs>"`, then `bd export -o .beads/issues.jsonl` and commit with `chore(beads): close <id>`.
-- If the JSONL conflicts on rebase: take both sides line by line (one issue per line; for the same id keep the newer `updated_at`), then `bd import .beads/issues.jsonl && bd export -o .beads/issues.jsonl`.
+- Discovered work (workers): `bd create ... --deps discovered-from:<your-id>`, then `bd show <new-id> --json | jq -c '.[]' >> .beads/inbox/<your-id>.jsonl` and commit that file (`chore(beads): inbox from <your-id>`). Unique filenames never conflict. Don't widen your own scope.
+- Done (workers): don't close the bead yourself. Your final report and pushed commits are the signal; the orchestrator verifies, then closes it.
+- Orchestrator: `bd import` each inbox file, delete it, then `bd export -o .beads/issues.jsonl` and commit.
+- If you ever must resolve a conflict in `.beads/issues.jsonl`, never take one side: merge line by line (one issue per line; for the same id keep the newer `updated_at`), and check that no id disappeared.
 
 See `docs/orchestration.md` for how sessions are dispatched.
-- If `git status` doesn't show `.beads/issues.jsonl`, check `.git/info/exclude`. `bd` sometimes adds `.beads/` there; delete that line.
+- If `git status` doesn't show `.beads/` files, check `.git/info/exclude`. `bd` sometimes adds `.beads/` there; delete that line.

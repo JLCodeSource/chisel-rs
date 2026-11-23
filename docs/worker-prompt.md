@@ -10,10 +10,10 @@ Steps:
 5. Finish:
    - Run all checks listed in CLAUDE.md.
    - `git fetch origin main && git rebase origin/main` (see CLAUDE.md for JSONL conflicts).
-   - `bd close {BEAD_ID} --force --reason "<summary + commit SHAs>"` (`--force` is needed because the orchestrator holds the assignment), `bd export -o .beads/issues.jsonl`, commit `chore(beads): close {BEAD_ID}`.
+   - Do NOT edit or commit `.beads/issues.jsonl` and do NOT close the bead; the orchestrator verifies and closes it. New beads you filed go in `.beads/inbox/{BEAD_ID}.jsonl` (`bd show <id> --json | jq -c '.[]' >> .beads/inbox/{BEAD_ID}.jsonl`); commit that file.
    - `git push origin HEAD:main`. If rejected, fetch, rebase and retry, up to 5 times.
-6. If you're genuinely blocked: `bd update {BEAD_ID} --notes "BLOCKED: <why>"`, export, commit, push to main, and stop.
-7. Final reply: bead id, outcome (closed/blocked), the list of commits, tests added, beads filed.
+6. If you're genuinely blocked: say so in your final report (and push any useful work), and stop. The orchestrator records it on the bead.
+7. Final reply: bead id, outcome (done/blocked), the list of commits, tests added, beads filed.
 
 Do not open a pull request. Do not change upstream Go behaviour at the repo root. Commit messages end with:
 Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>

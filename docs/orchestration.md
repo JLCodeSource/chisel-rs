@@ -17,3 +17,6 @@ Only the orchestrator moves beads to `in_progress`. Workers only close their own
 - Finish by rebasing onto `origin/main`, running the full checks and fast-forward pushing to `main`, retrying the rebase if main moved.
 - Close the bead in beads, export, commit, push. Reply with a summary: commits, tests added, beads filed.
 - If blocked, don't guess: `bd update <id> --notes "BLOCKED: ..."` and push, then report.
+
+## Beads file ownership
+Only the orchestrator commits `.beads/issues.jsonl`. Concurrent worker edits lost beads in rebases (crs-550, crs-jfk, crs-z34, crs-zsq had to be restored from history). Workers put new beads in `.beads/inbox/<bead-id>.jsonl`. On every tick the orchestrator imports and deletes the inbox files, closes verified beads, exports, and checks that no id has disappeared since the last export.
