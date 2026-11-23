@@ -148,11 +148,25 @@ pub fn decode_remote(s: &str) -> Result<Remote, RemoteError> {
             }
         }
         if is_port(p) {
+            if r.udpsocks && !r.local_port.is_empty() {
+                return Err(RemoteError::UdpSocksSharedPort);
+            }
             if !r.socks && r.remote_port.is_empty() {
                 r.remote_port = p.to_string();
             }
             r.local_port = p.to_string();
             continue;
+        }
+        if r.udpsocks {
+            if p.parse::<i64>().is_ok() {
+                return Err(RemoteError::UdpSocksPortRange);
+            }
+            if !r.local_host.is_empty() {
+                return Err(RemoteError::UdpSocksOneInterface);
+            }
+        }
+        if !r.socks && r.remote_port.is_empty() && r.local_port.is_empty() {
+            return Err(RemoteError::MissingPorts);
         }
         if !r.socks && r.remote_host.is_empty() {
             r.remote_host = p.to_string();
@@ -161,6 +175,19 @@ pub fn decode_remote(s: &str) -> Result<Remote, RemoteError> {
         }
     }
     r.apply_defaults();
+    if r.local_proto != r.remote_proto {
+        // Go: "TODO support cross protocol".
+        return Err(RemoteError::CrossProtocol);
+    }
+    if r.socks && r.remote_proto != "tcp" {
+        return Err(RemoteError::SocksRequiresTcp);
+    }
+    if r.udpsocks && r.stdio {
+        return Err(RemoteError::UdpSocksStdio);
+    }
+    if r.stdio && r.reverse {
+        return Err(RemoteError::StdioReversed);
+    }
     Ok(r)
 }
 
