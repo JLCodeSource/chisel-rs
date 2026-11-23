@@ -4,7 +4,7 @@ One long-running **orchestrator** session (Opus) dispatches beads to **worker** 
 
 ## Orchestrator tick (about every 30 min, via send_later)
 1. **Usage guard.** Read the latest rate-limit info. If the 5-hour or 7-day window is rejected, dispatch nothing and schedule the next tick just after the reset. Overage is disabled and is never worked around. Above about 85% of the 5-hour window, dispatch at most one worker (the user runs other sessions on the same allowance).
-2. **Sync.** `git pull --rebase`, `bd import .beads/issues.jsonl`, import and delete every `.beads/inbox/*.jsonl`, and check that no bead id ever committed has disappeared (restore from history if one has).
+2. **Sync.** `git pull --rebase`, then `scripts/beads-sync`. It imports `.beads/issues.jsonl`, imports and deletes every `.beads/inbox/*.jsonl`, restores any bead id that ever appeared in `issues.jsonl` in git history but is missing now (from the newest commit that had it), exports `.beads/issues.jsonl` and prints `imported/restored/total`. Safe to repeat. Commit the result. Tests: `python3 -m unittest scripts/test_beads_sync.py`.
 3. **Review each worker that reports READY FOR ARCHIVAL.**
    - Read its commits: red (`test:` with failure output) → green → refactor (mandatory).
    - Inspect any later `test:` commit that changes assertions, to rule out a weakening.
