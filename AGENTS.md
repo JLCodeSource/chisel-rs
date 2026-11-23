@@ -24,6 +24,7 @@ Rules:
 - Never remove a line from an expectations file unless the bead explicitly allows it. Regressions are bugs: file a bead.
 - Conformance tests must pass against the Go binary (`go-go`). If one fails against Go, the test is wrong.
 - Before every push: `cargo fmt --check && cargo clippy -- -D warnings && cargo test` in `rust/`, `go test ./...` in `conformance/` (and at the root if Go was touched), and the matrix ratchet once it exists.
+- Also before every push: `python3 -m unittest discover -s scripts -p 'test_*.py'`, and `python3 scripts/commit-lint origin/main HEAD` (CI runs the same over each push: bad subjects fail, red/green-order findings are warnings).
 
 ## Beads (issue tracking)
 Beads (`bd`) is the source of truth for work. `.beads/issues.jsonl` is committed; the Dolt DB is not.
