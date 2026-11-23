@@ -3,12 +3,9 @@
 use chisel_core::config::Config;
 use chisel_core::remote::decode_remote;
 
-/// `json.Marshal(settings.Config{Version: "0.0.0-src", Remotes: ...})` from the Go original,
-/// for remotes `3000:google.com:80`, `R:0.0.0.0:2222:localhost:22` and `socks`.
-const GO_CONFIG: &str = r#"{"Version":"0.0.0-src","Remotes":[
-{"LocalHost":"127.0.0.1","LocalPort":"3000","LocalProto":"tcp","RemoteHost":"google.com","RemotePort":"80","RemoteProto":"tcp","Socks":false,"UDPSocks":false,"Reverse":false,"Stdio":false},
-{"LocalHost":"0.0.0.0","LocalPort":"2222","LocalProto":"tcp","RemoteHost":"localhost","RemotePort":"22","RemoteProto":"tcp","Socks":false,"UDPSocks":false,"Reverse":true,"Stdio":false},
-{"LocalHost":"127.0.0.1","LocalPort":"1080","LocalProto":"tcp","RemoteHost":"","RemotePort":"","RemoteProto":"","Socks":true,"UDPSocks":false,"Reverse":false,"Stdio":false}]}"#;
+/// Output of Go's `settings.EncodeConfig` (version `0.0.0-src`) for the remotes
+/// `3000:google.com:80`, `R:0.0.0.0:2222:localhost:22` and `127.0.0.1:1080:socks`.
+const GO_CONFIG: &str = r#"{"Version":"0.0.0-src","Remotes":[{"LocalHost":"0.0.0.0","LocalPort":"3000","LocalProto":"tcp","RemoteHost":"google.com","RemotePort":"80","RemoteProto":"tcp","Socks":false,"UDPSocks":false,"Reverse":false,"Stdio":false},{"LocalHost":"0.0.0.0","LocalPort":"2222","LocalProto":"tcp","RemoteHost":"localhost","RemotePort":"22","RemoteProto":"tcp","Socks":false,"UDPSocks":false,"Reverse":true,"Stdio":false},{"LocalHost":"127.0.0.1","LocalPort":"1080","LocalProto":"tcp","RemoteHost":"","RemotePort":"","RemoteProto":"tcp","Socks":true,"UDPSocks":false,"Reverse":false,"Stdio":false}]}"#;
 
 #[test]
 fn decodes_the_go_clients_config() {
@@ -20,7 +17,10 @@ fn decodes_the_go_clients_config() {
         cfg.remotes[1],
         decode_remote("R:0.0.0.0:2222:localhost:22").unwrap()
     );
-    assert!(cfg.remotes[2].socks);
+    assert_eq!(
+        cfg.remotes[2],
+        decode_remote("127.0.0.1:1080:socks").unwrap()
+    );
 }
 
 #[test]
