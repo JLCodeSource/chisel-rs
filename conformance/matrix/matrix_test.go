@@ -96,7 +96,7 @@ func TestMissingRustBinaryDoesNotCrashAndPointsAtNonexistentPath(t *testing.T) {
 			if v == "" {
 				t.Fatalf("%s: %s unset (must be set so the harness doesn't fall back to Go)", c.Name(), k)
 			}
-			if (c.Client == "rust" && k == "CHISEL_CLIENT_BIN" || c.Server == "rust" && k == "CHISEL_SERVER_BIN") {
+			if c.Client == "rust" && k == "CHISEL_CLIENT_BIN" || c.Server == "rust" && k == "CHISEL_SERVER_BIN" {
 				if _, err := os.Stat(v); err == nil {
 					t.Errorf("%s: %s=%q exists, want nonexistent", c.Name(), k, v)
 				}
