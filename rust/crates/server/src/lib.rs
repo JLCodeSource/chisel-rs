@@ -1,1 +1,68 @@
+//! chisel server mode. Flag names match `chisel server --help` of the Go original.
 
+use clap::Args;
+
+/// Run chisel in server mode.
+#[derive(Args, Debug, Clone, Default)]
+#[command(override_usage = "chisel server [options]")]
+pub struct ServerArgs {
+    /// HTTP listening host (defaults to $HOST, else 0.0.0.0).
+    #[arg(long, env = "HOST")]
+    pub host: Option<String>,
+    /// HTTP listening port (defaults to $PORT, else 8080).
+    #[arg(long, short, env = "PORT")]
+    pub port: Option<String>,
+    /// Path to write a newly generated PEM-encoded SSH private key ("-" for stdout).
+    #[arg(long)]
+    pub keygen: Option<String>,
+    /// (deprecated, use --keygen and --keyfile) Seed for the ECDSA key pair ($CHISEL_KEY).
+    #[arg(long, env = "CHISEL_KEY")]
+    pub key: Option<String>,
+    /// Path to a PEM-encoded SSH private key, or the inline "ck-" key ($CHISEL_KEY_FILE).
+    #[arg(long, env = "CHISEL_KEY_FILE")]
+    pub keyfile: Option<String>,
+    /// Path to a users.json file of {"<user:pass>": ["<addr-regex>", ...]}.
+    #[arg(long)]
+    pub authfile: Option<String>,
+    /// A single user with full access, "<user:pass>" ($AUTH).
+    #[arg(long, env = "AUTH")]
+    pub auth: Option<String>,
+    /// Another HTTP server to proxy ordinary HTTP requests to.
+    #[arg(long)]
+    pub backend: Option<String>,
+    /// Allow clients to access the internal SOCKS5 proxy.
+    #[arg(long)]
+    pub socks5: bool,
+    /// Allow clients to specify reverse port forwarding remotes.
+    #[arg(long)]
+    pub reverse: bool,
+    /// Keepalive interval with a unit, e.g. '5s' or '2m' (default 25s; 0s disables).
+    #[arg(long, default_value = "25s")]
+    pub keepalive: String,
+    /// Enable TLS with this PEM private key (requires --tls-cert).
+    #[arg(long)]
+    pub tls_key: Option<String>,
+    /// Enable TLS with this PEM certificate (requires --tls-key).
+    #[arg(long)]
+    pub tls_cert: Option<String>,
+    /// Enable TLS with an automatic LetsEncrypt certificate (repeatable).
+    #[arg(long)]
+    pub tls_domain: Vec<String>,
+    /// PEM CA bundle (file or directory) used to validate client certificates (mutual TLS).
+    #[arg(long)]
+    pub tls_ca: Option<String>,
+    /// Alias for --backend.
+    #[arg(long)]
+    pub proxy: Option<String>,
+    /// Generate pid file in the current working directory.
+    #[arg(long)]
+    pub pid: bool,
+    /// Enable verbose logging.
+    #[arg(long, short)]
+    pub verbose: bool,
+}
+
+/// Run the server. Not implemented yet: the CLI shell only parses flags.
+pub fn run(_args: ServerArgs) -> Result<(), String> {
+    Err("chisel server: not implemented yet".into())
+}
