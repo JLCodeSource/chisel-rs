@@ -9,11 +9,16 @@ Steps:
 4. Anything you find that's out of scope: file it with `bd create ... --deps discovered-from:{BEAD_ID}`. Don't widen your bead.
 5. Finish:
    - Run all checks listed in CLAUDE.md.
-   - `git fetch origin main && git rebase origin/main` (see CLAUDE.md for JSONL conflicts).
+   - `git fetch origin main && git rebase origin/main`.
    - Do NOT edit or commit `.beads/issues.jsonl` and do NOT close the bead; the orchestrator verifies and closes it. New beads you filed go in `.beads/inbox/{BEAD_ID}.jsonl` (`bd show <id> --json | jq -c '.[]' >> .beads/inbox/{BEAD_ID}.jsonl`); commit that file.
    - `git push origin HEAD:main`. If rejected, fetch, rebase and retry, up to 5 times.
-6. If you're genuinely blocked: say so in your final report (and push any useful work), and stop. The orchestrator records it on the bead.
-7. Final reply: bead id, outcome (done/blocked), the list of commits, tests added, beads filed.
+6. Wrap-up (mandatory, see "Session wrap-up" in CLAUDE.md):
+   - Close off anything you left loose: uncommitted work, temporary files, TODOs you added.
+   - Raise follow-on beads (in your inbox file) for anything that would improve the system or the platform: wider refactorings you noticed that warrant a bigger change, gaps in the harness, tooling or CI, process friction, and risks. File them even if you're unsure; the orchestrator triages.
+   - Make sure everything, including the inbox file, is pushed to main.
+7. Report to the orchestrator with `send_message` (session_id `@parent`): bead id, outcome (done/blocked), the ordered list of commits (red/green/refactor), checks run and their results, tests added, follow-on beads filed and why, anything you're unsure about, and an explicit line "READY FOR ARCHIVAL" (or what's still outstanding). Make the same report your final reply.
+8. **Do not archive this session yourself.** Wait. Archival only happens after the user approves it.
+9. If you're genuinely blocked: push any useful work, report as above with outcome "blocked" and the reason, and stop.
 
 Do not open a pull request. Do not change upstream Go behaviour at the repo root. Commit messages end with:
 Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>

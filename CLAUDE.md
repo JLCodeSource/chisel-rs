@@ -33,5 +33,13 @@ Beads (`bd`) is the source of truth for work. `.beads/issues.jsonl` is committed
 - Orchestrator: `bd import` each inbox file, delete it, then `bd export -o .beads/issues.jsonl` and commit.
 - If you ever must resolve a conflict in `.beads/issues.jsonl`, never take one side: merge line by line (one issue per line; for the same id keep the newer `updated_at`), and check that no id disappeared.
 
+## Session wrap-up (every session, workers and orchestrator)
+Before a session reports that its work is finished:
+1. Close off everything necessary: commit and push all work, leave no loose ends.
+2. Raise follow-on beads for anything that would improve the system or the platform, including wider refactorings that warrant a bigger change.
+3. Push the bead status (workers: their inbox file; orchestrator: `.beads/issues.jsonl`).
+4. Report up the chain (worker → orchestrator, orchestrator → user): everything done, what was verified and how, follow-ons raised, and an explicit readiness for archival.
+5. **No session is archived without the user's approval.** Workers don't archive themselves; the orchestrator asks the user before archiving any worker.
+
 See `docs/orchestration.md` for how sessions are dispatched.
 - If `git status` doesn't show `.beads/` files, check `.git/info/exclude`. `bd` sometimes adds `.beads/` there; delete that line.
