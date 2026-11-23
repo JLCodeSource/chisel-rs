@@ -212,4 +212,30 @@ mod tests {
             }
         }
     }
+
+    // Go quirks, checked against encoding/json + regexp with a scratch program.
+    fn addr_sources(content: &str) -> Vec<Vec<String>> {
+        parse_authfile(content)
+            .unwrap()
+            .iter()
+            .map(|u| u.addrs.iter().map(|a| a.source().to_owned()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn null_array_element_is_allow_all() {
+        // Go decodes a JSON null inside []string as "".
+        assert_eq!(addr_sources(r#"{"u:p": ["^a$", null]}"#), [["^a$", ""]]);
+    }
+
+    #[test]
+    fn top_level_null_is_no_users() {
+        // Go unmarshals `null` into a map as a no-op.
+        assert_eq!(parse_authfile("null"), Ok(vec![]));
+    }
+
+    #[test]
+    fn duplicate_keys_last_wins() {
+        assert_eq!(addr_sources(r#"{"u:p": ["a"], "u:p": ["b"]}"#), [["b"]]);
+    }
 }
