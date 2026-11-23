@@ -42,3 +42,4 @@ _testmain.go
 
 # conformance matrix output
 conformance/results/
+__pycache__/
