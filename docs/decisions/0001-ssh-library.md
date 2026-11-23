@@ -53,3 +53,40 @@ Not a russh gap but a websocket one:
 - `ping` global request (server replies `pong`), host-key fingerprint check,
   wss://, proxies, and large-transfer/window behaviour.
 - Go's websocket read limit (`WS_READ_LIMIT`, 512 KiB default) versus russh packet sizes.
+
+## Server-side findings (spike crs-7lg.3)
+
+Evidence: `spikes/rust-server` (`tests/go_client.rs`: stock Go **client** →
+russh **server** → echo; plus correct/wrong password). Green with a vendored,
+patched russh **0.65.4** (note: the client spike used 0.54.5; versions must be
+reconciled, see the bead filed below). Verdict unchanged: **keep russh with patches**.
+
+Worked unmodified: SSH over a websocket adapter via `server::run_stream`, kex/cipher
+with the Go client defaults, an ephemeral Ed25519 host key (Go client does not pin
+without `--fingerprint`), `Handler::auth_password`, and `Channel::into_stream` +
+`copy_bidirectional` to a dialed TCP destination.
+
+Gaps (server side):
+1. **Banner.** Same as client side: russh rejects the Go client's
+   `SSH-chisel-v3-client` id (`src/ssh_read.rs`, "invalid SSH version string").
+   Patch: accept `SSH-chisel-v3-`.
+2. **`chisel` channel type is rejected before reaching the handler.** russh 0.65.4
+   answers unknown types with `SSH_OPEN_UNKNOWN_CHANNEL_TYPE` (`server/encrypted.rs`)
+   and discards the raw extra data (the destination, `share/tunnel/tunnel_out_ssh.go:41`).
+   Patch: `ChannelType::Unknown` keeps `data`, new `Handler::channel_open_unknown(channel, typ, data, reply, session)`
+   (~25 lines). The 0.65 `ChannelOpenHandle` (`accept()`/`reject(reason)`) fits chisel's
+   dial-then-accept flow, including rejecting with `ConnectFailed`.
+3. **`config` global request cannot be handled (not patched).** russh answers any
+   unknown global request with a bare `REQUEST_FAILURE` and no handler hook. The Go
+   client tolerates this: it only inspects the reply *payload* (`client/client_connect.go:127-139`
+   ignores the ok flag), so the tunnel still comes up, but the server cannot validate
+   remotes/ACLs (`server_handler.go:105-148`) nor return an error message
+   (`r.Reply(false, msg)`), and `ping`→`pong` (`tunnel_out_ssh.go:21`) is likewise unanswered.
+   Needs a `Handler::global_request_unknown(name, data) -> Option<reply payload>` patch.
+4. **WS subprotocol.** The Rust server echoes `Sec-WebSocket-Protocol: chisel-v3`
+   (via `accept_hdr_async`); gorilla's client accepts it. Non-chisel upgrades are
+   refused with an HTTP error. Binary messages carry the SSH byte stream; a plain
+   `WsConn` AsyncRead/AsyncWrite adapter (~60 lines) is enough, flushing in `poll_flush`.
+
+Not covered: server-initiated channels / reverse tunnels, authfile users and ACL,
+UDP, SOCKS, fingerprint stability across restarts (`--key`), wss://.
