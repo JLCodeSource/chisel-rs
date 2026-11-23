@@ -43,3 +43,79 @@ fn host_escapes_ok(s: &str) -> bool {
     }
     true
 }
+
+#[cfg(test)]
+mod tests {
+    use super::is_host;
+
+    /// `(input, accepted)`; every row was produced by `url.Parse("//" + input)` in Go 1.27.
+    const GO_URL_PARSE: &[(&str, bool)] = &[
+        ("bad host", false),
+        ("host%zz", false),
+        ("host%25", true),
+        ("host%41", false),
+        ("host%7f", false),
+        ("ho/st", true),
+        ("ho?st", true),
+        ("ho#st", true),
+        ("h\x01", false),
+        ("h\x7f", false),
+        ("ho\"st", true),
+        ("h<i>", true),
+        ("ho{st", false),
+        ("ho|st", false),
+        ("ho\\st", false),
+        ("ho^st", false),
+        ("ho`st", false),
+        ("示例", true),
+        ("h%e4", true),
+        ("%", false),
+        ("ho%2", false),
+        ("ho%25st", true),
+        ("ho%20st", false),
+        ("h%00", false),
+        ("bad host/x", false),
+        // userinfo before the last '@'
+        ("u@h", true),
+        ("@h", true),
+        ("a@b@c", true),
+        ("u:p@h", true),
+        ("u:p%41@h", true),
+        ("u s@h", false),
+        ("u%zz@h", false),
+        ("u{@h", false),
+        ("h@a b", false),
+        // fragment and path escapes are validated; control bytes in the fragment are not
+        ("ho#%zz", false),
+        ("ho#\x01", true),
+        ("ho/%zz", false),
+        ("ho/%41", true),
+        ("ho?%zz", true),
+        // optional port
+        ("ho:80", true),
+        ("ho:", true),
+        ("ho:x", false),
+        // bracketed (IPv6) hosts and zones
+        ("[::1]", true),
+        ("[::1", false),
+        ("[a b]", false),
+        ("[::1]x", false),
+        ("[::1]:80", true),
+        ("[::1]:", true),
+        ("[::1]:x", false),
+        ("[::1%25en0]", true),
+        ("[::1%en0]", false),
+        ("[::1%25e%zz]", false),
+        ("[::1%25a%20b]", true),
+        ("[::1%25a%41]", true),
+        ("[::1%25a%7f]", false),
+        ("[fe80::1%25e n0]", false),
+    ];
+
+    #[test]
+    fn matches_go_url_parse() {
+        for &(input, want) in GO_URL_PARSE {
+            assert_eq!(is_host(input), want, "is_host({input:?})");
+        }
+    }
+}
