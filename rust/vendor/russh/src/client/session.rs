@@ -4,7 +4,7 @@ use tokio::sync::oneshot;
 
 use crate::client::Session;
 use crate::session::EncryptedState;
-use crate::{ChannelId, CryptoVec, Disconnect, Pty, Sig, map_err, msg};
+use crate::{ChannelId, Disconnect, Pty, Sig, map_err, msg};
 
 impl Session {
     fn channel_open_generic<F>(
@@ -53,6 +53,18 @@ impl Session {
             return Err(crate::Error::Inconsistent);
         };
         Ok(result)
+    }
+
+    /// CHISEL PATCH: open a channel of arbitrary type with raw extra data.
+    pub fn channel_open_custom(
+        &mut self,
+        kind: &str,
+        extra: &[u8],
+    ) -> Result<ChannelId, crate::Error> {
+        self.channel_open_generic(kind.as_bytes(), |write| {
+            write.extend_from_slice(extra);
+            Ok(())
+        })
     }
 
     pub fn channel_open_session(&mut self) -> Result<ChannelId, crate::Error> {
@@ -420,7 +432,7 @@ impl Session {
     /// on failure.
     pub fn send_global_request(
         &mut self,
-        reply_channel: Option<oneshot::Sender<Option<CryptoVec>>>,
+        reply_channel: Option<oneshot::Sender<crate::GlobalRequestReply>>,
         name: &str,
         data: &[u8],
     ) -> Result<(), crate::Error> {

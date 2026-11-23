@@ -124,6 +124,8 @@ impl OpenChannelMessage {
     }
 
     /// Pushes an unknown type error to the vec.
+    // CHISEL PATCH: unused now that unknown channel types go to the handlers.
+    #[allow(dead_code)]
     pub fn unknown_type(&self, buffer: &mut Vec<u8>) -> Result<(), crate::Error> {
         self.fail(
             buffer,

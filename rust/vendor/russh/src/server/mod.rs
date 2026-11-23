@@ -157,14 +157,7 @@ impl Debug for Config {
     }
 }
 
-/// CHISEL PATCH: a handler's answer to an unknown global request
-/// (see [`Handler::global_request_unknown`]). The payload is appended verbatim
-/// to `SSH_MSG_REQUEST_SUCCESS` / `SSH_MSG_REQUEST_FAILURE`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GlobalRequestReply {
-    Success(Vec<u8>),
-    Failure(Vec<u8>),
-}
+pub use crate::GlobalRequestReply;
 
 /// A client's response in a challenge-response authentication.
 ///

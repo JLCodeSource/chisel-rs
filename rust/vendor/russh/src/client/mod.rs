@@ -257,7 +257,13 @@ pub enum Msg {
         name: String,
         data: CryptoVec,
         /// Provide a channel for the reply result to request a reply from the server
-        reply_channel: Option<oneshot::Sender<Option<CryptoVec>>>,
+        reply_channel: Option<oneshot::Sender<crate::GlobalRequestReply>>,
+    },
+    /// CHISEL PATCH
+    ChannelOpenCustom {
+        kind: String,
+        extra: Vec<u8>,
+        channel_ref: ChannelRef,
     },
 }
 
@@ -855,6 +861,30 @@ impl<H: Handler> Handle<H> {
             .await
     }
 
+    /// CHISEL PATCH: open a channel of arbitrary type `kind` with raw `extra` data after
+    /// the channel-open header (chisel opens `chisel` channels whose extra data is the
+    /// remote `host:port`).
+    pub async fn channel_open_custom<A: Into<String>>(
+        &self,
+        kind: A,
+        extra: &[u8],
+    ) -> Result<Channel<Msg>, crate::Error> {
+        let (sender, receiver) = channel(self.channel_buffer_size);
+        let channel_ref = ChannelRef::new(sender);
+        let window_size_ref = channel_ref.window_size().clone();
+
+        self.sender
+            .send(Msg::ChannelOpenCustom {
+                kind: kind.into(),
+                extra: extra.to_vec(),
+                channel_ref,
+            })
+            .await
+            .map_err(|_| crate::Error::SendError)?;
+        self.wait_channel_confirmation(receiver, window_size_ref)
+            .await
+    }
+
     /// Request an X11 channel, on which the X11 protocol may be tunneled.
     pub async fn channel_open_x11<A: Into<String>>(
         &self,
@@ -1135,32 +1165,45 @@ impl<H: Handler> Handle<H> {
         data: &[u8],
         want_reply: bool,
     ) -> Result<Option<CryptoVec>, Error> {
-        let (reply_channel, reply_recv) = if want_reply {
-            let (send, recv) = oneshot::channel();
-            (Some(send), Some(recv))
-        } else {
-            (None, None)
-        };
+        if !want_reply {
+            self.sender
+                .send(Msg::SendGlobalRequest {
+                    name: name.into(),
+                    data: CryptoVec::from_slice(data),
+                    reply_channel: None,
+                })
+                .await
+                .map_err(|_| Error::SendError)?;
+            return Ok(None);
+        }
+        match self.global_request(name, data).await? {
+            crate::GlobalRequestReply::Success(data) => Ok(Some(CryptoVec::from_slice(&data))),
+            crate::GlobalRequestReply::Failure(_) => Err(Error::RequestDenied),
+        }
+    }
+
+    /// CHISEL PATCH: send a global request with a custom name and wait for the peer's
+    /// reply. Unlike [`send_global_request`](Self::send_global_request) a failure reply is
+    /// returned as [`GlobalRequestReply::Failure`](crate::GlobalRequestReply::Failure)
+    /// with its payload (chisel carries the error text there).
+    pub async fn global_request<A: Into<String>>(
+        &self,
+        name: A,
+        data: &[u8],
+    ) -> Result<crate::GlobalRequestReply, Error> {
+        let (send, recv) = oneshot::channel();
         self.sender
             .send(Msg::SendGlobalRequest {
                 name: name.into(),
                 data: CryptoVec::from_slice(data),
-                reply_channel,
+                reply_channel: Some(send),
             })
             .await
             .map_err(|_| Error::SendError)?;
-
-        match reply_recv {
-            Some(reply_recv) => match reply_recv.await {
-                Ok(Some(data)) => Ok(Some(data)),
-                Ok(None) => Err(Error::RequestDenied),
-                Err(e) => {
-                    error!("Unable to receive send_global_request result: {e:?}");
-                    Err(Error::Disconnect)
-                }
-            },
-            None => Ok(None),
-        }
+        recv.await.map_err(|e| {
+            error!("Unable to receive global_request result: {e:?}");
+            Error::Disconnect
+        })
     }
 }
 
@@ -1646,6 +1689,14 @@ impl Session {
             }
             Msg::ChannelOpenSession { channel_ref } => {
                 let id = self.channel_open_session()?;
+                self.channels.insert(id, channel_ref);
+            }
+            Msg::ChannelOpenCustom {
+                kind,
+                extra,
+                channel_ref,
+            } => {
+                let id = self.channel_open_custom(&kind, &extra)?;
                 self.channels.insert(id, channel_ref);
             }
             Msg::ChannelOpenX11 {
@@ -3007,6 +3058,39 @@ pub trait Handler: Sized + Send {
         async move {
             reply.accept().await;
             Ok(())
+        }
+    }
+
+    /// CHISEL PATCH: called when the server opens a channel of a type russh does not know,
+    /// with the raw extra data that follows the channel-open header (chisel's reverse
+    /// tunnels: type `chisel`, data = destination `host:port`).
+    ///
+    /// The default keeps stock behaviour: it asks
+    /// [`should_accept_unknown_server_channel`](Handler::should_accept_unknown_server_channel)
+    /// and then calls [`server_channel_open_unknown`](Handler::server_channel_open_unknown),
+    /// or rejects with `UnknownChannelType`.
+    #[allow(unused_variables)]
+    fn server_channel_open_custom(
+        &mut self,
+        channel: Channel<Msg>,
+        typ: &str,
+        data: &[u8],
+        reply: ChannelOpenHandle,
+        session: &mut Session,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async move {
+            if self
+                .should_accept_unknown_server_channel(channel.id(), typ)
+                .await
+            {
+                self.server_channel_open_unknown(channel, reply, session)
+                    .await
+            } else {
+                reply
+                    .reject(crate::ChannelOpenFailure::UnknownChannelType)
+                    .await;
+                Ok(())
+            }
         }
     }
 

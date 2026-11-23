@@ -49,3 +49,34 @@ opens session/x11/forwarded-tcpip/... channels from the server.
 
 Test: `spikes/rust-server/tests/go_client.rs`
 `rust_server_opens_chisel_channels_to_go_client_for_reverse_remote` (stock Go client).
+
+### 5. Client global request with a reply payload (`client::Handle::global_request`)
+(`src/client/mod.rs`, `src/client/encrypted.rs`, `src/client/session.rs`, `src/session.rs`, `src/lib_inner.rs`)
+chisel's `config` handshake is a global request with a raw JSON payload; the Go server
+replies success, or failure *with the error text as payload* (`server_handler.go:105`).
+Stock `send_global_request` loses the failure payload, and the client's
+`REQUEST_FAILURE` handler even rejects it as trailing bytes (`ensure_end`).
+- New `GlobalRequestReply::{Success(Vec<u8>), Failure(Vec<u8>)}` at the crate root
+  (the server hook of patch 3 re-exports it as `server::GlobalRequestReply`).
+- New `client::Handle::global_request(name, data) -> GlobalRequestReply`.
+- A custom request's `REQUEST_FAILURE` keeps its payload; every other request still
+  rejects trailing bytes. `send_global_request` keeps its API (failure -> `RequestDenied`).
+
+### 6. Client custom channel open with extra data (`client::Handle::channel_open_custom`)
+(`src/client/mod.rs`, `src/client/session.rs`)
+chisel opens channel type `chisel` with the remote string as extra data.
+- New `client::Handle::channel_open_custom(kind, extra) -> Channel<Msg>` and
+  `client::Session::channel_open_custom(kind, extra) -> ChannelId`.
+
+### 7. Client hook for server-opened channels of unknown type, with extra data
+(`src/client/encrypted.rs`, `src/client/mod.rs`)
+Reverse tunnels: the Go server opens `chisel` channels to the client. Stock
+`server_channel_open_unknown` does not expose the extra data.
+- New `client::Handler::server_channel_open_custom(channel, typ, data, reply, session)`.
+  Its default keeps the stock flow (`should_accept_unknown_server_channel` ->
+  `server_channel_open_unknown`, else reject `UnknownChannelType`).
+
+Tests for 5-7: `spikes/rust-client/tests/go_server.rs`
+`rust_client_roundtrips_through_go_server` (patches 1, 5, 6; stock Go server),
+`rust_client_reads_config_error_text_from_go_server` (5),
+`rust_client_serves_server_opened_chisel_channels` (7; Go server `--reverse`).

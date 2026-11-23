@@ -868,9 +868,9 @@ pub(crate) enum GlobalRequestResponse {
         return_channel: oneshot::Sender<Result<(), crate::Error>>,
         keys: Vec<crate::keys::PublicKey>,
     },
-    /// request had a custom name; sends `Some` with the response-specific
-    /// payload on success or `None` on failure
-    Other(oneshot::Sender<Option<CryptoVec>>),
+    /// request had a custom name; sends the peer's reply with its payload
+    /// (CHISEL PATCH: failure payloads are kept too)
+    Other(oneshot::Sender<crate::GlobalRequestReply>),
 }
 
 #[cfg(test)]

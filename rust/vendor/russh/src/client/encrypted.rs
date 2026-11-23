@@ -970,17 +970,12 @@ impl Session {
                             .server_channel_open_agent_forward(channel, reply, self)
                             .await?
                     }
-                    ChannelType::Unknown { typ, .. } => {
-                        if client.should_accept_unknown_server_channel(id, typ).await {
-                            client
-                                .server_channel_open_unknown(channel, reply, self)
-                                .await?;
-                        } else {
-                            debug!("unknown channel type: {typ}");
-                            if let Some(ref mut enc) = self.common.encrypted {
-                                msg.unknown_type(&mut enc.write)?;
-                            }
-                        }
+                    // CHISEL PATCH: hand unknown types to the handler together with their extra data.
+                    ChannelType::Unknown { typ, data } => {
+                        debug!("unknown channel type: {typ}");
+                        client
+                            .server_channel_open_custom(channel, typ, data, reply, self)
+                            .await?;
                     }
                 };
                 Ok(())
@@ -1055,7 +1050,8 @@ impl Session {
                         let _ = return_channel.send(result);
                     }
                     Some(GlobalRequestResponse::Other(return_channel)) => {
-                        let _ = return_channel.send(Some(CryptoVec::from_slice(r)));
+                        let _ = return_channel
+                            .send(crate::GlobalRequestReply::Success(r.to_vec()));
                     }
                     None => {
                         error!("Received global request failure for unknown request!")
@@ -1065,8 +1061,13 @@ impl Session {
             }
             Some((&msg::REQUEST_FAILURE, r)) => {
                 trace!("global request failure");
-                map_err!(ensure_end(&r))?;
-                match self.open_global_requests.pop_front() {
+                let pending = self.open_global_requests.pop_front();
+                // CHISEL PATCH: a custom request keeps the failure payload (Go peers send one);
+                // every other request must not carry trailing bytes.
+                if !matches!(pending, Some(GlobalRequestResponse::Other(_))) {
+                    map_err!(ensure_end(&r))?;
+                }
+                match pending {
                     Some(GlobalRequestResponse::Keepalive) => {
                         // ignore keepalives
                     }
@@ -1092,7 +1093,8 @@ impl Session {
                         let _ = return_channel.send(Err(crate::Error::RequestDenied));
                     }
                     Some(GlobalRequestResponse::Other(return_channel)) => {
-                        let _ = return_channel.send(None);
+                        let _ = return_channel
+                            .send(crate::GlobalRequestReply::Failure(r.to_vec()));
                     }
                     None => {
                         error!("Received global request failure for unknown request!")

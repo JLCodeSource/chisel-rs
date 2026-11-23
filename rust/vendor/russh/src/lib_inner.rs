@@ -617,3 +617,14 @@ impl<M: Send> Drop for ChannelOpenHandleInner<M> {
         }
     }
 }
+
+/// CHISEL PATCH: the peer's answer to a global request with a custom name, payload
+/// included. On the server side a [`server::Handler::global_request_unknown`] returns
+/// one; on the client side [`client::Handle::global_request`] yields one. The payload is
+/// the raw bytes after `SSH_MSG_REQUEST_SUCCESS` / `SSH_MSG_REQUEST_FAILURE`. RFC 4254
+/// defines none for failure, but Go's `x/crypto/ssh` (and so chisel) sends one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GlobalRequestReply {
+    Success(Vec<u8>),
+    Failure(Vec<u8>),
+}
