@@ -165,3 +165,25 @@ impl PrivateKey {
         STANDARD.encode(Sha256::digest(self.ssh_blob()))
     }
 }
+
+/// Resolve the server host key like Go's `main.go` + `server.NewServer`:
+/// `--keyfile` (or `CHISEL_KEY_FILE`) beats `--key` (or `CHISEL_KEY`); a keyfile
+/// value starting with `ck-` is the key itself, otherwise a path. Errors carry
+/// Go's messages.
+pub fn server_key(
+    _keyfile_flag: Option<&str>,
+    _key_flag: Option<&str>,
+    _env: &dyn Fn(&str) -> Option<String>,
+) -> Result<PrivateKey, String> {
+    todo!()
+}
+
+/// `chisel server --keygen <path|->`: write the `ck-` key for `seed` (random if
+/// empty) to `path` with mode 0600, or to `stdout` (no newline) for `-`.
+pub fn generate_key_file(
+    _path: &str,
+    _seed: &str,
+    _stdout: &mut dyn std::io::Write,
+) -> Result<(), String> {
+    todo!()
+}

@@ -120,3 +120,59 @@ fn unknown_flag_and_missing_args_are_usage_errors() {
     assert_eq!(chisel(&["client", "http://x"]).status.code(), Some(2)); // remote required
     assert_eq!(chisel(&["nope"]).status.code(), Some(2));
 }
+
+const CHISEL_KEY: &str = "ck-MHcCAQEEII9dyu5ZIJ50EYlCn9UtcDw6fynSTKSZMxnBrIsvnjGToAoGCCqGSM49AwEHoUQDQgAE+jGmiMU0S2pYKHHQvIJrDdGUOH1iCx5Er4w+OlfK5uoN5ROAAOF9QT9lWt2C1+AHu5XHwb4bUaXM/mfjW1QPPg";
+
+fn chisel_env(args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_chisel"));
+    for (k, _) in std::env::vars() {
+        if k.starts_with("CHISEL_") {
+            c.env_remove(k);
+        }
+    }
+    c.args(args)
+        .envs(env.iter().copied())
+        .output()
+        .expect("run chisel")
+}
+
+#[test]
+fn keygen_to_stdout_prints_seeded_ck_key_without_newline() {
+    let o = chisel_env(&["server", "--keygen", "-", "--key", "chisel"], &[]);
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(out(&o), CHISEL_KEY);
+}
+
+#[test]
+fn keygen_ignores_chisel_key_env_like_go() {
+    let o = chisel_env(&["server", "--keygen", "-"], &[("CHISEL_KEY", "chisel")]);
+    assert!(o.status.success(), "{o:?}");
+    let s = out(&o);
+    assert!(s.starts_with("ck-") && s.len() == 165, "{s}");
+    assert_ne!(s, CHISEL_KEY, "env seed must not be used by --keygen");
+}
+
+#[test]
+fn keygen_to_file_writes_key_with_mode_0600() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("chisel-cli-keygen-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("out.key");
+    let o = chisel_env(
+        &[
+            "server",
+            "--keygen",
+            path.to_str().unwrap(),
+            "--key",
+            "chisel",
+        ],
+        &[],
+    );
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(out(&o), "");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), CHISEL_KEY);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
