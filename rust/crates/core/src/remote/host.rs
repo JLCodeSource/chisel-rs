@@ -1,40 +1,112 @@
 //! The slice of Go's `net/url` host validation that `DecodeRemote` relies on.
 
-/// Whether Go's `url.Parse("//" + s)` accepts `s` (Go's `isHost`). Only the host
-/// validation is reproduced: control bytes, and invalid characters or percent-escapes.
+/// Whether Go's `url.Parse("//" + s)` accepts `s` (Go's `isHost`).
+///
+/// Follows `net/url`: control bytes are rejected, the fragment, path, userinfo and host
+/// are split out and each is checked the way Go unescapes it. Only validity is computed.
 pub(super) fn is_host(s: &str) -> bool {
-    if s.bytes().any(|c| c < 0x20 || c == 0x7f) {
+    // Go's `Parse` cuts the fragment first and rejects control bytes in the rest.
+    let (url, fragment) = s.split_once('#').unwrap_or((s, ""));
+    if url.bytes().any(|c| c < 0x20 || c == 0x7f) || !escapes_ok(fragment) {
         return false;
     }
-    // The authority ends at the first '/', '?' or '#'.
-    let authority = s.split(['/', '?', '#']).next().unwrap_or_default();
-    host_escapes_ok(authority)
+    // The query is kept raw, so it is never validated.
+    let rest = url.split_once('?').map_or(url, |(rest, _query)| rest);
+    let (authority, path) = rest.find('/').map_or((rest, ""), |i| rest.split_at(i));
+    if !escapes_ok(path) {
+        return false;
+    }
+    let host = match authority.rsplit_once('@') {
+        Some((userinfo, host)) => {
+            if !valid_userinfo(userinfo) {
+                return false;
+            }
+            host
+        }
+        None => authority,
+    };
+    valid_host(host)
 }
 
-/// Go's `unescape(s, encodeHost)` validity: `%XX` escapes must be well formed (and only
-/// `%25` or a non-ASCII byte may be escaped), and ASCII bytes must be host characters.
-fn host_escapes_ok(s: &str) -> bool {
+fn hex(c: u8) -> Option<u8> {
+    (c as char).to_digit(16).map(|d| d as u8)
+}
+
+/// Every `%` is followed by two hex digits (Go's `unescape` for non-host modes).
+fn escapes_ok(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.iter().enumerate().all(|(i, &c)| {
+        c != b'%'
+            || (b.get(i + 1).copied().and_then(hex).is_some()
+                && b.get(i + 2).copied().and_then(hex).is_some())
+    })
+}
+
+/// Go's `validUserinfo` followed by the `unescape` of the user and password.
+fn valid_userinfo(s: &str) -> bool {
+    s.bytes()
+        .all(|c| c.is_ascii_alphanumeric() || b"-._:~!$&'()*+,;=%@".contains(&c))
+        && escapes_ok(s)
+}
+
+/// Go's `validOptionalPort`: empty, or `:` followed by digits.
+fn valid_optional_port(s: &str) -> bool {
+    s.strip_prefix(':').map_or(s.is_empty(), |digits| {
+        digits.bytes().all(|c| c.is_ascii_digit())
+    })
+}
+
+/// Go's `parseHost`.
+fn valid_host(host: &str) -> bool {
+    if host.starts_with('[') {
+        let Some(end) = host.rfind(']') else {
+            return false;
+        };
+        if !valid_optional_port(&host[end + 1..]) {
+            return false;
+        }
+        // An IPv6 zone follows "%25" and is unescaped with its own, looser rules.
+        if let Some(zone) = host[..end].find("%25") {
+            return host_escapes_ok(&host[..zone], false)
+                && host_escapes_ok(&host[zone..end], true)
+                && host_escapes_ok(&host[end..], false);
+        }
+    } else if let Some(colon) = host.rfind(':')
+        && !valid_optional_port(&host[colon..])
+    {
+        return false;
+    }
+    host_escapes_ok(host, false)
+}
+
+/// Go's `unescape(s, encodeHost)` (or `encodeZone` when `zone`) validity: `%XX` escapes
+/// must be well formed, and ASCII bytes must be host characters.
+fn host_escapes_ok(s: &str, zone: bool) -> bool {
     let b = s.as_bytes();
     let mut i = 0;
     while i < b.len() {
         match b[i] {
             b'%' => {
                 let (Some(hi), Some(lo)) = (
-                    b.get(i + 1).and_then(|&c| (c as char).to_digit(16)),
-                    b.get(i + 2).and_then(|&c| (c as char).to_digit(16)),
+                    b.get(i + 1).copied().and_then(hex),
+                    b.get(i + 2).copied().and_then(hex),
                 ) else {
                     return false;
                 };
-                if hi < 8 && (hi, lo) != (2, 5) {
+                let is_25 = (hi, lo) == (2, 5);
+                if zone {
+                    let v = hi << 4 | lo;
+                    if !is_25 && v != b' ' && !host_char(v) {
+                        return false;
+                    }
+                } else if hi < 8 && !is_25 {
+                    // Only "%25" and non-ASCII bytes may be escaped in a host.
                     return false;
                 }
                 i += 3;
             }
             c => {
-                let allowed = c >= 0x80
-                    || c.is_ascii_alphanumeric()
-                    || b"-_.~!$&'()*+,;=:[]<>\"".contains(&c);
-                if !allowed {
+                if c < 0x80 && !host_char(c) {
                     return false;
                 }
                 i += 1;
@@ -42,6 +114,11 @@ fn host_escapes_ok(s: &str) -> bool {
         }
     }
     true
+}
+
+/// The ASCII characters Go's `shouldEscape(c, encodeHost)` leaves alone.
+fn host_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || b"-_.~!$&'()*+,;=:[]<>\"".contains(&c)
 }
 
 #[cfg(test)]
