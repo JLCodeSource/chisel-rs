@@ -167,6 +167,15 @@ impl Remote {
         }
     }
 
+    /// `/udp` for UDP remotes, nothing for TCP.
+    fn udp_suffix(&self) -> &'static str {
+        if self.remote_proto == "udp" {
+            "/udp"
+        } else {
+            ""
+        }
+    }
+
     /// The decodable form (Go `Encode`).
     pub fn encode(&self) -> String {
         let local_port = if self.local_port.is_empty() {
@@ -174,10 +183,7 @@ impl Remote {
         } else {
             &self.local_port
         };
-        let mut remote = self.remote();
-        if self.remote_proto == "udp" {
-            remote.push_str("/udp");
-        }
+        let remote = format!("{}{}", self.remote(), self.udp_suffix());
         let prefix = if self.reverse { REVERSE_PREFIX } else { "" };
         format!("{prefix}{}:{}:{remote}", self.local_host, local_port)
     }
@@ -207,15 +213,12 @@ impl std::fmt::Display for Remote {
         if self.reverse {
             f.write_str(REVERSE_PREFIX)?;
         }
-        write!(
-            f,
-            "{}=>{}",
-            self.local().trim_start_matches("0.0.0.0:"),
-            self.remote().trim_start_matches("127.0.0.1:")
-        )?;
-        if self.remote_proto == "udp" {
-            f.write_str("/udp")?;
-        }
-        Ok(())
+        // Go's TrimPrefix removes the prefix at most once.
+        let local = self.local();
+        let remote = self.remote();
+        let local = local.strip_prefix("0.0.0.0:").unwrap_or(&local);
+        let remote = remote.strip_prefix("127.0.0.1:").unwrap_or(&remote);
+        write!(f, "{local}=>{remote}")?;
+        f.write_str(self.udp_suffix())
     }
 }
