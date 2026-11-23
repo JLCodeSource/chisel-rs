@@ -63,6 +63,7 @@ pub struct ServerArgs {
 }
 
 mod handshake;
+mod reverse;
 mod session;
 
 /// Go's defaults: `--host`/`$HOST` else 0.0.0.0, `--port`/`$PORT` else 8080.

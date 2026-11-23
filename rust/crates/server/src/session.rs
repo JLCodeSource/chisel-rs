@@ -3,12 +3,12 @@
 use std::sync::Arc;
 
 use chisel_core::keys::PrivateKey;
-use chisel_core::remote::Remote;
 use russh::server::{self, Auth, GlobalRequestReply, Handler, Msg, Session};
 use russh::{Channel, ChannelOpenFailure};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::handshake::check_config;
+use crate::reverse::{bind_reverse, can_listen, pipe};
 
 /// Accept connections on `listener` forever.
 pub async fn serve(
@@ -107,41 +107,12 @@ impl Handler for ChiselHandler {
         // The channel's extra data is the raw destination "host:port".
         let dest = String::from_utf8_lossy(data).into_owned();
         match TcpStream::connect(&dest).await {
-            Ok(mut dst) => {
+            Ok(dst) => {
                 reply.accept().await;
-                tokio::spawn(async move {
-                    let mut ch = channel.into_stream();
-                    let _ = tokio::io::copy_bidirectional(&mut ch, &mut dst).await;
-                });
+                tokio::spawn(pipe(channel.into_stream(), dst));
             }
             Err(_) => reply.reject(ChannelOpenFailure::ConnectFailed).await,
         }
         Ok(())
-    }
-}
-
-/// Go's `Remote.CanListen` for TCP: can the local address be bound right now?
-fn can_listen(remote: &Remote) -> bool {
-    std::net::TcpListener::bind(remote.local()).is_ok()
-}
-
-/// Listen for a reverse remote and tunnel each connection to the client over a
-/// server-opened `chisel` channel whose extra data is the destination
-/// (`tunnel_in_proxy.go:174`).
-async fn bind_reverse(handle: server::Handle, remote: Remote) {
-    let Ok(listener) = TcpListener::bind(remote.local()).await else {
-        return;
-    };
-    let dest = remote.remote();
-    while let Ok((mut conn, _)) = listener.accept().await {
-        let handle = handle.clone();
-        let dest = dest.clone();
-        tokio::spawn(async move {
-            let Ok(chan) = handle.channel_open_custom("chisel", dest.as_bytes()).await else {
-                return;
-            };
-            let mut chan = chan.into_stream();
-            let _ = tokio::io::copy_bidirectional(&mut conn, &mut chan).await;
-        });
     }
 }
