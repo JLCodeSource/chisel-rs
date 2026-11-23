@@ -2219,12 +2219,12 @@ impl Session {
                 }
                 Ok(())
             }
-            ChannelType::Unknown { typ } => {
+            // CHISEL PATCH: dispatch unknown channel types (with their extra data) to the handler.
+            ChannelType::Unknown { typ, data } => {
                 debug!("unknown channel type: {typ}");
-                if let Some(ref mut enc) = self.common.encrypted {
-                    msg.unknown_type(&mut enc.write)?;
-                }
-                Ok(())
+                handler
+                    .channel_open_unknown(channel, typ, data, reply, self)
+                    .await
             }
         }
     }

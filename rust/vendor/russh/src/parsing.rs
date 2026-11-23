@@ -88,7 +88,13 @@ impl OpenChannelMessage {
                 ensure_end(r)?;
                 ChannelType::AgentForward
             }
-            _ => ChannelType::Unknown { typ },
+            // CHISEL PATCH: keep the opaque extra data so a handler can implement
+            // extension channels (chisel's `chisel` channel carries the remote string).
+            _ => {
+                let mut data = vec![0u8; r.remaining_len()];
+                r.read(&mut data).map_err(|_| crate::Error::Inconsistent)?;
+                ChannelType::Unknown { typ, data }
+            }
         };
 
         Ok(Self {
@@ -141,6 +147,8 @@ pub enum ChannelType {
     AgentForward,
     Unknown {
         typ: String,
+        /// CHISEL PATCH: raw bytes following the channel-open header.
+        data: Vec<u8>,
     },
 }
 

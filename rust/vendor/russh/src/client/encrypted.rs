@@ -970,7 +970,7 @@ impl Session {
                             .server_channel_open_agent_forward(channel, reply, self)
                             .await?
                     }
-                    ChannelType::Unknown { typ } => {
+                    ChannelType::Unknown { typ, .. } => {
                         if client.should_accept_unknown_server_channel(id, typ).await {
                             client
                                 .server_channel_open_unknown(channel, reply, self)

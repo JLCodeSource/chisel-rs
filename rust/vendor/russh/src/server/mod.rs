@@ -408,6 +408,28 @@ pub trait Handler: Sized {
         async { Ok(()) }
     }
 
+    /// CHISEL PATCH: called when the client opens a channel of a type russh does not
+    /// know (e.g. chisel's `chisel` channel). `data` is the raw extra data that follows
+    /// the channel-open header (for chisel: the remote `host:port`).
+    ///
+    /// The default rejects the channel with `UnknownChannelType`, as stock russh does.
+    #[allow(unused_variables)]
+    fn channel_open_unknown(
+        &mut self,
+        channel: Channel<Msg>,
+        typ: &str,
+        data: &[u8],
+        reply: ChannelOpenHandle,
+        session: &mut Session,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async {
+            reply
+                .reject(crate::ChannelOpenFailure::UnknownChannelType)
+                .await;
+            Ok(())
+        }
+    }
+
     /// Called when a new X11 channel is requested by the client.
     ///
     /// The handler receives a [`ChannelOpenHandle`] that must be used to accept or
