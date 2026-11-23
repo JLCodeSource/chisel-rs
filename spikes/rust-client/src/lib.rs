@@ -154,6 +154,22 @@ async fn ws_connect_chisel(url: &str) -> anyhow::Result<WebSocketStream<TcpStrea
     Ok(WebSocketStream::from_raw_socket(tcp, Role::Client, None).await)
 }
 
+/// chisel config: JSON `{"Version":..,"Remotes":[Remote..]}`; Go's Remote has no json tags.
+fn chisel_config(remote: &str) -> anyhow::Result<String> {
+    let (host, port) = remote
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow!("bad remote"))?;
+    Ok(serde_json::json!({
+        "Version": "0.0.0-rust-spike",
+        "Remotes": [{
+            "LocalHost": "127.0.0.1", "LocalPort": "0", "LocalProto": "",
+            "RemoteHost": host, "RemotePort": port, "RemoteProto": "",
+            "Socks": false, "UDPSocks": false, "Reverse": false, "Stdio": false
+        }]
+    })
+    .to_string())
+}
+
 /// Connect to `ws_url`, authenticate, send the chisel config with `remote`,
 /// open a "chisel" channel to `remote`, write `payload` and return the echo.
 pub async fn connect_and_echo(
@@ -178,20 +194,9 @@ pub async fn connect_and_echo(
         bail!("authentication failed");
     }
 
-    // chisel config: JSON {"Version":..,"Remotes":[Remote..]}; Go Remote has no json tags.
-    let (host, port) = remote
-        .rsplit_once(':')
-        .ok_or_else(|| anyhow!("bad remote"))?;
-    let cfg = serde_json::json!({
-        "Version": "0.0.0-rust-spike",
-        "Remotes": [{
-            "LocalHost": "127.0.0.1", "LocalPort": "0", "LocalProto": "",
-            "RemoteHost": host, "RemotePort": port, "RemoteProto": "",
-            "Socks": false, "UDPSocks": false, "Reverse": false, "Stdio": false
-        }]
-    });
+    let cfg = chisel_config(remote)?;
     session
-        .global_request("config", cfg.to_string().as_bytes())
+        .global_request("config", cfg.as_bytes())
         .await
         .context("config request denied")?;
 
