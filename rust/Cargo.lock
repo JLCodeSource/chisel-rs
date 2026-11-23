@@ -344,6 +344,7 @@ dependencies = [
  "chisel-tunnel",
  "clap",
  "russh",
+ "serde_json",
  "tokio",
 ]
 

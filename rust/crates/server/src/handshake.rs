@@ -1,0 +1,132 @@
+//! The server half of the `config` handshake (`server_handler.go:105-148`).
+
+use chisel_core::config::Config;
+use chisel_core::remote::Remote;
+use chisel_core::users::User;
+
+/// Decode and validate a client's `config` payload. `Err` is the text sent back in the
+/// failure reply, prefixed `server: ` as Go's `Errorf` does.
+#[allow(dead_code)] // wired into the session in the green commit
+pub fn check_config(
+    _payload: &[u8],
+    _user: Option<&User>,
+    _allow_reverse: bool,
+    _can_listen: &dyn Fn(&Remote) -> bool,
+) -> Result<Config, String> {
+    todo!("validate the config")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chisel_core::remote::decode_remote;
+    use chisel_core::users::parse_authfile;
+
+    /// The JSON a Go client would send for these remote strings.
+    fn payload(remotes: &[&str]) -> Vec<u8> {
+        let remotes: Vec<_> = remotes
+            .iter()
+            .map(|r| {
+                let r = decode_remote(r).unwrap();
+                serde_json::json!({
+                    "LocalHost": r.local_host, "LocalPort": r.local_port, "LocalProto": r.local_proto,
+                    "RemoteHost": r.remote_host, "RemotePort": r.remote_port,
+                    "RemoteProto": r.remote_proto, "Socks": r.socks, "UDPSocks": r.udpsocks,
+                    "Reverse": r.reverse, "Stdio": r.stdio,
+                })
+            })
+            .collect();
+        serde_json::to_vec(&serde_json::json!({"Version": "0.0.0-src", "Remotes": remotes}))
+            .unwrap()
+    }
+
+    fn user(addr_regex: &str) -> User {
+        let file = format!(r#"{{"u:p": ["{}"]}}"#, addr_regex.replace('\\', "\\\\"));
+        parse_authfile(&file).unwrap().remove(0)
+    }
+
+    const LISTEN_OK: &dyn Fn(&Remote) -> bool = &|_| true;
+
+    #[test]
+    fn plain_remotes_pass_without_auth() {
+        let cfg = check_config(
+            &payload(&["3000:example.com:80", "socks"]),
+            None,
+            false,
+            LISTEN_OK,
+        );
+        assert_eq!(cfg.unwrap().remotes.len(), 2);
+    }
+
+    #[test]
+    fn undecodable_payload_is_invalid_config() {
+        let err = check_config(b"{", None, false, LISTEN_OK).unwrap_err();
+        assert_eq!(err, "server: invalid config");
+    }
+
+    #[test]
+    fn user_needs_access_to_every_remote() {
+        let u = user(r"^example\.com:80$");
+        let ok = check_config(
+            &payload(&["3000:example.com:80"]),
+            Some(&u),
+            false,
+            LISTEN_OK,
+        );
+        assert!(ok.is_ok());
+        let err = check_config(
+            &payload(&["3000:example.com:80", "3001:other.com:81"]),
+            Some(&u),
+            false,
+            LISTEN_OK,
+        )
+        .unwrap_err();
+        assert_eq!(err, "server: access to 'other.com:81' denied");
+    }
+
+    #[test]
+    fn reverse_needs_the_flag() {
+        let err =
+            check_config(&payload(&["R:2222:localhost:22"]), None, false, LISTEN_OK).unwrap_err();
+        assert_eq!(err, "server: Reverse port forwarding not enabled on server");
+        assert!(check_config(&payload(&["R:2222:localhost:22"]), None, true, LISTEN_OK).is_ok());
+    }
+
+    #[test]
+    fn reverse_needs_a_listenable_local_address() {
+        let err = check_config(
+            &payload(&["R:127.0.0.1:2222:localhost:22"]),
+            None,
+            true,
+            &|_| false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "server: Server cannot listen on R:127.0.0.1:2222=>localhost:22"
+        );
+    }
+
+    #[test]
+    fn access_is_checked_before_the_reverse_flag() {
+        // Reverse remotes are matched as "R:<local-host>:<local-port>".
+        let u = user(r"^example\.com:80$");
+        let err = check_config(
+            &payload(&["R:127.0.0.1:2222:localhost:22"]),
+            Some(&u),
+            false,
+            LISTEN_OK,
+        )
+        .unwrap_err();
+        assert_eq!(err, "server: access to 'R:127.0.0.1:2222' denied");
+        let u = user(r"^R:127\.0\.0\.1:2222$");
+        let err = check_config(
+            &payload(&["R:127.0.0.1:2222:localhost:22"]),
+            Some(&u),
+            false,
+            LISTEN_OK,
+        )
+        .unwrap_err();
+        assert_eq!(err, "server: Reverse port forwarding not enabled on server");
+    }
+}

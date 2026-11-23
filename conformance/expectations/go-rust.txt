@@ -1,3 +1,25 @@
 # Tests expected to pass for go-rust (client-server). Empty until the Rust port lands.
 # Only add lines; never remove one (see CLAUDE.md).
 TestSmokeLocalTCPForward
+TestBase
+TestChiselKeyDifferentKeysDifferentFingerprints
+TestChiselKeyEnvironmentVariable
+TestChiselKeyEnvironmentVariableConsistency
+TestChiselKeyFlagOverridesEnvironment
+TestConcurrentConnectionsOneRemote
+TestConnCloseBeforeConfig
+TestFingerprintLegacyMD5Matching
+TestFingerprintLegacyMD5Mismatch
+TestFingerprintLegacyMD5TruncatedRejected
+TestFingerprintMatching
+TestFingerprintMatchingKeyFile
+TestFingerprintMismatch
+TestMultipleRemotes
+TestMultipleRemotesMixedDirections
+TestNoKeyGeneratesRandomFingerprint
+TestReverse
+TestStdioRemote
+TestViaHTTPConnectProxy
+TestViaSocks5Proxy
+TestAuth
+TestAuthFromEnvironment

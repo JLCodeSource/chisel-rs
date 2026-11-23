@@ -1,0 +1,42 @@
+//! `Config::decode` against what the Go client sends (`settings.EncodeConfig`).
+
+use chisel_core::config::Config;
+use chisel_core::remote::decode_remote;
+
+/// `json.Marshal(settings.Config{Version: "0.0.0-src", Remotes: ...})` from the Go original,
+/// for remotes `3000:google.com:80`, `R:0.0.0.0:2222:localhost:22` and `socks`.
+const GO_CONFIG: &str = r#"{"Version":"0.0.0-src","Remotes":[
+{"LocalHost":"127.0.0.1","LocalPort":"3000","LocalProto":"tcp","RemoteHost":"google.com","RemotePort":"80","RemoteProto":"tcp","Socks":false,"UDPSocks":false,"Reverse":false,"Stdio":false},
+{"LocalHost":"0.0.0.0","LocalPort":"2222","LocalProto":"tcp","RemoteHost":"localhost","RemotePort":"22","RemoteProto":"tcp","Socks":false,"UDPSocks":false,"Reverse":true,"Stdio":false},
+{"LocalHost":"127.0.0.1","LocalPort":"1080","LocalProto":"tcp","RemoteHost":"","RemotePort":"","RemoteProto":"","Socks":true,"UDPSocks":false,"Reverse":false,"Stdio":false}]}"#;
+
+#[test]
+fn decodes_the_go_clients_config() {
+    let cfg = Config::decode(GO_CONFIG.as_bytes()).unwrap();
+    assert_eq!(cfg.version, "0.0.0-src");
+    assert_eq!(cfg.remotes.len(), 3);
+    assert_eq!(cfg.remotes[0], decode_remote("3000:google.com:80").unwrap());
+    assert_eq!(
+        cfg.remotes[1],
+        decode_remote("R:0.0.0.0:2222:localhost:22").unwrap()
+    );
+    assert!(cfg.remotes[2].socks);
+}
+
+#[test]
+fn missing_fields_default_like_go() {
+    let cfg = Config::decode(br#"{"Remotes":[{"Reverse":true}]}"#).unwrap();
+    assert_eq!(cfg.version, "");
+    assert!(cfg.remotes[0].reverse);
+    assert_eq!(cfg.remotes[0].local_host, "");
+    assert_eq!(Config::decode(b"{}").unwrap(), Config::default());
+}
+
+#[test]
+fn invalid_json_has_gos_message() {
+    assert_eq!(
+        Config::decode(b"not json"),
+        Err("Invalid JSON config".into())
+    );
+    assert_eq!(Config::decode(b"[1]"), Err("Invalid JSON config".into()));
+}

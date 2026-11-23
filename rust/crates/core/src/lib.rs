@@ -10,5 +10,6 @@ pub const BUILD_VERSION: &str = match option_env!("CHISEL_BUILD_VERSION") {
     None => "0.0.0-src",
 };
 
+pub mod config;
 pub mod keys;
 pub mod remote;
