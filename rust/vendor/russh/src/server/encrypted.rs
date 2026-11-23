@@ -1999,8 +1999,20 @@ impl Session {
                         }
                         Ok(())
                     }
-                    _ => {
-                        self.request_failure();
+                    // CHISEL PATCH: let the handler answer unknown global requests
+                    // (chisel's `config` and `ping`), including the reply payload.
+                    name => {
+                        let mut data = vec![0u8; r.remaining_len()];
+                        map_err!(r.read(&mut data).map_err(|_| crate::Error::Inconsistent))?;
+                        debug!("handler.global_request_unknown {name:?}");
+                        match handler.global_request_unknown(name, &data, self).await? {
+                            GlobalRequestReply::Success(payload) => {
+                                self.request_success_with(&payload)
+                            }
+                            GlobalRequestReply::Failure(payload) => {
+                                self.request_failure_with(&payload)
+                            }
+                        }
                         Ok(())
                     }
                 }

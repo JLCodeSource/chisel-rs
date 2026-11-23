@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use russh::keys::{Algorithm, PrivateKey};
-use russh::server::{self, Auth, Handler, Msg, Session};
+use russh::server::{self, Auth, GlobalRequestReply, Handler, Msg, Session};
 use russh::{Channel, ChannelOpenFailure};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -72,7 +72,6 @@ async fn session(
 
 struct ChiselHandler {
     creds: Creds,
-    #[allow(dead_code)]
     stats: Arc<Stats>,
 }
 
@@ -85,6 +84,28 @@ impl Handler for ChiselHandler {
             Some((u, p)) => u == user && p == password,
         };
         Ok(if ok { Auth::Accept } else { Auth::reject() })
+    }
+
+    /// chisel's `config` handshake (server_handler.go:105-148) and `ping` (tunnel_out_ssh.go:21).
+    async fn global_request_unknown(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        _session: &mut Session,
+    ) -> Result<GlobalRequestReply, Self::Error> {
+        Ok(match name {
+            "ping" => {
+                self.stats
+                    .pings
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                GlobalRequestReply::Success(b"pong".to_vec())
+            }
+            "config" => match check_config(data) {
+                Ok(()) => GlobalRequestReply::Success(Vec::new()),
+                Err(msg) => GlobalRequestReply::Failure(msg.into_bytes()),
+            },
+            _ => GlobalRequestReply::Failure(Vec::new()),
+        })
     }
 
     async fn channel_open_unknown(
@@ -113,4 +134,17 @@ impl Handler for ChiselHandler {
         }
         Ok(())
     }
+}
+
+/// Validate the client's `config` JSON like Go's server does; reverse is never enabled here.
+fn check_config(data: &[u8]) -> Result<(), String> {
+    let cfg: serde_json::Value =
+        serde_json::from_slice(data).map_err(|_| "invalid config".to_string())?;
+    let reverse = cfg["Remotes"]
+        .as_array()
+        .is_some_and(|r| r.iter().any(|r| r["Reverse"].as_bool() == Some(true)));
+    if reverse {
+        return Err("Reverse port forwarding not enabled on server".into());
+    }
+    Ok(())
 }

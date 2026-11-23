@@ -157,6 +157,15 @@ impl Debug for Config {
     }
 }
 
+/// CHISEL PATCH: a handler's answer to an unknown global request
+/// (see [`Handler::global_request_unknown`]). The payload is appended verbatim
+/// to `SSH_MSG_REQUEST_SUCCESS` / `SSH_MSG_REQUEST_FAILURE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GlobalRequestReply {
+    Success(Vec<u8>),
+    Failure(Vec<u8>),
+}
+
 /// A client's response in a challenge-response authentication.
 ///
 /// You should iterate it to get `&[u8]` response slices.
@@ -428,6 +437,21 @@ pub trait Handler: Sized {
                 .await;
             Ok(())
         }
+    }
+
+    /// CHISEL PATCH: called for a global request russh does not know (e.g. chisel's
+    /// `config` and `ping`). `data` is the raw request-specific payload. The returned
+    /// [`GlobalRequestReply`] is sent if the client asked for a reply, payload included.
+    ///
+    /// The default answers with an empty failure, as stock russh does.
+    #[allow(unused_variables)]
+    fn global_request_unknown(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        session: &mut Session,
+    ) -> impl Future<Output = Result<GlobalRequestReply, Self::Error>> + Send {
+        async { Ok(GlobalRequestReply::Failure(Vec::new())) }
     }
 
     /// Called when a new X11 channel is requested by the client.

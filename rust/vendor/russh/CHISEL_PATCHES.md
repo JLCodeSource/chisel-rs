@@ -23,3 +23,18 @@ Stock russh drops the data and answers `SSH_OPEN_UNKNOWN_CHANNEL_TYPE`.
   default rejects with `UnknownChannelType` (stock behaviour).
 
 Test: `spikes/rust-server/tests/go_client.rs` (stock Go chisel client -> russh server -> echo).
+
+### 3. Server hook for unknown global requests with a reply payload
+(`src/server/encrypted.rs`, `src/server/session.rs`, `src/server/mod.rs`)
+Stock russh answers any unknown global request with a bare `REQUEST_FAILURE`.
+chisel's `config` handshake needs success/failure *with a payload* (the failure
+payload is the error text, `server_handler.go:105`), and `ping` must be answered
+with `pong` (`tunnel_out_ssh.go:21`).
+- New `server::GlobalRequestReply::{Success(Vec<u8>), Failure(Vec<u8>)}`.
+- New `server::Handler::global_request_unknown(name, data, session)`; default is an
+  empty `Failure` (stock behaviour). `data` is the raw request payload.
+- New `Session::request_success_with(&[u8])` / `request_failure_with(&[u8])`.
+
+Tests: `spikes/rust-server/tests/go_client.rs`
+`go_client_receives_config_error_text_from_rust_server`,
+`go_client_keepalive_pings_reach_rust_server` (stock Go client).

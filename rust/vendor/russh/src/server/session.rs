@@ -1045,6 +1045,35 @@ impl Session {
         }
     }
 
+    /// CHISEL PATCH: like [`request_success`](Self::request_success) but with a
+    /// response-specific payload appended verbatim (RFC 4254 section 4).
+    pub fn request_success_with(&mut self, payload: &[u8]) {
+        if self.common.wants_reply
+            && let Some(ref mut enc) = self.common.encrypted
+        {
+            self.common.wants_reply = false;
+            push_packet!(enc.write, {
+                enc.write.push(msg::REQUEST_SUCCESS);
+                enc.write.extend(payload);
+            })
+        }
+    }
+
+    /// CHISEL PATCH: like [`request_failure`](Self::request_failure) but with a
+    /// payload appended. RFC 4254 defines none; the Go `x/crypto/ssh` peer
+    /// delivers it to the requester (chisel uses it for config error text).
+    pub fn request_failure_with(&mut self, payload: &[u8]) {
+        if self.common.wants_reply
+            && let Some(ref mut enc) = self.common.encrypted
+        {
+            self.common.wants_reply = false;
+            push_packet!(enc.write, {
+                enc.write.push(msg::REQUEST_FAILURE);
+                enc.write.extend(payload);
+            })
+        }
+    }
+
     /// Send a "failure" reply to a global request (it checks whether the
     /// client expects an answer).
     pub fn request_failure(&mut self) {
