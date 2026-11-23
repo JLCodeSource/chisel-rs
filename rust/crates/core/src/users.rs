@@ -24,8 +24,10 @@ pub struct User {
 impl User {
     /// Port of Go's `User.HasAccess`: true if any address pattern matches
     /// anywhere in `addr` (unanchored unless the pattern uses `^`/`$`).
-    pub fn has_access(&self, _addr: &str) -> bool {
-        false
+    pub fn has_access(&self, addr: &str) -> bool {
+        self.addrs
+            .iter()
+            .any(|pattern| Regex::new(pattern).is_ok_and(|re| re.is_match(addr)))
     }
 }
 
