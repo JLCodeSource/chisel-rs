@@ -1,9 +1,8 @@
 //! Throwaway spike: russh + tokio-tungstenite client for stock Go chisel.
 //!
-//! russh is vendored (vendor/russh) with a small patch adding
-//! `Handle::global_request` and `Handle::channel_open_custom`, because stock
-//! russh cannot send chisel's `config` global request or open a `chisel`
-//! channel with raw extra data.
+//! Uses the shared patch-tracked russh (`rust/vendor/russh`, see CHISEL_PATCHES.md):
+//! stock russh cannot read a `config` failure payload, open a `chisel` channel with
+//! raw extra data, or receive a server-opened `chisel` channel with its extra data.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -108,10 +107,41 @@ struct Handler;
 
 impl client::Handler for Handler {
     type Error = russh::Error;
+
+    /// Reverse tunnels: the server opens a `chisel` channel whose extra data is the
+    /// destination `host:port` we must dial (tunnel_out_ssh.go:34-60).
+    async fn server_channel_open_custom(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        typ: &str,
+        data: &[u8],
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        if typ != "chisel" {
+            reply
+                .reject(russh::ChannelOpenFailure::UnknownChannelType)
+                .await;
+            return Ok(());
+        }
+        let dest = String::from_utf8_lossy(data).to_string();
+        match TcpStream::connect(&dest).await {
+            Ok(mut dst) => {
+                reply.accept().await;
+                tokio::spawn(async move {
+                    let mut ch = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut ch, &mut dst).await;
+                });
+            }
+            Err(_) => reply.reject(russh::ChannelOpenFailure::ConnectFailed).await,
+        }
+        Ok(())
+    }
+
     // Spike: accept any host key (chisel verifies a fingerprint; out of scope).
     async fn check_server_key(
         &mut self,
-        _key: &russh::keys::PublicKey,
+        _key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         Ok(true)
     }
@@ -155,33 +185,26 @@ async fn ws_connect_chisel(url: &str) -> anyhow::Result<WebSocketStream<TcpStrea
 }
 
 /// chisel config: JSON `{"Version":..,"Remotes":[Remote..]}`; Go's Remote has no json tags.
-fn chisel_config(remote: &str) -> anyhow::Result<String> {
+fn chisel_config(remote: &str, reverse: Option<u16>) -> anyhow::Result<String> {
     let (host, port) = remote
         .rsplit_once(':')
         .ok_or_else(|| anyhow!("bad remote"))?;
     Ok(serde_json::json!({
         "Version": "0.0.0-rust-spike",
         "Remotes": [{
-            "LocalHost": "127.0.0.1", "LocalPort": "0", "LocalProto": "",
+            "LocalHost": "127.0.0.1", "LocalPort": reverse.map_or("0".to_string(), |p| p.to_string()),
+            "LocalProto": "",
             "RemoteHost": host, "RemotePort": port, "RemoteProto": "",
-            "Socks": false, "UDPSocks": false, "Reverse": false, "Stdio": false
+            "Socks": false, "UDPSocks": false, "Reverse": reverse.is_some(), "Stdio": false
         }]
     })
     .to_string())
 }
 
-/// Connect to `ws_url`, authenticate, send the chisel config with `remote`,
-/// open a "chisel" channel to `remote`, write `payload` and return the echo.
-pub async fn connect_and_echo(
-    ws_url: &str,
-    user: &str,
-    pass: &str,
-    remote: &str,
-    payload: &[u8],
-) -> anyhow::Result<Vec<u8>> {
+/// Connect + authenticate over chisel's websocket transport.
+async fn connect(ws_url: &str, user: &str, pass: &str) -> anyhow::Result<client::Handle<Handler>> {
     let ws = ws_connect_chisel(ws_url).await.context("ws connect")?;
     let stream = WsStream::new(ws);
-
     let config = Arc::new(client::Config::default());
     let mut session = client::connect_stream(config, stream, Handler)
         .await
@@ -193,12 +216,72 @@ pub async fn connect_and_echo(
     if !auth.success() {
         bail!("authentication failed");
     }
+    Ok(session)
+}
 
-    let cfg = chisel_config(remote)?;
-    session
+/// Send chisel's `config` request for `remote` (reverse: the server listens on
+/// `reverse` and tunnels to `remote` through us). `Ok(Err(text))` is the server's
+/// refusal with its error message.
+async fn send_config(
+    session: &client::Handle<Handler>,
+    remote: &str,
+    reverse: Option<u16>,
+) -> anyhow::Result<Result<(), String>> {
+    let cfg = chisel_config(remote, reverse)?;
+    match session
         .global_request("config", cfg.as_bytes())
         .await
-        .context("config request denied")?;
+        .context("config request")?
+    {
+        russh::GlobalRequestReply::Success(_) => Ok(Ok(())),
+        russh::GlobalRequestReply::Failure(msg) => {
+            Ok(Err(String::from_utf8_lossy(&msg).to_string()))
+        }
+    }
+}
+
+/// Send the config for `remote` (optionally reversed) and return the server's verdict.
+pub async fn config_reply(
+    ws_url: &str,
+    user: &str,
+    pass: &str,
+    remote: &str,
+    reverse: Option<u16>,
+) -> anyhow::Result<Result<(), String>> {
+    let session = connect(ws_url, user, pass).await?;
+    send_config(&session, remote, reverse).await
+}
+
+/// Reverse tunnel: ask the server to listen on `listen_port` and forward to
+/// `remote` through this client; runs until the connection ends.
+pub async fn serve_reverse(
+    ws_url: &str,
+    user: &str,
+    pass: &str,
+    remote: &str,
+    listen_port: u16,
+    ready: tokio::sync::oneshot::Sender<Result<(), String>>,
+) -> anyhow::Result<()> {
+    let session = connect(ws_url, user, pass).await?;
+    let verdict = send_config(&session, remote, Some(listen_port)).await?;
+    let _ = ready.send(verdict);
+    let _ = session.await;
+    Ok(())
+}
+
+/// Connect to `ws_url`, authenticate, send the chisel config with `remote`,
+/// open a "chisel" channel to `remote`, write `payload` and return the echo.
+pub async fn connect_and_echo(
+    ws_url: &str,
+    user: &str,
+    pass: &str,
+    remote: &str,
+    payload: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    let session = connect(ws_url, user, pass).await?;
+    if let Err(msg) = send_config(&session, remote, None).await? {
+        bail!("config denied: {msg}");
+    }
 
     let chan = session
         .channel_open_custom("chisel", remote.as_bytes())
