@@ -19,9 +19,115 @@ pub struct AddrPattern {
     regex: Regex,
 }
 
+/// Rewrite a Go (RE2) pattern into an equivalent Rust `regex` pattern.
+///
+/// Differences handled: `\d \w \s \b` (and negations) are ASCII-only in Go but
+/// Unicode in Rust; `\Q..\E` is unsupported in Rust; Go rejects repeat counts
+/// above 1000. Returns `None` for a pattern Go would reject.
+fn translate_go_pattern(pattern: &str) -> Option<String> {
+    const DIGIT: &str = "0-9";
+    const WORD: &str = "0-9A-Za-z_";
+    const SPACE: &str = r"\t\n\f\r ";
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars().peekable();
+    let mut in_class = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                let Some(esc) = chars.next() else {
+                    out.push('\\');
+                    break;
+                };
+                let set = match esc.to_ascii_lowercase() {
+                    'd' => Some(DIGIT),
+                    'w' => Some(WORD),
+                    's' => Some(SPACE),
+                    _ => None,
+                };
+                match (esc, set) {
+                    (_, Some(set)) => {
+                        let negated = esc.is_ascii_uppercase();
+                        match (in_class, negated) {
+                            (true, false) => out.push_str(set),
+                            (true, true) => out.push_str(&format!("[^{set}]")),
+                            (false, false) => out.push_str(&format!("[{set}]")),
+                            (false, true) => out.push_str(&format!("[^{set}]")),
+                        }
+                    }
+                    ('b' | 'B', None) if !in_class => {
+                        out.push_str(if esc == 'b' { r"(?-u:\b)" } else { r"(?-u:\B)" });
+                    }
+                    ('Q', None) => {
+                        let mut literal = String::new();
+                        while let Some(l) = chars.next() {
+                            if l == '\\' && chars.peek() == Some(&'E') {
+                                chars.next();
+                                break;
+                            }
+                            literal.push(l);
+                        }
+                        out.push_str(&regex::escape(&literal));
+                    }
+                    _ => {
+                        out.push('\\');
+                        out.push(esc);
+                    }
+                }
+            }
+            '[' if in_class => {
+                if chars.peek() == Some(&':') {
+                    // POSIX class such as [:alpha:] inside a bracket expression.
+                    out.push_str("[:");
+                    chars.next();
+                    for p in chars.by_ref() {
+                        out.push(p);
+                        if p == ']' {
+                            break;
+                        }
+                    }
+                } else {
+                    out.push_str(r"\[");
+                }
+            }
+            '[' => {
+                in_class = true;
+                out.push('[');
+                if chars.peek() == Some(&'^') {
+                    out.push(chars.next()?);
+                }
+                if chars.peek() == Some(&']') {
+                    out.push_str(r"\]");
+                    chars.next();
+                }
+            }
+            ']' if in_class => {
+                in_class = false;
+                out.push(']');
+            }
+            '{' if !in_class => {
+                let rest: String = chars.clone().take_while(|&r| r != '}').collect();
+                let is_repeat = !rest.is_empty()
+                    && rest.chars().all(|r| r.is_ascii_digit() || r == ',')
+                    && chars.clone().nth(rest.chars().count()) == Some('}');
+                if is_repeat
+                    && rest
+                        .split(',')
+                        .any(|n| n.parse::<u64>().is_ok_and(|n| n > 1000))
+                {
+                    return None;
+                }
+                out.push('{');
+            }
+            _ => out.push(c),
+        }
+    }
+    Some(out)
+}
+
 impl AddrPattern {
     fn new(source: String) -> Result<Self, AuthfileError> {
-        let regex = Regex::new(&source).map_err(|_| AuthfileError::InvalidAddressRegex)?;
+        let translated = translate_go_pattern(&source).ok_or(AuthfileError::InvalidAddressRegex)?;
+        let regex = Regex::new(&translated).map_err(|_| AuthfileError::InvalidAddressRegex)?;
         Ok(Self { source, regex })
     }
 
