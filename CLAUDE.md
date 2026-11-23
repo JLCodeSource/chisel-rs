@@ -14,7 +14,7 @@ A Rust port of [jpillora/chisel](https://github.com/jpillora/chisel), wire-compa
 Every change to behaviour goes through all three steps, as **separate commits**:
 1. **Red**: `test: <what>`. Add a failing test (unit, fixture-driven, or by adding a conformance test to an expectations file). Run it and **show it failing** for the right reason. Paste the failure summary into the commit body.
 2. **Green**: `feat: <what>` / `fix: <what>`. Make the smallest change that passes. The whole suite must be green.
-3. **Refactor**: `refactor: <what>`. Clean up with the tests still green. Skip this only if there is nothing to improve, and say so in the bead's close reason.
+3. **Refactor**: `refactor: <what>`. Clean up with the tests still green. **Never skip this step.** If the code you just touched needs nothing, look more widely (neighbouring modules, the harness, shared helpers, duplicated test setup) and make a broader refactor in its own `refactor:` commit.
 
 Rules:
 - No production code without a failing test that demands it. No "I'll add tests after".

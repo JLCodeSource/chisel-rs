@@ -5,7 +5,7 @@ Follow CLAUDE.md in this repo exactly. It is binding. Red/green/refactor as sepa
 Steps:
 1. Setup: `npm i -g @beads/bd && bd bootstrap && git config beads.role maintainer`. If `.git/info/exclude` lists `.beads/`, delete that line. Then run `bd show {BEAD_ID}` and read the description, acceptance criteria and dependencies. Read docs/orchestration.md.
 2. Branch: `git checkout -b bead/{BEAD_ID}`.
-3. Do the work strictly as red → green → refactor commits (`test:` showing the failure output, then `feat:`/`fix:`, then `refactor:`). Docs-only beads may skip red/green, but must still be checked against the Go source with file:line citations.
+3. Do the work strictly as red → green → refactor commits (`test:` showing the failure output, then `feat:`/`fix:`, then `refactor:`). Never skip the refactor: if your own change needs none, look more widely (neighbouring code, harness, shared helpers, duplicated test setup) and make a broader refactor. Docs-only beads may skip red/green, but must still be checked against the Go source with file:line citations.
 4. Anything you find that's out of scope: file it with `bd create ... --deps discovered-from:{BEAD_ID}`. Don't widen your bead.
 5. Finish:
    - Run all checks listed in CLAUDE.md.
