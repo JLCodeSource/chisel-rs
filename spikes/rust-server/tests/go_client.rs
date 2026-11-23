@@ -12,13 +12,19 @@ impl Drop for Kill {
 }
 
 async fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port()
+    TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 /// Stock Go chisel client -> Rust russh server -> echo server; bytes round-trip.
 #[tokio::test]
 async fn go_client_forwards_through_rust_server_to_echo() {
-    let client_bin = std::env::var("CHISEL_CLIENT_BIN").expect("set CHISEL_CLIENT_BIN to the Go chisel binary");
+    let client_bin =
+        std::env::var("CHISEL_CLIENT_BIN").expect("set CHISEL_CLIENT_BIN to the Go chisel binary");
 
     let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let echo_addr = echo.local_addr().unwrap();
@@ -43,7 +49,11 @@ async fn go_client_forwards_through_rust_server_to_echo() {
     let local = free_port().await;
     let _client = Kill(
         Command::new(client_bin)
-            .args(["client", &format!("127.0.0.1:{srv_port}"), &format!("127.0.0.1:{local}:{echo_addr}")])
+            .args([
+                "client",
+                &format!("127.0.0.1:{srv_port}"),
+                &format!("127.0.0.1:{local}:{echo_addr}"),
+            ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
