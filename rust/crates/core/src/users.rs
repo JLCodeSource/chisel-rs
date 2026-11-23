@@ -243,4 +243,44 @@ mod tests {
     fn duplicate_keys_last_wins() {
         assert_eq!(addr_sources(r#"{"u:p": ["a"], "u:p": ["b"]}"#), [["b"]]);
     }
+
+    // Go RE2 semantics that differ from the Rust regex crate's defaults
+    // (expected values verified with Go's regexp package).
+    fn matches(pattern: &str, addr: &str) -> bool {
+        let file = serde_json::json!({ "u:p": [pattern] }).to_string();
+        parse_authfile(&file).unwrap()[0].has_access(addr)
+    }
+
+    #[test]
+    fn perl_classes_are_ascii_only() {
+        assert!(!matches(r"\d", "\u{663}"));
+        assert!(matches(r"\D", "\u{663}"));
+        assert!(!matches(r"\w", "é"));
+        assert!(matches(r"\W", "é"));
+        assert!(!matches(r"[\d]", "\u{663}"));
+        assert!(!matches(r"\s", "\u{b}")); // \v is not whitespace in RE2
+        assert!(matches(r"\s", "\t"));
+        assert!(matches(r"^\w+:\d+$", "host_1:80"));
+    }
+
+    #[test]
+    fn word_boundary_is_ascii() {
+        assert!(matches(r"\bfoo", "éfoo"));
+    }
+
+    #[test]
+    fn quote_meta_sequences() {
+        assert!(matches(r"\Qa.b\E", "a.b"));
+        assert!(!matches(r"\Qa.b\E", "axb"));
+    }
+
+    #[test]
+    fn repeat_count_over_1000_is_rejected() {
+        let file = r#"{"u:p": ["a{1001}"]}"#;
+        assert_eq!(
+            parse_authfile(file),
+            Err(AuthfileError::InvalidAddressRegex)
+        );
+        assert!(matches("^a{1000}$", &"a".repeat(1000)));
+    }
 }
