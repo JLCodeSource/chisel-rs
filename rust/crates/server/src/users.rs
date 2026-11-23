@@ -1,6 +1,6 @@
 //! The server's user index: `--auth` plus `--authfile` (`server.go:60-77`, `users.go`).
 
-use chisel_core::users::User;
+use chisel_core::users::{User, parse_auth, parse_authfile};
 
 /// Who may connect. Empty means authentication is off and everybody may.
 #[derive(Debug, Default)]
@@ -8,12 +8,29 @@ pub struct Users {
     users: Vec<User>,
 }
 
-#[allow(dead_code)] // wired into the session in the green commit
 impl Users {
     /// Build the index from `--auth` and `--authfile`; `Err` is the fatal startup message.
     /// The `--auth` user is pinned: it wins name clashes with the authfile.
-    pub fn load(_auth: Option<&str>, _authfile: Option<&str>) -> Result<Users, String> {
-        todo!("load the users")
+    pub fn load(auth: Option<&str>, authfile: Option<&str>) -> Result<Users, String> {
+        let mut users = Vec::new();
+        if let Some(auth) = auth.filter(|a| !a.is_empty()) {
+            let (name, pass) = parse_auth(auth);
+            if name.is_empty() {
+                return Err("server: invalid auth string, expected <user>:<pass>".into());
+            }
+            users.push(User::allow_all(&name, &pass));
+        }
+        if let Some(path) = authfile.filter(|p| !p.is_empty()) {
+            eprintln!("server: users: Loading configuration file {path}");
+            let content = std::fs::read_to_string(path)
+                .map_err(|e| format!("Failed to read auth file: {path}, error: {e}"))?;
+            for user in parse_authfile(&content).map_err(|e| e.to_string())? {
+                if !users.iter().any(|u| u.name == user.name) {
+                    users.push(user);
+                }
+            }
+        }
+        Ok(Users { users })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -21,14 +38,20 @@ impl Users {
     }
 
     /// The user named `name`, if any.
-    pub fn get(&self, _name: &str) -> Option<&User> {
-        todo!("look a user up")
+    pub fn get(&self, name: &str) -> Option<&User> {
+        self.users.iter().find(|u| u.name == name)
     }
 
     /// `Some(user)` if the name exists and the password matches (`server.go:196-214`).
-    pub fn authenticate(&self, _name: &str, _pass: &str) -> Option<&User> {
-        todo!("check the password")
+    pub fn authenticate(&self, name: &str, pass: &str) -> Option<&User> {
+        self.get(name)
+            .filter(|u| constant_time_eq(u.pass.as_bytes(), pass.as_bytes()))
     }
+}
+
+/// Go's `subtle.ConstantTimeCompare`: no early exit on the first differing byte.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 #[cfg(test)]

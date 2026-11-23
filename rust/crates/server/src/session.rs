@@ -2,13 +2,17 @@
 
 use std::sync::Arc;
 
+use chisel_core::remote::l4_proto;
+use chisel_core::users::User;
+
 use chisel_core::keys::PrivateKey;
 use russh::server::{self, Auth, GlobalRequestReply, Handler, Msg, Session};
 use russh::{Channel, ChannelOpenFailure};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::handshake::check_config;
+use crate::handshake::{channel_allowed, check_config};
 use crate::reverse::{bind_reverse, can_listen, pipe};
+use crate::users::Users;
 
 /// Accept connections on `listener` forever.
 pub async fn serve(
@@ -20,6 +24,7 @@ pub async fn serve(
     loop {
         let (tcp, _) = listener.accept().await.map_err(|e| e.to_string())?;
         let config = config.clone();
+        let options = options.clone();
         tokio::spawn(async move {
             let _ = connection(config, tcp, options).await;
         });
@@ -40,10 +45,12 @@ fn ssh_config(key: &PrivateKey) -> Result<server::Config, String> {
 }
 
 /// Server-wide switches that shape every session.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Options {
     /// `--reverse`: clients may ask the server to listen (`R:` remotes).
     pub reverse: bool,
+    /// Who may connect; empty means everybody.
+    pub users: Arc<Users>,
 }
 
 async fn connection(
@@ -51,24 +58,50 @@ async fn connection(
     tcp: TcpStream,
     options: Options,
 ) -> Result<(), String> {
+    let peer = tcp.peer_addr().map(|a| a.to_string()).unwrap_or_default();
     let ws = chisel_tunnel::ws_accept(tcp)
         .await
         .map_err(|e| e.to_string())?;
-    let running = server::run_stream(config, ws, ChiselHandler { options })
-        .await
-        .map_err(|e| e.to_string())?;
+    let running = server::run_stream(
+        config,
+        ws,
+        ChiselHandler {
+            options,
+            peer,
+            user: None,
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     running.await.map_err(|e| e.to_string())
 }
 
 struct ChiselHandler {
     options: Options,
+    /// The client's address, for log lines.
+    peer: String,
+    /// The authenticated user; `None` when authentication is off.
+    user: Option<User>,
 }
 
 impl Handler for ChiselHandler {
     type Error = russh::Error;
 
-    async fn auth_password(&mut self, _user: &str, _password: &str) -> Result<Auth, Self::Error> {
-        Ok(Auth::Accept)
+    async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        let users = &self.options.users;
+        if users.is_empty() {
+            return Ok(Auth::Accept);
+        }
+        match users.authenticate(user, password) {
+            Some(found) => {
+                self.user = Some(found.clone());
+                Ok(Auth::Accept)
+            }
+            None => {
+                eprintln!("server: Login failed for user {user:?} ({})", self.peer);
+                Ok(Auth::reject())
+            }
+        }
     }
 
     async fn global_request_unknown(
@@ -79,15 +112,17 @@ impl Handler for ChiselHandler {
     ) -> Result<GlobalRequestReply, Self::Error> {
         Ok(match name {
             "ping" => GlobalRequestReply::Success(b"pong".to_vec()),
-            "config" => match check_config(data, None, self.options.reverse, &can_listen) {
-                Ok(cfg) => {
-                    for remote in cfg.remotes.into_iter().filter(|r| r.reverse) {
-                        tokio::spawn(bind_reverse(session.handle(), remote));
+            "config" => {
+                match check_config(data, self.user.as_ref(), self.options.reverse, &can_listen) {
+                    Ok(cfg) => {
+                        for remote in cfg.remotes.into_iter().filter(|r| r.reverse) {
+                            tokio::spawn(bind_reverse(session.handle(), remote));
+                        }
+                        GlobalRequestReply::Success(Vec::new())
                     }
-                    GlobalRequestReply::Success(Vec::new())
+                    Err(msg) => GlobalRequestReply::Failure(msg.into_bytes()),
                 }
-                Err(msg) => GlobalRequestReply::Failure(msg.into_bytes()),
-            },
+            }
             _ => GlobalRequestReply::Failure(Vec::new()),
         })
     }
@@ -106,6 +141,14 @@ impl Handler for ChiselHandler {
         }
         // The channel's extra data is the raw destination "host:port".
         let dest = String::from_utf8_lossy(data).into_owned();
+        if !channel_allowed(self.user.as_ref(), &dest) {
+            let (addr, _) = l4_proto(&dest);
+            eprintln!("server: Denied connection to {addr} (ACL)");
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
         match TcpStream::connect(&dest).await {
             Ok(dst) => {
                 reply.accept().await;

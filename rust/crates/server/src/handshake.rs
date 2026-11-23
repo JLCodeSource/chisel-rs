@@ -1,7 +1,7 @@
 //! The server half of the `config` handshake (`server_handler.go:105-148`).
 
 use chisel_core::config::Config;
-use chisel_core::remote::Remote;
+use chisel_core::remote::{Remote, l4_proto};
 use chisel_core::users::User;
 
 /// Decode and validate a client's `config` payload. `Err` is the text sent back in the
@@ -32,9 +32,9 @@ pub fn check_config(
 
 /// The per-channel ACL (`tunnel_out_ssh.go:50-58`): the destination without its `/tcp` or
 /// `/udp` suffix must match the user's patterns. No user means no ACL.
-#[allow(dead_code)] // wired into the session in the green commit
-pub fn channel_allowed(_user: Option<&User>, _remote: &str) -> bool {
-    todo!("check the channel destination")
+pub fn channel_allowed(user: Option<&User>, remote: &str) -> bool {
+    let (addr, _proto) = l4_proto(remote);
+    user.is_none_or(|u| u.has_access(&addr))
 }
 
 #[cfg(test)]

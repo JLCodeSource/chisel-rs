@@ -87,6 +87,7 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
         let seed = args.key.as_deref().unwrap_or_default();
         return chisel_core::keys::generate_key_file(path, seed, &mut std::io::stdout());
     }
+    let users = users::Users::load(args.auth.as_deref(), args.authfile.as_deref())?;
     let key = chisel_core::keys::server_key(args.keyfile.as_deref(), args.key.as_deref(), &|k| {
         std::env::var(k).ok()
     })?;
@@ -97,6 +98,9 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     runtime.block_on(async {
         eprintln!("server: Fingerprint {}", key.fingerprint());
+        if !users.is_empty() {
+            eprintln!("server: User authentication enabled");
+        }
         let listener = tokio::net::TcpListener::bind(format!("{host}:{port}"))
             .await
             .map_err(|e| e.to_string())?;
@@ -106,6 +110,7 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
             &key,
             session::Options {
                 reverse: args.reverse,
+                users: std::sync::Arc::new(users),
             },
         )
         .await
