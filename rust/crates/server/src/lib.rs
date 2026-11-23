@@ -62,12 +62,32 @@ pub struct ServerArgs {
     pub verbose: bool,
 }
 
-/// Run the server. Not implemented yet: the CLI shell only parses flags.
+mod session;
+
+/// Run the server: resolve the host key, listen, and serve until killed.
 pub fn run(args: ServerArgs) -> Result<(), String> {
     // Like Go, --keygen runs before env fallbacks, so $CHISEL_KEY never seeds it.
     if let Some(path) = args.keygen.as_deref().filter(|p| !p.is_empty()) {
         let seed = args.key.as_deref().unwrap_or_default();
         return chisel_core::keys::generate_key_file(path, seed, &mut std::io::stdout());
     }
-    Err("chisel server: not implemented yet".into())
+    let key = chisel_core::keys::server_key(args.keyfile.as_deref(), args.key.as_deref(), &|k| {
+        std::env::var(k).ok()
+    })?;
+    let host = args.host.clone().filter(|h| !h.is_empty());
+    let host = host.unwrap_or_else(|| "0.0.0.0".into());
+    let port = args.port.clone().filter(|p| !p.is_empty());
+    let port = port.unwrap_or_else(|| "8080".into());
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    runtime.block_on(async {
+        eprintln!("server: Fingerprint {}", key.fingerprint());
+        let listener = tokio::net::TcpListener::bind(format!("{host}:{port}"))
+            .await
+            .map_err(|e| e.to_string())?;
+        eprintln!("server: Listening on http://{host}:{port}");
+        session::serve(listener, &key).await
+    })
 }

@@ -341,7 +341,10 @@ name = "chisel-server"
 version = "0.0.0"
 dependencies = [
  "chisel-core",
+ "chisel-tunnel",
  "clap",
+ "russh",
+ "tokio",
 ]
 
 [[package]]

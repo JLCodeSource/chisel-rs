@@ -8,6 +8,8 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::client::generate_key;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::Role;
 
@@ -150,4 +152,31 @@ pub async fn ws_connect(
     Ok(WsStream::new(
         WebSocketStream::from_raw_socket(tcp, Role::Client, None).await,
     ))
+}
+
+/// Server side of the upgrade: only `Sec-WebSocket-Protocol: chisel-v3` is accepted
+/// (`server_handler.go:19-31`), and echoed back.
+pub async fn ws_accept<S>(stream: S) -> io::Result<WsStream<WebSocketStream<S>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    #[allow(clippy::result_large_err)] // tungstenite fixes the callback's Err type
+    let check = |req: &Request, mut resp: Response| -> Result<Response, ErrorResponse> {
+        let ok = req
+            .headers()
+            .get("Sec-WebSocket-Protocol")
+            .is_some_and(|v| v.as_bytes() == PROTOCOL_VERSION.as_bytes());
+        if !ok {
+            return Err(ErrorResponse::new(Some("Not found".into())));
+        }
+        resp.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            HeaderValue::from_static(PROTOCOL_VERSION),
+        );
+        Ok(resp)
+    };
+    let ws = tokio_tungstenite::accept_hdr_async(stream, check)
+        .await
+        .map_err(io_err)?;
+    Ok(WsStream::new(ws))
 }
