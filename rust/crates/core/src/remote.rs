@@ -122,19 +122,23 @@ pub fn decode_remote(s: &str) -> Result<Remote, RemoteError> {
         ..Remote::default()
     };
     // Parse from back to front so the remote side is set first and provides defaults.
-    for (i, p) in parts.iter().enumerate().rev() {
-        // Remote portion is socks?
-        if i == parts.len() - 1 && (*p == "socks" || *p == "udpsocks") {
-            r.socks = true;
-            r.udpsocks = *p == "udpsocks";
-            continue;
+    let last = parts.len() - 1;
+    for (i, &token) in parts.iter().enumerate().rev() {
+        match (i, token) {
+            // Remote portion is socks?
+            (i, "socks" | "udpsocks") if i == last => {
+                r.socks = true;
+                r.udpsocks = token == "udpsocks";
+                continue;
+            }
+            // Local portion is stdio?
+            (0, "stdio") => {
+                r.stdio = true;
+                continue;
+            }
+            _ => {}
         }
-        // Local portion is stdio?
-        if i == 0 && *p == "stdio" {
-            r.stdio = true;
-            continue;
-        }
-        let (p, proto) = l4_proto(p);
+        let (p, proto) = l4_proto(token);
         let p = p.as_str();
         if !proto.is_empty() {
             if r.remote_port.is_empty() {
