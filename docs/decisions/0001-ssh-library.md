@@ -11,6 +11,35 @@ vendored at `spikes/rust-client/vendor/russh`). The production port must either
 carry a fork or upstream these changes. Replacing russh would mean writing a
 transport/kex/cipher stack, which is far more work than the patch.
 
+## Reconciliation (crs-e5z): one russh, one patch set
+
+The two spikes had vendored different russh versions (0.54.5 and 0.65.4) with different
+patches. They are replaced by a single patch-tracked copy of the latest release,
+**russh 0.65.4, at `rust/vendor/russh`**. Every chisel change is listed, with its
+driving test, in `rust/vendor/russh/CHISEL_PATCHES.md` (so each can be upstreamed
+separately) and marked `CHISEL PATCH` in the source. Both spikes (and the production
+crates, bead crs-b9u.1) point at it with a path dependency / `[patch.crates-io]`.
+
+| # | Gap | Patch | Driven by (stock Go binary) |
+|---|-----|-------|-----------------------------|
+| 1 | `SSH-chisel-v3-` banner | accepted in `ssh_read.rs` | unit test + every Go-driven test |
+| 2 | server: unknown channel type keeps extra data | `Handler::channel_open_unknown` | Go client -> russh server echo |
+| 3 | server: unknown global request, reply payload | `Handler::global_request_unknown` -> `GlobalRequestReply` | Go client: `config` error text, `ping`/`pong` |
+| 4 | server-initiated custom channels (reverse) | `server::Handle::channel_open_custom` | Go client `R:` remote via russh server |
+| 5 | client: global request with reply payload (incl. failure text) | `client::Handle::global_request` | russh client -> Go server `config` error |
+| 6 | client: custom channel open with extra data | `client::Handle::channel_open_custom` | russh client -> Go server echo |
+| 7 | client: server-opened unknown channel with extra data | `client::Handler::server_channel_open_custom` | Go server `--reverse` -> russh client |
+
+Resolved gaps from the sections below: server gap 3 (config/ping) is now patched
+(patch 3), and "server-initiated `chisel` channels" is now patched (patches 4 and 7).
+Still open (filed as beads): the client side has no hook for global requests sent by the
+server (the Go server pings clients too); and every item under "Not covered" that is not
+named above.
+
+Note for contributors: 15 of russh's own tests (ssh-agent, `russh_matches_openssh`,
+certificate auth) need the `ssh`/`ssh-agent` binaries and fail without them; they fail
+identically on the pristine crate.
+
 ## What worked unmodified
 - SSH transport over a websocket byte-stream (`client::connect_stream`).
 - Kex, cipher and the Go server's ECDSA P-256 host key negotiated with russh
