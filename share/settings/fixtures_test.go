@@ -5,6 +5,7 @@ package settings
 // Rust port is driven from the same files.
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -22,7 +23,7 @@ func loadFixture(t *testing.T, name string, v interface{}) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dec := json.NewDecoder(strings.NewReader(string(b)))
+	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
 		t.Fatalf("%s: %s", name, err)
@@ -126,6 +127,28 @@ func TestFixtureRemotes(t *testing.T) {
 	}
 }
 
+type fixtureUser struct {
+	Name  string   `json:"name"`
+	Pass  string   `json:"pass"`
+	Addrs []string `json:"addrs"`
+}
+
+type accessCheck struct {
+	User    string `json:"user"`
+	Addr    string `json:"addr"`
+	Allowed bool   `json:"allowed"`
+}
+
+type authfileCase struct {
+	Name string `json:"name"`
+	// File is the authfile content, verbatim
+	File        string        `json:"file"`
+	Users       []fixtureUser `json:"users"`
+	Access      []accessCheck `json:"access"`
+	Error       string        `json:"error"`
+	ErrorPrefix string        `json:"error_prefix"`
+}
+
 type usersFile struct {
 	Schema    string `json:"schema"`
 	ParseAuth []struct {
@@ -133,23 +156,40 @@ type usersFile struct {
 		User  string `json:"user"`
 		Pass  string `json:"pass"`
 	} `json:"parse_auth"`
-	Authfiles []struct {
-		Name string `json:"name"`
-		// File is the authfile content, verbatim
-		File  string `json:"file"`
-		Users []struct {
-			Name  string   `json:"name"`
-			Pass  string   `json:"pass"`
-			Addrs []string `json:"addrs"`
-		} `json:"users"`
-		Access []struct {
-			User    string `json:"user"`
-			Addr    string `json:"addr"`
-			Allowed bool   `json:"allowed"`
-		} `json:"access"`
-		Error       string `json:"error"`
-		ErrorPrefix string `json:"error_prefix"`
-	} `json:"authfiles"`
+	Authfiles []authfileCase `json:"authfiles"`
+}
+
+// loadAuthfile loads the case's file through the real authfile loader.
+func loadAuthfile(t *testing.T, c authfileCase) (*UserIndex, error) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "users.json")
+	if err := os.WriteFile(path, []byte(c.File), 0600); err != nil {
+		t.Fatal(err)
+	}
+	index := NewUserIndex(cio.NewLogger("test"))
+	index.configFile = path
+	return index, index.loadUserIndex()
+}
+
+// checkAuthfileError reports whether the case expects an error, asserting it.
+func checkAuthfileError(t *testing.T, c authfileCase, err error) bool {
+	t.Helper()
+	if c.Error == "" && c.ErrorPrefix == "" {
+		if err != nil {
+			t.Fatalf("unexpected error: %s", err)
+		}
+		return false
+	}
+	if err == nil {
+		t.Fatalf("expected error %q%q", c.Error, c.ErrorPrefix)
+	}
+	if c.Error != "" && err.Error() != c.Error {
+		t.Fatalf("error %q, want %q", err, c.Error)
+	}
+	if c.ErrorPrefix != "" && !strings.HasPrefix(err.Error(), c.ErrorPrefix) {
+		t.Fatalf("error %q, want prefix %q", err, c.ErrorPrefix)
+	}
+	return true
 }
 
 func TestFixtureUsers(t *testing.T) {
@@ -169,27 +209,9 @@ func TestFixtureUsers(t *testing.T) {
 	}
 	for _, c := range f.Authfiles {
 		t.Run(c.Name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "users.json")
-			if err := os.WriteFile(path, []byte(c.File), 0600); err != nil {
-				t.Fatal(err)
-			}
-			index := NewUserIndex(cio.NewLogger("test"))
-			index.configFile = path
-			err := index.loadUserIndex()
-			if c.Error != "" || c.ErrorPrefix != "" {
-				if err == nil {
-					t.Fatalf("expected error %q%q", c.Error, c.ErrorPrefix)
-				}
-				if c.Error != "" && err.Error() != c.Error {
-					t.Fatalf("error %q, want %q", err, c.Error)
-				}
-				if c.ErrorPrefix != "" && !strings.HasPrefix(err.Error(), c.ErrorPrefix) {
-					t.Fatalf("error %q, want prefix %q", err, c.ErrorPrefix)
-				}
+			index, err := loadAuthfile(t, c)
+			if checkAuthfileError(t, c, err) {
 				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected error: %s", err)
 			}
 			var names []string
 			index.RLock()
@@ -207,15 +229,12 @@ func TestFixtureUsers(t *testing.T) {
 			}
 			for _, w := range c.Users {
 				u, _ := index.Get(w.Name)
-				if u.Pass != w.Pass {
-					t.Errorf("user %q pass %q, want %q", w.Name, u.Pass, w.Pass)
-				}
 				addrs := []string{}
 				for _, a := range u.Addrs {
 					addrs = append(addrs, a.String())
 				}
-				if !reflect.DeepEqual(addrs, w.Addrs) {
-					t.Errorf("user %q addrs %q, want %q", w.Name, addrs, w.Addrs)
+				if u.Pass != w.Pass || !reflect.DeepEqual(addrs, w.Addrs) {
+					t.Errorf("user %q = pass %q addrs %q, want pass %q addrs %q", w.Name, u.Pass, addrs, w.Pass, w.Addrs)
 				}
 			}
 			for _, a := range c.Access {
