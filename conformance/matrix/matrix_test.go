@@ -140,3 +140,35 @@ func TestRustBinaryDiscovery(t *testing.T) {
 		t.Fatalf("RustBinary = %q, %v; want %q", p, ok, bin)
 	}
 }
+
+// Ambient CHISEL_*_BIN from the caller's shell must not leak into the combos:
+// each child env carries exactly one value per key, the matrix's own.
+func TestRunDoesNotLeakAmbientBinEnv(t *testing.T) {
+	dir := t.TempDir()
+	ambient := filepath.Join(dir, "ambient")
+	if err := os.WriteFile(ambient, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CHISEL_CLIENT_BIN", ambient)
+	t.Setenv("CHISEL_SERVER_BIN", ambient)
+	fr := &fakeRunner{}
+	if _, err := matrix.Run(matrix.Config{Bins: matrix.Bins{Go: "g", Rust: filepath.Join(dir, "nope")}, OutDir: dir, Runner: fr.run}); err != nil {
+		t.Fatal(err)
+	}
+	for i, c := range matrix.Combos() {
+		for _, k := range []string{"CHISEL_CLIENT_BIN", "CHISEL_SERVER_BIN"} {
+			n := 0
+			for _, kv := range fr.envs[i] {
+				if strings.HasPrefix(kv, k+"=") {
+					n++
+				}
+			}
+			if n != 1 {
+				t.Errorf("%s: %s appears %d times in child env, want 1", c.Name(), k, n)
+			}
+			if got := envOf(fr.envs[i], k); got == ambient {
+				t.Errorf("%s: %s leaked ambient value", c.Name(), k)
+			}
+		}
+	}
+}
