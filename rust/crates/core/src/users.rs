@@ -9,6 +9,45 @@ pub fn parse_auth(auth: &str) -> (String, String) {
     }
 }
 
+/// A user from an authfile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct User {
+    pub name: String,
+    pub pass: String,
+    /// Address regex sources in file order; `*` and `` become `` (match anything).
+    pub addrs: Vec<String>,
+}
+
+/// Errors from [`parse_authfile`]; `Display` is Go's exact message
+/// (`Invalid JSON: ` prefix followed by implementation-specific detail).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthfileError {
+    /// The file is not a JSON object of `"user:pass": [regex...]`; holds the detail.
+    InvalidJson(String),
+    /// A key has an empty user (no `:`, or nothing before it).
+    InvalidUserPass,
+    /// An address pattern failed to compile.
+    InvalidAddressRegex,
+}
+
+impl std::fmt::Display for AuthfileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidJson(detail) => write!(f, "Invalid JSON: {detail}"),
+            Self::InvalidUserPass => f.write_str("Invalid user:pass string"),
+            Self::InvalidAddressRegex => f.write_str("Invalid address regex"),
+        }
+    }
+}
+
+impl std::error::Error for AuthfileError {}
+
+/// Parse the content of an `--authfile`. Users are returned sorted by name
+/// (Go iterates a map, so cross-user order is unspecified).
+pub fn parse_authfile(_content: &str) -> Result<Vec<User>, AuthfileError> {
+    Ok(Vec::new())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -18,6 +57,23 @@ mod tests {
     struct Fixture {
         schema: String,
         parse_auth: Vec<ParseAuthCase>,
+        authfiles: Vec<AuthfileCase>,
+    }
+
+    #[derive(Deserialize)]
+    struct AuthfileCase {
+        name: String,
+        file: String,
+        users: Option<Vec<FixtureUser>>,
+        error: Option<String>,
+        error_prefix: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct FixtureUser {
+        name: String,
+        pass: String,
+        addrs: Vec<String>,
     }
 
     #[derive(Deserialize)]
@@ -43,6 +99,34 @@ mod tests {
                 "input {:?}",
                 c.input
             );
+        }
+    }
+
+    #[test]
+    fn parse_authfile_matches_fixture() {
+        for c in fixture().authfiles {
+            let got = parse_authfile(&c.file);
+            match (c.users, c.error, c.error_prefix) {
+                (Some(users), None, None) => {
+                    let want: Vec<User> = users
+                        .into_iter()
+                        .map(|u| User {
+                            name: u.name,
+                            pass: u.pass,
+                            addrs: u.addrs,
+                        })
+                        .collect();
+                    assert_eq!(got, Ok(want), "case {}", c.name);
+                }
+                (None, Some(msg), None) => {
+                    assert_eq!(got.unwrap_err().to_string(), msg, "case {}", c.name)
+                }
+                (None, None, Some(prefix)) => {
+                    let msg = got.unwrap_err().to_string();
+                    assert!(msg.starts_with(&prefix), "case {}: {msg}", c.name);
+                }
+                _ => panic!("case {}: malformed fixture", c.name),
+            }
         }
     }
 }
