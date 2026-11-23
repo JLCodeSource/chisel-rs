@@ -1,10 +1,7 @@
 use std::process::{Command, Output};
 
 fn chisel(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_chisel"))
-        .args(args)
-        .output()
-        .expect("run chisel")
+    chisel_env(args, &[])
 }
 fn out(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()

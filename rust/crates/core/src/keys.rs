@@ -107,6 +107,15 @@ impl PrivateKey {
         }
     }
 
+    /// Seeded key, or a random one when `seed` is empty (Go's `seed2PrivateKey`).
+    pub fn from_optional_seed(seed: &str) -> PrivateKey {
+        if seed.is_empty() {
+            PrivateKey::random()
+        } else {
+            PrivateKey::from_seed(seed.as_bytes())
+        }
+    }
+
     /// Fresh random key (Go uses `crypto/rand` for an empty seed). Same distribution
     /// as the seeded path: 40 random bytes reduced into `[1, N-1]`.
     pub fn random() -> PrivateKey {
@@ -233,10 +242,7 @@ pub fn server_key(
         nonempty(keyfile_flag.map(String::from)).or_else(|| nonempty(env("CHISEL_KEY_FILE")));
     let seed = nonempty(key_flag.map(String::from)).or_else(|| nonempty(env("CHISEL_KEY")));
     let Some(keyfile) = keyfile else {
-        return Ok(match seed {
-            Some(seed) => PrivateKey::from_seed(seed.as_bytes()),
-            None => PrivateKey::random(),
-        });
+        return Ok(PrivateKey::from_optional_seed(&seed.unwrap_or_default()));
     };
     let content = if is_chisel_key(&keyfile) {
         keyfile
@@ -259,12 +265,7 @@ pub fn generate_key_file(
     seed: &str,
     stdout: &mut dyn std::io::Write,
 ) -> Result<(), String> {
-    let key = if seed.is_empty() {
-        PrivateKey::random()
-    } else {
-        PrivateKey::from_seed(seed.as_bytes())
-    }
-    .chisel_key();
+    let key = PrivateKey::from_optional_seed(seed).chisel_key();
     if path == "-" {
         return stdout.write_all(key.as_bytes()).map_err(|e| e.to_string());
     }

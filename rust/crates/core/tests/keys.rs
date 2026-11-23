@@ -74,6 +74,15 @@ fn expand(s: &str, dir: &std::path::Path) -> String {
     s.replace("{dir}", dir.to_str().unwrap())
 }
 
+fn case_args(case: &Value, dir: &std::path::Path) -> Vec<String> {
+    case["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| expand(a.as_str().unwrap(), dir))
+        .collect()
+}
+
 fn flag(args: &[String], name: &str) -> Option<String> {
     args.iter()
         .position(|a| a == name)
@@ -88,12 +97,7 @@ fn server_cases_resolve_the_expected_key_or_error() {
         for (f, content) in case["files"].as_object().into_iter().flatten() {
             std::fs::write(dir.join(f), content.as_str().unwrap()).unwrap();
         }
-        let args: Vec<String> = case["args"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|a| expand(a.as_str().unwrap(), &dir))
-            .collect();
+        let args = case_args(&case, &dir);
         let env: std::collections::HashMap<String, String> = case["env"]
             .as_object()
             .into_iter()
@@ -132,12 +136,7 @@ fn keygen_cases_write_the_expected_key() {
     for case in cli_cases("keygen") {
         let name = case["name"].as_str().unwrap();
         let dir = scratch_dir(name);
-        let args: Vec<String> = case["args"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|a| expand(a.as_str().unwrap(), &dir))
-            .collect();
+        let args = case_args(&case, &dir);
         let mut out = Vec::new();
         // CHISEL_KEY is deliberately not consulted by keygen.
         generate_key_file(
