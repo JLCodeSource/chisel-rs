@@ -148,5 +148,379 @@
       "public_key": "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBDmZEy08PZuH9Vj3QipoNOGH42ufRHMlv/kLYxjl0vXEoDKBIp2gFM6Wb4jr4C1lAeZgKLhR6LlfAKE/pV755co=",
       "fingerprint": "/b4FoC+zITjS76wD5EHthBU0LYZwqP1KjNZ8oTm/nio="
     }
+  ],
+  "cli": [
+    {
+      "name": "keygen_stdout_seed",
+      "note": "--keygen - prints the ck- key to stdout with no trailing newline",
+      "mode": "keygen",
+      "args": [
+        "server",
+        "--keygen",
+        "-",
+        "--key",
+        "chisel"
+      ],
+      "expect": {
+        "stdout": "ck-MHcCAQEEII9dyu5ZIJ50EYlCn9UtcDw6fynSTKSZMxnBrIsvnjGToAoGCCqGSM49AwEHoUQDQgAE+jGmiMU0S2pYKHHQvIJrDdGUOH1iCx5Er4w+OlfK5uoN5ROAAOF9QT9lWt2C1+AHu5XHwb4bUaXM/mfjW1QPPg"
+      }
+    },
+    {
+      "name": "keygen_stdout_seed_b",
+      "mode": "keygen",
+      "args": [
+        "server",
+        "--keygen",
+        "-",
+        "--key",
+        "pässwörd"
+      ],
+      "expect": {
+        "stdout": "ck-MHcCAQEEIHqE7ggfv6ujsyFxbGsKtFd6p9R8T4CQeSPCUHPxoqPnoAoGCCqGSM49AwEHoUQDQgAE87feQNl7zC52uAuw3juAJ+9W5P5gk42s6nxJp4x0rMJOY0GSkJGByv9x4OjPbXu5HZG6Dx1r+i0OBnW65X+gpQ"
+      }
+    },
+    {
+      "name": "keygen_file_seed",
+      "note": "the file holds the same bytes, mode 0600",
+      "mode": "keygen",
+      "args": [
+        "server",
+        "--keygen",
+        "{dir}/out.key",
+        "--key",
+        "chisel"
+      ],
+      "expect": {
+        "stdout": "",
+        "file": "out.key",
+        "file_content": "ck-MHcCAQEEII9dyu5ZIJ50EYlCn9UtcDw6fynSTKSZMxnBrIsvnjGToAoGCCqGSM49AwEHoUQDQgAE+jGmiMU0S2pYKHHQvIJrDdGUOH1iCx5Er4w+OlfK5uoN5ROAAOF9QT9lWt2C1+AHu5XHwb4bUaXM/mfjW1QPPg",
+        "file_mode": "0600"
+      }
+    },
+    {
+      "name": "keygen_random_stdout",
+      "note": "no seed: a fresh random key each run",
+      "mode": "keygen",
+      "args": [
+        "server",
+        "--keygen",
+        "-"
+      ],
+      "expect": {
+        "stdout_pattern": "^ck-[A-Za-z0-9+/]{162}$"
+      }
+    },
+    {
+      "name": "keygen_ignores_env_seed",
+      "note": "CHISEL_KEY is applied after the --keygen branch in main.go, so it does not seed --keygen",
+      "mode": "keygen",
+      "args": [
+        "server",
+        "--keygen",
+        "-"
+      ],
+      "env": {
+        "CHISEL_KEY": "chisel"
+      },
+      "expect": {
+        "stdout_pattern": "^ck-[A-Za-z0-9+/]{162}$"
+      }
+    },
+    {
+      "name": "server_key_flag",
+      "mode": "server",
+      "args": [
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--key",
+        "chisel"
+      ],
+      "expect": {
+        "fingerprint": "Nx1l0BeMYTJwDLx/uZE54ed1KTlQJ/ao+DrNcIMTRyY="
+      }
+    },
+    {
+      "name": "server_key_env",
+      "mode": "server",
+      "args": [
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0"
+      ],
+      "env": {
+        "CHISEL_KEY": "chisel"
+      },
+      "expect": {
+        "fingerprint": "Nx1l0BeMYTJwDLx/uZE54ed1KTlQJ/ao+DrNcIMTRyY="
+      }
+    },
+    {
+      "name": "server_key_flag_beats_env",
+      "mode": "server",
+      "args": [
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--key",
+        "chisel"
+      ],
+      "env": {
+        "CHISEL_KEY": "pässwörd"
+      },
+      "expect": {
+        "fingerprint": "Nx1l0BeMYTJwDLx/uZE54ed1KTlQJ/ao+DrNcIMTRyY="
+      }
+    },
+    {
+      "name": "server_no_key_is_random",
+      "mode": "server",
+      "args": [
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0"
+      ],
+      "expect": {
+        "fingerprint_pattern": "^[A-Za-z0-9+/]{43}=$"
+      }
+    },
+    {
+      "name": "keyfile_pem_file",
+      "mode": "server",
+      "args": [
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--keyfile",
+        "{dir}/key.pem"
+      ],
+      "files": {
+        "key.pem": "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEII9dyu5ZIJ50EYlCn9UtcDw6fynSTKSZMxnBrIsvnjGToAoGCCqGSM49\nAwEHoUQDQgAE+jGmiMU0S2pYKHHQvIJrDdGUOH1iCx5Er4w+OlfK5uoN5ROAAOF9\nQT9lWt2C1+AHu5XHwb4bUaXM/mfjW1QPPg==\n-----END EC PRIVATE KEY-----\n"
+      },
+      "expect": {
+        "fingerprint": "Nx1l0BeMYTJwDLx/uZE54ed1KTlQJ/ao+DrNcIMTRyY="
+      }
+    },
+    {
+      "name": "keyfile_chisel_key_file",
+      "mode": "server",
+      "args": [
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--keyfile",
+        "{dir}/key.ck"
+      ],
+      "files": {
+        "key.ck": "ck-MHcCAQEEII9dyu5ZIJ50EYlCn9UtcDw6fynSTKSZMxnBrIsvnjGToAoGCCqGSM49AwEHoUQDQgAE+jGmiMU0S2pYKHHQvIJrDdGUOH1iCx5Er4w+OlfK5uoN5ROAAOF9QT9lWt2C1+AHu5XHwb4bUaXM/mfjW1QPPg"
+      },
+      "expect": {
+        "fingerprint": "Nx1l0BeMYTJwDLx/uZE54ed1KTlQJ/ao+DrNcIMTRyY="
+      }
+    },
+    {
+      "name": "keyfile_inline_chisel_key",
+      "note": "a value starting with ck- is used as the key itself, not as a path",
+      "mode": "server",
+      "args": [
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--keyfile",
+        "ck-MHcCAQEEII9dyu5ZIJ50EYlCn9UtcDw6fynSTKSZMxnBrIsvnjGToAoGCCqGSM49AwEHoUQDQgAE+jGmiMU0S2pYKHHQvIJrDdGUOH1iCx5Er4w+OlfK5uoN5ROAAOF9QT9lWt2C1+AHu5XHwb4bUaXM/mfjW1QPPg"
+      ],
+      "expect": {
+        "fingerprint": "Nx1l0BeMYTJwDLx/uZE54ed1KTlQJ/ao+DrNcIMTRyY="
+      }
+    },
+    {
+      "name": "keyfile_env_path",
+      "mode": "server",
+      "args": [
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0"
+      ],
+      "env": {
+        "CHISEL_KEY_FILE": "{dir}/key.pem"
+      },
+      "files": {
+        "key.pem": "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEII9dyu5ZIJ50EYlCn9UtcDw6fynSTKSZMxnBrIsvnjGToAoGCCqGSM49\nAwEHoUQDQgAE+jGmiMU0S2pYKHHQvIJrDdGUOH1iCx5Er4w+OlfK5uoN5ROAAOF9\nQT9lWt2C1+AHu5XHwb4bUaXM/mfjW1QPPg==\n-----END EC PRIVATE KEY-----\n"
+      },
+      "expect": {
+        "fingerprint": "Nx1l0BeMYTJwDLx/uZE54ed1KTlQJ/ao+DrNcIMTRyY="
+      }
+    },
+    {
+      "name": "keyfile_env_inline_chisel_key",
+      "mode": "server",
+      "args": [
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0"
+      ],
+      "env": {
+        "CHISEL_KEY_FILE": "ck-MHcCAQEEII9dyu5ZIJ50EYlCn9UtcDw6fynSTKSZMxnBrIsvnjGToAoGCCqGSM49AwEHoUQDQgAE+jGmiMU0S2pYKHHQvIJrDdGUOH1iCx5Er4w+OlfK5uoN5ROAAOF9QT9lWt2C1+AHu5XHwb4bUaXM/mfjW1QPPg"
+      },
+      "expect": {
+        "fingerprint": "Nx1l0BeMYTJwDLx/uZE54ed1KTlQJ/ao+DrNcIMTRyY="
+      }
+    },
+    {
+      "name": "keyfile_flag_beats_env",
+      "mode": "server",
+      "args": [
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--keyfile",
+        "{dir}/a.pem"
+      ],
+      "env": {
+        "CHISEL_KEY_FILE": "{dir}/b.pem"
+      },
+      "files": {
+        "a.pem": "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEII9dyu5ZIJ50EYlCn9UtcDw6fynSTKSZMxnBrIsvnjGToAoGCCqGSM49\nAwEHoUQDQgAE+jGmiMU0S2pYKHHQvIJrDdGUOH1iCx5Er4w+OlfK5uoN5ROAAOF9\nQT9lWt2C1+AHu5XHwb4bUaXM/mfjW1QPPg==\n-----END EC PRIVATE KEY-----\n",
+        "b.pem": "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIHqE7ggfv6ujsyFxbGsKtFd6p9R8T4CQeSPCUHPxoqPnoAoGCCqGSM49\nAwEHoUQDQgAE87feQNl7zC52uAuw3juAJ+9W5P5gk42s6nxJp4x0rMJOY0GSkJGB\nyv9x4OjPbXu5HZG6Dx1r+i0OBnW65X+gpQ==\n-----END EC PRIVATE KEY-----\n"
+      },
+      "expect": {
+        "fingerprint": "Nx1l0BeMYTJwDLx/uZE54ed1KTlQJ/ao+DrNcIMTRyY="
+      }
+    },
+    {
+      "name": "keyfile_beats_key_flag",
+      "note": "--keyfile wins over --key (which is only logged as deprecated)",
+      "mode": "server",
+      "args": [
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--keyfile",
+        "{dir}/key.pem",
+        "--key",
+        "pässwörd"
+      ],
+      "files": {
+        "key.pem": "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEII9dyu5ZIJ50EYlCn9UtcDw6fynSTKSZMxnBrIsvnjGToAoGCCqGSM49\nAwEHoUQDQgAE+jGmiMU0S2pYKHHQvIJrDdGUOH1iCx5Er4w+OlfK5uoN5ROAAOF9\nQT9lWt2C1+AHu5XHwb4bUaXM/mfjW1QPPg==\n-----END EC PRIVATE KEY-----\n"
+      },
+      "expect": {
+        "fingerprint": "Nx1l0BeMYTJwDLx/uZE54ed1KTlQJ/ao+DrNcIMTRyY="
+      }
+    },
+    {
+      "name": "keyfile_beats_key_env",
+      "mode": "server",
+      "args": [
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--keyfile",
+        "{dir}/key.pem"
+      ],
+      "env": {
+        "CHISEL_KEY": "pässwörd"
+      },
+      "files": {
+        "key.pem": "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEII9dyu5ZIJ50EYlCn9UtcDw6fynSTKSZMxnBrIsvnjGToAoGCCqGSM49\nAwEHoUQDQgAE+jGmiMU0S2pYKHHQvIJrDdGUOH1iCx5Er4w+OlfK5uoN5ROAAOF9\nQT9lWt2C1+AHu5XHwb4bUaXM/mfjW1QPPg==\n-----END EC PRIVATE KEY-----\n"
+      },
+      "expect": {
+        "fingerprint": "Nx1l0BeMYTJwDLx/uZE54ed1KTlQJ/ao+DrNcIMTRyY="
+      }
+    },
+    {
+      "name": "keyfile_missing",
+      "mode": "server",
+      "args": [
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--keyfile",
+        "{dir}/nope.pem"
+      ],
+      "expect": {
+        "error_contains": "Failed to read key file"
+      }
+    },
+    {
+      "name": "keyfile_garbage",
+      "mode": "server",
+      "args": [
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--keyfile",
+        "{dir}/key.pem"
+      ],
+      "files": {
+        "key.pem": "not a key\n"
+      },
+      "expect": {
+        "error_contains": "Failed to parse key"
+      }
+    },
+    {
+      "name": "keyfile_bad_chisel_key",
+      "mode": "server",
+      "args": [
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--keyfile",
+        "ck-!!!"
+      ],
+      "expect": {
+        "error_contains": "Invalid chisel key"
+      }
+    },
+    {
+      "name": "keyfile_chisel_key_trailing_newline",
+      "note": "Go's base64 decoder skips \\r and \\n, so a trailing newline is accepted; Rust must not reject it",
+      "mode": "server",
+      "args": [
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--keyfile",
+        "{dir}/key.ck"
+      ],
+      "files": {
+        "key.ck": "ck-MHcCAQEEII9dyu5ZIJ50EYlCn9UtcDw6fynSTKSZMxnBrIsvnjGToAoGCCqGSM49AwEHoUQDQgAE+jGmiMU0S2pYKHHQvIJrDdGUOH1iCx5Er4w+OlfK5uoN5ROAAOF9QT9lWt2C1+AHu5XHwb4bUaXM/mfjW1QPPg\n"
+      },
+      "expect": {
+        "fingerprint": "Nx1l0BeMYTJwDLx/uZE54ed1KTlQJ/ao+DrNcIMTRyY="
+      }
+    }
   ]
 }
