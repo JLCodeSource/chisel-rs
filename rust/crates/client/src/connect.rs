@@ -32,8 +32,27 @@ impl client::Handler for Handler {
     }
 }
 
+/// Connects, handshakes and serves the forward remotes until the process ends.
 pub async fn run(server: ServerUrl, remotes: Vec<Remote>) -> Result<(), String> {
     info(&format!("Connecting to {}", server.to_url()));
+    let session = Arc::new(connect_session(&server).await?);
+    let t0 = Instant::now();
+    send_config(&session, &remotes).await?;
+    info(&format!("Connected (Latency {:?})", t0.elapsed()));
+    for remote in remotes.into_iter().filter(|r| !r.reverse) {
+        let listener = TcpListener::bind(remote.local())
+            .await
+            .map_err(|e| e.to_string())?;
+        info(&format!("tun: proxy#{remote}: Listening"));
+        tokio::spawn(serve_remote(session.clone(), listener, remote.remote()));
+    }
+    // Block until the SSH connection ends.
+    std::future::pending::<()>().await;
+    Ok(())
+}
+
+/// WebSocket upgrade, SSH handshake and (empty-credential) password auth.
+async fn connect_session(server: &ServerUrl) -> Result<Handle<Handler>, String> {
     let ws = ws_connect(&server.host_port, &server.path, &[])
         .await
         .map_err(|e| e.to_string())?;
@@ -48,30 +67,20 @@ pub async fn run(server: ServerUrl, remotes: Vec<Remote>) -> Result<(), String> 
         info("Authentication failed");
         return Err("unable to authenticate".into());
     }
+    Ok(session)
+}
 
-    let t0 = Instant::now();
-    let cfg = encode_config(BUILD_VERSION, &remotes);
+/// The chisel `config` handshake; the server's refusal text becomes the error.
+async fn send_config(session: &Handle<Handler>, remotes: &[Remote]) -> Result<(), String> {
+    let cfg = encode_config(BUILD_VERSION, remotes);
     match session
         .global_request("config", cfg.as_bytes())
         .await
         .map_err(|e| e.to_string())?
     {
-        GlobalRequestReply::Success(_) => {}
-        GlobalRequestReply::Failure(msg) => return Err(String::from_utf8_lossy(&msg).into_owned()),
+        GlobalRequestReply::Success(_) => Ok(()),
+        GlobalRequestReply::Failure(msg) => Err(String::from_utf8_lossy(&msg).into_owned()),
     }
-    info(&format!("Connected (Latency {:?})", t0.elapsed()));
-
-    let session = Arc::new(session);
-    for remote in remotes.into_iter().filter(|r| !r.reverse) {
-        let listener = TcpListener::bind(remote.local())
-            .await
-            .map_err(|e| e.to_string())?;
-        info(&format!("tun: proxy#{remote}: Listening"));
-        tokio::spawn(serve_remote(session.clone(), listener, remote.remote()));
-    }
-    // Block until the SSH connection ends.
-    std::future::pending::<()>().await;
-    Ok(())
 }
 
 /// Accepts local connections and tunnels each through a `chisel` channel.
