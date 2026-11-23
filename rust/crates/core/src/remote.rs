@@ -175,19 +175,7 @@ pub fn decode_remote(s: &str) -> Result<Remote, RemoteError> {
         }
     }
     r.apply_defaults();
-    if r.local_proto != r.remote_proto {
-        // Go: "TODO support cross protocol".
-        return Err(RemoteError::CrossProtocol);
-    }
-    if r.socks && r.remote_proto != "tcp" {
-        return Err(RemoteError::SocksRequiresTcp);
-    }
-    if r.udpsocks && r.stdio {
-        return Err(RemoteError::UdpSocksStdio);
-    }
-    if r.stdio && r.reverse {
-        return Err(RemoteError::StdioReversed);
-    }
+    r.validate()?;
     Ok(r)
 }
 
@@ -216,6 +204,25 @@ impl Remote {
         if self.local_proto.is_empty() {
             self.local_proto = self.remote_proto.clone();
         }
+    }
+
+    /// Rejects combinations that are well-formed individually but unsupported together
+    /// (the post-defaults checks of Go's `DecodeRemote`).
+    fn validate(&self) -> Result<(), RemoteError> {
+        if self.local_proto != self.remote_proto {
+            // Go: "TODO support cross protocol".
+            return Err(RemoteError::CrossProtocol);
+        }
+        if self.socks && self.remote_proto != "tcp" {
+            return Err(RemoteError::SocksRequiresTcp);
+        }
+        if self.udpsocks && self.stdio {
+            return Err(RemoteError::UdpSocksStdio);
+        }
+        if self.stdio && self.reverse {
+            return Err(RemoteError::StdioReversed);
+        }
+        Ok(())
     }
 
     /// `/udp` for UDP remotes, nothing for TCP.
