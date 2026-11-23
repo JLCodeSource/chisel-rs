@@ -83,10 +83,16 @@ class CommitLintTest(unittest.TestCase):
         self.assertEqual(self.run_range().returncode, 1)
 
     def test_long_subject_fails(self):
-        self.repo.commit("docs: " + "x" * 80)
+        self.repo.commit("docs: " + "x" * 100)
         r = self.run_range()
         self.assertEqual(r.returncode, 1)
-        self.assertIn("72", r.stdout)
+        self.assertIn("100", r.stdout)
+
+    def test_subject_up_to_100_chars_passes(self):
+        # Existing main history (chore(beads) lines etc.) runs to ~93 chars.
+        self.repo.commit("docs: " + "x" * 94)
+        r = self.run_range()
+        self.assertEqual(r.returncode, 0, r.stdout)
 
     def test_merge_commits_are_not_linted(self):
         self.repo.git("checkout", "-q", "-b", "side")
