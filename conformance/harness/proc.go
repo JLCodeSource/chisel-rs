@@ -110,3 +110,16 @@ func (p *Proc) WaitLog(t testing.TB, substr string, timeout time.Duration) {
 		time.Sleep(25 * time.Millisecond)
 	}
 }
+
+// WaitExit waits for the process to terminate and returns its exit code
+// (-1 if it was killed by a signal). It fails the test on timeout.
+func (p *Proc) WaitExit(t testing.TB, timeout time.Duration) int {
+	t.Helper()
+	select {
+	case <-p.done:
+		return p.cmd.ProcessState.ExitCode()
+	case <-time.After(timeout):
+		t.Fatalf("%s still running after %s", p.name, timeout)
+		return 0
+	}
+}

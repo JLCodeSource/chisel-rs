@@ -1,2 +1,9 @@
-# Tests expected to pass for rust-go (client-server). Empty until the Rust port lands.
 # Only add lines; never remove one (see CLAUDE.md).
+# Tests expected to pass for rust-go (client-server). Empty until the Rust port lands.
+TestChiselKeyDifferentKeysDifferentFingerprints
+TestChiselKeyEnvironmentVariableConsistency
+TestChiselKeyFlagOverridesEnvironment
+TestConnCloseBeforeConfig
+TestNoKeyGeneratesRandomFingerprint
+TestServerInvalidAuthStringIsFatal
+TestServerMissingAuthFileIsFatal

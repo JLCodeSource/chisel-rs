@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -20,11 +21,40 @@ type Server struct {
 // until it is listening.
 func StartServer(t testing.TB, args ...string) *Server {
 	t.Helper()
+	return StartServerEnv(t, nil, args...)
+}
+
+// StartServerEnv is StartServer with extra KEY=VALUE environment entries.
+func StartServerEnv(t testing.TB, env []string, args ...string) *Server {
+	t.Helper()
 	port := FreePort(t)
-	a := append([]string{"server", "--port", fmt.Sprint(port)}, args...)
-	p := Spawn(t, Cmd{Bin: ServerBin(t), Args: a})
+	p := spawnServer(t, env, append([]string{"--port", fmt.Sprint(port)}, args...))
 	p.WaitLog(t, "Listening", 10*time.Second)
 	return &Server{Proc: p, Port: port}
+}
+
+// SpawnServer spawns `chisel server <args>` without waiting for it to listen,
+// for servers expected to exit (invalid flags, bad auth files).
+func SpawnServer(t testing.TB, args ...string) *Proc {
+	t.Helper()
+	return spawnServer(t, nil, args)
+}
+
+func spawnServer(t testing.TB, env, args []string) *Proc {
+	t.Helper()
+	return Spawn(t, Cmd{Bin: ServerBin(t), Args: append([]string{"server"}, args...), Env: env})
+}
+
+var fingerprintRe = regexp.MustCompile(`Fingerprint (\S+)`)
+
+// Fingerprint returns the SHA256 fingerprint the server logged at startup.
+func (s *Server) Fingerprint(t testing.TB) string {
+	t.Helper()
+	m := fingerprintRe.FindStringSubmatch(s.Logs())
+	if m == nil {
+		t.Fatalf("no fingerprint in server logs:\n%s", s.Logs())
+	}
+	return m[1]
 }
 
 // Via returns a copy of s whose clients get extra flags (e.g. --proxy).
@@ -44,9 +74,27 @@ func (s *Server) clientArgs(remotes []string) []string {
 // StartClient spawns a client with the remotes and waits for "Connected".
 func StartClient(t testing.TB, s *Server, remotes ...string) *Proc {
 	t.Helper()
-	p := Spawn(t, Cmd{Bin: ClientBin(t), Args: s.clientArgs(remotes)})
+	return StartClientEnv(t, s, nil, remotes...)
+}
+
+// StartClientEnv is StartClient with extra KEY=VALUE environment entries.
+func StartClientEnv(t testing.TB, s *Server, env []string, remotes ...string) *Proc {
+	t.Helper()
+	p := spawnClient(t, s, env, remotes)
 	p.WaitLog(t, "Connected", 10*time.Second)
 	return p
+}
+
+// SpawnClient spawns a client without waiting for "Connected", for clients
+// expected to be rejected.
+func SpawnClient(t testing.TB, s *Server, remotes ...string) *Proc {
+	t.Helper()
+	return spawnClient(t, s, nil, remotes)
+}
+
+func spawnClient(t testing.TB, s *Server, env, remotes []string) *Proc {
+	t.Helper()
+	return Spawn(t, Cmd{Bin: ClientBin(t), Args: s.clientArgs(remotes), Env: env})
 }
 
 // AppendServer is an HTTP server that replies with the request body plus "!".
