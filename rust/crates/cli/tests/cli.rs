@@ -70,21 +70,23 @@ const CLIENT_FLAGS: &[&str] = &[
     "--pid",
 ];
 
-#[test]
-fn server_help_has_every_go_flag() {
-    let s = out(&chisel(&["server", "--help"]));
-    for f in SERVER_FLAGS {
-        assert!(s.contains(f), "server --help missing {f}:\n{s}");
+fn assert_help_has_flags(mode: &str, flags: &[&str]) {
+    let help = out(&chisel(&[mode, "--help"]));
+    for f in flags {
+        assert!(help.contains(f), "{mode} --help missing {f}:\n{help}");
     }
 }
 
 #[test]
+fn server_help_has_every_go_flag() {
+    assert_help_has_flags("server", SERVER_FLAGS);
+}
+
+#[test]
 fn client_help_has_every_go_flag() {
-    let s = out(&chisel(&["client", "--help"]));
-    for f in CLIENT_FLAGS {
-        assert!(s.contains(f), "client --help missing {f}:\n{s}");
-    }
-    assert!(s.contains("<SERVER>") || s.contains("<server>"), "{s}");
+    assert_help_has_flags("client", CLIENT_FLAGS);
+    let help = out(&chisel(&["client", "--help"]));
+    assert!(help.contains("<server>"), "{help}");
 }
 
 #[test]
