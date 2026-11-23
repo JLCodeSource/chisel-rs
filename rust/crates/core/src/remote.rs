@@ -136,22 +136,28 @@ pub fn decode_remote(s: &str) -> Result<Remote, RemoteError> {
             r.local_host = p.to_string();
         }
     }
-    if r.local_host.is_empty() {
-        r.local_host = "0.0.0.0".into();
-    }
-    if r.remote_host.is_empty() {
-        r.remote_host = "127.0.0.1".into();
-    }
-    if r.remote_proto.is_empty() {
-        r.remote_proto = "tcp".into();
-    }
-    if r.local_proto.is_empty() {
-        r.local_proto = r.remote_proto.clone();
-    }
+    r.apply_defaults();
     Ok(r)
 }
 
 impl Remote {
+    /// Fills in the fields the remote string left out (the "remote string parsed, apply
+    /// defaults" step of Go's `DecodeRemote`).
+    fn apply_defaults(&mut self) {
+        if self.local_host.is_empty() {
+            self.local_host = "0.0.0.0".into();
+        }
+        if self.remote_host.is_empty() {
+            self.remote_host = "127.0.0.1".into();
+        }
+        if self.remote_proto.is_empty() {
+            self.remote_proto = "tcp".into();
+        }
+        if self.local_proto.is_empty() {
+            self.local_proto = self.remote_proto.clone();
+        }
+    }
+
     /// The decodable form (Go `Encode`).
     pub fn encode(&self) -> String {
         let local_port = if self.local_port.is_empty() {
