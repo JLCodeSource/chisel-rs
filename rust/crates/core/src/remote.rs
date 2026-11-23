@@ -122,7 +122,18 @@ pub fn decode_remote(s: &str) -> Result<Remote, RemoteError> {
         ..Remote::default()
     };
     // Parse from back to front so the remote side is set first and provides defaults.
-    for p in parts.iter().rev() {
+    for (i, p) in parts.iter().enumerate().rev() {
+        // Remote portion is socks?
+        if i == parts.len() - 1 && (*p == "socks" || *p == "udpsocks") {
+            r.socks = true;
+            r.udpsocks = *p == "udpsocks";
+            continue;
+        }
+        // Local portion is stdio?
+        if i == 0 && *p == "stdio" {
+            r.stdio = true;
+            continue;
+        }
         let (p, proto) = l4_proto(p);
         let p = p.as_str();
         if !proto.is_empty() {
@@ -133,13 +144,13 @@ pub fn decode_remote(s: &str) -> Result<Remote, RemoteError> {
             }
         }
         if is_port(p) {
-            if r.remote_port.is_empty() {
+            if !r.socks && r.remote_port.is_empty() {
                 r.remote_port = p.to_string();
             }
             r.local_port = p.to_string();
             continue;
         }
-        if r.remote_host.is_empty() {
+        if !r.socks && r.remote_host.is_empty() {
             r.remote_host = p.to_string();
         } else {
             r.local_host = p.to_string();
@@ -153,11 +164,20 @@ impl Remote {
     /// Fills in the fields the remote string left out (the "remote string parsed, apply
     /// defaults" step of Go's `DecodeRemote`).
     fn apply_defaults(&mut self) {
-        if self.local_host.is_empty() {
-            self.local_host = "0.0.0.0".into();
-        }
-        if self.remote_host.is_empty() {
-            self.remote_host = "127.0.0.1".into();
+        if self.socks {
+            if self.local_host.is_empty() {
+                self.local_host = "127.0.0.1".into();
+            }
+            if self.local_port.is_empty() {
+                self.local_port = "1080".into();
+            }
+        } else {
+            if self.local_host.is_empty() {
+                self.local_host = "0.0.0.0".into();
+            }
+            if self.remote_host.is_empty() {
+                self.remote_host = "127.0.0.1".into();
+            }
         }
         if self.remote_proto.is_empty() {
             self.remote_proto = "tcp".into();
@@ -178,23 +198,30 @@ impl Remote {
 
     /// The decodable form (Go `Encode`).
     pub fn encode(&self) -> String {
-        let local_port = if self.local_port.is_empty() {
-            &self.remote_port
-        } else {
-            &self.local_port
-        };
-        let remote = format!("{}{}", self.remote(), self.udp_suffix());
-        let prefix = if self.reverse { REVERSE_PREFIX } else { "" };
-        format!("{prefix}{}:{}:{remote}", self.local_host, local_port)
+        let mut r = self.clone();
+        if r.local_port.is_empty() {
+            r.local_port = r.remote_port.clone();
+        }
+        let prefix = if r.reverse { REVERSE_PREFIX } else { "" };
+        format!("{prefix}{}:{}{}", r.local(), r.remote(), r.udp_suffix())
     }
 
     /// The decodable local portion (Go `Local`).
     pub fn local(&self) -> String {
+        if self.stdio {
+            return "stdio".into();
+        }
         format!("{}:{}", self.local_host, self.local_port)
     }
 
     /// The decodable remote portion (Go `Remote`).
     pub fn remote(&self) -> String {
+        if self.udpsocks {
+            return "udpsocks".into();
+        }
+        if self.socks {
+            return "socks".into();
+        }
         format!("{}:{}", self.remote_host, self.remote_port)
     }
 
@@ -202,6 +229,9 @@ impl Remote {
     pub fn user_addr(&self) -> String {
         if self.reverse {
             return format!("{REVERSE_PREFIX}{}:{}", self.local_host, self.local_port);
+        }
+        if self.socks {
+            return "socks".into();
         }
         format!("{}:{}", self.remote_host, self.remote_port)
     }
