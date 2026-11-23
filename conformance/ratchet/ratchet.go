@@ -96,5 +96,28 @@ func CheckDir(expectDir, resultsDir string, combos []string) (map[string]Report,
 // Verify runs CheckDir, prints a line per combo (and per offending test) to w,
 // and returns an error if any combo breaks the ratchet.
 func Verify(w io.Writer, expectDir, resultsDir string, combos []string) error {
+	reports, err := CheckDir(expectDir, resultsDir, combos)
+	if err != nil {
+		return err
+	}
+	var bad []string
+	for _, c := range combos {
+		r := reports[c]
+		if r.OK() {
+			fmt.Fprintf(w, "%s ok\n", c)
+			continue
+		}
+		bad = append(bad, c)
+		fmt.Fprintf(w, "%s FAIL\n", c)
+		for _, n := range r.Regressions {
+			fmt.Fprintf(w, "  REGRESSION %s\n", n)
+		}
+		for _, n := range r.Unexpected {
+			fmt.Fprintf(w, "  UNEXPECTED PASS %s (add it to %s.txt)\n", n, c)
+		}
+	}
+	if len(bad) > 0 {
+		return fmt.Errorf("ratchet violated for: %s", strings.Join(bad, ", "))
+	}
 	return nil
 }
