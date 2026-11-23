@@ -89,5 +89,5 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?
-        .block_on(connect::run(server, remotes))
+        .block_on(connect::run(server, remotes, args.auth.as_deref()))
 }

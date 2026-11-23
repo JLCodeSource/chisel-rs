@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use chisel_core::BUILD_VERSION;
 use chisel_core::remote::Remote;
+use chisel_core::users::parse_auth;
 use chisel_tunnel::ws_connect;
 use russh::GlobalRequestReply;
 use russh::client::{self, Handle};
@@ -33,15 +34,18 @@ impl client::Handler for Handler {
 }
 
 /// The `--auth` / `$AUTH` credentials as (user, password); empty when unset or without a colon.
-#[allow(dead_code)] // wired into connect_session in the green commit
-pub fn credentials(_auth: Option<&str>) -> (String, String) {
-    todo!("split the auth string")
+pub fn credentials(auth: Option<&str>) -> (String, String) {
+    parse_auth(auth.unwrap_or_default())
 }
 
 /// Connects, handshakes and serves the forward remotes until the process ends.
-pub async fn run(server: ServerUrl, remotes: Vec<Remote>) -> Result<(), String> {
+pub async fn run(
+    server: ServerUrl,
+    remotes: Vec<Remote>,
+    auth: Option<&str>,
+) -> Result<(), String> {
     info(&format!("Connecting to {}", server.to_url()));
-    let session = Arc::new(connect_session(&server).await?);
+    let session = Arc::new(connect_session(&server, auth).await?);
     let t0 = Instant::now();
     send_config(&session, &remotes).await?;
     info(&format!("Connected (Latency {:?})", t0.elapsed()));
@@ -57,19 +61,23 @@ pub async fn run(server: ServerUrl, remotes: Vec<Remote>) -> Result<(), String> 
     Ok(())
 }
 
-/// WebSocket upgrade, SSH handshake and (empty-credential) password auth.
-async fn connect_session(server: &ServerUrl) -> Result<Handle<Handler>, String> {
+/// WebSocket upgrade, SSH handshake and password auth with the `--auth` credentials.
+async fn connect_session(
+    server: &ServerUrl,
+    auth: Option<&str>,
+) -> Result<Handle<Handler>, String> {
     let ws = ws_connect(&server.host_port, &server.path, &[])
         .await
         .map_err(|e| e.to_string())?;
     let mut session = client::connect_stream(Arc::new(client::Config::default()), ws, Handler)
         .await
         .map_err(|e| e.to_string())?;
-    let auth = session
-        .authenticate_password("", "")
+    let (user, pass) = credentials(auth);
+    let result = session
+        .authenticate_password(user, pass)
         .await
         .map_err(|e| e.to_string())?;
-    if !auth.success() {
+    if !result.success() {
         info("Authentication failed");
         return Err("unable to authenticate".into());
     }
