@@ -47,7 +47,11 @@ fn b(v: &Value, key: &str) -> bool {
 /// Coarse feature groups, so the parser can grow one group at a time.
 fn group(case: &Value) -> &'static str {
     let Some(p) = case.get("parsed") else {
-        return "error";
+        return if s(case, "error") == "Invalid host" {
+            "error-host"
+        } else {
+            "error"
+        };
     };
     if b(p, "socks") || b(p, "stdio") {
         "socks-stdio"
@@ -116,4 +120,9 @@ fn reverse_and_udp_cases() {
 #[test]
 fn socks_udpsocks_and_stdio_cases() {
     check_group("socks-stdio");
+}
+
+#[test]
+fn structural_error_cases() {
+    check_group("error");
 }
