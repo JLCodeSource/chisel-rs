@@ -64,37 +64,128 @@ impl std::fmt::Display for RemoteError {
 
 impl std::error::Error for RemoteError {}
 
+/// Mirrors Go's `regexp.MustCompile(`(\[[^\[\]]+\]|[^\[\]:]+):?`).FindAllStringSubmatch`,
+/// returning capture group 1 of every match. Stray `[`, `]` and `:` are skipped silently.
+fn tokenize(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let end = if bytes[i] == b'[' {
+            // `[...]` with a non-empty body free of brackets.
+            match bytes[i + 1..].iter().position(|&c| c == b'[' || c == b']') {
+                Some(n) if n > 0 && bytes[i + 1 + n] == b']' => Some(i + n + 2),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let end = end.or_else(|| {
+            let n = bytes[i..]
+                .iter()
+                .position(|&c| matches!(c, b'[' | b']' | b':'))
+                .unwrap_or(bytes.len() - i);
+            (n > 0).then_some(i + n)
+        });
+        match end {
+            Some(end) => {
+                parts.push(&s[i..end]);
+                i = end;
+                if bytes.get(i) == Some(&b':') {
+                    i += 1;
+                }
+            }
+            None => i += 1,
+        }
+    }
+    parts
+}
+
+fn is_port(s: &str) -> bool {
+    matches!(s.parse::<i64>(), Ok(1..=65535))
+}
+
 /// Parses a remote string such as `R:3000:google.com:80` (port of Go's `DecodeRemote`).
 pub fn decode_remote(s: &str) -> Result<Remote, RemoteError> {
-    let _ = s;
-    Err(RemoteError::Invalid)
+    let parts = tokenize(s);
+    if parts.is_empty() || parts.len() >= 5 {
+        return Err(RemoteError::Invalid);
+    }
+    let mut r = Remote::default();
+    // Parse from back to front so the remote side is set first and provides defaults.
+    for p in parts.iter().rev() {
+        let (p, proto) = l4_proto(p);
+        let p = p.as_str();
+        if !proto.is_empty() {
+            if r.remote_port.is_empty() {
+                r.remote_proto = proto;
+            } else if r.local_proto.is_empty() {
+                r.local_proto = proto;
+            }
+        }
+        if is_port(p) {
+            if r.remote_port.is_empty() {
+                r.remote_port = p.to_string();
+            }
+            r.local_port = p.to_string();
+            continue;
+        }
+        if r.remote_host.is_empty() {
+            r.remote_host = p.to_string();
+        } else {
+            r.local_host = p.to_string();
+        }
+    }
+    if r.local_host.is_empty() {
+        r.local_host = "0.0.0.0".into();
+    }
+    if r.remote_host.is_empty() {
+        r.remote_host = "127.0.0.1".into();
+    }
+    if r.remote_proto.is_empty() {
+        r.remote_proto = "tcp".into();
+    }
+    if r.local_proto.is_empty() {
+        r.local_proto = r.remote_proto.clone();
+    }
+    Ok(r)
 }
 
 impl Remote {
     /// The decodable form (Go `Encode`).
     pub fn encode(&self) -> String {
-        String::new()
+        let local_port = if self.local_port.is_empty() {
+            &self.remote_port
+        } else {
+            &self.local_port
+        };
+        format!("{}:{}:{}", self.local_host, local_port, self.remote())
     }
 
     /// The decodable local portion (Go `Local`).
     pub fn local(&self) -> String {
-        String::new()
+        format!("{}:{}", self.local_host, self.local_port)
     }
 
     /// The decodable remote portion (Go `Remote`).
     pub fn remote(&self) -> String {
-        String::new()
+        format!("{}:{}", self.remote_host, self.remote_port)
     }
 
     /// The string matched against authfile regexes (Go `UserAddr`).
     pub fn user_addr(&self) -> String {
-        String::new()
+        format!("{}:{}", self.remote_host, self.remote_port)
     }
 }
 
 /// The log form `local=>remote` (Go `String`).
 impl std::fmt::Display for Remote {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("")
+        write!(
+            f,
+            "{}=>{}",
+            self.local().trim_start_matches("0.0.0.0:"),
+            self.remote().trim_start_matches("127.0.0.1:")
+        )
     }
 }
