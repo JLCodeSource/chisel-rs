@@ -16,6 +16,7 @@ Steps:
    - Close off anything you left loose: uncommitted work, temporary files, TODOs you added.
    - Raise follow-on beads (in your inbox file) for anything that would improve the system or the platform: wider refactorings you noticed that warrant a bigger change, gaps in the harness, tooling or CI, process friction, and risks. File them even if you're unsure; the orchestrator triages.
    - Make sure everything, including the inbox file, is pushed to main.
+   - Close merged branches on the remote: if you pushed `bead/{BEAD_ID}` (or any other branch) to origin, delete it once its commits are on main (`git push origin --delete bead/{BEAD_ID}`), and confirm with `git ls-remote --heads origin`.
 7. Report to the orchestrator with `send_message` (session_id `@parent`): bead id, outcome (done/blocked), the ordered list of commits (red/green/refactor), checks run and their results, tests added, follow-on beads filed and why, anything you're unsure about, and an explicit line "READY FOR ARCHIVAL" (or what's still outstanding). Make the same report your final reply.
 8. **Do not archive this session yourself.** Wait. Archival only happens after the user approves it.
 9. If you're genuinely blocked: push any useful work, report as above with outcome "blocked" and the reason, and stop.

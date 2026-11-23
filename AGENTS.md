@@ -26,6 +26,11 @@ Rules:
 - Before every push: `cargo fmt --check && cargo clippy -- -D warnings && cargo test` in `rust/`, `go test ./...` in `conformance/` (and at the root if Go was touched), and the matrix ratchet once it exists.
 - Also before every push: `python3 -m unittest discover -s scripts -p 'test_*.py'`, and `python3 scripts/commit-lint origin/main HEAD` (CI runs the same over each push: bad subjects fail, red/green-order findings are warnings).
 
+## Branches
+- Work on a local branch `bead/<id>` and land it by rebasing and pushing to `main`.
+- **Close merged branches on the remote.** If you pushed any branch to `origin`, delete it as soon as its commits are on `main` (`git push origin --delete <branch>`), and confirm with `git ls-remote --heads origin` that only `main` and unmerged branches remain. Never delete a branch whose commits aren't on `main`.
+- The orchestrator checks for merged remote branches on every tick and deletes any that are left.
+
 ## Beads (issue tracking)
 Beads (`bd`) is the source of truth for work. `.beads/issues.jsonl` is committed; the Dolt DB is not.
 **Only the orchestrator writes `.beads/issues.jsonl`.** Workers never commit changes to it; concurrent edits to that file lost beads in rebases.
