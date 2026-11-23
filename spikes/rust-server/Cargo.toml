@@ -1,0 +1,13 @@
+[package]
+name = "spike-rust-server"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+tokio = { version = "1", features = ["full"] }
+
+[dev-dependencies]
