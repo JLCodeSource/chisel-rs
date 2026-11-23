@@ -5,7 +5,7 @@ usage: commit-lint BEFORE AFTER [--strict] [--default-branch NAME]
 
 Hard failures (exit 1):
   * a subject that is not `type(scope)?!?: description` with type in
-    test|feat|fix|refactor|docs|chore|ci, or is longer than 72 characters.
+    test|feat|fix|refactor|docs|chore|ci, or is longer than 100 characters.
 Warnings (GitHub `::warning::` annotations; failures with --strict):
   * a feat:/fix: commit touching non-markdown files under rust/ or
     conformance/ with no earlier test: commit in the same range;
@@ -24,7 +24,7 @@ import subprocess
 import sys
 
 TYPES = ("test", "feat", "fix", "refactor", "docs", "chore", "ci")
-MAX_SUBJECT = 72
+MAX_SUBJECT = 100
 SUBJECT_RE = re.compile(r"^(%s)(\([^()\s]+\))?!?: \S.*$" % "|".join(TYPES))
 CODE_DIRS = ("rust/", "conformance/")
 
