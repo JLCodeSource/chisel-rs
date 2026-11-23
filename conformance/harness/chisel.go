@@ -128,3 +128,15 @@ func Post(t testing.TB, url, body string) string {
 	}
 	return string(b)
 }
+
+// AssertTunnel starts an echo server, connects a client to s forwarding a
+// free local port to it, and checks a payload round-trips through the tunnel.
+func AssertTunnel(t testing.TB, s *Server) {
+	t.Helper()
+	echo := StartEcho(t)
+	local := FreePort(t)
+	StartClient(t, s, fmt.Sprintf("127.0.0.1:%d:%s", local, echo))
+	addr := fmt.Sprintf("127.0.0.1:%d", local)
+	WaitPort(t, addr, 5*time.Second)
+	AssertRoundTrip(t, addr)
+}

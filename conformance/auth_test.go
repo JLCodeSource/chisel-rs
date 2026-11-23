@@ -32,7 +32,7 @@ func TestAuth(t *testing.T) {
 	}
 }
 
-// assertRejected fails unless the client reports an authentication failure
+// assertAuthRejected fails unless the client reports an authentication failure
 // and the server logs the failed login, and never reports "Connected".
 func assertAuthRejected(t *testing.T, srv *harness.Server, c *harness.Proc, user string) {
 	t.Helper()
@@ -81,7 +81,6 @@ func TestAuthFromEnvironment(t *testing.T) {
 // conformance:tags mvp
 func TestAuthFile(t *testing.T) {
 	echo := harness.StartEcho(t)
-	local := harness.FreePort(t)
 	af := filepath.Join(t.TempDir(), "users.json")
 	if err := os.WriteFile(af, []byte(`{"alice:s3cret": [""]}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -89,10 +88,7 @@ func TestAuthFile(t *testing.T) {
 	srv := harness.StartServer(t, "--authfile", af)
 	bad := harness.SpawnClient(t, srv.Via("--auth", "alice:nope"), fmt.Sprintf("%d:%s", harness.FreePort(t), echo))
 	assertAuthRejected(t, srv, bad, "alice")
-	harness.StartClient(t, srv.Via("--auth", "alice:s3cret"), fmt.Sprintf("127.0.0.1:%d:%s", local, echo))
-	a := fmt.Sprintf("127.0.0.1:%d", local)
-	harness.WaitPort(t, a, portWait)
-	harness.AssertRoundTrip(t, a)
+	harness.AssertTunnel(t, srv.Via("--auth", "alice:s3cret"))
 }
 
 // The original test notes that an auth string without a colon used to

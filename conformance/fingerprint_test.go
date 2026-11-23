@@ -14,12 +14,7 @@ import (
 
 func connectsWithFingerprint(t *testing.T, srv *harness.Server, fp string) {
 	t.Helper()
-	echo := harness.StartEcho(t)
-	local := harness.FreePort(t)
-	harness.StartClient(t, srv.Via("--fingerprint", fp), fmt.Sprintf("127.0.0.1:%d:%s", local, echo))
-	a := fmt.Sprintf("127.0.0.1:%d", local)
-	harness.WaitPort(t, a, portWait)
-	harness.AssertRoundTrip(t, a)
+	harness.AssertTunnel(t, srv.Via("--fingerprint", fp))
 }
 
 func assertFingerprintRejected(t *testing.T, srv *harness.Server, fp string) {

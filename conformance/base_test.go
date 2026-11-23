@@ -90,14 +90,9 @@ func TestConcurrentConnectionsOneRemote(t *testing.T) {
 
 // conformance:tags mvp
 func TestViaHTTPConnectProxy(t *testing.T) {
-	echo := harness.StartEcho(t)
-	local := harness.FreePort(t)
 	srv := harness.StartServer(t)
 	px := harness.StartConnectProxy(t)
-	harness.StartClient(t, srv.Via("--proxy", "http://"+px.Addr), fmt.Sprintf("127.0.0.1:%d:%s", local, echo))
-	a := fmt.Sprintf("127.0.0.1:%d", local)
-	harness.WaitPort(t, a, portWait)
-	harness.AssertRoundTrip(t, a)
+	harness.AssertTunnel(t, srv.Via("--proxy", "http://"+px.Addr))
 	if px.Count() == 0 {
 		t.Fatal("client did not use the CONNECT proxy")
 	}
@@ -105,14 +100,9 @@ func TestViaHTTPConnectProxy(t *testing.T) {
 
 // conformance:tags mvp
 func TestViaSocks5Proxy(t *testing.T) {
-	echo := harness.StartEcho(t)
-	local := harness.FreePort(t)
 	srv := harness.StartServer(t)
 	px := harness.StartSocks5Proxy(t)
-	harness.StartClient(t, srv.Via("--proxy", "socks5://"+px.Addr), fmt.Sprintf("127.0.0.1:%d:%s", local, echo))
-	a := fmt.Sprintf("127.0.0.1:%d", local)
-	harness.WaitPort(t, a, portWait)
-	harness.AssertRoundTrip(t, a)
+	harness.AssertTunnel(t, srv.Via("--proxy", "socks5://"+px.Addr))
 	if px.Count() == 0 {
 		t.Fatal("client did not use the SOCKS5 proxy")
 	}

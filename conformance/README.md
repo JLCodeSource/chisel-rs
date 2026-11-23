@@ -18,7 +18,10 @@ If unset, the Go chisel is built from the repo root once per test run.
 
 `FreePort`, `Spawn` (log capture, dumped on failure, process-group teardown via
 `t.Cleanup`), `Proc.WaitLog`, `WaitPort`, `StartEcho`, `StartHTTP`,
-`AssertRoundTrip`, `ServerBin`/`ClientBin`, `ParseTags`.
+`AssertRoundTrip`, `AssertTunnel`, `ServerBin`/`ClientBin`, `ParseTags`,
+`StartServerEnv`/`StartClientEnv` (extra env), `SpawnServer`/`SpawnClient` (no
+wait, for processes expected to fail), `Proc.WaitExit`, `Server.Fingerprint`,
+`KeyGen`, `LegacyFingerprint`, `DialSSH` + `SendConfig` (raw websocket+SSH peer).
 
 ## Tags
 
