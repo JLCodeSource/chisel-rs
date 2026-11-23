@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Lint the commits in a push: Conventional Commit subjects and TDD order.
+
+usage: commit-lint BEFORE AFTER [--strict] [--default-branch NAME]
+
+Hard failures (exit 1):
+  * a subject that is not `type(scope)?!?: description` with type in
+    test|feat|fix|refactor|docs|chore|ci, or is longer than 72 characters.
+Warnings (GitHub `::warning::` annotations; failures with --strict):
+  * a feat:/fix: commit touching non-markdown files under rust/ or
+    conformance/ with no earlier test: commit in the same range;
+  * a range containing feat:/fix: work but no refactor: commit.
+
+Range: BEFORE..AFTER as in github.event.before/after. When BEFORE is all
+zeros (new branch) or not present in this clone (force push), commits are
+those reachable from AFTER but not from origin/<default-branch> (or the
+local branch). When BEFORE is not an ancestor of AFTER (rewritten branch),
+the merge base of the two is used. Merge commits are skipped.
+"""
+
+import argparse
+import re
+import subprocess
+import sys
+
+TYPES = ("test", "feat", "fix", "refactor", "docs", "chore", "ci")
+MAX_SUBJECT = 72
+SUBJECT_RE = re.compile(r"^(%s)(\([^()\s]+\))?!?: \S.*$" % "|".join(TYPES))
+CODE_DIRS = ("rust/", "conformance/")
+
+
+def git(*args, check=True):
+    r = subprocess.run(["git", *args], capture_output=True, text=True)
+    if check and r.returncode:
+        sys.exit("git %s failed: %s" % (" ".join(args), r.stderr.strip()))
+    return r
+
+
+def commit_exists(sha):
+    return git("cat-file", "-e", sha + "^{commit}", check=False).returncode == 0
+
+
+def is_ancestor(a, b):
+    return git("merge-base", "--is-ancestor", a, b, check=False).returncode == 0
+
+
+def default_base(after, branch):
+    for ref in ("origin/" + branch, branch):
+        if git("rev-parse", "--verify", "-q", ref + "^{commit}", check=False).returncode == 0:
+            return git("merge-base", ref, after).stdout.strip()
+    return None
+
+
+def resolve_base(before, after, branch):
+    """Return the exclusive lower bound of the range, or None for 'AFTER only'."""
+    if set(before) != {"0"} and commit_exists(before):
+        if is_ancestor(before, after):
+            return before
+        return git("merge-base", before, after).stdout.strip()
+    return default_base(after, branch)
+
+
+def commits(before, after, branch):
+    base = resolve_base(before, after, branch)
+    if base is None:
+        return [(after, *describe(after))]
+    shas = git("rev-list", "--reverse", "--no-merges", "%s..%s" % (base, after)).stdout.split()
+    return [(s, *describe(s)) for s in shas]
+
+
+def describe(sha):
+    subject = git("log", "-1", "--format=%s", sha).stdout.rstrip("\n")
+    files = git("diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha).stdout.split()
+    return subject, files
+
+
+def kind(subject):
+    m = SUBJECT_RE.match(subject)
+    return m.group(1) if m else None
+
+
+def touches_code(files):
+    return any(f.startswith(CODE_DIRS) and not f.endswith(".md") for f in files)
+
+
+def lint(items):
+    errors, warnings = [], []
+    seen_test = False
+    any_work = any_refactor = False
+    for sha, subject, files in items:
+        short = sha[:8]
+        t = kind(subject)
+        if t is None:
+            errors.append("%s: subject %r is not '<%s>(scope)?: description'" % (short, subject, "|".join(TYPES)))
+        elif len(subject) > MAX_SUBJECT:
+            errors.append("%s: subject is %d characters, limit is %d: %r" % (short, len(subject), MAX_SUBJECT, subject))
+        if t == "test":
+            seen_test = True
+        elif t == "refactor":
+            any_refactor = True
+        elif t in ("feat", "fix"):
+            any_work = True
+            if touches_code(files) and not seen_test:
+                warnings.append("%s: %r touches rust/ or conformance/ with no earlier test: commit in this push (red must come first)" % (short, subject))
+    if any_work and not any_refactor:
+        warnings.append("this push has feat:/fix: work but no refactor: commit (refactor is never skipped)")
+    return errors, warnings
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("before")
+    ap.add_argument("after")
+    ap.add_argument("--strict", action="store_true", help="treat warnings as failures")
+    ap.add_argument("--default-branch", default="main")
+    a = ap.parse_args(argv)
+    errors, warnings = lint(commits(a.before, a.after, a.default_branch))
+    for e in errors:
+        print("::error title=commit-lint::" + e)
+    for w in warnings:
+        print("::%s title=commit-lint::%s" % ("error" if a.strict else "warning", w))
+    return 1 if errors or (a.strict and warnings) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
