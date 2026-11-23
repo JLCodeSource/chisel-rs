@@ -7,14 +7,20 @@ package ccrypto
 // from the same file (see fixtures/README.md).
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/elliptic"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -57,10 +63,36 @@ type keyVector struct {
 	Fingerprint    string `json:"fingerprint"`
 }
 
+type cliExpect struct {
+	Stdout             *string `json:"stdout,omitempty"`
+	StdoutPattern      string  `json:"stdout_pattern,omitempty"`
+	File               string  `json:"file,omitempty"`
+	FileContent        string  `json:"file_content,omitempty"`
+	FileMode           string  `json:"file_mode,omitempty"`
+	Fingerprint        string  `json:"fingerprint,omitempty"`
+	FingerprintPattern string  `json:"fingerprint_pattern,omitempty"`
+	ErrorContains      string  `json:"error_contains,omitempty"`
+}
+
+// cliCase drives `chisel server <args>`. "{dir}" in args, env values and
+// file names is replaced with a fresh temp directory holding `files`.
+// mode "keygen" runs to completion; mode "server" runs until the
+// "Fingerprint <fp>" log line (or exit) and is then stopped.
+type cliCase struct {
+	Name   string            `json:"name"`
+	Note   string            `json:"note,omitempty"`
+	Mode   string            `json:"mode"`
+	Args   []string          `json:"args"`
+	Env    map[string]string `json:"env,omitempty"`
+	Files  map[string]string `json:"files,omitempty"`
+	Expect cliExpect         `json:"expect"`
+}
+
 type keysFile struct {
 	Schema  string      `json:"schema"`
 	Note    string      `json:"note"`
 	Vectors []keyVector `json:"vectors"`
+	CLI     []cliCase   `json:"cli"`
 }
 
 func makeVector(t *testing.T, s seedSpec) keyVector {
@@ -120,6 +152,7 @@ func generateKeys(t *testing.T) []byte {
 	for _, s := range seedSpecs {
 		f.Vectors = append(f.Vectors, makeVector(t, s))
 	}
+	f.CLI = cliCases(f.Vectors[0], f.Vectors[6])
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
@@ -146,5 +179,263 @@ func TestFixtureKeysRegenerates(t *testing.T) {
 	}
 	if !bytes.Equal(got, want) {
 		t.Fatalf("fixtures/keys.json is stale; regenerate with UPDATE_FIXTURES=1 go test ./share/ccrypto -run Regenerates")
+	}
+}
+
+const (
+	randomChiselKey   = "^ck-[A-Za-z0-9+/]{162}$"
+	randomFingerprint = "^[A-Za-z0-9+/]{43}=$"
+)
+
+func str(s string) *string { return &s }
+
+// cliCases builds the command-line behaviour cases from two vectors:
+// a is the primary seed, b a second, different one.
+func cliCases(a, b keyVector) []cliCase {
+	seedA, seedB := a.Seed, b.Seed
+	keyfile := []string{"server", "--host", "127.0.0.1", "--port", "0", "--keyfile"}
+	withArgs := func(pre []string, rest ...string) []string {
+		return append(append([]string{}, pre...), rest...)
+	}
+	srv := []string{"server", "--host", "127.0.0.1", "--port", "0"}
+	return []cliCase{
+		{Name: "keygen_stdout_seed", Mode: "keygen",
+			Note:   "--keygen - prints the ck- key to stdout with no trailing newline",
+			Args:   []string{"server", "--keygen", "-", "--key", seedA},
+			Expect: cliExpect{Stdout: str(a.ChiselKey)}},
+		{Name: "keygen_stdout_seed_b", Mode: "keygen",
+			Args:   []string{"server", "--keygen", "-", "--key", seedB},
+			Expect: cliExpect{Stdout: str(b.ChiselKey)}},
+		{Name: "keygen_file_seed", Mode: "keygen",
+			Note:   "the file holds the same bytes, mode 0600",
+			Args:   []string{"server", "--keygen", "{dir}/out.key", "--key", seedA},
+			Expect: cliExpect{Stdout: str(""), File: "out.key", FileContent: a.ChiselKey, FileMode: "0600"}},
+		{Name: "keygen_random_stdout", Mode: "keygen",
+			Note:   "no seed: a fresh random key each run",
+			Args:   []string{"server", "--keygen", "-"},
+			Expect: cliExpect{StdoutPattern: randomChiselKey}},
+		{Name: "keygen_ignores_env_seed", Mode: "keygen",
+			Note:   "CHISEL_KEY is applied after the --keygen branch in main.go, so it does not seed --keygen",
+			Args:   []string{"server", "--keygen", "-"},
+			Env:    map[string]string{"CHISEL_KEY": seedA},
+			Expect: cliExpect{StdoutPattern: randomChiselKey}},
+		{Name: "server_key_flag", Mode: "server",
+			Args:   withArgs(srv, "--key", seedA),
+			Expect: cliExpect{Fingerprint: a.Fingerprint}},
+		{Name: "server_key_env", Mode: "server",
+			Args:   srv,
+			Env:    map[string]string{"CHISEL_KEY": seedA},
+			Expect: cliExpect{Fingerprint: a.Fingerprint}},
+		{Name: "server_key_flag_beats_env", Mode: "server",
+			Args:   withArgs(srv, "--key", seedA),
+			Env:    map[string]string{"CHISEL_KEY": seedB},
+			Expect: cliExpect{Fingerprint: a.Fingerprint}},
+		{Name: "server_no_key_is_random", Mode: "server",
+			Args:   srv,
+			Expect: cliExpect{FingerprintPattern: randomFingerprint}},
+		{Name: "keyfile_pem_file", Mode: "server",
+			Args:   withArgs(keyfile, "{dir}/key.pem"),
+			Files:  map[string]string{"key.pem": a.PEM},
+			Expect: cliExpect{Fingerprint: a.Fingerprint}},
+		{Name: "keyfile_chisel_key_file", Mode: "server",
+			Args:   withArgs(keyfile, "{dir}/key.ck"),
+			Files:  map[string]string{"key.ck": a.ChiselKey},
+			Expect: cliExpect{Fingerprint: a.Fingerprint}},
+		{Name: "keyfile_inline_chisel_key", Mode: "server",
+			Note:   "a value starting with ck- is used as the key itself, not as a path",
+			Args:   withArgs(keyfile, a.ChiselKey),
+			Expect: cliExpect{Fingerprint: a.Fingerprint}},
+		{Name: "keyfile_env_path", Mode: "server",
+			Args:   srv,
+			Env:    map[string]string{"CHISEL_KEY_FILE": "{dir}/key.pem"},
+			Files:  map[string]string{"key.pem": a.PEM},
+			Expect: cliExpect{Fingerprint: a.Fingerprint}},
+		{Name: "keyfile_env_inline_chisel_key", Mode: "server",
+			Args:   srv,
+			Env:    map[string]string{"CHISEL_KEY_FILE": a.ChiselKey},
+			Expect: cliExpect{Fingerprint: a.Fingerprint}},
+		{Name: "keyfile_flag_beats_env", Mode: "server",
+			Args:   withArgs(keyfile, "{dir}/a.pem"),
+			Env:    map[string]string{"CHISEL_KEY_FILE": "{dir}/b.pem"},
+			Files:  map[string]string{"a.pem": a.PEM, "b.pem": b.PEM},
+			Expect: cliExpect{Fingerprint: a.Fingerprint}},
+		{Name: "keyfile_beats_key_flag", Mode: "server",
+			Note:   "--keyfile wins over --key (which is only logged as deprecated)",
+			Args:   withArgs(keyfile, "{dir}/key.pem", "--key", seedB),
+			Files:  map[string]string{"key.pem": a.PEM},
+			Expect: cliExpect{Fingerprint: a.Fingerprint}},
+		{Name: "keyfile_beats_key_env", Mode: "server",
+			Args:   withArgs(keyfile, "{dir}/key.pem"),
+			Env:    map[string]string{"CHISEL_KEY": seedB},
+			Files:  map[string]string{"key.pem": a.PEM},
+			Expect: cliExpect{Fingerprint: a.Fingerprint}},
+		{Name: "keyfile_missing", Mode: "server",
+			Args:   withArgs(keyfile, "{dir}/nope.pem"),
+			Expect: cliExpect{ErrorContains: "Failed to read key file"}},
+		{Name: "keyfile_garbage", Mode: "server",
+			Args:   withArgs(keyfile, "{dir}/key.pem"),
+			Files:  map[string]string{"key.pem": "not a key\n"},
+			Expect: cliExpect{ErrorContains: "Failed to parse key"}},
+		{Name: "keyfile_bad_chisel_key", Mode: "server",
+			Args:   withArgs(keyfile, "ck-!!!"),
+			Expect: cliExpect{ErrorContains: "Invalid chisel key"}},
+		{Name: "keyfile_chisel_key_trailing_newline", Mode: "server",
+			Note:   "the key file is not trimmed, so a trailing newline breaks the base64 decode",
+			Args:   withArgs(keyfile, "{dir}/key.ck"),
+			Files:  map[string]string{"key.ck": a.ChiselKey + "\n"},
+			Expect: cliExpect{ErrorContains: "Invalid chisel key"}},
+	}
+}
+
+var (
+	buildOnce sync.Once
+	builtBin  string
+	buildErr  error
+)
+
+func chiselBin(t *testing.T) string {
+	t.Helper()
+	if p := os.Getenv("CHISEL_SERVER_BIN"); p != "" {
+		return p
+	}
+	buildOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "chisel-bin")
+		if err != nil {
+			buildErr = err
+			return
+		}
+		builtBin = filepath.Join(dir, "chisel")
+		out, err := exec.Command("go", "build", "-o", builtBin, "../..").CombinedOutput()
+		if err != nil {
+			buildErr = fmt.Errorf("go build: %v\n%s", err, out)
+		}
+	})
+	if buildErr != nil {
+		t.Fatal(buildErr)
+	}
+	return builtBin
+}
+
+var fingerprintLine = regexp.MustCompile(`Fingerprint (\S+)`)
+
+// TestFixtureKeysCLI runs every cli case from fixtures/keys.json against the
+// chisel binary (CHISEL_SERVER_BIN, default: built from this repo).
+func TestFixtureKeysCLI(t *testing.T) {
+	var f keysFile
+	b, err := os.ReadFile(keysFixturePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(b, &f); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.CLI) == 0 {
+		t.Fatal("fixtures/keys.json has no cli cases")
+	}
+	bin := chiselBin(t)
+	for _, c := range f.CLI {
+		c := c
+		t.Run(c.Name, func(t *testing.T) { runCLICase(t, bin, c) })
+	}
+}
+
+func runCLICase(t *testing.T, bin string, c cliCase) {
+	dir := t.TempDir()
+	sub := func(s string) string { return strings.ReplaceAll(s, "{dir}", dir) }
+	for name, content := range c.Files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	args := make([]string, len(c.Args))
+	for i, a := range c.Args {
+		args[i] = sub(a)
+	}
+	var env []string
+	for _, e := range os.Environ() {
+		if !strings.HasPrefix(e, "CHISEL_") {
+			env = append(env, e)
+		}
+	}
+	for k, v := range c.Env {
+		env = append(env, k+"="+sub(v))
+	}
+	cmd := exec.Command(bin, args...)
+	cmd.Env = env
+	if c.Mode == "keygen" {
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("%v\n%s", err, stderr.String())
+		}
+		checkKeygen(t, dir, c.Expect, stdout.String())
+		return
+	}
+	out, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	lines := make(chan string, 64)
+	go func() {
+		sc := bufio.NewScanner(out)
+		for sc.Scan() {
+			lines <- sc.Text()
+		}
+		close(lines)
+	}()
+	defer func() { cmd.Process.Kill(); cmd.Wait() }()
+	var log []string
+	timeout := time.After(20 * time.Second)
+	for {
+		select {
+		case l, ok := <-lines:
+			if !ok {
+				if c.Expect.ErrorContains == "" || !strings.Contains(strings.Join(log, "\n"), c.Expect.ErrorContains) {
+					t.Fatalf("server exited; want error %q; log:\n%s", c.Expect.ErrorContains, strings.Join(log, "\n"))
+				}
+				return
+			}
+			log = append(log, l)
+			if m := fingerprintLine.FindStringSubmatch(l); m != nil {
+				switch {
+				case c.Expect.Fingerprint != "" && m[1] != c.Expect.Fingerprint:
+					t.Fatalf("fingerprint %q, want %q", m[1], c.Expect.Fingerprint)
+				case c.Expect.FingerprintPattern != "" && !regexp.MustCompile(c.Expect.FingerprintPattern).MatchString(m[1]):
+					t.Fatalf("fingerprint %q does not match %s", m[1], c.Expect.FingerprintPattern)
+				case c.Expect.Fingerprint == "" && c.Expect.FingerprintPattern == "":
+					t.Fatalf("server started but expected error %q", c.Expect.ErrorContains)
+				}
+				return
+			}
+		case <-timeout:
+			t.Fatalf("timeout; log:\n%s", strings.Join(log, "\n"))
+		}
+	}
+}
+
+func checkKeygen(t *testing.T, dir string, e cliExpect, stdout string) {
+	t.Helper()
+	if e.Stdout != nil && stdout != *e.Stdout {
+		t.Fatalf("stdout %q, want %q", stdout, *e.Stdout)
+	}
+	if e.StdoutPattern != "" && !regexp.MustCompile(e.StdoutPattern).MatchString(stdout) {
+		t.Fatalf("stdout %q does not match %s", stdout, e.StdoutPattern)
+	}
+	if e.File != "" {
+		p := filepath.Join(dir, e.File)
+		got, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != e.FileContent {
+			t.Fatalf("file %q, want %q", got, e.FileContent)
+		}
+		st, _ := os.Stat(p)
+		if m := fmt.Sprintf("%04o", st.Mode().Perm()); m != e.FileMode {
+			t.Fatalf("file mode %s, want %s", m, e.FileMode)
+		}
 	}
 }
