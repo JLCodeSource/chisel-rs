@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use chisel_core::BUILD_VERSION;
 use chisel_core::remote::l4_proto;
 use chisel_core::users::User;
 
@@ -10,7 +11,7 @@ use russh::server::{self, Auth, GlobalRequestReply, Handler, Msg, Session};
 use russh::{Channel, ChannelOpenFailure};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::handshake::{channel_allowed, check_config};
+use crate::handshake::{channel_allowed, check_config, versions_differ};
 use crate::reverse::{bind_reverse, can_listen, pipe};
 use crate::users::Users;
 
@@ -115,6 +116,13 @@ impl Handler for ChiselHandler {
             "config" => {
                 match check_config(data, self.user.as_ref(), self.options.reverse, &can_listen) {
                     Ok(cfg) => {
+                        if versions_differ(&cfg.version, BUILD_VERSION) {
+                            eprintln!(
+                                "server: session: Client version ({}) differs from server version ({})",
+                                cfg.version.strip_prefix('v').unwrap_or(&cfg.version),
+                                BUILD_VERSION.strip_prefix('v').unwrap_or(BUILD_VERSION),
+                            );
+                        }
                         for remote in cfg.remotes.into_iter().filter(|r| r.reverse) {
                             tokio::spawn(bind_reverse(session.handle(), remote));
                         }

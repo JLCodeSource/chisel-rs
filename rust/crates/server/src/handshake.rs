@@ -32,9 +32,11 @@ pub fn check_config(
 
 /// Whether to log "Client version differs" (`server_handler.go:117-127`): a leading `v` is
 /// ignored, and unset or `0.0.0*` dev builds on either side never count.
-#[allow(dead_code)] // wired into the session in the green commit
-pub fn versions_differ(_client: &str, _server: &str) -> bool {
-    todo!("compare versions")
+pub fn versions_differ(client: &str, server: &str) -> bool {
+    let client = client.strip_prefix('v').unwrap_or(client);
+    let server = server.strip_prefix('v').unwrap_or(server);
+    let dev = |v: &str| v.is_empty() || v.starts_with("0.0.0");
+    client != server && !dev(client) && !dev(server)
 }
 
 /// The per-channel ACL (`tunnel_out_ssh.go:50-58`): the destination without its `/tcp` or
