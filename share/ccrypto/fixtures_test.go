@@ -193,11 +193,11 @@ func str(s string) *string { return &s }
 // a is the primary seed, b a second, different one.
 func cliCases(a, b keyVector) []cliCase {
 	seedA, seedB := a.Seed, b.Seed
-	keyfile := []string{"server", "--host", "127.0.0.1", "--port", "0", "--keyfile"}
+	srv := []string{"server", "--host", "127.0.0.1", "--port", "0"}
 	withArgs := func(pre []string, rest ...string) []string {
 		return append(append([]string{}, pre...), rest...)
 	}
-	srv := []string{"server", "--host", "127.0.0.1", "--port", "0"}
+	keyfile := withArgs(srv, "--keyfile")
 	return []cliCase{
 		{Name: "keygen_stdout_seed", Mode: "keygen",
 			Note:   "--keygen - prints the ck- key to stdout with no trailing newline",
@@ -318,28 +318,52 @@ func chiselBin(t *testing.T) string {
 
 var fingerprintLine = regexp.MustCompile(`Fingerprint (\S+)`)
 
-// TestFixtureKeysCLI runs every cli case from fixtures/keys.json against the
-// chisel binary (CHISEL_SERVER_BIN, default: built from this repo).
-func TestFixtureKeysCLI(t *testing.T) {
-	var f keysFile
+func loadKeysFixture(t *testing.T) keysFile {
+	t.Helper()
 	b, err := os.ReadFile(keysFixturePath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := json.Unmarshal(b, &f); err != nil {
-		t.Fatal(err)
+	var f keysFile
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&f); err != nil {
+		t.Fatalf("keys.json: %s", err)
 	}
+	if f.Schema != keysSchema {
+		t.Fatalf("schema %q", f.Schema)
+	}
+	return f
+}
+
+// TestFixtureKeysCLI runs every cli case from fixtures/keys.json against the
+// chisel binary (CHISEL_SERVER_BIN, default: built from this repo).
+func TestFixtureKeysCLI(t *testing.T) {
+	f := loadKeysFixture(t)
 	if len(f.CLI) == 0 {
 		t.Fatal("fixtures/keys.json has no cli cases")
 	}
 	bin := chiselBin(t)
 	for _, c := range f.CLI {
 		c := c
-		t.Run(c.Name, func(t *testing.T) { runCLICase(t, bin, c) })
+		t.Run(c.Name, func(t *testing.T) {
+			cmd, dir := prepareCLI(t, bin, c)
+			switch c.Mode {
+			case "keygen":
+				runKeygen(t, cmd, dir, c.Expect)
+			case "server":
+				runServer(t, cmd, c.Expect)
+			default:
+				t.Fatalf("unknown mode %q", c.Mode)
+			}
+		})
 	}
 }
 
-func runCLICase(t *testing.T, bin string, c cliCase) {
+// prepareCLI writes the case's files into a temp dir, expands "{dir}" and
+// builds the command with a clean CHISEL_* environment.
+func prepareCLI(t *testing.T, bin string, c cliCase) (*exec.Cmd, string) {
+	t.Helper()
 	dir := t.TempDir()
 	sub := func(s string) string { return strings.ReplaceAll(s, "{dir}", dir) }
 	for name, content := range c.Files {
@@ -362,15 +386,46 @@ func runCLICase(t *testing.T, bin string, c cliCase) {
 	}
 	cmd := exec.Command(bin, args...)
 	cmd.Env = env
-	if c.Mode == "keygen" {
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout, cmd.Stderr = &stdout, &stderr
-		if err := cmd.Run(); err != nil {
-			t.Fatalf("%v\n%s", err, stderr.String())
-		}
-		checkKeygen(t, dir, c.Expect, stdout.String())
+	return cmd, dir
+}
+
+func runKeygen(t *testing.T, cmd *exec.Cmd, dir string, e cliExpect) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("%v\n%s", err, stderr.String())
+	}
+	if e.Stdout != nil && stdout.String() != *e.Stdout {
+		t.Fatalf("stdout %q, want %q", stdout.String(), *e.Stdout)
+	}
+	if e.StdoutPattern != "" && !regexp.MustCompile(e.StdoutPattern).MatchString(stdout.String()) {
+		t.Fatalf("stdout %q does not match %s", stdout.String(), e.StdoutPattern)
+	}
+	if e.File == "" {
 		return
 	}
+	p := filepath.Join(dir, e.File)
+	got, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != e.FileContent {
+		t.Fatalf("file %q, want %q", got, e.FileContent)
+	}
+	st, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := fmt.Sprintf("%04o", st.Mode().Perm()); m != e.FileMode {
+		t.Fatalf("file mode %s, want %s", m, e.FileMode)
+	}
+}
+
+// runServer starts the server and waits for its "Fingerprint <fp>" log line
+// (or for it to exit with the expected error), then stops it.
+func runServer(t *testing.T, cmd *exec.Cmd, e cliExpect) {
+	t.Helper()
 	out, err := cmd.StderrPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -378,6 +433,7 @@ func runCLICase(t *testing.T, bin string, c cliCase) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	defer func() { cmd.Process.Kill(); cmd.Wait() }()
 	lines := make(chan string, 64)
 	go func() {
 		sc := bufio.NewScanner(out)
@@ -386,56 +442,41 @@ func runCLICase(t *testing.T, bin string, c cliCase) {
 		}
 		close(lines)
 	}()
-	defer func() { cmd.Process.Kill(); cmd.Wait() }()
 	var log []string
+	dump := func() string { return strings.Join(log, "\n") }
 	timeout := time.After(20 * time.Second)
 	for {
 		select {
 		case l, ok := <-lines:
 			if !ok {
-				if c.Expect.ErrorContains == "" || !strings.Contains(strings.Join(log, "\n"), c.Expect.ErrorContains) {
-					t.Fatalf("server exited; want error %q; log:\n%s", c.Expect.ErrorContains, strings.Join(log, "\n"))
+				if e.ErrorContains == "" || !strings.Contains(dump(), e.ErrorContains) {
+					t.Fatalf("server exited; want error %q; log:\n%s", e.ErrorContains, dump())
 				}
 				return
 			}
 			log = append(log, l)
 			if m := fingerprintLine.FindStringSubmatch(l); m != nil {
-				switch {
-				case c.Expect.Fingerprint != "" && m[1] != c.Expect.Fingerprint:
-					t.Fatalf("fingerprint %q, want %q", m[1], c.Expect.Fingerprint)
-				case c.Expect.FingerprintPattern != "" && !regexp.MustCompile(c.Expect.FingerprintPattern).MatchString(m[1]):
-					t.Fatalf("fingerprint %q does not match %s", m[1], c.Expect.FingerprintPattern)
-				case c.Expect.Fingerprint == "" && c.Expect.FingerprintPattern == "":
-					t.Fatalf("server started but expected error %q", c.Expect.ErrorContains)
-				}
+				checkFingerprint(t, m[1], e)
 				return
 			}
 		case <-timeout:
-			t.Fatalf("timeout; log:\n%s", strings.Join(log, "\n"))
+			t.Fatalf("timeout; log:\n%s", dump())
 		}
 	}
 }
 
-func checkKeygen(t *testing.T, dir string, e cliExpect, stdout string) {
+func checkFingerprint(t *testing.T, got string, e cliExpect) {
 	t.Helper()
-	if e.Stdout != nil && stdout != *e.Stdout {
-		t.Fatalf("stdout %q, want %q", stdout, *e.Stdout)
-	}
-	if e.StdoutPattern != "" && !regexp.MustCompile(e.StdoutPattern).MatchString(stdout) {
-		t.Fatalf("stdout %q does not match %s", stdout, e.StdoutPattern)
-	}
-	if e.File != "" {
-		p := filepath.Join(dir, e.File)
-		got, err := os.ReadFile(p)
-		if err != nil {
-			t.Fatal(err)
+	switch {
+	case e.Fingerprint != "":
+		if got != e.Fingerprint {
+			t.Fatalf("fingerprint %q, want %q", got, e.Fingerprint)
 		}
-		if string(got) != e.FileContent {
-			t.Fatalf("file %q, want %q", got, e.FileContent)
+	case e.FingerprintPattern != "":
+		if !regexp.MustCompile(e.FingerprintPattern).MatchString(got) {
+			t.Fatalf("fingerprint %q does not match %s", got, e.FingerprintPattern)
 		}
-		st, _ := os.Stat(p)
-		if m := fmt.Sprintf("%04o", st.Mode().Perm()); m != e.FileMode {
-			t.Fatalf("file mode %s, want %s", m, e.FileMode)
-		}
+	default:
+		t.Fatalf("server started but expected error %q", e.ErrorContains)
 	}
 }
