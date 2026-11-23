@@ -1,10 +1,65 @@
 //! The `config` global request payload (docs/protocol.md §4.1).
 
 use chisel_core::remote::Remote;
+use serde::Serialize;
 
 /// JSON for `settings.EncodeConfig`: compact, keys in Go struct order.
-pub fn encode_config(_version: &str, _remotes: &[Remote]) -> String {
-    unimplemented!("encode_config")
+pub fn encode_config(version: &str, remotes: &[Remote]) -> String {
+    let wire = WireConfig {
+        version,
+        remotes: (!remotes.is_empty()).then(|| remotes.iter().map(WireRemote::from).collect()),
+    };
+    serde_json::to_string(&wire).expect("config serialises")
+}
+
+#[derive(Serialize)]
+struct WireConfig<'a> {
+    #[serde(rename = "Version")]
+    version: &'a str,
+    #[serde(rename = "Remotes")]
+    remotes: Option<Vec<WireRemote<'a>>>,
+}
+
+/// Go's `settings.Remote` has no json tags, so field names are the Go names.
+#[derive(Serialize)]
+struct WireRemote<'a> {
+    #[serde(rename = "LocalHost")]
+    local_host: &'a str,
+    #[serde(rename = "LocalPort")]
+    local_port: &'a str,
+    #[serde(rename = "LocalProto")]
+    local_proto: &'a str,
+    #[serde(rename = "RemoteHost")]
+    remote_host: &'a str,
+    #[serde(rename = "RemotePort")]
+    remote_port: &'a str,
+    #[serde(rename = "RemoteProto")]
+    remote_proto: &'a str,
+    #[serde(rename = "Socks")]
+    socks: bool,
+    #[serde(rename = "UDPSocks")]
+    udpsocks: bool,
+    #[serde(rename = "Reverse")]
+    reverse: bool,
+    #[serde(rename = "Stdio")]
+    stdio: bool,
+}
+
+impl<'a> From<&'a Remote> for WireRemote<'a> {
+    fn from(r: &'a Remote) -> Self {
+        Self {
+            local_host: &r.local_host,
+            local_port: &r.local_port,
+            local_proto: &r.local_proto,
+            remote_host: &r.remote_host,
+            remote_port: &r.remote_port,
+            remote_proto: &r.remote_proto,
+            socks: r.socks,
+            udpsocks: r.udpsocks,
+            reverse: r.reverse,
+            stdio: r.stdio,
+        }
+    }
 }
 
 #[cfg(test)]

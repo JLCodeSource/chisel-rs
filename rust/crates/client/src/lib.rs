@@ -1,8 +1,11 @@
 //! chisel client mode. Flag names match `chisel client --help` of the Go original.
 
+use chisel_core::remote::decode_remote;
 use clap::Args;
+use server_url::parse_server_url;
 
 pub mod config;
+mod connect;
 pub mod server_url;
 
 /// Run chisel in client mode.
@@ -65,7 +68,26 @@ pub struct ClientArgs {
     pub pid: bool,
 }
 
-/// Run the client. Not implemented yet: the CLI shell only parses flags.
-pub fn run(_args: ClientArgs) -> Result<(), String> {
-    Err("chisel client: not implemented yet".into())
+/// Run the client until the connection ends. Retry, signals and proxies come later.
+pub fn run(args: ClientArgs) -> Result<(), String> {
+    let remotes = args
+        .remotes
+        .iter()
+        .map(|r| decode_remote(r).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    if let Some(r) = remotes
+        .iter()
+        .find(|r| r.reverse || r.stdio || r.socks || r.udpsocks || r.remote_proto != "tcp")
+    {
+        return Err(format!("chisel client: not implemented yet: remote {r}"));
+    }
+    let server = parse_server_url(&args.server)?;
+    if server.tls {
+        return Err("chisel client: not implemented yet: wss://".into());
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?
+        .block_on(connect::run(server, remotes))
 }

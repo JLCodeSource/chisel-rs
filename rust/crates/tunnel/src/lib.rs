@@ -1,1 +1,9 @@
+//! Shared WebSocket plumbing for the chisel client and server.
+//!
+//! chisel runs SSH over a WebSocket: every write becomes one binary message and reads
+//! are a plain byte stream (docs/protocol.md §2.5). [`WsStream`] is that adapter and
+//! [`ws_connect`] is the client side of the upgrade.
 
+mod ws;
+
+pub use ws::{PROTOCOL_VERSION, WsStream, ws_connect};

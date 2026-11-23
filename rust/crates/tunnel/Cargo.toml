@@ -7,3 +7,6 @@ publish.workspace = true
 
 [dependencies]
 russh.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true

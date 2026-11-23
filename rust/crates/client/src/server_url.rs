@@ -21,8 +21,40 @@ impl ServerUrl {
 }
 
 /// Mirrors Go's `NewClient` URL handling: default `http://`, `http`->`ws`, default port.
-pub fn parse_server_url(_server: &str) -> Result<ServerUrl, String> {
-    unimplemented!("parse_server_url")
+pub fn parse_server_url(server: &str) -> Result<ServerUrl, String> {
+    let full = if server.starts_with("http") {
+        server.to_string()
+    } else {
+        format!("http://{server}")
+    };
+    let (scheme, rest) = full
+        .split_once("://")
+        .ok_or_else(|| format!("invalid server URL: {server}"))?;
+    let tls = scheme.replacen("http", "ws", 1) == "wss";
+    let split = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(split);
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if host.is_empty() {
+        return Err(format!("invalid server URL: {server}"));
+    }
+    let has_port = host
+        .rsplit_once(':')
+        .is_some_and(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    let host_port = match (has_port, tls) {
+        (true, _) => host.to_string(),
+        (false, true) => format!("{host}:443"),
+        (false, false) => format!("{host}:80"),
+    };
+    let path = if tail.starts_with('/') {
+        tail.to_string()
+    } else {
+        format!("/{tail}")
+    };
+    Ok(ServerUrl {
+        tls,
+        host_port,
+        path,
+    })
 }
 
 #[cfg(test)]

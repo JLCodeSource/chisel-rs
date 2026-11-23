@@ -1,0 +1,95 @@
+//! One client session: WebSocket, SSH, `config` handshake, then local listeners.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use chisel_core::BUILD_VERSION;
+use chisel_core::remote::Remote;
+use chisel_tunnel::ws_connect;
+use russh::GlobalRequestReply;
+use russh::client::{self, Handle};
+use tokio::net::TcpListener;
+
+use crate::config::encode_config;
+use crate::server_url::ServerUrl;
+
+/// Logs like Go's `cio.Logger`: `<date> client: <msg>` on stderr.
+fn info(msg: &str) {
+    eprintln!("client: {msg}");
+}
+
+struct Handler;
+
+impl client::Handler for Handler {
+    type Error = russh::Error;
+
+    // Fingerprint verification lands with the auth/fingerprint bead (crs-b9u.7).
+    async fn check_server_key(
+        &mut self,
+        _key: &russh::keys::PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+}
+
+pub async fn run(server: ServerUrl, remotes: Vec<Remote>) -> Result<(), String> {
+    info(&format!("Connecting to {}", server.to_url()));
+    let ws = ws_connect(&server.host_port, &server.path, &[])
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut session = client::connect_stream(Arc::new(client::Config::default()), ws, Handler)
+        .await
+        .map_err(|e| e.to_string())?;
+    let auth = session
+        .authenticate_password("", "")
+        .await
+        .map_err(|e| e.to_string())?;
+    if !auth.success() {
+        info("Authentication failed");
+        return Err("unable to authenticate".into());
+    }
+
+    let t0 = Instant::now();
+    let cfg = encode_config(BUILD_VERSION, &remotes);
+    match session
+        .global_request("config", cfg.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        GlobalRequestReply::Success(_) => {}
+        GlobalRequestReply::Failure(msg) => return Err(String::from_utf8_lossy(&msg).into_owned()),
+    }
+    info(&format!("Connected (Latency {:?})", t0.elapsed()));
+
+    let session = Arc::new(session);
+    for remote in remotes.into_iter().filter(|r| !r.reverse) {
+        let listener = TcpListener::bind(remote.local())
+            .await
+            .map_err(|e| e.to_string())?;
+        info(&format!("tun: proxy#{remote}: Listening"));
+        tokio::spawn(serve_remote(session.clone(), listener, remote.remote()));
+    }
+    // Block until the SSH connection ends.
+    std::future::pending::<()>().await;
+    Ok(())
+}
+
+/// Accepts local connections and tunnels each through a `chisel` channel.
+async fn serve_remote(session: Arc<Handle<Handler>>, listener: TcpListener, dest: String) {
+    loop {
+        let Ok((mut conn, _)) = listener.accept().await else {
+            continue;
+        };
+        let session = session.clone();
+        let dest = dest.clone();
+        tokio::spawn(async move {
+            match session.channel_open_custom("chisel", dest.as_bytes()).await {
+                Ok(chan) => {
+                    let mut chan = chan.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut conn, &mut chan).await;
+                }
+                Err(e) => info(&format!("Stream error: {e}")),
+            }
+        });
+    }
+}
