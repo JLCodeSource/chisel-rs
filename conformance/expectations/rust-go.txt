@@ -16,3 +16,8 @@ TestFingerprintLegacyMD5Matching
 TestFingerprintMatching
 TestFingerprintMatchingKeyFile
 TestMultipleRemotes
+TestAuth
+TestAuthFile
+TestAuthFromEnvironment
+TestAuthUnknownUserRejected
+TestAuthWrongPasswordRejected

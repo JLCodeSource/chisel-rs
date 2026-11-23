@@ -15,3 +15,9 @@ TestFingerprintMatching
 TestFingerprintMatchingKeyFile
 TestMultipleRemotes
 TestSmokeLocalTCPForward
+TestAuthFile
+TestAuthMissingCredentialsRejected
+TestAuthUnknownUserRejected
+TestAuthWrongPasswordRejected
+TestServerInvalidAuthStringIsFatal
+TestServerMissingAuthFileIsFatal
