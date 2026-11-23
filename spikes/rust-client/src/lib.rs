@@ -193,8 +193,8 @@ fn chisel_config(remote: &str, reverse: Option<u16>) -> anyhow::Result<String> {
         "Version": "0.0.0-rust-spike",
         "Remotes": [{
             "LocalHost": "127.0.0.1", "LocalPort": reverse.map_or("0".to_string(), |p| p.to_string()),
-            "LocalProto": "",
-            "RemoteHost": host, "RemotePort": port, "RemoteProto": "",
+            "LocalProto": "tcp",
+            "RemoteHost": host, "RemotePort": port, "RemoteProto": "tcp",
             "Socks": false, "UDPSocks": false, "Reverse": reverse.is_some(), "Stdio": false
         }]
     })

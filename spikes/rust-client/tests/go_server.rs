@@ -109,8 +109,8 @@ async fn start_go_server(extra: &[&str]) -> (Kill, u16) {
 }
 
 /// The Go server refuses a reverse remote with an error message in the *failure*
-/// reply payload (server_handler.go:105, `r.Reply(false, msg)`); the Rust client
-/// must surface that text.
+/// reply payload (server_handler.go:105, `r.Reply(false, msg)`; `s.Errorf` prefixes
+/// it with "server: "); the Rust client must surface that text.
 #[tokio::test]
 async fn rust_client_reads_config_error_text_from_go_server() {
     let (_srv, port) = start_go_server(&[]).await;
@@ -125,7 +125,7 @@ async fn rust_client_reads_config_error_text_from_go_server() {
     .expect("config request");
     assert_eq!(
         verdict,
-        Err("Reverse port forwarding not enabled on server".to_string())
+        Err("server: Reverse port forwarding not enabled on server".to_string())
     );
 }
 
