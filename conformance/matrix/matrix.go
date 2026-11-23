@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // Combo is one client/server pairing. Impl values are "go" or "rust".
@@ -52,7 +53,7 @@ func Run(cfg Config) ([]Result, error) {
 	}
 	var results []Result
 	for _, c := range Combos() {
-		env := append(os.Environ(),
+		env := append(cleanEnv(os.Environ()),
 			"CHISEL_CLIENT_BIN="+cfg.binFor(c.Client),
 			"CHISEL_SERVER_BIN="+cfg.binFor(c.Server),
 		)
@@ -68,6 +69,19 @@ func Run(cfg Config) ([]Result, error) {
 		results = append(results, Result{Combo: c, File: file, Passed: passed})
 	}
 	return results, nil
+}
+
+// cleanEnv drops any ambient CHISEL_CLIENT_BIN/CHISEL_SERVER_BIN so only the
+// matrix's own values reach the child.
+func cleanEnv(env []string) []string {
+	var out []string
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "CHISEL_CLIENT_BIN=") || strings.HasPrefix(kv, "CHISEL_SERVER_BIN=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
 }
 
 // binFor resolves an implementation to a binary path. A missing Rust binary
