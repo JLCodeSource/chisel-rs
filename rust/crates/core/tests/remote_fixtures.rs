@@ -32,13 +32,13 @@ fn remote_cases() -> Vec<Value> {
     cases
 }
 
-fn s<'a>(v: &'a Value, key: &str) -> &'a str {
+fn str_field<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key]
         .as_str()
         .unwrap_or_else(|| panic!("missing string {key} in {v}"))
 }
 
-fn b(v: &Value, key: &str) -> bool {
+fn bool_field(v: &Value, key: &str) -> bool {
     v[key]
         .as_bool()
         .unwrap_or_else(|| panic!("missing bool {key} in {v}"))
@@ -47,15 +47,15 @@ fn b(v: &Value, key: &str) -> bool {
 /// Coarse feature groups, so the parser can grow one group at a time.
 fn group(case: &Value) -> &'static str {
     let Some(p) = case.get("parsed") else {
-        return if s(case, "error") == "Invalid host" {
+        return if str_field(case, "error") == "Invalid host" {
             "error-host"
         } else {
             "error"
         };
     };
-    if b(p, "socks") || b(p, "stdio") {
+    if bool_field(p, "socks") || bool_field(p, "stdio") {
         "socks-stdio"
-    } else if b(p, "reverse") || s(p, "remote_proto") == "udp" {
+    } else if bool_field(p, "reverse") || str_field(p, "remote_proto") == "udp" {
         "reverse-udp"
     } else {
         "forward-tcp"
@@ -63,8 +63,8 @@ fn group(case: &Value) -> &'static str {
 }
 
 fn check_case(case: &Value) {
-    let name = s(case, "name");
-    let input = s(case, "input");
+    let name = str_field(case, "name");
+    let input = str_field(case, "input");
     let got = decode_remote(input);
     if let Some(want) = case.get("error") {
         let err = got.expect_err(&format!("{name}: {input:?} should fail"));
@@ -78,22 +78,38 @@ fn check_case(case: &Value) {
     let r = got.unwrap_or_else(|e| panic!("{name}: {input:?} should parse, got error {e}"));
     let p = &case["parsed"];
     let at = format!("{name}: {input:?}");
-    assert_eq!(r.local_host, s(p, "local_host"), "{at} local_host");
-    assert_eq!(r.local_port, s(p, "local_port"), "{at} local_port");
-    assert_eq!(r.local_proto, s(p, "local_proto"), "{at} local_proto");
-    assert_eq!(r.remote_host, s(p, "remote_host"), "{at} remote_host");
-    assert_eq!(r.remote_port, s(p, "remote_port"), "{at} remote_port");
-    assert_eq!(r.remote_proto, s(p, "remote_proto"), "{at} remote_proto");
-    assert_eq!(r.socks, b(p, "socks"), "{at} socks");
-    assert_eq!(r.udpsocks, b(p, "udpsocks"), "{at} udpsocks");
-    assert_eq!(r.reverse, b(p, "reverse"), "{at} reverse");
-    assert_eq!(r.stdio, b(p, "stdio"), "{at} stdio");
+    assert_eq!(r.local_host, str_field(p, "local_host"), "{at} local_host");
+    assert_eq!(r.local_port, str_field(p, "local_port"), "{at} local_port");
+    assert_eq!(
+        r.local_proto,
+        str_field(p, "local_proto"),
+        "{at} local_proto"
+    );
+    assert_eq!(
+        r.remote_host,
+        str_field(p, "remote_host"),
+        "{at} remote_host"
+    );
+    assert_eq!(
+        r.remote_port,
+        str_field(p, "remote_port"),
+        "{at} remote_port"
+    );
+    assert_eq!(
+        r.remote_proto,
+        str_field(p, "remote_proto"),
+        "{at} remote_proto"
+    );
+    assert_eq!(r.socks, bool_field(p, "socks"), "{at} socks");
+    assert_eq!(r.udpsocks, bool_field(p, "udpsocks"), "{at} udpsocks");
+    assert_eq!(r.reverse, bool_field(p, "reverse"), "{at} reverse");
+    assert_eq!(r.stdio, bool_field(p, "stdio"), "{at} stdio");
     let d = &case["derived"];
-    assert_eq!(r.encode(), s(d, "encode"), "{at} encode");
-    assert_eq!(r.to_string(), s(d, "string"), "{at} string");
-    assert_eq!(r.local(), s(d, "local"), "{at} local");
-    assert_eq!(r.remote(), s(d, "remote"), "{at} remote");
-    assert_eq!(r.user_addr(), s(d, "user_addr"), "{at} user_addr");
+    assert_eq!(r.encode(), str_field(d, "encode"), "{at} encode");
+    assert_eq!(r.to_string(), str_field(d, "string"), "{at} string");
+    assert_eq!(r.local(), str_field(d, "local"), "{at} local");
+    assert_eq!(r.remote(), str_field(d, "remote"), "{at} remote");
+    assert_eq!(r.user_addr(), str_field(d, "user_addr"), "{at} user_addr");
 }
 
 fn check_group(want: &str) {
@@ -155,8 +171,8 @@ fn every_fixture_case_is_in_a_group() {
 #[test]
 fn encode_round_trips() {
     for case in remote_cases().iter().filter(|c| c.get("parsed").is_some()) {
-        let name = s(case, "name");
-        let first = decode_remote(s(case, "input")).unwrap();
+        let name = str_field(case, "name");
+        let first = decode_remote(str_field(case, "input")).unwrap();
         let again = decode_remote(&first.encode())
             .unwrap_or_else(|e| panic!("{name}: encoded {:?} fails to parse: {e}", first.encode()));
         assert_eq!(again, first, "{name}");
