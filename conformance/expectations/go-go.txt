@@ -1,8 +1,9 @@
 TestBase
-TestReverse
+TestConcurrentConnectionsOneRemote
 TestMultipleRemotes
 TestMultipleRemotesMixedDirections
-TestConcurrentConnectionsOneRemote
+TestReverse
+TestSmokeLocalTCPForward
+TestStdioRemote
 TestViaHTTPConnectProxy
 TestViaSocks5Proxy
-TestStdioRemote
