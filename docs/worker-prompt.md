@@ -10,7 +10,7 @@ Steps:
 5. Finish:
    - Run all checks listed in CLAUDE.md.
    - `git fetch origin main && git rebase origin/main` (see CLAUDE.md for JSONL conflicts).
-   - `bd close {BEAD_ID} --reason "<summary + commit SHAs>"`, `bd export -o .beads/issues.jsonl`, commit `chore(beads): close {BEAD_ID}`.
+   - `bd close {BEAD_ID} --force --reason "<summary + commit SHAs>"` (`--force` is needed because the orchestrator holds the assignment), `bd export -o .beads/issues.jsonl`, commit `chore(beads): close {BEAD_ID}`.
    - `git push origin HEAD:main`. If rejected, fetch, rebase and retry, up to 5 times.
 6. If you're genuinely blocked: `bd update {BEAD_ID} --notes "BLOCKED: <why>"`, export, commit, push to main, and stop.
 7. Final reply: bead id, outcome (closed/blocked), the list of commits, tests added, beads filed.
