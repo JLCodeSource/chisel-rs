@@ -1,5 +1,6 @@
 //! Shared types for chisel-rs: version, (later) settings, remote parsing, crypto.
 
+mod go_regex;
 pub mod users;
 
 /// Build version. Go's `share.BuildVersion` defaults to `0.0.0-src` and is overridden

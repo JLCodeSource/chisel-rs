@@ -90,6 +90,15 @@ contain a single offending entry so the message does not depend on order.
 Regexes in fixtures stay within the syntax shared by Go RE2 and the Rust
 `regex` crate.
 
+Go RE2 vs Rust `regex` differences found while porting (the Rust side handles
+them in `rust/crates/core/src/go_regex.rs`, covered by unit tests rather than
+fixtures): `\d \w \s \b` (and negations) are ASCII-only in Go but Unicode in
+Rust (`\s` also excludes `\v` in Go); `\Q..\E` is unsupported in Rust; Go
+rejects repeat counts above 1000. Known gap: Go's `[[:alpha:]]`-style POSIX
+classes are already ASCII in both. Authfile JSON quirks mirrored from Go's
+`encoding/json`: a `null` array element is `""` (allow all), a top-level `null`
+is an empty user set, duplicate keys keep the last value.
+
 ## keys.json (`chisel-rs/keys/v1`)
 
 Source of truth: `share/ccrypto` (`determ_rand.go`, `generate_key_go119.go`,
