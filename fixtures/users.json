@@ -1,0 +1,545 @@
+{
+  "authfiles": [
+    {
+      "access": [
+        {
+          "addr": "google.com:80",
+          "allowed": true,
+          "user": "foo"
+        },
+        {
+          "addr": "R:0.0.0.0:2222",
+          "allowed": true,
+          "user": "foo"
+        },
+        {
+          "addr": "socks",
+          "allowed": true,
+          "user": "foo"
+        },
+        {
+          "addr": "",
+          "allowed": true,
+          "user": "foo"
+        }
+      ],
+      "file": "{\"foo:bar\": [\"*\"]}",
+      "name": "single-user-allow-all-star",
+      "users": [
+        {
+          "name": "foo",
+          "pass": "bar",
+          "addrs": [
+            ""
+          ]
+        }
+      ]
+    },
+    {
+      "access": [
+        {
+          "addr": "anything:1",
+          "allowed": true,
+          "user": "foo"
+        }
+      ],
+      "file": "{\"foo:bar\": [\"\"]}",
+      "name": "single-user-allow-all-empty-string",
+      "users": [
+        {
+          "name": "foo",
+          "pass": "bar",
+          "addrs": [
+            ""
+          ]
+        }
+      ]
+    },
+    {
+      "access": [
+        {
+          "addr": "google.com:80",
+          "allowed": false,
+          "user": "foo"
+        }
+      ],
+      "file": "{\"foo:bar\": []}",
+      "name": "user-no-remotes",
+      "users": [
+        {
+          "name": "foo",
+          "pass": "bar",
+          "addrs": []
+        }
+      ]
+    },
+    {
+      "access": [
+        {
+          "addr": "google.com:80",
+          "allowed": false,
+          "user": "foo"
+        }
+      ],
+      "file": "{\"foo:bar\": null}",
+      "name": "user-null-remotes",
+      "users": [
+        {
+          "name": "foo",
+          "pass": "bar",
+          "addrs": []
+        }
+      ]
+    },
+    {
+      "file": "{}",
+      "name": "empty-object",
+      "users": []
+    },
+    {
+      "access": [
+        {
+          "addr": "google.com:80",
+          "allowed": true,
+          "user": "admin"
+        },
+        {
+          "addr": "google.com:8080",
+          "allowed": false,
+          "user": "admin"
+        },
+        {
+          "addr": "xgoogle.com:80",
+          "allowed": false,
+          "user": "admin"
+        },
+        {
+          "addr": "socks",
+          "allowed": true,
+          "user": "admin"
+        },
+        {
+          "addr": "R:0.0.0.0:3000",
+          "allowed": false,
+          "user": "admin"
+        }
+      ],
+      "file": "{\"admin:s3cret\": [\"^google\\\\.com:80$\", \"^socks$\"]}",
+      "name": "anchored-patterns",
+      "users": [
+        {
+          "name": "admin",
+          "pass": "s3cret",
+          "addrs": [
+            "^google\\.com:80$",
+            "^socks$"
+          ]
+        }
+      ]
+    },
+    {
+      "access": [
+        {
+          "addr": "google.com:80",
+          "allowed": true,
+          "user": "u"
+        },
+        {
+          "addr": "www.google.com:80",
+          "allowed": true,
+          "user": "u"
+        },
+        {
+          "addr": "example.com:80",
+          "allowed": false,
+          "user": "u"
+        }
+      ],
+      "file": "{\"u:p\": [\"google\"]}",
+      "name": "unanchored-pattern-matches-substring",
+      "users": [
+        {
+          "name": "u",
+          "pass": "p",
+          "addrs": [
+            "google"
+          ]
+        }
+      ]
+    },
+    {
+      "access": [
+        {
+          "addr": "R:0.0.0.0:3000",
+          "allowed": true,
+          "user": "u"
+        },
+        {
+          "addr": "R:0.0.0.0:3001",
+          "allowed": false,
+          "user": "u"
+        },
+        {
+          "addr": "0.0.0.0:3000",
+          "allowed": false,
+          "user": "u"
+        }
+      ],
+      "file": "{\"u:p\": [\"^R:0\\\\.0\\\\.0\\\\.0:3000$\"]}",
+      "name": "reverse-pattern",
+      "users": [
+        {
+          "name": "u",
+          "pass": "p",
+          "addrs": [
+            "^R:0\\.0\\.0\\.0:3000$"
+          ]
+        }
+      ]
+    },
+    {
+      "access": [
+        {
+          "addr": "localhost:80",
+          "allowed": true,
+          "user": "u"
+        },
+        {
+          "addr": "localhost:443",
+          "allowed": true,
+          "user": "u"
+        },
+        {
+          "addr": "localhost:8080",
+          "allowed": false,
+          "user": "u"
+        }
+      ],
+      "file": "{\"u:p\": [\"^localhost:(80|443)$\"]}",
+      "name": "port-range-pattern",
+      "users": [
+        {
+          "name": "u",
+          "pass": "p",
+          "addrs": [
+            "^localhost:(80|443)$"
+          ]
+        }
+      ]
+    },
+    {
+      "access": [
+        {
+          "addr": "[::1]:80",
+          "allowed": true,
+          "user": "u"
+        },
+        {
+          "addr": "[::1]:81",
+          "allowed": false,
+          "user": "u"
+        }
+      ],
+      "file": "{\"u:p\": [\"^\\\\[::1\\\\]:80$\"]}",
+      "name": "ipv6-pattern",
+      "users": [
+        {
+          "name": "u",
+          "pass": "p",
+          "addrs": [
+            "^\\[::1\\]:80$"
+          ]
+        }
+      ]
+    },
+    {
+      "access": [
+        {
+          "addr": "a:1",
+          "allowed": true,
+          "user": "u"
+        },
+        {
+          "addr": "b:2",
+          "allowed": true,
+          "user": "u"
+        },
+        {
+          "addr": "c:3",
+          "allowed": false,
+          "user": "u"
+        }
+      ],
+      "file": "{\"u:p\": [\"^a:1$\", \"^b:2$\"]}",
+      "name": "multiple-patterns-or",
+      "users": [
+        {
+          "name": "u",
+          "pass": "p",
+          "addrs": [
+            "^a:1$",
+            "^b:2$"
+          ]
+        }
+      ]
+    },
+    {
+      "access": [
+        {
+          "addr": "zzz:9",
+          "allowed": true,
+          "user": "u"
+        }
+      ],
+      "file": "{\"u:p\": [\"^a:1$\", \"*\"]}",
+      "name": "star-among-patterns",
+      "users": [
+        {
+          "name": "u",
+          "pass": "p",
+          "addrs": [
+            "^a:1$",
+            ""
+          ]
+        }
+      ]
+    },
+    {
+      "access": [
+        {
+          "addr": "x:1",
+          "allowed": true,
+          "user": "alice"
+        },
+        {
+          "addr": "b:1",
+          "allowed": true,
+          "user": "bob"
+        },
+        {
+          "addr": "x:1",
+          "allowed": false,
+          "user": "bob"
+        }
+      ],
+      "file": "{\"alice:one\": [\"*\"], \"bob:two\": [\"^b:1$\"]}",
+      "name": "two-users",
+      "users": [
+        {
+          "name": "alice",
+          "pass": "one",
+          "addrs": [
+            ""
+          ]
+        },
+        {
+          "name": "bob",
+          "pass": "two",
+          "addrs": [
+            "^b:1$"
+          ]
+        }
+      ]
+    },
+    {
+      "file": "{\"u:p:q\": [\"*\"]}",
+      "name": "password-contains-colon",
+      "users": [
+        {
+          "name": "u",
+          "pass": "p:q",
+          "addrs": [
+            ""
+          ]
+        }
+      ]
+    },
+    {
+      "file": "{\"u:\": [\"*\"]}",
+      "name": "empty-password",
+      "users": [
+        {
+          "name": "u",
+          "pass": "",
+          "addrs": [
+            ""
+          ]
+        }
+      ]
+    },
+    {
+      "file": "{\"ünï:pässwörd\": [\"*\"]}",
+      "name": "unicode-user",
+      "users": [
+        {
+          "name": "ünï",
+          "pass": "pässwörd",
+          "addrs": [
+            ""
+          ]
+        }
+      ]
+    },
+    {
+      "access": [
+        {
+          "addr": "Google.com:80",
+          "allowed": true,
+          "user": "u"
+        },
+        {
+          "addr": "google.com:80",
+          "allowed": false,
+          "user": "u"
+        }
+      ],
+      "file": "{\"u:p\": [\"^Google\\\\.com:80$\"]}",
+      "name": "case-sensitive-match",
+      "users": [
+        {
+          "name": "u",
+          "pass": "p",
+          "addrs": [
+            "^Google\\.com:80$"
+          ]
+        }
+      ]
+    },
+    {
+      "file": "{\n  \"u:p\": [\n    \"*\"\n  ]\n}\n",
+      "name": "whitespace-and-newlines-in-json",
+      "users": [
+        {
+          "name": "u",
+          "pass": "p",
+          "addrs": [
+            ""
+          ]
+        }
+      ]
+    },
+    {
+      "error": "Invalid user:pass string",
+      "file": "{\"nocolon\": [\"*\"]}",
+      "name": "invalid-no-colon"
+    },
+    {
+      "error": "Invalid user:pass string",
+      "file": "{\":pass\": [\"*\"]}",
+      "name": "invalid-empty-name"
+    },
+    {
+      "error": "Invalid user:pass string",
+      "file": "{\"\": [\"*\"]}",
+      "name": "invalid-empty-key"
+    },
+    {
+      "error": "Invalid address regex",
+      "file": "{\"u:p\": [\"(\"]}",
+      "name": "invalid-regex-unclosed-paren"
+    },
+    {
+      "error": "Invalid address regex",
+      "file": "{\"u:p\": [\"*a\"]}",
+      "name": "invalid-regex-bad-repeat"
+    },
+    {
+      "error": "Invalid address regex",
+      "file": "{\"u:p\": [\"(?=a)\"]}",
+      "name": "invalid-regex-lookahead"
+    },
+    {
+      "error_prefix": "Invalid JSON: ",
+      "file": "not json",
+      "name": "invalid-json-garbage"
+    },
+    {
+      "error_prefix": "Invalid JSON: ",
+      "file": "",
+      "name": "invalid-json-empty-file"
+    },
+    {
+      "error_prefix": "Invalid JSON: ",
+      "file": "[\"a:b\"]",
+      "name": "invalid-json-array-top"
+    },
+    {
+      "error_prefix": "Invalid JSON: ",
+      "file": "{\"u:p\": \"*\"}",
+      "name": "invalid-json-string-value"
+    },
+    {
+      "error_prefix": "Invalid JSON: ",
+      "file": "{\"u:p\": [1]}",
+      "name": "invalid-json-number-value"
+    },
+    {
+      "error_prefix": "Invalid JSON: ",
+      "file": "{\"u:p\": [\"*\"],}",
+      "name": "invalid-json-trailing-comma"
+    }
+  ],
+  "parse_auth": [
+    {
+      "input": "user:pass",
+      "pass": "pass",
+      "user": "user"
+    },
+    {
+      "input": "user:",
+      "pass": "",
+      "user": "user"
+    },
+    {
+      "input": ":pass",
+      "pass": "pass",
+      "user": ""
+    },
+    {
+      "input": ":",
+      "pass": "",
+      "user": ""
+    },
+    {
+      "input": "nocolon",
+      "pass": "",
+      "user": ""
+    },
+    {
+      "input": "",
+      "pass": "",
+      "user": ""
+    },
+    {
+      "input": "user:pa:ss",
+      "pass": "pa:ss",
+      "user": "user"
+    },
+    {
+      "input": "user:p:a:s:s",
+      "pass": "p:a:s:s",
+      "user": "user"
+    },
+    {
+      "input": "a:b:",
+      "pass": "b:",
+      "user": "a"
+    },
+    {
+      "input": "ünï:pässwörd",
+      "pass": "pässwörd",
+      "user": "ünï"
+    },
+    {
+      "input": "user name:pass word",
+      "pass": "pass word",
+      "user": "user name"
+    },
+    {
+      "input": "foo:bar baz",
+      "pass": "bar baz",
+      "user": "foo"
+    }
+  ],
+  "schema": "chisel-rs/users/v1"
+}

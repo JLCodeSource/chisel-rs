@@ -1,0 +1,1652 @@
+{
+  "l4proto": [
+    {
+      "head": "53",
+      "input": "53/udp",
+      "proto": "udp"
+    },
+    {
+      "head": "53",
+      "input": "53/UDP",
+      "proto": "udp"
+    },
+    {
+      "head": "53",
+      "input": "53/Tcp",
+      "proto": "tcp"
+    },
+    {
+      "head": "53",
+      "input": "53/tcp",
+      "proto": "tcp"
+    },
+    {
+      "head": "53",
+      "input": "53",
+      "proto": ""
+    },
+    {
+      "head": "udp",
+      "input": "udp",
+      "proto": ""
+    },
+    {
+      "head": "",
+      "input": "/udp",
+      "proto": "udp"
+    },
+    {
+      "head": "53/udp",
+      "input": "53/udp/udp",
+      "proto": "udp"
+    },
+    {
+      "head": "53/sctp",
+      "input": "53/sctp",
+      "proto": ""
+    },
+    {
+      "head": "host:53",
+      "input": "host:53/udp",
+      "proto": "udp"
+    },
+    {
+      "head": "[::1]",
+      "input": "[::1]/udp",
+      "proto": "udp"
+    },
+    {
+      "head": "",
+      "input": "",
+      "proto": ""
+    }
+  ],
+  "remotes": [
+    {
+      "name": "port-only",
+      "input": "3000",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "3000",
+        "local_proto": "tcp",
+        "remote_host": "127.0.0.1",
+        "remote_port": "3000",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:3000:127.0.0.1:3000",
+        "string": "3000=\u003e3000",
+        "local": "0.0.0.0:3000",
+        "remote": "127.0.0.1:3000",
+        "user_addr": "127.0.0.1:3000"
+      }
+    },
+    {
+      "name": "host-port",
+      "input": "google.com:80",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "80",
+        "local_proto": "tcp",
+        "remote_host": "google.com",
+        "remote_port": "80",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:80:google.com:80",
+        "string": "80=\u003egoogle.com:80",
+        "local": "0.0.0.0:80",
+        "remote": "google.com:80",
+        "user_addr": "google.com:80"
+      }
+    },
+    {
+      "name": "local-port-remote-host-port",
+      "input": "3000:google.com:80",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "3000",
+        "local_proto": "tcp",
+        "remote_host": "google.com",
+        "remote_port": "80",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:3000:google.com:80",
+        "string": "3000=\u003egoogle.com:80",
+        "local": "0.0.0.0:3000",
+        "remote": "google.com:80",
+        "user_addr": "google.com:80"
+      }
+    },
+    {
+      "name": "local-host-port-remote-host-port",
+      "input": "192.168.0.1:3000:google.com:80",
+      "parsed": {
+        "local_host": "192.168.0.1",
+        "local_port": "3000",
+        "local_proto": "tcp",
+        "remote_host": "google.com",
+        "remote_port": "80",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "192.168.0.1:3000:google.com:80",
+        "string": "192.168.0.1:3000=\u003egoogle.com:80",
+        "local": "192.168.0.1:3000",
+        "remote": "google.com:80",
+        "user_addr": "google.com:80"
+      }
+    },
+    {
+      "name": "reverse-host-port",
+      "input": "R:google.com:80",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "80",
+        "local_proto": "tcp",
+        "remote_host": "google.com",
+        "remote_port": "80",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": true,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "R:0.0.0.0:80:google.com:80",
+        "string": "R:80=\u003egoogle.com:80",
+        "local": "0.0.0.0:80",
+        "remote": "google.com:80",
+        "user_addr": "R:0.0.0.0:80"
+      }
+    },
+    {
+      "name": "reverse-port-only",
+      "input": "R:3000",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "3000",
+        "local_proto": "tcp",
+        "remote_host": "127.0.0.1",
+        "remote_port": "3000",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": true,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "R:0.0.0.0:3000:127.0.0.1:3000",
+        "string": "R:3000=\u003e3000",
+        "local": "0.0.0.0:3000",
+        "remote": "127.0.0.1:3000",
+        "user_addr": "R:0.0.0.0:3000"
+      }
+    },
+    {
+      "name": "reverse-full",
+      "input": "R:127.0.0.1:2222:localhost:22",
+      "parsed": {
+        "local_host": "127.0.0.1",
+        "local_port": "2222",
+        "local_proto": "tcp",
+        "remote_host": "localhost",
+        "remote_port": "22",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": true,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "R:127.0.0.1:2222:localhost:22",
+        "string": "R:127.0.0.1:2222=\u003elocalhost:22",
+        "local": "127.0.0.1:2222",
+        "remote": "localhost:22",
+        "user_addr": "R:127.0.0.1:2222"
+      }
+    },
+    {
+      "name": "unicode-host",
+      "input": "示例網站.com:80",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "80",
+        "local_proto": "tcp",
+        "remote_host": "示例網站.com",
+        "remote_port": "80",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:80:示例網站.com:80",
+        "string": "80=\u003e示例網站.com:80",
+        "local": "0.0.0.0:80",
+        "remote": "示例網站.com:80",
+        "user_addr": "示例網站.com:80"
+      }
+    },
+    {
+      "name": "socks-default",
+      "input": "socks",
+      "parsed": {
+        "local_host": "127.0.0.1",
+        "local_port": "1080",
+        "local_proto": "tcp",
+        "remote_host": "",
+        "remote_port": "",
+        "remote_proto": "tcp",
+        "socks": true,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "127.0.0.1:1080:socks",
+        "string": "127.0.0.1:1080=\u003esocks",
+        "local": "127.0.0.1:1080",
+        "remote": "socks",
+        "user_addr": "socks"
+      }
+    },
+    {
+      "name": "socks-port",
+      "input": "1081:socks",
+      "parsed": {
+        "local_host": "127.0.0.1",
+        "local_port": "1081",
+        "local_proto": "tcp",
+        "remote_host": "",
+        "remote_port": "",
+        "remote_proto": "tcp",
+        "socks": true,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "127.0.0.1:1081:socks",
+        "string": "127.0.0.1:1081=\u003esocks",
+        "local": "127.0.0.1:1081",
+        "remote": "socks",
+        "user_addr": "socks"
+      }
+    },
+    {
+      "name": "socks-host-port",
+      "input": "127.0.0.1:1081:socks",
+      "parsed": {
+        "local_host": "127.0.0.1",
+        "local_port": "1081",
+        "local_proto": "tcp",
+        "remote_host": "",
+        "remote_port": "",
+        "remote_proto": "tcp",
+        "socks": true,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "127.0.0.1:1081:socks",
+        "string": "127.0.0.1:1081=\u003esocks",
+        "local": "127.0.0.1:1081",
+        "remote": "socks",
+        "user_addr": "socks"
+      }
+    },
+    {
+      "name": "socks-all-interfaces",
+      "input": "0.0.0.0:1080:socks",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "1080",
+        "local_proto": "tcp",
+        "remote_host": "",
+        "remote_port": "",
+        "remote_proto": "tcp",
+        "socks": true,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:1080:socks",
+        "string": "1080=\u003esocks",
+        "local": "0.0.0.0:1080",
+        "remote": "socks",
+        "user_addr": "socks"
+      }
+    },
+    {
+      "name": "socks-ipv6",
+      "input": "[::1]:1080:socks",
+      "parsed": {
+        "local_host": "[::1]",
+        "local_port": "1080",
+        "local_proto": "tcp",
+        "remote_host": "",
+        "remote_port": "",
+        "remote_proto": "tcp",
+        "socks": true,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "[::1]:1080:socks",
+        "string": "[::1]:1080=\u003esocks",
+        "local": "[::1]:1080",
+        "remote": "socks",
+        "user_addr": "socks"
+      }
+    },
+    {
+      "name": "socks-reverse",
+      "input": "R:socks",
+      "parsed": {
+        "local_host": "127.0.0.1",
+        "local_port": "1080",
+        "local_proto": "tcp",
+        "remote_host": "",
+        "remote_port": "",
+        "remote_proto": "tcp",
+        "socks": true,
+        "udpsocks": false,
+        "reverse": true,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "R:127.0.0.1:1080:socks",
+        "string": "R:127.0.0.1:1080=\u003esocks",
+        "local": "127.0.0.1:1080",
+        "remote": "socks",
+        "user_addr": "R:127.0.0.1:1080"
+      }
+    },
+    {
+      "name": "socks-reverse-port",
+      "input": "R:1081:socks",
+      "parsed": {
+        "local_host": "127.0.0.1",
+        "local_port": "1081",
+        "local_proto": "tcp",
+        "remote_host": "",
+        "remote_port": "",
+        "remote_proto": "tcp",
+        "socks": true,
+        "udpsocks": false,
+        "reverse": true,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "R:127.0.0.1:1081:socks",
+        "string": "R:127.0.0.1:1081=\u003esocks",
+        "local": "127.0.0.1:1081",
+        "remote": "socks",
+        "user_addr": "R:127.0.0.1:1081"
+      }
+    },
+    {
+      "name": "socks-reverse-host-port",
+      "input": "R:127.0.0.1:1081:socks",
+      "parsed": {
+        "local_host": "127.0.0.1",
+        "local_port": "1081",
+        "local_proto": "tcp",
+        "remote_host": "",
+        "remote_port": "",
+        "remote_proto": "tcp",
+        "socks": true,
+        "udpsocks": false,
+        "reverse": true,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "R:127.0.0.1:1081:socks",
+        "string": "R:127.0.0.1:1081=\u003esocks",
+        "local": "127.0.0.1:1081",
+        "remote": "socks",
+        "user_addr": "R:127.0.0.1:1081"
+      }
+    },
+    {
+      "name": "udp-host-port",
+      "input": "1.1.1.1:53/udp",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "53",
+        "local_proto": "udp",
+        "remote_host": "1.1.1.1",
+        "remote_port": "53",
+        "remote_proto": "udp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:53:1.1.1.1:53/udp",
+        "string": "53=\u003e1.1.1.1:53/udp",
+        "local": "0.0.0.0:53",
+        "remote": "1.1.1.1:53",
+        "user_addr": "1.1.1.1:53"
+      }
+    },
+    {
+      "name": "udp-uppercase",
+      "input": "1.1.1.1:53/UDP",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "53",
+        "local_proto": "udp",
+        "remote_host": "1.1.1.1",
+        "remote_port": "53",
+        "remote_proto": "udp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:53:1.1.1.1:53/udp",
+        "string": "53=\u003e1.1.1.1:53/udp",
+        "local": "0.0.0.0:53",
+        "remote": "1.1.1.1:53",
+        "user_addr": "1.1.1.1:53"
+      }
+    },
+    {
+      "name": "udp-mixed-case",
+      "input": "1.1.1.1:53/Udp",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "53",
+        "local_proto": "udp",
+        "remote_host": "1.1.1.1",
+        "remote_port": "53",
+        "remote_proto": "udp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:53:1.1.1.1:53/udp",
+        "string": "53=\u003e1.1.1.1:53/udp",
+        "local": "0.0.0.0:53",
+        "remote": "1.1.1.1:53",
+        "user_addr": "1.1.1.1:53"
+      }
+    },
+    {
+      "name": "udp-local-host",
+      "input": "localhost:5353:1.1.1.1:53/udp",
+      "parsed": {
+        "local_host": "localhost",
+        "local_port": "5353",
+        "local_proto": "udp",
+        "remote_host": "1.1.1.1",
+        "remote_port": "53",
+        "remote_proto": "udp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "localhost:5353:1.1.1.1:53/udp",
+        "string": "localhost:5353=\u003e1.1.1.1:53/udp",
+        "local": "localhost:5353",
+        "remote": "1.1.1.1:53",
+        "user_addr": "1.1.1.1:53"
+      }
+    },
+    {
+      "name": "udp-local-port",
+      "input": "5353:1.1.1.1:53/udp",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "5353",
+        "local_proto": "udp",
+        "remote_host": "1.1.1.1",
+        "remote_port": "53",
+        "remote_proto": "udp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:5353:1.1.1.1:53/udp",
+        "string": "5353=\u003e1.1.1.1:53/udp",
+        "local": "0.0.0.0:5353",
+        "remote": "1.1.1.1:53",
+        "user_addr": "1.1.1.1:53"
+      }
+    },
+    {
+      "name": "udp-port-only",
+      "input": "53/udp",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "53",
+        "local_proto": "udp",
+        "remote_host": "127.0.0.1",
+        "remote_port": "53",
+        "remote_proto": "udp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:53:127.0.0.1:53/udp",
+        "string": "53=\u003e53/udp",
+        "local": "0.0.0.0:53",
+        "remote": "127.0.0.1:53",
+        "user_addr": "127.0.0.1:53"
+      }
+    },
+    {
+      "name": "udp-reverse",
+      "input": "R:53:1.1.1.1:53/udp",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "53",
+        "local_proto": "udp",
+        "remote_host": "1.1.1.1",
+        "remote_port": "53",
+        "remote_proto": "udp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": true,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "R:0.0.0.0:53:1.1.1.1:53/udp",
+        "string": "R:53=\u003e1.1.1.1:53/udp",
+        "local": "0.0.0.0:53",
+        "remote": "1.1.1.1:53",
+        "user_addr": "R:0.0.0.0:53"
+      }
+    },
+    {
+      "name": "udp-explicit-both",
+      "input": "5353/udp:1.1.1.1:53/udp",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "5353",
+        "local_proto": "udp",
+        "remote_host": "1.1.1.1",
+        "remote_port": "53",
+        "remote_proto": "udp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:5353:1.1.1.1:53/udp",
+        "string": "5353=\u003e1.1.1.1:53/udp",
+        "local": "0.0.0.0:5353",
+        "remote": "1.1.1.1:53",
+        "user_addr": "1.1.1.1:53"
+      }
+    },
+    {
+      "name": "tcp-explicit",
+      "input": "3000/tcp",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "3000",
+        "local_proto": "tcp",
+        "remote_host": "127.0.0.1",
+        "remote_port": "3000",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:3000:127.0.0.1:3000",
+        "string": "3000=\u003e3000",
+        "local": "0.0.0.0:3000",
+        "remote": "127.0.0.1:3000",
+        "user_addr": "127.0.0.1:3000"
+      }
+    },
+    {
+      "name": "tcp-explicit-host-port",
+      "input": "google.com:80/tcp",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "80",
+        "local_proto": "tcp",
+        "remote_host": "google.com",
+        "remote_port": "80",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:80:google.com:80",
+        "string": "80=\u003egoogle.com:80",
+        "local": "0.0.0.0:80",
+        "remote": "google.com:80",
+        "user_addr": "google.com:80"
+      }
+    },
+    {
+      "name": "tcp-explicit-both",
+      "input": "8080/tcp:google.com:80/tcp",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "8080",
+        "local_proto": "tcp",
+        "remote_host": "google.com",
+        "remote_port": "80",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:8080:google.com:80",
+        "string": "8080=\u003egoogle.com:80",
+        "local": "0.0.0.0:8080",
+        "remote": "google.com:80",
+        "user_addr": "google.com:80"
+      }
+    },
+    {
+      "name": "ipv6-local",
+      "input": "[::1]:8080:google.com:80",
+      "parsed": {
+        "local_host": "[::1]",
+        "local_port": "8080",
+        "local_proto": "tcp",
+        "remote_host": "google.com",
+        "remote_port": "80",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "[::1]:8080:google.com:80",
+        "string": "[::1]:8080=\u003egoogle.com:80",
+        "local": "[::1]:8080",
+        "remote": "google.com:80",
+        "user_addr": "google.com:80"
+      }
+    },
+    {
+      "name": "ipv6-reverse",
+      "input": "R:[::]:3000:[::1]:3000",
+      "parsed": {
+        "local_host": "[::]",
+        "local_port": "3000",
+        "local_proto": "tcp",
+        "remote_host": "[::1]",
+        "remote_port": "3000",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": true,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "R:[::]:3000:[::1]:3000",
+        "string": "R:[::]:3000=\u003e[::1]:3000",
+        "local": "[::]:3000",
+        "remote": "[::1]:3000",
+        "user_addr": "R:[::]:3000"
+      }
+    },
+    {
+      "name": "ipv6-remote-only",
+      "input": "8080:[::1]:80",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "8080",
+        "local_proto": "tcp",
+        "remote_host": "[::1]",
+        "remote_port": "80",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:8080:[::1]:80",
+        "string": "8080=\u003e[::1]:80",
+        "local": "0.0.0.0:8080",
+        "remote": "[::1]:80",
+        "user_addr": "[::1]:80"
+      }
+    },
+    {
+      "name": "ipv6-remote-host-port",
+      "input": "[::1]:80",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "80",
+        "local_proto": "tcp",
+        "remote_host": "[::1]",
+        "remote_port": "80",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:80:[::1]:80",
+        "string": "80=\u003e[::1]:80",
+        "local": "0.0.0.0:80",
+        "remote": "[::1]:80",
+        "user_addr": "[::1]:80"
+      }
+    },
+    {
+      "name": "ipv6-full-address",
+      "input": "[2001:db8::1]:8080:[2001:db8::2]:80",
+      "parsed": {
+        "local_host": "[2001:db8::1]",
+        "local_port": "8080",
+        "local_proto": "tcp",
+        "remote_host": "[2001:db8::2]",
+        "remote_port": "80",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "[2001:db8::1]:8080:[2001:db8::2]:80",
+        "string": "[2001:db8::1]:8080=\u003e[2001:db8::2]:80",
+        "local": "[2001:db8::1]:8080",
+        "remote": "[2001:db8::2]:80",
+        "user_addr": "[2001:db8::2]:80"
+      }
+    },
+    {
+      "name": "ipv6-udp",
+      "input": "[::1]:5353:[2001:4860:4860::8888]:53/udp",
+      "parsed": {
+        "local_host": "[::1]",
+        "local_port": "5353",
+        "local_proto": "udp",
+        "remote_host": "[2001:4860:4860::8888]",
+        "remote_port": "53",
+        "remote_proto": "udp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "[::1]:5353:[2001:4860:4860::8888]:53/udp",
+        "string": "[::1]:5353=\u003e[2001:4860:4860::8888]:53/udp",
+        "local": "[::1]:5353",
+        "remote": "[2001:4860:4860::8888]:53",
+        "user_addr": "[2001:4860:4860::8888]:53"
+      }
+    },
+    {
+      "name": "stdio-host-port",
+      "input": "stdio:example.com:22",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "22",
+        "local_proto": "tcp",
+        "remote_host": "example.com",
+        "remote_port": "22",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": true
+      },
+      "derived": {
+        "encode": "stdio:example.com:22",
+        "string": "stdio=\u003eexample.com:22",
+        "local": "stdio",
+        "remote": "example.com:22",
+        "user_addr": "example.com:22"
+      }
+    },
+    {
+      "name": "stdio-ipv4",
+      "input": "stdio:127.0.0.1:22",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "22",
+        "local_proto": "tcp",
+        "remote_host": "127.0.0.1",
+        "remote_port": "22",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": true
+      },
+      "derived": {
+        "encode": "stdio:127.0.0.1:22",
+        "string": "stdio=\u003e22",
+        "local": "stdio",
+        "remote": "127.0.0.1:22",
+        "user_addr": "127.0.0.1:22"
+      }
+    },
+    {
+      "name": "stdio-ipv6",
+      "input": "stdio:[::1]:22",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "22",
+        "local_proto": "tcp",
+        "remote_host": "[::1]",
+        "remote_port": "22",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": true
+      },
+      "derived": {
+        "encode": "stdio:[::1]:22",
+        "string": "stdio=\u003e[::1]:22",
+        "local": "stdio",
+        "remote": "[::1]:22",
+        "user_addr": "[::1]:22"
+      }
+    },
+    {
+      "name": "stdio-udp",
+      "input": "stdio:1.1.1.1:53/udp",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "53",
+        "local_proto": "udp",
+        "remote_host": "1.1.1.1",
+        "remote_port": "53",
+        "remote_proto": "udp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": true
+      },
+      "derived": {
+        "encode": "stdio:1.1.1.1:53/udp",
+        "string": "stdio=\u003e1.1.1.1:53/udp",
+        "local": "stdio",
+        "remote": "1.1.1.1:53",
+        "user_addr": "1.1.1.1:53"
+      }
+    },
+    {
+      "name": "stdio-socks",
+      "input": "stdio:socks",
+      "parsed": {
+        "local_host": "127.0.0.1",
+        "local_port": "1080",
+        "local_proto": "tcp",
+        "remote_host": "",
+        "remote_port": "",
+        "remote_proto": "tcp",
+        "socks": true,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": true
+      },
+      "derived": {
+        "encode": "stdio:socks",
+        "string": "stdio=\u003esocks",
+        "local": "stdio",
+        "remote": "socks",
+        "user_addr": "socks"
+      }
+    },
+    {
+      "name": "stdio-port-only-remote",
+      "input": "stdio:8080",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "8080",
+        "local_proto": "tcp",
+        "remote_host": "127.0.0.1",
+        "remote_port": "8080",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": true
+      },
+      "derived": {
+        "encode": "stdio:127.0.0.1:8080",
+        "string": "stdio=\u003e8080",
+        "local": "stdio",
+        "remote": "127.0.0.1:8080",
+        "user_addr": "127.0.0.1:8080"
+      }
+    },
+    {
+      "name": "localhost-port",
+      "input": "localhost:8080",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "8080",
+        "local_proto": "tcp",
+        "remote_host": "localhost",
+        "remote_port": "8080",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:8080:localhost:8080",
+        "string": "8080=\u003elocalhost:8080",
+        "local": "0.0.0.0:8080",
+        "remote": "localhost:8080",
+        "user_addr": "localhost:8080"
+      }
+    },
+    {
+      "name": "ip-port",
+      "input": "10.0.0.5:22",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "22",
+        "local_proto": "tcp",
+        "remote_host": "10.0.0.5",
+        "remote_port": "22",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:22:10.0.0.5:22",
+        "string": "22=\u003e10.0.0.5:22",
+        "local": "0.0.0.0:22",
+        "remote": "10.0.0.5:22",
+        "user_addr": "10.0.0.5:22"
+      }
+    },
+    {
+      "name": "min-port",
+      "input": "1",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "1",
+        "local_proto": "tcp",
+        "remote_host": "127.0.0.1",
+        "remote_port": "1",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:1:127.0.0.1:1",
+        "string": "1=\u003e1",
+        "local": "0.0.0.0:1",
+        "remote": "127.0.0.1:1",
+        "user_addr": "127.0.0.1:1"
+      }
+    },
+    {
+      "name": "max-port",
+      "input": "65535",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "65535",
+        "local_proto": "tcp",
+        "remote_host": "127.0.0.1",
+        "remote_port": "65535",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:65535:127.0.0.1:65535",
+        "string": "65535=\u003e65535",
+        "local": "0.0.0.0:65535",
+        "remote": "127.0.0.1:65535",
+        "user_addr": "127.0.0.1:65535"
+      }
+    },
+    {
+      "name": "hostname-with-hyphen",
+      "input": "my-host.example.com:443",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "443",
+        "local_proto": "tcp",
+        "remote_host": "my-host.example.com",
+        "remote_port": "443",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:443:my-host.example.com:443",
+        "string": "443=\u003emy-host.example.com:443",
+        "local": "0.0.0.0:443",
+        "remote": "my-host.example.com:443",
+        "user_addr": "my-host.example.com:443"
+      }
+    },
+    {
+      "name": "hostname-bare",
+      "input": "internal:3000:db:5432",
+      "parsed": {
+        "local_host": "internal",
+        "local_port": "3000",
+        "local_proto": "tcp",
+        "remote_host": "db",
+        "remote_port": "5432",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "internal:3000:db:5432",
+        "string": "internal:3000=\u003edb:5432",
+        "local": "internal:3000",
+        "remote": "db:5432",
+        "user_addr": "db:5432"
+      }
+    },
+    {
+      "name": "udpsocks-default",
+      "input": "udpsocks",
+      "parsed": {
+        "local_host": "127.0.0.1",
+        "local_port": "1080",
+        "local_proto": "tcp",
+        "remote_host": "",
+        "remote_port": "",
+        "remote_proto": "tcp",
+        "socks": true,
+        "udpsocks": true,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "127.0.0.1:1080:udpsocks",
+        "string": "127.0.0.1:1080=\u003eudpsocks",
+        "local": "127.0.0.1:1080",
+        "remote": "udpsocks",
+        "user_addr": "socks"
+      }
+    },
+    {
+      "name": "udpsocks-port",
+      "input": "5000:udpsocks",
+      "parsed": {
+        "local_host": "127.0.0.1",
+        "local_port": "5000",
+        "local_proto": "tcp",
+        "remote_host": "",
+        "remote_port": "",
+        "remote_proto": "tcp",
+        "socks": true,
+        "udpsocks": true,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "127.0.0.1:5000:udpsocks",
+        "string": "127.0.0.1:5000=\u003eudpsocks",
+        "local": "127.0.0.1:5000",
+        "remote": "udpsocks",
+        "user_addr": "socks"
+      }
+    },
+    {
+      "name": "udpsocks-host-port",
+      "input": "0.0.0.0:5000:udpsocks",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "5000",
+        "local_proto": "tcp",
+        "remote_host": "",
+        "remote_port": "",
+        "remote_proto": "tcp",
+        "socks": true,
+        "udpsocks": true,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:5000:udpsocks",
+        "string": "5000=\u003eudpsocks",
+        "local": "0.0.0.0:5000",
+        "remote": "udpsocks",
+        "user_addr": "socks"
+      }
+    },
+    {
+      "name": "udpsocks-localhost",
+      "input": "localhost:5000:udpsocks",
+      "parsed": {
+        "local_host": "localhost",
+        "local_port": "5000",
+        "local_proto": "tcp",
+        "remote_host": "",
+        "remote_port": "",
+        "remote_proto": "tcp",
+        "socks": true,
+        "udpsocks": true,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "localhost:5000:udpsocks",
+        "string": "localhost:5000=\u003eudpsocks",
+        "local": "localhost:5000",
+        "remote": "udpsocks",
+        "user_addr": "socks"
+      }
+    },
+    {
+      "name": "udpsocks-ipv6",
+      "input": "[::1]:5000:udpsocks",
+      "parsed": {
+        "local_host": "[::1]",
+        "local_port": "5000",
+        "local_proto": "tcp",
+        "remote_host": "",
+        "remote_port": "",
+        "remote_proto": "tcp",
+        "socks": true,
+        "udpsocks": true,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "[::1]:5000:udpsocks",
+        "string": "[::1]:5000=\u003eudpsocks",
+        "local": "[::1]:5000",
+        "remote": "udpsocks",
+        "user_addr": "socks"
+      }
+    },
+    {
+      "name": "udpsocks-reverse",
+      "input": "R:udpsocks",
+      "parsed": {
+        "local_host": "127.0.0.1",
+        "local_port": "1080",
+        "local_proto": "tcp",
+        "remote_host": "",
+        "remote_port": "",
+        "remote_proto": "tcp",
+        "socks": true,
+        "udpsocks": true,
+        "reverse": true,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "R:127.0.0.1:1080:udpsocks",
+        "string": "R:127.0.0.1:1080=\u003eudpsocks",
+        "local": "127.0.0.1:1080",
+        "remote": "udpsocks",
+        "user_addr": "R:127.0.0.1:1080"
+      }
+    },
+    {
+      "name": "udpsocks-reverse-port",
+      "input": "R:5000:udpsocks",
+      "parsed": {
+        "local_host": "127.0.0.1",
+        "local_port": "5000",
+        "local_proto": "tcp",
+        "remote_host": "",
+        "remote_port": "",
+        "remote_proto": "tcp",
+        "socks": true,
+        "udpsocks": true,
+        "reverse": true,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "R:127.0.0.1:5000:udpsocks",
+        "string": "R:127.0.0.1:5000=\u003eudpsocks",
+        "local": "127.0.0.1:5000",
+        "remote": "udpsocks",
+        "user_addr": "R:127.0.0.1:5000"
+      }
+    },
+    {
+      "name": "udpsocks-reverse-ipv6",
+      "input": "R:[::]:5000:udpsocks",
+      "parsed": {
+        "local_host": "[::]",
+        "local_port": "5000",
+        "local_proto": "tcp",
+        "remote_host": "",
+        "remote_port": "",
+        "remote_proto": "tcp",
+        "socks": true,
+        "udpsocks": true,
+        "reverse": true,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "R:[::]:5000:udpsocks",
+        "string": "R:[::]:5000=\u003eudpsocks",
+        "local": "[::]:5000",
+        "remote": "udpsocks",
+        "user_addr": "R:[::]:5000"
+      }
+    },
+    {
+      "name": "empty",
+      "input": "",
+      "error": "Invalid remote"
+    },
+    {
+      "name": "only-r-prefix",
+      "input": "R:",
+      "error": "Invalid remote"
+    },
+    {
+      "name": "lowercase-r-prefix",
+      "input": "r:3000",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "3000",
+        "local_proto": "tcp",
+        "remote_host": "r",
+        "remote_port": "3000",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:3000:r:3000",
+        "string": "3000=\u003er:3000",
+        "local": "0.0.0.0:3000",
+        "remote": "r:3000",
+        "user_addr": "r:3000"
+      },
+      "note": "only the exact prefix 'R:' marks a reverse remote; 'r:3000' is host 'r' port 3000"
+    },
+    {
+      "name": "too-many-parts",
+      "input": "a:1:b:2:c",
+      "error": "Invalid remote",
+      "note": "five tokens or more is rejected before any field parsing"
+    },
+    {
+      "name": "too-many-parts-ports",
+      "input": "1:2:3:4:5",
+      "error": "Invalid remote"
+    },
+    {
+      "name": "only-colon",
+      "input": ":",
+      "error": "Invalid remote"
+    },
+    {
+      "name": "invalid-host-space",
+      "input": "bad host:80",
+      "error": "Invalid host"
+    },
+    {
+      "name": "port-zero",
+      "input": "0",
+      "error": "Missing ports"
+    },
+    {
+      "name": "port-zero-host",
+      "input": "google.com:0",
+      "error": "Missing ports"
+    },
+    {
+      "name": "port-negative",
+      "input": "-1",
+      "error": "Missing ports"
+    },
+    {
+      "name": "port-too-large",
+      "input": "65536",
+      "error": "Missing ports"
+    },
+    {
+      "name": "port-too-large-host",
+      "input": "google.com:65536",
+      "error": "Missing ports"
+    },
+    {
+      "name": "host-only",
+      "input": "google.com",
+      "error": "Missing ports"
+    },
+    {
+      "name": "missing-ports-local-host",
+      "input": "localhost:localhost",
+      "error": "Missing ports"
+    },
+    {
+      "name": "host-only-with-local-port-host",
+      "input": "google.com:foo",
+      "error": "Missing ports"
+    },
+    {
+      "name": "cross-protocol-tcp-to-udp",
+      "input": "53/tcp:1.1.1.1:53/udp",
+      "error": "cross-protocol remotes are not supported yet"
+    },
+    {
+      "name": "cross-protocol-udp-to-tcp",
+      "input": "53/udp:google.com:53/tcp",
+      "error": "cross-protocol remotes are not supported yet"
+    },
+    {
+      "name": "cross-protocol-local-udp",
+      "input": "5353/udp:1.1.1.1:53",
+      "error": "cross-protocol remotes are not supported yet"
+    },
+    {
+      "name": "socks-udp-suffix",
+      "input": "1080/udp:socks",
+      "error": "SOCKS remotes require TCP; use udpsocks for UDP ASSOCIATE"
+    },
+    {
+      "name": "socks-udp-suffix-remote",
+      "input": "socks/udp",
+      "error": "Missing ports",
+      "note": "'socks/udp' is not the literal 'socks', so it is treated as a host and no ports are present"
+    },
+    {
+      "name": "stdio-reverse",
+      "input": "R:stdio:example.com:22",
+      "error": "stdio cannot be reversed"
+    },
+    {
+      "name": "stdio-udpsocks",
+      "input": "stdio:udpsocks",
+      "error": "udpsocks requires a TCP and UDP listener; stdio is unsupported"
+    },
+    {
+      "name": "stdio-port-udpsocks",
+      "input": "stdio:1080:udpsocks",
+      "error": "udpsocks requires a TCP and UDP listener; stdio is unsupported"
+    },
+    {
+      "name": "udpsocks-port-zero",
+      "input": "0:udpsocks",
+      "error": "udpsocks port must be between 1 and 65535"
+    },
+    {
+      "name": "udpsocks-host-port-zero",
+      "input": "127.0.0.1:0:udpsocks",
+      "error": "udpsocks port must be between 1 and 65535"
+    },
+    {
+      "name": "udpsocks-reverse-port-zero",
+      "input": "R:0:udpsocks",
+      "error": "udpsocks port must be between 1 and 65535"
+    },
+    {
+      "name": "udpsocks-port-negative",
+      "input": "-1:udpsocks",
+      "error": "udpsocks port must be between 1 and 65535"
+    },
+    {
+      "name": "udpsocks-port-too-large",
+      "input": "65536:udpsocks",
+      "error": "udpsocks port must be between 1 and 65535"
+    },
+    {
+      "name": "udpsocks-two-ports",
+      "input": "1080:1081:udpsocks",
+      "error": "udpsocks accepts one shared TCP and UDP port"
+    },
+    {
+      "name": "udpsocks-two-hosts",
+      "input": "localhost:localhost:udpsocks",
+      "error": "udpsocks accepts one local interface"
+    },
+    {
+      "name": "udpsocks-local-udp-suffix",
+      "input": "1080/udp:udpsocks",
+      "error": "SOCKS remotes require TCP; use udpsocks for UDP ASSOCIATE"
+    },
+    {
+      "name": "udpsocks-remote-udp-suffix",
+      "input": "1080:udpsocks/udp",
+      "error": "Missing ports",
+      "note": "'udpsocks/udp' is not the literal 'udpsocks'"
+    },
+    {
+      "name": "udpsocks-reverse-stdio",
+      "input": "R:stdio:udpsocks",
+      "error": "udpsocks requires a TCP and UDP listener; stdio is unsupported"
+    },
+    {
+      "name": "unclosed-ipv6",
+      "input": "[::1:80",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "1",
+        "local_proto": "tcp",
+        "remote_host": "127.0.0.1",
+        "remote_port": "80",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:1:127.0.0.1:80",
+        "string": "1=\u003e80",
+        "local": "0.0.0.0:1",
+        "remote": "127.0.0.1:80",
+        "user_addr": "127.0.0.1:80"
+      },
+      "note": "quirk: the tokenizer regexp skips a stray '[', so this parses as 1:80 -- ports are '1' (from the unmatched '::1') and '80'"
+    },
+    {
+      "name": "empty-brackets",
+      "input": "[]:80",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "80",
+        "local_proto": "tcp",
+        "remote_host": "127.0.0.1",
+        "remote_port": "80",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:80:127.0.0.1:80",
+        "string": "80=\u003e80",
+        "local": "0.0.0.0:80",
+        "remote": "127.0.0.1:80",
+        "user_addr": "127.0.0.1:80"
+      },
+      "note": "quirk: '[]' is skipped by the tokenizer, leaving just the port"
+    },
+    {
+      "name": "nested-brackets",
+      "input": "[[::1]]:80",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "80",
+        "local_proto": "tcp",
+        "remote_host": "[::1]",
+        "remote_port": "80",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:80:[::1]:80",
+        "string": "80=\u003e[::1]:80",
+        "local": "0.0.0.0:80",
+        "remote": "[::1]:80",
+        "user_addr": "[::1]:80"
+      },
+      "note": "quirk: the tokenizer matches the inner [::1] and skips the outer brackets"
+    },
+    {
+      "name": "colon-prefix",
+      "input": ":3000",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "3000",
+        "local_proto": "tcp",
+        "remote_host": "127.0.0.1",
+        "remote_port": "3000",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:3000:127.0.0.1:3000",
+        "string": "3000=\u003e3000",
+        "local": "0.0.0.0:3000",
+        "remote": "127.0.0.1:3000",
+        "user_addr": "127.0.0.1:3000"
+      },
+      "note": "quirk: empty segments are skipped by the tokenizer"
+    },
+    {
+      "name": "colon-suffix",
+      "input": "3000:",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "3000",
+        "local_proto": "tcp",
+        "remote_host": "127.0.0.1",
+        "remote_port": "3000",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:3000:127.0.0.1:3000",
+        "string": "3000=\u003e3000",
+        "local": "0.0.0.0:3000",
+        "remote": "127.0.0.1:3000",
+        "user_addr": "127.0.0.1:3000"
+      },
+      "note": "quirk: empty segments are skipped by the tokenizer"
+    },
+    {
+      "name": "double-colon",
+      "input": "3000::80",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "3000",
+        "local_proto": "tcp",
+        "remote_host": "127.0.0.1",
+        "remote_port": "80",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:3000:127.0.0.1:80",
+        "string": "3000=\u003e80",
+        "local": "0.0.0.0:3000",
+        "remote": "127.0.0.1:80",
+        "user_addr": "127.0.0.1:80"
+      },
+      "note": "quirk: empty segments are skipped by the tokenizer"
+    },
+    {
+      "name": "invalid-host-bad-percent-escape",
+      "input": "host%zz:80",
+      "error": "Invalid host",
+      "note": "isHost is url.Parse('//'+s) succeeding; invalid percent-escapes fail it"
+    },
+    {
+      "name": "invalid-host-local",
+      "input": "bad host:80:google.com:80",
+      "error": "Invalid host"
+    },
+    {
+      "name": "host-with-slash-passes-url-parse",
+      "input": "ho/st:80",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "80",
+        "local_proto": "tcp",
+        "remote_host": "ho/st",
+        "remote_port": "80",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:80:ho/st:80",
+        "string": "80=\u003eho/st:80",
+        "local": "0.0.0.0:80",
+        "remote": "ho/st:80",
+        "user_addr": "ho/st:80"
+      },
+      "note": "quirk: isHost is url.Parse('//'+s) succeeding; a '/' is accepted. Rust must reproduce this acceptance, not validate hostnames properly"
+    }
+  ],
+  "schema": "chisel-rs/remotes/v1"
+}

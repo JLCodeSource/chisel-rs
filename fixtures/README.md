@@ -1,0 +1,90 @@
+# fixtures
+
+Language-neutral golden data. The Go implementation at the repo root is the
+reference; each file here is asserted against Go by a Go test, and the Rust
+crates are driven from the same files. All files are UTF-8 JSON with a
+top-level `schema` string. Consumers should reject an unknown `schema`.
+
+Adding a case means editing the JSON and running `go test ./share/settings`
+(it must pass against Go first), then adding the Rust-side test.
+
+## remotes.json (`chisel-rs/remotes/v1`)
+
+Source of truth: `DecodeRemote`, `Remote.{Encode,String,Local,Remote,UserAddr}`
+and `L4Proto` in `share/settings/remote.go`. Test: `TestFixtureRemotes`.
+
+```json
+{
+  "schema": "chisel-rs/remotes/v1",
+  "remotes": [ <case>, ... ],
+  "l4proto": [ {"input": "53/UDP", "head": "53", "proto": "udp"}, ... ]
+}
+```
+
+A `remotes` case has `name` (unique), `input` (the remote string passed to the
+parser) and either:
+
+- success: `parsed` and `derived`, or
+- failure: `error`, the exact error message (compare for equality).
+
+An optional `note` is human commentary (used to flag Go quirks that Rust must
+reproduce; it is not asserted).
+
+`parsed` holds the fully defaulted struct (defaults are already applied):
+`local_host`, `local_port`, `local_proto`, `remote_host`, `remote_port`,
+`remote_proto` (strings; ports are decimal strings; protos are `tcp`/`udp`,
+lowercase; hosts keep their `[...]` brackets for IPv6; for socks remotes
+`remote_host`/`remote_port` are `""`), and booleans `socks`, `udpsocks`,
+`reverse`, `stdio`. For stdio remotes `local_host`/`local_port` are the
+defaulted values but are not used by `local`/`encode`.
+
+`derived` holds the outputs of the Go methods on the parsed remote:
+`encode` (`Encode()`), `string` (`String()`, the log form `local=>remote`),
+`local` (`Local()`), `remote` (`Remote()`), `user_addr` (`UserAddr()`, the
+string matched against authfile regexes).
+
+`l4proto`: `L4Proto(input)` returns `(head, proto)`; the suffix match is
+case-insensitive and the result is lowercased; `proto` is `""` when there is
+no `/tcp` or `/udp` suffix.
+
+Note: error cases are deterministic because the parser walks the tokens
+from back to front; the first failing step wins. Several inputs that look
+malformed are accepted by Go because the tokenizer regexp silently skips
+stray `[`, `]` and empty segments; these are included on purpose.
+
+## users.json (`chisel-rs/users/v1`)
+
+Source of truth: `ParseAuth` (`share/settings/user.go`),
+`UserIndex.loadUserIndex` and `User.HasAccess` (`share/settings/users.go`,
+`user.go`). Test: `TestFixtureUsers`.
+
+```json
+{
+  "schema": "chisel-rs/users/v1",
+  "parse_auth": [ {"input": "user:p:w", "user": "user", "pass": "p:w"}, ... ],
+  "authfiles":  [ <case>, ... ]
+}
+```
+
+`parse_auth`: `ParseAuth(input)`. Splits at the first `:`; with no `:` both
+outputs are `""` (the caller treats an empty user as "no auth").
+
+An `authfiles` case has `name` (unique) and `file`, the exact bytes of the
+`--authfile` content (a JSON object mapping `"user:pass"` to a list of address
+regexes), and either:
+
+- success: `users`, sorted by `name`, each `{name, pass, addrs}`; plus an
+  optional `access` list of `{user, addr, allowed}` checks. `addrs` are the
+  compiled regex sources in file order; the wildcard entries `""` and `"*"`
+  both become `""` (match anything). `allowed` is `HasAccess(addr)`: true if
+  any regex *matches anywhere* in `addr` (unanchored unless the pattern uses
+  `^`/`$`). A user with an empty or `null` list matches nothing. Addresses are
+  the `UserAddr()` forms from remotes.json (`host:port`, `socks`,
+  `R:host:port`).
+- failure: `error` (exact message) or `error_prefix` (message must start with
+  it; used for `Invalid JSON: `, whose tail is Go's encoding/json text).
+
+Order across users is not significant (Go iterates a map); error cases
+contain a single offending entry so the message does not depend on order.
+Regexes in fixtures stay within the syntax shared by Go RE2 and the Rust
+`regex` crate.
