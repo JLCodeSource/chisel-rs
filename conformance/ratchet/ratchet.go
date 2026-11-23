@@ -1,6 +1,14 @@
 // Package ratchet compares `go test -json` output against an expectations file.
 package ratchet
 
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"slices"
+	"strings"
+)
+
 // Report is the outcome of comparing results with expectations.
 type Report struct {
 	Regressions []string // expected to pass, did not
@@ -11,11 +19,51 @@ type Report struct {
 func (r Report) OK() bool { return len(r.Regressions) == 0 && len(r.Unexpected) == 0 }
 
 // ParseExpectations parses an expectations file: one test name per line,
-// blank lines and #-comments ignored.
-func ParseExpectations(data []byte) []string { return nil }
+// blank lines and #-comments ignored. The result is sorted and de-duplicated.
+func ParseExpectations(data []byte) []string {
+	var out []string
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		line, _, _ := strings.Cut(sc.Text(), "#")
+		if line = strings.TrimSpace(line); line != "" {
+			out = append(out, line)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
 
 // Passed returns the sorted names of top-level tests that passed in `go test -json` output.
-func Passed(jsonOut []byte) []string { return nil }
+// Subtests and non-JSON lines are ignored.
+func Passed(jsonOut []byte) []string {
+	var out []string
+	sc := bufio.NewScanner(bytes.NewReader(jsonOut))
+	sc.Buffer(nil, 1<<20)
+	for sc.Scan() {
+		var ev struct{ Action, Test string }
+		if json.Unmarshal(sc.Bytes(), &ev) != nil {
+			continue
+		}
+		if ev.Action == "pass" && ev.Test != "" && !strings.Contains(ev.Test, "/") {
+			out = append(out, ev.Test)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
 
 // Check compares the expected list with the tests that passed.
-func Check(expected, passed []string) Report { return Report{} }
+func Check(expected, passed []string) Report {
+	var r Report
+	for _, e := range expected {
+		if !slices.Contains(passed, e) {
+			r.Regressions = append(r.Regressions, e)
+		}
+	}
+	for _, p := range passed {
+		if !slices.Contains(expected, p) {
+			r.Unexpected = append(r.Unexpected, p)
+		}
+	}
+	return r
+}
