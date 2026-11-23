@@ -20,14 +20,9 @@ async fn free_port() -> u16 {
         .port()
 }
 
-/// Stock Go chisel client -> Rust russh server -> echo server; bytes round-trip.
-#[tokio::test]
-async fn go_client_forwards_through_rust_server_to_echo() {
-    let client_bin =
-        std::env::var("CHISEL_CLIENT_BIN").expect("set CHISEL_CLIENT_BIN to the Go chisel binary");
-
+async fn spawn_echo() -> std::net::SocketAddr {
     let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let echo_addr = echo.local_addr().unwrap();
+    let addr = echo.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
             let (mut s, _) = echo.accept().await.unwrap();
@@ -41,6 +36,16 @@ async fn go_client_forwards_through_rust_server_to_echo() {
             });
         }
     });
+    addr
+}
+
+/// Stock Go chisel client -> Rust russh server -> echo server; bytes round-trip.
+#[tokio::test]
+async fn go_client_forwards_through_rust_server_to_echo() {
+    let client_bin =
+        std::env::var("CHISEL_CLIENT_BIN").expect("set CHISEL_CLIENT_BIN to the Go chisel binary");
+
+    let echo_addr = spawn_echo().await;
 
     let srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let srv_port = srv.local_addr().unwrap().port();
@@ -81,21 +86,7 @@ async fn go_client_forwards_through_rust_server_to_echo() {
 /// Runs the Go client against `serve_with_auth(user:pass)` using `client_auth`; true if bytes echo.
 async fn echoes_with_auth(server_auth: (&str, &str), client_auth: &str) -> bool {
     let client_bin = std::env::var("CHISEL_CLIENT_BIN").expect("set CHISEL_CLIENT_BIN");
-    let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let echo_addr = echo.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let (mut s, _) = echo.accept().await.unwrap();
-            tokio::spawn(async move {
-                let mut b = [0u8; 1024];
-                while let Ok(n) = s.read(&mut b).await {
-                    if n == 0 || s.write_all(&b[..n]).await.is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-    });
+    let echo_addr = spawn_echo().await;
     let srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let srv_port = srv.local_addr().unwrap().port();
     let (u, p) = (server_auth.0.to_string(), server_auth.1.to_string());
