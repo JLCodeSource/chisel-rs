@@ -88,9 +88,11 @@ impl std::error::Error for AuthfileError {}
 /// Parse the content of an `--authfile`. Users are returned sorted by name
 /// (Go iterates a map, so cross-user order is unspecified).
 pub fn parse_authfile(content: &str) -> Result<Vec<User>, AuthfileError> {
-    let raw: BTreeMap<String, Option<Vec<String>>> =
+    // Go decodes JSON null as an empty map / nil slice / "" string element.
+    let raw: Option<BTreeMap<String, Option<Vec<Option<String>>>>> =
         serde_json::from_str(content).map_err(|e| AuthfileError::InvalidJson(e.to_string()))?;
-    raw.into_iter()
+    raw.unwrap_or_default()
+        .into_iter()
         .map(|(auth, remotes)| {
             let (name, pass) = parse_auth(&auth);
             if name.is_empty() {
@@ -99,7 +101,10 @@ pub fn parse_authfile(content: &str) -> Result<Vec<User>, AuthfileError> {
             let addrs = remotes
                 .unwrap_or_default()
                 .into_iter()
-                .map(|r| AddrPattern::new(if r == "*" { String::new() } else { r }))
+                .map(|r| match r.unwrap_or_default() {
+                    r if r == "*" => AddrPattern::new(String::new()),
+                    r => AddrPattern::new(r),
+                })
                 .collect::<Result<_, _>>()?;
             Ok(User { name, pass, addrs })
         })
