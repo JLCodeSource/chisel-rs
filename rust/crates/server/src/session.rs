@@ -12,6 +12,7 @@ use russh::{Channel, ChannelOpenFailure};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::handshake::{channel_allowed, check_config, versions_differ};
+use crate::log::info;
 use crate::reverse::{bind_reverse, can_listen, pipe};
 use crate::users::Users;
 
@@ -85,6 +86,28 @@ struct ChiselHandler {
     user: Option<User>,
 }
 
+impl ChiselHandler {
+    /// The `config` request: validate it, start the reverse listeners, reply.
+    fn handle_config(&self, payload: &[u8], session: &Session) -> GlobalRequestReply {
+        let user = self.user.as_ref();
+        let cfg = match check_config(payload, user, self.options.reverse, &can_listen) {
+            Ok(cfg) => cfg,
+            Err(msg) => return GlobalRequestReply::Failure(msg.into_bytes()),
+        };
+        if versions_differ(&cfg.version, BUILD_VERSION) {
+            info!(
+                "session: Client version ({}) differs from server version ({})",
+                cfg.version.strip_prefix('v').unwrap_or(&cfg.version),
+                BUILD_VERSION.strip_prefix('v').unwrap_or(BUILD_VERSION),
+            );
+        }
+        for remote in cfg.remotes.into_iter().filter(|r| r.reverse) {
+            tokio::spawn(bind_reverse(session.handle(), remote));
+        }
+        GlobalRequestReply::Success(Vec::new())
+    }
+}
+
 impl Handler for ChiselHandler {
     type Error = russh::Error;
 
@@ -99,7 +122,7 @@ impl Handler for ChiselHandler {
                 Ok(Auth::Accept)
             }
             None => {
-                eprintln!("server: Login failed for user {user:?} ({})", self.peer);
+                info!("Login failed for user {user:?} ({})", self.peer);
                 Ok(Auth::reject())
             }
         }
@@ -113,24 +136,7 @@ impl Handler for ChiselHandler {
     ) -> Result<GlobalRequestReply, Self::Error> {
         Ok(match name {
             "ping" => GlobalRequestReply::Success(b"pong".to_vec()),
-            "config" => {
-                match check_config(data, self.user.as_ref(), self.options.reverse, &can_listen) {
-                    Ok(cfg) => {
-                        if versions_differ(&cfg.version, BUILD_VERSION) {
-                            eprintln!(
-                                "server: session: Client version ({}) differs from server version ({})",
-                                cfg.version.strip_prefix('v').unwrap_or(&cfg.version),
-                                BUILD_VERSION.strip_prefix('v').unwrap_or(BUILD_VERSION),
-                            );
-                        }
-                        for remote in cfg.remotes.into_iter().filter(|r| r.reverse) {
-                            tokio::spawn(bind_reverse(session.handle(), remote));
-                        }
-                        GlobalRequestReply::Success(Vec::new())
-                    }
-                    Err(msg) => GlobalRequestReply::Failure(msg.into_bytes()),
-                }
-            }
+            "config" => self.handle_config(data, session),
             _ => GlobalRequestReply::Failure(Vec::new()),
         })
     }
@@ -151,7 +157,7 @@ impl Handler for ChiselHandler {
         let dest = String::from_utf8_lossy(data).into_owned();
         if !channel_allowed(self.user.as_ref(), &dest) {
             let (addr, _) = l4_proto(&dest);
-            eprintln!("server: Denied connection to {addr} (ACL)");
+            info!("Denied connection to {addr} (ACL)");
             reply
                 .reject(ChannelOpenFailure::AdministrativelyProhibited)
                 .await;

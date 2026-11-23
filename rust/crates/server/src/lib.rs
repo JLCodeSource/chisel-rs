@@ -2,6 +2,8 @@
 
 use clap::Args;
 
+use crate::log::info;
+
 /// Run chisel in server mode.
 #[derive(Args, Debug, Clone, Default)]
 #[command(override_usage = "chisel server [options]")]
@@ -63,6 +65,7 @@ pub struct ServerArgs {
 }
 
 mod handshake;
+mod log;
 mod reverse;
 mod session;
 mod users;
@@ -97,14 +100,14 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?;
     runtime.block_on(async {
-        eprintln!("server: Fingerprint {}", key.fingerprint());
+        info!("Fingerprint {}", key.fingerprint());
         if !users.is_empty() {
-            eprintln!("server: User authentication enabled");
+            info!("User authentication enabled");
         }
         let listener = tokio::net::TcpListener::bind(format!("{host}:{port}"))
             .await
             .map_err(|e| e.to_string())?;
-        eprintln!("server: Listening on http://{host}:{port}");
+        info!("Listening on http://{host}:{port}");
         session::serve(
             listener,
             &key,

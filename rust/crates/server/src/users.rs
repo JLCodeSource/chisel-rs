@@ -1,5 +1,6 @@
 //! The server's user index: `--auth` plus `--authfile` (`server.go:60-77`, `users.go`).
 
+use crate::log::info;
 use chisel_core::users::{User, parse_auth, parse_authfile};
 
 /// Who may connect. Empty means authentication is off and everybody may.
@@ -21,7 +22,7 @@ impl Users {
             users.push(User::allow_all(&name, &pass));
         }
         if let Some(path) = authfile.filter(|p| !p.is_empty()) {
-            eprintln!("server: users: Loading configuration file {path}");
+            info!("users: Loading configuration file {path}");
             let content = std::fs::read_to_string(path)
                 .map_err(|e| format!("Failed to read auth file: {path}, error: {e}"))?;
             for user in parse_authfile(&content).map_err(|e| e.to_string())? {
