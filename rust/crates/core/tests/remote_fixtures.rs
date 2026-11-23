@@ -112,3 +112,8 @@ fn forward_tcp_cases() {
 fn reverse_and_udp_cases() {
     check_group("reverse-udp");
 }
+
+#[test]
+fn socks_udpsocks_and_stdio_cases() {
+    check_group("socks-stdio");
+}
