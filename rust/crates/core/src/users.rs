@@ -2,8 +2,11 @@
 //! `share/settings/user.go` and `users.go`).
 
 /// Port of Go's `ParseAuth`: split at the first `:`; with no `:` both are empty.
-pub fn parse_auth(_auth: &str) -> (String, String) {
-    (String::new(), String::new())
+pub fn parse_auth(auth: &str) -> (String, String) {
+    match auth.split_once(':') {
+        Some((user, pass)) => (user.to_owned(), pass.to_owned()),
+        None => (String::new(), String::new()),
+    }
 }
 
 #[cfg(test)]
