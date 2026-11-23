@@ -280,10 +280,10 @@ func cliCases(a, b keyVector) []cliCase {
 			Args:   withArgs(keyfile, "ck-!!!"),
 			Expect: cliExpect{ErrorContains: "Invalid chisel key"}},
 		{Name: "keyfile_chisel_key_trailing_newline", Mode: "server",
-			Note:   "the key file is not trimmed, so a trailing newline breaks the base64 decode",
+			Note:   "Go's base64 decoder skips \\r and \\n, so a trailing newline is accepted; Rust must not reject it",
 			Args:   withArgs(keyfile, "{dir}/key.ck"),
 			Files:  map[string]string{"key.ck": a.ChiselKey + "\n"},
-			Expect: cliExpect{ErrorContains: "Invalid chisel key"}},
+			Expect: cliExpect{Fingerprint: a.Fingerprint}},
 	}
 }
 
