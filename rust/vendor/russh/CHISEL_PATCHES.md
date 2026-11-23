@@ -38,3 +38,14 @@ with `pong` (`tunnel_out_ssh.go:21`).
 Tests: `spikes/rust-server/tests/go_client.rs`
 `go_client_receives_config_error_text_from_rust_server`,
 `go_client_keepalive_pings_reach_rust_server` (stock Go client).
+
+### 4. Server-initiated custom channels (`server::Handle::channel_open_custom`)
+(`src/server/session.rs`)
+chisel reverse tunnels (`R:` remotes) have the *server* open `chisel` channels to the
+client, with the destination as extra data (`tunnel_in_proxy.go:174`). Stock russh only
+opens session/x11/forwarded-tcpip/... channels from the server.
+- New `server::Handle::channel_open_custom(kind, extra) -> Channel<Msg>` and
+  `server::Session::channel_open_custom(kind, extra) -> ChannelId`.
+
+Test: `spikes/rust-server/tests/go_client.rs`
+`rust_server_opens_chisel_channels_to_go_client_for_reverse_remote` (stock Go client).

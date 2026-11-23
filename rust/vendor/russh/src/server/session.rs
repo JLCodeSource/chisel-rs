@@ -61,6 +61,12 @@ pub enum Msg {
         server_socket_path: String,
         channel_ref: ChannelRef,
     },
+    /// CHISEL PATCH
+    ChannelOpenCustom {
+        kind: String,
+        extra: Vec<u8>,
+        channel_ref: ChannelRef,
+    },
     ChannelOpenX11 {
         originator_address: String,
         originator_port: u32,
@@ -372,6 +378,30 @@ impl Handle {
             .await
     }
 
+    /// CHISEL PATCH: open a channel of arbitrary type `kind` towards the client, with
+    /// `extra` appended verbatim after the channel-open header (chisel's reverse tunnels
+    /// open `chisel` channels whose extra data is the destination `host:port`).
+    pub async fn channel_open_custom<A: Into<String>>(
+        &self,
+        kind: A,
+        extra: &[u8],
+    ) -> Result<Channel<Msg>, Error> {
+        let (sender, receiver) = channel(self.channel_buffer_size);
+        let channel_ref = ChannelRef::new(sender);
+        let window_size_ref = channel_ref.window_size().clone();
+
+        self.sender
+            .send(Msg::ChannelOpenCustom {
+                kind: kind.into(),
+                extra: extra.to_vec(),
+                channel_ref,
+            })
+            .await
+            .map_err(|_| Error::SendError)?;
+        self.wait_channel_confirmation(receiver, window_size_ref)
+            .await
+    }
+
     pub async fn channel_open_x11<A: Into<String>>(
         &self,
         originator_address: A,
@@ -585,6 +615,14 @@ impl Session {
                 channel_ref,
             } => {
                 let id = self.channel_open_forwarded_streamlocal(&server_socket_path)?;
+                self.channels.insert(id, channel_ref);
+            }
+            Msg::ChannelOpenCustom {
+                kind,
+                extra,
+                channel_ref,
+            } => {
+                let id = self.channel_open_custom(&kind, &extra)?;
                 self.channels.insert(id, channel_ref);
             }
             Msg::ChannelOpenX11 {
@@ -1404,6 +1442,14 @@ impl Session {
         self.channel_open_generic(b"forwarded-streamlocal@openssh.com", |write| {
             socket_path.encode(write)?;
             "".encode(write)?;
+            Ok(())
+        })
+    }
+
+    /// CHISEL PATCH: open a channel of arbitrary type with raw extra data.
+    pub fn channel_open_custom(&mut self, kind: &str, extra: &[u8]) -> Result<ChannelId, Error> {
+        self.channel_open_generic(kind.as_bytes(), |write| {
+            write.extend_from_slice(extra);
             Ok(())
         })
     }
