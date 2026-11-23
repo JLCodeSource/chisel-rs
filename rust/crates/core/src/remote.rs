@@ -101,17 +101,26 @@ fn tokenize(s: &str) -> Vec<&str> {
     parts
 }
 
+const REVERSE_PREFIX: &str = "R:";
+
 fn is_port(s: &str) -> bool {
     matches!(s.parse::<i64>(), Ok(1..=65535))
 }
 
 /// Parses a remote string such as `R:3000:google.com:80` (port of Go's `DecodeRemote`).
 pub fn decode_remote(s: &str) -> Result<Remote, RemoteError> {
+    let (s, reverse) = match s.strip_prefix(REVERSE_PREFIX) {
+        Some(rest) => (rest, true),
+        None => (s, false),
+    };
     let parts = tokenize(s);
     if parts.is_empty() || parts.len() >= 5 {
         return Err(RemoteError::Invalid);
     }
-    let mut r = Remote::default();
+    let mut r = Remote {
+        reverse,
+        ..Remote::default()
+    };
     // Parse from back to front so the remote side is set first and provides defaults.
     for p in parts.iter().rev() {
         let (p, proto) = l4_proto(p);
@@ -165,7 +174,12 @@ impl Remote {
         } else {
             &self.local_port
         };
-        format!("{}:{}:{}", self.local_host, local_port, self.remote())
+        let mut remote = self.remote();
+        if self.remote_proto == "udp" {
+            remote.push_str("/udp");
+        }
+        let prefix = if self.reverse { REVERSE_PREFIX } else { "" };
+        format!("{prefix}{}:{}:{remote}", self.local_host, local_port)
     }
 
     /// The decodable local portion (Go `Local`).
@@ -180,6 +194,9 @@ impl Remote {
 
     /// The string matched against authfile regexes (Go `UserAddr`).
     pub fn user_addr(&self) -> String {
+        if self.reverse {
+            return format!("{REVERSE_PREFIX}{}:{}", self.local_host, self.local_port);
+        }
         format!("{}:{}", self.remote_host, self.remote_port)
     }
 }
@@ -187,11 +204,18 @@ impl Remote {
 /// The log form `local=>remote` (Go `String`).
 impl std::fmt::Display for Remote {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.reverse {
+            f.write_str(REVERSE_PREFIX)?;
+        }
         write!(
             f,
             "{}=>{}",
             self.local().trim_start_matches("0.0.0.0:"),
             self.remote().trim_start_matches("127.0.0.1:")
-        )
+        )?;
+        if self.remote_proto == "udp" {
+            f.write_str("/udp")?;
+        }
+        Ok(())
     }
 }
