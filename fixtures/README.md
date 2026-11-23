@@ -6,7 +6,8 @@ crates are driven from the same files. All files are UTF-8 JSON with a
 top-level `schema` string. Consumers should reject an unknown `schema`.
 
 Adding a case means editing the JSON and running `go test ./share/settings`
-(it must pass against Go first), then adding the Rust-side test.
+(it must pass against Go first), then adding the Rust-side test. `keys.json`
+is the exception: it is generated (see below).
 
 ## remotes.json (`chisel-rs/remotes/v1`)
 
@@ -88,3 +89,51 @@ Order across users is not significant (Go iterates a map); error cases
 contain a single offending entry so the message does not depend on order.
 Regexes in fixtures stay within the syntax shared by Go RE2 and the Rust
 `regex` crate.
+
+## keys.json (`chisel-rs/keys/v1`)
+
+Source of truth: `share/ccrypto` (`determ_rand.go`, `generate_key_go119.go`,
+`keys.go`, `keys_helpers.go`), `server/server.go` (key loading, fingerprint
+log line) and `main.go` (`--keygen`, env fallbacks). Tests:
+`TestFixtureKeysRegenerates` (regenerates the file from the seed list in the
+test and diffs it) and `TestFixtureKeysCLI` (runs the `cli` cases against the
+chisel binary, `CHISEL_SERVER_BIN` or built from source). **Do not edit by
+hand**: change the spec in `share/ccrypto/fixtures_test.go` and run
+`UPDATE_FIXTURES=1 go test ./share/ccrypto -run Regenerates`.
+
+```json
+{ "schema": "chisel-rs/keys/v1", "note": "...",
+  "vectors": [ <vector>, ... ], "cli": [ <case>, ... ] }
+```
+
+A `vectors` entry is the full derivation for one `--key` seed (P-256):
+`name`, optional `note`, `seed_hex` (the exact seed bytes; authoritative),
+`seed` (the seed as text, only present when it is short and printable),
+`determ_rand_hex` (first 64 bytes of the `NewDetermRand` stream: 2048 rounds
+of SHA-512 splitting into next/out halves, then one more round per 32 bytes),
+`private_scalar_hex` (`k = (first 40 bytes mod (N-1)) + 1`),
+`public_point_hex` (uncompressed SEC1), `pem` (`EC PRIVATE KEY`, SEC1 DER,
+with trailing newline), `chisel_key` (`ck-` + unpadded base64 of the same DER),
+`public_key` (ssh `authorized_keys` line, no newline) and `fingerprint`
+(standard base64 of SHA-256 of the ssh public key blob; this is the string in
+the server's `Fingerprint <fp>` log line and the client's `--fingerprint`).
+
+An empty seed is not deterministic (Go uses `crypto/rand`), so it has no
+vector; `cli` cases cover the random paths with patterns.
+
+A `cli` case runs `chisel <args>` with all `CHISEL_*` variables removed from the
+environment and then `env` added. `{dir}` in `args`, `env` values is replaced by a
+fresh temp dir containing `files` (name to content). `mode` is:
+
+- `keygen`: runs to completion. `expect`: `stdout` (exact; `--keygen -` prints
+  the key with no trailing newline) and/or `stdout_pattern` (regexp), and
+  `file` + `file_content` + `file_mode` (octal, e.g. `0600`) relative to `{dir}`.
+- `server`: runs until the log line `Fingerprint <fp>` or exit, then stops.
+  `expect`: `fingerprint` (exact) or `fingerprint_pattern`, or `error_contains`
+  (a substring of what the process logs before exiting non-zero).
+
+Behaviours pinned by these cases (several are Go quirks Rust must keep):
+`--keygen` ignores `CHISEL_KEY` (env is read after the keygen branch);
+`--keyfile` beats `--key`/`CHISEL_KEY`; flags beat `CHISEL_KEY(_FILE)`; a
+`--keyfile` value starting with `ck-` is the key itself, not a path; key files
+are not trimmed but Go's base64 decoder skips `\r`/`\n`.
