@@ -221,3 +221,35 @@ async fn go_client_keepalive_pings_reach_rust_server() {
         stats.pings.load(Ordering::SeqCst)
     );
 }
+
+/// Reverse tunnel: the stock Go client asks the Rust server to listen on
+/// `R:` and the server must open `chisel` channels *to the client*
+/// (server-initiated custom channel), which the Go client dials to the echo server.
+#[tokio::test]
+async fn rust_server_opens_chisel_channels_to_go_client_for_reverse_remote() {
+    let echo_addr = spawn_echo().await;
+    let srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_port = srv.local_addr().unwrap().port();
+    tokio::spawn(spike_rust_server::serve_reverse(srv));
+    let reverse = free_port().await;
+    let (_client, _lines) = spawn_client_with_stderr(&[
+        format!("127.0.0.1:{srv_port}"),
+        format!("R:127.0.0.1:{reverse}:{echo_addr}"),
+    ]);
+    let mut conn = None;
+    for _ in 0..100 {
+        if let Ok(c) = TcpStream::connect(("127.0.0.1", reverse)).await {
+            conn = Some(c);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut conn = conn.expect("rust server never listened on the reverse remote");
+    conn.write_all(b"reverse hello").await.unwrap();
+    let mut buf = [0u8; 13];
+    tokio::time::timeout(Duration::from_secs(5), conn.read_exact(&mut buf))
+        .await
+        .expect("timed out waiting for echo through reverse tunnel")
+        .expect("read failed");
+    assert_eq!(&buf, b"reverse hello");
+}

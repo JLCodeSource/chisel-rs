@@ -14,18 +14,25 @@ pub async fn serve_with_auth(listener: TcpListener, user: &str, pass: &str) -> a
         listener,
         Some((user.to_string(), pass.to_string())),
         Arc::default(),
+        false,
     )
     .await
 }
 
 /// Serve chisel (WS upgrade with `chisel-v3` -> SSH server) on `listener` forever.
 pub async fn serve(listener: TcpListener) -> anyhow::Result<()> {
-    run(listener, None, Arc::default()).await
+    run(listener, None, Arc::default(), false).await
+}
+
+/// Like [`serve`] but reverse remotes (`R:...`) are allowed: the server listens
+/// and tunnels each connection back to the client over a server-opened `chisel` channel.
+pub async fn serve_reverse(listener: TcpListener) -> anyhow::Result<()> {
+    run(listener, None, Arc::default(), true).await
 }
 
 /// Like [`serve`] but records what the server saw in `stats`.
 pub async fn serve_with_stats(listener: TcpListener, stats: Arc<Stats>) -> anyhow::Result<()> {
-    run(listener, None, stats).await
+    run(listener, None, stats, false).await
 }
 
 /// Counters the tests use to observe the server side of the protocol.
@@ -37,7 +44,12 @@ pub struct Stats {
 
 type Creds = Option<(String, String)>;
 
-async fn run(listener: TcpListener, creds: Creds, stats: Arc<Stats>) -> anyhow::Result<()> {
+async fn run(
+    listener: TcpListener,
+    creds: Creds,
+    stats: Arc<Stats>,
+    reverse: bool,
+) -> anyhow::Result<()> {
     let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
     let config = Arc::new(server::Config {
         server_id: russh::SshId::Standard("SSH-chisel-v3-server".into()),
@@ -51,7 +63,7 @@ async fn run(listener: TcpListener, creds: Creds, stats: Arc<Stats>) -> anyhow::
         let creds = creds.clone();
         let stats = stats.clone();
         tokio::spawn(async move {
-            if let Err(e) = session(config, tcp, creds, stats).await {
+            if let Err(e) = session(config, tcp, creds, stats, reverse).await {
                 eprintln!("session ended: {e:#}");
             }
         });
@@ -63,9 +75,19 @@ async fn session(
     tcp: TcpStream,
     creds: Creds,
     stats: Arc<Stats>,
+    reverse: bool,
 ) -> anyhow::Result<()> {
     let stream = ws::accept(tcp).await?;
-    let running = server::run_stream(config, stream, ChiselHandler { creds, stats }).await?;
+    let running = server::run_stream(
+        config,
+        stream,
+        ChiselHandler {
+            creds,
+            stats,
+            reverse,
+        },
+    )
+    .await?;
     running.await?;
     Ok(())
 }
@@ -73,6 +95,7 @@ async fn session(
 struct ChiselHandler {
     creds: Creds,
     stats: Arc<Stats>,
+    reverse: bool,
 }
 
 impl Handler for ChiselHandler {
@@ -91,7 +114,7 @@ impl Handler for ChiselHandler {
         &mut self,
         name: &str,
         data: &[u8],
-        _session: &mut Session,
+        session: &mut Session,
     ) -> Result<GlobalRequestReply, Self::Error> {
         Ok(match name {
             "ping" => {
@@ -100,8 +123,13 @@ impl Handler for ChiselHandler {
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 GlobalRequestReply::Success(b"pong".to_vec())
             }
-            "config" => match check_config(data) {
-                Ok(()) => GlobalRequestReply::Success(Vec::new()),
+            "config" => match check_config(data, self.reverse) {
+                Ok(remotes) => {
+                    for r in remotes {
+                        tokio::spawn(bind_reverse(session.handle(), r));
+                    }
+                    GlobalRequestReply::Success(Vec::new())
+                }
                 Err(msg) => GlobalRequestReply::Failure(msg.into_bytes()),
             },
             _ => GlobalRequestReply::Failure(Vec::new()),
@@ -136,15 +164,50 @@ impl Handler for ChiselHandler {
     }
 }
 
-/// Validate the client's `config` JSON like Go's server does; reverse is never enabled here.
-fn check_config(data: &[u8]) -> Result<(), String> {
+/// A reverse remote: the server listens on `listen` and the client dials `dest`.
+struct ReverseRemote {
+    listen: String,
+    dest: String,
+}
+
+/// Validate the client's `config` JSON like Go's server does (server_handler.go:105-148);
+/// returns the reverse remotes to bind.
+fn check_config(data: &[u8], allow_reverse: bool) -> Result<Vec<ReverseRemote>, String> {
     let cfg: serde_json::Value =
         serde_json::from_slice(data).map_err(|_| "invalid config".to_string())?;
-    let reverse = cfg["Remotes"]
-        .as_array()
-        .is_some_and(|r| r.iter().any(|r| r["Reverse"].as_bool() == Some(true)));
-    if reverse {
-        return Err("Reverse port forwarding not enabled on server".into());
+    let mut out = Vec::new();
+    for r in cfg["Remotes"].as_array().into_iter().flatten() {
+        if r["Reverse"].as_bool() != Some(true) {
+            continue;
+        }
+        if !allow_reverse {
+            return Err("Reverse port forwarding not enabled on server".into());
+        }
+        let s = |k: &str| r[k].as_str().unwrap_or("").to_string();
+        out.push(ReverseRemote {
+            listen: format!("{}:{}", s("LocalHost"), s("LocalPort")),
+            dest: format!("{}:{}", s("RemoteHost"), s("RemotePort")),
+        });
     }
-    Ok(())
+    Ok(out)
+}
+
+/// Listen for a reverse remote and tunnel each connection to the client over a
+/// server-opened `chisel` channel whose extra data is the destination
+/// (tunnel_in_proxy.go:174).
+async fn bind_reverse(handle: server::Handle, r: ReverseRemote) {
+    let Ok(listener) = TcpListener::bind(&r.listen).await else {
+        return;
+    };
+    while let Ok((mut conn, _)) = listener.accept().await {
+        let handle = handle.clone();
+        let dest = r.dest.clone();
+        tokio::spawn(async move {
+            let Ok(chan) = handle.channel_open_custom("chisel", dest.as_bytes()).await else {
+                return;
+            };
+            let mut chan = chan.into_stream();
+            let _ = tokio::io::copy_bidirectional(&mut conn, &mut chan).await;
+        });
+    }
 }
