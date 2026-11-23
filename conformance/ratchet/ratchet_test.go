@@ -1,6 +1,8 @@
 package ratchet_test
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -52,5 +54,50 @@ func TestCheckExactMatchAndEmptyAreOK(t *testing.T) {
 	}
 	if r := ratchet.Check(nil, nil); !r.OK() {
 		t.Fatalf("empty: %+v", r)
+	}
+}
+
+func write(t *testing.T, dir, name, body string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCheckDirPerCombo(t *testing.T) {
+	exp, res := t.TempDir(), t.TempDir()
+	combos := []string{"go-go", "rust-go", "go-rust", "rust-rust"}
+	write(t, exp, "go-go.txt", "TestA\n")
+	write(t, res, "go-go.json", `{"Action":"pass","Test":"TestA"}`+"\n")
+	// rust combos: nothing expected, and no results file at all (binary missing).
+	for _, c := range combos[1:] {
+		write(t, exp, c+".txt", "# nothing yet\n")
+	}
+	reports, err := ratchet.CheckDir(exp, res, combos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range combos {
+		if !reports[c].OK() {
+			t.Errorf("%s: %+v", c, reports[c])
+		}
+	}
+}
+
+func TestCheckDirMissingResultsIsRegressionWhenSomethingExpected(t *testing.T) {
+	exp, res := t.TempDir(), t.TempDir()
+	write(t, exp, "rust-go.txt", "TestA\n")
+	reports, err := ratchet.CheckDir(exp, res, []string{"rust-go"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(reports["rust-go"].Regressions, []string{"TestA"}) {
+		t.Fatalf("%+v", reports["rust-go"])
+	}
+}
+
+func TestCheckDirMissingExpectationsFileIsAnError(t *testing.T) {
+	if _, err := ratchet.CheckDir(t.TempDir(), t.TempDir(), []string{"go-go"}); err == nil {
+		t.Fatal("want error for missing go-go.txt")
 	}
 }

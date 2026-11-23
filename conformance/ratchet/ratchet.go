@@ -67,3 +67,10 @@ func Check(expected, passed []string) Report {
 	}
 	return r
 }
+
+// CheckDir checks every combo: expectations come from expectDir/<combo>.txt
+// (required) and results from resultsDir/<combo>.json (a missing file means
+// nothing passed, e.g. the binary was absent).
+func CheckDir(expectDir, resultsDir string, combos []string) (map[string]Report, error) {
+	return nil, nil
+}
