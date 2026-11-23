@@ -2,6 +2,9 @@
 
 use clap::Args;
 
+pub mod config;
+pub mod server_url;
+
 /// Run chisel in client mode.
 #[derive(Args, Debug, Clone)]
 #[command(override_usage = "chisel client [options] <server> <remote> [remote] ...")]
