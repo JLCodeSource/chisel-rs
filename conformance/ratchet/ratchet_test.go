@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/jpillora/chisel/conformance/ratchet"
@@ -99,5 +100,32 @@ func TestCheckDirMissingResultsIsRegressionWhenSomethingExpected(t *testing.T) {
 func TestCheckDirMissingExpectationsFileIsAnError(t *testing.T) {
 	if _, err := ratchet.CheckDir(t.TempDir(), t.TempDir(), []string{"go-go"}); err == nil {
 		t.Fatal("want error for missing go-go.txt")
+	}
+}
+
+func TestVerifyReportsAndFails(t *testing.T) {
+	exp, res := t.TempDir(), t.TempDir()
+	write(t, exp, "go-go.txt", "TestA\nTestB\n")
+	write(t, res, "go-go.json", `{"Action":"pass","Test":"TestA"}`+"\n"+`{"Action":"pass","Test":"TestZ"}`+"\n")
+	write(t, exp, "rust-go.txt", "")
+	var buf strings.Builder
+	err := ratchet.Verify(&buf, exp, res, []string{"go-go", "rust-go"})
+	if err == nil {
+		t.Fatal("want error")
+	}
+	out := buf.String()
+	for _, want := range []string{"go-go", "REGRESSION TestB", "UNEXPECTED PASS TestZ (add it to go-go.txt)", "rust-go ok"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestVerifyOKReturnsNil(t *testing.T) {
+	exp, res := t.TempDir(), t.TempDir()
+	write(t, exp, "rust-go.txt", "")
+	var buf strings.Builder
+	if err := ratchet.Verify(&buf, exp, res, []string{"rust-go"}); err != nil {
+		t.Fatal(err)
 	}
 }
