@@ -39,3 +39,6 @@ _testmain.go
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
+
+# conformance matrix output
+conformance/results/

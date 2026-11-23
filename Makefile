@@ -50,3 +50,7 @@ clean:
 	rm -rf ${DIRBASE}/*
 
 .PHONY: all freebsd linux windows docker dep lint test release clean
+
+.PHONY: conformance
+conformance:
+	cd conformance && go run ./cmd/matrix
