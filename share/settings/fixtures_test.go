@@ -56,6 +56,7 @@ type remoteCase struct {
 	Parsed  *remoteFixture `json:"parsed"`
 	Derived *remoteDerived `json:"derived"`
 	Error   string         `json:"error"`
+	Note    string         `json:"note"`
 }
 
 type remotesFile struct {
@@ -209,7 +210,7 @@ func TestFixtureUsers(t *testing.T) {
 				if u.Pass != w.Pass {
 					t.Errorf("user %q pass %q, want %q", w.Name, u.Pass, w.Pass)
 				}
-				var addrs []string
+				addrs := []string{}
 				for _, a := range u.Addrs {
 					addrs = append(addrs, a.String())
 				}
