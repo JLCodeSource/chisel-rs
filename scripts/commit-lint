@@ -63,8 +63,9 @@ def resolve_base(before, after, branch):
 def commits(before, after, branch):
     base = resolve_base(before, after, branch)
     if base is None:
-        return [(after, *describe(after))]
-    shas = git("rev-list", "--reverse", "--no-merges", "%s..%s" % (base, after)).stdout.split()
+        shas = [after]
+    else:
+        shas = git("rev-list", "--reverse", "--no-merges", "%s..%s" % (base, after)).stdout.split()
     return [(s, *describe(s)) for s in shas]
 
 

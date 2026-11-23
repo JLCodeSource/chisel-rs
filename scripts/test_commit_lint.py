@@ -37,6 +37,9 @@ class Repo:
             p.write_text(body + str(self.n))
         self.git("add", "-A")
         self.git("commit", "-q", "-m", subject)
+        return self.head()
+
+    def head(self):
         return self.git("rev-parse", "HEAD")
 
     def lint(self, before, after, *extra):
@@ -53,10 +56,10 @@ class CommitLintTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.repo = Repo(self.tmp.name)
-        self.base = self.repo.git("rev-parse", "HEAD")
+        self.base = self.repo.head()
 
     def run_range(self, *extra):
-        return self.repo.lint(self.base, self.repo.git("rev-parse", "HEAD"), *extra)
+        return self.repo.lint(self.base, self.repo.head(), *extra)
 
     # --- subjects (hard failures) ---
 
@@ -153,7 +156,7 @@ class CommitLintTest(unittest.TestCase):
     def test_first_push_uses_commits_since_default_branch(self):
         self.repo.git("checkout", "-q", "-b", "topic")
         self.repo.commit("bad subject")
-        after = self.repo.git("rev-parse", "HEAD")
+        after = self.repo.head()
         r = self.repo.lint(ZEROS, after, "--default-branch", "main")
         self.assertEqual(r.returncode, 1)
         self.assertIn("bad subject", r.stdout)
@@ -163,32 +166,32 @@ class CommitLintTest(unittest.TestCase):
         self.repo.commit("old junk")
         self.repo.git("checkout", "-q", "-b", "topic")
         self.repo.commit("docs: ok", {"docs/a.md": "a"})
-        after = self.repo.git("rev-parse", "HEAD")
+        after = self.repo.head()
         r = self.repo.lint(ZEROS, after, "--default-branch", "main")
         self.assertEqual(r.returncode, 0, r.stdout)
 
     def test_force_push_with_unknown_before_falls_back(self):
         self.repo.git("checkout", "-q", "-b", "topic")
         self.repo.commit("bad subject")
-        after = self.repo.git("rev-parse", "HEAD")
+        after = self.repo.head()
         r = self.repo.lint("1" * 40, after, "--default-branch", "main")
         self.assertEqual(r.returncode, 1)
         self.assertIn("bad subject", r.stdout)
 
     def test_force_push_rewrite_uses_merge_base(self):
         self.repo.commit("docs: kept", {"docs/k.md": "k"})
-        fork = self.repo.git("rev-parse", "HEAD")
+        fork = self.repo.head()
         old = self.repo.commit("docs: old tip", {"docs/o.md": "o"})
         self.repo.git("reset", "-q", "--hard", fork)
         self.repo.commit("wip: rewritten")
-        after = self.repo.git("rev-parse", "HEAD")
+        after = self.repo.head()
         r = self.repo.lint(old, after)
         self.assertEqual(r.returncode, 1)
         self.assertIn("wip: rewritten", r.stdout)
         self.assertNotIn("docs: kept", r.stdout)
 
     def test_empty_range_is_ok(self):
-        head = self.repo.git("rev-parse", "HEAD")
+        head = self.repo.head()
         self.assertEqual(self.repo.lint(head, head).returncode, 0)
 
 
