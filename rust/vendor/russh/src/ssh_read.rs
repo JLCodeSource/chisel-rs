@@ -228,6 +228,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_ssh_id_chisel_v3() {
+        // chisel (Go) identifies itself as `SSH-chisel-v3-server` / `SSH-chisel-v3-client`.
+        for id in ["SSH-chisel-v3-server", "SSH-chisel-v3-client"] {
+            let data = format!("{id}\r\n");
+            let mut read = SshRead::new(data.as_bytes());
+
+            let received = read.read_ssh_id().await.unwrap();
+            assert_eq!(received, id.as_bytes());
+        }
+    }
+
+    #[tokio::test]
     async fn test_ssh_id_openssh_7_4() {
         let data = "SSH-2.0-OpenSSH_7.4\n";
         let mut read = SshRead::new(data.as_bytes());
