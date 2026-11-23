@@ -6,14 +6,28 @@ use chisel_core::users::User;
 
 /// Decode and validate a client's `config` payload. `Err` is the text sent back in the
 /// failure reply, prefixed `server: ` as Go's `Errorf` does.
-#[allow(dead_code)] // wired into the session in the green commit
 pub fn check_config(
-    _payload: &[u8],
-    _user: Option<&User>,
-    _allow_reverse: bool,
-    _can_listen: &dyn Fn(&Remote) -> bool,
+    payload: &[u8],
+    user: Option<&User>,
+    allow_reverse: bool,
+    can_listen: &dyn Fn(&Remote) -> bool,
 ) -> Result<Config, String> {
-    todo!("validate the config")
+    let cfg = Config::decode(payload).map_err(|_| "server: invalid config".to_string())?;
+    for r in &cfg.remotes {
+        if let Some(user) = user {
+            let addr = r.user_addr();
+            if !user.has_access(&addr) {
+                return Err(format!("server: access to '{addr}' denied"));
+            }
+        }
+        if r.reverse && !allow_reverse {
+            return Err("server: Reverse port forwarding not enabled on server".into());
+        }
+        if r.reverse && !can_listen(r) {
+            return Err(format!("server: Server cannot listen on {r}"));
+        }
+    }
+    Ok(cfg)
 }
 
 #[cfg(test)]

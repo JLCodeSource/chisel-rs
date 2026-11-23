@@ -20,7 +20,10 @@ pub fn l4_proto(s: &str) -> (String, String) {
 }
 
 /// A parsed remote, with defaults applied (port of Go's `settings.Remote`).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+///
+/// Serializes with Go's field names (`LocalHost`, `UDPSocks`, ...), as in the `config` request.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
 pub struct Remote {
     pub local_host: String,
     pub local_port: String,
@@ -29,6 +32,7 @@ pub struct Remote {
     pub remote_port: String,
     pub remote_proto: String,
     pub socks: bool,
+    #[serde(rename = "UDPSocks")]
     pub udpsocks: bool,
     pub reverse: bool,
     pub stdio: bool,

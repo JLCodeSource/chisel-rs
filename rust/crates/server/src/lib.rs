@@ -99,6 +99,13 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
             .await
             .map_err(|e| e.to_string())?;
         eprintln!("server: Listening on http://{host}:{port}");
-        session::serve(listener, &key).await
+        session::serve(
+            listener,
+            &key,
+            session::Options {
+                reverse: args.reverse,
+            },
+        )
+        .await
     })
 }
