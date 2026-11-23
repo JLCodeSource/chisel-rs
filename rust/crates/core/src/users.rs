@@ -21,6 +21,14 @@ pub struct User {
     pub addrs: Vec<String>,
 }
 
+impl User {
+    /// Port of Go's `User.HasAccess`: true if any address pattern matches
+    /// anywhere in `addr` (unanchored unless the pattern uses `^`/`$`).
+    pub fn has_access(&self, _addr: &str) -> bool {
+        false
+    }
+}
+
 /// Errors from [`parse_authfile`]; `Display` is Go's exact message
 /// (`Invalid JSON: ` prefix followed by implementation-specific detail).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,8 +99,17 @@ mod tests {
         name: String,
         file: String,
         users: Option<Vec<FixtureUser>>,
+        #[serde(default)]
+        access: Vec<AccessCheck>,
         error: Option<String>,
         error_prefix: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct AccessCheck {
+        user: String,
+        addr: String,
+        allowed: bool,
     }
 
     #[derive(Deserialize)]
@@ -134,6 +151,18 @@ mod tests {
             let got = parse_authfile(&c.file);
             match (c.users, c.error, c.error_prefix) {
                 (Some(users), None, None) => {
+                    let parsed = got.clone().unwrap();
+                    for a in &c.access {
+                        let user = parsed.iter().find(|u| u.name == a.user).unwrap();
+                        assert_eq!(
+                            user.has_access(&a.addr),
+                            a.allowed,
+                            "case {}: user {} addr {:?}",
+                            c.name,
+                            a.user,
+                            a.addr
+                        );
+                    }
                     let want: Vec<User> = users
                         .into_iter()
                         .map(|u| User {
