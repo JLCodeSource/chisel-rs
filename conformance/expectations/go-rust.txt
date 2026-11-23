@@ -23,3 +23,9 @@ TestViaHTTPConnectProxy
 TestViaSocks5Proxy
 TestAuth
 TestAuthFromEnvironment
+TestAuthFile
+TestAuthMissingCredentialsRejected
+TestAuthUnknownUserRejected
+TestAuthWrongPasswordRejected
+TestServerInvalidAuthStringIsFatal
+TestServerMissingAuthFileIsFatal

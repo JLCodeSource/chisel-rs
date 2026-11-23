@@ -30,6 +30,13 @@ pub fn check_config(
     Ok(cfg)
 }
 
+/// The per-channel ACL (`tunnel_out_ssh.go:50-58`): the destination without its `/tcp` or
+/// `/udp` suffix must match the user's patterns. No user means no ACL.
+#[allow(dead_code)] // wired into the session in the green commit
+pub fn channel_allowed(_user: Option<&User>, _remote: &str) -> bool {
+    todo!("check the channel destination")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,5 +149,20 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err, "server: Reverse port forwarding not enabled on server");
+    }
+
+    #[test]
+    fn channels_are_checked_against_the_destination_without_its_protocol() {
+        assert!(channel_allowed(None, "anything:1"));
+        let u = user(r"^example\.com:80$");
+        assert!(channel_allowed(Some(&u), "example.com:80"));
+        assert!(!channel_allowed(Some(&u), "example.com:81"));
+        let u = user(r"^1\.1\.1\.1:53$");
+        assert!(channel_allowed(Some(&u), "1.1.1.1:53/udp"));
+        assert!(!channel_allowed(Some(&u), "1.1.1.1:54/udp"));
+        // socks channels are matched against the well-known token.
+        let u = user("^socks$");
+        assert!(channel_allowed(Some(&u), "socks"));
+        assert!(!channel_allowed(Some(&u), "example.com:80"));
     }
 }

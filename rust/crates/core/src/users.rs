@@ -56,6 +56,11 @@ pub struct User {
 }
 
 impl User {
+    /// The `--auth` user: allowed to reach every address (Go's `UserAllowAll`).
+    pub fn allow_all(_name: &str, _pass: &str) -> User {
+        todo!("a user matching every address")
+    }
+
     /// Port of Go's `User.HasAccess`: true if any address pattern matches
     /// anywhere in `addr` (unanchored unless the pattern uses `^`/`$`).
     pub fn has_access(&self, addr: &str) -> bool {
