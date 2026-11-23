@@ -88,10 +88,22 @@ fn client_help_has_every_go_flag() {
 
 #[test]
 fn short_flags_parse() {
-    // Go: --port/-p and --verbose/-v. Parsing succeeds; running is not implemented yet.
-    let o = chisel(&["server", "-p", "9000", "-v"]);
+    // Go: --port/-p and --verbose/-v. Parsing succeeds, so the server gets as far as the
+    // (missing) key file and exits 1 with Go's message, instead of exit 2 from clap.
+    let o = chisel(&[
+        "server",
+        "-p",
+        "9000",
+        "-v",
+        "--keyfile",
+        "/nonexistent/key",
+    ]);
     assert_eq!(o.status.code(), Some(1), "{o:?}");
-    assert!(err(&o).contains("not implemented"), "{}", err(&o));
+    assert!(
+        err(&o).contains("Failed to read key file /nonexistent/key"),
+        "{}",
+        err(&o)
+    );
 }
 
 #[test]
