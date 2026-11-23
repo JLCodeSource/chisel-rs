@@ -64,6 +64,19 @@ pub struct ServerArgs {
 
 mod session;
 
+/// Go's defaults: `--host`/`$HOST` else 0.0.0.0, `--port`/`$PORT` else 8080.
+fn listen_addr(args: &ServerArgs) -> (String, String) {
+    let or_default = |v: &Option<String>, default: &str| {
+        v.clone()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| default.to_string())
+    };
+    (
+        or_default(&args.host, "0.0.0.0"),
+        or_default(&args.port, "8080"),
+    )
+}
+
 /// Run the server: resolve the host key, listen, and serve until killed.
 pub fn run(args: ServerArgs) -> Result<(), String> {
     // Like Go, --keygen runs before env fallbacks, so $CHISEL_KEY never seeds it.
@@ -74,10 +87,7 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
     let key = chisel_core::keys::server_key(args.keyfile.as_deref(), args.key.as_deref(), &|k| {
         std::env::var(k).ok()
     })?;
-    let host = args.host.clone().filter(|h| !h.is_empty());
-    let host = host.unwrap_or_else(|| "0.0.0.0".into());
-    let port = args.port.clone().filter(|p| !p.is_empty());
-    let port = port.unwrap_or_else(|| "8080".into());
+    let (host, port) = listen_addr(&args);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

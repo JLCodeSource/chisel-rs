@@ -9,15 +9,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 /// Accept connections on `listener` forever.
 pub async fn serve(listener: TcpListener, key: &PrivateKey) -> Result<(), String> {
-    let host_key = russh::keys::decode_secret_key(&key.pem(), None).map_err(|e| e.to_string())?;
-    let config = Arc::new(server::Config {
-        server_id: russh::SshId::Standard(
-            format!("SSH-{}-server", chisel_tunnel::PROTOCOL_VERSION).into(),
-        ),
-        keys: vec![host_key],
-        auth_rejection_time: std::time::Duration::from_millis(10),
-        ..Default::default()
-    });
+    let config = Arc::new(ssh_config(key)?);
     loop {
         let (tcp, _) = listener.accept().await.map_err(|e| e.to_string())?;
         let config = config.clone();
@@ -25,6 +17,19 @@ pub async fn serve(listener: TcpListener, key: &PrivateKey) -> Result<(), String
             let _ = connection(config, tcp).await;
         });
     }
+}
+
+/// The SSH server settings: chisel's banner and the chisel host key.
+fn ssh_config(key: &PrivateKey) -> Result<server::Config, String> {
+    let host_key = russh::keys::decode_secret_key(&key.pem(), None).map_err(|e| e.to_string())?;
+    Ok(server::Config {
+        server_id: russh::SshId::Standard(
+            format!("SSH-{}-server", chisel_tunnel::PROTOCOL_VERSION).into(),
+        ),
+        keys: vec![host_key],
+        auth_rejection_time: std::time::Duration::from_millis(10),
+        ..Default::default()
+    })
 }
 
 async fn connection(config: Arc<server::Config>, tcp: TcpStream) -> Result<(), String> {
