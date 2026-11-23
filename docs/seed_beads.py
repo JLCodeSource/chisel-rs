@@ -6,7 +6,7 @@ import json, subprocess, sys
 TDD = ("Work strictly red/green/refactor: write the failing test first and commit it "
        "(commit message prefix `test:` - red), make it pass with the smallest change "
        "(`feat:`/`fix:` - green), then clean up with tests still green (`refactor:`). "
-       "See CLAUDE.md.")
+       "See AGENTS.md.")
 
 B = []
 def bead(key, title, desc, acc, deps=(), labels=(), t="task", p=2, parent=None):
