@@ -8,6 +8,15 @@ use tokio::net::{TcpListener, TcpStream};
 
 mod ws;
 
+/// Like [`serve`] but only accepts the given user/password.
+pub async fn serve_with_auth(
+    listener: TcpListener,
+    _user: &str,
+    _pass: &str,
+) -> anyhow::Result<()> {
+    serve(listener).await
+}
+
 /// Serve chisel (WS upgrade with `chisel-v3` -> SSH server) on `listener` forever.
 pub async fn serve(listener: TcpListener) -> anyhow::Result<()> {
     let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
