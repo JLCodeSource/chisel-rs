@@ -70,21 +70,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	ref := true
-	for _, r := range results {
-		status := "FAIL"
-		if r.Passed {
-			status = "ok"
-		}
-		fmt.Printf("%-10s %-4s %s\n", r.Combo.Name(), status, r.File)
-		if r.Combo.Name() == "go-go" && !r.Passed {
-			ref = false
-		}
-	}
-	if !ref {
-		return errors.New("go-go (reference) failed")
-	}
-	return nil
+	return report(results)
 }
 
 func runIn(dir, name string, args ...string) error {
@@ -92,4 +78,21 @@ func runIn(dir, name string, args ...string) error {
 	cmd.Dir = dir
 	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 	return cmd.Run()
+}
+
+// report prints one line per combo and fails only if the go-go reference failed.
+func report(results []matrix.Result) error {
+	var refFailed bool
+	for _, r := range results {
+		status := "FAIL"
+		if r.Passed {
+			status = "ok"
+		}
+		fmt.Printf("%-10s %-4s %s\n", r.Combo.Name(), status, r.File)
+		refFailed = refFailed || (r.Combo == matrix.Combos()[0] && !r.Passed)
+	}
+	if refFailed {
+		return errors.New("go-go (reference) failed")
+	}
+	return nil
 }
