@@ -1,0 +1,190 @@
+"""Black-box tests for scripts/commit-lint.
+
+Each test builds a throwaway git repo, makes commits, and runs the script as a
+subprocess over a before..after range, the way the CI workflow does.
+"""
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parent / "commit-lint"
+ZEROS = "0" * 40
+
+
+class Repo:
+    def __init__(self, path):
+        self.path = path
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.email", "t@example.com")
+        self.git("config", "user.name", "T")
+        self.n = 0
+        self.commit("chore: root", {"README.md": "x"})
+
+    def git(self, *args):
+        return subprocess.run(
+            ["git", *args], cwd=self.path, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    def commit(self, subject, files=None):
+        self.n += 1
+        for name, body in (files or {f"f{self.n}.txt": str(self.n)}).items():
+            p = Path(self.path, name)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body + str(self.n))
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", subject)
+        return self.git("rev-parse", "HEAD")
+
+    def lint(self, before, after, *extra):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), before, after, *extra],
+            cwd=self.path,
+            capture_output=True,
+            text=True,
+        )
+
+
+class CommitLintTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Repo(self.tmp.name)
+        self.base = self.repo.git("rev-parse", "HEAD")
+
+    def run_range(self, *extra):
+        return self.repo.lint(self.base, self.repo.git("rev-parse", "HEAD"), *extra)
+
+    # --- subjects (hard failures) ---
+
+    def test_good_subjects_pass(self):
+        for s in ["test: a", "feat(rust): b", "fix!: c", "refactor: d",
+                  "docs: e", "chore(beads): f", "ci: g"]:
+            self.repo.commit(s, {"docs/x.md": s})
+        r = self.run_range()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_unknown_type_fails(self):
+        self.repo.commit("wip: stuff")
+        r = self.run_range()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("::error", r.stdout)
+        self.assertIn("wip: stuff", r.stdout)
+
+    def test_missing_colon_space_fails(self):
+        self.repo.commit("feat add thing")
+        self.assertEqual(self.run_range().returncode, 1)
+
+    def test_empty_description_fails(self):
+        self.repo.commit("fix: ")
+        self.assertEqual(self.run_range().returncode, 1)
+
+    def test_long_subject_fails(self):
+        self.repo.commit("docs: " + "x" * 80)
+        r = self.run_range()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("72", r.stdout)
+
+    def test_merge_commits_are_not_linted(self):
+        self.repo.git("checkout", "-q", "-b", "side")
+        self.repo.commit("docs: side", {"docs/s.md": "s"})
+        self.repo.git("checkout", "-q", "main")
+        self.repo.commit("docs: main", {"docs/m.md": "m"})
+        self.repo.git("merge", "--no-ff", "-q", "-m", "Merge branch 'side'", "side")
+        r = self.run_range()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    # --- TDD order (warnings) ---
+
+    def test_feat_in_rust_without_test_warns(self):
+        self.repo.commit("feat: thing", {"rust/src/lib.rs": "a"})
+        self.repo.commit("refactor: tidy", {"rust/src/lib.rs": "b"})
+        r = self.run_range()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("::warning", r.stdout)
+        self.assertIn("no earlier test:", r.stdout)
+
+    def test_strict_turns_warnings_into_failures(self):
+        self.repo.commit("fix: thing", {"conformance/a.go": "a"})
+        self.assertEqual(self.run_range("--strict").returncode, 1)
+
+    def test_test_before_feat_is_clean(self):
+        self.repo.commit("test: red", {"rust/tests/t.rs": "a"})
+        self.repo.commit("feat: green", {"rust/src/lib.rs": "a"})
+        self.repo.commit("refactor: tidy", {"rust/src/lib.rs": "b"})
+        r = self.run_range()
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+    def test_test_after_feat_still_warns(self):
+        self.repo.commit("feat: green", {"rust/src/lib.rs": "a"})
+        self.repo.commit("test: late", {"rust/tests/t.rs": "a"})
+        self.repo.commit("refactor: tidy", {"rust/src/lib.rs": "b"})
+        self.assertIn("no earlier test:", self.run_range().stdout)
+
+    def test_markdown_and_other_paths_need_no_test(self):
+        self.repo.commit("feat: docs", {"rust/README.md": "a"})
+        self.repo.commit("fix: ci", {".github/workflows/x.yml": "a"})
+        self.repo.commit("refactor: tidy", {"docs/a.md": "a"})
+        self.assertNotIn("no earlier test:", self.run_range().stdout)
+
+    def test_feat_without_any_refactor_warns(self):
+        self.repo.commit("test: red", {"rust/tests/t.rs": "a"})
+        self.repo.commit("feat: green", {"rust/src/lib.rs": "a"})
+        r = self.run_range()
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("no refactor:", r.stdout)
+
+    def test_no_feat_means_no_refactor_warning(self):
+        self.repo.commit("docs: a", {"docs/a.md": "a"})
+        self.repo.commit("chore: b")
+        self.assertEqual(self.run_range().stdout, "")
+
+    # --- range resolution ---
+
+    def test_first_push_uses_commits_since_default_branch(self):
+        self.repo.git("checkout", "-q", "-b", "topic")
+        self.repo.commit("bad subject")
+        after = self.repo.git("rev-parse", "HEAD")
+        r = self.repo.lint(ZEROS, after, "--default-branch", "main")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("bad subject", r.stdout)
+
+    def test_first_push_ignores_older_history(self):
+        # An old bad commit before the default branch tip must not be flagged.
+        self.repo.commit("old junk")
+        self.repo.git("checkout", "-q", "-b", "topic")
+        self.repo.commit("docs: ok", {"docs/a.md": "a"})
+        after = self.repo.git("rev-parse", "HEAD")
+        r = self.repo.lint(ZEROS, after, "--default-branch", "main")
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_force_push_with_unknown_before_falls_back(self):
+        self.repo.git("checkout", "-q", "-b", "topic")
+        self.repo.commit("bad subject")
+        after = self.repo.git("rev-parse", "HEAD")
+        r = self.repo.lint("1" * 40, after, "--default-branch", "main")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("bad subject", r.stdout)
+
+    def test_force_push_rewrite_uses_merge_base(self):
+        self.repo.commit("docs: kept", {"docs/k.md": "k"})
+        fork = self.repo.git("rev-parse", "HEAD")
+        old = self.repo.commit("docs: old tip", {"docs/o.md": "o"})
+        self.repo.git("reset", "-q", "--hard", fork)
+        self.repo.commit("wip: rewritten")
+        after = self.repo.git("rev-parse", "HEAD")
+        r = self.repo.lint(old, after)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("wip: rewritten", r.stdout)
+        self.assertNotIn("docs: kept", r.stdout)
+
+    def test_empty_range_is_ok(self):
+        head = self.repo.git("rev-parse", "HEAD")
+        self.assertEqual(self.repo.lint(head, head).returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
