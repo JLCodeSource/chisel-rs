@@ -10,17 +10,34 @@ mod ws;
 
 /// Like [`serve`] but only accepts the given user/password.
 pub async fn serve_with_auth(listener: TcpListener, user: &str, pass: &str) -> anyhow::Result<()> {
-    run(listener, Some((user.to_string(), pass.to_string()))).await
+    run(
+        listener,
+        Some((user.to_string(), pass.to_string())),
+        Arc::default(),
+    )
+    .await
 }
 
 /// Serve chisel (WS upgrade with `chisel-v3` -> SSH server) on `listener` forever.
 pub async fn serve(listener: TcpListener) -> anyhow::Result<()> {
-    run(listener, None).await
+    run(listener, None, Arc::default()).await
+}
+
+/// Like [`serve`] but records what the server saw in `stats`.
+pub async fn serve_with_stats(listener: TcpListener, stats: Arc<Stats>) -> anyhow::Result<()> {
+    run(listener, None, stats).await
+}
+
+/// Counters the tests use to observe the server side of the protocol.
+#[derive(Default)]
+pub struct Stats {
+    /// `ping` global requests answered with `pong`.
+    pub pings: std::sync::atomic::AtomicUsize,
 }
 
 type Creds = Option<(String, String)>;
 
-async fn run(listener: TcpListener, creds: Creds) -> anyhow::Result<()> {
+async fn run(listener: TcpListener, creds: Creds, stats: Arc<Stats>) -> anyhow::Result<()> {
     let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
     let config = Arc::new(server::Config {
         server_id: russh::SshId::Standard("SSH-chisel-v3-server".into()),
@@ -32,23 +49,31 @@ async fn run(listener: TcpListener, creds: Creds) -> anyhow::Result<()> {
         let (tcp, _) = listener.accept().await?;
         let config = config.clone();
         let creds = creds.clone();
+        let stats = stats.clone();
         tokio::spawn(async move {
-            if let Err(e) = session(config, tcp, creds).await {
+            if let Err(e) = session(config, tcp, creds, stats).await {
                 eprintln!("session ended: {e:#}");
             }
         });
     }
 }
 
-async fn session(config: Arc<server::Config>, tcp: TcpStream, creds: Creds) -> anyhow::Result<()> {
+async fn session(
+    config: Arc<server::Config>,
+    tcp: TcpStream,
+    creds: Creds,
+    stats: Arc<Stats>,
+) -> anyhow::Result<()> {
     let stream = ws::accept(tcp).await?;
-    let running = server::run_stream(config, stream, ChiselHandler { creds }).await?;
+    let running = server::run_stream(config, stream, ChiselHandler { creds, stats }).await?;
     running.await?;
     Ok(())
 }
 
 struct ChiselHandler {
     creds: Creds,
+    #[allow(dead_code)]
+    stats: Arc<Stats>,
 }
 
 impl Handler for ChiselHandler {

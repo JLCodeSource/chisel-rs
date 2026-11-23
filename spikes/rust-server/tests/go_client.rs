@@ -129,3 +129,95 @@ async fn correct_password_is_accepted() {
 async fn wrong_password_is_rejected() {
     assert!(!echoes_with_auth(("spike", "secret"), "spike:wrong").await);
 }
+
+/// Spawn the Go client with piped stderr; returns the child and a channel of its stderr lines.
+fn spawn_client_with_stderr(args: &[String]) -> (Kill, std::sync::mpsc::Receiver<String>) {
+    use std::io::{BufRead, BufReader};
+    let client_bin = std::env::var("CHISEL_CLIENT_BIN").expect("set CHISEL_CLIENT_BIN");
+    let mut child = Command::new(client_bin)
+        .arg("client")
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    (Kill(child), rx)
+}
+
+/// The Rust server must be able to refuse the `config` global request with an
+/// error message, which the stock Go client prints (server_handler.go:105,
+/// client_connect.go:135-137). Reverse is not enabled on this server.
+#[tokio::test]
+async fn go_client_receives_config_error_text_from_rust_server() {
+    let srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_port = srv.local_addr().unwrap().port();
+    tokio::spawn(spike_rust_server::serve(srv));
+    let reverse = free_port().await;
+    let (_client, lines) = spawn_client_with_stderr(&[
+        "--max-retry-count".into(),
+        "0".into(),
+        format!("127.0.0.1:{srv_port}"),
+        format!("R:127.0.0.1:{reverse}:127.0.0.1:1"),
+    ]);
+    let seen = tokio::task::spawn_blocking(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let mut all = Vec::new();
+        while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+            match lines.recv_timeout(left) {
+                Ok(l) => {
+                    if l.contains("Reverse port forwarding not enabled on server") {
+                        return Ok(l);
+                    }
+                    all.push(l);
+                }
+                Err(_) => break,
+            }
+        }
+        Err(all)
+    })
+    .await
+    .unwrap();
+    assert!(
+        seen.is_ok(),
+        "Go client never reported the server's config error; stderr was: {:#?}",
+        seen.unwrap_err()
+    );
+}
+
+/// Go's tunnel keepalive sends the `ping` global request and expects `pong`
+/// (tunnel.go:215-224, tunnel_out_ssh.go:21). The Rust server must see them.
+#[tokio::test]
+async fn go_client_keepalive_pings_reach_rust_server() {
+    use std::sync::atomic::Ordering;
+    let echo_addr = spawn_echo().await;
+    let srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_port = srv.local_addr().unwrap().port();
+    let stats = std::sync::Arc::new(spike_rust_server::Stats::default());
+    tokio::spawn(spike_rust_server::serve_with_stats(srv, stats.clone()));
+    let local = free_port().await;
+    let (_client, _lines) = spawn_client_with_stderr(&[
+        "--keepalive".into(),
+        "200ms".into(),
+        format!("127.0.0.1:{srv_port}"),
+        format!("127.0.0.1:{local}:{echo_addr}"),
+    ]);
+    for _ in 0..50 {
+        if stats.pings.load(Ordering::SeqCst) >= 2 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!(
+        "Rust server answered {} pings in 5s, expected >= 2",
+        stats.pings.load(Ordering::SeqCst)
+    );
+}
