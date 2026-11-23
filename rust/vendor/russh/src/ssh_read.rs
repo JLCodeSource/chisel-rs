@@ -190,7 +190,10 @@ impl<R: AsyncRead + Unpin> SshRead<R> {
                     // Check if we have a valid SSH protocol identifier
                     #[allow(clippy::indexing_slicing)]
                     if let Ok(s) = std::str::from_utf8(&ssh_id.buf[..i])
-                        && (s.starts_with("SSH-1.99-") || s.starts_with("SSH-2.0-"))
+                        && (s.starts_with("SSH-1.99-")
+                            || s.starts_with("SSH-2.0-")
+                            // CHISEL PATCH: chisel (Go) uses `SSH-chisel-v3-{server,client}`.
+                            || s.starts_with("SSH-chisel-v3-"))
                     {
                         ssh_id.sshid_len = i;
                         return Ok(ssh_id.id());
