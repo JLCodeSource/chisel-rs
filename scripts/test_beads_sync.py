@@ -97,7 +97,8 @@ class BeadsSyncTest(unittest.TestCase):
         return res.stdout
 
     def ids(self):
-        return {json.loads(l)["id"]: json.loads(l) for l in self.issues.read_text().splitlines() if l}
+        rows = (json.loads(line) for line in self.issues.read_text().splitlines() if line)
+        return {row["id"]: row for row in rows}
 
     def test_noop(self):
         self.commit_issues(bead("a"), bead("b"))

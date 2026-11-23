@@ -45,33 +45,40 @@ def lost_beads(root, current_ids):
     return lost
 
 
-def main():
-    root = Path(run("git", "rev-parse", "--show-toplevel").strip())
-    issues = root / ISSUES_REL
-    inbox = root / ".beads" / "inbox"
-
-    run(BD, "import", str(issues), cwd=root)
-
+def import_inbox(root):
+    """Import and delete every inbox file; return how many beads came in."""
     imported = 0
-    for path in sorted(inbox.glob("*.jsonl")):
+    for path in sorted((root / ".beads" / "inbox").glob("*.jsonl")):
         imported += sum(1 for _ in bead_lines(path.read_text()))
         run(BD, "import", str(path), cwd=root)
         path.unlink()
+    return imported
 
+
+def restore_lost(root, tmp):
+    """Re-import beads missing from the DB but present in history; return count."""
+    snapshot = tmp / "current.jsonl"
+    run(BD, "export", "-o", str(snapshot), cwd=root)
+    lost = lost_beads(root, {i for i, _ in bead_lines(snapshot.read_text())})
+    if lost:
+        restore = tmp / "restore.jsonl"
+        restore.write_text("".join(line + "\n" for line in lost.values()))
+        run(BD, "import", str(restore), cwd=root)
+    return len(lost)
+
+
+def main():
+    root = Path(run("git", "rev-parse", "--show-toplevel").strip())
+    issues = root / ISSUES_REL
+
+    run(BD, "import", str(issues), cwd=root)
+    imported = import_inbox(root)
     with tempfile.TemporaryDirectory() as tmp:
-        snapshot = Path(tmp) / "current.jsonl"
-        run(BD, "export", "-o", str(snapshot), cwd=root)
-        current_ids = {i for i, _ in bead_lines(snapshot.read_text())}
-
-        lost = lost_beads(root, current_ids)
-        if lost:
-            restore = Path(tmp) / "restore.jsonl"
-            restore.write_text("".join(line + "\n" for line in lost.values()))
-            run(BD, "import", str(restore), cwd=root)
-
+        restored = restore_lost(root, Path(tmp))
     run(BD, "export", "-o", str(issues), cwd=root)
+
     total = sum(1 for _ in bead_lines(issues.read_text()))
-    print(f"imported: {imported}, restored: {len(lost)}, total: {total}")
+    print(f"imported: {imported}, restored: {restored}, total: {total}")
 
 
 if __name__ == "__main__":
