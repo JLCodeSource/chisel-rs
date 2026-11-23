@@ -12,22 +12,52 @@ pub fn parse_auth(auth: &str) -> (String, String) {
 use regex::Regex;
 use std::collections::BTreeMap;
 
+/// A compiled address pattern. The empty source (from `""` or `"*"`) matches anything.
+#[derive(Debug, Clone)]
+pub struct AddrPattern {
+    source: String,
+    regex: Regex,
+}
+
+impl AddrPattern {
+    fn new(source: String) -> Result<Self, AuthfileError> {
+        let regex = Regex::new(&source).map_err(|_| AuthfileError::InvalidAddressRegex)?;
+        Ok(Self { source, regex })
+    }
+
+    /// The regex source (`""` for the match-anything wildcards).
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// Unanchored search, like Go's `MatchString`.
+    pub fn is_match(&self, addr: &str) -> bool {
+        self.regex.is_match(addr)
+    }
+}
+
+impl PartialEq for AddrPattern {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source
+    }
+}
+
+impl Eq for AddrPattern {}
+
 /// A user from an authfile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct User {
     pub name: String,
     pub pass: String,
     /// Address regex sources in file order; `*` and `` become `` (match anything).
-    pub addrs: Vec<String>,
+    pub addrs: Vec<AddrPattern>,
 }
 
 impl User {
     /// Port of Go's `User.HasAccess`: true if any address pattern matches
     /// anywhere in `addr` (unanchored unless the pattern uses `^`/`$`).
     pub fn has_access(&self, addr: &str) -> bool {
-        self.addrs
-            .iter()
-            .any(|pattern| Regex::new(pattern).is_ok_and(|re| re.is_match(addr)))
+        self.addrs.iter().any(|pattern| pattern.is_match(addr))
     }
 }
 
@@ -69,15 +99,7 @@ pub fn parse_authfile(content: &str) -> Result<Vec<User>, AuthfileError> {
             let addrs = remotes
                 .unwrap_or_default()
                 .into_iter()
-                .map(|r| {
-                    if r == "*" {
-                        return Ok(String::new());
-                    }
-                    if !r.is_empty() {
-                        Regex::new(&r).map_err(|_| AuthfileError::InvalidAddressRegex)?;
-                    }
-                    Ok(r)
-                })
+                .map(|r| AddrPattern::new(if r == "*" { String::new() } else { r }))
                 .collect::<Result<_, _>>()?;
             Ok(User { name, pass, addrs })
         })
@@ -170,7 +192,11 @@ mod tests {
                         .map(|u| User {
                             name: u.name,
                             pass: u.pass,
-                            addrs: u.addrs,
+                            addrs: u
+                                .addrs
+                                .into_iter()
+                                .map(|a| AddrPattern::new(a).unwrap())
+                                .collect(),
                         })
                         .collect();
                     assert_eq!(got, Ok(want), "case {}", c.name);
