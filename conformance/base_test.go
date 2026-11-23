@@ -1,0 +1,124 @@
+package conformance_test
+
+import (
+	"fmt"
+	"testing"
+
+	"github.com/jpillora/chisel/conformance/harness"
+)
+
+// Ported from test/e2e/base_test.go (TestBase, TestReverse), proxy_test.go
+// (TODO placeholders: CONNECT and SOCKS5 proxy) and setup_test.go (the
+// fileserver that appends "!" to the request body).
+
+// conformance:tags mvp
+func TestBase(t *testing.T) {
+	file := harness.StartAppendServer(t)
+	local := harness.FreePort(t)
+	srv := harness.StartServer(t)
+	harness.StartClient(t, srv, fmt.Sprintf("%d:%s", local, file.Port))
+	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", local), 5e9)
+	if got := harness.Post(t, fmt.Sprintf("http://localhost:%d", local), "foo"); got != "foo!" {
+		t.Fatalf("expected exclamation mark added, got %q", got)
+	}
+}
+
+// conformance:tags mvp
+func TestReverse(t *testing.T) {
+	file := harness.StartAppendServer(t)
+	local := harness.FreePort(t)
+	srv := harness.StartServer(t, "--reverse")
+	harness.StartClient(t, srv, fmt.Sprintf("R:%d:%s", local, file.Port))
+	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", local), 5e9)
+	if got := harness.Post(t, fmt.Sprintf("http://localhost:%d", local), "foo"); got != "foo!" {
+		t.Fatalf("expected exclamation mark added, got %q", got)
+	}
+}
+
+// conformance:tags mvp
+func TestMultipleRemotes(t *testing.T) {
+	srv := harness.StartServer(t)
+	var remotes []string
+	var locals []string
+	for i := 0; i < 3; i++ {
+		echo := harness.StartEcho(t)
+		l := harness.FreePort(t)
+		remotes = append(remotes, fmt.Sprintf("127.0.0.1:%d:%s", l, echo))
+		locals = append(locals, fmt.Sprintf("127.0.0.1:%d", l))
+	}
+	harness.StartClient(t, srv, remotes...)
+	for _, l := range locals {
+		harness.WaitPort(t, l, 5e9)
+		harness.AssertRoundTrip(t, l)
+	}
+}
+
+// conformance:tags mvp
+func TestMultipleRemotesMixedDirections(t *testing.T) {
+	srv := harness.StartServer(t, "--reverse")
+	fwdEcho, revEcho := harness.StartEcho(t), harness.StartEcho(t)
+	fwd, rev := harness.FreePort(t), harness.FreePort(t)
+	harness.StartClient(t, srv,
+		fmt.Sprintf("127.0.0.1:%d:%s", fwd, fwdEcho),
+		fmt.Sprintf("R:127.0.0.1:%d:%s", rev, revEcho))
+	for _, p := range []int{fwd, rev} {
+		a := fmt.Sprintf("127.0.0.1:%d", p)
+		harness.WaitPort(t, a, 5e9)
+		harness.AssertRoundTrip(t, a)
+	}
+}
+
+// conformance:tags mvp
+func TestConcurrentConnectionsOneRemote(t *testing.T) {
+	echo := harness.StartEcho(t)
+	local := harness.FreePort(t)
+	srv := harness.StartServer(t)
+	harness.StartClient(t, srv, fmt.Sprintf("127.0.0.1:%d:%s", local, echo))
+	a := fmt.Sprintf("127.0.0.1:%d", local)
+	harness.WaitPort(t, a, 5e9)
+	done := make(chan struct{}, 8)
+	for i := 0; i < 8; i++ {
+		go func() { defer func() { done <- struct{}{} }(); harness.AssertRoundTrip(t, a) }()
+	}
+	for i := 0; i < 8; i++ {
+		<-done
+	}
+}
+
+// conformance:tags mvp
+func TestViaHTTPConnectProxy(t *testing.T) {
+	echo := harness.StartEcho(t)
+	local := harness.FreePort(t)
+	srv := harness.StartServer(t)
+	px := harness.StartConnectProxy(t)
+	harness.StartClient(t, srv.Via("--proxy", "http://"+px.Addr), fmt.Sprintf("127.0.0.1:%d:%s", local, echo))
+	a := fmt.Sprintf("127.0.0.1:%d", local)
+	harness.WaitPort(t, a, 5e9)
+	harness.AssertRoundTrip(t, a)
+	if px.Count() == 0 {
+		t.Fatal("client did not use the CONNECT proxy")
+	}
+}
+
+// conformance:tags mvp
+func TestViaSocks5Proxy(t *testing.T) {
+	echo := harness.StartEcho(t)
+	local := harness.FreePort(t)
+	srv := harness.StartServer(t)
+	px := harness.StartSocks5Proxy(t)
+	harness.StartClient(t, srv.Via("--proxy", "socks5://"+px.Addr), fmt.Sprintf("127.0.0.1:%d:%s", local, echo))
+	a := fmt.Sprintf("127.0.0.1:%d", local)
+	harness.WaitPort(t, a, 5e9)
+	harness.AssertRoundTrip(t, a)
+	if px.Count() == 0 {
+		t.Fatal("client did not use the SOCKS5 proxy")
+	}
+}
+
+// conformance:tags mvp
+func TestStdioRemote(t *testing.T) {
+	echo := harness.StartEcho(t)
+	srv := harness.StartServer(t)
+	c := harness.StartStdioClient(t, srv, "stdio:"+echo)
+	c.AssertEcho(t, "hello over stdio")
+}
