@@ -32,6 +32,12 @@ impl client::Handler for Handler {
     }
 }
 
+/// The `--auth` / `$AUTH` credentials as (user, password); empty when unset or without a colon.
+#[allow(dead_code)] // wired into connect_session in the green commit
+pub fn credentials(_auth: Option<&str>) -> (String, String) {
+    todo!("split the auth string")
+}
+
 /// Connects, handshakes and serves the forward remotes until the process ends.
 pub async fn run(server: ServerUrl, remotes: Vec<Remote>) -> Result<(), String> {
     info(&format!("Connecting to {}", server.to_url()));
@@ -100,5 +106,22 @@ async fn serve_remote(session: Arc<Handle<Handler>>, listener: TcpListener, dest
                 Err(e) => info(&format!("Stream error: {e}")),
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credentials_split_at_the_first_colon() {
+        assert_eq!(credentials(Some("foo:bar")), ("foo".into(), "bar".into()));
+        assert_eq!(credentials(Some("a:b:c")), ("a".into(), "b:c".into()));
+    }
+
+    #[test]
+    fn credentials_are_empty_without_auth_or_colon() {
+        assert_eq!(credentials(None), (String::new(), String::new()));
+        assert_eq!(credentials(Some("nocolon")), (String::new(), String::new()));
     }
 }
