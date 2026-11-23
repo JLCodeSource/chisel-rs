@@ -54,3 +54,8 @@ clean:
 .PHONY: conformance
 conformance:
 	cd conformance && go run ./cmd/matrix
+
+# Matrix plus the ratchet gate (what CI runs).
+.PHONY: ratchet
+ratchet: conformance
+	cd conformance && go run ./cmd/ratchet

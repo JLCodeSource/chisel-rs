@@ -1,0 +1,29 @@
+name: Conformance
+on:
+  pull_request: {}
+  push:
+    branches: [main, master]
+permissions:
+  contents: read
+jobs:
+  conformance:
+    name: Conformance ratchet
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          check-latest: true
+      - name: Conformance unit tests (matrix, ratchet)
+        run: cd conformance && go test ./matrix/... ./ratchet/... ./harness/...
+      - name: Matrix + ratchet
+        run: make ratchet
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conformance-results
+          path: conformance/results/
