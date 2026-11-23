@@ -1,0 +1,8 @@
+TestBase
+TestReverse
+TestMultipleRemotes
+TestMultipleRemotesMixedDirections
+TestConcurrentConnectionsOneRemote
+TestViaHTTPConnectProxy
+TestViaSocks5Proxy
+TestStdioRemote
