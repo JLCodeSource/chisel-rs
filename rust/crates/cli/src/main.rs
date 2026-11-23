@@ -30,21 +30,23 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    let result = match cli.command {
-        _ if cli.version => {
-            println!("{BUILD_VERSION}");
-            Ok(())
-        }
-        Some(Command::Server(args)) => chisel_server::run(args),
-        Some(Command::Client(args)) => chisel_client::run(args),
-        None => Err("a command is required".into()),
-    };
-    match result {
+    match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("{msg}");
             ExitCode::from(1)
         }
+    }
+}
+
+fn run(cli: Cli) -> Result<(), String> {
+    if cli.version {
+        println!("{BUILD_VERSION}");
+        return Ok(());
+    }
+    match cli.command {
+        Some(Command::Server(args)) => chisel_server::run(args),
+        Some(Command::Client(args)) => chisel_client::run(args),
+        None => Err("a command is required".into()),
     }
 }
