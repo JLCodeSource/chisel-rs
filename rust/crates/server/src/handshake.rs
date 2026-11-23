@@ -30,6 +30,13 @@ pub fn check_config(
     Ok(cfg)
 }
 
+/// Whether to log "Client version differs" (`server_handler.go:117-127`): a leading `v` is
+/// ignored, and unset or `0.0.0*` dev builds on either side never count.
+#[allow(dead_code)] // wired into the session in the green commit
+pub fn versions_differ(_client: &str, _server: &str) -> bool {
+    todo!("compare versions")
+}
+
 /// The per-channel ACL (`tunnel_out_ssh.go:50-58`): the destination without its `/tcp` or
 /// `/udp` suffix must match the user's patterns. No user means no ACL.
 pub fn channel_allowed(user: Option<&User>, remote: &str) -> bool {
@@ -164,5 +171,27 @@ mod tests {
         let u = user("^socks$");
         assert!(channel_allowed(Some(&u), "socks"));
         assert!(!channel_allowed(Some(&u), "example.com:80"));
+    }
+
+    #[test]
+    fn differing_release_versions_are_reported() {
+        assert!(versions_differ("1.10.0", "1.11.1"));
+        assert!(!versions_differ("1.11.1", "1.11.1"));
+    }
+
+    #[test]
+    fn a_leading_v_is_ignored() {
+        assert!(!versions_differ("v1.11.1", "1.11.1"));
+        assert!(!versions_differ("1.11.1", "v1.11.1"));
+        assert!(versions_differ("v1.10.0", "1.11.1"));
+    }
+
+    #[test]
+    fn dev_builds_never_differ() {
+        assert!(!versions_differ("", "1.11.1"));
+        assert!(!versions_differ("1.11.1", ""));
+        assert!(!versions_differ("0.0.0-src", "1.11.1"));
+        assert!(!versions_differ("1.11.1", "0.0.0-src"));
+        assert!(!versions_differ("v0.0.0-dev", "1.11.1"));
     }
 }
