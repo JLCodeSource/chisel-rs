@@ -5,6 +5,11 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 )
@@ -72,5 +77,17 @@ func Check(expected, passed []string) Report {
 // (required) and results from resultsDir/<combo>.json (a missing file means
 // nothing passed, e.g. the binary was absent).
 func CheckDir(expectDir, resultsDir string, combos []string) (map[string]Report, error) {
-	return nil, nil
+	reports := make(map[string]Report, len(combos))
+	for _, c := range combos {
+		exp, err := os.ReadFile(filepath.Join(expectDir, c+".txt"))
+		if err != nil {
+			return nil, fmt.Errorf("expectations for %s: %w", c, err)
+		}
+		res, err := os.ReadFile(filepath.Join(resultsDir, c+".json"))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("results for %s: %w", c, err)
+		}
+		reports[c] = Check(ParseExpectations(exp), Passed(res))
+	}
+	return reports, nil
 }
