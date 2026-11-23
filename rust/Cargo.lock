@@ -304,6 +304,7 @@ name = "chisel-core"
 version = "0.0.0"
 dependencies = [
  "base64",
+ "getrandom",
  "p256",
  "serde_json",
  "sha2",
@@ -313,6 +314,7 @@ dependencies = [
 name = "chisel-server"
 version = "0.0.0"
 dependencies = [
+ "chisel-core",
  "clap",
 ]
 

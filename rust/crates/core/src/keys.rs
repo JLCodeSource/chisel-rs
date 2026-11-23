@@ -107,6 +107,24 @@ impl PrivateKey {
         }
     }
 
+    /// Fresh random key (Go uses `crypto/rand` for an empty seed). Same distribution
+    /// as the seeded path: 40 random bytes reduced into `[1, N-1]`.
+    pub fn random() -> PrivateKey {
+        let mut buf = [0u8; 40];
+        getrandom::fill(&mut buf).expect("system randomness");
+        PrivateKey {
+            scalar: field_element(&buf),
+        }
+    }
+
+    /// Parse a SEC1 `ECPrivateKey` DER (what Go's `x509.ParseECPrivateKey` accepts for P-256).
+    pub fn from_sec1_der(der: &[u8]) -> Result<PrivateKey, String> {
+        let sk = p256::SecretKey::from_sec1_der(der).map_err(|e| e.to_string())?;
+        Ok(PrivateKey {
+            scalar: sk.to_bytes().into(),
+        })
+    }
+
     pub fn scalar_bytes(&self) -> [u8; 32] {
         self.scalar
     }
@@ -166,24 +184,94 @@ impl PrivateKey {
     }
 }
 
+fn decode_chisel_key(key: &str) -> Result<PrivateKey, String> {
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+    // Go's RawStdEncoding decoder skips \r and \n, rejects padding, ignores trailing bits.
+    let engine = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new()
+            .with_decode_padding_mode(DecodePaddingMode::RequireNone)
+            .with_decode_allow_trailing_bits(true),
+    );
+    let raw: String = key[CHISEL_KEY_PREFIX.len()..]
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n'))
+        .collect();
+    let der = engine.decode(raw).map_err(|e| e.to_string())?;
+    PrivateKey::from_sec1_der(&der)
+}
+
+fn parse_pem(pem: &str) -> Result<PrivateKey, String> {
+    const BEGIN: &str = "-----BEGIN EC PRIVATE KEY-----";
+    const END: &str = "-----END EC PRIVATE KEY-----";
+    let no_key = || "ssh: no key found".to_string();
+    let start = pem.find(BEGIN).ok_or_else(no_key)? + BEGIN.len();
+    let len = pem[start..].find(END).ok_or_else(no_key)?;
+    let body: String = pem[start..start + len]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let der = STANDARD.decode(body).map_err(|e| e.to_string())?;
+    PrivateKey::from_sec1_der(&der)
+}
+
+fn is_chisel_key(s: &str) -> bool {
+    s.starts_with(CHISEL_KEY_PREFIX)
+}
+
 /// Resolve the server host key like Go's `main.go` + `server.NewServer`:
 /// `--keyfile` (or `CHISEL_KEY_FILE`) beats `--key` (or `CHISEL_KEY`); a keyfile
 /// value starting with `ck-` is the key itself, otherwise a path. Errors carry
 /// Go's messages.
 pub fn server_key(
-    _keyfile_flag: Option<&str>,
-    _key_flag: Option<&str>,
-    _env: &dyn Fn(&str) -> Option<String>,
+    keyfile_flag: Option<&str>,
+    key_flag: Option<&str>,
+    env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<PrivateKey, String> {
-    todo!()
+    let nonempty = |v: Option<String>| v.filter(|s| !s.is_empty());
+    let keyfile =
+        nonempty(keyfile_flag.map(String::from)).or_else(|| nonempty(env("CHISEL_KEY_FILE")));
+    let seed = nonempty(key_flag.map(String::from)).or_else(|| nonempty(env("CHISEL_KEY")));
+    let Some(keyfile) = keyfile else {
+        return Ok(match seed {
+            Some(seed) => PrivateKey::from_seed(seed.as_bytes()),
+            None => PrivateKey::random(),
+        });
+    };
+    let content = if is_chisel_key(&keyfile) {
+        keyfile
+    } else {
+        let bytes = std::fs::read(&keyfile)
+            .map_err(|e| format!("Failed to read key file {keyfile}: {e}"))?;
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    if is_chisel_key(&content) {
+        decode_chisel_key(&content).map_err(|e| format!("Invalid chisel key: {e}"))
+    } else {
+        parse_pem(&content).map_err(|e| format!("Failed to parse key: {e}"))
+    }
 }
 
 /// `chisel server --keygen <path|->`: write the `ck-` key for `seed` (random if
 /// empty) to `path` with mode 0600, or to `stdout` (no newline) for `-`.
 pub fn generate_key_file(
-    _path: &str,
-    _seed: &str,
-    _stdout: &mut dyn std::io::Write,
+    path: &str,
+    seed: &str,
+    stdout: &mut dyn std::io::Write,
 ) -> Result<(), String> {
-    todo!()
+    let key = if seed.is_empty() {
+        PrivateKey::random()
+    } else {
+        PrivateKey::from_seed(seed.as_bytes())
+    }
+    .chisel_key();
+    if path == "-" {
+        return stdout.write_all(key.as_bytes()).map_err(|e| e.to_string());
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut file = opts.open(path).map_err(|e| e.to_string())?;
+    std::io::Write::write_all(&mut file, key.as_bytes()).map_err(|e| e.to_string())
 }

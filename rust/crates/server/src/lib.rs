@@ -16,10 +16,10 @@ pub struct ServerArgs {
     #[arg(long)]
     pub keygen: Option<String>,
     /// (deprecated, use --keygen and --keyfile) Seed for the ECDSA key pair ($CHISEL_KEY).
-    #[arg(long, env = "CHISEL_KEY")]
+    #[arg(long)]
     pub key: Option<String>,
     /// Path to a PEM-encoded SSH private key, or the inline "ck-" key ($CHISEL_KEY_FILE).
-    #[arg(long, env = "CHISEL_KEY_FILE")]
+    #[arg(long)]
     pub keyfile: Option<String>,
     /// Path to a users.json file of {"<user:pass>": ["<addr-regex>", ...]}.
     #[arg(long)]
@@ -63,6 +63,11 @@ pub struct ServerArgs {
 }
 
 /// Run the server. Not implemented yet: the CLI shell only parses flags.
-pub fn run(_args: ServerArgs) -> Result<(), String> {
+pub fn run(args: ServerArgs) -> Result<(), String> {
+    // Like Go, --keygen runs before env fallbacks, so $CHISEL_KEY never seeds it.
+    if let Some(path) = args.keygen.as_deref().filter(|p| !p.is_empty()) {
+        let seed = args.key.as_deref().unwrap_or_default();
+        return chisel_core::keys::generate_key_file(path, seed, &mut std::io::stdout());
+    }
     Err("chisel server: not implemented yet".into())
 }
