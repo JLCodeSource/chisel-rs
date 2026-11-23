@@ -7,12 +7,12 @@ use sha2::{Digest, Sha256, Sha512};
 const DETERM_RAND_ITER: usize = 2048;
 const CHISEL_KEY_PREFIX: &str = "ck-";
 const SSH_KEY_TYPE: &str = "ecdsa-sha2-nistp256";
-/// SEC1 ECPrivateKey header up to the 32-byte scalar (version 1, OCTET STRING len 32).
-const DER_HEAD: [u8; 9] = [0x30, 0x77, 0x02, 0x01, 0x01, 0x04, 0x20, 0, 0];
-/// `[0] OID prime256v1`, then `[1] BIT STRING` header for a 65-byte point.
-const DER_MID: [u8; 18] = [
+/// SEC1 ECPrivateKey DER up to the scalar: SEQUENCE(119), version 1, OCTET STRING(32).
+const DER_PREFIX: [u8; 7] = [0x30, 0x77, 0x02, 0x01, 0x01, 0x04, 0x20];
+/// Between scalar and point: `[0]` OID prime256v1, then `[1]` BIT STRING(66) with no unused bits.
+const DER_CURVE_AND_PUBLIC_HEADER: [u8; 17] = [
     0xa0, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0xa1, 0x44, 0x03, 0x42,
-    0x00, 0x00,
+    0x00,
 ];
 /// P-256 group order N, little-endian 64-bit limbs.
 const N: [u64; 5] = [
@@ -120,9 +120,9 @@ impl PrivateKey {
 
     /// SEC1 `ECPrivateKey` DER, byte-identical to Go's `x509.MarshalECPrivateKey`.
     fn sec1_der(&self) -> Vec<u8> {
-        let mut der = DER_HEAD[..7].to_vec();
+        let mut der = DER_PREFIX.to_vec();
         der.extend_from_slice(&self.scalar);
-        der.extend_from_slice(&DER_MID[..17]);
+        der.extend_from_slice(&DER_CURVE_AND_PUBLIC_HEADER);
         der.extend_from_slice(&self.public_point());
         der
     }
