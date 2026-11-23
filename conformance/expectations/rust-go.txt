@@ -7,3 +7,4 @@ TestConnCloseBeforeConfig
 TestNoKeyGeneratesRandomFingerprint
 TestServerInvalidAuthStringIsFatal
 TestServerMissingAuthFileIsFatal
+TestSmokeLocalTCPForward
