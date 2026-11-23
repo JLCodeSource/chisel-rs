@@ -9,6 +9,9 @@ pub fn parse_auth(auth: &str) -> (String, String) {
     }
 }
 
+use regex::Regex;
+use std::collections::BTreeMap;
+
 /// A user from an authfile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct User {
@@ -44,8 +47,31 @@ impl std::error::Error for AuthfileError {}
 
 /// Parse the content of an `--authfile`. Users are returned sorted by name
 /// (Go iterates a map, so cross-user order is unspecified).
-pub fn parse_authfile(_content: &str) -> Result<Vec<User>, AuthfileError> {
-    Ok(Vec::new())
+pub fn parse_authfile(content: &str) -> Result<Vec<User>, AuthfileError> {
+    let raw: BTreeMap<String, Option<Vec<String>>> =
+        serde_json::from_str(content).map_err(|e| AuthfileError::InvalidJson(e.to_string()))?;
+    raw.into_iter()
+        .map(|(auth, remotes)| {
+            let (name, pass) = parse_auth(&auth);
+            if name.is_empty() {
+                return Err(AuthfileError::InvalidUserPass);
+            }
+            let addrs = remotes
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| {
+                    if r == "*" {
+                        return Ok(String::new());
+                    }
+                    if !r.is_empty() {
+                        Regex::new(&r).map_err(|_| AuthfileError::InvalidAddressRegex)?;
+                    }
+                    Ok(r)
+                })
+                .collect::<Result<_, _>>()?;
+            Ok(User { name, pass, addrs })
+        })
+        .collect()
 }
 
 #[cfg(test)]
