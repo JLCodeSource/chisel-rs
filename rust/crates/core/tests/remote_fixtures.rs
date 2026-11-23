@@ -126,3 +126,8 @@ fn socks_udpsocks_and_stdio_cases() {
 fn structural_error_cases() {
     check_group("error");
 }
+
+#[test]
+fn invalid_host_cases() {
+    check_group("error-host");
+}
