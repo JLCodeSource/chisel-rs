@@ -131,3 +131,78 @@ fn structural_error_cases() {
 fn invalid_host_cases() {
     check_group("error-host");
 }
+
+#[test]
+fn every_fixture_case_is_in_a_group() {
+    let all = remote_cases();
+    let total = all.len();
+    let grouped: usize = [
+        "forward-tcp",
+        "reverse-udp",
+        "socks-stdio",
+        "error",
+        "error-host",
+    ]
+    .iter()
+    .map(|g| all.iter().filter(|c| group(c) == *g).count())
+    .sum();
+    assert_eq!(grouped, total);
+    all.iter().for_each(check_case);
+}
+
+/// `decode(encode(r)) == r` for every successfully parsed fixture: `Encode` is the
+/// canonical form the client sends to the server, which parses it again.
+#[test]
+fn encode_round_trips() {
+    for case in remote_cases().iter().filter(|c| c.get("parsed").is_some()) {
+        let name = s(case, "name");
+        let first = decode_remote(s(case, "input")).unwrap();
+        let again = decode_remote(&first.encode())
+            .unwrap_or_else(|e| panic!("{name}: encoded {:?} fails to parse: {e}", first.encode()));
+        assert_eq!(again, first, "{name}");
+        assert_eq!(again.encode(), first.encode(), "{name}");
+    }
+}
+
+/// Deterministic mutation fuzz: whatever the input, parsing and formatting return instead
+/// of panicking. (Accepted remotes need not re-parse: like Go, `stdio` alone is accepted
+/// and encodes to `stdio:127.0.0.1:`.)
+#[test]
+fn arbitrary_inputs_never_panic() {
+    const ALPHABET: &[&str] = &[
+        "R:", ":", "[", "]", "/", "udp", "tcp", "/UDP", "socks", "udpsocks", "stdio", "80", "0",
+        "-1", "65536", "a", "host", "::1", "%", "%zz", "@", " ", "\\x01", "示", "#", "?", "..",
+    ];
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for _ in 0..20_000 {
+        let n = (next() % 7) as usize;
+        let input: String = (0..n)
+            .map(|_| ALPHABET[(next() % ALPHABET.len() as u64) as usize])
+            .collect();
+        if let Ok(r) = decode_remote(&input) {
+            let _ = (
+                r.encode(),
+                r.to_string(),
+                r.local(),
+                r.remote(),
+                r.user_addr(),
+            );
+        }
+    }
+}
+
+/// Go quirk (verified against `DecodeRemote`): a bare `stdio` has no remote and is accepted.
+#[test]
+fn bare_stdio_is_accepted_like_go() {
+    for input in ["stdio", "stdio:"] {
+        let r = decode_remote(input).unwrap();
+        assert_eq!(r.encode(), "stdio:127.0.0.1:");
+        assert_eq!(r.to_string(), "stdio=>");
+    }
+}
