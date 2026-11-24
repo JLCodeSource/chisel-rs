@@ -1,7 +1,6 @@
 package conformance_test
 
 import (
-	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -20,7 +19,7 @@ func connectsWithFingerprint(t *testing.T, srv *harness.Server, fp string) {
 func assertFingerprintRejected(t *testing.T, srv *harness.Server, fp string) {
 	t.Helper()
 	echo := harness.StartEcho(t)
-	c := harness.SpawnClient(t, srv.Via("--fingerprint", fp), fmt.Sprintf("%d:%s", harness.FreePort(t), echo))
+	c := harness.SpawnClient(t, srv.Via("--fingerprint", fp), freeRemote(t, echo))
 	c.WaitLog(t, "Invalid fingerprint", 10*time.Second)
 	if strings.Contains(c.Logs(), "Connected") {
 		t.Fatalf("client connected despite fingerprint mismatch:\n%s", c.Logs())

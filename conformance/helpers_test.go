@@ -83,3 +83,10 @@ func idleRemote(t *testing.T) string {
 	t.Helper()
 	return fmt.Sprintf("127.0.0.1:%d:127.0.0.1:1", harness.FreePort(t))
 }
+
+// freeRemote returns a remote spec "<free local port>:<target>" so tests never
+// bind a fixed local port (combos run concurrently).
+func freeRemote(t *testing.T, target string) string {
+	t.Helper()
+	return fmt.Sprintf("%d:%s", harness.FreePort(t), target)
+}

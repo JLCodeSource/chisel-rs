@@ -47,7 +47,7 @@ func assertAuthRejected(t *testing.T, srv *harness.Server, c *harness.Proc, user
 func TestAuthWrongPasswordRejected(t *testing.T) {
 	echo := harness.StartEcho(t)
 	srv := harness.StartServer(t, "--auth", "foo:bar")
-	c := harness.SpawnClient(t, srv.Via("--auth", "foo:wrong"), fmt.Sprintf("%d:%s", harness.FreePort(t), echo))
+	c := harness.SpawnClient(t, srv.Via("--auth", "foo:wrong"), freeRemote(t, echo))
 	assertAuthRejected(t, srv, c, "foo")
 }
 
@@ -55,7 +55,7 @@ func TestAuthWrongPasswordRejected(t *testing.T) {
 func TestAuthMissingCredentialsRejected(t *testing.T) {
 	echo := harness.StartEcho(t)
 	srv := harness.StartServer(t, "--auth", "foo:bar")
-	c := harness.SpawnClient(t, srv, fmt.Sprintf("%d:%s", harness.FreePort(t), echo))
+	c := harness.SpawnClient(t, srv, freeRemote(t, echo))
 	assertAuthRejected(t, srv, c, "")
 }
 
@@ -63,7 +63,7 @@ func TestAuthMissingCredentialsRejected(t *testing.T) {
 func TestAuthUnknownUserRejected(t *testing.T) {
 	echo := harness.StartEcho(t)
 	srv := harness.StartServer(t, "--auth", "foo:bar")
-	c := harness.SpawnClient(t, srv.Via("--auth", "mallory:bar"), fmt.Sprintf("%d:%s", harness.FreePort(t), echo))
+	c := harness.SpawnClient(t, srv.Via("--auth", "mallory:bar"), freeRemote(t, echo))
 	assertAuthRejected(t, srv, c, "mallory")
 }
 
@@ -83,7 +83,7 @@ func TestAuthFile(t *testing.T) {
 	echo := harness.StartEcho(t)
 	af := harness.WriteAuthFile(t, "alice", "s3cret", "")
 	srv := harness.StartServer(t, "--authfile", af)
-	bad := harness.SpawnClient(t, srv.Via("--auth", "alice:nope"), fmt.Sprintf("%d:%s", harness.FreePort(t), echo))
+	bad := harness.SpawnClient(t, srv.Via("--auth", "alice:nope"), freeRemote(t, echo))
 	assertAuthRejected(t, srv, bad, "alice")
 	harness.AssertTunnel(t, srv.Via("--auth", "alice:s3cret"))
 }
