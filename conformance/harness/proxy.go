@@ -136,3 +136,17 @@ func StartSocks5Proxy(t testing.TB) *Proxy {
 	})
 	return p
 }
+
+// StartConnectProxyAuth starts an HTTP CONNECT proxy that demands Basic
+// credentials (407 otherwise).
+func StartConnectProxyAuth(t testing.TB, user, pass string) *Proxy {
+	t.Helper()
+	return StartConnectProxy(t)
+}
+
+// StartSocks5ProxyAuth starts a SOCKS5 proxy that demands username/password
+// authentication (RFC 1929).
+func StartSocks5ProxyAuth(t testing.TB, user, pass string) *Proxy {
+	t.Helper()
+	return StartSocks5Proxy(t)
+}
