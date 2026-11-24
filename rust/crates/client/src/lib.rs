@@ -80,9 +80,12 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
         .iter()
         .map(|r| decode_remote(r).map_err(|e| e.to_string()))
         .collect::<Result<Vec<_>, _>>()?;
+    if remotes.iter().filter(|r| r.stdio).count() > 1 {
+        return Err("Only one stdio is allowed".into());
+    }
     if let Some(r) = remotes
         .iter()
-        .find(|r| r.stdio || r.socks || r.udpsocks || r.remote_proto != "tcp")
+        .find(|r| r.socks || r.udpsocks || r.remote_proto != "tcp")
     {
         return Err(format!("chisel client: not implemented yet: remote {r}"));
     }

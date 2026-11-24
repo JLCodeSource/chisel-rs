@@ -201,6 +201,11 @@ async fn run_session(server: &ServerUrl, remotes: &[Remote], opts: Options<'_>) 
     info!("Connected (Latency {:?})", t0.elapsed());
     let mut listeners = JoinSet::new();
     for remote in remotes.iter().filter(|r| !r.reverse) {
+        if remote.stdio {
+            info!("tun: proxy#{remote}: Listening");
+            listeners.spawn(serve_stdio(session.clone(), remote.remote()));
+            continue;
+        }
         let listener = match TcpListener::bind(remote.local()).await {
             Ok(l) => l,
             Err(e) => return fail(e.to_string()),
@@ -290,6 +295,17 @@ async fn send_config(session: &Handle<Handler>, remotes: &[Remote]) -> Result<()
     {
         GlobalRequestReply::Success(_) => Ok(()),
         GlobalRequestReply::Failure(msg) => Err(String::from_utf8_lossy(&msg).into_owned()),
+    }
+}
+
+/// A `stdio:` remote: this process's stdin/stdout are the one local connection (Go `runStdio`).
+async fn serve_stdio(session: Arc<Handle<Handler>>, dest: String) {
+    match session.channel_open_custom("chisel", dest.as_bytes()).await {
+        Ok(chan) => {
+            let mut stdio = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
+            let _ = tokio::io::copy_bidirectional(&mut stdio, &mut chan.into_stream()).await;
+        }
+        Err(e) => info!("Stream error: {e}"),
     }
 }
 
