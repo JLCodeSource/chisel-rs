@@ -2,6 +2,7 @@ package conformance_test
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,7 +38,8 @@ func assertTLSTunnel(t *testing.T, srv *harness.Server) {
 }
 
 // assertTLSRejected fails unless the client logs a connection error, never
-// reports "Connected", and never opens its local listener.
+// reports "Connected", and carries no data (the client listens locally
+// before the tunnel is up, so the port itself may be open).
 func assertTLSRejected(t *testing.T, srv *harness.Server) {
 	t.Helper()
 	echo := harness.StartEcho(t)
@@ -47,8 +49,21 @@ func assertTLSRejected(t *testing.T, srv *harness.Server) {
 	if strings.Contains(c.Logs(), "Connected") {
 		t.Fatalf("client connected despite TLS failure:\n%s", c.Logs())
 	}
-	if err := harness.TryWaitPort(fmt.Sprintf("127.0.0.1:%d", local), 300*time.Millisecond); err == nil {
-		t.Fatalf("local tunnel port opened despite TLS failure")
+	assertNoTunnel(t, fmt.Sprintf("127.0.0.1:%d", local))
+}
+
+// assertNoTunnel fails if bytes written to addr are echoed back.
+func assertNoTunnel(t *testing.T, addr string) {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		return
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(time.Second))
+	c.Write([]byte("ping"))
+	if n, _ := c.Read(make([]byte, 4)); n > 0 {
+		t.Fatalf("data flowed through a tunnel that should be rejected")
 	}
 }
 
