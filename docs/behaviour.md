@@ -111,7 +111,7 @@ Legend for the harness: `srv.Via(args…)` starts a client with extra flags; `St
 |---|---|---|---|---|
 | B-080 | Server TLS on when both `--tls-key` and `--tls-cert` are set; logs `Listening on https://<host>:<port>`, else `http://`. Missing/invalid cert fails startup. | `server/server_listen.go:26,38-44,50-56` | `TestTLS`, `TestTLSServerLogsHTTPS`, `TestTLSServerMissingCertFileIsFatal` | ✅ per expectations |
 | B-081 | Only one of `--tls-key`/`--tls-cert` set: TLS is silently **not** enabled (plain HTTP). | `server/server_listen.go:26` | `TestServerHalfTLSConfigurationStaysPlainHTTP` | ✅ (`server/src/lib.rs:89`) |
-| B-082 | `--tls-domain` (repeatable): LetsEncrypt via autocert, logs `Accepting LetsEncrypt TOS and fetching certificate...`, `LetsEncrypt cache directory <dir>`, and a port-443 warning `(WARNING: LetsEncrypt will attempt to connect to your domain on port 443)` on the Listening line. Using it with key+cert: `cannot use key/cert and domains`. Cache `$CHISEL_LE_CACHE` (default `$HOME/.cache/chisel`, `-` disables), email `$CHISEL_LE_EMAIL`. | `server/server_listen.go:25-37,60-87` | UNCOVERED (needs the public internet; keep as manual) | ❌ flag parsed, ignored |
+| B-082 | `--tls-domain` (repeatable): LetsEncrypt via autocert, logs `Accepting LetsEncrypt TOS and fetching certificate...`, `LetsEncrypt cache directory <dir>`, and a port-443 warning `(WARNING: LetsEncrypt will attempt to connect to your domain on port 443)` on the Listening line. Using it with key+cert: `cannot use key/cert and domains`. Cache `$CHISEL_LE_CACHE` (default `$HOME/.cache/chisel`, `-` disables), email `$CHISEL_LE_EMAIL`. | `server/server_listen.go:25-37,60-87` | n/a (needs the public internet for LetsEncrypt; manual) | ❌ flag parsed, ignored |
 | B-083 | `--tls-ca` on the server (file or directory of PEM bundles) enables **mutual TLS** (`RequireAndVerifyClientCert`); logs `Loaded CA path: <p>`. Missing path or non-PEM content fails startup. | `server/server_listen.go:89-148` | `TestMTLS`, `TestMTLSCADirectory`, `TestTLSMissingClientCert`, `TestTLSMissingClientCA`, `TestMTLSWithSkipVerify`, `TestTLSServerMissingCAIsFatal`. `Loaded CA path` line UNCOVERED | ✅ per expectations; ✅ log line (`server/src/lib.rs:94-96`) |
 | B-084 | Client `--tls-ca` (wss only): replaces system roots; logs `client: TLS verification using CA <p>`. Missing file: `Failed to load file: <p>`; no PEM: `Failed to decode PEM: <p>`. Server cert signed by a CA validates (incl. host name). | `client/client.go:129-139` | `TestTLS`, `TestTLSCASignedServerCert`, `TestTLSSelfSignedRejectedWithoutCA`, `TestTLSWrongCARejected`, `TestTLSClientMissingCAFileIsFatal`, `TestTLSClientInvalidCAPEMIsFatal`. `TLS verification using CA` line UNCOVERED | ✅ per expectations |
 | B-085 | Client `--tls-skip-verify` logs `client: TLS verification disabled` and accepts any certificate. | `client/client.go:126-128` | `TestTLSSkipVerify`, `TestTLSSkipVerifyLogsWarning` | ✅ |
@@ -204,18 +204,18 @@ component prefix (`share/cio/logger.go:90-118`). Info is on by default for both 
 | B-152 | `PORT` | server | `8080` | `main.go:192-197` | `TestServerPortFromEnvironment` | ✅ |
 | B-153 | `CHISEL_KEY` | server (deprecated) | none | `main.go:201-203` | `TestChiselKeyEnvironmentVariable`, `…Consistency`, `…FlagOverridesEnvironment` | ✅ |
 | B-154 | `CHISEL_KEY_FILE` | server | none | `main.go:198-200` | `TestServerKeyFileFromEnvironment` | ✅ |
-| B-155 | `CHISEL_LE_EMAIL`, `CHISEL_LE_CACHE` | server `--tls-domain` | `$HOME/.cache/chisel` | `server/server_listen.go:67-79` | UNCOVERED | ❌ |
-| B-156 | `CHISEL_WS_BUFF_SIZE` | both (WebSocket buffers) | 0 | `server/server.go:51-52`, `client/client_connect.go:93-94` | UNCOVERED | ❌ |
-| B-157 | `CHISEL_WS_TIMEOUT` | client WebSocket handshake | 45 s | `client/client_connect.go:90` | UNCOVERED | ❌ |
-| B-158 | `CHISEL_SSH_TIMEOUT` | client SSH handshake | 30 s | `client/client.go:193` | UNCOVERED | ❌ |
-| B-159 | `CHISEL_CONFIG_TIMEOUT` | server waits for `config` | 10 s | `server/server_handler.go:89` | UNCOVERED | ❌ |
+| B-155 | `CHISEL_LE_EMAIL`, `CHISEL_LE_CACHE` | server `--tls-domain` | `$HOME/.cache/chisel` | `server/server_listen.go:67-79` | n/a (LetsEncrypt, needs the public internet; manual) | ❌ |
+| B-156 | `CHISEL_WS_BUFF_SIZE` | both (WebSocket buffers) | 0 | `server/server.go:51-52`, `client/client_connect.go:93-94` | `TestWSBufferSizeEnvironmentKeepsTunnelsWorking` (accepted, tunnels work; buffer effect not observable) | ❌ |
+| B-157 | `CHISEL_WS_TIMEOUT` | client WebSocket handshake | 45 s | `client/client_connect.go:90` | `TestWSTimeoutAbortsStalledHandshake` | ❌ |
+| B-158 | `CHISEL_SSH_TIMEOUT` | client SSH handshake | 30 s | `client/client.go:193` | n/a (Go sets `ssh.ClientConfig.Timeout` but connects with `ssh.NewClientConn`, which ignores it; a stalled SSH handshake hangs against Go too, so no test can pass go-go) | ❌ |
+| B-159 | `CHISEL_CONFIG_TIMEOUT` | server waits for `config` | 10 s | `server/server_handler.go:89` | `TestConfigTimeoutClosesConnectionWithoutConfig` | ❌ |
 | B-160 | `CHISEL_SSH_WAIT` | tunnel waits for SSH | 35 s | `share/tunnel/tunnel.go:127` | UNCOVERED | ❌ |
 | B-161 | `CHISEL_PING_TIMEOUT` | keepalive ping | = `--keepalive` | `share/tunnel/tunnel.go:191` | UNCOVERED | ❌ |
 | B-162 | `CHISEL_DIAL_TIMEOUT` | SOCKS dial / UDP resolve | 30 s | `share/tunnel/socks_proxy.go:179,281`, `share/tunnel/socks_udp.go:79` | UNCOVERED | ❌ |
 | B-163 | `CHISEL_UDP_MAX_SIZE`, `CHISEL_UDP_MAX_CONNS`, `CHISEL_UDP_DEADLINE` | UDP forwarding and `udpsocks` | 9012 / 100 / 15 s | `share/tunnel/socks.go:173-184`, `share/tunnel/tunnel_in_proxy_udp.go:49-52` | UNCOVERED | ❌ |
-| B-164 | `CHISEL_SHUTDOWN_GRACE` | server drain | 5 s | `share/cnet/http_server.go:66` | UNCOVERED | ❌ |
+| B-164 | `CHISEL_SHUTDOWN_GRACE` | server drain | 5 s | `share/cnet/http_server.go:66` | `TestShutdownGraceBoundsInFlightRequests` | ❌ |
 | B-165 | `EnvBool` helper (`1`/`true`) exists but nothing in the tree calls it. | `share/settings/env.go:32-35` | n/a | n/a |
-| B-166 | Build tag `pprof` starts an HTTP profiler on `localhost:6060` and logs `[pprof] listening on 6060` (not in release builds). | `share/cos/pprof.go` | UNCOVERED (not worth testing) | n/a |
+| B-166 | Build tag `pprof` starts an HTTP profiler on `localhost:6060` and logs `[pprof] listening on 6060` (not in release builds). | `share/cos/pprof.go` | n/a (build tag `pprof`; not in the normal binary) | n/a |
 
 ## Notes for follow-ups
 
@@ -243,14 +243,14 @@ Counts exclude rows marked `n/a` (not observable). **Covered** means at least on
 | Client flags and environment | 14 | 0 | 14 |
 | Keys and fingerprints | 7 | 0 | 7 |
 | Authentication and authorisation | 8 | 1 | 9 |
-| TLS | 7 | 2 | 9 |
+| TLS | 7 | 1 | 8 |
 | Remote syntax (`<remote>` strings) | 7 | 2 | 9 |
 | Tunnelling behaviour | 7 | 4 | 11 |
 | HTTP surface of the server | 7 | 0 | 7 |
 | Process lifecycle, signals, retries | 5 | 4 | 9 |
 | Logging | 7 | 0 | 7 |
-| Environment variables (complete list) | 5 | 11 | 16 |
-| **Total** | **96** | **24** | **120** |
+| Environment variables (complete list) | 9 | 4 | 13 |
+| **Total** | **100** | **16** | **116** |
 
 ### UNCOVERED, by area (input to crs-59x.14)
 
@@ -280,7 +280,6 @@ Counts exclude rows marked `n/a` (not observable). **Covered** means at least on
 
 **TLS**
 
-* B-082: `--tls-domain` (repeatable): LetsEncrypt via autocert, logs …
 * B-083 (partial): `--tls-ca` on the server (file or directory of PEM bundles) enables mutual TLS …
 * B-084 (partial): Client `--tls-ca` (wss only): replaces system roots; logs …
 * B-088: TLS version/cipher policy is whatever Go's `crypto/tls` defaults are for the build …
@@ -320,16 +319,9 @@ Counts exclude rows marked `n/a` (not observable). **Covered** means at least on
 
 **Environment variables (complete list)**
 
-* B-155: `CHISEL_LE_EMAIL`, `CHISEL_LE_CACHE`
-* B-156: `CHISEL_WS_BUFF_SIZE`
-* B-157: `CHISEL_WS_TIMEOUT`
-* B-158: `CHISEL_SSH_TIMEOUT`
-* B-159: `CHISEL_CONFIG_TIMEOUT`
 * B-160: `CHISEL_SSH_WAIT`
 * B-161: `CHISEL_PING_TIMEOUT`
 * B-162: `CHISEL_DIAL_TIMEOUT`
 * B-163: `CHISEL_UDP_MAX_SIZE`, `CHISEL_UDP_MAX_CONNS`, `CHISEL_UDP_DEADLINE`
-* B-164: `CHISEL_SHUTDOWN_GRACE`
-* B-166: Build tag `pprof` starts an HTTP profiler on `localhost:6060` and logs …
 
 <!-- SUMMARY:END -->
