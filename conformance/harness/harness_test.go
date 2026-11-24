@@ -157,3 +157,21 @@ func TestRunSeparatesStdoutStderrAndExitCode(t *testing.T) {
 		t.Fatalf("got %+v", r)
 	}
 }
+
+// conformance:tags mvp
+func TestGetReadsStatusHeaderAndBody(t *testing.T) {
+	addr := harness.StartHTTP(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Seen", r.Header.Get("X-Send"))
+		w.WriteHeader(http.StatusTeapot)
+		w.Write([]byte("short and stout"))
+	}))
+	req, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/", nil)
+	req.Header.Set("X-Send", "yes")
+	r := harness.Do(t, req)
+	if r.Status != http.StatusTeapot || r.Body != "short and stout" || r.Header.Get("X-Seen") != "yes" {
+		t.Fatalf("got %+v", r)
+	}
+	if got := harness.Get(t, "http://"+addr+"/").Status; got != http.StatusTeapot {
+		t.Fatalf("Get status %d", got)
+	}
+}

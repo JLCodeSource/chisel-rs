@@ -1,0 +1,164 @@
+package conformance_test
+
+import (
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/jpillora/chisel/conformance/harness"
+)
+
+func url(srv *harness.Server, path string) string { return "http://" + srv.Addr() + path }
+
+// B-123
+// conformance:tags viable
+func TestHealthEndpoint(t *testing.T) {
+	srv := harness.StartServer(t)
+	r := harness.Get(t, url(srv, "/health"))
+	if r.Status != 200 || r.Body != "OK\n" {
+		t.Fatalf("want 200 \"OK\\n\", got %+v", r)
+	}
+}
+
+// B-124
+// conformance:tags viable
+func TestVersionEndpointMatchesCLIVersion(t *testing.T) {
+	srv := harness.StartServer(t)
+	want := strings.TrimSuffix(run(t, harness.ServerBin(t), "--version").Stdout, "\n")
+	r := harness.Get(t, url(srv, "/version"))
+	if r.Status != 200 || r.Body != want {
+		t.Fatalf("want 200 %q (no newline), got %+v", want, r)
+	}
+}
+
+// B-125
+// conformance:tags viable
+func TestUnknownPathIsNotFound(t *testing.T) {
+	srv := harness.StartServer(t)
+	for _, path := range []string{"/", "/nope", "/health/", "/version/x"} {
+		t.Run(path, func(t *testing.T) {
+			r := harness.Get(t, url(srv, path))
+			if r.Status != 404 || r.Body != "Not found" {
+				t.Fatalf("want 404 \"Not found\", got %+v", r)
+			}
+		})
+	}
+}
+
+func upgradeRequest(t *testing.T, target, protocol string) *http.Request {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, target, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("Sec-WebSocket-Version", "13")
+	req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	req.Header.Set("Sec-WebSocket-Protocol", protocol)
+	return req
+}
+
+// B-121 (a websocket upgrade with another subprotocol is treated as a normal HTTP request)
+// conformance:tags parity
+func TestOtherSubprotocolFallsThroughToRoutes(t *testing.T) {
+	srv := harness.StartServer(t)
+	r := harness.Do(t, upgradeRequest(t, url(srv, "/health"), "other"))
+	if r.Status != 200 || r.Body != "OK\n" {
+		t.Fatalf("want /health to answer 200 \"OK\\n\", got %+v", r)
+	}
+	r = harness.Do(t, upgradeRequest(t, url(srv, "/nope"), "other"))
+	if r.Status != 404 {
+		t.Fatalf("want 404, got %+v", r)
+	}
+}
+
+// B-121 (log line)
+// conformance:tags parity
+func TestOtherSubprotocolIsLogged(t *testing.T) {
+	srv := harness.StartServer(t)
+	harness.Do(t, upgradeRequest(t, url(srv, "/health"), "other"))
+	srv.WaitLog(t, "server: ignored client connection using protocol 'other', expected 'chisel-v3'", 5*time.Second)
+}
+
+// B-126
+// conformance:tags viable
+func TestWebSocketOriginIsNotChecked(t *testing.T) {
+	srv := harness.StartServer(t)
+	d := websocket.Dialer{Subprotocols: []string{"chisel-v3"}, HandshakeTimeout: 5 * time.Second}
+	ws, _, err := d.Dial(fmt.Sprintf("ws://%s", srv.Addr()), http.Header{"Origin": {"http://evil.example"}})
+	if err != nil {
+		t.Fatalf("cross-origin websocket upgrade refused: %v", err)
+	}
+	ws.Close()
+}
+
+// backendServer records what reaches it.
+func backendServer(t *testing.T) (addr string, seen chan *http.Request) {
+	t.Helper()
+	seen = make(chan *http.Request, 8)
+	addr = harness.StartHTTP(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.Clone(r.Context())
+		w.Header().Set("X-Backend", "yes")
+		fmt.Fprintf(w, "backend saw %s", r.URL.RequestURI())
+	}))
+	return addr, seen
+}
+
+// B-025 B-122
+// conformance:tags viable
+func TestBackendProxiesPlainHTTP(t *testing.T) {
+	for _, flag := range []string{"--backend", "--proxy"} {
+		t.Run(flag, func(t *testing.T) {
+			addr, seen := backendServer(t)
+			srv := harness.StartServer(t, flag, "http://"+addr)
+			r := harness.Get(t, url(srv, "/some/path?x=1"))
+			if r.Status != 200 || r.Body != "backend saw /some/path?x=1" || r.Header.Get("X-Backend") != "yes" {
+				t.Fatalf("not proxied: %+v", r)
+			}
+			if got := (<-seen).Host; got != addr {
+				t.Fatalf("backend saw Host %q, want %q", got, addr)
+			}
+		})
+	}
+}
+
+// B-122 (chisel's own routes are shadowed by the backend)
+// conformance:tags viable
+func TestBackendShadowsHealthAndVersion(t *testing.T) {
+	addr, _ := backendServer(t)
+	srv := harness.StartServer(t, "--backend", "http://"+addr)
+	for _, path := range []string{"/health", "/version", "/anything"} {
+		if r := harness.Get(t, url(srv, path)); r.Body != "backend saw "+path {
+			t.Fatalf("%s not proxied: %+v", path, r)
+		}
+	}
+}
+
+// B-025 (tunnels keep working next to a backend)
+// conformance:tags viable
+func TestBackendDoesNotBreakTunnels(t *testing.T) {
+	addr, _ := backendServer(t)
+	harness.AssertTunnel(t, harness.StartServer(t, "--backend", "http://"+addr))
+}
+
+// B-025 B-142
+// conformance:tags parity
+func TestBackendLogsReverseProxyEnabled(t *testing.T) {
+	addr, _ := backendServer(t)
+	srv := harness.StartServer(t, "--backend", "http://"+addr)
+	assertContains(t, "server logs", srv.Logs(), "server: Reverse proxy enabled")
+}
+
+// B-025
+// conformance:tags viable
+func TestBackendWithoutHostIsFatal(t *testing.T) {
+	p := serverProc(t, nil, "--port", fmt.Sprint(harness.FreePort(t)), "--backend", "nohost")
+	if code := p.WaitExit(t, 10*time.Second); code != 1 {
+		t.Fatalf("exit %d, want 1:\n%s", code, p.Logs())
+	}
+	assertContains(t, "logs", p.Logs(), "server: Missing protocol (nohost)")
+}
