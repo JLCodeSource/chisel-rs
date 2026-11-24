@@ -12,6 +12,7 @@ use russh::GlobalRequestReply;
 use russh::client::{self, Handle};
 use russh::keys::PublicKeyOrCertificate;
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 
 use crate::config::encode_config;
 use crate::server_url::ServerUrl;
@@ -27,6 +28,8 @@ type Rejection = Arc<Mutex<Option<String>>>;
 struct Handler {
     fingerprint: String,
     rejection: Rejection,
+    /// Dropped with the handler, i.e. when russh's session task ends, however it ends.
+    _closed: oneshot::Sender<()>,
 }
 
 impl client::Handler for Handler {
@@ -83,10 +86,11 @@ pub struct Options<'a> {
     pub fingerprint: &'a str,
 }
 
-/// Connects, handshakes and serves the forward remotes until the process ends.
+/// Connects, handshakes and serves the forward remotes until the SSH connection ends.
 pub async fn run(server: ServerUrl, remotes: Vec<Remote>, opts: Options<'_>) -> Result<(), String> {
     info(&format!("Connecting to {}", server.to_url()));
-    let session = Arc::new(connect_session(&server, opts).await?);
+    let (session, closed) = connect_session(&server, opts).await?;
+    let session = Arc::new(session);
     let t0 = Instant::now();
     send_config(&session, &remotes).await?;
     info(&format!("Connected (Latency {:?})", t0.elapsed()));
@@ -98,19 +102,27 @@ pub async fn run(server: ServerUrl, remotes: Vec<Remote>, opts: Options<'_>) -> 
         tokio::spawn(serve_remote(session.clone(), listener, remote.remote()));
     }
     // Block until the SSH connection ends.
-    std::future::pending::<()>().await;
-    Ok(())
+    let _ = closed.await;
+    info("Disconnected");
+    // Go retries with backoff here (crs-05d.5); with no retries left it gives up.
+    info("Give up");
+    Err("connection attempts exhausted".into())
 }
 
 /// WebSocket upgrade, SSH handshake and password auth with the `--auth` credentials.
-async fn connect_session(server: &ServerUrl, opts: Options<'_>) -> Result<Handle<Handler>, String> {
+async fn connect_session(
+    server: &ServerUrl,
+    opts: Options<'_>,
+) -> Result<(Handle<Handler>, oneshot::Receiver<()>), String> {
     let ws = ws_connect(&server.host_port, &server.path, &[])
         .await
         .map_err(|e| e.to_string())?;
     let rejection = Rejection::default();
+    let (closed_tx, closed) = oneshot::channel();
     let handler = Handler {
         fingerprint: opts.fingerprint.to_string(),
         rejection: rejection.clone(),
+        _closed: closed_tx,
     };
     let mut session = client::connect_stream(Arc::new(client::Config::default()), ws, handler)
         .await
@@ -130,7 +142,7 @@ async fn connect_session(server: &ServerUrl, opts: Options<'_>) -> Result<Handle
         info("Authentication failed");
         return Err("unable to authenticate".into());
     }
-    Ok(session)
+    Ok((session, closed))
 }
 
 /// The chisel `config` handshake; the server's refusal text becomes the error.
