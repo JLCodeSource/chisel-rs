@@ -42,3 +42,24 @@ runs the suite for `go-go`, `rust-go`, `go-rust`, `rust-rust` (client-server)
 and writes `go test -json` output to `conformance/results/<combo>.json`
 (gitignored). A missing Rust binary makes every test in those combos fail; it
 never crashes the runner. Exit status is non-zero only if `go-go` fails.
+
+### Speed
+
+Combos run concurrently, each with its own `CHISEL_PORT_RANGE` (honoured by
+`harness.FreePort`, which also never repeats a port). The Rust build is
+incremental (`cargo build --release`), so it is reused when nothing changed.
+
+    make ratchet                      # all four combos, gated
+    make ratchet COMBO=rust-go        # one or more combos (comma separated)
+    make ratchet RUN=TestTLS          # `go test -run` filter; the gate is skipped
+
+Timings (4 cores, warm build, identical ratchet verdict: all four combos ok):
+
+| | before | after |
+|---|---|---|
+| `make ratchet` | ~67s (2m59s total incl. a 1m52s cold cargo build) | ~14s |
+| `COMBO=rust-go` | n/a | ~10s |
+| `COMBO=go-go RUN=TestTLS` | n/a | ~6s |
+
+Readiness/failure timeouts were left unchanged: after parallelising the run is
+well under the 3 minute target, and no test needed a shorter wait.

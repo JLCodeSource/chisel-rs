@@ -36,19 +36,10 @@ func run() error {
 	}
 	defer os.RemoveAll(tmp)
 
-	goBin := filepath.Join(tmp, "chisel-go")
-	if err := runIn(root, "go", "build", "-o", goBin, "."); err != nil {
-		return fmt.Errorf("building Go chisel: %w", err)
+	goBin, rustBin, err := build(root, tmp)
+	if err != nil {
+		return err
 	}
-	if _, err := os.Stat(filepath.Join(root, "rust", "Cargo.toml")); err == nil {
-		if err := runIn(filepath.Join(root, "rust"), "cargo", "build", "--release"); err != nil {
-			fmt.Fprintln(os.Stderr, "matrix: cargo build failed, treating Rust binary as missing:", err)
-		}
-	} else {
-		fmt.Fprintln(os.Stderr, "matrix: rust/ not present, Rust combos will fail")
-	}
-	rustBin, _ := matrix.RustBinary(root)
-
 	combos, err := matrix.SelectCombos(os.Getenv("COMBO"))
 	if err != nil {
 		return err
@@ -57,25 +48,47 @@ func run() error {
 		Combos: combos,
 		Bins:   matrix.Bins{Go: goBin, Rust: rustBin},
 		OutDir: filepath.Join(confDir, "results"),
-		Runner: func(env []string) ([]byte, error) {
-			cmd := exec.Command("go", matrix.TestArgs(os.Getenv("RUN"))...)
-			cmd.Dir = confDir
-			cmd.Env = env
-			var out bytes.Buffer
-			cmd.Stdout = &out
-			cmd.Stderr = os.Stderr
-			err := cmd.Run()
-			var ee *exec.ExitError
-			if errors.As(err, &ee) {
-				return out.Bytes(), matrix.ErrTestsFailed
-			}
-			return out.Bytes(), err
-		},
+		Runner: goTestRunner(confDir, os.Getenv("RUN")),
 	})
 	if err != nil {
 		return err
 	}
 	return report(results)
+}
+
+// build compiles Go chisel into tmp and (incrementally) the Rust release
+// binary. A failed or absent Rust build yields an empty path, which makes every
+// Rust combo fail rather than crash the matrix.
+func build(root, tmp string) (goBin, rustBin string, err error) {
+	goBin = filepath.Join(tmp, "chisel-go")
+	if err := runIn(root, "go", "build", "-o", goBin, "."); err != nil {
+		return "", "", fmt.Errorf("building Go chisel: %w", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "rust", "Cargo.toml")); err != nil {
+		fmt.Fprintln(os.Stderr, "matrix: rust/ not present, Rust combos will fail")
+	} else if err := runIn(filepath.Join(root, "rust"), "cargo", "build", "--release"); err != nil {
+		fmt.Fprintln(os.Stderr, "matrix: cargo build failed, treating Rust binary as missing:", err)
+	}
+	rustBin, _ = matrix.RustBinary(root)
+	return goBin, rustBin, nil
+}
+
+// goTestRunner runs the conformance suite (optionally filtered by run) once per call.
+func goTestRunner(confDir, run string) matrix.Runner {
+	return func(env []string) ([]byte, error) {
+		cmd := exec.Command("go", matrix.TestArgs(run)...)
+		cmd.Dir = confDir
+		cmd.Env = env
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = os.Stderr
+		err := cmd.Run()
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			return out.Bytes(), matrix.ErrTestsFailed
+		}
+		return out.Bytes(), err
+	}
 }
 
 func runIn(dir, name string, args ...string) error {
