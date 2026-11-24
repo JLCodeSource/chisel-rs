@@ -37,3 +37,6 @@ TestClientQuietOmitsDebugLines
 TestLogLinesCarryGoTimestamp
 TestClientReconnectsAfterServerRestart
 TestClientGivesUpAfterMaxRetryCount
+TestTLSServerLogsHTTPS
+TestTLSServerMissingCertFileIsFatal
+TestTLSServerMissingCAIsFatal
