@@ -12,4 +12,5 @@ pub const BUILD_VERSION: &str = match option_env!("CHISEL_BUILD_VERSION") {
 
 pub mod config;
 pub mod keys;
+pub mod log;
 pub mod remote;

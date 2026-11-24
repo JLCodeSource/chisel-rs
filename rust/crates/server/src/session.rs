@@ -188,3 +188,51 @@ impl Handler for ChiselHandler {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chisel_core::remote::decode_remote;
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn open_line_names_user_address_and_remotes() {
+        let remotes = [
+            decode_remote("127.0.0.1:2000:127.0.0.1:3000").unwrap(),
+            decode_remote("R:4000:5000").unwrap(),
+        ];
+        assert_eq!(
+            open_line(None, "10.0.0.1:5555", &remotes),
+            "Open (user=- addr=10.0.0.1:5555 remotes=127.0.0.1:2000:127.0.0.1:3000,R:0.0.0.0:4000:127.0.0.1:5000)"
+        );
+    }
+
+    /// Go cancels its context on SIGTERM: the server stops, `serve` returns `Ok`, and the
+    /// connections it still held are closed rather than left to the process exit.
+    #[tokio::test]
+    async fn shutdown_returns_ok_and_closes_open_connections() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let key = chisel_core::keys::PrivateKey::from_seed(b"shutdown");
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let client = async {
+            let mut conn = TcpStream::connect(addr).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stop.send(()).unwrap();
+            let mut buf = [0u8; 1];
+            tokio::time::timeout(Duration::from_secs(5), conn.read(&mut buf))
+                .await
+                .expect("connection still open after shutdown")
+                .map_or(0, |n| n)
+        };
+        let (served, read) = tokio::join!(
+            serve(listener, &key, Options::default(), async {
+                let _ = stopped.await;
+            }),
+            client
+        );
+        assert_eq!(served, Ok(()));
+        assert_eq!(read, 0, "expected EOF");
+    }
+}

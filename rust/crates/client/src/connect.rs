@@ -196,6 +196,25 @@ async fn serve_remote(session: Arc<Handle<Handler>>, listener: TcpListener, dest
 mod tests {
     use super::*;
 
+    /// Go logs "Cancelled" and returns nil when its context is cancelled, even mid-connect:
+    /// a server that never answers the upgrade must not hold the client up.
+    #[tokio::test]
+    async fn shutdown_while_connecting_is_a_clean_exit() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server =
+            crate::server_url::parse_server_url(&silent.local_addr().unwrap().to_string()).unwrap();
+        let opts = Options::default();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run(server, Vec::new(), opts, async {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }),
+        )
+        .await
+        .expect("client ignored the shutdown");
+        assert_eq!(result, Ok(()));
+    }
+
     #[test]
     fn credentials_split_at_the_first_colon() {
         assert_eq!(credentials(Some("foo:bar")), ("foo".into(), "bar".into()));
