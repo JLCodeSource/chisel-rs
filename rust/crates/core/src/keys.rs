@@ -189,7 +189,53 @@ impl PrivateKey {
 
     /// Base64 SHA-256 of the ssh public key blob.
     pub fn fingerprint(&self) -> String {
-        STANDARD.encode(Sha256::digest(self.ssh_blob()))
+        fingerprint_sha256(&self.ssh_blob())
+    }
+}
+
+/// Base64 SHA-256 of an ssh public key blob (Go's `ccrypto.FingerprintKey`).
+pub fn fingerprint_sha256(blob: &[u8]) -> String {
+    STANDARD.encode(Sha256::digest(blob))
+}
+
+/// Deprecated MD5 fingerprint: all 16 octets as lowercase hex joined by `:`.
+pub fn fingerprint_md5(blob: &[u8]) -> String {
+    let digest = md5::compute(blob);
+    let octets: Vec<String> = digest.0.iter().map(|b| format!("{b:02x}")).collect();
+    octets.join(":")
+}
+
+/// What a successful [`verify_fingerprint`] saw.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FingerprintMatch {
+    /// No fingerprint was requested, so any key is accepted.
+    Unchecked,
+    /// The base64 SHA-256 form matched.
+    Sha256,
+    /// The deprecated MD5 form matched; callers should nudge users to this SHA-256 value.
+    LegacyMd5 { sha256: String },
+}
+
+/// The client's host-key check (Go's `client.verifyServer`). `expect` is the `--fingerprint`
+/// value: base64 SHA-256, or the full colon-separated MD5 form. Anything that is not valid
+/// base64 is treated as MD5, and prefixes never match.
+pub fn verify_fingerprint(expect: &str, blob: &[u8]) -> Result<FingerprintMatch, String> {
+    if expect.is_empty() {
+        return Ok(FingerprintMatch::Unchecked);
+    }
+    let sha256 = fingerprint_sha256(blob);
+    if STANDARD.decode(expect).is_err() {
+        let got = fingerprint_md5(blob);
+        return if got == expect {
+            Ok(FingerprintMatch::LegacyMd5 { sha256 })
+        } else {
+            Err(format!("Invalid fingerprint ({got})"))
+        };
+    }
+    if sha256 == expect {
+        Ok(FingerprintMatch::Sha256)
+    } else {
+        Err(format!("Invalid fingerprint ({sha256})"))
     }
 }
 

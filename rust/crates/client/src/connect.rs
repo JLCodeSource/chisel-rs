@@ -1,9 +1,10 @@
 //! One client session: WebSocket, SSH, `config` handshake, then local listeners.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use chisel_core::BUILD_VERSION;
+use chisel_core::keys::{FingerprintMatch, fingerprint_sha256, verify_fingerprint};
 use chisel_core::remote::Remote;
 use chisel_core::users::parse_auth;
 use chisel_tunnel::ws_connect;
@@ -19,17 +20,44 @@ fn info(msg: &str) {
     eprintln!("client: {msg}");
 }
 
-struct Handler;
+/// Why the host key was refused, shared with the caller since russh only reports "unknown key".
+type Rejection = Arc<Mutex<Option<String>>>;
+
+struct Handler {
+    fingerprint: String,
+    rejection: Rejection,
+}
 
 impl client::Handler for Handler {
     type Error = russh::Error;
 
-    // Fingerprint verification lands with the auth/fingerprint bead (crs-b9u.7).
     async fn check_server_key(
         &mut self,
-        _key: &russh::keys::PublicKeyOrCertificate,
+        key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        Ok(true)
+        let blob = match key {
+            russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } => key.to_bytes(),
+            russh::keys::PublicKeyOrCertificate::Certificate(cert) => cert.to_bytes(),
+        }
+        .map_err(|_| russh::Error::UnknownKey)?;
+        match verify_fingerprint(&self.fingerprint, &blob) {
+            Ok(FingerprintMatch::Unchecked) => Ok(true),
+            Ok(FingerprintMatch::Sha256) => {
+                info(&format!("Fingerprint {}", fingerprint_sha256(&blob)));
+                Ok(true)
+            }
+            Ok(FingerprintMatch::LegacyMd5 { sha256 }) => {
+                info(&format!(
+                    "Specified deprecated MD5 fingerprint ({}), please update to the new SHA256 fingerprint: {sha256}",
+                    self.fingerprint
+                ));
+                Ok(true)
+            }
+            Err(msg) => {
+                *self.rejection.lock().unwrap() = Some(msg);
+                Ok(false)
+            }
+        }
     }
 }
 
@@ -43,9 +71,10 @@ pub async fn run(
     server: ServerUrl,
     remotes: Vec<Remote>,
     auth: Option<&str>,
+    fingerprint: &str,
 ) -> Result<(), String> {
     info(&format!("Connecting to {}", server.to_url()));
-    let session = Arc::new(connect_session(&server, auth).await?);
+    let session = Arc::new(connect_session(&server, auth, fingerprint).await?);
     let t0 = Instant::now();
     send_config(&session, &remotes).await?;
     info(&format!("Connected (Latency {:?})", t0.elapsed()));
@@ -65,13 +94,25 @@ pub async fn run(
 async fn connect_session(
     server: &ServerUrl,
     auth: Option<&str>,
+    fingerprint: &str,
 ) -> Result<Handle<Handler>, String> {
     let ws = ws_connect(&server.host_port, &server.path, &[])
         .await
         .map_err(|e| e.to_string())?;
-    let mut session = client::connect_stream(Arc::new(client::Config::default()), ws, Handler)
+    let rejection = Rejection::default();
+    let handler = Handler {
+        fingerprint: fingerprint.to_string(),
+        rejection: rejection.clone(),
+    };
+    let mut session = client::connect_stream(Arc::new(client::Config::default()), ws, handler)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            rejection
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| e.to_string())
+        })?;
     let (user, pass) = credentials(auth);
     let result = session
         .authenticate_password(user, pass)
