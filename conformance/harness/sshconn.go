@@ -49,6 +49,15 @@ func DialSSH(t testing.TB, port int, user, pass string) *SSHConn {
 // the server accepts it.
 func (c *SSHConn) SendConfig(t testing.TB, remotes ...string) {
 	t.Helper()
+	if ok, reply := c.TrySendConfig(t, remotes...); !ok {
+		t.Fatalf("config rejected: %s", reply)
+	}
+}
+
+// TrySendConfig is SendConfig without the acceptance check: it reports
+// whether the server accepted the config, and its reply.
+func (c *SSHConn) TrySendConfig(t testing.TB, remotes ...string) (bool, string) {
+	t.Helper()
 	var rs []map[string]any
 	for _, r := range remotes {
 		rs = append(rs, parseRemote(t, r))
@@ -61,17 +70,22 @@ func (c *SSHConn) SendConfig(t testing.TB, remotes ...string) {
 	if err != nil {
 		t.Fatalf("config request: %v", err)
 	}
-	if !ok {
-		t.Fatalf("config rejected: %s", reply)
-	}
+	return ok, string(reply)
 }
 
 // parseRemote handles the simple forms used by tests:
-// [R:]lhost:lport:rhost:rport, all TCP.
+// [R:]lhost:lport:rhost:rport, all TCP, and lport:socks.
 func parseRemote(t testing.TB, s string) map[string]any {
 	t.Helper()
 	rev := strings.HasPrefix(s, "R:")
 	parts := strings.Split(strings.TrimPrefix(s, "R:"), ":")
+	if len(parts) == 2 && parts[1] == "socks" {
+		return map[string]any{
+			"LocalHost": "127.0.0.1", "LocalPort": parts[0], "LocalProto": "tcp",
+			"RemoteHost": "", "RemotePort": "", "RemoteProto": "tcp",
+			"Socks": true, "UDPSocks": false, "Reverse": rev, "Stdio": false,
+		}
+	}
 	if len(parts) != 4 {
 		t.Fatalf("parseRemote supports lhost:lport:rhost:rport only, got %q", s)
 	}

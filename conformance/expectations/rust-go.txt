@@ -58,3 +58,6 @@ TestReverse
 TestMultipleRemotesMixedDirections
 TestReverseListenerReleasedOnDisconnect
 TestStdioRemote
+TestSocksChannelAllowed
+TestSocksChannelDenied
+TestSocksRemoteConfigACL
