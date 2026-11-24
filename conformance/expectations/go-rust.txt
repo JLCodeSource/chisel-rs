@@ -58,3 +58,5 @@ TestTLSWrongCARejected
 TestMTLS
 TestMTLSCADirectory
 TestMTLSWithSkipVerify
+TestTLSMissingClientCert
+TestTLSMissingClientCA
