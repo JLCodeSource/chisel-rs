@@ -1,0 +1,49 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(bd *)",
+      "Bash(git status*)",
+      "Bash(git diff*)",
+      "Bash(git log*)",
+      "Bash(git show*)",
+      "Bash(git branch*)",
+      "Bash(git add *)",
+      "Bash(git commit *)",
+      "Bash(git fetch*)",
+      "Bash(git rebase origin/main)",
+      "Bash(git push -u origin bead/*)",
+      "Bash(git push --force-with-lease origin bead/*)",
+      "Bash(git push origin bead/*)",
+      "Bash(cargo *)",
+      "Bash(make *)",
+      "Bash(go test *)",
+      "Bash(go vet *)",
+      "Bash(go build *)",
+      "Bash(python3 -m unittest *)",
+      "Bash(python3 scripts/commit-lint *)",
+      "Bash(gh api repos/JLCodeSource/chisel-rs/pulls*)",
+      "Bash(gh pr view *)",
+      "Bash(gh pr checks *)",
+      "Bash(gh run list *)",
+      "Bash(gh run view *)",
+      "Bash(ls *)",
+      "Bash(grep *)",
+      "Bash(rg *)"
+    ],
+    "deny": [
+      "Bash(git push origin main*)",
+      "Bash(git push * main*)",
+      "Bash(git push --force *)",
+      "Bash(git push -f *)",
+      "Bash(git push --delete *)",
+      "Bash(git push origin --delete *)",
+      "Bash(git reset --hard*)",
+      "Bash(gh pr merge *)",
+      "Bash(gh repo delete *)",
+      "Bash(rm -rf *)"
+    ]
+  },
+  "sandbox": {
+    "excludedCommands": ["bd"]
+  }
+}
