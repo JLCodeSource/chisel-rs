@@ -62,11 +62,5 @@ func TestWSTimeoutAbortsStalledHandshake(t *testing.T) {
 // conformance:tags viable
 func TestWSBufferSizeEnvironmentKeepsTunnelsWorking(t *testing.T) {
 	env := []string{"CHISEL_WS_BUFF_SIZE=4096"}
-	srv := harness.StartServerEnv(t, env)
-	echo := harness.StartEcho(t)
-	local := harness.FreePort(t)
-	harness.StartClientEnv(t, srv, env, fmt.Sprintf("127.0.0.1:%d:%s", local, echo))
-	addr := fmt.Sprintf("127.0.0.1:%d", local)
-	harness.WaitPort(t, addr, 5*time.Second)
-	harness.AssertRoundTrip(t, addr)
+	harness.AssertTunnelEnv(t, harness.StartServerEnv(t, env), env)
 }
