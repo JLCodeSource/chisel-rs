@@ -49,11 +49,16 @@ func run() error {
 	}
 	rustBin, _ := matrix.RustBinary(root)
 
+	combos, err := matrix.SelectCombos(os.Getenv("COMBO"))
+	if err != nil {
+		return err
+	}
 	results, err := matrix.Run(matrix.Config{
+		Combos: combos,
 		Bins:   matrix.Bins{Go: goBin, Rust: rustBin},
 		OutDir: filepath.Join(confDir, "results"),
 		Runner: func(env []string) ([]byte, error) {
-			cmd := exec.Command("go", "test", "-json", "-count=1", ".")
+			cmd := exec.Command("go", matrix.TestArgs(os.Getenv("RUN"))...)
 			cmd.Dir = confDir
 			cmd.Env = env
 			var out bytes.Buffer

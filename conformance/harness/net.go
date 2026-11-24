@@ -2,13 +2,46 @@ package harness
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"net"
+	"os"
+	"sync"
 	"testing"
 	"time"
 )
 
-// FreePort returns a TCP port on 127.0.0.1 that was free a moment ago.
+var (
+	portMu   sync.Mutex
+	portUsed = map[int]bool{}
+)
+
+// FreePort returns a TCP port on 127.0.0.1 that was free a moment ago and has
+// not been returned before by this process. With CHISEL_PORT_RANGE=lo-hi (set
+// by the matrix so concurrent combos cannot collide) it picks from that range.
 func FreePort(t testing.TB) int {
+	t.Helper()
+	var lo, hi int
+	if _, err := fmt.Sscanf(os.Getenv("CHISEL_PORT_RANGE"), "%d-%d", &lo, &hi); err != nil || hi < lo {
+		return kernelFreePort(t)
+	}
+	portMu.Lock()
+	defer portMu.Unlock()
+	for range 1000 {
+		p := lo + rand.IntN(hi-lo+1)
+		if portUsed[p] {
+			continue
+		}
+		if l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p)); err == nil {
+			l.Close()
+			portUsed[p] = true
+			return p
+		}
+	}
+	t.Fatalf("no free port in %d-%d", lo, hi)
+	return 0
+}
+
+func kernelFreePort(t testing.TB) int {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

@@ -4,9 +4,11 @@ package matrix
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // Combo is one client/server pairing. Impl values are "go" or "rust".
@@ -18,6 +20,49 @@ func (c Combo) Name() string { return c.Client + "-" + c.Server }
 // Combos returns the four combinations in a stable order.
 func Combos() []Combo {
 	return []Combo{{"go", "go"}, {"rust", "go"}, {"go", "rust"}, {"rust", "rust"}}
+}
+
+// SelectCombos parses a comma-separated list of combo names (e.g.
+// "rust-go,go-go"). Empty selects all. The result is in Combos() order.
+func SelectCombos(spec string) ([]Combo, error) {
+	if strings.TrimSpace(spec) == "" {
+		return Combos(), nil
+	}
+	want := map[string]bool{}
+	for _, n := range strings.Split(spec, ",") {
+		want[strings.TrimSpace(n)] = true
+	}
+	var out []Combo
+	for _, c := range Combos() {
+		if want[c.Name()] {
+			out = append(out, c)
+			delete(want, c.Name())
+		}
+	}
+	for n := range want {
+		return nil, fmt.Errorf("unknown combo %q (valid: go-go, rust-go, go-rust, rust-rust)", n)
+	}
+	return out, nil
+}
+
+// TestArgs returns the `go test` arguments for one combo; run, if set, is a -run pattern.
+func TestArgs(run string) []string {
+	args := []string{"test", "-json", "-count=1"}
+	if run != "" {
+		args = append(args, "-run", run)
+	}
+	return append(args, ".")
+}
+
+// PortRangeEnv names the env var carrying a combo's "lo-hi" FreePort range, so
+// concurrently running combos never hand out the same port.
+const PortRangeEnv = "CHISEL_PORT_RANGE"
+
+// portRange gives combo index i its own slice of 20000-39999, below the
+// kernel's ephemeral range (32768+ would clash, so stay under 32000).
+func portRange(i int) string {
+	const base, size = 20000, 2500
+	return fmt.Sprintf("%d-%d", base+i*size, base+(i+1)*size-1)
 }
 
 // Bins holds the path to each implementation's binary. Rust may be empty or
@@ -36,6 +81,7 @@ type Config struct {
 	Bins   Bins
 	OutDir string
 	Runner Runner
+	Combos []Combo // nil means all
 }
 
 // Result is the outcome of one combo.
@@ -45,30 +91,47 @@ type Result struct {
 	Passed bool
 }
 
-// Run runs every combo and writes OutDir/<combo>.json. Test failures are
-// recorded in the results, not returned as errors.
+// Run runs the selected combos concurrently and writes OutDir/<combo>.json.
+// Test failures are recorded in the results, not returned as errors. Results
+// are in combo order.
 func Run(cfg Config) ([]Result, error) {
 	if err := os.MkdirAll(cfg.OutDir, 0o755); err != nil {
 		return nil, err
 	}
-	var results []Result
-	for _, c := range Combos() {
-		env := append(cleanEnv(os.Environ()),
-			"CHISEL_CLIENT_BIN="+cfg.binFor(c.Client),
-			"CHISEL_SERVER_BIN="+cfg.binFor(c.Server),
-		)
-		out, err := cfg.Runner(env)
-		passed := err == nil
-		if err != nil && !errors.Is(err, ErrTestsFailed) {
-			return results, err
-		}
-		file := filepath.Join(cfg.OutDir, c.Name()+".json")
-		if werr := os.WriteFile(file, out, 0o644); werr != nil {
-			return results, werr
-		}
-		results = append(results, Result{Combo: c, File: file, Passed: passed})
+	combos := cfg.Combos
+	if combos == nil {
+		combos = Combos()
 	}
-	return results, nil
+	results := make([]Result, len(combos))
+	errs := make([]error, len(combos))
+	var wg sync.WaitGroup
+	for i, c := range combos {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[i], errs[i] = cfg.runCombo(i, c)
+		}()
+	}
+	wg.Wait()
+	return results, errors.Join(errs...)
+}
+
+func (cfg Config) runCombo(i int, c Combo) (Result, error) {
+	env := append(cleanEnv(os.Environ()),
+		"CHISEL_CLIENT_BIN="+cfg.binFor(c.Client),
+		"CHISEL_SERVER_BIN="+cfg.binFor(c.Server),
+		PortRangeEnv+"="+portRange(i),
+	)
+	out, err := cfg.Runner(env)
+	passed := err == nil
+	if err != nil && !errors.Is(err, ErrTestsFailed) {
+		return Result{Combo: c}, err
+	}
+	file := filepath.Join(cfg.OutDir, c.Name()+".json")
+	if werr := os.WriteFile(file, out, 0o644); werr != nil {
+		return Result{Combo: c}, werr
+	}
+	return Result{Combo: c, File: file, Passed: passed}, nil
 }
 
 // cleanEnv drops any ambient CHISEL_CLIENT_BIN/CHISEL_SERVER_BIN so only the
@@ -76,7 +139,7 @@ func Run(cfg Config) ([]Result, error) {
 func cleanEnv(env []string) []string {
 	var out []string
 	for _, kv := range env {
-		if strings.HasPrefix(kv, "CHISEL_CLIENT_BIN=") || strings.HasPrefix(kv, "CHISEL_SERVER_BIN=") {
+		if strings.HasPrefix(kv, "CHISEL_CLIENT_BIN=") || strings.HasPrefix(kv, "CHISEL_SERVER_BIN=") || strings.HasPrefix(kv, PortRangeEnv+"=") {
 			continue
 		}
 		out = append(out, kv)
