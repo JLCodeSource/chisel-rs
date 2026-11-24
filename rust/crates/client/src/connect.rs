@@ -1,7 +1,7 @@
 //! One client session: WebSocket, SSH, `config` handshake, then local listeners.
 
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chisel_core::BUILD_VERSION;
 use chisel_core::keys::{FingerprintMatch, fingerprint_sha256, verify_fingerprint};
@@ -17,6 +17,7 @@ use tokio::task::JoinSet;
 
 use crate::config::encode_config;
 use crate::log::{debug, info};
+use crate::retry::{Backoff, exhausted, format_duration};
 use crate::server_url::ServerUrl;
 
 /// Why the host key was refused, shared with the caller since russh only reports "unknown key".
@@ -83,23 +84,38 @@ pub struct Options<'a> {
     pub fingerprint: &'a str,
 }
 
-/// Connects and serves the forward remotes, giving up once the SSH connection ends.
+/// The retry policy: `--max-retry-count` and the backoff bounds.
+#[derive(Debug, Clone, Copy)]
+pub struct Retry {
+    /// Retries before giving up; negative is unlimited.
+    pub max_count: i64,
+    pub min_interval: Duration,
+    pub max_interval: Duration,
+}
+
+/// A session that ran for at least this long resets the backoff (Go: `connected`).
+const STABLE_AFTER: Duration = Duration::from_secs(5);
+
+/// How one session ended.
+struct SessionEnd {
+    /// It stayed up long enough to count as a successful connection.
+    stable: bool,
+    /// Why it could not be established; `None` for a disconnect after connecting.
+    error: Option<String>,
+}
+
+/// Go's `connectionLoop`: runs sessions, retrying with backoff until the retries run out. A
+/// shutdown, even mid-connect or mid-backoff, ends the client cleanly, and dropping the loop
+/// drops the session's listeners and SSH connection.
 pub async fn run(
     server: ServerUrl,
     remotes: Vec<Remote>,
     opts: Options<'_>,
+    retry: Retry,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), String> {
-    // Go's connectionLoop retries with backoff after a disconnect (crs-05d.5); that loop wraps
-    // `run_session`. With no retries left it gives up. A shutdown, even mid-connect, ends the
-    // client cleanly, and dropping `run_session` drops its listeners and the SSH session.
     tokio::select! {
-        result = run_session(&server, &remotes, opts) => {
-            result?;
-            info!("Disconnected");
-            info!("Give up");
-            Err("connection attempts exhausted".into())
-        }
+        result = retry_loop(&server, &remotes, opts, retry) => result,
         () = shutdown => {
             info!("Cancelled");
             Ok(())
@@ -107,31 +123,75 @@ pub async fn run(
     }
 }
 
-/// One session: connect, handshake, serve the listeners, and return when the SSH connection
-/// ends. Errors are failures to establish the session. The listeners die with the session.
-async fn run_session(
+async fn retry_loop(
     server: &ServerUrl,
     remotes: &[Remote],
     opts: Options<'_>,
+    retry: Retry,
 ) -> Result<(), String> {
+    let mut backoff = Backoff::new(retry.min_interval, retry.max_interval);
+    loop {
+        let end = run_session(server, remotes, opts).await;
+        if end.stable {
+            backoff.reset();
+        }
+        let attempt = backoff.attempt();
+        if let Some(err) = &end.error {
+            let max = match retry.max_count {
+                n if n < 0 => "unlimited".to_string(),
+                n => n.to_string(),
+            };
+            if attempt > 0 {
+                info!("Connection error: {err} (Attempt: {attempt}/{max})");
+            } else {
+                info!("Connection error: {err}");
+            }
+        }
+        if exhausted(attempt, retry.max_count) {
+            info!("Give up");
+            return Err("connection attempts exhausted".into());
+        }
+        let delay = backoff.next_delay();
+        info!("Retrying in {}...", format_duration(delay));
+        tokio::time::sleep(delay).await;
+    }
+}
+
+/// One session: connect, handshake, serve the listeners, and return when the SSH connection
+/// ends. The listeners die with the session.
+async fn run_session(server: &ServerUrl, remotes: &[Remote], opts: Options<'_>) -> SessionEnd {
     info!("Connecting to {}", server.to_url());
-    let (session, closed) = connect_session(server, opts).await?;
+    let fail = |error: String| SessionEnd {
+        stable: false,
+        error: Some(error),
+    };
+    let (session, closed) = match connect_session(server, opts).await {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
     let session = Arc::new(session);
     let t0 = Instant::now();
     debug!("Sending config");
-    send_config(&session, remotes).await?;
+    if let Err(e) = send_config(&session, remotes).await {
+        return fail(e);
+    }
     info!("Connected (Latency {:?})", t0.elapsed());
     let mut listeners = JoinSet::new();
     for remote in remotes.iter().filter(|r| !r.reverse) {
-        let listener = TcpListener::bind(remote.local())
-            .await
-            .map_err(|e| e.to_string())?;
+        let listener = match TcpListener::bind(remote.local()).await {
+            Ok(l) => l,
+            Err(e) => return fail(e.to_string()),
+        };
         info!("tun: proxy#{remote}: Listening");
         listeners.spawn(serve_remote(session.clone(), listener, remote.remote()));
     }
     // Resolves (as an error) when russh drops the handler, however the session ended.
     let _ = closed.await;
-    Ok(())
+    info!("Disconnected");
+    SessionEnd {
+        stable: t0.elapsed() > STABLE_AFTER,
+        error: None,
+    }
 }
 
 /// WebSocket upgrade, SSH handshake and password auth with the `--auth` credentials.
@@ -208,6 +268,52 @@ async fn serve_remote(session: Arc<Handle<Handler>>, listener: TcpListener, dest
 mod tests {
     use super::*;
 
+    const UNLIMITED: Retry = Retry {
+        max_count: -1,
+        min_interval: Duration::from_millis(10),
+        max_interval: Duration::from_millis(20),
+    };
+
+    /// With the server gone every attempt fails; unlimited retries keep going until shutdown.
+    #[tokio::test]
+    async fn unlimited_retries_run_until_shutdown() {
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = closed.local_addr().unwrap().to_string();
+        drop(closed);
+        let server = crate::server_url::parse_server_url(&addr).unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            run(server, Vec::new(), Options::default(), UNLIMITED, async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }),
+        )
+        .await
+        .expect("retry loop ignored the shutdown");
+        assert_eq!(result, Ok(()));
+    }
+
+    /// With N retries the client makes N+1 attempts, then gives up with an error.
+    #[tokio::test]
+    async fn gives_up_after_max_retry_count() {
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = closed.local_addr().unwrap().to_string();
+        drop(closed);
+        let server = crate::server_url::parse_server_url(&addr).unwrap();
+        let retry = Retry {
+            max_count: 2,
+            ..UNLIMITED
+        };
+        let result = run(
+            server,
+            Vec::new(),
+            Options::default(),
+            retry,
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(result, Err("connection attempts exhausted".into()));
+    }
+
     /// Go logs "Cancelled" and returns nil when its context is cancelled, even mid-connect:
     /// a server that never answers the upgrade must not hold the client up.
     #[tokio::test]
@@ -218,7 +324,7 @@ mod tests {
         let opts = Options::default();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            run(server, Vec::new(), opts, async {
+            run(server, Vec::new(), opts, UNLIMITED, async {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }),
         )
