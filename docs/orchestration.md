@@ -7,7 +7,7 @@ Every session runs locally on the maintainer's laptop (see "Where sessions run" 
 ## Starting the orchestrator
 In a terminal on the laptop:
 ```bash
-cd ~/code/chisel-rs && claude --remote-control
+cd ~/code/JLCodeSource/chisel-rs && claude --remote-control
 ```
 Then tell it to act as the chisel-rs orchestrator per this file, and to self-pace its ticks with `/loop`.
 
@@ -15,16 +15,16 @@ Then tell it to act as the chisel-rs orchestrator per this file, and to self-pac
 Each worker runs in its own tmux window, in its own worktree, so the orchestrator can start it, message it, and later end it:
 ```bash
 id=<bead-id>
-git -C ~/code/chisel-rs fetch origin
-git -C ~/code/chisel-rs worktree add ~/code/chisel-rs-wt/$id -b bead/$id origin/main
-sed -e "s/{BEAD_ID}/$id/g" -e "s/{BEAD_TITLE}/<title>/" docs/worker-prompt.md > ~/code/chisel-rs-wt/$id.prompt
-tmux new-window -d -n "$id" -c ~/code/chisel-rs-wt/$id \
-  "claude --model sonnet --remote-control \"\$(cat ~/code/chisel-rs-wt/$id.prompt)\""
+git -C ~/code/JLCodeSource/chisel-rs fetch origin
+git -C ~/code/JLCodeSource/chisel-rs worktree add ~/code/JLCodeSource/chisel-rs-wt/$id -b bead/$id origin/main
+sed -e "s/{BEAD_ID}/$id/g" -e "s/{BEAD_TITLE}/<title>/" docs/worker-prompt.md > ~/code/JLCodeSource/chisel-rs-wt/$id.prompt
+tmux new-window -d -n "$id" -c ~/code/JLCodeSource/chisel-rs-wt/$id \
+  "claude --model sonnet --remote-control \"\$(cat ~/code/JLCodeSource/chisel-rs-wt/$id.prompt)\""
 ```
 - Run it inside the tmux session `chisel` (`tmux new-session -d -s chisel` if it doesn't exist).
 - To send a worker a message: `tmux send-keys -t chisel:$id '<message>' Enter`.
 - To read where it is: `tmux capture-pane -p -t chisel:$id | tail -40`, its bead notes, and its PR.
-- Ending a worker (only after the user approves): `tmux kill-window -t chisel:$id`, then `git -C ~/code/chisel-rs worktree remove ~/code/chisel-rs-wt/$id` and delete the prompt file.
+- Ending a worker (only after the user approves): `tmux kill-window -t chisel:$id`, then `git -C ~/code/JLCodeSource/chisel-rs worktree remove ~/code/JLCodeSource/chisel-rs-wt/$id` and delete the prompt file.
 
 ## Orchestrator tick (about every 30 min)
 1. **Usage guard.**
