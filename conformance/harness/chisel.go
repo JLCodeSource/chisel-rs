@@ -15,6 +15,7 @@ type Server struct {
 	*Proc
 	Port      int
 	clientOpt []string
+	base      string // client URL prefix without port; default 127.0.0.1
 }
 
 // StartServer spawns `chisel server --port <free>` with extra args and waits
@@ -64,10 +65,22 @@ func (s *Server) Via(clientArgs ...string) *Server {
 	return &c
 }
 
+// At returns a copy of s whose clients connect to base (e.g.
+// "https://localhost") instead of 127.0.0.1; the port is appended.
+func (s *Server) At(base string) *Server {
+	c := *s
+	c.base = base
+	return &c
+}
+
 func (s *Server) clientArgs(remotes []string) []string {
+	base := s.base
+	if base == "" {
+		base = "127.0.0.1"
+	}
 	a := []string{"client"}
 	a = append(a, s.clientOpt...)
-	a = append(a, fmt.Sprintf("127.0.0.1:%d", s.Port))
+	a = append(a, fmt.Sprintf("%s:%d", base, s.Port))
 	return append(a, remotes...)
 }
 
