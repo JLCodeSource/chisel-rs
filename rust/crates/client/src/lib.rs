@@ -2,11 +2,12 @@
 
 use chisel_core::remote::decode_remote;
 use clap::Args;
-use retry::Retry;
+use retry::{Retry, parse_duration};
 use server_url::parse_server_url;
 
 pub mod config;
 mod connect;
+mod headers;
 mod log;
 mod retry;
 mod reverse;
@@ -75,6 +76,10 @@ pub struct ClientArgs {
 
 /// Run the client, reconnecting per `--max-retry-count`. Signals and proxies come later.
 pub fn run(args: ClientArgs) -> Result<(), String> {
+    // Go parses --keepalive as a duration while parsing flags, so a bad value fails first.
+    parse_duration(&args.keepalive)
+        .map_err(|e| format!("invalid value for flag --keepalive: {e}"))?;
+    let headers = headers::parse_headers(&args.header)?;
     let remotes = args
         .remotes
         .iter()
@@ -119,6 +124,7 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
                     auth: args.auth.as_deref(),
                     fingerprint: args.fingerprint.as_deref().unwrap_or_default(),
                     tls: tls.as_ref(),
+                    headers: &headers,
                 },
                 retry,
                 chisel_core::signal::interrupt(),

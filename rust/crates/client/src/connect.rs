@@ -127,6 +127,8 @@ pub struct Options<'a> {
     pub fingerprint: &'a str,
     /// The handshake settings for `wss://` servers.
     pub tls: Option<&'a Arc<rustls::ClientConfig>>,
+    /// `--header` values sent on the WebSocket upgrade request.
+    pub headers: &'a [(String, String)],
 }
 
 /// A session that ran for at least this long resets the backoff (Go: `connected`).
@@ -244,13 +246,19 @@ async fn connect_session(
         Some(config) => {
             let name =
                 ServerName::try_from(server.host().to_string()).map_err(|e| e.to_string())?;
-            let ws = ws_connect_tls(&server.host_port, name, config.clone(), &server.path, &[])
-                .await
-                .map_err(|e| e.to_string())?;
+            let ws = ws_connect_tls(
+                &server.host_port,
+                name,
+                config.clone(),
+                &server.path,
+                opts.headers,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
             ssh_session(ws, opts, serves).await
         }
         None => {
-            let ws = ws_connect(&server.host_port, &server.path, &[])
+            let ws = ws_connect(&server.host_port, &server.path, opts.headers)
                 .await
                 .map_err(|e| e.to_string())?;
             ssh_session(ws, opts, serves).await
