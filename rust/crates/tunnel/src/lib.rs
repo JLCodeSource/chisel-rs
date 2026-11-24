@@ -4,6 +4,8 @@
 //! are a plain byte stream (docs/protocol.md §2.5). [`WsStream`] is that adapter and
 //! [`ws_connect`] is the client side of the upgrade.
 
+mod socks;
 mod ws;
 
+pub use socks::serve as serve_socks;
 pub use ws::{PROTOCOL_VERSION, WsStream, ws_accept, ws_connect, ws_connect_tls};

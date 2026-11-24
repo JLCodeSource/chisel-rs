@@ -62,6 +62,8 @@ fn ssh_config(key: &PrivateKey) -> Result<server::Config, String> {
 pub struct Options {
     /// `--reverse`: clients may ask the server to listen (`R:` remotes).
     pub reverse: bool,
+    /// `--socks5`: serve the built-in SOCKS5 proxy on `socks` channels.
+    pub socks5: bool,
     /// Who may connect; empty means everybody.
     pub users: Arc<Users>,
     /// `--tls-key`/`--tls-cert`: terminate TLS before the WebSocket upgrade.
@@ -225,12 +227,27 @@ impl Handler for ChiselHandler {
         }
         // The channel's extra data is the raw destination "host:port".
         let dest = String::from_utf8_lossy(data).into_owned();
+        let (addr, _) = l4_proto(&dest);
+        let socks = addr == "socks";
+        if socks && !self.options.socks5 {
+            debug!("Denied socks request, please enable socks");
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
         if !channel_allowed(self.user.as_ref(), &dest) {
-            let (addr, _) = l4_proto(&dest);
             info!("Denied connection to {addr} (ACL)");
             reply
                 .reject(ChannelOpenFailure::AdministrativelyProhibited)
                 .await;
+            return Ok(());
+        }
+        if socks {
+            reply.accept().await;
+            self.spawn(async move {
+                let _ = chisel_tunnel::serve_socks(channel.into_stream()).await;
+            });
             return Ok(());
         }
         match TcpStream::connect(&dest).await {

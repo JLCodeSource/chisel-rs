@@ -130,6 +130,7 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
             &key,
             session::Options {
                 reverse: args.reverse,
+                socks5: args.socks5,
                 users: std::sync::Arc::new(users),
                 tls,
             },
