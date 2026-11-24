@@ -3,7 +3,9 @@ package covreport
 
 import (
 	"fmt"
+	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -163,9 +165,45 @@ func Report(pkgs []PkgCov, fr FuncReport) string {
 	return b.String()
 }
 
-// Generate writes report.md, percent.txt and func.txt into outDir from the
+// Generate writes report.md, percent.txt, func.txt and coverage.out into outDir from the
 // covdata directory covDir. run invokes `go tool covdata <args>` and returns
 // its stdout.
 func Generate(covDir, outDir string, run func(args ...string) (string, error)) error {
+	in := "-i=" + covDir
+	pctOut, err := run("percent", in)
+	if err != nil {
+		return fmt.Errorf("covdata percent: %w", err)
+	}
+	funcOut, err := run("func", in)
+	if err != nil {
+		return fmt.Errorf("covdata func: %w", err)
+	}
+	pkgs, err := ParsePercent(pctOut)
+	if err != nil {
+		return err
+	}
+	if missing := MissingPackages(pkgs); len(missing) > 0 {
+		return fmt.Errorf("no coverage data for user-facing packages: %s", strings.Join(missing, ", "))
+	}
+	fr, err := ParseFunc(funcOut)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return err
+	}
+	// coverage.out feeds `go tool cover -html`.
+	if _, err := run("textfmt", in, "-o="+filepath.Join(outDir, "coverage.out")); err != nil {
+		return fmt.Errorf("covdata textfmt: %w", err)
+	}
+	for name, content := range map[string]string{
+		"percent.txt": pctOut,
+		"func.txt":    funcOut,
+		"report.md":   Report(pkgs, fr),
+	} {
+		if err := os.WriteFile(filepath.Join(outDir, name), []byte(content), 0o644); err != nil {
+			return err
+		}
+	}
 	return nil
 }
