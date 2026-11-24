@@ -145,3 +145,15 @@ func TestFreePortHonoursPortRangeAndNeverRepeats(t *testing.T) {
 		seen[p] = true
 	}
 }
+
+// conformance:tags mvp
+func TestRunSeparatesStdoutStderrAndExitCode(t *testing.T) {
+	r := harness.Run(t, harness.Cmd{
+		Bin:  "sh",
+		Args: []string{"-c", `echo out-$FOO; echo err >&2; exit 3`},
+		Env:  []string{"FOO=x"},
+	}, 5*time.Second)
+	if r.Stdout != "out-x\n" || r.Stderr != "err\n" || r.Code != 3 {
+		t.Fatalf("got %+v", r)
+	}
+}

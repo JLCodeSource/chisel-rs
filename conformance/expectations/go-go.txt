@@ -66,3 +66,15 @@ TestSocksDisabledWithoutFlag
 TestSocksChannelDenied
 TestSocksChannelAllowed
 TestSocksRemoteConfigACL
+TestVersionFlagPrintsBareVersion
+TestVersionFlagOnlyAtRoot
+TestRootHelpFlags
+TestRootHelpVariants
+TestRootHelpFooter
+TestCommandHelp
+TestCommandHelpText
+TestUnknownCommandExitsOne
+TestParseErrorsFail
+TestParseErrorsExitOne
+TestShortFlags
+TestSingleDashLongFlags
