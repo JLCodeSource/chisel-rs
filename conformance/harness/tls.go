@@ -30,6 +30,11 @@ type TLSCerts struct {
 	RootCA, LeafCert, LeafKey string
 }
 
+// ClientAuthArgs returns extra followed by the client mTLS flags.
+func (c *TLSCerts) ClientAuthArgs(extra ...string) []string {
+	return append(extra, "--tls-cert", c.ClientCert, "--tls-key", c.ClientKey)
+}
+
 // NewTLSCerts generates a fresh set of certificates.
 func NewTLSCerts(t testing.TB) *TLSCerts {
 	t.Helper()

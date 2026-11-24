@@ -122,7 +122,7 @@ func TestTLSCASignedServerCert(t *testing.T) {
 func TestMTLS(t *testing.T) {
 	c := harness.NewTLSCerts(t)
 	srv := tlsServer(t, c, "--tls-ca", c.ClientCert)
-	assertTLSTunnel(t, srv.Via("--tls-ca", c.ServerCert, "--tls-cert", c.ClientCert, "--tls-key", c.ClientKey))
+	assertTLSTunnel(t, srv.Via(c.ClientAuthArgs("--tls-ca", c.ServerCert)...))
 }
 
 // The original TestMTLS points the server's --tls-ca at a directory holding
@@ -131,7 +131,7 @@ func TestMTLS(t *testing.T) {
 func TestMTLSCADirectory(t *testing.T) {
 	c := harness.NewTLSCerts(t)
 	srv := tlsServer(t, c, "--tls-ca", c.ClientCertDir)
-	assertTLSTunnel(t, srv.Via("--tls-ca", c.ServerCert, "--tls-cert", c.ClientCert, "--tls-key", c.ClientKey))
+	assertTLSTunnel(t, srv.Via(c.ClientAuthArgs("--tls-ca", c.ServerCert)...))
 }
 
 // conformance:tags viable
@@ -146,20 +146,20 @@ func TestTLSMissingClientCert(t *testing.T) {
 func TestTLSMissingClientCA(t *testing.T) {
 	c := harness.NewTLSCerts(t)
 	srv := tlsServer(t, c, "--tls-ca", c.ServerCert)
-	assertTLSRejected(t, srv.Via("--tls-ca", c.ServerCert, "--tls-cert", c.ClientCert, "--tls-key", c.ClientKey))
+	assertTLSRejected(t, srv.Via(c.ClientAuthArgs("--tls-ca", c.ServerCert)...))
 }
 
 // conformance:tags viable
 func TestMTLSWithSkipVerify(t *testing.T) {
 	c := harness.NewTLSCerts(t)
 	srv := tlsServer(t, c, "--tls-ca", c.ClientCert)
-	assertTLSTunnel(t, srv.Via("--tls-skip-verify", "--tls-cert", c.ClientCert, "--tls-key", c.ClientKey))
+	assertTLSTunnel(t, srv.Via(c.ClientAuthArgs("--tls-skip-verify")...))
 }
 
 // conformance:tags viable
 func TestTLSClientCertWithoutKeyIsFatal(t *testing.T) {
 	c := harness.NewTLSCerts(t)
-	p := harness.SpawnClient(t, tlsServer(t, c).Via("--tls-ca", c.ServerCert, "--tls-cert", c.ClientCert), "9999:127.0.0.1:9")
+	p := spawnBadClient(t, tlsServer(t, c).Via("--tls-ca", c.ServerCert, "--tls-cert", c.ClientCert))
 	assertFatal(t, p, "Please specify client BOTH cert and key")
 }
 
@@ -167,7 +167,7 @@ func TestTLSClientCertWithoutKeyIsFatal(t *testing.T) {
 func TestTLSClientMissingCAFileIsFatal(t *testing.T) {
 	c := harness.NewTLSCerts(t)
 	missing := filepath.Join(t.TempDir(), "nope.pem")
-	p := harness.SpawnClient(t, tlsServer(t, c).Via("--tls-ca", missing), "9999:127.0.0.1:9")
+	p := spawnBadClient(t, tlsServer(t, c).Via("--tls-ca", missing))
 	assertFatal(t, p, "Failed to load file")
 }
 
@@ -178,7 +178,7 @@ func TestTLSClientInvalidCAPEMIsFatal(t *testing.T) {
 	if err := os.WriteFile(bad, []byte("not a pem"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	p := harness.SpawnClient(t, tlsServer(t, c).Via("--tls-ca", bad), "9999:127.0.0.1:9")
+	p := spawnBadClient(t, tlsServer(t, c).Via("--tls-ca", bad))
 	assertFatal(t, p, "Failed to decode PEM")
 }
 
@@ -196,6 +196,13 @@ func TestTLSServerMissingCAIsFatal(t *testing.T) {
 	p := harness.SpawnServer(t, "--port", fmt.Sprint(harness.FreePort(t)),
 		"--tls-key", c.ServerKey, "--tls-cert", c.ServerCert, "--tls-ca", filepath.Join(t.TempDir(), "nope"))
 	assertFatal(t, p, "no such file")
+}
+
+// spawnBadClient spawns a client with a dummy remote, for flag-validation
+// cases where it must exit before connecting.
+func spawnBadClient(t *testing.T, srv *harness.Server) *harness.Proc {
+	t.Helper()
+	return harness.SpawnClient(t, srv, "9999:127.0.0.1:9")
 }
 
 // assertFatal fails unless p exits non-zero with substr in its logs.
