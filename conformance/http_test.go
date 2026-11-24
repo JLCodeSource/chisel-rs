@@ -11,13 +11,13 @@ import (
 	"github.com/jpillora/chisel/conformance/harness"
 )
 
-func url(srv *harness.Server, path string) string { return "http://" + srv.Addr() + path }
+func httpURL(srv *harness.Server, path string) string { return "http://" + srv.Addr() + path }
 
 // B-123
 // conformance:tags viable
 func TestHealthEndpoint(t *testing.T) {
 	srv := harness.StartServer(t)
-	r := harness.Get(t, url(srv, "/health"))
+	r := harness.Get(t, httpURL(srv, "/health"))
 	if r.Status != 200 || r.Body != "OK\n" {
 		t.Fatalf("want 200 \"OK\\n\", got %+v", r)
 	}
@@ -28,7 +28,7 @@ func TestHealthEndpoint(t *testing.T) {
 func TestVersionEndpointMatchesCLIVersion(t *testing.T) {
 	srv := harness.StartServer(t)
 	want := strings.TrimSuffix(run(t, harness.ServerBin(t), "--version").Stdout, "\n")
-	r := harness.Get(t, url(srv, "/version"))
+	r := harness.Get(t, httpURL(srv, "/version"))
 	if r.Status != 200 || r.Body != want {
 		t.Fatalf("want 200 %q (no newline), got %+v", want, r)
 	}
@@ -40,7 +40,7 @@ func TestUnknownPathIsNotFound(t *testing.T) {
 	srv := harness.StartServer(t)
 	for _, path := range []string{"/", "/nope", "/health/", "/version/x"} {
 		t.Run(path, func(t *testing.T) {
-			r := harness.Get(t, url(srv, path))
+			r := harness.Get(t, httpURL(srv, path))
 			if r.Status != 404 || r.Body != "Not found" {
 				t.Fatalf("want 404 \"Not found\", got %+v", r)
 			}
@@ -66,11 +66,11 @@ func upgradeRequest(t *testing.T, target, protocol string) *http.Request {
 // conformance:tags parity
 func TestOtherSubprotocolFallsThroughToRoutes(t *testing.T) {
 	srv := harness.StartServer(t)
-	r := harness.Do(t, upgradeRequest(t, url(srv, "/health"), "other"))
+	r := harness.Do(t, upgradeRequest(t, httpURL(srv, "/health"), "other"))
 	if r.Status != 200 || r.Body != "OK\n" {
 		t.Fatalf("want /health to answer 200 \"OK\\n\", got %+v", r)
 	}
-	r = harness.Do(t, upgradeRequest(t, url(srv, "/nope"), "other"))
+	r = harness.Do(t, upgradeRequest(t, httpURL(srv, "/nope"), "other"))
 	if r.Status != 404 {
 		t.Fatalf("want 404, got %+v", r)
 	}
@@ -80,7 +80,7 @@ func TestOtherSubprotocolFallsThroughToRoutes(t *testing.T) {
 // conformance:tags parity
 func TestOtherSubprotocolIsLogged(t *testing.T) {
 	srv := harness.StartServer(t)
-	harness.Do(t, upgradeRequest(t, url(srv, "/health"), "other"))
+	harness.Do(t, upgradeRequest(t, httpURL(srv, "/health"), "other"))
 	srv.WaitLog(t, "server: ignored client connection using protocol 'other', expected 'chisel-v3'", 5*time.Second)
 }
 
@@ -115,7 +115,7 @@ func TestBackendProxiesPlainHTTP(t *testing.T) {
 		t.Run(flag, func(t *testing.T) {
 			addr, seen := backendServer(t)
 			srv := harness.StartServer(t, flag, "http://"+addr)
-			r := harness.Get(t, url(srv, "/some/path?x=1"))
+			r := harness.Get(t, httpURL(srv, "/some/path?x=1"))
 			if r.Status != 200 || r.Body != "backend saw /some/path?x=1" || r.Header.Get("X-Backend") != "yes" {
 				t.Fatalf("not proxied: %+v", r)
 			}
@@ -132,7 +132,7 @@ func TestBackendShadowsHealthAndVersion(t *testing.T) {
 	addr, _ := backendServer(t)
 	srv := harness.StartServer(t, "--backend", "http://"+addr)
 	for _, path := range []string{"/health", "/version", "/anything"} {
-		if r := harness.Get(t, url(srv, path)); r.Body != "backend saw "+path {
+		if r := harness.Get(t, httpURL(srv, path)); r.Body != "backend saw "+path {
 			t.Fatalf("%s not proxied: %+v", path, r)
 		}
 	}

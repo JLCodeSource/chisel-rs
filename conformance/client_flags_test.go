@@ -25,7 +25,7 @@ func TestClientPidFile(t *testing.T) {
 	dir := t.TempDir()
 	p := harness.Spawn(t, harness.Cmd{
 		Bin:  harness.ClientBin(t),
-		Args: []string{"client", "--pid", srv.Addr(), fmt.Sprintf("127.0.0.1:%d:127.0.0.1:1", harness.FreePort(t))},
+		Args: []string{"client", "--pid", srv.Addr(), idleRemote(t)},
 		Dir:  dir,
 	})
 	p.WaitLog(t, "Connected", 10*time.Second)
@@ -54,7 +54,7 @@ func TestClientConnectingLogNormalisesServerURL(t *testing.T) {
 func TestClientConnectingLogViaProxy(t *testing.T) {
 	px := harness.StartConnectProxy(t)
 	srv := harness.StartServer(t)
-	c := harness.StartClient(t, srv.Via("--proxy", "http://"+px.Addr), fmt.Sprintf("127.0.0.1:%d:127.0.0.1:1", harness.FreePort(t)))
+	c := harness.StartClient(t, srv.Via("--proxy", "http://"+px.Addr), idleRemote(t))
 	assertContains(t, "client logs", c.Logs(), fmt.Sprintf("client: Connecting to ws://127.0.0.1:%d via http://%s", srv.Port, px.Addr))
 }
 

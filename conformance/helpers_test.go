@@ -76,3 +76,10 @@ func assertPidFile(t *testing.T, dir string, pid int) {
 		t.Fatalf("pid file mode %v, want 0644", st.Mode().Perm())
 	}
 }
+
+// idleRemote is a local-forward remote on a free port to a closed port, for
+// tests that only need a client to hold a tunnel open.
+func idleRemote(t *testing.T) string {
+	t.Helper()
+	return fmt.Sprintf("127.0.0.1:%d:127.0.0.1:1", harness.FreePort(t))
+}
