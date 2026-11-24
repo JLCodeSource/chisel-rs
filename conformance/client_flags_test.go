@@ -43,7 +43,7 @@ func TestClientConnectingLogNormalisesServerURL(t *testing.T) {
 	}
 	for in, want := range cases {
 		t.Run(in, func(t *testing.T) {
-			_, out := failingClient(t, in, "8000")
+			_, out := failingClient(t, in, idleRemote(t))
 			assertContains(t, "client logs", out, want)
 		})
 	}
@@ -62,7 +62,7 @@ func TestClientConnectingLogViaProxy(t *testing.T) {
 // conformance:tags viable
 func TestClientInvalidAuthStringIsFatal(t *testing.T) {
 	srv := harness.StartServer(t)
-	r, out := failingClient(t, "--auth", "nocolon", srv.Addr(), "8000")
+	r, out := failingClient(t, "--auth", "nocolon", srv.Addr(), idleRemote(t))
 	if r.Code == 0 {
 		t.Fatalf("want failure:\n%s", out)
 	}
@@ -73,7 +73,7 @@ func TestClientInvalidAuthStringIsFatal(t *testing.T) {
 // conformance:tags viable
 func TestClientKeepaliveNeedsUnit(t *testing.T) {
 	srv := harness.StartServer(t)
-	if r, out := failingClient(t, "--keepalive", "5", srv.Addr(), "8000"); r.Code == 0 {
+	if r, out := failingClient(t, "--keepalive", "5", srv.Addr(), idleRemote(t)); r.Code == 0 {
 		t.Fatalf("--keepalive 5 (no unit) must fail:\n%s", out)
 	}
 	for _, v := range []string{"0s", "5s", "1m"} {
@@ -84,14 +84,14 @@ func TestClientKeepaliveNeedsUnit(t *testing.T) {
 // B-046
 // conformance:tags parity
 func TestClientRetryIntervalClampLogged(t *testing.T) {
-	_, out := failingClient(t, "--min-retry-interval", "5s", "--max-retry-interval", "1s", "127.0.0.1:1", "8000")
+	_, out := failingClient(t, "--min-retry-interval", "5s", "--max-retry-interval", "1s", "127.0.0.1:1", idleRemote(t))
 	assertContains(t, "client logs", out, "client: max-retry-interval (1s) raised to min-retry-interval (5s)")
 }
 
 // B-047
 // conformance:tags viable
 func TestClientInvalidProxyURLIsFatal(t *testing.T) {
-	r, out := failingClient(t, "--proxy", "http://%zz", "127.0.0.1:1", "8000")
+	r, out := failingClient(t, "--proxy", "http://%zz", "127.0.0.1:1", idleRemote(t))
 	if r.Code == 0 {
 		t.Fatalf("want failure:\n%s", out)
 	}
@@ -101,7 +101,7 @@ func TestClientInvalidProxyURLIsFatal(t *testing.T) {
 // B-047
 // conformance:tags viable
 func TestClientUnsupportedSocksProxySchemeFails(t *testing.T) {
-	r, out := failingClient(t, "--proxy", "socks4://127.0.0.1:1", "127.0.0.1:1", "8000")
+	r, out := failingClient(t, "--proxy", "socks4://127.0.0.1:1", "127.0.0.1:1", idleRemote(t))
 	if r.Code == 0 {
 		t.Fatalf("want failure:\n%s", out)
 	}
@@ -124,7 +124,7 @@ func TestViaHTTPConnectProxyWithCredentials(t *testing.T) {
 func TestViaHTTPConnectProxyWrongCredentialsFails(t *testing.T) {
 	srv := harness.StartServer(t)
 	px := harness.StartConnectProxyAuth(t, "pu", "pp")
-	r, out := failingClient(t, "--proxy", "http://pu:wrong@"+px.Addr, srv.Addr(), "8000")
+	r, out := failingClient(t, "--proxy", "http://pu:wrong@"+px.Addr, srv.Addr(), idleRemote(t))
 	if r.Code == 0 || px.Count() != 0 {
 		t.Fatalf("want failure and no tunnel (count=%d):\n%s", px.Count(), out)
 	}
@@ -146,7 +146,7 @@ func TestViaSocks5ProxyWithCredentials(t *testing.T) {
 func TestViaSocks5ProxyWrongCredentialsFails(t *testing.T) {
 	srv := harness.StartServer(t)
 	px := harness.StartSocks5ProxyAuth(t, "su", "sp")
-	r, out := failingClient(t, "--proxy", "socks5://su:wrong@"+px.Addr, srv.Addr(), "8000")
+	r, out := failingClient(t, "--proxy", "socks5://su:wrong@"+px.Addr, srv.Addr(), idleRemote(t))
 	if r.Code == 0 || px.Count() != 0 {
 		t.Fatalf("want failure and no tunnel (count=%d):\n%s", px.Count(), out)
 	}
@@ -226,7 +226,7 @@ func waitSeen(t *testing.T, seen chan seenRequest) seenRequest {
 // conformance:tags viable
 func TestClientHeadersAreSent(t *testing.T) {
 	port, seen := fakeServer(t, false)
-	failingClient(t, "--header", "Foo: Bar", "--header", "X-Two:   spaced value  ", fmt.Sprintf("127.0.0.1:%d", port), "8000")
+	failingClient(t, "--header", "Foo: Bar", "--header", "X-Two:   spaced value  ", fmt.Sprintf("127.0.0.1:%d", port), idleRemote(t))
 	got := waitSeen(t, seen)
 	if got.Header.Get("Foo") != "Bar" || got.Header.Get("X-Two") != "spaced value" {
 		t.Fatalf("headers not sent/trimmed: %v", got.Header)
@@ -236,7 +236,7 @@ func TestClientHeadersAreSent(t *testing.T) {
 // B-048
 // conformance:tags viable
 func TestClientInvalidHeaderIsFatal(t *testing.T) {
-	r, out := failingClient(t, "--header", "badheader", "127.0.0.1:1", "8000")
+	r, out := failingClient(t, "--header", "badheader", "127.0.0.1:1", idleRemote(t))
 	if r.Code == 0 {
 		t.Fatalf("want failure:\n%s", out)
 	}
@@ -247,7 +247,7 @@ func TestClientInvalidHeaderIsFatal(t *testing.T) {
 // conformance:tags viable
 func TestClientHostnameSetsHostHeader(t *testing.T) {
 	port, seen := fakeServer(t, false)
-	failingClient(t, "--hostname", "front.example.test", fmt.Sprintf("127.0.0.1:%d", port), "8000")
+	failingClient(t, "--hostname", "front.example.test", fmt.Sprintf("127.0.0.1:%d", port), idleRemote(t))
 	if got := waitSeen(t, seen); got.Host != "front.example.test" {
 		t.Fatalf("Host = %q, want front.example.test", got.Host)
 	}
@@ -268,7 +268,7 @@ func TestClientHostnameAndSNIOverrides(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			port, seen := fakeServer(t, true)
-			failingClient(t, append(append([]string{"--tls-skip-verify"}, c.args...), fmt.Sprintf("https://127.0.0.1:%d", port), "8000")...)
+			failingClient(t, append(append([]string{"--tls-skip-verify"}, c.args...), fmt.Sprintf("https://127.0.0.1:%d", port), idleRemote(t))...)
 			got := waitSeen(t, seen)
 			if got.SNI != c.sni {
 				t.Errorf("SNI = %q, want %q", got.SNI, c.sni)
