@@ -123,7 +123,7 @@ pub async fn ws_connect(
     headers: &[(String, String)],
 ) -> io::Result<WsStream<WebSocketStream<TcpStream>>> {
     let tcp = TcpStream::connect(host_port).await?;
-    upgrade(tcp, host_port, path, headers).await
+    ws_upgrade(tcp, host_port, path, headers).await
 }
 
 /// [`ws_connect`] over TLS (`wss://`): the handshake uses `config` and verifies `server_name`.
@@ -135,6 +135,31 @@ pub async fn ws_connect_tls(
     headers: &[(String, String)],
 ) -> io::Result<WsStream<WebSocketStream<TlsStream<TcpStream>>>> {
     let tcp = TcpStream::connect(host_port).await?;
+    ws_upgrade_tls(tcp, host_port, server_name, config, path, headers).await
+}
+
+/// The upgrade over an already-connected `tcp` (e.g. one tunnelled through a proxy).
+pub async fn ws_upgrade<S>(
+    tcp: S,
+    host_port: &str,
+    path: &str,
+    headers: &[(String, String)],
+) -> io::Result<WsStream<WebSocketStream<S>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    upgrade(tcp, host_port, path, headers).await
+}
+
+/// [`ws_upgrade`] after a TLS handshake over `tcp`.
+pub async fn ws_upgrade_tls(
+    tcp: TcpStream,
+    host_port: &str,
+    server_name: ServerName<'static>,
+    config: Arc<ClientConfig>,
+    path: &str,
+    headers: &[(String, String)],
+) -> io::Result<WsStream<WebSocketStream<TlsStream<TcpStream>>>> {
     let tls = TlsConnector::from(config).connect(server_name, tcp).await?;
     upgrade(tls, host_port, path, headers).await
 }

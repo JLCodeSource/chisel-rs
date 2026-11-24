@@ -9,6 +9,7 @@ pub mod config;
 mod connect;
 mod headers;
 mod log;
+mod proxy;
 mod retry;
 mod reverse;
 pub mod server_url;
@@ -104,6 +105,12 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
         return Err(format!("chisel client: not implemented yet: remote {r}"));
     }
     let server = parse_server_url(&args.server)?;
+    let proxy = args
+        .proxy
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .map(proxy::Proxy::parse)
+        .transpose()?;
     chisel_core::log::set_verbose(args.verbose);
     let tls = server
         .tls
@@ -135,6 +142,7 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
                     tls: tls.as_ref(),
                     headers: &headers,
                     server_name,
+                    proxy: proxy.as_ref(),
                 },
                 retry,
                 chisel_core::signal::interrupt(),

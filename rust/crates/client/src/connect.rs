@@ -7,7 +7,7 @@ use chisel_core::BUILD_VERSION;
 use chisel_core::keys::{FingerprintMatch, fingerprint_sha256, verify_fingerprint};
 use chisel_core::remote::Remote;
 use chisel_core::users::parse_auth;
-use chisel_tunnel::{ws_connect, ws_connect_tls};
+use chisel_tunnel::{ws_upgrade, ws_upgrade_tls};
 use russh::client::{self, ChannelOpenHandle, Handle, Msg};
 use russh::keys::PublicKeyOrCertificate;
 use russh::{Channel, ChannelOpenFailure, GlobalRequestReply};
@@ -19,6 +19,7 @@ use tokio::task::JoinSet;
 
 use crate::config::encode_config;
 use crate::log::{debug, info};
+use crate::proxy::Proxy;
 use crate::retry::{Backoff, Retry, exhausted, format_duration};
 use crate::reverse;
 use crate::server_url::ServerUrl;
@@ -131,6 +132,8 @@ pub struct Options<'a> {
     pub headers: &'a [(String, String)],
     /// TLS server name from `--sni` / `--hostname`; defaults to the server's host.
     pub server_name: Option<&'a str>,
+    /// `--proxy`: where to tunnel the connection to the server through.
+    pub proxy: Option<&'a Proxy>,
 }
 
 /// A session that ran for at least this long resets the backoff (Go: `connected`).
@@ -199,7 +202,10 @@ async fn retry_loop(
 /// One session: connect, handshake, serve the listeners, and return when the SSH connection
 /// ends. The listeners die with the session.
 async fn run_session(server: &ServerUrl, remotes: &[Remote], opts: Options<'_>) -> SessionEnd {
-    info!("Connecting to {}", server.to_url());
+    match opts.proxy {
+        Some(p) => info!("Connecting to {} via {}", server.to_url(), p.raw),
+        None => info!("Connecting to {}", server.to_url()),
+    }
     let fail = |error: String| SessionEnd {
         stable: false,
         error: Some(error),
@@ -244,11 +250,15 @@ async fn connect_session(
     opts: Options<'_>,
     serves: Serves,
 ) -> Result<(Handle<Handler>, oneshot::Receiver<()>), String> {
+    let tcp = Proxy::dial(opts.proxy, &server.host_port)
+        .await
+        .map_err(|e| e.to_string())?;
     match opts.tls {
         Some(config) => {
             let name = ServerName::try_from(opts.server_name.unwrap_or(server.host()).to_string())
                 .map_err(|e| e.to_string())?;
-            let ws = ws_connect_tls(
+            let ws = ws_upgrade_tls(
+                tcp,
                 &server.host_port,
                 name,
                 config.clone(),
@@ -260,7 +270,7 @@ async fn connect_session(
             ssh_session(ws, opts, serves).await
         }
         None => {
-            let ws = ws_connect(&server.host_port, &server.path, opts.headers)
+            let ws = ws_upgrade(tcp, &server.host_port, &server.path, opts.headers)
                 .await
                 .map_err(|e| e.to_string())?;
             ssh_session(ws, opts, serves).await
