@@ -111,34 +111,13 @@ fn bad_data(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
-/// Connects over TCP and performs the chisel WebSocket upgrade.
+/// Performs the chisel WebSocket upgrade over an already-connected `tcp` (plain, or tunnelled
+/// through a proxy).
 ///
 /// `host_port` is `host:port`, `path` the request path. `headers` are extra request
 /// headers (`--header`). The upgrade is done by hand: Go's server accepts
 /// `Sec-WebSocket-Protocol: chisel-v3` but never echoes it, which tungstenite's own
 /// client rejects (docs/protocol.md, Gotchas #4).
-pub async fn ws_connect(
-    host_port: &str,
-    path: &str,
-    headers: &[(String, String)],
-) -> io::Result<WsStream<WebSocketStream<TcpStream>>> {
-    let tcp = TcpStream::connect(host_port).await?;
-    ws_upgrade(tcp, host_port, path, headers).await
-}
-
-/// [`ws_connect`] over TLS (`wss://`): the handshake uses `config` and verifies `server_name`.
-pub async fn ws_connect_tls(
-    host_port: &str,
-    server_name: ServerName<'static>,
-    config: Arc<ClientConfig>,
-    path: &str,
-    headers: &[(String, String)],
-) -> io::Result<WsStream<WebSocketStream<TlsStream<TcpStream>>>> {
-    let tcp = TcpStream::connect(host_port).await?;
-    ws_upgrade_tls(tcp, host_port, server_name, config, path, headers).await
-}
-
-/// The upgrade over an already-connected `tcp` (e.g. one tunnelled through a proxy).
 pub async fn ws_upgrade<S>(
     tcp: S,
     host_port: &str,
@@ -151,7 +130,8 @@ where
     upgrade(tcp, host_port, path, headers).await
 }
 
-/// [`ws_upgrade`] after a TLS handshake over `tcp`.
+/// [`ws_upgrade`] after a TLS handshake (`wss://`) over `tcp`, using `config` and verifying
+/// `server_name`.
 pub async fn ws_upgrade_tls(
     tcp: TcpStream,
     host_port: &str,

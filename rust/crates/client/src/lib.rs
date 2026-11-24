@@ -75,7 +75,7 @@ pub struct ClientArgs {
     pub pid: bool,
 }
 
-/// Run the client, reconnecting per `--max-retry-count`. Signals and proxies come later.
+/// Run the client, reconnecting per `--max-retry-count`.
 pub fn run(args: ClientArgs) -> Result<(), String> {
     // Go parses --keepalive as a duration while parsing flags, so a bad value fails first.
     parse_duration(&args.keepalive)
