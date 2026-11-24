@@ -40,10 +40,20 @@ func envOf(env []string, key string) string {
 }
 
 // fakeRunner records the env of each invocation and returns canned output.
-type fakeRunner struct{ envs [][]string }
+// Combos may run concurrently, so envs are kept sorted by port range, which
+// is assigned in combo order (a stable sort keeps arrival order when unset).
+type fakeRunner struct {
+	mu   sync.Mutex
+	envs [][]string
+}
 
 func (f *fakeRunner) run(env []string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.envs = append(f.envs, env)
+	slices.SortStableFunc(f.envs, func(a, b []string) int {
+		return strings.Compare(envOf(a, "CHISEL_PORT_RANGE"), envOf(b, "CHISEL_PORT_RANGE"))
+	})
 	return []byte(`{"Action":"pass"}` + "\n"), nil
 }
 
