@@ -10,7 +10,7 @@ use chisel_core::keys::PrivateKey;
 use russh::server::{self, Auth, GlobalRequestReply, Handler, Msg, Session};
 use russh::{Channel, ChannelOpenFailure};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::AbortHandle;
+use tokio::task::JoinSet;
 
 use crate::handshake::{channel_allowed, check_config, versions_differ};
 use crate::log::info;
@@ -72,7 +72,7 @@ async fn connection(
             options,
             peer,
             user: None,
-            reverse_tasks: Vec::new(),
+            tasks: JoinSet::new(),
         },
     )
     .await
@@ -86,19 +86,18 @@ struct ChiselHandler {
     peer: String,
     /// The authenticated user; `None` when authentication is off.
     user: Option<User>,
-    /// The reverse listeners of this session; aborted when the session ends.
-    reverse_tasks: Vec<AbortHandle>,
-}
-
-impl Drop for ChiselHandler {
-    fn drop(&mut self) {
-        for task in &self.reverse_tasks {
-            task.abort();
-        }
-    }
+    /// Everything this session spawned (reverse listeners, tunnelled
+    /// connections). Dropping the handler drops the set, which aborts them all.
+    tasks: JoinSet<()>,
 }
 
 impl ChiselHandler {
+    /// Run `task` for the lifetime of this session, reaping finished ones.
+    fn spawn(&mut self, task: impl Future<Output = ()> + Send + 'static) {
+        while self.tasks.try_join_next().is_some() {}
+        self.tasks.spawn(task);
+    }
+
     /// The `config` request: validate it, start the reverse listeners, reply.
     fn handle_config(&mut self, payload: &[u8], session: &Session) -> GlobalRequestReply {
         let cfg = match check_config(
@@ -118,8 +117,7 @@ impl ChiselHandler {
             );
         }
         for remote in cfg.remotes.into_iter().filter(|r| r.reverse) {
-            let task = tokio::spawn(bind_reverse(session.handle(), remote));
-            self.reverse_tasks.push(task.abort_handle());
+            self.spawn(bind_reverse(session.handle(), remote));
         }
         GlobalRequestReply::Success(Vec::new())
     }
@@ -183,7 +181,7 @@ impl Handler for ChiselHandler {
         match TcpStream::connect(&dest).await {
             Ok(dst) => {
                 reply.accept().await;
-                tokio::spawn(pipe(channel.into_stream(), dst));
+                self.spawn(pipe(channel.into_stream(), dst));
             }
             Err(_) => reply.reject(ChannelOpenFailure::ConnectFailed).await,
         }

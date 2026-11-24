@@ -7,6 +7,7 @@ use russh::server;
 use crate::log::info;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 
 /// Go's `Remote.CanListen` for TCP: can the local address be bound right now?
 pub fn can_listen(remote: &Remote) -> bool {
@@ -34,15 +35,25 @@ pub async fn bind_reverse(handle: server::Handle, remote: Remote) {
         }
     };
     let dest = remote.remote();
-    while let Ok((conn, _)) = listener.accept().await {
-        let handle = handle.clone();
-        let dest = dest.clone();
-        tokio::spawn(async move {
-            let Ok(chan) = handle.channel_open_custom("chisel", dest.as_bytes()).await else {
-                return;
-            };
-            pipe(chan.into_stream(), conn).await;
-        });
+    // Dropped (aborting every tunnelled connection) when this task is aborted.
+    let mut conns = JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let Ok((conn, _)) = accepted else { return };
+                let handle = handle.clone();
+                let dest = dest.clone();
+                conns.spawn(async move {
+                    let Ok(chan) =
+                        handle.channel_open_custom("chisel", dest.as_bytes()).await
+                    else {
+                        return;
+                    };
+                    pipe(chan.into_stream(), conn).await;
+                });
+            }
+            Some(_) = conns.join_next() => {}
+        }
     }
 }
 
