@@ -83,7 +83,7 @@ fn listen_addr(args: &ServerArgs) -> (String, String) {
     )
 }
 
-/// Run the server: resolve the host key, listen, and serve until killed.
+/// Run the server: resolve the host key, listen, and serve until SIGINT/SIGTERM.
 pub fn run(args: ServerArgs) -> Result<(), String> {
     // Like Go, --keygen runs before env fallbacks, so $CHISEL_KEY never seeds it.
     if let Some(path) = args.keygen.as_deref().filter(|p| !p.is_empty()) {
@@ -99,6 +99,7 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
+    chisel_core::log::set_verbose(args.verbose);
     runtime.block_on(async {
         info!("Fingerprint {}", key.fingerprint());
         if !users.is_empty() {
@@ -115,6 +116,7 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
                 reverse: args.reverse,
                 users: std::sync::Arc::new(users),
             },
+            chisel_core::signal::interrupt(),
         )
         .await
     })

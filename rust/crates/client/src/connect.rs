@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use chisel_core::BUILD_VERSION;
 use chisel_core::keys::{FingerprintMatch, fingerprint_sha256, verify_fingerprint};
+use chisel_core::log::Level;
 use chisel_core::remote::Remote;
 use chisel_core::users::parse_auth;
 use chisel_tunnel::ws_connect;
@@ -20,7 +21,12 @@ use crate::server_url::ServerUrl;
 
 /// Logs like Go's `cio.Logger`: `<date> client: <msg>` on stderr.
 fn info(msg: &str) {
-    eprintln!("client: {msg}");
+    chisel_core::log::emit(Level::Info, "client", format_args!("{msg}"));
+}
+
+/// Debug-level line, printed only with `-v`.
+fn debug(msg: &str) {
+    chisel_core::log::emit(Level::Debug, "client", format_args!("{msg}"));
 }
 
 /// Why the host key was refused, shared with the caller since russh only reports "unknown key".
@@ -88,13 +94,27 @@ pub struct Options<'a> {
 }
 
 /// Connects and serves the forward remotes, giving up once the SSH connection ends.
-pub async fn run(server: ServerUrl, remotes: Vec<Remote>, opts: Options<'_>) -> Result<(), String> {
+pub async fn run(
+    server: ServerUrl,
+    remotes: Vec<Remote>,
+    opts: Options<'_>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), String> {
     // Go's connectionLoop retries with backoff after a disconnect (crs-05d.5); that loop wraps
-    // `run_session`. With no retries left it gives up.
-    run_session(&server, &remotes, opts).await?;
-    info("Disconnected");
-    info("Give up");
-    Err("connection attempts exhausted".into())
+    // `run_session`. With no retries left it gives up. A shutdown, even mid-connect, ends the
+    // client cleanly, and dropping `run_session` drops its listeners and the SSH session.
+    tokio::select! {
+        result = run_session(&server, &remotes, opts) => {
+            result?;
+            info("Disconnected");
+            info("Give up");
+            Err("connection attempts exhausted".into())
+        }
+        () = shutdown => {
+            info("Cancelled");
+            Ok(())
+        }
+    }
 }
 
 /// One session: connect, handshake, serve the listeners, and return when the SSH connection
@@ -108,6 +128,7 @@ async fn run_session(
     let (session, closed) = connect_session(server, opts).await?;
     let session = Arc::new(session);
     let t0 = Instant::now();
+    debug("Sending config");
     send_config(&session, remotes).await?;
     info(&format!("Connected (Latency {:?})", t0.elapsed()));
     let mut listeners = JoinSet::new();
@@ -131,6 +152,7 @@ async fn connect_session(
     let ws = ws_connect(&server.host_port, &server.path, &[])
         .await
         .map_err(|e| e.to_string())?;
+    debug("Handshaking...");
     let rejection = Rejection::default();
     let (closed_tx, closed) = oneshot::channel();
     let handler = Handler {

@@ -68,7 +68,7 @@ pub struct ClientArgs {
     pub pid: bool,
 }
 
-/// Run the client until the connection ends. Retry, signals and proxies come later.
+/// Run the client until the connection ends. Retry and proxies come later.
 pub fn run(args: ClientArgs) -> Result<(), String> {
     let remotes = args
         .remotes
@@ -85,16 +85,21 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
     if server.tls {
         return Err("chisel client: not implemented yet: wss://".into());
     }
+    chisel_core::log::set_verbose(args.verbose);
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?
-        .block_on(connect::run(
-            server,
-            remotes,
-            connect::Options {
-                auth: args.auth.as_deref(),
-                fingerprint: args.fingerprint.as_deref().unwrap_or_default(),
-            },
-        ))
+        .block_on(async {
+            connect::run(
+                server,
+                remotes,
+                connect::Options {
+                    auth: args.auth.as_deref(),
+                    fingerprint: args.fingerprint.as_deref().unwrap_or_default(),
+                },
+                chisel_core::signal::interrupt(),
+            )
+            .await
+        })
 }

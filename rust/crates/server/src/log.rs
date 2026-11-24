@@ -3,8 +3,16 @@
 /// One info-level line. Sub-loggers put their scope in the message (`users: ...`).
 macro_rules! info {
     ($($arg:tt)*) => {
-        eprintln!("server: {}", format_args!($($arg)*))
+        chisel_core::log::emit(chisel_core::log::Level::Info, "server", format_args!($($arg)*))
     };
 }
 
+/// One debug-level line, printed only with `-v`.
+macro_rules! debug {
+    ($($arg:tt)*) => {
+        chisel_core::log::emit(chisel_core::log::Level::Debug, "server", format_args!($($arg)*))
+    };
+}
+
+pub(crate) use debug;
 pub(crate) use info;

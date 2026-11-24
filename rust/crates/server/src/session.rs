@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use chisel_core::BUILD_VERSION;
-use chisel_core::remote::l4_proto;
+use chisel_core::remote::{Remote, l4_proto};
 use chisel_core::users::User;
 
 use chisel_core::keys::PrivateKey;
@@ -13,24 +13,32 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 
 use crate::handshake::{channel_allowed, check_config, versions_differ};
-use crate::log::info;
+use crate::log::{debug, info};
 use crate::reverse::{bind_reverse, can_listen, pipe};
 use crate::users::Users;
 
-/// Accept connections on `listener` forever.
+/// Accept connections on `listener` until `shutdown` resolves. Returning drops the
+/// listener and aborts every session still running, which closes their sockets.
 pub async fn serve(
     listener: TcpListener,
     key: &PrivateKey,
     options: Options,
+    shutdown: impl Future<Output = ()>,
 ) -> Result<(), String> {
     let config = Arc::new(ssh_config(key)?);
+    let mut sessions = JoinSet::new();
+    let mut count = 0;
+    tokio::pin!(shutdown);
     loop {
-        let (tcp, _) = listener.accept().await.map_err(|e| e.to_string())?;
-        let config = config.clone();
-        let options = options.clone();
-        tokio::spawn(async move {
-            let _ = connection(config, tcp, options).await;
-        });
+        tokio::select! {
+            () = &mut shutdown => return Ok(()),
+            accepted = listener.accept() => {
+                let (tcp, _) = accepted.map_err(|e| e.to_string())?;
+                count += 1;
+                sessions.spawn(connection(config.clone(), tcp, options.clone(), count));
+            }
+            Some(_) = sessions.join_next() => {}
+        }
     }
 }
 
@@ -60,16 +68,19 @@ async fn connection(
     config: Arc<server::Config>,
     tcp: TcpStream,
     options: Options,
+    id: u32,
 ) -> Result<(), String> {
     let peer = tcp.peer_addr().map(|a| a.to_string()).unwrap_or_default();
     let ws = chisel_tunnel::ws_accept(tcp)
         .await
         .map_err(|e| e.to_string())?;
+    debug!("session#{id}: Handshaking with {peer}...");
     let running = server::run_stream(
         config,
         ws,
         ChiselHandler {
             options,
+            id,
             peer,
             user: None,
             tasks: JoinSet::new(),
@@ -80,8 +91,20 @@ async fn connection(
     running.await.map_err(|e| e.to_string())
 }
 
+/// Go's `Open (user=... addr=... remotes=...)` line, logged once a config is accepted.
+fn open_line(user: Option<&User>, addr: &str, remotes: &[Remote]) -> String {
+    let user = user.map_or("-", |u| u.name.as_str());
+    let remotes: Vec<_> = remotes.iter().map(Remote::encode).collect();
+    format!(
+        "Open (user={user} addr={addr} remotes={})",
+        remotes.join(",")
+    )
+}
+
 struct ChiselHandler {
     options: Options,
+    /// Go's `session#N` counter, for log lines.
+    id: u32,
     /// The client's address, for log lines.
     peer: String,
     /// The authenticated user; `None` when authentication is off.
@@ -100,6 +123,8 @@ impl ChiselHandler {
 
     /// The `config` request: validate it, start the reverse listeners, reply.
     fn handle_config(&mut self, payload: &[u8], session: &Session) -> GlobalRequestReply {
+        let id = self.id;
+        debug!("session#{id}: Verifying configuration");
         let cfg = match check_config(
             payload,
             self.user.as_ref(),
@@ -107,15 +132,22 @@ impl ChiselHandler {
             &can_listen,
         ) {
             Ok(cfg) => cfg,
-            Err(msg) => return GlobalRequestReply::Failure(msg.into_bytes()),
+            Err(msg) => {
+                debug!("session#{id}: Failed: {msg}");
+                return GlobalRequestReply::Failure(msg.into_bytes());
+            }
         };
         if versions_differ(&cfg.version, BUILD_VERSION) {
             info!(
-                "session: Client version ({}) differs from server version ({})",
+                "session#{id}: Client version ({}) differs from server version ({})",
                 cfg.version.strip_prefix('v').unwrap_or(&cfg.version),
                 BUILD_VERSION.strip_prefix('v').unwrap_or(BUILD_VERSION),
             );
         }
+        info!(
+            "session#{id}: {}",
+            open_line(self.user.as_ref(), &self.peer, &cfg.remotes)
+        );
         for remote in cfg.remotes.into_iter().filter(|r| r.reverse) {
             self.spawn(bind_reverse(session.handle(), remote));
         }

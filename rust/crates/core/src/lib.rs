@@ -14,3 +14,4 @@ pub mod config;
 pub mod keys;
 pub mod log;
 pub mod remote;
+pub mod signal;
