@@ -34,3 +34,17 @@ pub async fn bind_reverse(handle: server::Handle, remote: Remote) {
 pub async fn pipe(mut channel: impl AsyncRead + AsyncWrite + Unpin, mut tcp: TcpStream) {
     let _ = tokio::io::copy_bidirectional(&mut channel, &mut tcp).await;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chisel_core::remote::decode_remote;
+
+    #[tokio::test]
+    async fn binding_an_occupied_address_is_an_error() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let remote = decode_remote(&format!("R:127.0.0.1:{port}:127.0.0.1:1")).unwrap();
+        assert!(listen(&remote).await.is_err());
+    }
+}
