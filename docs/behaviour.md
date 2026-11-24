@@ -55,7 +55,7 @@ Legend for the harness: `srv.Via(args…)` starts a client with extra flags; `St
 | B-026 | `--socks5` enables the server's internal SOCKS5 exit; without it a `socks` remote's channel is refused. | `server/server.go:31`, `server/server_handler.go:162` | `TestSocksDisabledWithoutFlag`, `TestSocksEndToEnd`, `TestSocksForwardNoAuth` | ✅ per expectations |
 | B-027 | `--reverse` allows `R:` remotes. Logs `server: Reverse tunnelling enabled` at startup. Without it a reverse request is rejected with `Reverse port forwarding not enabled on server`. | `server/server.go:32,139-142`, `server/server_handler.go:136-140` | `TestReverse`, `TestMultipleRemotesMixedDirections`, `TestReverseListenerReleasedOnDisconnect`, `TestSocksReverse`, `TestReverseRejectedWithoutFlag`, `TestServerReverseLogsEnabled` | ✅ enabled path per expectations; ❌ startup log line absent (`server/src/lib.rs:118-127`) |
 | B-028 | `--keepalive` (default `25s`, `0s` disables, needs a unit). Sets the ping interval for server sessions. | `main.go:169`, `server/server.go:33`, `server/server_handler.go:164`, `share/tunnel/tunnel.go:187-234` | `TestServerKeepaliveNeedsUnit` (flag units only; ping cadence is UNCOVERED: no black-box signal) | ⚠️ flag parsed, value never used; server answers pings with `pong` (`server/src/session.rs:210`) but the Rust client sends none |
-| B-029 | `--pid` writes the process id (decimal, no newline) to `chisel.pid` in the working directory, mode 0644, before serving. Same flag on the client. | `main.go:135-138,163,212-216,318,356-360` | `TestServerPidFile` (server; client side in the client round) | ❌ flag parsed (`server/src/lib.rs:61`, `client/src/lib.rs:73`), file never written |
+| B-029 | `--pid` writes the process id (decimal, no newline) to `chisel.pid` in the working directory, mode 0644, before serving. Same flag on the client. | `main.go:135-138,163,212-216,318,356-360` | `TestServerPidFile`, `TestClientPidFile` | ❌ flag parsed (`server/src/lib.rs:61`, `client/src/lib.rs:73`), file never written |
 | B-030 | `--verbose`/`-v` sets debug logging (`Debug=true`); also wraps the HTTP handler in a request logger. Without it only info lines print. | `main.go:164,211`, `server/server.go:175-179` | `TestServerVerboseLogsDebugLines`, `TestServerQuietOmitsDebugLines` | ✅ per expectations (request logger ❌) |
 | B-031 | Environment fallbacks are applied **after** `--keygen`: `HOST`, `PORT`, `CHISEL_KEY_FILE` (when `--keyfile` empty), `CHISEL_KEY` (when `--key` empty), `AUTH`. Flags always beat env. | `main.go:186-206` | `TestChiselKeyEnvironmentVariable`, `TestChiselKeyEnvironmentVariableConsistency`, `TestChiselKeyFlagOverridesEnvironment`, `TestAuthFromEnvironment`, `TestServerHostFromEnvironment`, `TestServerPortFromEnvironment`, `TestServerKeyFileFromEnvironment`, `TestKeygenIgnoresChiselKeyEnvironment` | ✅ `AUTH`, `CHISEL_KEY`; `HOST`/`PORT`/`CHISEL_KEY_FILE` ✅ in code (`server/src/lib.rs:12,15`, `core/src/keys.rs:288`) |
 
@@ -64,18 +64,18 @@ Legend for the harness: `srv.Via(args…)` starts a client with extra flags; `St
 | ID | Behaviour | Go source | Conformance | Rust today |
 |---|---|---|---|---|
 | B-040 | Positional args: `<server>` then one or more `<remote>`; `min=1` remote. | `client/client.go:40,42` | all client tests | ✅ |
-| B-041 | `<server>` without an `http` prefix gets `http://`; `http`→`ws`, `https`→`wss`; missing port becomes `:80` (ws) or `:443` (wss). Logs `client: Connecting to <ws-url>` (`" via <proxy>"` appended with `--proxy`). | `client/client.go:76-92`, `client/client.go:260-264` | implicit in every client test (`Connecting to` text itself UNCOVERED); `TestTLS*` for wss | ✅ `client/src/server_url.rs`; ⚠️ `via` suffix absent (no proxy) |
-| B-042 | `--auth user:pass`, default `$AUTH`. A non-empty value without `:` fails: `invalid auth string, expected <user>:<pass>`. Empty auth sends user `""`. | `client/client.go:35,184-187`, `main.go:337-339` | `TestAuth`, `TestAuthFromEnvironment`, `TestAuthWrongPasswordRejected`, `TestAuthMissingCredentialsRejected`, `TestAuthUnknownUserRejected`; client-side invalid string UNCOVERED | ✅ `client/src/lib.rs:30` (invalid string check unverified) |
+| B-041 | `<server>` without an `http` prefix gets `http://`; `http`→`ws`, `https`→`wss`; missing port becomes `:80` (ws) or `:443` (wss). Logs `client: Connecting to <ws-url>` (`" via <proxy>"` appended with `--proxy`). | `client/client.go:76-92`, `client/client.go:260-264` | `TestClientConnectingLogNormalisesServerURL`, `TestClientConnectingLogViaProxy`; every client test; `TestTLS*` for wss | ✅ `client/src/server_url.rs`; ⚠️ `via` suffix absent (no proxy) |
+| B-042 | `--auth user:pass`, default `$AUTH`. A non-empty value without `:` fails: `invalid auth string, expected <user>:<pass>`. Empty auth sends user `""`. | `client/client.go:35,184-187`, `main.go:337-339` | `TestAuth`, `TestAuthFromEnvironment`, `TestAuthWrongPasswordRejected`, `TestAuthMissingCredentialsRejected`, `TestAuthUnknownUserRejected`, `TestClientInvalidAuthStringIsFatal` | ✅ `client/src/lib.rs:30` (invalid string check unverified) |
 | B-043 | `--fingerprint`: see §4. | `client/client.go:34,216-252` | §4 | ✅ |
-| B-044 | `--keepalive` default `25s`; client sends SSH pings at that interval, `0s` disables. | `main.go:323`, `share/tunnel/tunnel.go:187-234` | UNCOVERED | ❌ parsed, no pinger |
+| B-044 | `--keepalive` default `25s`; client sends SSH pings at that interval, `0s` disables. | `main.go:323`, `share/tunnel/tunnel.go:187-234` | `TestClientKeepaliveNeedsUnit` (flag units only; ping cadence is UNCOVERED: no black-box signal) | ❌ parsed, no pinger |
 | B-045 | `--max-retry-count` (default `-1` = unlimited). `0` means no retry. After `N` failed attempts the client logs `client: Give up`, then `log.Fatal`s `connection attempts exhausted`, exit 1. | `main.go:324`, `client/client_connect.go:57-63` | `TestClientGivesUpAfterMaxRetryCount`, `TestClientExitsWhenServerDropsAndRetriesExhausted` | ✅ per expectations |
-| B-046 | `--min-retry-interval` (default/≤0 → 1s), `--max-retry-interval` (default/≤0 → 5m); if max<min, logs `max-retry-interval (X) raised to min-retry-interval (Y)` and clamps. | `client/client.go:106-118` | `TestClientReconnectsAfterServerRestart` (custom intervals only). Defaults and clamp line UNCOVERED | ✅ `client/src/retry.rs` (unit-tested; clamp log line ⚠️ unverified) |
-| B-047 | `--proxy` takes `http://[user:pass@]host:port` (CONNECT) or `socks://`, `socks5://`, `socks5h://` (all resolve DNS at the proxy). Other `socks*` schemes error: `unsupported socks proxy type: …`. Invalid URL: `Invalid proxy URL (…)`. | `client/client.go:41,176-182,280-310` | `TestViaHTTPConnectProxy`, `TestViaSocks5Proxy`. Auth in URL, bad scheme UNCOVERED | ❌ flag parsed, ignored (not in `rust-*` expectations for the Rust client) |
-| B-048 | `--header "Name: Value"` (repeatable): split at first `:`, value trimmed, set on the upgrade request. Missing `:` fails: `Invalid header (<arg>). Should be in the format "HeaderName: HeaderContent"`. | `main.go:225-234,331-335` | UNCOVERED | ❌ parsed, not sent |
-| B-049 | `--hostname H` sets the `Host` header **and** TLS server name; `--sni S` overrides only the TLS server name (wins over `--hostname`). | `main.go:340-348` | UNCOVERED | ❌ parsed, unused |
+| B-046 | `--min-retry-interval` (default/≤0 → 1s), `--max-retry-interval` (default/≤0 → 5m); if max<min, logs `max-retry-interval (X) raised to min-retry-interval (Y)` and clamps. | `client/client.go:106-118` | `TestClientReconnectsAfterServerRestart` (custom intervals), `TestClientRetryIntervalClampLogged`. Default values UNCOVERED (would need 1 s / 5 min waits) | ✅ `client/src/retry.rs` (unit-tested; clamp log line ⚠️ unverified) |
+| B-047 | `--proxy` takes `http://[user:pass@]host:port` (CONNECT) or `socks://`, `socks5://`, `socks5h://` (all resolve DNS at the proxy). Other `socks*` schemes error: `unsupported socks proxy type: …`. Invalid URL: `Invalid proxy URL (…)`. | `client/client.go:41,176-182,280-310` | `TestViaHTTPConnectProxy`, `TestViaSocks5Proxy`, `TestViaHTTPConnectProxyWithCredentials`, `TestViaHTTPConnectProxyWrongCredentialsFails`, `TestViaSocks5ProxyWithCredentials`, `TestViaSocks5ProxyWrongCredentialsFails`, `TestViaSocksSchemeAliases`, `TestClientInvalidProxyURLIsFatal`, `TestClientUnsupportedSocksProxySchemeFails` | ❌ flag parsed, ignored (not in `rust-*` expectations for the Rust client) |
+| B-048 | `--header "Name: Value"` (repeatable): split at first `:`, value trimmed, set on the upgrade request. Missing `:` fails: `Invalid header (<arg>). Should be in the format "HeaderName: HeaderContent"`. | `main.go:225-234,331-335` | `TestClientHeadersAreSent`, `TestClientInvalidHeaderIsFatal` | ❌ parsed, not sent |
+| B-049 | `--hostname H` sets the `Host` header **and** TLS server name; `--sni S` overrides only the TLS server name (wins over `--hostname`). | `main.go:340-348` | `TestClientHostnameSetsHostHeader`, `TestClientHostnameAndSNIOverrides` | ❌ parsed, unused |
 | B-050 | `--verbose`/`-v` sets debug logging on the client. | `main.go:355`, `client/client.go:46` | `TestClientVerboseLogsDebugLines`, `TestClientQuietOmitsDebugLines` | ✅ per expectations |
 | B-051 | `--tls-skip-verify`, `--tls-ca`, `--tls-cert`, `--tls-key`: see §6. | `client/client.go:51-54` | §6 | ✅ |
-| B-052 | Remote validation at startup: each remote must decode (`Failed to decode remote '<s>': <reason>`), only one `stdio` (`Only one stdio is allowed`), and every non-reverse non-stdio remote's local port must be bindable (`Client cannot listen on <remote>`). | `client/client.go:152-175` | UNCOVERED | ⚠️ decode and one-stdio ✅ (`cli.rs::only_one_stdio_remote_is_allowed`); listen pre-check ❌ |
+| B-052 | Remote validation at startup: each remote must decode (`Failed to decode remote '<s>': <reason>`), only one `stdio` (`Only one stdio is allowed`), and every non-reverse non-stdio remote's local port must be bindable (`Client cannot listen on <remote>`). | `client/client.go:152-175` | `TestClientRemoteValidation`, `TestClientDuplicateLocalPortFails` | ⚠️ decode and one-stdio ✅ (`cli.rs::only_one_stdio_remote_is_allowed`); listen pre-check ❌ |
 | B-053 | `AUTH` is the only client env var read in `main`; `CHISEL_*` tuning vars are in §10. There is **no** `CHISEL_AUTH`, `CHISEL_SERVER` or `CHISEL_FINGERPRINT`. | `main.go:337-339`, `share/settings/env.go:11-13` | `TestAuthFromEnvironment` | ✅ |
 
 ## 4. Keys and fingerprints
@@ -240,7 +240,7 @@ Counts exclude rows marked `n/a` (not observable). **Covered** means at least on
 |---|---|---|---|
 | Command line, help, version, exit codes | 10 | 0 | 10 |
 | Server flags and environment | 11 | 1 | 12 |
-| Client flags and environment | 10 | 4 | 14 |
+| Client flags and environment | 14 | 0 | 14 |
 | Keys and fingerprints | 7 | 0 | 7 |
 | Authentication and authorisation | 8 | 1 | 9 |
 | TLS | 7 | 2 | 9 |
@@ -250,7 +250,7 @@ Counts exclude rows marked `n/a` (not observable). **Covered** means at least on
 | Process lifecycle, signals, retries | 5 | 4 | 9 |
 | Logging | 7 | 0 | 7 |
 | Environment variables (complete list) | 5 | 11 | 16 |
-| **Total** | **82** | **38** | **120** |
+| **Total** | **86** | **34** | **120** |
 
 ### UNCOVERED, by area (input to crs-59x.14)
 
@@ -264,14 +264,8 @@ Counts exclude rows marked `n/a` (not observable). **Covered** means at least on
 
 **Client flags and environment**
 
-* B-041 (partial): `<server>` without an `http` prefix gets `http://`; `http`→`ws`, `https`→`wss` …
-* B-042 (partial): `--auth user:pass`, default `$AUTH`. A non-empty value without `:` fails …
-* B-044: `--keepalive` default `25s`; client sends SSH pings at that interval, `0s` disables.
+* B-044 (partial): `--keepalive` default `25s`; client sends SSH pings at that interval, `0s` disables.
 * B-046 (partial): `--min-retry-interval` (default/≤0 → 1s), `--max-retry-interval` (default/≤0 → 5m) …
-* B-047 (partial): `--proxy` takes `http://[user:pass@]host:port` (CONNECT) or `socks://`, `socks5://` …
-* B-048: `--header "Name: Value"` (repeatable): split at first `:`, value trimmed, set on the …
-* B-049: `--hostname H` sets the `Host` header and TLS server name; `--sni S` overrides only …
-* B-052: Remote validation at startup: each remote must decode …
 
 **Keys and fingerprints**
 
