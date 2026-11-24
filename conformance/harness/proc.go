@@ -107,16 +107,7 @@ func (p *Proc) Stop() {
 // WaitLog fails the test unless substr appears in the output within timeout.
 func (p *Proc) WaitLog(t testing.TB, substr string, timeout time.Duration) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for !strings.Contains(p.Logs(), substr) {
-		if p.Exited() && !strings.Contains(p.Logs(), substr) {
-			t.Fatalf("%s exited before logging %q", p.name, substr)
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out after %s waiting for log %q", timeout, substr)
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+	p.WaitLogCount(t, substr, 1, timeout)
 }
 
 // WaitExit waits for the process to terminate and returns its exit code
@@ -139,7 +130,7 @@ func (p *Proc) WaitLogCount(t testing.TB, substr string, n int, timeout time.Dur
 	deadline := time.Now().Add(timeout)
 	for strings.Count(p.Logs(), substr) < n {
 		if p.Exited() && strings.Count(p.Logs(), substr) < n {
-			t.Fatalf("%s exited before logging %q %d times", p.name, substr, n)
+			t.Fatalf("%s exited before logging %q (x%d)", p.name, substr, n)
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out after %s waiting for log %q x%d", timeout, substr, n)

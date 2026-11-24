@@ -1,10 +1,8 @@
 //! chisel client mode. Flag names match `chisel client --help` of the Go original.
 
 use chisel_core::remote::decode_remote;
-use std::time::Duration;
-
 use clap::Args;
-use retry::{format_duration, parse_duration};
+use retry::Retry;
 use server_url::parse_server_url;
 
 pub mod config;
@@ -91,7 +89,11 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
         return Err("chisel client: not implemented yet: wss://".into());
     }
     chisel_core::log::set_verbose(args.verbose);
-    let retry = retry_policy(&args)?;
+    let retry = Retry::from_flags(
+        args.max_retry_count,
+        &args.min_retry_interval,
+        &args.max_retry_interval,
+    )?;
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -109,27 +111,4 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
             )
             .await
         })
-}
-
-/// Go's defaults and clamping for the retry intervals (client/client.go NewClient).
-fn retry_policy(args: &ClientArgs) -> Result<connect::Retry, String> {
-    let or = |s: &str, default: Duration| -> Result<Duration, String> {
-        let d = parse_duration(s).map_err(|e| format!("chisel client: {e}"))?;
-        Ok(if d.is_zero() { default } else { d })
-    };
-    let min_interval = or(&args.min_retry_interval, Duration::from_secs(1))?;
-    let mut max_interval = or(&args.max_retry_interval, Duration::from_secs(300))?;
-    if max_interval < min_interval {
-        eprintln!(
-            "client: max-retry-interval ({}) raised to min-retry-interval ({})",
-            format_duration(max_interval),
-            format_duration(min_interval)
-        );
-        max_interval = min_interval;
-    }
-    Ok(connect::Retry {
-        max_count: args.max_retry_count,
-        min_interval,
-        max_interval,
-    })
 }

@@ -62,6 +62,49 @@ fn trim(v: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
+/// The reconnect policy from `--max-retry-count`, `--min-retry-interval` and `--max-retry-interval`.
+#[derive(Debug, Clone, Copy)]
+pub struct Retry {
+    /// Retries before giving up; negative is unlimited.
+    pub max_count: i64,
+    pub min_interval: Duration,
+    pub max_interval: Duration,
+}
+
+impl Retry {
+    /// Go's defaults and clamping (client/client.go NewClient): a zero interval means 1s / 5m,
+    /// and a maximum below the minimum is raised to it.
+    pub fn from_flags(max_count: i64, min: &str, max: &str) -> Result<Self, String> {
+        let or = |s: &str, default: Duration| -> Result<Duration, String> {
+            let d = parse_duration(s).map_err(|e| format!("chisel client: {e}"))?;
+            Ok(if d.is_zero() { default } else { d })
+        };
+        let min_interval = or(min, Duration::from_secs(1))?;
+        let mut max_interval = or(max, Duration::from_secs(300))?;
+        if max_interval < min_interval {
+            crate::log::info!(
+                "max-retry-interval ({}) raised to min-retry-interval ({})",
+                format_duration(max_interval),
+                format_duration(min_interval)
+            );
+            max_interval = min_interval;
+        }
+        Ok(Self {
+            max_count,
+            min_interval,
+            max_interval,
+        })
+    }
+
+    /// The max in "Attempt: n/<max>" log lines.
+    pub fn max_label(&self) -> String {
+        match self.max_count {
+            n if n < 0 => "unlimited".into(),
+            n => n.to_string(),
+        }
+    }
+}
+
 /// `backoff.Backoff` with factor 2 and no jitter, as the Go client configures it.
 #[derive(Debug, Clone)]
 pub struct Backoff {
@@ -152,6 +195,20 @@ mod tests {
         for _ in 0..5000 {
             assert!(b.next_delay() <= Duration::from_secs(300));
         }
+    }
+
+    #[test]
+    fn flags_default_and_clamp_like_go() {
+        let r = Retry::from_flags(-1, "0s", "0s").unwrap();
+        assert_eq!((r.min_interval, r.max_interval), (MS(1000), MS(300_000)));
+        let r = Retry::from_flags(3, "2s", "500ms").unwrap();
+        assert_eq!((r.min_interval, r.max_interval), (MS(2000), MS(2000)));
+        assert!(Retry::from_flags(0, "soon", "5m").is_err());
+        assert_eq!(r.max_label(), "3");
+        assert_eq!(
+            Retry::from_flags(-1, "1s", "5m").unwrap().max_label(),
+            "unlimited"
+        );
     }
 
     #[test]

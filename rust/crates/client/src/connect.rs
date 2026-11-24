@@ -17,7 +17,7 @@ use tokio::task::JoinSet;
 
 use crate::config::encode_config;
 use crate::log::{debug, info};
-use crate::retry::{Backoff, exhausted, format_duration};
+use crate::retry::{Backoff, Retry, exhausted, format_duration};
 use crate::server_url::ServerUrl;
 
 /// Why the host key was refused, shared with the caller since russh only reports "unknown key".
@@ -84,15 +84,6 @@ pub struct Options<'a> {
     pub fingerprint: &'a str,
 }
 
-/// The retry policy: `--max-retry-count` and the backoff bounds.
-#[derive(Debug, Clone, Copy)]
-pub struct Retry {
-    /// Retries before giving up; negative is unlimited.
-    pub max_count: i64,
-    pub min_interval: Duration,
-    pub max_interval: Duration,
-}
-
 /// A session that ran for at least this long resets the backoff (Go: `connected`).
 const STABLE_AFTER: Duration = Duration::from_secs(5);
 
@@ -137,12 +128,11 @@ async fn retry_loop(
         }
         let attempt = backoff.attempt();
         if let Some(err) = &end.error {
-            let max = match retry.max_count {
-                n if n < 0 => "unlimited".to_string(),
-                n => n.to_string(),
-            };
             if attempt > 0 {
-                info!("Connection error: {err} (Attempt: {attempt}/{max})");
+                info!(
+                    "Connection error: {err} (Attempt: {attempt}/{})",
+                    retry.max_label()
+                );
             } else {
                 info!("Connection error: {err}");
             }
