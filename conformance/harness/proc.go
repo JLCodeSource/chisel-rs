@@ -51,6 +51,7 @@ func Spawn(t testing.TB, c Cmd) *Proc {
 	t.Helper()
 	cmd := exec.Command(c.Bin, c.Args...)
 	cmd.Env = append(os.Environ(), c.Env...)
+	cmd.Dir = c.Dir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	buf := &syncBuf{}
 	cmd.Stdout, cmd.Stderr = buf, buf

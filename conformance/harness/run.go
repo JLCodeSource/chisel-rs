@@ -25,6 +25,7 @@ func Run(t testing.TB, c Cmd, timeout time.Duration) Result {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, c.Bin, c.Args...)
 	cmd.Env = append(os.Environ(), c.Env...)
+	cmd.Dir = c.Dir
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	err := cmd.Run()
