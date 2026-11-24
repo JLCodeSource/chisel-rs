@@ -99,3 +99,5 @@ TestWSBufferSizeEnvironmentKeepsTunnelsWorking
 TestClientKeepaliveNeedsUnit
 TestClientInvalidHeaderIsFatal
 TestClientHeadersAreSent
+TestClientHostnameSetsHostHeader
+TestClientHostnameAndSNIOverrides
