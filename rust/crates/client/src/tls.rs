@@ -2,10 +2,11 @@
 
 use std::sync::Arc;
 
+use chisel_core::tls::go_io_error;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 
 use crate::log::info;
@@ -17,6 +18,10 @@ pub struct TlsOptions<'a> {
     pub skip_verify: bool,
     /// `--tls-ca`: PEM bundle trusted instead of the system roots.
     pub ca: Option<&'a str>,
+    /// `--tls-cert`: PEM client certificate chain (mutual TLS).
+    pub cert: Option<&'a str>,
+    /// `--tls-key`: PEM private key for `cert`.
+    pub key: Option<&'a str>,
 }
 
 /// Go's `tls.Config` assembly in `NewClient`, with its log lines and error texts.
@@ -30,7 +35,42 @@ pub fn client_config(opts: TlsOptions<'_>) -> Result<Arc<ClientConfig>, String> 
     } else {
         builder.with_root_certificates(roots(opts.ca)?)
     };
-    Ok(Arc::new(builder.with_no_client_auth()))
+    let config = match client_identity(opts.cert, opts.key)? {
+        Some((chain, key)) => builder
+            .with_client_auth_cert(chain, key)
+            .map_err(|e| format!("Error loading client cert and key pair: tls: {e}"))?,
+        None => builder.with_no_client_auth(),
+    };
+    Ok(Arc::new(config))
+}
+
+/// Go's `tls.LoadX509KeyPair` for `--tls-cert`/`--tls-key`; both or neither.
+fn client_identity(
+    cert: Option<&str>,
+    key: Option<&str>,
+) -> Result<Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>, String> {
+    let (cert, key) = match (
+        cert.filter(|v| !v.is_empty()),
+        key.filter(|v| !v.is_empty()),
+    ) {
+        (Some(cert), Some(key)) => (cert, key),
+        (None, None) => return Ok(None),
+        _ => return Err("Please specify client BOTH cert and key".into()),
+    };
+    let load = |e: String| format!("Error loading client cert and key pair: {e}");
+    let cert_pem = std::fs::read(cert).map_err(|e| load(go_io_error("open", cert, &e)))?;
+    let key_pem = std::fs::read(key).map_err(|e| load(go_io_error("open", key, &e)))?;
+    let chain = CertificateDer::pem_slice_iter(&cert_pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| load(e.to_string()))?;
+    if chain.is_empty() {
+        return Err(load(
+            "tls: failed to find any PEM data in certificate input".into(),
+        ));
+    }
+    let key = PrivateKeyDer::from_pem_slice(&key_pem)
+        .map_err(|_| load("tls: failed to find any PEM data in key input".into()))?;
+    Ok(Some((chain, key)))
 }
 
 /// `--tls-ca` if given, else the operating system's roots (Go's default).

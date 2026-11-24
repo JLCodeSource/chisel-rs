@@ -93,6 +93,8 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
             tls::client_config(tls::TlsOptions {
                 skip_verify: args.tls_skip_verify,
                 ca: args.tls_ca.as_deref(),
+                cert: args.tls_cert.as_deref(),
+                key: args.tls_key.as_deref(),
             })
         })
         .transpose()?;
