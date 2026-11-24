@@ -2,6 +2,7 @@ package conformance_test
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,4 +26,51 @@ func TestClientExitsWhenServerDropsAndRetriesExhausted(t *testing.T) {
 		t.Fatalf("client exited 0, want non-zero:\n%s", client.Logs())
 	}
 	client.WaitLog(t, "Disconnected", time.Second)
+}
+
+// With unlimited retries (the default) a client whose server goes away keeps
+// retrying and reconnects when a server with the same key comes back on the
+// same port, and its tunnel works again (client/client_connect.go
+// connectionLoop: "Retrying in ...", then connectionOnce succeeds).
+//
+// conformance:tags mvp
+func TestClientReconnectsAfterServerRestart(t *testing.T) {
+	srv := harness.StartServer(t, "--key", "restart-key")
+	echo := harness.StartEcho(t)
+	local := harness.FreePort(t)
+	remote := fmt.Sprintf("127.0.0.1:%d:%s", local, echo)
+	client := harness.StartClient(t, srv.Via("--min-retry-interval", "100ms", "--max-retry-interval", "500ms"), remote)
+	addr := fmt.Sprintf("127.0.0.1:%d", local)
+	harness.WaitPort(t, addr, 5*time.Second)
+	harness.AssertRoundTrip(t, addr)
+
+	srv.Restart(t)
+
+	client.WaitLog(t, "Retrying in", 5*time.Second)
+	client.WaitLogCount(t, "Connected", 2, 15*time.Second)
+	if client.Exited() {
+		t.Fatalf("client exited after server restart:\n%s", client.Logs())
+	}
+	harness.WaitPort(t, addr, 5*time.Second)
+	harness.AssertRoundTrip(t, addr)
+}
+
+// --max-retry-count N retries N times after the connection is lost, then
+// gives up and exits non-zero ("Retrying in" is logged once per retry).
+//
+// conformance:tags mvp
+func TestClientGivesUpAfterMaxRetryCount(t *testing.T) {
+	srv := harness.StartServer(t)
+	echo := harness.StartEcho(t)
+	remote := fmt.Sprintf("127.0.0.1:%d:%s", harness.FreePort(t), echo)
+	client := harness.StartClient(t, srv.Via("--max-retry-count", "2", "--min-retry-interval", "100ms", "--max-retry-interval", "200ms"), remote)
+	srv.Stop()
+	code := client.WaitExit(t, 15*time.Second)
+	if code == 0 {
+		t.Fatalf("client exited 0, want non-zero:\n%s", client.Logs())
+	}
+	client.WaitLog(t, "Give up", time.Second)
+	if n := strings.Count(client.Logs(), "Retrying in"); n != 2 {
+		t.Fatalf("logged \"Retrying in\" %d times, want 2:\n%s", n, client.Logs())
+	}
 }

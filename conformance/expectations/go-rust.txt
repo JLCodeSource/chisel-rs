@@ -44,3 +44,5 @@ TestClientSIGINTExitsZero
 TestClientVerboseLogsDebugLines
 TestClientQuietOmitsDebugLines
 TestLogLinesCarryGoTimestamp
+TestClientReconnectsAfterServerRestart
+TestClientGivesUpAfterMaxRetryCount

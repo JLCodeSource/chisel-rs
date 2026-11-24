@@ -16,6 +16,8 @@ type Server struct {
 	Port      int
 	clientOpt []string
 	base      string // client URL prefix without port; default 127.0.0.1
+	env       []string
+	args      []string // server args after --port, replayed by Restart
 }
 
 // StartServer spawns `chisel server --port <free>` with extra args and waits
@@ -31,7 +33,17 @@ func StartServerEnv(t testing.TB, env []string, args ...string) *Server {
 	port := FreePort(t)
 	p := spawnServer(t, env, append([]string{"--port", fmt.Sprint(port)}, args...))
 	p.WaitLog(t, "Listening", 10*time.Second)
-	return &Server{Proc: p, Port: port}
+	return &Server{Proc: p, Port: port, env: env, args: args}
+}
+
+// Restart stops the server and starts a new one on the same port with the
+// same arguments (so the same --key and fingerprint), waiting until it is
+// listening again.
+func (s *Server) Restart(t testing.TB) {
+	t.Helper()
+	s.Stop()
+	s.Proc = spawnServer(t, s.env, append([]string{"--port", fmt.Sprint(s.Port)}, s.args...))
+	s.Proc.WaitLog(t, "Listening", 10*time.Second)
 }
 
 // SpawnServer spawns `chisel server <args>` without waiting for it to listen,

@@ -131,3 +131,19 @@ func (p *Proc) WaitExit(t testing.TB, timeout time.Duration) int {
 		return 0
 	}
 }
+
+// WaitLogCount fails the test unless substr appears at least n times in the
+// output within timeout.
+func (p *Proc) WaitLogCount(t testing.TB, substr string, n int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for strings.Count(p.Logs(), substr) < n {
+		if p.Exited() && strings.Count(p.Logs(), substr) < n {
+			t.Fatalf("%s exited before logging %q %d times", p.name, substr, n)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out after %s waiting for log %q x%d", timeout, substr, n)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
