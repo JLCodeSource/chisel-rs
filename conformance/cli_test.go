@@ -16,6 +16,15 @@ func bins(t *testing.T) map[string]string {
 	return map[string]string{"server-bin": harness.ServerBin(t), "client-bin": harness.ClientBin(t)}
 }
 
+// binFor returns the binary under test for a chisel command.
+func binFor(t testing.TB, cmd string) string {
+	t.Helper()
+	if cmd == "client" {
+		return harness.ClientBin(t)
+	}
+	return harness.ServerBin(t)
+}
+
 func run(t *testing.T, bin string, args ...string) harness.Result {
 	t.Helper()
 	return harness.Run(t, harness.Cmd{Bin: bin, Args: args}, 10*time.Second)
@@ -110,22 +119,17 @@ func TestRootHelpFooter(t *testing.T) {
 // B-005 B-006
 // conformance:tags viable
 func TestCommandHelp(t *testing.T) {
-	cases := []struct {
-		name string
-		bin  func(testing.TB) string
-		cmd  string
-		want []string
-	}{
-		{"server", harness.ServerBin, "server", []string{"Usage: chisel server [options]", "--port", "--keepalive"}},
-		{"client", harness.ClientBin, "client", []string{"Usage: chisel client [options] <server> <remote> [remote] ...", "--max-retry-count", "--proxy"}},
+	cases := map[string][]string{
+		"server": {"Usage: chisel server [options]", "--port", "--keepalive"},
+		"client": {"Usage: chisel client [options] <server> <remote> [remote] ...", "--max-retry-count", "--proxy"},
 	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			r := run(t, c.bin(t), c.cmd, "--help")
+	for cmd, want := range cases {
+		t.Run(cmd, func(t *testing.T) {
+			r := run(t, binFor(t, cmd), cmd, "--help")
 			if r.Code != 0 || r.Stderr != "" {
 				t.Fatalf("want help on stdout, exit 0; got code=%d stderr=%q", r.Code, r.Stderr)
 			}
-			assertContains(t, "stdout", r.Stdout, c.want...)
+			assertContains(t, "stdout", r.Stdout, want...)
 		})
 	}
 }
@@ -135,11 +139,7 @@ func TestCommandHelp(t *testing.T) {
 func TestCommandHelpText(t *testing.T) {
 	for _, cmd := range []string{"server", "client"} {
 		t.Run(cmd, func(t *testing.T) {
-			bin := harness.ServerBin(t)
-			if cmd == "client" {
-				bin = harness.ClientBin(t)
-			}
-			r := run(t, bin, cmd, "--help")
+			r := run(t, binFor(t, cmd), cmd, "--help")
 			assertContains(t, "stdout", r.Stdout, "Signals:", "SIGINT or SIGTERM", "SIGUSR2", "SIGHUP")
 			if cmd == "client" {
 				assertContains(t, "stdout", r.Stdout, "<remote>s are remote connections tunneled through the server",
@@ -168,24 +168,19 @@ func TestUnknownCommandExitsOne(t *testing.T) {
 // B-008 (failure and error on stderr, nothing on stdout; exit code is the parity part)
 // conformance:tags viable
 func TestParseErrorsFail(t *testing.T) {
-	srv, cli := harness.ServerBin(t), harness.ClientBin(t)
-	cases := []struct {
-		name string
-		bin  string
-		args []string
-	}{
-		{"server-unknown-flag", srv, []string{"server", "--bogus"}},
-		{"client-unknown-flag", cli, []string{"client", "--bogus", "localhost:1", "80"}},
-		{"client-no-args", cli, []string{"client"}},
-		{"client-no-remote", cli, []string{"client", "localhost:1"}},
+	cases := map[string][]string{
+		"server-unknown-flag": {"server", "--bogus"},
+		"client-unknown-flag": {"client", "--bogus", "localhost:1", "80"},
+		"client-no-args":      {"client"},
+		"client-no-remote":    {"client", "localhost:1"},
 	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			r := run(t, c.bin, c.args...)
+	for name, args := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := run(t, binFor(t, args[0]), args...)
 			if r.Code == 0 || r.Stdout != "" {
 				t.Fatalf("want failure with empty stdout; got %+v", r)
 			}
-			assertContains(t, "stderr", r.Stderr, "Usage: chisel "+c.args[0])
+			assertContains(t, "stderr", r.Stderr, "Usage: chisel "+args[0])
 		})
 	}
 }
@@ -193,13 +188,10 @@ func TestParseErrorsFail(t *testing.T) {
 // B-008 (Go's exit code for usage errors is 1)
 // conformance:tags parity
 func TestParseErrorsExitOne(t *testing.T) {
-	r := run(t, harness.ServerBin(t), "server", "--bogus")
-	if r.Code != 1 {
-		t.Fatalf("want exit 1, got %d", r.Code)
-	}
-	r = run(t, harness.ClientBin(t), "client")
-	if r.Code != 1 {
-		t.Fatalf("want exit 1, got %d", r.Code)
+	for _, args := range [][]string{{"server", "--bogus"}, {"client"}} {
+		if r := run(t, binFor(t, args[0]), args...); r.Code != 1 {
+			t.Fatalf("%v: want exit 1, got %d", args, r.Code)
+		}
 	}
 }
 
