@@ -59,3 +59,8 @@ conformance:
 .PHONY: ratchet
 ratchet: conformance
 	cd conformance && go run ./cmd/ratchet
+
+# Go-chisel coverage gap report: conformance/coverage/report.md (see conformance/coverage/README.md).
+.PHONY: coverage
+coverage:
+	cd conformance && go run ./cmd/coverage

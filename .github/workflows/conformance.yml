@@ -27,3 +27,11 @@ jobs:
         with:
           name: conformance-results
           path: conformance/results/
+      - name: Go coverage gap report
+        run: make coverage
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-coverage
+          path: conformance/coverage/
