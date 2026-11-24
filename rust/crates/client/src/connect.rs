@@ -300,32 +300,33 @@ async fn send_config(session: &Handle<Handler>, remotes: &[Remote]) -> Result<()
 
 /// A `stdio:` remote: this process's stdin/stdout are the one local connection (Go `runStdio`).
 async fn serve_stdio(session: Arc<Handle<Handler>>, dest: String) {
-    match session.channel_open_custom("chisel", dest.as_bytes()).await {
-        Ok(chan) => {
-            let mut stdio = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
-            let _ = tokio::io::copy_bidirectional(&mut stdio, &mut chan.into_stream()).await;
-        }
-        Err(e) => info!("Stream error: {e}"),
-    }
+    let stdio = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
+    pipe_through_channel(&session, &dest, stdio).await;
 }
 
 /// Accepts local connections and tunnels each through a `chisel` channel.
 async fn serve_remote(session: Arc<Handle<Handler>>, listener: TcpListener, dest: String) {
     loop {
-        let Ok((mut conn, _)) = listener.accept().await else {
+        let Ok((conn, _)) = listener.accept().await else {
             continue;
         };
         let session = session.clone();
         let dest = dest.clone();
-        tokio::spawn(async move {
-            match session.channel_open_custom("chisel", dest.as_bytes()).await {
-                Ok(chan) => {
-                    let mut chan = chan.into_stream();
-                    let _ = tokio::io::copy_bidirectional(&mut conn, &mut chan).await;
-                }
-                Err(e) => info!("Stream error: {e}"),
-            }
-        });
+        tokio::spawn(async move { pipe_through_channel(&session, &dest, conn).await });
+    }
+}
+
+/// Open a `chisel` channel to `dest` and copy both ways until either side closes.
+async fn pipe_through_channel(
+    session: &Handle<Handler>,
+    dest: &str,
+    mut local: impl AsyncRead + AsyncWrite + Unpin,
+) {
+    match session.channel_open_custom("chisel", dest.as_bytes()).await {
+        Ok(chan) => {
+            let _ = tokio::io::copy_bidirectional(&mut local, &mut chan.into_stream()).await;
+        }
+        Err(e) => info!("Stream error: {e}"),
     }
 }
 
