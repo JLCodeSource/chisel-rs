@@ -3,9 +3,10 @@
 use std::io;
 use std::sync::Arc;
 
-use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::WebPkiClientVerifier;
+use rustls::{RootCertStore, ServerConfig};
 
 /// Go's text for a failed file operation: `open <path>: no such file or directory`.
 pub fn go_io_error(op: &str, path: &str, err: &io::Error) -> String {
@@ -21,7 +22,7 @@ pub fn go_io_error(op: &str, path: &str, err: &io::Error) -> String {
 }
 
 /// Go's `tls.LoadX509KeyPair(cert, key)` plus `addCA`, as a rustls server config
-/// (`server/server_listen.go:89-106`). `ca` is checked to exist; client auth comes later.
+/// (`server/server_listen.go:89-106`). With `ca`, clients must present a certificate it signed.
 pub fn server_config(key: &str, cert: &str, ca: Option<&str>) -> Result<Arc<ServerConfig>, String> {
     let certs = std::fs::read(cert).map_err(|e| go_io_error("open", cert, &e))?;
     let key_pem = std::fs::read(key).map_err(|e| go_io_error("open", key, &e))?;
@@ -33,14 +34,49 @@ pub fn server_config(key: &str, cert: &str, ca: Option<&str>) -> Result<Arc<Serv
     }
     let key = PrivateKeyDer::from_pem_slice(&key_pem)
         .map_err(|_| "tls: failed to find any PEM data in key input".to_string())?;
-    if let Some(ca) = ca {
-        std::fs::metadata(ca).map_err(|e| go_io_error("stat", ca, &e))?;
-    }
-    let config = ServerConfig::builder()
-        .with_no_client_auth()
+    let builder = ServerConfig::builder();
+    let builder = match ca {
+        Some(ca) => {
+            let roots = Arc::new(load_ca_pool(ca)?);
+            let verifier = WebPkiClientVerifier::builder(roots)
+                .build()
+                .map_err(|e| format!("tls: {e}"))?;
+            builder.with_client_cert_verifier(verifier)
+        }
+        None => builder.with_no_client_auth(),
+    };
+    let config = builder
         .with_single_cert(chain, key)
         .map_err(|e| format!("tls: {e}"))?;
     Ok(Arc::new(config))
+}
+
+/// Go's `addCA`: one PEM bundle file, or every file in a directory.
+fn load_ca_pool(ca: &str) -> Result<RootCertStore, String> {
+    let meta = std::fs::metadata(ca).map_err(|e| go_io_error("stat", ca, &e))?;
+    let mut files = Vec::new();
+    if meta.is_dir() {
+        let entries = std::fs::read_dir(ca).map_err(|e| go_io_error("open", ca, &e))?;
+        for entry in entries {
+            files.push(entry.map_err(|e| go_io_error("readdirent", ca, &e))?.path());
+        }
+        files.sort();
+    } else {
+        files.push(ca.into());
+    }
+    let mut pool = RootCertStore::empty();
+    for file in files {
+        let path = file.to_string_lossy();
+        let pem = std::fs::read(&file).map_err(|e| go_io_error("open", &path, &e))?;
+        let added = CertificateDer::pem_slice_iter(&pem)
+            .filter_map(Result::ok)
+            .filter(|cert| pool.add(cert.clone()).is_ok())
+            .count();
+        if added == 0 {
+            return Err(format!("Fail to load certificates from : {path}"));
+        }
+    }
+    Ok(pool)
 }
 
 #[cfg(test)]
