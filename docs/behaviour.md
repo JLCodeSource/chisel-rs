@@ -51,7 +51,7 @@ Legend for the harness: `srv.Via(args…)` starts a client with extra flags; `St
 | B-022 | Listen address is `host + ":" + port`; a bad port (e.g. `99999`) fails after logging the fingerprint, with `listen tcp: address 99999: invalid port`, exit 1. | `server/server_listen.go:46-49` | `TestServerInvalidPortIsFatal`, `TestServerInvalidPortExitsOneAfterFingerprint` | ⚠️ fails with `invalid port value`; wording differs |
 | B-023 | `--keygen <path>`: write a new `ck-` chisel key to `path` with mode 0600, exit 0, **without starting the server**. `-` writes to stdout (no newline). Runs before every env fallback, so `$CHISEL_KEY` never seeds it. With `--key S` the output is deterministic for seed `S`. | `main.go:160,177-179`, `share/ccrypto/keys.go:18-29` | `TestKeygenWritesKeyFileMode0600`, `TestKeygenStdoutSeededIsDeterministic`, `TestKeygenIgnoresChiselKeyEnvironment` | ✅ `cli.rs::keygen_to_stdout_prints_seeded_ck_key_without_newline`, `keygen_ignores_chisel_key_env_like_go`, `keygen_to_file_writes_key_with_mode_0600` |
 | B-024 | `--key` is deprecated; when the **flag** is set (not `$CHISEL_KEY`: the check at `main.go:181` runs before the env fallback), the server logs two lines: ``Option `--key` is deprecated…`` and ``Please use `chisel server --keygen /file/path`…``. Not prefixed with `server:`. | `main.go:181-184` | `TestServerKeyFlagLogsDeprecation`, `TestServerKeyEnvironmentDoesNotWarn` | ❌ no deprecation lines |
-| B-025 | `--backend` (alias `--proxy`): reverse-proxy ordinary HTTP requests to another server. Value must parse as a URL with a host or startup fails: `server: Missing protocol (<url>)`. Logs `server: Reverse proxy enabled` at start. Request `Host`/scheme are rewritten to the backend, path kept. | `server/server.go:30,121-138,167-169`, `main.go:162,225` | UNCOVERED | ❌ flags parsed (`server/src/lib.rs:34,58`), never used |
+| B-025 | `--backend` (alias `--proxy`): reverse-proxy ordinary HTTP requests to another server. Value must parse as a URL with a host or startup fails: `server: Missing protocol (<url>)`. Logs `server: Reverse proxy enabled` at start. Request `Host`/scheme are rewritten to the backend, path kept. | `server/server.go:30,121-138,167-169`, `main.go:162,225` | `TestBackendProxiesPlainHTTP`, `TestBackendShadowsHealthAndVersion`, `TestBackendDoesNotBreakTunnels`, `TestBackendLogsReverseProxyEnabled`, `TestBackendWithoutHostIsFatal` | ❌ flags parsed (`server/src/lib.rs:34,58`), never used |
 | B-026 | `--socks5` enables the server's internal SOCKS5 exit; without it a `socks` remote's channel is refused. | `server/server.go:31`, `server/server_handler.go:162` | `TestSocksDisabledWithoutFlag`, `TestSocksEndToEnd`, `TestSocksForwardNoAuth` | ✅ per expectations |
 | B-027 | `--reverse` allows `R:` remotes. Logs `server: Reverse tunnelling enabled` at startup. Without it a reverse request is rejected with `Reverse port forwarding not enabled on server`. | `server/server.go:32,139-142`, `server/server_handler.go:136-140` | `TestReverse`, `TestMultipleRemotesMixedDirections`, `TestReverseListenerReleasedOnDisconnect`, `TestSocksReverse`, `TestReverseRejectedWithoutFlag`, `TestServerReverseLogsEnabled` | ✅ enabled path per expectations; ❌ startup log line absent (`server/src/lib.rs:118-127`) |
 | B-028 | `--keepalive` (default `25s`, `0s` disables, needs a unit). Sets the ping interval for server sessions. | `main.go:169`, `server/server.go:33`, `server/server_handler.go:164`, `share/tunnel/tunnel.go:187-234` | `TestServerKeepaliveNeedsUnit` (flag units only; ping cadence is UNCOVERED: no black-box signal) | ⚠️ flag parsed, value never used; server answers pings with `pong` (`server/src/session.rs:210`) but the Rust client sends none |
@@ -158,12 +158,12 @@ coverage through the real binaries.
 | ID | Behaviour | Go source | Conformance | Rust today |
 |---|---|---|---|---|
 | B-120 | WebSocket upgrade with `Sec-WebSocket-Protocol: chisel-v3` is handled as a chisel client. | `server/server_handler.go:21-27` | all client tests | ✅ |
-| B-121 | WebSocket upgrade with another subprotocol logs `server: ignored client connection using protocol '<p>', expected 'chisel-v3'` and falls through to the HTTP routes below. | `server/server_handler.go:28-31` | UNCOVERED | ❌ (non-chisel upgrades get a 404 in the handshake callback, `tunnel/src/ws.rs:196-201`) |
-| B-122 | With `--backend`, every non-chisel request is reverse-proxied. | `server/server_handler.go:33-36` | UNCOVERED | ❌ |
-| B-123 | Otherwise `GET /health` → `200 OK\n`. | `server/server_handler.go:38-41` | UNCOVERED | ❌ |
-| B-124 | `GET /version` → `200` with the bare build version, no newline. | `server/server_handler.go:42-44` | UNCOVERED | ❌ |
-| B-125 | Everything else → `404` body `Not found`. | `server/server_handler.go:47-48` | UNCOVERED | ⚠️ 404 only inside the upgrade check; plain HTTP routes ❌ |
-| B-126 | WebSocket origin is not checked. | `server/server.go:49-52` | UNCOVERED | ✅ |
+| B-121 | WebSocket upgrade with another subprotocol logs `server: ignored client connection using protocol '<p>', expected 'chisel-v3'` and falls through to the HTTP routes below. | `server/server_handler.go:28-31` | `TestOtherSubprotocolFallsThroughToRoutes`, `TestOtherSubprotocolIsLogged` | ❌ (non-chisel upgrades get a 404 in the handshake callback, `tunnel/src/ws.rs:196-201`) |
+| B-122 | With `--backend`, every non-chisel request is reverse-proxied. | `server/server_handler.go:33-36` | `TestBackendProxiesPlainHTTP`, `TestBackendShadowsHealthAndVersion` | ❌ |
+| B-123 | Otherwise `GET /health` → `200 OK\n`. | `server/server_handler.go:38-41` | `TestHealthEndpoint` | ❌ |
+| B-124 | `GET /version` → `200` with the bare build version, no newline. | `server/server_handler.go:42-44` | `TestVersionEndpointMatchesCLIVersion` | ❌ |
+| B-125 | Everything else → `404` body `Not found`. | `server/server_handler.go:47-48` | `TestUnknownPathIsNotFound` | ⚠️ 404 only inside the upgrade check; plain HTTP routes ❌ |
+| B-126 | WebSocket origin is not checked. | `server/server.go:49-52` | `TestWebSocketOriginIsNotChecked` | ✅ |
 
 ## 10. Process lifecycle, signals, retries
 
@@ -189,7 +189,7 @@ component prefix (`share/cio/logger.go:90-118`). Info is on by default for both 
 |---|---|---|---|---|
 | B-140 | Format `YYYY/MM/DD HH:MM:SS <prefix>: <msg>`. | `share/cio/logger.go:90-112` | `TestLogLinesCarryGoTimestamp` | ✅ |
 | B-141 | Prefixes: `server: `, `client: `, session forks `server: session#N: `, users `server: users: `, tunnel `client: tun: `, per-proxy `client: tun: proxy#<local>=><remote>: `, per-connection `…: conn#N: ` (`share/tunnel/tunnel.go:55`, `share/tunnel/tunnel_in_proxy.go:38,166`, `share/tunnel/tunnel_out_ssh.go:90`). | `share/cio/logger.go:125-143`, `server/server_handler.go:54` | `TestServerVerboseLogsDebugLines` (`session#1: Open`) | ✅ partly (`session#N`); others unverified |
-| B-142 | Server startup lines: `Fingerprint …`, `User authentication enabled` (when any user), `Reverse proxy enabled`, `Listening on http(s)://host:port`. | `server/server.go:163-169`, `server/server_listen.go:56` | `TestSmokeLocalTCPForward` (`Listening`); fingerprint helper; `TestServerLogsUserAuthenticationEnabled`. `Reverse proxy enabled` is covered with `--backend` (HTTP round) | ✅ except `Reverse proxy enabled` |
+| B-142 | Server startup lines: `Fingerprint …`, `User authentication enabled` (when any user), `Reverse proxy enabled`, `Listening on http(s)://host:port`. | `server/server.go:163-169`, `server/server_listen.go:56` | `TestSmokeLocalTCPForward` (`Listening`); fingerprint helper; `TestServerLogsUserAuthenticationEnabled`, `TestBackendLogsReverseProxyEnabled` | ✅ except `Reverse proxy enabled` |
 | B-143 | Session lines (info): `session#N: Open (user=<name|-> addr=<ip:port> remotes=<enc,…>)` and `Close (user=… addr=… duration=<d>)[ (error <e>)]`. | `server/server_handler.go:149-198` | `TestServerVerboseLogsDebugLines`, `TestServerQuietOmitsDebugLines`, `TestLogLinesCarryGoTimestamp` (only `session#1: Open`). `Close` line UNCOVERED | ✅ (`server/src/session.rs`) |
 | B-144 | Debug-only lines: server `Handshaking with <addr>...`, `Verifying configuration`; client `Handshaking...`, `Sending config`; tunnel `Created…`, `SSH connected/disconnected`, `Bound proxies`. Absent without `--verbose`. | `server/server_handler.go:62,84`, `client/client_connect.go:109,124`, `share/tunnel/tunnel.go:70-101,183-185` | `TestServerVerboseLogsDebugLines`, `TestClientVerboseLogsDebugLines`, `TestServerQuietOmitsDebugLines`, `TestClientQuietOmitsDebugLines` (the first four strings); tunnel lines UNCOVERED | ✅ the tested lines |
 | B-145 | Tunnel lines (info): `tun: proxy#…: Listening`, `Closed`, `Accept error: …`, `Stream error: …`. | `share/tunnel/tunnel_in_proxy.go:61,71,114,144,176` | `TestSmokeLocalTCPForward` waits on server `Listening`/client `Connected` only. Proxy `Listening` UNCOVERED | ⚠️ client `Listening` in `client/src/connect.rs`; others unverified |
@@ -239,18 +239,18 @@ Counts exclude rows marked `n/a` (not observable). **Covered** means at least on
 | Area | Covered | UNCOVERED | Total |
 |---|---|---|---|
 | Command line, help, version, exit codes | 10 | 0 | 10 |
-| Server flags and environment | 11 | 1 | 12 |
+| Server flags and environment | 12 | 0 | 12 |
 | Client flags and environment | 14 | 0 | 14 |
 | Keys and fingerprints | 7 | 0 | 7 |
 | Authentication and authorisation | 8 | 1 | 9 |
 | TLS | 7 | 2 | 9 |
 | Remote syntax (`<remote>` strings) | 4 | 5 | 9 |
 | Tunnelling behaviour | 7 | 4 | 11 |
-| HTTP surface of the server | 1 | 6 | 7 |
+| HTTP surface of the server | 7 | 0 | 7 |
 | Process lifecycle, signals, retries | 5 | 4 | 9 |
 | Logging | 7 | 0 | 7 |
 | Environment variables (complete list) | 5 | 11 | 16 |
-| **Total** | **86** | **34** | **120** |
+| **Total** | **93** | **27** | **120** |
 
 ### UNCOVERED, by area (input to crs-59x.14)
 
@@ -259,7 +259,6 @@ Counts exclude rows marked `n/a` (not observable). **Covered** means at least on
 
 **Server flags and environment**
 
-* B-025: `--backend` (alias `--proxy`): reverse-proxy ordinary HTTP requests to another …
 * B-028 (partial): `--keepalive` (default `25s`, `0s` disables, needs a unit). Sets the ping interval …
 
 **Client flags and environment**
@@ -305,12 +304,6 @@ Counts exclude rows marked `n/a` (not observable). **Covered** means at least on
 
 **HTTP surface of the server**
 
-* B-121: WebSocket upgrade with another subprotocol logs …
-* B-122: With `--backend`, every non-chisel request is reverse-proxied.
-* B-123: Otherwise `GET /health` → `200 OK\n`.
-* B-124: `GET /version` → `200` with the bare build version, no newline.
-* B-125: Everything else → `404` body `Not found`.
-* B-126: WebSocket origin is not checked.
 
 **Process lifecycle, signals, retries**
 
