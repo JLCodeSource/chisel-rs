@@ -118,6 +118,18 @@ fn unimplemented_modes_fail_clearly() {
 }
 
 #[test]
+fn only_one_stdio_remote_is_allowed() {
+    let o = chisel(&[
+        "client",
+        "http://localhost:8080",
+        "stdio:localhost:22",
+        "stdio:localhost:23",
+    ]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(err(&o).contains("Only one stdio is allowed"), "{}", err(&o));
+}
+
+#[test]
 fn unknown_flag_and_missing_args_are_usage_errors() {
     assert_eq!(chisel(&["server", "--bogus"]).status.code(), Some(2));
     assert_eq!(chisel(&["client"]).status.code(), Some(2));
