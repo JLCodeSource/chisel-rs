@@ -21,7 +21,8 @@ If unset, the Go chisel is built from the repo root once per test run.
 `AssertRoundTrip`, `AssertTunnel`, `ServerBin`/`ClientBin`, `ParseTags`,
 `StartServerEnv`/`StartClientEnv` (extra env), `SpawnServer`/`SpawnClient` (no
 wait, for processes expected to fail), `Proc.WaitExit`, `Server.Fingerprint`,
-`KeyGen`, `LegacyFingerprint`, `DialSSH` + `SendConfig` (raw websocket+SSH peer).
+`KeyGen`, `LegacyFingerprint`, `DialSSH` + `SendConfig`/`TrySendConfig` (raw websocket+SSH peer),
+`SocksConnect`/`SocksDialContext` (minimal SOCKS5 client), `WriteAuthFile`.
 
 ## Tags
 

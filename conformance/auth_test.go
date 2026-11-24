@@ -2,7 +2,7 @@ package conformance_test
 
 import (
 	"fmt"
-	"os"
+
 	"path/filepath"
 	"strings"
 	"testing"
@@ -81,10 +81,7 @@ func TestAuthFromEnvironment(t *testing.T) {
 // conformance:tags mvp
 func TestAuthFile(t *testing.T) {
 	echo := harness.StartEcho(t)
-	af := filepath.Join(t.TempDir(), "users.json")
-	if err := os.WriteFile(af, []byte(`{"alice:s3cret": [""]}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	af := harness.WriteAuthFile(t, "alice", "s3cret", "")
 	srv := harness.StartServer(t, "--authfile", af)
 	bad := harness.SpawnClient(t, srv.Via("--auth", "alice:nope"), fmt.Sprintf("%d:%s", harness.FreePort(t), echo))
 	assertAuthRejected(t, srv, bad, "alice")

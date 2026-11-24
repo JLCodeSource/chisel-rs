@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -28,16 +26,7 @@ import (
 // socksUsers writes an authfile granting user:pass the given address regexes.
 func socksUsers(t *testing.T, addrs ...string) string {
 	t.Helper()
-	quoted := make([]string, len(addrs))
-	for i, a := range addrs {
-		quoted[i] = fmt.Sprintf("%q", a)
-	}
-	f := filepath.Join(t.TempDir(), "users.json")
-	body := fmt.Sprintf(`{"user:pass": [%s]}`, strings.Join(quoted, ","))
-	if err := os.WriteFile(f, []byte(body), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return f
+	return harness.WriteAuthFile(t, "user", "pass", addrs...)
 }
 
 // assertSocksPost POSTs "foo" to the append server through the SOCKS5 proxy
