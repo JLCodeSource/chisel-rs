@@ -17,6 +17,7 @@ type Cmd struct {
 	Bin  string
 	Args []string
 	Env  []string // extra KEY=VALUE entries appended to the current environment
+	Dir  string   // working directory; empty means the test's own
 }
 
 // Proc is a running child process with captured output.
@@ -66,6 +67,9 @@ func Spawn(t testing.TB, c Cmd) *Proc {
 	})
 	return p
 }
+
+// Pid returns the operating-system process id.
+func (p *Proc) Pid() int { return p.cmd.Process.Pid }
 
 // Logs returns the combined stdout/stderr captured so far.
 func (p *Proc) Logs() string { return p.buf.String() }
