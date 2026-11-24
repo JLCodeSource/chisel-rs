@@ -24,16 +24,7 @@ pub fn go_io_error(op: &str, path: &str, err: &io::Error) -> String {
 /// Go's `tls.LoadX509KeyPair(cert, key)` plus `addCA`, as a rustls server config
 /// (`server/server_listen.go:89-106`). With `ca`, clients must present a certificate it signed.
 pub fn server_config(key: &str, cert: &str, ca: Option<&str>) -> Result<Arc<ServerConfig>, String> {
-    let certs = std::fs::read(cert).map_err(|e| go_io_error("open", cert, &e))?;
-    let key_pem = std::fs::read(key).map_err(|e| go_io_error("open", key, &e))?;
-    let chain = CertificateDer::pem_slice_iter(&certs)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    if chain.is_empty() {
-        return Err("tls: failed to find any PEM data in certificate input".into());
-    }
-    let key = PrivateKeyDer::from_pem_slice(&key_pem)
-        .map_err(|_| "tls: failed to find any PEM data in key input".to_string())?;
+    let (chain, key) = load_key_pair(cert, key)?;
     let builder = ServerConfig::builder();
     let builder = match ca {
         Some(ca) => {
@@ -49,6 +40,33 @@ pub fn server_config(key: &str, cert: &str, ca: Option<&str>) -> Result<Arc<Serv
         .with_single_cert(chain, key)
         .map_err(|e| format!("tls: {e}"))?;
     Ok(Arc::new(config))
+}
+
+/// Go's `tls.LoadX509KeyPair(cert, key)`: a PEM certificate chain and its private key.
+pub fn load_key_pair(
+    cert: &str,
+    key: &str,
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), String> {
+    let cert_pem = std::fs::read(cert).map_err(|e| go_io_error("open", cert, &e))?;
+    let key_pem = std::fs::read(key).map_err(|e| go_io_error("open", key, &e))?;
+    let chain = CertificateDer::pem_slice_iter(&cert_pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    if chain.is_empty() {
+        return Err("tls: failed to find any PEM data in certificate input".into());
+    }
+    let key = PrivateKeyDer::from_pem_slice(&key_pem)
+        .map_err(|_| "tls: failed to find any PEM data in key input".to_string())?;
+    Ok((chain, key))
+}
+
+/// Adds every parsable certificate in `pem` to `pool`, like Go's `AppendCertsFromPEM`;
+/// returns how many were added.
+pub fn add_pem_certs(pool: &mut RootCertStore, pem: &[u8]) -> usize {
+    CertificateDer::pem_slice_iter(pem)
+        .filter_map(Result::ok)
+        .filter(|cert| pool.add(cert.clone()).is_ok())
+        .count()
 }
 
 /// Go's `addCA`: one PEM bundle file, or every file in a directory.
@@ -68,11 +86,7 @@ fn load_ca_pool(ca: &str) -> Result<RootCertStore, String> {
     for file in files {
         let path = file.to_string_lossy();
         let pem = std::fs::read(&file).map_err(|e| go_io_error("open", &path, &e))?;
-        let added = CertificateDer::pem_slice_iter(&pem)
-            .filter_map(Result::ok)
-            .filter(|cert| pool.add(cert.clone()).is_ok())
-            .count();
-        if added == 0 {
+        if add_pem_certs(&mut pool, &pem) == 0 {
             return Err(format!("Fail to load certificates from : {path}"));
         }
     }
@@ -90,6 +104,30 @@ mod tests {
             go_io_error("open", "/definitely/not/here", &missing),
             "open /definitely/not/here: no such file or directory"
         );
+    }
+
+    #[test]
+    fn key_pair_errors_name_the_missing_file() {
+        let err = load_key_pair("/no/cert.pem", "/no/key.pem").unwrap_err();
+        assert_eq!(err, "open /no/cert.pem: no such file or directory");
+    }
+
+    #[test]
+    fn key_pair_without_pem_data_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("chisel-tls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let junk = dir.join("junk.pem");
+        std::fs::write(&junk, "not a pem").unwrap();
+        let junk = junk.to_str().unwrap();
+        let err = load_key_pair(junk, junk).unwrap_err();
+        assert_eq!(err, "tls: failed to find any PEM data in certificate input");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pem_without_certificates_adds_nothing() {
+        let mut pool = RootCertStore::empty();
+        assert_eq!(add_pem_certs(&mut pool, b"not a pem"), 0);
     }
 
     #[test]

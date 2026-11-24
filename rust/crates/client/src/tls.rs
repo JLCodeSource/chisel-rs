@@ -2,10 +2,9 @@
 
 use std::sync::Arc;
 
-use chisel_core::tls::go_io_error;
+use chisel_core::tls::add_pem_certs;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
-use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 
@@ -57,20 +56,9 @@ fn client_identity(
         (None, None) => return Ok(None),
         _ => return Err("Please specify client BOTH cert and key".into()),
     };
-    let load = |e: String| format!("Error loading client cert and key pair: {e}");
-    let cert_pem = std::fs::read(cert).map_err(|e| load(go_io_error("open", cert, &e)))?;
-    let key_pem = std::fs::read(key).map_err(|e| load(go_io_error("open", key, &e)))?;
-    let chain = CertificateDer::pem_slice_iter(&cert_pem)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| load(e.to_string()))?;
-    if chain.is_empty() {
-        return Err(load(
-            "tls: failed to find any PEM data in certificate input".into(),
-        ));
-    }
-    let key = PrivateKeyDer::from_pem_slice(&key_pem)
-        .map_err(|_| load("tls: failed to find any PEM data in key input".into()))?;
-    Ok(Some((chain, key)))
+    chisel_core::tls::load_key_pair(cert, key)
+        .map(Some)
+        .map_err(|e| format!("Error loading client cert and key pair: {e}"))
 }
 
 /// `--tls-ca` if given, else the operating system's roots (Go's default).
@@ -79,11 +67,7 @@ fn roots(ca: Option<&str>) -> Result<RootCertStore, String> {
     match ca.filter(|c| !c.is_empty()) {
         Some(path) => {
             let pem = std::fs::read(path).map_err(|_| format!("Failed to load file: {path}"))?;
-            let added = CertificateDer::pem_slice_iter(&pem)
-                .filter_map(Result::ok)
-                .filter(|cert| roots.add(cert.clone()).is_ok())
-                .count();
-            if added == 0 {
+            if add_pem_certs(&mut roots, &pem) == 0 {
                 return Err(format!("Failed to decode PEM: {path}"));
             }
             info!("TLS verification using CA {path}");

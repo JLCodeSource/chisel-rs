@@ -104,4 +104,12 @@ mod tests {
     fn empty_host_is_an_error() {
         assert!(parse_server_url("http://").is_err());
     }
+
+    #[test]
+    fn host_drops_the_port_and_ipv6_brackets() {
+        let host = |s: &str| parse_server_url(s).unwrap().host().to_string();
+        assert_eq!(host("https://example.com"), "example.com");
+        assert_eq!(host("https://localhost:8443/x"), "localhost");
+        assert_eq!(host("https://[::1]:8443"), "::1");
+    }
 }
