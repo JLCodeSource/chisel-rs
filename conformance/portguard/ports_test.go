@@ -1,4 +1,4 @@
-package conformance_test
+package portguard_test
 
 import (
 	"go/ast"
@@ -28,15 +28,12 @@ var fixedPortAllow = map[string]string{
 	"server_flags_test.go:99999":                         "out-of-range port, rejected before listen",
 }
 
-func TestNoFixedPortsInTests(t *testing.T) {
-	files, err := filepath.Glob("*_test.go")
+func TestNoFixedPortsInConformanceTests(t *testing.T) {
+	files, err := filepath.Glob("../*_test.go")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, f := range files {
-		if f == "no_fixed_ports_test.go" {
-			continue
-		}
 		fset := token.NewFileSet()
 		af, err := parser.ParseFile(fset, f, nil, 0)
 		if err != nil {
@@ -47,7 +44,7 @@ func TestNoFixedPortsInTests(t *testing.T) {
 			if err != nil {
 				return
 			}
-			if _, ok := fixedPortAllow[f+":"+s]; ok {
+			if _, ok := fixedPortAllow[filepath.Base(f)+":"+s]; ok {
 				return
 			}
 			t.Errorf("%s: literal port %q (%s): use harness.FreePort", fset.Position(lit.Pos()), s, why)
