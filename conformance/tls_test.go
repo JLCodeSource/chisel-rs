@@ -202,7 +202,7 @@ func TestTLSServerMissingCAIsFatal(t *testing.T) {
 // cases where it must exit before connecting.
 func spawnBadClient(t *testing.T, srv *harness.Server) *harness.Proc {
 	t.Helper()
-	return harness.SpawnClient(t, srv, "9999:127.0.0.1:9")
+	return harness.SpawnClient(t, srv, fmt.Sprintf("%d:127.0.0.1:9", harness.FreePort(t)))
 }
 
 // assertFatal fails unless p exits non-zero with substr in its logs.

@@ -179,15 +179,16 @@ func TestSocksChannelAllowed(t *testing.T) {
 // time.
 // conformance:tags viable
 func TestSocksRemoteConfigACL(t *testing.T) {
+	remote := fmt.Sprintf("%d:socks", harness.FreePort(t))
 	denied := harness.StartServer(t, "--socks5", "--authfile", socksUsers(t, `^127\.0\.0\.1:80$`))
 	sc := harness.DialSSH(t, denied.Port, "user", "pass")
 	defer sc.Close()
-	if ok, reply := sc.TrySendConfig(t, "5000:socks"); ok {
+	if ok, reply := sc.TrySendConfig(t, remote); ok {
 		t.Fatalf("socks remote accepted at config time without a socks ACL entry: %s", reply)
 	}
 
 	allowed := harness.StartServer(t, "--socks5", "--authfile", socksUsers(t, `^socks$`))
 	sc2 := harness.DialSSH(t, allowed.Port, "user", "pass")
 	defer sc2.Close()
-	sc2.SendConfig(t, "5000:socks")
+	sc2.SendConfig(t, remote)
 }

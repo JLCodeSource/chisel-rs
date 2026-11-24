@@ -35,11 +35,13 @@ func TestClientPidFile(t *testing.T) {
 // B-041
 // conformance:tags parity
 func TestClientConnectingLogNormalisesServerURL(t *testing.T) {
+	port := harness.FreePort(t)
+	hostPort := fmt.Sprintf("127.0.0.1:%d", port)
 	cases := map[string]string{
-		"127.0.0.1:8123":        "client: Connecting to ws://127.0.0.1:8123",
-		"http://127.0.0.1:8123": "client: Connecting to ws://127.0.0.1:8123",
-		"http://127.0.0.1":      "client: Connecting to ws://127.0.0.1:80",
-		"https://127.0.0.1":     "client: Connecting to wss://127.0.0.1:443",
+		hostPort:             "client: Connecting to ws://" + hostPort,
+		"http://" + hostPort: "client: Connecting to ws://" + hostPort,
+		"http://127.0.0.1":   "client: Connecting to ws://127.0.0.1:80",
+		"https://127.0.0.1":  "client: Connecting to wss://127.0.0.1:443",
 	}
 	for in, want := range cases {
 		t.Run(in, func(t *testing.T) {
