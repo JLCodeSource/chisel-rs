@@ -1,6 +1,8 @@
 package covreport
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -98,5 +100,46 @@ func TestReportListsPackagesAndUncoveredUserFacingFuncs(t *testing.T) {
 		if strings.Contains(r, bad) {
 			t.Errorf("report should not list %q", bad)
 		}
+	}
+}
+
+func TestGenerateWritesReportFiles(t *testing.T) {
+	out := t.TempDir()
+	var calls [][]string
+	run := func(args ...string) (string, error) {
+		calls = append(calls, args)
+		switch args[0] {
+		case "percent":
+			return percentSample + "\tgithub.com/jpillora/chisel/server\t\tcoverage: 71.6% of statements\n" +
+				"\tgithub.com/jpillora/chisel/share/settings\t\tcoverage: 69.1% of statements\n", nil
+		case "func":
+			return funcSample, nil
+		}
+		return "", nil
+	}
+	if err := Generate("/cov", out, run); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"report.md", "percent.txt", "func.txt"} {
+		b, err := os.ReadFile(filepath.Join(out, name))
+		if err != nil || len(b) == 0 {
+			t.Errorf("%s missing or empty: %v", name, err)
+		}
+	}
+	if len(calls) < 3 || calls[0][1] != "-i=/cov" {
+		t.Fatalf("covdata not pointed at the cover dir: %v", calls)
+	}
+}
+
+func TestGenerateFailsWhenUserFacingPackagesMissing(t *testing.T) {
+	run := func(args ...string) (string, error) {
+		if args[0] == "percent" {
+			return percentSample, nil // no server, no share/settings
+		}
+		return funcSample, nil
+	}
+	err := Generate("/cov", t.TempDir(), run)
+	if err == nil || !strings.Contains(err.Error(), "share/settings") {
+		t.Fatalf("want missing-package error, got %v", err)
 	}
 }
