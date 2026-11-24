@@ -1,11 +1,15 @@
 package matrix_test
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/jpillora/chisel/conformance/matrix"
 )
@@ -171,4 +175,99 @@ func TestRunDoesNotLeakAmbientBinEnv(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestSelectCombos(t *testing.T) {
+	all, err := matrix.SelectCombos("")
+	if err != nil || !slices.Equal(names(all), names(matrix.Combos())) {
+		t.Fatalf("empty spec = %v, %v; want all combos", names(all), err)
+	}
+	got, err := matrix.SelectCombos("rust-go, go-go")
+	if err != nil || !slices.Equal(names(got), []string{"go-go", "rust-go"}) {
+		t.Fatalf("got %v, %v; want stable order [go-go rust-go]", names(got), err)
+	}
+	if _, err := matrix.SelectCombos("rust-go,bogus"); err == nil || !strings.Contains(err.Error(), "bogus") {
+		t.Fatalf("unknown combo error = %v, want it to name bogus", err)
+	}
+}
+
+func TestRunOnlyRunsSelectedCombos(t *testing.T) {
+	dir := t.TempDir()
+	fr := &fakeRunner{}
+	sel, _ := matrix.SelectCombos("rust-go")
+	res, err := matrix.Run(matrix.Config{Bins: matrix.Bins{Go: "g"}, OutDir: dir, Runner: fr.run, Combos: sel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res) != 1 || res[0].Combo.Name() != "rust-go" || len(fr.envs) != 1 {
+		t.Fatalf("results=%v runs=%d, want only rust-go", res, len(fr.envs))
+	}
+	if _, err := os.Stat(filepath.Join(dir, "go-go.json")); err == nil {
+		t.Error("go-go.json written although not selected")
+	}
+}
+
+func TestTestArgs(t *testing.T) {
+	base := []string{"test", "-json", "-count=1"}
+	if got := matrix.TestArgs(""); !slices.Equal(got, append(base, ".")) {
+		t.Errorf("TestArgs(\"\") = %v", got)
+	}
+	if got := matrix.TestArgs("TestTLS"); !slices.Equal(got, append(base, "-run", "TestTLS", ".")) {
+		t.Errorf("TestArgs(TestTLS) = %v", got)
+	}
+}
+
+// All combos must be in flight at once, results stay in combo order, and each
+// combo gets its own port range so FreePort cannot hand two combos one port.
+func TestRunExecutesCombosConcurrentlyWithDisjointPortRanges(t *testing.T) {
+	dir := t.TempDir()
+	var mu sync.Mutex
+	var ranges []string
+	arrived := make(chan struct{}, 4)
+	release := make(chan struct{})
+	runner := func(env []string) ([]byte, error) {
+		mu.Lock()
+		ranges = append(ranges, envOf(env, matrix.PortRangeEnv))
+		mu.Unlock()
+		arrived <- struct{}{}
+		select {
+		case <-release:
+		case <-time.After(5 * time.Second):
+			return nil, errors.New("combos did not run concurrently")
+		}
+		return []byte(`{"Action":"pass"}` + "\n"), nil
+	}
+	go func() {
+		for i := 0; i < 4; i++ {
+			<-arrived
+		}
+		close(release)
+	}()
+	res, err := matrix.Run(matrix.Config{Bins: matrix.Bins{Go: "g"}, OutDir: dir, Runner: runner})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(names2(res), []string{"go-go", "rust-go", "go-rust", "rust-rust"}) {
+		t.Errorf("result order = %v", names2(res))
+	}
+	var prevHi int
+	slices.Sort(ranges)
+	for _, r := range ranges {
+		var lo, hi int
+		if _, err := fmt.Sscanf(r, "%d-%d", &lo, &hi); err != nil || lo <= prevHi && prevHi != 0 || hi-lo < 1000 {
+			t.Fatalf("bad or overlapping range %q (prev hi %d) in %v", r, prevHi, ranges)
+		}
+		prevHi = hi
+	}
+	if len(ranges) != 4 {
+		t.Fatalf("ranges = %v", ranges)
+	}
+}
+
+func names2(rs []matrix.Result) []string {
+	var out []string
+	for _, r := range rs {
+		out = append(out, r.Combo.Name())
+	}
+	return out
 }

@@ -129,3 +129,19 @@ func TestB(t *testing.T) {}
 }
 
 func itoa(i int) string { return strconv.Itoa(i) }
+
+// conformance:tags mvp
+func TestFreePortHonoursPortRangeAndNeverRepeats(t *testing.T) {
+	t.Setenv("CHISEL_PORT_RANGE", "41000-41999")
+	seen := map[int]bool{}
+	for i := 0; i < 50; i++ {
+		p := harness.FreePort(t)
+		if p < 41000 || p > 41999 {
+			t.Fatalf("port %d outside CHISEL_PORT_RANGE", p)
+		}
+		if seen[p] {
+			t.Fatalf("port %d handed out twice", p)
+		}
+		seen[p] = true
+	}
+}
