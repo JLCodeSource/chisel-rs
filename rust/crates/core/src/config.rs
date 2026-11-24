@@ -16,3 +16,15 @@ impl Config {
         serde_json::from_slice(bytes).map_err(|_| "Invalid JSON config".to_string())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Go marshals a nil remote slice as `null` and decodes it back to an empty one.
+    #[test]
+    fn null_remotes_decode_as_empty() {
+        let cfg = Config::decode(br#"{"Version":"0","Remotes":null}"#).unwrap();
+        assert!(cfg.remotes.is_empty());
+    }
+}

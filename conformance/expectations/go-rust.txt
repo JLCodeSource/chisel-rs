@@ -63,3 +63,8 @@ TestTLSMissingClientCA
 TestSocksDisabledWithoutFlag
 TestSocksRemoteConfigACL
 TestSocksReverse
+TestSocksEndToEnd
+TestSocksForwardNoAuth
+TestSocksConnectRefusedReportsFailure
+TestSocksChannelDenied
+TestSocksChannelAllowed
