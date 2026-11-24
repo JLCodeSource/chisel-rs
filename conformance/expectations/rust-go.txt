@@ -66,3 +66,9 @@ TestSocksForwardNoAuth
 TestSocksConnectRefusedReportsFailure
 TestSocksReverse
 TestSocksDisabledWithoutFlag
+TestCommandHelp
+TestParseErrorsFail
+TestShortFlags
+TestSingleDashLongFlags
+TestVersionFlagOnlyAtRoot
+TestVersionFlagPrintsBareVersion

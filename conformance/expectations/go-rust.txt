@@ -68,3 +68,8 @@ TestSocksForwardNoAuth
 TestSocksConnectRefusedReportsFailure
 TestSocksChannelDenied
 TestSocksChannelAllowed
+TestCommandHelp
+TestParseErrorsFail
+TestShortFlags
+TestVersionFlagOnlyAtRoot
+TestVersionFlagPrintsBareVersion
