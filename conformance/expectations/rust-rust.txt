@@ -57,3 +57,4 @@ TestTLSClientCertWithoutKeyIsFatal
 TestReverse
 TestMultipleRemotesMixedDirections
 TestReverseListenerReleasedOnDisconnect
+TestStdioRemote
