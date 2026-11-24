@@ -36,28 +36,34 @@ Every bead lands through its own branch and pull request. **Nobody pushes straig
   1. Review the diff as a senior reviewer would: correctness, Go parity, the red → green → refactor history, test quality, any weakened or deleted assertions, naming and structure.
   2. Assess fit with the rest of the codebase. Decide whether integrating it calls for a wider refactoring. A small one is done on the branch, or as a follow-up commit before merge; a larger one becomes a bead.
   3. Check out the branch, rebase it on the latest `main`, and run the **full** checks: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` in `rust/`; `go test ./...` in `conformance/` (and at the root if Go was touched); `make ratchet` twice; the `scripts/` unittests; `scripts/commit-lint`.
-  4. If it's not ready, comment on the PR with specific feedback and send the worker back. If it is, merge it with a fast-forward or rebase merge so the red/green/refactor commits stay visible, then delete the branch.
+  4. If it's not ready, comment on the PR with specific feedback and send the worker back (a note on its bead, and a message in its session). If it is, merge it with a fast-forward or rebase merge so the red/green/refactor commits stay visible, then delete the branch.
   5. Close the bead only once its PR has merged, then `bd sync`.
 - **Close merged branches on the remote.** A merged branch is deleted straight away (`git push origin --delete <branch>`, or the PR merge's delete-branch option). Never delete a branch whose commits aren't on `main`. The orchestrator checks for leftover merged branches on every tick.
 
+## Where sessions run
+All sessions (orchestrator and workers) run as **local Claude Code sessions on the maintainer's laptop**, each started with Remote Control so it can be followed and steered from the Claude app. Cloud sessions can pull beads but are refused when pushing them (HTTP 403 on `refs/dolt/data`, bead crs-312), so they are not used for bead work.
+- The main clone is `~/code/chisel-rs`. It belongs to the orchestrator.
+- Each worker gets its own git worktree at `~/code/chisel-rs-wt/<bead-id>` on branch `bead/<bead-id>`. Workers never touch the main clone or another worker's worktree.
+- At most two workers run at once: the builds and `make ratchet` run on the laptop too.
+
 ## Beads (issue tracking)
-Beads (`bd`) is the source of truth for work. **The beads data lives outside the repo's working tree:** in the beads Dolt database, synced through the Dolt remote (`bd dolt remote list`). It isn't stored as files in the source tree, and commits don't carry bead changes.
-- Setup in a fresh clone: `npm i -g @beads/bd && bd bootstrap && git config beads.role maintainer`. `bd bootstrap` pulls the database from the Dolt remote.
-- `bd show <id>` shows a bead, with its acceptance criteria and dependencies. `bd ready` lists the beads that are ready to work on.
-- Workers update their own bead as they go: notes, and status when blocked. They file discovered work with `bd create ... --deps discovered-from:<your-id>`. Don't widen your own scope.
+Beads (`bd`) is the source of truth for work. **The beads data lives outside every work repo:** in the portfolio beads database at `~/beads/.beads`, synced through its Dolt remote (`refs/dolt/data` on `JLCodeSource/beads`). Nothing beads-related is stored in this repo, and commits never carry bead changes (`.beads/` is in the global gitignore).
+- `bd` on the laptop is a Docker wrapper (`~/.local/bin/bd`) that always uses `~/beads/.beads`, whatever the current directory. There is no per-repo setup: no `npm install`, no `bd init`, no `bd bootstrap`.
+- The database is shared by the whole portfolio. **This project's beads carry the label `project:chisel-rs`.** Always filter by it (`bd ready --label project:chisel-rs`, `bd list --label project:chisel-rs`), and always add it to beads you create (`bd create ... -l project:chisel-rs`). Older beads have ids `crs-*`; new ones get the portfolio prefix.
+- `bd show <id>` shows a bead, with its acceptance criteria and dependencies.
+- Workers update their own bead as they go: notes, and status when blocked. They file discovered work with `bd create ... -l project:chisel-rs --deps discovered-from:<your-id>`. Don't widen your own scope.
 - **Every session syncs its beads with `bd sync` as its last action before reporting ready for archival.** `bd sync` pulls, merges (it resolves concurrent edits itself and halts on real conflicts, which must then be resolved, never overwritten), and pushes. A session is not ready for archival until `bd sync` has succeeded.
 - Status flow:
   - The orchestrator sets `in_progress` when it dispatches a bead.
-  - The worker adds a note that its PR is open, with the PR number.
+  - The worker adds a note that its PR is open, with the PR number, and a final note `READY FOR ARCHIVAL` (or what's outstanding).
   - The orchestrator closes the bead once the PR has merged.
-- **Stop-gap until the Dolt remote works.** On 2026-11-24 the first `bd dolt push` to the GitHub Dolt remote (`refs/dolt/data`) was refused with HTTP 403 from cloud sessions (bead crs-312). Until that's fixed, `.beads/issues.jsonl` and `scripts/beads-sync` stand in for the remote, and the orchestrator alone commits them. Once `bd sync` works, the JSONL file and the inbox mechanism are removed from the repo, and this paragraph is deleted.
 
 ## Session wrap-up (every session, workers and orchestrator)
 Before a session reports that its work is finished:
 1. Close off everything necessary. Workers: all work is committed on `bead/<id>`, rebased on `origin/main`, pushed, with the PR open and the full checks green. Leave no loose ends.
 2. Raise follow-on beads for anything that would improve the system or the platform, including wider refactorings that warrant a bigger change.
 3. **Push the beads with `bd sync`. This is the last action before reporting.**
-4. Report up the chain: worker → orchestrator (and in the PR body), orchestrator → user. Cover everything done, what was verified and how, the PR link, the follow-ons raised, and an explicit `READY FOR ARCHIVAL`.
-5. **No session is archived without the user's approval.** Workers don't archive themselves; the orchestrator asks the user before archiving any worker.
+4. Report up the chain: worker → orchestrator (in the PR body and as a note on the bead, since local sessions can't message each other), orchestrator → user. Cover everything done, what was verified and how, the PR link, the follow-ons raised, and an explicit `READY FOR ARCHIVAL`.
+5. **No session is archived without the user's approval.** Workers don't end themselves; the orchestrator asks the user before ending any worker session and removing its worktree.
 
 See `docs/orchestration.md` for how sessions are dispatched.
