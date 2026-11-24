@@ -46,18 +46,18 @@ Legend for the harness: `srv.Via(args…)` starts a client with extra flags; `St
 
 | ID | Behaviour | Go source | Conformance | Rust today |
 |---|---|---|---|---|
-| B-020 | `--host` (long only) defaults to `$HOST`, then `0.0.0.0`. Empty value counts as unset. | `main.go:158,186-191` | UNCOVERED (tests always pass `--host`/`--port` via the harness) | ✅ `server/src/lib.rs:74-84` |
-| B-021 | `--port`/`-p` defaults to `$PORT`, then `8080`. | `main.go:159,192-197` | UNCOVERED (harness passes `--port` explicitly; `TestSmokeLocalTCPForward` too) | ✅ `server/src/lib.rs:74-84` |
-| B-022 | Listen address is `host + ":" + port`; a bad port (e.g. `99999`) fails after logging the fingerprint, with `listen tcp: address 99999: invalid port`, exit 1. | `server/server_listen.go:46-49` | UNCOVERED | ⚠️ fails with `invalid port value`; wording differs |
-| B-023 | `--keygen <path>`: write a new `ck-` chisel key to `path` with mode 0600, exit 0, **without starting the server**. `-` writes to stdout (no newline). Runs before every env fallback, so `$CHISEL_KEY` never seeds it. With `--key S` the output is deterministic for seed `S`. | `main.go:160,177-179`, `share/ccrypto/keys.go:18-29` | UNCOVERED by conformance (harness `KeyGen` helper uses it: `TestFingerprintMatchingKeyFile`, `TestFingerprintLegacyMD5Matching`) | ✅ `cli.rs::keygen_to_stdout_prints_seeded_ck_key_without_newline`, `keygen_ignores_chisel_key_env_like_go`, `keygen_to_file_writes_key_with_mode_0600` |
-| B-024 | `--key` is deprecated; when set (flag or `$CHISEL_KEY`), the server logs two lines: ``Option `--key` is deprecated…`` and ``Please use `chisel server --keygen /file/path`…``. Not prefixed with `server:`. | `main.go:181-184` | UNCOVERED | ❌ no deprecation lines |
+| B-020 | `--host` (long only) defaults to `$HOST`, then `0.0.0.0`. Empty value counts as unset. | `main.go:158,186-191` | `TestServerHostFromEnvironment`, `TestServerHostFlagBeatsEnvironment`, `TestServerEmptyHostEnvironmentIsUnset` | ✅ `server/src/lib.rs:74-84` |
+| B-021 | `--port`/`-p` defaults to `$PORT`, then `8080`. | `main.go:159,192-197` | `TestServerPortFromEnvironment`, `TestServerPortFlagBeatsEnvironment` (default 8080 not run: fixed port) | ✅ `server/src/lib.rs:74-84` |
+| B-022 | Listen address is `host + ":" + port`; a bad port (e.g. `99999`) fails after logging the fingerprint, with `listen tcp: address 99999: invalid port`, exit 1. | `server/server_listen.go:46-49` | `TestServerInvalidPortIsFatal`, `TestServerInvalidPortExitsOneAfterFingerprint` | ⚠️ fails with `invalid port value`; wording differs |
+| B-023 | `--keygen <path>`: write a new `ck-` chisel key to `path` with mode 0600, exit 0, **without starting the server**. `-` writes to stdout (no newline). Runs before every env fallback, so `$CHISEL_KEY` never seeds it. With `--key S` the output is deterministic for seed `S`. | `main.go:160,177-179`, `share/ccrypto/keys.go:18-29` | `TestKeygenWritesKeyFileMode0600`, `TestKeygenStdoutSeededIsDeterministic`, `TestKeygenIgnoresChiselKeyEnvironment` | ✅ `cli.rs::keygen_to_stdout_prints_seeded_ck_key_without_newline`, `keygen_ignores_chisel_key_env_like_go`, `keygen_to_file_writes_key_with_mode_0600` |
+| B-024 | `--key` is deprecated; when the **flag** is set (not `$CHISEL_KEY`: the check at `main.go:181` runs before the env fallback), the server logs two lines: ``Option `--key` is deprecated…`` and ``Please use `chisel server --keygen /file/path`…``. Not prefixed with `server:`. | `main.go:181-184` | `TestServerKeyFlagLogsDeprecation`, `TestServerKeyEnvironmentDoesNotWarn` | ❌ no deprecation lines |
 | B-025 | `--backend` (alias `--proxy`): reverse-proxy ordinary HTTP requests to another server. Value must parse as a URL with a host or startup fails: `server: Missing protocol (<url>)`. Logs `server: Reverse proxy enabled` at start. Request `Host`/scheme are rewritten to the backend, path kept. | `server/server.go:30,121-138,167-169`, `main.go:162,225` | UNCOVERED | ❌ flags parsed (`server/src/lib.rs:34,58`), never used |
 | B-026 | `--socks5` enables the server's internal SOCKS5 exit; without it a `socks` remote's channel is refused. | `server/server.go:31`, `server/server_handler.go:162` | `TestSocksDisabledWithoutFlag`, `TestSocksEndToEnd`, `TestSocksForwardNoAuth` | ✅ per expectations |
-| B-027 | `--reverse` allows `R:` remotes. Logs `server: Reverse tunnelling enabled` at startup. Without it a reverse request is rejected with `Reverse port forwarding not enabled on server`. | `server/server.go:32,139-142`, `server/server_handler.go:136-140` | `TestReverse`, `TestMultipleRemotesMixedDirections`, `TestReverseListenerReleasedOnDisconnect`, `TestSocksReverse` (enabled path only; the rejection and the startup log line are UNCOVERED) | ✅ enabled path per expectations; ❌ startup log line absent (`server/src/lib.rs:118-127`) |
-| B-028 | `--keepalive` (default `25s`, `0s` disables, needs a unit). Sets the ping interval for server sessions. | `main.go:169`, `server/server.go:33`, `server/server_handler.go:164`, `share/tunnel/tunnel.go:187-234` | UNCOVERED | ⚠️ flag parsed, value never used; server answers pings with `pong` (`server/src/session.rs:210`) but the Rust client sends none |
-| B-029 | `--pid` writes the process id (decimal, no newline) to `chisel.pid` in the working directory, mode 0644, before serving. Same flag on the client. | `main.go:135-138,163,212-216,318,356-360` | UNCOVERED | ❌ flag parsed (`server/src/lib.rs:61`, `client/src/lib.rs:73`), file never written |
+| B-027 | `--reverse` allows `R:` remotes. Logs `server: Reverse tunnelling enabled` at startup. Without it a reverse request is rejected with `Reverse port forwarding not enabled on server`. | `server/server.go:32,139-142`, `server/server_handler.go:136-140` | `TestReverse`, `TestMultipleRemotesMixedDirections`, `TestReverseListenerReleasedOnDisconnect`, `TestSocksReverse`, `TestReverseRejectedWithoutFlag`, `TestServerReverseLogsEnabled` | ✅ enabled path per expectations; ❌ startup log line absent (`server/src/lib.rs:118-127`) |
+| B-028 | `--keepalive` (default `25s`, `0s` disables, needs a unit). Sets the ping interval for server sessions. | `main.go:169`, `server/server.go:33`, `server/server_handler.go:164`, `share/tunnel/tunnel.go:187-234` | `TestServerKeepaliveNeedsUnit` (flag units only; ping cadence is UNCOVERED: no black-box signal) | ⚠️ flag parsed, value never used; server answers pings with `pong` (`server/src/session.rs:210`) but the Rust client sends none |
+| B-029 | `--pid` writes the process id (decimal, no newline) to `chisel.pid` in the working directory, mode 0644, before serving. Same flag on the client. | `main.go:135-138,163,212-216,318,356-360` | `TestServerPidFile` (server; client side in the client round) | ❌ flag parsed (`server/src/lib.rs:61`, `client/src/lib.rs:73`), file never written |
 | B-030 | `--verbose`/`-v` sets debug logging (`Debug=true`); also wraps the HTTP handler in a request logger. Without it only info lines print. | `main.go:164,211`, `server/server.go:175-179` | `TestServerVerboseLogsDebugLines`, `TestServerQuietOmitsDebugLines` | ✅ per expectations (request logger ❌) |
-| B-031 | Environment fallbacks are applied **after** `--keygen`: `HOST`, `PORT`, `CHISEL_KEY_FILE` (when `--keyfile` empty), `CHISEL_KEY` (when `--key` empty), `AUTH`. Flags always beat env. | `main.go:186-206` | `TestChiselKeyEnvironmentVariable`, `TestChiselKeyEnvironmentVariableConsistency`, `TestChiselKeyFlagOverridesEnvironment`, `TestAuthFromEnvironment` (`AUTH` only). `HOST`, `PORT` and `CHISEL_KEY_FILE` UNCOVERED | ✅ `AUTH`, `CHISEL_KEY`; `HOST`/`PORT`/`CHISEL_KEY_FILE` ✅ in code (`server/src/lib.rs:12,15`, `core/src/keys.rs:288`) |
+| B-031 | Environment fallbacks are applied **after** `--keygen`: `HOST`, `PORT`, `CHISEL_KEY_FILE` (when `--keyfile` empty), `CHISEL_KEY` (when `--key` empty), `AUTH`. Flags always beat env. | `main.go:186-206` | `TestChiselKeyEnvironmentVariable`, `TestChiselKeyEnvironmentVariableConsistency`, `TestChiselKeyFlagOverridesEnvironment`, `TestAuthFromEnvironment`, `TestServerHostFromEnvironment`, `TestServerPortFromEnvironment`, `TestServerKeyFileFromEnvironment`, `TestKeygenIgnoresChiselKeyEnvironment` | ✅ `AUTH`, `CHISEL_KEY`; `HOST`/`PORT`/`CHISEL_KEY_FILE` ✅ in code (`server/src/lib.rs:12,15`, `core/src/keys.rs:288`) |
 
 ## 3. Client flags and environment
 
@@ -85,7 +85,7 @@ Legend for the harness: `srv.Via(args…)` starts a client with extra flags; `St
 | B-060 | No `--key`/`--keyfile`/env: a fresh random ECDSA P-256 key every run (different fingerprint each time). | `server/server.go:100-106`, `share/ccrypto/keys_helpers.go:45-48` | `TestNoKeyGeneratesRandomFingerprint` | ✅ per expectations |
 | B-061 | `--key S` / `$CHISEL_KEY=S`: deterministic key from seed `S`; same seed → same fingerprint, different seeds differ. | `share/ccrypto/keys_helpers.go:49`, `main.go:201-203` | `TestChiselKeyEnvironmentVariable`, `TestChiselKeyEnvironmentVariableConsistency`, `TestChiselKeyDifferentKeysDifferentFingerprints` | ✅ |
 | B-062 | `--key` beats `$CHISEL_KEY`. | `main.go:201-203` | `TestChiselKeyFlagOverridesEnvironment` | ✅ |
-| B-063 | `--keyfile P` / `$CHISEL_KEY_FILE`: PEM file; also accepts the inline `ck-…` string; when set `--key` is ignored. Unreadable: `server: Failed to read key file <p>: <err>`; bad `ck-`: `server: Invalid chisel key: <err>`; bad PEM: `server: Failed to parse key: <err>`. | `server/server.go:81-111`, `main.go:198-200` | `TestFingerprintMatchingKeyFile` (file and `ck-` from `--keygen`). `CHISEL_KEY_FILE` env, inline `ck-` string, and the three error strings UNCOVERED | ✅ `core/src/keys.rs:278-289`; error strings unverified |
+| B-063 | `--keyfile P` / `$CHISEL_KEY_FILE`: PEM file; also accepts the inline `ck-…` string; when set `--key` is ignored. Unreadable: `server: Failed to read key file <p>: <err>`; bad `ck-`: `server: Invalid chisel key: <err>`; bad PEM: `server: Failed to parse key: <err>`. | `server/server.go:81-111`, `main.go:198-200` | `TestFingerprintMatchingKeyFile`, `TestServerKeyFileFromEnvironment`, `TestServerKeyFileAcceptsInlineKey`, `TestServerKeyFileErrorsAreFatal` | ✅ `core/src/keys.rs:278-289`; error strings unverified |
 | B-064 | Server logs `server: Fingerprint <base64 sha256>` at startup (44 chars, trailing `=`). | `server/server.go:163`, `share/ccrypto/keys.go:32-35` | `TestFingerprintMatching` etc. (via `Server.Fingerprint`) | ✅ |
 | B-065 | Client `--fingerprint` SHA256: mismatch fails with `Invalid fingerprint (<got>)`, no connection. Match logs `client: Fingerprint <fp>`. | `client/client.go:216-235` | `TestFingerprintMatching`, `TestFingerprintMismatch`, `TestFingerprintMatchingKeyFile` | ✅ per expectations |
 | B-066 | Legacy MD5 colon fingerprint (16 octets) still accepted and logs `Specified deprecated MD5 fingerprint (<x>), please update to the new SHA256 fingerprint: <y>`. Truncated prefix rejected. A value that is neither base64 nor MD5 form fails (`Error decoding fingerprint: …`). | `client/client.go:222-252` | `TestFingerprintLegacyMD5Matching`, `TestFingerprintLegacyMD5Mismatch`, `TestFingerprintLegacyMD5TruncatedRejected`. Deprecation log text UNCOVERED | ✅ per expectations |
@@ -110,7 +110,7 @@ Legend for the harness: `srv.Via(args…)` starts a client with extra flags; `St
 | ID | Behaviour | Go source | Conformance | Rust today |
 |---|---|---|---|---|
 | B-080 | Server TLS on when both `--tls-key` and `--tls-cert` are set; logs `Listening on https://<host>:<port>`, else `http://`. Missing/invalid cert fails startup. | `server/server_listen.go:26,38-44,50-56` | `TestTLS`, `TestTLSServerLogsHTTPS`, `TestTLSServerMissingCertFileIsFatal` | ✅ per expectations |
-| B-081 | Only one of `--tls-key`/`--tls-cert` set: TLS is silently **not** enabled (plain HTTP). | `server/server_listen.go:26` | UNCOVERED | ✅ (`server/src/lib.rs:89`) |
+| B-081 | Only one of `--tls-key`/`--tls-cert` set: TLS is silently **not** enabled (plain HTTP). | `server/server_listen.go:26` | `TestServerHalfTLSConfigurationStaysPlainHTTP` | ✅ (`server/src/lib.rs:89`) |
 | B-082 | `--tls-domain` (repeatable): LetsEncrypt via autocert, logs `Accepting LetsEncrypt TOS and fetching certificate...`, `LetsEncrypt cache directory <dir>`, and a port-443 warning `(WARNING: LetsEncrypt will attempt to connect to your domain on port 443)` on the Listening line. Using it with key+cert: `cannot use key/cert and domains`. Cache `$CHISEL_LE_CACHE` (default `$HOME/.cache/chisel`, `-` disables), email `$CHISEL_LE_EMAIL`. | `server/server_listen.go:25-37,60-87` | UNCOVERED (needs the public internet; keep as manual) | ❌ flag parsed, ignored |
 | B-083 | `--tls-ca` on the server (file or directory of PEM bundles) enables **mutual TLS** (`RequireAndVerifyClientCert`); logs `Loaded CA path: <p>`. Missing path or non-PEM content fails startup. | `server/server_listen.go:89-148` | `TestMTLS`, `TestMTLSCADirectory`, `TestTLSMissingClientCert`, `TestTLSMissingClientCA`, `TestMTLSWithSkipVerify`, `TestTLSServerMissingCAIsFatal`. `Loaded CA path` line UNCOVERED | ✅ per expectations; ✅ log line (`server/src/lib.rs:94-96`) |
 | B-084 | Client `--tls-ca` (wss only): replaces system roots; logs `client: TLS verification using CA <p>`. Missing file: `Failed to load file: <p>`; no PEM: `Failed to decode PEM: <p>`. Server cert signed by a CA validates (incl. host name). | `client/client.go:129-139` | `TestTLS`, `TestTLSCASignedServerCert`, `TestTLSSelfSignedRejectedWithoutCA`, `TestTLSWrongCARejected`, `TestTLSClientMissingCAFileIsFatal`, `TestTLSClientInvalidCAPEMIsFatal`. `TLS verification using CA` line UNCOVERED | ✅ per expectations |
@@ -189,7 +189,7 @@ component prefix (`share/cio/logger.go:90-118`). Info is on by default for both 
 |---|---|---|---|---|
 | B-140 | Format `YYYY/MM/DD HH:MM:SS <prefix>: <msg>`. | `share/cio/logger.go:90-112` | `TestLogLinesCarryGoTimestamp` | ✅ |
 | B-141 | Prefixes: `server: `, `client: `, session forks `server: session#N: `, users `server: users: `, tunnel `client: tun: `, per-proxy `client: tun: proxy#<local>=><remote>: `, per-connection `…: conn#N: ` (`share/tunnel/tunnel.go:55`, `share/tunnel/tunnel_in_proxy.go:38,166`, `share/tunnel/tunnel_out_ssh.go:90`). | `share/cio/logger.go:125-143`, `server/server_handler.go:54` | `TestServerVerboseLogsDebugLines` (`session#1: Open`) | ✅ partly (`session#N`); others unverified |
-| B-142 | Server startup lines: `Fingerprint …`, `User authentication enabled` (when any user), `Reverse proxy enabled`, `Listening on http(s)://host:port`. | `server/server.go:163-169`, `server/server_listen.go:56` | `TestSmokeLocalTCPForward` (`Listening`); others via fingerprint helper. `User authentication enabled` UNCOVERED | ✅ except `Reverse proxy enabled` |
+| B-142 | Server startup lines: `Fingerprint …`, `User authentication enabled` (when any user), `Reverse proxy enabled`, `Listening on http(s)://host:port`. | `server/server.go:163-169`, `server/server_listen.go:56` | `TestSmokeLocalTCPForward` (`Listening`); fingerprint helper; `TestServerLogsUserAuthenticationEnabled`. `Reverse proxy enabled` is covered with `--backend` (HTTP round) | ✅ except `Reverse proxy enabled` |
 | B-143 | Session lines (info): `session#N: Open (user=<name|-> addr=<ip:port> remotes=<enc,…>)` and `Close (user=… addr=… duration=<d>)[ (error <e>)]`. | `server/server_handler.go:149-198` | `TestServerVerboseLogsDebugLines`, `TestServerQuietOmitsDebugLines`, `TestLogLinesCarryGoTimestamp` (only `session#1: Open`). `Close` line UNCOVERED | ✅ (`server/src/session.rs`) |
 | B-144 | Debug-only lines: server `Handshaking with <addr>...`, `Verifying configuration`; client `Handshaking...`, `Sending config`; tunnel `Created…`, `SSH connected/disconnected`, `Bound proxies`. Absent without `--verbose`. | `server/server_handler.go:62,84`, `client/client_connect.go:109,124`, `share/tunnel/tunnel.go:70-101,183-185` | `TestServerVerboseLogsDebugLines`, `TestClientVerboseLogsDebugLines`, `TestServerQuietOmitsDebugLines`, `TestClientQuietOmitsDebugLines` (the first four strings); tunnel lines UNCOVERED | ✅ the tested lines |
 | B-145 | Tunnel lines (info): `tun: proxy#…: Listening`, `Closed`, `Accept error: …`, `Stream error: …`. | `share/tunnel/tunnel_in_proxy.go:61,71,114,144,176` | `TestSmokeLocalTCPForward` waits on server `Listening`/client `Connected` only. Proxy `Listening` UNCOVERED | ⚠️ client `Listening` in `client/src/connect.rs`; others unverified |
@@ -200,10 +200,10 @@ component prefix (`share/cio/logger.go:90-118`). Info is on by default for both 
 | ID | Variable | Read by | Default | Go source | Conformance | Rust today |
 |---|---|---|---|---|---|---|
 | B-150 | `AUTH` | server, client | none | `main.go:204-206,337-339` | `TestAuthFromEnvironment` | ✅ |
-| B-151 | `HOST` | server | `0.0.0.0` | `main.go:186-191` | UNCOVERED | ✅ |
-| B-152 | `PORT` | server | `8080` | `main.go:192-197` | UNCOVERED | ✅ |
+| B-151 | `HOST` | server | `0.0.0.0` | `main.go:186-191` | `TestServerHostFromEnvironment` | ✅ |
+| B-152 | `PORT` | server | `8080` | `main.go:192-197` | `TestServerPortFromEnvironment` | ✅ |
 | B-153 | `CHISEL_KEY` | server (deprecated) | none | `main.go:201-203` | `TestChiselKeyEnvironmentVariable`, `…Consistency`, `…FlagOverridesEnvironment` | ✅ |
-| B-154 | `CHISEL_KEY_FILE` | server | none | `main.go:198-200` | UNCOVERED | ✅ |
+| B-154 | `CHISEL_KEY_FILE` | server | none | `main.go:198-200` | `TestServerKeyFileFromEnvironment` | ✅ |
 | B-155 | `CHISEL_LE_EMAIL`, `CHISEL_LE_CACHE` | server `--tls-domain` | `$HOME/.cache/chisel` | `server/server_listen.go:67-79` | UNCOVERED | ❌ |
 | B-156 | `CHISEL_WS_BUFF_SIZE` | both (WebSocket buffers) | 0 | `server/server.go:51-52`, `client/client_connect.go:93-94` | UNCOVERED | ❌ |
 | B-157 | `CHISEL_WS_TIMEOUT` | client WebSocket handshake | 45 s | `client/client_connect.go:90` | UNCOVERED | ❌ |
@@ -239,18 +239,18 @@ Counts exclude rows marked `n/a` (not observable). **Covered** means at least on
 | Area | Covered | UNCOVERED | Total |
 |---|---|---|---|
 | Command line, help, version, exit codes | 10 | 0 | 10 |
-| Server flags and environment | 4 | 8 | 12 |
+| Server flags and environment | 11 | 1 | 12 |
 | Client flags and environment | 10 | 4 | 14 |
 | Keys and fingerprints | 7 | 0 | 7 |
 | Authentication and authorisation | 8 | 1 | 9 |
-| TLS | 6 | 3 | 9 |
+| TLS | 7 | 2 | 9 |
 | Remote syntax (`<remote>` strings) | 4 | 5 | 9 |
 | Tunnelling behaviour | 7 | 4 | 11 |
 | HTTP surface of the server | 1 | 6 | 7 |
 | Process lifecycle, signals, retries | 5 | 4 | 9 |
 | Logging | 7 | 0 | 7 |
-| Environment variables (complete list) | 2 | 14 | 16 |
-| **Total** | **71** | **49** | **120** |
+| Environment variables (complete list) | 5 | 11 | 16 |
+| **Total** | **82** | **38** | **120** |
 
 ### UNCOVERED, by area (input to crs-59x.14)
 
@@ -259,16 +259,8 @@ Counts exclude rows marked `n/a` (not observable). **Covered** means at least on
 
 **Server flags and environment**
 
-* B-020: `--host` (long only) defaults to `$HOST`, then `0.0.0.0`. Empty value counts as …
-* B-021: `--port`/`-p` defaults to `$PORT`, then `8080`.
-* B-022: Listen address is `host + ":" + port`; a bad port (e.g. `99999`) fails after logging …
-* B-023: `--keygen <path>`: write a new `ck-` chisel key to `path` with mode 0600, exit 0 …
-* B-024: `--key` is deprecated; when set (flag or `$CHISEL_KEY`), the server logs two lines …
 * B-025: `--backend` (alias `--proxy`): reverse-proxy ordinary HTTP requests to another …
-* B-027 (partial): `--reverse` allows `R:` remotes. Logs `server: Reverse tunnelling enabled` at …
-* B-028: `--keepalive` (default `25s`, `0s` disables, needs a unit). Sets the ping interval …
-* B-029: `--pid` writes the process id (decimal, no newline) to `chisel.pid` in the working …
-* B-031 (partial): Environment fallbacks are applied after `--keygen`: `HOST`, `PORT` …
+* B-028 (partial): `--keepalive` (default `25s`, `0s` disables, needs a unit). Sets the ping interval …
 
 **Client flags and environment**
 
@@ -283,7 +275,6 @@ Counts exclude rows marked `n/a` (not observable). **Covered** means at least on
 
 **Keys and fingerprints**
 
-* B-063 (partial): `--keyfile P` / `$CHISEL_KEY_FILE`: PEM file; also accepts the inline `ck-…` string …
 * B-066 (partial): Legacy MD5 colon fingerprint (16 octets) still accepted and logs …
 
 **Authentication and authorisation**
@@ -296,7 +287,6 @@ Counts exclude rows marked `n/a` (not observable). **Covered** means at least on
 
 **TLS**
 
-* B-081: Only one of `--tls-key`/`--tls-cert` set: TLS is silently not enabled (plain HTTP).
 * B-082: `--tls-domain` (repeatable): LetsEncrypt via autocert, logs …
 * B-083 (partial): `--tls-ca` on the server (file or directory of PEM bundles) enables mutual TLS …
 * B-084 (partial): Client `--tls-ca` (wss only): replaces system roots; logs …
@@ -340,16 +330,12 @@ Counts exclude rows marked `n/a` (not observable). **Covered** means at least on
 
 **Logging**
 
-* B-142 (partial): Server startup lines: `Fingerprint …`, `User authentication enabled` (when any …
 * B-143 (partial): Session lines (info): `session#N: Open (user=<name
 * B-144 (partial): Debug-only lines: server `Handshaking with <addr>...`, `Verifying configuration` …
 * B-145 (partial): Tunnel lines (info): `tun: proxy#…: Listening`, `Closed`, `Accept error: …` …
 
 **Environment variables (complete list)**
 
-* B-151: `HOST`
-* B-152: `PORT`
-* B-154: `CHISEL_KEY_FILE`
 * B-155: `CHISEL_LE_EMAIL`, `CHISEL_LE_CACHE`
 * B-156: `CHISEL_WS_BUFF_SIZE`
 * B-157: `CHISEL_WS_TIMEOUT`
