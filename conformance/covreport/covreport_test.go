@@ -1,0 +1,102 @@
+package covreport
+
+import (
+	"strings"
+	"testing"
+)
+
+const percentSample = "\tgithub.com/jpillora/chisel\t\tcoverage: 58.5% of statements\n" +
+	"\tgithub.com/jpillora/chisel/client\t\tcoverage: 86.8% of statements\n" +
+	"\tgithub.com/jpillora/chisel/share/tunnel\t\tcoverage: 25.9% of statements\n"
+
+const funcSample = "github.com/jpillora/chisel/main.go:33:\t\t\t\t\tmain\t\t\t\t\t56.5%\n" +
+	"github.com/jpillora/chisel/main.go:91:\t\t\t\t\thasHelpFlag\t\t\t\t0.0%\n" +
+	"github.com/jpillora/chisel/share/tunnel/wg.go:37:\t\t\t*waitGroup.Wait\t\t\t\t100.0%\n" +
+	"github.com/jpillora/chisel/share/tunnel/tunnel.go:187:\t\tkeepAliveLoop\t\t\t\t0.0%\n" +
+	"github.com/jpillora/chisel/share/cio/pipe.go:5:\t\tPipe\t\t\t\t0.0%\n" +
+	"total\t\t\t\t\t\t\t\t(statements)\t\t\t\t51.9%\n"
+
+func TestParsePercent(t *testing.T) {
+	got, err := ParsePercent(percentSample)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 || got[0].Pkg != "github.com/jpillora/chisel" || got[0].Percent != 58.5 || got[2].Percent != 25.9 {
+		t.Fatalf("unexpected: %+v", got)
+	}
+}
+
+func TestParseFunc(t *testing.T) {
+	got, err := ParseFunc(funcSample)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Funcs) != 5 || got.Total != 51.9 {
+		t.Fatalf("funcs=%d total=%v", len(got.Funcs), got.Total)
+	}
+	f := got.Funcs[1]
+	if f.Pkg != "github.com/jpillora/chisel" || f.File != "main.go" || f.Line != 91 || f.Name != "hasHelpFlag" || f.Percent != 0 {
+		t.Fatalf("unexpected: %+v", f)
+	}
+	if got.Funcs[2].Pkg != "github.com/jpillora/chisel/share/tunnel" || got.Funcs[2].Name != "*waitGroup.Wait" {
+		t.Fatalf("unexpected: %+v", got.Funcs[2])
+	}
+}
+
+func TestParseRejectsGarbage(t *testing.T) {
+	if _, err := ParsePercent("nonsense\n"); err == nil {
+		t.Fatal("want error")
+	}
+	if _, err := ParseFunc("a b\n"); err == nil {
+		t.Fatal("want error")
+	}
+}
+
+func TestUserFacing(t *testing.T) {
+	for pkg, want := range map[string]bool{
+		"github.com/jpillora/chisel":                  true,
+		"github.com/jpillora/chisel/client":           true,
+		"github.com/jpillora/chisel/server":           true,
+		"github.com/jpillora/chisel/share/tunnel":     true,
+		"github.com/jpillora/chisel/share/settings":   true,
+		"github.com/jpillora/chisel/share/cio":        false,
+		"github.com/jpillora/chisel/share":            false,
+		"github.com/jpillora/chisel/share/tunnelling": false,
+	} {
+		if UserFacing(pkg) != want {
+			t.Errorf("UserFacing(%q) != %v", pkg, want)
+		}
+	}
+}
+
+func TestMissingPackages(t *testing.T) {
+	pkgs, _ := ParsePercent(percentSample)
+	got := MissingPackages(pkgs)
+	want := []string{"github.com/jpillora/chisel/server", "github.com/jpillora/chisel/share/settings"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("got %v want %v", got, want)
+	}
+}
+
+func TestReportListsPackagesAndUncoveredUserFacingFuncs(t *testing.T) {
+	pkgs, _ := ParsePercent(percentSample)
+	fr, _ := ParseFunc(funcSample)
+	r := Report(pkgs, fr)
+	for _, want := range []string{
+		"# Go coverage report",
+		"| `github.com/jpillora/chisel/client` | 86.8% |",
+		"51.9%",
+		"main.go:91", "hasHelpFlag",
+		"tunnel.go:187", "keepAliveLoop",
+	} {
+		if !strings.Contains(r, want) {
+			t.Errorf("report missing %q:\n%s", want, r)
+		}
+	}
+	// Covered and non-user-facing functions are not listed as gaps.
+	for _, bad := range []string{"waitGroup.Wait", "Pipe"} {
+		if strings.Contains(r, bad) {
+			t.Errorf("report should not list %q", bad)
+		}
+	}
+}
