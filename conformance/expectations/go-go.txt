@@ -27,3 +27,4 @@ TestSmokeLocalTCPForward
 TestStdioRemote
 TestViaHTTPConnectProxy
 TestViaSocks5Proxy
+TestReverseListenerReleasedOnDisconnect

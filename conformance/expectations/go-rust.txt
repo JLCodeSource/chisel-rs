@@ -29,3 +29,4 @@ TestAuthUnknownUserRejected
 TestAuthWrongPasswordRejected
 TestServerInvalidAuthStringIsFatal
 TestServerMissingAuthFileIsFatal
+TestReverseListenerReleasedOnDisconnect

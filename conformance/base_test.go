@@ -115,3 +115,29 @@ func TestStdioRemote(t *testing.T) {
 	c := harness.StartStdioClient(t, srv, "stdio:"+echo)
 	c.AssertEcho(t, "hello over stdio")
 }
+
+// A reverse listener must be released when its client goes away, so a
+// reconnecting client can bind the same port again (Go cancels the session
+// errgroup, server/server_handler.go:160-175).
+//
+// conformance:tags mvp
+func TestReverseListenerReleasedOnDisconnect(t *testing.T) {
+	file := harness.StartAppendServer(t)
+	local := harness.FreePort(t)
+	srv := harness.StartServer(t, "--reverse")
+	remote := fmt.Sprintf("R:%d:%s", local, file.Port)
+	addr := fmt.Sprintf("127.0.0.1:%d", local)
+
+	first := harness.StartClient(t, srv, remote)
+	harness.WaitPort(t, addr, portWait)
+	first.Stop()
+
+	second := harness.StartClient(t, srv, remote)
+	harness.WaitPort(t, addr, portWait)
+	if got := harness.Post(t, fmt.Sprintf("http://localhost:%d", local), "foo"); got != "foo!" {
+		t.Fatalf("expected exclamation mark added, got %q", got)
+	}
+	if second.Exited() {
+		t.Fatalf("second client exited:\n%s", second.Logs())
+	}
+}
