@@ -7,10 +7,12 @@ use chisel_core::BUILD_VERSION;
 use chisel_core::keys::{FingerprintMatch, fingerprint_sha256, verify_fingerprint};
 use chisel_core::remote::Remote;
 use chisel_core::users::parse_auth;
-use chisel_tunnel::ws_connect;
+use chisel_tunnel::{ws_connect, ws_connect_tls};
 use russh::GlobalRequestReply;
 use russh::client::{self, Handle};
 use russh::keys::PublicKeyOrCertificate;
+use rustls::pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
@@ -82,6 +84,8 @@ pub struct Options<'a> {
     pub auth: Option<&'a str>,
     /// `--fingerprint`; empty accepts any host key.
     pub fingerprint: &'a str,
+    /// The handshake settings for `wss://` servers.
+    pub tls: Option<&'a Arc<rustls::ClientConfig>>,
 }
 
 /// A session that ran for at least this long resets the backoff (Go: `connected`).
@@ -189,9 +193,32 @@ async fn connect_session(
     server: &ServerUrl,
     opts: Options<'_>,
 ) -> Result<(Handle<Handler>, oneshot::Receiver<()>), String> {
-    let ws = ws_connect(&server.host_port, &server.path, &[])
-        .await
-        .map_err(|e| e.to_string())?;
+    match opts.tls {
+        Some(config) => {
+            let name =
+                ServerName::try_from(server.host().to_string()).map_err(|e| e.to_string())?;
+            let ws = ws_connect_tls(&server.host_port, name, config.clone(), &server.path, &[])
+                .await
+                .map_err(|e| e.to_string())?;
+            ssh_session(ws, opts).await
+        }
+        None => {
+            let ws = ws_connect(&server.host_port, &server.path, &[])
+                .await
+                .map_err(|e| e.to_string())?;
+            ssh_session(ws, opts).await
+        }
+    }
+}
+
+/// SSH handshake and password auth, with the `--auth` credentials, over an upgraded WebSocket.
+async fn ssh_session<S>(
+    ws: S,
+    opts: Options<'_>,
+) -> Result<(Handle<Handler>, oneshot::Receiver<()>), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     debug!("Handshaking...");
     let rejection = Rejection::default();
     let (closed_tx, closed) = oneshot::channel();

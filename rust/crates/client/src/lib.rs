@@ -10,6 +10,7 @@ mod connect;
 mod log;
 mod retry;
 pub mod server_url;
+mod tls;
 
 /// Run chisel in client mode.
 #[derive(Args, Debug, Clone)]
@@ -85,10 +86,16 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
         return Err(format!("chisel client: not implemented yet: remote {r}"));
     }
     let server = parse_server_url(&args.server)?;
-    if server.tls {
-        return Err("chisel client: not implemented yet: wss://".into());
-    }
     chisel_core::log::set_verbose(args.verbose);
+    let tls = server
+        .tls
+        .then(|| {
+            tls::client_config(tls::TlsOptions {
+                skip_verify: args.tls_skip_verify,
+                ca: args.tls_ca.as_deref(),
+            })
+        })
+        .transpose()?;
     let retry = Retry::from_flags(
         args.max_retry_count,
         &args.min_retry_interval,
@@ -105,6 +112,7 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
                 connect::Options {
                     auth: args.auth.as_deref(),
                     fingerprint: args.fingerprint.as_deref().unwrap_or_default(),
+                    tls: tls.as_ref(),
                 },
                 retry,
                 chisel_core::signal::interrupt(),

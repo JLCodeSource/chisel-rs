@@ -12,6 +12,15 @@ pub struct ServerUrl {
 }
 
 impl ServerUrl {
+    /// The host without its port, as the TLS server name.
+    pub fn host(&self) -> &str {
+        let host = self
+            .host_port
+            .rsplit_once(':')
+            .map_or(&*self.host_port, |(h, _)| h);
+        host.trim_start_matches('[').trim_end_matches(']')
+    }
+
     /// The normalised `ws://host:port/path` form, as the Go client logs it.
     pub fn to_url(&self) -> String {
         let scheme = if self.tls { "wss" } else { "ws" };

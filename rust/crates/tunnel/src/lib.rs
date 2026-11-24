@@ -6,4 +6,4 @@
 
 mod ws;
 
-pub use ws::{PROTOCOL_VERSION, WsStream, ws_accept, ws_connect};
+pub use ws::{PROTOCOL_VERSION, WsStream, ws_accept, ws_connect, ws_connect_tls};

@@ -1,10 +1,15 @@
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use futures_util::{Sink, Stream};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::rustls::ClientConfig;
+use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::client::generate_key;
@@ -117,7 +122,32 @@ pub async fn ws_connect(
     path: &str,
     headers: &[(String, String)],
 ) -> io::Result<WsStream<WebSocketStream<TcpStream>>> {
-    let mut tcp = TcpStream::connect(host_port).await?;
+    let tcp = TcpStream::connect(host_port).await?;
+    upgrade(tcp, host_port, path, headers).await
+}
+
+/// [`ws_connect`] over TLS (`wss://`): the handshake uses `config` and verifies `server_name`.
+pub async fn ws_connect_tls(
+    host_port: &str,
+    server_name: ServerName<'static>,
+    config: Arc<ClientConfig>,
+    path: &str,
+    headers: &[(String, String)],
+) -> io::Result<WsStream<WebSocketStream<TlsStream<TcpStream>>>> {
+    let tcp = TcpStream::connect(host_port).await?;
+    let tls = TlsConnector::from(config).connect(server_name, tcp).await?;
+    upgrade(tls, host_port, path, headers).await
+}
+
+async fn upgrade<S>(
+    mut tcp: S,
+    host_port: &str,
+    path: &str,
+    headers: &[(String, String)],
+) -> io::Result<WsStream<WebSocketStream<S>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let key = generate_key();
     let mut req = format!(
         "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
