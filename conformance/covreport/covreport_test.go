@@ -103,21 +103,29 @@ func TestReportListsPackagesAndUncoveredUserFacingFuncs(t *testing.T) {
 	}
 }
 
-func TestGenerateWritesReportFiles(t *testing.T) {
-	out := t.TempDir()
-	var calls [][]string
-	run := func(args ...string) (string, error) {
-		calls = append(calls, args)
+// fakeCovdata returns a Generate runner serving canned covdata output and
+// recording each call's args in calls (if non-nil).
+func fakeCovdata(percent string, calls *[][]string) func(...string) (string, error) {
+	return func(args ...string) (string, error) {
+		if calls != nil {
+			*calls = append(*calls, args)
+		}
 		switch args[0] {
 		case "percent":
-			return percentSample + "\tgithub.com/jpillora/chisel/server\t\tcoverage: 71.6% of statements\n" +
-				"\tgithub.com/jpillora/chisel/share/settings\t\tcoverage: 69.1% of statements\n", nil
+			return percent, nil
 		case "func":
 			return funcSample, nil
 		}
 		return "", nil
 	}
-	if err := Generate("/cov", out, run); err != nil {
+}
+
+func TestGenerateWritesReportFiles(t *testing.T) {
+	out := t.TempDir()
+	var calls [][]string
+	all := percentSample + "\tgithub.com/jpillora/chisel/server\t\tcoverage: 71.6% of statements\n" +
+		"\tgithub.com/jpillora/chisel/share/settings\t\tcoverage: 69.1% of statements\n"
+	if err := Generate("/cov", out, fakeCovdata(all, &calls)); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"report.md", "percent.txt", "func.txt"} {
@@ -132,13 +140,8 @@ func TestGenerateWritesReportFiles(t *testing.T) {
 }
 
 func TestGenerateFailsWhenUserFacingPackagesMissing(t *testing.T) {
-	run := func(args ...string) (string, error) {
-		if args[0] == "percent" {
-			return percentSample, nil // no server, no share/settings
-		}
-		return funcSample, nil
-	}
-	err := Generate("/cov", t.TempDir(), run)
+	// percentSample has no server and no share/settings.
+	err := Generate("/cov", t.TempDir(), fakeCovdata(percentSample, nil))
 	if err == nil || !strings.Contains(err.Error(), "share/settings") {
 		t.Fatalf("want missing-package error, got %v", err)
 	}

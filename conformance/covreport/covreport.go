@@ -4,8 +4,10 @@ package covreport
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -106,12 +108,7 @@ func ParseFunc(out string) (FuncReport, error) {
 
 // UserFacing reports whether pkg is one of the user-facing packages.
 func UserFacing(pkg string) bool {
-	for _, p := range userFacing {
-		if p == pkg {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(userFacing, pkg)
 }
 
 // MissingPackages lists user-facing packages absent from pkgs, which means
@@ -163,6 +160,13 @@ func Report(pkgs []PkgCov, fr FuncReport) string {
 		}
 	}
 	return b.String()
+}
+
+// GoToolCovdata runs `go tool covdata <args>` and returns its stdout; it is
+// the production runner for Generate.
+func GoToolCovdata(args ...string) (string, error) {
+	out, err := exec.Command("go", append([]string{"tool", "covdata"}, args...)...).Output()
+	return string(out), err
 }
 
 // Generate writes report.md, percent.txt, func.txt and coverage.out into outDir from the
