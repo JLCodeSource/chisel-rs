@@ -75,7 +75,7 @@ Legend for the harness: `srv.Via(args…)` starts a client with extra flags; `St
 | B-049 | `--hostname H` sets the `Host` header **and** TLS server name; `--sni S` overrides only the TLS server name (wins over `--hostname`). | `main.go:340-348` | `TestClientHostnameSetsHostHeader`, `TestClientHostnameAndSNIOverrides` | ❌ parsed, unused |
 | B-050 | `--verbose`/`-v` sets debug logging on the client. | `main.go:355`, `client/client.go:46` | `TestClientVerboseLogsDebugLines`, `TestClientQuietOmitsDebugLines` | ✅ per expectations |
 | B-051 | `--tls-skip-verify`, `--tls-ca`, `--tls-cert`, `--tls-key`: see §6. | `client/client.go:51-54` | §6 | ✅ |
-| B-052 | Remote validation at startup: each remote must decode (`Failed to decode remote '<s>': <reason>`), only one `stdio` (`Only one stdio is allowed`), and every non-reverse non-stdio remote's local port must be bindable (`Client cannot listen on <remote>`). | `client/client.go:152-175` | `TestClientRemoteValidation`, `TestClientDuplicateLocalPortFails` | ⚠️ decode and one-stdio ✅ (`cli.rs::only_one_stdio_remote_is_allowed`); listen pre-check ❌ |
+| B-052 | Remote validation at startup: each remote must decode (`Failed to decode remote '<s>': <reason>`), only one `stdio` (`Only one stdio is allowed`), and every non-reverse non-stdio remote's local port must be bindable (`Client cannot listen on <remote>`). | `client/client.go:152-175` | `TestClientRemoteValidation`, `TestClientDuplicateLocalPortFails`, `TestClientCannotListenIsFatalBeforeConnecting` | ⚠️ decode and one-stdio ✅ (`cli.rs::only_one_stdio_remote_is_allowed`); listen pre-check ❌ |
 | B-053 | `AUTH` is the only client env var read in `main`; `CHISEL_*` tuning vars are in §10. There is **no** `CHISEL_AUTH`, `CHISEL_SERVER` or `CHISEL_FINGERPRINT`. | `main.go:337-339`, `share/settings/env.go:11-13` | `TestAuthFromEnvironment` | ✅ |
 
 ## 4. Keys and fingerprints
@@ -127,10 +127,10 @@ coverage through the real binaries.
 
 | ID | Behaviour | Go source | Conformance | Rust today |
 |---|---|---|---|---|
-| B-090 | Forms: `port`, `host:port`, `lport:host:rport`, `lhost:lport:rhost:rport`; 0 or ≥5 colon parts: `Invalid remote`. Defaults: local host `0.0.0.0`, local port = remote port, remote host `127.0.0.1`, proto `tcp`. | `share/settings/remote.go:52-54,111-134` | `TestBase`, `TestMultipleRemotes`, `TestConcurrentConnectionsOneRemote` (`lport:rport`, `lhost:lport:rhost:rport`). Bare `port`/`host:port` UNCOVERED | ✅ `core/src/remote.rs` (fixture-driven) |
-| B-091 | `/udp` or `/tcp` suffix (case-insensitive), lowercased; local and remote protos must match (`cross-protocol remotes are not supported yet`). | `share/settings/remote.go:73-80,129-140,172-183` | UNCOVERED (no UDP e2e at all) | ✅ parse; ❌ UDP forwarding |
-| B-092 | IPv6 hosts in brackets `[::1]:3000:…`. | `share/settings/remote.go:52` | UNCOVERED | ✅ parse (fixtures) |
-| B-093 | Port must be 1–65535 (`Missing ports` / `Invalid host` otherwise). | `share/settings/remote.go:99-104,153-162` | UNCOVERED | ✅ parse |
+| B-090 | Forms: `port`, `host:port`, `lport:host:rport`, `lhost:lport:rhost:rport`; 0 or ≥5 colon parts: `Invalid remote`. Defaults: local host `0.0.0.0`, local port = remote port, remote host `127.0.0.1`, proto `tcp`. | `share/settings/remote.go:52-54,111-134` | `TestBase`, `TestMultipleRemotes`, `TestConcurrentConnectionsOneRemote`, `TestRemoteFormsDecodeToServerAddress`, `TestRemoteInvalidFormsAreRejected`, `TestRemoteInvalidFormReasons`, `TestRemoteLocalHostDefaultsToAllInterfaces` | ✅ `core/src/remote.rs` (fixture-driven) |
+| B-091 | `/udp` or `/tcp` suffix (case-insensitive), lowercased; local and remote protos must match (`cross-protocol remotes are not supported yet`). | `share/settings/remote.go:73-80,129-140,172-183` | `TestRemoteFormsDecodeToServerAddress` (`/TCP`), `TestRemoteProtocolSuffixIsCaseInsensitive`, `TestRemoteCrossProtocolIsRejected`. UDP forwarding is UNCOVERED here (crs-59x.12) | ✅ parse; ❌ UDP forwarding |
+| B-092 | IPv6 hosts in brackets `[::1]:3000:…`. | `share/settings/remote.go:52` | `TestRemoteFormsDecodeToServerAddress` (bracketed hosts, decode only: no IPv6 data path, the sandbox may lack ::1) | ✅ parse (fixtures) |
+| B-093 | Port must be 1–65535 (`Missing ports` / `Invalid host` otherwise). | `share/settings/remote.go:99-104,153-162` | `TestRemoteInvalidFormsAreRejected`, `TestRemoteInvalidFormReasons` | ✅ parse |
 | B-094 | `R:` prefix marks a reverse remote. | `share/settings/remote.go:44,47-51` | `TestReverse`, `TestMultipleRemotesMixedDirections`, `TestReverseListenerReleasedOnDisconnect` | ✅ |
 | B-095 | `socks` remote: local host defaults `127.0.0.1`, local port `1080`; TCP only (`SOCKS remotes require TCP; use udpsocks…`). | `share/settings/remote.go:62-67,112-119,141-143` | `TestSocksEndToEnd`, `TestSocksForwardNoAuth`, `TestSocksReverse` | ✅ |
 | B-096 | `udpsocks` remote: one shared TCP+UDP port; errors `udpsocks accepts one shared TCP and UDP port`, `udpsocks port must be between 1 and 65535`, `udpsocks accepts one local interface`, `udpsocks requires a TCP and UDP listener; stdio is unsupported`. | `share/settings/remote.go:63-65,82-97,144-146` | UNCOVERED | ⚠️ parse ✅; client exits `not implemented yet` (`client/src/lib.rs:86-91`) |
@@ -244,13 +244,13 @@ Counts exclude rows marked `n/a` (not observable). **Covered** means at least on
 | Keys and fingerprints | 7 | 0 | 7 |
 | Authentication and authorisation | 8 | 1 | 9 |
 | TLS | 7 | 2 | 9 |
-| Remote syntax (`<remote>` strings) | 4 | 5 | 9 |
+| Remote syntax (`<remote>` strings) | 7 | 2 | 9 |
 | Tunnelling behaviour | 7 | 4 | 11 |
 | HTTP surface of the server | 7 | 0 | 7 |
 | Process lifecycle, signals, retries | 5 | 4 | 9 |
 | Logging | 7 | 0 | 7 |
 | Environment variables (complete list) | 5 | 11 | 16 |
-| **Total** | **93** | **27** | **120** |
+| **Total** | **96** | **24** | **120** |
 
 ### UNCOVERED, by area (input to crs-59x.14)
 
@@ -287,10 +287,7 @@ Counts exclude rows marked `n/a` (not observable). **Covered** means at least on
 
 **Remote syntax (`<remote>` strings)**
 
-* B-090 (partial): Forms: `port`, `host:port`, `lport:host:rport`, `lhost:lport:rhost:rport`; 0 or ≥5 …
-* B-091: `/udp` or `/tcp` suffix (case-insensitive), lowercased; local and remote protos must …
-* B-092: IPv6 hosts in brackets `[::1]:3000:…`.
-* B-093: Port must be 1–65535 (`Missing ports` / `Invalid host` otherwise).
+* B-091 (partial): `/udp` or `/tcp` suffix (case-insensitive), lowercased; local and remote protos must …
 * B-096: `udpsocks` remote: one shared TCP+UDP port; errors …
 * B-098: Wire form of a remote (`Encode`) and its server-side `UserAddr`.
 
