@@ -92,7 +92,9 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
         .block_on(connect::run(
             server,
             remotes,
-            args.auth.as_deref(),
-            args.fingerprint.as_deref().unwrap_or_default(),
+            connect::Options {
+                auth: args.auth.as_deref(),
+                fingerprint: args.fingerprint.as_deref().unwrap_or_default(),
+            },
         ))
 }
