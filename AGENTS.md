@@ -26,28 +26,38 @@ Rules:
 - Before every push: `cargo fmt --check && cargo clippy -- -D warnings && cargo test` in `rust/`, `go test ./...` in `conformance/` (and at the root if Go was touched), and the matrix ratchet once it exists.
 - Also before every push: `python3 -m unittest discover -s scripts -p 'test_*.py'`, and `python3 scripts/commit-lint origin/main HEAD` (CI runs the same over each push: bad subjects fail, red/green-order findings are warnings).
 
-## Branches
-- Work on a local branch `bead/<id>` and land it by rebasing and pushing to `main`.
-- **Close merged branches on the remote.** If you pushed any branch to `origin`, delete it as soon as its commits are on `main` (`git push origin --delete <branch>`), and confirm with `git ls-remote --heads origin` that only `main` and unmerged branches remain. Never delete a branch whose commits aren't on `main`.
-- The orchestrator checks for merged remote branches on every tick and deletes any that are left.
+## Branches and pull requests
+Every bead lands through its own branch and pull request. **Nobody pushes straight to `main`.**
+- **Workers:** do the work on `bead/<id>` (for example `bead/crs-05d.7`), push that branch, and open a PR against `main`. Use the REST API: `gh api repos/JLCodeSource/chisel-rs/pulls -f title='<bead-id>: <title>' -f head='bead/<id>' -f base=main -f body='<report>'`.
+  - The PR title starts with the bead id. The body carries the worker's report: the red/green/refactor commit list, checks run and their results, tests added, follow-on beads and open questions.
+  - Keep the branch up to date by rebasing on `origin/main`, and force-push with lease. Don't merge `main` into it.
+  - Workers never merge their own PR.
+- **The orchestrator integrates PRs one at a time,** acting as an expert coder and code reviewer. For each PR:
+  1. Review the diff as a senior reviewer would: correctness, Go parity, the red → green → refactor history, test quality, any weakened or deleted assertions, naming and structure.
+  2. Assess fit with the rest of the codebase. Decide whether integrating it calls for a wider refactoring. A small one is done on the branch, or as a follow-up commit before merge; a larger one becomes a bead.
+  3. Check out the branch, rebase it on the latest `main`, and run the **full** checks: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` in `rust/`; `go test ./...` in `conformance/` (and at the root if Go was touched); `make ratchet` twice; the `scripts/` unittests; `scripts/commit-lint`.
+  4. If it's not ready, comment on the PR with specific feedback and send the worker back. If it is, merge it with a fast-forward or rebase merge so the red/green/refactor commits stay visible, then delete the branch.
+  5. Close the bead only once its PR has merged, then `bd sync`.
+- **Close merged branches on the remote.** A merged branch is deleted straight away (`git push origin --delete <branch>`, or the PR merge's delete-branch option). Never delete a branch whose commits aren't on `main`. The orchestrator checks for leftover merged branches on every tick.
 
 ## Beads (issue tracking)
-Beads (`bd`) is the source of truth for work. `.beads/issues.jsonl` is committed; the Dolt DB is not.
-**Only the orchestrator writes `.beads/issues.jsonl`.** Workers never commit changes to it; concurrent edits to that file lost beads in rebases.
-- Setup in a fresh clone: `npm i -g @beads/bd && bd bootstrap && git config beads.role maintainer`
-- `bd show <id>`: read your bead, including acceptance criteria and dependencies.
-- Discovered work (workers): `bd create ... --deps discovered-from:<your-id>`, then `bd show <new-id> --json | jq -c '.[]' >> .beads/inbox/<your-id>.jsonl` and commit that file (`chore(beads): inbox from <your-id>`). Unique filenames never conflict. Don't widen your own scope.
-- Done (workers): don't close the bead yourself. Your final report and pushed commits are the signal; the orchestrator verifies, then closes it.
-- Orchestrator: `bd import` each inbox file, delete it, then `bd export -o .beads/issues.jsonl` and commit.
-- If you ever must resolve a conflict in `.beads/issues.jsonl`, never take one side: merge line by line (one issue per line; for the same id keep the newer `updated_at`), and check that no id disappeared.
+Beads (`bd`) is the source of truth for work. **The beads data lives outside the repo's working tree:** in the beads Dolt database, synced through the Dolt remote (`bd dolt remote list`). It isn't stored as files in the source tree, and commits don't carry bead changes.
+- Setup in a fresh clone: `npm i -g @beads/bd && bd bootstrap && git config beads.role maintainer`. `bd bootstrap` pulls the database from the Dolt remote.
+- `bd show <id>` shows a bead, with its acceptance criteria and dependencies. `bd ready` lists the beads that are ready to work on.
+- Workers update their own bead as they go: notes, and status when blocked. They file discovered work with `bd create ... --deps discovered-from:<your-id>`. Don't widen your own scope.
+- **Every session syncs its beads with `bd sync` as its last action before reporting ready for archival.** `bd sync` pulls, merges (it resolves concurrent edits itself and halts on real conflicts, which must then be resolved, never overwritten), and pushes. A session is not ready for archival until `bd sync` has succeeded.
+- Status flow:
+  - The orchestrator sets `in_progress` when it dispatches a bead.
+  - The worker adds a note that its PR is open, with the PR number.
+  - The orchestrator closes the bead once the PR has merged.
+- **Stop-gap until the Dolt remote works.** On 2026-11-24 the first `bd dolt push` to the GitHub Dolt remote (`refs/dolt/data`) was refused with HTTP 403 from cloud sessions (bead crs-312). Until that's fixed, `.beads/issues.jsonl` and `scripts/beads-sync` stand in for the remote, and the orchestrator alone commits them. Once `bd sync` works, the JSONL file and the inbox mechanism are removed from the repo, and this paragraph is deleted.
 
 ## Session wrap-up (every session, workers and orchestrator)
 Before a session reports that its work is finished:
-1. Close off everything necessary: commit and push all work, leave no loose ends.
+1. Close off everything necessary. Workers: all work is committed on `bead/<id>`, rebased on `origin/main`, pushed, with the PR open and the full checks green. Leave no loose ends.
 2. Raise follow-on beads for anything that would improve the system or the platform, including wider refactorings that warrant a bigger change.
-3. Push the bead status (workers: their inbox file; orchestrator: `.beads/issues.jsonl`).
-4. Report up the chain (worker → orchestrator, orchestrator → user): everything done, what was verified and how, follow-ons raised, and an explicit readiness for archival.
+3. **Push the beads with `bd sync`. This is the last action before reporting.**
+4. Report up the chain: worker → orchestrator (and in the PR body), orchestrator → user. Cover everything done, what was verified and how, the PR link, the follow-ons raised, and an explicit `READY FOR ARCHIVAL`.
 5. **No session is archived without the user's approval.** Workers don't archive themselves; the orchestrator asks the user before archiving any worker.
 
 See `docs/orchestration.md` for how sessions are dispatched.
-- If `git status` doesn't show `.beads/` files, check `.git/info/exclude`. `bd` sometimes adds `.beads/` there; delete that line.

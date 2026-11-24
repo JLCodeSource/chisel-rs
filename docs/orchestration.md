@@ -1,30 +1,47 @@
 # Orchestration
 
-One long-running **orchestrator** session (Opus) dispatches beads to **worker** sessions (Sonnet), one bead per worker, up to 3 working at a time.
+One long-running **orchestrator** session (Opus) dispatches beads to **worker** sessions (Sonnet), one bead per worker. It then integrates their pull requests one at a time, as expert coder and code reviewer.
 
 ## Orchestrator tick (about every 30 min, via send_later)
-1. **Usage guard.** Read the latest rate-limit info. If the 5-hour or 7-day window is rejected, dispatch nothing and schedule the next tick just after the reset. Overage is disabled and is never worked around. Above about 85% of the 5-hour window, dispatch at most one worker (the user runs other sessions on the same allowance).
-2. **Sync and tidy.** Delete remote branches whose commits are all on `main` (never unmerged ones). `git pull --rebase`, then `scripts/beads-sync`. It imports `.beads/issues.jsonl`, imports and deletes every `.beads/inbox/*.jsonl`, restores any bead id that ever appeared in `issues.jsonl` in git history but is missing now (from the newest commit that had it), exports `.beads/issues.jsonl` and prints `imported/restored/total`. Safe to repeat. Commit the result. Tests: `python3 -m unittest scripts/test_beads_sync.py`.
-3. **Review each worker that reports READY FOR ARCHIVAL.**
-   - Read its commits: red (`test:` with failure output) → green → refactor (mandatory).
-   - Inspect any later `test:` commit that changes assertions, to rule out a weakening.
-   - Run the checks yourself: conformance in a clean env plus `make ratchet`; `cargo fmt --check`, `clippy --all-targets -D warnings` and `cargo test` in rust/; root Go tests if touched.
-   - If it passes, close the bead. If not, send it back with specific feedback.
-   - Triage the follow-on beads it raised.
-4. **Ask the user before archiving.** List the reviewed workers that are ready for archival and wait for the user's approval. Never archive without it.
-5. **Dispatch.** Fill free working slots from `bd ready` (no epics, highest priority first, skip `needs-human` beads). Mark the bead in_progress, push, create the session with docs/worker-prompt.md plus context naming the parallel workers, and record `worker:<session-id>` as assignee.
-6. **Wrap-up.** Close epics whose children are all closed. Raise follow-on beads for improvements to the system, platform or process. Export and push beads. Report to the user: what was verified, what was closed, follow-ons, workers awaiting archival approval, usage. Then schedule the next tick.
+1. **Usage guard.**
+   - Read the latest rate-limit info.
+   - If any window is rejected, or overage is in use, do nothing and schedule the next tick just after the reset. Never run on credit.
+   - Respect the user's weekly cap, and pause dispatch above about 80% of the 5-hour window. The user runs other sessions on the same allowance.
+2. **Sync.** Run `bd sync` (see the stop-gap note in AGENTS.md while the Dolt remote is blocked), and `git fetch origin`.
+3. **Integrate open PRs, one at a time, oldest first.** For each PR from a worker that reports READY FOR ARCHIVAL:
+   - **Review** the diff as a senior reviewer:
+     - correctness and parity with the Go reference;
+     - the red (`test:` with failure output) → green → refactor history, with refactor mandatory;
+     - any weakened, skipped or deleted assertions, and any removed expectation lines;
+     - test quality, naming and structure.
+   - **Assess integration.** Does it fit the surrounding code? Does it duplicate something? Does landing it call for a wider refactoring? Do small refactors as a commit on the branch before merging. Larger ones become a bead.
+   - **Test before merging.** Check out the branch, rebase it on the latest `main`, and run the full checks:
+     - in `rust/`: fmt, clippy `--all-targets -D warnings`, and test;
+     - in `conformance/`: `go test ./...` in a clean env;
+     - the root Go tests, if touched;
+     - `make ratchet` twice;
+     - the `scripts/` unittests;
+     - commit-lint.
+   - **Decide.**
+     - If it's not ready, comment on the PR with specific feedback and send the worker back with `send_message`.
+     - If it is ready, merge it with a rebase or fast-forward merge, so the red/green/refactor commits stay visible. Delete the branch, close the bead, triage the follow-ons, and `bd sync`.
+   - Only after a PR has merged does the next one get rebased onto the new `main` and tested.
+4. **Ask the user before archiving.** List the integrated workers that are ready for archival and wait for approval. Never archive without it.
+5. **Dispatch.** Fill free slots from `bd ready`: no epics, highest priority first, skipping `needs-human` beads. Set the bead to in_progress with assignee `worker:<session-id>`, `bd sync`, and create the session with docs/worker-prompt.md plus context naming the parallel workers.
+6. **Wrap-up.**
+   - Delete leftover merged branches.
+   - Close epics whose children are all closed.
+   - Raise follow-on beads for improvements to the system, platform or process.
+   - `bd sync` last.
+   - Report to the user: PRs reviewed and merged, PRs sent back, follow-ons, workers awaiting archival approval, usage.
+   - Schedule the next tick.
 
-Only the orchestrator moves beads to in_progress or closed.
+Only the orchestrator dispatches, merges PRs and closes beads. Changes the orchestrator makes itself, to docs or tooling, also go through a branch and PR, tested before merge.
 
 ## Worker contract
 See docs/worker-prompt.md. In short:
-- Work on branch `bead/<id>` with strict red/green/refactor.
-- Rebase and push to main.
-- Never touch `.beads/issues.jsonl`; put new beads in `.beads/inbox/<id>.jsonl`.
-- Wrap up: close loose ends, raise follow-on beads for system/platform improvements and wider refactorings, push.
-- Report to the orchestrator with READY FOR ARCHIVAL.
+- Branch `bead/<id>` with strict red/green/refactor.
+- Push the branch and open a PR. Never push to `main`, and never merge its own PR.
+- Wrap up: close loose ends, raise follow-on beads, and run `bd sync` as the last action.
+- Report to the orchestrator with the PR link and READY FOR ARCHIVAL.
 - Never archive itself.
-
-## Beads file ownership
-Only the orchestrator commits `.beads/issues.jsonl`. Concurrent worker edits lost beads in rebases (crs-550, crs-jfk, crs-z34 and crs-zsq had to be restored from history). Workers put new beads in `.beads/inbox/<bead-id>.jsonl`.
