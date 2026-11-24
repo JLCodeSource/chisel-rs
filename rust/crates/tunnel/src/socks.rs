@@ -9,6 +9,9 @@ use std::net::{IpAddr, SocketAddr};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+/// The `chisel` channel destination that asks the far side for its SOCKS5 server.
+pub const DESTINATION: &str = "socks";
+
 const VERSION: u8 = 5;
 const CMD_CONNECT: u8 = 1;
 

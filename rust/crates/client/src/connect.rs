@@ -75,7 +75,7 @@ impl client::Handler for Handler {
             return Ok(());
         }
         let target = String::from_utf8_lossy(data).into_owned();
-        if target == "socks" {
+        if target == chisel_tunnel::SOCKS_DESTINATION {
             if self.socks {
                 reply.accept().await;
                 tokio::spawn(async move {

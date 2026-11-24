@@ -228,7 +228,7 @@ impl Handler for ChiselHandler {
         // The channel's extra data is the raw destination "host:port".
         let dest = String::from_utf8_lossy(data).into_owned();
         let (addr, _) = l4_proto(&dest);
-        let socks = addr == "socks";
+        let socks = addr == chisel_tunnel::SOCKS_DESTINATION;
         if socks && !self.options.socks5 {
             debug!("Denied socks request, please enable socks");
             reply
