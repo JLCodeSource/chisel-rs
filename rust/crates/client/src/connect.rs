@@ -13,6 +13,7 @@ use russh::client::{self, Handle};
 use russh::keys::PublicKeyOrCertificate;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+use tokio::task::JoinSet;
 
 use crate::config::encode_config;
 use crate::server_url::ServerUrl;
@@ -86,27 +87,40 @@ pub struct Options<'a> {
     pub fingerprint: &'a str,
 }
 
-/// Connects, handshakes and serves the forward remotes until the SSH connection ends.
+/// Connects and serves the forward remotes, giving up once the SSH connection ends.
 pub async fn run(server: ServerUrl, remotes: Vec<Remote>, opts: Options<'_>) -> Result<(), String> {
+    // Go's connectionLoop retries with backoff after a disconnect (crs-05d.5); that loop wraps
+    // `run_session`. With no retries left it gives up.
+    run_session(&server, &remotes, opts).await?;
+    info("Disconnected");
+    info("Give up");
+    Err("connection attempts exhausted".into())
+}
+
+/// One session: connect, handshake, serve the listeners, and return when the SSH connection
+/// ends. Errors are failures to establish the session. The listeners die with the session.
+async fn run_session(
+    server: &ServerUrl,
+    remotes: &[Remote],
+    opts: Options<'_>,
+) -> Result<(), String> {
     info(&format!("Connecting to {}", server.to_url()));
-    let (session, closed) = connect_session(&server, opts).await?;
+    let (session, closed) = connect_session(server, opts).await?;
     let session = Arc::new(session);
     let t0 = Instant::now();
-    send_config(&session, &remotes).await?;
+    send_config(&session, remotes).await?;
     info(&format!("Connected (Latency {:?})", t0.elapsed()));
-    for remote in remotes.into_iter().filter(|r| !r.reverse) {
+    let mut listeners = JoinSet::new();
+    for remote in remotes.iter().filter(|r| !r.reverse) {
         let listener = TcpListener::bind(remote.local())
             .await
             .map_err(|e| e.to_string())?;
         info(&format!("tun: proxy#{remote}: Listening"));
-        tokio::spawn(serve_remote(session.clone(), listener, remote.remote()));
+        listeners.spawn(serve_remote(session.clone(), listener, remote.remote()));
     }
-    // Block until the SSH connection ends.
+    // Resolves (as an error) when russh drops the handler, however the session ended.
     let _ = closed.await;
-    info("Disconnected");
-    // Go retries with backoff here (crs-05d.5); with no retries left it gives up.
-    info("Give up");
-    Err("connection attempts exhausted".into())
+    Ok(())
 }
 
 /// WebSocket upgrade, SSH handshake and password auth with the `--auth` credentials.
