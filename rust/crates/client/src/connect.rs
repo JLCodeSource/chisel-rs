@@ -13,13 +13,14 @@ use russh::keys::PublicKeyOrCertificate;
 use russh::{Channel, ChannelOpenFailure, GlobalRequestReply};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
 use crate::config::encode_config;
 use crate::log::{debug, info};
 use crate::retry::{Backoff, Retry, exhausted, format_duration};
+use crate::reverse;
 use crate::server_url::ServerUrl;
 
 /// Why the host key was refused, shared with the caller since russh only reports "unknown key".
@@ -71,22 +72,11 @@ impl client::Handler for Handler {
                 .await;
             return Ok(());
         }
-        let target = String::from_utf8_lossy(data).into_owned();
-        // The dial must not stall the session loop.
-        tokio::spawn(async move {
-            // Dial before accepting, so a dead target is a refused channel (Go: ConnectionFailed).
-            match TcpStream::connect(&target).await {
-                Ok(mut conn) => {
-                    reply.accept().await;
-                    let _ =
-                        tokio::io::copy_bidirectional(&mut conn, &mut channel.into_stream()).await;
-                }
-                Err(e) => {
-                    debug!("Failed to dial {target}: {e}");
-                    reply.reject(ChannelOpenFailure::ConnectFailed).await;
-                }
-            }
-        });
+        tokio::spawn(reverse::serve(
+            channel,
+            reply,
+            String::from_utf8_lossy(data).into_owned(),
+        ));
         Ok(())
     }
 }
