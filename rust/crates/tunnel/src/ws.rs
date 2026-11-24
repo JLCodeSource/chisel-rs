@@ -149,12 +149,20 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let key = generate_key();
+    // A `Host` header from the caller (`--hostname`) replaces the default, as in Go's dialer.
+    let host = headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("host"))
+        .map_or(host_port, |(_, v)| v.as_str());
     let mut req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
          Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\
          Sec-WebSocket-Protocol: {PROTOCOL_VERSION}\r\n"
     );
-    for (name, value) in headers {
+    for (name, value) in headers
+        .iter()
+        .filter(|(n, _)| !n.eq_ignore_ascii_case("host"))
+    {
         req.push_str(&format!("{name}: {value}\r\n"));
     }
     req.push_str("\r\n");

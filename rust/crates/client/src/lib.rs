@@ -79,7 +79,16 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
     // Go parses --keepalive as a duration while parsing flags, so a bad value fails first.
     parse_duration(&args.keepalive)
         .map_err(|e| format!("invalid value for flag --keepalive: {e}"))?;
-    let headers = headers::parse_headers(&args.header)?;
+    let mut headers = headers::parse_headers(&args.header)?;
+    // Go moves --hostname onto the Host header and the TLS name; --sni overrides only the latter.
+    if let Some(h) = args.hostname.as_deref().filter(|h| !h.is_empty()) {
+        headers::set_header(&mut headers, "Host", h);
+    }
+    let server_name = args
+        .sni
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(args.hostname.as_deref().filter(|h| !h.is_empty()));
     let remotes = args
         .remotes
         .iter()
@@ -125,6 +134,7 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
                     fingerprint: args.fingerprint.as_deref().unwrap_or_default(),
                     tls: tls.as_ref(),
                     headers: &headers,
+                    server_name,
                 },
                 retry,
                 chisel_core::signal::interrupt(),

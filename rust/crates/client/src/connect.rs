@@ -129,6 +129,8 @@ pub struct Options<'a> {
     pub tls: Option<&'a Arc<rustls::ClientConfig>>,
     /// `--header` values sent on the WebSocket upgrade request.
     pub headers: &'a [(String, String)],
+    /// TLS server name from `--sni` / `--hostname`; defaults to the server's host.
+    pub server_name: Option<&'a str>,
 }
 
 /// A session that ran for at least this long resets the backoff (Go: `connected`).
@@ -244,8 +246,8 @@ async fn connect_session(
 ) -> Result<(Handle<Handler>, oneshot::Receiver<()>), String> {
     match opts.tls {
         Some(config) => {
-            let name =
-                ServerName::try_from(server.host().to_string()).map_err(|e| e.to_string())?;
+            let name = ServerName::try_from(opts.server_name.unwrap_or(server.host()).to_string())
+                .map_err(|e| e.to_string())?;
             let ws = ws_connect_tls(
                 &server.host_port,
                 name,
