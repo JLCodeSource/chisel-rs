@@ -80,6 +80,14 @@ func (p *Proc) Exited() bool {
 	}
 }
 
+// Signal sends sig to the process itself (not its group), like `kill -SIG pid`.
+func (p *Proc) Signal(t testing.TB, sig syscall.Signal) {
+	t.Helper()
+	if err := p.cmd.Process.Signal(sig); err != nil {
+		t.Fatalf("signal %s to %s: %v", sig, p.name, err)
+	}
+}
+
 // Stop terminates the process group (SIGTERM, then SIGKILL) and waits.
 func (p *Proc) Stop() {
 	if p.Exited() {
