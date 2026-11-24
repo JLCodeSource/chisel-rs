@@ -25,6 +25,22 @@ pub fn render(level: Level, verbose: bool, prefix: &str, msg: &str) -> Option<St
     }
 }
 
+/// One info-level line under `prefix` (`server`, `client`).
+#[macro_export]
+macro_rules! log_info {
+    ($prefix:expr, $($arg:tt)*) => {
+        $crate::log::emit($crate::log::Level::Info, $prefix, format_args!($($arg)*))
+    };
+}
+
+/// One debug-level line under `prefix`, printed only with `-v`.
+#[macro_export]
+macro_rules! log_debug {
+    ($prefix:expr, $($arg:tt)*) => {
+        $crate::log::emit($crate::log::Level::Debug, $prefix, format_args!($($arg)*))
+    };
+}
+
 /// Go's `log.Ldate|log.Ltime` stamp for local time `now`.
 pub fn timestamp(now: chrono::NaiveDateTime) -> String {
     now.format("%Y/%m/%d %H:%M:%S").to_string()

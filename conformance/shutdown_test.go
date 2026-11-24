@@ -40,8 +40,7 @@ func TestServerSIGINTExitsZero(t *testing.T) {
 // conformance:tags mvp
 func TestClientSIGTERMExitsZero(t *testing.T) {
 	srv := harness.StartServer(t)
-	echo := harness.StartEcho(t)
-	client := harness.StartClient(t, srv, fmt.Sprintf("127.0.0.1:%d:%s", harness.FreePort(t), echo))
+	client := harness.StartClient(t, srv, echoRemote(t))
 	client.Signal(t, syscall.SIGTERM)
 	if code := client.WaitExit(t, 10*time.Second); code != 0 {
 		t.Fatalf("client exit code %d after SIGTERM, want 0:\n%s", code, client.Logs())
@@ -52,8 +51,7 @@ func TestClientSIGTERMExitsZero(t *testing.T) {
 // conformance:tags mvp
 func TestClientSIGINTExitsZero(t *testing.T) {
 	srv := harness.StartServer(t)
-	echo := harness.StartEcho(t)
-	client := harness.StartClient(t, srv, fmt.Sprintf("127.0.0.1:%d:%s", harness.FreePort(t), echo))
+	client := harness.StartClient(t, srv, echoRemote(t))
 	client.Signal(t, syscall.SIGINT)
 	if code := client.WaitExit(t, 10*time.Second); code != 0 {
 		t.Fatalf("client exit code %d after SIGINT, want 0:\n%s", code, client.Logs())
@@ -88,6 +86,13 @@ func TestServerSIGTERMClosesClientTunnels(t *testing.T) {
 	}
 }
 
+// echoRemote starts an echo server and returns a remote forwarding a free local
+// port to it.
+func echoRemote(t testing.TB) string {
+	t.Helper()
+	return fmt.Sprintf("127.0.0.1:%d:%s", harness.FreePort(t), harness.StartEcho(t))
+}
+
 func isTimeout(err error) bool {
 	ne, ok := err.(net.Error)
 	return ok && ne.Timeout()
@@ -99,7 +104,7 @@ func isTimeout(err error) bool {
 // conformance:tags mvp
 func TestServerVerboseLogsDebugLines(t *testing.T) {
 	srv := harness.StartServer(t, "-v")
-	harness.StartClient(t, srv, fmt.Sprintf("127.0.0.1:%d:%s", harness.FreePort(t), harness.StartEcho(t)))
+	harness.StartClient(t, srv, echoRemote(t))
 	srv.WaitLog(t, "Handshaking with", 5*time.Second)
 	srv.WaitLog(t, "Verifying configuration", 5*time.Second)
 }
@@ -107,7 +112,7 @@ func TestServerVerboseLogsDebugLines(t *testing.T) {
 // conformance:tags mvp
 func TestServerQuietOmitsDebugLines(t *testing.T) {
 	srv := harness.StartServer(t)
-	harness.StartClient(t, srv, fmt.Sprintf("127.0.0.1:%d:%s", harness.FreePort(t), harness.StartEcho(t)))
+	harness.StartClient(t, srv, echoRemote(t))
 	srv.WaitLog(t, "session#1: Open", 5*time.Second)
 	if logs := srv.Logs(); strings.Contains(logs, "Handshaking") || strings.Contains(logs, "Verifying configuration") {
 		t.Fatalf("debug lines without -v:\n%s", logs)
@@ -119,7 +124,7 @@ func TestServerQuietOmitsDebugLines(t *testing.T) {
 // conformance:tags mvp
 func TestClientVerboseLogsDebugLines(t *testing.T) {
 	srv := harness.StartServer(t)
-	client := harness.StartClient(t, srv.Via("-v"), fmt.Sprintf("127.0.0.1:%d:%s", harness.FreePort(t), harness.StartEcho(t)))
+	client := harness.StartClient(t, srv.Via("-v"), echoRemote(t))
 	client.WaitLog(t, "Handshaking...", time.Second)
 	client.WaitLog(t, "Sending config", time.Second)
 }
@@ -127,7 +132,7 @@ func TestClientVerboseLogsDebugLines(t *testing.T) {
 // conformance:tags mvp
 func TestClientQuietOmitsDebugLines(t *testing.T) {
 	srv := harness.StartServer(t)
-	client := harness.StartClient(t, srv, fmt.Sprintf("127.0.0.1:%d:%s", harness.FreePort(t), harness.StartEcho(t)))
+	client := harness.StartClient(t, srv, echoRemote(t))
 	if logs := client.Logs(); strings.Contains(logs, "Handshaking...") || strings.Contains(logs, "Sending config") {
 		t.Fatalf("debug lines without -v:\n%s", logs)
 	}
@@ -150,7 +155,7 @@ func assertTimestamped(t *testing.T, name, logs string) {
 // conformance:tags mvp
 func TestLogLinesCarryGoTimestamp(t *testing.T) {
 	srv := harness.StartServer(t)
-	client := harness.StartClient(t, srv, fmt.Sprintf("127.0.0.1:%d:%s", harness.FreePort(t), harness.StartEcho(t)))
+	client := harness.StartClient(t, srv, echoRemote(t))
 	srv.WaitLog(t, "session#1: Open", 5*time.Second)
 	assertTimestamped(t, "server", srv.Logs())
 	assertTimestamped(t, "client", client.Logs())

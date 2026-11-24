@@ -5,7 +5,6 @@ use std::time::Instant;
 
 use chisel_core::BUILD_VERSION;
 use chisel_core::keys::{FingerprintMatch, fingerprint_sha256, verify_fingerprint};
-use chisel_core::log::Level;
 use chisel_core::remote::Remote;
 use chisel_core::users::parse_auth;
 use chisel_tunnel::ws_connect;
@@ -17,17 +16,8 @@ use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
 use crate::config::encode_config;
+use crate::log::{debug, info};
 use crate::server_url::ServerUrl;
-
-/// Logs like Go's `cio.Logger`: `<date> client: <msg>` on stderr.
-fn info(msg: &str) {
-    chisel_core::log::emit(Level::Info, "client", format_args!("{msg}"));
-}
-
-/// Debug-level line, printed only with `-v`.
-fn debug(msg: &str) {
-    chisel_core::log::emit(Level::Debug, "client", format_args!("{msg}"));
-}
 
 /// Why the host key was refused, shared with the caller since russh only reports "unknown key".
 type Rejection = Arc<Mutex<Option<String>>>;
@@ -72,10 +62,10 @@ fn host_key_blob(key: &PublicKeyOrCertificate) -> Result<Vec<u8>, russh::keys::s
 fn log_match(expect: &str, blob: &[u8], matched: &FingerprintMatch) {
     match matched {
         FingerprintMatch::Unchecked => {}
-        FingerprintMatch::Sha256 => info(&format!("Fingerprint {}", fingerprint_sha256(blob))),
-        FingerprintMatch::LegacyMd5 { sha256 } => info(&format!(
+        FingerprintMatch::Sha256 => info!("Fingerprint {}", fingerprint_sha256(blob)),
+        FingerprintMatch::LegacyMd5 { sha256 } => info!(
             "Specified deprecated MD5 fingerprint ({expect}), please update to the new SHA256 fingerprint: {sha256}"
-        )),
+        ),
     }
 }
 
@@ -106,12 +96,12 @@ pub async fn run(
     tokio::select! {
         result = run_session(&server, &remotes, opts) => {
             result?;
-            info("Disconnected");
-            info("Give up");
+            info!("Disconnected");
+            info!("Give up");
             Err("connection attempts exhausted".into())
         }
         () = shutdown => {
-            info("Cancelled");
+            info!("Cancelled");
             Ok(())
         }
     }
@@ -124,19 +114,19 @@ async fn run_session(
     remotes: &[Remote],
     opts: Options<'_>,
 ) -> Result<(), String> {
-    info(&format!("Connecting to {}", server.to_url()));
+    info!("Connecting to {}", server.to_url());
     let (session, closed) = connect_session(server, opts).await?;
     let session = Arc::new(session);
     let t0 = Instant::now();
-    debug("Sending config");
+    debug!("Sending config");
     send_config(&session, remotes).await?;
-    info(&format!("Connected (Latency {:?})", t0.elapsed()));
+    info!("Connected (Latency {:?})", t0.elapsed());
     let mut listeners = JoinSet::new();
     for remote in remotes.iter().filter(|r| !r.reverse) {
         let listener = TcpListener::bind(remote.local())
             .await
             .map_err(|e| e.to_string())?;
-        info(&format!("tun: proxy#{remote}: Listening"));
+        info!("tun: proxy#{remote}: Listening");
         listeners.spawn(serve_remote(session.clone(), listener, remote.remote()));
     }
     // Resolves (as an error) when russh drops the handler, however the session ended.
@@ -152,7 +142,7 @@ async fn connect_session(
     let ws = ws_connect(&server.host_port, &server.path, &[])
         .await
         .map_err(|e| e.to_string())?;
-    debug("Handshaking...");
+    debug!("Handshaking...");
     let rejection = Rejection::default();
     let (closed_tx, closed) = oneshot::channel();
     let handler = Handler {
@@ -175,7 +165,7 @@ async fn connect_session(
         .await
         .map_err(|e| e.to_string())?;
     if !result.success() {
-        info("Authentication failed");
+        info!("Authentication failed");
         return Err("unable to authenticate".into());
     }
     Ok((session, closed))
@@ -208,7 +198,7 @@ async fn serve_remote(session: Arc<Handle<Handler>>, listener: TcpListener, dest
                     let mut chan = chan.into_stream();
                     let _ = tokio::io::copy_bidirectional(&mut conn, &mut chan).await;
                 }
-                Err(e) => info(&format!("Stream error: {e}")),
+                Err(e) => info!("Stream error: {e}"),
             }
         });
     }

@@ -6,6 +6,7 @@ use server_url::parse_server_url;
 
 pub mod config;
 mod connect;
+mod log;
 pub mod server_url;
 
 /// Run chisel in client mode.
