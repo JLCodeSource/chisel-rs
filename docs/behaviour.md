@@ -219,6 +219,9 @@ component prefix (`share/cio/logger.go:90-118`). Info is on by default for both 
 
 ## Notes for follow-ups
 
+* Code-path gaps seen from the Go side (coverage of the suite against `go build -cover`), and the
+  paths neither the suite nor this catalogue covers: [conformance/coverage/README.md](../conformance/coverage/README.md).
+
 * Exit code for usage errors (B-007/B-008) and bare `chisel` (B-004): Go 1/0, Rust 2/2. Decide
   whether to match Go (clap's `error.exit()` can be replaced) or record a decision in
   `docs/decisions/`.
