@@ -31,6 +31,8 @@ struct Handler {
     rejection: Rejection,
     /// Go's `Config.Outbound`: only a client with `R:` remotes dials targets for the server.
     outbound: bool,
+    /// Go's `Config.Socks`: serve SOCKS5 on `socks` channels, only with `R:` and a socks remote.
+    socks: bool,
     /// Dropped with the handler, i.e. when russh's session task ends, however it ends.
     _closed: oneshot::Sender<()>,
 }
@@ -72,11 +74,22 @@ impl client::Handler for Handler {
                 .await;
             return Ok(());
         }
-        tokio::spawn(reverse::serve(
-            channel,
-            reply,
-            String::from_utf8_lossy(data).into_owned(),
-        ));
+        let target = String::from_utf8_lossy(data).into_owned();
+        if target == "socks" {
+            if self.socks {
+                reply.accept().await;
+                tokio::spawn(async move {
+                    let _ = chisel_tunnel::serve_socks(channel.into_stream()).await;
+                });
+            } else {
+                debug!("Denied socks request, please enable socks");
+                reply
+                    .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
+            }
+            return Ok(());
+        }
+        tokio::spawn(reverse::serve(channel, reply, target));
         Ok(())
     }
 }
@@ -187,11 +200,10 @@ async fn run_session(server: &ServerUrl, remotes: &[Remote], opts: Options<'_>) 
         stable: false,
         error: Some(error),
     };
-    let (session, closed) =
-        match connect_session(server, opts, remotes.iter().any(|r| r.reverse)).await {
-            Ok(s) => s,
-            Err(e) => return fail(e),
-        };
+    let (session, closed) = match connect_session(server, opts, Serves::of(remotes)).await {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
     let session = Arc::new(session);
     let t0 = Instant::now();
     debug!("Sending config");
@@ -226,7 +238,7 @@ async fn run_session(server: &ServerUrl, remotes: &[Remote], opts: Options<'_>) 
 async fn connect_session(
     server: &ServerUrl,
     opts: Options<'_>,
-    outbound: bool,
+    serves: Serves,
 ) -> Result<(Handle<Handler>, oneshot::Receiver<()>), String> {
     match opts.tls {
         Some(config) => {
@@ -235,13 +247,30 @@ async fn connect_session(
             let ws = ws_connect_tls(&server.host_port, name, config.clone(), &server.path, &[])
                 .await
                 .map_err(|e| e.to_string())?;
-            ssh_session(ws, opts, outbound).await
+            ssh_session(ws, opts, serves).await
         }
         None => {
             let ws = ws_connect(&server.host_port, &server.path, &[])
                 .await
                 .map_err(|e| e.to_string())?;
-            ssh_session(ws, opts, outbound).await
+            ssh_session(ws, opts, serves).await
+        }
+    }
+}
+
+/// What the server may ask this client to do (Go's `Config.Outbound` and `Config.Socks`).
+#[derive(Clone, Copy)]
+struct Serves {
+    outbound: bool,
+    socks: bool,
+}
+
+impl Serves {
+    fn of(remotes: &[Remote]) -> Self {
+        let outbound = remotes.iter().any(|r| r.reverse);
+        Serves {
+            outbound,
+            socks: outbound && remotes.iter().any(|r| r.socks),
         }
     }
 }
@@ -250,7 +279,7 @@ async fn connect_session(
 async fn ssh_session<S>(
     ws: S,
     opts: Options<'_>,
-    outbound: bool,
+    serves: Serves,
 ) -> Result<(Handle<Handler>, oneshot::Receiver<()>), String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -261,7 +290,8 @@ where
     let handler = Handler {
         fingerprint: opts.fingerprint.to_string(),
         rejection: rejection.clone(),
-        outbound,
+        outbound: serves.outbound,
+        socks: serves.socks,
         _closed: closed_tx,
     };
     let mut session = client::connect_stream(Arc::new(client::Config::default()), ws, handler)
