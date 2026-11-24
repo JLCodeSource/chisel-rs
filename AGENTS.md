@@ -42,8 +42,8 @@ Every bead lands through its own branch and pull request. **Nobody pushes straig
 
 ## Where sessions run
 All sessions (orchestrator and workers) run as **local Claude Code sessions on the maintainer's laptop**, each started with Remote Control so it can be followed and steered from the Claude app. Cloud sessions can pull beads but are refused when pushing them (HTTP 403 on `refs/dolt/data`, bead crs-312), so they are not used for bead work.
-- The main clone is `~/code/chisel-rs`. It belongs to the orchestrator.
-- Each worker gets its own git worktree at `~/code/chisel-rs-wt/<bead-id>` on branch `bead/<bead-id>`. Workers never touch the main clone or another worker's worktree.
+- The main clone is `~/code/JLCodeSource/chisel-rs`. It belongs to the orchestrator.
+- Each worker gets its own git worktree at `~/code/JLCodeSource/chisel-rs-wt/<bead-id>` on branch `bead/<bead-id>`. Workers never touch the main clone or another worker's worktree.
 - At most two workers run at once: the builds and `make ratchet` run on the laptop too.
 
 ## Beads (issue tracking)

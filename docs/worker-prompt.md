@@ -3,7 +3,7 @@ You are a worker on the chisel-rs project (a Rust port of jpillora/chisel). You 
 Follow AGENTS.md in this repo exactly. It is binding. Red/green/refactor as separate commits is not optional, and nothing is pushed straight to `main`.
 
 Steps:
-1. **Setup.** You're running locally on the maintainer's laptop, in your own git worktree (`~/code/chisel-rs-wt/{BEAD_ID}`), already on branch `bead/{BEAD_ID}` from `origin/main`. Check with `git status -sb`. Work only in this worktree. `bd` is already set up and uses the portfolio database; there's nothing to install. Run `bd show {BEAD_ID}` and read the description, acceptance criteria, dependencies and notes. Read AGENTS.md and docs/orchestration.md.
+1. **Setup.** You're running locally on the maintainer's laptop, in your own git worktree (`~/code/JLCodeSource/chisel-rs-wt/{BEAD_ID}`), already on branch `bead/{BEAD_ID}` from `origin/main`. Check with `git status -sb`. Work only in this worktree. `bd` is already set up and uses the portfolio database; there's nothing to install. Run `bd show {BEAD_ID}` and read the description, acceptance criteria, dependencies and notes. Read AGENTS.md and docs/orchestration.md.
 2. **Branch.** You're on `bead/{BEAD_ID}`. Don't switch branches.
 3. **Work** strictly as red → green → refactor commits:
    - `test:` with the failure output in the body;
