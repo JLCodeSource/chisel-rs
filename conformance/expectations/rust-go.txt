@@ -50,3 +50,7 @@ TestTLSMissingClientCert
 TestTLSMissingClientCA
 TestTLSClientMissingCAFileIsFatal
 TestTLSClientInvalidCAPEMIsFatal
+TestMTLS
+TestMTLSCADirectory
+TestMTLSWithSkipVerify
+TestTLSClientCertWithoutKeyIsFatal
