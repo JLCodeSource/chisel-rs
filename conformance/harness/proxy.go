@@ -2,6 +2,7 @@ package harness
 
 import (
 	"bufio"
+	"encoding/base64"
 	"io"
 	"net"
 	"net/http"
@@ -52,11 +53,22 @@ func pipe(a, b net.Conn) {
 // StartConnectProxy starts an HTTP CONNECT proxy.
 func StartConnectProxy(t testing.TB) *Proxy {
 	t.Helper()
+	return startConnectProxy(t, "")
+}
+
+// startConnectProxy requires Basic credentials "user:pass" when creds is non-empty.
+func startConnectProxy(t testing.TB, creds string) *Proxy {
+	t.Helper()
 	p := &Proxy{}
 	p.Addr = startListener(t, func(c net.Conn) {
 		br := bufio.NewReader(c)
 		req, err := http.ReadRequest(br)
 		if err != nil || req.Method != http.MethodConnect {
+			c.Close()
+			return
+		}
+		if creds != "" && req.Header.Get("Proxy-Authorization") != "Basic "+base64.StdEncoding.EncodeToString([]byte(creds)) {
+			c.Write([]byte("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"proxy\"\r\n\r\n"))
 			c.Close()
 			return
 		}
@@ -80,6 +92,12 @@ func StartConnectProxy(t testing.TB) *Proxy {
 // StartSocks5Proxy starts a no-auth SOCKS5 proxy supporting CONNECT.
 func StartSocks5Proxy(t testing.TB) *Proxy {
 	t.Helper()
+	return startSocks5Proxy(t, "", "")
+}
+
+// startSocks5Proxy requires RFC 1929 username/password auth when user is non-empty.
+func startSocks5Proxy(t testing.TB, user, pass string) *Proxy {
+	t.Helper()
 	p := &Proxy{}
 	p.Addr = startListener(t, func(c net.Conn) {
 		fail := func() { c.Close() }
@@ -92,7 +110,12 @@ func StartSocks5Proxy(t testing.TB) *Proxy {
 			fail()
 			return
 		}
-		c.Write([]byte{5, 0})
+		if user == "" {
+			c.Write([]byte{5, 0})
+		} else if !socks5Authenticate(c, user, pass) {
+			fail()
+			return
+		}
 		r := make([]byte, 4)
 		if _, err := io.ReadFull(c, r); err != nil || r[1] != 1 {
 			fail()
@@ -141,12 +164,40 @@ func StartSocks5Proxy(t testing.TB) *Proxy {
 // credentials (407 otherwise).
 func StartConnectProxyAuth(t testing.TB, user, pass string) *Proxy {
 	t.Helper()
-	return StartConnectProxy(t)
+	return startConnectProxy(t, user+":"+pass)
 }
 
 // StartSocks5ProxyAuth starts a SOCKS5 proxy that demands username/password
 // authentication (RFC 1929).
 func StartSocks5ProxyAuth(t testing.TB, user, pass string) *Proxy {
 	t.Helper()
-	return StartSocks5Proxy(t)
+	return startSocks5Proxy(t, user, pass)
+}
+
+// socks5Authenticate selects username/password auth and verifies the
+// credentials; the method-selection request was already read.
+func socks5Authenticate(c net.Conn, user, pass string) bool {
+	c.Write([]byte{5, 2})
+	h := make([]byte, 2) // version, ulen
+	if _, err := io.ReadFull(c, h); err != nil || h[0] != 1 {
+		return false
+	}
+	u := make([]byte, h[1])
+	if _, err := io.ReadFull(c, u); err != nil {
+		return false
+	}
+	pl := make([]byte, 1)
+	if _, err := io.ReadFull(c, pl); err != nil {
+		return false
+	}
+	p := make([]byte, pl[0])
+	if _, err := io.ReadFull(c, p); err != nil {
+		return false
+	}
+	if string(u) != user || string(p) != pass {
+		c.Write([]byte{1, 1})
+		return false
+	}
+	c.Write([]byte{1, 0})
+	return true
 }
