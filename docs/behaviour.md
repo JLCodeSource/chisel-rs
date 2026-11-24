@@ -30,17 +30,17 @@ Legend for the harness: `srv.Via(args…)` starts a client with extra flags; `St
 
 | ID | Behaviour | Go source | Conformance | Rust today |
 |---|---|---|---|---|
-| B-001 | `chisel --version` / `-v` prints the bare build version plus newline to **stdout**, exit 0. Only recognised before the first non-dash argument. | `main.go:45-48,104-114` | UNCOVERED | ✅ `cli.rs::version_flags_print_bare_build_version_like_go` |
-| B-002 | Build version is `0.0.0-src` unless stamped by ldflags; falls back to the Go module version (`v` stripped) when built with `go install pkg@version`. | `share/version.go:24-36` | UNCOVERED | ⚠️ `CHISEL_BUILD_VERSION` at compile time (`core/src/lib.rs:8`); no module-version fallback (n/a for Rust) |
-| B-003 | `chisel server --version` is not a version request (only the root flag is); it fails with usage on stderr, exit 1 (verified by running the binary). | `main.go:45,104-114` | UNCOVERED | ⚠️ clap rejects it, exit 2 (see B-008) |
-| B-004 | `chisel`, `--help`, `-h`, `-help`, `--h` print the root help to **stdout** (no trailing error) and exit **0**. Help lists `--version, -v`, `--help, -h`, commands `client` and `server`, a `Version:` line `<build> (<go runtime>)` and `Read more: https://github.com/jpillora/chisel`. | `main.go:41-44,52-55,90-102,27-28` | UNCOVERED | ⚠️ `--help` exits 0 and lists both commands (`cli.rs::root_help_lists_both_commands`); bare `chisel` exits **2** with help on stderr; no `Version:`/`Read more:` text |
-| B-005 | `chisel server --help` / `client --help` print command help (usage, flags, `Signals:` block, client also the `<remote>` syntax block) to stdout, exit 0. | `main.go:41-44,71-88,126-133,236-310` | UNCOVERED | ⚠️ flag names asserted (`cli.rs::server_help_has_every_go_flag`, `client_help_has_every_go_flag`); no Signals/remotes text |
-| B-006 | Server usage line is `chisel server [options]`; client usage line is `chisel client [options] <server> <remote> [remote] ...`. | opts-derived (`main.go:71-88`, `client/client.go:40,42`) | UNCOVERED | ✅ `override_usage` (`server/src/lib.rs:9`, `client/src/lib.rs:18`) |
-| B-007 | Unknown command (`chisel bogus`, `chisel version`) prints root help plus an `Error:` block to **stderr**, exit **1**. | `main.go:49-50` | UNCOVERED | ⚠️ error to stderr, exit **2** |
-| B-008 | Any parse error (unknown flag, missing `<server>` or `<remote>`) prints the selected command's help plus `Error:` to **stderr**, exit **1**. | `main.go:49-50` | UNCOVERED | ⚠️ exit **2** (clap); asserted as 2 by `cli.rs::unknown_flag_and_missing_args_are_usage_errors`. Deliberate divergence to confirm |
+| B-001 | `chisel --version` / `-v` prints the bare build version plus newline to **stdout**, exit 0. Only recognised before the first non-dash argument. | `main.go:45-48,104-114` | `TestVersionFlagPrintsBareVersion` | ✅ `cli.rs::version_flags_print_bare_build_version_like_go` |
+| B-002 | Build version is `0.0.0-src` unless stamped by ldflags; falls back to the Go module version (`v` stripped) when built with `go install pkg@version`. | `share/version.go:24-36` | n/a (build-time stamping; not observable black-box. Bare-version shape: `TestVersionFlagPrintsBareVersion`) | ⚠️ `CHISEL_BUILD_VERSION` at compile time (`core/src/lib.rs:8`); no module-version fallback (n/a for Rust) |
+| B-003 | `chisel server --version` is not a version request (only the root flag is); it fails with usage on stderr, exit 1 (verified by running the binary). | `main.go:45,104-114` | `TestVersionFlagOnlyAtRoot` | ⚠️ clap rejects it, exit 2 (see B-008) |
+| B-004 | `chisel`, `--help`, `-h`, `-help`, `--h` print the root help to **stdout** (no trailing error) and exit **0**. Help lists `--version, -v`, `--help, -h`, commands `client` and `server`, a `Version:` line `<build> (<go runtime>)` and `Read more: https://github.com/jpillora/chisel`. | `main.go:41-44,52-55,90-102,27-28` | `TestRootHelpFlags`, `TestRootHelpVariants`, `TestRootHelpFooter` | ⚠️ `--help` exits 0 and lists both commands (`cli.rs::root_help_lists_both_commands`); bare `chisel` exits **2** with help on stderr; no `Version:`/`Read more:` text |
+| B-005 | `chisel server --help` / `client --help` print command help (usage, flags, `Signals:` block, client also the `<remote>` syntax block) to stdout, exit 0. | `main.go:41-44,71-88,126-133,236-310` | `TestCommandHelp`, `TestCommandHelpText` | ⚠️ flag names asserted (`cli.rs::server_help_has_every_go_flag`, `client_help_has_every_go_flag`); no Signals/remotes text |
+| B-006 | Server usage line is `chisel server [options]`; client usage line is `chisel client [options] <server> <remote> [remote] ...`. | opts-derived (`main.go:71-88`, `client/client.go:40,42`) | `TestCommandHelp` | ✅ `override_usage` (`server/src/lib.rs:9`, `client/src/lib.rs:18`) |
+| B-007 | Unknown command (`chisel bogus`, `chisel version`) prints root help plus an `Error:` block to **stderr**, exit **1**. | `main.go:49-50` | `TestUnknownCommandExitsOne` | ⚠️ error to stderr, exit **2** |
+| B-008 | Any parse error (unknown flag, missing `<server>` or `<remote>`) prints the selected command's help plus `Error:` to **stderr**, exit **1**. | `main.go:49-50` | `TestParseErrorsFail`, `TestParseErrorsExitOne` | ⚠️ exit **2** (clap); asserted as 2 by `cli.rs::unknown_flag_and_missing_args_are_usage_errors`. Deliberate divergence to confirm |
 | B-009 | A runtime error returned from `Run` is logged with `log.Fatal` (timestamped, no component prefix) and exits **1**. | `main.go:56-58` | `TestServerInvalidAuthStringIsFatal`, `TestServerMissingAuthFileIsFatal`, `TestTLSServerMissingCertFileIsFatal`, `TestTLSServerMissingCAIsFatal`, `TestTLSClientCertWithoutKeyIsFatal`, `TestTLSClientMissingCAFileIsFatal`, `TestTLSClientInvalidCAPEMIsFatal`, `TestClientGivesUpAfterMaxRetryCount` (non-zero exit) | ✅ per expectations (`cli/src/main.rs:30-37`) |
-| B-010 | Short flags: only `-p` (server `--port`) and `-v` (`--verbose`, both commands; root `--version`) and `-h`. Every other flag is long-only (`short=-`). | `main.go:158-164,313-319`, `client/client.go:46` | UNCOVERED | ✅ `cli.rs::short_flags_parse` |
-| B-011 | Single-dash long forms are accepted as well as double-dash (`chisel server -port 18999` listens; verified by running the binary). | opts library; help variants at `main.go:90-97` | UNCOVERED | ❌ clap accepts `--x` only |
+| B-010 | Short flags: only `-p` (server `--port`) and `-v` (`--verbose`, both commands; root `--version`) and `-h`. Every other flag is long-only (`short=-`). | `main.go:158-164,313-319`, `client/client.go:46` | `TestShortFlags` | ✅ `cli.rs::short_flags_parse` |
+| B-011 | Single-dash long forms are accepted as well as double-dash (`chisel server -port 18999` listens; verified by running the binary). | opts library; help variants at `main.go:90-97` | `TestSingleDashLongFlags` | ❌ clap accepts `--x` only |
 
 ## 2. Server flags and environment
 
@@ -238,7 +238,7 @@ Counts exclude rows marked `n/a` (not observable). **Covered** means at least on
 
 | Area | Covered | UNCOVERED | Total |
 |---|---|---|---|
-| Command line, help, version, exit codes | 1 | 10 | 11 |
+| Command line, help, version, exit codes | 10 | 0 | 10 |
 | Server flags and environment | 4 | 8 | 12 |
 | Client flags and environment | 10 | 4 | 14 |
 | Keys and fingerprints | 7 | 0 | 7 |
@@ -250,22 +250,12 @@ Counts exclude rows marked `n/a` (not observable). **Covered** means at least on
 | Process lifecycle, signals, retries | 5 | 4 | 9 |
 | Logging | 7 | 0 | 7 |
 | Environment variables (complete list) | 2 | 14 | 16 |
-| **Total** | **62** | **59** | **121** |
+| **Total** | **71** | **49** | **120** |
 
 ### UNCOVERED, by area (input to crs-59x.14)
 
 **Command line, help, version, exit codes**
 
-* B-001: `chisel --version` / `-v` prints the bare build version plus newline to stdout, exit …
-* B-002: Build version is `0.0.0-src` unless stamped by ldflags; falls back to the Go module …
-* B-003: `chisel server --version` is not a version request (only the root flag is); it fails …
-* B-004: `chisel`, `--help`, `-h`, `-help`, `--h` print the root help to stdout (no trailing …
-* B-005: `chisel server --help` / `client --help` print command help (usage, flags …
-* B-006: Server usage line is `chisel server [options]`; client usage line is …
-* B-007: Unknown command (`chisel bogus`, `chisel version`) prints root help plus an `Error:` …
-* B-008: Any parse error (unknown flag, missing `<server>` or `<remote>`) prints the selected …
-* B-010: Short flags: only `-p` (server `--port`) and `-v` (`--verbose`, both commands; root …
-* B-011: Single-dash long forms are accepted as well as double-dash …
 
 **Server flags and environment**
 
