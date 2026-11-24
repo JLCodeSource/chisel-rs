@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -175,17 +174,7 @@ func TestServerPidFile(t *testing.T) {
 	port := harness.FreePort(t)
 	p := harness.Spawn(t, harness.Cmd{Bin: harness.ServerBin(t), Args: []string{"server", "--port", fmt.Sprint(port), "--pid"}, Dir: dir})
 	p.WaitLog(t, "Listening", 10*time.Second)
-	path := filepath.Join(dir, "chisel.pid")
-	b, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("no pid file: %v", err)
-	}
-	if string(b) != strconv.Itoa(p.Pid()) {
-		t.Fatalf("pid file %q, want %d (decimal, no newline)", b, p.Pid())
-	}
-	if st, _ := os.Stat(path); st.Mode().Perm() != 0o644 {
-		t.Fatalf("pid file mode %v, want 0644", st.Mode().Perm())
-	}
+	assertPidFile(t, dir, p.Pid())
 }
 
 // B-154 B-031 B-063

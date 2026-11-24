@@ -2,6 +2,9 @@ package conformance_test
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -56,4 +59,20 @@ func listeningServer(t *testing.T, env []string, args ...string) *harness.Proc {
 	p := serverProc(t, env, append([]string{"--port", fmt.Sprint(harness.FreePort(t))}, args...)...)
 	p.WaitLog(t, "Listening", 10*time.Second)
 	return p
+}
+
+// assertPidFile checks dir/chisel.pid holds pid in decimal with no newline, mode 0644.
+func assertPidFile(t *testing.T, dir string, pid int) {
+	t.Helper()
+	path := filepath.Join(dir, "chisel.pid")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("no pid file: %v", err)
+	}
+	if string(b) != strconv.Itoa(pid) {
+		t.Fatalf("pid file %q, want %d (decimal, no newline)", b, pid)
+	}
+	if st, _ := os.Stat(path); st.Mode().Perm() != 0o644 {
+		t.Fatalf("pid file mode %v, want 0644", st.Mode().Perm())
+	}
 }

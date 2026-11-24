@@ -70,6 +70,9 @@ func (s *Server) Fingerprint(t testing.TB) string {
 	return m[1]
 }
 
+// Addr is the host:port clients dial (without any At/Via adjustments).
+func (s *Server) Addr() string { return fmt.Sprintf("127.0.0.1:%d", s.Port) }
+
 // Via returns a copy of s whose clients get extra flags (e.g. --proxy).
 func (s *Server) Via(clientArgs ...string) *Server {
 	c := *s

@@ -4,9 +4,6 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -28,21 +25,11 @@ func TestClientPidFile(t *testing.T) {
 	dir := t.TempDir()
 	p := harness.Spawn(t, harness.Cmd{
 		Bin:  harness.ClientBin(t),
-		Args: []string{"client", "--pid", fmt.Sprintf("127.0.0.1:%d", srv.Port), fmt.Sprintf("127.0.0.1:%d:127.0.0.1:1", harness.FreePort(t))},
+		Args: []string{"client", "--pid", srv.Addr(), fmt.Sprintf("127.0.0.1:%d:127.0.0.1:1", harness.FreePort(t))},
 		Dir:  dir,
 	})
 	p.WaitLog(t, "Connected", 10*time.Second)
-	path := filepath.Join(dir, "chisel.pid")
-	b, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("no pid file: %v", err)
-	}
-	if string(b) != strconv.Itoa(p.Pid()) {
-		t.Fatalf("pid file %q, want %d", b, p.Pid())
-	}
-	if st, _ := os.Stat(path); st.Mode().Perm() != 0o644 {
-		t.Fatalf("pid file mode %v, want 0644", st.Mode().Perm())
-	}
+	assertPidFile(t, dir, p.Pid())
 }
 
 // B-041
@@ -75,7 +62,7 @@ func TestClientConnectingLogViaProxy(t *testing.T) {
 // conformance:tags viable
 func TestClientInvalidAuthStringIsFatal(t *testing.T) {
 	srv := harness.StartServer(t)
-	r, out := failingClient(t, "--auth", "nocolon", fmt.Sprintf("127.0.0.1:%d", srv.Port), "8000")
+	r, out := failingClient(t, "--auth", "nocolon", srv.Addr(), "8000")
 	if r.Code == 0 {
 		t.Fatalf("want failure:\n%s", out)
 	}
@@ -86,7 +73,7 @@ func TestClientInvalidAuthStringIsFatal(t *testing.T) {
 // conformance:tags viable
 func TestClientKeepaliveNeedsUnit(t *testing.T) {
 	srv := harness.StartServer(t)
-	if r, out := failingClient(t, "--keepalive", "5", fmt.Sprintf("127.0.0.1:%d", srv.Port), "8000"); r.Code == 0 {
+	if r, out := failingClient(t, "--keepalive", "5", srv.Addr(), "8000"); r.Code == 0 {
 		t.Fatalf("--keepalive 5 (no unit) must fail:\n%s", out)
 	}
 	for _, v := range []string{"0s", "5s", "1m"} {
@@ -137,7 +124,7 @@ func TestViaHTTPConnectProxyWithCredentials(t *testing.T) {
 func TestViaHTTPConnectProxyWrongCredentialsFails(t *testing.T) {
 	srv := harness.StartServer(t)
 	px := harness.StartConnectProxyAuth(t, "pu", "pp")
-	r, out := failingClient(t, "--proxy", "http://pu:wrong@"+px.Addr, fmt.Sprintf("127.0.0.1:%d", srv.Port), "8000")
+	r, out := failingClient(t, "--proxy", "http://pu:wrong@"+px.Addr, srv.Addr(), "8000")
 	if r.Code == 0 || px.Count() != 0 {
 		t.Fatalf("want failure and no tunnel (count=%d):\n%s", px.Count(), out)
 	}
@@ -159,7 +146,7 @@ func TestViaSocks5ProxyWithCredentials(t *testing.T) {
 func TestViaSocks5ProxyWrongCredentialsFails(t *testing.T) {
 	srv := harness.StartServer(t)
 	px := harness.StartSocks5ProxyAuth(t, "su", "sp")
-	r, out := failingClient(t, "--proxy", "socks5://su:wrong@"+px.Addr, fmt.Sprintf("127.0.0.1:%d", srv.Port), "8000")
+	r, out := failingClient(t, "--proxy", "socks5://su:wrong@"+px.Addr, srv.Addr(), "8000")
 	if r.Code == 0 || px.Count() != 0 {
 		t.Fatalf("want failure and no tunnel (count=%d):\n%s", px.Count(), out)
 	}
@@ -297,7 +284,7 @@ func TestClientHostnameAndSNIOverrides(t *testing.T) {
 // conformance:tags viable
 func TestClientRemoteValidation(t *testing.T) {
 	srv := harness.StartServer(t)
-	addr := fmt.Sprintf("127.0.0.1:%d", srv.Port)
+	addr := srv.Addr()
 	cases := map[string]struct {
 		remotes []string
 		want    string
@@ -321,7 +308,7 @@ func TestClientRemoteValidation(t *testing.T) {
 func TestClientDuplicateLocalPortFails(t *testing.T) {
 	srv := harness.StartServer(t)
 	port := harness.FreePort(t)
-	r, out := failingClient(t, fmt.Sprintf("127.0.0.1:%d", srv.Port), fmt.Sprintf("%d:127.0.0.1:1", port), fmt.Sprintf("%d:127.0.0.1:2", port))
+	r, out := failingClient(t, srv.Addr(), fmt.Sprintf("%d:127.0.0.1:1", port), fmt.Sprintf("%d:127.0.0.1:2", port))
 	if r.Code == 0 {
 		t.Fatalf("want failure:\n%s", out)
 	}
