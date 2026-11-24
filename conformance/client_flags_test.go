@@ -11,10 +11,10 @@ import (
 	"github.com/jpillora/chisel/conformance/harness"
 )
 
-// failingClient spawns `chisel client --max-retry-count 0 args...` and waits for it to exit.
+// failingClient runs a one-shot client (no retries) and returns its result and combined output.
 func failingClient(t *testing.T, args ...string) (harness.Result, string) {
 	t.Helper()
-	r := harness.Run(t, harness.Cmd{Bin: harness.ClientBin(t), Args: append([]string{"client", "--max-retry-count", "0"}, args...)}, 20*time.Second)
+	r := harness.RunClient(t, args...)
 	return r, r.Stdout + r.Stderr
 }
 

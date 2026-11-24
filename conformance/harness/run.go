@@ -38,3 +38,10 @@ func Run(t testing.TB, c Cmd, timeout time.Duration) Result {
 	}
 	return Result{Stdout: out.String(), Stderr: errb.String(), Code: cmd.ProcessState.ExitCode()}
 }
+
+// RunClient runs `chisel client --max-retry-count 0 args...` to completion:
+// for clients expected to fail (or give up) rather than hold a tunnel open.
+func RunClient(t testing.TB, args ...string) Result {
+	t.Helper()
+	return Run(t, Cmd{Bin: ClientBin(t), Args: append([]string{"client", "--max-retry-count", "0"}, args...)}, 20*time.Second)
+}

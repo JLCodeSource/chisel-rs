@@ -3,7 +3,6 @@ package harness
 import (
 	"regexp"
 	"testing"
-	"time"
 )
 
 var deniedRe = regexp.MustCompile(`access to '([^']*)' denied`)
@@ -13,9 +12,7 @@ var deniedRe = regexp.MustCompile(`access to '([^']*)' denied`)
 // `access to '<addr>' denied`: the server-side form the remote decoded to.
 func DeniedAddr(t testing.TB, s *Server, user, pass, remote string) string {
 	t.Helper()
-	r := Run(t, Cmd{Bin: ClientBin(t), Args: []string{
-		"client", "--max-retry-count", "0", "--auth", user + ":" + pass, s.Addr(), remote,
-	}}, 20*time.Second)
+	r := RunClient(t, "--auth", user+":"+pass, s.Addr(), remote)
 	out := r.Stdout + r.Stderr
 	m := deniedRe.FindStringSubmatch(out)
 	if m == nil {
