@@ -21,3 +21,6 @@ TestAuthFile
 TestAuthFromEnvironment
 TestAuthUnknownUserRejected
 TestAuthWrongPasswordRejected
+TestFingerprintMismatch
+TestFingerprintLegacyMD5Mismatch
+TestFingerprintLegacyMD5TruncatedRejected
