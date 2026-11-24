@@ -54,3 +54,6 @@ TestMTLS
 TestMTLSCADirectory
 TestMTLSWithSkipVerify
 TestTLSClientCertWithoutKeyIsFatal
+TestReverse
+TestMultipleRemotesMixedDirections
+TestReverseListenerReleasedOnDisconnect
