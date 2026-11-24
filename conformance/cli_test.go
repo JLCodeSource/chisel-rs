@@ -9,36 +9,6 @@ import (
 	"github.com/jpillora/chisel/conformance/harness"
 )
 
-// bins returns the server and client binaries under test, labelled, so
-// root-level behaviour (help, version, usage errors) is checked on both.
-func bins(t *testing.T) map[string]string {
-	t.Helper()
-	return map[string]string{"server-bin": harness.ServerBin(t), "client-bin": harness.ClientBin(t)}
-}
-
-// binFor returns the binary under test for a chisel command.
-func binFor(t testing.TB, cmd string) string {
-	t.Helper()
-	if cmd == "client" {
-		return harness.ClientBin(t)
-	}
-	return harness.ServerBin(t)
-}
-
-func run(t *testing.T, bin string, args ...string) harness.Result {
-	t.Helper()
-	return harness.Run(t, harness.Cmd{Bin: bin, Args: args}, 10*time.Second)
-}
-
-func assertContains(t *testing.T, what, s string, subs ...string) {
-	t.Helper()
-	for _, sub := range subs {
-		if !strings.Contains(s, sub) {
-			t.Errorf("%s missing %q:\n%s", what, sub, s)
-		}
-	}
-}
-
 // B-001
 // conformance:tags viable
 func TestVersionFlagPrintsBareVersion(t *testing.T) {

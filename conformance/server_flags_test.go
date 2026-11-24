@@ -12,17 +12,6 @@ import (
 	"github.com/jpillora/chisel/conformance/harness"
 )
 
-// serverProc spawns `chisel server args...` with env and returns it without waiting.
-func serverProc(t *testing.T, env []string, args ...string) *harness.Proc {
-	t.Helper()
-	return harness.Spawn(t, harness.Cmd{Bin: harness.ServerBin(t), Args: append([]string{"server"}, args...), Env: env})
-}
-
-func fingerprintOf(t *testing.T, p *harness.Proc) string {
-	t.Helper()
-	return (&harness.Server{Proc: p}).Fingerprint(t)
-}
-
 // B-020 B-151
 // conformance:tags viable
 func TestServerHostFromEnvironment(t *testing.T) {
@@ -134,8 +123,7 @@ func TestKeygenIgnoresChiselKeyEnvironment(t *testing.T) {
 // B-024
 // conformance:tags parity
 func TestServerKeyFlagLogsDeprecation(t *testing.T) {
-	p := serverProc(t, nil, "--port", fmt.Sprint(harness.FreePort(t)), "--key", "abc")
-	p.WaitLog(t, "Listening", 10*time.Second)
+	p := listeningServer(t, nil, "--key", "abc")
 	assertContains(t, "logs", p.Logs(), "Option `--key` is deprecated",
 		"Please use `chisel server --keygen /file/path`")
 }
@@ -143,8 +131,7 @@ func TestServerKeyFlagLogsDeprecation(t *testing.T) {
 // B-024 (only the flag warns, not $CHISEL_KEY)
 // conformance:tags parity
 func TestServerKeyEnvironmentDoesNotWarn(t *testing.T) {
-	p := serverProc(t, []string{"CHISEL_KEY=abc"}, "--port", fmt.Sprint(harness.FreePort(t)))
-	p.WaitLog(t, "Listening", 10*time.Second)
+	p := listeningServer(t, []string{"CHISEL_KEY=abc"})
 	if strings.Contains(p.Logs(), "deprecated") {
 		t.Fatalf("unexpected deprecation:\n%s", p.Logs())
 	}
@@ -205,10 +192,8 @@ func TestServerPidFile(t *testing.T) {
 // conformance:tags viable
 func TestServerKeyFileFromEnvironment(t *testing.T) {
 	key := harness.KeyGen(t)
-	viaFlag := serverProc(t, nil, "--port", fmt.Sprint(harness.FreePort(t)), "--keyfile", key)
-	viaFlag.WaitLog(t, "Listening", 10*time.Second)
-	viaEnv := serverProc(t, []string{"CHISEL_KEY_FILE=" + key}, "--port", fmt.Sprint(harness.FreePort(t)))
-	viaEnv.WaitLog(t, "Listening", 10*time.Second)
+	viaFlag := listeningServer(t, nil, "--keyfile", key)
+	viaEnv := listeningServer(t, []string{"CHISEL_KEY_FILE=" + key})
 	if a, b := fingerprintOf(t, viaFlag), fingerprintOf(t, viaEnv); a != b {
 		t.Fatalf("CHISEL_KEY_FILE fingerprint %s != --keyfile fingerprint %s", b, a)
 	}
@@ -222,10 +207,8 @@ func TestServerKeyFileAcceptsInlineKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	file := serverProc(t, nil, "--port", fmt.Sprint(harness.FreePort(t)), "--keyfile", key)
-	file.WaitLog(t, "Listening", 10*time.Second)
-	inline := serverProc(t, nil, "--port", fmt.Sprint(harness.FreePort(t)), "--keyfile", strings.TrimSpace(string(raw)))
-	inline.WaitLog(t, "Listening", 10*time.Second)
+	file := listeningServer(t, nil, "--keyfile", key)
+	inline := listeningServer(t, nil, "--keyfile", strings.TrimSpace(string(raw)))
 	if a, b := fingerprintOf(t, file), fingerprintOf(t, inline); a != b {
 		t.Fatalf("inline key fingerprint %s != file fingerprint %s", b, a)
 	}
