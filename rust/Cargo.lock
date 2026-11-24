@@ -328,6 +328,7 @@ name = "chisel-core"
 version = "0.0.0"
 dependencies = [
  "base64",
+ "chrono",
  "getrandom 0.4.3",
  "md5",
  "p256",

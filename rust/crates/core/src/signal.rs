@@ -12,7 +12,7 @@ pub fn interrupt() -> impl Future<Output = ()> {
         signals.next().await;
         let _ = tx.send(());
         signals.next().await;
-        eprintln!("second interrupt signal, forcing exit");
+        crate::log::print_stamped("second interrupt signal, forcing exit");
         std::process::exit(1);
     });
     async move {

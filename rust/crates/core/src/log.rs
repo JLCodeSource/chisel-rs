@@ -25,17 +25,36 @@ pub fn render(level: Level, verbose: bool, prefix: &str, msg: &str) -> Option<St
     }
 }
 
-/// Print one line to stderr at `level`.
+/// Go's `log.Ldate|log.Ltime` stamp for local time `now`.
+pub fn timestamp(now: chrono::NaiveDateTime) -> String {
+    now.format("%Y/%m/%d %H:%M:%S").to_string()
+}
+
+/// Print one line to stderr at `level`, stamped like Go's `log.Printf`.
 pub fn emit(level: Level, prefix: &str, msg: fmt::Arguments<'_>) {
     let verbose = VERBOSE.load(Ordering::Relaxed);
     if let Some(line) = render(level, verbose, prefix, &msg.to_string()) {
-        eprintln!("{line}");
+        print_stamped(&line);
     }
+}
+
+/// Print `line` to stderr with Go's timestamp, as `log.Print` does.
+pub fn print_stamped(line: &str) {
+    eprintln!("{} {line}", timestamp(chrono::Local::now().naive_local()));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timestamp_matches_gos_date_and_time_flags() {
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 1, 2)
+            .unwrap()
+            .and_hms_opt(3, 4, 5)
+            .unwrap();
+        assert_eq!(timestamp(now), "2026/01/02 03:04:05");
+    }
 
     #[test]
     fn info_lines_are_always_rendered_with_their_prefix() {

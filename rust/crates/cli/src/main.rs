@@ -33,7 +33,8 @@ fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
-            eprintln!("{msg}");
+            // Go: `log.Fatal(err)`.
+            chisel_core::log::print_stamped(&msg);
             ExitCode::from(1)
         }
     }
