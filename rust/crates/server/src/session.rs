@@ -10,6 +10,7 @@ use chisel_core::keys::PrivateKey;
 use russh::server::{self, Auth, GlobalRequestReply, Handler, Msg, Session};
 use russh::{Channel, ChannelOpenFailure};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::AbortHandle;
 
 use crate::handshake::{channel_allowed, check_config, versions_differ};
 use crate::log::info;
@@ -71,6 +72,7 @@ async fn connection(
             options,
             peer,
             user: None,
+            reverse_tasks: Vec::new(),
         },
     )
     .await
@@ -84,13 +86,27 @@ struct ChiselHandler {
     peer: String,
     /// The authenticated user; `None` when authentication is off.
     user: Option<User>,
+    /// The reverse listeners of this session; aborted when the session ends.
+    reverse_tasks: Vec<AbortHandle>,
+}
+
+impl Drop for ChiselHandler {
+    fn drop(&mut self) {
+        for task in &self.reverse_tasks {
+            task.abort();
+        }
+    }
 }
 
 impl ChiselHandler {
     /// The `config` request: validate it, start the reverse listeners, reply.
-    fn handle_config(&self, payload: &[u8], session: &Session) -> GlobalRequestReply {
-        let user = self.user.as_ref();
-        let cfg = match check_config(payload, user, self.options.reverse, &can_listen) {
+    fn handle_config(&mut self, payload: &[u8], session: &Session) -> GlobalRequestReply {
+        let cfg = match check_config(
+            payload,
+            self.user.as_ref(),
+            self.options.reverse,
+            &can_listen,
+        ) {
             Ok(cfg) => cfg,
             Err(msg) => return GlobalRequestReply::Failure(msg.into_bytes()),
         };
@@ -102,7 +118,8 @@ impl ChiselHandler {
             );
         }
         for remote in cfg.remotes.into_iter().filter(|r| r.reverse) {
-            tokio::spawn(bind_reverse(session.handle(), remote));
+            let task = tokio::spawn(bind_reverse(session.handle(), remote));
+            self.reverse_tasks.push(task.abort_handle());
         }
         GlobalRequestReply::Success(Vec::new())
     }

@@ -1,7 +1,10 @@
 //! Reverse remotes (`R:`): the server listens, the client dials.
 
 use chisel_core::remote::Remote;
+use russh::Disconnect;
 use russh::server;
+
+use crate::log::info;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -10,12 +13,25 @@ pub fn can_listen(remote: &Remote) -> bool {
     std::net::TcpListener::bind(remote.local()).is_ok()
 }
 
+/// Bind the local side of a reverse remote.
+pub async fn listen(remote: &Remote) -> std::io::Result<TcpListener> {
+    TcpListener::bind(remote.local()).await
+}
+
 /// Listen for a reverse remote and tunnel each connection to the client over a
 /// server-opened `chisel` channel whose extra data is the destination
-/// (`tunnel_in_proxy.go:174`).
+/// (`tunnel_in_proxy.go:174`). Runs until the task is aborted; a bind failure
+/// closes the session, as in Go (`server_handler.go:160-175`).
 pub async fn bind_reverse(handle: server::Handle, remote: Remote) {
-    let Ok(listener) = TcpListener::bind(remote.local()).await else {
-        return;
+    let listener = match listen(&remote).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            info!("session: reverse listen on {} failed: {e}", remote.local());
+            let _ = handle
+                .disconnect(Disconnect::ByApplication, e.to_string(), String::new())
+                .await;
+            return;
+        }
     };
     let dest = remote.remote();
     while let Ok((conn, _)) = listener.accept().await {
