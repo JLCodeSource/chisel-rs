@@ -112,7 +112,7 @@ fn unimplemented_modes_fail_clearly() {
         "client",
         "http://localhost:8080",
         "3000",
-        "R:4000:localhost:22",
+        "stdio:localhost:22",
     ]);
     assert_eq!(o.status.code(), Some(1), "{o:?}");
     let e = err(&o);
