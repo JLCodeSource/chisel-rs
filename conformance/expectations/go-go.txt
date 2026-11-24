@@ -55,3 +55,4 @@ TestClientSIGTERMExitsZero
 TestClientSIGINTExitsZero
 TestClientVerboseLogsDebugLines
 TestClientQuietOmitsDebugLines
+TestLogLinesCarryGoTimestamp

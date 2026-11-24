@@ -3,6 +3,7 @@ package conformance_test
 import (
 	"fmt"
 	"net"
+	"regexp"
 	"strings"
 	"syscall"
 	"testing"
@@ -130,4 +131,27 @@ func TestClientQuietOmitsDebugLines(t *testing.T) {
 	if logs := client.Logs(); strings.Contains(logs, "Handshaking...") || strings.Contains(logs, "Sending config") {
 		t.Fatalf("debug lines without -v:\n%s", logs)
 	}
+}
+
+var goTimestampRe = regexp.MustCompile(`^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} \S`)
+
+func assertTimestamped(t *testing.T, name, logs string) {
+	t.Helper()
+	for _, line := range strings.Split(strings.TrimSpace(logs), "\n") {
+		if !goTimestampRe.MatchString(line) {
+			t.Errorf("%s line without Go's log timestamp: %q", name, line)
+		}
+	}
+}
+
+// Go's log.Printf format: "2006/01/02 15:04:05 <prefix>: <msg>" (share/cio
+// logger.go uses log.Ldate|log.Ltime).
+//
+// conformance:tags mvp
+func TestLogLinesCarryGoTimestamp(t *testing.T) {
+	srv := harness.StartServer(t)
+	client := harness.StartClient(t, srv, fmt.Sprintf("127.0.0.1:%d:%s", harness.FreePort(t), harness.StartEcho(t)))
+	srv.WaitLog(t, "session#1: Open", 5*time.Second)
+	assertTimestamped(t, "server", srv.Logs())
+	assertTimestamped(t, "client", client.Logs())
 }
