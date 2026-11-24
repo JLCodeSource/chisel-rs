@@ -61,3 +61,8 @@ TestStdioRemote
 TestSocksChannelAllowed
 TestSocksChannelDenied
 TestSocksRemoteConfigACL
+TestSocksEndToEnd
+TestSocksForwardNoAuth
+TestSocksConnectRefusedReportsFailure
+TestSocksReverse
+TestSocksDisabledWithoutFlag
