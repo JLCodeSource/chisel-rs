@@ -6,6 +6,9 @@ v0.55.0, `gorilla/websocket` v1.5.3, per `go.mod:10,16`) rather than chisel itse
 to the dependency and is marked **(dep)**. A Rust port must reproduce those dependency behaviours
 too, because the Go peer relies on them.
 
+For operator-visible behaviour (flags, environment, help/version, endpoints, log lines) and its
+conformance coverage see [behaviour.md](behaviour.md).
+
 Items that the Go source documents misleadingly, or that are easy to get wrong, are collected in
 [Gotchas](#gotchas) at the end.
 

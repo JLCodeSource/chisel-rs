@@ -7,6 +7,9 @@ packages), so the same tests run against the Go and Rust implementations.
 
     cd conformance && go test ./...
 
+The behaviours these tests cover, and the gaps, are catalogued in
+[`docs/behaviour.md`](../docs/behaviour.md) (item IDs `B-nnn`, UNCOVERED list).
+
 ## Environment variables
 
 - `CHISEL_SERVER_BIN`: path to the binary used as the server.
