@@ -83,6 +83,20 @@ fn listen_addr(args: &ServerArgs) -> (String, String) {
     )
 }
 
+/// TLS is on when both `--tls-key` and `--tls-cert` are set (`server/server_listen.go:26`).
+fn tls_acceptor(args: &ServerArgs) -> Result<Option<tokio_rustls::TlsAcceptor>, String> {
+    let set = |v: &Option<String>| v.clone().filter(|v| !v.is_empty());
+    let (Some(key), Some(cert)) = (set(&args.tls_key), set(&args.tls_cert)) else {
+        return Ok(None);
+    };
+    let ca = set(&args.tls_ca);
+    let config = chisel_core::tls::server_config(&key, &cert, ca.as_deref())?;
+    if let Some(ca) = &ca {
+        info!("Loaded CA path: {ca}");
+    }
+    Ok(Some(tokio_rustls::TlsAcceptor::from(config)))
+}
+
 /// Run the server: resolve the host key, listen, and serve until SIGINT/SIGTERM.
 pub fn run(args: ServerArgs) -> Result<(), String> {
     // Like Go, --keygen runs before env fallbacks, so $CHISEL_KEY never seeds it.
@@ -94,6 +108,7 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
     let key = chisel_core::keys::server_key(args.keyfile.as_deref(), args.key.as_deref(), &|k| {
         std::env::var(k).ok()
     })?;
+    let tls = tls_acceptor(&args)?;
     let (host, port) = listen_addr(&args);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -108,13 +123,15 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
         let listener = tokio::net::TcpListener::bind(format!("{host}:{port}"))
             .await
             .map_err(|e| e.to_string())?;
-        info!("Listening on http://{host}:{port}");
+        let proto = if tls.is_some() { "https" } else { "http" };
+        info!("Listening on {proto}://{host}:{port}");
         session::serve(
             listener,
             &key,
             session::Options {
                 reverse: args.reverse,
                 users: std::sync::Arc::new(users),
+                tls,
             },
             chisel_core::signal::interrupt(),
         )

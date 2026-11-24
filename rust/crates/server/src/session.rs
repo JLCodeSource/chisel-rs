@@ -9,8 +9,10 @@ use chisel_core::users::User;
 use chisel_core::keys::PrivateKey;
 use russh::server::{self, Auth, GlobalRequestReply, Handler, Msg, Session};
 use russh::{Channel, ChannelOpenFailure};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
+use tokio_rustls::TlsAcceptor;
 
 use crate::handshake::{channel_allowed, check_config, versions_differ};
 use crate::log::{debug, info};
@@ -56,12 +58,14 @@ fn ssh_config(key: &PrivateKey) -> Result<server::Config, String> {
 }
 
 /// Server-wide switches that shape every session.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Options {
     /// `--reverse`: clients may ask the server to listen (`R:` remotes).
     pub reverse: bool,
     /// Who may connect; empty means everybody.
     pub users: Arc<Users>,
+    /// `--tls-key`/`--tls-cert`: terminate TLS before the WebSocket upgrade.
+    pub tls: Option<TlsAcceptor>,
 }
 
 async fn connection(
@@ -71,7 +75,26 @@ async fn connection(
     id: u32,
 ) -> Result<(), String> {
     let peer = tcp.peer_addr().map(|a| a.to_string()).unwrap_or_default();
-    let ws = chisel_tunnel::ws_accept(tcp)
+    match options.tls.clone() {
+        Some(acceptor) => {
+            let tls = acceptor.accept(tcp).await.map_err(|e| e.to_string())?;
+            session(config, tls, options, id, peer).await
+        }
+        None => session(config, tcp, options, id, peer).await,
+    }
+}
+
+async fn session<S>(
+    config: Arc<server::Config>,
+    stream: S,
+    options: Options,
+    id: u32,
+    peer: String,
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let ws = chisel_tunnel::ws_accept(stream)
         .await
         .map_err(|e| e.to_string())?;
     debug!("session#{id}: Handshaking with {peer}...");
