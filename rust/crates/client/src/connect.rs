@@ -8,12 +8,12 @@ use chisel_core::keys::{FingerprintMatch, fingerprint_sha256, verify_fingerprint
 use chisel_core::remote::Remote;
 use chisel_core::users::parse_auth;
 use chisel_tunnel::{ws_connect, ws_connect_tls};
-use russh::GlobalRequestReply;
-use russh::client::{self, Handle};
+use russh::client::{self, ChannelOpenHandle, Handle, Msg};
 use russh::keys::PublicKeyOrCertificate;
+use russh::{Channel, ChannelOpenFailure, GlobalRequestReply};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
@@ -28,6 +28,8 @@ type Rejection = Arc<Mutex<Option<String>>>;
 struct Handler {
     fingerprint: String,
     rejection: Rejection,
+    /// Go's `Config.Outbound`: only a client with `R:` remotes dials targets for the server.
+    outbound: bool,
     /// Dropped with the handler, i.e. when russh's session task ends, however it ends.
     _closed: oneshot::Sender<()>,
 }
@@ -50,6 +52,42 @@ impl client::Handler for Handler {
                 Ok(false)
             }
         }
+    }
+
+    /// A reverse tunnel connection: the server opens a `chisel` channel whose extra data is the
+    /// target, and we dial it (Go `handleSSHChannel`, `tunnel_out_ssh.go`).
+    async fn server_channel_open_custom(
+        &mut self,
+        channel: Channel<Msg>,
+        _typ: &str,
+        data: &[u8],
+        reply: ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        if !self.outbound {
+            debug!("Denied outbound connection");
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
+        let target = String::from_utf8_lossy(data).into_owned();
+        // The dial must not stall the session loop.
+        tokio::spawn(async move {
+            // Dial before accepting, so a dead target is a refused channel (Go: ConnectionFailed).
+            match TcpStream::connect(&target).await {
+                Ok(mut conn) => {
+                    reply.accept().await;
+                    let _ =
+                        tokio::io::copy_bidirectional(&mut conn, &mut channel.into_stream()).await;
+                }
+                Err(e) => {
+                    debug!("Failed to dial {target}: {e}");
+                    reply.reject(ChannelOpenFailure::ConnectFailed).await;
+                }
+            }
+        });
+        Ok(())
     }
 }
 
@@ -159,10 +197,11 @@ async fn run_session(server: &ServerUrl, remotes: &[Remote], opts: Options<'_>) 
         stable: false,
         error: Some(error),
     };
-    let (session, closed) = match connect_session(server, opts).await {
-        Ok(s) => s,
-        Err(e) => return fail(e),
-    };
+    let (session, closed) =
+        match connect_session(server, opts, remotes.iter().any(|r| r.reverse)).await {
+            Ok(s) => s,
+            Err(e) => return fail(e),
+        };
     let session = Arc::new(session);
     let t0 = Instant::now();
     debug!("Sending config");
@@ -192,6 +231,7 @@ async fn run_session(server: &ServerUrl, remotes: &[Remote], opts: Options<'_>) 
 async fn connect_session(
     server: &ServerUrl,
     opts: Options<'_>,
+    outbound: bool,
 ) -> Result<(Handle<Handler>, oneshot::Receiver<()>), String> {
     match opts.tls {
         Some(config) => {
@@ -200,13 +240,13 @@ async fn connect_session(
             let ws = ws_connect_tls(&server.host_port, name, config.clone(), &server.path, &[])
                 .await
                 .map_err(|e| e.to_string())?;
-            ssh_session(ws, opts).await
+            ssh_session(ws, opts, outbound).await
         }
         None => {
             let ws = ws_connect(&server.host_port, &server.path, &[])
                 .await
                 .map_err(|e| e.to_string())?;
-            ssh_session(ws, opts).await
+            ssh_session(ws, opts, outbound).await
         }
     }
 }
@@ -215,6 +255,7 @@ async fn connect_session(
 async fn ssh_session<S>(
     ws: S,
     opts: Options<'_>,
+    outbound: bool,
 ) -> Result<(Handle<Handler>, oneshot::Receiver<()>), String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -225,6 +266,7 @@ where
     let handler = Handler {
         fingerprint: opts.fingerprint.to_string(),
         rejection: rejection.clone(),
+        outbound,
         _closed: closed_tx,
     };
     let mut session = client::connect_stream(Arc::new(client::Config::default()), ws, handler)

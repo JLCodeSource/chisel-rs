@@ -81,7 +81,7 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
         .collect::<Result<Vec<_>, _>>()?;
     if let Some(r) = remotes
         .iter()
-        .find(|r| r.reverse || r.stdio || r.socks || r.udpsocks || r.remote_proto != "tcp")
+        .find(|r| r.stdio || r.socks || r.udpsocks || r.remote_proto != "tcp")
     {
         return Err(format!("chisel client: not implemented yet: remote {r}"));
     }
