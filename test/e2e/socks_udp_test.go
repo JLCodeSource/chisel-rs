@@ -399,6 +399,17 @@ func TestSocksUDPBindFailureKeepsTCP(t *testing.T) {
 }
 
 func TestSocksUDPDisconnectClosesControl(t *testing.T) {
+	disconnectClosesControl(t)
+}
+
+// The release race is rare in a single run (pf-pln); repeat to expose it.
+func TestSocksUDPDisconnectClosesControlRepeated(t *testing.T) {
+	for i := range 300 {
+		t.Run(fmt.Sprint(i), disconnectClosesControl)
+	}
+}
+
+func disconnectClosesControl(t *testing.T) {
 	addr, client := setupSocksUDP(t, false, availablePort())
 	control, _, code := socksUDPControl(t, addr, 0)
 	if code != 0 {
