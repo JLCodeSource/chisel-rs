@@ -294,6 +294,14 @@ var (
 	buildErr  error
 )
 
+// binName is the file name for the built chisel binary on goos.
+func binName(goos string) string {
+	if goos == "windows" {
+		return "chisel.exe"
+	}
+	return "chisel"
+}
+
 func chiselBin(t *testing.T) string {
 	t.Helper()
 	if p := os.Getenv("CHISEL_SERVER_BIN"); p != "" {
