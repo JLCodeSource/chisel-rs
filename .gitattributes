@@ -1,0 +1,2 @@
+# Fixtures are byte-compared against generated output; never convert EOLs.
+fixtures/** text eol=lf

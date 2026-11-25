@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -304,7 +305,7 @@ func chiselBin(t *testing.T) string {
 			buildErr = err
 			return
 		}
-		builtBin = filepath.Join(dir, "chisel")
+		builtBin = filepath.Join(dir, binName(runtime.GOOS))
 		out, err := exec.Command("go", "build", "-o", builtBin, "../..").CombinedOutput()
 		if err != nil {
 			buildErr = fmt.Errorf("go build: %v\n%s", err, out)
