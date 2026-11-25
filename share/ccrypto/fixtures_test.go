@@ -422,6 +422,9 @@ func runKeygen(t *testing.T, cmd *exec.Cmd, dir string, e cliExpect) {
 	if string(got) != e.FileContent {
 		t.Fatalf("file %q, want %q", got, e.FileContent)
 	}
+	if !modeCheckApplies(runtime.GOOS) {
+		return
+	}
 	st, err := os.Stat(p)
 	if err != nil {
 		t.Fatal(err)
@@ -491,4 +494,4 @@ func checkFingerprint(t *testing.T, got string, e cliExpect) {
 }
 
 // modeCheckApplies reports whether file permission bits are meaningful on goos.
-func modeCheckApplies(goos string) bool { return true }
+func modeCheckApplies(goos string) bool { return goos != "windows" }
