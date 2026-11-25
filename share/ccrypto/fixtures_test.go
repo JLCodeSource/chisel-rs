@@ -422,6 +422,12 @@ func runKeygen(t *testing.T, cmd *exec.Cmd, dir string, e cliExpect) {
 	if string(got) != e.FileContent {
 		t.Fatalf("file %q, want %q", got, e.FileContent)
 	}
+	checkFileMode(t, p, e.FileMode)
+}
+
+// checkFileMode asserts the permission bits of p, where the platform has them.
+func checkFileMode(t *testing.T, p, want string) {
+	t.Helper()
 	if !modeCheckApplies(runtime.GOOS) {
 		return
 	}
@@ -429,8 +435,8 @@ func runKeygen(t *testing.T, cmd *exec.Cmd, dir string, e cliExpect) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m := fmt.Sprintf("%04o", st.Mode().Perm()); m != e.FileMode {
-		t.Fatalf("file mode %s, want %s", m, e.FileMode)
+	if m := fmt.Sprintf("%04o", st.Mode().Perm()); m != want {
+		t.Fatalf("file mode %s, want %s", m, want)
 	}
 }
 
