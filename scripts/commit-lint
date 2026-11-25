@@ -92,6 +92,14 @@ def touches_code(files):
     return any(f.startswith(CODE_DIRS) and not f.endswith(".md") for f in files)
 
 
+def subject_errors(short, subject, t):
+    if t is None:
+        return ["%s: subject %r is not '<%s>(scope)?: description'" % (short, subject, "|".join(TYPES))]
+    if len(subject) > MAX_SUBJECT:
+        return ["%s: subject is %d characters, limit is %d: %r" % (short, len(subject), MAX_SUBJECT, subject)]
+    return []
+
+
 def lint(items):
     errors, warnings = [], []
     seen_test = False
@@ -99,12 +107,8 @@ def lint(items):
     for sha, subject, files, bot in items:
         short = sha[:8]
         t = kind(subject)
-        if bot:
-            pass
-        elif t is None:
-            errors.append("%s: subject %r is not '<%s>(scope)?: description'" % (short, subject, "|".join(TYPES)))
-        elif len(subject) > MAX_SUBJECT:
-            errors.append("%s: subject is %d characters, limit is %d: %r" % (short, len(subject), MAX_SUBJECT, subject))
+        if not bot:
+            errors.extend(subject_errors(short, subject, t))
         if t == "test":
             seen_test = True
         elif t == "refactor":
