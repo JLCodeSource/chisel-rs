@@ -29,14 +29,15 @@ class Repo:
             ["git", *args], cwd=self.path, check=True, capture_output=True, text=True
         ).stdout.strip()
 
-    def commit(self, subject, files=None):
+    def commit(self, subject, files=None, author=None):
         self.n += 1
         for name, body in (files or {f"f{self.n}.txt": str(self.n)}).items():
             p = Path(self.path, name)
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(body + str(self.n))
         self.git("add", "-A")
-        self.git("commit", "-q", "-m", subject)
+        extra = ["--author", author] if author else []
+        self.git("commit", "-q", "-m", subject, *extra)
         return self.head()
 
     def head(self):
@@ -96,6 +97,39 @@ class CommitLintTest(unittest.TestCase):
         self.repo.commit("docs: " + "x" * 94)
         r = self.run_range()
         self.assertEqual(r.returncode, 0, r.stdout)
+
+    # --- Dependabot exemption (author-based, not subject-based) ---
+
+    BOT = "dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>"
+    BUMP = "Bump golang.org/x/net from 0.57.0 to 0.63.0"
+
+    def test_dependabot_author_is_exempt_from_subject_rule(self):
+        self.repo.commit(self.BUMP, author=self.BOT)
+        r = self.run_range()
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_dependabot_bare_noreply_email_is_exempt(self):
+        self.repo.commit(self.BUMP, author="dependabot[bot] <dependabot[bot]@users.noreply.github.com>")
+        r = self.run_range()
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_non_bot_with_dependabot_subject_still_fails(self):
+        self.repo.commit(self.BUMP)
+        r = self.run_range()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("is not", r.stdout)
+
+    def test_lookalike_author_is_not_exempt(self):
+        self.repo.commit(self.BUMP, author="dependabot <evil@example.com>")
+        self.assertEqual(self.run_range().returncode, 1)
+
+    def test_bot_commits_do_not_mask_other_bad_subjects(self):
+        self.repo.commit(self.BUMP, author=self.BOT)
+        self.repo.commit("Update stuff")
+        r = self.run_range()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Update stuff", r.stdout)
+        self.assertNotIn("Bump", r.stdout)
 
     def test_merge_commits_are_not_linted(self):
         self.repo.git("checkout", "-q", "-b", "side")
