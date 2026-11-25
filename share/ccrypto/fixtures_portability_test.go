@@ -39,11 +39,3 @@ func TestFixturesPinnedToLF(t *testing.T) {
 	}
 	t.Fatal(".gitattributes lacks `fixtures/** text eol=lf`")
 }
-
-// binName is the file name for the built chisel binary on goos.
-func binName(goos string) string {
-	if goos == "windows" {
-		return "chisel.exe"
-	}
-	return "chisel"
-}
