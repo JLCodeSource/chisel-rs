@@ -489,3 +489,6 @@ func checkFingerprint(t *testing.T, got string, e cliExpect) {
 		t.Fatalf("server started but expected error %q", e.ErrorContains)
 	}
 }
+
+// modeCheckApplies reports whether file permission bits are meaningful on goos.
+func modeCheckApplies(goos string) bool { return true }

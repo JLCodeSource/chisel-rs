@@ -39,3 +39,13 @@ func TestFixturesPinnedToLF(t *testing.T) {
 	}
 	t.Fatal(".gitattributes lacks `fixtures/** text eol=lf`")
 }
+
+// Windows has no Unix permission bits (files report 0666), so the file-mode
+// assertion only applies elsewhere.
+func TestModeCheckApplies(t *testing.T) {
+	for goos, want := range map[string]bool{"windows": false, "linux": true, "darwin": true} {
+		if got := modeCheckApplies(goos); got != want {
+			t.Errorf("modeCheckApplies(%q) = %v, want %v", goos, got, want)
+		}
+	}
+}
