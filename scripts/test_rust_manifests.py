@@ -23,6 +23,10 @@ def normal_dependencies(manifest):
     return names
 
 
+def crate_dirs():
+    return sorted(p for p in CRATES.iterdir() if (p / "Cargo.toml").is_file())
+
+
 def source_text(crate):
     files = list((crate / "src").rglob("*.rs")) + list(crate.glob("build.rs"))
     text = "\n".join(f.read_text() for f in files)
@@ -31,7 +35,7 @@ def source_text(crate):
 
 class ManifestDependencies(unittest.TestCase):
     def test_every_dependency_is_used_by_src(self):
-        crates = sorted(p for p in CRATES.iterdir() if (p / "Cargo.toml").is_file())
+        crates = crate_dirs()
         self.assertTrue(crates)
         for crate in crates:
             src = source_text(crate)
