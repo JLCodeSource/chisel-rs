@@ -4,9 +4,13 @@ import (
 	"context"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net"
 	"net/http"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -168,15 +172,60 @@ func post(url, body string) (string, error) {
 	return string(b), nil
 }
 
+// availablePort returns a port that is free for both TCP and UDP on
+// 127.0.0.1, so tests that bind either protocol (SOCKS UDP shares the TCP
+// port number) cannot collide with an unrelated UDP socket.
+//
+// Callers release the port before using it, so it is drawn at random from
+// below the OS ephemeral ranges (Linux 32768+, Windows/macOS 49152+): the
+// process's own outgoing connections then cannot take it in the meantime,
+// which bind(0) allowed. A port is not repeated within the last few calls.
 func availablePort() string {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		log.Panic(err)
+	for range 1000 {
+		port := strconv.Itoa(portRangeLow + rand.IntN(portRangeHigh-portRangeLow))
+		addr := "127.0.0.1:" + port
+		l, err := net.Listen("tcp", addr)
+		if err != nil {
+			continue
+		}
+		u, err := net.ListenPacket("udp", addr)
+		l.Close()
+		if err != nil {
+			continue
+		}
+		u.Close()
+		if markPortUsed(port) {
+			return port
+		}
 	}
-	l.Close()
-	_, port, err := net.SplitHostPort(l.Addr().String())
-	if err != nil {
-		log.Panic(err)
+	log.Panic("no port free for both TCP and UDP")
+	return ""
+}
+
+const (
+	portRangeLow  = 15000
+	portRangeHigh = 32000
+)
+
+const recentPortsMax = 16
+
+var (
+	recentPortsMu sync.Mutex
+	recentPorts   []string
+)
+
+// markPortUsed records port among the most recently handed out and reports
+// whether it was new. The window is bounded so heavy -count runs cannot
+// exhaust the ephemeral range.
+func markPortUsed(port string) bool {
+	recentPortsMu.Lock()
+	defer recentPortsMu.Unlock()
+	if slices.Contains(recentPorts, port) {
+		return false
 	}
-	return port
+	recentPorts = append(recentPorts, port)
+	if len(recentPorts) > recentPortsMax {
+		recentPorts = recentPorts[1:]
+	}
+	return true
 }

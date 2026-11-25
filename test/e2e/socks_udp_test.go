@@ -421,17 +421,27 @@ func disconnectClosesControl(t *testing.T) {
 	if err != io.EOF {
 		t.Fatalf("control did not close on shutdown: %v", err)
 	}
-	// Both ports must be released after the proxy has stopped.
-	tcp, err := net.Listen("tcp", addr)
-	if err != nil {
-		t.Fatalf("TCP port retained: %v", err)
+	// Client.Close only cancels; the listeners are released shortly after
+	// the control connection drops, so poll (bounded) for both ports.
+	waitReleased(t, "TCP", func() (io.Closer, error) { return net.Listen("tcp", addr) })
+	waitReleased(t, "UDP", func() (io.Closer, error) { return net.ListenPacket("udp", addr) })
+}
+
+// waitReleased fails unless listen succeeds within a bounded time.
+func waitReleased(t *testing.T, name string, listen func() (io.Closer, error)) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		c, err := listen()
+		if err == nil {
+			c.Close()
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s port retained: %v", name, err)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
-	tcp.Close()
-	udp, err := net.ListenPacket("udp", addr)
-	if err != nil {
-		t.Fatalf("UDP port retained: %v", err)
-	}
-	udp.Close()
 }
 
 func TestSocksUDPChannelACL(t *testing.T) {
