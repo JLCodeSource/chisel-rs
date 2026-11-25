@@ -296,7 +296,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), conn.read(&mut buf))
                 .await
                 .expect("connection still open after shutdown")
-                .map_or(0, |n| n)
+                .unwrap_or(0)
         };
         let (served, read) = tokio::join!(
             serve(listener, &key, Options::default(), async {
