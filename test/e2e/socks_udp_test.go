@@ -94,25 +94,20 @@ func socksUDPClient(t *testing.T, host string) *net.UDPConn {
 	return c
 }
 
-// Reserve UDP on a TCP-available port. Choosing a random UDP port can collide
-// with an existing TCP socket and make a bind-failure test fail before it
+// Reserve UDP on a port that is also available for TCP, so a bind-failure test
 // reaches the UDP behavior it is intended to exercise.
 func socksUDPBlocker(t *testing.T) *net.UDPConn {
 	t.Helper()
-	for range 10 {
-		addr, err := net.ResolveUDPAddr("udp4", "127.0.0.1:"+availablePort())
-		if err != nil {
-			t.Fatal(err)
-		}
-		c, err := net.ListenUDP("udp4", addr)
-		if err != nil {
-			continue
-		}
-		t.Cleanup(func() { c.Close() })
-		return c
+	addr, err := net.ResolveUDPAddr("udp4", "127.0.0.1:"+availablePort())
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Fatal("cannot reserve UDP on a TCP-available port")
-	return nil
+	c, err := net.ListenUDP("udp4", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return c
 }
 
 func socksUDPEcho(t testing.TB, network, addr string) *net.UDPAddr {
