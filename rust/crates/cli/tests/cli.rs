@@ -125,17 +125,6 @@ fn short_flags_parse() {
 }
 
 #[test]
-fn unimplemented_modes_fail_clearly() {
-    let o = chisel(&["client", "http://localhost:8080", "udpsocks"]);
-    assert_eq!(o.status.code(), Some(1), "{o:?}");
-    let e = err(&o);
-    assert!(
-        e.contains("chisel client") && e.contains("not implemented"),
-        "{e}"
-    );
-}
-
-#[test]
 fn only_one_stdio_remote_is_allowed() {
     let o = chisel(&[
         "client",

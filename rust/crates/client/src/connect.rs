@@ -91,6 +91,21 @@ impl client::Handler for Handler {
             }
             return Ok(());
         }
+        if target == chisel_tunnel::SOCKS_UDP_DESTINATION {
+            if self.socks {
+                reply.accept().await;
+                let limits = chisel_tunnel::socks_udp_limits(&|k| std::env::var(k).ok());
+                tokio::spawn(async move {
+                    let _ = chisel_tunnel::serve_socks_udp(channel.into_stream(), limits).await;
+                });
+            } else {
+                debug!("Denied socks request, please enable socks");
+                reply
+                    .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
+            }
+            return Ok(());
+        }
         tokio::spawn(reverse::serve(channel, reply, target));
         Ok(())
     }
@@ -254,6 +269,14 @@ async fn run_session(server: &ServerUrl, remotes: &[Remote], opts: Options<'_>) 
             Err(e) => return fail(listen_error(&remote.local(), &e)),
         };
         info!("tun: proxy#{remote}: Listening");
+        if remote.udpsocks {
+            listeners.spawn(serve_udpsocks(
+                session.clone(),
+                listener,
+                remote.to_string(),
+            ));
+            continue;
+        }
         listeners.spawn(serve_remote(session.clone(), listener, remote.remote()));
     }
     // Resolves (as an error) when russh drops the handler, however the session ended.
@@ -439,6 +462,42 @@ async fn serve_udp(session: Arc<Handle<Handler>>, socket: UdpSocket, dest: Strin
     .await;
     if let Err(e) = result {
         debug!("tun: udp listener stopped: {e}");
+    }
+}
+
+/// A `udpsocks` remote: SOCKS5 on the TCP listener, with `UDP ASSOCIATE` relayed on a UDP socket
+/// bound to the same port (Go `newSocksProxy`, `socks_proxy.go:37-54`). A UDP bind failure keeps
+/// TCP SOCKS available.
+async fn serve_udpsocks(session: Arc<Handle<Handler>>, listener: TcpListener, name: String) {
+    let udp = match listener.local_addr() {
+        Ok(addr) => match UdpSocket::bind(addr).await {
+            Ok(s) => {
+                info!("tun: proxy#{name}: Listening for SOCKS UDP on {addr}");
+                Some(s)
+            }
+            Err(e) => {
+                info!(
+                    "tun: proxy#{name}: SOCKS UDP unavailable on {addr}: {e} (TCP remains available)"
+                );
+                None
+            }
+        },
+        Err(_) => None,
+    };
+    let limits = chisel_tunnel::socks_udp_limits(&|k| std::env::var(k).ok());
+    let result = chisel_tunnel::serve_socks_proxy(listener, udp, limits, move |dest| {
+        let session = session.clone();
+        async move {
+            let chan = session
+                .channel_open_custom("chisel", dest.as_bytes())
+                .await
+                .map_err(chisel_tunnel::OpenFailure::from)?;
+            Ok(chan.into_stream())
+        }
+    })
+    .await;
+    if let Err(e) = result {
+        info!("tun: proxy#{name}: SOCKS UDP read error: {e}");
     }
 }
 
