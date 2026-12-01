@@ -90,11 +90,37 @@ func TestTLSClientCALogLine(t *testing.T) {
 
 // --tls-ca replaces the system roots (client/client.go:133-137): the server
 // cert is signed by RootCA, which SSL_CERT_FILE makes a system root, yet a
-// client given a different --tls-ca must reject it. Whether the system roots
-// work without --tls-ca is crs-803's concern.
+// client given a different --tls-ca must reject it. Trusting the system roots
+// without --tls-ca is covered by TestTLSClientTrustsSystemRootsViaSSLCertFile.
 // conformance:tags viable
 func TestTLSClientCAReplacesSystemRoots(t *testing.T) {
 	c := harness.NewTLSCerts(t)
 	srv := harness.StartServer(t, "--tls-key", c.LeafKey, "--tls-cert", c.LeafCert).At("https://localhost")
 	assertTLSRejectedEnv(t, srv.Via("--tls-ca", c.OtherCert), []string{"SSL_CERT_FILE=" + c.RootCA})
+}
+
+// Without --tls-ca the client verifies against the system roots
+// (client/client.go:125-139 leaves tc.RootCAs nil, so crypto/x509 uses the
+// system pool; on Linux SSL_CERT_FILE overrides it). A server cert signed by
+// a CA listed in SSL_CERT_FILE is trusted with no --tls-ca.
+// conformance:tags viable
+func TestTLSClientTrustsSystemRootsViaSSLCertFile(t *testing.T) {
+	c := harness.NewTLSCerts(t)
+	srv := harness.StartServer(t, "--tls-key", c.LeafKey, "--tls-cert", c.LeafCert).At("https://localhost")
+	file := harness.StartAppendServer(t)
+	local := harness.FreePort(t)
+	harness.StartClientEnv(t, srv, []string{"SSL_CERT_FILE=" + c.RootCA}, fmt.Sprintf("%d:127.0.0.1:%s", local, file.Port))
+	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", local), portWait)
+	if got := harness.Post(t, fmt.Sprintf("http://localhost:%d", local), "foo"); got != "foo!" {
+		t.Fatalf("expected exclamation mark added, got %q", got)
+	}
+}
+
+// Same server, but SSL_CERT_FILE names a different CA (so the system pool
+// does not contain RootCA): the cert is rejected.
+// conformance:tags viable
+func TestTLSClientRejectsUntrustedSystemRoots(t *testing.T) {
+	c := harness.NewTLSCerts(t)
+	srv := harness.StartServer(t, "--tls-key", c.LeafKey, "--tls-cert", c.LeafCert).At("https://localhost")
+	assertTLSRejectedEnv(t, srv, []string{"SSL_CERT_FILE=" + c.OtherCert})
 }
