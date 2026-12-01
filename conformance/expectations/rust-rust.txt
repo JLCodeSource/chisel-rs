@@ -101,6 +101,7 @@ TestFingerprintMatching
 TestFingerprintMatchingKeyFile
 TestFingerprintMismatch
 TestHalfCloseThroughReverseTunnel
+TestHalfCloseThroughSocks
 TestHalfCloseThroughTunnel
 TestHealthEndpoint
 TestKeepAliveReconnectsAfterDeadLink
@@ -195,6 +196,7 @@ TestSocksUDPAssociations
 TestSocksUDPBindFailureKeepsTCP
 TestSocksUDPDestinationLimit
 TestSocksUDPDisconnectClosesControl
+TestSocksUDPLogsListening
 TestSocksUDPOverload
 TestSocksUDPPacketSizeLimit
 TestSocksUDPRejectsUnassociatedAndMalformedPackets

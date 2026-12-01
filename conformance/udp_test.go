@@ -922,3 +922,40 @@ func TestSocksUDPOverload(t *testing.T) {
 		})
 	}
 }
+
+// A udpsocks remote whose exit has no --socks5: the channel is refused, the
+// UDP ASSOCIATE reply is "connection not allowed" (2) and the entry logs
+// Go's info line (share/tunnel/socks_proxy.go:267).
+// conformance:tags parity
+func TestSocksUDPChannelUnavailableLogsReason(t *testing.T) {
+	port := harness.FreePort(t)
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	client := udpTunnel(t, nil, false, addr+":udpsocks")
+	harness.WaitPort(t, addr, 5*time.Second)
+	if _, _, code := socksUDPControl(t, addr, 0); code != 2 {
+		t.Fatalf("UDP ASSOCIATE reply %d, want 2", code)
+	}
+	client.WaitLog(t, "SOCKS UDP channel unavailable: ssh: rejected: administratively prohibited (\"SOCKS5 is not enabled\") (UDP requires support on both Chisel peers)", 5*time.Second)
+}
+
+// The same for a TCP CONNECT through a udpsocks remote (socks_proxy.go:269).
+// conformance:tags parity
+func TestSocksTCPChannelUnavailableLogsReason(t *testing.T) {
+	port := harness.FreePort(t)
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	client := udpTunnel(t, nil, false, addr+":udpsocks")
+	harness.WaitPort(t, addr, 5*time.Second)
+	if c, err := harness.SocksConnect(addr, harness.StartEcho(t)); err == nil {
+		c.Close()
+		t.Fatal("SOCKS CONNECT succeeded although the server has no --socks5")
+	}
+	client.WaitLog(t, "SOCKS TCP channel unavailable: ssh: rejected: administratively prohibited (\"SOCKS5 is not enabled\")", 5*time.Second)
+}
+
+// The entry announces its UDP relay at info level (socks_proxy.go:50).
+// conformance:tags parity
+func TestSocksUDPLogsListening(t *testing.T) {
+	port := harness.FreePort(t)
+	_, client := startSocksUDPProc(t, port, nil, false)
+	client.WaitLog(t, fmt.Sprintf("Listening for SOCKS UDP on 127.0.0.1:%d", port), 5*time.Second)
+}
