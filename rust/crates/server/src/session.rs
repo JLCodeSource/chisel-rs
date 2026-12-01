@@ -145,6 +145,14 @@ impl Default for Options {
     }
 }
 
+/// What a connection knows about itself: its number, the client's address and the shutdown flag.
+struct Origin {
+    id: u32,
+    peer: String,
+    ip: Option<std::net::IpAddr>,
+    stop: Stop,
+}
+
 async fn connection(
     config: Arc<server::Config>,
     tcp: TcpStream,
@@ -154,20 +162,25 @@ async fn connection(
 ) -> Result<(), String> {
     let peer_addr = tcp.peer_addr().ok();
     let peer = peer_addr.map(|a| a.to_string()).unwrap_or_default();
-    let peer_ip = peer_addr.map(|a| a.ip());
+    let origin = Origin {
+        id,
+        peer: peer.clone(),
+        ip: peer_addr.map(|a| a.ip()),
+        stop,
+    };
     match options.tls.clone() {
         Some(Tls::Static(acceptor)) => {
             let tls = acceptor.accept(tcp).await.map_err(|e| e.to_string())?;
-            session(config, tls, options, id, peer, peer_ip, stop).await
+            session(config, tls, options, origin).await
         }
         Some(Tls::Acme(manager)) => match manager.accept(tcp).await.inspect_err(|e| {
             // Go's net/http logs a failed handshake (autocert's errors included) like this.
             chisel_core::log::print_stamped(&format!("http: TLS handshake error from {peer}: {e}"));
         })? {
-            Some(tls) => session(config, tls, options, id, peer, peer_ip, stop).await,
+            Some(tls) => session(config, tls, options, origin).await,
             None => Ok(()),
         },
-        None => session(config, tcp, options, id, peer, peer_ip, stop).await,
+        None => session(config, tcp, options, origin).await,
     }
 }
 
@@ -175,14 +188,17 @@ async fn session<S>(
     config: Arc<server::Config>,
     stream: S,
     options: Options,
-    id: u32,
-    peer: String,
-    peer_ip: Option<std::net::IpAddr>,
-    mut stop: Stop,
+    origin: Origin,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let Origin {
+        id,
+        peer,
+        ip,
+        mut stop,
+    } = origin;
     let mut stream = stream;
     let head = tokio::select! {
         head = Head::read(&mut stream) => head?,
@@ -192,7 +208,7 @@ where
         Route::Chisel(key) => key,
         Route::Rejected(rejection) => return reject(&mut stream, rejection).await,
         Route::Plain => {
-            return serve_plain(stream, head, options.backend.as_ref(), peer_ip).await;
+            return serve_plain(stream, head, options.backend.as_ref(), ip).await;
         }
     };
     // Tunnels are hijacked connections in Go: shutdown closes them at once, only plain
