@@ -319,7 +319,7 @@ impl Handler for ChiselHandler {
         }
         match users.authenticate(user, password) {
             Some(found) => {
-                self.user = Some(found.clone());
+                self.user = Some(found);
                 Ok(Auth::Accept)
             }
             None => {
@@ -385,7 +385,13 @@ impl Handler for ChiselHandler {
             reply.reject(prohibited("SOCKS5 is not enabled")).await;
             return Ok(());
         }
-        if !channel_allowed(self.user.as_ref(), &dest) {
+        // Re-resolve the user per channel, so authfile reloads reach connected clients
+        // (`server_handler.go:167-176`).
+        let allowed = self.user.as_ref().is_none_or(|u| {
+            let live = self.options.users.get(&u.name);
+            live.is_some_and(|live| channel_allowed(Some(&live), &dest))
+        });
+        if !allowed {
             info!("Denied connection to {addr} (ACL)");
             reply.reject(prohibited("access denied")).await;
             return Ok(());

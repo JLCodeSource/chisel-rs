@@ -114,7 +114,10 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
         let seed = args.key.as_deref().unwrap_or_default();
         return chisel_core::keys::generate_key_file(path, seed, &mut std::io::stdout());
     }
-    let users = users::Users::load(args.auth.as_deref(), args.authfile.as_deref())?;
+    let users = std::sync::Arc::new(users::Users::load(
+        args.auth.as_deref(),
+        args.authfile.as_deref(),
+    )?);
     let key = chisel_core::keys::server_key(args.keyfile.as_deref(), args.key.as_deref(), &|k| {
         std::env::var(k).ok()
     })?;
@@ -127,6 +130,7 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     chisel_core::log::set_verbose(args.verbose);
     runtime.block_on(async {
+        tokio::spawn(users.clone().watch());
         info!("Fingerprint {}", key.fingerprint());
         if !users.is_empty() {
             info!("User authentication enabled");
@@ -145,7 +149,7 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
             session::Options {
                 reverse: args.reverse,
                 socks5: args.socks5,
-                users: std::sync::Arc::new(users),
+                users,
                 tls,
                 backend,
                 ..session::Options::from_env(&|k| std::env::var(k).ok())
