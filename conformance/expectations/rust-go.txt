@@ -186,3 +186,4 @@ TestUnknownCommandExitsOne
 TestParseErrorsExitOne
 TestKeepAliveReconnectsAfterDeadLink
 TestServerKeyFileAcceptsPKCS8Ed25519
+TestClientPingTimeoutDetectsDeadLinkSooner
