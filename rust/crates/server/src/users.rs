@@ -1,58 +1,147 @@
 //! The server's user index: `--auth` plus `--authfile` (`server.go:60-77`, `users.go`).
 
-use crate::log::info;
+use crate::log::{debug, info};
 use chisel_core::users::{User, parse_auth, parse_authfile};
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+use std::time::{Duration, SystemTime};
+
+/// Events closer together than this are collapsed into one reload (`users.go:126`).
+const DEBOUNCE: Duration = Duration::from_millis(100);
 
 /// Who may connect. Empty means authentication is off and everybody may.
+/// The authfile's users are swapped in place by [`Users::reload`].
 #[derive(Debug, Default)]
 pub struct Users {
-    users: Vec<User>,
+    /// The live index: authfile users, then the pinned ones.
+    current: RwLock<Vec<User>>,
+    /// The `--auth` user, which survives reloads (`users.go:75-79`).
+    pinned: Vec<User>,
+    authfile: Option<String>,
 }
 
 impl Users {
     /// Build the index from `--auth` and `--authfile`; `Err` is the fatal startup message.
     /// The `--auth` user is pinned: it wins name clashes with the authfile.
     pub fn load(auth: Option<&str>, authfile: Option<&str>) -> Result<Users, String> {
-        let mut users = Vec::new();
+        let mut pinned = Vec::new();
         if let Some(auth) = auth.filter(|a| !a.is_empty()) {
             let (name, pass) = parse_auth(auth);
             if name.is_empty() {
                 return Err("server: invalid auth string, expected <user>:<pass>".into());
             }
-            users.push(User::allow_all(&name, &pass));
+            pinned.push(User::allow_all(&name, &pass));
         }
-        if let Some(path) = authfile.filter(|p| !p.is_empty()) {
+        let authfile = authfile.filter(|p| !p.is_empty()).map(str::to_owned);
+        let users = Users {
+            current: RwLock::default(),
+            pinned,
+            authfile,
+        };
+        if let Some(path) = &users.authfile {
             info!("users: Loading configuration file {path}");
-            let content = std::fs::read_to_string(path)
-                .map_err(|e| format!("Failed to read auth file: {path}, error: {e}"))?;
-            for user in parse_authfile(&content).map_err(|e| e.to_string())? {
-                if !users.iter().any(|u| u.name == user.name) {
-                    users.push(user);
-                }
-            }
         }
-        Ok(Users { users })
+        users.reload()?;
+        Ok(users)
     }
 
     /// Re-read the authfile, replacing its users and keeping the pinned `--auth` user.
+    /// On error the previous users stay (`users.go:213-247`).
     pub fn reload(&self) -> Result<(), String> {
-        Err("not implemented".into())
+        let mut users = match &self.authfile {
+            Some(path) => read_authfile(path)?,
+            None => Vec::new(),
+        };
+        users.retain(|u| !self.pinned.iter().any(|p| p.name == u.name));
+        users.extend(self.pinned.iter().cloned());
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = users;
+        Ok(())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.users.is_empty()
+        self.read().is_empty()
     }
 
-    /// The user named `name`, if any.
-    pub fn get(&self, name: &str) -> Option<&User> {
-        self.users.iter().find(|u| u.name == name)
+    /// A copy of the user named `name`, if any.
+    pub fn get(&self, name: &str) -> Option<User> {
+        self.read().iter().find(|u| u.name == name).cloned()
     }
 
     /// `Some(user)` if the name exists and the password matches (`server.go:196-214`).
-    pub fn authenticate(&self, name: &str, pass: &str) -> Option<&User> {
+    pub fn authenticate(&self, name: &str, pass: &str) -> Option<User> {
         self.get(name)
             .filter(|u| constant_time_eq(u.pass.as_bytes(), pass.as_bytes()))
     }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Vec<User>> {
+        self.current.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Reload the authfile whenever it changes, until the task is dropped. Returns at once
+    /// without `--authfile`.
+    ///
+    /// Go watches the parent directory with fsnotify and reconciles the resolved symlink
+    /// every second (`users.go:111-198`). Polling the resolved path's identity every
+    /// [`DEBOUNCE`] sees the same changes (in-place writes, rename-over, symlink swaps)
+    /// with no platform watcher, and a reload follows once the file has stopped changing.
+    pub async fn watch(self: std::sync::Arc<Self>) {
+        let Some(path) = self.authfile.clone() else {
+            return;
+        };
+        let mut seen = file_identity(Path::new(&path));
+        let mut pending = false;
+        let mut tick = tokio::time::interval(DEBOUNCE);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let now = file_identity(Path::new(&path));
+            if now != seen {
+                seen = now;
+                pending = true;
+            } else if std::mem::take(&mut pending) {
+                match self.reload() {
+                    Ok(()) => {
+                        debug!("users: Users configuration successfully reloaded from: {path}")
+                    }
+                    Err(e) => info!("users: Failed to reload the users configuration: {e}"),
+                }
+            }
+        }
+    }
+}
+
+/// What identifies the file's current content: its resolved path (a retargeted symlink
+/// changes it), inode, size and modification time. `None` when it cannot be read.
+type Identity = (PathBuf, u64, u64, Option<SystemTime>);
+
+fn file_identity(path: &Path) -> Option<Identity> {
+    let real = std::fs::canonicalize(path).ok()?;
+    let meta = std::fs::metadata(&real).ok()?;
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some((real, inode, meta.len(), meta.modified().ok()))
+}
+
+/// Read and parse the authfile, logging a notice for each unanchored pattern
+/// (`users.go:213-247`).
+fn read_authfile(path: &str) -> Result<Vec<User>, String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read auth file: {path}, error: {e}"))?;
+    let users = parse_authfile(&content).map_err(|e| e.to_string())?;
+    for user in &users {
+        for pattern in user.addrs.iter().map(|a| a.source()) {
+            if !pattern.is_empty() && !(pattern.starts_with('^') && pattern.ends_with('$')) {
+                info!(
+                    "users: authfile: pattern {pattern:?} (user {}) is unanchored and \
+                     may match unintended addresses; anchor it with ^ and $",
+                    user.name
+                );
+            }
+        }
+    }
+    Ok(users)
 }
 
 /// Go's `subtle.ConstantTimeCompare`: no early exit on the first differing byte.
