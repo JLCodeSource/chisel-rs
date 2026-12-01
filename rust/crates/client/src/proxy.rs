@@ -269,4 +269,14 @@ mod tests {
             "{e}"
         );
     }
+
+    #[tokio::test]
+    async fn unknown_proxy_scheme_matches_gorilla_error() {
+        // Go has no https:// proxy support: gorilla's proxy_FromURL fails.
+        for scheme in ["https", "ftp"] {
+            let p = Proxy::parse(&format!("{scheme}://127.0.0.1:1")).unwrap();
+            let e = Proxy::dial(Some(&p), "127.0.0.1:2").await.unwrap_err();
+            assert_eq!(e.to_string(), format!("proxy: unknown scheme: {scheme}"));
+        }
+    }
 }
