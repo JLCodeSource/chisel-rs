@@ -253,13 +253,33 @@ async fn renew_loop<F: Future<Output = Renewal>>(
     (mut not_before, mut not_after): (i64, i64),
     mut renew: impl FnMut() -> F,
 ) {
-    let _ = (
-        &now,
-        &mut jitter,
-        &mut not_before,
-        &mut not_after,
-        &mut renew,
-    );
+    let mut wait = renewal_wait(not_before, not_after, now(), jitter());
+    loop {
+        tokio::time::sleep(wait).await;
+        wait = match renew().await {
+            Renewal::Renewed {
+                not_before: nb,
+                not_after: na,
+            } => {
+                (not_before, not_after) = (nb, na);
+                renewal_wait(not_before, not_after, now(), jitter())
+            }
+            Renewal::Retry(why) => {
+                info!("acme/autocert: renewal failed: {why}");
+                retry_wait(jitter())
+            }
+            Renewal::Stop => return,
+        };
+    }
+}
+
+/// A pseudo-random number in `0..1`, for the renewal jitter.
+fn random_fraction() -> f64 {
+    use std::hash::{BuildHasher, Hasher};
+    let bits = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    (bits >> 11) as f64 / (1u64 << 53) as f64
 }
 
 /// autocert's `Manager`: an on-demand certificate store for the configured domains.
@@ -304,7 +324,43 @@ impl Manager {
 
     /// Starts `host`'s renewal timer once its certificate is known (autocert's `startRenew`).
     fn start_renewal(&self, host: &str, issued: &Issued) {
-        let _ = (host, issued);
+        if !lock(&self.renewing).insert(host.to_string()) {
+            return;
+        }
+        let (me, host) = (self.me.clone(), host.to_string());
+        tokio::spawn(renew_loop(
+            now,
+            random_fraction,
+            (issued.not_before, issued.not_after),
+            move || {
+                let (me, host) = (me.clone(), host.clone());
+                async move {
+                    let Some(manager) = me.upgrade() else {
+                        return Renewal::Stop;
+                    };
+                    match manager.renew(&host).await {
+                        Ok(issued) => Renewal::Renewed {
+                            not_before: issued.not_before,
+                            not_after: issued.not_after,
+                        },
+                        Err(why) => Renewal::Retry(format!("{host}: {why}")),
+                    }
+                }
+            },
+        ));
+    }
+
+    /// One renewal (`renewal.go: do`): adopt a fresher certificate another process left in the
+    /// cache, else order a new one.
+    async fn renew(&self, host: &str) -> Result<Arc<Issued>, String> {
+        let _guard = self.ordering.lock().await;
+        let fresh =
+            |c: &Arc<Issued>| renewal_wait(c.not_before, c.not_after, now(), 0.0) > Duration::ZERO;
+        if let Some(c) = self.load_cached(host).filter(fresh) {
+            lock(&self.certs).insert(host.to_string(), c.clone());
+            return Ok(c);
+        }
+        self.order(host).await
     }
 
     /// Reads the ClientHello, then answers a validation handshake (`None`: nothing more to
