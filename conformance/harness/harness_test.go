@@ -295,3 +295,22 @@ func TestQuietRoundTripsAcceptsReplyDuringFlood(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// LogTimes reports when each line containing a substring reached the harness,
+// so tests can measure the gap between two log lines.
+//
+// conformance:tags mvp
+func TestLogTimesRecordsWhenEachLineArrived(t *testing.T) {
+	p := harness.Spawn(t, harness.Cmd{
+		Bin:  "sh",
+		Args: []string{"-c", `echo tick 1; sleep 0.4; echo other; echo tick 2; sleep 60`},
+	})
+	p.WaitLogCount(t, "tick", 2, 5*time.Second)
+	ts := p.LogTimes("tick")
+	if len(ts) != 2 {
+		t.Fatalf("LogTimes(tick) returned %d times, want 2", len(ts))
+	}
+	if gap := ts[1].Sub(ts[0]); gap < 300*time.Millisecond || gap > 3*time.Second {
+		t.Fatalf("gap between the two tick lines was %s, want about 400ms", gap)
+	}
+}
