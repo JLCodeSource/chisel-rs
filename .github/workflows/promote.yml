@@ -20,7 +20,10 @@ jobs:
     name: Promote Docker tags
     # prereleases keep only their version tag; manual dispatch is an
     # explicit operator override
-    if: ${{ github.event_name == 'workflow_dispatch' || !github.event.release.prerelease }}
+    # DISABLED in chisel-rs: this job pushes to Docker Hub as the upstream
+    # maintainer (jpillora). Never enable it here; see bead crs-cl3.3 for an
+    # own release pipeline.
+    if: false  # was: ${{ github.event_name == 'workflow_dispatch' || !github.event.release.prerelease }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
