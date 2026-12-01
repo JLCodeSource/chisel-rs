@@ -39,7 +39,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: mkdir -p bins && (cd upstream/chisel && go build -o ../../bins/chisel-go .)
       - run: cargo build --release && cp target/release/chisel bins/chisel-rust
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: chisel-bins
           path: bins/
@@ -76,7 +76,7 @@ jobs:
         env:
           COMBO: ${{ matrix.combo }}
         run: cd conformance && go run ./cmd/summary
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: conformance-results-${{ matrix.combo }}
@@ -104,7 +104,7 @@ jobs:
         run: cd conformance && go run ./cmd/summary
       - name: Ratchet gate
         run: cd conformance && go run ./cmd/ratchet
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: conformance-results
@@ -113,7 +113,7 @@ jobs:
         run: make coverage
       - name: Upload coverage report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: go-coverage
           path: conformance/coverage/
