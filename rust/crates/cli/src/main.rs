@@ -1,5 +1,7 @@
 //! The `chisel` binary: `chisel server` and `chisel client`.
 
+mod help;
+
 use std::process::ExitCode;
 
 use chisel_client::ClientArgs;
@@ -30,6 +32,11 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(text) = help::for_args(&args, BUILD_VERSION) {
+        print!("{text}");
+        return ExitCode::SUCCESS;
+    }
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
