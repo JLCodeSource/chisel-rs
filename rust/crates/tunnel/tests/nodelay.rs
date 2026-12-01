@@ -30,7 +30,7 @@ fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
 /// Production code must not open raw tokio TCP sockets: they would skip `TCP_NODELAY`.
 #[test]
 fn production_code_uses_the_tcp_helpers() {
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut offenders = Vec::new();
     for krate in ["client", "server", "tunnel"] {
         let mut files = Vec::new();
@@ -43,7 +43,12 @@ fn production_code_uses_the_tcp_helpers() {
             let production = src.split("#[cfg(test)]").next().unwrap();
             for (n, line) in production.lines().enumerate() {
                 if line.contains("TcpStream::connect(") || line.contains("listener.accept()") {
-                    offenders.push(format!("{}:{}: {}", file.display(), n + 1, line.trim()));
+                    offenders.push(format!(
+                        "{}:{}: {}",
+                        file.strip_prefix(crates).unwrap().display(),
+                        n + 1,
+                        line.trim()
+                    ));
                 }
             }
         }
