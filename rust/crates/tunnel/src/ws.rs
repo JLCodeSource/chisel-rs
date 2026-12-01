@@ -21,6 +21,10 @@ pub const PROTOCOL_VERSION: &str = "chisel-v3";
 
 type WsError = tokio_tungstenite::tungstenite::Error;
 
+/// Largest binary message written: the SSH max transport packet, half of Go's
+/// `defaultWebSocketReadLimit` (`share/cnet/conn_ws.go:20-21`).
+const MAX_MESSAGE: usize = 256 * 1024;
+
 /// Adapts a WebSocket of binary messages to a byte stream (Go's `cnet.wsConn`).
 pub struct WsStream<S> {
     inner: S,
@@ -87,6 +91,9 @@ where
             Poll::Ready(Err(e)) => return Poll::Ready(Err(io_err(e))),
             Poll::Ready(Ok(())) => {}
         }
+        // One message per write, capped: Go closes the websocket on any incoming message
+        // over its 512 KiB read limit. The caller loops on the short count.
+        let data = &data[..data.len().min(MAX_MESSAGE)];
         Pin::new(&mut self.inner)
             .start_send(Message::Binary(data.to_vec().into()))
             .map_err(io_err)?;
