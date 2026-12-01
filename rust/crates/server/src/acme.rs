@@ -5,9 +5,11 @@
 //! domain (SNI). Domains are validated with `tls-alpn-01` on the listening port, which is
 //! why LetsEncrypt needs it to be 443 (autocert answers `acme-tls/1` handshakes the same way).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use instant_acme::{
@@ -154,13 +156,15 @@ fn sec1_p256(scalar: &[u8], public: &[u8]) -> Vec<u8> {
 /// A P-256 PKCS#8 `PrivateKeyInfo` wrapping a SEC1 key.
 fn pkcs8_p256(sec1: &[u8]) -> Vec<u8> {
     let alg = tlv(0x30, &[OID_EC_PUBLIC_KEY, OID_PRIME256V1].concat());
-    tlv(0x30, &[&[0x02, 0x01, 0x00][..], &alg, &tlv(0x04, sec1)].concat())
+    tlv(
+        0x30,
+        &[&[0x02, 0x01, 0x00][..], &alg, &tlv(0x04, sec1)].concat(),
+    )
 }
 
 /// Base64 in 64-column lines, each ended by a newline (what `encoding/pem` writes).
 fn pem_base64(der: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut text = String::new();
     for chunk in der.chunks(3) {
         let n = chunk.iter().fold(0u32, |n, b| n << 8 | *b as u32) << (8 * (3 - chunk.len()));
@@ -210,10 +214,52 @@ pub fn check_host(domains: &[String], host: &str) -> Result<(), String> {
     ))
 }
 
-/// A certificate ready to serve, with its `notAfter` (unix seconds).
+/// A certificate ready to serve, with its validity (unix seconds).
 struct Issued {
     config: Arc<ServerConfig>,
+    not_before: i64,
     not_after: i64,
+}
+
+/// How long autocert waits before renewing a certificate valid over `[not_before, not_after]`
+/// (`renewal.go: next`): it renews a third of the lifetime (at most 30 days) before expiry,
+/// pushed later by `jitter` (0..1) of a tenth of that, at most an hour. Zero when overdue.
+fn renewal_wait(not_before: i64, not_after: i64, now: i64, jitter: f64) -> Duration {
+    let threshold = ((not_after - not_before) / 3).min(RENEW_BEFORE_SECS);
+    let max_jitter = (threshold as f64 / 10.0).min(3600.0);
+    let renew_at = not_after as f64 - threshold as f64 + jitter * max_jitter;
+    Duration::from_secs_f64((renew_at - now as f64).max(0.0))
+}
+
+/// How long autocert waits after a failed renewal: 30 to 60 minutes (`renewal.go: renew`).
+fn retry_wait(jitter: f64) -> Duration {
+    Duration::from_secs_f64(1800.0 * (1.0 + jitter))
+}
+
+/// What one renewal attempt did.
+enum Renewal {
+    /// A fresh certificate with this validity is in place.
+    Renewed { not_before: i64, not_after: i64 },
+    /// The attempt failed; try again later.
+    Retry(String),
+    /// The manager is gone; stop renewing.
+    Stop,
+}
+
+/// autocert's per-domain renewal timer: sleep until `renewal_wait`, attempt `renew`, repeat.
+async fn renew_loop<F: Future<Output = Renewal>>(
+    now: impl Fn() -> i64,
+    mut jitter: impl FnMut() -> f64,
+    (mut not_before, mut not_after): (i64, i64),
+    mut renew: impl FnMut() -> F,
+) {
+    let _ = (
+        &now,
+        &mut jitter,
+        &mut not_before,
+        &mut not_after,
+        &mut renew,
+    );
 }
 
 /// autocert's `Manager`: an on-demand certificate store for the configured domains.
@@ -226,22 +272,39 @@ pub struct Manager {
     certs: Mutex<HashMap<String, Arc<Issued>>>,
     /// Pending `tls-alpn-01` challenge certificates by host.
     challenges: Mutex<HashMap<String, Arc<ServerConfig>>>,
+    /// Hosts with a running renewal timer.
+    renewing: Mutex<HashSet<String>>,
+    /// This manager, for the renewal tasks it spawns.
+    me: std::sync::Weak<Manager>,
 }
 
 impl Manager {
     /// Logs the cache directory like `tlsLetsEncrypt` (`server_listen.go:77-80`).
-    pub fn new(domains: Vec<String>, settings: Settings) -> Self {
+    pub fn new(domains: Vec<String>, settings: Settings) -> Arc<Self> {
         if let Some(cache) = &settings.cache {
             info!("LetsEncrypt cache directory {}", cache.display());
         }
-        Manager {
+        Arc::new_cyclic(|me| Manager {
             domains,
             settings,
+            me: me.clone(),
             account: tokio::sync::OnceCell::new(),
             ordering: tokio::sync::Mutex::new(()),
             certs: Mutex::default(),
             challenges: Mutex::default(),
-        }
+            renewing: Mutex::default(),
+        })
+    }
+
+    /// The hosts that have a background renewal timer running.
+    #[cfg(test)]
+    fn renewing_hosts(&self) -> HashSet<String> {
+        lock(&self.renewing).clone()
+    }
+
+    /// Starts `host`'s renewal timer once its certificate is known (autocert's `startRenew`).
+    fn start_renewal(&self, host: &str, issued: &Issued) {
+        let _ = (host, issued);
     }
 
     /// Reads the ClientHello, then answers a validation handshake (`None`: nothing more to
@@ -288,6 +351,7 @@ impl Manager {
         let cached = self.load_cached(host);
         if let Some(c) = cached.as_ref().filter(|c| c.not_after > now()) {
             lock(&self.certs).insert(host.to_string(), c.clone());
+            self.start_renewal(host, c);
         }
         if let Some(c) = cached
             .as_ref()
@@ -392,6 +456,7 @@ impl Manager {
         let issued = Arc::new(issued_from_pem(pem.as_bytes())?);
         self.write_cache(host, pem.as_bytes())?;
         lock(&self.certs).insert(host.to_string(), issued.clone());
+        self.start_renewal(host, &issued);
         Ok(issued)
     }
 
@@ -463,6 +528,7 @@ fn issued_from_pem(pem: &[u8]) -> Result<Issued, String> {
         .first()
         .ok_or("acme/autocert: no certificate in cache")?;
     let (_, parsed) = x509_parser::parse_x509_certificate(leaf).map_err(|e| e.to_string())?;
+    let not_before = parsed.validity().not_before.timestamp();
     let not_after = parsed.validity().not_after.timestamp();
     let config = ServerConfig::builder()
         .with_no_client_auth()
@@ -470,6 +536,7 @@ fn issued_from_pem(pem: &[u8]) -> Result<Issued, String> {
         .map_err(|e| format!("tls: {e}"))?;
     Ok(Issued {
         config: Arc::new(config),
+        not_before,
         not_after,
     })
 }
@@ -567,6 +634,94 @@ AwEHoUQDQgAERTKi72IsUeWF7I5uEFq5LxvVQFfo1mr5VxYwnLd5j7ZkKfYfPU3e
         assert_eq!(back.public_key_raw(), key.public_key_raw());
     }
 
+    const DAY: i64 = 24 * 3600;
+
+    fn secs(d: Duration) -> i64 {
+        d.as_secs() as i64
+    }
+
+    /// `renewal.go: next`: a 90 day certificate renews 30 days before expiry, the jitter
+    /// (at most an hour) pushing it later; shorter ones renew a third of the lifetime before.
+    #[test]
+    fn renewal_is_a_third_of_the_lifetime_capped_at_30_days_before_expiry() {
+        assert_eq!(secs(renewal_wait(0, 90 * DAY, 0, 0.0)), 60 * DAY);
+        assert_eq!(secs(renewal_wait(0, 90 * DAY, 0, 0.5)), 60 * DAY + 1800);
+        assert_eq!(secs(renewal_wait(0, 30 * DAY, 0, 0.0)), 20 * DAY);
+        // The jitter is a tenth of the threshold when that is under an hour.
+        assert_eq!(secs(renewal_wait(0, 3 * 3600, 0, 0.5)), 2 * 3600 + 180);
+        assert_eq!(renewal_wait(0, 90 * DAY, 70 * DAY, 0.0), Duration::ZERO);
+        assert_eq!(renewal_wait(0, 90 * DAY, 99 * DAY, 0.9), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_failed_renewal_is_retried_in_30_to_60_minutes() {
+        assert_eq!(retry_wait(0.0), Duration::from_secs(1800));
+        assert_eq!(retry_wait(0.5), Duration::from_secs(2700));
+    }
+
+    /// Drives `renew_loop` on tokio's paused clock: a fake wall clock that follows virtual time.
+    #[tokio::test(start_paused = true)]
+    async fn the_renewal_loop_renews_on_schedule_and_retries_failures() {
+        const BASE: i64 = 1_800_000_000;
+        let start = tokio::time::Instant::now();
+        let elapsed = move || start.elapsed().as_secs() as i64;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let log = calls.clone();
+        renew_loop(
+            move || BASE + elapsed(),
+            || 0.0,
+            (BASE, BASE + 90 * DAY),
+            move || {
+                let n = {
+                    let mut log = lock(&log);
+                    log.push(elapsed());
+                    log.len()
+                };
+                async move {
+                    match n {
+                        1 => Renewal::Renewed {
+                            not_before: BASE + elapsed(),
+                            not_after: BASE + elapsed() + 90 * DAY,
+                        },
+                        2 => Renewal::Retry("directory down".into()),
+                        _ => Renewal::Stop,
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(*lock(&calls), [60 * DAY, 120 * DAY, 120 * DAY + 1800]);
+    }
+
+    /// A certificate found in the cache gets a renewal timer, like autocert's `startRenew`.
+    #[tokio::test]
+    async fn a_cached_certificate_starts_its_renewal_timer() {
+        let dir = std::env::temp_dir().join(format!("chisel-acme-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec!["a.example".into()]).unwrap();
+        let at = |secs: i64| time::OffsetDateTime::from_unix_timestamp(now() + secs).unwrap();
+        params.not_before = at(-DAY);
+        params.not_after = at(89 * DAY);
+        let cert = params.self_signed(&key).unwrap();
+        std::fs::write(
+            dir.join("a.example"),
+            format!("{}{}", key.serialize_pem(), cert.pem()),
+        )
+        .unwrap();
+        let settings = Settings {
+            cache: Some(dir.clone()),
+            ..Settings::from_env(&env(&[]), &|| None)
+        };
+        let manager = Manager::new(domains(&["a.example"]), settings);
+        manager.config_for("a.example").await.unwrap();
+        assert_eq!(
+            manager.renewing_hosts(),
+            HashSet::from(["a.example".to_string()])
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn passwd_lookup_finds_the_uid_home() {
         let passwd = "root:x:0:0:root:/root:/bin/bash\n# c\nbob:x:1000:1000:Bob,,,:/home/bob:/bin/zsh\nbad line\n";
@@ -577,7 +732,10 @@ AwEHoUQDQgAERTKi72IsUeWF7I5uEFq5LxvVQFfo1mr5VxYwnLd5j7ZkKfYfPU3e
 
     #[test]
     fn cache_env_overrides_and_dash_disables() {
-        let s = Settings::from_env(&env(&[("HOME", "/h"), ("CHISEL_LE_CACHE", "/var/le")]), &|| None);
+        let s = Settings::from_env(
+            &env(&[("HOME", "/h"), ("CHISEL_LE_CACHE", "/var/le")]),
+            &|| None,
+        );
         assert_eq!(s.cache, Some(PathBuf::from("/var/le")));
         let s = Settings::from_env(&env(&[("HOME", "/h"), ("CHISEL_LE_CACHE", "-")]), &|| None);
         assert_eq!(s.cache, None);
