@@ -67,6 +67,7 @@ TestClientSIGINTExitsZero
 TestClientSIGTERMExitsZero
 TestClientUnsupportedSocksProxySchemeFails
 TestClientVerboseLogsDebugLines
+TestClientVerboseLogsTunnelLines
 TestCommandHelp
 TestCommandHelpText
 TestConcurrentConnectionsOneRemote
@@ -107,6 +108,7 @@ TestOtherSubprotocolFallsThroughToRoutes
 TestOtherSubprotocolIsLogged
 TestParseErrorsExitOne
 TestParseErrorsFail
+TestQuietOmitsTunnelDebugLines
 TestRemoteCrossProtocolIsRejected
 TestRemoteFormsDecodeToServerAddress
 TestRemoteInvalidFormReasons
@@ -155,6 +157,7 @@ TestServerSIGTERMClosesClientTunnels
 TestServerSIGTERMExitsZero
 TestServerSendsKeepalivePings
 TestServerVerboseLogsDebugLines
+TestServerVerboseLogsTunnelLines
 TestShortFlags
 TestShutdownGraceBoundsInFlightRequests
 TestSingleDashLongFlags
@@ -209,6 +212,7 @@ TestUDPForward
 TestUDPReverse
 TestUnknownCommandExitsOne
 TestUnknownPathIsNotFound
+TestVerboseLogsReverseTunnelLines
 TestVersionEndpointMatchesCLIVersion
 TestVersionFlagOnlyAtRoot
 TestVersionFlagPrintsBareVersion
