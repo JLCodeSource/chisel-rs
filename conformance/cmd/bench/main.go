@@ -22,11 +22,14 @@ func main() {
 	threshold := flag.Float64("threshold", 0, "flag Rust/Go regressions beyond this fraction (0.25 = 25%); 0 disables")
 	flag.Parse()
 	if *quick {
-		n := cfg.Iterations
+		n, budget := cfg.Iterations, cfg.Budget
 		cfg = QuickConfig()
-		flag.Visit(func(f *flag.Flag) {
-			if f.Name == "n" {
+		flag.Visit(func(f *flag.Flag) { // explicit flags still win over -quick
+			switch f.Name {
+			case "n":
 				cfg.Iterations = n
+			case "budget":
+				cfg.Budget = budget
 			}
 		})
 	}
