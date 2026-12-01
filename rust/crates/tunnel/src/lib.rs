@@ -8,4 +8,6 @@ mod socks;
 mod ws;
 
 pub use socks::{DESTINATION as SOCKS_DESTINATION, serve as serve_socks};
-pub use ws::{PROTOCOL_VERSION, WsStream, ws_accept, ws_upgrade, ws_upgrade_tls};
+pub use ws::{
+    MAX_HEAD, PROTOCOL_VERSION, WsStream, read_head, ws_accept, ws_upgrade, ws_upgrade_tls,
+};

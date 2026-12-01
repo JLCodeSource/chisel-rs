@@ -5,13 +5,10 @@ use std::net::IpAddr;
 
 use chisel_core::BUILD_VERSION;
 use chisel_tunnel::PROTOCOL_VERSION;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::log::info;
-
-/// Longest request head accepted before the connection is dropped.
-const MAX_HEAD: usize = 64 * 1024;
 
 /// A parsed request head. Only the parts routing needs.
 pub struct Head {
@@ -21,15 +18,10 @@ pub struct Head {
 }
 
 impl Head {
-    /// Reads byte-wise up to the blank line, so no body or WebSocket frame bytes are consumed.
     pub async fn read<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Head, String> {
-        let mut raw = Vec::new();
-        while !raw.ends_with(b"\r\n\r\n") {
-            if raw.len() >= MAX_HEAD {
-                return Err("request head too large".into());
-            }
-            raw.push(stream.read_u8().await.map_err(|e| e.to_string())?);
-        }
+        let raw = chisel_tunnel::read_head(stream, chisel_tunnel::MAX_HEAD)
+            .await
+            .map_err(|e| e.to_string())?;
         let text = String::from_utf8_lossy(&raw).into_owned();
         let mut lines = text.split("\r\n");
         let mut request_line = lines.next().unwrap_or("").split_whitespace();

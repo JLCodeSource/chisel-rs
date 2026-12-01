@@ -105,6 +105,22 @@ where
     }
 }
 
+/// Longest HTTP head either side reads before giving up.
+pub const MAX_HEAD: usize = 64 * 1024;
+
+/// Reads an HTTP head up to and including the blank line. Byte-wise, so no body or
+/// websocket frame bytes are consumed with it.
+pub async fn read_head<S: AsyncRead + Unpin>(stream: &mut S, max: usize) -> io::Result<Vec<u8>> {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() >= max {
+            return Err(bad_data("HTTP head too large"));
+        }
+        head.push(stream.read_u8().await?);
+    }
+    Ok(head)
+}
+
 fn bad_data(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
@@ -171,11 +187,7 @@ where
     req.push_str("\r\n");
     tcp.write_all(req.as_bytes()).await?;
 
-    // Read byte-wise so no websocket frame bytes are consumed with the headers.
-    let mut head = Vec::new();
-    while !head.ends_with(b"\r\n\r\n") {
-        head.push(tcp.read_u8().await?);
-    }
+    let head = read_head(&mut tcp, MAX_HEAD).await?;
     let head = String::from_utf8_lossy(&head);
     let status = head.lines().next().unwrap_or("");
     if !status.starts_with("HTTP/1.1 101") {
