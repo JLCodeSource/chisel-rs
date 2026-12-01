@@ -281,3 +281,29 @@ func names2(rs []matrix.Result) []string {
 	}
 	return out
 }
+
+func TestPrebuiltBinsReadsBothEnvVars(t *testing.T) {
+	env := map[string]string{"CHISEL_GO_BIN": "/b/go", "CHISEL_RUST_BIN": "/b/rust"}
+	got, ok := matrix.PrebuiltBins(func(k string) string { return env[k] })
+	if !ok || got != (matrix.Bins{Go: "/b/go", Rust: "/b/rust"}) {
+		t.Fatalf("got %+v ok=%v", got, ok)
+	}
+}
+
+func TestPrebuiltBinsNeedsGoBin(t *testing.T) {
+	// No Go binary means "build here"; a lone Rust path is not a prebuilt set.
+	if _, ok := matrix.PrebuiltBins(func(string) string { return "" }); ok {
+		t.Fatal("empty env must not count as prebuilt")
+	}
+	env := map[string]string{"CHISEL_RUST_BIN": "/b/rust"}
+	if _, ok := matrix.PrebuiltBins(func(k string) string { return env[k] }); ok {
+		t.Fatal("rust-only env must not count as prebuilt")
+	}
+}
+
+func TestSelectNames(t *testing.T) {
+	got, err := matrix.SelectNames("rust-go,go-go")
+	if err != nil || !slices.Equal(got, []string{"go-go", "rust-go"}) {
+		t.Fatalf("got %v, %v", got, err)
+	}
+}

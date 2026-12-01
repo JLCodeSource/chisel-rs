@@ -45,6 +45,19 @@ func SelectCombos(spec string) ([]Combo, error) {
 	return out, nil
 }
 
+// SelectNames is SelectCombos returning combo names, for tools that only need those.
+func SelectNames(spec string) ([]string, error) {
+	combos, err := SelectCombos(spec)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, c := range combos {
+		names = append(names, c.Name())
+	}
+	return names, nil
+}
+
 // TestArgs returns the `go test` arguments for one combo; run, if set, is a -run pattern.
 func TestArgs(run string) []string {
 	args := []string{"test", "-json", "-count=1"}
@@ -168,4 +181,15 @@ func RustBinary(root string) (string, bool) {
 		return p, true
 	}
 	return "", false
+}
+
+// PrebuiltBins reads binaries built by an earlier CI job from CHISEL_GO_BIN
+// and CHISEL_RUST_BIN (via getenv). ok is false unless CHISEL_GO_BIN is set,
+// meaning the caller should build both itself.
+func PrebuiltBins(getenv func(string) string) (Bins, bool) {
+	goBin := getenv("CHISEL_GO_BIN")
+	if goBin == "" {
+		return Bins{}, false
+	}
+	return Bins{Go: goBin, Rust: getenv("CHISEL_RUST_BIN")}, true
 }
