@@ -11,9 +11,88 @@ struct UdpPacket {
     payload: Vec<u8>,
 }
 
+/// Cursor over gob-encoded bytes (encoding/gob wire format).
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        if self.0.len() < n {
+            return Err("truncated gob stream".into());
+        }
+        let (head, rest) = self.0.split_at(n);
+        self.0 = rest;
+        Ok(head)
+    }
+
+    /// gob unsigned int: one byte below 128, else a negated byte count then
+    /// that many big-endian bytes.
+    fn uint(&mut self) -> Result<u64, String> {
+        let b = self.take(1)?[0];
+        if b < 0x80 {
+            return Ok(b as u64);
+        }
+        let n = (b as i8).wrapping_neg() as usize;
+        if !(1..=8).contains(&n) {
+            return Err(format!("bad uint length byte {b:#x}"));
+        }
+        Ok(self.take(n)?.iter().fold(0u64, |a, &x| (a << 8) | x as u64))
+    }
+
+    /// gob signed int: the low bit of the unsigned form is the sign.
+    fn int(&mut self) -> Result<i64, String> {
+        let u = self.uint()?;
+        Ok(if u & 1 == 1 {
+            !((u >> 1) as i64)
+        } else {
+            (u >> 1) as i64
+        })
+    }
+
+    fn bytes(&mut self) -> Result<Vec<u8>, String> {
+        let n = self.uint()? as usize;
+        Ok(self.take(n)?.to_vec())
+    }
+}
+
+/// Decode a udpPacket struct body: delta-coded fields (1 = Src, 2 = Payload),
+/// zero-valued fields omitted, terminated by a 0 delta.
+fn decode_packet(r: &mut Reader) -> Result<UdpPacket, String> {
+    let mut p = UdpPacket {
+        src: String::new(),
+        payload: Vec::new(),
+    };
+    let mut field = 0;
+    loop {
+        let delta = r.uint()?;
+        if delta == 0 {
+            return Ok(p);
+        }
+        field += delta;
+        match field {
+            1 => p.src = String::from_utf8(r.bytes()?).map_err(|e| e.to_string())?,
+            2 => p.payload = r.bytes()?,
+            n => return Err(format!("unexpected field {n}")),
+        }
+    }
+}
+
 /// Decode every gob message in `stream`, returning the udpPacket values.
-fn decode_stream(_stream: &[u8]) -> Result<Vec<UdpPacket>, String> {
-    Err("gob decoder not implemented".into())
+/// A negative type id is a type definition (sent once, first); it is skipped.
+fn decode_stream(stream: &[u8]) -> Result<Vec<UdpPacket>, String> {
+    let mut r = Reader(stream);
+    let mut packets = Vec::new();
+    while !r.0.is_empty() {
+        let len = r.uint()? as usize;
+        let mut msg = Reader(r.take(len)?);
+        if msg.int()? < 0 {
+            continue;
+        }
+        packets.push(decode_packet(&mut msg)?);
+        if !msg.0.is_empty() {
+            return Err("trailing bytes in message".into());
+        }
+    }
+    Ok(packets)
 }
 
 fn unhex(s: &str) -> Vec<u8> {
