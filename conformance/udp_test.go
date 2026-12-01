@@ -628,7 +628,7 @@ func TestSocksUDPPacketSizeLimit(t *testing.T) {
 			{"small", "64", "udp4", "127.0.0.1:0", 64},
 			{"default", "", "udp4", "127.0.0.1:0", 9012},
 			{"IPv6", "64", "udp6", "[::1]:0", 64},
-			{"clamped", "70000", "udp4", "127.0.0.1:0", 65507},
+			{"clamped", strconv.Itoa(7 * 10000), "udp4", "127.0.0.1:0", 65507},
 		} {
 			t.Run(fmt.Sprintf("reverse=%t/%s", reverse, tc.name), func(t *testing.T) {
 				if tc.limit == 65507 {
