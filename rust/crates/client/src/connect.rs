@@ -503,12 +503,8 @@ async fn serve_stdio(slot: Slot, wait: Duration, dest: String) {
 /// Nothing can reach stdout after that, so unlike a socket the pass does not wait for stdin to
 /// hit EOF (Go's `Pipe` ends it with the next stdin byte, whose write fails on the closed channel).
 async fn pipe_stdio(session: &Handle<Handler>, dest: &str) {
-    let chan = match session.channel_open_custom("chisel", dest.as_bytes()).await {
-        Ok(chan) => chan,
-        Err(e) => {
-            info!("Stream error: {}", open_error(&e));
-            return;
-        }
+    let Some(chan) = open_logged(session, dest).await else {
+        return;
     };
     let (mut from_chan, mut to_chan) = tokio::io::split(chan.into_stream());
     let mut stdin = tokio::io::stdin();
@@ -621,11 +617,19 @@ async fn pipe_through_channel(
     dest: &str,
     mut local: impl AsyncRead + AsyncWrite + Unpin,
 ) {
+    if let Some(chan) = open_logged(session, dest).await {
+        let _ = tokio::io::copy_bidirectional(&mut local, &mut chan.into_stream()).await;
+    }
+}
+
+/// Opens a `chisel` channel to `dest`; a refusal is logged as Go's `Stream error` and yields `None`.
+async fn open_logged(session: &Handle<Handler>, dest: &str) -> Option<Channel<Msg>> {
     match session.channel_open_custom("chisel", dest.as_bytes()).await {
-        Ok(chan) => {
-            let _ = tokio::io::copy_bidirectional(&mut local, &mut chan.into_stream()).await;
+        Ok(chan) => Some(chan),
+        Err(e) => {
+            info!("Stream error: {}", open_error(&e));
+            None
         }
-        Err(e) => info!("Stream error: {}", open_error(&e)),
     }
 }
 
