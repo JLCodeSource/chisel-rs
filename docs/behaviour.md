@@ -88,7 +88,7 @@ Legend for the harness: `srv.Via(args…)` starts a client with extra flags; `St
 | B-063 | `--keyfile P` / `$CHISEL_KEY_FILE`: PEM file; also accepts the inline `ck-…` string; when set `--key` is ignored. Unreadable: `server: Failed to read key file <p>: <err>`; bad `ck-`: `server: Invalid chisel key: <err>`; bad PEM: `server: Failed to parse key: <err>`. | `server/server.go:81-111`, `main.go:198-200` | `TestFingerprintMatchingKeyFile`, `TestServerKeyFileFromEnvironment`, `TestServerKeyFileAcceptsInlineKey`, `TestServerKeyFileErrorsAreFatal` | ✅ `core/src/keys.rs:278-289`; error strings unverified |
 | B-064 | Server logs `server: Fingerprint <base64 sha256>` at startup (44 chars, trailing `=`). | `server/server.go:163`, `share/ccrypto/keys.go:32-35` | `TestFingerprintMatching` etc. (via `Server.Fingerprint`) | ✅ |
 | B-065 | Client `--fingerprint` SHA256: mismatch fails with `Invalid fingerprint (<got>)`, no connection. Match logs `client: Fingerprint <fp>`. | `client/client.go:216-235` | `TestFingerprintMatching`, `TestFingerprintMismatch`, `TestFingerprintMatchingKeyFile` | ✅ per expectations |
-| B-066 | Legacy MD5 colon fingerprint (16 octets) still accepted and logs `Specified deprecated MD5 fingerprint (<x>), please update to the new SHA256 fingerprint: <y>`. Truncated prefix rejected. A value that is neither base64 nor MD5 form fails (`Error decoding fingerprint: …`). | `client/client.go:222-252` | `TestFingerprintLegacyMD5Matching`, `TestFingerprintLegacyMD5Mismatch`, `TestFingerprintLegacyMD5TruncatedRejected`. Deprecation log text UNCOVERED | ✅ per expectations |
+| B-066 | Legacy MD5 colon fingerprint (16 octets) still accepted and logs `Specified deprecated MD5 fingerprint (<x>), please update to the new SHA256 fingerprint: <y>`. Truncated prefix rejected. A value that is neither base64 nor MD5 form fails (`Error decoding fingerprint: …`). | `client/client.go:222-252` | `TestFingerprintLegacyMD5Matching`, `TestFingerprintLegacyMD5Mismatch`, `TestFingerprintLegacyMD5TruncatedRejected`, `TestFingerprintLegacyMD5DeprecationLogged`, `TestFingerprintLegacyMD5MismatchReportsServerMD5` | ⚠️ Rust client does not log the deprecation text on a mismatching MD5 fingerprint (pf-gawx); otherwise ✅ per expectations |
 
 ## 5. Authentication and authorisation
 
@@ -263,10 +263,6 @@ Counts exclude rows marked `n/a` (not observable). **Covered** means at least on
 **Client flags and environment**
 
 * B-046 (partial): default `--min-retry-interval` (1s) and `--max-retry-interval` (5m) values need real waits (crs-44f).
-
-**Keys and fingerprints**
-
-* B-066 (partial): Legacy MD5 colon fingerprint (16 octets) still accepted and logs …
 
 **Authentication and authorisation**
 
