@@ -144,4 +144,3 @@ TestReverseBindFailureOneOfManyRejectsAll
 TestReverseMultipleRemotes
 TestReverseLocalHostOverride
 TestReverseClientDialFailureLogged
-TestSocksUDPBindFailureKeepsTCP
