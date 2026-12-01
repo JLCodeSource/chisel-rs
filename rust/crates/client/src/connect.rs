@@ -45,6 +45,13 @@ fn handshake_failed(cause: impl std::fmt::Display) -> String {
     format!("ssh: handshake failed: {cause}")
 }
 
+/// [`handshake_failed`], also logged the way Go's `connectionOnce` does before it returns it.
+fn log_handshake_failed(cause: impl std::fmt::Display) -> String {
+    let text = handshake_failed(cause);
+    info!("{text}");
+    text
+}
+
 /// The text Go logs for a session that ended with `err`, or `None` when Go sees a plain
 /// `io.EOF` (a clean close, which it does not report).
 fn disconnect_cause(err: &russh::Error) -> Option<String> {
@@ -562,25 +569,19 @@ where
     let mut session = client::connect_stream(Arc::new(client::Config::default()), ws, handler)
         .await
         .map_err(|e| {
-            let text = handshake_failed(
+            log_handshake_failed(
                 rejection
                     .lock()
                     .unwrap()
                     .take()
                     .unwrap_or_else(|| e.to_string()),
-            );
-            info!("{text}");
-            text
+            )
         })?;
     let (user, pass) = credentials(opts.auth);
     let result = session
         .authenticate_password(user, pass)
         .await
-        .map_err(|e| {
-            let text = handshake_failed(e);
-            info!("{text}");
-            text
-        })?;
+        .map_err(log_handshake_failed)?;
     if !result.success() {
         info!("Authentication failed");
         let text = handshake_failed(
