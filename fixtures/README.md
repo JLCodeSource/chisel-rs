@@ -146,3 +146,32 @@ Behaviours pinned by these cases (several are Go quirks Rust must keep):
 `--keyfile` beats `--key`/`CHISEL_KEY`; flags beat `CHISEL_KEY(_FILE)`; a
 `--keyfile` value starting with `ck-` is the key itself, not a path; key files
 are not trimmed but Go's base64 decoder skips `\r`/`\n`.
+
+## udp.json (`chisel-rs/udp-frames/v1`)
+
+Source of truth: `udpChannel.encode`/`decode` and `udpPacket` in
+`share/tunnel/udp.go:9-33`, the stream carried over the `chisel` UDP SSH
+channel by `share/tunnel/tunnel_in_proxy_udp.go` and `tunnel_out_ssh_udp.go`
+(max datagram `UDP_MAX_SIZE`, default 9012). Tests: `TestFixtureUDPFramesRegenerates`
+(regenerates and diffs) and `TestFixtureUDPFramesDecode` (Go decodes the
+committed bytes). **Do not edit by hand**: change the stream list in
+`share/tunnel/udp_fixtures_test.go` and run
+`UPDATE_FIXTURES=1 go test ./share/tunnel -run UDPFrames`.
+
+```json
+{ "schema": "chisel-rs/udp-frames/v1", "note": "...", "streams": [ <stream>, ... ] }
+```
+
+A `stream` is one `gob.Encoder` writing `udpPacket{Src string, Payload []byte}`
+values to one channel: `name`, optional `note`, `packets` and `stream_hex`
+(the whole byte stream). Each packet has `src`, `payload_hex` (the decoded
+fields) and `frame_hex` (the bytes that `encode` appended for it; the frames
+concatenate to `stream_hex`).
+
+Wire facts the cases pin: the first frame of a stream carries the gob type
+definition for `udpPacket` (type id 64) before the value; later frames are bare
+values. Zero fields are omitted (empty `Src`/`Payload`, so a zero packet is an
+empty struct). Sources are `host:port`, IPv6 bracketed. Payload lengths
+127/128 and 255/256 cross gob's uint encoding boundaries; 9012 is the default
+max. Rust reads it in `rust/crates/tunnel/tests/udp_fixtures.rs`, which has a
+decoder for exactly these frames for crs-ka4.1 to reuse.

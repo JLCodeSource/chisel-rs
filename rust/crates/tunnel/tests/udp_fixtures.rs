@@ -108,6 +108,19 @@ fn fixture() -> Value {
     v
 }
 
+fn stream_bytes(stream: &Value) -> Vec<u8> {
+    unhex(stream["stream_hex"].as_str().unwrap())
+}
+
+fn frame_bytes(stream: &Value) -> Vec<Vec<u8>> {
+    stream["packets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| unhex(p["frame_hex"].as_str().unwrap()))
+        .collect()
+}
+
 fn want_packets(stream: &Value) -> Vec<UdpPacket> {
     stream["packets"]
         .as_array()
@@ -127,8 +140,7 @@ fn every_stream_decodes_to_the_listed_fields() {
     assert!(streams.len() >= 9);
     for s in streams {
         let name = s["name"].as_str().unwrap();
-        let got = decode_stream(&unhex(s["stream_hex"].as_str().unwrap()))
-            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let got = decode_stream(&stream_bytes(s)).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(got, want_packets(s), "{name}");
     }
 }
@@ -138,17 +150,8 @@ fn frames_concatenate_to_the_stream_and_only_the_first_has_the_type_definition()
     let f = fixture();
     for s in f["streams"].as_array().unwrap() {
         let name = s["name"].as_str().unwrap();
-        let frames: Vec<Vec<u8>> = s["packets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|p| unhex(p["frame_hex"].as_str().unwrap()))
-            .collect();
-        assert_eq!(
-            frames.concat(),
-            unhex(s["stream_hex"].as_str().unwrap()),
-            "{name}"
-        );
+        let frames = frame_bytes(s);
+        assert_eq!(frames.concat(), stream_bytes(s), "{name}");
         // Frames decode one by one with no state beyond the first.
         let first = decode_stream(&frames[0]).unwrap();
         assert_eq!(first.len(), 1, "{name}");
@@ -165,7 +168,7 @@ fn frames_concatenate_to_the_stream_and_only_the_first_has_the_type_definition()
 fn truncated_streams_are_errors() {
     let f = fixture();
     let s = &f["streams"][0];
-    let bytes = unhex(s["stream_hex"].as_str().unwrap());
+    let bytes = stream_bytes(s);
     for cut in [1, bytes.len() / 2, bytes.len() - 1] {
         assert!(decode_stream(&bytes[..cut]).is_err(), "cut at {cut}");
     }
