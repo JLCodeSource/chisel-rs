@@ -3,6 +3,7 @@
 mod host;
 
 use host::is_host;
+use serde::Deserialize;
 
 /// Splits a trailing `/tcp` or `/udp` (case-insensitive) off `s`.
 ///
@@ -25,17 +26,35 @@ pub fn l4_proto(s: &str) -> (String, String) {
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct Remote {
+    #[serde(deserialize_with = "null_as_default")]
     pub local_host: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub local_port: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub local_proto: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub remote_host: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub remote_port: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub remote_proto: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub socks: bool,
-    #[serde(rename = "UDPSocks")]
+    #[serde(rename = "UDPSocks", deserialize_with = "null_as_default")]
     pub udpsocks: bool,
+    #[serde(deserialize_with = "null_as_default")]
     pub reverse: bool,
+    #[serde(deserialize_with = "null_as_default")]
     pub stdio: bool,
+}
+
+/// Go's `encoding/json` decodes `null` into the zero value; serde rejects it.
+pub(crate) fn null_as_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
 /// Why a remote string was rejected. `Display` is the exact Go error text.
