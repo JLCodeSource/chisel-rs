@@ -163,3 +163,5 @@ TestACLUnanchoredPatternSemantics
 TestAuthFileLoadErrors
 TestAuthFileLoadingIsLogged
 TestACLSocksChannelDeniedReason
+TestUnknownCommandExitsOne
+TestParseErrorsExitOne
