@@ -13,7 +13,7 @@ use russh::keys::PublicKeyOrCertificate;
 use russh::{Channel, ChannelOpenFailure, GlobalRequestReply};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
@@ -353,6 +353,13 @@ fn listen_error(addr: &str, e: &std::io::Error) -> String {
     format!("listen tcp {addr}: bind: {reason}")
 }
 
+/// The TCP connection to the server, directly or through `--proxy`.
+async fn dial_server(server: &ServerUrl, opts: Options<'_>) -> Result<TcpStream, String> {
+    Proxy::dial(opts.proxy, &server.host_port)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// WebSocket upgrade, SSH handshake and password auth with the `--auth` credentials.
 async fn connect_session(
     server: &ServerUrl,
@@ -362,9 +369,7 @@ async fn connect_session(
     match opts.tls {
         Some(config) => {
             let ws = within(opts.ws_timeout, async {
-                let tcp = Proxy::dial(opts.proxy, &server.host_port)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let tcp = dial_server(server, opts).await?;
                 let name =
                     ServerName::try_from(opts.server_name.unwrap_or(server.host()).to_string())
                         .map_err(|e| e.to_string())?;
@@ -384,9 +389,7 @@ async fn connect_session(
         }
         None => {
             let ws = within(opts.ws_timeout, async {
-                let tcp = Proxy::dial(opts.proxy, &server.host_port)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let tcp = dial_server(server, opts).await?;
                 ws_upgrade(tcp, &server.host_port, &server.path, opts.headers)
                     .await
                     .map_err(|e| e.to_string())
