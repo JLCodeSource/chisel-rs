@@ -155,3 +155,12 @@ func writePEM(t testing.TB, path, typ string, der []byte) {
 		t.Fatal(err)
 	}
 }
+
+// NewServerCert generates a self-signed server certificate valid only for
+// hosts (DNS names or IPs) and returns its cert and key paths. Unlike
+// NewTLSCerts' server cert it does not cover localhost or 127.0.0.1, so a
+// client must present one of hosts as its TLS server name to verify it.
+func NewServerCert(t testing.TB, hosts ...string) (certPath, keyPath string) {
+	t.Helper()
+	return newCert(t, certSpec{hosts: hosts, usage: x509.ExtKeyUsageServerAuth}).write(t, t.TempDir(), "named")
+}
