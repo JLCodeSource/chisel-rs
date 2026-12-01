@@ -72,13 +72,15 @@ mod reverse;
 mod session;
 mod users;
 
+/// An option that is set and non-empty (Go treats an empty flag/env value as unset).
+fn non_empty(v: &Option<String>) -> Option<String> {
+    v.clone().filter(|v| !v.is_empty())
+}
+
 /// Go's defaults: `--host`/`$HOST` else 0.0.0.0, `--port`/`$PORT` else 8080.
 fn listen_addr(args: &ServerArgs) -> (String, String) {
-    let or_default = |v: &Option<String>, default: &str| {
-        v.clone()
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| default.to_string())
-    };
+    let or_default =
+        |v: &Option<String>, default: &str| non_empty(v).unwrap_or_else(|| default.to_string());
     (
         or_default(&args.host, "0.0.0.0"),
         or_default(&args.port, "8080"),
@@ -111,11 +113,10 @@ async fn bind(host: &str, port: &str) -> Result<tokio::net::TcpListener, String>
 
 /// TLS is on when both `--tls-key` and `--tls-cert` are set (`server/server_listen.go:26`).
 fn tls_acceptor(args: &ServerArgs) -> Result<Option<tokio_rustls::TlsAcceptor>, String> {
-    let set = |v: &Option<String>| v.clone().filter(|v| !v.is_empty());
-    let (Some(key), Some(cert)) = (set(&args.tls_key), set(&args.tls_cert)) else {
+    let (Some(key), Some(cert)) = (non_empty(&args.tls_key), non_empty(&args.tls_cert)) else {
         return Ok(None);
     };
-    let ca = set(&args.tls_ca);
+    let ca = non_empty(&args.tls_ca);
     let config = chisel_core::tls::server_config(&key, &cert, ca.as_deref())?;
     if let Some(ca) = &ca {
         info!("Loaded CA path: {ca}");
@@ -125,9 +126,7 @@ fn tls_acceptor(args: &ServerArgs) -> Result<Option<tokio_rustls::TlsAcceptor>, 
 
 /// `--backend`, with `--proxy` as its alias (`server.go:121-134`).
 fn backend(args: &ServerArgs) -> Result<Option<http::Backend>, String> {
-    let url = [&args.backend, &args.proxy]
-        .into_iter()
-        .find_map(|v| v.clone().filter(|v| !v.is_empty()));
+    let url = [&args.backend, &args.proxy].into_iter().find_map(non_empty);
     url.map(|u| http::Backend::parse(&u)).transpose()
 }
 
