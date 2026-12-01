@@ -12,7 +12,7 @@ use russh::client::{self, ChannelOpenHandle, Handle, Msg};
 use russh::keys::PublicKeyOrCertificate;
 use russh::{Channel, ChannelOpenFailure, GlobalRequestReply};
 use rustls::pki_types::ServerName;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
@@ -493,10 +493,54 @@ async fn send_config(session: &Handle<Handler>, remotes: &[Remote]) -> Result<()
 }
 
 /// A `stdio:` remote: this process's stdin/stdout are the one local connection (Go `runStdio`).
-async fn serve_stdio(mut slot: Slot, wait: Duration, dest: String) {
-    let stdio = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
-    if let Some(session) = session_for(&mut slot, wait).await {
-        pipe_through_channel(&session, &dest, stdio).await;
+/// Like Go, it never gives up: each pass that finds no tunnel in time, fails to open the channel,
+/// or sees the channel end starts the next one (`share/tunnel/tunnel_in_proxy.go:113-123`).
+async fn serve_stdio(slot: Slot, wait: Duration, dest: String) {
+    repeat_forever(|| {
+        let mut slot = slot.clone();
+        let dest = dest.clone();
+        async move {
+            if let Some(session) = session_for(&mut slot, wait).await {
+                pipe_stdio(&session, &dest).await;
+            }
+        }
+    })
+    .await;
+}
+
+/// One stdio pass: opens a channel and relays stdin/stdout until the channel's output ends.
+/// Nothing can reach stdout after that, so unlike a socket the pass does not wait for stdin to
+/// hit EOF (Go's `Pipe` ends it with the next stdin byte, whose write fails on the closed channel).
+async fn pipe_stdio(session: &Handle<Handler>, dest: &str) {
+    let Some(chan) = open_logged(session, dest).await else {
+        return;
+    };
+    let (mut from_chan, mut to_chan) = tokio::io::split(chan.into_stream());
+    let mut stdin = tokio::io::stdin();
+    let mut stdout = tokio::io::stdout();
+    let upstream = async {
+        let _ = tokio::io::copy(&mut stdin, &mut to_chan).await;
+        let _ = to_chan.shutdown().await;
+        std::future::pending::<()>().await;
+    };
+    let downstream = tokio::io::copy(&mut from_chan, &mut stdout);
+    tokio::select! {
+        _ = upstream => {}
+        _ = downstream => {}
+    }
+    let _ = stdout.flush().await;
+}
+
+/// Runs `pass` back to back for ever, yielding between passes so a pass that returns at once
+/// (stdin at EOF) cannot starve the other tasks.
+async fn repeat_forever<F, Fut>(mut pass: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    loop {
+        pass().await;
+        tokio::task::yield_now().await;
     }
 }
 
@@ -582,11 +626,19 @@ async fn pipe_through_channel(
     dest: &str,
     mut local: impl AsyncRead + AsyncWrite + Unpin,
 ) {
+    if let Some(chan) = open_logged(session, dest).await {
+        let _ = tokio::io::copy_bidirectional(&mut local, &mut chan.into_stream()).await;
+    }
+}
+
+/// Opens a `chisel` channel to `dest`; a refusal is logged as Go's `Stream error` and yields `None`.
+async fn open_logged(session: &Handle<Handler>, dest: &str) -> Option<Channel<Msg>> {
     match session.channel_open_custom("chisel", dest.as_bytes()).await {
-        Ok(chan) => {
-            let _ = tokio::io::copy_bidirectional(&mut local, &mut chan.into_stream()).await;
+        Ok(chan) => Some(chan),
+        Err(e) => {
+            info!("Stream error: {}", open_error(&e));
+            None
         }
-        Err(e) => info!("Stream error: {}", open_error(&e)),
     }
 }
 
@@ -626,6 +678,22 @@ mod tests {
         min_interval: Duration::from_millis(10),
         max_interval: Duration::from_millis(20),
     };
+
+    /// Go's `runStdio` starts another pass whenever one ends, so a stdio remote outlives
+    /// a closed channel (or no tunnel in time).
+    #[tokio::test]
+    async fn stdio_passes_repeat_after_each_one_ends() {
+        let passes = std::sync::atomic::AtomicUsize::new(0);
+        let result = tokio::time::timeout(
+            Duration::from_millis(200),
+            repeat_forever(|| async {
+                passes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }),
+        )
+        .await;
+        assert!(result.is_err(), "the loop must only end when cancelled");
+        assert!(passes.load(std::sync::atomic::Ordering::SeqCst) > 3);
+    }
 
     /// With the server gone every attempt fails; unlimited retries keep going until shutdown.
     #[tokio::test]

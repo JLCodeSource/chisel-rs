@@ -176,6 +176,7 @@ TestSocksUDPRejectsUnassociatedAndMalformedPackets
 TestSocksUDPSourcePortSurvivesIdle
 TestSocksUDPTransferPort
 TestStdioRemote
+TestStdioReopensChannelAfterTargetCloses
 TestTLS
 TestTLSCASignedServerCert
 TestTLSClientCALogLine
