@@ -362,6 +362,7 @@ version = "0.0.0"
 dependencies = [
  "futures-util",
  "russh",
+ "serde_json",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
