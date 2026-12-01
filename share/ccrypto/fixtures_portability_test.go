@@ -24,20 +24,26 @@ func TestBinNameExeSuffix(t *testing.T) {
 	}
 }
 
-// Fixtures are byte-compared, so git must never convert their line endings
-// (Windows runners default to core.autocrlf=true).
+// Fixtures, and the key files their generator reads, are byte-compared, so git
+// must never convert their line endings (Windows runners default to
+// core.autocrlf=true).
 func TestFixturesPinnedToLF(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join("..", "..", ".gitattributes"))
 	if err != nil {
 		t.Fatalf("no .gitattributes: %v", err)
 	}
+	pinned := map[string]bool{}
 	for _, l := range strings.Split(string(b), "\n") {
 		f := strings.Fields(l)
-		if len(f) >= 3 && f[0] == "fixtures/**" && f[1] == "text" && f[2] == "eol=lf" {
-			return
+		if len(f) >= 3 && f[1] == "text" && f[2] == "eol=lf" {
+			pinned[f[0]] = true
 		}
 	}
-	t.Fatal(".gitattributes lacks `fixtures/** text eol=lf`")
+	for _, pattern := range []string{"fixtures/**", "share/ccrypto/testdata/**"} {
+		if !pinned[pattern] {
+			t.Errorf(".gitattributes lacks `%s text eol=lf`", pattern)
+		}
+	}
 }
 
 // Windows has no Unix permission bits (files report 0666), so the file-mode

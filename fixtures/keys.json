@@ -521,6 +521,238 @@
       "expect": {
         "fingerprint": "Nx1l0BeMYTJwDLx/uZE54ed1KTlQJ/ao+DrNcIMTRyY="
       }
+    },
+    {
+      "name": "keyfile_sec1_p384",
+      "note": "SEC1 EC PRIVATE KEY on another curve",
+      "mode": "server",
+      "args": [
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--keyfile",
+        "{dir}/key.pem"
+      ],
+      "files": {
+        "key.pem": "-----BEGIN EC PRIVATE KEY-----\nMIGkAgEBBDAMKt8Hhm47GaxWjL4OJjBrWyv2H0uJ2OeimKCA2jW1q9Ts3GrSz18W\nP8vCVn/teNmgBwYFK4EEACKhZANiAASN2+42iHe9xV/bIVPgNLInzsY2CEW7uA2U\nrGkaany6sY0qSTHD5cQ4RiBBZtzZ2WFAWjZB29U+PWzl2IXrvwM4VDh+zSDOhjb/\n9rT5v8hH4HvjDHoceRKKavKXh/7MRZg=\n-----END EC PRIVATE KEY-----\n"
+      },
+      "expect": {
+        "fingerprint": "/RcKxg5wTixPhPoE2Cj+NUs7JQWlNoqMC081j3iDKb8="
+      }
+    },
+    {
+      "name": "keyfile_pkcs8_p256",
+      "mode": "server",
+      "args": [
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--keyfile",
+        "{dir}/key.pem"
+      ],
+      "files": {
+        "key.pem": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgOPY77rKmpw4U3JOX\nE/UZ1DI96cHb+BKoLjLFnsrtwMihRANCAARckst4sOS39heEo4f5eyyDdBx2SHrq\nkOUwHjVzpl25QBPYVC+g84MGWB4BSNlip/SIrdoY5AM+PNFdA5iLXVAy\n-----END PRIVATE KEY-----\n"
+      },
+      "expect": {
+        "fingerprint": "CHa2YbUwBl+68gdfrqMH99eNrpQdD9QzzLIvc+pfKr0="
+      }
+    },
+    {
+      "name": "keyfile_pkcs8_p384",
+      "mode": "server",
+      "args": [
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--keyfile",
+        "{dir}/key.pem"
+      ],
+      "files": {
+        "key.pem": "-----BEGIN PRIVATE KEY-----\nMIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDAMKt8Hhm47GaxWjL4O\nJjBrWyv2H0uJ2OeimKCA2jW1q9Ts3GrSz18WP8vCVn/teNmhZANiAASN2+42iHe9\nxV/bIVPgNLInzsY2CEW7uA2UrGkaany6sY0qSTHD5cQ4RiBBZtzZ2WFAWjZB29U+\nPWzl2IXrvwM4VDh+zSDOhjb/9rT5v8hH4HvjDHoceRKKavKXh/7MRZg=\n-----END PRIVATE KEY-----\n"
+      },
+      "expect": {
+        "fingerprint": "/RcKxg5wTixPhPoE2Cj+NUs7JQWlNoqMC081j3iDKb8="
+      }
+    },
+    {
+      "name": "keyfile_pkcs8_ed25519",
+      "mode": "server",
+      "args": [
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--keyfile",
+        "{dir}/key.pem"
+      ],
+      "files": {
+        "key.pem": "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIP1BTjxM7tkzxxQu6IOrO91KwB6eAVcMhMwMH3RTK9co\n-----END PRIVATE KEY-----\n"
+      },
+      "expect": {
+        "fingerprint": "WUjb+ro6PW2izZ52KfQX3K0s0T8GaaZIyV1WW1cJm8o="
+      }
+    },
+    {
+      "name": "keyfile_pkcs8_rsa",
+      "mode": "server",
+      "args": [
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--keyfile",
+        "{dir}/key.pem"
+      ],
+      "files": {
+        "key.pem": "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDPSdN3GyyMZGgb\n5BgzrzG/4mkOr9N2mOs47vpIkqAP1BKzoAgyXuOgr05+qoMQr3CUQoEkYxyq4bDR\nhAg3LjRQGQBhFkvRNE7LkFID7EuiBUd0cochM9TVM82Yx57pHfXGgTksXXMZES+F\nFJkn6gwCvoHokqQCoNdU8UEfSPlTLD3CypOMsBG9I9u08LjQ+we/0jRkmdo2ay1U\nii9FuV60fRbopb05oCYsJVMH9CSWxanENhWxp4OIkRlFqoLv2K+nc7xNKJB6rFJf\nxITB8xyswtkd6ww/BCzmKvH0bB+igDFXm7uALR7dqVLLu1J1iqDK+R0iCse/3kgB\nCIqF2H6DAgMBAAECggEAU6ZYNtV5ecI/HRpEBf9qFSQ5/xpHPLHjIpuV1tmMzDZp\nwaEQDburIjn8dDM9JuuVg87+rH9unyrqnvIoGpSDudsNAyDrQaZZMd6wqjKeJuj4\nd+6Lx4NSHSOFkWTlJO/ZMd0OBHBFtVTxF0RDtg7GAAl/BSrAEutzWiztecGKE9yp\nhdXNrnfmI2ppaKTAwG9Wcpcn3AXc8TrTvUoN1cET9Cf78LGbMW6dfqYwYf3J7oca\nSVUtrjlXkad9Ecmr1hMM++314HGo3mZ7JdvICXNrBu5ZK2oWSYXameNqtio4P0WP\nDxhvurI/9YNIM2m8hshz3uGzIKhidrfCwlHAcDo9+QKBgQDxHWFXkI0Y1NTNFq+C\nVAKK7XNZ1lS5M6kHKFSdbN8Wup29STADmK8wCDQBRXwNlKE0h7zWka9sKcCxguxx\njuGSpApzxN3GCnRaWb1kfxnL47bsdfQjgqGNQ9sZDVmNTtN0AYENbPo8mJIAGKJ0\nNnB9ljYlkBZrRwpiK2j0amruPQKBgQDcFdkFRbxXg5/idWyODJt+2HQHVR0m56NU\nQb0ufwGVblluFEx2JCRrb9gzPNktqmK1y70o1BvZqX4hVoQNGlBhGc0QXdxVD7Bc\nL6k7zDgksNV8EE8/0Y2wAUUbTMwtMqi4JESksaz1V102qQzYtGREr2EEiZsLjGNn\nqwIb64arvwKBgCZSNRZlswcvTGMMJ/jewUizVJICrpSA0WyBzHD4zLwgDNH4v9jS\ne4V2yE0rbfv6k2R17l1r6iWWvTl5RXsG6nMT/1VHBLhlEPkLKj6+tKrjFj+ev56l\nNGfvUPM6W/FJhfH6CzjHCT54QTwiri8qN9a9+P0fWXDTaaMQoy21fClBAoGBALc0\nrKqZ6XXESST/cLUyw4Is9zFfZdwL+UdbTftVmGDnMiTTWu8BmRuiSAwm+/bqni8N\ngdJp9yES2b8wwM4TeJPMIYsdRxu76qhiuHLhxl6soZocDYxniZXZCMj3/gMl55Ma\nBdY/XWYCKsMkqGAAknMmtxFK5zkOzXTvwtqxDjMLAoGBAL+uCLRdWd8bGKKbBhgn\n/lwBnuJBeC7q/oNvVlWBH6Sh4zvTyOwjuP3PuhbeF/doTN50THK8cEc1QcNk8TeF\nKmuTpitPm5sMc4gr5eDHxeWUIckjq9VkR8hdc7wwy+TeXYLqmHmhbhnrO47nFHzq\no5nB1ZsqAoq87jpRy6PMfala\n-----END PRIVATE KEY-----\n"
+      },
+      "expect": {
+        "fingerprint": "CdwBjGV30pKbSEmQzoYYUwUxDuW7JS4VqCji6Ghxxp8="
+      }
+    },
+    {
+      "name": "keyfile_pkcs1_rsa",
+      "note": "RSA PRIVATE KEY",
+      "mode": "server",
+      "args": [
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--keyfile",
+        "{dir}/key.pem"
+      ],
+      "files": {
+        "key.pem": "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAz0nTdxssjGRoG+QYM68xv+JpDq/TdpjrOO76SJKgD9QSs6AI\nMl7joK9OfqqDEK9wlEKBJGMcquGw0YQINy40UBkAYRZL0TROy5BSA+xLogVHdHKH\nITPU1TPNmMee6R31xoE5LF1zGREvhRSZJ+oMAr6B6JKkAqDXVPFBH0j5Uyw9wsqT\njLARvSPbtPC40PsHv9I0ZJnaNmstVIovRbletH0W6KW9OaAmLCVTB/QklsWpxDYV\nsaeDiJEZRaqC79ivp3O8TSiQeqxSX8SEwfMcrMLZHesMPwQs5irx9GwfooAxV5u7\ngC0e3alSy7tSdYqgyvkdIgrHv95IAQiKhdh+gwIDAQABAoIBAFOmWDbVeXnCPx0a\nRAX/ahUkOf8aRzyx4yKbldbZjMw2acGhEA27qyI5/HQzPSbrlYPO/qx/bp8q6p7y\nKBqUg7nbDQMg60GmWTHesKoynibo+Hfui8eDUh0jhZFk5STv2THdDgRwRbVU8RdE\nQ7YOxgAJfwUqwBLrc1os7XnBihPcqYXVza535iNqaWikwMBvVnKXJ9wF3PE6071K\nDdXBE/Qn+/CxmzFunX6mMGH9ye6HGklVLa45V5GnfRHJq9YTDPvt9eBxqN5meyXb\nyAlzawbuWStqFkmF2pnjarYqOD9Fjw8Yb7qyP/WDSDNpvIbIc97hsyCoYna3wsJR\nwHA6PfkCgYEA8R1hV5CNGNTUzRavglQCiu1zWdZUuTOpByhUnWzfFrqdvUkwA5iv\nMAg0AUV8DZShNIe81pGvbCnAsYLscY7hkqQKc8Tdxgp0Wlm9ZH8Zy+O27HX0I4Kh\njUPbGQ1ZjU7TdAGBDWz6PJiSABiidDZwfZY2JZAWa0cKYito9Gpq7j0CgYEA3BXZ\nBUW8V4Of4nVsjgybfth0B1UdJuejVEG9Ln8BlW5ZbhRMdiQka2/YMzzZLapitcu9\nKNQb2al+IVaEDRpQYRnNEF3cVQ+wXC+pO8w4JLDVfBBPP9GNsAFFG0zMLTKouCRE\npLGs9VddNqkM2LRkRK9hBImbC4xjZ6sCG+uGq78CgYAmUjUWZbMHL0xjDCf43sFI\ns1SSAq6UgNFsgcxw+My8IAzR+L/Y0nuFdshNK237+pNkde5da+ollr05eUV7Bupz\nE/9VRwS4ZRD5Cyo+vrSq4xY/nr+epTRn71DzOlvxSYXx+gs4xwk+eEE8Iq4vKjfW\nvfj9H1lw02mjEKMttXwpQQKBgQC3NKyqmel1xEkk/3C1MsOCLPcxX2XcC/lHW037\nVZhg5zIk01rvAZkbokgMJvv26p4vDYHSafchEtm/MMDOE3iTzCGLHUcbu+qoYrhy\n4cZerKGaHA2MZ4mV2QjI9/4DJeeTGgXWP11mAirDJKhgAJJzJrcRSuc5Ds1078La\nsQ4zCwKBgQC/rgi0XVnfGxiimwYYJ/5cAZ7iQXgu6v6Db1ZVgR+koeM708jsI7j9\nz7oW3hf3aEzedExyvHBHNUHDZPE3hSprk6YrT5ubDHOIK+Xgx8XllCHJI6vVZEfI\nXXO8MMvk3l2C6ph5oW4Z6zuO5xR86qOZwdWbKgKKvO46UcujzH2pWg==\n-----END RSA PRIVATE KEY-----\n"
+      },
+      "expect": {
+        "fingerprint": "CdwBjGV30pKbSEmQzoYYUwUxDuW7JS4VqCji6Ghxxp8="
+      }
+    },
+    {
+      "name": "keyfile_openssh_ed25519",
+      "mode": "server",
+      "args": [
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--keyfile",
+        "{dir}/key.pem"
+      ],
+      "files": {
+        "key.pem": "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtz\nc2gtZWQyNTUxOQAAACAEFOdeTaY/4G+lUu3QOTZC9dWAqHq34LpEiEQ7JcF4dQAA\nAIj4Pujt+D7o7QAAAAtzc2gtZWQyNTUxOQAAACAEFOdeTaY/4G+lUu3QOTZC9dWA\nqHq34LpEiEQ7JcF4dQAAAED9QU48TO7ZM8cULuiDqzvdSsAengFXDITMDB90UyvX\nKAQU515Npj/gb6VS7dA5NkL11YCoerfgukSIRDslwXh1AAAAAAECAwQF\n-----END OPENSSH PRIVATE KEY-----\n"
+      },
+      "expect": {
+        "fingerprint": "WUjb+ro6PW2izZ52KfQX3K0s0T8GaaZIyV1WW1cJm8o="
+      }
+    },
+    {
+      "name": "keyfile_openssh_p256",
+      "mode": "server",
+      "args": [
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--keyfile",
+        "{dir}/key.pem"
+      ],
+      "files": {
+        "key.pem": "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAaAAAABNl\nY2RzYS1zaGEyLW5pc3RwMjU2AAAACG5pc3RwMjU2AAAAQQRckst4sOS39heEo4f5\neyyDdBx2SHrqkOUwHjVzpl25QBPYVC+g84MGWB4BSNlip/SIrdoY5AM+PNFdA5iL\nXVAyAAAAmHm2ts15trbNAAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAy\nNTYAAABBBFySy3iw5Lf2F4Sjh/l7LIN0HHZIeuqQ5TAeNXOmXblAE9hUL6DzgwZY\nHgFI2WKn9Iit2hjkAz480V0DmItdUDIAAAAgOPY77rKmpw4U3JOXE/UZ1DI96cHb\n+BKoLjLFnsrtwMgAAAAA\n-----END OPENSSH PRIVATE KEY-----\n"
+      },
+      "expect": {
+        "fingerprint": "CHa2YbUwBl+68gdfrqMH99eNrpQdD9QzzLIvc+pfKr0="
+      }
+    },
+    {
+      "name": "keyfile_openssh_p384",
+      "mode": "server",
+      "args": [
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--keyfile",
+        "{dir}/key.pem"
+      ],
+      "files": {
+        "key.pem": "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAiAAAABNl\nY2RzYS1zaGEyLW5pc3RwMzg0AAAACG5pc3RwMzg0AAAAYQSN2+42iHe9xV/bIVPg\nNLInzsY2CEW7uA2UrGkaany6sY0qSTHD5cQ4RiBBZtzZ2WFAWjZB29U+PWzl2IXr\nvwM4VDh+zSDOhjb/9rT5v8hH4HvjDHoceRKKavKXh/7MRZgAAADIAOCE+ADghPgA\nAAATZWNkc2Etc2hhMi1uaXN0cDM4NAAAAAhuaXN0cDM4NAAAAGEEjdvuNoh3vcVf\n2yFT4DSyJ87GNghFu7gNlKxpGmp8urGNKkkxw+XEOEYgQWbc2dlhQFo2QdvVPj1s\n5diF678DOFQ4fs0gzoY2//a0+b/IR+B74wx6HHkSimryl4f+zEWYAAAAMAwq3weG\nbjsZrFaMvg4mMGtbK/YfS4nY56KYoIDaNbWr1OzcatLPXxY/y8JWf+142QAAAAA=\n-----END OPENSSH PRIVATE KEY-----\n"
+      },
+      "expect": {
+        "fingerprint": "/RcKxg5wTixPhPoE2Cj+NUs7JQWlNoqMC081j3iDKb8="
+      }
+    },
+    {
+      "name": "keyfile_openssh_rsa",
+      "mode": "server",
+      "args": [
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--keyfile",
+        "{dir}/key.pem"
+      ],
+      "files": {
+        "key.pem": "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAABFwAAAAdz\nc2gtcnNhAAAAAwEAAQAAAQEAz0nTdxssjGRoG+QYM68xv+JpDq/TdpjrOO76SJKg\nD9QSs6AIMl7joK9OfqqDEK9wlEKBJGMcquGw0YQINy40UBkAYRZL0TROy5BSA+xL\nogVHdHKHITPU1TPNmMee6R31xoE5LF1zGREvhRSZJ+oMAr6B6JKkAqDXVPFBH0j5\nUyw9wsqTjLARvSPbtPC40PsHv9I0ZJnaNmstVIovRbletH0W6KW9OaAmLCVTB/Qk\nlsWpxDYVsaeDiJEZRaqC79ivp3O8TSiQeqxSX8SEwfMcrMLZHesMPwQs5irx9Gwf\nooAxV5u7gC0e3alSy7tSdYqgyvkdIgrHv95IAQiKhdh+gwAAA7i1Vq7PtVauzwAA\nAAdzc2gtcnNhAAABAQDPSdN3GyyMZGgb5BgzrzG/4mkOr9N2mOs47vpIkqAP1BKz\noAgyXuOgr05+qoMQr3CUQoEkYxyq4bDRhAg3LjRQGQBhFkvRNE7LkFID7EuiBUd0\ncochM9TVM82Yx57pHfXGgTksXXMZES+FFJkn6gwCvoHokqQCoNdU8UEfSPlTLD3C\nypOMsBG9I9u08LjQ+we/0jRkmdo2ay1Uii9FuV60fRbopb05oCYsJVMH9CSWxanE\nNhWxp4OIkRlFqoLv2K+nc7xNKJB6rFJfxITB8xyswtkd6ww/BCzmKvH0bB+igDFX\nm7uALR7dqVLLu1J1iqDK+R0iCse/3kgBCIqF2H6DAAAAAwEAAQAAAQBTplg21Xl5\nwj8dGkQF/2oVJDn/Gkc8seMim5XW2YzMNmnBoRANu6siOfx0Mz0m65WDzv6sf26f\nKuqe8igalIO52w0DIOtBplkx3rCqMp4m6Ph37ovHg1IdI4WRZOUk79kx3Q4EcEW1\nVPEXREO2DsYACX8FKsAS63NaLO15wYoT3KmF1c2ud+YjamlopMDAb1ZylyfcBdzx\nOtO9Sg3VwRP0J/vwsZsxbp1+pjBh/cnuhxpJVS2uOVeRp30RyavWEwz77fXgcaje\nZnsl28gJc2sG7lkrahZJhdqZ42q2Kjg/RY8PGG+6sj/1g0gzabyGyHPe4bMgqGJ2\nt8LCUcBwOj35AAAAgQC/rgi0XVnfGxiimwYYJ/5cAZ7iQXgu6v6Db1ZVgR+koeM7\n08jsI7j9z7oW3hf3aEzedExyvHBHNUHDZPE3hSprk6YrT5ubDHOIK+Xgx8XllCHJ\nI6vVZEfIXXO8MMvk3l2C6ph5oW4Z6zuO5xR86qOZwdWbKgKKvO46UcujzH2pWgAA\nAIEA8R1hV5CNGNTUzRavglQCiu1zWdZUuTOpByhUnWzfFrqdvUkwA5ivMAg0AUV8\nDZShNIe81pGvbCnAsYLscY7hkqQKc8Tdxgp0Wlm9ZH8Zy+O27HX0I4KhjUPbGQ1Z\njU7TdAGBDWz6PJiSABiidDZwfZY2JZAWa0cKYito9Gpq7j0AAACBANwV2QVFvFeD\nn+J1bI4Mm37YdAdVHSbno1RBvS5/AZVuWW4UTHYkJGtv2DM82S2qYrXLvSjUG9mp\nfiFWhA0aUGEZzRBd3FUPsFwvqTvMOCSw1XwQTz/RjbABRRtMzC0yqLgkRKSxrPVX\nXTapDNi0ZESvYQSJmwuMY2erAhvrhqu/AAAAAAEC\n-----END OPENSSH PRIVATE KEY-----\n"
+      },
+      "expect": {
+        "fingerprint": "CdwBjGV30pKbSEmQzoYYUwUxDuW7JS4VqCji6Ghxxp8="
+      }
+    },
+    {
+      "name": "keyfile_openssh_encrypted",
+      "note": "a passphrase-protected key cannot be used as a host key",
+      "mode": "server",
+      "args": [
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--keyfile",
+        "{dir}/key.pem"
+      ],
+      "files": {
+        "key.pem": "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABCC\ngK4XXJZ4wFjHXkqQqgcpAAAAEAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIAQU\n515Npj/gb6VS7dA5NkL11YCoerfgukSIRDslwXh1AAAAkHgnS8i0y0dZBja8GI4n\n9ja9BXn5nmEIcsrW5wHBfHBQeiMWRSN8Pagk/7i326QSA/GaDxZ3oebk9AYRWfQQ\nCcV2E2OUypYC19DOuVA5goeE8UcfTMDMBN9njT/YXPQwVo+KNajyI7MVzQGHhaGO\nvXTYC40K/Za7zkG2yD+OnP5BzU2qtaakH8sWtapXfDlwAA==\n-----END OPENSSH PRIVATE KEY-----\n"
+      },
+      "expect": {
+        "error_contains": "ssh: this private key is passphrase protected"
+      }
+    },
+    {
+      "name": "keyfile_unsupported_pem_type",
+      "note": "any other PEM type is refused by name",
+      "mode": "server",
+      "args": [
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--keyfile",
+        "{dir}/key.pem"
+      ],
+      "files": {
+        "key.pem": "-----BEGIN CERTIFICATE-----\neA==\n-----END CERTIFICATE-----\n"
+      },
+      "expect": {
+        "error_contains": "ssh: unsupported key type \"CERTIFICATE\""
+      }
     }
   ]
 }

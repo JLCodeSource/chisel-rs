@@ -9,7 +9,7 @@ use chisel_core::duration::env_duration;
 use chisel_core::remote::{Remote, l4_proto};
 use chisel_core::users::User;
 
-use chisel_core::keys::PrivateKey;
+use chisel_core::keys::HostKey;
 use russh::server::{self, Auth, GlobalRequestReply, Handler, Msg, Session};
 use russh::{Channel, ChannelOpenFailure};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -28,7 +28,7 @@ use crate::users::Users;
 /// listener and aborts every session still running, which closes their sockets.
 pub async fn serve(
     listener: TcpListener,
-    key: &PrivateKey,
+    key: &HostKey,
     options: Options,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), String> {
@@ -50,13 +50,12 @@ pub async fn serve(
 }
 
 /// The SSH server settings: chisel's banner and the chisel host key.
-fn ssh_config(key: &PrivateKey) -> Result<server::Config, String> {
-    let host_key = russh::keys::decode_secret_key(&key.pem(), None).map_err(|e| e.to_string())?;
+fn ssh_config(key: &HostKey) -> Result<server::Config, String> {
     Ok(server::Config {
         server_id: russh::SshId::Standard(
             format!("SSH-{}-server", chisel_tunnel::PROTOCOL_VERSION).into(),
         ),
-        keys: vec![host_key],
+        keys: vec![key.ssh_key().clone()],
         auth_rejection_time: std::time::Duration::from_millis(10),
         ..Default::default()
     })
@@ -474,7 +473,7 @@ mod tests {
     async fn shutdown_returns_ok_and_closes_open_connections() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let key = chisel_core::keys::PrivateKey::from_seed(b"shutdown");
+        let key = chisel_core::keys::PrivateKey::from_seed(b"shutdown").host_key();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let client = async {
             let mut conn = TcpStream::connect(addr).await.unwrap();
@@ -532,7 +531,7 @@ mod tests {
     ) -> (client::Handle<Client>, tokio::sync::oneshot::Sender<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let key = chisel_core::keys::PrivateKey::from_seed(b"config-first");
+        let key = chisel_core::keys::PrivateKey::from_seed(b"config-first").host_key();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
             let _ = serve(listener, &key, options, async {

@@ -18,3 +18,4 @@ tokio = { workspace = true, features = ["signal", "sync", "rt", "time", "macros"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 rustls.workspace = true
 rustls-native-certs = "0.8.5"
+russh.workspace = true

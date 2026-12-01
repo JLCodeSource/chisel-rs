@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256, Sha512};
 
 const DETERM_RAND_ITER: usize = 2048;
 const CHISEL_KEY_PREFIX: &str = "ck-";
+const PASSPHRASE_PROTECTED: &str = "ssh: this private key is passphrase protected";
 const SSH_KEY_TYPE: &str = "ecdsa-sha2-nistp256";
 /// SEC1 ECPrivateKey DER up to the scalar: SEQUENCE(119), version 1, OCTET STRING(32).
 const DER_PREFIX: [u8; 7] = [0x30, 0x77, 0x02, 0x01, 0x01, 0x04, 0x20];
@@ -193,6 +194,30 @@ impl PrivateKey {
     }
 }
 
+/// A server host key: any key `ssh.ParsePrivateKey` accepts, not only the P-256 keys chisel derives.
+pub struct HostKey(russh::keys::PrivateKey);
+
+impl HostKey {
+    /// The key in the form the SSH server takes.
+    pub fn ssh_key(&self) -> &russh::keys::PrivateKey {
+        &self.0
+    }
+
+    /// Base64 SHA-256 of the ssh public key blob (the `Fingerprint <fp>` log line).
+    pub fn fingerprint(&self) -> String {
+        let blob = self.0.public_key().to_bytes().expect("public key encodes");
+        fingerprint_sha256(&blob)
+    }
+}
+
+impl PrivateKey {
+    /// This key as a [`HostKey`].
+    pub fn host_key(&self) -> HostKey {
+        let key = russh::keys::decode_secret_key(&self.pem(), None).expect("own PEM decodes");
+        HostKey(key)
+    }
+}
+
 /// Base64 SHA-256 of an ssh public key blob (Go's `ccrypto.FingerprintKey`).
 pub fn fingerprint_sha256(blob: &[u8]) -> String {
     STANDARD.encode(Sha256::digest(blob))
@@ -256,18 +281,62 @@ fn decode_chisel_key(key: &str) -> Result<PrivateKey, String> {
     PrivateKey::from_sec1_der(&der)
 }
 
-fn parse_pem(pem: &str) -> Result<PrivateKey, String> {
-    const BEGIN: &str = "-----BEGIN EC PRIVATE KEY-----";
-    const END: &str = "-----END EC PRIVATE KEY-----";
-    let no_key = || "ssh: no key found".to_string();
-    let start = pem.find(BEGIN).ok_or_else(no_key)? + BEGIN.len();
-    let len = pem[start..].find(END).ok_or_else(no_key)?;
-    let body: String = pem[start..start + len]
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    let der = STANDARD.decode(body).map_err(|e| e.to_string())?;
-    PrivateKey::from_sec1_der(&der)
+/// The first PEM block of a file, as Go's `pem.Decode` reads it (text before it is skipped).
+struct PemBlock<'a> {
+    typ: &'a str,
+    /// Base64 body with RFC 1421 headers (`Proc-Type: ...`) dropped.
+    body: String,
+    /// A legacy `Proc-Type: 4,ENCRYPTED` header was present.
+    encrypted: bool,
+}
+
+fn first_pem_block(pem: &str) -> Option<PemBlock<'_>> {
+    const BEGIN: &str = "-----BEGIN ";
+    let start = pem.find(BEGIN)? + BEGIN.len();
+    let type_len = pem[start..].find("-----")?;
+    let typ = &pem[start..start + type_len];
+    let body_start = start + type_len + 5;
+    let body_len = pem[body_start..].find(&format!("-----END {typ}-----"))?;
+    let (mut body, mut encrypted) = (String::new(), false);
+    for line in pem[body_start..body_start + body_len]
+        .lines()
+        .map(str::trim)
+    {
+        if line.contains(':') {
+            encrypted |= line.starts_with("Proc-Type:") && line.contains("ENCRYPTED");
+        } else {
+            body.push_str(line);
+        }
+    }
+    Some(PemBlock {
+        typ,
+        body,
+        encrypted,
+    })
+}
+
+/// `ssh.ParsePrivateKey` (`ParseRawPrivateKey`): the PEM types Go accepts, and its errors.
+fn parse_pem(pem: &str) -> Result<HostKey, String> {
+    let PemBlock {
+        typ,
+        body,
+        encrypted,
+    } = first_pem_block(pem).ok_or_else(|| "ssh: no key found".to_string())?;
+    if typ == "ENCRYPTED PRIVATE KEY" || encrypted {
+        return Err(PASSPHRASE_PROTECTED.to_string());
+    }
+    if !matches!(
+        typ,
+        "RSA PRIVATE KEY" | "PRIVATE KEY" | "EC PRIVATE KEY" | "OPENSSH PRIVATE KEY"
+    ) {
+        return Err(format!("ssh: unsupported key type {typ:?}"));
+    }
+    let block = format!("-----BEGIN {typ}-----\n{body}\n-----END {typ}-----\n");
+    let key = russh::keys::decode_secret_key(&block, None).map_err(|e| match e {
+        russh::keys::Error::KeyIsEncrypted => PASSPHRASE_PROTECTED.to_string(),
+        e => e.to_string(),
+    })?;
+    Ok(HostKey(key))
 }
 
 fn is_chisel_key(s: &str) -> bool {
@@ -282,13 +351,13 @@ pub fn server_key(
     keyfile_flag: Option<&str>,
     key_flag: Option<&str>,
     env: &dyn Fn(&str) -> Option<String>,
-) -> Result<PrivateKey, String> {
+) -> Result<HostKey, String> {
     let nonempty = |v: Option<String>| v.filter(|s| !s.is_empty());
     let keyfile =
         nonempty(keyfile_flag.map(String::from)).or_else(|| nonempty(env("CHISEL_KEY_FILE")));
     let seed = nonempty(key_flag.map(String::from)).or_else(|| nonempty(env("CHISEL_KEY")));
     let Some(keyfile) = keyfile else {
-        return Ok(PrivateKey::from_optional_seed(&seed.unwrap_or_default()));
+        return Ok(PrivateKey::from_optional_seed(&seed.unwrap_or_default()).host_key());
     };
     let content = if is_chisel_key(&keyfile) {
         keyfile
@@ -298,7 +367,9 @@ pub fn server_key(
         String::from_utf8_lossy(&bytes).into_owned()
     };
     if is_chisel_key(&content) {
-        decode_chisel_key(&content).map_err(|e| format!("Invalid chisel key: {e}"))
+        decode_chisel_key(&content)
+            .map(|k| k.host_key())
+            .map_err(|e| format!("Invalid chisel key: {e}"))
     } else {
         parse_pem(&content).map_err(|e| format!("Failed to parse key: {e}"))
     }
