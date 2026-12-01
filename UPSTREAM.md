@@ -1,0 +1,62 @@
+# Syncing with jpillora/chisel
+
+The Go original lives in-tree at `upstream/chisel/` (Go module `github.com/jpillora/chisel`). It is
+the reference implementation the conformance suite compares the Rust port against, so it follows
+upstream and we change it as little as possible. The repository's history contains upstream's, so
+a subtree-style merge finds a common ancestor and brings in only what changed.
+
+## Pulling a new upstream release
+
+```bash
+git remote add upstream https://github.com/jpillora/chisel   # once
+git fetch upstream --tags
+git switch -c bead/<id> origin/main
+git merge -X subtree=upstream/chisel upstream/<tag>           # e.g. upstream/v1.13.1
+```
+
+Then, still on the branch:
+
+1. Resolve conflicts (see below), keeping every item of the list in "Our additions" intact.
+2. Run `cd upstream/chisel && go test ./...`, then `make ratchet` twice. A new upstream behaviour
+   usually means new conformance tests and, for the Rust port, a bead per difference (red, green,
+   refactor as usual).
+3. Open the PR as for any bead. It lands with a merge commit like every other PR; never squash or
+   rebase it, which would lose the shared history the next sync depends on.
+
+`-X subtree=upstream/chisel` makes git match upstream's root-level files (`main.go`, `share/`,
+`client/`, ...) to `upstream/chisel/`. Upstream's own `.github/` files merge to
+`upstream/chisel/.github/` too: its `goreleaser.yml`, `ko-base.Dockerfile` and `releases/` live
+there (our release pipeline is disabled, see `.github/workflows/ci.yml`), and its
+`.github/workflows/*` arrive as inert files under `upstream/chisel/.github/workflows/`; our real
+workflows are in `.github/workflows/` at the root and are never touched by a sync.
+
+Upstream's `README.md` is the source of the user documentation in our root `README.md` (below its
+first rule). A sync adds or changes `upstream/chisel/README.md` if upstream edits it; copy any wanted
+change over by hand. Its `LICENSE` is kept at `upstream/chisel/LICENSE` (the root `LICENSE` also
+names us).
+
+## Our additions inside upstream's tree
+
+Keep these to the list. All are tests, test data or documentation; none changes production Go code.
+Merges stay clean because upstream does not touch these files.
+
+New files (upstream has no file at these paths):
+
+- `share/ccrypto/fixtures_test.go`: regenerates `fixtures/keys.json` and runs its key CLI cases.
+- `share/ccrypto/fixtures_formats_test.go`: key-file format cases.
+- `share/ccrypto/fixtures_portability_test.go`: pins the LF `.gitattributes` entries and the Windows exe suffix.
+- `share/ccrypto/testdata/*.pem`: key files for those tests.
+- `share/settings/fixtures_test.go`: asserts `share/settings` against `fixtures/remotes.json` and `users.json`.
+- `share/tunnel/udp_fixtures_test.go`: UDP framing golden bytes (`fixtures/udp.json`).
+- `LICENSE`: upstream's licence text (a copy; upstream's own file would merge onto it).
+
+Edits to upstream files (these can conflict; re-apply on conflict):
+
+- `test/e2e/setup_test.go`, `test/e2e/socks_udp_test.go`: a race-free SOCKS UDP disconnect test (pf-pln).
+- `test/bench/perf.md`: a link to our benchmark workflow and results (crs-cl3.1).
+
+The three fixtures tests read `../../../../fixtures/` and `../../../../.gitattributes` (the repository
+root, four levels up from `upstream/chisel/share/<pkg>`); if the layout ever changes, so do those paths.
+`.gitattributes` at the root pins `upstream/chisel/share/ccrypto/testdata/**` to LF.
+
+When you add or remove a change inside `upstream/chisel/`, update this list in the same PR.

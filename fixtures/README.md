@@ -1,7 +1,7 @@
 # fixtures
 
-Language-neutral golden data. The Go implementation at the repo root is the
-reference; each file here is asserted against Go by a Go test, and the Rust
+Language-neutral golden data. The Go implementation in `upstream/chisel/` is the
+reference (Go paths below are relative to it, and `go test` runs there); each file here is asserted against Go by a Go test, and the Rust
 crates are driven from the same files. All files are UTF-8 JSON with a
 top-level `schema` string. Consumers should reject an unknown `schema`.
 
@@ -91,7 +91,7 @@ Regexes in fixtures stay within the syntax shared by Go RE2 and the Rust
 `regex` crate.
 
 Go RE2 vs Rust `regex` differences found while porting (the Rust side handles
-them in `rust/crates/core/src/go_regex.rs`, covered by unit tests rather than
+them in `crates/core/src/go_regex.rs`, covered by unit tests rather than
 fixtures): `\d \w \s \b` (and negations) are ASCII-only in Go but Unicode in
 Rust (`\s` also excludes `\v` in Go); `\Q..\E` is unsupported in Rust; Go
 rejects repeat counts above 1000. Known gap: Go's `[[:alpha:]]`-style POSIX
@@ -179,5 +179,5 @@ definition for `udpPacket` (type id 64) before the value; later frames are bare
 values. Zero fields are omitted (empty `Src`/`Payload`, so a zero packet is an
 empty struct). Sources are `host:port`, IPv6 bracketed. Payload lengths
 127/128 and 255/256 cross gob's uint encoding boundaries; 9012 is the default
-max. Rust checks the frames in `rust/crates/tunnel/tests/udp_fixtures.rs` and the
-`chisel_tunnel::udp` codec (encode and decode) in `rust/crates/tunnel/tests/udp_gob.rs`.
+max. Rust checks the frames in `crates/tunnel/tests/udp_fixtures.rs` and the
+`chisel_tunnel::udp` codec (encode and decode) in `crates/tunnel/tests/udp_gob.rs`.

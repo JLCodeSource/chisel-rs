@@ -1,7 +1,7 @@
 # chisel-v3 wire protocol
 
-Reverse-engineered from the Go reference implementation at the repo root. Every claim cites
-`file:line` of that source. Where behaviour is defined by a dependency (`golang.org/x/crypto/ssh`
+Reverse-engineered from the Go reference implementation in `upstream/chisel/`. Every claim cites
+`file:line` of that source (paths relative to `upstream/chisel/`). Where behaviour is defined by a dependency (`golang.org/x/crypto/ssh`
 v0.55.0, `gorilla/websocket` v1.5.3, per `go.mod:10,16`) rather than chisel itself, the citation is
 to the dependency and is marked **(dep)**. A Rust port must reproduce those dependency behaviours
 too, because the Go peer relies on them.

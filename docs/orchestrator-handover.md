@@ -4,8 +4,8 @@ Read this after AGENTS.md and docs/orchestration.md. It carries what the previou
 
 ## Where the project stands
 - Port of jpillora/chisel to Rust, wire-compatible. Phases: MVP, viable, parity, interop. Phase 0 (spikes, protocol spec) and Phase 2 (MVP) are done; most of Phase 3 is done.
-- Rust workspace `rust/crates/{core,tunnel,client,server,cli}` has: TCP forward, reverse, stdio, SOCKS5 (TCP), TLS (rustls), auth/ACL, fingerprint verification, Go-compatible keys, reconnect/backoff, signals/shutdown, `--proxy`/`--header`/`--hostname`/`--sni`.
-- russh is a patched copy at `rust/vendor/russh` (0.65.4); patches are listed in `CHISEL_PATCHES.md`.
+- Rust workspace `crates/{core,tunnel,client,server,cli}` has: TCP forward, reverse, stdio, SOCKS5 (TCP), TLS (rustls), auth/ACL, fingerprint verification, Go-compatible keys, reconnect/backoff, signals/shutdown, `--proxy`/`--header`/`--hostname`/`--sni`.
+- russh is a patched copy at `vendor/russh` (0.65.4); patches are listed in `CHISEL_PATCHES.md`.
 - Conformance: `make ratchet` (~15s, four combos in parallel with per-combo port ranges; `COMBO=` and `RUN=` filter). Expectations files only ever grow. `make coverage` exists. The behaviour catalogue covers 100 of 116 items.
 - Next beads, roughly: crs-05d.7, crs-mxb, crs-3j8, crs-59x.11, the rest of crs-05d.5, UDP, ACLs. Use `bd ready --label project:chisel-rs`.
 
@@ -24,7 +24,7 @@ Read this after AGENTS.md and docs/orchestration.md. It carries what the previou
 - **Usage guard:** read rate-limit info each tick (five_hour and seven_day windows, and whether overage is in use). Pause dispatch above 80% of the 5-hour window or the weekly cap (the trigger defaulted to 60%; the user hasn't confirmed). Overage was once enabled: the user chose to wait for the reset instead of paying. One worker at a time was the weekly pacing; the new cap is two.
 - **Empty repo:** Dolt needs the remote repo to have a branch; the setup script handles it. `gh repo create` is not available to cloud sessions.
 - **CI:** workflows are CI (upstream Go, plus a codespell job), Rust, Conformance and Commit lint. On 2026-11-24 earlier runs on `main` failed with "recent account payments have failed or your spending limit needs to be increased" (no job started); runs from 22:09 onward did start. If CI shows failures with zero steps, it's billing, not code. Check before debugging.
-- **Spelling job:** `.codespellrc` now skips `Cargo.lock` and `rust/vendor`, and allows `fo` (RFC 4648 test vector).
+- **Spelling job:** `.codespellrc` now skips `Cargo.lock` and `vendor`, and allows `fo` (RFC 4648 test vector).
 - **Windows CI is red on `main`:** `TestFixtureKeysCLI` (builds `chisel` without `.exe`) and `TestFixtureKeysRegenerates` (`fixtures/keys.json` "stale", probably CRLF) fail in `share/ccrypto/fixtures_test.go`. Not caused by any recent PR. File a bead; fix with red/green/refactor.
 - **Commit trailers:** workers end commits with `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>`; the orchestrator uses its own model name. PR bodies end with the Claude Code line.
 - The laptop has no git identity configured; PR #10 was committed with the name and email from the `gh` login for that one commit. The user may want to set it.

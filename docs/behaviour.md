@@ -1,8 +1,8 @@
 # Behaviour catalogue
 
-Every observable behaviour of the Go reference (the repo root), one row per item, each mapped to
+Every observable behaviour of the Go reference (`upstream/chisel/`; the `file:line` paths below are relative to it), one row per item, each mapped to
 the conformance test(s) in `conformance/*_test.go` that cover it, or **UNCOVERED**. The last column
-says whether the Rust port (`rust/`) implements it today. The wire format lives in
+says whether the Rust port (the workspace at the repo root) implements it today. The wire format lives in
 [protocol.md](protocol.md); this file covers what an operator or script can observe: flags,
 environment, help/version/exit codes, endpoints, log lines and process behaviour.
 
@@ -15,8 +15,8 @@ How the columns were filled:
 * **Conformance**: test function names in `conformance/*_test.go`. A test that only passes
   incidentally (e.g. every test uses `--port`) is not listed.
 * **Rust today**: ✅ implemented and expected to pass (`conformance/expectations/rust-*.txt` or a
-  `rust/crates/cli/tests/cli.rs` test); ⚠️ partly implemented or deviating; ❌ absent. Claims
-  about the Rust side come from reading `rust/crates/{cli,server,client,core,tunnel}/src` and from
+  `crates/cli/tests/cli.rs` test); ⚠️ partly implemented or deviating; ❌ absent. Claims
+  about the Rust side come from reading `crates/{cli,server,client,core,tunnel}/src` and from
   running the debug binary, not from conformance results unless a test is named.
 * The four expectation files (`go-go`, `rust-go`, `go-rust`, `rust-rust`, written client-server)
   hold the same 66 tests, plus `TestViaHTTPConnectProxy` and `TestViaSocks5Proxy` in `go-go` and
@@ -111,7 +111,7 @@ Legend for the harness: `srv.Via(args…)` starts a client with extra flags; `St
 |---|---|---|---|---|
 | B-080 | Server TLS on when both `--tls-key` and `--tls-cert` are set; logs `Listening on https://<host>:<port>`, else `http://`. Missing/invalid cert fails startup. | `server/server_listen.go:26,38-44,50-56` | `TestTLS`, `TestTLSServerLogsHTTPS`, `TestTLSServerMissingCertFileIsFatal` | ✅ per expectations |
 | B-081 | Only one of `--tls-key`/`--tls-cert` set: TLS is silently **not** enabled (plain HTTP). | `server/server_listen.go:26` | `TestServerHalfTLSConfigurationStaysPlainHTTP` | ✅ (`server/src/lib.rs:89`) |
-| B-082 | `--tls-domain` (repeatable): LetsEncrypt via autocert, logs `Accepting LetsEncrypt TOS and fetching certificate...`, `LetsEncrypt cache directory <dir>`, and a port-443 warning `(WARNING: LetsEncrypt will attempt to connect to your domain on port 443)` on the Listening line. Using it with key+cert: `cannot use key/cert and domains`. Cache `$CHISEL_LE_CACHE` (default `$HOME/.cache/chisel`, `-` disables), email `$CHISEL_LE_EMAIL`. | `server/server_listen.go:25-37,60-87` | `TestTLSDomainWithKeyCertIsFatal` (conflict check); Rust-only Pebble integration test (`rust/crates/cli/tests/letsencrypt.rs`; Go has no directory override) | ✅ lazy tls-alpn-01 via `instant-acme`; renewal happens on the next handshake within 30 days of expiry, not on a timer (bead crs-ka4.4 follow-up). Test-only `$CHISEL_LE_DIRECTORY`/`$CHISEL_LE_DIRECTORY_CA` |
+| B-082 | `--tls-domain` (repeatable): LetsEncrypt via autocert, logs `Accepting LetsEncrypt TOS and fetching certificate...`, `LetsEncrypt cache directory <dir>`, and a port-443 warning `(WARNING: LetsEncrypt will attempt to connect to your domain on port 443)` on the Listening line. Using it with key+cert: `cannot use key/cert and domains`. Cache `$CHISEL_LE_CACHE` (default `$HOME/.cache/chisel`, `-` disables), email `$CHISEL_LE_EMAIL`. | `server/server_listen.go:25-37,60-87` | `TestTLSDomainWithKeyCertIsFatal` (conflict check); Rust-only Pebble integration test (`crates/cli/tests/letsencrypt.rs`; Go has no directory override) | ✅ lazy tls-alpn-01 via `instant-acme`; renewal happens on the next handshake within 30 days of expiry, not on a timer (bead crs-ka4.4 follow-up). Test-only `$CHISEL_LE_DIRECTORY`/`$CHISEL_LE_DIRECTORY_CA` |
 | B-083 | `--tls-ca` on the server (file or directory of PEM bundles) enables **mutual TLS** (`RequireAndVerifyClientCert`); logs `Loaded CA path: <p>`. Missing path or non-PEM content fails startup. | `server/server_listen.go:89-148` | `TestMTLS`, `TestMTLSCADirectory`, `TestTLSMissingClientCert`, `TestTLSMissingClientCA`, `TestMTLSWithSkipVerify`, `TestTLSServerMissingCAIsFatal`, `TestMTLSServerLogsLoadedCAPath`, `TestMTLSUntrustedClientCertRejected`, `TestMTLSCADirectoryMissingClientCertRejected`, `TestMTLSCADirectoryUntrustedClientCertRejected`, `TestMTLSCADirectoryMultipleFiles`, `TestTLSServerWithoutCAIgnoresClientCert` | ✅ per expectations; ✅ log line (`server/src/lib.rs:94-96`) |
 | B-084 | Client `--tls-ca` (wss only): replaces system roots; logs `client: TLS verification using CA <p>`. Missing file: `Failed to load file: <p>`; no PEM: `Failed to decode PEM: <p>`. Server cert signed by a CA validates (incl. host name). | `client/client.go:129-139` | `TestTLS`, `TestTLSCASignedServerCert`, `TestTLSSelfSignedRejectedWithoutCA`, `TestTLSWrongCARejected`, `TestTLSClientMissingCAFileIsFatal`, `TestTLSClientInvalidCAPEMIsFatal`, `TestTLSClientCALogLine`, `TestTLSCARejectsCertNotCoveringDialledHost`, `TestTLSClientCAReplacesSystemRoots` (SSL_CERT_FILE), `TestTLSClientTrustsSystemRootsViaSSLCertFile`, `TestTLSClientRejectsUntrustedSystemRoots` (no `--tls-ca`: system roots, `client/client.go:125-139`) | ✅ per expectations |
 | B-085 | Client `--tls-skip-verify` logs `client: TLS verification disabled` and accepts any certificate. | `client/client.go:126-128` | `TestTLSSkipVerify`, `TestTLSSkipVerifyLogsWarning` | ✅ |
@@ -226,7 +226,7 @@ component prefix (`share/cio/logger.go:90-118`). Info is on by default for both 
 * Exit code for usage errors (B-007/B-008) and bare `chisel` (B-004): Go 1/0, Rust 2/2. Decide
   whether to match Go (clap's `error.exit()` can be replaced) or record a decision in
   `docs/decisions/`.
-* `rust/crates/cli/tests/cli.rs` asserts several behaviours (flag names, keygen, usage code 2)
+* `crates/cli/tests/cli.rs` asserts several behaviours (flag names, keygen, usage code 2)
   that no conformance test covers; they are Rust-only guards, not parity proof.
 * Unit-tested in Go but not e2e: `share/settings` (remote parsing, users reload),
   `share/tunnel` (UDP, SOCKS, keepalive), `share/ccrypto` fixtures. They are reachable through

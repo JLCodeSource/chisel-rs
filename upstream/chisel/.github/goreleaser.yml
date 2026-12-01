@@ -75,7 +75,7 @@ changelog:
 
 # ko builds and publishes the versioned multi-arch index directly. Its local
 # registry serves a six-platform scratch base containing only CA roots; CI
-# builds it from .github/ko-base.Dockerfile (relative to upstream/chisel) before the publishing run.
+# builds it from .github/ko-base.Dockerfile before the publishing run.
 # Floating tags (latest / X / X.Y) are still promoted only when the draft
 # GitHub release is published (release stage 2).
 kos:
