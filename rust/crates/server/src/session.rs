@@ -890,13 +890,19 @@ mod tests {
         assert!(opened.is_err(), "channel accepted before config");
     }
 
+    /// An authfile with users `gone` and `kept` (password `pw`), loaded; its path is unique to `tag`.
+    fn authfile_with_two_users(tag: &str) -> (std::path::PathBuf, Arc<Users>) {
+        let path = std::env::temp_dir().join(format!("chisel-{tag}-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"gone:pw": ["*"], "kept:pw": ["*"]}"#).unwrap();
+        let users = Arc::new(Users::load(None, path.to_str()).unwrap());
+        (path, users)
+    }
+
     /// `server_handler.go:72-80`: a user removed by an authfile reload after authenticating
     /// but before the handshake completes gets the connection closed, not a config reply.
     #[tokio::test]
     async fn user_removed_after_authentication_closes_the_session() {
-        let path = std::env::temp_dir().join(format!("chisel-gone-{}.json", std::process::id()));
-        std::fs::write(&path, r#"{"gone:pw": ["*"], "kept:pw": ["*"]}"#).unwrap();
-        let users = Arc::new(Users::load(None, path.to_str()).unwrap());
+        let (path, users) = authfile_with_two_users("gone");
         let options = Options {
             users: users.clone(),
             ..Options::default()
@@ -914,9 +920,7 @@ mod tests {
     /// `config` must not be left waiting for `CONFIG_TIMEOUT`.
     #[tokio::test]
     async fn user_removed_during_the_handshake_is_closed_without_waiting_for_config() {
-        let path = std::env::temp_dir().join(format!("chisel-race-{}.json", std::process::id()));
-        std::fs::write(&path, r#"{"gone:pw": ["*"], "kept:pw": ["*"]}"#).unwrap();
-        let users = Arc::new(Users::load(None, path.to_str()).unwrap());
+        let (path, users) = authfile_with_two_users("race");
         std::fs::write(&path, r#"{"kept:pw": ["*"]}"#).unwrap();
         users
             .reload_after_authenticate
