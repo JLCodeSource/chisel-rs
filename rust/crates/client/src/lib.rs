@@ -6,6 +6,7 @@ use chisel_core::users::parse_auth;
 use clap::Args;
 use retry::Retry;
 use server_url::parse_server_url;
+use std::time::Duration;
 
 pub mod config;
 mod connect;
@@ -133,7 +134,7 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
                     headers: &headers,
                     server_name,
                     proxy: proxy.as_ref(),
-                    ws_timeout: None,
+                    ws_timeout: Some(env_duration("WS_TIMEOUT", Duration::from_secs(45))),
                 },
                 retry,
                 chisel_core::signal::interrupt(),
@@ -180,4 +181,12 @@ fn validate_auth(auth: Option<&str>) -> Result<(), String> {
         }
         _ => Ok(()),
     }
+}
+
+/// Go's `settings.EnvDuration`: `$CHISEL_<name>` as a Go duration, else `default`.
+fn env_duration(name: &str, default: Duration) -> Duration {
+    std::env::var(format!("CHISEL_{name}"))
+        .ok()
+        .and_then(|v| parse_duration(&v).ok())
+        .unwrap_or(default)
 }

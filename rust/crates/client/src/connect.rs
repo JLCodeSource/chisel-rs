@@ -263,31 +263,54 @@ async fn connect_session(
     opts: Options<'_>,
     serves: Serves,
 ) -> Result<(Handle<Handler>, oneshot::Receiver<()>), String> {
-    let tcp = Proxy::dial(opts.proxy, &server.host_port)
-        .await
-        .map_err(|e| e.to_string())?;
     match opts.tls {
         Some(config) => {
-            let name = ServerName::try_from(opts.server_name.unwrap_or(server.host()).to_string())
-                .map_err(|e| e.to_string())?;
-            let ws = ws_upgrade_tls(
-                tcp,
-                &server.host_port,
-                name,
-                config.clone(),
-                &server.path,
-                opts.headers,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
+            let ws = within(opts.ws_timeout, async {
+                let tcp = Proxy::dial(opts.proxy, &server.host_port)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let name =
+                    ServerName::try_from(opts.server_name.unwrap_or(server.host()).to_string())
+                        .map_err(|e| e.to_string())?;
+                ws_upgrade_tls(
+                    tcp,
+                    &server.host_port,
+                    name,
+                    config.clone(),
+                    &server.path,
+                    opts.headers,
+                )
+                .await
+                .map_err(|e| e.to_string())
+            })
+            .await?;
             ssh_session(ws, opts, serves).await
         }
         None => {
-            let ws = ws_upgrade(tcp, &server.host_port, &server.path, opts.headers)
-                .await
-                .map_err(|e| e.to_string())?;
+            let ws = within(opts.ws_timeout, async {
+                let tcp = Proxy::dial(opts.proxy, &server.host_port)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                ws_upgrade(tcp, &server.host_port, &server.path, opts.headers)
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+            .await?;
             ssh_session(ws, opts, serves).await
         }
+    }
+}
+
+/// Go's `Dialer.HandshakeTimeout`: fails with Go's "i/o timeout" when `limit` passes first.
+async fn within<T>(
+    limit: Option<Duration>,
+    fut: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    match limit {
+        Some(d) => tokio::time::timeout(d, fut)
+            .await
+            .unwrap_or_else(|_| Err("i/o timeout".into())),
+        None => fut.await,
     }
 }
 
