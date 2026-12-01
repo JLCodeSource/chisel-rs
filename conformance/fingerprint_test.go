@@ -17,10 +17,17 @@ func connectsWithFingerprint(t *testing.T, srv *harness.Server, fp string) {
 	harness.AssertTunnel(t, srv.Via("--fingerprint", fp))
 }
 
-func assertFingerprintRejected(t *testing.T, srv *harness.Server, fp string) {
+// spawnWithFingerprint starts a client with --fingerprint fp and a throwaway
+// forward, without waiting for it to connect.
+func spawnWithFingerprint(t *testing.T, srv *harness.Server, fp string) *harness.Proc {
 	t.Helper()
 	echo := harness.StartEcho(t)
-	c := harness.SpawnClient(t, srv.Via("--fingerprint", fp), freeRemote(t, echo))
+	return harness.SpawnClient(t, srv.Via("--fingerprint", fp), freeRemote(t, echo))
+}
+
+func assertFingerprintRejected(t *testing.T, srv *harness.Server, fp string) {
+	t.Helper()
+	c := spawnWithFingerprint(t, srv, fp)
 	c.WaitLog(t, "Invalid fingerprint", 10*time.Second)
 	if strings.Contains(c.Logs(), "Connected") {
 		t.Fatalf("client connected despite fingerprint mismatch:\n%s", c.Logs())
@@ -87,8 +94,7 @@ func TestFingerprintLegacyMD5DeprecationLogged(t *testing.T) {
 	kf := harness.KeyGen(t)
 	srv := harness.StartServer(t, "--keyfile", kf)
 	md5fp := harness.LegacyFingerprint(t, kf)
-	echo := harness.StartEcho(t)
-	c := harness.SpawnClient(t, srv.Via("--fingerprint", md5fp), freeRemote(t, echo))
+	c := spawnWithFingerprint(t, srv, md5fp)
 	c.WaitLog(t, "Connected", 10*time.Second)
 	if want := deprecatedMD5Log(md5fp, srv.Fingerprint(t)); !strings.Contains(c.Logs(), want) {
 		t.Fatalf("deprecation notice %q not logged:\n%s", want, c.Logs())
@@ -102,8 +108,7 @@ func TestFingerprintLegacyMD5MismatchReportsServerMD5(t *testing.T) {
 	kf := harness.KeyGen(t)
 	srv := harness.StartServer(t, "--keyfile", kf)
 	wrong := harness.LegacyFingerprint(t, harness.KeyGen(t))
-	echo := harness.StartEcho(t)
-	c := harness.SpawnClient(t, srv.Via("--fingerprint", wrong), freeRemote(t, echo))
+	c := spawnWithFingerprint(t, srv, wrong)
 	c.WaitLog(t, "Invalid fingerprint ("+harness.LegacyFingerprint(t, kf)+")", 10*time.Second)
 	if want := deprecatedMD5Log(wrong, srv.Fingerprint(t)); !strings.Contains(c.Logs(), want) {
 		t.Fatalf("deprecation notice %q not logged:\n%s", want, c.Logs())
