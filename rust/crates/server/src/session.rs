@@ -821,7 +821,7 @@ mod tests {
             .await;
         });
         let tcp = TcpStream::connect(addr).await.unwrap();
-        let ws = chisel_tunnel::ws_upgrade(tcp, &addr.to_string(), "/", &[])
+        let ws = chisel_tunnel::ws_upgrade(tcp, &addr.to_string(), "/", &[], 0)
             .await
             .unwrap();
         let mut handle = client::connect_stream(Arc::new(client::Config::default()), ws, Client)

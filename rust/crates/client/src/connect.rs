@@ -412,6 +412,7 @@ async fn connect_session(
                     config.clone(),
                     &server.path,
                     opts.headers,
+                    0,
                 )
                 .await
                 .map_err(|e| e.to_string())
@@ -422,7 +423,7 @@ async fn connect_session(
         None => {
             let ws = within(opts.ws_timeout, async {
                 let tcp = dial_server(server, opts).await?;
-                ws_upgrade(tcp, &server.host_port, &server.path, opts.headers)
+                ws_upgrade(tcp, &server.host_port, &server.path, opts.headers, 0)
                     .await
                     .map_err(|e| e.to_string())
             })
