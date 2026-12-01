@@ -26,7 +26,7 @@ use crate::udp::Limits;
 
 /// Why the exit refused to open a channel (Go: `ssh.OpenChannelError` reasons).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OpenFailure {
+pub enum OpenKind {
     /// `Prohibited`: SOCKS (or the user) is not allowed on the exit.
     Prohibited,
     /// `ConnectionFailed`: an old exit that does not know the UDP channel name.
@@ -34,19 +34,63 @@ pub enum OpenFailure {
     Other,
 }
 
-impl From<russh::Error> for OpenFailure {
-    fn from(e: russh::Error) -> Self {
-        // By wire code: the client keeps the peer's description, which makes it an `Other`.
-        match e {
-            russh::Error::ChannelOpenFailure(f) => match f.code() {
-                1 => Self::Prohibited,
-                2 => Self::ConnectionFailed,
-                _ => Self::Other,
-            },
-            _ => Self::Other,
+/// A refused or impossible channel open: its [`OpenKind`] and, when there was a refusal to
+/// report, Go's `OpenChannelError` text (no text: nothing is logged, as with no live tunnel).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenFailure {
+    pub kind: OpenKind,
+    pub text: Option<String>,
+}
+
+impl OpenFailure {
+    /// There was no tunnel to open a channel on.
+    pub fn no_tunnel() -> Self {
+        Self {
+            kind: OpenKind::Other,
+            text: None,
         }
     }
 }
+
+impl From<russh::Error> for OpenFailure {
+    fn from(e: russh::Error) -> Self {
+        // By wire code: the client keeps the peer's description, which makes it an `Other`.
+        let kind = match &e {
+            russh::Error::ChannelOpenFailure(f) => match f.code() {
+                1 => OpenKind::Prohibited,
+                2 => OpenKind::ConnectionFailed,
+                _ => OpenKind::Other,
+            },
+            _ => OpenKind::Other,
+        };
+        Self {
+            kind,
+            text: Some(open_error_text(&e)),
+        }
+    }
+}
+
+/// Go's `*ssh.OpenChannelError` text: `ssh: rejected: <reason> ("<description>")`.
+pub fn open_error_text(e: &russh::Error) -> String {
+    let russh::Error::ChannelOpenFailure(failure) = e else {
+        return e.to_string();
+    };
+    let description = match failure {
+        russh::ChannelOpenFailure::Other { reason, .. } => reason.as_str(),
+        _ => "",
+    };
+    let reason = match failure.code() {
+        1 => "administratively prohibited",
+        2 => "connect failed",
+        3 => "unknown channel type",
+        4 => "resource shortage",
+        code => return format!("ssh: rejected: unknown reason {code} ({description:?})"),
+    };
+    format!("ssh: rejected: {reason} ({description:?})")
+}
+
+/// Where the relay reports Go's info-level lines (the caller adds its logger prefix).
+pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Datagrams queued per association before the shared listener drops them (Go: `packets`).
 const QUEUE: usize = 16;
@@ -69,6 +113,7 @@ struct Table {
 }
 
 struct Shared {
+    log: Log,
     limits: Limits,
     udp: Option<Arc<UdpSocket>>,
     table: Mutex<Table>,
@@ -168,6 +213,7 @@ pub async fn serve<S, F, Fut>(
     tcp: TcpListener,
     udp: Option<UdpSocket>,
     limits: Limits,
+    log: Log,
     open: F,
 ) -> io::Result<()>
 where
@@ -176,6 +222,7 @@ where
     Fut: Future<Output = Result<S, OpenFailure>> + Send + 'static,
 {
     let shared = Arc::new(Shared {
+        log,
         limits,
         udp: udp.map(Arc::new),
         table: Mutex::default(),
@@ -309,11 +356,20 @@ where
     let mut ch = match open(if udp { UDP_DESTINATION } else { "socks" }).await {
         Ok(ch) => ch,
         Err(failure) => {
-            let code = match failure {
-                OpenFailure::Prohibited => REP_DENIED,
-                OpenFailure::ConnectionFailed if udp => REP_UNSUPPORTED,
+            let code = match failure.kind {
+                OpenKind::Prohibited => REP_DENIED,
+                OpenKind::ConnectionFailed if udp => REP_UNSUPPORTED,
                 _ => REP_FAILURE,
             };
+            if let Some(text) = &failure.text {
+                (shared.log)(&if udp {
+                    format!(
+                        "SOCKS UDP channel unavailable: {text} (UDP requires support on both Chisel peers)"
+                    )
+                } else {
+                    format!("SOCKS TCP channel unavailable: {text}")
+                });
+            }
             reply(src, code, None).await?;
             return Err(other("SOCKS channel unavailable"));
         }
@@ -335,6 +391,9 @@ where
     // successful UDP reply, so wait for the explicit marker.
     let mut ready = vec![0u8; READY.len()];
     if ch.read_exact(&mut ready).await.is_err() || ready != READY {
+        (shared.log)(
+            "SOCKS UDP unavailable: exit did not confirm support (upgrade both Chisel peers)",
+        );
         reply(src, REP_UNSUPPORTED, None).await?;
         return Err(other("exit did not confirm SOCKS UDP support"));
     }
