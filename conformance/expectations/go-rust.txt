@@ -2,6 +2,11 @@
 # Only add lines; never remove one (see CLAUDE.md).
 TestConfigTimeoutClosesConnectionWithoutConfig
 TestSingleDashLongFlags
+TestMTLSCADirectoryMissingClientCertRejected
+TestMTLSCADirectoryMultipleFiles
+TestMTLSCADirectoryUntrustedClientCertRejected
+TestMTLSServerLogsLoadedCAPath
+TestMTLSUntrustedClientCertRejected
 TestSmokeLocalTCPForward
 TestBase
 TestChiselKeyDifferentKeysDifferentFingerprints
@@ -21,6 +26,9 @@ TestMultipleRemotesMixedDirections
 TestNoKeyGeneratesRandomFingerprint
 TestReverse
 TestStdioRemote
+TestTLSClientCALogLine
+TestTLSClientCAReplacesSystemRoots
+TestTLSServerWithoutCAIgnoresClientCert
 TestViaHTTPConnectProxy
 TestViaSocks5Proxy
 TestAuth
