@@ -132,23 +132,36 @@ fn bad_data(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
+/// The websocket config for `CHISEL_WS_BUFF_SIZE`: both buffer sizes, where 0 keeps the default.
+fn buffer_config(buff_size: usize) -> WebSocketConfig {
+    let config = WebSocketConfig::default();
+    if buff_size == 0 {
+        return config;
+    }
+    config
+        .read_buffer_size(buff_size)
+        .write_buffer_size(buff_size)
+}
+
 /// Performs the chisel WebSocket upgrade over an already-connected `tcp` (plain, or tunnelled
 /// through a proxy).
 ///
 /// `host_port` is `host:port`, `path` the request path. `headers` are extra request
 /// headers (`--header`). The upgrade is done by hand: Go's server accepts
 /// `Sec-WebSocket-Protocol: chisel-v3` but never echoes it, which tungstenite's own
-/// client rejects (docs/protocol.md, Gotchas #4).
+/// client rejects (docs/protocol.md, Gotchas #4). `buff_size` is `CHISEL_WS_BUFF_SIZE`
+/// (`client_connect.go:93-94`); 0 keeps the default.
 pub async fn ws_upgrade<S>(
     tcp: S,
     host_port: &str,
     path: &str,
     headers: &[(String, String)],
+    buff_size: usize,
 ) -> io::Result<WsStream<WebSocketStream<S>>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    upgrade(tcp, host_port, path, headers).await
+    upgrade(tcp, host_port, path, headers, buff_size).await
 }
 
 /// [`ws_upgrade`] after a TLS handshake (`wss://`) over `tcp`, using `config` and verifying
@@ -160,9 +173,10 @@ pub async fn ws_upgrade_tls(
     config: Arc<ClientConfig>,
     path: &str,
     headers: &[(String, String)],
+    buff_size: usize,
 ) -> io::Result<WsStream<WebSocketStream<TlsStream<TcpStream>>>> {
     let tls = TlsConnector::from(config).connect(server_name, tcp).await?;
-    upgrade(tls, host_port, path, headers).await
+    upgrade(tls, host_port, path, headers, buff_size).await
 }
 
 async fn upgrade<S>(
@@ -170,6 +184,7 @@ async fn upgrade<S>(
     host_port: &str,
     path: &str,
     headers: &[(String, String)],
+    buff_size: usize,
 ) -> io::Result<WsStream<WebSocketStream<S>>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -210,7 +225,7 @@ where
         return Err(bad_data("bad Sec-WebSocket-Accept"));
     }
     Ok(WsStream::new(
-        WebSocketStream::from_raw_socket(tcp, Role::Client, None).await,
+        WebSocketStream::from_raw_socket(tcp, Role::Client, Some(buffer_config(buff_size))).await,
     ))
 }
 
@@ -235,14 +250,9 @@ where
     );
     stream.write_all(resp.as_bytes()).await?;
     stream.flush().await?;
-    let mut config = WebSocketConfig::default();
-    if buff_size > 0 {
-        config = config
-            .read_buffer_size(buff_size)
-            .write_buffer_size(buff_size);
-    }
     Ok(WsStream::new(
-        WebSocketStream::from_raw_socket(stream, Role::Server, Some(config)).await,
+        WebSocketStream::from_raw_socket(stream, Role::Server, Some(buffer_config(buff_size)))
+            .await,
     ))
 }
 
@@ -294,5 +304,30 @@ mod tests {
             got.extend_from_slice(b);
         }
         assert_eq!(got, data);
+    }
+
+    /// Go's dialer takes `CHISEL_WS_BUFF_SIZE` as both buffer sizes (`client_connect.go:93-94`).
+    #[tokio::test]
+    async fn client_upgrade_applies_the_buffer_size() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let head = String::from_utf8(read_head(&mut server, MAX_HEAD).await.unwrap()).unwrap();
+            let key = head
+                .lines()
+                .find_map(|l| l.strip_prefix("Sec-WebSocket-Key: "))
+                .unwrap()
+                .to_string();
+            let accept = derive_accept_key(key.as_bytes());
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            server.write_all(resp.as_bytes()).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let ws = ws_upgrade(client, "h:1", "/", &[], 4096).await.unwrap();
+        let config = ws.inner.get_config();
+        assert_eq!(config.read_buffer_size, 4096);
+        assert_eq!(config.write_buffer_size, 4096);
     }
 }

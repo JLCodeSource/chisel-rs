@@ -102,3 +102,12 @@ The error is now `ChannelOpenFailure::Other { code, reason: description }`, the 
 being the wire code.
 
 Test: conformance `TestDialTimeoutRejectsUnreachableTarget` (`rust-go`, `rust-rust`).
+
+### 10. Client reports why the session ended even when the shutdown fails (`src/client/mod.rs`)
+`Session::run` shut the write half down with `?` before telling `Handler::disconnected` how
+the session ended, so after a connection reset (where the shutdown fails too) the handler
+never heard the real error. The shutdown error is now only returned for a clean end; an
+error end reaches `disconnected(DisconnectReason::Error(..))` first. Go logs
+`Connection error: <cause>` for these.
+
+Test: conformance `TestClientLogsConnectionErrorOnReset` (`rust-go`, `rust-rust`).

@@ -34,6 +34,64 @@ static CONNS: ConnCount = ConnCount::new();
 /// Why the host key was refused, shared with the caller since russh only reports "unknown key".
 type Rejection = Arc<Mutex<Option<String>>>;
 
+/// Why the session ended, when it was not a clean close; set by russh's `disconnected` callback.
+type Cause = Arc<Mutex<Option<String>>>;
+
+/// Resolves when the session ends, with the reason if it was not a clean close.
+type Ended = (oneshot::Receiver<()>, Cause);
+
+/// Go's `ssh.NewClientConn` failure text (`client_connect.go:108-120`).
+fn handshake_failed(cause: impl std::fmt::Display) -> String {
+    format!("ssh: handshake failed: {cause}")
+}
+
+/// [`handshake_failed`], also logged the way Go's `connectionOnce` does before it returns it.
+fn log_handshake_failed(cause: impl std::fmt::Display) -> String {
+    let text = handshake_failed(cause);
+    info!("{text}");
+    text
+}
+
+/// The text Go logs for a session that ended with `err`, or `None` when Go sees a plain
+/// `io.EOF` (a clean close, which it does not report).
+fn disconnect_cause(err: &russh::Error) -> Option<String> {
+    match err {
+        russh::Error::Disconnect | russh::Error::HUP => None,
+        russh::Error::IO(e) => io_cause(e),
+        other => Some(other.to_string()),
+    }
+}
+
+/// Go's wording for an I/O failure found anywhere in `err`'s source chain: lower case, without
+/// Rust's ` (os error N)` suffix (`connection reset by peer`).
+fn io_cause(err: &(dyn std::error::Error + 'static)) -> Option<String> {
+    let mut cur = Some(err);
+    while let Some(e) = cur {
+        let io = e.downcast_ref::<std::io::Error>();
+        // An `io::Error::other(inner)` wrapper only names its cause through `get_ref`.
+        if let Some(inner) = io.and_then(std::io::Error::get_ref) {
+            cur = Some(inner);
+            continue;
+        }
+        if let Some(io) = io {
+            if io.kind() == std::io::ErrorKind::UnexpectedEof {
+                return None;
+            }
+            let text = io.to_string();
+            let text = text.split(" (os error").next().unwrap_or(&text);
+            let mut chars = text.chars();
+            return Some(
+                chars
+                    .next()
+                    .map(|c| c.to_lowercase().chain(chars).collect())
+                    .unwrap_or_default(),
+            );
+        }
+        cur = e.source();
+    }
+    Some(err.to_string())
+}
+
 struct Handler {
     fingerprint: String,
     rejection: Rejection,
@@ -41,6 +99,8 @@ struct Handler {
     outbound: bool,
     /// Go's `Config.Socks`: serve SOCKS5 on `socks` channels, only with `R:` and a socks remote.
     socks: bool,
+    /// Why the session ended, for the retry loop's `Connection error` line.
+    cause: Cause,
     /// Dropped with the handler, i.e. when russh's session task ends, however it ends.
     _closed: oneshot::Sender<()>,
 }
@@ -64,6 +124,19 @@ impl client::Handler for Handler {
             Err(msg) => {
                 *self.rejection.lock().unwrap() = Some(msg);
                 Ok(false)
+            }
+        }
+    }
+
+    async fn disconnected(
+        &mut self,
+        reason: client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        match reason {
+            client::DisconnectReason::ReceivedDisconnect(_) => Ok(()),
+            client::DisconnectReason::Error(e) => {
+                *self.cause.lock().unwrap() = disconnect_cause(&e);
+                Err(e)
             }
         }
     }
@@ -159,6 +232,8 @@ pub struct Options<'a> {
     /// `$CHISEL_WS_TIMEOUT`: bounds dial + TLS + WebSocket upgrade (Go `HandshakeTimeout`).
     /// `None` leaves the handshake unbounded.
     pub ws_timeout: Option<Duration>,
+    /// `$CHISEL_WS_BUFF_SIZE`: WebSocket read and write buffer size; 0 keeps the default.
+    pub ws_buff_size: usize,
     /// `$CHISEL_SSH_WAIT`: how long a local connection waits for the tunnel before it is dropped.
     pub ssh_wait: Duration,
     /// `--keepalive`: how often to ping the server; zero disables pings.
@@ -261,7 +336,8 @@ async fn run_session(
         stable: false,
         error: Some(error),
     };
-    let (session, closed) = match connect_session(server, opts, Serves::of(remotes)).await {
+    let (session, (closed, cause)) = match connect_session(server, opts, Serves::of(remotes)).await
+    {
         Ok(s) => s,
         Err(e) => return fail(e),
     };
@@ -288,7 +364,7 @@ async fn run_session(
     info!("Disconnected");
     SessionEnd {
         stable: t0.elapsed() > STABLE_AFTER,
-        error: None,
+        error: cause.lock().unwrap().take(),
     }
 }
 
@@ -397,7 +473,7 @@ async fn connect_session(
     server: &ServerUrl,
     opts: Options<'_>,
     serves: Serves,
-) -> Result<(Handle<Handler>, oneshot::Receiver<()>), String> {
+) -> Result<(Handle<Handler>, Ended), String> {
     match opts.tls {
         Some(config) => {
             let ws = within(opts.ws_timeout, async {
@@ -412,6 +488,7 @@ async fn connect_session(
                     config.clone(),
                     &server.path,
                     opts.headers,
+                    opts.ws_buff_size,
                 )
                 .await
                 .map_err(|e| e.to_string())
@@ -422,9 +499,15 @@ async fn connect_session(
         None => {
             let ws = within(opts.ws_timeout, async {
                 let tcp = dial_server(server, opts).await?;
-                ws_upgrade(tcp, &server.host_port, &server.path, opts.headers)
-                    .await
-                    .map_err(|e| e.to_string())
+                ws_upgrade(
+                    tcp,
+                    &server.host_port,
+                    &server.path,
+                    opts.headers,
+                    opts.ws_buff_size,
+                )
+                .await
+                .map_err(|e| e.to_string())
             })
             .await?;
             ssh_session(ws, opts, serves).await
@@ -467,14 +550,16 @@ async fn ssh_session<S>(
     ws: S,
     opts: Options<'_>,
     serves: Serves,
-) -> Result<(Handle<Handler>, oneshot::Receiver<()>), String>
+) -> Result<(Handle<Handler>, Ended), String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     debug!("Handshaking...");
     let rejection = Rejection::default();
     let (closed_tx, closed) = oneshot::channel();
+    let cause = Cause::default();
     let handler = Handler {
+        cause: cause.clone(),
         fingerprint: opts.fingerprint.to_string(),
         rejection: rejection.clone(),
         outbound: serves.outbound,
@@ -484,22 +569,28 @@ where
     let mut session = client::connect_stream(Arc::new(client::Config::default()), ws, handler)
         .await
         .map_err(|e| {
-            rejection
-                .lock()
-                .unwrap()
-                .take()
-                .unwrap_or_else(|| e.to_string())
+            log_handshake_failed(
+                rejection
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap_or_else(|| e.to_string()),
+            )
         })?;
     let (user, pass) = credentials(opts.auth);
     let result = session
         .authenticate_password(user, pass)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(log_handshake_failed)?;
     if !result.success() {
         info!("Authentication failed");
-        return Err("unable to authenticate".into());
+        let text = handshake_failed(
+            "ssh: unable to authenticate, attempted methods [none password], no supported methods remain",
+        );
+        debug!("{text}");
+        return Err(text);
     }
-    Ok((session, closed))
+    Ok((session, (closed, cause)))
 }
 
 /// The chisel `config` handshake; the server's refusal text becomes the error.
@@ -806,6 +897,23 @@ mod tests {
     fn credentials_split_at_the_first_colon() {
         assert_eq!(credentials(Some("foo:bar")), ("foo".into(), "bar".into()));
         assert_eq!(credentials(Some("a:b:c")), ("a".into(), "b:c".into()));
+    }
+
+    #[test]
+    fn reset_connections_read_like_go() {
+        let reset = std::io::Error::from_raw_os_error(104); // ECONNRESET on Linux
+        let wrapped = russh::Error::IO(std::io::Error::other(reset));
+        assert_eq!(
+            disconnect_cause(&wrapped).as_deref(),
+            Some("connection reset by peer")
+        );
+    }
+
+    #[test]
+    fn clean_closes_are_not_errors() {
+        assert_eq!(disconnect_cause(&russh::Error::Disconnect), None);
+        let eof = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(disconnect_cause(&russh::Error::IO(eof)), None);
     }
 
     #[test]

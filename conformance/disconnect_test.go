@@ -74,3 +74,29 @@ func TestClientGivesUpAfterMaxRetryCount(t *testing.T) {
 		t.Fatalf("logged \"Retrying in\" %d times, want 2:\n%s", n, client.Logs())
 	}
 }
+
+// A connection reset (not a clean close) ends the session with a read error,
+// which the client logs as "Connection error: <cause>"; a clean disconnect
+// logs only "Disconnected" (client/client_connect.go connectionLoop).
+//
+// conformance:tags mvp
+func TestClientLogsConnectionErrorOnReset(t *testing.T) {
+	srv := harness.StartServer(t)
+	echo := harness.StartEcho(t)
+	proxy := harness.StartResetProxy(t, srv.Addr())
+	via := srv.Via("--max-retry-count", "0")
+	via.Port = proxy.Port
+	local := harness.FreePort(t)
+	client := harness.StartClient(t, via, fmt.Sprintf("127.0.0.1:%d:%s", local, echo))
+	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", local), 5*time.Second)
+
+	proxy.ResetExisting()
+
+	client.WaitLog(t, "Connection error: ", 5*time.Second)
+	// The RST reaches the client as a failed read ("connection reset by peer") or, if a
+	// write got there first, a failed write ("broken pipe"); either is a non-EOF drop.
+	time.Sleep(200 * time.Millisecond)
+	if logs := client.Logs(); !strings.Contains(logs, "connection reset by peer") && !strings.Contains(logs, "broken pipe") {
+		t.Fatalf("Connection error does not name the reset:\n%s", logs)
+	}
+}
