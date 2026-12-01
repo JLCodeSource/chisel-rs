@@ -87,19 +87,6 @@ fn listen_addr(args: &ServerArgs) -> (String, String) {
     )
 }
 
-/// Go's `generatePidFile` (`main.go:135`): decimal pid, no newline, mode 0644.
-fn write_pid_file() -> Result<(), String> {
-    use std::io::Write;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o644);
-    options
-        .open("chisel.pid")
-        .and_then(|mut f| f.write_all(std::process::id().to_string().as_bytes()))
-        .map_err(|e| e.to_string())
-}
-
 /// Listen like Go's `net.Listen("tcp", host:port)`, with its error text for a port
 /// outside 0..=65535.
 async fn bind(host: &str, port: &str) -> Result<tokio::net::TcpListener, String> {
@@ -166,7 +153,7 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
     let tls = tls_acceptor(&args)?;
     let (host, port) = listen_addr(&args);
     if args.pid {
-        write_pid_file()?;
+        chisel_core::pid::write_pid_file()?;
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
