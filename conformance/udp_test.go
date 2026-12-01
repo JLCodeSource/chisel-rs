@@ -830,6 +830,7 @@ func TestSocksUDPOverload(t *testing.T) {
 	for _, reverse := range bothDirections {
 		t.Run(fmt.Sprintf("reverse=%t", reverse), func(t *testing.T) {
 			const packets, size = 3000, 1200
+			const quietWindow, quietResend = 10 * time.Second, 250 * time.Millisecond
 			addr := setupSocksUDP(t, nil, reverse)
 			echo := udpEcho(t, "udp4", "127.0.0.1:0")
 			quietEcho := udpEcho(t, "udp4", "127.0.0.1:0")
@@ -892,7 +893,7 @@ func TestSocksUDPOverload(t *testing.T) {
 					// flood, so re-send within a bounded window. Blocking (no
 					// reply for the whole window) still fails the test.
 					pkt := socksUDPPacket(quietEcho.IP.String(), quietEcho.Port, "unrelated client")
-					if _, err := harness.UDPRoundTripRetry(quiet, quietRelay, pkt, 10*time.Second, 250*time.Millisecond); err != nil {
+					if _, err := harness.UDPRoundTripRetry(quiet, quietRelay, pkt, quietWindow, quietResend); err != nil {
 						quietDone <- err
 						return
 					}
