@@ -5,6 +5,7 @@
 //! [`ws_upgrade`] is the client side of the upgrade.
 
 mod socks;
+pub mod tcp;
 pub mod udp;
 mod ws;
 
