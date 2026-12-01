@@ -73,8 +73,20 @@ impl Settings {
 }
 
 /// The home directory of `uid` in `passwd` (`/etc/passwd` format), like Go's `user.Current`.
-fn home_from_passwd(_passwd: &str, _uid: u32) -> Option<String> {
-    None
+fn home_from_passwd(passwd: &str, uid: u32) -> Option<String> {
+    passwd.lines().find_map(|line| {
+        // name:password:uid:gid:gecos:home:shell
+        let f: Vec<&str> = line.split(':').collect();
+        (f.len() >= 6 && f[2].parse() == Ok(uid)).then(|| f[5].to_string())
+    })
+}
+
+/// The current user's home from the OS user database. Without `libc` (this crate has no
+/// `unsafe`), the uid is the owner of `/proc/self`, so this finds nothing off Linux.
+pub fn os_user_home() -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = std::fs::metadata("/proc/self").ok()?.uid();
+    home_from_passwd(&std::fs::read_to_string("/etc/passwd").ok()?, uid)
 }
 
 /// `server/server_listen.go:27-30`: domains and a key/cert pair are exclusive.
