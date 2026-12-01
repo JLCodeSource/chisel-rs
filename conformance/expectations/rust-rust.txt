@@ -179,3 +179,4 @@ TestKeepAliveReconnectsAfterDeadLink
 TestServerSendsKeepalivePings
 TestServerClosesSessionOnPingTimeout
 TestServerKeepaliveNeedsUnit
+TestServerKeyFileAcceptsPKCS8Ed25519

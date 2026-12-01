@@ -198,3 +198,4 @@ TestAuthFileReloadRemoveUser
 TestAuthFileReloadRemovedUserLosesNewChannels
 TestAuthFileReloadRenameOver
 TestAuthFileReloadSymlinkSwap
+TestServerKeyFileAcceptsPKCS8Ed25519

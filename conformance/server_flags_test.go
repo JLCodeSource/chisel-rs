@@ -1,6 +1,12 @@
 package conformance_test
 
 import (
+	"crypto/ed25519"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/pem"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -243,4 +249,31 @@ func TestServerHalfTLSConfigurationStaysPlainHTTP(t *testing.T) {
 func TestServerLogsUserAuthenticationEnabled(t *testing.T) {
 	srv := harness.StartServer(t, "--auth", "foo:bar")
 	assertContains(t, "server logs", srv.Logs(), "User authentication enabled")
+}
+
+// B-063 (key file formats: Go parses --keyfile with ssh.ParsePrivateKey, server/server.go:109)
+// conformance:tags viable
+func TestServerKeyFileAcceptsPKCS8Ed25519(t *testing.T) {
+	seed := sha256.Sum256([]byte("conformance pkcs8 ed25519"))
+	priv := ed25519.NewKeyFromSeed(seed[:])
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "ed25519.pem")
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The ssh public key blob: string "ssh-ed25519", string <32-byte key>.
+	var blob []byte
+	for _, part := range [][]byte{[]byte("ssh-ed25519"), priv.Public().(ed25519.PublicKey)} {
+		blob = binary.BigEndian.AppendUint32(blob, uint32(len(part)))
+		blob = append(blob, part...)
+	}
+	sum := sha256.Sum256(blob)
+	want := base64.StdEncoding.EncodeToString(sum[:])
+	srv := listeningServer(t, nil, "--keyfile", path)
+	if got := fingerprintOf(t, srv); got != want {
+		t.Fatalf("fingerprint %s, want %s", got, want)
+	}
 }
