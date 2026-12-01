@@ -15,6 +15,7 @@ use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 
 use crate::handshake::{channel_allowed, check_config, versions_differ};
+use crate::http::{Backend, Head, serve_plain};
 use crate::log::{debug, info};
 use crate::reverse::{bind_reverse, can_listen, pipe};
 use crate::users::Users;
@@ -68,6 +69,8 @@ pub struct Options {
     pub users: Arc<Users>,
     /// `--tls-key`/`--tls-cert`: terminate TLS before the WebSocket upgrade.
     pub tls: Option<TlsAcceptor>,
+    /// `--backend`/`--proxy`: where non-chisel HTTP requests go.
+    pub backend: Option<Backend>,
 }
 
 async fn connection(
@@ -76,13 +79,15 @@ async fn connection(
     options: Options,
     id: u32,
 ) -> Result<(), String> {
-    let peer = tcp.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+    let peer_addr = tcp.peer_addr().ok();
+    let peer = peer_addr.map(|a| a.to_string()).unwrap_or_default();
+    let peer_ip = peer_addr.map(|a| a.ip());
     match options.tls.clone() {
         Some(acceptor) => {
             let tls = acceptor.accept(tcp).await.map_err(|e| e.to_string())?;
-            session(config, tls, options, id, peer).await
+            session(config, tls, options, id, peer, peer_ip).await
         }
-        None => session(config, tcp, options, id, peer).await,
+        None => session(config, tcp, options, id, peer, peer_ip).await,
     }
 }
 
@@ -92,11 +97,17 @@ async fn session<S>(
     options: Options,
     id: u32,
     peer: String,
+    peer_ip: Option<std::net::IpAddr>,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let ws = chisel_tunnel::ws_accept(stream)
+    let mut stream = stream;
+    let head = Head::read(&mut stream).await?;
+    let Some(key) = head.chisel_upgrade_key().map(str::to_owned) else {
+        return serve_plain(stream, head, options.backend.as_ref(), peer_ip).await;
+    };
+    let ws = chisel_tunnel::ws_accept(stream, &key)
         .await
         .map_err(|e| e.to_string())?;
     debug!("session#{id}: Handshaking with {peer}...");

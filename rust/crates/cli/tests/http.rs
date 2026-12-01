@@ -14,6 +14,8 @@ impl Drop for Server {
     }
 }
 
+/// A free port. The check-then-bind gap is real on a busy machine (other test suites also
+/// grab ports), so [`start`] retries when the server dies at bind time.
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -22,21 +24,33 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// Starts are serialised: with two servers racing for one just-released port, a test could
+/// probe the other test's server and then lose it when that test finishes.
 fn start(extra: &[&str]) -> (Server, u16) {
-    let port = free_port();
-    let child = Command::new(env!("CARGO_BIN_EXE_chisel"))
-        .args(["server", "--host", "127.0.0.1", "--port", &port.to_string()])
-        .args(extra)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "server never listened");
-        std::thread::sleep(Duration::from_millis(20));
+    static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+    for _ in 0..10 {
+        let port = free_port();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_chisel"))
+            .args(["server", "--host", "127.0.0.1", "--port", &port.to_string()])
+            .args(extra)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                break; // lost the port to someone else: pick another
+            }
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return (Server(child), port);
+            }
+            assert!(Instant::now() < deadline, "server never listened");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
-    (Server(child), port)
+    panic!("could not start a server");
 }
 
 /// Sends `request` and returns the whole response (the server closes after one).
