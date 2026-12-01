@@ -80,3 +80,16 @@ Tests for 5-7: `spikes/rust-client/tests/go_server.rs`
 `rust_client_roundtrips_through_go_server` (patches 1, 5, 6; stock Go server),
 `rust_client_reads_config_error_text_from_go_server` (5),
 `rust_client_serves_server_opened_chisel_channels` (7; Go server `--reverse`).
+
+### 8. Server global request with a reply payload (`server::Handle::global_request`)
+(`src/server/session.rs`, `src/server/encrypted.rs`)
+chisel's keepalive: the Go server (and client) send a `ping` global request every
+`--keepalive` and expect `pong` (`share/tunnel/tunnel.go` `keepAlivePing`). Stock russh
+servers can only send `keepalive@openssh.com`, which a Go peer ignores (no reply, so the
+ping never completes). Mirror of patch 5 for the server side.
+- New `server::Handle::global_request(name, data) -> GlobalRequestReply` and
+  `server::Session::send_global_request`; the peer's success/failure payload is kept
+  (a custom request's `REQUEST_FAILURE` may carry trailing bytes).
+
+Test: conformance `TestServerSendsKeepalivePings` / `TestServerClosesSessionOnPingTimeout`
+(stock Go client, `go-rust` and `rust-rust`).

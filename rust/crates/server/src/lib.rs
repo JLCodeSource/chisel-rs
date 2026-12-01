@@ -114,6 +114,8 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
         let seed = args.key.as_deref().unwrap_or_default();
         return chisel_core::keys::generate_key_file(path, seed, &mut std::io::stdout());
     }
+    let keepalive = chisel_core::duration::parse_duration(&args.keepalive)
+        .map_err(|e| format!("invalid value for flag --keepalive: {e}"))?;
     let users = std::sync::Arc::new(users::Users::load(
         args.auth.as_deref(),
         args.authfile.as_deref(),
@@ -147,6 +149,7 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
             listener,
             &key,
             session::Options {
+                keepalive,
                 reverse: args.reverse,
                 socks5: args.socks5,
                 users,

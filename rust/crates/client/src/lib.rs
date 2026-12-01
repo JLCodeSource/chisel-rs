@@ -81,7 +81,7 @@ pub struct ClientArgs {
 /// Run the client, reconnecting per `--max-retry-count`.
 pub fn run(args: ClientArgs) -> Result<(), String> {
     // Go parses --keepalive as a duration while parsing flags, so a bad value fails first.
-    parse_duration(&args.keepalive)
+    let keepalive = parse_duration(&args.keepalive)
         .map_err(|e| format!("invalid value for flag --keepalive: {e}"))?;
     let mut headers = headers::parse_headers(&args.header)?;
     // Go moves --hostname onto the Host header and the TLS name; --sni overrides only the latter.
@@ -134,6 +134,10 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
                     headers: &headers,
                     server_name,
                     proxy: proxy.as_ref(),
+                    keepalive,
+                    ping_timeout: std::env::var("CHISEL_PING_TIMEOUT")
+                        .ok()
+                        .and_then(|v| parse_duration(&v).ok()),
                     ws_timeout: Some(env_duration(
                         &|k| std::env::var(k).ok(),
                         "WS_TIMEOUT",
