@@ -64,6 +64,7 @@ pub struct ServerArgs {
     pub verbose: bool,
 }
 
+mod acme;
 mod env;
 mod handshake;
 mod http;
