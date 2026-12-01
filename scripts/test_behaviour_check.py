@@ -1,0 +1,155 @@
+"""Black-box tests for scripts/behaviour-check.
+
+Each test builds a throwaway tree (docs/behaviour.md, conformance/*_test.go,
+conformance/expectations/*.txt) and runs the script over it with --root.
+"""
+
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parent / "behaviour-check"
+COMBOS = ("go-go", "rust-go", "go-rust", "rust-rust")
+
+START = "<!-- SUMMARY:START -->"
+END = "<!-- SUMMARY:END -->"
+
+DOC = """# Behaviour catalogue
+
+## 1. First area
+
+| ID | Behaviour | Go source | Conformance | Rust today |
+|---|---|---|---|---|
+| B-001 | covered everywhere | `a.go:1` | `TestAlpha` | ✅ |
+| B-002 | covered, one combo missing | `a.go:2` | `TestAlpha`, `TestBeta` | ✅ |
+| B-003 | not testable | `a.go:3` | n/a (build time) | n/a |
+| B-004 | nothing yet | `a.go:4` | UNCOVERED | ❌ |
+| B-005 | partly | `a.go:5` | `TestAlpha`. Timeout UNCOVERED | ⚠️ |
+
+## 2. Second area
+
+| ID | Variable | Read by | Default | Go source | Conformance | Rust today |
+|---|---|---|---|---|---|---|
+| B-010 | `X` | server | none | `b.go:1` | `TestGamma` | ✅ |
+| B-011 | `Y` | server | none | `b.go:2` | `TestAlpha`, `…Suffix` | ✅ |
+
+{start}
+{end}
+"""
+
+GO = "package conformance\n\n" + "".join(
+    f"func {n}(t *testing.T) {{}}\n" for n in ("TestAlpha", "TestBeta", "TestGamma", "TestOrphan")
+)
+
+
+def make_tree(root, doc=DOC, go=GO, expectations=None):
+    root = Path(root)
+    (root / "docs").mkdir()
+    (root / "conformance" / "expectations").mkdir(parents=True)
+    (root / "docs" / "behaviour.md").write_text(doc.format(start=START, end=END))
+    (root / "conformance" / "a_test.go").write_text(go)
+    expectations = expectations or {}
+    default = ["TestAlpha", "TestBeta", "TestGamma", "TestOrphan"]
+    for combo in COMBOS:
+        names = expectations.get(combo, default)
+        (root / "conformance" / "expectations" / f"{combo}.txt").write_text(
+            "".join(n + "\n" for n in sorted(names))
+        )
+    return root
+
+
+def run(root, *args):
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), "--root", str(root), *args],
+        capture_output=True,
+        text=True,
+    )
+
+
+class BehaviourCheck(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+
+    def tree(self, **kw):
+        return make_tree(self.tmp, **kw)
+
+    def summary(self, root):
+        text = (root / "docs" / "behaviour.md").read_text()
+        return text.split(START)[1].split(END)[0]
+
+    def test_write_regenerates_summary_counts_per_area(self):
+        root = self.tree()
+        r = run(root, "--write")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = self.summary(root)
+        self.assertIn("| First area | 3 | 1 | 0 | 4 |", s)
+        self.assertIn("| Second area | 2 | 0 | 0 | 2 |", s)
+        self.assertIn("| **Total** | **5** | **1** | **0** | **6** |", s)
+
+    def test_uncovered_list_names_rows_and_marks_partial(self):
+        root = self.tree()
+        run(root, "--write")
+        s = self.summary(root)
+        self.assertIn("* B-004: nothing yet", s)
+        self.assertIn("* B-005 (partial): partly", s)
+        self.assertNotIn("B-003", s)
+
+    def test_not_passing_in_all_four_combos_is_counted_and_listed(self):
+        root = self.tree(expectations={"rust-go": ["TestAlpha", "TestGamma", "TestOrphan"]})
+        run(root, "--write")
+        s = self.summary(root)
+        self.assertIn("| First area | 3 | 1 | 1 | 4 |", s)
+        self.assertIn("* B-002: TestBeta (missing from rust-go)", s)
+
+    def test_check_passes_after_write(self):
+        root = self.tree()
+        run(root, "--write")
+        r = run(root, "--check")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_check_fails_on_stale_summary(self):
+        root = self.tree()
+        run(root, "--write")
+        doc = root / "docs" / "behaviour.md"
+        doc.write_text(doc.read_text().replace("| First area | 3 |", "| First area | 4 |"))
+        r = run(root, "--check")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("stale", r.stderr)
+
+    def test_check_fails_on_unknown_test_name(self):
+        root = self.tree(go=GO.replace("TestBeta", "TestRenamed"))
+        run(root, "--write")
+        r = run(root, "--check")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("B-002", r.stderr)
+        self.assertIn("TestBeta", r.stderr)
+
+    def test_check_ignores_ellipsis_shorthand(self):
+        root = self.tree()
+        run(root, "--write")
+        self.assertNotIn("Suffix", run(root, "--check").stderr)
+
+    def test_report_lists_per_item_combo_status_and_orphan_tests(self):
+        root = self.tree(expectations={"go-rust": ["TestAlpha", "TestGamma", "TestOrphan"]})
+        r = run(root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("B-002", r.stdout)
+        self.assertIn("TestBeta", r.stdout)
+        self.assertIn("go-rust", r.stdout)
+        self.assertIn("not referenced by any row", r.stdout)
+        self.assertIn("TestOrphan", r.stdout)
+
+    def test_write_is_idempotent(self):
+        root = self.tree()
+        run(root, "--write")
+        first = (root / "docs" / "behaviour.md").read_text()
+        run(root, "--write")
+        self.assertEqual(first, (root / "docs" / "behaviour.md").read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()
