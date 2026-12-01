@@ -53,7 +53,7 @@ tmux new-window -d -n "$win" -c ~/code/JLCodeSource/chisel-rs-wt/$id \
      - commit-lint.
    - **Decide.**
      - If it's not ready, comment on the PR with specific feedback, add a note to the bead, and send the worker back with `tmux send-keys` (see "Launching a worker").
-     - If it is ready, merge it with a rebase or fast-forward merge, so the red/green/refactor commits stay visible. Delete the branch, close the bead, triage the follow-ons, and `bd sync`.
+     - If it is ready, merge it with a merge commit (`merge_method=merge`; never rebase-merge or squash), so the red/green/refactor commits stay visible with their original SHAs. Delete the branch, close the bead, triage the follow-ons, and `bd sync`.
    - Only after a PR has merged does the next one get rebased onto the new `main` and tested.
 4. **Ask the user before ending workers.** List the integrated workers that are ready for archival and wait for approval. Never end a worker session without it.
 5. **Dispatch.** Fill free slots (at most two workers) from `bd ready --label project:chisel-rs`: no epics, highest priority first, skipping `needs-human` beads. Set the bead to in_progress with assignee `worker:<bead-id>`, `bd sync`, and launch the worker as above, adding context that names the parallel workers.
