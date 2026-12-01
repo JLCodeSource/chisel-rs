@@ -1,5 +1,7 @@
 # Portfolio autonomous prompt
 
+> **Superseded 2026-12-01.** Each project now has its own beads database and `bd` picks it from the repo; nothing should move into the portfolio database. Use `docs/autonomous-prompt.md`.
+
 A generic prompt for any session in any project that must (1) switch to the portfolio beads database and (2) keep working while the user is away, without running on credit. Replace `<PROJECT>` and `<RETURN DATE>` before pasting. For chisel-rs workers prefer the fuller `docs/autonomous-prompt.md`.
 
 Cautions:
