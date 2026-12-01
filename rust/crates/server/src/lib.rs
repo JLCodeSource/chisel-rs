@@ -85,6 +85,30 @@ fn listen_addr(args: &ServerArgs) -> (String, String) {
     )
 }
 
+/// Go's `generatePidFile` (`main.go:135`): decimal pid, no newline, mode 0644.
+fn write_pid_file() -> Result<(), String> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o644);
+    options
+        .open("chisel.pid")
+        .and_then(|mut f| f.write_all(std::process::id().to_string().as_bytes()))
+        .map_err(|e| e.to_string())
+}
+
+/// Listen like Go's `net.Listen("tcp", host:port)`, with its error text for a port
+/// outside 0..=65535.
+async fn bind(host: &str, port: &str) -> Result<tokio::net::TcpListener, String> {
+    if port.parse::<u64>().is_ok_and(|p| p > 65535) {
+        return Err(format!("listen tcp: address {port}: invalid port"));
+    }
+    tokio::net::TcpListener::bind(format!("{host}:{port}"))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// TLS is on when both `--tls-key` and `--tls-cert` are set (`server/server_listen.go:26`).
 fn tls_acceptor(args: &ServerArgs) -> Result<Option<tokio_rustls::TlsAcceptor>, String> {
     let set = |v: &Option<String>| v.clone().filter(|v| !v.is_empty());
@@ -142,6 +166,9 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
     let backend = backend(&args)?;
     let tls = tls_acceptor(&args)?;
     let (host, port) = listen_addr(&args);
+    if args.pid {
+        write_pid_file()?;
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -159,9 +186,7 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
         if backend.is_some() {
             info!("Reverse proxy enabled");
         }
-        let listener = tokio::net::TcpListener::bind(format!("{host}:{port}"))
-            .await
-            .map_err(|e| e.to_string())?;
+        let listener = bind(&host, &port).await?;
         let proto = if tls.is_some() { "https" } else { "http" };
         info!("Listening on {proto}://{host}:{port}");
         session::serve(
