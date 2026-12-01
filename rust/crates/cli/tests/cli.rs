@@ -456,3 +456,38 @@ fn server_invalid_port_fails_after_fingerprint_like_go() {
     let msg = s.find("listen tcp: address 99999: invalid port").expect(&s);
     assert!(fp < msg, "{s}");
 }
+
+// Go: `generatePidFile` writes the decimal pid, no newline, mode 0644, to ./chisel.pid
+// (main.go:135); the client does so after building the client, before connecting
+// (main.go:356).
+#[cfg(unix)]
+#[test]
+fn client_pid_writes_chisel_pid_in_cwd_like_go() {
+    let dir = std::env::temp_dir().join(format!("chisel-client-pid-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Group-writable umask: Go still creates 0644 (mode &~umask); `exec` keeps the pid.
+    let mut child = Command::new("sh")
+        .args([
+            "-c",
+            "umask 002; exec \"$0\" client --pid 127.0.0.1:1 9 --max-retry-count 0",
+        ])
+        .arg(env!("CARGO_BIN_EXE_chisel"))
+        .current_dir(&dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("run chisel");
+    let path = dir.join("chisel.pid");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !path.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let got = std::fs::read_to_string(&path);
+    child.wait().unwrap();
+    assert_eq!(got.as_deref().ok(), Some(child.id().to_string().as_str()));
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644);
+    let _ = std::fs::remove_dir_all(&dir);
+}
