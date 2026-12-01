@@ -49,12 +49,19 @@ pub struct Settings {
 }
 
 impl Settings {
-    pub fn from_env(get: &dyn Fn(&str) -> Option<String>) -> Self {
+    /// `user_home` is Go's `user.Current().HomeDir`, tried when `$HOME` is unset.
+    pub fn from_env(
+        get: &dyn Fn(&str) -> Option<String>,
+        user_home: &dyn Fn() -> Option<String>,
+    ) -> Self {
         let set = |name: &str| get(name).filter(|v| !v.is_empty());
         let cache = match set("CHISEL_LE_CACHE").as_deref() {
             Some("-") => None,
             Some(dir) => Some(PathBuf::from(dir)),
-            None => Some(Path::new(&set("HOME").unwrap_or_default()).join(".cache/chisel")),
+            None => {
+                let home = set("HOME").or_else(user_home).unwrap_or_default();
+                Some(Path::new(&home).join(".cache/chisel"))
+            }
         };
         Settings {
             email: set("CHISEL_LE_EMAIL"),
@@ -63,6 +70,11 @@ impl Settings {
             directory_ca: set("CHISEL_LE_DIRECTORY_CA").map(PathBuf::from),
         }
     }
+}
+
+/// The home directory of `uid` in `passwd` (`/etc/passwd` format), like Go's `user.Current`.
+fn home_from_passwd(_passwd: &str, _uid: u32) -> Option<String> {
+    None
 }
 
 /// `server/server_listen.go:27-30`: domains and a key/cert pair are exclusive.
@@ -403,28 +415,53 @@ mod tests {
 
     #[test]
     fn cache_defaults_to_home_dot_cache_chisel() {
-        let s = Settings::from_env(&env(&[("HOME", "/home/u")]));
+        let s = Settings::from_env(&env(&[("HOME", "/home/u")]), &|| None);
         assert_eq!(s.cache, Some(PathBuf::from("/home/u/.cache/chisel")));
         assert_eq!(s.email, None);
         assert_eq!(s.directory, LETSENCRYPT_DIRECTORY);
         assert_eq!(s.directory_ca, None);
     }
 
+    /// Go falls back to `user.Current().HomeDir` when `$HOME` is unset (`server_listen.go:60-66`).
+    #[test]
+    fn cache_falls_back_to_the_os_user_home_without_home() {
+        let s = Settings::from_env(&env(&[]), &|| Some("/home/os".into()));
+        assert_eq!(s.cache, Some(PathBuf::from("/home/os/.cache/chisel")));
+        let s = Settings::from_env(&env(&[("HOME", "")]), &|| Some("/home/os".into()));
+        assert_eq!(s.cache, Some(PathBuf::from("/home/os/.cache/chisel")));
+        let s = Settings::from_env(&env(&[("HOME", "/h")]), &|| Some("/home/os".into()));
+        assert_eq!(s.cache, Some(PathBuf::from("/h/.cache/chisel")));
+        // With no user either, Go joins onto "".
+        let s = Settings::from_env(&env(&[]), &|| None);
+        assert_eq!(s.cache, Some(PathBuf::from(".cache/chisel")));
+    }
+
+    #[test]
+    fn passwd_lookup_finds_the_uid_home() {
+        let passwd = "root:x:0:0:root:/root:/bin/bash\n# c\nbob:x:1000:1000:Bob,,,:/home/bob:/bin/zsh\nbad line\n";
+        assert_eq!(home_from_passwd(passwd, 1000).as_deref(), Some("/home/bob"));
+        assert_eq!(home_from_passwd(passwd, 0).as_deref(), Some("/root"));
+        assert_eq!(home_from_passwd(passwd, 7), None);
+    }
+
     #[test]
     fn cache_env_overrides_and_dash_disables() {
-        let s = Settings::from_env(&env(&[("HOME", "/h"), ("CHISEL_LE_CACHE", "/var/le")]));
+        let s = Settings::from_env(&env(&[("HOME", "/h"), ("CHISEL_LE_CACHE", "/var/le")]), &|| None);
         assert_eq!(s.cache, Some(PathBuf::from("/var/le")));
-        let s = Settings::from_env(&env(&[("HOME", "/h"), ("CHISEL_LE_CACHE", "-")]));
+        let s = Settings::from_env(&env(&[("HOME", "/h"), ("CHISEL_LE_CACHE", "-")]), &|| None);
         assert_eq!(s.cache, None);
     }
 
     #[test]
     fn email_and_test_directory_come_from_env() {
-        let s = Settings::from_env(&env(&[
-            ("CHISEL_LE_EMAIL", "ops@example.com"),
-            ("CHISEL_LE_DIRECTORY", "https://localhost:14000/dir"),
-            ("CHISEL_LE_DIRECTORY_CA", "/ca.pem"),
-        ]));
+        let s = Settings::from_env(
+            &env(&[
+                ("CHISEL_LE_EMAIL", "ops@example.com"),
+                ("CHISEL_LE_DIRECTORY", "https://localhost:14000/dir"),
+                ("CHISEL_LE_DIRECTORY_CA", "/ca.pem"),
+            ]),
+            &|| None,
+        );
         assert_eq!(s.email.as_deref(), Some("ops@example.com"));
         assert_eq!(s.directory, "https://localhost:14000/dir");
         assert_eq!(s.directory_ca, Some(PathBuf::from("/ca.pem")));

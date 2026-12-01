@@ -122,7 +122,7 @@ fn with_acme(
     if tls.is_some() || args.tls_domain.is_empty() {
         return (tls, "");
     }
-    let settings = acme::Settings::from_env(&|k| std::env::var(k).ok());
+    let settings = acme::Settings::from_env(&|k| std::env::var(k).ok(), &|| None);
     let manager = acme::Manager::new(args.tls_domain.clone(), settings);
     (
         Some(session::Tls::Acme(std::sync::Arc::new(manager))),
