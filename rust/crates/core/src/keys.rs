@@ -241,6 +241,18 @@ pub enum FingerprintMatch {
     LegacyMd5 { sha256: String },
 }
 
+/// Go logs this before it verifies a legacy MD5 `--fingerprint`, so it appears even when the
+/// check then fails. `None` unless `expect` is a non-empty, non-base64 (i.e. MD5) value.
+pub fn legacy_md5_notice(expect: &str, blob: &[u8]) -> Option<String> {
+    if expect.is_empty() || STANDARD.decode(expect).is_ok() {
+        return None;
+    }
+    let sha256 = fingerprint_sha256(blob);
+    Some(format!(
+        "Specified deprecated MD5 fingerprint ({expect}), please update to the new SHA256 fingerprint: {sha256}"
+    ))
+}
+
 /// The client's host-key check (Go's `client.verifyServer`). `expect` is the `--fingerprint`
 /// value: base64 SHA-256, or the full colon-separated MD5 form. Anything that is not valid
 /// base64 is treated as MD5, and prefixes never match.

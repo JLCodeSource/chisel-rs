@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chisel_core::BUILD_VERSION;
-use chisel_core::keys::{FingerprintMatch, fingerprint_sha256, verify_fingerprint};
+use chisel_core::keys::{
+    FingerprintMatch, fingerprint_sha256, legacy_md5_notice, verify_fingerprint,
+};
 use chisel_core::remote::Remote;
 use chisel_core::users::parse_auth;
 use chisel_tunnel::stats::{ConnCount, size_str};
@@ -51,9 +53,12 @@ impl client::Handler for Handler {
         key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         let blob = host_key_blob(key).map_err(|_| russh::Error::UnknownKey)?;
+        if let Some(notice) = legacy_md5_notice(&self.fingerprint, &blob) {
+            info!("{notice}");
+        }
         match verify_fingerprint(&self.fingerprint, &blob) {
             Ok(matched) => {
-                log_match(&self.fingerprint, &blob, &matched);
+                log_match(&blob, &matched);
                 Ok(true)
             }
             Err(msg) => {
@@ -123,14 +128,11 @@ fn host_key_blob(key: &PublicKeyOrCertificate) -> Result<Vec<u8>, russh::keys::s
     }
 }
 
-/// Go's log lines for an accepted fingerprint.
-fn log_match(expect: &str, blob: &[u8], matched: &FingerprintMatch) {
-    match matched {
-        FingerprintMatch::Unchecked => {}
-        FingerprintMatch::Sha256 => info!("Fingerprint {}", fingerprint_sha256(blob)),
-        FingerprintMatch::LegacyMd5 { sha256 } => info!(
-            "Specified deprecated MD5 fingerprint ({expect}), please update to the new SHA256 fingerprint: {sha256}"
-        ),
+/// Go's log line for an accepted SHA-256 fingerprint. The legacy MD5 notice is logged earlier,
+/// before verifying, so it also appears on a mismatch.
+fn log_match(blob: &[u8], matched: &FingerprintMatch) {
+    if matches!(matched, FingerprintMatch::Sha256) {
+        info!("Fingerprint {}", fingerprint_sha256(blob));
     }
 }
 
