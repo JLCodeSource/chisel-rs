@@ -230,7 +230,7 @@ async fn run_session(server: &ServerUrl, remotes: &[Remote], opts: Options<'_>) 
         }
         let listener = match TcpListener::bind(remote.local()).await {
             Ok(l) => l,
-            Err(e) => return fail(e.to_string()),
+            Err(e) => return fail(listen_error(&remote.local(), &e)),
         };
         info!("tun: proxy#{remote}: Listening");
         listeners.spawn(serve_remote(session.clone(), listener, remote.remote()));
@@ -242,6 +242,16 @@ async fn run_session(server: &ServerUrl, remotes: &[Remote], opts: Options<'_>) 
         stable: t0.elapsed() > STABLE_AFTER,
         error: None,
     }
+}
+
+/// Go's `net.Listen` error text, e.g. `listen tcp 0.0.0.0:80: bind: address already in use`.
+fn listen_error(addr: &str, e: &std::io::Error) -> String {
+    let reason = match e.kind() {
+        std::io::ErrorKind::AddrInUse => "address already in use".to_string(),
+        std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),
+        _ => e.to_string(),
+    };
+    format!("listen tcp {addr}: bind: {reason}")
 }
 
 /// WebSocket upgrade, SSH handshake and password auth with the `--auth` credentials.

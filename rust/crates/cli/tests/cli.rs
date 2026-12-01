@@ -1,7 +1,25 @@
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 fn chisel(args: &[&str]) -> Output {
     chisel_env(args, &[])
+}
+
+/// Like `chisel`, but kills a client that is still running after 10s, so a missing
+/// fail-fast check shows up as a failed assertion instead of a hang.
+fn chisel_bounded(args: &[&str]) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_chisel"))
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run chisel");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().expect("poll chisel").is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    child.wait_with_output().expect("collect chisel output")
 }
 fn out(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
@@ -127,6 +145,58 @@ fn only_one_stdio_remote_is_allowed() {
     ]);
     assert_eq!(o.status.code(), Some(1), "{o:?}");
     assert!(err(&o).contains("Only one stdio is allowed"), "{}", err(&o));
+}
+
+// Go: client/client.go:155-157 wraps a DecodeRemote error as `Failed to decode remote '%s': %s`.
+#[test]
+fn undecodable_remote_is_reported_with_its_text_and_reason() {
+    for (remote, reason) in [
+        ("0", "Missing ports"),
+        ("localhost:99999", "Missing ports"),
+        ("a:b:c:d:e", "Invalid remote"),
+        ("", "Invalid remote"),
+    ] {
+        let o = chisel(&["client", "http://127.0.0.1:1", remote]);
+        assert_eq!(o.status.code(), Some(1), "{remote:?}: {o:?}");
+        let want = format!("Failed to decode remote '{remote}': {reason}");
+        assert!(err(&o).contains(&want), "{remote:?}: {}", err(&o));
+    }
+}
+
+// Go: client/client.go:185-187 rejects an --auth without a user, before connecting.
+#[test]
+fn auth_without_colon_is_fatal_before_connecting() {
+    let o = chisel_bounded(&[
+        "client",
+        "--auth",
+        "nocolon",
+        "http://127.0.0.1:1",
+        "127.0.0.1:38334:127.0.0.1:1",
+    ]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let e = err(&o);
+    assert!(
+        e.contains("invalid auth string, expected <user>:<pass>"),
+        "{e}"
+    );
+    assert!(!e.contains("Connecting"), "{e}");
+}
+
+// Go: client/client.go:170-173 checks every non-reverse local listener before connecting.
+#[test]
+fn unbindable_local_listener_is_fatal_before_connecting() {
+    let o = chisel_bounded(&[
+        "client",
+        "http://127.0.0.1:1",
+        "203.0.113.1:38333:127.0.0.1:1",
+    ]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let e = err(&o);
+    assert!(
+        e.contains("Client cannot listen on 203.0.113.1:38333=>1"),
+        "{e}"
+    );
+    assert!(!e.contains("Connecting"), "{e}");
 }
 
 #[test]
