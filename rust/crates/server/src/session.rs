@@ -484,8 +484,29 @@ async fn hang_up(handle: &server::Handle) {
         .await;
 }
 
+impl ChiselHandler {
+    /// An authfile reload may remove the user after it authenticated. Go closes such a session
+    /// (`server_handler.go:72-80`); returns whether this one was closed.
+    fn close_if_user_removed(&self, session: &mut Session) -> Result<bool, russh::Error> {
+        let Some(user) = &self.user else {
+            return Ok(false);
+        };
+        if self.options.users.get(&user.name).is_some() {
+            return Ok(false);
+        }
+        info!("session#{}: User {} no longer exists", self.id, user.name);
+        session.disconnect(russh::Disconnect::ByApplication, "", "en")?;
+        Ok(true)
+    }
+}
+
 impl Handler for ChiselHandler {
     type Error = russh::Error;
+
+    /// Go checks for a removed user straight after the SSH handshake, before it waits for `config`.
+    async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
+        self.close_if_user_removed(session).map(drop)
+    }
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
         let users = &self.options.users;
@@ -512,13 +533,7 @@ impl Handler for ChiselHandler {
     ) -> Result<GlobalRequestReply, Self::Error> {
         if self.phase == Phase::AwaitingConfig {
             self.first_request.store(true, Ordering::Release);
-            if let Some(user) = &self.user
-                && self.options.users.get(&user.name).is_none()
-            {
-                // An authfile reload removed the user since it authenticated
-                // (`server_handler.go:72-80`).
-                info!("session#{}: User {} no longer exists", self.id, user.name);
-                session.disconnect(russh::Disconnect::ByApplication, "", "en")?;
+            if self.close_if_user_removed(session)? {
                 return Ok(GlobalRequestReply::Failure(Vec::new()));
             }
             let reply = if name == "config" {
@@ -875,13 +890,19 @@ mod tests {
         assert!(opened.is_err(), "channel accepted before config");
     }
 
+    /// An authfile with users `gone` and `kept` (password `pw`), loaded; its path is unique to `tag`.
+    fn authfile_with_two_users(tag: &str) -> (std::path::PathBuf, Arc<Users>) {
+        let path = std::env::temp_dir().join(format!("chisel-{tag}-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"gone:pw": ["*"], "kept:pw": ["*"]}"#).unwrap();
+        let users = Arc::new(Users::load(None, path.to_str()).unwrap());
+        (path, users)
+    }
+
     /// `server_handler.go:72-80`: a user removed by an authfile reload after authenticating
     /// but before the handshake completes gets the connection closed, not a config reply.
     #[tokio::test]
     async fn user_removed_after_authentication_closes_the_session() {
-        let path = std::env::temp_dir().join(format!("chisel-gone-{}.json", std::process::id()));
-        std::fs::write(&path, r#"{"gone:pw": ["*"], "kept:pw": ["*"]}"#).unwrap();
-        let users = Arc::new(Users::load(None, path.to_str()).unwrap());
+        let (path, users) = authfile_with_two_users("gone");
         let options = Options {
             users: users.clone(),
             ..Options::default()
@@ -892,5 +913,31 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let reply = handle.global_request("config", b"").await;
         assert!(reply.is_err(), "removed user got a reply: {reply:?}");
+    }
+
+    /// `server_handler.go:72-80`: Go checks for a removed user straight after the SSH
+    /// handshake, before it waits for `config`, and closes at once. A client that never sends
+    /// `config` must not be left waiting for `CONFIG_TIMEOUT`.
+    #[tokio::test]
+    async fn user_removed_during_the_handshake_is_closed_without_waiting_for_config() {
+        let (path, users) = authfile_with_two_users("race");
+        std::fs::write(&path, r#"{"kept:pw": ["*"]}"#).unwrap();
+        users
+            .reload_after_authenticate
+            .store(true, Ordering::SeqCst);
+        let options = Options {
+            users,
+            config_timeout: Duration::from_secs(30),
+            ..Options::default()
+        };
+        let (handle, _stop) = connect_as(options, "gone", "pw").await;
+        std::fs::remove_file(&path).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !handle.is_closed() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("removed user kept its connection until the config timeout");
     }
 }

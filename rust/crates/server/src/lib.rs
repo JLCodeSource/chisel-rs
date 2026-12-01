@@ -122,12 +122,9 @@ fn with_acme(
     if tls.is_some() || args.tls_domain.is_empty() {
         return (tls, "");
     }
-    let settings = acme::Settings::from_env(&|k| std::env::var(k).ok());
+    let settings = acme::Settings::from_env(&|k| std::env::var(k).ok(), &acme::os_user_home);
     let manager = acme::Manager::new(args.tls_domain.clone(), settings);
-    (
-        Some(session::Tls::Acme(std::sync::Arc::new(manager))),
-        acme::port_warning(port),
-    )
+    (Some(session::Tls::Acme(manager)), acme::port_warning(port))
 }
 
 /// `--backend`, with `--proxy` as its alias (`server.go:121-134`).

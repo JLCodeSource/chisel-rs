@@ -40,3 +40,32 @@ fn invalid_json_has_gos_message() {
     );
     assert_eq!(Config::decode(b"[1]"), Err("Invalid JSON config".into()));
 }
+
+/// Go's encoding/json turns `null` into the zero value for strings, bools and structs.
+#[test]
+fn null_values_decode_as_zero_values_like_go() {
+    let cfg = Config::decode(br#"{"Version":null,"Remotes":null}"#).unwrap();
+    assert_eq!(cfg, Config::default());
+    let cfg = Config::decode(
+        br#"{"Remotes":[{"LocalHost":null,"LocalPort":"80","Socks":null,"Reverse":null},null]}"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.remotes.len(), 2);
+    assert_eq!(cfg.remotes[0].local_host, "");
+    assert_eq!(cfg.remotes[0].local_port, "80");
+    assert!(!cfg.remotes[0].socks && !cfg.remotes[0].reverse);
+    assert_eq!(cfg.remotes[1], Default::default());
+    // A bare `null` is a no-op in Go.
+    assert_eq!(Config::decode(b"null").unwrap(), Config::default());
+}
+
+/// Go keeps the last of a duplicated key; trailing garbage is an error in both.
+#[test]
+fn duplicate_keys_last_wins_and_trailing_garbage_fails() {
+    let cfg = Config::decode(br#"{"Version":"a","Version":"b"}"#).unwrap();
+    assert_eq!(cfg.version, "b");
+    assert_eq!(
+        Config::decode(br#"{"Version":"a"} x"#),
+        Err("Invalid JSON config".into())
+    );
+}

@@ -2,6 +2,7 @@
 
 mod host;
 
+use crate::json::null_as_default;
 use host::is_host;
 
 /// Splits a trailing `/tcp` or `/udp` (case-insensitive) off `s`.
@@ -25,16 +26,25 @@ pub fn l4_proto(s: &str) -> (String, String) {
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct Remote {
+    #[serde(deserialize_with = "null_as_default")]
     pub local_host: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub local_port: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub local_proto: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub remote_host: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub remote_port: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub remote_proto: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub socks: bool,
-    #[serde(rename = "UDPSocks")]
+    #[serde(rename = "UDPSocks", deserialize_with = "null_as_default")]
     pub udpsocks: bool,
+    #[serde(deserialize_with = "null_as_default")]
     pub reverse: bool,
+    #[serde(deserialize_with = "null_as_default")]
     pub stdio: bool,
 }
 
