@@ -37,5 +37,5 @@ func TryDialSSH(t testing.TB, port int, user, pass string) (*SSHConn, error) {
 			c.Reject(ssh.Prohibited, "")
 		}
 	}()
-	return &SSHConn{sc}, nil
+	return &SSHConn{Conn: sc}, nil
 }
