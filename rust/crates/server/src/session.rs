@@ -207,10 +207,7 @@ where
         () = config_deadline(config_timeout, &first_request) => {
             debug!("session#{id}: Timeout waiting for configuration");
             // The SSH task runs on its own; dropping `running` would leave it open.
-            let _ = running
-                .handle()
-                .disconnect(russh::Disconnect::ByApplication, String::new(), "en".into())
-                .await;
+            hang_up(&running.handle()).await;
             Ok(())
         }
     };
@@ -416,6 +413,11 @@ async fn keep_alive(handle: server::Handle, id: u32, interval: Duration, timeout
     };
     let why = chisel_core::keepalive::run(interval, timeout, ping).await;
     debug!("session#{id}: tun: ping failed: {why}");
+    hang_up(&handle).await;
+}
+
+/// Close the connection from the server side, with no reason given.
+async fn hang_up(handle: &server::Handle) {
     let _ = handle
         .disconnect(russh::Disconnect::ByApplication, String::new(), "en".into())
         .await;
