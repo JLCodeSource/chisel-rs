@@ -87,12 +87,12 @@ func Run(cfg Config, bins map[string]string, only []Combo, log io.Writer) (Repor
 }
 
 func newTrialError(tr Trial, err error) TrialError {
-	te := TrialError{Combo: tr.Combo.Name(), Iteration: tr.Iteration + 1, Error: err.Error()}
+	trialErr := TrialError{Combo: tr.Combo.Name(), Iteration: tr.Iteration + 1, Error: err.Error()}
 	var se *StageError
 	if errors.As(err, &se) {
-		te.Metric, te.Error = se.Metric, se.Err.Error()
+		trialErr.Metric, trialErr.Error = se.Metric, se.Err.Error()
 	}
-	return te
+	return trialErr
 }
 
 // runSchedule runs every trial, recording failures and carrying on.
