@@ -112,6 +112,24 @@ fn tls_acceptor(args: &ServerArgs) -> Result<Option<tokio_rustls::TlsAcceptor>, 
     Ok(Some(tokio_rustls::TlsAcceptor::from(config)))
 }
 
+/// Adds `--tls-domain`'s ACME manager when no key/cert pair is set (`server_listen.go:31-36`),
+/// logging its cache directory; the second value is the `Listening on` line's port warning.
+fn with_acme(
+    args: &ServerArgs,
+    tls: Option<session::Tls>,
+    port: &str,
+) -> (Option<session::Tls>, &'static str) {
+    if tls.is_some() || args.tls_domain.is_empty() {
+        return (tls, "");
+    }
+    let settings = acme::Settings::from_env(&|k| std::env::var(k).ok());
+    let manager = acme::Manager::new(args.tls_domain.clone(), settings);
+    (
+        Some(session::Tls::Acme(std::sync::Arc::new(manager))),
+        acme::port_warning(port),
+    )
+}
+
 /// `--backend`, with `--proxy` as its alias (`server.go:121-134`).
 fn backend(args: &ServerArgs) -> Result<Option<http::Backend>, String> {
     let url = [&args.backend, &args.proxy].into_iter().find_map(non_empty);
@@ -178,17 +196,7 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
         if backend.is_some() {
             info!("Reverse proxy enabled");
         }
-        let (tls, extra) = match tls {
-            None if !args.tls_domain.is_empty() => {
-                let settings = acme::Settings::from_env(&|k| std::env::var(k).ok());
-                let manager = acme::Manager::new(args.tls_domain.clone(), settings);
-                (
-                    Some(session::Tls::Acme(std::sync::Arc::new(manager))),
-                    acme::port_warning(&port),
-                )
-            }
-            tls => (tls, ""),
-        };
+        let (tls, extra) = with_acme(&args, tls, &port);
         let listener = bind(&host, &port).await?;
         let proto = if tls.is_some() { "https" } else { "http" };
         info!("Listening on {proto}://{host}:{port}{extra}");
