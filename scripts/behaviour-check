@@ -23,6 +23,7 @@ Reading the Conformance cell of a row:
 import argparse
 import re
 import sys
+import textwrap
 from pathlib import Path
 
 COMBOS = ("go-go", "rust-go", "go-rust", "rust-rust")
@@ -97,13 +98,7 @@ def load_tests(root):
 
 
 def short(text, limit=90):
-    text = " ".join(text.split())
-    if len(text) <= limit:
-        return text
-    cut = text[: limit - 2]
-    if not text[limit - 2].isspace():
-        cut = cut.rsplit(None, 1)[0] if " " in cut else cut
-    return cut.rstrip() + " …"
+    return textwrap.shorten(text, limit, placeholder=" …")
 
 
 def build_summary(rows, areas):
