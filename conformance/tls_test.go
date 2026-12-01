@@ -191,7 +191,7 @@ func TestTLSClientInvalidCAPEMIsFatal(t *testing.T) {
 // conformance:tags viable
 func TestTLSServerMissingCertFileIsFatal(t *testing.T) {
 	c := harness.NewTLSCerts(t)
-	p := harness.SpawnServer(t, "--port", fmt.Sprint(harness.FreePort(t)),
+	p := spawnBadServer(t,
 		"--tls-key", c.ServerKey, "--tls-cert", filepath.Join(t.TempDir(), "nope.crt"))
 	assertFatal(t, p, "no such file")
 }
@@ -199,9 +199,16 @@ func TestTLSServerMissingCertFileIsFatal(t *testing.T) {
 // conformance:tags viable
 func TestTLSServerMissingCAIsFatal(t *testing.T) {
 	c := harness.NewTLSCerts(t)
-	p := harness.SpawnServer(t, "--port", fmt.Sprint(harness.FreePort(t)),
+	p := spawnBadServer(t,
 		"--tls-key", c.ServerKey, "--tls-cert", c.ServerCert, "--tls-ca", filepath.Join(t.TempDir(), "nope"))
 	assertFatal(t, p, "no such file")
+}
+
+// spawnBadServer spawns a server on a free port, for flag-validation cases
+// where it must exit before listening.
+func spawnBadServer(t *testing.T, args ...string) *harness.Proc {
+	t.Helper()
+	return harness.SpawnServer(t, append([]string{"--port", fmt.Sprint(harness.FreePort(t))}, args...)...)
 }
 
 // spawnBadClient spawns a client with a dummy remote, for flag-validation
