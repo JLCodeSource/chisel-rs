@@ -153,6 +153,20 @@ class BehaviourCheck(unittest.TestCase):
         self.assertTrue(set(words) <= {"alpha", "server", "tail"}, line)
         self.assertTrue(line.endswith(" …"), line)
 
+    def test_write_derives_summary_from_rows_not_from_old_hand_written_text(self):
+        stale = (
+            "| Area | Covered | UNCOVERED | Total |\n| **Total** | **100** | **16** | **116** |\n"
+            "* B-001: UNCOVERED (hand-written, wrong)\n"
+        )
+        doc = DOC.replace("{start}\n{end}", "{start}\n" + stale + "{end}")
+        root = self.tree(doc=doc)
+        run(root, "--write")
+        s = self.summary(root)
+        self.assertNotIn("hand-written", s)
+        self.assertNotIn("**100**", s)
+        self.assertNotIn("* B-001", s)
+        self.assertIn("| **Total** | **5** | **1** | **0** | **6** |", s)
+
     def test_write_is_idempotent(self):
         root = self.tree()
         run(root, "--write")
