@@ -470,6 +470,27 @@ func TestAuthFileReloadKeepsAuthUser(t *testing.T) {
 	}
 }
 
+// The --auth user wins a name clash with an authfile user: the authfile
+// entry's password is refused, and the --auth password gets full access
+// rather than the authfile entry's patterns, before and after a reload.
+// conformance:tags parity
+func TestAuthFlagWinsNameClashWithAuthFile(t *testing.T) {
+	echo := harness.StartEcho(t)
+	f := usersFile(t, map[string][]string{"admin:fromfile": {"^nothing$"}})
+	srv := harness.StartServer(t, "--auth", "admin:fromflag", "--authfile", f)
+	check := func() {
+		t.Helper()
+		if canLogin(t, srv, "admin", "fromfile") {
+			t.Fatal("authfile password accepted for a user shadowed by --auth")
+		}
+		assertEchoChannel(t, aclSession(t, srv, "admin", "fromflag", echo), echo)
+	}
+	check()
+	writeUsers(t, f, map[string][]string{"admin:fromfile": {"^nothing$"}, "bob:pw": {"*"}})
+	eventuallyLogin(t, srv, "bob", "pw")
+	check()
+}
+
 // Authfile load errors ----------------------------------------------------
 
 // conformance:tags parity
