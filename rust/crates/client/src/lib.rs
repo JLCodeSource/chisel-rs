@@ -145,6 +145,10 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
                     ping_timeout: std::env::var("CHISEL_PING_TIMEOUT")
                         .ok()
                         .and_then(|v| parse_duration(&v).ok()),
+                    ws_buff_size: std::env::var("CHISEL_WS_BUFF_SIZE")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0),
                     ws_timeout: Some(env_duration(
                         &|k| std::env::var(k).ok(),
                         "WS_TIMEOUT",

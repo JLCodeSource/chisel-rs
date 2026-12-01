@@ -132,13 +132,25 @@ fn bad_data(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
+/// The websocket config for `CHISEL_WS_BUFF_SIZE`: both buffer sizes, where 0 keeps the default.
+fn buffer_config(buff_size: usize) -> WebSocketConfig {
+    let config = WebSocketConfig::default();
+    if buff_size == 0 {
+        return config;
+    }
+    config
+        .read_buffer_size(buff_size)
+        .write_buffer_size(buff_size)
+}
+
 /// Performs the chisel WebSocket upgrade over an already-connected `tcp` (plain, or tunnelled
 /// through a proxy).
 ///
 /// `host_port` is `host:port`, `path` the request path. `headers` are extra request
 /// headers (`--header`). The upgrade is done by hand: Go's server accepts
 /// `Sec-WebSocket-Protocol: chisel-v3` but never echoes it, which tungstenite's own
-/// client rejects (docs/protocol.md, Gotchas #4).
+/// client rejects (docs/protocol.md, Gotchas #4). `buff_size` is `CHISEL_WS_BUFF_SIZE`
+/// (`client_connect.go:93-94`); 0 keeps the default.
 pub async fn ws_upgrade<S>(
     tcp: S,
     host_port: &str,
@@ -213,7 +225,7 @@ where
         return Err(bad_data("bad Sec-WebSocket-Accept"));
     }
     Ok(WsStream::new(
-        WebSocketStream::from_raw_socket(tcp, Role::Client, None).await,
+        WebSocketStream::from_raw_socket(tcp, Role::Client, Some(buffer_config(buff_size))).await,
     ))
 }
 
@@ -238,14 +250,9 @@ where
     );
     stream.write_all(resp.as_bytes()).await?;
     stream.flush().await?;
-    let mut config = WebSocketConfig::default();
-    if buff_size > 0 {
-        config = config
-            .read_buffer_size(buff_size)
-            .write_buffer_size(buff_size);
-    }
     Ok(WsStream::new(
-        WebSocketStream::from_raw_socket(stream, Role::Server, Some(config)).await,
+        WebSocketStream::from_raw_socket(stream, Role::Server, Some(buffer_config(buff_size)))
+            .await,
     ))
 }
 

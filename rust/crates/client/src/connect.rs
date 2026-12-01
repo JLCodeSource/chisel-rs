@@ -159,6 +159,8 @@ pub struct Options<'a> {
     /// `$CHISEL_WS_TIMEOUT`: bounds dial + TLS + WebSocket upgrade (Go `HandshakeTimeout`).
     /// `None` leaves the handshake unbounded.
     pub ws_timeout: Option<Duration>,
+    /// `$CHISEL_WS_BUFF_SIZE`: WebSocket read and write buffer size; 0 keeps the default.
+    pub ws_buff_size: usize,
     /// `$CHISEL_SSH_WAIT`: how long a local connection waits for the tunnel before it is dropped.
     pub ssh_wait: Duration,
     /// `--keepalive`: how often to ping the server; zero disables pings.
@@ -412,7 +414,7 @@ async fn connect_session(
                     config.clone(),
                     &server.path,
                     opts.headers,
-                    0,
+                    opts.ws_buff_size,
                 )
                 .await
                 .map_err(|e| e.to_string())
@@ -423,9 +425,15 @@ async fn connect_session(
         None => {
             let ws = within(opts.ws_timeout, async {
                 let tcp = dial_server(server, opts).await?;
-                ws_upgrade(tcp, &server.host_port, &server.path, opts.headers, 0)
-                    .await
-                    .map_err(|e| e.to_string())
+                ws_upgrade(
+                    tcp,
+                    &server.host_port,
+                    &server.path,
+                    opts.headers,
+                    opts.ws_buff_size,
+                )
+                .await
+                .map_err(|e| e.to_string())
             })
             .await?;
             ssh_session(ws, opts, serves).await
