@@ -43,7 +43,12 @@ func StartFakeServer(t testing.TB) *FakeServer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := &ssh.ServerConfig{NoClientAuth: true, ServerVersion: "SSH-chisel-v3-server"}
+	// Accept "none" and any password: real chisel clients only offer password auth.
+	cfg := &ssh.ServerConfig{
+		NoClientAuth:     true,
+		PasswordCallback: func(ssh.ConnMetadata, []byte) (*ssh.Permissions, error) { return nil, nil },
+		ServerVersion:    "SSH-chisel-v3-server",
+	}
 	cfg.AddHostKey(signer)
 	f := &FakeServer{Port: FreePort(t)}
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", f.Port))
