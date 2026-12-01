@@ -186,8 +186,8 @@ func TestACLSocksChannelDeniedReason(t *testing.T) {
 	srv := harness.StartServer(t, "--socks5", "--authfile", usersFile(t, map[string][]string{"user:pass": {exactAddr(allowed)}}))
 	sc := aclSession(t, srv, "user", "pass", allowed)
 	_, err := openTarget(sc, "socks")
-	var oce *ssh.OpenChannelError
-	if !errors.As(err, &oce) || !strings.Contains(oce.Message, "access denied") {
+	var openErr *ssh.OpenChannelError
+	if !errors.As(err, &openErr) || !strings.Contains(openErr.Message, "access denied") {
 		t.Fatalf("socks channel: want 'access denied' rejection, got %v", err)
 	}
 }
