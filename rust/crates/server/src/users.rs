@@ -161,6 +161,11 @@ mod tests {
         (dir, path)
     }
 
+    /// Overwrite the authfile made by [`authfile`].
+    fn rewrite(dir: &tempdir::Guard, content: &str) {
+        std::fs::write(dir.path().join("users.json"), content).unwrap();
+    }
+
     /// A throwaway directory, removed on drop (no extra dev-dependency).
     mod tempdir {
         use std::path::{Path, PathBuf};
@@ -263,11 +268,7 @@ mod tests {
     fn reload_picks_up_added_removed_and_changed_users() {
         let (dir, path) = authfile(r#"{"alice:old": [""], "bob:pw": [""]}"#);
         let users = Users::load(None, Some(&path)).unwrap();
-        std::fs::write(
-            dir.path().join("users.json"),
-            r#"{"alice:new": ["^x:1$"], "carol:pw": [""]}"#,
-        )
-        .unwrap();
+        rewrite(&dir, r#"{"alice:new": ["^x:1$"], "carol:pw": [""]}"#);
         users.reload().unwrap();
         assert!(users.authenticate("alice", "new").is_some());
         assert!(users.authenticate("alice", "old").is_none());
@@ -280,7 +281,7 @@ mod tests {
     fn reload_keeps_the_pinned_auth_user() {
         let (dir, path) = authfile(r#"{"alice:pw": [""]}"#);
         let users = Users::load(Some("pinned:pw"), Some(&path)).unwrap();
-        std::fs::write(dir.path().join("users.json"), r#"{"bob:pw": [""]}"#).unwrap();
+        rewrite(&dir, r#"{"bob:pw": [""]}"#);
         users.reload().unwrap();
         assert!(users.get("pinned").is_some());
         assert!(users.get("alice").is_none());
@@ -291,7 +292,7 @@ mod tests {
     fn failed_reload_keeps_the_old_users() {
         let (dir, path) = authfile(r#"{"alice:pw": [""]}"#);
         let users = Users::load(None, Some(&path)).unwrap();
-        std::fs::write(dir.path().join("users.json"), r#"{"trunc"#).unwrap();
+        rewrite(&dir, r#"{"trunc"#);
         assert!(users.reload().unwrap_err().starts_with("Invalid JSON: "));
         assert!(users.get("alice").is_some());
     }
