@@ -70,7 +70,7 @@ Only the orchestrator dispatches, merges PRs and closes beads. Changes the orche
 ## Worker contract
 See docs/worker-prompt.md. In short:
 - Work only in its own worktree, on `bead/<id>`, with strict red/green/refactor.
-- Push the branch and open a PR. Never push to `main`, and never merge its own PR.
+- Push the branch (a local branch named `bead/<id>`, pushed by name: `git branch -f bead/<id> HEAD && git push -u origin bead/<id>`, later `git push --force-with-lease origin bead/<id>`; never `HEAD:refs/heads/...`, which the allowlist doesn't match) and open a PR. Never push to `main`, and never merge its own PR.
 - Wrap up: close loose ends, raise follow-on beads, and run `bd sync` as the last action.
 - Report in the PR body and as a bead note ending `READY FOR ARCHIVAL`.
 - Never end its own session.

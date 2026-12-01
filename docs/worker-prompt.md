@@ -15,7 +15,7 @@ Steps:
 5. **Finish with a PR:**
    - `git fetch origin main && git rebase origin/main`.
    - Run all the checks listed in AGENTS.md, including `make ratchet` twice (all 4 combos).
-   - `git push -u origin bead/{BEAD_ID}`. Use `--force-with-lease` after a rebase.
+   - Push by branch name, from a local branch named `bead/{BEAD_ID}`: `git branch -f bead/{BEAD_ID} HEAD && git push -u origin bead/{BEAD_ID}`, then after a rebase `git push --force-with-lease origin bead/{BEAD_ID}`. Never use `HEAD:refs/heads/...`: it does not match the repo's permission allowlist and prompts the user every time.
    - Open a PR against `main`: `gh api repos/JLCodeSource/chisel-rs/pulls -f title='{BEAD_ID}: <short title>' -f head='bead/{BEAD_ID}' -f base=main -f body='<report>'`.
      - The body is your report: the ordered red/green/refactor commits, checks run and their results, tests added, follow-on beads and why, and open questions.
      - End the body with: 🤖 Generated with [Claude Code](https://claude.com/claude-code)
