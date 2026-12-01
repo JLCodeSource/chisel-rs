@@ -93,5 +93,10 @@ func TestClientLogsConnectionErrorOnReset(t *testing.T) {
 	proxy.ResetExisting()
 
 	client.WaitLog(t, "Connection error: ", 5*time.Second)
-	client.WaitLog(t, "connection reset by peer", time.Second)
+	// The RST reaches the client as a failed read ("connection reset by peer") or, if a
+	// write got there first, a failed write ("broken pipe"); either is a non-EOF drop.
+	time.Sleep(200 * time.Millisecond)
+	if logs := client.Logs(); !strings.Contains(logs, "connection reset by peer") && !strings.Contains(logs, "broken pipe") {
+		t.Fatalf("Connection error does not name the reset:\n%s", logs)
+	}
 }
