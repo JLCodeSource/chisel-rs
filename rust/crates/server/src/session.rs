@@ -217,6 +217,21 @@ fn dial_failure_text(dest: &str, err: &std::io::Error) -> String {
     }
 }
 
+/// Dial the target within `timeout`; on failure, the channel-open rejection Go sends
+/// (`ssh.ConnectionFailed` carrying the dial error, `tunnel_out_ssh.go:69-75`).
+async fn dial(dest: &str, timeout: Duration) -> Result<TcpStream, ChannelOpenFailure> {
+    let dialed = tokio::time::timeout(timeout, TcpStream::connect(dest))
+        .await
+        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
+    dialed.map_err(|e| {
+        debug!("Failed to dial {dest}: {e}");
+        ChannelOpenFailure::Other {
+            code: 2,
+            reason: dial_failure_text(dest, &e),
+        }
+    })
+}
+
 /// `ssh.Prohibited` with Go's reject message (`tunnel_out_ssh.go:38-62`).
 fn prohibited(reason: &str) -> ChannelOpenFailure {
     ChannelOpenFailure::Other {
@@ -381,21 +396,12 @@ impl Handler for ChiselHandler {
             });
             return Ok(());
         }
-        let dialed = tokio::time::timeout(self.options.dial_timeout, TcpStream::connect(&dest))
-            .await
-            .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
-        match dialed {
+        match dial(&dest, self.options.dial_timeout).await {
             Ok(dst) => {
                 reply.accept().await;
                 self.spawn(pipe(channel.into_stream(), dst));
             }
-            Err(e) => {
-                debug!("Failed to dial {dest}: {e}");
-                let reason = dial_failure_text(&dest, &e);
-                reply
-                    .reject(ChannelOpenFailure::Other { code: 2, reason })
-                    .await;
-            }
+            Err(failure) => reply.reject(failure).await,
         }
         Ok(())
     }
