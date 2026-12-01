@@ -15,6 +15,8 @@ The behaviours these tests cover, and the gaps, are catalogued in
 - `CHISEL_SERVER_BIN`: path to the binary used as the server.
 - `CHISEL_CLIENT_BIN`: path to the binary used as the client.
 
+Slow default-timing tests are opt-in: `SLOW=1 make ratchet` (see [`docs/slow-lane.md`](../docs/slow-lane.md)).
+
 If unset, the Go chisel is built from the repo root once per test run.
 
 ## Expectations files

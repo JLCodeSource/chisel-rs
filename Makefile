@@ -64,3 +64,8 @@ ratchet: conformance
 .PHONY: coverage
 coverage:
 	cd conformance && go run ./cmd/coverage
+
+# Opt-in slow lane (default keepalive and other long timers): docs/slow-lane.md.
+.PHONY: ratchet-slow
+ratchet-slow:
+	SLOW=1 $(MAKE) ratchet

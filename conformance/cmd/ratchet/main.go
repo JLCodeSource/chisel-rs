@@ -17,12 +17,13 @@ func main() {
 		fmt.Println("ratchet: RUN is set, subset runs are not gated")
 		return
 	}
+	lane := matrix.LaneFor(os.Getenv)
 	names, err := matrix.SelectNames(os.Getenv("COMBO"))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ratchet:", err)
 		os.Exit(1)
 	}
-	if err := ratchet.Verify(os.Stdout, "expectations", "results", names); err != nil {
+	if err := ratchet.Verify(os.Stdout, lane.ExpectDir, lane.ResultsDir, names); err != nil {
 		fmt.Fprintln(os.Stderr, "ratchet:", err)
 		os.Exit(1)
 	}

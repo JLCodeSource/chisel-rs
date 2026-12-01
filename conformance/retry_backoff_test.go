@@ -217,3 +217,29 @@ func waitFor(t *testing.T, timeout time.Duration, what string, cond func() bool)
 		time.Sleep(50 * time.Millisecond)
 	}
 }
+
+// Without --min-retry-interval the first retry waits 1s and the delay doubles
+// (B-046 default).
+//
+// conformance:tags viable
+func TestClientDefaultMinRetryIntervalIsOneSecond(t *testing.T) {
+	srv := harness.StartServer(t)
+	echo := harness.StartEcho(t)
+	client := startRetryClient(t, srv, echo)
+	srv.Stop()
+	client.WaitLogCount(t, "Retrying in", 2, 15*time.Second)
+	ds := retryDelays(t, client.Logs())
+	if ds[0] != time.Second || ds[1] != 2*time.Second {
+		t.Fatalf("default retry delays %v, want 1s then 2s", ds)
+	}
+}
+
+// Without --max-retry-interval the cap is 5m (B-046 default). Observed without
+// waiting: a --min-retry-interval above it is clamped to the min and logs the
+// default max it replaced.
+//
+// conformance:tags parity
+func TestClientDefaultMaxRetryIntervalIsFiveMinutes(t *testing.T) {
+	_, out := failingClient(t, "--min-retry-interval", "10m", "127.0.0.1:1", idleRemote(t))
+	assertContains(t, "client logs", out, "client: max-retry-interval (5m0s) raised to min-retry-interval (10m0s)")
+}
