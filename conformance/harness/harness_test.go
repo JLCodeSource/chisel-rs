@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -173,5 +174,124 @@ func TestGetReadsStatusHeaderAndBody(t *testing.T) {
 	}
 	if got := harness.Get(t, "http://"+addr+"/").Status; got != http.StatusTeapot {
 		t.Fatalf("Get status %d", got)
+	}
+}
+
+// A relay that drops the first datagram must not fail a round trip that has
+// time left in its window: the packet is re-sent.
+// conformance:tags mvp
+func TestUDPRoundTripRetryRecoversFromLoss(t *testing.T) {
+	relay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+	go func() {
+		buf := make([]byte, 64)
+		for drops := 1; ; drops-- {
+			n, from, err := relay.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if drops > 0 {
+				continue // lose it
+			}
+			relay.WriteToUDP(buf[:n], from)
+		}
+	}()
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	got, err := harness.UDPRoundTripRetry(c, relay.LocalAddr().(*net.UDPAddr), []byte("ping"), 3*time.Second, 100*time.Millisecond)
+	if err != nil || string(got) != "ping" {
+		t.Fatalf("got %q err %v", got, err)
+	}
+}
+
+// With nobody answering, the helper gives up once the window is spent.
+// conformance:tags mvp
+func TestUDPRoundTripRetryTimesOut(t *testing.T) {
+	sink, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close()
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	start := time.Now()
+	if _, err := harness.UDPRoundTripRetry(c, sink.LocalAddr().(*net.UDPAddr), []byte("ping"), 400*time.Millisecond, 100*time.Millisecond); err == nil {
+		t.Fatal("expected a timeout")
+	}
+	if d := time.Since(start); d < 300*time.Millisecond || d > 3*time.Second {
+		t.Fatalf("gave up after %v", d)
+	}
+}
+
+// A relay that only answers once the flood has ended is a blocked
+// association: replies that arrive after the flood must not count.
+// conformance:tags mvp
+func TestQuietRoundTripsRejectsReplyAfterFlood(t *testing.T) {
+	var flooding atomic.Bool
+	flooding.Store(true)
+	relay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+	go func() {
+		buf := make([]byte, 64)
+		for {
+			n, from, err := relay.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			for flooding.Load() { // blocked until the flood ends
+				time.Sleep(5 * time.Millisecond)
+			}
+			relay.WriteToUDP(buf[:n], from)
+		}
+	}()
+	time.AfterFunc(500*time.Millisecond, func() { flooding.Store(false) })
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	err = harness.QuietRoundTrips(c, relay.LocalAddr().(*net.UDPAddr), []byte("ping"), 3, 3*time.Second, 100*time.Millisecond, flooding.Load)
+	if err == nil {
+		t.Fatal("replies that only arrived after the flood ended were accepted")
+	}
+}
+
+// Replies that arrive while the flood runs pass.
+// conformance:tags mvp
+func TestQuietRoundTripsAcceptsReplyDuringFlood(t *testing.T) {
+	relay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+	go func() {
+		buf := make([]byte, 64)
+		for {
+			n, from, err := relay.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			relay.WriteToUDP(buf[:n], from)
+		}
+	}()
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := harness.QuietRoundTrips(c, relay.LocalAddr().(*net.UDPAddr), []byte("ping"), 3, 3*time.Second, 100*time.Millisecond, func() bool { return true }); err != nil {
+		t.Fatal(err)
 	}
 }

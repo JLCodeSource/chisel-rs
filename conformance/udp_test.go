@@ -824,12 +824,15 @@ func TestSocksUDPSourcePortSurvivesIdle(t *testing.T) {
 
 // A bounded burst through an association must not corrupt or duplicate
 // datagrams, block an unrelated association, or leave the association
-// unusable. Loss is host dependent and is not asserted.
+// unusable. Loss is host dependent and is not asserted. The unrelated
+// association must answer while the flood is still running (see
+// harness.QuietRoundTrips), re-sending only to cover lost datagrams.
 // conformance:tags parity
 func TestSocksUDPOverload(t *testing.T) {
 	for _, reverse := range bothDirections {
 		t.Run(fmt.Sprintf("reverse=%t", reverse), func(t *testing.T) {
 			const packets, size = 3000, 1200
+			const quietWindow, quietResend, floodCap = 10 * time.Second, 250 * time.Millisecond, 10 * time.Second
 			addr := setupSocksUDP(t, nil, reverse)
 			echo := udpEcho(t, "udp4", "127.0.0.1:0")
 			quietEcho := udpEcho(t, "udp4", "127.0.0.1:0")
@@ -846,6 +849,7 @@ func TestSocksUDPOverload(t *testing.T) {
 			quiet, quietRelay := assoc(quietEcho)
 			hdrLen := len(socksUDPPacket(echo.IP.String(), echo.Port, ""))
 			var sendingDone atomic.Bool
+			var sent atomic.Uint64 // sequence numbers handed to the relay so far
 			type result struct {
 				received, duplicate int
 				err                 error
@@ -853,7 +857,7 @@ func TestSocksUDPOverload(t *testing.T) {
 			results := make(chan result, 1)
 			go func() {
 				buf := make([]byte, size+hdrLen+64)
-				seen := make([]bool, packets)
+				seen := make(map[uint64]bool)
 				var r result
 				for {
 					c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
@@ -872,7 +876,7 @@ func TestSocksUDPOverload(t *testing.T) {
 					}
 					body := buf[hdrLen:n]
 					seq := binary.BigEndian.Uint64(body[:8])
-					if string(body) == "warmup" || seq >= packets || !bytes.Equal(body[8:], bytes.Repeat([]byte{'x'}, size-8)) {
+					if string(body) == "warmup" || seq >= sent.Load() || !bytes.Equal(body[8:], bytes.Repeat([]byte{'x'}, size-8)) {
 						r.err = fmt.Errorf("corrupted overload reply seq=%d", seq)
 						results <- r
 						return
@@ -885,22 +889,21 @@ func TestSocksUDPOverload(t *testing.T) {
 					r.received++
 				}
 			}()
+			// The flood keeps running until the quiet association has finished
+			// its round trips (or floodCap passes), so each quiet reply is
+			// proven to arrive while the overload is happening.
 			quietDone := make(chan error, 1)
+			var quietFinished atomic.Bool
 			go func() {
-				for range 10 {
-					quiet.WriteToUDP(socksUDPPacket(quietEcho.IP.String(), quietEcho.Port, "unrelated client"), quietRelay)
-					quiet.SetReadDeadline(time.Now().Add(3 * time.Second))
-					if _, _, err := quiet.ReadFromUDP(make([]byte, 128)); err != nil {
-						quietDone <- err
-						return
-					}
-					time.Sleep(5 * time.Millisecond)
-				}
-				quietDone <- nil
+				pkt := socksUDPPacket(quietEcho.IP.String(), quietEcho.Port, "unrelated client")
+				quietDone <- harness.QuietRoundTrips(quiet, quietRelay, pkt, 10, quietWindow, quietResend, func() bool { return !sendingDone.Load() })
+				quietFinished.Store(true)
 			}()
 			payload := bytes.Repeat([]byte{'x'}, size)
-			for seq := range packets {
-				binary.BigEndian.PutUint64(payload[:8], uint64(seq))
+			floodEnd := time.Now().Add(floodCap)
+			for seq := uint64(0); seq < packets || (!quietFinished.Load() && time.Now().Before(floodEnd)); seq++ {
+				binary.BigEndian.PutUint64(payload[:8], seq)
+				sent.Store(seq + 1)
 				if _, err := c.WriteToUDP(socksUDPPacket(echo.IP.String(), echo.Port, string(payload)), relay); err != nil {
 					t.Fatalf("overload send %d: %v", seq, err)
 				}
@@ -915,7 +918,7 @@ func TestSocksUDPOverload(t *testing.T) {
 			}
 			// The reader goroutine has exited; the association must recover.
 			socksUDPRoundTrip(t, c, relay, echo.IP.String(), echo.Port, "after overload")
-			t.Logf("sent=%d received=%d", packets, r.received)
+			t.Logf("sent=%d received=%d", sent.Load(), r.received)
 		})
 	}
 }
