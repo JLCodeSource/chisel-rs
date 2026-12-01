@@ -118,7 +118,13 @@ fn start_chisel(dir: &Path, port: u16, directory: &str, ca: &Path, tag: &str) ->
     let log = dir.join(format!("{tag}.log"));
     let file = std::fs::File::create(&log).unwrap();
     let proc = Command::new(env!("CARGO_BIN_EXE_chisel"))
-        .args(["server", "--port", &port.to_string(), "--tls-domain", "localhost"])
+        .args([
+            "server",
+            "--port",
+            &port.to_string(),
+            "--tls-domain",
+            "localhost",
+        ])
         .env("HOME", dir)
         .env("CHISEL_LE_CACHE", dir.join("cache"))
         .env("CHISEL_LE_DIRECTORY", directory)
@@ -174,7 +180,10 @@ fn tls_domain_obtains_a_certificate_from_the_acme_server_and_caches_it() {
     let leaf = leaf_for(port, "localhost").expect("handshake after ordering");
     let log = read_log(&first);
     assert!(
-        log.contains(&format!("LetsEncrypt cache directory {}", dir.join("cache").display())),
+        log.contains(&format!(
+            "LetsEncrypt cache directory {}",
+            dir.join("cache").display()
+        )),
         "{log}"
     );
     assert!(

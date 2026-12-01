@@ -151,7 +151,12 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
     // Go's `server.Errorf` (server/server.go:99,107,111) prefixes `server: `.
     .map_err(|e| format!("server: {e}"))?;
     let backend = backend(&args)?;
-    let tls = tls_acceptor(&args)?;
+    acme::check_exclusive(
+        &args.tls_domain,
+        args.tls_key.as_deref(),
+        args.tls_cert.as_deref(),
+    )?;
+    let tls = tls_acceptor(&args)?.map(session::Tls::Static);
     let (host, port) = listen_addr(&args);
     if args.pid {
         chisel_core::pid::write_pid_file()?;
@@ -173,9 +178,20 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
         if backend.is_some() {
             info!("Reverse proxy enabled");
         }
+        let (tls, extra) = match tls {
+            None if !args.tls_domain.is_empty() => {
+                let settings = acme::Settings::from_env(&|k| std::env::var(k).ok());
+                let manager = acme::Manager::new(args.tls_domain.clone(), settings);
+                (
+                    Some(session::Tls::Acme(std::sync::Arc::new(manager))),
+                    acme::port_warning(&port),
+                )
+            }
+            tls => (tls, ""),
+        };
         let listener = bind(&host, &port).await?;
         let proto = if tls.is_some() { "https" } else { "http" };
-        info!("Listening on {proto}://{host}:{port}");
+        info!("Listening on {proto}://{host}:{port}{extra}");
         session::serve(
             listener,
             &key,
