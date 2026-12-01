@@ -1,7 +1,6 @@
 package conformance_test
 
 import (
-	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -72,7 +71,7 @@ func TestTLSSkipVerifyIgnoresSNIMismatch(t *testing.T) {
 // conformance:tags viable
 func TestTLSDomainWithKeyCertIsFatal(t *testing.T) {
 	c := harness.NewTLSCerts(t)
-	p := harness.SpawnServer(t, "--port", fmt.Sprint(harness.FreePort(t)),
+	p := spawnBadServer(t,
 		"--tls-domain", "example.test", "--tls-key", c.ServerKey, "--tls-cert", c.ServerCert)
 	assertFatal(t, p, "cannot use key/cert and domains")
 	if code := p.WaitExit(t, 10*time.Second); code != 1 {
