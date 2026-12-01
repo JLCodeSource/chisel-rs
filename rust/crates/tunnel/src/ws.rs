@@ -28,7 +28,7 @@ const MAX_MESSAGE: usize = 256 * 1024;
 /// Adapts a WebSocket of binary messages to a byte stream (Go's `cnet.wsConn`).
 pub struct WsStream<S> {
     inner: S,
-    buf: Vec<u8>,
+    buf: tokio_tungstenite::tungstenite::Bytes,
     pos: usize,
 }
 
@@ -36,7 +36,7 @@ impl<S> WsStream<S> {
     pub fn new(inner: S) -> Self {
         Self {
             inner,
-            buf: Vec::new(),
+            buf: Default::default(),
             pos: 0,
         }
     }
@@ -68,7 +68,7 @@ where
                 Poll::Ready(None | Some(Ok(Message::Close(_)))) => return Poll::Ready(Ok(())),
                 Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(io_err(e))),
                 Poll::Ready(Some(Ok(Message::Binary(b)))) => {
-                    self.buf = b.to_vec();
+                    self.buf = b;
                     self.pos = 0;
                 }
                 Poll::Ready(Some(Ok(_))) => {}
