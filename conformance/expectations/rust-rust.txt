@@ -137,3 +137,4 @@ TestReverseBindFailureOneOfManyRejectsAll
 TestReverseMultipleRemotes
 TestReverseLocalHostOverride
 TestReverseClientDialFailureLogged
+TestWSTimeoutAbortsStalledHandshake

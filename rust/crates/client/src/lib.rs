@@ -1,11 +1,12 @@
 //! chisel client mode. Flag names match `chisel client --help` of the Go original.
 
-use chisel_core::duration::parse_duration;
+use chisel_core::duration::{env_duration, parse_duration};
 use chisel_core::remote::{Remote, decode_remote};
 use chisel_core::users::parse_auth;
 use clap::Args;
 use retry::Retry;
 use server_url::parse_server_url;
+use std::time::Duration;
 
 pub mod config;
 mod connect;
@@ -133,6 +134,11 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
                     headers: &headers,
                     server_name,
                     proxy: proxy.as_ref(),
+                    ws_timeout: Some(env_duration(
+                        &|k| std::env::var(k).ok(),
+                        "WS_TIMEOUT",
+                        Duration::from_secs(45),
+                    )),
                 },
                 retry,
                 chisel_core::signal::interrupt(),

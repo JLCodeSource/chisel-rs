@@ -134,6 +134,9 @@ pub struct Options<'a> {
     pub server_name: Option<&'a str>,
     /// `--proxy`: where to tunnel the connection to the server through.
     pub proxy: Option<&'a Proxy>,
+    /// `$CHISEL_WS_TIMEOUT`: bounds dial + TLS + WebSocket upgrade (Go `HandshakeTimeout`).
+    /// `None` leaves the handshake unbounded.
+    pub ws_timeout: Option<Duration>,
 }
 
 /// A session that ran for at least this long resets the backoff (Go: `connected`).
@@ -260,31 +263,54 @@ async fn connect_session(
     opts: Options<'_>,
     serves: Serves,
 ) -> Result<(Handle<Handler>, oneshot::Receiver<()>), String> {
-    let tcp = Proxy::dial(opts.proxy, &server.host_port)
-        .await
-        .map_err(|e| e.to_string())?;
     match opts.tls {
         Some(config) => {
-            let name = ServerName::try_from(opts.server_name.unwrap_or(server.host()).to_string())
-                .map_err(|e| e.to_string())?;
-            let ws = ws_upgrade_tls(
-                tcp,
-                &server.host_port,
-                name,
-                config.clone(),
-                &server.path,
-                opts.headers,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
+            let ws = within(opts.ws_timeout, async {
+                let tcp = Proxy::dial(opts.proxy, &server.host_port)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let name =
+                    ServerName::try_from(opts.server_name.unwrap_or(server.host()).to_string())
+                        .map_err(|e| e.to_string())?;
+                ws_upgrade_tls(
+                    tcp,
+                    &server.host_port,
+                    name,
+                    config.clone(),
+                    &server.path,
+                    opts.headers,
+                )
+                .await
+                .map_err(|e| e.to_string())
+            })
+            .await?;
             ssh_session(ws, opts, serves).await
         }
         None => {
-            let ws = ws_upgrade(tcp, &server.host_port, &server.path, opts.headers)
-                .await
-                .map_err(|e| e.to_string())?;
+            let ws = within(opts.ws_timeout, async {
+                let tcp = Proxy::dial(opts.proxy, &server.host_port)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                ws_upgrade(tcp, &server.host_port, &server.path, opts.headers)
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+            .await?;
             ssh_session(ws, opts, serves).await
         }
+    }
+}
+
+/// Go's `Dialer.HandshakeTimeout`: fails with Go's "i/o timeout" when `limit` passes first.
+async fn within<T>(
+    limit: Option<Duration>,
+    fut: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    match limit {
+        Some(d) => tokio::time::timeout(d, fut)
+            .await
+            .unwrap_or_else(|_| Err("i/o timeout".into())),
+        None => fut.await,
     }
 }
 
@@ -457,6 +483,27 @@ mod tests {
         .await
         .expect("client ignored the shutdown");
         assert_eq!(result, Ok(()));
+    }
+
+    /// Go's `Dialer.HandshakeTimeout`: a server that accepts but never answers the upgrade fails
+    /// the attempt once the timeout passes (B-157).
+    #[tokio::test]
+    async fn stalled_upgrade_fails_after_ws_timeout() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server =
+            crate::server_url::parse_server_url(&silent.local_addr().unwrap().to_string()).unwrap();
+        let opts = Options {
+            ws_timeout: Some(Duration::from_millis(200)),
+            ..Options::default()
+        };
+        let serves = Serves::of(&[]);
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            connect_session(&server, opts, serves),
+        )
+        .await
+        .expect("upgrade ignored the WebSocket timeout");
+        assert!(result.is_err());
     }
 
     #[test]

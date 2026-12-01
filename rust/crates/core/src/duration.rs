@@ -37,8 +37,44 @@ pub fn parse_duration(s: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs_f64(total))
 }
 
+/// Go's `settings.EnvDuration`: `CHISEL_<name>` from `get` as a Go duration (`1s`, `500ms`);
+/// `default` when unset or invalid.
+pub fn env_duration(
+    get: &dyn Fn(&str) -> Option<String>,
+    name: &str,
+    default: Duration,
+) -> Duration {
+    get(&format!("CHISEL_{name}"))
+        .and_then(|v| parse_duration(&v).ok())
+        .unwrap_or(default)
+}
+
 #[cfg(test)]
 mod tests {
+    fn vars(pairs: &'static [(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        move |k| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| (*v).to_string())
+        }
+    }
+
+    #[test]
+    fn env_duration_reads_the_chisel_prefixed_go_duration() {
+        let get = vars(&[("CHISEL_CONFIG_TIMEOUT", "1500ms")]);
+        let d = env_duration(&get, "CONFIG_TIMEOUT", Duration::from_secs(10));
+        assert_eq!(d, Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn env_duration_falls_back_when_unset_or_invalid() {
+        let get = vars(&[("CHISEL_DIAL_TIMEOUT", "soon")]);
+        let thirty = Duration::from_secs(30);
+        assert_eq!(env_duration(&get, "DIAL_TIMEOUT", thirty), thirty);
+        assert_eq!(env_duration(&get, "CONFIG_TIMEOUT", thirty), thirty);
+    }
+
     use super::*;
 
     const MS: fn(u64) -> Duration = Duration::from_millis;
