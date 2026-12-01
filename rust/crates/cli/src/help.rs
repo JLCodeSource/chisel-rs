@@ -14,6 +14,25 @@ fn render(template: &str, version: &str) -> String {
     template.replace("{version}", version)
 }
 
+/// The help screen for the command `args` selects (`server`, `client`, else root).
+fn screen(args: &[String]) -> &'static str {
+    match args.first().map(String::as_str) {
+        Some("server") => SERVER,
+        Some("client") => CLIENT,
+        _ => ROOT,
+    }
+}
+
+/// What Go prints on stderr (exit 1) for a usage error: the selected
+/// command's help, then an `Error:` block when `message` is given.
+pub fn usage_error(args: &[String], version: &str, message: Option<&str>) -> String {
+    let mut text = render(screen(args), version);
+    if let Some(m) = message {
+        text.push_str(&format!("  Error:\n    {m}\n\n"));
+    }
+    text
+}
+
 /// Returns the help screen Go would print on stdout (exit 0) for `args`
 /// (without argv[0]), or `None` if the arguments are not a help request and
 /// should be parsed normally. No arguments at all prints root help, like Go.
@@ -48,6 +67,17 @@ mod tests {
         assert!(server.contains("Usage: chisel server [options]"));
         let client = for_args(&args(&["client", "--help"]), "x").unwrap();
         assert!(client.contains("Usage: chisel client [options]"));
+    }
+
+    #[test]
+    fn usage_error_appends_error_block_to_the_selected_screen() {
+        let e = usage_error(&args(&["server", "--x"]), "v", Some("unknown flag: --x"));
+        assert!(
+            e.contains("Usage: chisel server")
+                && e.ends_with("  Error:\n    unknown flag: --x\n\n")
+        );
+        let e = usage_error(&args(&["bogus"]), "v", None);
+        assert!(e.contains("Usage: chisel [options] <command>") && !e.contains("Error:"));
     }
 
     #[test]
