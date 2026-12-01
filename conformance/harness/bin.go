@@ -33,6 +33,25 @@ func resolve(t testing.TB, env string) string {
 	return builtBin
 }
 
+// BuildGoStamped builds the Go chisel from the repo root with its build
+// version stamped (-X share.BuildVersion=version), for observing behaviour
+// that dev builds (0.0.0*) deliberately suppress. The result is always the Go
+// implementation, whatever CHISEL_*_BIN says.
+func BuildGoStamped(t testing.TB, version string) string {
+	t.Helper()
+	root, err := repoRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "chisel-stamped")
+	cmd := exec.Command("go", "build", "-ldflags", "-X github.com/jpillora/chisel/share.BuildVersion="+version, "-o", out, ".")
+	cmd.Dir = root
+	if b, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("stamped build: %v\n%s", err, b)
+	}
+	return out
+}
+
 func repoRoot() (string, error) {
 	dir, err := os.Getwd()
 	if err != nil {
