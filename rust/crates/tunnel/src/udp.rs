@@ -4,9 +4,16 @@
 //! Only this one struct type is ever sent, so the codec is hand-rolled rather than a general gob
 //! implementation. Golden bytes live in `fixtures/udp.json`.
 
+use std::collections::HashMap;
+use std::future::Future;
 use std::io;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::net::UdpSocket;
+use tokio::task::JoinHandle;
 
 /// One datagram and the source address it belongs to (`host:port`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -195,16 +202,6 @@ pub async fn read_packet<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<P
 }
 
 // ---- forwarding ----
-
-use std::collections::HashMap;
-use std::future::Future;
-use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-
-use tokio::io::{AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
-use tokio::net::UdpSocket;
-use tokio::task::JoinHandle;
 
 /// `CHISEL_UDP_MAX_SIZE`, `CHISEL_UDP_MAX_CONNS` and `CHISEL_UDP_DEADLINE`
 /// (Go `tunnel_in_proxy_udp.go:47-54`, `tunnel_out_ssh_udp.go`).
