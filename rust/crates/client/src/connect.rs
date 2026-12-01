@@ -642,8 +642,13 @@ where
 {
     let mut count = 0;
     loop {
-        let Ok(conn) = accept().await else {
-            continue;
+        // Go's `runTCP`: log the error and stop serving this proxy rather than retry.
+        let conn = match accept().await {
+            Ok(conn) => conn,
+            Err(e) => {
+                info!("tun: proxy#{name}: Accept error: {e}");
+                return;
+            }
         };
         let mut slot = slot.clone();
         let dest = dest.clone();
