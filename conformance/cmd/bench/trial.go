@@ -131,6 +131,16 @@ func get(c *http.Client, port, size int) error {
 	return nil
 }
 
+// StageError names the metric whose workload failed, so a failed trial can
+// still report the metrics measured before it.
+type StageError struct {
+	Metric string
+	Err    error
+}
+
+func (e *StageError) Error() string { return e.Metric + ": " + e.Err.Error() }
+func (e *StageError) Unwrap() error { return e.Err }
+
 func ms(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
 
 // runTrial starts a fresh server and client, drives the workloads through the
@@ -180,7 +190,7 @@ func runTrial(cfg Config, clientBin, serverBin string) (map[string]float64, erro
 	// Warm up one request so lazy setup is not billed to the first metric.
 	hc := &http.Client{Timeout: 2 * time.Minute}
 	if err := get(hc, lport, 1); err != nil {
-		return nil, err
+		return out, &StageError{Metric: "warmup", Err: err}
 	}
 
 	// Small-request latency: sequential, 1 B - 1 KB, on one keep-alive connection.
@@ -189,7 +199,7 @@ func runTrial(cfg Config, clientBin, serverBin string) (map[string]float64, erro
 		size := 1 << (i % 11) // 1, 2, ... 1024
 		t := time.Now()
 		if err := get(hc, lport, size); err != nil {
-			return nil, err
+			return out, &StageError{Metric: "latency_median_ms", Err: fmt.Errorf("%d B request %d: %w", size, i, err)}
 		}
 		lat = append(lat, ms(time.Since(t)))
 	}
@@ -198,10 +208,11 @@ func runTrial(cfg Config, clientBin, serverBin string) (map[string]float64, erro
 
 	for _, size := range cfg.Sizes {
 		t := time.Now()
+		name := fmt.Sprintf("throughput_%dMB_MBps", size/mb)
 		if err := get(hc, lport, size); err != nil {
-			return nil, err
+			return out, &StageError{Metric: name, Err: err}
 		}
-		out[fmt.Sprintf("throughput_%dMB_MBps", size/mb)] = float64(size) / mb / time.Since(t).Seconds()
+		out[name] = float64(size) / mb / time.Since(t).Seconds()
 	}
 
 	// Many concurrent tunnelled connections, one request each.
@@ -214,13 +225,13 @@ func runTrial(cfg Config, clientBin, serverBin string) (map[string]float64, erro
 		go func() { defer wg.Done(); errs <- get(cc, lport, cfg.ConcBytes) }()
 	}
 	wg.Wait()
-	out["concurrent_total_ms"] = ms(time.Since(t))
 	close(errs)
 	for e := range errs {
 		if e != nil {
-			return nil, e
+			return out, &StageError{Metric: "concurrent_total_ms", Err: e}
 		}
 	}
+	out["concurrent_total_ms"] = ms(time.Since(t))
 
 	out["client_cpu_s"], out["client_rss_mb"] = cli.stop()
 	cli = nil

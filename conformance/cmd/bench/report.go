@@ -49,6 +49,30 @@ type MetricReport struct {
 type Report struct {
 	Meta    Meta           `json:"meta"`
 	Metrics []MetricReport `json:"metrics"`
+	// Errors lists failed trials; ErrorCounts counts them per combo.
+	Errors      []TrialError   `json:"errors,omitempty"`
+	ErrorCounts map[string]int `json:"error_counts,omitempty"`
+}
+
+// TrialError records one failed trial. Iteration is 1-based; Metric is the
+// workload that failed, empty for setup failures.
+type TrialError struct {
+	Combo     string `json:"combo"`
+	Iteration int    `json:"iteration"`
+	Metric    string `json:"metric,omitempty"`
+	Error     string `json:"error"`
+}
+
+// WithErrors attaches failed trials and their per-combo counts.
+func (r Report) WithErrors(errs []TrialError) Report {
+	r.Errors = errs
+	for _, e := range errs {
+		if r.ErrorCounts == nil {
+			r.ErrorCounts = map[string]int{}
+		}
+		r.ErrorCounts[e.Combo]++
+	}
+	return r
 }
 
 // Regression is a metric where the headline combo is worse than baseline by
@@ -146,6 +170,13 @@ func (r Report) Markdown() string {
 			fmt.Fprintf(&b, " %.2fx |\n", q)
 		} else {
 			b.WriteString(" - |\n")
+		}
+	}
+	if len(r.Errors) > 0 {
+		b.WriteString("\n**Failed trials** (their completed metrics are kept; the rest are missing from the medians):\n\n")
+		b.WriteString("| Combo | Iteration | Metric | Error |\n|---|---:|---|---|\n")
+		for _, e := range r.Errors {
+			fmt.Fprintf(&b, "| %s | %d | %s | %s |\n", e.Combo, e.Iteration, e.Metric, e.Error)
 		}
 	}
 	return b.String()

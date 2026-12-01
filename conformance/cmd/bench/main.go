@@ -62,4 +62,8 @@ func main() {
 		os.Exit(1)
 	}
 	fmt.Print(md)
+	if len(rep.Errors) > 0 {
+		fmt.Fprintf(os.Stderr, "bench: %d trial(s) failed\n", len(rep.Errors))
+		os.Exit(1)
+	}
 }
