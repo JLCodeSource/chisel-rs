@@ -33,13 +33,19 @@ fn main() -> ExitCode {
         print!("{text}");
         return ExitCode::SUCCESS;
     }
-    let cli = match Cli::try_parse() {
+    let cli = match Cli::try_parse_from(
+        std::iter::once("chisel".to_string()).chain(help::normalize_args(&args)),
+    ) {
         Ok(cli) => cli,
         Err(e) if !e.use_stderr() => e.exit(),
         Err(e) => {
             eprint!(
                 "{}",
-                help::usage_error(&args, BUILD_VERSION, help::usage_message(&e).as_deref())
+                help::usage_error(
+                    &args,
+                    BUILD_VERSION,
+                    help::usage_message(&e, &args).as_deref()
+                )
             );
             return ExitCode::from(1);
         }

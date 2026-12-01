@@ -23,6 +23,41 @@ fn screen(args: &[String]) -> &'static str {
     }
 }
 
+/// Go's flag package (B-011) accepts `-name` as well as `--name`: rewrite every
+/// single-dash long flag (`-port`, `-keepalive=5s`) to the double-dash form clap
+/// expects. One-letter flags (`-p`, `-v`, `-h`) and everything after `--` stay.
+pub fn normalize_args(args: &[String]) -> Vec<String> {
+    let mut after_terminator = false;
+    args.iter()
+        .map(|a| {
+            after_terminator |= a == "--";
+            let long = a.starts_with('-') && !a.starts_with("--") && a.len() > 2;
+            if long && !after_terminator {
+                format!("-{a}")
+            } else {
+                a.clone()
+            }
+        })
+        .collect()
+}
+
+/// Go reports an unknown flag as the user typed it: turn `--name` back into
+/// `-name` when `original` used the single-dash spelling.
+fn as_typed(message: String, original: &[String]) -> String {
+    let Some(flag) = message.strip_prefix("unknown flag: --") else {
+        return message;
+    };
+    let single = format!("-{flag}");
+    let typed = original
+        .iter()
+        .any(|a| a.split('=').next() == Some(single.as_str()));
+    if typed {
+        format!("unknown flag: {single}")
+    } else {
+        message
+    }
+}
+
 /// What Go prints on stderr (exit 1) for a usage error: the selected
 /// command's help, then an `Error:` block when `message` is given.
 pub fn usage_error(args: &[String], version: &str, message: Option<&str>) -> String {
@@ -34,11 +69,11 @@ pub fn usage_error(args: &[String], version: &str, message: Option<&str>) -> Str
 }
 
 /// Go's `Error:` text for a clap parse error; `None` where Go prints help alone
-/// (missing positionals).
-pub fn usage_message(e: &clap::Error) -> Option<String> {
+/// (missing positionals). `original` is argv as typed (see [`normalize_args`]).
+pub fn usage_message(e: &clap::Error, original: &[String]) -> Option<String> {
     use clap::error::{ContextKind, ErrorKind};
     let ctx = |k| e.get(k).map(ToString::to_string);
-    match e.kind() {
+    let message = match e.kind() {
         ErrorKind::MissingRequiredArgument
         | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => None,
         ErrorKind::UnknownArgument => {
@@ -63,7 +98,8 @@ pub fn usage_message(e: &clap::Error) -> Option<String> {
             let first = msg.lines().next().unwrap_or_default();
             Some(first.trim_start_matches("error: ").to_string())
         }
-    }
+    };
+    message.map(|m| as_typed(m, original))
 }
 
 /// Returns the help screen Go would print on stdout (exit 0) for `args`
@@ -111,6 +147,37 @@ mod tests {
         );
         let e = usage_error(&args(&["bogus"]), "v", None);
         assert!(e.contains("Usage: chisel [options] <command>") && !e.contains("Error:"));
+    }
+
+    #[test]
+    fn normalizes_single_dash_long_flags_only() {
+        let n = normalize_args(&args(&[
+            "server",
+            "-port",
+            "1",
+            "-keepalive=5s",
+            "-p",
+            "2",
+            "-",
+            "--x",
+            "--",
+            "-y",
+        ]));
+        assert_eq!(
+            n,
+            args(&[
+                "server",
+                "--port",
+                "1",
+                "--keepalive=5s",
+                "-p",
+                "2",
+                "-",
+                "--x",
+                "--",
+                "-y"
+            ])
+        );
     }
 
     #[test]
