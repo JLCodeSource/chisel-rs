@@ -49,6 +49,13 @@ impl Proxy {
 
     /// Opens a TCP stream to `target` (`host:port`): straight there without a proxy.
     pub async fn dial(proxy: Option<&Proxy>, target: &str) -> io::Result<TcpStream> {
+        let tcp = Self::dial_inner(proxy, target).await?;
+        // Go's net package dials with TCP_NODELAY on.
+        tcp.set_nodelay(true)?;
+        Ok(tcp)
+    }
+
+    async fn dial_inner(proxy: Option<&Proxy>, target: &str) -> io::Result<TcpStream> {
         let Some(p) = proxy else {
             return TcpStream::connect(target).await;
         };
