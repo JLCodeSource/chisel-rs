@@ -450,7 +450,12 @@ impl Handler for ChiselHandler {
             return Ok(());
         }
         // The channel's extra data is the raw destination "host:port".
-        let dest = String::from_utf8_lossy(data).into_owned();
+        let mut dest = String::from_utf8_lossy(data).into_owned();
+        let socks_udp = dest == chisel_tunnel::SOCKS_UDP_DESTINATION;
+        if socks_udp {
+            // UDP associations use the same capability and ACL token as TCP SOCKS.
+            dest = chisel_tunnel::SOCKS_DESTINATION.to_string();
+        }
         let (addr, proto) = l4_proto(&dest);
         let socks = addr == chisel_tunnel::SOCKS_DESTINATION;
         if socks && !self.options.socks5 {
@@ -471,8 +476,14 @@ impl Handler for ChiselHandler {
         }
         if socks {
             reply.accept().await;
+            let limits = chisel_tunnel::socks_udp_limits(&|k| std::env::var(k).ok());
             self.spawn(async move {
-                let _ = chisel_tunnel::serve_socks(channel.into_stream()).await;
+                let stream = channel.into_stream();
+                let _ = if socks_udp {
+                    chisel_tunnel::serve_socks_udp(stream, limits).await
+                } else {
+                    chisel_tunnel::serve_socks(stream).await
+                };
             });
             return Ok(());
         }
