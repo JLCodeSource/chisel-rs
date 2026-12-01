@@ -34,6 +34,11 @@ impl Users {
         Ok(Users { users })
     }
 
+    /// Re-read the authfile, replacing its users and keeping the pinned `--auth` user.
+    pub fn reload(&self) -> Result<(), String> {
+        Err("not implemented".into())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.users.is_empty()
     }
@@ -163,5 +168,42 @@ mod tests {
         assert!(users.authenticate("foo", "bar").is_some());
         assert!(users.authenticate("foo", "other").is_none());
         assert!(users.get("foo").unwrap().has_access("anything:2"));
+    }
+
+    #[test]
+    fn reload_picks_up_added_removed_and_changed_users() {
+        let (dir, path) = authfile(r#"{"alice:old": [""], "bob:pw": [""]}"#);
+        let users = Users::load(None, Some(&path)).unwrap();
+        std::fs::write(
+            dir.path().join("users.json"),
+            r#"{"alice:new": ["^x:1$"], "carol:pw": [""]}"#,
+        )
+        .unwrap();
+        users.reload().unwrap();
+        assert!(users.authenticate("alice", "new").is_some());
+        assert!(users.authenticate("alice", "old").is_none());
+        assert!(users.get("bob").is_none());
+        assert!(users.get("carol").is_some());
+        assert!(!users.get("alice").unwrap().has_access("y:2"));
+    }
+
+    #[test]
+    fn reload_keeps_the_pinned_auth_user() {
+        let (dir, path) = authfile(r#"{"alice:pw": [""]}"#);
+        let users = Users::load(Some("pinned:pw"), Some(&path)).unwrap();
+        std::fs::write(dir.path().join("users.json"), r#"{"bob:pw": [""]}"#).unwrap();
+        users.reload().unwrap();
+        assert!(users.get("pinned").is_some());
+        assert!(users.get("alice").is_none());
+        assert!(users.get("bob").is_some());
+    }
+
+    #[test]
+    fn failed_reload_keeps_the_old_users() {
+        let (dir, path) = authfile(r#"{"alice:pw": [""]}"#);
+        let users = Users::load(None, Some(&path)).unwrap();
+        std::fs::write(dir.path().join("users.json"), r#"{"trunc"#).unwrap();
+        assert!(users.reload().unwrap_err().starts_with("Invalid JSON: "));
+        assert!(users.get("alice").is_some());
     }
 }
