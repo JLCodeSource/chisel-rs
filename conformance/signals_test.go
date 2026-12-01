@@ -62,6 +62,24 @@ const goStatsSignal = syscall.Signal(0x1f)
 
 var statsLineRe = regexp.MustCompile(`received SIGUSR2, go-routines: \d+, go-memory-usage: \S+`)
 
+// assertStatsSignal sends the stats signal n times and checks each logs a
+// well-formed line while the process keeps running. The handler registers
+// ~1s after start (share/cos/signal.go:23), hence the initial wait.
+func assertStatsSignal(t *testing.T, p *harness.Proc, n int) {
+	t.Helper()
+	time.Sleep(1500 * time.Millisecond)
+	for i := 1; i <= n; i++ {
+		p.Signal(t, goStatsSignal)
+		p.WaitLogCount(t, "received SIGUSR2, go-routines:", i, 5*time.Second)
+		if !statsLineRe.MatchString(p.Logs()) {
+			t.Fatalf("stats line malformed:\n%s", p.Logs())
+		}
+		if p.Exited() {
+			t.Fatalf("process exited on the stats signal:\n%s", p.Logs())
+		}
+	}
+}
+
 // The stats line is logged for the server and for the client, and the process
 // keeps running afterwards (share/cos/signal.go:24-30).
 //
@@ -69,18 +87,7 @@ var statsLineRe = regexp.MustCompile(`received SIGUSR2, go-routines: \d+, go-mem
 func TestServerStatsSignalLogsStats(t *testing.T) {
 	skipOnWindows(t)
 	srv := harness.StartServer(t)
-	time.Sleep(1500 * time.Millisecond) // the handler registers ~1s after start
-	srv.Signal(t, goStatsSignal)
-	srv.WaitLog(t, "received SIGUSR2, go-routines:", 5*time.Second)
-	if !statsLineRe.MatchString(srv.Logs()) {
-		t.Fatalf("stats line malformed:\n%s", srv.Logs())
-	}
-	if srv.Exited() {
-		t.Fatalf("server exited on the stats signal:\n%s", srv.Logs())
-	}
-	// repeatable
-	srv.Signal(t, goStatsSignal)
-	srv.WaitLogCount(t, "received SIGUSR2, go-routines:", 2, 5*time.Second)
+	assertStatsSignal(t, srv.Proc, 2)
 }
 
 // conformance:tags parity
@@ -88,15 +95,7 @@ func TestClientStatsSignalLogsStats(t *testing.T) {
 	skipOnWindows(t)
 	srv := harness.StartServer(t)
 	client := harness.StartClient(t, srv, echoRemote(t))
-	time.Sleep(1500 * time.Millisecond)
-	client.Signal(t, goStatsSignal)
-	client.WaitLog(t, "received SIGUSR2, go-routines:", 5*time.Second)
-	if !statsLineRe.MatchString(client.Logs()) {
-		t.Fatalf("stats line malformed:\n%s", client.Logs())
-	}
-	if client.Exited() {
-		t.Fatalf("client exited on the stats signal:\n%s", client.Logs())
-	}
+	assertStatsSignal(t, client, 1)
 }
 
 // SIGHUP while the client waits out a reconnect backoff ends the wait at once
