@@ -31,6 +31,18 @@ func readUntilClosed(t *testing.T, c net.Conn, limit time.Duration) time.Duratio
 	}
 }
 
+// dialUntilClosed connects to the local port and returns how long the peer
+// took to close the connection.
+func dialUntilClosed(t *testing.T, port int, limit time.Duration) time.Duration {
+	t.Helper()
+	c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	return readUntilClosed(t, c, limit)
+}
+
 // With no SSH connection yet, a local connection waits CHISEL_SSH_WAIT and is
 // then dropped (share/tunnel/tunnel.go:127; default 35s).
 //
@@ -44,13 +56,7 @@ func TestSSHWaitDropsLocalConnectionWhenNotConnected(t *testing.T) {
 		Env:  []string{"CHISEL_SSH_WAIT=1s"},
 	})
 	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", local), 5*time.Second)
-	c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", local))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	d := readUntilClosed(t, c, 10*time.Second)
-	if d < 700*time.Millisecond {
+	if d := dialUntilClosed(t, local, 10*time.Second); d < 700*time.Millisecond {
 		t.Fatalf("connection dropped after %s, before CHISEL_SSH_WAIT=1s", d)
 	}
 }
@@ -91,13 +97,7 @@ func TestDialTimeoutCutsOffStalledSocksHandshake(t *testing.T) {
 	local := harness.FreePort(t)
 	harness.StartClientEnv(t, srv, []string{"CHISEL_DIAL_TIMEOUT=1s"}, fmt.Sprintf("127.0.0.1:%d:udpsocks", local))
 	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", local), 5*time.Second)
-	c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", local))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	d := readUntilClosed(t, c, 10*time.Second)
-	if d < 700*time.Millisecond {
+	if d := dialUntilClosed(t, local, 10*time.Second); d < 700*time.Millisecond {
 		t.Fatalf("handshake cut off after %s, before CHISEL_DIAL_TIMEOUT=1s", d)
 	}
 }
@@ -118,13 +118,7 @@ func TestDialTimeoutRejectsUnreachableTarget(t *testing.T) {
 	srv := harness.StartServerEnv(t, []string{"CHISEL_DIAL_TIMEOUT=1s"})
 	local := harness.FreePort(t)
 	client := harness.StartClient(t, srv, fmt.Sprintf("127.0.0.1:%d:%s", local, blackhole))
-	c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", local))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	d := readUntilClosed(t, c, 10*time.Second)
-	if d < 700*time.Millisecond {
+	if d := dialUntilClosed(t, local, 10*time.Second); d < 700*time.Millisecond {
 		t.Fatalf("connection closed after %s, before CHISEL_DIAL_TIMEOUT=1s", d)
 	}
 	client.WaitLog(t, "i/o timeout", 5*time.Second)
