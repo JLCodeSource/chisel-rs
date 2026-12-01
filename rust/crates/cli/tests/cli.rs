@@ -411,3 +411,48 @@ fn server_key_flag_logs_deprecation() {
     );
     assert!(!err(&o).contains("deprecated"), "{}", err(&o));
 }
+
+// Go: `generatePidFile` writes the decimal pid, no newline, mode 0644, to ./chisel.pid
+// (main.go:135) once the server is configured, before listening (main.go:212).
+#[cfg(unix)]
+#[test]
+fn server_pid_writes_chisel_pid_in_cwd_like_go() {
+    let dir = std::env::temp_dir().join(format!("chisel-pid-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Group-writable umask: Go still creates 0644 (mode &~umask); `exec` keeps the pid.
+    let mut child = Command::new("sh")
+        .args([
+            "-c",
+            "umask 002; exec \"$0\" server --host 127.0.0.1 --port 0 --pid",
+        ])
+        .arg(env!("CARGO_BIN_EXE_chisel"))
+        .current_dir(&dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("run chisel");
+    let path = dir.join("chisel.pid");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !path.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let got = std::fs::read_to_string(&path);
+    child.wait().unwrap();
+    assert_eq!(got.as_deref().ok(), Some(child.id().to_string().as_str()));
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Go logs the fingerprint, then `log.Fatal`s with net.Listen's error (exit 1).
+#[test]
+fn server_invalid_port_fails_after_fingerprint_like_go() {
+    let o = chisel_bounded(&["server", "--port", "99999"]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let s = err(&o);
+    let fp = s.find("server: Fingerprint ").expect(&s);
+    let msg = s.find("listen tcp: address 99999: invalid port").expect(&s);
+    assert!(fp < msg, "{s}");
+}
