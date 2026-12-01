@@ -193,3 +193,17 @@ fn client_sighup_cuts_the_retry_wait_short() {
         client.logs()
     );
 }
+
+/// Go registers the literal signal number 0x1f for its "SIGUSR2" stats line
+/// (share/cos/signal.go:22), which is SIGSYS on Linux, so that is what a Go-compatible process
+/// must answer to as well (the conformance suite sends it).
+#[test]
+fn server_stats_line_also_answers_gos_raw_signal_31() {
+    let mut server = Proc::start(&["server", "--host", "127.0.0.1", "--port", "0"]);
+    server.wait_log("Listening on", 1, SECS(10));
+    server.signal("31");
+    server.wait_log("received SIGUSR2", 1, SECS(5));
+    assert_stats_line(&server.logs());
+    server.signal("TERM");
+    assert_eq!(server.wait_exit(SECS(10)), Some(0), "{}", server.logs());
+}
