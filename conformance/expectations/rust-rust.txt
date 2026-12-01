@@ -162,3 +162,4 @@ TestACLNoAuthAllowsAnyChannel
 TestACLUnanchoredPatternSemantics
 TestAuthFileLoadErrors
 TestAuthFileLoadingIsLogged
+TestACLSocksChannelDeniedReason
