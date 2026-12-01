@@ -176,8 +176,8 @@ coverage through the real binaries.
 | B-134 | `SIGHUP` on the client cuts the reconnect backoff short. | `share/cos/common.go:188-203`, `client/client_connect.go:68` | UNCOVERED | ❌ |
 | B-135 | Reconnect loop with exponential backoff (`Min`, `Max` from B-046); backoff resets after a connection that lasted >5 s. Logs `Connection error: <e> (Attempt: n/max|unlimited)`, `Retrying in <d>...`, `Disconnected`, `Give up`. | `client/client_connect.go:20-75,141-143` | `TestClientReconnectsAfterServerRestart` (`Retrying in`, second `Connected`), `TestClientGivesUpAfterMaxRetryCount` (`Give up`), `TestClientExitsWhenServerDropsAndRetriesExhausted` (`Disconnected`). `Retrying in` is asserted to appear exactly `--max-retry-count` times. `TestClientBackoffGrowsAndIsCapped` (delays double up to max), `TestClientBackoffResetsAfterStableSession` (reset after >5 s), `TestClientLogsAttemptCounts` (`(Attempt: n/max)`) | ✅ per expectations; counts unverified |
 | B-136 | Client logs `Connected (Latency <d>)` after the server accepts the config. A config rejection returns the server's message as the connection error. | `client/client_connect.go:126-138` | `TestSmokeLocalTCPForward`, `TestAuth` (`Connected`) | ✅ |
-| B-137 | Client `Ready`/connection wait: tunnel waits `$CHISEL_SSH_WAIT` (35 s) for an SSH connection before failing a local connection. | `share/tunnel/tunnel.go:121-130` | UNCOVERED | ❌ |
-| B-138 | Pings every `--keepalive`, timeout `$CHISEL_PING_TIMEOUT` (default = keepalive); `ping timeout` closes the connection. | `share/tunnel/tunnel.go:187-234` | `TestServerClosesSessionOnPingTimeout` (server side, `CHISEL_PING_TIMEOUT`); `TestKeepAliveReconnectsAfterDeadLink` (client side) | ✅ `core::keepalive::run` shared by client and server; `CHISEL_PING_TIMEOUT` honoured on both (russh patch 8 gives the server a named global request) |
+| B-137 | Client `Ready`/connection wait: tunnel waits `$CHISEL_SSH_WAIT` (35 s) for an SSH connection before failing a local connection. | `share/tunnel/tunnel.go:121-130` | `TestSSHWaitDropsLocalConnectionWhenNotConnected` | ❌ |
+| B-138 | Pings every `--keepalive`, timeout `$CHISEL_PING_TIMEOUT` (default = keepalive); `ping timeout` closes the connection. | `share/tunnel/tunnel.go:187-234` | `TestServerClosesSessionOnPingTimeout` (server side, `CHISEL_PING_TIMEOUT`); `TestKeepAliveReconnectsAfterDeadLink` (client side), `TestClientPingTimeoutDetectsDeadLinkSooner` (client `CHISEL_PING_TIMEOUT`) | ✅ `core::keepalive::run` shared by client and server; `CHISEL_PING_TIMEOUT` honoured on both (russh patch 8 gives the server a named global request) |
 
 ## 11. Logging
 
@@ -209,9 +209,9 @@ component prefix (`share/cio/logger.go:90-118`). Info is on by default for both 
 | B-157 | `CHISEL_WS_TIMEOUT` | client WebSocket handshake | 45 s | `client/client_connect.go:90` | `TestWSTimeoutAbortsStalledHandshake` | ❌ |
 | B-158 | `CHISEL_SSH_TIMEOUT` | client SSH handshake | 30 s | `client/client.go:193` | n/a (Go sets `ssh.ClientConfig.Timeout` but connects with `ssh.NewClientConn`, which ignores it; a stalled SSH handshake hangs against Go too, so no test can pass go-go) | ❌ |
 | B-159 | `CHISEL_CONFIG_TIMEOUT` | server waits for `config` | 10 s | `server/server_handler.go:89` | `TestConfigTimeoutClosesConnectionWithoutConfig` | ❌ |
-| B-160 | `CHISEL_SSH_WAIT` | tunnel waits for SSH | 35 s | `share/tunnel/tunnel.go:127` | UNCOVERED | ❌ |
-| B-161 | `CHISEL_PING_TIMEOUT` | keepalive ping | = `--keepalive` | `share/tunnel/tunnel.go:191` | `TestServerClosesSessionOnPingTimeout` | ❌ |
-| B-162 | `CHISEL_DIAL_TIMEOUT` | SOCKS dial / UDP resolve | 30 s | `share/tunnel/socks_proxy.go:179,281`, `share/tunnel/socks_udp.go:79` | UNCOVERED | ❌ |
+| B-160 | `CHISEL_SSH_WAIT` | tunnel waits for SSH | 35 s | `share/tunnel/tunnel.go:127` | `TestSSHWaitDropsLocalConnectionWhenNotConnected` | ❌ |
+| B-161 | `CHISEL_PING_TIMEOUT` | keepalive ping | = `--keepalive` | `share/tunnel/tunnel.go:191` | `TestServerClosesSessionOnPingTimeout`, `TestClientPingTimeoutDetectsDeadLinkSooner` | ❌ |
+| B-162 | `CHISEL_DIAL_TIMEOUT` | SOCKS dial / UDP resolve | 30 s | `share/tunnel/socks_proxy.go:179,281`, `share/tunnel/socks_udp.go:79` | `TestDialTimeoutCutsOffStalledSocksHandshake`, `TestDialTimeoutRejectsUnreachableTarget` (the `socks_udp.go:79` UDP-resolve site is not covered) | ❌ |
 | B-163 | `CHISEL_UDP_MAX_SIZE`, `CHISEL_UDP_MAX_CONNS`, `CHISEL_UDP_DEADLINE` | UDP forwarding and `udpsocks` | 9012 / 100 / 15 s | `share/tunnel/socks.go:173-184`, `share/tunnel/tunnel_in_proxy_udp.go:49-52` | `TestUDPConnCapRecovery`, `TestSocksUDPAssociationLimit`, `TestSocksUDPDestinationLimit`, `TestSocksUDPPacketSizeLimit`, `TestSocksUDPSourcePortSurvivesIdle` | ❌ |
 | B-164 | `CHISEL_SHUTDOWN_GRACE` | server drain | 5 s | `share/cnet/http_server.go:66` | `TestShutdownGraceBoundsInFlightRequests` | ❌ |
 | B-165 | `EnvBool` helper (`1`/`true`) exists but nothing in the tree calls it. | `share/settings/env.go:32-35` | n/a | n/a |
@@ -298,7 +298,6 @@ Counts exclude rows marked `n/a` (not observable). **Covered** means at least on
 * B-132 (partial): Server shutdown closes connected clients' tunnels (the client sees `Disconnected`). …
 * B-133: `SIGUSR2` logs `received SIGUSR2, go-routines: N, go-memory-usage: X` (posix).
 * B-134: `SIGHUP` on the client cuts the reconnect backoff short.
-* B-137: Client `Ready`/connection wait: tunnel waits `$CHISEL_SSH_WAIT` (35 s) for an SSH …
 
 **Logging**
 
@@ -308,7 +307,5 @@ Counts exclude rows marked `n/a` (not observable). **Covered** means at least on
 
 **Environment variables (complete list)**
 
-* B-160: `CHISEL_SSH_WAIT`
-* B-162: `CHISEL_DIAL_TIMEOUT`
 
 <!-- SUMMARY:END -->
