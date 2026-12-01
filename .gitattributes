@@ -1,2 +1,4 @@
 # Fixtures are byte-compared against generated output; never convert EOLs.
 fixtures/** text eol=lf
+# Key files the fixture generator reads and embeds in fixtures/keys.json.
+share/ccrypto/testdata/** text eol=lf
