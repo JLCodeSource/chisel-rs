@@ -15,6 +15,7 @@ pub mod duration;
 pub mod keepalive;
 pub mod keys;
 pub mod log;
+pub mod pid;
 pub mod remote;
 pub mod signal;
 pub mod tls;

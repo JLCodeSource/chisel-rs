@@ -119,6 +119,10 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
         &args.min_retry_interval,
         &args.max_retry_interval,
     )?;
+    // Go writes it after building the client, before connecting (main.go:356).
+    if args.pid {
+        chisel_core::pid::write_pid_file()?;
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
