@@ -10,11 +10,7 @@ use chisel_server::ServerArgs;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser, Debug)]
-#[command(
-    name = "chisel",
-    disable_version_flag = true,
-    arg_required_else_help = true
-)]
+#[command(name = "chisel", disable_version_flag = true)]
 struct Cli {
     /// Display version (prints the bare build version, like the Go original).
     #[arg(long, short = 'v')]
