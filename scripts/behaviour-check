@@ -82,13 +82,16 @@ def parse_catalogue(text):
     return rows
 
 
+def read_names(path):
+    names = path.read_text().split("\n") if path.exists() else []
+    return {n.strip() for n in names if n.strip() and not n.startswith("#")}
+
+
 def load_expectations(root):
-    out = {}
-    for combo in COMBOS:
-        path = root / "conformance" / "expectations" / f"{combo}.txt"
-        names = path.read_text().split("\n") if path.exists() else []
-        out[combo] = {n.strip() for n in names if n.strip() and not n.startswith("#")}
-    return out
+    """Per combo, the tests expected to pass: the fast list plus the slow lane's
+    (conformance/expectations/slow, docs/slow-lane.md)."""
+    base = root / "conformance" / "expectations"
+    return {c: read_names(base / f"{c}.txt") | read_names(base / "slow" / f"{c}.txt") for c in COMBOS}
 
 
 def load_tests(root):
