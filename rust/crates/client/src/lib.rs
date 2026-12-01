@@ -189,3 +189,21 @@ fn validate_auth(auth: Option<&str>) -> Result<(), String> {
         _ => Ok(()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `udpsocks` is a real remote now (B-096/B-106), no longer "not implemented yet".
+    #[test]
+    fn udpsocks_remotes_are_accepted() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let spec = format!("127.0.0.1:{port}:udpsocks");
+        let remotes = validate_remotes(&[spec]).expect("udpsocks must validate");
+        assert!(remotes[0].udpsocks);
+    }
+}
