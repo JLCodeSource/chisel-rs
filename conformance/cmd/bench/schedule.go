@@ -1,5 +1,10 @@
 package main
 
+import (
+	"fmt"
+	"strings"
+)
+
 // Combo is a client implementation talking to a server implementation.
 type Combo struct{ Client, Server string }
 
@@ -29,4 +34,26 @@ func Schedule(combos []Combo, iterations int) []Trial {
 		}
 	}
 	return out
+}
+
+// ParseCombos parses a comma-separated list of combo names such as
+// "go-rust,rust-go"; empty means all four.
+func ParseCombos(s string) ([]Combo, error) {
+	if strings.TrimSpace(s) == "" {
+		return AllCombos(), nil
+	}
+	var out []Combo
+	for _, name := range strings.Split(s, ",") {
+		name = strings.TrimSpace(name)
+		found := false
+		for _, c := range AllCombos() {
+			if c.Name() == name {
+				out, found = append(out, c), true
+			}
+		}
+		if !found {
+			return nil, fmt.Errorf("unknown combo %q", name)
+		}
+	}
+	return out, nil
 }

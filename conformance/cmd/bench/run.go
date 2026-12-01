@@ -63,9 +63,9 @@ type TrialFunc func(Trial) (map[string]float64, error)
 // Run executes the ABAB schedule for every combo whose binaries exist in bins
 // (keys "go" and "rust") and reports the results. Failed trials are recorded
 // in the report, not returned as an error; check Report.Errors.
-func Run(cfg Config, bins map[string]string, log io.Writer) (Report, error) {
+func Run(cfg Config, bins map[string]string, only []Combo, log io.Writer) (Report, error) {
 	var combos []Combo
-	for _, c := range AllCombos() {
+	for _, c := range only {
 		if bins[c.Client] != "" && bins[c.Server] != "" {
 			combos = append(combos, c)
 		}
