@@ -306,6 +306,23 @@ mod tests {
         assert_eq!(got, data);
     }
 
+    /// Go's `wsConn.Read` copies the unread remainder of a message into a fresh slice on every
+    /// short read (`share/cnet/conn_ws.go:61-69`), and the SSH reader asks for one packet at a
+    /// time (32 KiB, `x/crypto/ssh` `channelMaxPacket`). A message holding many packets is
+    /// re-copied once per packet, so messages must stay about one packet long.
+    #[tokio::test]
+    async fn messages_are_about_one_ssh_packet_long() {
+        let mut ws = WsStream::new(Collect::default());
+        let data: Vec<u8> = (0..1 << 20).map(|i| (i % 251) as u8).collect();
+        ws.write_all(&data).await.unwrap();
+        for m in &ws.inner.0 {
+            let Message::Binary(b) = m else {
+                panic!("non-binary message")
+            };
+            assert!(b.len() <= 32 * 1024, "message of {} bytes", b.len());
+        }
+    }
+
     /// Go's dialer takes `CHISEL_WS_BUFF_SIZE` as both buffer sizes (`client_connect.go:93-94`).
     #[tokio::test]
     async fn client_upgrade_applies_the_buffer_size() {
