@@ -30,13 +30,13 @@ Rules:
 Every bead lands through its own branch and pull request. **Nobody pushes straight to `main`.**
 - **Workers:** do the work on `bead/<id>` (for example `bead/crs-05d.7`), push that branch, and open a PR against `main`. Use the REST API: `gh api repos/JLCodeSource/chisel-rs/pulls -f title='<bead-id>: <title>' -f head='bead/<id>' -f base=main -f body='<report>'`.
   - The PR title starts with the bead id. The body carries the worker's report: the red/green/refactor commit list, checks run and their results, tests added, follow-on beads and open questions.
-  - Keep the branch up to date by rebasing on `origin/main`, and force-push with lease. Don't merge `main` into it.
+  - Keep the branch up to date by rebasing on `origin/main`, and force-push with lease. Don't merge `main` into it. (This only tidies the branch before review; the PR itself lands on `main` with a merge commit, see below.)
   - Workers never merge their own PR.
 - **The orchestrator integrates PRs one at a time,** acting as an expert coder and code reviewer. For each PR:
   1. Review the diff as a senior reviewer would: correctness, Go parity, the red → green → refactor history, test quality, any weakened or deleted assertions, naming and structure.
   2. Assess fit with the rest of the codebase. Decide whether integrating it calls for a wider refactoring. A small one is done on the branch, or as a follow-up commit before merge; a larger one becomes a bead.
   3. Check out the branch, rebase it on the latest `main`, and run the **full** checks: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` in `rust/`; `go test ./...` in `conformance/` (and at the root if Go was touched); `make ratchet` twice; the `scripts/` unittests; `scripts/commit-lint`.
-  4. If it's not ready, comment on the PR with specific feedback and send the worker back (a note on its bead, and a message in its session). If it is, merge it with a fast-forward or rebase merge so the red/green/refactor commits stay visible, then delete the branch.
+  4. If it's not ready, comment on the PR with specific feedback and send the worker back (a note on its bead, and a message in its session). If it is, merge it with a **merge commit** ("Create a merge commit"; `gh api -X PUT repos/JLCodeSource/chisel-rs/pulls/<n>/merge -f merge_method=merge`), then delete the branch. Never use "Rebase and merge" or "Squash and merge": the merge commit keeps the branch's red/green/refactor commits, with their original SHAs, and records where each bead landed.
   5. Close the bead only once its PR has merged, then `bd sync`.
 - **Close merged branches on the remote.** A merged branch is deleted straight away (`git push origin --delete <branch>`, or the PR merge's delete-branch option). Never delete a branch whose commits aren't on `main`. The orchestrator checks for leftover merged branches on every tick.
 
