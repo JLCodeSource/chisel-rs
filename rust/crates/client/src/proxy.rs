@@ -49,15 +49,8 @@ impl Proxy {
 
     /// Opens a TCP stream to `target` (`host:port`): straight there without a proxy.
     pub async fn dial(proxy: Option<&Proxy>, target: &str) -> io::Result<TcpStream> {
-        let tcp = Self::dial_inner(proxy, target).await?;
-        // Go's net package dials with TCP_NODELAY on.
-        tcp.set_nodelay(true)?;
-        Ok(tcp)
-    }
-
-    async fn dial_inner(proxy: Option<&Proxy>, target: &str) -> io::Result<TcpStream> {
         let Some(p) = proxy else {
-            return TcpStream::connect(target).await;
+            return connect_nodelay(target).await;
         };
         if p.scheme.starts_with("socks") {
             if !matches!(p.scheme.as_str(), "socks" | "socks5" | "socks5h") {
@@ -66,17 +59,25 @@ impl Proxy {
                     p.scheme
                 )));
             }
-            let mut tcp = TcpStream::connect(&p.host_port).await?;
+            let mut tcp = connect_nodelay(&p.host_port).await?;
             socks5_connect(&mut tcp, p.credentials.as_ref(), target).await?;
             Ok(tcp)
         } else if p.scheme == "http" {
-            let mut tcp = TcpStream::connect(&p.host_port).await?;
+            let mut tcp = connect_nodelay(&p.host_port).await?;
             http_connect(&mut tcp, p.credentials.as_ref(), target).await?;
             Ok(tcp)
         } else {
             Err(other(format!("unsupported proxy scheme: {}://", p.scheme)))
         }
     }
+}
+
+/// Go's net package dials with TCP_NODELAY on; without it Nagle holds each small write (the
+/// proxy handshake, the SSH key exchange) until the peer's delayed ACK, about 40 ms apiece.
+async fn connect_nodelay(addr: &str) -> io::Result<TcpStream> {
+    let tcp = TcpStream::connect(addr).await?;
+    tcp.set_nodelay(true)?;
+    Ok(tcp)
 }
 
 fn other(msg: String) -> io::Error {
