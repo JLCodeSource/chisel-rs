@@ -15,7 +15,7 @@ use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 
 use crate::handshake::{channel_allowed, check_config, versions_differ};
-use crate::http::{Backend, Head, serve_plain};
+use crate::http::{Backend, Head, Route, reject, serve_plain};
 use crate::log::{debug, info};
 use crate::reverse::{bind_reverse, can_listen, pipe};
 use crate::users::Users;
@@ -104,8 +104,12 @@ where
 {
     let mut stream = stream;
     let head = Head::read(&mut stream).await?;
-    let Some(key) = head.chisel_upgrade_key().map(str::to_owned) else {
-        return serve_plain(stream, head, options.backend.as_ref(), peer_ip).await;
+    let key = match head.route() {
+        Route::Chisel(key) => key,
+        Route::Rejected(rejection) => return reject(&mut stream, rejection).await,
+        Route::Plain => {
+            return serve_plain(stream, head, options.backend.as_ref(), peer_ip).await;
+        }
     };
     let ws = chisel_tunnel::ws_accept(stream, &key)
         .await

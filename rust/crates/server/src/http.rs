@@ -50,22 +50,94 @@ impl Head {
         self.target.split(['?', '#']).next().unwrap_or("")
     }
 
-    /// The `Sec-WebSocket-Key` of a chisel upgrade (`websocket` + the chisel subprotocol);
-    /// other upgrades are logged and treated as plain HTTP (`server_handler.go:19-31`).
-    pub fn chisel_upgrade_key(&self) -> Option<&str> {
+    /// True if any header called `name` lists `token` (comma separated, case-insensitive),
+    /// like gorilla's `tokenListContainsValue`.
+    fn has_token(&self, name: &str, token: &str) -> bool {
+        self.headers
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+            .flat_map(|(_, v)| v.split(','))
+            .any(|t| t.trim().eq_ignore_ascii_case(token))
+    }
+
+    /// Decides what this request is (`server_handler.go:19-31`). Upgrades with another
+    /// subprotocol are logged and treated as plain HTTP.
+    pub fn route(&self) -> Route {
         let upgrade = self.header("Upgrade").unwrap_or("");
         if !upgrade.eq_ignore_ascii_case("websocket") {
-            return None;
+            return Route::Plain;
         }
         let protocol = self.header("Sec-WebSocket-Protocol").unwrap_or("");
-        if protocol == PROTOCOL_VERSION {
-            return self.header("Sec-WebSocket-Key");
+        if protocol != PROTOCOL_VERSION {
+            info!(
+                "ignored client connection using protocol '{protocol}', expected '{PROTOCOL_VERSION}'"
+            );
+            return Route::Plain;
         }
-        info!(
-            "ignored client connection using protocol '{protocol}', expected '{PROTOCOL_VERSION}'"
-        );
+        match self.handshake_error() {
+            Some(rejection) => Route::Rejected(rejection),
+            None => Route::Chisel(self.header("Sec-WebSocket-Key").unwrap_or("").to_owned()),
+        }
+    }
+
+    /// gorilla/websocket `Upgrader.Upgrade` checks (`server.go:128-160`) that apply here:
+    /// the failing status and its reason phrase.
+    fn handshake_error(&self) -> Option<(u16, &'static str)> {
+        let bad = (400, "Bad Request");
+        if !self.has_token("Connection", "upgrade") || !self.has_token("Upgrade", "websocket") {
+            return Some(bad);
+        }
+        if self.method != "GET" {
+            return Some((405, "Method Not Allowed"));
+        }
+        if !self.has_token("Sec-WebSocket-Version", "13") {
+            return Some(bad);
+        }
+        if !is_valid_challenge_key(self.header("Sec-WebSocket-Key").unwrap_or("")) {
+            return Some(bad);
+        }
         None
     }
+}
+
+/// Where a request goes.
+pub enum Route {
+    /// A chisel tunnel; carries the client's `Sec-WebSocket-Key`.
+    Chisel(String),
+    /// A bad chisel upgrade, answered with this status and reason phrase.
+    Rejected((u16, &'static str)),
+    /// Anything else: backend, `/health`, `/version` or 404.
+    Plain,
+}
+
+/// A `Sec-WebSocket-Key` is the base64 of 16 bytes (`gorilla util.go:286`).
+fn is_valid_challenge_key(key: &str) -> bool {
+    let data = key.strip_suffix("==").unwrap_or("");
+    key.len() == 24
+        && data.len() == 22
+        && data
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+}
+
+/// Answers a rejected upgrade the way gorilla does: `Sec-Websocket-Version: 13` and the
+/// status text as the body (`server.go:82-83`).
+pub async fn reject<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    (status, reason): (u16, &str),
+) -> Result<(), String> {
+    let body = format!("{reason}\n");
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\nSec-Websocket-Version: 13\r\n\
+         Content-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(resp.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    stream.shutdown().await.map_err(|e| e.to_string())
 }
 
 /// `--backend` target: where plain HTTP requests are proxied to.

@@ -250,6 +250,10 @@ fn malformed_chisel_upgrades_get_400_like_gorilla() {
         let resp = raw(port, &chisel_upgrade(&headers));
         assert!(resp.starts_with("HTTP/1.1 400"), "{what}: {resp}");
     }
-    let ok = raw(port, &chisel_upgrade(&GOOD));
-    assert!(ok.starts_with("HTTP/1.1 101"), "{ok}");
+    // A valid upgrade stays open, so read just the start of the answer.
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.write_all(chisel_upgrade(&GOOD).as_bytes()).unwrap();
+    let mut first = [0u8; 12];
+    s.read_exact(&mut first).unwrap();
+    assert_eq!(&first, b"HTTP/1.1 101");
 }
