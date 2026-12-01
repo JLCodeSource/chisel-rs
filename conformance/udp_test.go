@@ -241,15 +241,27 @@ func readSocksWireAddress(r io.Reader) (string, int, error) {
 // listens.
 func setupSocksUDP(t testing.TB, env []string, reverse bool) string {
 	t.Helper()
-	port := harness.FreePort(t)
+	return startSocksUDP(t, harness.FreePort(t), env, reverse)
+}
+
+// startSocksUDP is setupSocksUDP on a caller-chosen port (for tests that
+// occupy it first or need the client process).
+func startSocksUDP(t testing.TB, port int, env []string, reverse bool) string {
+	t.Helper()
+	addr, _ := startSocksUDPProc(t, port, env, reverse)
+	return addr
+}
+
+func startSocksUDPProc(t testing.TB, port int, env []string, reverse bool) (string, *harness.Proc) {
+	t.Helper()
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	var serverArgs []string
 	if !reverse {
 		serverArgs = []string{"--socks5"}
 	}
-	udpTunnel(t, env, reverse, addr+":udpsocks", serverArgs...)
+	client := udpTunnel(t, env, reverse, addr+":udpsocks", serverArgs...)
 	harness.WaitPort(t, addr, 5*time.Second)
-	return addr
+	return addr, client
 }
 
 // socksUDPControl performs a SOCKS5 UDP ASSOCIATE (declaring sourcePort, 0 =
@@ -473,9 +485,7 @@ func TestSocksUDPBindFailureKeepsTCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { blocker.Close() })
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	udpTunnel(t, nil, false, addr+":udpsocks", "--socks5")
-	harness.WaitPort(t, addr, 5*time.Second)
+	addr := startSocksUDP(t, port, nil, false)
 	if _, _, code := socksUDPControl(t, addr, 0); code != 1 {
 		t.Fatalf("UDP bind failure reply %d, want 1", code)
 	}
@@ -492,10 +502,7 @@ func TestSocksUDPBindFailureKeepsTCP(t *testing.T) {
 func TestSocksUDPDisconnectClosesControl(t *testing.T) {
 	for i := range 5 {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
-			port := harness.FreePort(t)
-			addr := fmt.Sprintf("127.0.0.1:%d", port)
-			client := udpTunnel(t, nil, false, addr+":udpsocks", "--socks5")
-			harness.WaitPort(t, addr, 5*time.Second)
+			addr, client := startSocksUDPProc(t, harness.FreePort(t), nil, false)
 			control, _, code := socksUDPControl(t, addr, 0)
 			if code != 0 {
 				t.Fatal(code)
