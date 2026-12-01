@@ -37,6 +37,11 @@ func (c *TLSCerts) ClientAuthArgs(extra ...string) []string {
 	return append(extra, "--tls-cert", c.ClientCert, "--tls-key", c.ClientKey)
 }
 
+// UntrustedClientAuthArgs is ClientAuthArgs with the untrusted client cert.
+func (c *TLSCerts) UntrustedClientAuthArgs(extra ...string) []string {
+	return append(extra, "--tls-cert", c.UntrustedClientCert, "--tls-key", c.UntrustedClientKey)
+}
+
 // NewTLSCerts generates a fresh set of certificates.
 func NewTLSCerts(t testing.TB) *TLSCerts {
 	t.Helper()

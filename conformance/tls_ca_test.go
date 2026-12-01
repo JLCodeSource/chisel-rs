@@ -39,8 +39,7 @@ func TestTLSServerWithoutCAIgnoresClientCert(t *testing.T) {
 func TestMTLSUntrustedClientCertRejected(t *testing.T) {
 	c := harness.NewTLSCerts(t)
 	srv := tlsServer(t, c, "--tls-ca", c.ClientCert)
-	assertTLSRejected(t, srv.Via("--tls-ca", c.ServerCert,
-		"--tls-cert", c.UntrustedClientCert, "--tls-key", c.UntrustedClientKey))
+	assertTLSRejected(t, srv.Via(c.UntrustedClientAuthArgs("--tls-ca", c.ServerCert)...))
 }
 
 // Directory CA (server/server_listen.go:111-121): no client cert is rejected.
@@ -56,8 +55,7 @@ func TestMTLSCADirectoryMissingClientCertRejected(t *testing.T) {
 func TestMTLSCADirectoryUntrustedClientCertRejected(t *testing.T) {
 	c := harness.NewTLSCerts(t)
 	srv := tlsServer(t, c, "--tls-ca", c.ClientCertDir)
-	assertTLSRejected(t, srv.Via("--tls-ca", c.ServerCert,
-		"--tls-cert", c.UntrustedClientCert, "--tls-key", c.UntrustedClientKey))
+	assertTLSRejected(t, srv.Via(c.UntrustedClientAuthArgs("--tls-ca", c.ServerCert)...))
 }
 
 // Every file in the CA directory is loaded, so a client cert in any of them
