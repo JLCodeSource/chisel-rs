@@ -21,10 +21,14 @@ pub const PROTOCOL_VERSION: &str = "chisel-v3";
 
 type WsError = tokio_tungstenite::tungstenite::Error;
 
+/// Largest binary message written: the SSH max transport packet, half of Go's
+/// `defaultWebSocketReadLimit` (`share/cnet/conn_ws.go:20-21`).
+const MAX_MESSAGE: usize = 256 * 1024;
+
 /// Adapts a WebSocket of binary messages to a byte stream (Go's `cnet.wsConn`).
 pub struct WsStream<S> {
     inner: S,
-    buf: Vec<u8>,
+    buf: tokio_tungstenite::tungstenite::Bytes,
     pos: usize,
 }
 
@@ -32,7 +36,7 @@ impl<S> WsStream<S> {
     pub fn new(inner: S) -> Self {
         Self {
             inner,
-            buf: Vec::new(),
+            buf: Default::default(),
             pos: 0,
         }
     }
@@ -64,7 +68,7 @@ where
                 Poll::Ready(None | Some(Ok(Message::Close(_)))) => return Poll::Ready(Ok(())),
                 Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(io_err(e))),
                 Poll::Ready(Some(Ok(Message::Binary(b)))) => {
-                    self.buf = b.to_vec();
+                    self.buf = b;
                     self.pos = 0;
                 }
                 Poll::Ready(Some(Ok(_))) => {}
@@ -87,6 +91,9 @@ where
             Poll::Ready(Err(e)) => return Poll::Ready(Err(io_err(e))),
             Poll::Ready(Ok(())) => {}
         }
+        // One message per write, capped: Go closes the websocket on any incoming message
+        // over its 512 KiB read limit. The caller loops on the short count.
+        let data = &data[..data.len().min(MAX_MESSAGE)];
         Pin::new(&mut self.inner)
             .start_send(Message::Binary(data.to_vec().into()))
             .map_err(io_err)?;
@@ -237,4 +244,55 @@ where
     Ok(WsStream::new(
         WebSocketStream::from_raw_socket(stream, Role::Server, Some(config)).await,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Records every message handed to the sink.
+    #[derive(Default)]
+    struct Collect(Vec<Message>);
+
+    impl Sink<Message> for Collect {
+        type Error = WsError;
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+            Poll::Ready(Ok(()))
+        }
+        fn start_send(mut self: Pin<&mut Self>, m: Message) -> Result<(), WsError> {
+            self.0.push(m);
+            Ok(())
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Go closes the websocket on any incoming message over 512 KiB
+    /// (`share/cnet/conn_ws.go:21,25`), so a large write must be split. The bound is the
+    /// SSH max transport packet, 256 KiB (`conn_ws.go:20`).
+    #[tokio::test]
+    async fn large_write_is_split_below_go_read_limit() {
+        let mut ws = WsStream::new(Collect::default());
+        let data: Vec<u8> = (0..1 << 20).map(|i| (i % 251) as u8).collect();
+        ws.write_all(&data).await.unwrap();
+        let msgs = &ws.inner.0;
+        assert!(
+            msgs.len() >= 4,
+            "1 MiB went out in {} message(s)",
+            msgs.len()
+        );
+        let mut got = Vec::new();
+        for m in msgs {
+            let Message::Binary(b) = m else {
+                panic!("non-binary message")
+            };
+            assert!(b.len() <= 256 * 1024, "message of {} bytes", b.len());
+            got.extend_from_slice(b);
+        }
+        assert_eq!(got, data);
+    }
 }
