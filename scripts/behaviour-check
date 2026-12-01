@@ -98,7 +98,12 @@ def load_tests(root):
 
 def short(text, limit=90):
     text = " ".join(text.split())
-    return text if len(text) <= limit else text[: limit - 2].rstrip() + " …"
+    if len(text) <= limit:
+        return text
+    cut = text[: limit - 2]
+    if not text[limit - 2].isspace():
+        cut = cut.rsplit(None, 1)[0] if " " in cut else cut
+    return cut.rstrip() + " …"
 
 
 def build_summary(rows, areas):
