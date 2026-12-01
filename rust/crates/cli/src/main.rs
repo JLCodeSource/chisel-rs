@@ -33,9 +33,7 @@ fn main() -> ExitCode {
         print!("{text}");
         return ExitCode::SUCCESS;
     }
-    let cli = match Cli::try_parse_from(
-        std::iter::once("chisel".to_string()).chain(help::normalize_args(&args)),
-    ) {
+    let cli = match parse(&args) {
         Ok(cli) => cli,
         Err(e) if !e.use_stderr() => e.exit(),
         Err(e) => {
@@ -58,6 +56,12 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// Parse `args` (without argv[0]) after Go-style flag normalization.
+fn parse(args: &[String]) -> Result<Cli, clap::Error> {
+    let argv = std::iter::once("chisel".to_string()).chain(help::normalize_args(args));
+    Cli::try_parse_from(argv)
 }
 
 fn run(cli: Cli) -> Result<(), String> {
