@@ -536,7 +536,7 @@ async fn serve_udpsocks(slot: Slot, wait: Duration, listener: TcpListener, name:
         async move {
             let session = session_for(&mut slot, wait)
                 .await
-                .ok_or_else(|| chisel_tunnel::OpenFailure::Other)?;
+                .ok_or(chisel_tunnel::OpenFailure::Other)?;
             let chan = session
                 .channel_open_custom("chisel", dest.as_bytes())
                 .await
