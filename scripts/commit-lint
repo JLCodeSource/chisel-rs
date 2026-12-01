@@ -8,7 +8,7 @@ Hard failures (exit 1):
   * a subject that is not `type(scope)?!?: description` with type in
     test|feat|fix|refactor|docs|chore|ci, or is longer than 100 characters.
 Warnings (GitHub `::warning::` annotations; failures with --strict):
-  * a feat:/fix: commit touching non-markdown files under rust/ or
+  * a feat:/fix: commit touching non-markdown files under crates/, vendor/ or
     conformance/ with no earlier test: commit in the same range;
   * a range containing feat:/fix: work but no refactor: commit.
 
@@ -27,7 +27,7 @@ import sys
 TYPES = ("test", "feat", "fix", "refactor", "docs", "chore", "ci")
 MAX_SUBJECT = 100
 SUBJECT_RE = re.compile(r"^(%s)(\([^()\s]+\))?!?: \S.*$" % "|".join(TYPES))
-CODE_DIRS = ("rust/", "conformance/")
+CODE_DIRS = ("crates/", "vendor/", "conformance/")
 BOT_EMAIL_RE = re.compile(r"^(\d+\+)?dependabot\[bot\]@users\.noreply\.github\.com$")
 
 
@@ -116,7 +116,7 @@ def lint(items):
         elif t in ("feat", "fix"):
             any_work = True
             if touches_code(files) and not seen_test:
-                warnings.append("%s: %r touches rust/ or conformance/ with no earlier test: commit in this push (red must come first)" % (short, subject))
+                warnings.append("%s: %r touches crates/, vendor/ or conformance/ with no earlier test: commit in this push (red must come first)" % (short, subject))
     if any_work and not any_refactor:
         warnings.append("this push has feat:/fix: work but no refactor: commit (refactor is never skipped)")
     return errors, warnings
