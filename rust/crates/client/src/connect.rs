@@ -735,8 +735,6 @@ mod tests {
         max_interval: Duration::from_millis(20),
     };
 
-    /// Go's `runStdio` starts another pass whenever one ends, so a stdio remote outlives
-    /// a closed channel (or no tunnel in time).
     /// Go's `runTCP` stops serving a proxy whose `Accept` fails; looping on the error would
     /// busy-spin (EMFILE fails again at once) instead.
     #[tokio::test]
@@ -753,6 +751,8 @@ mod tests {
             .expect("serve loop kept spinning after an accept error");
     }
 
+    /// Go's `runStdio` starts another pass whenever one ends, so a stdio remote outlives
+    /// a closed channel (or no tunnel in time).
     #[tokio::test]
     async fn stdio_passes_repeat_after_each_one_ends() {
         let passes = std::sync::atomic::AtomicUsize::new(0);
