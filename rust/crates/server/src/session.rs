@@ -21,9 +21,9 @@ use crate::env;
 use crate::handshake::{channel_allowed, check_config, versions_differ};
 use crate::http::{Backend, Head, Route, reject, serve_plain};
 use crate::log::{debug, info};
-use crate::reverse::{bind_reverse, can_listen, pipe};
+use crate::reverse::{bind_reverse, can_listen};
 use crate::users::Users;
-use chisel_tunnel::stats::{ConnCount, size_str};
+use chisel_tunnel::stats::{ConnCount, counted_pipe};
 use chisel_tunnel::udp::Limits;
 
 /// Accept connections on `listener` until `shutdown` resolves. Returning drops the
@@ -287,26 +287,6 @@ async fn dial(id: u32, dest: &str, timeout: Duration) -> Result<TcpStream, Chann
     })
 }
 
-/// One tunnelled TCP connection with Go's `tun: conn#N` debug lines (`tunnel_out_ssh.go:93-119`).
-async fn tunnel_conn(
-    id: u32,
-    conns: Arc<ConnCount>,
-    channel: impl AsyncRead + AsyncWrite + Unpin,
-    dst: TcpStream,
-) {
-    let n = conns.new_conn();
-    conns.open();
-    debug!("session#{id}: tun: conn#{n}: Open {conns}");
-    let (sent, received) = pipe(channel, dst).await;
-    debug!(
-        "session#{id}: tun: conn#{n}: sent {} received {}",
-        size_str(sent),
-        size_str(received)
-    );
-    conns.close();
-    debug!("session#{id}: tun: conn#{n}: Close {conns}");
-}
-
 /// `ssh.Prohibited` with Go's reject message (`tunnel_out_ssh.go:38-62`).
 fn prohibited(reason: &str) -> ChannelOpenFailure {
     ChannelOpenFailure::Other {
@@ -544,7 +524,13 @@ impl Handler for ChiselHandler {
             Ok(dst) => {
                 reply.accept().await;
                 let (id, conns) = (self.id, self.conns.clone());
-                self.spawn(tunnel_conn(id, conns, channel.into_stream(), dst));
+                self.spawn(async move {
+                    let (mut channel, mut dst) = (channel.into_stream(), dst);
+                    counted_pipe(&conns, &mut channel, &mut dst, |l| {
+                        debug!("session#{id}: tun: {l}");
+                    })
+                    .await;
+                });
             }
             Err(failure) => reply.reject(failure).await,
         }

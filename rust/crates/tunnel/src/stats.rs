@@ -89,9 +89,61 @@ where
     tokio::io::copy_bidirectional(a, b).await.unwrap_or((0, 0))
 }
 
+/// Pipe one tunnelled connection (`a` is the tunnel side, `b` the target or local side) and
+/// report Go's `tun: conn#N` lines through `log`: `Open [a/b]`, `sent X received Y`, `Close [a/b]`
+/// (`tunnel_out_ssh.go:93-119`).
+pub async fn counted_pipe<A, B>(conns: &ConnCount, a: &mut A, b: &mut B, log: impl Fn(String))
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
+{
+    let n = conns.new_conn();
+    conns.open();
+    log(format!("conn#{n}: Open {conns}"));
+    let (sent, received) = pipe(a, b).await;
+    log(format!(
+        "conn#{n}: sent {} received {}",
+        size_str(sent),
+        size_str(received)
+    ));
+    conns.close();
+    log(format!("conn#{n}: Close {conns}"));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn counted_pipe_logs_open_traffic_and_close() {
+        let conns = ConnCount::new();
+        let (mut tunnel, mut far) = tokio::io::duplex(64);
+        let (mut target, mut near) = tokio::io::duplex(64);
+        far.write_all(b"hello").await.unwrap();
+        far.shutdown().await.unwrap();
+        let echo = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            near.read_to_end(&mut buf).await.unwrap();
+            near.write_all(&buf).await.unwrap();
+            near.shutdown().await.unwrap();
+        });
+        let lines = Mutex::new(Vec::new());
+        counted_pipe(&conns, &mut tunnel, &mut target, |l| {
+            lines.lock().unwrap().push(l)
+        })
+        .await;
+        echo.await.unwrap();
+        assert_eq!(
+            *lines.lock().unwrap(),
+            [
+                "conn#1: Open [1/1]",
+                "conn#1: sent 5B received 5B",
+                "conn#1: Close [0/1]"
+            ]
+        );
+    }
 
     #[test]
     fn size_str_matches_sizestr() {
