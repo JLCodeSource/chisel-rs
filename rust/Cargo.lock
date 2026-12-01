@@ -351,6 +351,7 @@ dependencies = [
  "chisel-tunnel",
  "clap",
  "russh",
+ "rustls-native-certs",
  "serde_json",
  "tokio",
  "tokio-rustls",

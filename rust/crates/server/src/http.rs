@@ -2,11 +2,15 @@
 //! decides between a chisel WebSocket, the `--backend` reverse proxy, and chisel's own routes.
 
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use chisel_core::BUILD_VERSION;
 use chisel_tunnel::PROTOCOL_VERSION;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 use crate::log::info;
 
@@ -141,29 +145,57 @@ pub async fn reject<S: AsyncWrite + Unpin>(
 }
 
 /// `--backend` target: where plain HTTP requests are proxied to.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Backend {
+    /// The URL's host as written: what `Host:` is rewritten to.
     host: String,
+    /// `host:port` to dial (the scheme's default port when none was given).
+    addr: String,
+    /// For `https://` backends: the TLS client and the name to verify.
+    tls: Option<(TlsConnector, ServerName<'static>)>,
 }
 
 impl Backend {
     /// Mirrors `server.go:121-134`: the URL needs a host.
     pub fn parse(url: &str) -> Result<Backend, String> {
-        let host = url
-            .split_once("://")
-            .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""))
-            .unwrap_or("");
+        let (scheme, rest) = url.split_once("://").unwrap_or(("", ""));
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
         if host.is_empty() {
             return Err(format!("server: Missing protocol ({url})"));
         }
-        let default_port = if url.starts_with("https://") { 443 } else { 80 };
-        let host = if host.contains(':') {
-            host.to_owned()
-        } else {
-            format!("{host}:{default_port}")
+        let https = scheme.eq_ignore_ascii_case("https");
+        let has_port = host.rsplit_once(':').is_some_and(|(h, p)| {
+            !h.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && !h.ends_with(':')
+        });
+        let addr = match (has_port, https) {
+            (true, _) => host.to_owned(),
+            (false, true) => format!("{host}:443"),
+            (false, false) => format!("{host}:80"),
         };
-        Ok(Backend { host })
+        let tls = https.then(|| tls_for(&addr)).transpose()?;
+        Ok(Backend {
+            host: host.to_owned(),
+            addr,
+            tls,
+        })
     }
+}
+
+/// A TLS client trusting the system roots (Go's default transport), verifying the backend's
+/// host name.
+fn tls_for(addr: &str) -> Result<(TlsConnector, ServerName<'static>), String> {
+    let mut roots = RootCertStore::empty();
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    let config = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = addr
+        .rsplit_once(':')
+        .map_or(addr, |(h, _)| h)
+        .trim_matches(['[', ']']);
+    let name = ServerName::try_from(name.to_owned())
+        .map_err(|e| format!("server: invalid backend host ({addr}): {e}"))?;
+    Ok((TlsConnector::from(Arc::new(config)), name))
 }
 
 /// Answers a non-chisel request: the backend if configured, else `/health`, `/version`, 404.
@@ -207,7 +239,7 @@ async fn proxy<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut upstream = TcpStream::connect(&backend.host)
+    let tcp = TcpStream::connect(&backend.addr)
         .await
         .map_err(|e| e.to_string())?;
     let upgrading = head.header("Upgrade").is_some();
@@ -229,11 +261,29 @@ where
         req.push_str("Connection: close\r\n");
     }
     req.push_str("\r\n");
+    match &backend.tls {
+        Some((connector, name)) => {
+            let upstream = connector
+                .connect(name.clone(), tcp)
+                .await
+                .map_err(|e| e.to_string())?;
+            pipe(&mut stream, upstream, &req).await
+        }
+        None => pipe(&mut stream, tcp, &req).await,
+    }
+}
+
+/// Sends `req` upstream, then copies both ways until either side closes.
+async fn pipe<C, U>(client: &mut C, mut upstream: U, req: &str) -> Result<(), String>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
     upstream
         .write_all(req.as_bytes())
         .await
         .map_err(|e| e.to_string())?;
-    tokio::io::copy_bidirectional(&mut stream, &mut upstream)
+    tokio::io::copy_bidirectional(client, &mut upstream)
         .await
         .map(|_| ())
         .map_err(|e| e.to_string())
