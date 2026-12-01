@@ -3,7 +3,7 @@
 // conformance/results/<combo>.json.
 //
 // Exit status is non-zero only if go-go (the reference) fails or the matrix
-// itself cannot run; failures in Rust combos are expected until the port lands.
+// itself cannot run (set CHISEL_GO_BIN / CHISEL_RUST_BIN to skip the build); failures in Rust combos are expected until the port lands.
 package main
 
 import (
@@ -36,9 +36,12 @@ func run() error {
 	}
 	defer os.RemoveAll(tmp)
 
-	goBin, rustBin, err := build(root, tmp)
-	if err != nil {
-		return err
+	bins, ok := matrix.PrebuiltBins(os.Getenv)
+	if !ok {
+		var err error
+		if bins, err = build(root, tmp); err != nil {
+			return err
+		}
 	}
 	combos, err := matrix.SelectCombos(os.Getenv("COMBO"))
 	if err != nil {
@@ -46,7 +49,7 @@ func run() error {
 	}
 	results, err := matrix.Run(matrix.Config{
 		Combos: combos,
-		Bins:   matrix.Bins{Go: goBin, Rust: rustBin},
+		Bins:   bins,
 		OutDir: filepath.Join(confDir, "results"),
 		Runner: goTestRunner(confDir, os.Getenv("RUN")),
 	})
@@ -59,18 +62,18 @@ func run() error {
 // build compiles Go chisel into tmp and (incrementally) the Rust release
 // binary. A failed or absent Rust build yields an empty path, which makes every
 // Rust combo fail rather than crash the matrix.
-func build(root, tmp string) (goBin, rustBin string, err error) {
-	goBin = filepath.Join(tmp, "chisel-go")
+func build(root, tmp string) (matrix.Bins, error) {
+	goBin := filepath.Join(tmp, "chisel-go")
 	if err := runIn(root, "go", "build", "-o", goBin, "."); err != nil {
-		return "", "", fmt.Errorf("building Go chisel: %w", err)
+		return matrix.Bins{}, fmt.Errorf("building Go chisel: %w", err)
 	}
 	if _, err := os.Stat(filepath.Join(root, "rust", "Cargo.toml")); err != nil {
 		fmt.Fprintln(os.Stderr, "matrix: rust/ not present, Rust combos will fail")
 	} else if err := runIn(filepath.Join(root, "rust"), "cargo", "build", "--release"); err != nil {
 		fmt.Fprintln(os.Stderr, "matrix: cargo build failed, treating Rust binary as missing:", err)
 	}
-	rustBin, _ = matrix.RustBinary(root)
-	return goBin, rustBin, nil
+	rustBin, _ := matrix.RustBinary(root)
+	return matrix.Bins{Go: goBin, Rust: rustBin}, nil
 }
 
 // goTestRunner runs the conformance suite (optionally filtered by run) once per call.

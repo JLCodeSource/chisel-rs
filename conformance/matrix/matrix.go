@@ -169,3 +169,14 @@ func RustBinary(root string) (string, bool) {
 	}
 	return "", false
 }
+
+// PrebuiltBins reads binaries built by an earlier CI job from CHISEL_GO_BIN
+// and CHISEL_RUST_BIN (via getenv). ok is false unless CHISEL_GO_BIN is set,
+// meaning the caller should build both itself.
+func PrebuiltBins(getenv func(string) string) (Bins, bool) {
+	goBin := getenv("CHISEL_GO_BIN")
+	if goBin == "" {
+		return Bins{}, false
+	}
+	return Bins{Go: goBin, Rust: getenv("CHISEL_RUST_BIN")}, true
+}
