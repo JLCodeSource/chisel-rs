@@ -133,6 +133,7 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
                     headers: &headers,
                     server_name,
                     proxy: proxy.as_ref(),
+                    ws_timeout: None,
                 },
                 retry,
                 chisel_core::signal::interrupt(),

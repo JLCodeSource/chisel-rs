@@ -134,6 +134,9 @@ pub struct Options<'a> {
     pub server_name: Option<&'a str>,
     /// `--proxy`: where to tunnel the connection to the server through.
     pub proxy: Option<&'a Proxy>,
+    /// `$CHISEL_WS_TIMEOUT`: bounds dial + TLS + WebSocket upgrade (Go `HandshakeTimeout`).
+    /// `None` leaves the handshake unbounded.
+    pub ws_timeout: Option<Duration>,
 }
 
 /// A session that ran for at least this long resets the backoff (Go: `connected`).
@@ -457,6 +460,27 @@ mod tests {
         .await
         .expect("client ignored the shutdown");
         assert_eq!(result, Ok(()));
+    }
+
+    /// Go's `Dialer.HandshakeTimeout`: a server that accepts but never answers the upgrade fails
+    /// the attempt once the timeout passes (B-157).
+    #[tokio::test]
+    async fn stalled_upgrade_fails_after_ws_timeout() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server =
+            crate::server_url::parse_server_url(&silent.local_addr().unwrap().to_string()).unwrap();
+        let opts = Options {
+            ws_timeout: Some(Duration::from_millis(200)),
+            ..Options::default()
+        };
+        let serves = Serves::of(&[]);
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            connect_session(&server, opts, serves),
+        )
+        .await
+        .expect("upgrade ignored the WebSocket timeout");
+        assert!(result.is_err());
     }
 
     #[test]
