@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -228,5 +229,69 @@ func TestUDPRoundTripRetryTimesOut(t *testing.T) {
 	}
 	if d := time.Since(start); d < 300*time.Millisecond || d > 3*time.Second {
 		t.Fatalf("gave up after %v", d)
+	}
+}
+
+// A relay that only answers once the flood has ended is a blocked
+// association: replies that arrive after the flood must not count.
+// conformance:tags mvp
+func TestQuietRoundTripsRejectsReplyAfterFlood(t *testing.T) {
+	var flooding atomic.Bool
+	flooding.Store(true)
+	relay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+	go func() {
+		buf := make([]byte, 64)
+		for {
+			n, from, err := relay.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			for flooding.Load() { // blocked until the flood ends
+				time.Sleep(5 * time.Millisecond)
+			}
+			relay.WriteToUDP(buf[:n], from)
+		}
+	}()
+	time.AfterFunc(500*time.Millisecond, func() { flooding.Store(false) })
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	err = harness.QuietRoundTrips(c, relay.LocalAddr().(*net.UDPAddr), []byte("ping"), 3, 3*time.Second, 100*time.Millisecond, flooding.Load)
+	if err == nil {
+		t.Fatal("replies that only arrived after the flood ended were accepted")
+	}
+}
+
+// Replies that arrive while the flood runs pass.
+// conformance:tags mvp
+func TestQuietRoundTripsAcceptsReplyDuringFlood(t *testing.T) {
+	relay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+	go func() {
+		buf := make([]byte, 64)
+		for {
+			n, from, err := relay.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			relay.WriteToUDP(buf[:n], from)
+		}
+	}()
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := harness.QuietRoundTrips(c, relay.LocalAddr().(*net.UDPAddr), []byte("ping"), 3, 3*time.Second, 100*time.Millisecond, func() bool { return true }); err != nil {
+		t.Fatal(err)
 	}
 }
