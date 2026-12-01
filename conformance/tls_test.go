@@ -28,9 +28,15 @@ func tlsServer(t *testing.T, c *harness.TLSCerts, extra ...string) *harness.Serv
 // reaches the append server and comes back with the "!" suffix.
 func assertTLSTunnel(t *testing.T, srv *harness.Server) {
 	t.Helper()
+	assertTLSTunnelEnv(t, srv, nil)
+}
+
+// assertTLSTunnelEnv is assertTLSTunnel with extra client environment.
+func assertTLSTunnelEnv(t *testing.T, srv *harness.Server, env []string) {
+	t.Helper()
 	file := harness.StartAppendServer(t)
 	local := harness.FreePort(t)
-	harness.StartClient(t, srv, fmt.Sprintf("%d:127.0.0.1:%s", local, file.Port))
+	harness.StartClientEnv(t, srv, env, fmt.Sprintf("%d:127.0.0.1:%s", local, file.Port))
 	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", local), portWait)
 	if got := harness.Post(t, fmt.Sprintf("http://localhost:%d", local), "foo"); got != "foo!" {
 		t.Fatalf("expected exclamation mark added, got %q", got)

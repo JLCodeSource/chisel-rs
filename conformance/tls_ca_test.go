@@ -107,13 +107,7 @@ func TestTLSClientCAReplacesSystemRoots(t *testing.T) {
 func TestTLSClientTrustsSystemRootsViaSSLCertFile(t *testing.T) {
 	c := harness.NewTLSCerts(t)
 	srv := harness.StartServer(t, "--tls-key", c.LeafKey, "--tls-cert", c.LeafCert).At("https://localhost")
-	file := harness.StartAppendServer(t)
-	local := harness.FreePort(t)
-	harness.StartClientEnv(t, srv, []string{"SSL_CERT_FILE=" + c.RootCA}, fmt.Sprintf("%d:127.0.0.1:%s", local, file.Port))
-	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", local), portWait)
-	if got := harness.Post(t, fmt.Sprintf("http://localhost:%d", local), "foo"); got != "foo!" {
-		t.Fatalf("expected exclamation mark added, got %q", got)
-	}
+	assertTLSTunnelEnv(t, srv, []string{"SSL_CERT_FILE=" + c.RootCA})
 }
 
 // Same server, but SSL_CERT_FILE names a different CA (so the system pool
