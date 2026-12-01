@@ -89,14 +89,93 @@ pub fn os_user_home() -> Option<String> {
     home_from_passwd(&std::fs::read_to_string("/etc/passwd").ok()?, uid)
 }
 
-/// The account key as autocert stores it: a SEC1 `EC PRIVATE KEY` PEM.
+/// The account key as autocert stores it: a SEC1 `EC PRIVATE KEY` PEM
+/// (`x509.MarshalECPrivateKey`), laid out byte for byte like Go's.
 fn account_key_to_pem(key: &KeyPair) -> Result<String, String> {
-    Ok(key.serialize_pem())
+    let scalar = p256_scalar(&key.serialize_der()).ok_or("acme: unsupported account key")?;
+    let sec1 = sec1_p256(&scalar, &key.public_key_raw());
+    let body = pem_base64(&sec1);
+    Ok(format!(
+        "-----BEGIN EC PRIVATE KEY-----\n{body}-----END EC PRIVATE KEY-----\n"
+    ))
 }
 
 /// Reads an account key written by autocert (SEC1) or by an earlier Rust build (PKCS#8).
 fn account_key_from_pem(pem: &str) -> Option<KeyPair> {
-    KeyPair::from_pem(pem).ok()
+    let pkcs8 = match PrivateKeyDer::from_pem_slice(pem.as_bytes()).ok()? {
+        PrivateKeyDer::Sec1(sec1) => pkcs8_p256(sec1.secret_sec1_der()),
+        PrivateKeyDer::Pkcs8(pkcs8) => pkcs8.secret_pkcs8_der().to_vec(),
+        _ => return None,
+    };
+    KeyPair::try_from(pkcs8.as_slice()).ok()
+}
+
+/// DER type-length-value, with a definite length.
+fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    match content.len() {
+        n if n < 0x80 => out.push(n as u8),
+        n if n < 0x100 => out.extend([0x81, n as u8]),
+        n => out.extend([0x82, (n >> 8) as u8, n as u8]),
+    }
+    out.extend(content);
+    out
+}
+
+const OID_EC_PUBLIC_KEY: &[u8] = &[0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+const OID_PRIME256V1: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+
+/// The private scalar inside a P-256 PKCS#8 (or bare SEC1) key.
+fn p256_scalar(der: &[u8]) -> Option<Vec<u8>> {
+    use x509_parser::der_parser::der::parse_der;
+    let (_, outer) = parse_der(der).ok()?;
+    let mut items = outer.as_sequence().ok()?.iter();
+    let first = items.next()?;
+    // PKCS#8: version 0, algorithm, the SEC1 key in an OCTET STRING; SEC1: version 1, scalar.
+    let sec1 = if first.as_u32().ok()? == 0 {
+        let inner = items.nth(1)?.as_slice().ok()?;
+        parse_der(inner).ok()?.1
+    } else {
+        outer.clone()
+    };
+    let scalar = sec1.as_sequence().ok()?.get(1)?.as_slice().ok()?;
+    (scalar.len() == 32).then(|| scalar.to_vec())
+}
+
+/// `ECPrivateKey` (RFC 5915) for P-256 with the curve and public key included, as Go writes it.
+fn sec1_p256(scalar: &[u8], public: &[u8]) -> Vec<u8> {
+    let mut body = vec![0x02, 0x01, 0x01];
+    body.extend(tlv(0x04, scalar));
+    body.extend(tlv(0xa0, OID_PRIME256V1));
+    body.extend(tlv(0xa1, &tlv(0x03, &[&[0u8], public].concat())));
+    tlv(0x30, &body)
+}
+
+/// A P-256 PKCS#8 `PrivateKeyInfo` wrapping a SEC1 key.
+fn pkcs8_p256(sec1: &[u8]) -> Vec<u8> {
+    let alg = tlv(0x30, &[OID_EC_PUBLIC_KEY, OID_PRIME256V1].concat());
+    tlv(0x30, &[&[0x02, 0x01, 0x00][..], &alg, &tlv(0x04, sec1)].concat())
+}
+
+/// Base64 in 64-column lines, each ended by a newline (what `encoding/pem` writes).
+fn pem_base64(der: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::new();
+    for chunk in der.chunks(3) {
+        let n = chunk.iter().fold(0u32, |n, b| n << 8 | *b as u32) << (8 * (3 - chunk.len()));
+        for i in 0..4 {
+            text.push(if i <= chunk.len() {
+                ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    text.as_bytes()
+        .chunks(64)
+        .flat_map(|l| l.iter().map(|b| *b as char).chain(['\n']))
+        .collect()
 }
 
 /// `server/server_listen.go:27-30`: domains and a key/cert pair are exclusive.
