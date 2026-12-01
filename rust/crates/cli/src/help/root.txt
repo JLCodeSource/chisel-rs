@@ -1,0 +1,17 @@
+
+  Usage: chisel [options] <command>
+
+  Options:
+  --version, -v  display version
+  --help, -h     display help
+
+  Commands:
+  · client  runs chisel in client mode
+  · server  runs chisel in server mode
+
+  Version:
+    {version}
+
+  Read more:
+    https://github.com/jpillora/chisel
+
