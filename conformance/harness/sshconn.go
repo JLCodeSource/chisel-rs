@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,11 +15,32 @@ import (
 
 // SSHConn is a hand-rolled chisel peer: a websocket carrying an SSH session,
 // used to misbehave in ways the real client never does.
-type SSHConn struct{ ssh.Conn }
+type SSHConn struct {
+	ssh.Conn
+	pings atomic.Int32
+}
+
+// Pings is the number of SSH "ping" requests received from the server (only
+// counted by peers made with DialSSHPeer).
+func (c *SSHConn) Pings() int { return int(c.pings.Load()) }
 
 // DialSSH opens a chisel websocket to 127.0.0.1:port and completes the SSH
 // handshake with the given credentials. It does not send the config request.
 func DialSSH(t testing.TB, port int, user, pass string) *SSHConn {
+	t.Helper()
+	return dialSSH(t, port, user, pass, nil)
+}
+
+// DialSSHPeer is DialSSH for a peer that counts the server's "ping" requests
+// (see Pings). With answerPings it replies "pong" as the chisel client does;
+// otherwise it never replies, like a dead peer.
+func DialSSHPeer(t testing.TB, port int, user, pass string, answerPings bool) *SSHConn {
+	t.Helper()
+	answer := answerPings
+	return dialSSH(t, port, user, pass, &answer)
+}
+
+func dialSSH(t testing.TB, port int, user, pass string, answerPings *bool) *SSHConn {
 	t.Helper()
 	ws, _, err := (&websocket.Dialer{
 		HandshakeTimeout: 5 * time.Second,
@@ -35,13 +57,29 @@ func DialSSH(t testing.TB, port int, user, pass string) *SSHConn {
 	if err != nil {
 		t.Fatalf("ssh handshake: %v", err)
 	}
-	go ssh.DiscardRequests(reqs)
+	c := &SSHConn{Conn: sc}
+	if answerPings == nil {
+		go ssh.DiscardRequests(reqs)
+	} else {
+		go func() {
+			for r := range reqs {
+				if r.Type != "ping" {
+					r.Reply(false, nil)
+					continue
+				}
+				c.pings.Add(1)
+				if *answerPings {
+					r.Reply(true, []byte("pong"))
+				}
+			}
+		}()
+	}
 	go func() {
-		for c := range chans {
-			c.Reject(ssh.Prohibited, "")
+		for ch := range chans {
+			ch.Reject(ssh.Prohibited, "")
 		}
 	}()
-	return &SSHConn{sc}
+	return c
 }
 
 // SendConfig sends the chisel "config" request for the given remote strings

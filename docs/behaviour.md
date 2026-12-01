@@ -54,7 +54,7 @@ Legend for the harness: `srv.Via(args…)` starts a client with extra flags; `St
 | B-025 | `--backend` (alias `--proxy`): reverse-proxy ordinary HTTP requests to another server. Value must parse as a URL with a host or startup fails: `server: Missing protocol (<url>)`. Logs `server: Reverse proxy enabled` at start. Request `Host`/scheme are rewritten to the backend, path kept. | `server/server.go:30,121-138,167-169`, `main.go:162,225` | `TestBackendProxiesPlainHTTP`, `TestBackendShadowsHealthAndVersion`, `TestBackendDoesNotBreakTunnels`, `TestBackendLogsReverseProxyEnabled`, `TestBackendWithoutHostIsFatal` | ❌ flags parsed (`server/src/lib.rs:34,58`), never used |
 | B-026 | `--socks5` enables the server's internal SOCKS5 exit; without it a `socks` remote's channel is refused. | `server/server.go:31`, `server/server_handler.go:162` | `TestSocksDisabledWithoutFlag`, `TestSocksEndToEnd`, `TestSocksForwardNoAuth` | ✅ per expectations |
 | B-027 | `--reverse` allows `R:` remotes. Logs `server: Reverse tunnelling enabled` at startup. Without it a reverse request is rejected with `Reverse port forwarding not enabled on server`. | `server/server.go:32,139-142`, `server/server_handler.go:136-140` | `TestReverse`, `TestMultipleRemotesMixedDirections`, `TestReverseListenerReleasedOnDisconnect`, `TestSocksReverse`, `TestReverseRejectedWithoutFlag`, `TestServerReverseLogsEnabled` | ✅ enabled path per expectations; ❌ startup log line absent (`server/src/lib.rs:118-127`) |
-| B-028 | `--keepalive` (default `25s`, `0s` disables, needs a unit). Sets the ping interval for server sessions. | `main.go:169`, `server/server.go:33`, `server/server_handler.go:164`, `share/tunnel/tunnel.go:187-234` | `TestServerKeepaliveNeedsUnit` (flag units only; ping cadence is UNCOVERED: no black-box signal) | ⚠️ flag parsed, value never used; server answers pings with `pong` (`server/src/session.rs:210`) but the Rust client sends none |
+| B-028 | `--keepalive` (default `25s`, `0s` disables, needs a unit). Sets the ping interval for server sessions. | `main.go:169`, `server/server.go:33`, `server/server_handler.go:164`, `share/tunnel/tunnel.go:187-234` | `TestServerKeepaliveNeedsUnit` (flag units), `TestServerSendsKeepalivePings`, `TestServerKeepaliveZeroSendsNoPings` (raw SSH peer counts pings; default 25s UNCOVERED, crs-44f) | ⚠️ flag parsed, value never used; server answers pings with `pong` (`server/src/session.rs:210`) but the Rust client sends none |
 | B-029 | `--pid` writes the process id (decimal, no newline) to `chisel.pid` in the working directory, mode 0644, before serving. Same flag on the client. | `main.go:135-138,163,212-216,318,356-360` | `TestServerPidFile`, `TestClientPidFile` | ❌ flag parsed (`server/src/lib.rs:61`, `client/src/lib.rs:73`), file never written |
 | B-030 | `--verbose`/`-v` sets debug logging (`Debug=true`); also wraps the HTTP handler in a request logger. Without it only info lines print. | `main.go:164,211`, `server/server.go:175-179` | `TestServerVerboseLogsDebugLines`, `TestServerQuietOmitsDebugLines` | ✅ per expectations (request logger ❌) |
 | B-031 | Environment fallbacks are applied **after** `--keygen`: `HOST`, `PORT`, `CHISEL_KEY_FILE` (when `--keyfile` empty), `CHISEL_KEY` (when `--key` empty), `AUTH`. Flags always beat env. | `main.go:186-206` | `TestChiselKeyEnvironmentVariable`, `TestChiselKeyEnvironmentVariableConsistency`, `TestChiselKeyFlagOverridesEnvironment`, `TestAuthFromEnvironment`, `TestServerHostFromEnvironment`, `TestServerPortFromEnvironment`, `TestServerKeyFileFromEnvironment`, `TestKeygenIgnoresChiselKeyEnvironment` | ✅ `AUTH`, `CHISEL_KEY`; `HOST`/`PORT`/`CHISEL_KEY_FILE` ✅ in code (`server/src/lib.rs:12,15`, `core/src/keys.rs:288`) |
@@ -67,9 +67,9 @@ Legend for the harness: `srv.Via(args…)` starts a client with extra flags; `St
 | B-041 | `<server>` without an `http` prefix gets `http://`; `http`→`ws`, `https`→`wss`; missing port becomes `:80` (ws) or `:443` (wss). Logs `client: Connecting to <ws-url>` (`" via <proxy>"` appended with `--proxy`). | `client/client.go:76-92`, `client/client.go:260-264` | `TestClientConnectingLogNormalisesServerURL`, `TestClientConnectingLogViaProxy`; every client test; `TestTLS*` for wss | ✅ `client/src/server_url.rs`; ⚠️ `via` suffix absent (no proxy) |
 | B-042 | `--auth user:pass`, default `$AUTH`. A non-empty value without `:` fails: `invalid auth string, expected <user>:<pass>`. Empty auth sends user `""`. | `client/client.go:35,184-187`, `main.go:337-339` | `TestAuth`, `TestAuthFromEnvironment`, `TestAuthWrongPasswordRejected`, `TestAuthMissingCredentialsRejected`, `TestAuthUnknownUserRejected`, `TestClientInvalidAuthStringIsFatal` | ✅ `client/src/lib.rs:30` (invalid string check unverified) |
 | B-043 | `--fingerprint`: see §4. | `client/client.go:34,216-252` | §4 | ✅ |
-| B-044 | `--keepalive` default `25s`; client sends SSH pings at that interval, `0s` disables. | `main.go:323`, `share/tunnel/tunnel.go:187-234` | `TestClientKeepaliveNeedsUnit` (flag units only; ping cadence is UNCOVERED: no black-box signal) | ❌ parsed, no pinger |
+| B-044 | `--keepalive` default `25s`; client sends SSH pings at that interval, `0s` disables. | `main.go:323`, `share/tunnel/tunnel.go:187-234` | `TestClientKeepaliveNeedsUnit` (flag units), `TestKeepAliveReconnectsAfterDeadLink` (client pings detect a frozen link and reconnect; default 25s and `0s` on the client UNCOVERED, crs-44f) | ❌ parsed, no pinger |
 | B-045 | `--max-retry-count` (default `-1` = unlimited). `0` means no retry. After `N` failed attempts the client logs `client: Give up`, then `log.Fatal`s `connection attempts exhausted`, exit 1. | `main.go:324`, `client/client_connect.go:57-63` | `TestClientGivesUpAfterMaxRetryCount`, `TestClientExitsWhenServerDropsAndRetriesExhausted` | ✅ per expectations |
-| B-046 | `--min-retry-interval` (default/≤0 → 1s), `--max-retry-interval` (default/≤0 → 5m); if max<min, logs `max-retry-interval (X) raised to min-retry-interval (Y)` and clamps. | `client/client.go:106-118` | `TestClientReconnectsAfterServerRestart` (custom intervals), `TestClientRetryIntervalClampLogged`. Default values UNCOVERED (would need 1 s / 5 min waits) | ✅ `client/src/retry.rs` (unit-tested; clamp log line ⚠️ unverified) |
+| B-046 | `--min-retry-interval` (default/≤0 → 1s), `--max-retry-interval` (default/≤0 → 5m); if max<min, logs `max-retry-interval (X) raised to min-retry-interval (Y)` and clamps. | `client/client.go:106-118` | `TestClientReconnectsAfterServerRestart` (custom intervals), `TestClientRetryIntervalClampLogged`, `TestClientBackoffGrowsAndIsCapped`, `TestClientBackoffMaxBelowMinIsClamped`. Default values UNCOVERED (would need 1 s / 5 min waits) | ✅ `client/src/retry.rs` (unit-tested; clamp log line ⚠️ unverified) |
 | B-047 | `--proxy` takes `http://[user:pass@]host:port` (CONNECT) or `socks://`, `socks5://`, `socks5h://` (all resolve DNS at the proxy). Other `socks*` schemes error: `unsupported socks proxy type: …`. Invalid URL: `Invalid proxy URL (…)`. | `client/client.go:41,176-182,280-310` | `TestViaHTTPConnectProxy`, `TestViaSocks5Proxy`, `TestViaHTTPConnectProxyWithCredentials`, `TestViaHTTPConnectProxyWrongCredentialsFails`, `TestViaSocks5ProxyWithCredentials`, `TestViaSocks5ProxyWrongCredentialsFails`, `TestViaSocksSchemeAliases`, `TestClientInvalidProxyURLIsFatal`, `TestClientUnsupportedSocksProxySchemeFails` | ❌ flag parsed, ignored (not in `rust-*` expectations for the Rust client) |
 | B-048 | `--header "Name: Value"` (repeatable): split at first `:`, value trimmed, set on the upgrade request. Missing `:` fails: `Invalid header (<arg>). Should be in the format "HeaderName: HeaderContent"`. | `main.go:225-234,331-335` | `TestClientHeadersAreSent`, `TestClientInvalidHeaderIsFatal` | ❌ parsed, not sent |
 | B-049 | `--hostname H` sets the `Host` header **and** TLS server name; `--sni S` overrides only the TLS server name (wins over `--hostname`). | `main.go:340-348` | `TestClientHostnameSetsHostHeader`, `TestClientHostnameAndSNIOverrides` | ❌ parsed, unused |
@@ -174,10 +174,10 @@ coverage through the real binaries.
 | B-132 | Server shutdown closes connected clients' tunnels (the client sees `Disconnected`). Grace for in-flight HTTP is `$CHISEL_SHUTDOWN_GRACE` (5 s). | `share/cnet/http_server.go:57-72` | `TestServerSIGTERMClosesClientTunnels`. Grace env UNCOVERED | ✅ |
 | B-133 | `SIGUSR2` logs `received SIGUSR2, go-routines: N, go-memory-usage: X` (posix). | `share/cos/common.go:171-186` | UNCOVERED | ❌ |
 | B-134 | `SIGHUP` on the client cuts the reconnect backoff short. | `share/cos/common.go:188-203`, `client/client_connect.go:68` | UNCOVERED | ❌ |
-| B-135 | Reconnect loop with exponential backoff (`Min`, `Max` from B-046); backoff resets after a connection that lasted >5 s. Logs `Connection error: <e> (Attempt: n/max|unlimited)`, `Retrying in <d>...`, `Disconnected`, `Give up`. | `client/client_connect.go:20-75,141-143` | `TestClientReconnectsAfterServerRestart` (`Retrying in`, second `Connected`), `TestClientGivesUpAfterMaxRetryCount` (`Give up`), `TestClientExitsWhenServerDropsAndRetriesExhausted` (`Disconnected`). `Retrying in` is asserted to appear exactly `--max-retry-count` times. Backoff reset and the attempt-count text: UNCOVERED | ✅ per expectations; counts unverified |
+| B-135 | Reconnect loop with exponential backoff (`Min`, `Max` from B-046); backoff resets after a connection that lasted >5 s. Logs `Connection error: <e> (Attempt: n/max|unlimited)`, `Retrying in <d>...`, `Disconnected`, `Give up`. | `client/client_connect.go:20-75,141-143` | `TestClientReconnectsAfterServerRestart` (`Retrying in`, second `Connected`), `TestClientGivesUpAfterMaxRetryCount` (`Give up`), `TestClientExitsWhenServerDropsAndRetriesExhausted` (`Disconnected`). `Retrying in` is asserted to appear exactly `--max-retry-count` times. `TestClientBackoffGrowsAndIsCapped` (delays double up to max), `TestClientBackoffResetsAfterStableSession` (reset after >5 s), `TestClientLogsAttemptCounts` (`(Attempt: n/max)`) | ✅ per expectations; counts unverified |
 | B-136 | Client logs `Connected (Latency <d>)` after the server accepts the config. A config rejection returns the server's message as the connection error. | `client/client_connect.go:126-138` | `TestSmokeLocalTCPForward`, `TestAuth` (`Connected`) | ✅ |
 | B-137 | Client `Ready`/connection wait: tunnel waits `$CHISEL_SSH_WAIT` (35 s) for an SSH connection before failing a local connection. | `share/tunnel/tunnel.go:121-130` | UNCOVERED | ❌ |
-| B-138 | Pings every `--keepalive`, timeout `$CHISEL_PING_TIMEOUT` (default = keepalive); `ping timeout` closes the connection. | `share/tunnel/tunnel.go:187-234` | UNCOVERED | ❌ |
+| B-138 | Pings every `--keepalive`, timeout `$CHISEL_PING_TIMEOUT` (default = keepalive); `ping timeout` closes the connection. | `share/tunnel/tunnel.go:187-234` | `TestServerClosesSessionOnPingTimeout` (server side, `CHISEL_PING_TIMEOUT`); `TestKeepAliveReconnectsAfterDeadLink` (client side) | ❌ Rust sends no pings (`TestServerSendsKeepalivePings`, `TestServerClosesSessionOnPingTimeout` not expected on go-rust/rust-rust; crs-05d.5) |
 
 ## 11. Logging
 
@@ -210,7 +210,7 @@ component prefix (`share/cio/logger.go:90-118`). Info is on by default for both 
 | B-158 | `CHISEL_SSH_TIMEOUT` | client SSH handshake | 30 s | `client/client.go:193` | n/a (Go sets `ssh.ClientConfig.Timeout` but connects with `ssh.NewClientConn`, which ignores it; a stalled SSH handshake hangs against Go too, so no test can pass go-go) | ❌ |
 | B-159 | `CHISEL_CONFIG_TIMEOUT` | server waits for `config` | 10 s | `server/server_handler.go:89` | `TestConfigTimeoutClosesConnectionWithoutConfig` | ❌ |
 | B-160 | `CHISEL_SSH_WAIT` | tunnel waits for SSH | 35 s | `share/tunnel/tunnel.go:127` | UNCOVERED | ❌ |
-| B-161 | `CHISEL_PING_TIMEOUT` | keepalive ping | = `--keepalive` | `share/tunnel/tunnel.go:191` | UNCOVERED | ❌ |
+| B-161 | `CHISEL_PING_TIMEOUT` | keepalive ping | = `--keepalive` | `share/tunnel/tunnel.go:191` | `TestServerClosesSessionOnPingTimeout` | ❌ |
 | B-162 | `CHISEL_DIAL_TIMEOUT` | SOCKS dial / UDP resolve | 30 s | `share/tunnel/socks_proxy.go:179,281`, `share/tunnel/socks_udp.go:79` | UNCOVERED | ❌ |
 | B-163 | `CHISEL_UDP_MAX_SIZE`, `CHISEL_UDP_MAX_CONNS`, `CHISEL_UDP_DEADLINE` | UDP forwarding and `udpsocks` | 9012 / 100 / 15 s | `share/tunnel/socks.go:173-184`, `share/tunnel/tunnel_in_proxy_udp.go:49-52` | `TestUDPConnCapRecovery`, `TestSocksUDPAssociationLimit`, `TestSocksUDPDestinationLimit`, `TestSocksUDPPacketSizeLimit`, `TestSocksUDPSourcePortSurvivesIdle` | ❌ |
 | B-164 | `CHISEL_SHUTDOWN_GRACE` | server drain | 5 s | `share/cnet/http_server.go:66` | `TestShutdownGraceBoundsInFlightRequests` | ❌ |
@@ -259,12 +259,10 @@ Counts exclude rows marked `n/a` (not observable). **Covered** means at least on
 
 **Server flags and environment**
 
-* B-028 (partial): `--keepalive` (default `25s`, `0s` disables, needs a unit). Sets the ping interval …
 
 **Client flags and environment**
 
-* B-044 (partial): `--keepalive` default `25s`; client sends SSH pings at that interval, `0s` disables.
-* B-046 (partial): `--min-retry-interval` (default/≤0 → 1s), `--max-retry-interval` (default/≤0 → 5m) …
+* B-046 (partial): default `--min-retry-interval` (1s) and `--max-retry-interval` (5m) values need real waits (crs-44f).
 
 **Keys and fingerprints**
 
@@ -304,9 +302,7 @@ Counts exclude rows marked `n/a` (not observable). **Covered** means at least on
 * B-132 (partial): Server shutdown closes connected clients' tunnels (the client sees `Disconnected`). …
 * B-133: `SIGUSR2` logs `received SIGUSR2, go-routines: N, go-memory-usage: X` (posix).
 * B-134: `SIGHUP` on the client cuts the reconnect backoff short.
-* B-135 (partial): Reconnect loop with exponential backoff (`Min`, `Max` from B-046); backoff resets …
 * B-137: Client `Ready`/connection wait: tunnel waits `$CHISEL_SSH_WAIT` (35 s) for an SSH …
-* B-138: Pings every `--keepalive`, timeout `$CHISEL_PING_TIMEOUT` (default = keepalive) …
 
 **Logging**
 
@@ -317,7 +313,6 @@ Counts exclude rows marked `n/a` (not observable). **Covered** means at least on
 **Environment variables (complete list)**
 
 * B-160: `CHISEL_SSH_WAIT`
-* B-161: `CHISEL_PING_TIMEOUT`
 * B-162: `CHISEL_DIAL_TIMEOUT`
 
 <!-- SUMMARY:END -->
