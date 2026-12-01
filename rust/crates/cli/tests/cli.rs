@@ -466,12 +466,14 @@ fn client_pid_writes_chisel_pid_in_cwd_like_go() {
     let dir = std::env::temp_dir().join(format!("chisel-client-pid-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     // Group-writable umask: Go still creates 0644 (mode &~umask); `exec` keeps the pid.
+    let remote = format!("{}:127.0.0.1:9", 30000 + std::process::id() % 20000);
     let mut child = Command::new("sh")
         .args([
             "-c",
-            "umask 002; exec \"$0\" client --pid 127.0.0.1:1 9 --max-retry-count 0",
+            "umask 002; exec \"$0\" client --pid 127.0.0.1:1 \"$1\" --max-retry-count 0",
         ])
         .arg(env!("CARGO_BIN_EXE_chisel"))
+        .arg(&remote)
         .current_dir(&dir)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
