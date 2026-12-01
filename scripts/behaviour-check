@@ -122,13 +122,14 @@ def build_summary(rows, areas):
                       lambda r: f"* {r.id}{' (partial)' if r.partial else ''}: {short(r.behaviour)}")
     lines += ["", "### Covered but not in all four combos, by area", ""]
 
-    def gap(r):
-        return f"* {r.id}: " + "; ".join(
-            f"{t} (missing from {', '.join(c)})" for t, c in r.missing.items()
-        )
-
-    lines += _by_area(rows, areas, lambda r: r.covered and r.missing, gap)
+    lines += _by_area(rows, areas, lambda r: r.covered and r.missing, _gap_line)
     return "\n".join(lines).rstrip() + "\n"
+
+
+def _gap_line(r):
+    return f"* {r.id}: " + "; ".join(
+        f"{t} (missing from {', '.join(c)})" for t, c in r.missing.items()
+    )
 
 
 def _by_area(rows, areas, pred, fmt):
@@ -146,6 +147,34 @@ def replace_summary(text, body):
     return f"{head}{START}\n{body}{END}{tail}"
 
 
+def annotate_missing(rows, tests, expect):
+    """Record on each row which combos lack each of its (existing) tests."""
+    for r in rows:
+        for t in r.tests:
+            lacking = [c for c in COMBOS if t not in expect[c]]
+            if lacking and t in tests:
+                r.missing[t] = lacking
+
+
+def print_report(rows, tests):
+    for r in rows:
+        if not r.tests:
+            continue
+        print(f"{r.id} {short(r.behaviour, 60)}")
+        for t in r.tests:
+            if t not in tests:
+                state = "NO SUCH TEST"
+            elif t in r.missing:
+                state = "missing from " + ", ".join(r.missing[t])
+            else:
+                state = "all four combos"
+            print(f"    {t}: {state}")
+    orphans = sorted(tests - {t for r in rows for t in r.tests})
+    print(f"\n{len(orphans)} tests not referenced by any row:")
+    for t in orphans:
+        print(f"    {t}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
@@ -160,12 +189,7 @@ def main():
     areas = list(dict.fromkeys(r.area for r in rows))
     tests = load_tests(args.root)
     expect = load_expectations(args.root)
-    for r in rows:
-        for t in r.tests:
-            lacking = [c for c in COMBOS if t not in expect[c]]
-            if lacking and t in tests:
-                r.missing[t] = lacking
-
+    annotate_missing(rows, tests, expect)
     unknown = [(r.id, t) for r in rows for t in r.tests if t not in tests]
     body = build_summary(rows, areas)
 
@@ -184,19 +208,7 @@ def main():
             print(p, file=sys.stderr)
         return 1 if problems else 0
 
-    for r in rows:
-        if not r.tests:
-            continue
-        print(f"{r.id} {short(r.behaviour, 60)}")
-        for t in r.tests:
-            state = "NO SUCH TEST" if t not in tests else (
-                "all four combos" if t not in r.missing else "missing from " + ", ".join(r.missing[t]))
-            print(f"    {t}: {state}")
-    referenced = {t for r in rows for t in r.tests}
-    orphans = sorted(tests - referenced)
-    print(f"\n{len(orphans)} tests not referenced by any row:")
-    for t in orphans:
-        print(f"    {t}")
+    print_report(rows, tests)
     return 0
 
 
