@@ -133,6 +133,9 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
     chisel_core::log::set_verbose(args.verbose);
     runtime.block_on(async {
         tokio::spawn(users.clone().watch());
+        if args.reverse {
+            info!("Reverse tunnelling enabled");
+        }
         info!("Fingerprint {}", key.fingerprint());
         if !users.is_empty() {
             info!("User authentication enabled");
