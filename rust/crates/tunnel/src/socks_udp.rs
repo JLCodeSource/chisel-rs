@@ -390,3 +390,68 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn datagram(addr: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut b = vec![0, 0, 0];
+        b.extend(addr);
+        b.extend(payload);
+        b
+    }
+
+    #[test]
+    fn parses_ipv4_ipv6_and_domain_destinations() {
+        let v4 = datagram(&[1, 127, 0, 0, 1, 0, 53], b"hi");
+        let (a, p) = parse_datagram(&v4).unwrap();
+        assert_eq!((a.destination().as_str(), p), ("127.0.0.1:53", &b"hi"[..]));
+
+        let mut six = vec![4];
+        six.extend([0u8; 15]);
+        six.extend([1, 0x1f, 0x90]);
+        let (a, _) = parse_datagram(&datagram(&six, b"x")).unwrap();
+        assert_eq!(a.destination(), "[::1]:8080");
+
+        let dom = datagram(&[3, 3, b'a', b'.', b'b', 0, 80], b"");
+        let (a, p) = parse_datagram(&dom).unwrap();
+        assert_eq!((a.destination().as_str(), p.len()), ("a.b:80", 0));
+    }
+
+    #[test]
+    fn rejects_fragments_short_packets_and_port_zero() {
+        assert!(parse_datagram(&[0, 0, 1, 1, 1, 2, 3, 4, 0, 53]).is_err());
+        assert!(parse_datagram(&[0, 0, 0, 1, 127, 0]).is_err());
+        assert!(parse_datagram(&datagram(&[1, 127, 0, 0, 1, 0, 0], b"x")).is_err());
+        assert!(parse_datagram(&datagram(&[3, 0, 0, 80], b"x")).is_err());
+        assert!(parse_datagram(&datagram(&[9, 1, 2], b"x")).is_err());
+    }
+
+    #[tokio::test]
+    async fn frames_round_trip_and_reject_bad_sizes() {
+        let mut buf = Vec::new();
+        write_frame(&mut buf, b"abc", 10).await.unwrap();
+        assert_eq!(buf, [0, 0, 0, 3, b'a', b'b', b'c']);
+        assert_eq!(read_frame(&mut &buf[..], 10).await.unwrap(), b"abc");
+        assert!(read_frame(&mut &buf[..], 2).await.is_err());
+        assert!(read_frame(&mut &[0u8, 0, 0, 0][..], 10).await.is_err());
+        assert!(write_frame(&mut Vec::new(), b"", 10).await.is_err());
+        assert!(
+            write_frame(&mut Vec::new(), b"abcdefghijk", 10)
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn limits_clamp_like_go() {
+        let get = |k: &str| match k {
+            "CHISEL_UDP_MAX_SIZE" => Some("70000".to_string()),
+            "CHISEL_UDP_MAX_CONNS" => Some("0".to_string()),
+            _ => None,
+        };
+        let l = limits_from_env(&get);
+        assert_eq!((l.max_size, l.max_conns), (65507, 100));
+    }
+}
