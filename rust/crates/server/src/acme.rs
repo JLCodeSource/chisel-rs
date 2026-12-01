@@ -89,6 +89,16 @@ pub fn os_user_home() -> Option<String> {
     home_from_passwd(&std::fs::read_to_string("/etc/passwd").ok()?, uid)
 }
 
+/// The account key as autocert stores it: a SEC1 `EC PRIVATE KEY` PEM.
+fn account_key_to_pem(key: &KeyPair) -> Result<String, String> {
+    Ok(key.serialize_pem())
+}
+
+/// Reads an account key written by autocert (SEC1) or by an earlier Rust build (PKCS#8).
+fn account_key_from_pem(pem: &str) -> Option<KeyPair> {
+    KeyPair::from_pem(pem).ok()
+}
+
 /// `server/server_listen.go:27-30`: domains and a key/cert pair are exclusive.
 pub fn check_exclusive(
     domains: &[String],
@@ -232,7 +242,7 @@ impl Manager {
             .get_or_try_init(|| async {
                 let cached = self
                     .read_cache(ACCOUNT_KEY)
-                    .and_then(|pem| KeyPair::from_pem(&pem).ok());
+                    .and_then(|pem| account_key_from_pem(&pem));
                 let fresh = cached.is_none();
                 let key = match cached {
                     Some(k) => k,
@@ -240,7 +250,7 @@ impl Manager {
                 };
                 if fresh {
                     info!("Accepting LetsEncrypt TOS and fetching certificate...");
-                    self.write_cache(ACCOUNT_KEY, key.serialize_pem().as_bytes())?;
+                    self.write_cache(ACCOUNT_KEY, account_key_to_pem(&key)?.as_bytes())?;
                 }
                 let builder = match &self.settings.directory_ca {
                     Some(ca) => Account::builder_with_root(ca),
@@ -446,6 +456,36 @@ mod tests {
         // With no user either, Go joins onto "".
         let s = Settings::from_env(&env(&[]), &|| None);
         assert_eq!(s.cache, Some(PathBuf::from(".cache/chisel")));
+    }
+
+    /// A key written by Go's `x509.MarshalECPrivateKey` + `pem.Encode` (autocert's account key).
+    const GO_ACCOUNT_KEY: &str = "-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIFx4g2PJNgszRF6cA6eVh/85YNnKt1DPNLVf6CjzcgdjoAoGCCqGSM49
+AwEHoUQDQgAERTKi72IsUeWF7I5uEFq5LxvVQFfo1mr5VxYwnLd5j7ZkKfYfPU3e
++UllFmfP7GSuLToLbedkwr37iZO4EPKTVA==
+-----END EC PRIVATE KEY-----
+";
+
+    #[test]
+    fn reads_an_account_key_written_by_go_and_writes_it_back_identically() {
+        let key = account_key_from_pem(GO_ACCOUNT_KEY).expect("Go's SEC1 key must load");
+        assert_eq!(account_key_to_pem(&key).unwrap(), GO_ACCOUNT_KEY);
+    }
+
+    #[test]
+    fn new_account_keys_are_written_as_sec1_and_read_back() {
+        let key = KeyPair::generate().unwrap();
+        let pem = account_key_to_pem(&key).unwrap();
+        assert!(pem.starts_with("-----BEGIN EC PRIVATE KEY-----\n"), "{pem}");
+        let back = account_key_from_pem(&pem).unwrap();
+        assert_eq!(back.public_key_raw(), key.public_key_raw());
+    }
+
+    #[test]
+    fn reads_the_pkcs8_account_key_of_an_earlier_build() {
+        let key = KeyPair::generate().unwrap();
+        let back = account_key_from_pem(&key.serialize_pem()).unwrap();
+        assert_eq!(back.public_key_raw(), key.public_key_raw());
     }
 
     #[test]
