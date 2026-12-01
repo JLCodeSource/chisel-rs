@@ -226,6 +226,14 @@ struct Opened {
 }
 
 impl Opened {
+    fn new(user: Option<&User>, addr: &str) -> Self {
+        Opened {
+            at: Instant::now(),
+            user: user.map(|u| u.name.clone()),
+            addr: addr.to_string(),
+        }
+    }
+
     /// Go's `Close (user=... addr=... duration=...)[ (error ...)]` line (`server_handler.go:197`);
     /// an error ending in `EOF` is a normal disconnect and is not shown.
     fn close_line(&self, error: Option<&String>) -> String {
@@ -340,11 +348,7 @@ impl ChiselHandler {
             "session#{id}: {}",
             open_line(self.user.as_ref(), &self.peer, &cfg.remotes)
         );
-        *self.opened.lock().unwrap() = Some(Opened {
-            at: Instant::now(),
-            user: self.user.as_ref().map(|u| u.name.clone()),
-            addr: self.peer.clone(),
-        });
+        *self.opened.lock().unwrap() = Some(Opened::new(self.user.as_ref(), &self.peer));
         for remote in cfg.remotes.into_iter().filter(|r| r.reverse) {
             self.spawn(bind_reverse(session.handle(), remote));
         }
@@ -500,6 +504,37 @@ mod tests {
         assert_eq!(
             open_line(None, "10.0.0.1:5555", &remotes),
             "Open (user=- addr=10.0.0.1:5555 remotes=127.0.0.1:2000:127.0.0.1:3000,R:0.0.0.0:4000:127.0.0.1:5000)"
+        );
+    }
+
+    #[test]
+    fn close_line_names_user_address_and_duration() {
+        let opened = Opened::new(None, "10.0.0.1:5555");
+        let line = opened.close_line(None);
+        assert!(
+            line.starts_with("Close (user=- addr=10.0.0.1:5555 duration="),
+            "{line}"
+        );
+        assert!(line.ends_with(')'), "{line}");
+    }
+
+    #[test]
+    fn close_line_shows_errors_except_eof() {
+        let opened = Opened::new(None, "a:1");
+        assert!(
+            opened
+                .close_line(Some(&"boom".into()))
+                .ends_with(" (error boom)")
+        );
+        assert!(
+            opened
+                .close_line(Some(&"unexpected EOF".into()))
+                .ends_with(')')
+        );
+        assert!(
+            !opened
+                .close_line(Some(&"unexpected EOF".into()))
+                .contains("error")
         );
     }
 
