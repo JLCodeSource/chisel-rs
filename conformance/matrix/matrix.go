@@ -193,3 +193,38 @@ func PrebuiltBins(getenv func(string) string) (Bins, bool) {
 	}
 	return Bins{Go: goBin, Rust: getenv("CHISEL_RUST_BIN")}, true
 }
+
+// Lane is the set of tests a matrix/ratchet run covers: the fast default, or
+// the opt-in slow lane (SLOW=1) for default-value and timing behaviours that
+// need real waits (docs/slow-lane.md).
+type Lane struct {
+	Slow       bool
+	Run        string   // `go test -run` pattern; empty runs everything
+	ExpectDir  string   // where <combo>.txt expectations live
+	ResultsDir string   // where <combo>.json results are written
+	Env        []string // extra environment for the test process
+}
+
+// LaneFor reads SLOW and RUN via getenv. The slow lane runs only TestSlow*
+// tests against expectations/slow, and sets CHISEL_SLOW=1 so they stop skipping.
+func LaneFor(getenv func(string) string) Lane {
+	l := Lane{Run: getenv("RUN"), ExpectDir: "expectations", ResultsDir: "results"}
+	if getenv("SLOW") == "" {
+		return l
+	}
+	l.Slow, l.ExpectDir, l.ResultsDir = true, "expectations/slow", "results/slow"
+	l.Env = []string{"CHISEL_SLOW=1"}
+	if l.Run == "" {
+		l.Run = "^TestSlow"
+	}
+	return l
+}
+
+// Args returns the `go test` arguments for the lane.
+func (l Lane) Args() []string {
+	args := TestArgs(l.Run)
+	if l.Slow {
+		args = append([]string{"test", "-timeout", "30m"}, args[1:]...)
+	}
+	return args
+}

@@ -32,6 +32,9 @@ func TestGoGoExpectsEveryTest(t *testing.T) {
 	files, _ := filepath.Glob(filepath.Join("..", "*_test.go"))
 	var all []string
 	for _, f := range files {
+		if strings.HasPrefix(filepath.Base(f), "slow_") {
+			continue // the slow lane has its own expectations (expectations/slow)
+		}
 		b, err := os.ReadFile(f)
 		if err != nil {
 			t.Fatal(err)
@@ -56,6 +59,8 @@ func TestGoGoExpectsEveryTest(t *testing.T) {
 // ascending (so no duplicates), ending in a newline.
 func TestExpectationsFilesAreSortedAndUnique(t *testing.T) {
 	files, err := filepath.Glob(expectationsPath("*.txt"))
+	slow, _ := filepath.Glob(expectationsPath("slow/*.txt"))
+	files = append(files, slow...)
 	if err != nil || len(files) == 0 {
 		t.Fatalf("no expectations files: %v", err)
 	}

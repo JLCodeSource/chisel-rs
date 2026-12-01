@@ -47,11 +47,12 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	lane := matrix.LaneFor(os.Getenv)
 	results, err := matrix.Run(matrix.Config{
 		Combos: combos,
 		Bins:   bins,
-		OutDir: filepath.Join(confDir, "results"),
-		Runner: goTestRunner(confDir, os.Getenv("RUN")),
+		OutDir: filepath.Join(confDir, lane.ResultsDir),
+		Runner: goTestRunner(confDir, lane),
 	})
 	if err != nil {
 		return err
@@ -76,12 +77,12 @@ func build(root, tmp string) (matrix.Bins, error) {
 	return matrix.Bins{Go: goBin, Rust: rustBin}, nil
 }
 
-// goTestRunner runs the conformance suite (optionally filtered by run) once per call.
-func goTestRunner(confDir, run string) matrix.Runner {
+// goTestRunner runs the lane's tests (see matrix.LaneFor) once per call.
+func goTestRunner(confDir string, lane matrix.Lane) matrix.Runner {
 	return func(env []string) ([]byte, error) {
-		cmd := exec.Command("go", matrix.TestArgs(run)...)
+		cmd := exec.Command("go", lane.Args()...)
 		cmd.Dir = confDir
-		cmd.Env = env
+		cmd.Env = append(env, lane.Env...)
 		var out bytes.Buffer
 		cmd.Stdout = &out
 		cmd.Stderr = os.Stderr
