@@ -335,6 +335,7 @@ dependencies = [
  "md5",
  "p256",
  "regex",
+ "russh",
  "rustls",
  "rustls-native-certs",
  "serde",
