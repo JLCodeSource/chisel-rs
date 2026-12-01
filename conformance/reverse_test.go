@@ -28,6 +28,17 @@ func holdPort(t *testing.T) int {
 	return l.Addr().(*net.TCPAddr).Port
 }
 
+// spawnRejected runs a client that must fail (no retries) and returns it
+// once it has exited non-zero.
+func spawnRejected(t *testing.T, srv *harness.Server, remotes ...string) *harness.Proc {
+	t.Helper()
+	c := harness.SpawnClient(t, srv.Via("--max-retry-count", "0"), remotes...)
+	if code := c.WaitExit(t, 10*time.Second); code == 0 {
+		t.Fatalf("client exit 0, want failure:\n%s", c.Logs())
+	}
+	return c
+}
+
 // B-103: the server cannot bind the reverse remote, so it rejects the
 // config and the session ends (client exits with --max-retry-count 0).
 //
@@ -36,10 +47,7 @@ func TestReverseBindFailureRejectsSession(t *testing.T) {
 	busy := holdPort(t)
 	srv := harness.StartServer(t, "--reverse")
 	echo := harness.StartEcho(t)
-	c := harness.SpawnClient(t, srv.Via("--max-retry-count", "0"), fmt.Sprintf("R:%d:%s", busy, echo))
-	if code := c.WaitExit(t, 10*time.Second); code == 0 {
-		t.Fatalf("client exit 0, want failure:\n%s", c.Logs())
-	}
+	c := spawnRejected(t, srv, fmt.Sprintf("R:%d:%s", busy, echo))
 	assertContains(t, "client logs", c.Logs(), "Server cannot listen on")
 	if strings.Contains(c.Logs(), "Connected") {
 		t.Fatalf("session must not be established:\n%s", c.Logs())
@@ -54,8 +62,7 @@ func TestReverseBindFailureLeavesServerUsable(t *testing.T) {
 	busy := holdPort(t)
 	srv := harness.StartServer(t, "--reverse")
 	echo := harness.StartEcho(t)
-	bad := harness.SpawnClient(t, srv.Via("--max-retry-count", "0"), fmt.Sprintf("R:%d:%s", busy, echo))
-	bad.WaitExit(t, 10*time.Second)
+	spawnRejected(t, srv, fmt.Sprintf("R:%d:%s", busy, echo))
 
 	free := harness.FreePort(t)
 	harness.StartClient(t, srv, fmt.Sprintf("R:127.0.0.1:%d:%s", free, echo))
@@ -72,11 +79,7 @@ func TestReverseBindFailureOneOfManyRejectsAll(t *testing.T) {
 	srv := harness.StartServer(t, "--reverse")
 	echo := harness.StartEcho(t)
 	good := harness.FreePort(t)
-	c := harness.SpawnClient(t, srv.Via("--max-retry-count", "0"),
-		fmt.Sprintf("R:127.0.0.1:%d:%s", good, echo), fmt.Sprintf("R:%d:%s", busy, echo))
-	if code := c.WaitExit(t, 10*time.Second); code == 0 {
-		t.Fatalf("client exit 0, want failure:\n%s", c.Logs())
-	}
+	c := spawnRejected(t, srv, fmt.Sprintf("R:127.0.0.1:%d:%s", good, echo), fmt.Sprintf("R:%d:%s", busy, echo))
 	assertContains(t, "client logs", c.Logs(), "Server cannot listen on")
 	if err := harness.TryWaitPort(fmt.Sprintf("127.0.0.1:%d", good), time.Second); err == nil {
 		t.Fatal("good remote must not be listening after the config was rejected")
