@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -128,16 +129,23 @@ func assertChannelDenied(t *testing.T, sc *harness.SSHConn, target string) {
 	}
 }
 
+// forwardTo is a forward remote spec on a free local port to target.
+func forwardTo(t *testing.T, target string) string {
+	t.Helper()
+	return fmt.Sprintf("127.0.0.1:%d:%s", harness.FreePort(t), target)
+}
+
 // aclSession logs in as user:pass and declares a forward remote to target.
 func aclSession(t *testing.T, srv *harness.Server, user, pass, target string) *harness.SSHConn {
 	t.Helper()
 	sc := harness.DialSSH(t, srv.Port, user, pass)
 	t.Cleanup(func() { sc.Close() })
-	sc.SendConfig(t, fmt.Sprintf("127.0.0.1:%d:%s", harness.FreePort(t), target))
+	sc.SendConfig(t, forwardTo(t, target))
 	return sc
 }
 
-func exactAddr(addr string) string { return "^" + strings.ReplaceAll(addr, ".", `\.`) + "$" }
+// exactAddr is an anchored pattern matching only addr.
+func exactAddr(addr string) string { return "^" + regexp.QuoteMeta(addr) + "$" }
 
 // conformance:tags parity
 func TestACLChannelDenied(t *testing.T) {
@@ -206,7 +214,7 @@ func TestACLEmptyListGrantsNothing(t *testing.T) {
 	srv := harness.StartServer(t, "--authfile", usersFile(t, map[string][]string{"user:pass": {}}))
 	sc := harness.DialSSH(t, srv.Port, "user", "pass")
 	defer sc.Close()
-	ok, reply := sc.TrySendConfig(t, fmt.Sprintf("127.0.0.1:%d:%s", harness.FreePort(t), echo))
+	ok, reply := sc.TrySendConfig(t, forwardTo(t, echo))
 	if ok {
 		t.Fatalf("config accepted for a user with no patterns")
 	}
@@ -278,8 +286,8 @@ func TestACLConfigOneDeniedRemoteRejectsAll(t *testing.T) {
 	sc := harness.DialSSH(t, srv.Port, "user", "pass")
 	defer sc.Close()
 	ok, reply := sc.TrySendConfig(t,
-		fmt.Sprintf("127.0.0.1:%d:%s", harness.FreePort(t), allowed),
-		fmt.Sprintf("127.0.0.1:%d:%s", harness.FreePort(t), blocked))
+		forwardTo(t, allowed),
+		forwardTo(t, blocked))
 	host, port, _ := net.SplitHostPort(blocked)
 	if ok || !strings.Contains(reply, fmt.Sprintf("access to '%s:%s' denied", host, port)) {
 		t.Fatalf("accepted=%v reply %q", ok, reply)
