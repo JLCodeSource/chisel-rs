@@ -110,6 +110,20 @@ func TestClientUnsupportedSocksProxySchemeFails(t *testing.T) {
 	assertContains(t, "client logs", out, "unsupported socks proxy type")
 }
 
+// B-047: gorilla/websocket only knows http:// and socks5:// proxies, so
+// https:// (TLS to the proxy) is not supported by Go either: the connection
+// fails with "proxy: unknown scheme: https" (client.go setProxy -> gorilla
+// proxy_FromURL, x_net_proxy.go:237).
+// conformance:tags viable
+func TestClientHTTPSProxySchemeIsUnknown(t *testing.T) {
+	srv := harness.StartServer(t)
+	r, out := failingClient(t, "--proxy", "https://127.0.0.1:1", srv.Addr(), idleRemote(t))
+	if r.Code == 0 {
+		t.Fatalf("want failure:\n%s", out)
+	}
+	assertContains(t, "client logs", out, "proxy: unknown scheme: https")
+}
+
 // B-047 (credentials in the proxy URL)
 // conformance:tags viable
 func TestViaHTTPConnectProxyWithCredentials(t *testing.T) {
