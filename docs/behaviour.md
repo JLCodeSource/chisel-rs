@@ -169,11 +169,11 @@ coverage through the real binaries.
 
 | ID | Behaviour | Go source | Conformance | Rust today |
 |---|---|---|---|---|
-| B-130 | Server `SIGTERM`/`SIGINT`: graceful shutdown, exit 0. A second signal logs `second interrupt signal, forcing exit` and exits 1. | `share/cos/signal.go:18-33`, `main.go:218` | `TestServerSIGTERMExitsZero`, `TestServerSIGINTExitsZero`; second-signal UNCOVERED | ✅ first signal; ⚠️ second unverified |
+| B-130 | Server `SIGTERM`/`SIGINT`: graceful shutdown, exit 0. A second signal logs `second interrupt signal, forcing exit` and exits 1. | `share/cos/signal.go:18-33`, `main.go:218` | `TestServerSIGTERMExitsZero`, `TestServerSIGINTExitsZero`; `TestServerSecondSignalForcesExit` | ✅ first signal; ❌ second (crs-1qm) |
 | B-131 | Client `SIGTERM`/`SIGINT`: logs `client: Cancelled`, exits 0. | `client/client_connect.go:30-33,70-72` | `TestClientSIGTERMExitsZero`, `TestClientSIGINTExitsZero` | ✅ |
 | B-132 | Server shutdown closes connected clients' tunnels (the client sees `Disconnected`). Grace for in-flight HTTP is `$CHISEL_SHUTDOWN_GRACE` (5 s). | `share/cnet/http_server.go:57-72` | `TestServerSIGTERMClosesClientTunnels`. Grace env UNCOVERED | ✅ |
-| B-133 | `SIGUSR2` logs `received SIGUSR2, go-routines: N, go-memory-usage: X` (posix). | `share/cos/signal.go:16-31` | `signals.rs` (`*_sigusr2_logs_stats_*`, Rust process tests) | ✅ Rust equivalent: go-routines = live tokio tasks, go-memory-usage = RSS (`VmRSS`), formatted like `sizestr`; wording is Go's |
-| B-134 | `SIGHUP` on the client cuts the reconnect backoff short. | `share/cos/signal.go:34-47`, `client/client_connect.go:68` | `signals.rs` `client_sighup_cuts_the_retry_wait_short` | ✅ (handler stays installed after the wait, so a stray SIGHUP is ignored rather than fatal as in Go) |
+| B-133 | `SIGUSR2` logs `received SIGUSR2, go-routines: N, go-memory-usage: X` (posix). Go hard-codes signal 0x1f (SIGUSR2 on darwin/bsd but SIGSYS on linux), so the conformance tests send 0x1f; a real SIGUSR2 kills the Go process on linux. | `share/cos/signal.go:16-31` | `TestServerStatsSignalLogsStats`, `TestClientStatsSignalLogsStats`; `signals.rs` (`*_sigusr2_logs_stats_*`, Rust process tests) | ✅ Rust equivalent: go-routines = live tokio tasks, go-memory-usage = RSS (`VmRSS`), formatted like `sizestr`; wording is Go's |
+| B-134 | `SIGHUP` on the client cuts the reconnect backoff short. | `share/cos/signal.go:34-47`, `client/client_connect.go:68` | `TestClientSIGHUPCutsBackoffShort`; `signals.rs` `client_sighup_cuts_the_retry_wait_short` | ✅ (handler stays installed after the wait, so a stray SIGHUP is ignored rather than fatal as in Go) |
 | B-135 | Reconnect loop with exponential backoff (`Min`, `Max` from B-046); backoff resets after a connection that lasted >5 s. Logs `Connection error: <e> (Attempt: n/max|unlimited)`, `Retrying in <d>...`, `Disconnected`, `Give up`. | `client/client_connect.go:20-75,141-143` | `TestClientReconnectsAfterServerRestart` (`Retrying in`, second `Connected`), `TestClientGivesUpAfterMaxRetryCount` (`Give up`), `TestClientExitsWhenServerDropsAndRetriesExhausted` (`Disconnected`). `Retrying in` is asserted to appear exactly `--max-retry-count` times. `TestClientBackoffGrowsAndIsCapped` (delays double up to max), `TestClientBackoffResetsAfterStableSession` (reset after >5 s), `TestClientBackoffKeepsGrowingAfterShortSession` (no reset for a session <5 s), `TestClientRetryCountResetsAfterStableSession` (the `--max-retry-count` budget also resets), `TestClientLogsAttemptCounts` (`(Attempt: n/max)`) | ✅ per expectations; counts unverified |
 | B-136 | Client logs `Connected (Latency <d>)` after the server accepts the config. A config rejection returns the server's message as the connection error. | `client/client_connect.go:126-138` | `TestSmokeLocalTCPForward`, `TestAuth` (`Connected`) | ✅ |
 | B-137 | Client `Ready`/connection wait: tunnel waits `$CHISEL_SSH_WAIT` (35 s) for an SSH connection before failing a local connection. | `share/tunnel/tunnel.go:121-130` | `TestSSHWaitDropsLocalConnectionWhenNotConnected` | ❌ |
@@ -289,10 +289,7 @@ Counts exclude rows marked `n/a` (not observable). **Covered** means at least on
 
 **Process lifecycle, signals, retries**
 
-* B-130 (partial): Server `SIGTERM`/`SIGINT`: graceful shutdown, exit 0. A second signal logs …
 * B-132 (partial): Server shutdown closes connected clients' tunnels (the client sees `Disconnected`). …
-* B-133: `SIGUSR2` logs `received SIGUSR2, go-routines: N, go-memory-usage: X` (posix).
-* B-134: `SIGHUP` on the client cuts the reconnect backoff short.
 
 **Logging**
 
