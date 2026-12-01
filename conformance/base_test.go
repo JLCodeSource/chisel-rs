@@ -116,6 +116,26 @@ func TestStdioRemote(t *testing.T) {
 	c.AssertEcho(t, "hello over stdio")
 }
 
+// Go's runStdio keeps reopening the channel after it ends, as long as the
+// client runs (share/tunnel/tunnel_in_proxy.go:113-123): when the target
+// closes its connection, further stdin reaches a fresh connection.
+//
+// conformance:tags mvp
+func TestStdioReopensChannelAfterTargetCloses(t *testing.T) {
+	target := harness.StartOneShotEcho(t)
+	srv := harness.StartServer(t)
+	c := harness.StartStdioClient(t, srv, "stdio:"+target.Addr)
+	c.AssertEcho(t, "first")
+	deadline := time.Now().Add(15 * time.Second)
+	for target.Conns() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("target saw %d connection(s), want a reopened channel", target.Conns())
+		}
+		c.Poke(t)
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
 // A reverse listener must be released when its client goes away, so a
 // reconnecting client can bind the same port again (Go cancels the session
 // errgroup, server/server_handler.go:160-175).

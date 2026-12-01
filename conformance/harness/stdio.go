@@ -3,7 +3,9 @@ package harness
 import (
 	"bytes"
 	"io"
+	"net"
 	"os/exec"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -65,5 +67,51 @@ func (c *StdioClient) AssertEcho(t testing.TB, msg string) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for stdio echo")
+	}
+}
+
+// OneShotEcho is a TCP target that echoes the first read of each connection
+// and then closes it, counting accepted connections.
+type OneShotEcho struct {
+	Addr  string
+	count atomic.Int32
+}
+
+// Conns reports how many connections the target has accepted so far.
+func (o *OneShotEcho) Conns() int { return int(o.count.Load()) }
+
+// StartOneShotEcho starts a OneShotEcho.
+func StartOneShotEcho(t testing.TB) *OneShotEcho {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	o := &OneShotEcho{Addr: l.Addr().String()}
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			o.count.Add(1)
+			go func() {
+				defer c.Close()
+				buf := make([]byte, 4096)
+				if n, err := c.Read(buf); err == nil {
+					c.Write(buf[:n])
+				}
+			}()
+		}
+	}()
+	return o
+}
+
+// Poke writes one byte to the client's stdin.
+func (c *StdioClient) Poke(t testing.TB) {
+	t.Helper()
+	if _, err := c.In.Write([]byte("x")); err != nil {
+		t.Fatalf("write stdin: %v", err)
 	}
 }
