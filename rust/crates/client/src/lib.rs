@@ -136,6 +136,11 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
                     headers: &headers,
                     server_name,
                     proxy: proxy.as_ref(),
+                    ssh_wait: env_duration(
+                        &|k| std::env::var(k).ok(),
+                        "SSH_WAIT",
+                        Duration::from_secs(35),
+                    ),
                     keepalive,
                     ping_timeout: std::env::var("CHISEL_PING_TIMEOUT")
                         .ok()
