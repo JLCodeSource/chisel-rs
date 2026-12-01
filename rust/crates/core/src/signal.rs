@@ -21,19 +21,84 @@ pub fn interrupt() -> impl Future<Output = ()> {
 }
 
 /// Go's `sizestr.ToString`: 3 significant figures, decimal (1000) scales.
-pub fn size_string(_bytes: u64) -> String {
-    todo!()
+pub fn size_string(bytes: u64) -> String {
+    const SCALES: [&str; 7] = ["B", "KB", "MB", "GB", "TB", "PB", "XB"];
+    let mut value = bytes as f64;
+    let mut scale = 0;
+    while scale < SCALES.len() - 1 && value >= 1000.0 {
+        value /= 1000.0;
+        scale += 1;
+    }
+    // `ToPrecision(value, 3)`: round to three significant figures.
+    let digits_before_point = if value == 0.0 {
+        1
+    } else {
+        value.log10().floor() as i32 + 1
+    };
+    let step = 10f64.powi(3 - digits_before_point);
+    let rounded = (value * step).round() / step;
+    if rounded >= 1000.0 && scale < SCALES.len() - 1 {
+        return format!("1{}", SCALES[scale + 1]);
+    }
+    format!("{rounded}{}", SCALES[scale])
 }
 
-/// The SIGUSR2 line (Go's `cos.GoStats`): live async tasks stand in for goroutines and the
-/// resident set size for the Go heap's `Alloc`.
-pub fn stats_line(_tasks: usize, _rss_bytes: u64) -> String {
-    todo!()
+/// The SIGUSR2 line (Go's `cos.GoStats`, share/cos/signal.go:25-28). The wording is Go's so log
+/// scrapers keep working, but the numbers are the Rust process's: live async tasks stand in for
+/// goroutines, and the resident set size for the Go heap's `Alloc`.
+pub fn stats_line(tasks: usize, rss_bytes: u64) -> String {
+    format!(
+        "received SIGUSR2, go-routines: {tasks}, go-memory-usage: {}",
+        size_string(rss_bytes)
+    )
 }
 
-/// Resolves after `d`, or at the next SIGHUP (Go's `cos.AfterSignal`), whichever is first.
-pub async fn sleep_or_hangup(_d: std::time::Duration) {
-    todo!()
+/// Resident set size in bytes (`VmRSS`); 0 where `/proc` is unavailable.
+fn resident_bytes() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            let kb = status.lines().find_map(|l| l.strip_prefix("VmRSS:"))?;
+            kb.trim().trim_end_matches("kB").trim().parse::<u64>().ok()
+        })
+        .map_or(0, |kb| kb * 1024)
+}
+
+/// Starts logging a stats line on every SIGUSR2 (POSIX only, like Go's `cos.GoStats`; a no-op
+/// elsewhere). The handler is registered before this returns, so an early SIGUSR2 is never fatal.
+/// Must be called inside a tokio runtime.
+pub fn spawn_stats() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut usr2 = signal(SignalKind::user_defined2()).expect("cannot register SIGUSR2");
+        tokio::spawn(async move {
+            while usr2.recv().await.is_some() {
+                let tasks = tokio::runtime::Handle::current()
+                    .metrics()
+                    .num_alive_tasks();
+                crate::log::print_stamped(&stats_line(tasks, resident_bytes()));
+            }
+        });
+    }
+}
+
+/// Resolves after `d`, or at the next SIGHUP (Go's `cos.AfterSignal`), whichever is first. Unlike
+/// Go, which restores the default action when the wait ends, the SIGHUP handler stays installed
+/// afterwards, so a SIGHUP outside a retry wait is ignored rather than fatal.
+pub async fn sleep_or_hangup(d: std::time::Duration) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut hup) = signal(SignalKind::hangup()) {
+            tokio::select! {
+                () = tokio::time::sleep(d) => {}
+                _ = hup.recv() => {}
+            }
+            return;
+        }
+    }
+    tokio::time::sleep(d).await;
 }
 
 #[cfg(unix)]

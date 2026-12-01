@@ -187,9 +187,18 @@ pub async fn run(
     let (live, slot) = watch::channel(None);
     let mut listeners = JoinSet::new();
     bind_remotes(&remotes, &slot, opts.ssh_wait, &mut listeners).await?;
+    // Go's `BindRemotes` only runs, and so only logs, when there are inbound remotes.
+    let bound = !listeners.is_empty();
+    if bound {
+        debug!("tun: Bound proxies");
+    }
     tokio::select! {
         result = retry_loop(&server, &remotes, opts, retry, &live) => result,
         () = shutdown => {
+            if bound {
+                listeners.shutdown().await;
+                debug!("tun: Unbound proxies");
+            }
             info!("Cancelled");
             Ok(())
         }
@@ -226,7 +235,7 @@ async fn retry_loop(
         }
         let delay = backoff.next_delay();
         info!("Retrying in {}...", format_duration(delay));
-        tokio::time::sleep(delay).await;
+        chisel_core::signal::sleep_or_hangup(delay).await;
     }
 }
 

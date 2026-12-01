@@ -187,7 +187,10 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
                 backend,
                 ..session::Options::from_env(&|k| std::env::var(k).ok())
             },
-            chisel_core::signal::interrupt(),
+            {
+                chisel_core::signal::spawn_stats();
+                chisel_core::signal::interrupt()
+            },
         )
         .await
     })
