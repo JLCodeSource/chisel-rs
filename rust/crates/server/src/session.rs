@@ -574,7 +574,7 @@ mod tests {
     use russh::client;
     use russh::keys::PublicKeyOrCertificate;
     use russh::server::GlobalRequestReply;
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn open_line_names_user_address_and_remotes() {
@@ -645,6 +645,65 @@ mod tests {
         );
         assert_eq!(served, Ok(()));
         assert_eq!(read, 0, "expected EOF");
+    }
+
+    /// Serves with `CHISEL_SHUTDOWN_GRACE=grace`, holds a plain request open (its body is
+    /// incomplete, so Go counts it as active) and fires the shutdown. Returns the open
+    /// connection, the shutdown instant and the running `serve` task.
+    async fn shutdown_with_request_in_flight(
+        grace: &'static str,
+    ) -> (
+        TcpStream,
+        Instant,
+        tokio::task::JoinHandle<Result<(), String>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let key = chisel_core::keys::PrivateKey::from_seed(b"drain").host_key();
+        let options = Options::from_env(&|k| (k == "CHISEL_SHUTDOWN_GRACE").then(|| grace.into()));
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            serve(listener, &key, options, async {
+                let _ = stopped.await;
+            })
+            .await
+        });
+        let mut conn = TcpStream::connect(addr).await.unwrap();
+        conn.write_all(b"POST /health HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nab")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        stop.send(()).unwrap();
+        (conn, Instant::now(), server)
+    }
+
+    /// Go's `HTTPServer.GoServe` drains in-flight requests for `CHISEL_SHUTDOWN_GRACE`
+    /// (share/cnet/http_server.go:63-69), then force-closes what is left.
+    #[tokio::test]
+    async fn shutdown_drains_an_in_flight_request_until_the_grace_ends() {
+        let (_conn, stopped_at, server) = shutdown_with_request_in_flight("1500ms").await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!server.is_finished(), "serve returned during the grace");
+        let served = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("serve outlived the grace")
+            .unwrap();
+        assert_eq!(served, Ok(()));
+        assert!(stopped_at.elapsed() >= Duration::from_millis(1400));
+    }
+
+    /// The drain ends as soon as the request does, without waiting out the grace.
+    #[tokio::test]
+    async fn shutdown_ends_the_drain_when_the_request_completes() {
+        let (mut conn, _, server) = shutdown_with_request_in_flight("60s").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!server.is_finished(), "serve returned during the grace");
+        conn.write_all(b"12345678").await.unwrap();
+        let served = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("serve kept draining after the request completed")
+            .unwrap();
+        assert_eq!(served, Ok(()));
     }
 
     /// Go's `net.Dialer` error texts, which Go sends as the channel reject reason.
