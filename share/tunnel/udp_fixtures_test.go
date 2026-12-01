@@ -171,22 +171,27 @@ func TestFixtureUDPFramesDecode(t *testing.T) {
 		t.Fatalf("schema %q, %d streams", f.Schema, len(f.Streams))
 	}
 	for _, s := range f.Streams {
-		raw, err := hex.DecodeString(s.StreamHex)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ch := newUDPChannelForTest(bytes.NewBuffer(raw))
+		ch := newUDPChannelForTest(bytes.NewBuffer(mustHex(t, s.StreamHex)))
 		for i, p := range s.Packets {
 			var got udpPacket
 			if err := ch.decode(&got); err != nil {
 				t.Fatalf("%s[%d]: %v", s.Name, i, err)
 			}
-			want, _ := hex.DecodeString(p.PayloadHex)
+			want := mustHex(t, p.PayloadHex)
 			if got.Src != p.Src || !bytes.Equal(got.Payload, want) {
 				t.Fatalf("%s[%d]: got %q/%x, want %q/%x", s.Name, i, got.Src, got.Payload, p.Src, want)
 			}
 		}
 	}
+}
+
+func mustHex(t *testing.T, s string) []byte {
+	t.Helper()
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
 
 func newUDPChannelForTest(rw io.ReadWriter) *udpChannel {
