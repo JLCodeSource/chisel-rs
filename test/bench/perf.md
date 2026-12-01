@@ -1,5 +1,6 @@
-
 ### Performance
+
+> **Rust vs Go benchmark:** the maintained harness is `conformance/cmd/bench`, run by the **Bench** GitHub Actions workflow on a hosted runner; see `conformance/cmd/bench/README.md`. The numbers below are upstream's, from a single run on an unknown machine, and are **historical** (kept for reference only).
 
 With [crowbar](https://github.com/q3k/crowbar), a connection is tunneled by repeatedly querying the server with updates. This results in a large amount of HTTP and TCP connection overhead. Chisel overcomes this using WebSockets combined with [crypto/ssh](https://golang.org/x/crypto/ssh) to create hundreds of logical connections, resulting in **one** TCP connection per client.
 

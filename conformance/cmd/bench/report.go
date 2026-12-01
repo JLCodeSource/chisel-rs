@@ -1,0 +1,183 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+)
+
+// Baseline is the combo every ratio is relative to.
+const Baseline = "go-go"
+
+// Headline is the combo whose ratio is the Rust/Go figure.
+const Headline = "rust-rust"
+
+// MetricDef describes a metric.
+type MetricDef struct {
+	Name         string `json:"name"`
+	Unit         string `json:"unit"`
+	HigherBetter bool   `json:"higher_better"`
+}
+
+// Sample is one trial's value of one metric.
+type Sample struct {
+	Combo, Metric string
+	Value         float64
+}
+
+// Meta describes the run.
+type Meta struct {
+	Time       string            `json:"time,omitempty"`
+	Iterations int               `json:"iterations"`
+	Quick      bool              `json:"quick"`
+	NumCPU     int               `json:"num_cpu,omitempty"`
+	GOOS       string            `json:"goos,omitempty"`
+	GOARCH     string            `json:"goarch,omitempty"`
+	Versions   map[string]string `json:"versions,omitempty"`
+}
+
+// MetricReport is one metric across combos.
+type MetricReport struct {
+	MetricDef
+	Combos map[string]Summary `json:"combos"`
+	// Ratios are combo median / go-go median, for every non-baseline combo.
+	Ratios map[string]float64 `json:"ratios,omitempty"`
+}
+
+// Report is the full benchmark result.
+type Report struct {
+	Meta    Meta           `json:"meta"`
+	Metrics []MetricReport `json:"metrics"`
+}
+
+// Regression is a metric where the headline combo is worse than baseline by
+// more than a threshold.
+type Regression struct {
+	Metric string  `json:"metric"`
+	Combo  string  `json:"combo"`
+	Ratio  float64 `json:"ratio"`
+}
+
+// BuildReport summarises samples per metric and combo, in defs order.
+func BuildReport(meta Meta, defs []MetricDef, samples []Sample) Report {
+	r := Report{Meta: meta}
+	for _, d := range defs {
+		by := map[string][]float64{}
+		for _, s := range samples {
+			if s.Metric == d.Name {
+				by[s.Combo] = append(by[s.Combo], s.Value)
+			}
+		}
+		m := MetricReport{MetricDef: d, Combos: map[string]Summary{}}
+		for c, xs := range by {
+			m.Combos[c] = Summarize(xs)
+		}
+		if base, ok := m.Combos[Baseline]; ok {
+			for c, s := range m.Combos {
+				if c == Baseline {
+					continue
+				}
+				if q, ok := Ratio(s.Median, base.Median); ok {
+					if m.Ratios == nil {
+						m.Ratios = map[string]float64{}
+					}
+					m.Ratios[c] = q
+				}
+			}
+		}
+		r.Metrics = append(r.Metrics, m)
+	}
+	return r
+}
+
+// JSON renders the report.
+func (r Report) JSON() ([]byte, error) { return json.MarshalIndent(r, "", "  ") }
+
+// combos returns the combo names present, in canonical order.
+func (r Report) combos() []string {
+	seen := map[string]bool{}
+	for _, m := range r.Metrics {
+		for c := range m.Combos {
+			seen[c] = true
+		}
+	}
+	var out []string
+	for _, c := range AllCombos() {
+		if seen[c.Name()] {
+			out = append(out, c.Name())
+			delete(seen, c.Name())
+		}
+	}
+	var rest []string
+	for c := range seen {
+		rest = append(rest, c)
+	}
+	sort.Strings(rest)
+	return append(out, rest...)
+}
+
+// Markdown renders a table: median (p95) per combo and the Rust/Go ratio.
+func (r Report) Markdown() string {
+	cs := r.combos()
+	var b strings.Builder
+	fmt.Fprintf(&b, "### chisel benchmark: Rust vs Go\n\n")
+	fmt.Fprintf(&b, "%d iteration(s), quick=%v. Cells are median (p95); ratio is %s / %s median (lower is better except throughput).\n\n",
+		r.Meta.Iterations, r.Meta.Quick, Headline, Baseline)
+	b.WriteString("| Metric | Unit |")
+	for _, c := range cs {
+		b.WriteString(" " + c + " |")
+	}
+	b.WriteString(" Rust/Go |\n|---|---|")
+	for range cs {
+		b.WriteString("---:|")
+	}
+	b.WriteString("---:|\n")
+	for _, m := range r.Metrics {
+		fmt.Fprintf(&b, "| %s | %s |", m.Name, m.Unit)
+		for _, c := range cs {
+			if s, ok := m.Combos[c]; ok {
+				fmt.Fprintf(&b, " %s (%s) |", num(s.Median), num(s.P95))
+			} else {
+				b.WriteString(" - |")
+			}
+		}
+		if q, ok := m.Ratios[Headline]; ok {
+			fmt.Fprintf(&b, " %.2fx |\n", q)
+		} else {
+			b.WriteString(" - |\n")
+		}
+	}
+	return b.String()
+}
+
+func num(v float64) string {
+	switch {
+	case v >= 100:
+		return fmt.Sprintf("%.0f", v)
+	case v >= 10:
+		return fmt.Sprintf("%.1f", v)
+	default:
+		return fmt.Sprintf("%.2f", v)
+	}
+}
+
+// Regressions lists metrics where the headline combo is worse than the
+// baseline by more than threshold (0.25 = 25%), taking direction into account.
+func (r Report) Regressions(threshold float64) []Regression {
+	var out []Regression
+	for _, m := range r.Metrics {
+		q, ok := m.Ratios[Headline]
+		if !ok {
+			continue
+		}
+		worse := q > 1+threshold
+		if m.HigherBetter {
+			worse = q < 1/(1+threshold)
+		}
+		if worse {
+			out = append(out, Regression{Metric: m.Name, Combo: Headline, Ratio: q})
+		}
+	}
+	return out
+}

@@ -1,0 +1,57 @@
+name: Bench
+# Benchmarks only ever run on a GitHub-hosted runner (an unloaded, standard
+# box), never on a developer machine and never on pull requests.
+on:
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: "Iterations (rounds of all four combos)"
+        default: "7"
+      threshold:
+        description: "Flag Rust/Go regressions beyond this fraction (0 = off)"
+        default: "0.25"
+  schedule:
+    - cron: "17 3 * * 1" # weekly, Monday 03:17 UTC
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  bench:
+    name: Rust vs Go benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          check-latest: true
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: Build Go and Rust binaries
+        run: |
+          go build -trimpath -ldflags "-s -w" -o "$RUNNER_TEMP/chisel-go" .
+          (cd rust && cargo build --release)
+      - name: Run benchmark (~10 min budget)
+        env:
+          ITERATIONS: ${{ inputs.iterations || '7' }}
+          THRESHOLD: ${{ inputs.threshold || '0.25' }}
+        run: |
+          cd conformance
+          go run ./cmd/bench -n "$ITERATIONS" -budget 8m -threshold "$THRESHOLD" \
+            -go "$RUNNER_TEMP/chisel-go" -rust "$GITHUB_WORKSPACE/rust/target/release/chisel" \
+            -json "$GITHUB_WORKSPACE/bench.json" -md "$GITHUB_WORKSPACE/bench.md"
+      - name: Job summary
+        if: always()
+        run: test -f bench.md && cat bench.md >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-results
+          path: |
+            bench.json
+            bench.md
