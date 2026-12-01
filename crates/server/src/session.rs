@@ -652,6 +652,32 @@ mod tests {
     use russh::server::GlobalRequestReply;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    /// Go's `x/crypto/ssh` prefers AES-GCM (hardware-accelerated) over ChaCha20-Poly1305
+    /// (`ssh/common.go:116-123`, x/crypto v0.59.0); russh defaults to ChaCha20 first, which
+    /// costs the server far more CPU per byte than AES-NI under the same load.
+    #[test]
+    fn ssh_prefers_go_cipher_order() {
+        let key = chisel_core::keys::PrivateKey::from_seed(b"cipher").host_key();
+        let config = ssh_config(&key).unwrap();
+        let got: Vec<&str> = config
+            .preferred
+            .cipher
+            .iter()
+            .map(|c| c.as_ref())
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "aes128-gcm@openssh.com",
+                "aes256-gcm@openssh.com",
+                "chacha20-poly1305@openssh.com",
+                "aes128-ctr",
+                "aes192-ctr",
+                "aes256-ctr",
+            ]
+        );
+    }
+
     #[test]
     fn open_line_names_user_address_and_remotes() {
         let remotes = [
