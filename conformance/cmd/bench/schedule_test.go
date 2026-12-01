@@ -58,3 +58,16 @@ func TestScheduleSingleCombo(t *testing.T) {
 		t.Fatalf("got %d trials", len(got))
 	}
 }
+
+func TestParseCombos(t *testing.T) {
+	got, err := ParseCombos("go-rust, rust-go")
+	if err != nil || len(got) != 2 || got[0] != (Combo{"go", "rust"}) || got[1] != (Combo{"rust", "go"}) {
+		t.Fatalf("got %v, %v", got, err)
+	}
+	if got, err := ParseCombos(""); err != nil || len(got) != 4 {
+		t.Fatalf("empty means all: %v, %v", got, err)
+	}
+	if _, err := ParseCombos("go-java"); err == nil {
+		t.Fatal("unknown combo accepted")
+	}
+}

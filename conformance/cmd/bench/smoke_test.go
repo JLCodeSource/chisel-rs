@@ -35,9 +35,12 @@ func TestSmokeQuick(t *testing.T) {
 	if r := rustBin(); r != "" {
 		bins["rust"] = r
 	}
-	rep, err := Run(QuickConfig(), bins, io.Discard)
+	rep, err := Run(QuickConfig(), bins, AllCombos(), io.Discard)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(rep.Errors) > 0 {
+		t.Fatalf("trials failed: %+v", rep.Errors)
 	}
 	wantCombos := 1
 	if len(bins) == 2 {

@@ -40,7 +40,9 @@ Only to check the harness works; the numbers from a shared machine mean nothing.
 cd conformance && go run ./cmd/bench -quick -go /path/to/chisel-go -rust ../rust/target/release/chisel
 ```
 
-Flags: `-go`/`-rust` (or `CHISEL_GO_BIN`/`CHISEL_RUST_BIN`; with one binary only
+A failed trial does not abort the run: it is listed (combo, iteration, metric, error) in a "Failed trials" table and in `errors`/`error_counts` in the JSON, `bench.json`/`bench.md` are always written, and the command exits 1 at the end. Metrics measured before the failure are kept.
+
+Flags: `-combos go-rust,...` (default all four), `-go`/`-rust` (or `CHISEL_GO_BIN`/`CHISEL_RUST_BIN`; with one binary only
 the matching combo runs), `-quick`, `-n`, `-budget`, `-threshold`, `-json`, `-md`.
 `go test ./cmd/bench` runs the unit tests and a quick smoke run (it uses the
 Rust binary at `rust/target/release/chisel` if it exists).

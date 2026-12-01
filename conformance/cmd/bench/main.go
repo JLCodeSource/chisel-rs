@@ -20,6 +20,7 @@ func main() {
 	jsonOut := flag.String("json", "bench.json", "write the JSON report here")
 	mdOut := flag.String("md", "bench.md", "write the markdown report here")
 	threshold := flag.Float64("threshold", 0, "flag Rust/Go regressions beyond this fraction (0.25 = 25%); 0 disables")
+	only := flag.String("combos", "", "comma-separated combos to run, e.g. go-rust (default all four)")
 	flag.Parse()
 	if *quick {
 		n, budget := cfg.Iterations, cfg.Budget
@@ -33,7 +34,12 @@ func main() {
 			}
 		})
 	}
-	rep, err := Run(cfg, map[string]string{"go": *goBin, "rust": *rustBin}, os.Stderr)
+	combos, err := ParseCombos(*only)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "bench:", err)
+		os.Exit(2)
+	}
+	rep, err := Run(cfg, map[string]string{"go": *goBin, "rust": *rustBin}, combos, os.Stderr)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "bench:", err)
 		os.Exit(1)
@@ -62,4 +68,8 @@ func main() {
 		os.Exit(1)
 	}
 	fmt.Print(md)
+	if len(rep.Errors) > 0 {
+		fmt.Fprintf(os.Stderr, "bench: %d trial(s) failed\n", len(rep.Errors))
+		os.Exit(1)
+	}
 }

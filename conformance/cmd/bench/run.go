@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"runtime"
@@ -54,11 +55,17 @@ func Metrics(cfg Config) []MetricDef {
 	)
 }
 
+// TrialFunc runs one scheduled trial. On failure it may still return the
+// values measured before the failure, plus an error (a *StageError names the
+// metric that failed).
+type TrialFunc func(Trial) (map[string]float64, error)
+
 // Run executes the ABAB schedule for every combo whose binaries exist in bins
-// (keys "go" and "rust") and reports the results.
-func Run(cfg Config, bins map[string]string, log io.Writer) (Report, error) {
+// (keys "go" and "rust") and reports the results. Failed trials are recorded
+// in the report, not returned as an error; check Report.Errors.
+func Run(cfg Config, bins map[string]string, only []Combo, log io.Writer) (Report, error) {
 	var combos []Combo
-	for _, c := range AllCombos() {
+	for _, c := range only {
 		if bins[c.Client] != "" && bins[c.Server] != "" {
 			combos = append(combos, c)
 		}
@@ -66,7 +73,32 @@ func Run(cfg Config, bins map[string]string, log io.Writer) (Report, error) {
 	if len(combos) == 0 {
 		return Report{}, fmt.Errorf("no binaries given")
 	}
+	fn := func(tr Trial) (map[string]float64, error) {
+		return runTrial(cfg, bins[tr.Combo.Client], bins[tr.Combo.Server])
+	}
+	rep := runSchedule(cfg, combos, fn, log)
+	rep.Meta.Versions = map[string]string{}
+	for k, b := range bins {
+		if b != "" {
+			rep.Meta.Versions[k] = version(b)
+		}
+	}
+	return rep, nil
+}
+
+func newTrialError(tr Trial, err error) TrialError {
+	trialErr := TrialError{Combo: tr.Combo.Name(), Iteration: tr.Iteration + 1, Error: err.Error()}
+	var se *StageError
+	if errors.As(err, &se) {
+		trialErr.Metric, trialErr.Error = se.Metric, se.Err.Error()
+	}
+	return trialErr
+}
+
+// runSchedule runs every trial, recording failures and carrying on.
+func runSchedule(cfg Config, combos []Combo, fn TrialFunc, log io.Writer) Report {
 	var samples []Sample
+	var errs []TrialError
 	start := time.Now()
 	done := 0 // completed rounds
 	trials := Schedule(combos, cfg.Iterations)
@@ -77,23 +109,19 @@ func Run(cfg Config, bins map[string]string, log io.Writer) (Report, error) {
 			break
 		}
 		fmt.Fprintf(log, "[%d/%d] iteration %d: %s\n", i+1, len(trials), tr.Iteration+1, tr.Combo.Name())
-		vals, err := runTrial(cfg, bins[tr.Combo.Client], bins[tr.Combo.Server])
-		if err != nil {
-			return Report{}, fmt.Errorf("%s: %w", tr.Combo.Name(), err)
-		}
+		vals, err := fn(tr)
 		for k, v := range vals {
 			samples = append(samples, Sample{tr.Combo.Name(), k, v})
+		}
+		if err != nil {
+			fmt.Fprintf(log, "  FAILED: %s\n", err)
+			errs = append(errs, newTrialError(tr, err))
 		}
 		if (i+1)%len(combos) == 0 {
 			done++
 		}
 	}
 	meta := Meta{Time: time.Now().UTC().Format(time.RFC3339), Iterations: done, Quick: cfg.Quick,
-		NumCPU: runtime.NumCPU(), GOOS: runtime.GOOS, GOARCH: runtime.GOARCH, Versions: map[string]string{}}
-	for k, b := range bins {
-		if b != "" {
-			meta.Versions[k] = version(b)
-		}
-	}
-	return BuildReport(meta, Metrics(cfg), samples), nil
+		NumCPU: runtime.NumCPU(), GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}
+	return BuildReport(meta, Metrics(cfg), samples).WithErrors(errs)
 }
