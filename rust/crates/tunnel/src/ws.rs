@@ -238,3 +238,50 @@ where
         WebSocketStream::from_raw_socket(stream, Role::Server, Some(config)).await,
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Records every message handed to the sink.
+    #[derive(Default)]
+    struct Collect(Vec<Message>);
+
+    impl Sink<Message> for Collect {
+        type Error = WsError;
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+            Poll::Ready(Ok(()))
+        }
+        fn start_send(mut self: Pin<&mut Self>, m: Message) -> Result<(), WsError> {
+            self.0.push(m);
+            Ok(())
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Go closes the websocket on any incoming message over 512 KiB
+    /// (`share/cnet/conn_ws.go:21,25`), so a large write must be split. The bound is the
+    /// SSH max transport packet, 256 KiB (`conn_ws.go:20`).
+    #[tokio::test]
+    async fn large_write_is_split_below_go_read_limit() {
+        let mut ws = WsStream::new(Collect::default());
+        let data: Vec<u8> = (0..1 << 20).map(|i| (i % 251) as u8).collect();
+        ws.write_all(&data).await.unwrap();
+        let msgs = &ws.inner.0;
+        assert!(msgs.len() >= 4, "1 MiB went out in {} message(s)", msgs.len());
+        let mut got = Vec::new();
+        for m in msgs {
+            let Message::Binary(b) = m else {
+                panic!("non-binary message")
+            };
+            assert!(b.len() <= 256 * 1024, "message of {} bytes", b.len());
+            got.extend_from_slice(b);
+        }
+        assert_eq!(got, data);
+    }
+}
