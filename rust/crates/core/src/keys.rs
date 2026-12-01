@@ -281,35 +281,48 @@ fn decode_chisel_key(key: &str) -> Result<PrivateKey, String> {
     PrivateKey::from_sec1_der(&der)
 }
 
-/// Go's `pem.Decode` on the first block: its type and the base64 body, headers dropped.
-fn first_pem_block(pem: &str) -> Option<(&str, String, bool)> {
+/// The first PEM block of a file, as Go's `pem.Decode` reads it (text before it is skipped).
+struct PemBlock<'a> {
+    typ: &'a str,
+    /// Base64 body with RFC 1421 headers (`Proc-Type: ...`) dropped.
+    body: String,
+    /// A legacy `Proc-Type: 4,ENCRYPTED` header was present.
+    encrypted: bool,
+}
+
+fn first_pem_block(pem: &str) -> Option<PemBlock<'_>> {
     const BEGIN: &str = "-----BEGIN ";
     let start = pem.find(BEGIN)? + BEGIN.len();
     let type_len = pem[start..].find("-----")?;
     let typ = &pem[start..start + type_len];
     let body_start = start + type_len + 5;
-    let end = format!("-----END {typ}-----");
-    let body_len = pem[body_start..].find(&end)?;
-    let mut lines = pem[body_start..body_start + body_len]
+    let body_len = pem[body_start..].find(&format!("-----END {typ}-----"))?;
+    let (mut body, mut encrypted) = (String::new(), false);
+    for line in pem[body_start..body_start + body_len]
         .lines()
-        .map(str::trim);
-    let mut headers_encrypted = false;
-    let mut body = String::new();
-    for line in lines.by_ref() {
+        .map(str::trim)
+    {
         if line.contains(':') {
-            headers_encrypted |= line.starts_with("Proc-Type:") && line.contains("ENCRYPTED");
+            encrypted |= line.starts_with("Proc-Type:") && line.contains("ENCRYPTED");
         } else {
             body.push_str(line);
         }
     }
-    Some((typ, body, headers_encrypted))
+    Some(PemBlock {
+        typ,
+        body,
+        encrypted,
+    })
 }
 
 /// `ssh.ParsePrivateKey` (`ParseRawPrivateKey`): the PEM types Go accepts, and its errors.
 fn parse_pem(pem: &str) -> Result<HostKey, String> {
-    let (typ, body, header_encrypted) =
-        first_pem_block(pem).ok_or_else(|| "ssh: no key found".to_string())?;
-    if typ == "ENCRYPTED PRIVATE KEY" || header_encrypted {
+    let PemBlock {
+        typ,
+        body,
+        encrypted,
+    } = first_pem_block(pem).ok_or_else(|| "ssh: no key found".to_string())?;
+    if typ == "ENCRYPTED PRIVATE KEY" || encrypted {
         return Err(PASSPHRASE_PROTECTED.to_string());
     }
     if !matches!(

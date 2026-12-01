@@ -127,6 +127,12 @@ with trailing newline), `chisel_key` (`ck-` + unpadded base64 of the same DER),
 (standard base64 of SHA-256 of the ssh public key blob; this is the string in
 the server's `Fingerprint <fp>` log line and the client's `--fingerprint`).
 
+The `cli` cases `keyfile_*` also cover every PEM type `ssh.ParsePrivateKey`
+accepts (`server/server.go:109`; x/crypto `ParseRawPrivateKey`): SEC1, PKCS8,
+PKCS1 RSA and OPENSSH keys of several algorithms, and the passphrase and
+unsupported-type errors. OpenSSH PEMs embed random bytes, so they are committed
+inputs in `share/ccrypto/testdata`; the expected fingerprints are computed by Go.
+
 An empty seed is not deterministic (Go uses `crypto/rand`), so it has no
 vector; `cli` cases cover the random paths with patterns.
 
