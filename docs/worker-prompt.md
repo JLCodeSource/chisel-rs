@@ -10,14 +10,14 @@ Steps:
    - then `feat:` or `fix:`;
    - then `refactor:`.
 
-   Never skip the refactor. If your own change needs none, look more widely (neighbouring code, harness, shared helpers, duplicated test setup) and make a broader refactor. Docs-only beads may skip red/green, but every claim must still be checked against the Go source with file:line citations. Never make an empty `refactor:` commit (`--allow-empty` is not allowed): every refactor changes code.
+   Never skip the refactor. If your own change needs none, look more widely (neighbouring code, harness, shared helpers, duplicated test setup) and make a broader refactor. Docs-only beads may skip red/green, but every claim must still be checked against the Go source with file:line citations. Every `refactor:` fixes something real, even if unrelated to your change; never an empty commit (`--allow-empty` is not allowed) and never churn. If the refactor the code needs is deeper than this task should take on, hand it up instead: describe it in the PR body under "Refactor handed up" (what, where, why), and the Opus orchestrator reviews it in depth and does it on the branch before merging.
 4. **Out-of-scope findings:** file them with `bd create ... -l project:chisel-rs --deps discovered-from:{BEAD_ID}`. Don't widen your bead. Record progress on your bead with `bd update {BEAD_ID} --append-notes "..."`.
 5. **Finish with a PR:**
    - `git fetch origin main && git rebase origin/main`.
    - Run all the checks listed in AGENTS.md, including `make ratchet` twice (all 4 combos).
    - `git push -u origin bead/{BEAD_ID}`. Use `--force-with-lease` after a rebase.
    - Open a PR against `main`: `gh api repos/JLCodeSource/chisel-rs/pulls -f title='{BEAD_ID}: <short title>' -f head='bead/{BEAD_ID}' -f base=main -f body='<report>'`.
-     - The body is your report: the ordered red/green/refactor commits, checks run and their results, tests added, follow-on beads and why, and open questions.
+     - The body is your report: the ordered red/green/refactor commits, checks run and their results, tests added, follow-on beads and why, any "Refactor handed up", and open questions.
      - End the body with: 🤖 Generated with [Claude Code](https://claude.com/claude-code)
    - Run `bd update {BEAD_ID} --append-notes "PR #<n> open"`.
    - **Do not merge your PR.** The orchestrator reviews and integrates it, and may send it back. If it does, push fixes to the same branch and reply.
