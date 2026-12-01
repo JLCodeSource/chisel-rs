@@ -15,6 +15,7 @@ TestFingerprintLegacyMD5Matching
 TestFingerprintMatching
 TestFingerprintMatchingKeyFile
 TestMultipleRemotes
+TestSingleDashLongFlags
 TestSmokeLocalTCPForward
 TestAuthFile
 TestAuthMissingCredentialsRejected
