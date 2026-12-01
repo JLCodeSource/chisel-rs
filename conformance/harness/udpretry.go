@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"errors"
 	"net"
 	"time"
 )
@@ -33,11 +34,16 @@ func UDPRoundTripRetry(conn *net.UDPConn, relay *net.UDPAddr, pkt []byte, window
 
 // QuietRoundTrips performs rounds retried round trips of pkt via relay. The
 // caller's flood is expected to be running; floodActive reports whether it
-// still is. (Currently unchecked: any reply within the window passes.)
+// still is: a reply that arrives after the flood ended does not count, since
+// an association blocked for the whole flood would otherwise pass once it
+// ends. Lost datagrams are retried within the window as UDPRoundTripRetry does.
 func QuietRoundTrips(conn *net.UDPConn, relay *net.UDPAddr, pkt []byte, rounds int, window, interval time.Duration, floodActive func() bool) error {
 	for range rounds {
 		if _, err := UDPRoundTripRetry(conn, relay, pkt, window, interval); err != nil {
 			return err
+		}
+		if !floodActive() {
+			return errors.New("reply arrived only after the flood ended")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
