@@ -151,7 +151,7 @@ coverage through the real binaries.
 | B-107 | UDP remotes (`/udp`): gob-framed datagrams, peer limit `$CHISEL_UDP_MAX_CONNS`, deadline `$CHISEL_UDP_DEADLINE`, max `$CHISEL_UDP_MAX_SIZE`. | `share/tunnel/tunnel_in_proxy_udp.go:47-54`, `share/tunnel/udp.go` | `TestUDPForward`, `TestUDPReverse`, `TestUDPConnCapRecovery`, `TestSocksUDPAssociationLimit`, `TestSocksUDPDestinationLimit`, `TestSocksUDPPacketSizeLimit` | ⚠️ plain UDP ✅ (`TestUDPForward`, `TestUDPReverse`, `TestUDPConnCapRecovery`); SOCKS UDP ✅ |
 | B-108 | HTTP CONNECT and SOCKS5 outbound proxy support. | `client/client.go:280-310` | `TestViaHTTPConnectProxy`, `TestViaSocks5Proxy` | ❌ (see B-047) |
 | B-109 | Config verification timeout: if no `config` request arrives within `$CHISEL_CONFIG_TIMEOUT` (10 s) the server closes the connection (debug `Timeout waiting for configuration`). A connection closed before config does not crash the server. | `server/server_handler.go:86-100` | `TestConnCloseBeforeConfig` (no panic). Timeout UNCOVERED | ✅ `TestConnCloseBeforeConfig` |
-| B-110 | Server logs when client and server versions differ (`Client version (x) differs from server version (y)`), skipping `0.0.0*`/empty dev versions. | `server/server_handler.go:114-123` | UNCOVERED | ✅ (`server/src/handshake.rs`, `session.rs`) |
+| B-110 | Server logs when client and server versions differ (`Client version (x) differs from server version (y)`), skipping `0.0.0*`/empty dev versions. | `server/server_handler.go:114-123` | `TestDevClientVersionNotLogged`, `TestDevServerNeverLogsVersionMismatch`, `TestEqualVersionNotLogged` (raw SSH peer sets the config `Version`), `TestVersionMismatchIsLogged` (exact text; dev-built servers never log, so it falls back to a Go build stamped via `-X share.BuildVersion`: pins Go only, a stamped Rust server needs `CHISEL_BUILD_VERSION` at build time) | ✅ (`server/src/handshake.rs`, `session.rs`) |
 
 ## 9. HTTP surface of the server
 
@@ -282,7 +282,7 @@ Counts exclude rows marked `n/a` (not observable). **Covered** means at least on
 **Tunnelling behaviour**
 
 * B-109 (partial): Config verification timeout: if no `config` request arrives within …
-* B-110: Server logs when client and server versions differ …
+* B-110: covered, see the table row.
 
 **HTTP surface of the server**
 

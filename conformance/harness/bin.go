@@ -33,6 +33,23 @@ func resolve(t testing.TB, env string) string {
 	return builtBin
 }
 
+// BuildGoStamped builds the Go chisel from the repo root with its build
+// version stamped (-X share.BuildVersion=version), for observing behaviour
+// that dev builds (0.0.0*) deliberately suppress. The result is always the Go
+// implementation, whatever CHISEL_*_BIN says.
+func BuildGoStamped(t testing.TB, version string) string {
+	t.Helper()
+	root, err := repoRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "chisel-stamped")
+	if err := goBuild(root, out, "-ldflags", "-X github.com/jpillora/chisel/share.BuildVersion="+version); err != nil {
+		t.Fatalf("stamped build: %v", err)
+	}
+	return out
+}
+
 func repoRoot() (string, error) {
 	dir, err := os.Getwd()
 	if err != nil {
@@ -61,10 +78,19 @@ func buildGo() (string, error) {
 		return "", err
 	}
 	out := filepath.Join(dir, "chisel")
-	cmd := exec.Command("go", "build", "-o", out, ".")
-	cmd.Dir = root
-	if b, err := cmd.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("%v\n%s", err, b)
+	if err := goBuild(root, out); err != nil {
+		return "", err
 	}
 	return out, nil
+}
+
+// goBuild runs `go build <flags> -o out .` in dir, folding the compiler output
+// into the error.
+func goBuild(dir, out string, flags ...string) error {
+	cmd := exec.Command("go", append(append([]string{"build"}, flags...), "-o", out, ".")...)
+	cmd.Dir = dir
+	if b, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%v\n%s", err, b)
+	}
+	return nil
 }

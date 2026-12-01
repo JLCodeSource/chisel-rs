@@ -96,11 +96,18 @@ func (c *SSHConn) SendConfig(t testing.TB, remotes ...string) {
 // whether the server accepted the config, and its reply.
 func (c *SSHConn) TrySendConfig(t testing.TB, remotes ...string) (bool, string) {
 	t.Helper()
+	return c.TrySendConfigVersion(t, "0", remotes...)
+}
+
+// TrySendConfigVersion is TrySendConfig reporting the given client version in
+// the config request (the chisel client sends its build version there).
+func (c *SSHConn) TrySendConfigVersion(t testing.TB, version string, remotes ...string) (bool, string) {
+	t.Helper()
 	var rs []map[string]any
 	for _, r := range remotes {
 		rs = append(rs, parseRemote(t, r))
 	}
-	cfg, err := json.Marshal(map[string]any{"Version": "0", "Remotes": rs})
+	cfg, err := json.Marshal(map[string]any{"Version": version, "Remotes": rs})
 	if err != nil {
 		t.Fatal(err)
 	}
