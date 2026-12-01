@@ -22,6 +22,8 @@ type TLSCerts struct {
 	ServerCert, ServerKey string
 	// Self-signed client-auth certificate.
 	ClientCert, ClientKey string
+	// A second client-auth certificate, never trusted by any server CA.
+	UntrustedClientCert, UntrustedClientKey string
 	// A directory containing only ClientCert (for a directory --tls-ca).
 	ClientCertDir string
 	// An unrelated self-signed certificate, for wrong-CA cases.
@@ -33,6 +35,11 @@ type TLSCerts struct {
 // ClientAuthArgs returns extra followed by the client mTLS flags.
 func (c *TLSCerts) ClientAuthArgs(extra ...string) []string {
 	return append(extra, "--tls-cert", c.ClientCert, "--tls-key", c.ClientKey)
+}
+
+// UntrustedClientAuthArgs is ClientAuthArgs with the untrusted client cert.
+func (c *TLSCerts) UntrustedClientAuthArgs(extra ...string) []string {
+	return append(extra, "--tls-cert", c.UntrustedClientCert, "--tls-key", c.UntrustedClientKey)
 }
 
 // NewTLSCerts generates a fresh set of certificates.
@@ -47,6 +54,8 @@ func NewTLSCerts(t testing.TB) *TLSCerts {
 
 	cli := newCert(t, certSpec{usage: x509.ExtKeyUsageClientAuth})
 	c.ClientCert, c.ClientKey = cli.write(t, dir, "client")
+	untrusted := newCert(t, certSpec{usage: x509.ExtKeyUsageClientAuth})
+	c.UntrustedClientCert, c.UntrustedClientKey = untrusted.write(t, dir, "untrusted-client")
 	c.ClientCertDir = filepath.Join(dir, "client-ca")
 	if err := os.Mkdir(c.ClientCertDir, 0o755); err != nil {
 		t.Fatal(err)
