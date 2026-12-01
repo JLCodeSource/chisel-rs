@@ -1,0 +1,198 @@
+//! The server's plain-HTTP surface (`server/server_handler.go:19-53`) and `--backend`.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct Server(Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn start(extra: &[&str]) -> (Server, u16) {
+    let port = free_port();
+    let child = Command::new(env!("CARGO_BIN_EXE_chisel"))
+        .args(["server", "--host", "127.0.0.1", "--port", &port.to_string()])
+        .args(extra)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(Instant::now() < deadline, "server never listened");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    (Server(child), port)
+}
+
+/// Sends `request` and returns the whole response (the server closes after one).
+fn raw(port: u16, request: &str) -> String {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(request.as_bytes()).unwrap();
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn get(port: u16, path: &str) -> String {
+    raw(
+        port,
+        &format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+    )
+}
+
+fn status_and_body(resp: &str) -> (&str, &str) {
+    let (head, body) = resp.split_once("\r\n\r\n").unwrap_or((resp, ""));
+    (head.lines().next().unwrap_or(""), body)
+}
+
+#[test]
+fn health_is_ok() {
+    let (_s, port) = start(&[]);
+    let resp = get(port, "/health");
+    let (status, body) = status_and_body(&resp);
+    assert!(status.contains("200"), "{status}");
+    assert_eq!(body, "OK\n");
+}
+
+#[test]
+fn version_is_bare_build_version() {
+    let (_s, port) = start(&[]);
+    let resp = get(port, "/version");
+    let (status, body) = status_and_body(&resp);
+    assert!(status.contains("200"), "{status}");
+    assert_eq!(body, "0.0.0-src");
+}
+
+#[test]
+fn unknown_paths_are_404_not_found() {
+    let (_s, port) = start(&[]);
+    for path in ["/", "/nope", "/health/", "/version/x"] {
+        let resp = get(port, path);
+        let (status, body) = status_and_body(&resp);
+        assert!(status.contains("404"), "{path}: {status}");
+        assert_eq!(body, "Not found", "{path}");
+    }
+}
+
+#[test]
+fn other_websocket_subprotocol_falls_through_to_routes() {
+    let (_s, port) = start(&[]);
+    let req = |path: &str| {
+        format!(
+            "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Protocol: other\r\n\r\n"
+        )
+    };
+    let resp = raw(port, &req("/health"));
+    let (status, body) = status_and_body(&resp);
+    assert!(status.contains("200"), "{status}");
+    assert_eq!(body, "OK\n");
+    assert!(raw(port, &req("/nope")).contains("404"));
+}
+
+/// A one-shot backend that echoes the request line and Host header.
+fn backend() -> (u16, std::thread::JoinHandle<()>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let h = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut c, _) = l.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = c.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let target = req.split_whitespace().nth(1).unwrap_or("").to_owned();
+            let host = req
+                .lines()
+                .find_map(|l| l.strip_prefix("Host: "))
+                .unwrap_or("")
+                .to_owned();
+            let body = format!("backend saw {target} host={host}");
+            let _ = write!(
+                c,
+                "HTTP/1.1 200 OK\r\nX-Backend: yes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (port, h)
+}
+
+#[test]
+fn backend_proxies_every_path_including_health() {
+    let (bport, _h) = backend();
+    let url = format!("http://127.0.0.1:{bport}");
+    let (_s, port) = start(&["--backend", &url]);
+    let resp = get(port, "/some/path?x=1");
+    assert!(resp.contains("X-Backend: yes"), "{resp}");
+    let (_, body) = status_and_body(&resp);
+    assert_eq!(
+        body,
+        format!("backend saw /some/path?x=1 host=127.0.0.1:{bport}")
+    );
+    let resp = get(port, "/health");
+    let (_, body) = status_and_body(&resp);
+    assert!(body.starts_with("backend saw /health"), "{body}");
+}
+
+#[test]
+fn proxy_is_an_alias_for_backend() {
+    let (bport, _h) = backend();
+    let url = format!("http://127.0.0.1:{bport}");
+    let (_s, port) = start(&["--proxy", &url]);
+    assert!(get(port, "/x").contains("backend saw /x"));
+}
+
+#[test]
+fn backend_without_host_is_fatal() {
+    let o = Command::new(env!("CARGO_BIN_EXE_chisel"))
+        .args([
+            "server",
+            "--port",
+            &free_port().to_string(),
+            "--backend",
+            "nohost",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("server: Missing protocol (nohost)"), "{err}");
+}
+
+#[test]
+fn backend_logs_reverse_proxy_enabled() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_chisel"))
+        .args([
+            "server",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &free_port().to_string(),
+        ])
+        .args(["--backend", "http://127.0.0.1:1"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(800));
+    let _ = child.kill();
+    let o = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("server: Reverse proxy enabled"), "{err}");
+}
