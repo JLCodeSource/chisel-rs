@@ -824,7 +824,9 @@ func TestSocksUDPSourcePortSurvivesIdle(t *testing.T) {
 
 // A bounded burst through an association must not corrupt or duplicate
 // datagrams, block an unrelated association, or leave the association
-// unusable. Loss is host dependent and is not asserted.
+// unusable. Loss is host dependent and is not asserted. The unrelated
+// association must answer while the flood is still running (see
+// harness.QuietRoundTrips), re-sending only to cover lost datagrams.
 // conformance:tags parity
 func TestSocksUDPOverload(t *testing.T) {
 	for _, reverse := range bothDirections {
