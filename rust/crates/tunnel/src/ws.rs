@@ -280,7 +280,11 @@ mod tests {
         let data: Vec<u8> = (0..1 << 20).map(|i| (i % 251) as u8).collect();
         ws.write_all(&data).await.unwrap();
         let msgs = &ws.inner.0;
-        assert!(msgs.len() >= 4, "1 MiB went out in {} message(s)", msgs.len());
+        assert!(
+            msgs.len() >= 4,
+            "1 MiB went out in {} message(s)",
+            msgs.len()
+        );
         let mut got = Vec::new();
         for m in msgs {
             let Message::Binary(b) = m else {
