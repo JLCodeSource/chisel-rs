@@ -91,27 +91,7 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
         .as_deref()
         .filter(|s| !s.is_empty())
         .or(args.hostname.as_deref().filter(|h| !h.is_empty()));
-    let remotes = args
-        .remotes
-        .iter()
-        .map(|r| decode_remote(r).map_err(|e| format!("Failed to decode remote '{r}': {e}")))
-        .collect::<Result<Vec<_>, _>>()?;
-    if remotes.iter().filter(|r| r.stdio).count() > 1 {
-        return Err("Only one stdio is allowed".into());
-    }
-    // Go `CanListen`: confirm every non-reverse listener can bind before connecting.
-    if let Some(r) = remotes
-        .iter()
-        .find(|r| !r.reverse && !r.stdio && r.local_proto == "tcp" && !can_listen(r))
-    {
-        return Err(format!("Client cannot listen on {r}"));
-    }
-    if let Some(r) = remotes
-        .iter()
-        .find(|r| r.udpsocks || r.remote_proto != "tcp")
-    {
-        return Err(format!("chisel client: not implemented yet: remote {r}"));
-    }
+    let remotes = validate_remotes(&args.remotes)?;
     let server = parse_server_url(&args.server)?;
     let proxy = args
         .proxy
@@ -119,12 +99,7 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
         .filter(|p| !p.is_empty())
         .map(proxy::Proxy::parse)
         .transpose()?;
-    // Go: `ParseAuth`, then an --auth without a user is fatal.
-    if let Some(auth) = args.auth.as_deref().filter(|a| !a.is_empty())
-        && parse_auth(auth).0.is_empty()
-    {
-        return Err("invalid auth string, expected <user>:<pass>".into());
-    }
+    validate_auth(args.auth.as_deref())?;
     chisel_core::log::set_verbose(args.verbose);
     let tls = server
         .tls
@@ -168,4 +143,39 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
 /// Whether `remote`'s local TCP address can be bound right now (Go `Remote.CanListen`).
 fn can_listen(remote: &Remote) -> bool {
     std::net::TcpListener::bind(remote.local()).is_ok()
+}
+
+/// Go `NewClient`'s remote validation (client/client.go:154-174), in Go's order.
+fn validate_remotes(specs: &[String]) -> Result<Vec<Remote>, String> {
+    let remotes = specs
+        .iter()
+        .map(|s| decode_remote(s).map_err(|e| format!("Failed to decode remote '{s}': {e}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    if remotes.iter().filter(|r| r.stdio).count() > 1 {
+        return Err("Only one stdio is allowed".into());
+    }
+    // Confirm every non-reverse TCP listener can bind before connecting.
+    if let Some(r) = remotes
+        .iter()
+        .find(|r| !r.reverse && !r.stdio && r.local_proto == "tcp" && !can_listen(r))
+    {
+        return Err(format!("Client cannot listen on {r}"));
+    }
+    if let Some(r) = remotes
+        .iter()
+        .find(|r| r.udpsocks || r.remote_proto != "tcp")
+    {
+        return Err(format!("chisel client: not implemented yet: remote {r}"));
+    }
+    Ok(remotes)
+}
+
+/// Go: an `--auth` that parses to an empty user is fatal (client/client.go:185-187).
+fn validate_auth(auth: Option<&str>) -> Result<(), String> {
+    match auth.filter(|a| !a.is_empty()) {
+        Some(a) if parse_auth(a).0.is_empty() => {
+            Err("invalid auth string, expected <user>:<pass>".into())
+        }
+        _ => Ok(()),
+    }
 }
