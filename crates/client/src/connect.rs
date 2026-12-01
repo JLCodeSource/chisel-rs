@@ -566,7 +566,7 @@ where
         socks: serves.socks,
         _closed: closed_tx,
     };
-    let mut session = client::connect_stream(Arc::new(client::Config::default()), ws, handler)
+    let mut session = client::connect_stream(Arc::new(ssh_config()), ws, handler)
         .await
         .map_err(|e| {
             log_handshake_failed(
@@ -771,9 +771,26 @@ async fn open_logged(session: &Handle<Handler>, dest: &str) -> Option<Channel<Ms
     }
 }
 
+/// The SSH client settings: Go's cipher order (see [`chisel_tunnel::ssh::preferred`]).
+fn ssh_config() -> client::Config {
+    client::Config {
+        preferred: chisel_tunnel::ssh::preferred(),
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The negotiated cipher follows the client's order, so the client must lead with GCM.
+    #[test]
+    fn ssh_client_prefers_aes_gcm() {
+        assert_eq!(
+            ssh_config().preferred.cipher[0].as_ref(),
+            "aes128-gcm@openssh.com"
+        );
+    }
 
     const UNLIMITED: Retry = Retry {
         max_count: -1,

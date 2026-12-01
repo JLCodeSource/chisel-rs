@@ -70,6 +70,7 @@ fn ssh_config(key: &HostKey) -> Result<server::Config, String> {
         ),
         keys: vec![key.ssh_key().clone()],
         auth_rejection_time: std::time::Duration::from_millis(10),
+        preferred: chisel_tunnel::ssh::preferred(),
         ..Default::default()
     })
 }
@@ -659,12 +660,7 @@ mod tests {
     fn ssh_prefers_go_cipher_order() {
         let key = chisel_core::keys::PrivateKey::from_seed(b"cipher").host_key();
         let config = ssh_config(&key).unwrap();
-        let got: Vec<&str> = config
-            .preferred
-            .cipher
-            .iter()
-            .map(|c| c.as_ref())
-            .collect();
+        let got: Vec<&str> = config.preferred.cipher.iter().map(|c| c.as_ref()).collect();
         assert_eq!(
             got,
             [
