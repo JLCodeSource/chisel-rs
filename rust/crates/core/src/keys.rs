@@ -241,6 +241,23 @@ pub enum FingerprintMatch {
     LegacyMd5 { sha256: String },
 }
 
+/// Go treats any non-empty `--fingerprint` that is not valid base64 as a legacy MD5 value.
+fn is_legacy_md5(expect: &str) -> bool {
+    !expect.is_empty() && STANDARD.decode(expect).is_err()
+}
+
+/// Go logs this before it verifies a legacy MD5 `--fingerprint`, so it appears even when the
+/// check then fails. `None` unless `expect` is a non-empty, non-base64 (i.e. MD5) value.
+pub fn legacy_md5_notice(expect: &str, blob: &[u8]) -> Option<String> {
+    if !is_legacy_md5(expect) {
+        return None;
+    }
+    let sha256 = fingerprint_sha256(blob);
+    Some(format!(
+        "Specified deprecated MD5 fingerprint ({expect}), please update to the new SHA256 fingerprint: {sha256}"
+    ))
+}
+
 /// The client's host-key check (Go's `client.verifyServer`). `expect` is the `--fingerprint`
 /// value: base64 SHA-256, or the full colon-separated MD5 form. Anything that is not valid
 /// base64 is treated as MD5, and prefixes never match.
@@ -249,7 +266,7 @@ pub fn verify_fingerprint(expect: &str, blob: &[u8]) -> Result<FingerprintMatch,
         return Ok(FingerprintMatch::Unchecked);
     }
     let sha256 = fingerprint_sha256(blob);
-    if STANDARD.decode(expect).is_err() {
+    if is_legacy_md5(expect) {
         let got = fingerprint_md5(blob);
         return if got == expect {
             Ok(FingerprintMatch::LegacyMd5 { sha256 })
