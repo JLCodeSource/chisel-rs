@@ -17,6 +17,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 
+use crate::acme::Manager;
+
 use crate::env;
 use crate::handshake::{channel_allowed, check_config, versions_differ};
 use crate::http::{Backend, Head, Route, reject, serve_plain};
@@ -82,10 +84,19 @@ pub struct Options {
     pub socks5: bool,
     /// Who may connect; empty means everybody.
     pub users: Arc<Users>,
-    /// `--tls-key`/`--tls-cert`: terminate TLS before the WebSocket upgrade.
-    pub tls: Option<TlsAcceptor>,
+    /// `--tls-key`/`--tls-cert` or `--tls-domain`: terminate TLS before the WebSocket upgrade.
+    pub tls: Option<Tls>,
     /// `--backend`/`--proxy`: where non-chisel HTTP requests go.
     pub backend: Option<Backend>,
+}
+
+/// How a connection's TLS is terminated.
+#[derive(Clone)]
+pub enum Tls {
+    /// `--tls-key`/`--tls-cert`: one fixed certificate.
+    Static(TlsAcceptor),
+    /// `--tls-domain`: certificates ordered on demand from an ACME CA.
+    Acme(Arc<Manager>),
 }
 
 impl Options {
@@ -131,10 +142,17 @@ async fn connection(
     let peer = peer_addr.map(|a| a.to_string()).unwrap_or_default();
     let peer_ip = peer_addr.map(|a| a.ip());
     match options.tls.clone() {
-        Some(acceptor) => {
+        Some(Tls::Static(acceptor)) => {
             let tls = acceptor.accept(tcp).await.map_err(|e| e.to_string())?;
             session(config, tls, options, id, peer, peer_ip).await
         }
+        Some(Tls::Acme(manager)) => match manager.accept(tcp).await.inspect_err(|e| {
+            // Go's net/http logs a failed handshake (autocert's errors included) like this.
+            chisel_core::log::print_stamped(&format!("http: TLS handshake error from {peer}: {e}"));
+        })? {
+            Some(tls) => session(config, tls, options, id, peer, peer_ip).await,
+            None => Ok(()),
+        },
         None => session(config, tcp, options, id, peer, peer_ip).await,
     }
 }

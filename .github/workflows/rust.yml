@@ -25,6 +25,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
+      # A local ACME server for the --tls-domain test (never the real LetsEncrypt).
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+      - name: Install Pebble
+        run: |
+          # Pinned: a reproducible ACME test server.
+          export GOBIN="$RUNNER_TEMP/pebble-bin"
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@v2.10.3
+          echo "PEBBLE_BIN=$GOBIN/pebble" >> "$GITHUB_ENV"
+          cd "$(mktemp -d)" && go mod init pebblecerts >/dev/null 2>&1
+          go get github.com/letsencrypt/pebble/v2@v2.10.3 >/dev/null 2>&1
+          echo "PEBBLE_CERTS=$(go list -m -f '{{.Dir}}' github.com/letsencrypt/pebble/v2)/test/certs" >> "$GITHUB_ENV"
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace

@@ -17,3 +17,4 @@ path = "src/main.rs"
 
 [dev-dependencies]
 rustls.workspace = true
+rustls-pki-types = "1"
