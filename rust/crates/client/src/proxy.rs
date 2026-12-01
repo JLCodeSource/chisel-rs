@@ -236,6 +236,17 @@ where
 mod tests {
     use super::*;
 
+    /// Go's net package sets TCP_NODELAY on every dialled socket. Without it Nagle holds each
+    /// small SSH handshake write until the peer's delayed ACK, a ~40 ms stall per round trip
+    /// that made the Rust client take ~90 ms to connect (bead pf-0gu).
+    #[tokio::test]
+    async fn dial_disables_nagle() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap().to_string();
+        let tcp = Proxy::dial(None, &target).await.unwrap();
+        assert!(tcp.nodelay().unwrap(), "TCP_NODELAY is off");
+    }
+
     #[test]
     fn parses_scheme_credentials_and_host() {
         let p = Proxy::parse("socks5://su:s%23p@127.0.0.1:1080").unwrap();
