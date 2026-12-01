@@ -315,19 +315,23 @@ async fn bind_remotes(
 ) -> Result<(), String> {
     for remote in remotes.iter().filter(|r| !r.reverse) {
         if remote.stdio {
-            info!("tun: proxy#{remote}: Listening");
+            log_listening(remote);
             listeners.spawn(serve_stdio(slot.clone(), wait, remote.remote()));
         } else if remote.local_proto == "udp" {
             let socket = UdpSocket::bind(remote.local())
                 .await
                 .map_err(|e| format!("listen: {e}"))?;
-            info!("tun: proxy#{remote}: Listening");
+            log_listening(remote);
             listeners.spawn(serve_udp(slot.clone(), wait, socket, remote.remote()));
         } else {
-            let listener = TcpListener::bind(remote.local())
-                .await
-                .map_err(|e| listen_error(&remote.local(), &e))?;
-            info!("tun: proxy#{remote}: Listening");
+            let listener = TcpListener::bind(remote.local()).await.map_err(|e| {
+                // Go's `Proxy.Errorf("tcp: %s", err)`, prefixed with the client's logger.
+                format!(
+                    "client: tun: proxy#{remote}: tcp: {}",
+                    listen_error(&remote.local(), &e)
+                )
+            })?;
+            log_listening(remote);
             if remote.udpsocks {
                 listeners.spawn(serve_udpsocks(
                     slot.clone(),
@@ -347,6 +351,11 @@ async fn bind_remotes(
         }
     }
     Ok(())
+}
+
+/// Go's `Proxy.listen` info line, logged once a proxy's listener is up.
+fn log_listening(remote: &Remote) {
+    info!("tun: proxy#{remote}: Listening");
 }
 
 /// Go's `keepAliveLoop`: ping the server, and close the connection on the first failed ping.
@@ -626,10 +635,25 @@ async fn serve_remote(
     name: String,
     dest: String,
 ) {
+    let accept = || chisel_tunnel::tcp::accept(&listener);
+    serve_accepted(accept, slot, wait, name, dest).await;
+}
+
+/// [`serve_remote`]'s loop over any source of accepted connections.
+async fn serve_accepted<A, F>(mut accept: A, slot: Slot, wait: Duration, name: String, dest: String)
+where
+    A: FnMut() -> F,
+    F: Future<Output = std::io::Result<TcpStream>>,
+{
     let mut count = 0;
     loop {
-        let Ok(conn) = chisel_tunnel::tcp::accept(&listener).await else {
-            continue;
+        // Go's `runTCP`: log the error and stop serving this proxy rather than retry.
+        let conn = match accept().await {
+            Ok(conn) => conn,
+            Err(e) => {
+                info!("tun: proxy#{name}: Accept error: {e}");
+                return;
+            }
         };
         let mut slot = slot.clone();
         let dest = dest.clone();
@@ -710,6 +734,22 @@ mod tests {
         min_interval: Duration::from_millis(10),
         max_interval: Duration::from_millis(20),
     };
+
+    /// Go's `runTCP` stops serving a proxy whose `Accept` fails; looping on the error would
+    /// busy-spin (EMFILE fails again at once) instead.
+    #[tokio::test]
+    async fn accept_error_ends_the_proxy_instead_of_spinning() {
+        let (_live, slot) = watch::channel(None);
+        // Yields first so a spinning loop cannot starve the timeout that reports it.
+        let fails = || async {
+            tokio::task::yield_now().await;
+            Err(std::io::Error::other("too many open files"))
+        };
+        let served = serve_accepted(fails, slot, Duration::ZERO, "p".into(), "d".into());
+        tokio::time::timeout(Duration::from_millis(200), served)
+            .await
+            .expect("serve loop kept spinning after an accept error");
+    }
 
     /// Go's `runStdio` starts another pass whenever one ends, so a stdio remote outlives
     /// a closed channel (or no tunnel in time).
