@@ -24,11 +24,11 @@ where
 
 /// A ping reply is fine when it carries no payload or `pong`, whether the peer answered success
 /// or failure (Go only checks the payload, `tunnel.go:222-226`).
-pub fn check_pong(payload: &[u8]) -> Result<(), String> {
-    if payload.is_empty() || payload == b"pong" {
-        Ok(())
-    } else {
-        Err("strange ping response".into())
+pub fn check_pong(reply: Result<Vec<u8>, impl std::fmt::Display>) -> Result<(), String> {
+    match reply {
+        Ok(p) if p.is_empty() || p == b"pong" => Ok(()),
+        Ok(_) => Err("strange ping response".into()),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -67,8 +67,13 @@ mod tests {
 
     #[test]
     fn only_empty_or_pong_replies_pass() {
-        assert!(check_pong(b"").is_ok());
-        assert!(check_pong(b"pong").is_ok());
-        assert_eq!(check_pong(b"nope").unwrap_err(), "strange ping response");
+        let reply = |p: &[u8]| Ok::<_, String>(p.to_vec());
+        assert!(check_pong(reply(b"")).is_ok());
+        assert!(check_pong(reply(b"pong")).is_ok());
+        assert_eq!(
+            check_pong(reply(b"nope")).unwrap_err(),
+            "strange ping response"
+        );
+        assert_eq!(check_pong(Err::<Vec<u8>, _>("gone")).unwrap_err(), "gone");
     }
 }

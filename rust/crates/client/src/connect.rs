@@ -258,12 +258,12 @@ async fn run_session(server: &ServerUrl, remotes: &[Remote], opts: Options<'_>) 
 /// Go's `keepAliveLoop`: ping the server, and close the connection on the first failed ping.
 async fn keep_alive(session: Arc<Handle<Handler>>, interval: Duration, timeout: Duration) {
     let ping = || async {
-        match session.global_request("ping", b"").await {
-            Ok(GlobalRequestReply::Success(p) | GlobalRequestReply::Failure(p)) => {
-                chisel_core::keepalive::check_pong(&p)
-            }
-            Err(e) => Err(e.to_string()),
-        }
+        chisel_core::keepalive::check_pong(
+            session
+                .global_request("ping", b"")
+                .await
+                .map(|(GlobalRequestReply::Success(p) | GlobalRequestReply::Failure(p))| p),
+        )
     };
     let why = chisel_core::keepalive::run(interval, timeout, ping).await;
     debug!("ping failed: {why}");

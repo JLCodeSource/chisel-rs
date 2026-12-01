@@ -328,12 +328,12 @@ impl ChiselHandler {
 /// Go's `keepAliveLoop`: ping the client, and close the connection on the first failed ping.
 async fn keep_alive(handle: server::Handle, id: u32, interval: Duration, timeout: Duration) {
     let ping = || async {
-        match handle.global_request("ping", b"").await {
-            Ok(GlobalRequestReply::Success(p) | GlobalRequestReply::Failure(p)) => {
-                chisel_core::keepalive::check_pong(&p)
-            }
-            Err(e) => Err(e.to_string()),
-        }
+        chisel_core::keepalive::check_pong(
+            handle
+                .global_request("ping", b"")
+                .await
+                .map(|(GlobalRequestReply::Success(p) | GlobalRequestReply::Failure(p))| p),
+        )
     };
     let why = chisel_core::keepalive::run(interval, timeout, ping).await;
     debug!("session#{id}: ping failed: {why}");
