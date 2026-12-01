@@ -12,7 +12,7 @@ fn unhex(s: &str) -> Vec<u8> {
 }
 
 fn fixture() -> Value {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../fixtures/udp.json");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/udp.json");
     let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     assert_eq!(v["schema"], "chisel-rs/udp-frames/v1");
     v

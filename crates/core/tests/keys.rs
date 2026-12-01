@@ -4,7 +4,7 @@ use chisel_core::keys::{PrivateKey, determ_rand, generate_key_file, server_key};
 use serde_json::Value;
 
 fn fixture() -> Value {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../fixtures/keys.json");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/keys.json");
     let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     assert_eq!(v["schema"], "chisel-rs/keys/v1");
     v

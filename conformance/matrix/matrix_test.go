@@ -143,7 +143,7 @@ func TestRustBinaryDiscovery(t *testing.T) {
 	if p, ok := matrix.RustBinary(root); ok {
 		t.Fatalf("found %q in empty tree", p)
 	}
-	bin := filepath.Join(root, "rust", "target", "release", "chisel")
+	bin := filepath.Join(root, "target", "release", "chisel")
 	if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
 		t.Fatal(err)
 	}

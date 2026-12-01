@@ -1,18 +1,15 @@
 name: Rust
 on:
   pull_request:
-    paths: ["rust/**", ".github/workflows/rust.yml"]
+    paths: ["crates/**", "vendor/**", "fixtures/**", "Cargo.toml", "Cargo.lock", ".github/workflows/rust.yml"]
   push:
     branches: [main, master]
-    paths: ["rust/**", ".github/workflows/rust.yml"]
+    paths: ["crates/**", "vendor/**", "fixtures/**", "Cargo.toml", "Cargo.lock", ".github/workflows/rust.yml"]
 permissions:
   contents: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-defaults:
-  run:
-    working-directory: rust
 jobs:
   rust:
     name: fmt, clippy, test
@@ -23,8 +20,6 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
       # A local ACME server for the --tls-domain test (never the real LetsEncrypt).
       - uses: actions/setup-go@v6
         with:

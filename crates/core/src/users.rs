@@ -167,7 +167,7 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
-        let f: Fixture = serde_json::from_str(include_str!("../../../../fixtures/users.json"))
+        let f: Fixture = serde_json::from_str(include_str!("../../../fixtures/users.json"))
             .expect("users.json parses");
         assert_eq!(f.schema, "chisel-rs/users/v1");
         f

@@ -30,12 +30,10 @@ jobs:
           cache-dependency-path: upstream/chisel/go.sum
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
       - name: Build Go and Rust binaries
         run: |
           (cd upstream/chisel && go build -trimpath -ldflags "-s -w" -o "$RUNNER_TEMP/chisel-go" .)
-          (cd rust && cargo build --release)
+          cargo build --release
       - name: Run benchmark (~10 min budget)
         env:
           ITERATIONS: ${{ inputs.iterations || '7' }}
@@ -43,7 +41,7 @@ jobs:
         run: |
           cd conformance
           go run ./cmd/bench -n "$ITERATIONS" -budget 8m -threshold "$THRESHOLD" \
-            -go "$RUNNER_TEMP/chisel-go" -rust "$GITHUB_WORKSPACE/rust/target/release/chisel" \
+            -go "$RUNNER_TEMP/chisel-go" -rust "$GITHUB_WORKSPACE/target/release/chisel" \
             -json "$GITHUB_WORKSPACE/bench.json" -md "$GITHUB_WORKSPACE/bench.md"
       - name: Job summary
         if: always()
