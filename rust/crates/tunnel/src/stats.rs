@@ -12,33 +12,81 @@ pub struct ConnCount {
 }
 
 impl ConnCount {
+    /// A counter with nothing seen yet; `const`, so it can live in a `static`.
+    pub const fn new() -> Self {
+        ConnCount {
+            count: AtomicI32::new(0),
+            open: AtomicI32::new(0),
+        }
+    }
+
     /// The next connection number, starting at 1 (`ConnCount.New`).
     pub fn new_conn(&self) -> i32 {
-        todo!()
+        self.count.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     /// A connection became active (`ConnCount.Open`).
     pub fn open(&self) {
-        todo!()
+        self.open.fetch_add(1, Ordering::Relaxed);
     }
 
     /// A connection finished (`ConnCount.Close`).
     pub fn close(&self) {
-        todo!()
+        self.open.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 impl fmt::Display for ConnCount {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let _ = f;
-        todo!()
+        write!(
+            f,
+            "[{}/{}]",
+            self.open.load(Ordering::Relaxed),
+            self.count.load(Ordering::Relaxed)
+        )
     }
 }
 
 /// `sizestr.ToString`: three significant figures with a decimal (1000-based) scale.
 pub fn size_str(n: u64) -> String {
-    let _ = n;
-    todo!()
+    const SCALES: [&str; 7] = ["B", "KB", "MB", "GB", "TB", "PB", "XB"];
+    let mut f = n as f64;
+    let mut i = 0;
+    while i + 1 < SCALES.len() && f >= 1000.0 {
+        f /= 1000.0;
+        i += 1;
+    }
+    let f = to_precision(f, 3.0);
+    if f == 1000.0 && i + 1 < SCALES.len() {
+        return format!("1{}", SCALES[i + 1]);
+    }
+    format!("{f}{}", SCALES[i])
+}
+
+/// `sizestr.ToPrecision`: `n` rounded to `p` significant figures.
+fn to_precision(n: f64, p: f64) -> f64 {
+    if n == 0.0 {
+        return 0.0;
+    }
+    let e = n.abs().log10().floor();
+    let f = ((e - p + 1.0).abs() * std::f64::consts::LN_10)
+        .exp()
+        .round();
+    if e - p + 1.0 < 0.0 {
+        (n * f).round() / f
+    } else {
+        (n / f).round() * f
+    }
+}
+
+/// Copy both ways until either side finishes (Go's `cio.Pipe`), returning the bytes sent
+/// (`a` to `b`) and received (`b` to `a`); a failed copy counts what it moved before failing.
+pub async fn pipe<A, B>(a: &mut A, b: &mut B) -> (u64, u64)
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
+{
+    tokio::io::copy_bidirectional(a, b).await.unwrap_or((0, 0))
 }
 
 #[cfg(test)]

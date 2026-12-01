@@ -7,6 +7,7 @@ use chisel_core::BUILD_VERSION;
 use chisel_core::keys::{FingerprintMatch, fingerprint_sha256, verify_fingerprint};
 use chisel_core::remote::Remote;
 use chisel_core::users::parse_auth;
+use chisel_tunnel::stats::{ConnCount, size_str};
 use chisel_tunnel::{ws_upgrade, ws_upgrade_tls};
 use russh::client::{self, ChannelOpenHandle, Handle, Msg};
 use russh::keys::PublicKeyOrCertificate;
@@ -24,6 +25,9 @@ use crate::retry::{Backoff, Retry, exhausted};
 use crate::reverse;
 use crate::server_url::ServerUrl;
 use chisel_core::duration::format_duration;
+
+/// Go's tunnel `connStats`: numbers the connections the server opens to this client (`R:`).
+static CONNS: ConnCount = ConnCount::new();
 
 /// Why the host key was refused, shared with the caller since russh only reports "unknown key".
 type Rejection = Arc<Mutex<Option<String>>>;
@@ -70,7 +74,7 @@ impl client::Handler for Handler {
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         if !self.outbound {
-            debug!("Denied outbound connection");
+            debug!("tun: Denied outbound connection");
             reply
                 .reject(ChannelOpenFailure::AdministrativelyProhibited)
                 .await;
@@ -84,7 +88,7 @@ impl client::Handler for Handler {
                     let _ = chisel_tunnel::serve_socks(channel.into_stream()).await;
                 });
             } else {
-                debug!("Denied socks request, please enable socks");
+                debug!("tun: Denied socks request, please enable socks");
                 reply
                     .reject(ChannelOpenFailure::AdministrativelyProhibited)
                     .await;
@@ -99,14 +103,14 @@ impl client::Handler for Handler {
                     let _ = chisel_tunnel::serve_socks_udp(channel.into_stream(), limits).await;
                 });
             } else {
-                debug!("Denied socks request, please enable socks");
+                debug!("tun: Denied socks request, please enable socks");
                 reply
                     .reject(ChannelOpenFailure::AdministrativelyProhibited)
                     .await;
             }
             return Ok(());
         }
-        tokio::spawn(reverse::serve(channel, reply, target));
+        tokio::spawn(reverse::serve(channel, reply, target, &CONNS));
         Ok(())
     }
 }
@@ -266,6 +270,7 @@ async fn run_session(
         return fail(e);
     }
     info!("Connected (Latency {:?})", t0.elapsed());
+    debug!("tun: SSH connected");
     let pinger = (!opts.keepalive.is_zero()).then(|| {
         let timeout = opts.ping_timeout.unwrap_or(opts.keepalive);
         tokio::spawn(keep_alive(session.clone(), opts.keepalive, timeout))
@@ -277,6 +282,7 @@ async fn run_session(
     if let Some(pinger) = pinger {
         pinger.abort();
     }
+    debug!("tun: SSH disconnected");
     info!("Disconnected");
     SessionEnd {
         stable: t0.elapsed() > STABLE_AFTER,
@@ -329,7 +335,13 @@ async fn bind_remotes(
                 ));
                 continue;
             }
-            listeners.spawn(serve_remote(slot.clone(), wait, listener, remote.remote()));
+            listeners.spawn(serve_remote(
+                slot.clone(),
+                wait,
+                listener,
+                remote.to_string(),
+                remote.remote(),
+            ));
         }
     }
     Ok(())
@@ -346,7 +358,7 @@ async fn keep_alive(session: Arc<Handle<Handler>>, interval: Duration, timeout: 
         )
     };
     let why = chisel_core::keepalive::run(interval, timeout, ping).await;
-    debug!("ping failed: {why}");
+    debug!("tun: ping failed: {why}");
     let _ = session
         .disconnect(russh::Disconnect::ByApplication, "", "en")
         .await;
@@ -605,30 +617,48 @@ async fn serve_udpsocks(slot: Slot, wait: Duration, listener: TcpListener, name:
 
 /// Accepts local connections and tunnels each through a `chisel` channel, dropping a
 /// connection that finds no tunnel within `wait`.
-async fn serve_remote(slot: Slot, wait: Duration, listener: TcpListener, dest: String) {
+async fn serve_remote(
+    slot: Slot,
+    wait: Duration,
+    listener: TcpListener,
+    name: String,
+    dest: String,
+) {
+    let mut count = 0;
     loop {
         let Ok(conn) = chisel_tunnel::tcp::accept(&listener).await else {
             continue;
         };
         let mut slot = slot.clone();
         let dest = dest.clone();
+        count += 1;
+        let name = format!("{name}: conn#{count}");
         tokio::spawn(async move {
-            if let Some(session) = session_for(&mut slot, wait).await {
-                pipe_through_channel(&session, &dest, conn).await;
+            debug!("tun: proxy#{name}: Open");
+            let Some(session) = session_for(&mut slot, wait).await else {
+                debug!("tun: proxy#{name}: No remote connection");
+                return;
+            };
+            if let Some((sent, received)) = pipe_through_channel(&session, &dest, conn).await {
+                debug!(
+                    "tun: proxy#{name}: Close (sent {} received {})",
+                    size_str(sent),
+                    size_str(received)
+                );
             }
         });
     }
 }
 
-/// Open a `chisel` channel to `dest` and copy both ways until either side closes.
+/// Open a `chisel` channel to `dest` and copy both ways until either side closes, returning
+/// the bytes sent and received; `None` when the channel could not be opened.
 async fn pipe_through_channel(
     session: &Handle<Handler>,
     dest: &str,
     mut local: impl AsyncRead + AsyncWrite + Unpin,
-) {
-    if let Some(chan) = open_logged(session, dest).await {
-        let _ = tokio::io::copy_bidirectional(&mut local, &mut chan.into_stream()).await;
-    }
+) -> Option<(u64, u64)> {
+    let chan = open_logged(session, dest).await?;
+    Some(chisel_tunnel::stats::pipe(&mut local, &mut chan.into_stream()).await)
 }
 
 /// Opens a `chisel` channel to `dest`; a refusal is logged as Go's `Stream error` and yields `None`.
