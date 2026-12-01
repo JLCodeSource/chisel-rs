@@ -1,6 +1,7 @@
 package conformance_test
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -70,4 +71,44 @@ func TestFingerprintLegacyMD5TruncatedRejected(t *testing.T) {
 	srv := harness.StartServer(t, "--keyfile", kf)
 	full := harness.LegacyFingerprint(t, kf)
 	assertFingerprintRejected(t, srv, full[:len(full)-3])
+}
+
+// deprecatedMD5Log is the client's deprecation notice for a legacy MD5
+// fingerprint (client/client.go:222-228).
+func deprecatedMD5Log(md5fp, sha256fp string) string {
+	return fmt.Sprintf("Specified deprecated MD5 fingerprint (%s), please update to the new SHA256 fingerprint: %s", md5fp, sha256fp)
+}
+
+// A matching legacy MD5 fingerprint is still verified and connects, and the
+// client logs the deprecation text naming the SHA256 replacement (B-066,
+// client/client.go:222-228).
+// conformance:tags mvp
+func TestFingerprintLegacyMD5DeprecationLogged(t *testing.T) {
+	kf := harness.KeyGen(t)
+	srv := harness.StartServer(t, "--keyfile", kf)
+	md5fp := harness.LegacyFingerprint(t, kf)
+	echo := harness.StartEcho(t)
+	c := harness.SpawnClient(t, srv.Via("--fingerprint", md5fp), freeRemote(t, echo))
+	c.WaitLog(t, "Connected", 10*time.Second)
+	if want := deprecatedMD5Log(md5fp, srv.Fingerprint(t)); !strings.Contains(c.Logs(), want) {
+		t.Fatalf("deprecation notice %q not logged:\n%s", want, c.Logs())
+	}
+}
+
+// A mismatching legacy MD5 fingerprint still logs the deprecation text and is
+// rejected with "Invalid fingerprint (<server md5>)" (client/client.go:222-250).
+// conformance:tags mvp
+func TestFingerprintLegacyMD5MismatchReportsServerMD5(t *testing.T) {
+	kf := harness.KeyGen(t)
+	srv := harness.StartServer(t, "--keyfile", kf)
+	wrong := harness.LegacyFingerprint(t, harness.KeyGen(t))
+	echo := harness.StartEcho(t)
+	c := harness.SpawnClient(t, srv.Via("--fingerprint", wrong), freeRemote(t, echo))
+	c.WaitLog(t, "Invalid fingerprint ("+harness.LegacyFingerprint(t, kf)+")", 10*time.Second)
+	if want := deprecatedMD5Log(wrong, srv.Fingerprint(t)); !strings.Contains(c.Logs(), want) {
+		t.Fatalf("deprecation notice %q not logged:\n%s", want, c.Logs())
+	}
+	if strings.Contains(c.Logs(), "Connected") {
+		t.Fatalf("client connected despite fingerprint mismatch:\n%s", c.Logs())
+	}
 }
