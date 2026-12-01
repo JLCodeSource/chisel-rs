@@ -216,11 +216,22 @@ func TestACLEmptyListGrantsNothing(t *testing.T) {
 	}
 }
 
-// Patterns are unanchored Go regexps: a bare port matches host:port, an
-// unanchored pattern logs a warning, a fully anchored one does not.
+// Patterns are unanchored Go regexps: a bare ":port$" matches host:port.
 // conformance:tags parity
 func TestACLUnanchoredPatternSemantics(t *testing.T) {
 	echo, other := harness.StartEcho(t), harness.StartEcho(t)
+	_, port, _ := net.SplitHostPort(echo)
+	srv := harness.StartServer(t, "--authfile", usersFile(t, map[string][]string{"loose:pass": {":" + port + "$"}}))
+	loose := aclSession(t, srv, "loose", "pass", echo)
+	assertEchoChannel(t, loose, echo)
+	assertChannelDenied(t, loose, other)
+}
+
+// An unanchored pattern logs a warning naming pattern and user; a fully
+// anchored one does not.
+// conformance:tags parity
+func TestACLUnanchoredPatternWarns(t *testing.T) {
+	echo := harness.StartEcho(t)
 	_, port, _ := net.SplitHostPort(echo)
 	srv := harness.StartServer(t, "--authfile", usersFile(t, map[string][]string{
 		"loose:pass": {":" + port + "$"},
@@ -233,9 +244,6 @@ func TestACLUnanchoredPatternSemantics(t *testing.T) {
 	if strings.Contains(srv.Logs(), "user tight") {
 		t.Fatalf("anchored pattern must not warn:\n%s", srv.Logs())
 	}
-	loose := aclSession(t, srv, "loose", "pass", echo)
-	assertEchoChannel(t, loose, echo)
-	assertChannelDenied(t, loose, other)
 }
 
 // Config-time denial names the user-address form of each remote.
