@@ -143,27 +143,6 @@ fn buffer_config(buff_size: usize) -> WebSocketConfig {
         .write_buffer_size(buff_size)
 }
 
-/// Performs the chisel WebSocket upgrade over an already-connected `tcp` (plain, or tunnelled
-/// through a proxy).
-///
-/// `host_port` is `host:port`, `path` the request path. `headers` are extra request
-/// headers (`--header`). The upgrade is done by hand: Go's server accepts
-/// `Sec-WebSocket-Protocol: chisel-v3` but never echoes it, which tungstenite's own
-/// client rejects (docs/protocol.md, Gotchas #4). `buff_size` is `CHISEL_WS_BUFF_SIZE`
-/// (`client_connect.go:93-94`); 0 keeps the default.
-pub async fn ws_upgrade<S>(
-    tcp: S,
-    host_port: &str,
-    path: &str,
-    headers: &[(String, String)],
-    buff_size: usize,
-) -> io::Result<WsStream<WebSocketStream<S>>>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    upgrade(tcp, host_port, path, headers, buff_size).await
-}
-
 /// [`ws_upgrade`] after a TLS handshake (`wss://`) over `tcp`, using `config` and verifying
 /// `server_name`.
 pub async fn ws_upgrade_tls(
@@ -176,10 +155,18 @@ pub async fn ws_upgrade_tls(
     buff_size: usize,
 ) -> io::Result<WsStream<WebSocketStream<TlsStream<TcpStream>>>> {
     let tls = TlsConnector::from(config).connect(server_name, tcp).await?;
-    upgrade(tls, host_port, path, headers, buff_size).await
+    ws_upgrade(tls, host_port, path, headers, buff_size).await
 }
 
-async fn upgrade<S>(
+/// Performs the chisel WebSocket upgrade over an already-connected `tcp` (plain, or tunnelled
+/// through a proxy).
+///
+/// `host_port` is `host:port`, `path` the request path. `headers` are extra request
+/// headers (`--header`). The upgrade is done by hand: Go's server accepts
+/// `Sec-WebSocket-Protocol: chisel-v3` but never echoes it, which tungstenite's own
+/// client rejects (docs/protocol.md, Gotchas #4). `buff_size` is `CHISEL_WS_BUFF_SIZE`
+/// (`client_connect.go:93-94`); 0 keeps the default.
+pub async fn ws_upgrade<S>(
     mut tcp: S,
     host_port: &str,
     path: &str,
