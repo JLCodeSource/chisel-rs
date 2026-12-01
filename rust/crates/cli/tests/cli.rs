@@ -199,12 +199,52 @@ fn unbindable_local_listener_is_fatal_before_connecting() {
     assert!(!e.contains("Connecting"), "{e}");
 }
 
+// Go (jpillora/opts) prints the selected command's help plus an `Error:` block
+// to stderr and exits 1 for every usage error (B-007, B-008).
 #[test]
-fn unknown_flag_and_missing_args_are_usage_errors() {
-    assert_eq!(chisel(&["server", "--bogus"]).status.code(), Some(2));
-    assert_eq!(chisel(&["client"]).status.code(), Some(2));
-    assert_eq!(chisel(&["client", "http://x"]).status.code(), Some(2)); // remote required
-    assert_eq!(chisel(&["nope"]).status.code(), Some(2));
+fn usage_errors_exit_one_with_help_and_error_on_stderr() {
+    let cases: &[(&[&str], &str, Option<&str>)] = &[
+        (
+            &["server", "--bogus"],
+            "Usage: chisel server [options]",
+            Some("unknown flag: --bogus"),
+        ),
+        (
+            &["server", "--port"],
+            "Usage: chisel server [options]",
+            Some("flag needs an argument: --port"),
+        ),
+        (&["client"], "Usage: chisel client [options]", None),
+        (
+            &["client", "http://x"],
+            "Usage: chisel client [options]",
+            None,
+        ),
+        (
+            &["nope"],
+            "Usage: chisel [options] <command>",
+            Some("unexpected arguments: nope"),
+        ),
+        (
+            &["version"],
+            "Usage: chisel [options] <command>",
+            Some("unexpected arguments: version"),
+        ),
+    ];
+    for (args, usage, error) in cases {
+        let o = chisel(args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}: {o:?}");
+        assert_eq!(out(&o), "", "{args:?}");
+        let e = err(&o);
+        assert!(e.contains(usage), "{args:?}: {e}");
+        match error {
+            Some(m) => assert!(
+                e.contains(&format!("\n  Error:\n    {m}\n")),
+                "{args:?}: {e}"
+            ),
+            None => assert!(!e.contains("Error:"), "{args:?}: {e}"),
+        }
+    }
 }
 
 const CHISEL_KEY: &str = "ck-MHcCAQEEII9dyu5ZIJ50EYlCn9UtcDw6fynSTKSZMxnBrIsvnjGToAoGCCqGSM49AwEHoUQDQgAE+jGmiMU0S2pYKHHQvIJrDdGUOH1iCx5Er4w+OlfK5uoN5ROAAOF9QT9lWt2C1+AHu5XHwb4bUaXM/mfjW1QPPg";

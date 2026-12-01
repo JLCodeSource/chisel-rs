@@ -182,3 +182,5 @@ TestAuthFileReloadRemoveUser
 TestAuthFileReloadRemovedUserLosesNewChannels
 TestAuthFileReloadRenameOver
 TestAuthFileReloadSymlinkSwap
+TestUnknownCommandExitsOne
+TestParseErrorsExitOne

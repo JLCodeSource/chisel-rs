@@ -33,7 +33,18 @@ fn main() -> ExitCode {
         print!("{text}");
         return ExitCode::SUCCESS;
     }
-    match run(Cli::parse()) {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) if !e.use_stderr() => e.exit(),
+        Err(e) => {
+            eprint!(
+                "{}",
+                help::usage_error(&args, BUILD_VERSION, help::usage_message(&e).as_deref())
+            );
+            return ExitCode::from(1);
+        }
+    };
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             // Go: `log.Fatal(err)`.
