@@ -42,9 +42,15 @@ func assertTLSTunnel(t *testing.T, srv *harness.Server) {
 // before the tunnel is up, so the port itself may be open).
 func assertTLSRejected(t *testing.T, srv *harness.Server) {
 	t.Helper()
+	assertTLSRejectedEnv(t, srv, nil)
+}
+
+// assertTLSRejectedEnv is assertTLSRejected with extra client environment.
+func assertTLSRejectedEnv(t *testing.T, srv *harness.Server, env []string) {
+	t.Helper()
 	echo := harness.StartEcho(t)
 	local := harness.FreePort(t)
-	c := harness.SpawnClient(t, srv, fmt.Sprintf("%d:%s", local, echo))
+	c := harness.SpawnClientEnv(t, srv, env, fmt.Sprintf("%d:%s", local, echo))
 	c.WaitLog(t, "Connection error", 10*time.Second)
 	if strings.Contains(c.Logs(), "Connected") {
 		t.Fatalf("client connected despite TLS failure:\n%s", c.Logs())

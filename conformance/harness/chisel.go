@@ -120,6 +120,12 @@ func SpawnClient(t testing.TB, s *Server, remotes ...string) *Proc {
 	return spawnClient(t, s, nil, remotes)
 }
 
+// SpawnClientEnv is SpawnClient with extra KEY=VALUE environment entries.
+func SpawnClientEnv(t testing.TB, s *Server, env []string, remotes ...string) *Proc {
+	t.Helper()
+	return spawnClient(t, s, env, remotes)
+}
+
 func spawnClient(t testing.TB, s *Server, env, remotes []string) *Proc {
 	t.Helper()
 	return Spawn(t, Cmd{Bin: ClientBin(t), Args: s.clientArgs(remotes), Env: env})
