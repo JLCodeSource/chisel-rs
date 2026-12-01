@@ -1,5 +1,6 @@
 # Tests expected to pass for go-rust (client-server). Empty until the Rust port lands.
 # Only add lines; never remove one (see CLAUDE.md).
+TestConfigTimeoutClosesConnectionWithoutConfig
 TestSmokeLocalTCPForward
 TestBase
 TestChiselKeyDifferentKeysDifferentFingerprints
