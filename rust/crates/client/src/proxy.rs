@@ -50,7 +50,7 @@ impl Proxy {
     /// Opens a TCP stream to `target` (`host:port`): straight there without a proxy.
     pub async fn dial(proxy: Option<&Proxy>, target: &str) -> io::Result<TcpStream> {
         let Some(p) = proxy else {
-            return TcpStream::connect(target).await;
+            return chisel_tunnel::tcp::connect(target).await;
         };
         if p.scheme.starts_with("socks") {
             if !matches!(p.scheme.as_str(), "socks" | "socks5" | "socks5h") {
@@ -59,11 +59,11 @@ impl Proxy {
                     p.scheme
                 )));
             }
-            let mut tcp = TcpStream::connect(&p.host_port).await?;
+            let mut tcp = chisel_tunnel::tcp::connect(&p.host_port).await?;
             socks5_connect(&mut tcp, p.credentials.as_ref(), target).await?;
             Ok(tcp)
         } else if p.scheme == "http" {
-            let mut tcp = TcpStream::connect(&p.host_port).await?;
+            let mut tcp = chisel_tunnel::tcp::connect(&p.host_port).await?;
             http_connect(&mut tcp, p.credentials.as_ref(), target).await?;
             Ok(tcp)
         } else {

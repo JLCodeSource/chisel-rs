@@ -7,7 +7,6 @@ use std::sync::Arc;
 use chisel_core::BUILD_VERSION;
 use chisel_tunnel::PROTOCOL_VERSION;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::ClientConfig;
 use tokio_rustls::rustls::pki_types::ServerName;
@@ -237,7 +236,7 @@ async fn proxy<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let tcp = TcpStream::connect(&backend.addr)
+    let tcp = chisel_tunnel::tcp::connect(&backend.addr)
         .await
         .map_err(|e| e.to_string())?;
     let upgrading = head.header("Upgrade").is_some();

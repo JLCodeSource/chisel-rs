@@ -7,7 +7,6 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 /// The `chisel` channel destination that asks the far side for its SOCKS5 server.
 pub const DESTINATION: &str = "socks";
@@ -56,8 +55,8 @@ where
         return Err(io::Error::other(format!("unsupported command {}", head[1])));
     }
     let dialed = match &target {
-        Target::Ip(addr) => TcpStream::connect(addr).await,
-        Target::Domain(host, port) => TcpStream::connect((host.as_str(), *port)).await,
+        Target::Ip(addr) => crate::tcp::connect(addr).await,
+        Target::Domain(host, port) => crate::tcp::connect((host.as_str(), *port)).await,
     };
     let mut upstream = match dialed {
         Ok(conn) => conn,
