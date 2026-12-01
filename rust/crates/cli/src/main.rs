@@ -1,5 +1,7 @@
 //! The `chisel` binary: `chisel server` and `chisel client`.
 
+mod help;
+
 use std::process::ExitCode;
 
 use chisel_client::ClientArgs;
@@ -8,11 +10,7 @@ use chisel_server::ServerArgs;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser, Debug)]
-#[command(
-    name = "chisel",
-    disable_version_flag = true,
-    arg_required_else_help = true
-)]
+#[command(name = "chisel", disable_version_flag = true)]
 struct Cli {
     /// Display version (prints the bare build version, like the Go original).
     #[arg(long, short = 'v')]
@@ -30,6 +28,11 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(text) = help::for_args(&args, BUILD_VERSION) {
+        print!("{text}");
+        return ExitCode::SUCCESS;
+    }
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {

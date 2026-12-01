@@ -262,3 +262,33 @@ fn keygen_to_file_writes_key_with_mode_0600() {
         0o600
     );
 }
+
+// Golden help screens generated from the Go binary (`chisel [cmd] --help`), with
+// the build version line replaced by `{version}`.
+fn golden(name: &str) -> String {
+    let path = format!("{}/src/help/{name}.txt", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read_to_string(path)
+        .expect("golden help")
+        .replace("{version}", "0.0.0-src")
+}
+
+#[test]
+fn help_screens_match_go_byte_for_byte() {
+    let cases: &[(&[&str], &str)] = &[
+        (&["--help"], "root"),
+        (&["-h"], "root"),
+        (&["-help"], "root"),
+        (&["--h"], "root"),
+        (&[], "root"),
+        (&["server", "--help"], "server"),
+        (&["server", "-h"], "server"),
+        (&["client", "--help"], "client"),
+        (&["client", "-h"], "client"),
+    ];
+    for (args, name) in cases {
+        let o = chisel(args);
+        assert_eq!(o.status.code(), Some(0), "{args:?}: {o:?}");
+        assert_eq!(err(&o), "", "{args:?}");
+        assert_eq!(out(&o), golden(name), "{args:?}");
+    }
+}

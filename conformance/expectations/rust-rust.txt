@@ -126,3 +126,7 @@ TestClientInvalidAuthStringIsFatal
 TestClientRemoteValidation
 TestRemoteInvalidFormReasons
 TestRemoteInvalidFormsAreRejected
+TestRootHelpFlags
+TestRootHelpVariants
+TestRootHelpFooter
+TestCommandHelpText

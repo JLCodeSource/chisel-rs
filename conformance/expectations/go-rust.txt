@@ -128,3 +128,7 @@ TestVersionEndpointMatchesCLIVersion
 TestUnknownPathIsNotFound
 TestOtherSubprotocolFallsThroughToRoutes
 TestOtherSubprotocolIsLogged
+TestRootHelpFlags
+TestRootHelpVariants
+TestRootHelpFooter
+TestCommandHelpText

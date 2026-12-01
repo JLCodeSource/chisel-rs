@@ -1,0 +1,63 @@
+//! Go-compatible help screens. The text is embedded verbatim from the Go
+//! binary's output (see `src/help/*.txt`), with the build version substituted,
+//! so help is byte-identical to jpillora/opts as configured in Go's `main.go`.
+
+const ROOT: &str = include_str!("help/root.txt");
+const SERVER: &str = include_str!("help/server.txt");
+const CLIENT: &str = include_str!("help/client.txt");
+
+fn is_help_flag(arg: &str) -> bool {
+    matches!(arg, "--help" | "-help" | "--h" | "-h")
+}
+
+fn render(template: &str, version: &str) -> String {
+    template.replace("{version}", version)
+}
+
+/// Returns the help screen Go would print on stdout (exit 0) for `args`
+/// (without argv[0]), or `None` if the arguments are not a help request and
+/// should be parsed normally. No arguments at all prints root help, like Go.
+pub fn for_args(args: &[String], version: &str) -> Option<String> {
+    let template = match args.first().map(String::as_str) {
+        None => ROOT,
+        Some(_) if !args.iter().any(|a| is_help_flag(a)) => return None,
+        Some("server") => SERVER,
+        Some("client") => CLIENT,
+        // A leading flag (`--help`, `-v -h`, ...) stays at the root.
+        Some(first) if first.starts_with('-') => ROOT,
+        // Unknown command: not help; let the parser report it.
+        Some(_) => return None,
+    };
+    Some(render(template, version))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn selects_screen_and_substitutes_version() {
+        let root = for_args(&[], "1.2.3").unwrap();
+        assert!(root.contains("Usage: chisel [options] <command>") && root.contains("1.2.3"));
+        assert!(!root.contains("{version}"));
+        let server = for_args(&args(&["server", "-h"]), "x").unwrap();
+        assert!(server.contains("Usage: chisel server [options]"));
+        let client = for_args(&args(&["client", "--help"]), "x").unwrap();
+        assert!(client.contains("Usage: chisel client [options]"));
+    }
+
+    #[test]
+    fn non_help_arguments_fall_through_to_the_parser() {
+        for a in [
+            &["server", "--port", "1"][..],
+            &["bogus", "--help"],
+            &["--version"],
+        ] {
+            assert!(for_args(&args(a), "x").is_none(), "{a:?}");
+        }
+    }
+}
