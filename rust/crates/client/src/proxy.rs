@@ -52,23 +52,24 @@ impl Proxy {
         let Some(p) = proxy else {
             return chisel_tunnel::tcp::connect(target).await;
         };
-        if p.scheme.starts_with("socks") {
-            if !matches!(p.scheme.as_str(), "socks" | "socks5" | "socks5h") {
+        // Scheme checks come first, as in Go's setProxy / gorilla proxy_FromURL.
+        let socks = match p.scheme.as_str() {
+            "http" => false,
+            "socks" | "socks5" | "socks5h" => true,
+            s if s.starts_with("socks") => {
                 return Err(other(format!(
-                    "unsupported socks proxy type: {}:// (only socks://, socks5:// or socks5h:// are supported)",
-                    p.scheme
+                    "unsupported socks proxy type: {s}:// (only socks://, socks5:// or socks5h:// are supported)"
                 )));
             }
-            let mut tcp = chisel_tunnel::tcp::connect(&p.host_port).await?;
+            s => return Err(other(format!("proxy: unknown scheme: {s}"))),
+        };
+        let mut tcp = chisel_tunnel::tcp::connect(&p.host_port).await?;
+        if socks {
             socks5_connect(&mut tcp, p.credentials.as_ref(), target).await?;
-            Ok(tcp)
-        } else if p.scheme == "http" {
-            let mut tcp = chisel_tunnel::tcp::connect(&p.host_port).await?;
-            http_connect(&mut tcp, p.credentials.as_ref(), target).await?;
-            Ok(tcp)
         } else {
-            Err(other(format!("proxy: unknown scheme: {}", p.scheme)))
+            http_connect(&mut tcp, p.credentials.as_ref(), target).await?;
         }
+        Ok(tcp)
     }
 }
 
