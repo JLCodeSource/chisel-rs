@@ -153,7 +153,7 @@ func generateKeys(t *testing.T) []byte {
 	for _, s := range seedSpecs {
 		f.Vectors = append(f.Vectors, makeVector(t, s))
 	}
-	f.CLI = cliCases(f.Vectors[0], f.Vectors[6])
+	f.CLI = append(cliCases(f.Vectors[0], f.Vectors[6]), keyFormatCases(t)...)
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
