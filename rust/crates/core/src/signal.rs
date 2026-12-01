@@ -2,10 +2,18 @@
 
 use std::future::Future;
 
+/// What `chisel server` and `chisel client` install at startup: the SIGUSR2 stats logger (Go's
+/// `go cos.GoStats()`) and the interrupt future (Go's `cos.InterruptContext()`). Must be called
+/// inside a tokio runtime.
+pub fn install() -> impl Future<Output = ()> {
+    spawn_stats();
+    interrupt()
+}
+
 /// Registers the handlers now and returns a future that resolves at the first SIGINT or
 /// SIGTERM. A second signal forces an immediate exit with status 1. Must be called inside a
 /// tokio runtime.
-pub fn interrupt() -> impl Future<Output = ()> {
+fn interrupt() -> impl Future<Output = ()> {
     let mut signals = Signals::register();
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
@@ -67,7 +75,7 @@ fn resident_bytes() -> u64 {
 /// Starts logging a stats line on every SIGUSR2 (POSIX only, like Go's `cos.GoStats`; a no-op
 /// elsewhere). The handler is registered before this returns, so an early SIGUSR2 is never fatal.
 /// Must be called inside a tokio runtime.
-pub fn spawn_stats() {
+fn spawn_stats() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
