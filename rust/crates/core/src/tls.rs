@@ -60,6 +60,14 @@ pub fn load_key_pair(
     Ok((chain, key))
 }
 
+/// The operating system's trusted roots (`SSL_CERT_FILE`/`SSL_CERT_DIR` override), which is
+/// what Go's default transport trusts.
+pub fn system_roots() -> RootCertStore {
+    let mut roots = RootCertStore::empty();
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    roots
+}
+
 /// Adds every parsable certificate in `pem` to `pool`, like Go's `AppendCertsFromPEM`;
 /// returns how many were added.
 pub fn add_pem_certs(pool: &mut RootCertStore, pem: &[u8]) -> usize {

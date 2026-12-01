@@ -9,8 +9,8 @@ use chisel_tunnel::PROTOCOL_VERSION;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::ClientConfig;
 use tokio_rustls::rustls::pki_types::ServerName;
-use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 use crate::log::info;
 
@@ -184,10 +184,8 @@ impl Backend {
 /// A TLS client trusting the system roots (Go's default transport), verifying the backend's
 /// host name.
 fn tls_for(addr: &str) -> Result<(TlsConnector, ServerName<'static>), String> {
-    let mut roots = RootCertStore::empty();
-    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
     let config = ClientConfig::builder()
-        .with_root_certificates(roots)
+        .with_root_certificates(chisel_core::tls::system_roots())
         .with_no_client_auth();
     let name = addr
         .rsplit_once(':')
