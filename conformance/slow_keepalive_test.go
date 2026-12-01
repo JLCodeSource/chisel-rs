@@ -18,11 +18,7 @@ func TestSlowClientDefaultKeepaliveIs25s(t *testing.T) {
 	harness.RequireSlow(t)
 	fake := harness.StartFakeServer(t)
 	harness.StartClient(t, fake.Server(), idleRemote(t))
-	time.Sleep(20 * time.Second)
-	if n := fake.Pings(); n != 0 {
-		t.Fatalf("client pinged %d times within 20s; default keepalive is 25s", n)
-	}
-	waitFor(t, 10*time.Second, "the first default-interval client ping", func() bool { return fake.Pings() >= 1 })
+	assertFirstPingBetween20And30s(t, "client", fake.Pings)
 }
 
 // Without --keepalive the server pings an authenticated session every 25s.
@@ -33,9 +29,16 @@ func TestSlowServerDefaultKeepaliveIs25s(t *testing.T) {
 	srv := harness.StartServer(t)
 	c := harness.DialSSHPeer(t, srv.Port, "", "", true)
 	c.SendConfig(t, idleRemote(t))
+	assertFirstPingBetween20And30s(t, "server", c.Pings)
+}
+
+// assertFirstPingBetween20And30s pins a 25s default interval: no ping in the
+// first 20s, one by 30s (pings counts what the observing peer has received).
+func assertFirstPingBetween20And30s(t *testing.T, who string, pings func() int) {
+	t.Helper()
 	time.Sleep(20 * time.Second)
-	if n := c.Pings(); n != 0 {
-		t.Fatalf("server pinged %d times within 20s; default keepalive is 25s", n)
+	if n := pings(); n != 0 {
+		t.Fatalf("%s pinged %d times within 20s; default keepalive is 25s", who, n)
 	}
-	waitFor(t, 10*time.Second, "the first default-interval server ping", func() bool { return c.Pings() >= 1 })
+	waitFor(t, 10*time.Second, "the first default-interval "+who+" ping", func() bool { return pings() >= 1 })
 }
