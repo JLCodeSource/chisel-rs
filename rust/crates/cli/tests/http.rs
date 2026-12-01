@@ -27,6 +27,10 @@ fn free_port() -> u16 {
 /// Starts are serialised: with two servers racing for one just-released port, a test could
 /// probe the other test's server and then lose it when that test finishes.
 fn start(extra: &[&str]) -> (Server, u16) {
+    start_with_env(extra, &[])
+}
+
+fn start_with_env(extra: &[&str], env: &[(&str, &str)]) -> (Server, u16) {
     static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one_at_a_time = STARTING.lock().unwrap_or_else(|e| e.into_inner());
     for _ in 0..10 {
@@ -34,6 +38,7 @@ fn start(extra: &[&str]) -> (Server, u16) {
         let mut child = Command::new(env!("CARGO_BIN_EXE_chisel"))
             .args(["server", "--host", "127.0.0.1", "--port", &port.to_string()])
             .args(extra)
+            .envs(env.iter().copied())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -256,4 +261,66 @@ fn malformed_chisel_upgrades_get_400_like_gorilla() {
     let mut first = [0u8; 12];
     s.read_exact(&mut first).unwrap();
     assert_eq!(&first, b"HTTP/1.1 101");
+}
+
+/// A one-shot HTTPS backend using the committed self-signed fixture (CA:FALSE, SAN 127.0.0.1).
+/// It answers with the SNI name it was asked for, then closes.
+fn tls_backend() -> (u16, std::thread::JoinHandle<()>) {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+    let certs: Vec<_> = CertificateDer::pem_file_iter(format!("{dir}/backend.pem"))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let key = PrivateKeyDer::from_pem_file(format!("{dir}/backend.key")).unwrap();
+    let config = std::sync::Arc::new(
+        rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap(),
+    );
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let h = std::thread::spawn(move || {
+        let (tcp, _) = l.accept().unwrap();
+        let conn = rustls::ServerConnection::new(config).unwrap();
+        let mut tls = rustls::StreamOwned::new(conn, tcp);
+        let mut buf = [0u8; 4096];
+        let n = tls.read(&mut buf).unwrap_or(0);
+        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let target = req.split_whitespace().nth(1).unwrap_or("").to_owned();
+        let body = format!("tls backend saw {target}");
+        let _ = write!(
+            tls,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        tls.conn.send_close_notify();
+        let _ = tls.flush();
+    });
+    (port, h)
+}
+
+/// Go's `ReverseProxy` speaks TLS to an `https://` backend, verifying against the system
+/// roots (which `SSL_CERT_FILE` overrides, as in Go).
+#[test]
+fn https_backend_is_proxied_over_tls() {
+    let (bport, _h) = tls_backend();
+    let url = format!("https://127.0.0.1:{bport}");
+    let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/backend.pem");
+    let (_s, port) = start_with_env(&["--backend", &url], &[("SSL_CERT_FILE", ca)]);
+    let resp = get(port, "/secure");
+    let (status, body) = status_and_body(&resp);
+    assert!(status.contains("200"), "{resp}");
+    assert_eq!(body, "tls backend saw /secure");
+}
+
+/// An untrusted backend certificate is a failed proxy, never a cleartext or unverified one.
+#[test]
+fn https_backend_with_untrusted_certificate_is_not_proxied() {
+    let (bport, _h) = tls_backend();
+    let url = format!("https://127.0.0.1:{bport}");
+    let (_s, port) = start(&["--backend", &url]);
+    let resp = get(port, "/secure");
+    assert!(!resp.contains("tls backend saw"), "{resp}");
 }
