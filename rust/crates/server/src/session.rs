@@ -670,6 +670,15 @@ mod tests {
     async fn connect_raw(
         options: Options,
     ) -> (client::Handle<Client>, tokio::sync::oneshot::Sender<()>) {
+        connect_as(options, "", "").await
+    }
+
+    /// [`connect_raw`], authenticating as `user`.
+    async fn connect_as(
+        options: Options,
+        user: &str,
+        pass: &str,
+    ) -> (client::Handle<Client>, tokio::sync::oneshot::Sender<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let key = chisel_core::keys::PrivateKey::from_seed(b"config-first").host_key();
@@ -689,7 +698,7 @@ mod tests {
             .unwrap();
         assert!(
             handle
-                .authenticate_password("", "")
+                .authenticate_password(user, pass)
                 .await
                 .unwrap()
                 .success()
@@ -733,5 +742,24 @@ mod tests {
         let (handle, _stop) = connect_raw(Options::default()).await;
         let opened = handle.channel_open_custom("chisel", dest.as_bytes()).await;
         assert!(opened.is_err(), "channel accepted before config");
+    }
+
+    /// `server_handler.go:72-80`: a user removed by an authfile reload after authenticating
+    /// but before the handshake completes gets the connection closed, not a config reply.
+    #[tokio::test]
+    async fn user_removed_after_authentication_closes_the_session() {
+        let path = std::env::temp_dir().join(format!("chisel-gone-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"gone:pw": ["*"], "kept:pw": ["*"]}"#).unwrap();
+        let users = Arc::new(Users::load(None, path.to_str()).unwrap());
+        let options = Options {
+            users: users.clone(),
+            ..Options::default()
+        };
+        let (handle, _stop) = connect_as(options, "gone", "pw").await;
+        std::fs::write(&path, r#"{"kept:pw": ["*"]}"#).unwrap();
+        users.reload().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let reply = handle.global_request("config", b"").await;
+        assert!(reply.is_err(), "removed user got a reply: {reply:?}");
     }
 }
