@@ -1,1 +1,3 @@
 # slow lane (SLOW=1): see docs/slow-lane.md
+TestSlowClientDefaultKeepaliveIs25s
+TestSlowServerDefaultKeepaliveIs25s

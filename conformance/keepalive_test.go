@@ -77,3 +77,24 @@ func TestServerClosesSessionOnPingTimeout(t *testing.T) {
 		t.Fatal("session closed without any ping being sent")
 	}
 }
+
+// The client pings at --keepalive intervals (observed with a fake server peer).
+//
+// conformance:tags viable
+func TestClientSendsKeepalivePings(t *testing.T) {
+	fake := harness.StartFakeServer(t)
+	harness.StartClient(t, fake.Server().Via("--keepalive", "200ms"), idleRemote(t))
+	waitFor(t, 5*time.Second, "3 pings from the client", func() bool { return fake.Pings() >= 3 })
+}
+
+// --keepalive 0s disables client pings.
+//
+// conformance:tags viable
+func TestClientKeepaliveZeroSendsNoPings(t *testing.T) {
+	fake := harness.StartFakeServer(t)
+	harness.StartClient(t, fake.Server().Via("--keepalive", "0s"), idleRemote(t))
+	time.Sleep(1500 * time.Millisecond) // absence of a timer-driven event
+	if n := fake.Pings(); n != 0 {
+		t.Fatalf("client sent %d pings with --keepalive 0s", n)
+	}
+}
