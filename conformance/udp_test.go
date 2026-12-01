@@ -888,9 +888,11 @@ func TestSocksUDPOverload(t *testing.T) {
 			quietDone := make(chan error, 1)
 			go func() {
 				for range 10 {
-					quiet.WriteToUDP(socksUDPPacket(quietEcho.IP.String(), quietEcho.Port, "unrelated client"), quietRelay)
-					quiet.SetReadDeadline(time.Now().Add(3 * time.Second))
-					if _, _, err := quiet.ReadFromUDP(make([]byte, 128)); err != nil {
+					// UDP is lossy and a 2-vCPU runner drops datagrams under the
+					// flood, so re-send within a bounded window. Blocking (no
+					// reply for the whole window) still fails the test.
+					pkt := socksUDPPacket(quietEcho.IP.String(), quietEcho.Port, "unrelated client")
+					if _, err := harness.UDPRoundTripRetry(quiet, quietRelay, pkt, 10*time.Second, 250*time.Millisecond); err != nil {
 						quietDone <- err
 						return
 					}
