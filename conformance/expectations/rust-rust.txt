@@ -172,6 +172,9 @@ TestTLSServerWithoutCAIgnoresClientCert
 TestTLSSkipVerify
 TestTLSSkipVerifyLogsWarning
 TestTLSWrongCARejected
+TestUDPConnCapRecovery
+TestUDPForward
+TestUDPReverse
 TestUnknownCommandExitsOne
 TestUnknownPathIsNotFound
 TestVersionEndpointMatchesCLIVersion
