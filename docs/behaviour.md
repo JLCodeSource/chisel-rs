@@ -142,9 +142,9 @@ coverage through the real binaries.
 | ID | Behaviour | Go source | Conformance | Rust today |
 |---|---|---|---|---|
 | B-100 | Forward TCP: client listens on the local address, server dials the remote. | `share/tunnel/tunnel_in_proxy.go`, `share/tunnel/tunnel_out_ssh.go` | `TestSmokeLocalTCPForward`, `TestBase`, `TestMultipleRemotes`, `TestConcurrentConnectionsOneRemote` | ✅ |
-| B-101 | Reverse TCP: server listens (needs `--reverse`), client dials. | `server/server_handler.go:184-191` | `TestReverse`, `TestMultipleRemotesMixedDirections` | ✅ |
+| B-101 | Reverse TCP: server listens (needs `--reverse`), client dials. | `server/server_handler.go:184-191` | `TestReverse`, `TestMultipleRemotesMixedDirections`, `TestReverseMultipleRemotes`, `TestReverseLocalHostOverride`, `TestReverseClientDialFailureLogged` | ✅ |
 | B-102 | Reverse listeners are released when the owning client disconnects, so a reconnecting client can rebind. | `server/server_handler.go:178-192` | `TestReverseListenerReleasedOnDisconnect` | ✅ |
-| B-103 | Server cannot bind a reverse remote: reply `Server cannot listen on <remote>`. | `server/server_handler.go:141-145` | UNCOVERED | ⚠️ unverified (no such string in `rust/crates/server/src`) |
+| B-103 | Server cannot bind a reverse remote: reply `Server cannot listen on <remote>`; the session is rejected (one bad remote rejects all). | `server/server_handler.go:141-145` | `TestReverseBindFailureRejectsSession`, `TestReverseBindFailureLeavesServerUsable`, `TestReverseBindFailureOneOfManyRejectsAll` | ✅ (passes rust-go, go-rust, rust-rust) |
 | B-104 | SOCKS5 CONNECT through a `socks` remote; refused destinations are reported as a SOCKS failure reply. | `share/tunnel/socks_proxy.go`, `share/tunnel/tunnel_out_ssh.go` | `TestSocksEndToEnd`, `TestSocksConnectRefusedReportsFailure` | ✅ |
 | B-105 | `R:socks`: client hosts the SOCKS5 exit; server listens on 1080 by default. | `main.go:289-291` | `TestSocksReverse` | ✅ |
 | B-106 | SOCKS5 UDP ASSOCIATE through `udpsocks` (extension; relay on the same TCP+UDP port; `SOCKS UDP unavailable…` fallbacks). | `share/tunnel/socks_proxy.go:45-67,249-286`, `share/tunnel/socks_udp.go` | UNCOVERED | ❌ |
@@ -292,7 +292,6 @@ Counts exclude rows marked `n/a` (not observable). **Covered** means at least on
 
 **Tunnelling behaviour**
 
-* B-103: Server cannot bind a reverse remote: reply `Server cannot listen on <remote>`.
 * B-106: SOCKS5 UDP ASSOCIATE through `udpsocks` (extension; relay on the same TCP+UDP port …
 * B-107: UDP remotes (`/udp`): gob-framed datagrams, peer limit `$CHISEL_UDP_MAX_CONNS` …
 * B-109 (partial): Config verification timeout: if no `config` request arrives within …
