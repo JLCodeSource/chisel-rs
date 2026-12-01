@@ -1,6 +1,7 @@
 //! chisel client mode. Flag names match `chisel client --help` of the Go original.
 
-use chisel_core::remote::decode_remote;
+use chisel_core::remote::{Remote, decode_remote};
+use chisel_core::users::parse_auth;
 use clap::Args;
 use retry::{Retry, parse_duration};
 use server_url::parse_server_url;
@@ -93,10 +94,17 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
     let remotes = args
         .remotes
         .iter()
-        .map(|r| decode_remote(r).map_err(|e| e.to_string()))
+        .map(|r| decode_remote(r).map_err(|e| format!("Failed to decode remote '{r}': {e}")))
         .collect::<Result<Vec<_>, _>>()?;
     if remotes.iter().filter(|r| r.stdio).count() > 1 {
         return Err("Only one stdio is allowed".into());
+    }
+    // Go `CanListen`: confirm every non-reverse listener can bind before connecting.
+    if let Some(r) = remotes
+        .iter()
+        .find(|r| !r.reverse && !r.stdio && r.local_proto == "tcp" && !can_listen(r))
+    {
+        return Err(format!("Client cannot listen on {r}"));
     }
     if let Some(r) = remotes
         .iter()
@@ -111,6 +119,12 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
         .filter(|p| !p.is_empty())
         .map(proxy::Proxy::parse)
         .transpose()?;
+    // Go: `ParseAuth`, then an --auth without a user is fatal.
+    if let Some(auth) = args.auth.as_deref().filter(|a| !a.is_empty())
+        && parse_auth(auth).0.is_empty()
+    {
+        return Err("invalid auth string, expected <user>:<pass>".into());
+    }
     chisel_core::log::set_verbose(args.verbose);
     let tls = server
         .tls
@@ -149,4 +163,9 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
             )
             .await
         })
+}
+
+/// Whether `remote`'s local TCP address can be bound right now (Go `Remote.CanListen`).
+fn can_listen(remote: &Remote) -> bool {
+    std::net::TcpListener::bind(remote.local()).is_ok()
 }

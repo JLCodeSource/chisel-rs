@@ -166,7 +166,13 @@ fn undecodable_remote_is_reported_with_its_text_and_reason() {
 // Go: client/client.go:185-187 rejects an --auth without a user, before connecting.
 #[test]
 fn auth_without_colon_is_fatal_before_connecting() {
-    let o = chisel_bounded(&["client", "--auth", "nocolon", "http://127.0.0.1:1", "3000"]);
+    let o = chisel_bounded(&[
+        "client",
+        "--auth",
+        "nocolon",
+        "http://127.0.0.1:1",
+        "127.0.0.1:38334:127.0.0.1:1",
+    ]);
     assert_eq!(o.status.code(), Some(1), "{o:?}");
     let e = err(&o);
     assert!(
