@@ -42,7 +42,7 @@ func TestKeepAliveReconnectsAfterDeadLink(t *testing.T) {
 func TestServerSendsKeepalivePings(t *testing.T) {
 	srv := harness.StartServer(t, "--keepalive", "200ms")
 	c := harness.DialSSHPeer(t, srv.Port, "", "", true)
-	c.SendConfig(t, "127.0.0.1:"+fmt.Sprint(harness.FreePort(t))+":127.0.0.1:"+fmt.Sprint(harness.FreePort(t)))
+	c.SendConfig(t, idleRemote(t))
 	waitFor(t, 5*time.Second, "3 pings from the server", func() bool { return c.Pings() >= 3 })
 }
 
@@ -52,7 +52,7 @@ func TestServerSendsKeepalivePings(t *testing.T) {
 func TestServerKeepaliveZeroSendsNoPings(t *testing.T) {
 	srv := harness.StartServer(t, "--keepalive", "0s")
 	c := harness.DialSSHPeer(t, srv.Port, "", "", true)
-	c.SendConfig(t, "127.0.0.1:"+fmt.Sprint(harness.FreePort(t))+":127.0.0.1:"+fmt.Sprint(harness.FreePort(t)))
+	c.SendConfig(t, idleRemote(t))
 	time.Sleep(1500 * time.Millisecond) // absence of a timer-driven event: wait several 200ms-equivalents
 	if n := c.Pings(); n != 0 {
 		t.Fatalf("server sent %d pings with --keepalive 0s", n)
@@ -65,7 +65,7 @@ func TestServerKeepaliveZeroSendsNoPings(t *testing.T) {
 func TestServerClosesSessionOnPingTimeout(t *testing.T) {
 	srv := harness.StartServerEnv(t, []string{"CHISEL_PING_TIMEOUT=300ms"}, "--keepalive", "200ms")
 	c := harness.DialSSHPeer(t, srv.Port, "", "", false)
-	c.SendConfig(t, "127.0.0.1:"+fmt.Sprint(harness.FreePort(t))+":127.0.0.1:"+fmt.Sprint(harness.FreePort(t)))
+	c.SendConfig(t, idleRemote(t))
 	done := make(chan struct{})
 	go func() { c.Wait(); close(done) }()
 	select {
