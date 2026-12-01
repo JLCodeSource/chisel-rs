@@ -10,7 +10,7 @@ Steps:
    - then `feat:` or `fix:`;
    - then `refactor:`.
 
-   Never skip the refactor. If your own change needs none, look more widely (neighbouring code, harness, shared helpers, duplicated test setup) and make a broader refactor. Docs-only beads may skip red/green, but every claim must still be checked against the Go source with file:line citations.
+   Never skip the refactor. If your own change needs none, look more widely (neighbouring code, harness, shared helpers, duplicated test setup) and make a broader refactor. Docs-only beads may skip red/green, but every claim must still be checked against the Go source with file:line citations. Never make an empty `refactor:` commit (`--allow-empty` is not allowed): every refactor changes code.
 4. **Out-of-scope findings:** file them with `bd create ... -l project:chisel-rs --deps discovered-from:{BEAD_ID}`. Don't widen your bead. Record progress on your bead with `bd update {BEAD_ID} --append-notes "..."`.
 5. **Finish with a PR:**
    - `git fetch origin main && git rebase origin/main`.
