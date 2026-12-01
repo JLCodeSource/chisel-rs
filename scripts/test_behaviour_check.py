@@ -143,6 +143,16 @@ class BehaviourCheck(unittest.TestCase):
         self.assertIn("not referenced by any row", r.stdout)
         self.assertIn("TestOrphan", r.stdout)
 
+    def test_truncated_descriptions_cut_at_word_boundary(self):
+        long = " ".join(["alpha"] * 17 + ["server", "tail"])  # 'server' straddles col 88-90
+        doc = DOC.replace("| B-004 | nothing yet |", f"| B-004 | {long} |")
+        root = self.tree(doc=doc)
+        run(root, "--write")
+        line = next(l for l in self.summary(root).splitlines() if l.startswith("* B-004"))
+        words = line.split(": ", 1)[1].removesuffix(" …").split()
+        self.assertTrue(set(words) <= {"alpha", "server", "tail"}, line)
+        self.assertTrue(line.endswith(" …"), line)
+
     def test_write_is_idempotent(self):
         root = self.tree()
         run(root, "--write")
