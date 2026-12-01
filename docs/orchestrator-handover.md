@@ -1,5 +1,7 @@
 # Orchestrator handover (2026-11-24)
 
+> **Note 2026-12-01:** beads have since moved to chisel-rs's own database (see AGENTS.md); the portfolio and `--label project:chisel-rs` details below are historical.
+
 Read this after AGENTS.md and docs/orchestration.md. It carries what the previous (cloud) orchestrator learned, so nothing is lost in the move to local sessions. Delete or fold it into orchestration.md once the open items below are closed.
 
 ## Where the project stands

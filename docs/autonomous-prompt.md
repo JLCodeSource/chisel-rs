@@ -16,21 +16,21 @@ Nobody will answer questions. Keep making progress and leave as much finished wo
 - `needs-human` beads, crs-xaa and crs-3r7 (upstream actions) are never started.
 
 ## Work plan
-- Work in priority order from `bd ready --label project:chisel-rs`. When blocked, move to the next unblocked item rather than idling.
+- Work in priority order from `bd ready`. When blocked, move to the next unblocked item rather than idling.
 - New work (follow-ups, bugs, refactors) gets a bead before you start it. No bead, no work.
 - Keep each PR small and single-purpose: one bead, one PR. The PR title starts with the bead id. Never merge your own PR; the orchestrator reviews and integrates.
 
 ## Beads
-- Beads already live in the portfolio database `~/beads/.beads`, through the `bd` wrapper. **Do not migrate or re-import anything.** `bd` works from any directory.
+- Beads live in chisel-rs's own database (`~/beads-chisel/.beads`), through the `bd` wrapper. **Do not migrate or re-import anything.** Run `bd` from this repo or one of its worktrees; it picks chisel-rs's database from there.
 - Sync with `bd sync`. It is the last action of every session and after every meaningful change. After any sync, check that beads you closed are still closed (a past merge lost closes).
-- Every bead carries the label `project:chisel-rs`. Add it when you create one (`bd create ... -l project:chisel-rs`), and fix any unlabelled bead you find.
+- The database holds only chisel-rs beads, so no project label is needed.
 - Keep status current: `in_progress` when you start, a note on each decision, a note with the PR number when it opens. Only the orchestrator closes beads, after the PR merges.
 - `bd` runs Docker, so it must run outside Claude's bash sandbox (the project settings already exclude it).
 
 ## Resilience: tokens and sessions run out
 - Assume you'll be cut off at any moment. Commit and push small, often, and sync beads at every natural checkpoint.
 - Keep state in beads, never in the repo: a `HANDOFF` note on your bead (`bd update <id> --append-notes "HANDOFF: current task; next three steps; open branches/PRs; anything half-done"`). Update it before long operations and when you finish a task. No handoff files in the repo.
-- On every start or resume, don't re-plan: read the handoff note, `bd list --label project:chisel-rs --status in_progress`, `git status`, open PRs, then carry on.
+- On every start or resume, don't re-plan: read the handoff note, `bd list --status in_progress`, `git status`, open PRs, then carry on.
 
 ## Minimise cost
 - **CI:** run fmt, clippy, tests, `make ratchet` (twice) and the scripts checks locally first; push only when they pass, and batch commits so a push triggers one CI run. No WIP or re-trigger pushes. If CI shows failures with zero steps run, it is billing, not code. Don't re-run failing CI blindly; diagnose locally.
