@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use chisel_core::BUILD_VERSION;
 use chisel_tunnel::PROTOCOL_VERSION;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::ClientConfig;
 use tokio_rustls::rustls::pki_types::ServerName;
@@ -222,7 +222,21 @@ where
         .write_all(resp.as_bytes())
         .await
         .map_err(|e| e.to_string())?;
+    discard_body(&mut stream, &head).await;
     stream.shutdown().await.map_err(|e| e.to_string())
+}
+
+/// Like Go's `net/http`, which reads the rest of a request body the handler left unread
+/// (up to 256 KiB) before it finishes the request: a client that stalls mid-body keeps the
+/// request in flight, which is what the shutdown drain waits for.
+async fn discard_body<S: AsyncRead + Unpin>(stream: &mut S, head: &Head) {
+    const MAX_DISCARD: u64 = 256 << 10;
+    let len = head
+        .header("Content-Length")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(MAX_DISCARD);
+    let _ = tokio::io::copy(&mut stream.take(len), &mut tokio::io::sink()).await;
 }
 
 /// Forwards the request with `Host` rewritten to the backend's (`server.go:132-136`), then
