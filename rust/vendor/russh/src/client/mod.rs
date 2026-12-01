@@ -1404,9 +1404,12 @@ impl Session {
         self.receiver.close();
         self.priority_receiver.close();
         self.inbound_channel_receiver.close();
-        map_err!(stream_write.shutdown().await)?;
+        // CHISEL PATCH: a failed shutdown (e.g. after a connection reset) must not hide the
+        // error that ended the session from `Handler::disconnected`.
+        let shutdown = map_err!(stream_write.shutdown().await);
         match result {
             Ok(v) => {
+                shutdown?;
                 handler
                     .disconnected(DisconnectReason::ReceivedDisconnect(v))
                     .await?;
