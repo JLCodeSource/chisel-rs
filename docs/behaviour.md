@@ -85,7 +85,7 @@ Legend for the harness: `srv.Via(args…)` starts a client with extra flags; `St
 | B-060 | No `--key`/`--keyfile`/env: a fresh random ECDSA P-256 key every run (different fingerprint each time). | `server/server.go:100-106`, `share/ccrypto/keys_helpers.go:45-48` | `TestNoKeyGeneratesRandomFingerprint` | ✅ per expectations |
 | B-061 | `--key S` / `$CHISEL_KEY=S`: deterministic key from seed `S`; same seed → same fingerprint, different seeds differ. | `share/ccrypto/keys_helpers.go:49`, `main.go:201-203` | `TestChiselKeyEnvironmentVariable`, `TestChiselKeyEnvironmentVariableConsistency`, `TestChiselKeyDifferentKeysDifferentFingerprints` | ✅ |
 | B-062 | `--key` beats `$CHISEL_KEY`. | `main.go:201-203` | `TestChiselKeyFlagOverridesEnvironment` | ✅ |
-| B-063 | `--keyfile P` / `$CHISEL_KEY_FILE`: PEM file; also accepts the inline `ck-…` string; when set `--key` is ignored. Unreadable: `server: Failed to read key file <p>: <err>`; bad `ck-`: `server: Invalid chisel key: <err>`; bad PEM: `server: Failed to parse key: <err>`. | `server/server.go:81-111`, `main.go:198-200` | `TestFingerprintMatchingKeyFile`, `TestServerKeyFileFromEnvironment`, `TestServerKeyFileAcceptsInlineKey`, `TestServerKeyFileErrorsAreFatal` | ✅ `core/src/keys.rs:278-289`; error strings unverified |
+| B-063 | `--keyfile P` / `$CHISEL_KEY_FILE`: PEM file; also accepts the inline `ck-…` string; when set `--key` is ignored. Unreadable: `server: Failed to read key file <p>: <err>`; bad `ck-`: `server: Invalid chisel key: <err>`; bad PEM: `server: Failed to parse key: <err>`. | `server/server.go:81-111`, `main.go:198-200` | `TestFingerprintMatchingKeyFile`, `TestServerKeyFileFromEnvironment`, `TestServerKeyFileAcceptsInlineKey`, `TestServerKeyFileErrorsAreFatal`, `TestServerKeyFileAcceptsPKCS8Ed25519` | ✅ `core/src/keys.rs:278-289`; error strings unverified |
 | B-064 | Server logs `server: Fingerprint <base64 sha256>` at startup (44 chars, trailing `=`). | `server/server.go:163`, `share/ccrypto/keys.go:32-35` | `TestFingerprintMatching` etc. (via `Server.Fingerprint`) | ✅ |
 | B-065 | Client `--fingerprint` SHA256: mismatch fails with `Invalid fingerprint (<got>)`, no connection. Match logs `client: Fingerprint <fp>`. | `client/client.go:216-235` | `TestFingerprintMatching`, `TestFingerprintMismatch`, `TestFingerprintMatchingKeyFile` | ✅ per expectations |
 | B-066 | Legacy MD5 colon fingerprint (16 octets) still accepted and logs `Specified deprecated MD5 fingerprint (<x>), please update to the new SHA256 fingerprint: <y>`. Truncated prefix rejected. A value that is neither base64 nor MD5 form fails (`Error decoding fingerprint: …`). | `client/client.go:222-252` | `TestFingerprintLegacyMD5Matching`, `TestFingerprintLegacyMD5Mismatch`, `TestFingerprintLegacyMD5TruncatedRejected`, `TestFingerprintLegacyMD5DeprecationLogged`, `TestFingerprintLegacyMD5MismatchReportsServerMD5` | ⚠️ Rust client does not log the deprecation text on a mismatching MD5 fingerprint (pf-gawx); otherwise ✅ per expectations |
@@ -98,11 +98,11 @@ Legend for the harness: `srv.Via(args…)` starts a client with extra flags; `St
 | B-071 | `--auth user:pass` (default `$AUTH`) defines one user with full access. Without a `:` startup fails: `server: invalid auth string, expected <user>:<pass>`. The `--auth` user is pinned: authfile reloads can't drop it, and it wins a name clash. | `main.go:204-206`, `server/server.go:64-72`, `share/settings/users.go:83-88,99-100` | `TestAuth`, `TestAuthFromEnvironment`, `TestServerInvalidAuthStringIsFatal`, `TestACLAuthUserHasFullAccess`, `TestAuthFileReloadKeepsAuthUser` (pinning). Name clash UNCOVERED | ✅ (clash: unit test `server/src/users.rs`); ❌ pinning across reload (no reload) |
 | B-072 | `--authfile P`: JSON object `{"user:pass": ["regex", …]}`. Missing file: `Failed to read auth file: <p>, error: …`; bad JSON: `Invalid JSON: …`; entry without `:`: `Invalid user:pass string`; bad regex: `Invalid address regex`. Logs `users: Loading configuration file <p>`. | `share/settings/users.go:98-109,174-217` | `TestAuthFile`, `TestServerMissingAuthFileIsFatal`, `TestAuthFileLoadErrors` (bad JSON/entry/regex), `TestAuthFileLoadingIsLogged` | ✅ load, error strings and Loading line |
 | B-073 | Address patterns are unanchored regexes (Go RE2 syntax); `""` and `"*"` both mean allow-all. Unanchored pattern logs `authfile: pattern %q (user %s) is unanchored…` at info. | `share/settings/users.go:195-210` | `TestSocksRemoteConfigACL`, `TestACLEmptyAndStarPatternsAllowAll`, `TestACLEmptyListGrantsNothing`, `TestACLUnanchoredPatternSemantics`, `TestACLUnanchoredPatternWarns` | ✅ (`core/src/go_regex.rs`, `core/src/users.rs`); ❌ unanchored warning log not emitted |
-| B-074 | The authfile is watched and reloaded (debounced 100 ms, parent-directory watch, symlink-swap detection, 1 s reconcile); reloads apply to new connections **and** new channels of connected clients. Failure keeps the old set and logs `Failed to reload the users configuration: …`. | `share/settings/users.go:111-172` | `TestAuthFileReloadAddUser`, `…RemoveUser`, `…ChangePassword`, `…ChangesPatternsForConnectedClient`, `…RemovedUserLosesNewChannels`, `…RenameOver`, `…SymlinkSwap`, `…InvalidKeepsUsers`, `…KeepsAuthUser` | ❌ no reload |
+| B-074 | The authfile is watched and reloaded (debounced 100 ms, parent-directory watch, symlink-swap detection, 1 s reconcile); reloads apply to new connections **and** new channels of connected clients. Failure keeps the old set and logs `Failed to reload the users configuration: …`. | `share/settings/users.go:111-172` | `TestAuthFileReloadAddUser`, `TestAuthFileReloadRemoveUser`, `TestAuthFileReloadChangePassword`, `TestAuthFileReloadChangesPatternsForConnectedClient`, `TestAuthFileReloadRemovedUserLosesNewChannels`, `TestAuthFileReloadRenameOver`, `TestAuthFileReloadSymlinkSwap`, `TestAuthFileReloadInvalidKeepsUsers`, `TestAuthFileReloadKeepsAuthUser` | ❌ no reload |
 | B-075 | Bad password / unknown user: the server logs `server: Login failed for user "<u>" (<addr>)` at info, client logs `client: Authentication failed` and never `Connected`; client retries per B-045. | `server/server.go:207-211`, `client/client_connect.go:112-119` | `TestAuthWrongPasswordRejected`, `TestAuthUnknownUserRejected`, `TestAuthMissingCredentialsRejected` (log text in the helper `assertAuthRejected`, `auth_test.go:39-41`) | ✅ |
 | B-076 | Password compare is constant time. | `server/server.go:207` | n/a (not observable) | n/a |
 | B-077 | Per-remote ACL at config time: for each remote the user's list must match its `UserAddr` (`host:port`, `R:<lhost>:<lport>` for reverse, `socks` for socks) else reply `access to '<addr>' denied`. | `server/server_handler.go:125-134`, `share/settings/remote.go:243-251` | `TestSocksRemoteConfigACL` (socks), `TestACLConfigDeniedMessages` (host:port, `R:`, socks text), `TestACLConfigOneDeniedRemoteRejectsAll`, `TestACLClientReportsDenial`; channel-time: `TestACLChannelDenied`/`Allowed`, `TestACLNoAuthAllowsAnyChannel`, `TestACLSocksChannelDeniedReason` | ✅ config time (`server/src/handshake.rs`); ⚠️ channel-denial reason text (`access denied`) differs |
-| B-078 | The same ACL is re-checked on every new channel (not only at config), against the live user index. | `server/server_handler.go:166-175` | `TestSocksChannelDenied`, `TestSocksChannelAllowed` | ✅ per expectations |
+| B-078 | The same ACL is re-checked on every new channel (not only at config), against the live user index. | `server/server_handler.go:166-175` | `TestSocksChannelDenied`, `TestSocksChannelAllowed`, `TestACLChannelAllowed` | ✅ per expectations |
 | B-079 | `socks` access requires an authfile entry matching `socks` (when an authfile exists). | `main.go:277-283` | `TestSocksEndToEnd`, `TestSocksChannelAllowed`, `TestSocksChannelDenied`, `TestSocksRemoteConfigACL` | ✅ |
 
 ## 6. TLS
@@ -113,11 +113,11 @@ Legend for the harness: `srv.Via(args…)` starts a client with extra flags; `St
 | B-081 | Only one of `--tls-key`/`--tls-cert` set: TLS is silently **not** enabled (plain HTTP). | `server/server_listen.go:26` | `TestServerHalfTLSConfigurationStaysPlainHTTP` | ✅ (`server/src/lib.rs:89`) |
 | B-082 | `--tls-domain` (repeatable): LetsEncrypt via autocert, logs `Accepting LetsEncrypt TOS and fetching certificate...`, `LetsEncrypt cache directory <dir>`, and a port-443 warning `(WARNING: LetsEncrypt will attempt to connect to your domain on port 443)` on the Listening line. Using it with key+cert: `cannot use key/cert and domains`. Cache `$CHISEL_LE_CACHE` (default `$HOME/.cache/chisel`, `-` disables), email `$CHISEL_LE_EMAIL`. | `server/server_listen.go:25-37,60-87` | `TestTLSDomainWithKeyCertIsFatal` (conflict check); Rust-only Pebble integration test (`rust/crates/cli/tests/letsencrypt.rs`; Go has no directory override) | ✅ lazy tls-alpn-01 via `instant-acme`; renewal happens on the next handshake within 30 days of expiry, not on a timer (bead crs-ka4.4 follow-up). Test-only `$CHISEL_LE_DIRECTORY`/`$CHISEL_LE_DIRECTORY_CA` |
 | B-083 | `--tls-ca` on the server (file or directory of PEM bundles) enables **mutual TLS** (`RequireAndVerifyClientCert`); logs `Loaded CA path: <p>`. Missing path or non-PEM content fails startup. | `server/server_listen.go:89-148` | `TestMTLS`, `TestMTLSCADirectory`, `TestTLSMissingClientCert`, `TestTLSMissingClientCA`, `TestMTLSWithSkipVerify`, `TestTLSServerMissingCAIsFatal`, `TestMTLSServerLogsLoadedCAPath`, `TestMTLSUntrustedClientCertRejected`, `TestMTLSCADirectoryMissingClientCertRejected`, `TestMTLSCADirectoryUntrustedClientCertRejected`, `TestMTLSCADirectoryMultipleFiles`, `TestTLSServerWithoutCAIgnoresClientCert` | ✅ per expectations; ✅ log line (`server/src/lib.rs:94-96`) |
-| B-084 | Client `--tls-ca` (wss only): replaces system roots; logs `client: TLS verification using CA <p>`. Missing file: `Failed to load file: <p>`; no PEM: `Failed to decode PEM: <p>`. Server cert signed by a CA validates (incl. host name). | `client/client.go:129-139` | `TestTLS`, `TestTLSCASignedServerCert`, `TestTLSSelfSignedRejectedWithoutCA`, `TestTLSWrongCARejected`, `TestTLSClientMissingCAFileIsFatal`, `TestTLSClientInvalidCAPEMIsFatal`, `TestTLSClientCALogLine`, `TestTLSClientCAReplacesSystemRoots` (SSL_CERT_FILE), `TestTLSClientTrustsSystemRootsViaSSLCertFile`, `TestTLSClientRejectsUntrustedSystemRoots` (no `--tls-ca`: system roots, `client/client.go:125-139`) | ✅ per expectations |
+| B-084 | Client `--tls-ca` (wss only): replaces system roots; logs `client: TLS verification using CA <p>`. Missing file: `Failed to load file: <p>`; no PEM: `Failed to decode PEM: <p>`. Server cert signed by a CA validates (incl. host name). | `client/client.go:129-139` | `TestTLS`, `TestTLSCASignedServerCert`, `TestTLSSelfSignedRejectedWithoutCA`, `TestTLSWrongCARejected`, `TestTLSClientMissingCAFileIsFatal`, `TestTLSClientInvalidCAPEMIsFatal`, `TestTLSClientCALogLine`, `TestTLSCARejectsCertNotCoveringDialledHost`, `TestTLSClientCAReplacesSystemRoots` (SSL_CERT_FILE), `TestTLSClientTrustsSystemRootsViaSSLCertFile`, `TestTLSClientRejectsUntrustedSystemRoots` (no `--tls-ca`: system roots, `client/client.go:125-139`) | ✅ per expectations |
 | B-085 | Client `--tls-skip-verify` logs `client: TLS verification disabled` and accepts any certificate. | `client/client.go:126-128` | `TestTLSSkipVerify`, `TestTLSSkipVerifyLogsWarning` | ✅ |
 | B-086 | Client mTLS needs both `--tls-cert` and `--tls-key`, else `Please specify client BOTH cert and key`; a bad pair: `Error loading client cert and key pair: …`. These flags only take effect for `https`/`wss` servers. | `client/client.go:140-149` | `TestMTLS`, `TestMTLSCADirectory`, `TestTLSClientCertWithoutKeyIsFatal` | ✅ |
 | B-087 | A TLS failure on the client surfaces as `client: Connection error: …` and never `Connected`. | `client/client_connect.go:103-106`, `client/client_connect.go:20-56` | `TestTLSSelfSignedRejectedWithoutCA`, `TestTLSWrongCARejected` (`assertTLSRejected`, `tls_test.go:48`) | ✅ |
-| B-088 | TLS version/cipher policy is whatever Go's `crypto/tls` defaults are for the build (no explicit `MinVersion`/`CipherSuites`). | `server/server_listen.go:95-97`, `client/client.go:121` | UNCOVERED | ⚠️ rustls defaults, not compared |
+| B-088 | TLS version/cipher policy is whatever Go's `crypto/tls` defaults are for the build (no explicit `MinVersion`/`CipherSuites`). | `server/server_listen.go:95-97`, `client/client.go:121` | n/a (a TLS-policy comparison is not black-box observable: Go's defaults move with the Go release the binary is built with, and rustls' defaults are a different set by design. Recorded in [decisions/0003](decisions/0003-tls-policy-and-wire-form-not-observable.md)) | ⚠️ rustls defaults, not compared |
 
 ## 7. Remote syntax (`<remote>` strings)
 
@@ -134,15 +134,15 @@ coverage through the real binaries.
 | B-094 | `R:` prefix marks a reverse remote. | `share/settings/remote.go:44,47-51` | `TestReverse`, `TestMultipleRemotesMixedDirections`, `TestReverseListenerReleasedOnDisconnect` | ✅ |
 | B-095 | `socks` remote: local host defaults `127.0.0.1`, local port `1080`; TCP only (`SOCKS remotes require TCP; use udpsocks…`). | `share/settings/remote.go:62-67,112-119,141-143` | `TestSocksEndToEnd`, `TestSocksForwardNoAuth`, `TestSocksReverse` | ✅ |
 | B-096 | `udpsocks` remote: one shared TCP+UDP port; errors `udpsocks accepts one shared TCP and UDP port`, `udpsocks port must be between 1 and 65535`, `udpsocks accepts one local interface`, `udpsocks requires a TCP and UDP listener; stdio is unsupported`. | `share/settings/remote.go:63-65,82-97,144-146` | `TestSocksUDP` | ✅ |
-| B-097 | `stdio:host:port` forwards the process's stdin/stdout; cannot be reversed (`stdio cannot be reversed`); at most one per client. | `share/settings/remote.go:68-72,147-149`, `client/client.go:164-169` | `TestStdioRemote` | ✅ per expectations |
-| B-098 | Wire form of a remote (`Encode`) and its server-side `UserAddr`. | `share/settings/remote.go:200-251` | UNCOVERED (protocol detail, see protocol.md §4) | ✅ |
+| B-097 | `stdio:host:port` forwards the process's stdin/stdout; cannot be reversed (`stdio cannot be reversed`); at most one per client. | `share/settings/remote.go:68-72,147-149`, `client/client.go:164-169` | `TestStdioRemote`, `TestStdioReopensChannelAfterTargetCloses` | ✅ per expectations |
+| B-098 | Wire form of a remote (`Encode`) and its server-side `UserAddr`. | `share/settings/remote.go:200-251` | n/a (wire form is checked by `fixtures/` and the Go unit tests; its only black-box effect, the `UserAddr` text in ACL denials, is `TestACLConfigDeniedMessages`. See [decisions/0003](decisions/0003-tls-policy-and-wire-form-not-observable.md)) | ✅ |
 
 ## 8. Tunnelling behaviour
 
 | ID | Behaviour | Go source | Conformance | Rust today |
 |---|---|---|---|---|
-| B-100 | Forward TCP: client listens on the local address, server dials the remote. | `share/tunnel/tunnel_in_proxy.go`, `share/tunnel/tunnel_out_ssh.go` | `TestSmokeLocalTCPForward`, `TestBase`, `TestMultipleRemotes`, `TestConcurrentConnectionsOneRemote` | ✅ |
-| B-101 | Reverse TCP: server listens (needs `--reverse`), client dials. | `server/server_handler.go:184-191` | `TestReverse`, `TestMultipleRemotesMixedDirections`, `TestReverseMultipleRemotes`, `TestReverseLocalHostOverride`, `TestReverseClientDialFailureLogged` | ✅ |
+| B-100 | Forward TCP: client listens on the local address, server dials the remote. | `share/tunnel/tunnel_in_proxy.go`, `share/tunnel/tunnel_out_ssh.go` | `TestSmokeLocalTCPForward`, `TestBase`, `TestMultipleRemotes`, `TestConcurrentConnectionsOneRemote`, `TestHalfCloseThroughTunnel`, `TestLargeTransfersKeepAlive`, `TestDialFailureClosesLocalConn`, `TestDialFailureRejectsChannel` | ✅ |
+| B-101 | Reverse TCP: server listens (needs `--reverse`), client dials. | `server/server_handler.go:184-191` | `TestReverse`, `TestMultipleRemotesMixedDirections`, `TestReverseMultipleRemotes`, `TestReverseLocalHostOverride`, `TestReverseClientDialFailureLogged`, `TestHalfCloseThroughReverseTunnel` | ✅ |
 | B-102 | Reverse listeners are released when the owning client disconnects, so a reconnecting client can rebind. | `server/server_handler.go:178-192` | `TestReverseListenerReleasedOnDisconnect` | ✅ |
 | B-103 | Server cannot bind a reverse remote: reply `Server cannot listen on <remote>`; the session is rejected (one bad remote rejects all). | `server/server_handler.go:141-145` | `TestReverseBindFailureRejectsSession`, `TestReverseBindFailureLeavesServerUsable`, `TestReverseBindFailureOneOfManyRejectsAll` | ✅ (passes rust-go, go-rust, rust-rust) |
 | B-104 | SOCKS5 CONNECT through a `socks` remote; refused destinations are reported as a SOCKS failure reply. | `share/tunnel/socks_proxy.go`, `share/tunnel/tunnel_out_ssh.go` | `TestSocksEndToEnd`, `TestSocksConnectRefusedReportsFailure` | ✅ |
@@ -150,7 +150,7 @@ coverage through the real binaries.
 | B-106 | SOCKS5 UDP ASSOCIATE through `udpsocks` (extension; relay on the same TCP+UDP port; `SOCKS UDP unavailable…` fallbacks). | `share/tunnel/socks_proxy.go:45-67,249-286`, `share/tunnel/socks_udp.go` | `TestSocksUDP`, `TestSocksUDPAssociations`, `TestSocksUDPRejectsUnassociatedAndMalformedPackets`, `TestSocksUDPBindFailureKeepsTCP`, `TestSocksUDPDisconnectClosesControl`, `TestSocksUDPTransferPort`, `TestSocksUDPSourcePortSurvivesIdle`, `TestSocksUDPOverload` | ✅ (`tunnel/src/socks_relay.rs`, `socks_udp.rs`) |
 | B-107 | UDP remotes (`/udp`): gob-framed datagrams, peer limit `$CHISEL_UDP_MAX_CONNS`, deadline `$CHISEL_UDP_DEADLINE`, max `$CHISEL_UDP_MAX_SIZE`. | `share/tunnel/tunnel_in_proxy_udp.go:47-54`, `share/tunnel/udp.go` | `TestUDPForward`, `TestUDPReverse`, `TestUDPConnCapRecovery`, `TestSocksUDPAssociationLimit`, `TestSocksUDPDestinationLimit`, `TestSocksUDPPacketSizeLimit` | ⚠️ plain UDP ✅ (`TestUDPForward`, `TestUDPReverse`, `TestUDPConnCapRecovery`); SOCKS UDP ✅ |
 | B-108 | HTTP CONNECT and SOCKS5 outbound proxy support. | `client/client.go:280-310` | `TestViaHTTPConnectProxy`, `TestViaSocks5Proxy` | ❌ (see B-047) |
-| B-109 | Config verification timeout: if no `config` request arrives within `$CHISEL_CONFIG_TIMEOUT` (10 s) the server closes the connection (debug `Timeout waiting for configuration`). A connection closed before config does not crash the server. | `server/server_handler.go:86-100` | `TestConnCloseBeforeConfig` (no panic). Timeout UNCOVERED | ✅ `TestConnCloseBeforeConfig` |
+| B-109 | Config verification timeout: if no `config` request arrives within `$CHISEL_CONFIG_TIMEOUT` (10 s) the server closes the connection (debug `Timeout waiting for configuration`). A connection closed before config does not crash the server. | `server/server_handler.go:86-100` | `TestConnCloseBeforeConfig` (no panic), `TestConfigTimeoutClosesConnectionWithoutConfig` (timeout) | ✅ `TestConnCloseBeforeConfig` |
 | B-110 | Server logs when client and server versions differ (`Client version (x) differs from server version (y)`), skipping `0.0.0*`/empty dev versions. | `server/server_handler.go:114-123` | `TestDevClientVersionNotLogged`, `TestDevServerNeverLogsVersionMismatch`, `TestEqualVersionNotLogged` (raw SSH peer sets the config `Version`), `TestVersionMismatchIsLogged` (exact text; dev-built servers never log, so it falls back to a Go build stamped via `-X share.BuildVersion`: pins Go only, a stamped Rust server needs `CHISEL_BUILD_VERSION` at build time) | ✅ (`server/src/handshake.rs`, `session.rs`) |
 
 ## 9. HTTP surface of the server
@@ -171,8 +171,8 @@ coverage through the real binaries.
 |---|---|---|---|---|
 | B-130 | Server `SIGTERM`/`SIGINT`: graceful shutdown, exit 0. A second signal logs `second interrupt signal, forcing exit` and exits 1. | `share/cos/signal.go:18-33`, `main.go:218` | `TestServerSIGTERMExitsZero`, `TestServerSIGINTExitsZero`; `TestServerSecondSignalForcesExit` | ✅ first signal; ❌ second (crs-1qm) |
 | B-131 | Client `SIGTERM`/`SIGINT`: logs `client: Cancelled`, exits 0. | `client/client_connect.go:30-33,70-72` | `TestClientSIGTERMExitsZero`, `TestClientSIGINTExitsZero` | ✅ |
-| B-132 | Server shutdown closes connected clients' tunnels (the client sees `Disconnected`). Grace for in-flight HTTP is `$CHISEL_SHUTDOWN_GRACE` (5 s). | `share/cnet/http_server.go:57-72` | `TestServerSIGTERMClosesClientTunnels`. Grace env UNCOVERED | ✅ |
-| B-133 | `SIGUSR2` logs `received SIGUSR2, go-routines: N, go-memory-usage: X` (posix). Go hard-codes signal 0x1f (SIGUSR2 on darwin/bsd but SIGSYS on linux), so the conformance tests send 0x1f; a real SIGUSR2 kills the Go process on linux. | `share/cos/signal.go:16-31` | `TestServerStatsSignalLogsStats`, `TestClientStatsSignalLogsStats`; `signals.rs` (`*_sigusr2_logs_stats_*`, Rust process tests) | ✅ Rust equivalent: go-routines = live tokio tasks, go-memory-usage = RSS (`VmRSS`), formatted like `sizestr`; wording is Go's |
+| B-132 | Server shutdown closes connected clients' tunnels (the client sees `Disconnected`). Grace for in-flight HTTP is `$CHISEL_SHUTDOWN_GRACE` (5 s). | `share/cnet/http_server.go:57-72` | `TestServerSIGTERMClosesClientTunnels`, `TestShutdownGraceBoundsInFlightRequests` (grace) | ✅ |
+| B-133 | `SIGUSR2` logs `received SIGUSR2, go-routines: N, go-memory-usage: X` (posix). Go hard-codes signal 0x1f (SIGUSR2 on darwin/bsd but SIGSYS on linux), so the conformance tests send 0x1f; a real SIGUSR2 kills the Go process on linux. | `share/cos/signal.go:16-31` | [decisions/0002](decisions/0002-stats-signal-number.md); `TestServerStatsSignalLogsStats`, `TestClientStatsSignalLogsStats`; `signals.rs` (`*_sigusr2_logs_stats_*`, Rust process tests) | ✅ Rust equivalent: go-routines = live tokio tasks, go-memory-usage = RSS (`VmRSS`), formatted like `sizestr`; wording is Go's |
 | B-134 | `SIGHUP` on the client cuts the reconnect backoff short. | `share/cos/signal.go:34-47`, `client/client_connect.go:68` | `TestClientSIGHUPCutsBackoffShort`; `signals.rs` `client_sighup_cuts_the_retry_wait_short` | ✅ (handler stays installed after the wait, so a stray SIGHUP is ignored rather than fatal as in Go) |
 | B-135 | Reconnect loop with exponential backoff (`Min`, `Max` from B-046); backoff resets after a connection that lasted >5 s. Logs `Connection error: <e> (Attempt: n/max|unlimited)`, `Retrying in <d>...`, `Disconnected`, `Give up`. | `client/client_connect.go:20-75,141-143` | `TestClientReconnectsAfterServerRestart` (`Retrying in`, second `Connected`), `TestClientGivesUpAfterMaxRetryCount` (`Give up`), `TestClientExitsWhenServerDropsAndRetriesExhausted` (`Disconnected`). `Retrying in` is asserted to appear exactly `--max-retry-count` times. `TestClientBackoffGrowsAndIsCapped` (delays double up to max), `TestClientBackoffResetsAfterStableSession` (reset after >5 s), `TestClientBackoffKeepsGrowingAfterShortSession` (no reset for a session <5 s), `TestClientRetryCountResetsAfterStableSession` (the `--max-retry-count` budget also resets), `TestClientLogsAttemptCounts` (`(Attempt: n/max)`) | ✅ per expectations; counts unverified |
 | B-136 | Client logs `Connected (Latency <d>)` after the server accepts the config. A config rejection returns the server's message as the connection error. | `client/client_connect.go:126-138` | `TestSmokeLocalTCPForward`, `TestAuth` (`Connected`) | ✅ |
@@ -190,7 +190,7 @@ component prefix (`share/cio/logger.go:90-118`). Info is on by default for both 
 | B-140 | Format `YYYY/MM/DD HH:MM:SS <prefix>: <msg>`. | `share/cio/logger.go:90-112` | `TestLogLinesCarryGoTimestamp` | ✅ |
 | B-141 | Prefixes: `server: `, `client: `, session forks `server: session#N: `, users `server: users: `, tunnel `client: tun: `, per-proxy `client: tun: proxy#<local>=><remote>: `, per-connection `…: conn#N: ` (`share/tunnel/tunnel.go:55`, `share/tunnel/tunnel_in_proxy.go:38,166`, `share/tunnel/tunnel_out_ssh.go:90`). | `share/cio/logger.go:125-143`, `server/server_handler.go:54` | `TestServerVerboseLogsDebugLines` (`session#1: Open`) | ✅ partly (`session#N`); others unverified |
 | B-142 | Server startup lines: `Fingerprint …`, `User authentication enabled` (when any user), `Reverse proxy enabled`, `Listening on http(s)://host:port`. | `server/server.go:163-169`, `server/server_listen.go:56` | `TestSmokeLocalTCPForward` (`Listening`); fingerprint helper; `TestServerLogsUserAuthenticationEnabled`, `TestBackendLogsReverseProxyEnabled` | ✅ except `Reverse proxy enabled` |
-| B-143 | Session lines (info): `session#N: Open (user=<name|-> addr=<ip:port> remotes=<enc,…>)` and `Close (user=… addr=… duration=<d>)[ (error <e>)]`. | `server/server_handler.go:149-198` | `TestServerVerboseLogsDebugLines`, `TestServerQuietOmitsDebugLines`, `TestLogLinesCarryGoTimestamp` (only `session#1: Open`). `Close` line UNCOVERED | ✅ (`server/src/session.rs`) |
+| B-143 | Session lines (info): `session#N: Open (user=<name|-> addr=<ip:port> remotes=<enc,…>)` and `Close (user=… addr=… duration=<d>)[ (error <e>)]`. | `server/server_handler.go:149-198` | `TestServerVerboseLogsDebugLines`, `TestServerQuietOmitsDebugLines`, `TestLogLinesCarryGoTimestamp` (`session#1: Open`), `TestServerLogsSessionClose` (`Close` line) | ✅ (`server/src/session.rs`) |
 | B-144 | Debug-only lines: server `Handshaking with <addr>...`, `Verifying configuration`; client `Handshaking...`, `Sending config`; tunnel `Created…`, `SSH connected/disconnected`, `Bound proxies`/`Unbound proxies`, `conn#N: Open [a/b]` / `sent X received Y` / `Close [a/b]` (server `session#N: tun: …`, client `tun: …`), proxy `conn#N: Open` / `Close (sent X received Y)`. Absent without `--verbose`. | `server/server_handler.go:62,84`, `client/client_connect.go:109,124`, `share/tunnel/tunnel.go:70-101,183-185` | `TestServerVerboseLogsDebugLines`, `TestClientVerboseLogsDebugLines`, `TestServerQuietOmitsDebugLines`, `TestClientQuietOmitsDebugLines` (the first four strings), `TestServerVerboseLogsTunnelLines`, `TestClientVerboseLogsTunnelLines`, `TestVerboseLogsReverseTunnelLines`, `TestQuietOmitsTunnelDebugLines` | ✅ (`chisel_tunnel::stats`); not ported: `SSH cancelled`, `Unknown request`, `No remote connection` on stdio/udp paths, UDP `acquired channel`/`lost channel`, SOCKS debug lines |
 | B-145 | Tunnel lines (info): `tun: proxy#…: Listening`, `Closed`, `Accept error: …`, `Stream error: …`. | `share/tunnel/tunnel_in_proxy.go:61,71,114,144,176` | `TestSmokeLocalTCPForward` waits on server `Listening`/client `Connected` only. Proxy `Listening` UNCOVERED | ⚠️ client `Listening` in `client/src/connect.rs`; others unverified |
 | B-146 | Auth-failure lines: B-075. TLS lines: B-080, B-083–B-085. | see those rows | see those rows | see those rows |
@@ -216,6 +216,7 @@ component prefix (`share/cio/logger.go:90-118`). Info is on by default for both 
 | B-164 | `CHISEL_SHUTDOWN_GRACE` | server drain | 5 s | `share/cnet/http_server.go:66` | `TestShutdownGraceBoundsInFlightRequests` | ❌ |
 | B-165 | `EnvBool` helper (`1`/`true`) exists but nothing in the tree calls it. | `share/settings/env.go:32-35` | n/a | n/a |
 | B-166 | Build tag `pprof` starts an HTTP profiler on `localhost:6060` and logs `[pprof] listening on 6060` (not in release builds). | `share/cos/pprof.go` | n/a (build tag `pprof`; not in the normal binary) | n/a |
+| B-167 | `CHISEL_WS_READ_LIMIT` | both (WebSocket read limit, bytes) | 512 KiB | `share/cnet/conn_ws.go:28,38` | `TestWSDefaultReadLimitDropsOversizedPreAuthMessage`, `TestWSLargeConfigMessageAccepted`, `TestWSReadLimitEnvLowersLimit` | ❌ |
 
 ## Notes for follow-ups
 
@@ -243,16 +244,16 @@ Generated by `scripts/behaviour-check --write`; CI runs `--check`.
 | Command line, help, version, exit codes | 11 | 0 | 0 | 11 |
 | Server flags and environment | 12 | 0 | 0 | 12 |
 | Client flags and environment | 11 | 0 | 0 | 11 |
-| Keys and fingerprints | 7 | 0 | 1 | 7 |
+| Keys and fingerprints | 7 | 0 | 0 | 7 |
 | Authentication and authorisation | 9 | 0 | 0 | 9 |
-| TLS | 8 | 1 | 0 | 9 |
-| Remote syntax (`<remote>` strings) | 8 | 1 | 0 | 9 |
+| TLS | 8 | 0 | 0 | 8 |
+| Remote syntax (`<remote>` strings) | 9 | 0 | 0 | 9 |
 | Tunnelling behaviour | 11 | 0 | 0 | 11 |
 | HTTP surface of the server | 6 | 0 | 0 | 6 |
 | Process lifecycle, signals, retries | 9 | 0 | 2 | 9 |
 | Logging | 6 | 0 | 0 | 6 |
-| Environment variables (complete list) | 13 | 0 | 0 | 13 |
-| **Total** | **111** | **2** | **3** | **113** |
+| Environment variables (complete list) | 14 | 0 | 0 | 14 |
+| **Total** | **113** | **0** | **2** | **113** |
 
 ### UNCOVERED, by area
 
@@ -269,33 +270,12 @@ Generated by `scripts/behaviour-check --write`; CI runs `--check`.
 
 * B-071 (partial): `--auth user:pass` (default `$AUTH`) defines one user with full access. Without a `:` …
 
-**TLS**
-
-* B-088: TLS version/cipher policy is whatever Go's `crypto/tls` defaults are for the build (no …
-
-**Remote syntax (`<remote>` strings)**
-
-* B-098: Wire form of a remote (`Encode`) and its server-side `UserAddr`.
-
-**Tunnelling behaviour**
-
-* B-109 (partial): Config verification timeout: if no `config` request arrives within …
-
-**Process lifecycle, signals, retries**
-
-* B-132 (partial): Server shutdown closes connected clients' tunnels (the client sees `Disconnected`). …
-
 **Logging**
 
-* B-143 (partial): Session lines (info): `session#N: Open (user=<name|-> addr=<ip:port> remotes=<enc,…>)` …
 * B-145 (partial): Tunnel lines (info): `tun: proxy#…: Listening`, `Closed`, `Accept error: …`, `Stream …
 
 
 ### Covered but not in all four combos, by area
-
-**Keys and fingerprints**
-
-* B-066: TestFingerprintLegacyMD5MismatchReportsServerMD5 (missing from rust-go, rust-rust)
 
 **Process lifecycle, signals, retries**
 
