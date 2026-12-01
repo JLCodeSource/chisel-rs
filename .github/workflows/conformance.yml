@@ -1,29 +1,112 @@
 name: Conformance
 on:
-  pull_request: {}
+  pull_request:
+    paths-ignore: ["docs/**", "**/*.md"]
   push:
     branches: [main, master]
+    paths-ignore: ["docs/**", "**/*.md"]
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+# Lanes: "unit" and "build" start together; each of the four "combo" jobs
+# needs the binaries from "build"; "ratchet" is the gate over their results.
 jobs:
-  conformance:
-    name: Conformance ratchet
+  unit:
+    name: Conformance tooling tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
       - uses: actions/setup-go@v6
         with:
           go-version: stable
           check-latest: true
-      - name: Conformance unit tests (matrix, ratchet)
-        run: cd conformance && go test ./matrix/... ./ratchet/... ./harness/...
-      - name: Matrix + ratchet
-        run: make ratchet
-      - name: Upload results
+          cache-dependency-path: conformance/go.sum
+      - run: cd conformance && go vet ./... && go test ./matrix/... ./ratchet/... ./summary/... ./harness/...
+
+  build:
+    name: Build Go and Rust binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          check-latest: true
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - run: mkdir -p bins && go build -o bins/chisel-go .
+      - run: cd rust && cargo build --release && cp target/release/chisel ../bins/chisel-rust
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chisel-bins
+          path: bins/
+          retention-days: 1
+
+  combo:
+    name: Combo ${{ matrix.combo }}
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        combo: [go-go, rust-go, go-rust, rust-rust]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          check-latest: true
+          cache-dependency-path: conformance/go.sum
+      - uses: actions/download-artifact@v4
+        with:
+          name: chisel-bins
+          path: bins
+      - name: Run the suite for this combo
+        env:
+          COMBO: ${{ matrix.combo }}
+        run: |
+          chmod +x bins/*
+          export CHISEL_GO_BIN="$PWD/bins/chisel-go" CHISEL_RUST_BIN="$PWD/bins/chisel-rust"
+          cd conformance && go run ./cmd/matrix
+      - name: Failing tests
         if: always()
-        uses: actions/upload-artifact@v4
+        env:
+          COMBO: ${{ matrix.combo }}
+        run: cd conformance && go run ./cmd/summary
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: conformance-results-${{ matrix.combo }}
+          path: conformance/results/${{ matrix.combo }}.json
+          retention-days: 7
+
+  ratchet:
+    name: Conformance ratchet
+    needs: combo
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          check-latest: true
+          cache-dependency-path: conformance/go.sum
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: conformance-results-*
+          path: conformance/results
+          merge-multiple: true
+      - name: Summary (failing tests, ratchet findings)
+        run: cd conformance && go run ./cmd/summary
+      - name: Ratchet gate
+        run: cd conformance && go run ./cmd/ratchet
+      - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: conformance-results
           path: conformance/results/

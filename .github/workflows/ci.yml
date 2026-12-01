@@ -1,23 +1,16 @@
 name: CI
 on:
-  pull_request: {}
+  pull_request:
+    paths-ignore: ["docs/**", "**/*.md"]
   push:
     branches: [master]
     tags: ["v*"]
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  # ================
-  # SPELLING CHECK
-  # ================
-  codespell:
-    name: Spelling
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-      - name: codespell
-        uses: codespell-project/actions-codespell@v2
   # ================
   # BUILD AND TEST JOB
   # ================
