@@ -21,7 +21,7 @@ Nobody will answer questions. Keep making progress and leave as much finished wo
 - Keep each PR small and single-purpose: one bead, one PR. The PR title starts with the bead id. Never merge your own PR; the orchestrator reviews and integrates.
 
 ## Beads
-- Beads live in chisel-rs's own database (`~/beads-chisel/.beads`), through the `bd` wrapper. **Do not migrate or re-import anything.** Run `bd` from this repo or one of its worktrees; it picks chisel-rs's database from there.
+- Beads live in chisel-rs's own database (`~/beads-chisel/.beads`), through the `bd` wrapper. **Do not migrate or re-import anything.** Run `bd` from this repo or one of its worktrees; it picks chisel-rs's database from there. It syncs to this repo's `refs/dolt/data`, so **bead text is public**: no local paths, session ids, private names, personal details or secrets (see AGENTS.md).
 - Sync with `bd sync`. It is the last action of every session and after every meaningful change. After any sync, check that beads you closed are still closed (a past merge lost closes).
 - The database holds only chisel-rs beads, so no project label is needed.
 - Keep status current: `in_progress` when you start, a note on each decision, a note with the PR number when it opens. Only the orchestrator closes beads, after the PR merges.
