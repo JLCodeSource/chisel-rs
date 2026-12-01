@@ -2084,6 +2084,13 @@ impl Session {
                         map_err!(ensure_end(r))?;
                         let _ = return_channel.send(true);
                     }
+                    // CHISEL PATCH: a custom request keeps the success payload (chisel's `pong`).
+                    Some(GlobalRequestResponse::Other(return_channel)) => {
+                        let mut payload = vec![0u8; r.remaining_len()];
+                        map_err!(r.read(&mut payload).map_err(|_| crate::Error::Inconsistent))?;
+                        let _ = return_channel
+                            .send(crate::GlobalRequestReply::Success(payload));
+                    }
                     _ => {
                         error!("Received global request failure for unknown request!")
                     }
@@ -2092,8 +2099,13 @@ impl Session {
             }
             msg::REQUEST_FAILURE => {
                 trace!("global request failure");
-                map_err!(ensure_end(r))?;
-                match self.open_global_requests.pop_front() {
+                let pending = self.open_global_requests.pop_front();
+                // CHISEL PATCH: a custom request keeps the failure payload; every other
+                // request must not carry trailing bytes.
+                if !matches!(pending, Some(GlobalRequestResponse::Other(_))) {
+                    map_err!(ensure_end(r))?;
+                }
+                match pending {
                     Some(GlobalRequestResponse::Keepalive) => {
                         // ignore keepalives
                     }
@@ -2105,6 +2117,12 @@ impl Session {
                     }
                     Some(GlobalRequestResponse::CancelTcpIpForward(return_channel)) => {
                         let _ = return_channel.send(false);
+                    }
+                    Some(GlobalRequestResponse::Other(return_channel)) => {
+                        let mut payload = vec![0u8; r.remaining_len()];
+                        map_err!(r.read(&mut payload).map_err(|_| crate::Error::Inconsistent))?;
+                        let _ = return_channel
+                            .send(crate::GlobalRequestReply::Failure(payload));
                     }
                     _ => {
                         error!("Received global request failure for unknown request!")

@@ -137,6 +137,10 @@ pub struct Options<'a> {
     /// `$CHISEL_WS_TIMEOUT`: bounds dial + TLS + WebSocket upgrade (Go `HandshakeTimeout`).
     /// `None` leaves the handshake unbounded.
     pub ws_timeout: Option<Duration>,
+    /// `--keepalive`: how often to ping the server; zero disables pings.
+    pub keepalive: Duration,
+    /// `$CHISEL_PING_TIMEOUT`: how long a ping may stay unanswered; the keepalive interval when unset.
+    pub ping_timeout: Option<Duration>,
 }
 
 /// A session that ran for at least this long resets the backoff (Go: `connected`).
@@ -225,6 +229,10 @@ async fn run_session(server: &ServerUrl, remotes: &[Remote], opts: Options<'_>) 
     }
     info!("Connected (Latency {:?})", t0.elapsed());
     let mut listeners = JoinSet::new();
+    if !opts.keepalive.is_zero() {
+        let timeout = opts.ping_timeout.unwrap_or(opts.keepalive);
+        listeners.spawn(keep_alive(session.clone(), opts.keepalive, timeout));
+    }
     for remote in remotes.iter().filter(|r| !r.reverse) {
         if remote.stdio {
             info!("tun: proxy#{remote}: Listening");
@@ -245,6 +253,23 @@ async fn run_session(server: &ServerUrl, remotes: &[Remote], opts: Options<'_>) 
         stable: t0.elapsed() > STABLE_AFTER,
         error: None,
     }
+}
+
+/// Go's `keepAliveLoop`: ping the server, and close the connection on the first failed ping.
+async fn keep_alive(session: Arc<Handle<Handler>>, interval: Duration, timeout: Duration) {
+    let ping = || async {
+        chisel_core::keepalive::check_pong(
+            session
+                .global_request("ping", b"")
+                .await
+                .map(|(GlobalRequestReply::Success(p) | GlobalRequestReply::Failure(p))| p),
+        )
+    };
+    let why = chisel_core::keepalive::run(interval, timeout, ping).await;
+    debug!("ping failed: {why}");
+    let _ = session
+        .disconnect(russh::Disconnect::ByApplication, "", "en")
+        .await;
 }
 
 /// Go's `net.Listen` error text, e.g. `listen tcp 0.0.0.0:80: bind: address already in use`.

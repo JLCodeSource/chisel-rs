@@ -89,6 +89,12 @@ pub enum Msg {
         description: String,
         language_tag: String,
     },
+    /// CHISEL PATCH
+    SendGlobalRequest {
+        name: String,
+        data: Vec<u8>,
+        reply_channel: oneshot::Sender<crate::GlobalRequestReply>,
+    },
     Channel(ChannelId, ChannelMsg),
     ChannelOpenReply {
         pending: PendingChannelOpen,
@@ -402,6 +408,25 @@ impl Handle {
             .await
     }
 
+    /// CHISEL PATCH: send a global request with a custom name to the client and wait for its
+    /// reply, payload included (chisel's `ping` -> `pong` keepalive).
+    pub async fn global_request<A: Into<String>>(
+        &self,
+        name: A,
+        data: &[u8],
+    ) -> Result<crate::GlobalRequestReply, Error> {
+        let (reply_channel, recv) = oneshot::channel();
+        self.sender
+            .send(Msg::SendGlobalRequest {
+                name: name.into(),
+                data: data.to_vec(),
+                reply_channel,
+            })
+            .await
+            .map_err(|_| Error::SendError)?;
+        recv.await.map_err(|_| Error::Disconnect)
+    }
+
     pub async fn channel_open_x11<A: Into<String>>(
         &self,
         originator_address: A,
@@ -624,6 +649,13 @@ impl Session {
             } => {
                 let id = self.channel_open_custom(&kind, &extra)?;
                 self.channels.insert(id, channel_ref);
+            }
+            Msg::SendGlobalRequest {
+                name,
+                data,
+                reply_channel,
+            } => {
+                self.send_global_request(reply_channel, &name, &data)?;
             }
             Msg::ChannelOpenX11 {
                 originator_address,
@@ -1444,6 +1476,26 @@ impl Session {
             "".encode(write)?;
             Ok(())
         })
+    }
+
+    /// CHISEL PATCH: send a global request with a custom name and raw payload, wanting a reply.
+    pub fn send_global_request(
+        &mut self,
+        reply_channel: oneshot::Sender<crate::GlobalRequestReply>,
+        name: &str,
+        data: &[u8],
+    ) -> Result<(), Error> {
+        if let Some(ref mut enc) = self.common.encrypted {
+            self.open_global_requests
+                .push_back(GlobalRequestResponse::Other(reply_channel));
+            push_packet!(enc.write, {
+                msg::GLOBAL_REQUEST.encode(&mut enc.write)?;
+                name.encode(&mut enc.write)?;
+                1u8.encode(&mut enc.write)?;
+                enc.write.extend_from_slice(data);
+            })
+        }
+        Ok(())
     }
 
     /// CHISEL PATCH: open a channel of arbitrary type with raw extra data.

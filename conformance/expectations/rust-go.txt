@@ -184,3 +184,4 @@ TestAuthFileReloadRenameOver
 TestAuthFileReloadSymlinkSwap
 TestUnknownCommandExitsOne
 TestParseErrorsExitOne
+TestKeepAliveReconnectsAfterDeadLink

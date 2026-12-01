@@ -69,6 +69,10 @@ pub struct Options {
     pub config_timeout: Duration,
     /// `CHISEL_DIAL_TIMEOUT`: how long a tunnelled TCP dial may take.
     pub dial_timeout: Duration,
+    /// `--keepalive`: how often to ping a configured session; zero disables pings.
+    pub keepalive: Duration,
+    /// `CHISEL_PING_TIMEOUT`: how long a ping may stay unanswered; the keepalive interval when unset.
+    pub ping_timeout: Option<Duration>,
     /// `CHISEL_WS_BUFF_SIZE`: WebSocket read/write buffer size; 0 keeps the default.
     pub ws_buff_size: usize,
     /// `--reverse`: clients may ask the server to listen (`R:` remotes).
@@ -92,6 +96,8 @@ impl Options {
             config_timeout: env_duration(get, "CONFIG_TIMEOUT", defaults.config_timeout),
             dial_timeout: env_duration(get, "DIAL_TIMEOUT", defaults.dial_timeout),
             ws_buff_size: env::int(get, "WS_BUFF_SIZE", defaults.ws_buff_size),
+            ping_timeout: get("CHISEL_PING_TIMEOUT")
+                .and_then(|v| chisel_core::duration::parse_duration(&v).ok()),
             ..defaults
         }
     }
@@ -102,6 +108,8 @@ impl Default for Options {
         Options {
             config_timeout: Duration::from_secs(10),
             dial_timeout: Duration::from_secs(30),
+            keepalive: Duration::ZERO,
+            ping_timeout: None,
             ws_buff_size: 0,
             reverse: false,
             socks5: false,
@@ -305,8 +313,33 @@ impl ChiselHandler {
         for remote in cfg.remotes.into_iter().filter(|r| r.reverse) {
             self.spawn(bind_reverse(session.handle(), remote));
         }
+        if !self.options.keepalive.is_zero() {
+            self.spawn(keep_alive(
+                session.handle(),
+                self.id,
+                self.options.keepalive,
+                self.options.ping_timeout.unwrap_or(self.options.keepalive),
+            ));
+        }
         GlobalRequestReply::Success(Vec::new())
     }
+}
+
+/// Go's `keepAliveLoop`: ping the client, and close the connection on the first failed ping.
+async fn keep_alive(handle: server::Handle, id: u32, interval: Duration, timeout: Duration) {
+    let ping = || async {
+        chisel_core::keepalive::check_pong(
+            handle
+                .global_request("ping", b"")
+                .await
+                .map(|(GlobalRequestReply::Success(p) | GlobalRequestReply::Failure(p))| p),
+        )
+    };
+    let why = chisel_core::keepalive::run(interval, timeout, ping).await;
+    debug!("session#{id}: ping failed: {why}");
+    let _ = handle
+        .disconnect(russh::Disconnect::ByApplication, String::new(), "en".into())
+        .await;
 }
 
 impl Handler for ChiselHandler {
