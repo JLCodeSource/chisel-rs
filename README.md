@@ -1,6 +1,50 @@
-# Chisel
+# chisel-rs
 
-[![GoDoc](https://godoc.org/github.com/jpillora/chisel?status.svg)](https://godoc.org/github.com/jpillora/chisel) [![CI](https://github.com/jpillora/chisel/workflows/CI/badge.svg)](https://github.com/jpillora/chisel/actions?workflow=CI)
+chisel-rs is a Rust port of [jpillora/chisel](https://github.com/jpillora/chisel), the fast TCP/UDP tunnel transported over HTTP and secured via SSH. It speaks the same wire protocol, so its client and server interoperate with Go chisel servers and clients.
+
+## Built on chisel
+
+> **Thank you, Jaime Pillora.** chisel-rs exists only because of [chisel](https://github.com/jpillora/chisel) and the work of its author, Jaime Pillora ([jpillora](https://github.com/jpillora)), and its contributors. The design, the protocol, the behaviour and the documentation are theirs. The original Go implementation lives unchanged at the root of this repository as the reference we test against, and the user documentation below is upstream's.
+
+This project is an independent experiment: we wanted to see whether a faithful port could be done. It is **not affiliated with or endorsed by** the upstream project. If you need a tunnel you can rely on today, use the original: <https://github.com/jpillora/chisel>.
+
+## Status
+
+The Rust implementation is checked by the [conformance suite](#how-its-tested), which runs one black-box test suite against the Go and Rust binaries. Of the 215 tests the Go implementation passes, the Rust implementation currently passes:
+
+| Client | Server | Parity |
+| ------ | ------ | ------ |
+| Rust | Go | 93% |
+| Go | Rust | 93% |
+| Rust | Rust | 91% |
+
+These numbers come from the conformance suite and are a snapshot; the tests not yet passing are tracked, and the catalogue of behaviours is in [docs/behaviour.md](docs/behaviour.md).
+
+Performance, from the first run of the [Bench workflow](.github/workflows/bench.yml) on a GitHub runner (see [docs/perf.md](docs/perf.md)): Rust matches Go on 100 MB throughput, is faster with many concurrent connections, and uses less memory and client CPU. The Rust client is slower to connect and on small transfers; that is being worked on. This is one early run on a shared runner, so treat it as indicative only.
+
+## Building and running the Rust binary
+
+```sh
+cd rust
+cargo build --release
+./target/release/chisel --help
+```
+
+The binary is `rust/target/release/chisel`. Its subcommands and flags match the Go version's (`chisel server`, `chisel client`), so the usage documentation below applies to both.
+
+## How it's tested
+
+The `conformance/` directory holds a black-box Go test suite that drives binaries through `CHISEL_SERVER_BIN` and `CHISEL_CLIENT_BIN`. It runs in four client-server combinations: Go-Go (the baseline), Rust-Go, Go-Rust and Rust-Rust. Each combination has an expectations file listing the tests that must pass, which only ever grows. Language-neutral golden data in `fixtures/` is generated from the Go implementation. See [docs/behaviour.md](docs/behaviour.md) for the behaviours covered.
+
+---
+
+# Upstream chisel documentation (applies to both)
+
+The rest of this file is upstream's README, kept as the reference. Links to GoDoc, CI, releases and Docker images point to the upstream project, not to chisel-rs.
+
+## Chisel
+
+[Upstream GoDoc](https://godoc.org/github.com/jpillora/chisel) · [Upstream CI](https://github.com/jpillora/chisel/actions?workflow=CI)
 
 Chisel is a fast TCP/UDP tunnel, transported over HTTP, secured via SSH. Single executable including both client and server. Written in Go (golang). Chisel is mainly useful for passing through firewalls, though it can also be used to provide a secure endpoint into your network.
 
@@ -581,4 +625,4 @@ Four changes may require action when upgrading from 1.11.x or earlier:
 
 ## License
 
-[MIT](https://github.com/jpillora/chisel/blob/master/LICENSE) © Jaime Pillora
+[MIT](LICENSE) © Jaime Pillora (upstream chisel); © JLCodeSource (the Rust port in `rust/`)
