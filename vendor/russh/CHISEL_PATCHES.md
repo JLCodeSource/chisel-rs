@@ -2,7 +2,7 @@
 
 Base: russh **0.65.4** (crates.io, unmodified), minus `examples/` and `benches/`
 (and their `[[example]]`/`[[bench]]` entries in `Cargo.toml`). This is the single
-russh used by every chisel-rs crate (`rust/` workspace and both spikes).
+russh used by every chisel-rs crate (the workspace's crates).
 
 Every chisel change is listed below with the test that drives it, so each can be
 upstreamed on its own. Patched sites are marked `CHISEL PATCH` in the source.
@@ -22,7 +22,7 @@ Stock russh drops the data and answers `SSH_OPEN_UNKNOWN_CHANNEL_TYPE`.
 - New `server::Handler::channel_open_unknown(channel, typ, data, reply, session)`;
   default rejects with `UnknownChannelType` (stock behaviour).
 
-Test: `spikes/rust-server/tests/go_client.rs` (stock Go chisel client -> russh server -> echo).
+Tests: conformance `go-rust` / `rust-rust` combos (every forward test: stock Go chisel client -> russh server -> echo), e.g. `TestReverse` for the server-opened channels.
 
 ### 3. Server hook for unknown global requests with a reply payload
 (`src/server/encrypted.rs`, `src/server/session.rs`, `src/server/mod.rs`)
@@ -35,9 +35,7 @@ with `pong` (`tunnel_out_ssh.go:21`).
   empty `Failure` (stock behaviour). `data` is the raw request payload.
 - New `Session::request_success_with(&[u8])` / `request_failure_with(&[u8])`.
 
-Tests: `spikes/rust-server/tests/go_client.rs`
-`go_client_receives_config_error_text_from_rust_server`,
-`go_client_keepalive_pings_reach_rust_server` (stock Go client).
+Tests: `crates/server/src/handshake.rs` `reverse_needs_the_flag` (the failure payload) and conformance `TestServerSendsKeepalivePings` (`go-rust`, stock Go client; `ping` -> `pong`).
 
 ### 4. Server-initiated custom channels (`server::Handle::channel_open_custom`)
 (`src/server/session.rs`)
@@ -47,8 +45,7 @@ opens session/x11/forwarded-tcpip/... channels from the server.
 - New `server::Handle::channel_open_custom(kind, extra) -> Channel<Msg>` and
   `server::Session::channel_open_custom(kind, extra) -> ChannelId`.
 
-Test: `spikes/rust-server/tests/go_client.rs`
-`rust_server_opens_chisel_channels_to_go_client_for_reverse_remote` (stock Go client).
+Test: conformance `TestReverse` (`go-rust`, `rust-rust`; stock Go client) and `crates/server/src/session.rs` (`channel_open_custom`).
 
 ### 5. Client global request with a reply payload (`client::Handle::global_request`)
 (`src/client/mod.rs`, `src/client/encrypted.rs`, `src/client/session.rs`, `src/session.rs`, `src/lib_inner.rs`)
@@ -76,7 +73,7 @@ Reverse tunnels: the Go server opens `chisel` channels to the client. Stock
   Its default keeps the stock flow (`should_accept_unknown_server_channel` ->
   `server_channel_open_unknown`, else reject `UnknownChannelType`).
 
-Tests for 5-7: `spikes/rust-client/tests/go_server.rs`
+Tests for 5-7: `crates/cli/tests/go_server.rs`
 `rust_client_roundtrips_through_go_server` (patches 1, 5, 6; stock Go server),
 `rust_client_reads_config_error_text_from_go_server` (5),
 `rust_client_serves_server_opened_chisel_channels` (7; Go server `--reverse`).
