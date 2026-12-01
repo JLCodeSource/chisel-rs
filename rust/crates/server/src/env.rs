@@ -2,16 +2,20 @@
 
 use std::time::Duration;
 
+use chisel_core::duration::parse_duration;
+
 /// `CHISEL_<name>` as a Go duration (`1s`, `500ms`); `default` when unset or invalid.
 pub fn duration(get: &dyn Fn(&str) -> Option<String>, name: &str, default: Duration) -> Duration {
-    let _ = (get, name);
-    default
+    get(&format!("CHISEL_{name}"))
+        .and_then(|v| parse_duration(&v).ok())
+        .unwrap_or(default)
 }
 
 /// `CHISEL_<name>` as an integer; `default` when unset or invalid.
 pub fn int(get: &dyn Fn(&str) -> Option<String>, name: &str, default: usize) -> usize {
-    let _ = (get, name);
-    default
+    get(&format!("CHISEL_{name}"))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 #[cfg(test)]

@@ -148,7 +148,7 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
                 users: std::sync::Arc::new(users),
                 tls,
                 backend,
-                ..session::Options::default()
+                ..session::Options::from_env(&|k| std::env::var(k).ok())
             },
             chisel_core::signal::interrupt(),
         )
