@@ -33,7 +33,7 @@ _testmain.go
 *.test
 *.prof
 
-# Beads data lives in ~/beads (portfolio database), never in this repo
+# Beads data lives in ~/beads-chisel and syncs to this repo's refs/dolt/data ref, never in a branch
 .beads/
 .dolt/
 *.gate.lock*

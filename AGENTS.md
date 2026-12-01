@@ -49,11 +49,13 @@ All sessions (orchestrator and workers) run as **local Claude Code sessions on t
 - At most two workers run at once: the builds and `make ratchet` run on the laptop too.
 
 ## Beads (issue tracking)
-Beads (`bd`) is the source of truth for work. **The beads data lives outside every work repo:** in the portfolio beads database at `~/beads/.beads`, synced through its Dolt remote (`refs/dolt/data` on `JLCodeSource/beads`). Nothing beads-related is stored in this repo, and commits never carry bead changes (`.beads/` is in the global gitignore).
-- `bd` on the laptop is a Docker wrapper (`~/.local/bin/bd`) that always uses `~/beads/.beads`, whatever the current directory. There is no per-repo setup: no `npm install`, no `bd init`, no `bd bootstrap`.
-- The database is shared by the whole portfolio. **This project's beads carry the label `project:chisel-rs`.** Always filter by it (`bd ready --label project:chisel-rs`, `bd list --label project:chisel-rs`), and always add it to beads you create (`bd create ... -l project:chisel-rs`). Older beads have ids `crs-*`; new ones get the portfolio prefix.
+Beads (`bd`) is the source of truth for work. The local database is `~/beads-chisel/.beads`. It syncs through its Dolt remote to **this repo's `refs/dolt/data` ref**. That ref is not a branch: it isn't checked out, isn't in a normal clone, and doesn't trigger CI. No branch or commit ever carries bead changes (`.beads/` is gitignored).
+- **Bead text is public.** The repo is public, and every `bd sync` publishes what you wrote. Never put local paths (`/home/...`, `~/.config/...`), session ids, private project or repo names, personal details or secrets into a bead's title, description, notes or close reason. Refer to scratch material as "a local scratch folder". A bead with a leak can't be edited clean (the Dolt history keeps the old text): stop and tell the orchestrator.
+- `bd` on the laptop is a Docker wrapper (`~/.local/bin/bd`) that picks the database from the repo it runs in: from this repo or any of its worktrees it always uses chisel-rs's database. There is no per-repo setup: no `npm install`, no `bd init`, no `bd bootstrap`.
+- The database holds chisel-rs's beads only, so no label filter is needed (`bd ready`, `bd list`). New beads get ids `crs-*`; older ones keep their ids, including `pf-*`. The `project:chisel-rs` label on older beads is harmless and not needed on new ones.
+- Cross-project process rules live in the private portfolio database. Read one with `BEADS_PROJECT=portfolio bd show <pf-id>`; don't file chisel-rs work there.
 - `bd show <id>` shows a bead, with its acceptance criteria and dependencies.
-- Workers update their own bead as they go: notes, and status when blocked. They file discovered work with `bd create ... -l project:chisel-rs --deps discovered-from:<your-id>`. Don't widen your own scope.
+- Workers update their own bead as they go: notes, and status when blocked. They file discovered work with `bd create ... --deps discovered-from:<your-id>`. Don't widen your own scope.
 - **Every session syncs its beads with `bd sync` as its last action before reporting ready for archival.** `bd sync` pulls, merges (it resolves concurrent edits itself and halts on real conflicts, which must then be resolved, never overwritten), and pushes. A session is not ready for archival until `bd sync` has succeeded.
 - Status flow:
   - The orchestrator sets `in_progress` when it dispatches a bead.
