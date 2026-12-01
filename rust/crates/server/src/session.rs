@@ -28,8 +28,10 @@ use crate::users::Users;
 use chisel_tunnel::stats::{ConnCount, counted_pipe};
 use chisel_tunnel::udp::Limits;
 
-/// Accept connections on `listener` until `shutdown` resolves. Returning drops the
-/// listener and aborts every session still running, which closes their sockets.
+/// Accept connections on `listener` until `shutdown` resolves, then stop listening, close the
+/// tunnels and drain in-flight plain HTTP requests for `options.shutdown_grace`
+/// (share/cnet/http_server.go:55-70). Returning aborts every session still running, which
+/// closes their sockets.
 pub async fn serve(
     listener: TcpListener,
     key: &HostKey,
@@ -39,14 +41,21 @@ pub async fn serve(
     let config = Arc::new(ssh_config(key)?);
     let mut sessions = JoinSet::new();
     let mut count = 0;
+    let (stop, stopped) = tokio::sync::watch::channel(false);
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
-            () = &mut shutdown => return Ok(()),
+            () = &mut shutdown => {
+                drop(listener);
+                let _ = stop.send(true);
+                let drained = async { while sessions.join_next().await.is_some() {} };
+                let _ = tokio::time::timeout(options.shutdown_grace, drained).await;
+                return Ok(());
+            }
             accepted = chisel_tunnel::tcp::accept(&listener) => {
                 let tcp = accepted.map_err(|e| e.to_string())?;
                 count += 1;
-                sessions.spawn(connection(config.clone(), tcp, options.clone(), count));
+                sessions.spawn(connection(config.clone(), tcp, options.clone(), count, stopped.clone()));
             }
             Some(_) = sessions.join_next() => {}
         }
@@ -72,6 +81,8 @@ pub struct Options {
     pub config_timeout: Duration,
     /// `CHISEL_DIAL_TIMEOUT`: how long a tunnelled TCP dial may take.
     pub dial_timeout: Duration,
+    /// `CHISEL_SHUTDOWN_GRACE`: how long shutdown waits for in-flight plain HTTP requests.
+    pub shutdown_grace: Duration,
     /// `--keepalive`: how often to ping a configured session; zero disables pings.
     pub keepalive: Duration,
     /// `CHISEL_PING_TIMEOUT`: how long a ping may stay unanswered; the keepalive interval when unset.
@@ -101,13 +112,14 @@ pub enum Tls {
 
 impl Options {
     /// The environment-driven settings (`CHISEL_CONFIG_TIMEOUT`, `CHISEL_DIAL_TIMEOUT`,
-    /// `CHISEL_WS_BUFF_SIZE`) read through `get`; the rest keep their defaults.
+    /// `CHISEL_WS_BUFF_SIZE`, `CHISEL_SHUTDOWN_GRACE`) read through `get`; the rest keep their defaults.
     pub fn from_env(get: &dyn Fn(&str) -> Option<String>) -> Self {
         let defaults = Options::default();
         Options {
             config_timeout: env_duration(get, "CONFIG_TIMEOUT", defaults.config_timeout),
             dial_timeout: env_duration(get, "DIAL_TIMEOUT", defaults.dial_timeout),
             ws_buff_size: env::int(get, "WS_BUFF_SIZE", defaults.ws_buff_size),
+            shutdown_grace: env_duration(get, "SHUTDOWN_GRACE", defaults.shutdown_grace),
             ping_timeout: get("CHISEL_PING_TIMEOUT")
                 .and_then(|v| chisel_core::duration::parse_duration(&v).ok()),
             ..defaults
@@ -120,6 +132,7 @@ impl Default for Options {
         Options {
             config_timeout: Duration::from_secs(10),
             dial_timeout: Duration::from_secs(30),
+            shutdown_grace: Duration::from_secs(5),
             keepalive: Duration::ZERO,
             ping_timeout: None,
             ws_buff_size: 0,
@@ -137,6 +150,7 @@ async fn connection(
     tcp: TcpStream,
     options: Options,
     id: u32,
+    stop: Stop,
 ) -> Result<(), String> {
     let peer_addr = tcp.peer_addr().ok();
     let peer = peer_addr.map(|a| a.to_string()).unwrap_or_default();
@@ -144,16 +158,16 @@ async fn connection(
     match options.tls.clone() {
         Some(Tls::Static(acceptor)) => {
             let tls = acceptor.accept(tcp).await.map_err(|e| e.to_string())?;
-            session(config, tls, options, id, peer, peer_ip).await
+            session(config, tls, options, id, peer, peer_ip, stop).await
         }
         Some(Tls::Acme(manager)) => match manager.accept(tcp).await.inspect_err(|e| {
             // Go's net/http logs a failed handshake (autocert's errors included) like this.
             chisel_core::log::print_stamped(&format!("http: TLS handshake error from {peer}: {e}"));
         })? {
-            Some(tls) => session(config, tls, options, id, peer, peer_ip).await,
+            Some(tls) => session(config, tls, options, id, peer, peer_ip, stop).await,
             None => Ok(()),
         },
-        None => session(config, tcp, options, id, peer, peer_ip).await,
+        None => session(config, tcp, options, id, peer, peer_ip, stop).await,
     }
 }
 
@@ -164,12 +178,16 @@ async fn session<S>(
     id: u32,
     peer: String,
     peer_ip: Option<std::net::IpAddr>,
+    mut stop: Stop,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut stream = stream;
-    let head = Head::read(&mut stream).await?;
+    let head = tokio::select! {
+        head = Head::read(&mut stream) => head?,
+        () = stopped(&mut stop) => return Ok(()),
+    };
     let key = match head.route() {
         Route::Chisel(key) => key,
         Route::Rejected(rejection) => return reject(&mut stream, rejection).await,
@@ -177,7 +195,34 @@ where
             return serve_plain(stream, head, options.backend.as_ref(), peer_ip).await;
         }
     };
-    let ws = chisel_tunnel::ws_accept(stream, &key, options.ws_buff_size)
+    // Tunnels are hijacked connections in Go: shutdown closes them at once, only plain
+    // requests are drained.
+    tokio::select! {
+        ended = tunnel_session(config, stream, &key, options, id, peer) => ended,
+        () = stopped(&mut stop) => Ok(()),
+    }
+}
+
+/// Receives shutdown: the flag turns true when `serve` stops.
+type Stop = tokio::sync::watch::Receiver<bool>;
+
+async fn stopped(stop: &mut Stop) {
+    let _ = stop.wait_for(|stopping| *stopping).await;
+}
+
+/// One chisel WebSocket session, from the upgrade to the SSH connection closing.
+async fn tunnel_session<S>(
+    config: Arc<server::Config>,
+    stream: S,
+    key: &str,
+    options: Options,
+    id: u32,
+    peer: String,
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let ws = chisel_tunnel::ws_accept(stream, key, options.ws_buff_size)
         .await
         .map_err(|e| e.to_string())?;
     debug!("session#{id}: Handshaking with {peer}...");
