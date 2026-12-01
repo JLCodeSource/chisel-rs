@@ -80,8 +80,19 @@ fn spawn_stats() {
     {
         use tokio::signal::unix::{SignalKind, signal};
         let mut usr2 = signal(SignalKind::user_defined2()).expect("cannot register SIGUSR2");
+        // Go hard-codes 0x1f for "SIGUSR2" (share/cos/signal.go:22): SIGSYS on Linux. Answer to
+        // it as well so Go-compatible tooling that sends that number gets the stats line.
+        let mut go_raw = cfg!(target_os = "linux")
+            .then(|| signal(SignalKind::from_raw(0x1f)).expect("cannot register signal 31"));
         tokio::spawn(async move {
-            while usr2.recv().await.is_some() {
+            loop {
+                let raw = async {
+                    match go_raw.as_mut() {
+                        Some(s) => s.recv().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! { _ = usr2.recv() => {}, _ = raw => {} }
                 let tasks = tokio::runtime::Handle::current()
                     .metrics()
                     .num_alive_tasks();

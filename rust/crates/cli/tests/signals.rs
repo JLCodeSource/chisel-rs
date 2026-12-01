@@ -116,15 +116,20 @@ fn assert_stats_line(logs: &str) {
     assert!(usage.ends_with('B'), "{line}");
 }
 
-#[test]
-fn server_sigusr2_logs_stats_and_keeps_running() {
+/// A server logs the stats line for `signal` and still shuts down cleanly afterwards.
+fn assert_server_stats_on(signal: &str) {
     let mut server = Proc::start(&["server", "--host", "127.0.0.1", "--port", "0"]);
     server.wait_log("Listening on", 1, SECS(10));
-    server.signal("USR2");
+    server.signal(signal);
     server.wait_log("received SIGUSR2", 1, SECS(5));
     assert_stats_line(&server.logs());
     server.signal("TERM");
     assert_eq!(server.wait_exit(SECS(10)), Some(0), "{}", server.logs());
+}
+
+#[test]
+fn server_sigusr2_logs_stats_and_keeps_running() {
+    assert_server_stats_on("USR2");
 }
 
 #[test]
@@ -192,4 +197,12 @@ fn client_sighup_cuts_the_retry_wait_short() {
         "{}",
         client.logs()
     );
+}
+
+/// Go registers the literal signal number 0x1f for its "SIGUSR2" stats line
+/// (share/cos/signal.go:22), which is SIGSYS on Linux, so that is what a Go-compatible process
+/// must answer to as well (the conformance suite sends it).
+#[test]
+fn server_stats_line_also_answers_gos_raw_signal_31() {
+    assert_server_stats_on("31");
 }
