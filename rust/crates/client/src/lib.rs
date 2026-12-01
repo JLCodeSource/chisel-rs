@@ -152,7 +152,7 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
                     )),
                 },
                 retry,
-                chisel_core::signal::interrupt(),
+                chisel_core::signal::install(),
             )
             .await
         })
