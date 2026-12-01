@@ -60,7 +60,7 @@ jobs:
           go-version: stable
           check-latest: true
           cache-dependency-path: conformance/go.sum
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: chisel-bins
           path: bins
@@ -95,7 +95,7 @@ jobs:
           go-version: stable
           check-latest: true
           cache-dependency-path: conformance/go.sum
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: conformance-results-*
           path: conformance/results
