@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -29,14 +30,41 @@ type Proc struct {
 }
 
 type syncBuf struct {
-	mu sync.Mutex
-	b  bytes.Buffer
+	mu     sync.Mutex
+	b      bytes.Buffer
+	chunks []chunk // arrival time of every write, in order
+}
+
+// chunk marks that the buffer reached length end at time at.
+type chunk struct {
+	end int
+	at  time.Time
 }
 
 func (s *syncBuf) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.b.Write(p)
+	n, err := s.b.Write(p)
+	s.chunks = append(s.chunks, chunk{end: s.b.Len(), at: time.Now()})
+	return n, err
+}
+
+// timesOf returns, for each occurrence of substr, when the write that
+// contained its first byte arrived.
+func (s *syncBuf) timesOf(substr string) []time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var ts []time.Time
+	out, i := s.b.String(), 0
+	for from := 0; ; from = i + len(substr) {
+		j := strings.Index(out[from:], substr)
+		if j < 0 {
+			return ts
+		}
+		i = from + j
+		k := sort.Search(len(s.chunks), func(k int) bool { return s.chunks[k].end > i })
+		ts = append(ts, s.chunks[k].at)
+	}
 }
 
 func (s *syncBuf) String() string {
@@ -74,6 +102,11 @@ func (p *Proc) Pid() int { return p.cmd.Process.Pid }
 
 // Logs returns the combined stdout/stderr captured so far.
 func (p *Proc) Logs() string { return p.buf.String() }
+
+// LogTimes returns when each occurrence of substr reached the harness, in
+// output order. Pipe writes are line-sized in practice, so this is the time the
+// process logged the line, to within scheduling jitter.
+func (p *Proc) LogTimes(substr string) []time.Time { return p.buf.timesOf(substr) }
 
 // Exited reports whether the process has terminated.
 func (p *Proc) Exited() bool {
