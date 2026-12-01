@@ -21,8 +21,9 @@ use crate::env;
 use crate::handshake::{channel_allowed, check_config, versions_differ};
 use crate::http::{Backend, Head, Route, reject, serve_plain};
 use crate::log::{debug, info};
-use crate::reverse::{bind_reverse, can_listen, pipe};
+use crate::reverse::{bind_reverse, can_listen};
 use crate::users::Users;
+use chisel_tunnel::stats::{ConnCount, counted_pipe};
 use chisel_tunnel::udp::Limits;
 
 /// Accept connections on `listener` until `shutdown` resolves. Returning drops the
@@ -176,6 +177,7 @@ where
             phase: Phase::AwaitingConfig,
             first_request: first_request.clone(),
             opened: opened.clone(),
+            conns: Arc::default(),
             tasks: JoinSet::new(),
         },
     )
@@ -195,6 +197,10 @@ where
         }
     };
     if let Some(opened) = opened.lock().unwrap().take() {
+        debug!("session#{id}: tun: SSH disconnected");
+        if opened.bound {
+            debug!("session#{id}: tun: Unbound proxies");
+        }
         info!("session#{id}: {}", opened.close_line(ended.as_ref().err()));
     }
     ended
@@ -224,11 +230,14 @@ struct Opened {
     at: Instant,
     user: Option<String>,
     addr: String,
+    /// Reverse listeners were bound, so closing logs `Unbound proxies`.
+    bound: bool,
 }
 
 impl Opened {
-    fn new(user: Option<&User>, addr: &str) -> Self {
+    fn new(user: Option<&User>, addr: &str, bound: bool) -> Self {
         Opened {
+            bound,
             at: Instant::now(),
             user: user.map(|u| u.name.clone()),
             addr: addr.to_string(),
@@ -265,12 +274,12 @@ fn dial_failure_text(dest: &str, err: &std::io::Error) -> String {
 
 /// Dial the target within `timeout`; on failure, the channel-open rejection Go sends
 /// (`ssh.ConnectionFailed` carrying the dial error, `tunnel_out_ssh.go:69-75`).
-async fn dial(dest: &str, timeout: Duration) -> Result<TcpStream, ChannelOpenFailure> {
+async fn dial(id: u32, dest: &str, timeout: Duration) -> Result<TcpStream, ChannelOpenFailure> {
     let dialed = tokio::time::timeout(timeout, chisel_tunnel::tcp::connect(dest))
         .await
         .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
     dialed.map_err(|e| {
-        debug!("Failed to dial {dest}: {e}");
+        debug!("session#{id}: tun: Failed to dial {dest}: {e}");
         ChannelOpenFailure::Other {
             code: 2,
             reason: dial_failure_text(dest, &e),
@@ -310,6 +319,8 @@ struct ChiselHandler {
     first_request: Arc<AtomicBool>,
     /// Set when the config is accepted; `session` logs the `Close` line from it.
     opened: Arc<Mutex<Option<Opened>>>,
+    /// Go's `connStats`: the numbering and open count of this session's tunnelled connections.
+    conns: Arc<ConnCount>,
     /// Everything this session spawned (reverse listeners, tunnelled
     /// connections). Dropping the handler drops the set, which aborts them all.
     tasks: JoinSet<()>,
@@ -349,10 +360,20 @@ impl ChiselHandler {
             "session#{id}: {}",
             open_line(self.user.as_ref(), &self.peer, &cfg.remotes)
         );
-        *self.opened.lock().unwrap() = Some(Opened::new(self.user.as_ref(), &self.peer));
+        let bound = cfg.remotes.iter().any(|r| r.reverse);
+        *self.opened.lock().unwrap() = Some(Opened::new(self.user.as_ref(), &self.peer, bound));
+        debug!("session#{id}: tun: Created");
         for remote in cfg.remotes.into_iter().filter(|r| r.reverse) {
-            self.spawn(bind_reverse(session.handle(), remote));
+            self.spawn(bind_reverse(
+                session.handle(),
+                remote,
+                format!("session#{id}: tun"),
+            ));
         }
+        if bound {
+            debug!("session#{id}: tun: Bound proxies");
+        }
+        debug!("session#{id}: tun: SSH connected");
         if !self.options.keepalive.is_zero() {
             self.spawn(keep_alive(
                 session.handle(),
@@ -376,7 +397,7 @@ async fn keep_alive(handle: server::Handle, id: u32, interval: Duration, timeout
         )
     };
     let why = chisel_core::keepalive::run(interval, timeout, ping).await;
-    debug!("session#{id}: ping failed: {why}");
+    debug!("session#{id}: tun: ping failed: {why}");
     let _ = handle
         .disconnect(russh::Disconnect::ByApplication, String::new(), "en".into())
         .await;
@@ -459,7 +480,10 @@ impl Handler for ChiselHandler {
         let (addr, proto) = l4_proto(&dest);
         let socks = addr == chisel_tunnel::SOCKS_DESTINATION;
         if socks && !self.options.socks5 {
-            debug!("Denied socks request, please enable socks");
+            debug!(
+                "session#{}: tun: Denied socks request, please enable socks",
+                self.id
+            );
             reply.reject(prohibited("SOCKS5 is not enabled")).await;
             return Ok(());
         }
@@ -496,10 +520,17 @@ impl Handler for ChiselHandler {
             });
             return Ok(());
         }
-        match dial(&dest, self.options.dial_timeout).await {
+        match dial(self.id, &dest, self.options.dial_timeout).await {
             Ok(dst) => {
                 reply.accept().await;
-                self.spawn(pipe(channel.into_stream(), dst));
+                let (id, conns) = (self.id, self.conns.clone());
+                self.spawn(async move {
+                    let (mut channel, mut dst) = (channel.into_stream(), dst);
+                    counted_pipe(&conns, &mut channel, &mut dst, |l| {
+                        debug!("session#{id}: tun: {l}");
+                    })
+                    .await;
+                });
             }
             Err(failure) => reply.reject(failure).await,
         }
@@ -530,7 +561,7 @@ mod tests {
 
     #[test]
     fn close_line_names_user_address_and_duration() {
-        let opened = Opened::new(None, "10.0.0.1:5555");
+        let opened = Opened::new(None, "10.0.0.1:5555", false);
         let line = opened.close_line(None);
         assert!(
             line.starts_with("Close (user=- addr=10.0.0.1:5555 duration="),
@@ -541,7 +572,7 @@ mod tests {
 
     #[test]
     fn close_line_shows_errors_except_eof() {
-        let opened = Opened::new(None, "a:1");
+        let opened = Opened::new(None, "a:1", false);
         assert!(
             opened
                 .close_line(Some(&"boom".into()))

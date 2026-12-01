@@ -1,0 +1,179 @@
+//! What the debug-level tunnel lines print: Go's `cnet.ConnCount` (`[open/total]`) and
+//! `sizestr.ToString` (`28B`, `1.5KB`).
+
+use std::fmt;
+use std::sync::atomic::{AtomicI32, Ordering};
+
+/// Go's `cnet.ConnCount`: connections ever seen and currently open.
+#[derive(Debug, Default)]
+pub struct ConnCount {
+    count: AtomicI32,
+    open: AtomicI32,
+}
+
+impl ConnCount {
+    /// A counter with nothing seen yet; `const`, so it can live in a `static`.
+    pub const fn new() -> Self {
+        ConnCount {
+            count: AtomicI32::new(0),
+            open: AtomicI32::new(0),
+        }
+    }
+
+    /// The next connection number, starting at 1 (`ConnCount.New`).
+    pub fn new_conn(&self) -> i32 {
+        self.count.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// A connection became active (`ConnCount.Open`).
+    pub fn open(&self) {
+        self.open.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A connection finished (`ConnCount.Close`).
+    pub fn close(&self) {
+        self.open.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl fmt::Display for ConnCount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "[{}/{}]",
+            self.open.load(Ordering::Relaxed),
+            self.count.load(Ordering::Relaxed)
+        )
+    }
+}
+
+/// `sizestr.ToString`: three significant figures with a decimal (1000-based) scale.
+pub fn size_str(n: u64) -> String {
+    const SCALES: [&str; 7] = ["B", "KB", "MB", "GB", "TB", "PB", "XB"];
+    let mut f = n as f64;
+    let mut i = 0;
+    while i + 1 < SCALES.len() && f >= 1000.0 {
+        f /= 1000.0;
+        i += 1;
+    }
+    let f = to_precision(f, 3.0);
+    if f == 1000.0 && i + 1 < SCALES.len() {
+        return format!("1{}", SCALES[i + 1]);
+    }
+    format!("{f}{}", SCALES[i])
+}
+
+/// `sizestr.ToPrecision`: `n` rounded to `p` significant figures.
+fn to_precision(n: f64, p: f64) -> f64 {
+    if n == 0.0 {
+        return 0.0;
+    }
+    let e = n.abs().log10().floor();
+    let f = ((e - p + 1.0).abs() * std::f64::consts::LN_10)
+        .exp()
+        .round();
+    if e - p + 1.0 < 0.0 {
+        (n * f).round() / f
+    } else {
+        (n / f).round() * f
+    }
+}
+
+/// Copy both ways until either side finishes (Go's `cio.Pipe`), returning the bytes sent
+/// (`a` to `b`) and received (`b` to `a`); a failed copy counts what it moved before failing.
+pub async fn pipe<A, B>(a: &mut A, b: &mut B) -> (u64, u64)
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
+{
+    tokio::io::copy_bidirectional(a, b).await.unwrap_or((0, 0))
+}
+
+/// Pipe one tunnelled connection (`a` is the tunnel side, `b` the target or local side) and
+/// report Go's `tun: conn#N` lines through `log`: `Open [a/b]`, `sent X received Y`, `Close [a/b]`
+/// (`tunnel_out_ssh.go:93-119`).
+pub async fn counted_pipe<A, B>(conns: &ConnCount, a: &mut A, b: &mut B, log: impl Fn(String))
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
+{
+    let n = conns.new_conn();
+    conns.open();
+    log(format!("conn#{n}: Open {conns}"));
+    let (sent, received) = pipe(a, b).await;
+    log(format!(
+        "conn#{n}: sent {} received {}",
+        size_str(sent),
+        size_str(received)
+    ));
+    conns.close();
+    log(format!("conn#{n}: Close {conns}"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn counted_pipe_logs_open_traffic_and_close() {
+        let conns = ConnCount::new();
+        let (mut tunnel, mut far) = tokio::io::duplex(64);
+        let (mut target, mut near) = tokio::io::duplex(64);
+        far.write_all(b"hello").await.unwrap();
+        far.shutdown().await.unwrap();
+        let echo = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            near.read_to_end(&mut buf).await.unwrap();
+            near.write_all(&buf).await.unwrap();
+            near.shutdown().await.unwrap();
+        });
+        let lines = Mutex::new(Vec::new());
+        counted_pipe(&conns, &mut tunnel, &mut target, |l| {
+            lines.lock().unwrap().push(l)
+        })
+        .await;
+        echo.await.unwrap();
+        assert_eq!(
+            *lines.lock().unwrap(),
+            [
+                "conn#1: Open [1/1]",
+                "conn#1: sent 5B received 5B",
+                "conn#1: Close [0/1]"
+            ]
+        );
+    }
+
+    #[test]
+    fn size_str_matches_sizestr() {
+        let cases = [
+            (0, "0B"),
+            (28, "28B"),
+            (999, "999B"),
+            (1000, "1KB"),
+            (1234, "1.23KB"),
+            (1500, "1.5KB"),
+            (12_345, "12.3KB"),
+            (999_999, "1MB"),
+            (2_500_000, "2.5MB"),
+            (3_000_000_000, "3GB"),
+        ];
+        for (n, want) in cases {
+            assert_eq!(size_str(n), want, "{n}");
+        }
+    }
+
+    #[test]
+    fn conn_count_prints_open_over_total() {
+        let c = ConnCount::default();
+        assert_eq!(c.to_string(), "[0/0]");
+        assert_eq!(c.new_conn(), 1);
+        c.open();
+        assert_eq!(c.new_conn(), 2);
+        c.open();
+        assert_eq!(c.to_string(), "[2/2]");
+        c.close();
+        assert_eq!(c.to_string(), "[1/2]");
+    }
+}
