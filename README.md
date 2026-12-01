@@ -134,7 +134,7 @@ Visiting your app's URL in a browser hits the server's default backend proxy and
   or use https://github.com/jpillora/md-tmpl
     with $ md-tmpl -w README.md -->
 
-<!--tmpl,code=plain:echo "$ chisel --help" && go run main.go --help | sed 's#0.0.0-src (go1\..*)#X.Y.Z#' -->
+<!--tmpl,code=plain:echo "$ chisel --help" && (cd upstream/chisel && go run main.go --help) | sed 's#0.0.0-src (go1\..*)#X.Y.Z#' -->
 ``` plain 
 $ chisel --help
 
@@ -153,7 +153,7 @@ $ chisel --help
 <!--/tmpl-->
 
 
-<!--tmpl,code=plain:echo "$ chisel server --help" && go run main.go server --help | cat | sed 's#0.0.0-src (go1\..*)#X.Y.Z#' -->
+<!--tmpl,code=plain:echo "$ chisel server --help" && (cd upstream/chisel && go run main.go server --help) | cat | sed 's#0.0.0-src (go1\..*)#X.Y.Z#' -->
 ``` plain 
 $ chisel server --help
 
@@ -272,7 +272,7 @@ $ chisel server --help
 <!--/tmpl-->
 
 
-<!--tmpl,code=plain:echo "$ chisel client --help" && go run main.go client --help | sed 's#0.0.0-src (go1\..*)#X.Y.Z#' -->
+<!--tmpl,code=plain:echo "$ chisel client --help" && (cd upstream/chisel && go run main.go client --help) | sed 's#0.0.0-src (go1\..*)#X.Y.Z#' -->
 ``` plain 
 $ chisel client --help
 

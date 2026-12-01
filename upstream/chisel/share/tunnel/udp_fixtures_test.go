@@ -19,7 +19,7 @@ import (
 
 const udpFramesSchema = "chisel-rs/udp-frames/v1"
 
-var udpFramesPath = filepath.Join("..", "..", "fixtures", "udp.json")
+var udpFramesPath = filepath.Join("..", "..", "..", "..", "fixtures", "udp.json")
 
 type udpFramePacket struct {
 	Src        string `json:"src"`

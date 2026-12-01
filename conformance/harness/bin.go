@@ -15,10 +15,10 @@ var buildOnce sync.Once
 var builtBin string
 var buildErr error
 
-// ServerBin resolves CHISEL_SERVER_BIN or builds the Go chisel from the repo root.
+// ServerBin resolves CHISEL_SERVER_BIN or builds the Go chisel from upstream/chisel.
 func ServerBin(t testing.TB) string { t.Helper(); return resolve(t, "CHISEL_SERVER_BIN") }
 
-// ClientBin resolves CHISEL_CLIENT_BIN or builds the Go chisel from the repo root.
+// ClientBin resolves CHISEL_CLIENT_BIN or builds the Go chisel from upstream/chisel.
 func ClientBin(t testing.TB) string { t.Helper(); return resolve(t, "CHISEL_CLIENT_BIN") }
 
 func resolve(t testing.TB, env string) string {
@@ -33,43 +33,46 @@ func resolve(t testing.TB, env string) string {
 	return builtBin
 }
 
-// BuildGoStamped builds the Go chisel from the repo root with its build
+// BuildGoStamped builds the Go chisel from upstream/chisel with its build
 // version stamped (-X share.BuildVersion=version), for observing behaviour
 // that dev builds (0.0.0*) deliberately suppress. The result is always the Go
 // implementation, whatever CHISEL_*_BIN says.
 func BuildGoStamped(t testing.TB, version string) string {
 	t.Helper()
-	root, err := repoRoot()
+	modDir, err := goModuleDir()
 	if err != nil {
 		t.Fatal(err)
 	}
 	out := filepath.Join(t.TempDir(), "chisel-stamped")
-	if err := goBuild(root, out, "-ldflags", "-X github.com/jpillora/chisel/share.BuildVersion="+version); err != nil {
+	if err := goBuild(modDir, out, "-ldflags", "-X github.com/jpillora/chisel/share.BuildVersion="+version); err != nil {
 		t.Fatalf("stamped build: %v", err)
 	}
 	return out
 }
 
-func repoRoot() (string, error) {
+// goModuleDir finds the Go chisel module (upstream/chisel in the repo modDir) by
+// walking up from the working directory.
+func goModuleDir() (string, error) {
 	dir, err := os.Getwd()
 	if err != nil {
 		return "", err
 	}
 	for {
-		if b, err := os.ReadFile(filepath.Join(dir, "go.mod")); err == nil &&
+		mod := filepath.Join(dir, "upstream", "chisel")
+		if b, err := os.ReadFile(filepath.Join(mod, "go.mod")); err == nil &&
 			bytes.HasPrefix(b, []byte("module github.com/jpillora/chisel\n")) {
-			return dir, nil
+			return mod, nil
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return "", errors.New("chisel repo root not found")
+			return "", errors.New("upstream/chisel Go module not found")
 		}
 		dir = parent
 	}
 }
 
 func buildGo() (string, error) {
-	root, err := repoRoot()
+	modDir, err := goModuleDir()
 	if err != nil {
 		return "", err
 	}
@@ -78,7 +81,7 @@ func buildGo() (string, error) {
 		return "", err
 	}
 	out := filepath.Join(dir, "chisel")
-	if err := goBuild(root, out); err != nil {
+	if err := goBuild(modDir, out); err != nil {
 		return "", err
 	}
 	return out, nil

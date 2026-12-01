@@ -65,7 +65,7 @@ func run() error {
 // Rust combo fail rather than crash the matrix.
 func build(root, tmp string) (matrix.Bins, error) {
 	goBin := filepath.Join(tmp, "chisel-go")
-	if err := runIn(root, "go", "build", "-o", goBin, "."); err != nil {
+	if err := runIn(filepath.Join(root, "upstream", "chisel"), "go", "build", "-o", goBin, "."); err != nil {
 		return matrix.Bins{}, fmt.Errorf("building Go chisel: %w", err)
 	}
 	if _, err := os.Stat(filepath.Join(root, "rust", "Cargo.toml")); err != nil {

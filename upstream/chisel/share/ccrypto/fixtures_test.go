@@ -164,7 +164,7 @@ func generateKeys(t *testing.T) []byte {
 	return buf.Bytes()
 }
 
-var keysFixturePath = filepath.Join("..", "..", "fixtures", "keys.json")
+var keysFixturePath = filepath.Join("..", "..", "..", "..", "fixtures", "keys.json")
 
 func TestFixtureKeysRegenerates(t *testing.T) {
 	want := generateKeys(t)

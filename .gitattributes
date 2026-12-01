@@ -1,4 +1,4 @@
 # Fixtures, and the key files their generator reads, are byte-compared against
 # generated output; never convert EOLs. TestFixturesPinnedToLF guards this list.
 fixtures/** text eol=lf
-share/ccrypto/testdata/** text eol=lf
+upstream/chisel/share/ccrypto/testdata/** text eol=lf

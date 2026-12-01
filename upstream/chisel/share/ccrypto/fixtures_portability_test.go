@@ -28,7 +28,7 @@ func TestBinNameExeSuffix(t *testing.T) {
 // must never convert their line endings (Windows runners default to
 // core.autocrlf=true).
 func TestFixturesPinnedToLF(t *testing.T) {
-	b, err := os.ReadFile(filepath.Join("..", "..", ".gitattributes"))
+	b, err := os.ReadFile(filepath.Join("..", "..", "..", "..", ".gitattributes"))
 	if err != nil {
 		t.Fatalf("no .gitattributes: %v", err)
 	}
@@ -39,7 +39,7 @@ func TestFixturesPinnedToLF(t *testing.T) {
 			pinned[f[0]] = true
 		}
 	}
-	for _, pattern := range []string{"fixtures/**", "share/ccrypto/testdata/**"} {
+	for _, pattern := range []string{"fixtures/**", "upstream/chisel/share/ccrypto/testdata/**"} {
 		if !pinned[pattern] {
 			t.Errorf(".gitattributes lacks `%s text eol=lf`", pattern)
 		}

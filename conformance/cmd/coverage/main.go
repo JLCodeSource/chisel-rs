@@ -32,7 +32,7 @@ func run() error {
 	}
 
 	build := exec.Command("go", "build", "-cover", "-coverpkg=./...", "-o", bin, ".")
-	build.Dir = ".."
+	build.Dir = "../upstream/chisel"
 	if err := sh(build); err != nil {
 		return fmt.Errorf("build: %w", err)
 	}

@@ -27,13 +27,14 @@ jobs:
         with:
           go-version: stable
           check-latest: true
+          cache-dependency-path: upstream/chisel/go.sum
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
       - name: Build Go and Rust binaries
         run: |
-          go build -trimpath -ldflags "-s -w" -o "$RUNNER_TEMP/chisel-go" .
+          (cd upstream/chisel && go build -trimpath -ldflags "-s -w" -o "$RUNNER_TEMP/chisel-go" .)
           (cd rust && cargo build --release)
       - name: Run benchmark (~10 min budget)
         env:

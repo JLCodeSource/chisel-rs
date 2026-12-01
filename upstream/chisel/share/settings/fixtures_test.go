@@ -19,7 +19,7 @@ import (
 
 func loadFixture(t *testing.T, name string, v interface{}) {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join("..", "..", "fixtures", name))
+	b, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "fixtures", name))
 	if err != nil {
 		t.Fatal(err)
 	}
