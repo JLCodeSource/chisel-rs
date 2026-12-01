@@ -178,3 +178,5 @@ TestAuthFileReloadRemoveUser
 TestAuthFileReloadRemovedUserLosesNewChannels
 TestAuthFileReloadRenameOver
 TestAuthFileReloadSymlinkSwap
+TestServerSendsKeepalivePings
+TestServerClosesSessionOnPingTimeout
