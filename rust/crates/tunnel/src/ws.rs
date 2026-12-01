@@ -14,8 +14,6 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::client::generate_key;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
-use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
-use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::Role;
 
 /// The WebSocket subprotocol and SSH banner infix (`share/version.go:12`).
@@ -107,6 +105,22 @@ where
     }
 }
 
+/// Longest HTTP head either side reads before giving up.
+pub const MAX_HEAD: usize = 64 * 1024;
+
+/// Reads an HTTP head up to and including the blank line. Byte-wise, so no body or
+/// websocket frame bytes are consumed with it.
+pub async fn read_head<S: AsyncRead + Unpin>(stream: &mut S, max: usize) -> io::Result<Vec<u8>> {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() >= max {
+            return Err(bad_data("HTTP head too large"));
+        }
+        head.push(stream.read_u8().await?);
+    }
+    Ok(head)
+}
+
 fn bad_data(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
@@ -173,11 +187,7 @@ where
     req.push_str("\r\n");
     tcp.write_all(req.as_bytes()).await?;
 
-    // Read byte-wise so no websocket frame bytes are consumed with the headers.
-    let mut head = Vec::new();
-    while !head.ends_with(b"\r\n\r\n") {
-        head.push(tcp.read_u8().await?);
-    }
+    let head = read_head(&mut tcp, MAX_HEAD).await?;
     let head = String::from_utf8_lossy(&head);
     let status = head.lines().next().unwrap_or("");
     if !status.starts_with("HTTP/1.1 101") {
@@ -197,29 +207,21 @@ where
     ))
 }
 
-/// Server side of the upgrade: only `Sec-WebSocket-Protocol: chisel-v3` is accepted
-/// (`server_handler.go:19-31`), and echoed back.
-pub async fn ws_accept<S>(stream: S) -> io::Result<WsStream<WebSocketStream<S>>>
+/// Server side of the upgrade, once the caller has read the request head and found the
+/// chisel subprotocol (`server_handler.go:19-31`): answers `101` (echoing the
+/// subprotocol) for the client's `Sec-WebSocket-Key`, then speaks WebSocket on `stream`.
+pub async fn ws_accept<S>(mut stream: S, key: &str) -> io::Result<WsStream<WebSocketStream<S>>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    #[allow(clippy::result_large_err)] // tungstenite fixes the callback's Err type
-    let check = |req: &Request, mut resp: Response| -> Result<Response, ErrorResponse> {
-        let ok = req
-            .headers()
-            .get("Sec-WebSocket-Protocol")
-            .is_some_and(|v| v.as_bytes() == PROTOCOL_VERSION.as_bytes());
-        if !ok {
-            return Err(ErrorResponse::new(Some("Not found".into())));
-        }
-        resp.headers_mut().insert(
-            "Sec-WebSocket-Protocol",
-            HeaderValue::from_static(PROTOCOL_VERSION),
-        );
-        Ok(resp)
-    };
-    let ws = tokio_tungstenite::accept_hdr_async(stream, check)
-        .await
-        .map_err(io_err)?;
-    Ok(WsStream::new(ws))
+    let accept = derive_accept_key(key.trim().as_bytes());
+    let resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: {PROTOCOL_VERSION}\r\n\r\n"
+    );
+    stream.write_all(resp.as_bytes()).await?;
+    stream.flush().await?;
+    Ok(WsStream::new(
+        WebSocketStream::from_raw_socket(stream, Role::Server, None).await,
+    ))
 }

@@ -72,9 +72,7 @@ fn roots(ca: Option<&str>) -> Result<RootCertStore, String> {
             }
             info!("TLS verification using CA {path}");
         }
-        None => {
-            roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-        }
+        None => roots = chisel_core::tls::system_roots(),
     }
     Ok(roots)
 }

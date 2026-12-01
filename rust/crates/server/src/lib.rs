@@ -65,6 +65,7 @@ pub struct ServerArgs {
 }
 
 mod handshake;
+mod http;
 mod log;
 mod reverse;
 mod session;
@@ -97,6 +98,14 @@ fn tls_acceptor(args: &ServerArgs) -> Result<Option<tokio_rustls::TlsAcceptor>, 
     Ok(Some(tokio_rustls::TlsAcceptor::from(config)))
 }
 
+/// `--backend`, with `--proxy` as its alias (`server.go:121-134`).
+fn backend(args: &ServerArgs) -> Result<Option<http::Backend>, String> {
+    let url = [&args.backend, &args.proxy]
+        .into_iter()
+        .find_map(|v| v.clone().filter(|v| !v.is_empty()));
+    url.map(|u| http::Backend::parse(&u)).transpose()
+}
+
 /// Run the server: resolve the host key, listen, and serve until SIGINT/SIGTERM.
 pub fn run(args: ServerArgs) -> Result<(), String> {
     // Like Go, --keygen runs before env fallbacks, so $CHISEL_KEY never seeds it.
@@ -108,6 +117,7 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
     let key = chisel_core::keys::server_key(args.keyfile.as_deref(), args.key.as_deref(), &|k| {
         std::env::var(k).ok()
     })?;
+    let backend = backend(&args)?;
     let tls = tls_acceptor(&args)?;
     let (host, port) = listen_addr(&args);
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -119,6 +129,9 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
         info!("Fingerprint {}", key.fingerprint());
         if !users.is_empty() {
             info!("User authentication enabled");
+        }
+        if backend.is_some() {
+            info!("Reverse proxy enabled");
         }
         let listener = tokio::net::TcpListener::bind(format!("{host}:{port}"))
             .await
@@ -133,6 +146,7 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
                 socks5: args.socks5,
                 users: std::sync::Arc::new(users),
                 tls,
+                backend,
             },
             chisel_core::signal::interrupt(),
         )

@@ -308,6 +308,7 @@ dependencies = [
  "chisel-core",
  "chisel-server",
  "clap",
+ "rustls",
 ]
 
 [[package]]
@@ -319,7 +320,6 @@ dependencies = [
  "clap",
  "russh",
  "rustls",
- "rustls-native-certs",
  "serde",
  "serde_json",
  "tokio",
@@ -336,6 +336,7 @@ dependencies = [
  "p256",
  "regex",
  "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2",
