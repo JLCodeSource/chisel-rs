@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use chisel_core::BUILD_VERSION;
+use chisel_core::duration::env_duration;
 use chisel_core::remote::{Remote, l4_proto};
 use chisel_core::users::User;
 
@@ -88,8 +89,8 @@ impl Options {
     pub fn from_env(get: &dyn Fn(&str) -> Option<String>) -> Self {
         let defaults = Options::default();
         Options {
-            config_timeout: env::duration(get, "CONFIG_TIMEOUT", defaults.config_timeout),
-            dial_timeout: env::duration(get, "DIAL_TIMEOUT", defaults.dial_timeout),
+            config_timeout: env_duration(get, "CONFIG_TIMEOUT", defaults.config_timeout),
+            dial_timeout: env_duration(get, "DIAL_TIMEOUT", defaults.dial_timeout),
             ws_buff_size: env::int(get, "WS_BUFF_SIZE", defaults.ws_buff_size),
             ..defaults
         }

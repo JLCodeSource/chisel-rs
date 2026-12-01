@@ -1,6 +1,6 @@
 //! chisel client mode. Flag names match `chisel client --help` of the Go original.
 
-use chisel_core::duration::parse_duration;
+use chisel_core::duration::{env_duration, parse_duration};
 use chisel_core::remote::{Remote, decode_remote};
 use chisel_core::users::parse_auth;
 use clap::Args;
@@ -134,7 +134,11 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
                     headers: &headers,
                     server_name,
                     proxy: proxy.as_ref(),
-                    ws_timeout: Some(env_duration("WS_TIMEOUT", Duration::from_secs(45))),
+                    ws_timeout: Some(env_duration(
+                        &|k| std::env::var(k).ok(),
+                        "WS_TIMEOUT",
+                        Duration::from_secs(45),
+                    )),
                 },
                 retry,
                 chisel_core::signal::interrupt(),
@@ -181,12 +185,4 @@ fn validate_auth(auth: Option<&str>) -> Result<(), String> {
         }
         _ => Ok(()),
     }
-}
-
-/// Go's `settings.EnvDuration`: `$CHISEL_<name>` as a Go duration, else `default`.
-fn env_duration(name: &str, default: Duration) -> Duration {
-    std::env::var(format!("CHISEL_{name}"))
-        .ok()
-        .and_then(|v| parse_duration(&v).ok())
-        .unwrap_or(default)
 }
