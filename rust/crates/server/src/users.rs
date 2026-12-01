@@ -18,6 +18,10 @@ pub struct Users {
     /// The `--auth` user, which survives reloads (`users.go:75-79`).
     pinned: Vec<User>,
     authfile: Option<String>,
+    /// Test seam: reload the authfile right after a successful [`Users::authenticate`], to
+    /// model a reload landing between authentication and the end of the SSH handshake.
+    #[cfg(test)]
+    pub(crate) reload_after_authenticate: std::sync::atomic::AtomicBool,
 }
 
 impl Users {
@@ -37,6 +41,8 @@ impl Users {
             current: RwLock::default(),
             pinned,
             authfile,
+            #[cfg(test)]
+            reload_after_authenticate: Default::default(),
         };
         if let Some(path) = &users.authfile {
             info!("users: Loading configuration file {path}");
@@ -69,8 +75,18 @@ impl Users {
 
     /// `Some(user)` if the name exists and the password matches (`server.go:196-214`).
     pub fn authenticate(&self, name: &str, pass: &str) -> Option<User> {
-        self.get(name)
-            .filter(|u| constant_time_eq(u.pass.as_bytes(), pass.as_bytes()))
+        let found = self
+            .get(name)
+            .filter(|u| constant_time_eq(u.pass.as_bytes(), pass.as_bytes()));
+        #[cfg(test)]
+        if found.is_some()
+            && self
+                .reload_after_authenticate
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let _ = self.reload();
+        }
+        found
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Vec<User>> {

@@ -893,4 +893,32 @@ mod tests {
         let reply = handle.global_request("config", b"").await;
         assert!(reply.is_err(), "removed user got a reply: {reply:?}");
     }
+
+    /// `server_handler.go:72-80`: Go checks for a removed user straight after the SSH
+    /// handshake, before it waits for `config`, and closes at once. A client that never sends
+    /// `config` must not be left waiting for `CONFIG_TIMEOUT`.
+    #[tokio::test]
+    async fn user_removed_during_the_handshake_is_closed_without_waiting_for_config() {
+        let path = std::env::temp_dir().join(format!("chisel-race-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"gone:pw": ["*"], "kept:pw": ["*"]}"#).unwrap();
+        let users = Arc::new(Users::load(None, path.to_str()).unwrap());
+        std::fs::write(&path, r#"{"kept:pw": ["*"]}"#).unwrap();
+        users
+            .reload_after_authenticate
+            .store(true, Ordering::SeqCst);
+        let options = Options {
+            users,
+            config_timeout: Duration::from_secs(30),
+            ..Options::default()
+        };
+        let (handle, _stop) = connect_as(options, "gone", "pw").await;
+        std::fs::remove_file(&path).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !handle.is_closed() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("removed user kept its connection until the config timeout");
+    }
 }
