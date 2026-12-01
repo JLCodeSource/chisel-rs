@@ -3,7 +3,7 @@ You are a worker on the chisel-rs project (a Rust port of jpillora/chisel). You 
 Follow AGENTS.md in this repo exactly. It is binding. Red/green/refactor as separate commits is not optional, and nothing is pushed straight to `main`.
 
 Steps:
-1. **Setup.** You're running locally on the maintainer's laptop, in your own git worktree (`~/code/JLCodeSource/chisel-rs-wt/{BEAD_ID}`), already on branch `bead/{BEAD_ID}` from `origin/main`. Check with `git status -sb`. Work only in this worktree. `bd` is already set up and uses the portfolio database; there's nothing to install. Run `bd show {BEAD_ID}` and read the description, acceptance criteria, dependencies and notes. Read AGENTS.md and docs/orchestration.md.
+1. **Setup.** You're running locally on the maintainer's laptop, in your own git worktree (`~/code/JLCodeSource/chisel-rs-wt/{BEAD_ID}`), already on branch `bead/{BEAD_ID}` from `origin/main`. Check with `git status -sb`. Work only in this worktree. `bd` is already set up and uses chisel-rs's own beads database; there's nothing to install. Run `bd show {BEAD_ID}` and read the description, acceptance criteria, dependencies and notes. Read AGENTS.md and docs/orchestration.md.
 2. **Branch.** You're on `bead/{BEAD_ID}`. Don't switch branches.
 3. **Work** strictly as red → green → refactor commits:
    - `test:` with the failure output in the body;
@@ -11,7 +11,7 @@ Steps:
    - then `refactor:`.
 
    Never skip the refactor. If your own change needs none, look more widely (neighbouring code, harness, shared helpers, duplicated test setup) and make a broader refactor. Docs-only beads may skip red/green, but every claim must still be checked against the Go source with file:line citations. Every `refactor:` fixes something real, even if unrelated to your change; never an empty commit (`--allow-empty` is not allowed) and never churn. If the refactor the code needs is deeper than this task should take on, hand it up instead: describe it in the PR body under "Refactor handed up" (what, where, why), and the Opus orchestrator reviews it in depth and does it on the branch before merging.
-4. **Out-of-scope findings:** file them with `bd create ... -l project:chisel-rs --deps discovered-from:{BEAD_ID}`. Don't widen your bead. Record progress on your bead with `bd update {BEAD_ID} --append-notes "..."`.
+4. **Out-of-scope findings:** file them with `bd create ... --deps discovered-from:{BEAD_ID}`. Don't widen your bead. Record progress on your bead with `bd update {BEAD_ID} --append-notes "..."`.
 5. **Finish with a PR:**
    - `git fetch origin main && git rebase origin/main`.
    - Run all the checks listed in AGENTS.md, including `make ratchet` twice (all 4 combos).
