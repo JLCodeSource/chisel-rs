@@ -93,3 +93,12 @@ ping never completes). Mirror of patch 5 for the server side.
 
 Test: conformance `TestServerSendsKeepalivePings` / `TestServerClosesSessionOnPingTimeout`
 (stock Go client, `go-rust` and `rust-rust`).
+
+### 9. Client keeps the description of a refused channel open (`src/client/encrypted.rs`)
+`client::Handle::channel_open_custom` failed with a bare `ChannelOpenFailure` reason code,
+dropping the description. chisel's Go server puts the dial error there
+(`tunnel_out_ssh.go:70`, e.g. `dial tcp 10.0.0.1:81: i/o timeout`) and Go clients log it.
+The error is now `ChannelOpenFailure::Other { code, reason: description }`, the code
+being the wire code.
+
+Test: conformance `TestDialTimeoutRejectsUnreachableTarget` (`rust-go`, `rust-rust`).

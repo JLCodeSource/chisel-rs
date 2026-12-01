@@ -36,13 +36,13 @@ pub enum OpenFailure {
 
 impl From<russh::Error> for OpenFailure {
     fn from(e: russh::Error) -> Self {
+        // By wire code: the client keeps the peer's description, which makes it an `Other`.
         match e {
-            russh::Error::ChannelOpenFailure(
-                russh::ChannelOpenFailure::AdministrativelyProhibited,
-            ) => Self::Prohibited,
-            russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::ConnectFailed) => {
-                Self::ConnectionFailed
-            }
+            russh::Error::ChannelOpenFailure(f) => match f.code() {
+                1 => Self::Prohibited,
+                2 => Self::ConnectionFailed,
+                _ => Self::Other,
+            },
             _ => Self::Other,
         }
     }

@@ -14,7 +14,7 @@ use russh::{Channel, ChannelOpenFailure, GlobalRequestReply};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::config::encode_config;
@@ -153,6 +153,8 @@ pub struct Options<'a> {
     /// `$CHISEL_WS_TIMEOUT`: bounds dial + TLS + WebSocket upgrade (Go `HandshakeTimeout`).
     /// `None` leaves the handshake unbounded.
     pub ws_timeout: Option<Duration>,
+    /// `$CHISEL_SSH_WAIT`: how long a local connection waits for the tunnel before it is dropped.
+    pub ssh_wait: Duration,
     /// `--keepalive`: how often to ping the server; zero disables pings.
     pub keepalive: Duration,
     /// `$CHISEL_PING_TIMEOUT`: how long a ping may stay unanswered; the keepalive interval when unset.
@@ -180,8 +182,13 @@ pub async fn run(
     retry: Retry,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), String> {
+    // Go binds the local listeners before connecting (`tunnel.BindRemotes`); a connection made
+    // while the tunnel is down waits for it. Dropping `listeners` stops them on shutdown.
+    let (live, slot) = watch::channel(None);
+    let mut listeners = JoinSet::new();
+    bind_remotes(&remotes, &slot, opts.ssh_wait, &mut listeners).await?;
     tokio::select! {
-        result = retry_loop(&server, &remotes, opts, retry) => result,
+        result = retry_loop(&server, &remotes, opts, retry, &live) => result,
         () = shutdown => {
             info!("Cancelled");
             Ok(())
@@ -194,10 +201,11 @@ async fn retry_loop(
     remotes: &[Remote],
     opts: Options<'_>,
     retry: Retry,
+    live: &Live,
 ) -> Result<(), String> {
     let mut backoff = Backoff::new(retry.min_interval, retry.max_interval);
     loop {
-        let end = run_session(server, remotes, opts).await;
+        let end = run_session(server, remotes, opts, live).await;
         if end.stable {
             backoff.reset();
         }
@@ -224,7 +232,12 @@ async fn retry_loop(
 
 /// One session: connect, handshake, serve the listeners, and return when the SSH connection
 /// ends. The listeners die with the session.
-async fn run_session(server: &ServerUrl, remotes: &[Remote], opts: Options<'_>) -> SessionEnd {
+async fn run_session(
+    server: &ServerUrl,
+    remotes: &[Remote],
+    opts: Options<'_>,
+    live: &Live,
+) -> SessionEnd {
     match opts.proxy {
         Some(p) => info!("Connecting to {} via {}", server.to_url(), p.raw),
         None => info!("Connecting to {}", server.to_url()),
@@ -244,48 +257,73 @@ async fn run_session(server: &ServerUrl, remotes: &[Remote], opts: Options<'_>) 
         return fail(e);
     }
     info!("Connected (Latency {:?})", t0.elapsed());
-    let mut listeners = JoinSet::new();
-    if !opts.keepalive.is_zero() {
+    let pinger = (!opts.keepalive.is_zero()).then(|| {
         let timeout = opts.ping_timeout.unwrap_or(opts.keepalive);
-        listeners.spawn(keep_alive(session.clone(), opts.keepalive, timeout));
-    }
-    for remote in remotes.iter().filter(|r| !r.reverse) {
-        if remote.stdio {
-            info!("tun: proxy#{remote}: Listening");
-            listeners.spawn(serve_stdio(session.clone(), remote.remote()));
-            continue;
-        }
-        if remote.local_proto == "udp" {
-            let socket = match UdpSocket::bind(remote.local()).await {
-                Ok(s) => s,
-                Err(e) => return fail(format!("listen: {e}")),
-            };
-            info!("tun: proxy#{remote}: Listening");
-            listeners.spawn(serve_udp(session.clone(), socket, remote.remote()));
-            continue;
-        }
-        let listener = match TcpListener::bind(remote.local()).await {
-            Ok(l) => l,
-            Err(e) => return fail(listen_error(&remote.local(), &e)),
-        };
-        info!("tun: proxy#{remote}: Listening");
-        if remote.udpsocks {
-            listeners.spawn(serve_udpsocks(
-                session.clone(),
-                listener,
-                remote.to_string(),
-            ));
-            continue;
-        }
-        listeners.spawn(serve_remote(session.clone(), listener, remote.remote()));
-    }
+        tokio::spawn(keep_alive(session.clone(), opts.keepalive, timeout))
+    });
+    live.send_replace(Some(session));
     // Resolves (as an error) when russh drops the handler, however the session ended.
     let _ = closed.await;
+    live.send_replace(None);
+    if let Some(pinger) = pinger {
+        pinger.abort();
+    }
     info!("Disconnected");
     SessionEnd {
         stable: t0.elapsed() > STABLE_AFTER,
         error: None,
     }
+}
+
+/// The current SSH connection: `None` while (re)connecting.
+type Live = watch::Sender<Option<Arc<Handle<Handler>>>>;
+type Slot = watch::Receiver<Option<Arc<Handle<Handler>>>>;
+
+/// Go's `getSSH`: the SSH connection, waiting up to `wait` for one to come up.
+async fn session_for(slot: &mut Slot, wait: Duration) -> Option<Arc<Handle<Handler>>> {
+    let up = tokio::time::timeout(wait, slot.wait_for(Option::is_some))
+        .await
+        .ok()?
+        .ok()?;
+    up.clone()
+}
+
+/// Bind every local listener of the non-reverse remotes and start serving them; they outlive
+/// individual SSH connections.
+async fn bind_remotes(
+    remotes: &[Remote],
+    slot: &Slot,
+    wait: Duration,
+    listeners: &mut JoinSet<()>,
+) -> Result<(), String> {
+    for remote in remotes.iter().filter(|r| !r.reverse) {
+        if remote.stdio {
+            info!("tun: proxy#{remote}: Listening");
+            listeners.spawn(serve_stdio(slot.clone(), wait, remote.remote()));
+        } else if remote.local_proto == "udp" {
+            let socket = UdpSocket::bind(remote.local())
+                .await
+                .map_err(|e| format!("listen: {e}"))?;
+            info!("tun: proxy#{remote}: Listening");
+            listeners.spawn(serve_udp(slot.clone(), wait, socket, remote.remote()));
+        } else {
+            let listener = TcpListener::bind(remote.local())
+                .await
+                .map_err(|e| listen_error(&remote.local(), &e))?;
+            info!("tun: proxy#{remote}: Listening");
+            if remote.udpsocks {
+                listeners.spawn(serve_udpsocks(
+                    slot.clone(),
+                    wait,
+                    listener,
+                    remote.to_string(),
+                ));
+                continue;
+            }
+            listeners.spawn(serve_remote(slot.clone(), wait, listener, remote.remote()));
+        }
+    }
+    Ok(())
 }
 
 /// Go's `keepAliveLoop`: ping the server, and close the connection on the first failed ping.
@@ -443,16 +481,21 @@ async fn send_config(session: &Handle<Handler>, remotes: &[Remote]) -> Result<()
 }
 
 /// A `stdio:` remote: this process's stdin/stdout are the one local connection (Go `runStdio`).
-async fn serve_stdio(session: Arc<Handle<Handler>>, dest: String) {
+async fn serve_stdio(mut slot: Slot, wait: Duration, dest: String) {
     let stdio = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
-    pipe_through_channel(&session, &dest, stdio).await;
+    if let Some(session) = session_for(&mut slot, wait).await {
+        pipe_through_channel(&session, &dest, stdio).await;
+    }
 }
 
 /// Forwards local datagrams through a `chisel` channel whose destination is `dest/udp`.
-async fn serve_udp(session: Arc<Handle<Handler>>, socket: UdpSocket, dest: String) {
+async fn serve_udp(slot: Slot, wait: Duration, socket: UdpSocket, dest: String) {
     let limits = chisel_tunnel::udp::Limits::from_env(&|k| std::env::var(k).ok());
     let dest = format!("{dest}/udp");
     let result = chisel_tunnel::udp::listen(socket, limits, || async {
+        let session = session_for(&mut slot.clone(), wait)
+            .await
+            .ok_or_else(|| std::io::Error::other("no SSH connection"))?;
         let chan = session
             .channel_open_custom("chisel", dest.as_bytes())
             .await
@@ -468,7 +511,7 @@ async fn serve_udp(session: Arc<Handle<Handler>>, socket: UdpSocket, dest: Strin
 /// A `udpsocks` remote: SOCKS5 on the TCP listener, with `UDP ASSOCIATE` relayed on a UDP socket
 /// bound to the same port (Go `newSocksProxy`, `socks_proxy.go:37-54`). A UDP bind failure keeps
 /// TCP SOCKS available.
-async fn serve_udpsocks(session: Arc<Handle<Handler>>, listener: TcpListener, name: String) {
+async fn serve_udpsocks(slot: Slot, wait: Duration, listener: TcpListener, name: String) {
     let udp = match listener.local_addr() {
         Ok(addr) => match UdpSocket::bind(addr).await {
             Ok(s) => {
@@ -486,8 +529,11 @@ async fn serve_udpsocks(session: Arc<Handle<Handler>>, listener: TcpListener, na
     };
     let limits = chisel_tunnel::socks_udp_limits(&|k| std::env::var(k).ok());
     let result = chisel_tunnel::serve_socks_proxy(listener, udp, limits, move |dest| {
-        let session = session.clone();
+        let mut slot = slot.clone();
         async move {
+            let session = session_for(&mut slot, wait)
+                .await
+                .ok_or_else(|| chisel_tunnel::OpenFailure::Other)?;
             let chan = session
                 .channel_open_custom("chisel", dest.as_bytes())
                 .await
@@ -501,15 +547,20 @@ async fn serve_udpsocks(session: Arc<Handle<Handler>>, listener: TcpListener, na
     }
 }
 
-/// Accepts local connections and tunnels each through a `chisel` channel.
-async fn serve_remote(session: Arc<Handle<Handler>>, listener: TcpListener, dest: String) {
+/// Accepts local connections and tunnels each through a `chisel` channel, dropping a
+/// connection that finds no tunnel within `wait`.
+async fn serve_remote(slot: Slot, wait: Duration, listener: TcpListener, dest: String) {
     loop {
         let Ok(conn) = chisel_tunnel::tcp::accept(&listener).await else {
             continue;
         };
-        let session = session.clone();
+        let mut slot = slot.clone();
         let dest = dest.clone();
-        tokio::spawn(async move { pipe_through_channel(&session, &dest, conn).await });
+        tokio::spawn(async move {
+            if let Some(session) = session_for(&mut slot, wait).await {
+                pipe_through_channel(&session, &dest, conn).await;
+            }
+        });
     }
 }
 
@@ -523,7 +574,34 @@ async fn pipe_through_channel(
         Ok(chan) => {
             let _ = tokio::io::copy_bidirectional(&mut local, &mut chan.into_stream()).await;
         }
-        Err(e) => info!("Stream error: {e}"),
+        Err(e) => info!("Stream error: {}", open_error(&e)),
+    }
+}
+
+/// Go's `*ssh.OpenChannelError` text: `ssh: rejected: <reason> (<description>)`.
+fn open_error(e: &russh::Error) -> String {
+    let russh::Error::ChannelOpenFailure(failure) = e else {
+        return e.to_string();
+    };
+    let reason = match failure.code() {
+        1 => "administratively prohibited",
+        2 => "connect failed",
+        3 => "unknown channel type",
+        4 => "resource shortage",
+        code => {
+            return format!(
+                "ssh: rejected: unknown reason {code} ({})",
+                failure_text(failure)
+            );
+        }
+    };
+    format!("ssh: rejected: {reason} ({})", failure_text(failure))
+}
+
+fn failure_text(failure: &ChannelOpenFailure) -> &str {
+    match failure {
+        ChannelOpenFailure::Other { reason, .. } => reason,
+        _ => "",
     }
 }
 
