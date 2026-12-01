@@ -2,8 +2,8 @@
 
 mod host;
 
+use crate::json::null_as_default;
 use host::is_host;
-use serde::Deserialize;
 
 /// Splits a trailing `/tcp` or `/udp` (case-insensitive) off `s`.
 ///
@@ -46,15 +46,6 @@ pub struct Remote {
     pub reverse: bool,
     #[serde(deserialize_with = "null_as_default")]
     pub stdio: bool,
-}
-
-/// Go's `encoding/json` decodes `null` into the zero value; serde rejects it.
-pub(crate) fn null_as_default<'de, D, T>(d: D) -> Result<T, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::Deserialize<'de> + Default,
-{
-    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
 /// Why a remote string was rejected. `Display` is the exact Go error text.
