@@ -178,3 +178,4 @@ TestAuthFileReloadSymlinkSwap
 TestKeepAliveReconnectsAfterDeadLink
 TestServerSendsKeepalivePings
 TestServerClosesSessionOnPingTimeout
+TestServerKeepaliveNeedsUnit

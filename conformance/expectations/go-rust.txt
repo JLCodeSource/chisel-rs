@@ -180,3 +180,4 @@ TestAuthFileReloadRenameOver
 TestAuthFileReloadSymlinkSwap
 TestServerSendsKeepalivePings
 TestServerClosesSessionOnPingTimeout
+TestServerKeepaliveNeedsUnit
