@@ -4,7 +4,7 @@ chisel-rs is a Rust port of [jpillora/chisel](https://github.com/jpillora/chisel
 
 ## Built on chisel
 
-> **Thank you, Jaime Pillora.** chisel-rs exists only because of [chisel](https://github.com/jpillora/chisel) and the work of its author, Jaime Pillora ([jpillora](https://github.com/jpillora)), and its contributors. The design, the protocol, the behaviour and the documentation are theirs. The original Go implementation lives unchanged at the root of this repository as the reference we test against, and the user documentation below is upstream's.
+> **Thank you, Jaime Pillora.** chisel-rs exists only because of [chisel](https://github.com/jpillora/chisel) and the work of its author, Jaime Pillora ([jpillora](https://github.com/jpillora)), and its contributors. The design, the protocol, the behaviour and the documentation are theirs. The original Go implementation lives unchanged in [`upstream/chisel/`](upstream/chisel) as the reference we test against (see [UPSTREAM.md](UPSTREAM.md) for how it is kept in sync), and the user documentation below is upstream's.
 
 This project is an independent experiment: we wanted to see whether a faithful port could be done. It is **not affiliated with or endorsed by** the upstream project. If you need a tunnel you can rely on today, use the original: <https://github.com/jpillora/chisel>.
 
@@ -25,12 +25,13 @@ Performance, from the first run of the [Bench workflow](.github/workflows/bench.
 ## Building and running the Rust binary
 
 ```sh
-cd rust
 cargo build --release
 ./target/release/chisel --help
 ```
 
-The binary is `rust/target/release/chisel`. Its subcommands and flags match the Go version's (`chisel server`, `chisel client`), so the usage documentation below applies to both.
+The binary is `target/release/chisel`. Its subcommands and flags match the Go version's (`chisel server`, `chisel client`), so the usage documentation below applies to both.
+
+The Go original builds from its own module: `cd upstream/chisel && go build`.
 
 ## How it's tested
 
@@ -134,7 +135,7 @@ Visiting your app's URL in a browser hits the server's default backend proxy and
   or use https://github.com/jpillora/md-tmpl
     with $ md-tmpl -w README.md -->
 
-<!--tmpl,code=plain:echo "$ chisel --help" && go run main.go --help | sed 's#0.0.0-src (go1\..*)#X.Y.Z#' -->
+<!--tmpl,code=plain:echo "$ chisel --help" && (cd upstream/chisel && go run main.go --help) | sed 's#0.0.0-src (go1\..*)#X.Y.Z#' -->
 ``` plain 
 $ chisel --help
 
@@ -153,7 +154,7 @@ $ chisel --help
 <!--/tmpl-->
 
 
-<!--tmpl,code=plain:echo "$ chisel server --help" && go run main.go server --help | cat | sed 's#0.0.0-src (go1\..*)#X.Y.Z#' -->
+<!--tmpl,code=plain:echo "$ chisel server --help" && (cd upstream/chisel && go run main.go server --help) | cat | sed 's#0.0.0-src (go1\..*)#X.Y.Z#' -->
 ``` plain 
 $ chisel server --help
 
@@ -272,7 +273,7 @@ $ chisel server --help
 <!--/tmpl-->
 
 
-<!--tmpl,code=plain:echo "$ chisel client --help" && go run main.go client --help | sed 's#0.0.0-src (go1\..*)#X.Y.Z#' -->
+<!--tmpl,code=plain:echo "$ chisel client --help" && (cd upstream/chisel && go run main.go client --help) | sed 's#0.0.0-src (go1\..*)#X.Y.Z#' -->
 ``` plain 
 $ chisel client --help
 
@@ -625,4 +626,4 @@ Four changes may require action when upgrading from 1.11.x or earlier:
 
 ## License
 
-[MIT](LICENSE) © Jaime Pillora (upstream chisel); © JLCodeSource (the Rust port in `rust/`)
+[MIT](LICENSE) © Jaime Pillora (upstream chisel); © JLCodeSource (the Rust port)

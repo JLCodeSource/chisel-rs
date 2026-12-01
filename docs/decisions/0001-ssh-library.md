@@ -3,6 +3,10 @@
 Status: accepted (spike crs-7lg.2). Evidence: `spikes/rust-client` (integration
 test `tests/go_server.rs`, green against a stock Go server built from the repo root).
 
+> The spikes were retired in crs-k5l (see git history before that commit). Their Go-server
+> tests live on in `crates/cli/tests/go_server.rs` and the conformance suite; the Go original is
+> now at `upstream/chisel` and the russh fork at `vendor/russh`.
+
 ## Verdict
 
 **KEEP russh, but not unmodified.** Stock russh 0.54.5 cannot speak chisel's
@@ -15,8 +19,8 @@ transport/kex/cipher stack, which is far more work than the patch.
 
 The two spikes had vendored different russh versions (0.54.5 and 0.65.4) with different
 patches. They are replaced by a single patch-tracked copy of the latest release,
-**russh 0.65.4, at `rust/vendor/russh`**. Every chisel change is listed, with its
-driving test, in `rust/vendor/russh/CHISEL_PATCHES.md` (so each can be upstreamed
+**russh 0.65.4, at `vendor/russh`**. Every chisel change is listed, with its
+driving test, in `vendor/russh/CHISEL_PATCHES.md` (so each can be upstreamed
 separately) and marked `CHISEL PATCH` in the source. Both spikes (and the production
 crates, bead crs-b9u.1) point at it with a path dependency / `[patch.crates-io]`.
 

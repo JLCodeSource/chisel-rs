@@ -1,4 +1,4 @@
-"""Guard: every [dependencies] entry of a rust/crates/* crate is used by its src/.
+"""Guard: every [dependencies] entry of a crates/* crate is used by its src/.
 
 Rust 1.100's `cargo::unused_dependencies` lint (which `clippy -D warnings`
 turns into an error) flags a dependency only tests use; those belong in
@@ -9,7 +9,7 @@ import re
 import unittest
 from pathlib import Path
 
-CRATES = Path(__file__).resolve().parent.parent / "rust" / "crates"
+CRATES = Path(__file__).resolve().parent.parent / "crates"
 
 
 def normal_dependencies(manifest):

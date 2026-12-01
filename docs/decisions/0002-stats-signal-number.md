@@ -5,12 +5,12 @@ Status: accepted (bead pf-swxg).
 ## Context
 
 Go chisel logs `received SIGUSR2, go-routines: N, go-memory-usage: X` on a signal, but
-`share/cos/signal.go:20` registers the hard-coded number `0x1f`, not `syscall.SIGUSR2`.
+`share/cos/signal.go:20` (in `upstream/chisel/`) registers the hard-coded number `0x1f`, not `syscall.SIGUSR2`.
 `0x1f` is SIGUSR2 on darwin/BSD but **SIGSYS on Linux** (SIGUSR2 is 12 there). On Linux a real
 `kill -USR2` therefore never reaches the handler and kills the Go process with its default
 action. The conformance tests (`conformance/signals_test.go`, `goStatsSignal`) send `0x1f`,
 the only thing the Go binary reacts to on every platform. Rust listens for the real SIGUSR2
-(`rust/crates/core/src/signal.rs`), so on Linux the Rust binary ignores `0x1f` and these tests
+(`crates/core/src/signal.rs`), so on Linux the Rust binary ignores `0x1f` and these tests
 fail against it.
 
 ## Decision

@@ -16,7 +16,7 @@ func rustBin() string {
 	if p := os.Getenv("CHISEL_RUST_BIN"); p != "" {
 		return p
 	}
-	p, err := filepath.Abs("../../../rust/target/release/chisel")
+	p, err := filepath.Abs("../../../target/release/chisel")
 	if err == nil {
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
 			return p

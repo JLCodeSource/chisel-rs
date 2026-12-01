@@ -142,40 +142,49 @@ class CommitLintTest(unittest.TestCase):
 
     # --- TDD order (warnings) ---
 
-    def test_feat_in_rust_without_test_warns(self):
-        self.repo.commit("feat: thing", {"rust/src/lib.rs": "a"})
-        self.repo.commit("refactor: tidy", {"rust/src/lib.rs": "b"})
+    def test_feat_in_crates_without_test_warns(self):
+        self.repo.commit("feat: thing", {"crates/core/src/lib.rs": "a"})
+        self.repo.commit("refactor: tidy", {"crates/core/src/lib.rs": "b"})
         r = self.run_range()
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("::warning", r.stdout)
         self.assertIn("no earlier test:", r.stdout)
+
+    def test_feat_in_vendored_russh_without_test_warns(self):
+        self.repo.commit("feat: patch", {"vendor/russh/src/lib.rs": "a"})
+        self.assertIn("no earlier test:", self.run_range().stdout)
+
+    def test_upstream_go_tree_needs_no_test(self):
+        # upstream/chisel is jpillora's code: syncs and test seams there are not our TDD cycle
+        self.repo.commit("fix: seam", {"upstream/chisel/main.go": "a"})
+        self.assertNotIn("no earlier test:", self.run_range().stdout)
 
     def test_strict_turns_warnings_into_failures(self):
         self.repo.commit("fix: thing", {"conformance/a.go": "a"})
         self.assertEqual(self.run_range("--strict").returncode, 1)
 
     def test_test_before_feat_is_clean(self):
-        self.repo.commit("test: red", {"rust/tests/t.rs": "a"})
-        self.repo.commit("feat: green", {"rust/src/lib.rs": "a"})
-        self.repo.commit("refactor: tidy", {"rust/src/lib.rs": "b"})
+        self.repo.commit("test: red", {"crates/core/tests/t.rs": "a"})
+        self.repo.commit("feat: green", {"crates/core/src/lib.rs": "a"})
+        self.repo.commit("refactor: tidy", {"crates/core/src/lib.rs": "b"})
         r = self.run_range()
         self.assertEqual((r.returncode, r.stdout), (0, ""))
 
     def test_test_after_feat_still_warns(self):
-        self.repo.commit("feat: green", {"rust/src/lib.rs": "a"})
-        self.repo.commit("test: late", {"rust/tests/t.rs": "a"})
-        self.repo.commit("refactor: tidy", {"rust/src/lib.rs": "b"})
+        self.repo.commit("feat: green", {"crates/core/src/lib.rs": "a"})
+        self.repo.commit("test: late", {"crates/core/tests/t.rs": "a"})
+        self.repo.commit("refactor: tidy", {"crates/core/src/lib.rs": "b"})
         self.assertIn("no earlier test:", self.run_range().stdout)
 
     def test_markdown_and_other_paths_need_no_test(self):
-        self.repo.commit("feat: docs", {"rust/README.md": "a"})
+        self.repo.commit("feat: docs", {"crates/core/README.md": "a"})
         self.repo.commit("fix: ci", {".github/workflows/x.yml": "a"})
         self.repo.commit("refactor: tidy", {"docs/a.md": "a"})
         self.assertNotIn("no earlier test:", self.run_range().stdout)
 
     def test_feat_without_any_refactor_warns(self):
-        self.repo.commit("test: red", {"rust/tests/t.rs": "a"})
-        self.repo.commit("feat: green", {"rust/src/lib.rs": "a"})
+        self.repo.commit("test: red", {"crates/core/tests/t.rs": "a"})
+        self.repo.commit("feat: green", {"crates/core/src/lib.rs": "a"})
         r = self.run_range()
         self.assertEqual(r.returncode, 0)
         self.assertIn("no refactor:", r.stdout)

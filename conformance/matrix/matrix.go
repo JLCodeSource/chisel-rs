@@ -174,9 +174,9 @@ func (c Config) binFor(impl string) string {
 	return p
 }
 
-// RustBinary returns the release binary built from rust/ under root, if present.
+// RustBinary returns the release binary built from the Cargo workspace at root, if present.
 func RustBinary(root string) (string, bool) {
-	p := filepath.Join(root, "rust", "target", "release", "chisel")
+	p := filepath.Join(root, "target", "release", "chisel")
 	if st, err := os.Stat(p); err == nil && !st.IsDir() {
 		return p, true
 	}

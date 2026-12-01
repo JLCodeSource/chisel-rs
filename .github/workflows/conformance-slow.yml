@@ -20,6 +20,4 @@ jobs:
           cache-dependency-path: conformance/go.sum
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
       - run: make ratchet-slow

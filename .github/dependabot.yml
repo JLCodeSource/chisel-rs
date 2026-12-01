@@ -10,7 +10,7 @@ updates:
 
   # Dependencies listed in go.mod
   - package-ecosystem: "gomod"
-    directory: "/" # Location of package manifests
+    directory: "/upstream/chisel" # Location of package manifests
     schedule:
       interval: "monthly"
     commit-message:

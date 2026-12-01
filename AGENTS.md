@@ -5,11 +5,11 @@ Agent instructions for this repo: the single source of truth for every agent (Cl
 A Rust port of [jpillora/chisel](https://github.com/jpillora/chisel), wire-compatible with the Go original.
 
 ## Layout
-- `/` (root): upstream Go chisel. The **reference implementation**. Do not change its behaviour; only add test seams if a bead says so.
+- `/` (root): the Rust project, a cargo workspace: `Cargo.toml`, `Cargo.lock`, `crates/` (core, tunnel, client, server, cli) and `vendor/russh` (the patched russh, see `vendor/russh/CHISEL_PATCHES.md`).
+- `upstream/chisel/`: upstream Go chisel, in-tree (module `github.com/jpillora/chisel`). The **reference implementation**. Do not change its behaviour; only add test seams if a bead says so. Keep our additions inside it to the ones listed in `UPSTREAM.md`, and update that list when you add one, so merges from jpillora/chisel stay clean. Go source references in comments and docs (`share/tunnel/tunnel.go:127`, `client/client.go:83`, `main.go:45`) are relative to `upstream/chisel/`.
 - `conformance/`: Go module, a black-box e2e suite that drives binaries via `CHISEL_SERVER_BIN` / `CHISEL_CLIENT_BIN`. It never imports chisel packages.
 - `conformance/expectations/<combo>.txt`: the ratchet, listing the tests expected to pass per combo (`go-go`, `rust-go`, `go-rust`, `rust-rust`, written client-server).
 - `fixtures/`: language-neutral golden data generated from Go (keys, remotes, users, UDP frames).
-- `rust/`: the cargo workspace.
 - `docs/`: protocol.md, behaviour.md, decisions/, orchestration.md.
 
 ## Non-negotiable: red, green, refactor
@@ -24,7 +24,7 @@ Rules:
 - Expectations files are kept sorted (`LC_ALL=C sort`, enforced by a test): insert a new test name in its sorted position, never append at EOF. A `merge=union` gitattribute is deliberately not used: it silently drops deletions.
 - Never remove a line from an expectations file unless the bead explicitly allows it. Regressions are bugs: file a bead.
 - Conformance tests must pass against the Go binary (`go-go`). If one fails against Go, the test is wrong.
-- Before every push: `cargo fmt --check && cargo clippy -- -D warnings && cargo test` in `rust/`, `go test ./...` in `conformance/` (and at the root if Go was touched), and the matrix ratchet once it exists.
+- Before every push: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test` at the repo root, `go test ./...` in `conformance/` (and in `upstream/chisel/` if Go was touched), and the matrix ratchet once it exists.
 - Also before every push: `python3 -m unittest discover -s scripts -p 'test_*.py'`, and `python3 scripts/commit-lint origin/main HEAD` (CI runs the same over each push: bad subjects fail, red/green-order findings are warnings).
 
 ## Branches and pull requests
@@ -37,7 +37,7 @@ Every bead lands through its own branch and pull request. **Nobody pushes straig
   1. Review the diff as a senior reviewer would: correctness, Go parity, the red → green → refactor history, test quality, any weakened or deleted assertions, naming and structure.
   2. Assess fit with the rest of the codebase. Decide whether integrating it calls for a wider refactoring. A small one is done on the branch, or as a follow-up commit before merge; a larger one becomes a bead.
   - **Refactors handed up:** read the PR's "Refactor handed up" section, review that code in depth and do the refactor on the branch before merging. If it is too large for this PR, raise a bead and send the cycle back for a smaller real refactor, so no merged cycle ends without one.
-  3. Check out the branch, rebase it on the latest `main`, and run the **full** checks: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` in `rust/`; `go test ./...` in `conformance/` (and at the root if Go was touched); `make ratchet` twice; the `scripts/` unittests; `scripts/commit-lint`.
+  3. Check out the branch, rebase it on the latest `main`, and run the **full** checks: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` at the repo root; `go test ./...` in `conformance/` (and in `upstream/chisel/` if Go was touched); `make ratchet` twice; the `scripts/` unittests; `scripts/commit-lint`.
   4. If it's not ready, comment on the PR with specific feedback and send the worker back (a note on its bead, and a message in its session). If it is, merge it with a **merge commit** ("Create a merge commit"; `gh api -X PUT repos/JLCodeSource/chisel-rs/pulls/<n>/merge -f merge_method=merge`), then delete the branch. Never use "Rebase and merge" or "Squash and merge": the merge commit keeps the branch's red/green/refactor commits, with their original SHAs, and records where each bead landed.
   5. Close the bead only once its PR has merged, then `bd sync`.
 - **Close merged branches on the remote.** A merged branch is deleted straight away (`git push origin --delete <branch>`, or the PR merge's delete-branch option). Never delete a branch whose commits aren't on `main`. The orchestrator checks for leftover merged branches on every tick.

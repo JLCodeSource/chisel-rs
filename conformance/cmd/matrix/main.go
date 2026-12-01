@@ -65,12 +65,12 @@ func run() error {
 // Rust combo fail rather than crash the matrix.
 func build(root, tmp string) (matrix.Bins, error) {
 	goBin := filepath.Join(tmp, "chisel-go")
-	if err := runIn(root, "go", "build", "-o", goBin, "."); err != nil {
+	if err := runIn(filepath.Join(root, "upstream", "chisel"), "go", "build", "-o", goBin, "."); err != nil {
 		return matrix.Bins{}, fmt.Errorf("building Go chisel: %w", err)
 	}
-	if _, err := os.Stat(filepath.Join(root, "rust", "Cargo.toml")); err != nil {
-		fmt.Fprintln(os.Stderr, "matrix: rust/ not present, Rust combos will fail")
-	} else if err := runIn(filepath.Join(root, "rust"), "cargo", "build", "--release"); err != nil {
+	if _, err := os.Stat(filepath.Join(root, "Cargo.toml")); err != nil {
+		fmt.Fprintln(os.Stderr, "matrix: Cargo.toml not present, Rust combos will fail")
+	} else if err := runIn(root, "cargo", "build", "--release"); err != nil {
 		fmt.Fprintln(os.Stderr, "matrix: cargo build failed, treating Rust binary as missing:", err)
 	}
 	rustBin, _ := matrix.RustBinary(root)

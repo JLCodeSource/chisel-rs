@@ -34,12 +34,11 @@ jobs:
         with:
           go-version: stable
           check-latest: true
+          cache-dependency-path: upstream/chisel/go.sum
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
-      - run: mkdir -p bins && go build -o bins/chisel-go .
-      - run: cd rust && cargo build --release && cp target/release/chisel ../bins/chisel-rust
+      - run: mkdir -p bins && (cd upstream/chisel && go build -o ../../bins/chisel-go .)
+      - run: cargo build --release && cp target/release/chisel bins/chisel-rust
       - uses: actions/upload-artifact@v4
         with:
           name: chisel-bins

@@ -31,9 +31,12 @@ jobs:
         with:
           go-version: ${{ matrix.go-version }}
           check-latest: true
+          cache-dependency-path: upstream/chisel/go.sum
       - name: Build
+        working-directory: upstream/chisel
         run: go build -v -o /dev/null .
       - name: Test
+        working-directory: upstream/chisel
         run: go test -v ./...
   # ================
   # RELEASE STAGE 1 (on push "v*" tag, after merging to master)
@@ -68,6 +71,7 @@ jobs:
         with:
           go-version: stable
           cache: true
+          cache-dependency-path: upstream/chisel/go.sum
       - name: Build release archives without publishing
         uses: goreleaser/goreleaser-action@v6
         with:
@@ -76,8 +80,10 @@ jobs:
           # verified clean — reproduce/verify with 3x snapshot A/B runs
           # before changing this pin
           version: v2.17.0
+          workdir: upstream/chisel
           args: release --clean --config .github/goreleaser.yml --skip=publish,nfpm
       - name: Verify and stage release archives
+        working-directory: upstream/chisel
         # Fail closed before credentials are used. The publishing run skips
         # its archive pipe and uploads these exact files from outside dist.
         run: |
@@ -123,8 +129,8 @@ jobs:
             --provenance=false \
             --sbom=false \
             --tag localhost:5000/chisel-ko-base:local \
-            --file .github/ko-base.Dockerfile \
-            --push .github
+            --file upstream/chisel/.github/ko-base.Dockerfile \
+            --push upstream/chisel/.github
       - name: Login to GHCR
         uses: docker/login-action@v4
         with:
@@ -137,6 +143,7 @@ jobs:
           username: jpillora
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - name: Select release notes
+        working-directory: upstream/chisel
         run: |
           notes=".github/releases/${GITHUB_REF_NAME#v}.md"
           if [[ -f "$notes" ]]; then
@@ -155,7 +162,8 @@ jobs:
           # GoReleaser OSS v2.17.0 cannot publish a previous dist directory.
           # Rebuild binaries for packages/ko images, but preserve the verified
           # archives by skipping this run's archive pipe.
+          workdir: upstream/chisel
           args: release --clean --config .github/goreleaser.yml --skip=archive ${{ env.CHISEL_RELEASE_NOTES_ARG }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_ARCHIVES_GLOB: release/archives/*
+          RELEASE_ARCHIVES_GLOB: release/archives/*  # relative to workdir (upstream/chisel)
