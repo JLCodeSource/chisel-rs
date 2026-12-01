@@ -363,3 +363,51 @@ fn single_dash_unknown_flag_reports_the_flag_as_typed() {
     assert_eq!(o.status.code(), Some(1));
     assert!(err(&o).contains("unknown flag: -nosuch"), "{}", err(&o));
 }
+
+// Go: server/server.go:99,107 (`server.Errorf` prefixes `server: `), main.go Run returns it
+// and log.Fatal prints it, exit 1.
+#[test]
+fn server_key_file_errors_are_fatal_with_server_prefix() {
+    let dir = std::env::temp_dir().join(format!("chisel-keyerr-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bad = dir.join("bad.pem");
+    std::fs::write(&bad, "not a pem\n").unwrap();
+    let missing = dir.join("missing.key");
+    let cases = [
+        (missing.to_str().unwrap(), "server: Failed to read key file"),
+        ("ck-garbage", "server: Invalid chisel key"),
+        (bad.to_str().unwrap(), "server: Failed to parse key"),
+    ];
+    for (keyfile, want) in cases {
+        let o = chisel(&["server", "--port", "0", "--keyfile", keyfile]);
+        assert_eq!(o.status.code(), Some(1), "{keyfile}: {o:?}");
+        assert!(err(&o).contains(want), "{keyfile}: {}", err(&o));
+    }
+}
+
+// Go: main.go:181-184 logs two un-prefixed lines when --key is set (not for $CHISEL_KEY).
+#[test]
+fn server_key_flag_logs_deprecation() {
+    let args = [
+        "server",
+        "--port",
+        "0",
+        "--key",
+        "abc",
+        "--keyfile",
+        "/nonexistent/key",
+    ];
+    let e = err(&chisel(&args));
+    assert!(
+        e.contains(
+            "Option `--key` is deprecated and will be removed in a future version of chisel."
+        ),
+        "{e}"
+    );
+    assert!(e.contains("Please use `chisel server --keygen /file/path`, followed by `chisel server --keyfile /file/path` to specify the SSH private key"), "{e}");
+    let o = chisel_env(
+        &["server", "--port", "0", "--keyfile", "/nonexistent/key"],
+        &[("CHISEL_KEY", "abc")],
+    );
+    assert!(!err(&o).contains("deprecated"), "{}", err(&o));
+}

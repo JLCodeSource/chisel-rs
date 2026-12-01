@@ -107,6 +107,19 @@ fn backend(args: &ServerArgs) -> Result<Option<http::Backend>, String> {
     url.map(|u| http::Backend::parse(&u)).transpose()
 }
 
+/// Go main.go:181-184: only the `--key` flag warns (not `$CHISEL_KEY`), without a prefix.
+fn warn_key_deprecated(args: &ServerArgs) {
+    if args.key.as_deref().is_none_or(str::is_empty) {
+        return;
+    }
+    chisel_core::log::print_stamped(
+        "Option `--key` is deprecated and will be removed in a future version of chisel.",
+    );
+    chisel_core::log::print_stamped(
+        "Please use `chisel server --keygen /file/path`, followed by `chisel server --keyfile /file/path` to specify the SSH private key",
+    );
+}
+
 /// Run the server: resolve the host key, listen, and serve until SIGINT/SIGTERM.
 pub fn run(args: ServerArgs) -> Result<(), String> {
     // Like Go, --keygen runs before env fallbacks, so $CHISEL_KEY never seeds it.
@@ -114,6 +127,7 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
         let seed = args.key.as_deref().unwrap_or_default();
         return chisel_core::keys::generate_key_file(path, seed, &mut std::io::stdout());
     }
+    warn_key_deprecated(&args);
     let keepalive = chisel_core::duration::parse_duration(&args.keepalive)
         .map_err(|e| format!("invalid value for flag --keepalive: {e}"))?;
     let users = std::sync::Arc::new(users::Users::load(
@@ -122,7 +136,9 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
     )?);
     let key = chisel_core::keys::server_key(args.keyfile.as_deref(), args.key.as_deref(), &|k| {
         std::env::var(k).ok()
-    })?;
+    })
+    // Go's `server.Errorf` (server/server.go:99,107,111) prefixes `server: `.
+    .map_err(|e| format!("server: {e}"))?;
     let backend = backend(&args)?;
     let tls = tls_acceptor(&args)?;
     let (host, port) = listen_addr(&args);
