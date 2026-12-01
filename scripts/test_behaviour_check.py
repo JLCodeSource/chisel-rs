@@ -105,6 +105,18 @@ class BehaviourCheck(unittest.TestCase):
         self.assertIn("| First area | 3 | 1 | 1 | 4 |", s)
         self.assertIn("* B-002: TestBeta (missing from rust-go)", s)
 
+    def test_slow_lane_tests_are_checked_against_slow_expectations(self):
+        doc = DOC.replace("| `TestGamma` | ✅ |", "| `TestGamma`, `TestSlowDelta` | ✅ |")
+        root = self.tree(doc=doc, go=GO + "func TestSlowDelta(t *testing.T) {}\n")
+        slow = root / "conformance" / "expectations" / "slow"
+        slow.mkdir()
+        for combo in COMBOS:
+            (slow / f"{combo}.txt").write_text("TestSlowDelta\n" if combo != "rust-go" else "")
+        run(root, "--write")
+        s = self.summary(root)
+        self.assertIn("* B-010: TestSlowDelta (missing from rust-go)", s)
+        self.assertNotIn("go-go", s.split("B-010")[1].split("\n")[0])
+
     def test_check_passes_after_write(self):
         root = self.tree()
         run(root, "--write")
