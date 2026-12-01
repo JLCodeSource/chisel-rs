@@ -2,32 +2,7 @@
 
 use std::time::Duration;
 
-use chisel_core::duration::parse_duration;
-
-/// Formats like Go's `time.Duration.String` for the values a backoff produces (`100ms`, `1s`, `5m0s`).
-pub fn format_duration(d: Duration) -> String {
-    if d < Duration::from_secs(1) {
-        return match d.as_nanos() {
-            0 => "0s".into(),
-            n if n < 1_000 => format!("{n}ns"),
-            n if n < 1_000_000 => format!("{}µs", trim(n as f64 / 1e3)),
-            n => format!("{}ms", trim(n as f64 / 1e6)),
-        };
-    }
-    let secs = d.as_secs();
-    let (h, m) = (secs / 3600, secs / 60 % 60);
-    let s = trim((secs % 60) as f64 + f64::from(d.subsec_nanos()) / 1e9);
-    match (h, m) {
-        (0, 0) => format!("{s}s"),
-        (0, _) => format!("{m}m{s}s"),
-        _ => format!("{h}h{m}m{s}s"),
-    }
-}
-
-fn trim(v: f64) -> String {
-    let s = format!("{v:.9}");
-    s.trim_end_matches('0').trim_end_matches('.').to_string()
-}
+use chisel_core::duration::{format_duration, parse_duration};
 
 /// The reconnect policy from `--max-retry-count`, `--min-retry-interval` and `--max-retry-interval`.
 #[derive(Debug, Clone, Copy)]
@@ -123,15 +98,6 @@ mod tests {
     use super::*;
 
     const MS: fn(u64) -> Duration = Duration::from_millis;
-
-    #[test]
-    fn formats_like_go() {
-        assert_eq!(format_duration(MS(100)), "100ms");
-        assert_eq!(format_duration(MS(1000)), "1s");
-        assert_eq!(format_duration(MS(1500)), "1.5s");
-        assert_eq!(format_duration(Duration::from_secs(300)), "5m0s");
-        assert_eq!(format_duration(Duration::from_secs(90)), "1m30s");
-    }
 
     #[test]
     fn backoff_doubles_up_to_max_and_resets() {

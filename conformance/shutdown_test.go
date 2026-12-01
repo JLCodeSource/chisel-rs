@@ -149,6 +149,22 @@ func assertTimestamped(t *testing.T, name, logs string) {
 	}
 }
 
+// server/server_handler.go:197: a session logs "Close (user=- addr=... duration=...)"
+// when its client goes away.
+//
+// conformance:tags parity
+func TestServerLogsSessionClose(t *testing.T) {
+	srv := harness.StartServer(t)
+	client := harness.StartClient(t, srv, echoRemote(t))
+	srv.WaitLog(t, "session#1: Open", 5*time.Second)
+	client.Signal(t, syscall.SIGTERM)
+	client.WaitExit(t, 10*time.Second)
+	srv.WaitLog(t, "session#1: Close (user=- addr=", 10*time.Second)
+	if !regexp.MustCompile(`session#1: Close \(user=- addr=\S+ duration=[0-9.]+(ns|µs|ms|s|m|h)`).MatchString(srv.Logs()) {
+		t.Fatalf("Close line lacks duration:\n%s", srv.Logs())
+	}
+}
+
 // Go's log.Printf format: "2006/01/02 15:04:05 <prefix>: <msg>" (share/cio
 // logger.go uses log.Ldate|log.Ltime).
 //

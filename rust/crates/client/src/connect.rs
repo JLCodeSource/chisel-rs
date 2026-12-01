@@ -20,9 +20,10 @@ use tokio::task::JoinSet;
 use crate::config::encode_config;
 use crate::log::{debug, info};
 use crate::proxy::Proxy;
-use crate::retry::{Backoff, Retry, exhausted, format_duration};
+use crate::retry::{Backoff, Retry, exhausted};
 use crate::reverse;
 use crate::server_url::ServerUrl;
+use chisel_core::duration::format_duration;
 
 /// Why the host key was refused, shared with the caller since russh only reports "unknown key".
 type Rejection = Arc<Mutex<Option<String>>>;

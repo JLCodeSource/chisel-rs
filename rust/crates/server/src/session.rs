@@ -1,11 +1,11 @@
 //! One client connection: WebSocket upgrade, SSH server, `config` handshake, `chisel` channels.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use chisel_core::BUILD_VERSION;
-use chisel_core::duration::env_duration;
+use chisel_core::duration::{env_duration, format_duration};
 use chisel_core::remote::{Remote, l4_proto};
 use chisel_core::users::User;
 
@@ -163,6 +163,7 @@ where
     debug!("session#{id}: Handshaking with {peer}...");
     let config_timeout = options.config_timeout;
     let first_request = Arc::new(AtomicBool::new(false));
+    let opened = Arc::new(Mutex::new(None));
     let running = server::run_stream(
         config,
         ws,
@@ -173,13 +174,14 @@ where
             user: None,
             phase: Phase::AwaitingConfig,
             first_request: first_request.clone(),
+            opened: opened.clone(),
             tasks: JoinSet::new(),
         },
     )
     .await
     .map_err(|e| e.to_string())?;
     tokio::pin!(running);
-    tokio::select! {
+    let ended = tokio::select! {
         ended = &mut running => ended.map_err(|e| e.to_string()),
         () = config_deadline(config_timeout, &first_request) => {
             debug!("session#{id}: Timeout waiting for configuration");
@@ -190,7 +192,11 @@ where
                 .await;
             Ok(())
         }
+    };
+    if let Some(opened) = opened.lock().unwrap().take() {
+        info!("session#{id}: {}", opened.close_line(ended.as_ref().err()));
     }
+    ended
 }
 
 /// Resolves after `timeout` unless the client's first request has arrived by then
@@ -210,6 +216,37 @@ fn open_line(user: Option<&User>, addr: &str, remotes: &[Remote]) -> String {
         "Open (user={user} addr={addr} remotes={})",
         remotes.join(",")
     )
+}
+
+/// What the `Close` line repeats from the `Open` line.
+struct Opened {
+    at: Instant,
+    user: Option<String>,
+    addr: String,
+}
+
+impl Opened {
+    fn new(user: Option<&User>, addr: &str) -> Self {
+        Opened {
+            at: Instant::now(),
+            user: user.map(|u| u.name.clone()),
+            addr: addr.to_string(),
+        }
+    }
+
+    /// Go's `Close (user=... addr=... duration=...)[ (error ...)]` line (`server_handler.go:197`);
+    /// an error ending in `EOF` is a normal disconnect and is not shown.
+    fn close_line(&self, error: Option<&String>) -> String {
+        let user = self.user.as_deref().unwrap_or("-");
+        let duration = format_duration(self.at.elapsed());
+        let error = error
+            .filter(|e| !e.ends_with("EOF"))
+            .map_or(String::new(), |e| format!(" (error {e})"));
+        format!(
+            "Close (user={user} addr={} duration={duration}){error}",
+            self.addr
+        )
+    }
 }
 
 /// The reject text Go sends when the target dial fails: `err.Error()` of `net.Dialer`
@@ -270,6 +307,8 @@ struct ChiselHandler {
     phase: Phase,
     /// Set once the first request has arrived, to stop the config deadline.
     first_request: Arc<AtomicBool>,
+    /// Set when the config is accepted; `session` logs the `Close` line from it.
+    opened: Arc<Mutex<Option<Opened>>>,
     /// Everything this session spawned (reverse listeners, tunnelled
     /// connections). Dropping the handler drops the set, which aborts them all.
     tasks: JoinSet<()>,
@@ -309,6 +348,7 @@ impl ChiselHandler {
             "session#{id}: {}",
             open_line(self.user.as_ref(), &self.peer, &cfg.remotes)
         );
+        *self.opened.lock().unwrap() = Some(Opened::new(self.user.as_ref(), &self.peer));
         for remote in cfg.remotes.into_iter().filter(|r| r.reverse) {
             self.spawn(bind_reverse(session.handle(), remote));
         }
@@ -464,6 +504,37 @@ mod tests {
         assert_eq!(
             open_line(None, "10.0.0.1:5555", &remotes),
             "Open (user=- addr=10.0.0.1:5555 remotes=127.0.0.1:2000:127.0.0.1:3000,R:0.0.0.0:4000:127.0.0.1:5000)"
+        );
+    }
+
+    #[test]
+    fn close_line_names_user_address_and_duration() {
+        let opened = Opened::new(None, "10.0.0.1:5555");
+        let line = opened.close_line(None);
+        assert!(
+            line.starts_with("Close (user=- addr=10.0.0.1:5555 duration="),
+            "{line}"
+        );
+        assert!(line.ends_with(')'), "{line}");
+    }
+
+    #[test]
+    fn close_line_shows_errors_except_eof() {
+        let opened = Opened::new(None, "a:1");
+        assert!(
+            opened
+                .close_line(Some(&"boom".into()))
+                .ends_with(" (error boom)")
+        );
+        assert!(
+            opened
+                .close_line(Some(&"unexpected EOF".into()))
+                .ends_with(')')
+        );
+        assert!(
+            !opened
+                .close_line(Some(&"unexpected EOF".into()))
+                .contains("error")
         );
     }
 
