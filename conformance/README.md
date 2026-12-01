@@ -17,6 +17,15 @@ The behaviours these tests cover, and the gaps, are catalogued in
 
 If unset, the Go chisel is built from the repo root once per test run.
 
+## Expectations files
+
+`expectations/<combo>.txt`: an optional leading `#` header, then one test name
+per line in byte order (`LC_ALL=C sort`), no duplicates, trailing newline.
+**Insert new names in sorted position, never append at EOF**: concurrent PRs then
+touch different lines and merge cleanly. `TestExpectationsFilesAreSortedAndUnique`
+enforces this. Lines are only ever added. (No `merge=union` gitattribute: it
+silently drops deletions, so a removed line could reappear after a rebase.)
+
 ## Harness (`harness/`)
 
 `FreePort`, `Spawn` (log capture, dumped on failure, process-group teardown via

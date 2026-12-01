@@ -21,6 +21,7 @@ Every change to behaviour goes through all three steps, as **separate commits**:
 Rules:
 - No production code without a failing test that demands it. No "I'll add tests after".
 - Never weaken, skip or delete a test to get to green. If a test is wrong, fix it in its own `test:` commit, with the reason.
+- Expectations files are kept sorted (`LC_ALL=C sort`, enforced by a test): insert a new test name in its sorted position, never append at EOF. A `merge=union` gitattribute is deliberately not used: it silently drops deletions.
 - Never remove a line from an expectations file unless the bead explicitly allows it. Regressions are bugs: file a bead.
 - Conformance tests must pass against the Go binary (`go-go`). If one fails against Go, the test is wrong.
 - Before every push: `cargo fmt --check && cargo clippy -- -D warnings && cargo test` in `rust/`, `go test ./...` in `conformance/` (and at the root if Go was touched), and the matrix ratchet once it exists.
