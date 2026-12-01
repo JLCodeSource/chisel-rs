@@ -125,3 +125,36 @@ func TestDialFailureClosesLocalConn(t *testing.T) {
 		t.Fatalf("expected prompt EOF, got n=%d err=%v", n, err)
 	}
 }
+
+// A SOCKS CONNECT stream half-closes like a plain tunnel (go-socks5 proxies
+// each direction and CloseWrites the other side): the target replies only
+// after EOF and the reply must still arrive.
+//
+// conformance:tags viable
+func TestHalfCloseThroughSocks(t *testing.T) {
+	target := startReadAllReplier(t)
+	srv := harness.StartServer(t, "--socks5")
+	local := harness.FreePort(t)
+	harness.StartClient(t, srv, fmt.Sprintf("127.0.0.1:%d:socks", local))
+	addr := fmt.Sprintf("127.0.0.1:%d", local)
+	harness.WaitPort(t, addr, 5*time.Second)
+	conn, err := harness.SocksConnect(addr, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := conn.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("read reply: %v", err)
+	}
+	if got := string(b); got != "hello!" {
+		t.Fatalf("got %q, want %q", got, "hello!")
+	}
+}

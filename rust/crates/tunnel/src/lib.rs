@@ -13,7 +13,7 @@ pub mod udp;
 mod ws;
 
 pub use socks::{DESTINATION as SOCKS_DESTINATION, serve as serve_socks};
-pub use socks_relay::{OpenFailure, serve as serve_socks_proxy};
+pub use socks_relay::{Log, OpenFailure, OpenKind, open_error_text, serve_udpsocks};
 pub use socks_udp::{
     UDP_DESTINATION as SOCKS_UDP_DESTINATION, limits_from_env as socks_udp_limits,
     serve_exit as serve_socks_udp,

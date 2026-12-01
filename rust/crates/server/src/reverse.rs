@@ -4,6 +4,7 @@ use chisel_core::remote::Remote;
 use chisel_tunnel::udp::Limits;
 use russh::Disconnect;
 use russh::server;
+use std::sync::Arc;
 
 use crate::log::{debug, info};
 use chisel_tunnel::stats::size_str;
@@ -45,11 +46,12 @@ pub async fn bind_reverse(handle: server::Handle, remote: Remote, log: String) {
             return;
         }
     };
+    let name = format!("{log}: proxy#{remote}");
     if remote.udpsocks {
-        serve_udpsocks(handle, listener, &remote).await;
+        info!("{name}: Listening");
+        serve_udpsocks(handle, listener, name).await;
         return;
     }
-    let name = format!("{log}: proxy#{remote}");
     info!("{name}: Listening");
     let dest = remote.remote();
     let mut count = 0;
@@ -86,19 +88,9 @@ pub async fn bind_reverse(handle: server::Handle, remote: Remote, log: String) {
 /// A reverse `udpsocks` remote: SOCKS5 on the TCP listener and `UDP ASSOCIATE` relayed on a UDP
 /// socket bound to the same port; the client is the exit (Go `newSocksProxy`). A UDP bind failure
 /// keeps TCP SOCKS available.
-async fn serve_udpsocks(handle: server::Handle, listener: TcpListener, remote: &Remote) {
-    let udp = match listener.local_addr() {
-        Ok(addr) => match tokio::net::UdpSocket::bind(addr).await {
-            Ok(s) => Some(s),
-            Err(e) => {
-                info!("session: SOCKS UDP unavailable on {addr}: {e} (TCP remains available)");
-                None
-            }
-        },
-        Err(_) => None,
-    };
-    let limits = chisel_tunnel::socks_udp_limits(&|k| std::env::var(k).ok());
-    let result = chisel_tunnel::serve_socks_proxy(listener, udp, limits, move |dest| {
+async fn serve_udpsocks(handle: server::Handle, listener: TcpListener, name: String) {
+    let log: chisel_tunnel::Log = Arc::new(move |line| info!("{name}: {line}"));
+    chisel_tunnel::serve_udpsocks(listener, log, move |dest| {
         let handle = handle.clone();
         async move {
             let chan = handle
@@ -109,9 +101,6 @@ async fn serve_udpsocks(handle: server::Handle, listener: TcpListener, remote: &
         }
     })
     .await;
-    if let Err(e) = result {
-        info!("session: SOCKS UDP read error on {}: {e}", remote.local());
-    }
 }
 
 /// The UDP flavour: datagrams for the local socket go through one `chisel` channel to the client

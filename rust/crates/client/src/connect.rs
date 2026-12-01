@@ -591,28 +591,13 @@ async fn serve_udp(slot: Slot, wait: Duration, socket: UdpSocket, dest: String) 
 /// bound to the same port (Go `newSocksProxy`, `socks_proxy.go:37-54`). A UDP bind failure keeps
 /// TCP SOCKS available.
 async fn serve_udpsocks(slot: Slot, wait: Duration, listener: TcpListener, name: String) {
-    let udp = match listener.local_addr() {
-        Ok(addr) => match UdpSocket::bind(addr).await {
-            Ok(s) => {
-                info!("tun: proxy#{name}: Listening for SOCKS UDP on {addr}");
-                Some(s)
-            }
-            Err(e) => {
-                info!(
-                    "tun: proxy#{name}: SOCKS UDP unavailable on {addr}: {e} (TCP remains available)"
-                );
-                None
-            }
-        },
-        Err(_) => None,
-    };
-    let limits = chisel_tunnel::socks_udp_limits(&|k| std::env::var(k).ok());
-    let result = chisel_tunnel::serve_socks_proxy(listener, udp, limits, move |dest| {
+    let log: chisel_tunnel::Log = Arc::new(move |line| info!("tun: proxy#{name}: {line}"));
+    chisel_tunnel::serve_udpsocks(listener, log, move |dest| {
         let mut slot = slot.clone();
         async move {
             let session = session_for(&mut slot, wait)
                 .await
-                .ok_or(chisel_tunnel::OpenFailure::Other)?;
+                .ok_or_else(chisel_tunnel::OpenFailure::no_tunnel)?;
             let chan = session
                 .channel_open_custom("chisel", dest.as_bytes())
                 .await
@@ -621,9 +606,6 @@ async fn serve_udpsocks(slot: Slot, wait: Duration, listener: TcpListener, name:
         }
     })
     .await;
-    if let Err(e) = result {
-        info!("tun: proxy#{name}: SOCKS UDP read error: {e}");
-    }
 }
 
 /// Accepts local connections and tunnels each through a `chisel` channel, dropping a
@@ -692,36 +674,9 @@ async fn open_logged(session: &Handle<Handler>, dest: &str) -> Option<Channel<Ms
     match session.channel_open_custom("chisel", dest.as_bytes()).await {
         Ok(chan) => Some(chan),
         Err(e) => {
-            info!("Stream error: {}", open_error(&e));
+            info!("Stream error: {}", chisel_tunnel::open_error_text(&e));
             None
         }
-    }
-}
-
-/// Go's `*ssh.OpenChannelError` text: `ssh: rejected: <reason> (<description>)`.
-fn open_error(e: &russh::Error) -> String {
-    let russh::Error::ChannelOpenFailure(failure) = e else {
-        return e.to_string();
-    };
-    let reason = match failure.code() {
-        1 => "administratively prohibited",
-        2 => "connect failed",
-        3 => "unknown channel type",
-        4 => "resource shortage",
-        code => {
-            return format!(
-                "ssh: rejected: unknown reason {code} ({})",
-                failure_text(failure)
-            );
-        }
-    };
-    format!("ssh: rejected: {reason} ({})", failure_text(failure))
-}
-
-fn failure_text(failure: &ChannelOpenFailure) -> &str {
-    match failure {
-        ChannelOpenFailure::Other { reason, .. } => reason,
-        _ => "",
     }
 }
 
