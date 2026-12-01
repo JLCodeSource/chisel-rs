@@ -44,10 +44,13 @@ jobs:
   # X / X.Y) are not touched here — publishing the draft release triggers
   # promote.yml (stage 2) which retags them.
   # ================
+  # DISABLED in chisel-rs: this job publishes Docker images as the upstream
+  # maintainer (username jpillora). This repository must never do that. An own
+  # release pipeline is tracked in bead crs-cl3.3.
   release:
     name: Release
     needs: test
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
