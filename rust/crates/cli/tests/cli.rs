@@ -332,3 +332,34 @@ fn help_screens_match_go_byte_for_byte() {
         assert_eq!(out(&o), golden(name), "{args:?}");
     }
 }
+
+// Go's flag package (B-011) accepts `-name` as well as `--name`.
+#[test]
+fn single_dash_long_flags_match_double_dash() {
+    for (single, double) in [
+        (
+            &["client", "-hostname=x"][..],
+            &["client", "--hostname=x"][..],
+        ),
+        (
+            &["client", "-hostname", "x"],
+            &["client", "--hostname", "x"],
+        ),
+        (
+            &["client", "-proxy=bad", "-auth=a"],
+            &["client", "--proxy=bad", "--auth=a"],
+        ),
+    ] {
+        let (s, d) = (chisel_bounded(single), chisel_bounded(double));
+        assert_eq!(s.status.code(), d.status.code(), "{single:?}");
+        assert_eq!(err(&s), err(&d), "{single:?}");
+        assert!(!err(&s).contains("unknown flag"), "{single:?}: {}", err(&s));
+    }
+}
+
+#[test]
+fn single_dash_unknown_flag_reports_the_flag_as_typed() {
+    let o = chisel(&["server", "-nosuch"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(err(&o).contains("unknown flag: -nosuch"), "{}", err(&o));
+}
