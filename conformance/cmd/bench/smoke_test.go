@@ -39,6 +39,9 @@ func TestSmokeQuick(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(rep.Errors) > 0 {
+		t.Fatalf("trials failed: %+v", rep.Errors)
+	}
 	wantCombos := 1
 	if len(bins) == 2 {
 		wantCombos = 4

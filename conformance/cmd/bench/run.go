@@ -86,6 +86,15 @@ func Run(cfg Config, bins map[string]string, log io.Writer) (Report, error) {
 	return rep, nil
 }
 
+func newTrialError(tr Trial, err error) TrialError {
+	te := TrialError{Combo: tr.Combo.Name(), Iteration: tr.Iteration + 1, Error: err.Error()}
+	var se *StageError
+	if errors.As(err, &se) {
+		te.Metric, te.Error = se.Metric, se.Err.Error()
+	}
+	return te
+}
+
 // runSchedule runs every trial, recording failures and carrying on.
 func runSchedule(cfg Config, combos []Combo, fn TrialFunc, log io.Writer) Report {
 	var samples []Sample
@@ -105,13 +114,8 @@ func runSchedule(cfg Config, combos []Combo, fn TrialFunc, log io.Writer) Report
 			samples = append(samples, Sample{tr.Combo.Name(), k, v})
 		}
 		if err != nil {
-			te := TrialError{Combo: tr.Combo.Name(), Iteration: tr.Iteration + 1, Error: err.Error()}
-			var se *StageError
-			if errors.As(err, &se) {
-				te.Metric, te.Error = se.Metric, se.Err.Error()
-			}
 			fmt.Fprintf(log, "  FAILED: %s\n", err)
-			errs = append(errs, te)
+			errs = append(errs, newTrialError(tr, err))
 		}
 		if (i+1)%len(combos) == 0 {
 			done++
