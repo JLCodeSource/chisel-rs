@@ -22,13 +22,9 @@ func main() {
 }
 
 func run() error {
-	combos, err := matrix.SelectCombos(os.Getenv("COMBO"))
+	names, err := matrix.SelectNames(os.Getenv("COMBO"))
 	if err != nil {
 		return err
-	}
-	var names []string
-	for _, c := range combos {
-		names = append(names, c.Name())
 	}
 	w := io.Writer(os.Stdout)
 	if p := os.Getenv("GITHUB_STEP_SUMMARY"); p != "" {

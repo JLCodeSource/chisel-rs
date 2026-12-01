@@ -45,6 +45,19 @@ func SelectCombos(spec string) ([]Combo, error) {
 	return out, nil
 }
 
+// SelectNames is SelectCombos returning combo names, for tools that only need those.
+func SelectNames(spec string) ([]string, error) {
+	combos, err := SelectCombos(spec)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, c := range combos {
+		names = append(names, c.Name())
+	}
+	return names, nil
+}
+
 // TestArgs returns the `go test` arguments for one combo; run, if set, is a -run pattern.
 func TestArgs(run string) []string {
 	args := []string{"test", "-json", "-count=1"}

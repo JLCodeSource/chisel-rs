@@ -300,3 +300,10 @@ func TestPrebuiltBinsNeedsGoBin(t *testing.T) {
 		t.Fatal("rust-only env must not count as prebuilt")
 	}
 }
+
+func TestSelectNames(t *testing.T) {
+	got, err := matrix.SelectNames("rust-go,go-go")
+	if err != nil || !slices.Equal(got, []string{"go-go", "rust-go"}) {
+		t.Fatalf("got %v, %v", got, err)
+	}
+}
