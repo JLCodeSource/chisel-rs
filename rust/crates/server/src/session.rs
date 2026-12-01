@@ -449,6 +449,15 @@ impl Handler for ChiselHandler {
     ) -> Result<GlobalRequestReply, Self::Error> {
         if self.phase == Phase::AwaitingConfig {
             self.first_request.store(true, Ordering::Release);
+            if let Some(user) = &self.user
+                && self.options.users.get(&user.name).is_none()
+            {
+                // An authfile reload removed the user since it authenticated
+                // (`server_handler.go:72-80`).
+                info!("session#{}: User {} no longer exists", self.id, user.name);
+                session.disconnect(russh::Disconnect::ByApplication, "", "en")?;
+                return Ok(GlobalRequestReply::Failure(Vec::new()));
+            }
             let reply = if name == "config" {
                 self.handle_config(data, session)
             } else {
