@@ -88,6 +88,7 @@ TestKeepAliveReconnectsAfterDeadLink
 TestKeygenIgnoresChiselKeyEnvironment
 TestKeygenStdoutSeededIsDeterministic
 TestKeygenWritesKeyFileMode0600
+TestLargeTransfersKeepAlive
 TestLogLinesCarryGoTimestamp
 TestMTLS
 TestMTLSCADirectory
