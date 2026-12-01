@@ -315,13 +315,13 @@ async fn bind_remotes(
 ) -> Result<(), String> {
     for remote in remotes.iter().filter(|r| !r.reverse) {
         if remote.stdio {
-            info!("tun: proxy#{remote}: Listening");
+            log_listening(remote);
             listeners.spawn(serve_stdio(slot.clone(), wait, remote.remote()));
         } else if remote.local_proto == "udp" {
             let socket = UdpSocket::bind(remote.local())
                 .await
                 .map_err(|e| format!("listen: {e}"))?;
-            info!("tun: proxy#{remote}: Listening");
+            log_listening(remote);
             listeners.spawn(serve_udp(slot.clone(), wait, socket, remote.remote()));
         } else {
             let listener = TcpListener::bind(remote.local()).await.map_err(|e| {
@@ -331,7 +331,7 @@ async fn bind_remotes(
                     listen_error(&remote.local(), &e)
                 )
             })?;
-            info!("tun: proxy#{remote}: Listening");
+            log_listening(remote);
             if remote.udpsocks {
                 listeners.spawn(serve_udpsocks(
                     slot.clone(),
@@ -351,6 +351,11 @@ async fn bind_remotes(
         }
     }
     Ok(())
+}
+
+/// Go's `Proxy.listen` info line, logged once a proxy's listener is up.
+fn log_listening(remote: &Remote) {
+    info!("tun: proxy#{remote}: Listening");
 }
 
 /// Go's `keepAliveLoop`: ping the server, and close the connection on the first failed ping.
