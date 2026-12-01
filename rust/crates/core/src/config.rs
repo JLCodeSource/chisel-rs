@@ -1,6 +1,6 @@
 //! The `config` request payload (port of `share/settings/config.go`).
 
-use crate::remote::{null_as_default, Remote};
+use crate::remote::{Remote, null_as_default};
 
 /// What a client sends right after the SSH handshake.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]

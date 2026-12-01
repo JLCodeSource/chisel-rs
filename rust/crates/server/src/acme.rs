@@ -30,7 +30,7 @@ use crate::log::info;
 /// LetsEncrypt's production directory, `autocert.DefaultACMEDirectory`.
 pub const LETSENCRYPT_DIRECTORY: &str = "https://acme-v02.api.letsencrypt.org/directory";
 
-/// autocert renews a certificate this long before it expires (`renewBefore`).
+/// autocert renews a certificate at most this long before it expires (`renewal.go: next`).
 const RENEW_BEFORE_SECS: i64 = 30 * 24 * 3600;
 /// The ALPN protocol of a `tls-alpn-01` validation handshake (RFC 8737).
 const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
@@ -95,7 +95,7 @@ pub fn os_user_home() -> Option<String> {
 /// (`x509.MarshalECPrivateKey`), laid out byte for byte like Go's.
 fn account_key_to_pem(key: &KeyPair) -> Result<String, String> {
     let scalar = p256_scalar(&key.serialize_der()).ok_or("acme: unsupported account key")?;
-    let sec1 = sec1_p256(&scalar, &key.public_key_raw());
+    let sec1 = sec1_p256(&scalar, key.public_key_raw());
     let body = pem_base64(&sec1);
     Ok(format!(
         "-----BEGIN EC PRIVATE KEY-----\n{body}-----END EC PRIVATE KEY-----\n"
@@ -219,6 +219,13 @@ struct Issued {
     config: Arc<ServerConfig>,
     not_before: i64,
     not_after: i64,
+}
+
+impl Issued {
+    /// Whether the renewal point (without jitter) has passed.
+    fn due_for_renewal(&self) -> bool {
+        renewal_wait(self.not_before, self.not_after, now(), 0.0).is_zero()
+    }
 }
 
 /// How long autocert waits before renewing a certificate valid over `[not_before, not_after]`
@@ -354,9 +361,7 @@ impl Manager {
     /// cache, else order a new one.
     async fn renew(&self, host: &str) -> Result<Arc<Issued>, String> {
         let _guard = self.ordering.lock().await;
-        let fresh =
-            |c: &Arc<Issued>| renewal_wait(c.not_before, c.not_after, now(), 0.0) > Duration::ZERO;
-        if let Some(c) = self.load_cached(host).filter(fresh) {
+        if let Some(c) = self.load_cached(host).filter(|c| !c.due_for_renewal()) {
             lock(&self.certs).insert(host.to_string(), c.clone());
             return Ok(c);
         }
@@ -394,8 +399,8 @@ impl Manager {
     }
 
     /// The serving config of `host`: memory, then the cache, then a new order. A certificate
-    /// within 30 days of expiry is renewed on the next handshake; if that fails the old one
-    /// still serves until it expires.
+    /// due for renewal that the background timer has not renewed yet is renewed on the next
+    /// handshake; if that fails the old one still serves until it expires.
     async fn config_for(&self, host: &str) -> Result<Arc<ServerConfig>, String> {
         if let Some(c) = self.fresh(host) {
             return Ok(c);
@@ -409,10 +414,7 @@ impl Manager {
             lock(&self.certs).insert(host.to_string(), c.clone());
             self.start_renewal(host, c);
         }
-        if let Some(c) = cached
-            .as_ref()
-            .filter(|c| c.not_after - now() > RENEW_BEFORE_SECS)
-        {
+        if let Some(c) = cached.as_ref().filter(|c| !c.due_for_renewal()) {
             return Ok(c.config.clone());
         }
         match self.order(host).await {
@@ -427,7 +429,7 @@ impl Manager {
     fn fresh(&self, host: &str) -> Option<Arc<ServerConfig>> {
         let certs = lock(&self.certs);
         let c = certs.get(host)?;
-        (c.not_after - now() > RENEW_BEFORE_SECS).then(|| c.config.clone())
+        (!c.due_for_renewal()).then(|| c.config.clone())
     }
 
     fn load_cached(&self, host: &str) -> Option<Arc<Issued>> {
