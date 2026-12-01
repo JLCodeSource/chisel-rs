@@ -33,6 +33,39 @@ pub fn usage_error(args: &[String], version: &str, message: Option<&str>) -> Str
     text
 }
 
+/// Go's `Error:` text for a clap parse error; `None` where Go prints help alone
+/// (missing positionals).
+pub fn usage_message(e: &clap::Error) -> Option<String> {
+    use clap::error::{ContextKind, ErrorKind};
+    let ctx = |k| e.get(k).map(ToString::to_string);
+    match e.kind() {
+        ErrorKind::MissingRequiredArgument
+        | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => None,
+        ErrorKind::UnknownArgument => {
+            let arg = ctx(ContextKind::InvalidArg)?;
+            Some(if arg.starts_with('-') {
+                format!("unknown flag: {arg}")
+            } else {
+                format!("unexpected arguments: {arg}")
+            })
+        }
+        ErrorKind::InvalidSubcommand => Some(format!(
+            "unexpected arguments: {}",
+            ctx(ContextKind::InvalidSubcommand)?
+        )),
+        ErrorKind::InvalidValue if ctx(ContextKind::InvalidValue).as_deref() == Some("") => {
+            let arg = ctx(ContextKind::InvalidArg)?;
+            let flag = arg.split_whitespace().next().unwrap_or(&arg);
+            Some(format!("flag needs an argument: {flag}"))
+        }
+        _ => {
+            let msg = e.to_string();
+            let first = msg.lines().next().unwrap_or_default();
+            Some(first.trim_start_matches("error: ").to_string())
+        }
+    }
+}
+
 /// Returns the help screen Go would print on stdout (exit 0) for `args`
 /// (without argv[0]), or `None` if the arguments are not a help request and
 /// should be parsed normally. No arguments at all prints root help, like Go.
