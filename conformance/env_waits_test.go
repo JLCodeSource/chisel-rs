@@ -1,0 +1,131 @@
+package conformance_test
+
+import (
+	"fmt"
+	"net"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jpillora/chisel/conformance/harness"
+)
+
+// Behaviour of CHISEL_SSH_WAIT, CHISEL_PING_TIMEOUT (client side) and
+// CHISEL_DIAL_TIMEOUT (B-137, B-138, B-160, B-161, B-162). The server-side
+// ping timeout lives in keepalive_test.go.
+
+// readUntilClosed reads from c until it fails and returns how long that took,
+// failing the test if the peer keeps the connection open for limit.
+func readUntilClosed(t *testing.T, c net.Conn, limit time.Duration) time.Duration {
+	t.Helper()
+	start := time.Now()
+	c.SetReadDeadline(start.Add(limit))
+	buf := make([]byte, 64)
+	for {
+		if _, err := c.Read(buf); err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				t.Fatalf("connection still open after %s", limit)
+			}
+			return time.Since(start)
+		}
+	}
+}
+
+// With no SSH connection yet, a local connection waits CHISEL_SSH_WAIT and is
+// then dropped (share/tunnel/tunnel.go:127; default 35s).
+//
+// conformance:tags viable
+func TestSSHWaitDropsLocalConnectionWhenNotConnected(t *testing.T) {
+	silent := harness.StartSilentListener(t) // the tunnel never comes up
+	local := harness.FreePort(t)
+	harness.Spawn(t, harness.Cmd{
+		Bin:  harness.ClientBin(t),
+		Args: []string{"client", fmt.Sprintf("127.0.0.1:%d", silent), fmt.Sprintf("127.0.0.1:%d:127.0.0.1:1", local)},
+		Env:  []string{"CHISEL_SSH_WAIT=1s"},
+	})
+	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", local), 5*time.Second)
+	c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", local))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	d := readUntilClosed(t, c, 10*time.Second)
+	if d < 700*time.Millisecond {
+		t.Fatalf("connection dropped after %s, before CHISEL_SSH_WAIT=1s", d)
+	}
+}
+
+// CHISEL_PING_TIMEOUT bounds the client's keepalive ping independently of
+// --keepalive (share/tunnel/tunnel.go:191). With a 5s keepalive and a 300ms
+// timeout a frozen link is noticed after ~5.3s; without the override ~10s.
+//
+// conformance:tags viable
+func TestClientPingTimeoutDetectsDeadLinkSooner(t *testing.T) {
+	srv := harness.StartServer(t)
+	app := harness.StartAppendServer(t)
+	proxy := harness.StartFreezableProxy(t, srv.Addr())
+	via := srv.Via("--keepalive", "5s", "--max-retry-interval", "1s")
+	via.Port = proxy.Port
+	local := harness.FreePort(t)
+	client := harness.StartClientEnv(t, via, []string{"CHISEL_PING_TIMEOUT=300ms"}, fmt.Sprintf("127.0.0.1:%d:%s", local, app.Addr))
+	url := fmt.Sprintf("http://127.0.0.1:%d", local)
+	waitPostEquals(t, url, "hello", "hello!", 5*time.Second)
+
+	proxy.FreezeExisting()
+	start := time.Now()
+	waitPostEquals(t, url, "world", "world!", 9*time.Second)
+	if d := time.Since(start); d > 9*time.Second {
+		t.Fatalf("recovery took %s", d)
+	}
+	if n := strings.Count(client.Logs(), "Connected"); n < 2 {
+		t.Fatalf("tunnel recovered without a reconnect (Connected x%d):\n%s", n, client.Logs())
+	}
+}
+
+// A udpsocks client that never completes its handshake is cut off after
+// CHISEL_DIAL_TIMEOUT (share/tunnel/socks_proxy.go:179; default 30s).
+//
+// conformance:tags viable
+func TestDialTimeoutCutsOffStalledSocksHandshake(t *testing.T) {
+	srv := harness.StartServer(t, "--socks5")
+	local := harness.FreePort(t)
+	harness.StartClientEnv(t, srv, []string{"CHISEL_DIAL_TIMEOUT=1s"}, fmt.Sprintf("127.0.0.1:%d:udpsocks", local))
+	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", local), 5*time.Second)
+	c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", local))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	d := readUntilClosed(t, c, 10*time.Second)
+	if d < 700*time.Millisecond {
+		t.Fatalf("handshake cut off after %s, before CHISEL_DIAL_TIMEOUT=1s", d)
+	}
+}
+
+// The server gives up dialling an unresponsive target after
+// CHISEL_DIAL_TIMEOUT and rejects the channel with Go's net error text
+// (share/tunnel/tunnel_out_ssh.go:70; default 30s).
+//
+// conformance:tags viable
+func TestDialTimeoutRejectsUnreachableTarget(t *testing.T) {
+	const blackhole = "10.255.255.1:81" // RFC 1918, expected to swallow SYNs
+	if c, err := net.DialTimeout("tcp", blackhole, 500*time.Millisecond); err == nil {
+		c.Close()
+		t.Skip("blackhole address answered")
+	} else if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+		t.Skipf("environment fails fast instead of timing out: %v", err)
+	}
+	srv := harness.StartServerEnv(t, []string{"CHISEL_DIAL_TIMEOUT=1s"})
+	local := harness.FreePort(t)
+	client := harness.StartClient(t, srv, fmt.Sprintf("127.0.0.1:%d:%s", local, blackhole))
+	c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", local))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	d := readUntilClosed(t, c, 10*time.Second)
+	if d < 700*time.Millisecond {
+		t.Fatalf("connection closed after %s, before CHISEL_DIAL_TIMEOUT=1s", d)
+	}
+	client.WaitLog(t, "i/o timeout", 5*time.Second)
+}
