@@ -326,7 +326,13 @@ async fn bind_remotes(
         } else {
             let listener = TcpListener::bind(remote.local())
                 .await
-                .map_err(|e| listen_error(&remote.local(), &e))?;
+                .map_err(|e| {
+                    // Go's `Proxy.Errorf("tcp: %s", err)`, prefixed with the client's logger.
+                    format!(
+                        "client: tun: proxy#{remote}: tcp: {}",
+                        listen_error(&remote.local(), &e)
+                    )
+                })?;
             info!("tun: proxy#{remote}: Listening");
             if remote.udpsocks {
                 listeners.spawn(serve_udpsocks(
