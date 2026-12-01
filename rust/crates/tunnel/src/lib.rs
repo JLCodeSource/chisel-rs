@@ -5,6 +5,7 @@
 //! [`ws_upgrade`] is the client side of the upgrade.
 
 mod socks;
+pub mod udp;
 mod ws;
 
 pub use socks::{DESTINATION as SOCKS_DESTINATION, serve as serve_socks};

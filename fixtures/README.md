@@ -179,5 +179,5 @@ definition for `udpPacket` (type id 64) before the value; later frames are bare
 values. Zero fields are omitted (empty `Src`/`Payload`, so a zero packet is an
 empty struct). Sources are `host:port`, IPv6 bracketed. Payload lengths
 127/128 and 255/256 cross gob's uint encoding boundaries; 9012 is the default
-max. Rust reads it in `rust/crates/tunnel/tests/udp_fixtures.rs`, which has a
-decoder for exactly these frames for crs-ka4.1 to reuse.
+max. Rust checks the frames in `rust/crates/tunnel/tests/udp_fixtures.rs` and the
+`chisel_tunnel::udp` codec (encode and decode) in `rust/crates/tunnel/tests/udp_gob.rs`.

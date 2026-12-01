@@ -23,6 +23,7 @@ use crate::http::{Backend, Head, Route, reject, serve_plain};
 use crate::log::{debug, info};
 use crate::reverse::{bind_reverse, can_listen, pipe};
 use crate::users::Users;
+use chisel_tunnel::udp::Limits;
 
 /// Accept connections on `listener` until `shutdown` resolves. Returning drops the
 /// listener and aborts every session still running, which closes their sockets.
@@ -450,7 +451,7 @@ impl Handler for ChiselHandler {
         }
         // The channel's extra data is the raw destination "host:port".
         let dest = String::from_utf8_lossy(data).into_owned();
-        let (addr, _) = l4_proto(&dest);
+        let (addr, proto) = l4_proto(&dest);
         let socks = addr == chisel_tunnel::SOCKS_DESTINATION;
         if socks && !self.options.socks5 {
             debug!("Denied socks request, please enable socks");
@@ -472,6 +473,15 @@ impl Handler for ChiselHandler {
             reply.accept().await;
             self.spawn(async move {
                 let _ = chisel_tunnel::serve_socks(channel.into_stream()).await;
+            });
+            return Ok(());
+        }
+        if proto == "udp" {
+            // No dial: the target is a datagram endpoint, reached per flow.
+            reply.accept().await;
+            let limits = Limits::from_env(&|k| std::env::var(k).ok());
+            self.spawn(async move {
+                let _ = chisel_tunnel::udp::handle(channel.into_stream(), &addr, limits).await;
             });
             return Ok(());
         }

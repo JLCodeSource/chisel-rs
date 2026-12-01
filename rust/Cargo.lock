@@ -361,6 +361,7 @@ dependencies = [
 name = "chisel-tunnel"
 version = "0.0.0"
 dependencies = [
+ "chisel-core",
  "futures-util",
  "russh",
  "serde_json",
