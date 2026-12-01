@@ -1,9 +1,10 @@
 //! chisel client mode. Flag names match `chisel client --help` of the Go original.
 
+use chisel_core::duration::parse_duration;
 use chisel_core::remote::{Remote, decode_remote};
 use chisel_core::users::parse_auth;
 use clap::Args;
-use retry::{Retry, parse_duration};
+use retry::Retry;
 use server_url::parse_server_url;
 
 pub mod config;

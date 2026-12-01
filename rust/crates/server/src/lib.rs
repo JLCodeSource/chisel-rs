@@ -64,6 +64,7 @@ pub struct ServerArgs {
     pub verbose: bool,
 }
 
+mod env;
 mod handshake;
 mod http;
 mod log;
@@ -147,6 +148,7 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
                 users: std::sync::Arc::new(users),
                 tls,
                 backend,
+                ..session::Options::from_env(&|k| std::env::var(k).ok())
             },
             chisel_core::signal::interrupt(),
         )

@@ -14,7 +14,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::client::generate_key;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
-use tokio_tungstenite::tungstenite::protocol::Role;
+use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 /// The WebSocket subprotocol and SSH banner infix (`share/version.go:12`).
 pub const PROTOCOL_VERSION: &str = "chisel-v3";
@@ -210,7 +210,14 @@ where
 /// Server side of the upgrade, once the caller has read the request head and found the
 /// chisel subprotocol (`server_handler.go:19-31`): answers `101` (echoing the
 /// subprotocol) for the client's `Sec-WebSocket-Key`, then speaks WebSocket on `stream`.
-pub async fn ws_accept<S>(mut stream: S, key: &str) -> io::Result<WsStream<WebSocketStream<S>>>
+///
+/// `buff_size` is `CHISEL_WS_BUFF_SIZE` (`server.go:51-52`): the read and write buffer size,
+/// where 0 keeps the default.
+pub async fn ws_accept<S>(
+    mut stream: S,
+    key: &str,
+    buff_size: usize,
+) -> io::Result<WsStream<WebSocketStream<S>>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -221,7 +228,13 @@ where
     );
     stream.write_all(resp.as_bytes()).await?;
     stream.flush().await?;
+    let mut config = WebSocketConfig::default();
+    if buff_size > 0 {
+        config = config
+            .read_buffer_size(buff_size)
+            .write_buffer_size(buff_size);
+    }
     Ok(WsStream::new(
-        WebSocketStream::from_raw_socket(stream, Role::Server, None).await,
+        WebSocketStream::from_raw_socket(stream, Role::Server, Some(config)).await,
     ))
 }

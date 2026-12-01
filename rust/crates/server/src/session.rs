@@ -1,6 +1,8 @@
 //! One client connection: WebSocket upgrade, SSH server, `config` handshake, `chisel` channels.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use chisel_core::BUILD_VERSION;
 use chisel_core::remote::{Remote, l4_proto};
@@ -14,6 +16,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 
+use crate::env;
 use crate::handshake::{channel_allowed, check_config, versions_differ};
 use crate::http::{Backend, Head, Route, reject, serve_plain};
 use crate::log::{debug, info};
@@ -59,8 +62,14 @@ fn ssh_config(key: &PrivateKey) -> Result<server::Config, String> {
 }
 
 /// Server-wide switches that shape every session.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Options {
+    /// `CHISEL_CONFIG_TIMEOUT`: how long a client may take to send its `config` request.
+    pub config_timeout: Duration,
+    /// `CHISEL_DIAL_TIMEOUT`: how long a tunnelled TCP dial may take.
+    pub dial_timeout: Duration,
+    /// `CHISEL_WS_BUFF_SIZE`: WebSocket read/write buffer size; 0 keeps the default.
+    pub ws_buff_size: usize,
     /// `--reverse`: clients may ask the server to listen (`R:` remotes).
     pub reverse: bool,
     /// `--socks5`: serve the built-in SOCKS5 proxy on `socks` channels.
@@ -71,6 +80,35 @@ pub struct Options {
     pub tls: Option<TlsAcceptor>,
     /// `--backend`/`--proxy`: where non-chisel HTTP requests go.
     pub backend: Option<Backend>,
+}
+
+impl Options {
+    /// The environment-driven settings (`CHISEL_CONFIG_TIMEOUT`, `CHISEL_DIAL_TIMEOUT`,
+    /// `CHISEL_WS_BUFF_SIZE`) read through `get`; the rest keep their defaults.
+    pub fn from_env(get: &dyn Fn(&str) -> Option<String>) -> Self {
+        let defaults = Options::default();
+        Options {
+            config_timeout: env::duration(get, "CONFIG_TIMEOUT", defaults.config_timeout),
+            dial_timeout: env::duration(get, "DIAL_TIMEOUT", defaults.dial_timeout),
+            ws_buff_size: env::int(get, "WS_BUFF_SIZE", defaults.ws_buff_size),
+            ..defaults
+        }
+    }
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            config_timeout: Duration::from_secs(10),
+            dial_timeout: Duration::from_secs(30),
+            ws_buff_size: 0,
+            reverse: false,
+            socks5: false,
+            users: Arc::default(),
+            tls: None,
+            backend: None,
+        }
+    }
 }
 
 async fn connection(
@@ -111,10 +149,12 @@ where
             return serve_plain(stream, head, options.backend.as_ref(), peer_ip).await;
         }
     };
-    let ws = chisel_tunnel::ws_accept(stream, &key)
+    let ws = chisel_tunnel::ws_accept(stream, &key, options.ws_buff_size)
         .await
         .map_err(|e| e.to_string())?;
     debug!("session#{id}: Handshaking with {peer}...");
+    let config_timeout = options.config_timeout;
+    let first_request = Arc::new(AtomicBool::new(false));
     let running = server::run_stream(
         config,
         ws,
@@ -123,12 +163,35 @@ where
             id,
             peer,
             user: None,
+            phase: Phase::AwaitingConfig,
+            first_request: first_request.clone(),
             tasks: JoinSet::new(),
         },
     )
     .await
     .map_err(|e| e.to_string())?;
-    running.await.map_err(|e| e.to_string())
+    tokio::pin!(running);
+    tokio::select! {
+        ended = &mut running => ended.map_err(|e| e.to_string()),
+        () = config_deadline(config_timeout, &first_request) => {
+            debug!("session#{id}: Timeout waiting for configuration");
+            // The SSH task runs on its own; dropping `running` would leave it open.
+            let _ = running
+                .handle()
+                .disconnect(russh::Disconnect::ByApplication, String::new(), "en".into())
+                .await;
+            Ok(())
+        }
+    }
+}
+
+/// Resolves after `timeout` unless the client's first request has arrived by then
+/// (`server_handler.go:86-95`); the deadline covers that request only.
+async fn config_deadline(timeout: Duration, first_request: &AtomicBool) {
+    tokio::time::sleep(timeout).await;
+    if first_request.load(Ordering::Acquire) {
+        std::future::pending::<()>().await;
+    }
 }
 
 /// Go's `Open (user=... addr=... remotes=...)` line, logged once a config is accepted.
@@ -141,6 +204,53 @@ fn open_line(user: Option<&User>, addr: &str, remotes: &[Remote]) -> String {
     )
 }
 
+/// The reject text Go sends when the target dial fails: `err.Error()` of `net.Dialer`
+/// (`tunnel_out_ssh.go:70-75`).
+fn dial_failure_text(dest: &str, err: &std::io::Error) -> String {
+    match err.kind() {
+        std::io::ErrorKind::TimedOut => format!("dial tcp {dest}: i/o timeout"),
+        _ => {
+            let os = err.to_string();
+            let os = os.split(" (os error").next().unwrap_or(&os).to_lowercase();
+            format!("dial tcp {dest}: connect: {os}")
+        }
+    }
+}
+
+/// Dial the target within `timeout`; on failure, the channel-open rejection Go sends
+/// (`ssh.ConnectionFailed` carrying the dial error, `tunnel_out_ssh.go:69-75`).
+async fn dial(dest: &str, timeout: Duration) -> Result<TcpStream, ChannelOpenFailure> {
+    let dialed = tokio::time::timeout(timeout, TcpStream::connect(dest))
+        .await
+        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
+    dialed.map_err(|e| {
+        debug!("Failed to dial {dest}: {e}");
+        ChannelOpenFailure::Other {
+            code: 2,
+            reason: dial_failure_text(dest, &e),
+        }
+    })
+}
+
+/// `ssh.Prohibited` with Go's reject message (`tunnel_out_ssh.go:38-62`).
+fn prohibited(reason: &str) -> ChannelOpenFailure {
+    ChannelOpenFailure::Other {
+        code: 1,
+        reason: reason.into(),
+    }
+}
+
+/// Where a session is in Go's config-first handshake (`server_handler.go:96-148`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// The first request has not arrived: only `config` is acceptable.
+    AwaitingConfig,
+    /// `config` was accepted: requests and channels are served.
+    Configured,
+    /// The first request was refused; Go serves nothing further on the connection.
+    Refused,
+}
+
 struct ChiselHandler {
     options: Options,
     /// Go's `session#N` counter, for log lines.
@@ -149,6 +259,9 @@ struct ChiselHandler {
     peer: String,
     /// The authenticated user; `None` when authentication is off.
     user: Option<User>,
+    phase: Phase,
+    /// Set once the first request has arrived, to stop the config deadline.
+    first_request: Arc<AtomicBool>,
     /// Everything this session spawned (reverse listeners, tunnelled
     /// connections). Dropping the handler drops the set, which aborts them all.
     tasks: JoinSet<()>,
@@ -221,9 +334,24 @@ impl Handler for ChiselHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<GlobalRequestReply, Self::Error> {
-        Ok(match name {
-            "ping" => GlobalRequestReply::Success(b"pong".to_vec()),
-            "config" => self.handle_config(data, session),
+        if self.phase == Phase::AwaitingConfig {
+            self.first_request.store(true, Ordering::Release);
+            let reply = if name == "config" {
+                self.handle_config(data, session)
+            } else {
+                debug!("session#{}: Failed: expecting config request", self.id);
+                GlobalRequestReply::Failure(b"server: expecting config request".to_vec())
+            };
+            let accepted = matches!(reply, GlobalRequestReply::Success(_));
+            self.phase = if accepted {
+                Phase::Configured
+            } else {
+                Phase::Refused
+            };
+            return Ok(reply);
+        }
+        Ok(match (self.phase, name) {
+            (Phase::Configured, "ping") => GlobalRequestReply::Success(b"pong".to_vec()),
             _ => GlobalRequestReply::Failure(Vec::new()),
         })
     }
@@ -236,6 +364,13 @@ impl Handler for ChiselHandler {
         reply: russh::server::ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if self.phase != Phase::Configured {
+            debug!("session#{}: Denied channel before config", self.id);
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
         if typ != "chisel" {
             reply.reject(ChannelOpenFailure::UnknownChannelType).await;
             return Ok(());
@@ -246,16 +381,12 @@ impl Handler for ChiselHandler {
         let socks = addr == chisel_tunnel::SOCKS_DESTINATION;
         if socks && !self.options.socks5 {
             debug!("Denied socks request, please enable socks");
-            reply
-                .reject(ChannelOpenFailure::AdministrativelyProhibited)
-                .await;
+            reply.reject(prohibited("SOCKS5 is not enabled")).await;
             return Ok(());
         }
         if !channel_allowed(self.user.as_ref(), &dest) {
             info!("Denied connection to {addr} (ACL)");
-            reply
-                .reject(ChannelOpenFailure::AdministrativelyProhibited)
-                .await;
+            reply.reject(prohibited("access denied")).await;
             return Ok(());
         }
         if socks {
@@ -265,12 +396,12 @@ impl Handler for ChiselHandler {
             });
             return Ok(());
         }
-        match TcpStream::connect(&dest).await {
+        match dial(&dest, self.options.dial_timeout).await {
             Ok(dst) => {
                 reply.accept().await;
                 self.spawn(pipe(channel.into_stream(), dst));
             }
-            Err(_) => reply.reject(ChannelOpenFailure::ConnectFailed).await,
+            Err(failure) => reply.reject(failure).await,
         }
         Ok(())
     }
@@ -280,7 +411,9 @@ impl Handler for ChiselHandler {
 mod tests {
     use super::*;
     use chisel_core::remote::decode_remote;
-    use std::time::Duration;
+    use russh::client;
+    use russh::keys::PublicKeyOrCertificate;
+    use russh::server::GlobalRequestReply;
     use tokio::io::AsyncReadExt;
 
     #[test]
@@ -321,5 +454,104 @@ mod tests {
         );
         assert_eq!(served, Ok(()));
         assert_eq!(read, 0, "expected EOF");
+    }
+
+    /// Go's `net.Dialer` error texts, which Go sends as the channel reject reason.
+    #[test]
+    fn dial_failures_read_like_gos_net_errors() {
+        use std::io::{Error, ErrorKind};
+        let refused = Error::from(ErrorKind::ConnectionRefused);
+        assert_eq!(
+            dial_failure_text("127.0.0.1:1", &refused),
+            "dial tcp 127.0.0.1:1: connect: connection refused"
+        );
+        let timed_out = Error::from(ErrorKind::TimedOut);
+        assert_eq!(
+            dial_failure_text("10.0.0.1:81", &timed_out),
+            "dial tcp 10.0.0.1:81: i/o timeout"
+        );
+    }
+
+    struct Client;
+
+    impl client::Handler for Client {
+        type Error = russh::Error;
+
+        async fn check_server_key(
+            &mut self,
+            _: &PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+
+    /// Serve with `options` on a free port and return an authenticated SSH client that never
+    /// sent `config`. The server stops when the returned sender is dropped.
+    async fn connect_raw(
+        options: Options,
+    ) -> (client::Handle<Client>, tokio::sync::oneshot::Sender<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let key = chisel_core::keys::PrivateKey::from_seed(b"config-first");
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = serve(listener, &key, options, async {
+                let _ = stopped.await;
+            })
+            .await;
+        });
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let ws = chisel_tunnel::ws_upgrade(tcp, &addr.to_string(), "/", &[])
+            .await
+            .unwrap();
+        let mut handle = client::connect_stream(Arc::new(client::Config::default()), ws, Client)
+            .await
+            .unwrap();
+        assert!(
+            handle
+                .authenticate_password("", "")
+                .await
+                .unwrap()
+                .success()
+        );
+        (handle, stop)
+    }
+
+    /// `server_handler.go:86-95`: no first request within `CONFIG_TIMEOUT` closes the connection.
+    #[tokio::test]
+    async fn connection_without_config_is_closed_after_the_config_timeout() {
+        let options = Options {
+            config_timeout: Duration::from_millis(300),
+            ..Options::default()
+        };
+        let (handle, _stop) = connect_raw(options).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !handle.is_closed() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("server kept a config-less connection open");
+    }
+
+    /// `server_handler.go:99-102`: the first request must be `config`.
+    #[tokio::test]
+    async fn first_request_other_than_config_is_refused() {
+        let (handle, _stop) = connect_raw(Options::default()).await;
+        let reply = handle.global_request("ping", b"").await.unwrap();
+        assert_eq!(
+            reply,
+            GlobalRequestReply::Failure(b"server: expecting config request".to_vec())
+        );
+    }
+
+    /// Go only serves channels once the config request was accepted (`server_handler.go:150+`).
+    #[tokio::test]
+    async fn channel_before_config_is_rejected() {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest = target.local_addr().unwrap().to_string();
+        let (handle, _stop) = connect_raw(Options::default()).await;
+        let opened = handle.channel_open_custom("chisel", dest.as_bytes()).await;
+        assert!(opened.is_err(), "channel accepted before config");
     }
 }
