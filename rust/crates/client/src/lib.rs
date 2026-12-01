@@ -78,6 +78,11 @@ pub struct ClientArgs {
     pub pid: bool,
 }
 
+/// An option that is set and non-empty (Go treats an empty flag value as unset).
+fn non_empty(v: Option<&str>) -> Option<&str> {
+    v.filter(|v| !v.is_empty())
+}
+
 /// Run the client, reconnecting per `--max-retry-count`.
 pub fn run(args: ClientArgs) -> Result<(), String> {
     // Go parses --keepalive as a duration while parsing flags, so a bad value fails first.
@@ -85,20 +90,13 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
         .map_err(|e| format!("invalid value for flag --keepalive: {e}"))?;
     let mut headers = headers::parse_headers(&args.header)?;
     // Go moves --hostname onto the Host header and the TLS name; --sni overrides only the latter.
-    if let Some(h) = args.hostname.as_deref().filter(|h| !h.is_empty()) {
+    if let Some(h) = non_empty(args.hostname.as_deref()) {
         headers::set_header(&mut headers, "Host", h);
     }
-    let server_name = args
-        .sni
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .or(args.hostname.as_deref().filter(|h| !h.is_empty()));
+    let server_name = non_empty(args.sni.as_deref()).or(non_empty(args.hostname.as_deref()));
     let remotes = validate_remotes(&args.remotes)?;
     let server = parse_server_url(&args.server)?;
-    let proxy = args
-        .proxy
-        .as_deref()
-        .filter(|p| !p.is_empty())
+    let proxy = non_empty(args.proxy.as_deref())
         .map(proxy::Proxy::parse)
         .transpose()?;
     validate_auth(args.auth.as_deref())?;
@@ -119,6 +117,10 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
         &args.min_retry_interval,
         &args.max_retry_interval,
     )?;
+    // Go writes it after building the client, before connecting (main.go:356).
+    if args.pid {
+        chisel_core::pid::write_pid_file()?;
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -180,7 +182,7 @@ fn validate_remotes(specs: &[String]) -> Result<Vec<Remote>, String> {
 
 /// Go: an `--auth` that parses to an empty user is fatal (client/client.go:185-187).
 fn validate_auth(auth: Option<&str>) -> Result<(), String> {
-    match auth.filter(|a| !a.is_empty()) {
+    match non_empty(auth) {
         Some(a) if parse_auth(a).0.is_empty() => {
             Err("invalid auth string, expected <user>:<pass>".into())
         }
