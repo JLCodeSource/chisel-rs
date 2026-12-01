@@ -307,3 +307,43 @@ func TestSelectNames(t *testing.T) {
 		t.Fatalf("got %v, %v", got, err)
 	}
 }
+
+func TestLaneDefaultIsTheFastLane(t *testing.T) {
+	l := matrix.LaneFor(func(string) string { return "" })
+	if l.Slow || l.Run != "" || l.ExpectDir != "expectations" || l.ResultsDir != "results" || len(l.Env) != 0 {
+		t.Fatalf("default lane = %+v", l)
+	}
+}
+
+func TestLaneRunFilterPassesThrough(t *testing.T) {
+	l := matrix.LaneFor(func(k string) string {
+		if k == "RUN" {
+			return "TestTLS"
+		}
+		return ""
+	})
+	if l.Run != "TestTLS" {
+		t.Fatalf("Run = %q", l.Run)
+	}
+}
+
+// SLOW=1 selects the opt-in lane: only TestSlow* tests, CHISEL_SLOW=1 so they
+// stop skipping, their own expectations and results, and a longer test timeout.
+func TestLaneSlowSelectsSlowTestsAndOwnFiles(t *testing.T) {
+	l := matrix.LaneFor(func(k string) string {
+		if k == "SLOW" {
+			return "1"
+		}
+		return ""
+	})
+	if !l.Slow || l.Run != "^TestSlow" || l.ExpectDir != "expectations/slow" || l.ResultsDir != "results/slow" {
+		t.Fatalf("slow lane = %+v", l)
+	}
+	if !slices.Contains(l.Env, "CHISEL_SLOW=1") {
+		t.Fatalf("slow lane env = %v", l.Env)
+	}
+	args := l.Args()
+	if !slices.Contains(args, "-timeout") || !slices.Contains(args, "^TestSlow") {
+		t.Fatalf("slow Args = %v", args)
+	}
+}
