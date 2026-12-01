@@ -210,3 +210,46 @@ fn backend_logs_reverse_proxy_enabled() {
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("server: Reverse proxy enabled"), "{err}");
 }
+
+/// A chisel-subprotocol upgrade request with `omit` header removed and `set` replaced.
+fn chisel_upgrade(headers: &[(&str, &str)]) -> String {
+    let mut req = String::from("GET / HTTP/1.1\r\nHost: x\r\n");
+    for (n, v) in headers {
+        req.push_str(&format!("{n}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    req
+}
+
+const GOOD: [(&str, &str); 5] = [
+    ("Connection", "Upgrade"),
+    ("Upgrade", "websocket"),
+    ("Sec-WebSocket-Version", "13"),
+    ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+    ("Sec-WebSocket-Protocol", "chisel-v3"),
+];
+
+/// gorilla/websocket server.go:128-160: a bad handshake is answered 400 before the upgrade.
+#[test]
+fn malformed_chisel_upgrades_get_400_like_gorilla() {
+    let (_s, port) = start(&[]);
+    let without = |name: &str| -> Vec<(&str, &str)> {
+        GOOD.iter().copied().filter(|(n, _)| *n != name).collect()
+    };
+    let mut bad_version = without("Sec-WebSocket-Version");
+    bad_version.push(("Sec-WebSocket-Version", "12"));
+    let mut bad_key = without("Sec-WebSocket-Key");
+    bad_key.push(("Sec-WebSocket-Key", "short"));
+    for (what, headers) in [
+        ("no Connection", without("Connection")),
+        ("no Sec-WebSocket-Version", without("Sec-WebSocket-Version")),
+        ("version 12", bad_version),
+        ("no key", without("Sec-WebSocket-Key")),
+        ("bad key", bad_key),
+    ] {
+        let resp = raw(port, &chisel_upgrade(&headers));
+        assert!(resp.starts_with("HTTP/1.1 400"), "{what}: {resp}");
+    }
+    let ok = raw(port, &chisel_upgrade(&GOOD));
+    assert!(ok.starts_with("HTTP/1.1 101"), "{ok}");
+}
