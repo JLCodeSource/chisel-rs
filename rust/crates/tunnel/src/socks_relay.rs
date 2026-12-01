@@ -251,6 +251,37 @@ where
     }
 }
 
+/// A `udpsocks` remote on an already bound TCP listener (Go `newSocksProxy` + `run`): binds the
+/// UDP relay beside it (a bind failure keeps TCP SOCKS available), reads the `CHISEL_UDP_*`
+/// limits, serves until the listener fails, and reports Go's info lines through `log`. `open` is
+/// as for [`serve`].
+pub async fn serve_udpsocks<S, F, Fut>(tcp: TcpListener, log: Log, open: F)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: Fn(&'static str) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<S, OpenFailure>> + Send + 'static,
+{
+    let udp = match tcp.local_addr() {
+        Ok(addr) => match UdpSocket::bind(addr).await {
+            Ok(s) => {
+                log(&format!("Listening for SOCKS UDP on {addr}"));
+                Some(s)
+            }
+            Err(e) => {
+                log(&format!(
+                    "SOCKS UDP unavailable on {addr}: {e} (TCP remains available)"
+                ));
+                None
+            }
+        },
+        Err(_) => None,
+    };
+    let limits = crate::socks_udp::limits_from_env(&|k| std::env::var(k).ok());
+    if let Err(e) = serve(tcp, udp, limits, log.clone(), open).await {
+        log(&format!("SOCKS UDP read error: {e}"));
+    }
+}
+
 /// The next datagram on the shared UDP socket; never ready without one.
 async fn recv(udp: Option<&UdpSocket>, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
     match udp {
@@ -450,4 +481,33 @@ where
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_error_text_quotes_the_description_like_go() {
+        let e = russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::Other {
+            code: 1,
+            reason: "SOCKS5 is not enabled".into(),
+        });
+        assert_eq!(
+            open_error_text(&e),
+            r#"ssh: rejected: administratively prohibited ("SOCKS5 is not enabled")"#
+        );
+    }
+
+    #[test]
+    fn open_failure_keeps_the_kind_and_text() {
+        let e = russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::ConnectFailed);
+        let failure = OpenFailure::from(e);
+        assert_eq!(failure.kind, OpenKind::ConnectionFailed);
+        assert_eq!(
+            failure.text.as_deref(),
+            Some(r#"ssh: rejected: connect failed ("")"#)
+        );
+        assert_eq!(OpenFailure::no_tunnel().text, None);
+    }
 }

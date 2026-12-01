@@ -89,25 +89,8 @@ pub async fn bind_reverse(handle: server::Handle, remote: Remote, log: String) {
 /// socket bound to the same port; the client is the exit (Go `newSocksProxy`). A UDP bind failure
 /// keeps TCP SOCKS available.
 async fn serve_udpsocks(handle: server::Handle, listener: TcpListener, name: String) {
-    let udp = match listener.local_addr() {
-        Ok(addr) => match tokio::net::UdpSocket::bind(addr).await {
-            Ok(s) => {
-                info!("{name}: Listening for SOCKS UDP on {addr}");
-                Some(s)
-            }
-            Err(e) => {
-                info!("{name}: SOCKS UDP unavailable on {addr}: {e} (TCP remains available)");
-                None
-            }
-        },
-        Err(_) => None,
-    };
-    let limits = chisel_tunnel::socks_udp_limits(&|k| std::env::var(k).ok());
-    let log: chisel_tunnel::Log = {
-        let name = name.clone();
-        Arc::new(move |line| info!("{name}: {line}"))
-    };
-    let result = chisel_tunnel::serve_socks_proxy(listener, udp, limits, log, move |dest| {
+    let log: chisel_tunnel::Log = Arc::new(move |line| info!("{name}: {line}"));
+    chisel_tunnel::serve_udpsocks(listener, log, move |dest| {
         let handle = handle.clone();
         async move {
             let chan = handle
@@ -118,9 +101,6 @@ async fn serve_udpsocks(handle: server::Handle, listener: TcpListener, name: Str
         }
     })
     .await;
-    if let Err(e) = result {
-        info!("{name}: SOCKS UDP read error: {e}");
-    }
 }
 
 /// The UDP flavour: datagrams for the local socket go through one `chisel` channel to the client

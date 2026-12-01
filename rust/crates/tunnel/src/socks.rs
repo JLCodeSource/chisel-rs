@@ -170,6 +170,28 @@ mod tests {
         assert_eq!(out, [5, 0, 5, 7, 0, 1, 0, 0, 0, 0, 0, 0]);
     }
 
+    /// go-socks5 proxies each direction on its own and `CloseWrite`s the far side, so a target
+    /// that answers only after EOF still gets its reply to the client.
+    #[tokio::test]
+    async fn half_close_still_delivers_the_reply() {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = target.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut conn, _) = target.accept().await.unwrap();
+            let mut got = Vec::new();
+            conn.read_to_end(&mut got).await.unwrap();
+            got.push(b'!');
+            conn.write_all(&got).await.unwrap();
+        });
+        let mut req = vec![5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1];
+        req.extend(port.to_be_bytes());
+        req.extend(b"hello");
+        let (out, _) = session(&req).await;
+        assert_eq!(&out[..2], [5, 0]);
+        assert_eq!(&out[2..12], [5, 0, 0, 1, 127, 0, 0, 1, out[10], out[11]]);
+        assert_eq!(&out[12..], b"hello!");
+    }
+
     #[tokio::test]
     async fn unknown_address_type_is_reported() {
         let (out, _) = session(&[5, 1, 0, 5, 1, 0, 9]).await;
