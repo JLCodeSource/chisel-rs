@@ -1,6 +1,7 @@
 //! Reverse remotes (`R:`): the server listens, the client dials.
 
 use chisel_core::remote::Remote;
+use chisel_tunnel::udp::Limits;
 use russh::Disconnect;
 use russh::server;
 
@@ -11,7 +12,11 @@ use tokio::task::JoinSet;
 
 /// Go's `Remote.CanListen` for TCP: can the local address be bound right now?
 pub fn can_listen(remote: &Remote) -> bool {
-    std::net::TcpListener::bind(remote.local()).is_ok()
+    match remote.local_proto.as_str() {
+        "tcp" => std::net::TcpListener::bind(remote.local()).is_ok(),
+        "udp" => std::net::UdpSocket::bind(remote.local()).is_ok(),
+        _ => false,
+    }
 }
 
 /// Bind the local side of a reverse remote.
@@ -24,6 +29,10 @@ pub async fn listen(remote: &Remote) -> std::io::Result<TcpListener> {
 /// (`tunnel_in_proxy.go:174`). Runs until the task is aborted; a bind failure
 /// closes the session, as in Go (`server_handler.go:160-175`).
 pub async fn bind_reverse(handle: server::Handle, remote: Remote) {
+    if remote.local_proto == "udp" {
+        bind_reverse_udp(handle, remote).await;
+        return;
+    }
     let listener = match listen(&remote).await {
         Ok(listener) => listener,
         Err(e) => {
@@ -55,6 +64,31 @@ pub async fn bind_reverse(handle: server::Handle, remote: Remote) {
             Some(_) = conns.join_next() => {}
         }
     }
+}
+
+/// The UDP flavour: datagrams for the local socket go through one `chisel` channel to the client
+/// (`dest/udp`), which talks to the target. A bind failure closes the session like TCP.
+async fn bind_reverse_udp(handle: server::Handle, remote: Remote) {
+    let socket = match tokio::net::UdpSocket::bind(remote.local()).await {
+        Ok(s) => s,
+        Err(e) => {
+            info!("session: reverse listen on {} failed: {e}", remote.local());
+            let _ = handle
+                .disconnect(Disconnect::ByApplication, e.to_string(), String::new())
+                .await;
+            return;
+        }
+    };
+    let dest = format!("{}/udp", remote.remote());
+    let limits = Limits::from_env(&|k| std::env::var(k).ok());
+    let _ = chisel_tunnel::udp::listen(socket, limits, || async {
+        let chan = handle
+            .channel_open_custom("chisel", dest.as_bytes())
+            .await
+            .map_err(std::io::Error::other)?;
+        Ok(chan.into_stream())
+    })
+    .await;
 }
 
 /// Copy both ways until either side finishes (Go's `cio.Pipe`).

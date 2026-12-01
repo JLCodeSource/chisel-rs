@@ -13,7 +13,7 @@ use russh::keys::PublicKeyOrCertificate;
 use russh::{Channel, ChannelOpenFailure, GlobalRequestReply};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
@@ -239,6 +239,15 @@ async fn run_session(server: &ServerUrl, remotes: &[Remote], opts: Options<'_>) 
             listeners.spawn(serve_stdio(session.clone(), remote.remote()));
             continue;
         }
+        if remote.local_proto == "udp" {
+            let socket = match UdpSocket::bind(remote.local()).await {
+                Ok(s) => s,
+                Err(e) => return fail(format!("listen: {e}")),
+            };
+            info!("tun: proxy#{remote}: Listening");
+            listeners.spawn(serve_udp(session.clone(), socket, remote.remote()));
+            continue;
+        }
         let listener = match TcpListener::bind(remote.local()).await {
             Ok(l) => l,
             Err(e) => return fail(listen_error(&remote.local(), &e)),
@@ -413,6 +422,23 @@ async fn send_config(session: &Handle<Handler>, remotes: &[Remote]) -> Result<()
 async fn serve_stdio(session: Arc<Handle<Handler>>, dest: String) {
     let stdio = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
     pipe_through_channel(&session, &dest, stdio).await;
+}
+
+/// Forwards local datagrams through a `chisel` channel whose destination is `dest/udp`.
+async fn serve_udp(session: Arc<Handle<Handler>>, socket: UdpSocket, dest: String) {
+    let limits = chisel_tunnel::udp::Limits::from_env(&|k| std::env::var(k).ok());
+    let dest = format!("{dest}/udp");
+    let result = chisel_tunnel::udp::listen(socket, limits, || async {
+        let chan = session
+            .channel_open_custom("chisel", dest.as_bytes())
+            .await
+            .map_err(std::io::Error::other)?;
+        Ok(chan.into_stream())
+    })
+    .await;
+    if let Err(e) = result {
+        debug!("tun: udp listener stopped: {e}");
+    }
 }
 
 /// Accepts local connections and tunnels each through a `chisel` channel.

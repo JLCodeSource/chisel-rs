@@ -193,3 +193,376 @@ pub async fn read_packet<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<P
         return Ok(Some(p));
     }
 }
+
+// ---- forwarding ----
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::net::UdpSocket;
+use tokio::task::JoinHandle;
+
+/// `CHISEL_UDP_MAX_SIZE`, `CHISEL_UDP_MAX_CONNS` and `CHISEL_UDP_DEADLINE`
+/// (Go `tunnel_in_proxy_udp.go:47-54`, `tunnel_out_ssh_udp.go`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Largest datagram forwarded; longer ones are truncated by the read.
+    pub max_size: usize,
+    /// Peers remembered (entry side) and flows that wait for replies (exit side).
+    pub max_conns: usize,
+    /// How long a peer or flow lives without traffic.
+    pub deadline: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            max_size: 9012,
+            max_conns: 100,
+            deadline: Duration::from_secs(15),
+        }
+    }
+}
+
+impl Limits {
+    /// Read the three tunables with their Go defaults; `get` looks up an environment variable.
+    pub fn from_env(get: &dyn Fn(&str) -> Option<String>) -> Self {
+        let d = Limits::default();
+        let int = |name: &str, default: usize| {
+            get(&format!("CHISEL_{name}"))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(default)
+        };
+        Limits {
+            max_size: int("UDP_MAX_SIZE", d.max_size),
+            max_conns: int("UDP_MAX_CONNS", d.max_conns),
+            deadline: chisel_core::duration::env_duration(get, "UDP_DEADLINE", d.deadline),
+        }
+    }
+}
+
+/// The write half of a channel and the encoder that goes with it.
+struct Sink<W> {
+    w: W,
+    enc: Encoder,
+}
+
+impl<W: AsyncWrite + Unpin> Sink<W> {
+    fn new(w: W) -> Self {
+        Sink {
+            w,
+            enc: Encoder::new(),
+        }
+    }
+
+    async fn send(&mut self, src: &str, payload: &[u8]) -> io::Result<()> {
+        let frame = self.enc.encode(src, payload);
+        self.w.write_all(&frame).await
+    }
+}
+
+type SharedSink<S> = Arc<tokio::sync::Mutex<Sink<WriteHalf<S>>>>;
+
+// -- exit side: the end that talks to the real UDP target --
+
+/// One source's connected socket towards the target.
+struct Flow {
+    socket: Arc<UdpSocket>,
+    /// Over the connection cap: no reader task, replies are dropped, swept when idle.
+    write_only: bool,
+    last_write: Instant,
+    reader: Option<JoinHandle<()>>,
+}
+
+type Flows = Arc<Mutex<HashMap<String, Flow>>>;
+
+/// Serve a UDP channel (Go `handleUDP`, `tunnel_in_proxy_udp.go:17-52`): every packet is written
+/// from a per-source socket to `host_port`, and replies are sent back tagged with the source.
+/// Returns when the channel ends or a flow cannot be dialled.
+pub async fn handle<S>(stream: S, host_port: &str, limits: Limits) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
+    let (mut r, w) = tokio::io::split(stream);
+    let sink: SharedSink<S> = Arc::new(tokio::sync::Mutex::new(Sink::new(w)));
+    let flows: Flows = Arc::default();
+    let result = handle_writes(&mut r, host_port, limits, &sink, &flows).await;
+    for (_, flow) in flows.lock().unwrap().drain() {
+        if let Some(reader) = flow.reader {
+            reader.abort();
+        }
+    }
+    result
+}
+
+async fn handle_writes<S>(
+    r: &mut ReadHalf<S>,
+    host_port: &str,
+    limits: Limits,
+    sink: &SharedSink<S>,
+    flows: &Flows,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
+    let mut last_sweep = Instant::now() - Duration::from_secs(1);
+    while let Some(p) = read_packet(r).await? {
+        // Remove idle write-only flows (at most once a second), making room for new flows.
+        if last_sweep.elapsed() >= Duration::from_secs(1) {
+            last_sweep = Instant::now();
+            sweep_write_only(flows, limits.deadline);
+        }
+        let socket = match existing_flow(flows, &p.src) {
+            Some(s) => s,
+            None => dial_flow(&p.src, host_port, limits, sink, flows).await?,
+        };
+        if socket.send(&p.payload).await.is_err() {
+            // A broken flow (ICMP unreachable, ...) drops the flow, not the channel.
+            remove_flow(flows, &p.src, &socket);
+            continue;
+        }
+        if let Some(f) = flows.lock().unwrap().get_mut(&p.src)
+            && f.write_only
+        {
+            f.last_write = Instant::now();
+        }
+    }
+    Ok(())
+}
+
+fn existing_flow(flows: &Flows, src: &str) -> Option<Arc<UdpSocket>> {
+    flows.lock().unwrap().get(src).map(|f| f.socket.clone())
+}
+
+/// Remove `src`'s flow, but only if it is still the one using `socket`.
+fn remove_flow(flows: &Flows, src: &str, socket: &Arc<UdpSocket>) {
+    let mut map = flows.lock().unwrap();
+    if map.get(src).is_some_and(|f| Arc::ptr_eq(&f.socket, socket))
+        && let Some(reader) = map.remove(src).and_then(|f| f.reader)
+    {
+        reader.abort();
+    }
+}
+
+fn sweep_write_only(flows: &Flows, deadline: Duration) {
+    flows
+        .lock()
+        .unwrap()
+        .retain(|_, f| !(f.write_only && f.last_write.elapsed() > deadline));
+}
+
+async fn dial_flow<S>(
+    src: &str,
+    host_port: &str,
+    limits: Limits,
+    sink: &SharedSink<S>,
+    flows: &Flows,
+) -> io::Result<Arc<UdpSocket>>
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
+    let target = tokio::net::lookup_host(host_port)
+        .await?
+        .next()
+        .ok_or_else(|| io::Error::other(format!("lookup {host_port}: no such host")))?;
+    let bind: SocketAddr = if target.is_ipv4() {
+        ([0, 0, 0, 0], 0).into()
+    } else {
+        ([0u16; 8], 0).into()
+    };
+    let socket = UdpSocket::bind(bind).await?;
+    socket.connect(target).await?;
+    let socket = Arc::new(socket);
+    let mut map = flows.lock().unwrap();
+    // Go counts the new flow: readers are spawned while the table holds at most max_conns.
+    let write_only = map.len() + 1 > limits.max_conns;
+    let reader = (!write_only).then(|| {
+        tokio::spawn(read_replies(
+            src.to_string(),
+            socket.clone(),
+            limits,
+            sink.clone(),
+            flows.clone(),
+        ))
+    });
+    map.insert(
+        src.to_string(),
+        Flow {
+            socket: socket.clone(),
+            write_only,
+            last_write: Instant::now(),
+            reader,
+        },
+    );
+    Ok(socket)
+}
+
+/// Forward replies for one flow until none arrives within the deadline (Go `handleRead`).
+async fn read_replies<S>(
+    src: String,
+    socket: Arc<UdpSocket>,
+    limits: Limits,
+    sink: SharedSink<S>,
+    flows: Flows,
+) where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
+    let mut buf = vec![0u8; limits.max_size];
+    loop {
+        let n = match tokio::time::timeout(limits.deadline, socket.recv(&mut buf)).await {
+            Ok(Ok(n)) => n,
+            _ => break,
+        };
+        if sink.lock().await.send(&src, &buf[..n]).await.is_err() {
+            break;
+        }
+    }
+    // Detach first: removing our own entry must not abort this very task mid-cleanup.
+    let mut map = flows.lock().unwrap();
+    if map
+        .get(&src)
+        .is_some_and(|f| Arc::ptr_eq(&f.socket, &socket))
+    {
+        map.remove(&src);
+    }
+}
+
+// -- entry side: the end that listens for local UDP clients --
+
+/// Peers that actually sent to the listener: only these may receive a return packet.
+struct Peers {
+    map: HashMap<String, (SocketAddr, Instant)>,
+    max: usize,
+    deadline: Duration,
+}
+
+impl Peers {
+    /// Go `rememberPeer`: expire stale entries, evict the oldest when full.
+    fn remember(&mut self, addr: SocketAddr) {
+        let now = Instant::now();
+        let deadline = self.deadline;
+        self.map
+            .retain(|_, (_, seen)| now.duration_since(*seen) <= deadline);
+        let key = addr.to_string();
+        if !self.map.contains_key(&key) && self.map.len() >= self.max {
+            let oldest = self
+                .map
+                .iter()
+                .min_by_key(|(_, (_, seen))| *seen)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                self.map.remove(&k);
+            }
+        }
+        self.map.insert(key, (addr, now));
+    }
+
+    /// Go `returnPeer`: exact string match, so client-supplied hostnames are never resolved.
+    fn get(&mut self, src: &str) -> Option<SocketAddr> {
+        let (addr, seen) = *self.map.get(src)?;
+        if seen.elapsed() > self.deadline {
+            self.map.remove(src);
+            return None;
+        }
+        Some(addr)
+    }
+}
+
+/// The live channel, if any; replaced whenever a send finds it gone.
+struct Chan<S> {
+    id: u64,
+    sink: SharedSink<S>,
+}
+
+/// Forward datagrams arriving on `socket` through a channel from `open` and write what comes
+/// back to the peer that sent the request (Go `udpListener.run`, `tunnel_in_proxy_udp.go:90-190`).
+/// The channel is opened on the first packet and reopened after it is lost. Runs until the
+/// socket fails.
+pub async fn listen<S, F, Fut>(socket: UdpSocket, limits: Limits, open: F) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+    F: Fn() -> Fut,
+    Fut: Future<Output = io::Result<S>>,
+{
+    let socket = Arc::new(socket);
+    let peers = Arc::new(Mutex::new(Peers {
+        map: HashMap::new(),
+        max: limits.max_conns,
+        deadline: limits.deadline,
+    }));
+    let chan: Arc<Mutex<Option<Chan<S>>>> = Arc::default();
+    let mut next_id = 0;
+    let mut buf = vec![0u8; limits.max_size];
+    loop {
+        let (n, addr) = socket.recv_from(&mut buf).await?;
+        peers.lock().unwrap().remember(addr);
+        let current = chan
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| (c.id, c.sink.clone()));
+        let (id, sink) = match current {
+            Some(c) => c,
+            None => {
+                let Ok(stream) = open().await else { continue };
+                next_id += 1;
+                let (r, w) = tokio::io::split(stream);
+                let sink: SharedSink<S> = Arc::new(tokio::sync::Mutex::new(Sink::new(w)));
+                *chan.lock().unwrap() = Some(Chan {
+                    id: next_id,
+                    sink: sink.clone(),
+                });
+                tokio::spawn(return_packets(
+                    r,
+                    next_id,
+                    socket.clone(),
+                    peers.clone(),
+                    chan.clone(),
+                ));
+                (next_id, sink)
+            }
+        };
+        if sink
+            .lock()
+            .await
+            .send(&addr.to_string(), &buf[..n])
+            .await
+            .is_err()
+        {
+            // Dropped packet; forget the channel so the next one opens a fresh one.
+            let mut c = chan.lock().unwrap();
+            if c.as_ref().is_some_and(|c| c.id == id) {
+                *c = None;
+            }
+        }
+    }
+}
+
+/// Write each packet from the channel back to its (observed) peer; clears the channel at the end.
+async fn return_packets<S>(
+    mut r: ReadHalf<S>,
+    id: u64,
+    socket: Arc<UdpSocket>,
+    peers: Arc<Mutex<Peers>>,
+    chan: Arc<Mutex<Option<Chan<S>>>>,
+) where
+    S: AsyncRead + AsyncWrite,
+{
+    while let Ok(Some(p)) = read_packet(&mut r).await {
+        // p.src comes from the other end of the tunnel: never resolve it, only look it up.
+        let peer = peers.lock().unwrap().get(&p.src);
+        if let Some(peer) = peer
+            && socket.send_to(&p.payload, peer).await.is_err()
+        {
+            break;
+        }
+    }
+    let mut c = chan.lock().unwrap();
+    if c.as_ref().is_some_and(|c| c.id == id) {
+        *c = None;
+    }
+}

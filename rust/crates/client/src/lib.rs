@@ -172,10 +172,7 @@ fn validate_remotes(specs: &[String]) -> Result<Vec<Remote>, String> {
     {
         return Err(format!("Client cannot listen on {r}"));
     }
-    if let Some(r) = remotes
-        .iter()
-        .find(|r| r.udpsocks || r.remote_proto != "tcp")
-    {
+    if let Some(r) = remotes.iter().find(|r| r.udpsocks) {
         return Err(format!("chisel client: not implemented yet: remote {r}"));
     }
     Ok(remotes)
