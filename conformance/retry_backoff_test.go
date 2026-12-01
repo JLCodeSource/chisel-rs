@@ -108,6 +108,87 @@ func TestClientBackoffResetsAfterStableSession(t *testing.T) {
 	}
 }
 
+// The logged delays are really waited: the gap between consecutive
+// "Retrying in" lines is at least the announced delay (the attempt in between
+// is an instant refusal, so it is not much more), and every delay lies inside
+// the --min/--max window. Bounds are generous for loaded CI runners.
+//
+// conformance:tags viable
+func TestClientBackoffDelaysAreActuallyWaited(t *testing.T) {
+	const min, max = 200 * time.Millisecond, 800 * time.Millisecond
+	srv := harness.StartServer(t)
+	echo := harness.StartEcho(t)
+	client := harness.StartClient(t, srv.Via("--min-retry-interval", min.String(), "--max-retry-interval", max.String()),
+		fmt.Sprintf("127.0.0.1:%d:%s", harness.FreePort(t), echo))
+	srv.Stop()
+	client.WaitLogCount(t, "Retrying in", 6, 30*time.Second)
+	ds := retryDelays(t, client.Logs())[:6]
+	at := client.LogTimes("Retrying in")[:6]
+	for i, d := range ds {
+		if d < min || d > max {
+			t.Fatalf("delay %d (%s) outside [%s, %s]; all: %v", i, d, min, max, ds)
+		}
+		if i == 0 {
+			continue
+		}
+		gap := at[i].Sub(at[i-1])
+		if want := ds[i-1]; gap < want-50*time.Millisecond || gap > want+3*time.Second {
+			t.Fatalf("gap before retry %d was %s, want about %s (delays %v)", i, gap, want, ds)
+		}
+	}
+}
+
+// A connection that ends before the 5s stability threshold does NOT reset the
+// backoff: the next retry continues the doubling instead of starting at min.
+//
+// conformance:tags viable
+func TestClientBackoffKeepsGrowingAfterShortSession(t *testing.T) {
+	const min, max = 100 * time.Millisecond, 3 * time.Second
+	srv := harness.StartServer(t, "--key", "backoff-short")
+	echo := harness.StartEcho(t)
+	client := harness.StartClient(t, srv.Via("--min-retry-interval", min.String(), "--max-retry-interval", max.String()),
+		fmt.Sprintf("127.0.0.1:%d:%s", harness.FreePort(t), echo))
+	srv.Stop()
+	client.WaitLogCount(t, "Retrying in", 3, 15*time.Second)
+	srv.Restart(t)
+	client.WaitLogCount(t, "Connected", 2, 15*time.Second)
+	grown := len(retryDelays(t, client.Logs()))
+	// drop the session well inside the 5s threshold
+	srv.Stop()
+	client.WaitLogCount(t, "Retrying in", grown+1, 10*time.Second)
+	ds := retryDelays(t, client.Logs())
+	want := min << grown
+	if want > max {
+		want = max
+	}
+	if got := ds[grown]; got != want {
+		t.Fatalf("first retry after a short session was %s, want %s (all: %v)", got, want, ds)
+	}
+}
+
+// With --max-retry-count the attempt counter also restarts after a stable
+// session: a client that was one attempt from giving up gets a fresh budget.
+// (Timer-driven: the 5s stability threshold is part of the behaviour.)
+//
+// conformance:tags viable
+func TestClientRetryCountResetsAfterStableSession(t *testing.T) {
+	srv := harness.StartServer(t, "--key", "backoff-count")
+	echo := harness.StartEcho(t)
+	client := harness.StartClient(t, srv.Via("--max-retry-count", "3", "--min-retry-interval", "1s", "--max-retry-interval", "3s"),
+		fmt.Sprintf("127.0.0.1:%d:%s", harness.FreePort(t), echo))
+	srv.Stop()
+	client.WaitLog(t, "(Attempt: 2/3)", 15*time.Second) // one failed attempt from giving up
+	srv.Restart(t)
+	client.WaitLogCount(t, "Connected", 2, 15*time.Second)
+	time.Sleep(6 * time.Second) // stable session
+	srv.Stop()
+	// without a reset the very next failure would be attempt 3 and give up
+	client.WaitLogCount(t, "(Attempt: 1/3)", 2, 15*time.Second)
+	if strings.Contains(client.Logs(), "Give up") {
+		t.Fatalf("client gave up although its attempt counter should have reset:\n%s", client.Logs())
+	}
+}
+
 // waitPostEquals polls POST url with body until the reply equals want.
 func waitPostEquals(t *testing.T, url, body, want string, timeout time.Duration) {
 	t.Helper()
