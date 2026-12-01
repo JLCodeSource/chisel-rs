@@ -67,7 +67,7 @@ impl Proxy {
             http_connect(&mut tcp, p.credentials.as_ref(), target).await?;
             Ok(tcp)
         } else {
-            Err(other(format!("unsupported proxy scheme: {}://", p.scheme)))
+            Err(other(format!("proxy: unknown scheme: {}", p.scheme)))
         }
     }
 }
