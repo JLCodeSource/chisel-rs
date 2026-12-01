@@ -111,3 +111,16 @@ func TestServerMissingAuthFileIsFatal(t *testing.T) {
 		t.Fatalf("expected 'Failed to read auth file' in logs:\n%s", p.Logs())
 	}
 }
+
+// A rejected login is an ssh handshake failure: after "Authentication failed"
+// the client logs "Connection error: ssh: handshake failed: ssh: unable to
+// authenticate, attempted methods [none password], no supported methods
+// remain" (client/client_connect.go:108-120).
+//
+// conformance:tags mvp
+func TestAuthWrongPasswordLogsHandshakeFailed(t *testing.T) {
+	echo := harness.StartEcho(t)
+	srv := harness.StartServer(t, "--auth", "foo:bar")
+	c := harness.SpawnClient(t, srv.Via("--auth", "foo:wrong"), freeRemote(t, echo))
+	c.WaitLog(t, "Connection error: ssh: handshake failed: ssh: unable to authenticate, attempted methods [none password], no supported methods remain", 10*time.Second)
+}

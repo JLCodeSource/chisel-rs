@@ -117,3 +117,15 @@ func TestFingerprintLegacyMD5MismatchReportsServerMD5(t *testing.T) {
 		t.Fatalf("client connected despite fingerprint mismatch:\n%s", c.Logs())
 	}
 }
+
+// The host-key failure surfaces through the ssh handshake, so the client
+// logs it twice (client/client_connect.go:108-120): the bare ssh error, then
+// "Connection error: ..." with the same wrapped text.
+//
+// conformance:tags mvp
+func TestFingerprintMismatchLogsHandshakeFailed(t *testing.T) {
+	srv := harness.StartServer(t, "--key", "fp-seed")
+	other := harness.StartServer(t, "--key", "other-seed")
+	c := spawnWithFingerprint(t, srv, other.Fingerprint(t))
+	c.WaitLog(t, "Connection error: ssh: handshake failed: Invalid fingerprint (", 10*time.Second)
+}
