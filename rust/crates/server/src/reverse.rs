@@ -48,8 +48,8 @@ pub async fn bind_reverse(handle: server::Handle, remote: Remote) {
     let mut conns = JoinSet::new();
     loop {
         tokio::select! {
-            accepted = listener.accept() => {
-                let Ok((conn, _)) = accepted else { return };
+            accepted = chisel_tunnel::tcp::accept(&listener) => {
+                let Ok(conn) = accepted else { return };
                 let handle = handle.clone();
                 let dest = dest.clone();
                 conns.spawn(async move {

@@ -40,8 +40,8 @@ pub async fn serve(
     loop {
         tokio::select! {
             () = &mut shutdown => return Ok(()),
-            accepted = listener.accept() => {
-                let (tcp, _) = accepted.map_err(|e| e.to_string())?;
+            accepted = chisel_tunnel::tcp::accept(&listener) => {
+                let tcp = accepted.map_err(|e| e.to_string())?;
                 count += 1;
                 sessions.spawn(connection(config.clone(), tcp, options.clone(), count));
             }
@@ -266,7 +266,7 @@ fn dial_failure_text(dest: &str, err: &std::io::Error) -> String {
 /// Dial the target within `timeout`; on failure, the channel-open rejection Go sends
 /// (`ssh.ConnectionFailed` carrying the dial error, `tunnel_out_ssh.go:69-75`).
 async fn dial(dest: &str, timeout: Duration) -> Result<TcpStream, ChannelOpenFailure> {
-    let dialed = tokio::time::timeout(timeout, TcpStream::connect(dest))
+    let dialed = tokio::time::timeout(timeout, chisel_tunnel::tcp::connect(dest))
         .await
         .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
     dialed.map_err(|e| {

@@ -445,7 +445,7 @@ async fn serve_udp(session: Arc<Handle<Handler>>, socket: UdpSocket, dest: Strin
 /// Accepts local connections and tunnels each through a `chisel` channel.
 async fn serve_remote(session: Arc<Handle<Handler>>, listener: TcpListener, dest: String) {
     loop {
-        let Ok((conn, _)) = listener.accept().await else {
+        let Ok(conn) = chisel_tunnel::tcp::accept(&listener).await else {
             continue;
         };
         let session = session.clone();

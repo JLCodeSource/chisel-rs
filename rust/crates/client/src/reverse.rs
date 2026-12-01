@@ -6,7 +6,6 @@ use chisel_tunnel::udp::Limits;
 use russh::Channel;
 use russh::ChannelOpenFailure;
 use russh::client::{ChannelOpenHandle, Msg};
-use tokio::net::TcpStream;
 
 use crate::log::debug;
 
@@ -20,7 +19,7 @@ pub async fn serve(channel: Channel<Msg>, reply: ChannelOpenHandle, target: Stri
         let _ = chisel_tunnel::udp::handle(channel.into_stream(), &target, limits).await;
         return;
     }
-    match TcpStream::connect(&target).await {
+    match chisel_tunnel::tcp::connect(&target).await {
         Ok(mut conn) => {
             reply.accept().await;
             let _ = tokio::io::copy_bidirectional(&mut conn, &mut channel.into_stream()).await;

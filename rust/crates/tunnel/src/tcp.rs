@@ -8,10 +8,15 @@ use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 
 /// Dial `addr`.
 pub async fn connect(addr: impl ToSocketAddrs) -> io::Result<TcpStream> {
-    TcpStream::connect(addr).await
+    tuned(TcpStream::connect(addr).await?)
 }
 
 /// Accept the next connection on `listener`.
 pub async fn accept(listener: &TcpListener) -> io::Result<TcpStream> {
-    listener.accept().await.map(|(stream, _)| stream)
+    tuned(listener.accept().await?.0)
+}
+
+fn tuned(stream: TcpStream) -> io::Result<TcpStream> {
+    stream.set_nodelay(true)?;
+    Ok(stream)
 }
