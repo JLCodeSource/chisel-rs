@@ -13,9 +13,14 @@ import (
 	"github.com/jpillora/chisel/conformance/ratchet"
 )
 
+// expectationsPath is a file (or glob) inside conformance/expectations.
+func expectationsPath(name string) string {
+	return filepath.Join("..", "expectations", name)
+}
+
 func TestEveryComboHasAnExpectationsFile(t *testing.T) {
 	for _, c := range matrix.Combos() {
-		if _, err := os.Stat(filepath.Join("..", "expectations", c.Name()+".txt")); err != nil {
+		if _, err := os.Stat(expectationsPath(c.Name() + ".txt")); err != nil {
 			t.Errorf("%s: %v", c.Name(), err)
 		}
 	}
@@ -36,7 +41,7 @@ func TestGoGoExpectsEveryTest(t *testing.T) {
 		}
 	}
 	slices.Sort(all)
-	data, err := os.ReadFile(filepath.Join("..", "expectations", "go-go.txt"))
+	data, err := os.ReadFile(expectationsPath("go-go.txt"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +55,7 @@ func TestGoGoExpectsEveryTest(t *testing.T) {
 // leading header of "#" comment lines, then one test name per line, strictly
 // ascending (so no duplicates), ending in a newline.
 func TestExpectationsFilesAreSortedAndUnique(t *testing.T) {
-	files, err := filepath.Glob(filepath.Join("..", "expectations", "*.txt"))
+	files, err := filepath.Glob(expectationsPath("*.txt"))
 	if err != nil || len(files) == 0 {
 		t.Fatalf("no expectations files: %v", err)
 	}
