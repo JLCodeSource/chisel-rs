@@ -2,8 +2,8 @@
 
 use chisel_core::remote::Remote;
 use chisel_tunnel::udp::Limits;
+use russh::Disconnect;
 use russh::server;
-use russh::{ChannelOpenFailure, Disconnect};
 
 use crate::log::info;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -91,26 +91,13 @@ async fn serve_udpsocks(handle: server::Handle, listener: TcpListener, remote: &
             let chan = handle
                 .channel_open_custom("chisel", dest.as_bytes())
                 .await
-                .map_err(open_failure)?;
+                .map_err(chisel_tunnel::OpenFailure::from)?;
             Ok(chan.into_stream())
         }
     })
     .await;
     if let Err(e) = result {
         info!("session: SOCKS UDP read error on {}: {e}", remote.local());
-    }
-}
-
-/// Go's `ssh.OpenChannelError` reasons, as the SOCKS entry distinguishes them.
-fn open_failure(e: russh::Error) -> chisel_tunnel::OpenFailure {
-    match e {
-        russh::Error::ChannelOpenFailure(ChannelOpenFailure::AdministrativelyProhibited) => {
-            chisel_tunnel::OpenFailure::Prohibited
-        }
-        russh::Error::ChannelOpenFailure(ChannelOpenFailure::ConnectFailed) => {
-            chisel_tunnel::OpenFailure::ConnectionFailed
-        }
-        _ => chisel_tunnel::OpenFailure::Other,
     }
 }
 

@@ -34,6 +34,20 @@ pub enum OpenFailure {
     Other,
 }
 
+impl From<russh::Error> for OpenFailure {
+    fn from(e: russh::Error) -> Self {
+        match e {
+            russh::Error::ChannelOpenFailure(
+                russh::ChannelOpenFailure::AdministrativelyProhibited,
+            ) => Self::Prohibited,
+            russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::ConnectFailed) => {
+                Self::ConnectionFailed
+            }
+            _ => Self::Other,
+        }
+    }
+}
+
 /// Datagrams queued per association before the shared listener drops them (Go: `packets`).
 const QUEUE: usize = 16;
 
