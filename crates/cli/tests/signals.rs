@@ -202,6 +202,7 @@ fn client_sighup_cuts_the_retry_wait_short() {
 /// Go registers the literal signal number 0x1f for its "SIGUSR2" stats line
 /// (share/cos/signal.go:22), which is SIGSYS on Linux, so that is what a Go-compatible process
 /// must answer to as well (the conformance suite sends it).
+#[cfg(target_os = "linux")]
 #[test]
 fn server_stats_line_also_answers_gos_raw_signal_31() {
     assert_server_stats_on("31");
