@@ -42,11 +42,11 @@ def combo(client, server):
     return f"{client.lower()}-{server.lower()}"
 
 
-def passing(root, lane):
-    """{combo: (passing, baseline)} for a lane directory under conformance/expectations/."""
-    base = tests(root / lane / "go-go.txt")
+def passing(directory):
+    """{combo: (passing, baseline)} for one directory of <combo>.txt expectations files."""
+    base = tests(directory / "go-go.txt")
     return {
-        combo(c, s): (len(tests(root / lane / f"{combo(c, s)}.txt") & base), len(base))
+        combo(c, s): (len(tests(directory / f"{combo(c, s)}.txt") & base), len(base))
         for c, s in COMBOS
     }
 
@@ -65,7 +65,7 @@ def behaviour_totals(root):
 
 def render(root):
     exp = root / "conformance" / "expectations"
-    default, slow = passing(exp, "."), passing(exp / "slow", ".")
+    default, slow = passing(exp), passing(exp / "slow")
     rows = ["| Client | Server | Conformance tests | Slow lane |", "| ------ | ------ | ----------------- | --------- |"]
     for c, s in COMBOS:
         (p, n), (sp, sn) = default[combo(c, s)], slow[combo(c, s)]
