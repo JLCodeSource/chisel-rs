@@ -52,8 +52,8 @@ def free_port():
         return s.getsockname()[1]
 
 
-def backend(port, nbytes):
-    """Sends `nbytes` zeros to every connection."""
+def backend(port):
+    """Sends N zero bytes to every connection that sends the line "N"."""
     srv = socket.socket()
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", port))
@@ -62,7 +62,7 @@ def backend(port, nbytes):
 
     def serve(conn):
         with conn:
-            left = nbytes
+            left = int(conn.makefile("rb").readline() or 0)
             while left:
                 k = min(left, len(chunk))
                 conn.sendall(chunk[:k])
@@ -90,6 +90,7 @@ def wait_port(port, within=10):
 def transfer(port, nbytes):
     t = time.time()
     with socket.create_connection(("127.0.0.1", port)) as c:
+        c.sendall(f"{nbytes}\n".encode())
         left = nbytes
         while left:
             data = c.recv(1 << 20)
@@ -103,7 +104,7 @@ def run_pass(args, label, wrap_server=(), wrap_client=None):
     """One server+client pair; returns (client proc after exit, MB/s list)."""
     bport, sport, lport = free_port(), free_port(), free_port()
     nbytes = args.mb << 20
-    backend(bport, nbytes)
+    backend(bport)
     devnull = subprocess.DEVNULL
     server = subprocess.Popen(
         [*wrap_server, args.server, "server", "--host", "127.0.0.1", "--port", str(sport)],
@@ -114,7 +115,14 @@ def run_pass(args, label, wrap_server=(), wrap_client=None):
         stdout=devnull, stderr=devnull)
     wait_port(lport)
     side = wrap_client(client) if wrap_client else None
-    transfer(lport, 1 << 20)  # warm up
+    for attempt in range(20):  # warm up; the tunnel may need a moment after the port opens
+        try:
+            transfer(lport, 1 << 20)
+            break
+        except (RuntimeError, OSError):
+            if attempt == 19:
+                raise
+            time.sleep(0.2)
     rates = [transfer(lport, nbytes) for _ in range(args.rounds)]
     print(f"{label}: {[round(r) for r in rates]} MB/s", flush=True)
     if side:
