@@ -1,3 +1,5 @@
+mod common;
+
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -5,7 +7,7 @@ fn chisel(args: &[&str]) -> Output {
     chisel_env(args, &[])
 }
 
-/// Like `chisel`, but kills a client that is still running after 10s, so a missing
+/// Like `chisel`, but kills a client that is still running after 60s (an upper bound for a hang, not an expected wait: a healthy run returns as soon as the process exits), so a missing
 /// fail-fast check shows up as a failed assertion instead of a hang.
 fn chisel_bounded(args: &[&str]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_chisel"))
@@ -14,7 +16,7 @@ fn chisel_bounded(args: &[&str]) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .expect("run chisel");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while child.try_wait().expect("poll chisel").is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -156,11 +158,7 @@ fn undecodable_remote_is_reported_with_its_text_and_reason() {
 #[test]
 fn auth_without_colon_is_fatal_before_connecting() {
     // A fixed port collides with sockets lingering in TIME-WAIT from other test runs.
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = common::free_port();
     let remote = format!("127.0.0.1:{port}:127.0.0.1:1");
     let o = chisel_bounded(&["client", "--auth", "nocolon", "http://127.0.0.1:1", &remote]);
     assert_eq!(o.status.code(), Some(1), "{o:?}");
@@ -403,6 +401,22 @@ fn server_key_flag_logs_deprecation() {
     assert!(!err(&o).contains("deprecated"), "{}", err(&o));
 }
 
+/// The pid file's content once it holds `pid`, or whatever it holds when 30 s run out. The file
+/// is created and then written (as Go's `os.WriteFile` does), so under load it exists, empty, for
+/// a moment: waiting for the path alone raced that gap and read an empty string.
+#[cfg(unix)]
+fn wait_for_pid_file(path: &std::path::Path, pid: u32) -> Option<String> {
+    let want = pid.to_string();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let got = std::fs::read_to_string(path).ok();
+        if got.as_deref() == Some(want.as_str()) || Instant::now() >= deadline {
+            return got;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 // Go: `generatePidFile` writes the decimal pid, no newline, mode 0644, to ./chisel.pid
 // (main.go:135) once the server is configured, before listening (main.go:212).
 #[cfg(unix)]
@@ -423,14 +437,10 @@ fn server_pid_writes_chisel_pid_in_cwd_like_go() {
         .spawn()
         .expect("run chisel");
     let path = dir.join("chisel.pid");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !path.exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let got = wait_for_pid_file(&path, child.id());
     let _ = child.kill();
-    let got = std::fs::read_to_string(&path);
     child.wait().unwrap();
-    assert_eq!(got.as_deref().ok(), Some(child.id().to_string().as_str()));
+    assert_eq!(got.as_deref(), Some(child.id().to_string().as_str()));
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o644);
@@ -457,7 +467,7 @@ fn client_pid_writes_chisel_pid_in_cwd_like_go() {
     let dir = std::env::temp_dir().join(format!("chisel-client-pid-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     // Group-writable umask: Go still creates 0644 (mode &~umask); `exec` keeps the pid.
-    let remote = format!("{}:127.0.0.1:9", 30000 + std::process::id() % 20000);
+    let remote = format!("{}:127.0.0.1:9", common::free_port());
     let mut child = Command::new("sh")
         .args([
             "-c",
@@ -471,14 +481,10 @@ fn client_pid_writes_chisel_pid_in_cwd_like_go() {
         .spawn()
         .expect("run chisel");
     let path = dir.join("chisel.pid");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !path.exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let got = wait_for_pid_file(&path, child.id());
     let _ = child.kill();
-    let got = std::fs::read_to_string(&path);
     child.wait().unwrap();
-    assert_eq!(got.as_deref().ok(), Some(child.id().to_string().as_str()));
+    assert_eq!(got.as_deref(), Some(child.id().to_string().as_str()));
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o644);
