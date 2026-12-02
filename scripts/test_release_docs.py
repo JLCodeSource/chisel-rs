@@ -1,0 +1,50 @@
+"""Guards for the v0.1.0 release documents: version, changelog, README and perf page."""
+
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BENCH_RUN = "46793938160"
+
+
+def read(name):
+    return (ROOT / name).read_text()
+
+
+class ReleaseDocs(unittest.TestCase):
+    def test_workspace_version_matches_the_newest_changelog_entry(self):
+        cargo = re.search(r'(?m)^version = "([^"]+)"', read("Cargo.toml")).group(1)
+        entries = re.findall(r"(?m)^## \[(\d+\.\d+\.\d+)\]", read("CHANGELOG.md"))
+        self.assertTrue(entries, "CHANGELOG.md has no '## [x.y.z]' entry")
+        self.assertEqual(cargo, entries[0])
+
+    def test_changelog_states_known_limits(self):
+        text = read("CHANGELOG.md")
+        self.assertIn("Known limits", text)
+        self.assertIn("go-rust", text)
+
+    def test_perf_page_has_the_bench_results(self):
+        text = read("docs/perf.md")
+        self.assertNotIn("None recorded yet", text)
+        self.assertIn(f"actions/runs/{BENCH_RUN}", text)
+        self.assertIn("throughput_100MB_MBps", text)
+
+    def test_readme_relative_links_resolve(self):
+        text = read("README.md")
+        for target in re.findall(r"\]\((?!https?:|#|mailto:)([^)#\s]+)", text):
+            self.assertTrue((ROOT / target).exists(), f"README links to missing {target}")
+
+    def test_readme_documents_installing_the_release_archives(self):
+        text = read("README.md")
+        for needle in ("chisel-rs_", "SHA256SUMS", "sha256sum -c", "releases"):
+            self.assertIn(needle, text)
+
+    def test_readme_summarises_performance_and_links_the_run(self):
+        text = read("README.md")
+        self.assertIn(f"actions/runs/{BENCH_RUN}", text)
+        self.assertNotIn("215 tests", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
