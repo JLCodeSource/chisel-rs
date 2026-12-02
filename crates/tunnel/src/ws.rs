@@ -21,12 +21,14 @@ pub const PROTOCOL_VERSION: &str = "chisel-v3";
 
 type WsError = tokio_tungstenite::tungstenite::Error;
 
-/// Largest binary message written: the 4096-byte read of Go's SSH transport (`bufio.Reader`).
-/// Go's `wsConn.Read` copies the remainder of a message into a fresh buffer on every short read
-/// (`share/cnet/conn_ws.go:61-69`), quadratic in the message size, and its `ReadMessage` grows a
-/// buffer per message; messages that fit one read cost the Go peer neither. Several messages
-/// share one TCP write (`write_does_not_flush`). Well below Go's read limit (`conn_ws.go:20-21`).
-const MAX_MESSAGE: usize = 4096;
+/// Largest binary message written. russh writes one framed SSH packet per write and the cap
+/// leaves room for it, so each packet is one message. The tunnel's copy chunk is sized so that
+/// packet stays under 32768 bytes (`stats::COPY_BUF_SIZE`): Go's `ReadMessage` buffers a
+/// message with `io.ReadAll`, and anything over 32 KiB becomes a large (40 KiB) allocation.
+/// Go's `wsConn.Read` also re-copies the remainder of a message on every short read
+/// (`share/cnet/conn_ws.go:61-69`), so messages holding many packets are costly for the Go peer.
+/// Well below Go's read limit (`conn_ws.go:20-21`).
+const MAX_MESSAGE: usize = 64 * 1024;
 
 /// Adapts a WebSocket of binary messages to a byte stream (Go's `cnet.wsConn`).
 pub struct WsStream<S> {
@@ -299,22 +301,18 @@ mod tests {
         assert_eq!(got, data);
     }
 
-    /// Go's `wsConn.Read` is handed the 4096-byte buffer of the SSH transport's `bufio.Reader`
-    /// and, when a message is longer, copies the remainder into a fresh buffer on every read
-    /// (`share/cnet/conn_ws.go:61-69`): a 32 KiB message costs about 120 KiB of copying and
-    /// garbage, quadratic in its size. Messages that fit that read leave nothing to re-copy.
-    /// (This replaces `framed_ssh_packet_is_one_message`, whose premise, that Go's server writes
-    /// one message per packet, the wire trace of a 100 MB transfer disproved.)
+    /// One framed SSH packet (32 KiB of channel data plus header, padding and tag) is one
+    /// message, as Go's server writes it: splitting it leaves a tiny tail message.
     #[tokio::test]
-    async fn messages_fit_the_go_transport_read_buffer() {
+    async fn framed_ssh_packet_is_one_message() {
         let mut ws = WsStream::new(Collect::default());
-        ws.write_all(&vec![7u8; 32 * 1024 + 64]).await.unwrap();
-        for m in &ws.inner.messages {
-            let Message::Binary(b) = m else {
-                panic!("non-binary message")
-            };
-            assert!(b.len() <= 4096, "message of {} bytes", b.len());
-        }
+        let packet = vec![7u8; 32 * 1024 + 64];
+        ws.write_all(&packet).await.unwrap();
+        assert_eq!(
+            ws.inner.messages.len(),
+            1,
+            "one packet went out in several messages"
+        );
     }
 
     /// russh flushes after each batch of packets, so a write need not flush: with one flush
