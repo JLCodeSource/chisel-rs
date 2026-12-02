@@ -200,6 +200,52 @@ fn installing_a_cipher_starts_a_new_write_key_epoch() {
     assert_eq!(writer.buffer().bytes, b"encrypted epoch".len());
 }
 
+/// CHISEL PATCH 11: `flush_into` writes each queued packet with its own `write` call, so a
+/// message-oriented transport (chisel's websocket) can send one packet per message.
+#[cfg(test)]
+#[tokio::test]
+async fn flush_into_writes_one_packet_per_write() {
+    struct Writes(Vec<usize>);
+    impl tokio::io::AsyncWrite for Writes {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.0.push(buf.len());
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    let mut writer = PacketWriter::clear();
+    writer.packet_raw(&[94; 100]).unwrap();
+    writer.write_packet(|buf| {
+        buf.extend_from_slice(&[94; 200]);
+        Ok(())
+    })
+    .unwrap();
+    writer.packet_raw(&[94; 300]).unwrap();
+    let total = writer.buffer().buffer.len();
+
+    let mut out = Writes(Vec::new());
+    writer.flush_into(&mut out).await.unwrap();
+
+    assert_eq!(out.0.len(), 3, "write sizes {:?}", out.0);
+    assert_eq!(out.0.iter().sum::<usize>(), total);
+}
+
 // `tokio::test` is resolved even in non-test builds, and the WASM target's
 // tokio has no `macros` feature; `#[cfg(test)]` drops the item first.
 #[cfg(test)]
@@ -397,6 +443,8 @@ pub(crate) struct PacketWriter {
     compress: Compress,
     packet_buffer: Vec<u8>,
     write_buffer: SSHBuffer,
+    /// End offset in `write_buffer` of each queued packet (CHISEL PATCH 11).
+    packet_ends: Vec<usize>,
 }
 
 impl Debug for PacketWriter {
@@ -420,7 +468,12 @@ impl PacketWriter {
             compress,
             packet_buffer: Vec::new(),
             write_buffer: SSHBuffer::new(),
+            packet_ends: Vec::new(),
         }
+    }
+
+    fn mark_packet_end(&mut self) {
+        self.packet_ends.push(self.write_buffer.buffer.len());
     }
 
     fn prepare_packet<F: FnOnce(&mut Vec<u8>) -> Result<(), Error>>(
@@ -469,6 +522,7 @@ impl PacketWriter {
 
                 self.cipher
                     .finish_packet(offset, payload_len, &mut self.write_buffer);
+                self.mark_packet_end();
                 Ok(())
             }
             Err(err) => {
@@ -495,6 +549,7 @@ impl PacketWriter {
 
                 self.cipher
                     .finish_packet(offset, payload_len, &mut self.write_buffer);
+                self.mark_packet_end();
                 Ok(())
             }
             Err(err) => {
@@ -509,6 +564,7 @@ impl PacketWriter {
             debug!("> msg type {message_type:?}, len {}", buf.len());
             if matches!(&self.compress, Compress::None) {
                 self.cipher.write(buf, &mut self.write_buffer);
+                self.mark_packet_end();
             } else {
                 self.write_compressed_payload_into_output(buf)?;
             }
@@ -607,12 +663,26 @@ impl PacketWriter {
         self.write_buffer.seqn = Wrapping(0);
     }
 
+    /// Writes the queued bytes one packet per `write_all`, so a message-oriented transport
+    /// (chisel's websocket) sends one packet per message, as Go's SSH transport does
+    /// (CHISEL PATCH 11).
     pub async fn flush_into<W: AsyncWrite + Unpin>(&mut self, w: &mut W) -> std::io::Result<()> {
-        if !self.write_buffer.buffer.is_empty() {
-            w.write_all(&self.write_buffer.buffer).await?;
+        let buffer = &self.write_buffer.buffer;
+        if !buffer.is_empty() {
+            let mut start = 0;
+            for &end in &self.packet_ends {
+                if end > start && end <= buffer.len() {
+                    w.write_all(&buffer[start..end]).await?;
+                    start = end;
+                }
+            }
+            if start < buffer.len() {
+                w.write_all(&buffer[start..]).await?;
+            }
             w.flush().await?;
             self.write_buffer.buffer.clear();
         }
+        self.packet_ends.clear();
         Ok(())
     }
 }

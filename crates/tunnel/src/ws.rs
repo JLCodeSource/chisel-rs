@@ -21,11 +21,13 @@ pub const PROTOCOL_VERSION: &str = "chisel-v3";
 
 type WsError = tokio_tungstenite::tungstenite::Error;
 
-/// Largest binary message written: one SSH channel packet (`x/crypto/ssh` `channelMaxPacket`,
-/// 32 KiB). Go's `wsConn.Read` re-copies the remainder of a message on every short read
-/// (`share/cnet/conn_ws.go:61-69`), so a message holding many packets costs the Go peer a copy
-/// per packet. Well below Go's read limit (`conn_ws.go:20-21`).
-const MAX_MESSAGE: usize = 32 * 1024;
+/// Largest binary message written. russh writes one framed SSH packet per write (a 32 KiB
+/// channel packet, `x/crypto/ssh` `channelMaxPacket`, plus framing), and the cap leaves room
+/// for it, so each packet is one message as in Go's transport. Go's `wsConn.Read` re-copies the
+/// remainder of a message on every short read (`share/cnet/conn_ws.go:61-69`), so messages
+/// holding many packets are costly for the Go peer. Well below Go's read limit
+/// (`conn_ws.go:20-21`).
+const MAX_MESSAGE: usize = 64 * 1024;
 
 /// Adapts a WebSocket of binary messages to a byte stream (Go's `cnet.wsConn`).
 pub struct WsStream<S> {
@@ -98,9 +100,8 @@ where
         Pin::new(&mut self.inner)
             .start_send(Message::Binary(data.to_vec().into()))
             .map_err(io_err)?;
-        // russh does not always flush after a write, so flush eagerly. A pending flush
-        // is finished by the next poll_write/poll_flush.
-        let _ = Pin::new(&mut self.inner).poll_flush(cx);
+        // No flush here: russh flushes after each batch of packets (`flush_into`) and after
+        // the SSH id (CHISEL_PATCHES.md 12), so a batch shares one flush.
         Poll::Ready(Ok(data.len()))
     }
 
@@ -248,9 +249,12 @@ where
 mod tests {
     use super::*;
 
-    /// Records every message handed to the sink.
+    /// Records every message handed to the sink, and how often it was flushed.
     #[derive(Default)]
-    struct Collect(Vec<Message>);
+    struct Collect {
+        messages: Vec<Message>,
+        flushes: usize,
+    }
 
     impl Sink<Message> for Collect {
         type Error = WsError;
@@ -258,10 +262,11 @@ mod tests {
             Poll::Ready(Ok(()))
         }
         fn start_send(mut self: Pin<&mut Self>, m: Message) -> Result<(), WsError> {
-            self.0.push(m);
+            self.messages.push(m);
             Ok(())
         }
-        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+            self.flushes += 1;
             Poll::Ready(Ok(()))
         }
         fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), WsError>> {
@@ -278,9 +283,9 @@ mod tests {
         let mut ws = WsStream::new(Collect::default());
         let data: Vec<u8> = (0..1 << 20).map(|i| (i % 251) as u8).collect();
         ws.write_all(&data).await.unwrap();
-        let msgs = &ws.inner.0;
+        let msgs = &ws.inner.messages;
         assert!(
-            msgs.len() >= 32,
+            msgs.len() >= 16,
             "1 MiB went out in {} message(s)",
             msgs.len()
         );
@@ -289,10 +294,37 @@ mod tests {
             let Message::Binary(b) = m else {
                 panic!("non-binary message")
             };
-            assert!(b.len() <= 32 * 1024, "message of {} bytes", b.len());
+            assert!(b.len() <= MAX_MESSAGE, "message of {} bytes", b.len());
             got.extend_from_slice(b);
         }
         assert_eq!(got, data);
+    }
+
+    /// One framed SSH packet (32 KiB of channel data plus header, padding and tag) is one
+    /// message, as Go's server writes it: splitting it leaves a tiny tail message.
+    #[tokio::test]
+    async fn framed_ssh_packet_is_one_message() {
+        let mut ws = WsStream::new(Collect::default());
+        let packet = vec![7u8; 32 * 1024 + 64];
+        ws.write_all(&packet).await.unwrap();
+        assert_eq!(
+            ws.inner.messages.len(),
+            1,
+            "one packet went out in several messages"
+        );
+    }
+
+    /// russh flushes after each batch of packets, so a write need not flush: with one flush
+    /// per message every packet costs a syscall instead of the batch sharing one.
+    #[tokio::test]
+    async fn write_does_not_flush() {
+        let mut ws = WsStream::new(Collect::default());
+        for _ in 0..4 {
+            ws.write_all(&[1u8; 1000]).await.unwrap();
+        }
+        assert_eq!(ws.inner.flushes, 0, "writes flushed the sink");
+        ws.flush().await.unwrap();
+        assert_eq!(ws.inner.flushes, 1);
     }
 
     /// Go's dialer takes `CHISEL_WS_BUFF_SIZE` as both buffer sizes (`client_connect.go:93-94`).
