@@ -47,6 +47,30 @@ def render(summary, top=8):
     return "\n".join(rows)
 
 
+def ctxt_switches(status):
+    """(voluntary, nonvoluntary) context switches from the text of /proc/PID/task/TID/status."""
+    vals = {}
+    for line in status.splitlines():
+        key, _, value = line.partition(":")
+        if key.endswith("voluntary_ctxt_switches"):
+            vals[key] = int(value)
+    return vals.get("voluntary_ctxt_switches", 0), vals.get("nonvoluntary_ctxt_switches", 0)
+
+
+def process_ctxt_switches(pid):
+    """Context switches summed over all threads of `pid`."""
+    total = [0, 0]
+    for task in os.listdir(f"/proc/{pid}/task"):
+        try:
+            with open(f"/proc/{pid}/task/{task}/status") as f:
+                v, n = ctxt_switches(f.read())
+        except OSError:
+            continue
+        total[0] += v
+        total[1] += n
+    return tuple(total)
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -102,7 +126,8 @@ def transfer(port, nbytes):
     return nbytes / (1 << 20) / (time.time() - t)
 
 
-def run_pass(args, label, wrap_server=(), wrap_client=None, prefix_client=()):
+def run_pass(args, label, wrap_server=(), wrap_client=None, prefix_client=(), client_bin=None,
+             env=None, after=None):
     """One server+client pair; returns (client proc after exit, MB/s list)."""
     bport, sport, lport = free_port(), free_port(), free_port()
     nbytes = args.mb << 20
@@ -113,8 +138,8 @@ def run_pass(args, label, wrap_server=(), wrap_client=None, prefix_client=()):
         stdout=devnull, stderr=devnull)
     wait_port(sport)
     client = subprocess.Popen(
-        [*prefix_client, args.client, "client", f"http://127.0.0.1:{sport}", f"127.0.0.1:{lport}:127.0.0.1:{bport}"],
-        stdout=devnull, stderr=devnull)
+        [*prefix_client, client_bin or args.client, "client", f"http://127.0.0.1:{sport}", f"127.0.0.1:{lport}:127.0.0.1:{bport}"],
+        stdout=devnull, stderr=devnull, env=env)
     wait_port(lport)
     side = wrap_client(client) if wrap_client else None
     if side:
@@ -129,6 +154,8 @@ def run_pass(args, label, wrap_server=(), wrap_client=None, prefix_client=()):
             time.sleep(0.2)
     rates = [transfer(lport, nbytes) for _ in range(args.rounds)]
     print(f"{label}: {[round(r) for r in rates]} MB/s", flush=True)
+    if after:
+        after(client)
     if side:  # perf writes its data file on SIGINT
         side.send_signal(signal.SIGINT)
         side.wait()
@@ -151,6 +178,7 @@ def main():
     ap.add_argument("--mb", type=int, default=100)
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--name", default="run")
+    ap.add_argument("--pprof-client", help="Go client built with scripts/pprof_hook.go.txt")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     path = lambda s: os.path.join(args.out, f"{args.name}.{s}")
@@ -173,6 +201,24 @@ def main():
     # Pass 3: strace the client's reads.
     strace_client = ["strace", "-f", "-qq", "-e", "trace=read,recvfrom", "-o", path("client.strace")]
     run_pass(args, args.name + " strace(client)", prefix_client=strace_client)
+
+    # Pass 4: context switches of the client, and (with --pprof-client) its CPU and allocation
+    # profiles from a build with the overlay hook.
+    def ctxt(client):
+        v, n = process_ctxt_switches(client.pid)
+        mb = (args.rounds * args.mb) + 1
+        with open(path("ctxt.txt"), "w") as f:
+            f.write(f"client context switches over {mb} MB: voluntary {v}, nonvoluntary {n}, "
+                    f"voluntary per MB {v / mb:.1f}\n")
+    run_pass(args, args.name + " ctxt", after=ctxt)
+    if args.pprof_client:
+        env = dict(os.environ, CHISEL_PPROF_DIR=args.out)
+        def pprof(client):
+            client.send_signal(signal.SIGUSR1)
+            client.wait(30)
+            for kind in ("cpu", "allocs"):
+                os.replace(os.path.join(args.out, kind + ".pprof"), path(kind + ".pprof"))
+        run_pass(args, args.name + " pprof", client_bin=args.pprof_client, env=env, after=pprof)
 
     report = {}
     for side in ("server", "client"):
