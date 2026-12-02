@@ -1,0 +1,12 @@
+name: chisel-rs CodeQL config
+
+# Test-only code that is never shipped. Every alert raised in these paths so far was test
+# fixtures or harness code (alerts 1-22 and 26-27, dismissed 2026-12-02), so scanning them
+# only hides real findings in shipped code. crates/ and vendor/russh/src are still scanned.
+# paths-ignore applies to Rust, Python and Actions (build-mode none). Go is built with
+# autobuild, so Go files in conformance/ are still extracted; dismiss those by hand.
+paths-ignore:
+  - vendor/russh/tests
+  - vendor/russh/benches
+  - vendor/russh/examples
+  - conformance
