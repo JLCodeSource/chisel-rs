@@ -79,6 +79,21 @@ fn to_precision(n: f64, p: f64) -> f64 {
     }
 }
 
+/// The copy buffer of each direction: 32 KiB like Go's `io.Copy`, so every read (and so every
+/// SSH data packet and websocket message) is as big as the one a Go peer sends. tokio's default
+/// is 8 KiB, which made the Go client handle four times the packets per byte.
+pub const COPY_BUF_SIZE: usize = 32 * 1024;
+
+/// [`tokio::io::copy_bidirectional`] with [`COPY_BUF_SIZE`] buffers: the copy to use at every
+/// tunnel site.
+pub async fn copy_both<A, B>(a: &mut A, b: &mut B) -> std::io::Result<(u64, u64)>
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
+{
+    tokio::io::copy_bidirectional_with_sizes(a, b, COPY_BUF_SIZE, COPY_BUF_SIZE).await
+}
+
 /// Copy both ways until either side finishes (Go's `cio.Pipe`), returning the bytes sent
 /// (`a` to `b`) and received (`b` to `a`); a failed copy counts what it moved before failing.
 pub async fn pipe<A, B>(a: &mut A, b: &mut B) -> (u64, u64)
@@ -86,7 +101,7 @@ where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
 {
-    tokio::io::copy_bidirectional(a, b).await.unwrap_or((0, 0))
+    copy_both(a, b).await.unwrap_or((0, 0))
 }
 
 /// Pipe one tunnelled connection (`a` is the tunnel side, `b` the target or local side) and
@@ -113,8 +128,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::Arc;
     use std::sync::Mutex;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
     #[tokio::test]
     async fn counted_pipe_logs_open_traffic_and_close() {
@@ -143,6 +162,48 @@ mod tests {
                 "conn#1: Close [0/1]"
             ]
         );
+    }
+
+    /// Records the size of every `poll_write`; reads as an empty stream.
+    struct WriteSizes(Arc<Mutex<Vec<usize>>>);
+
+    impl AsyncRead for WriteSizes {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for WriteSizes {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0.lock().unwrap().push(buf.len());
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Go's `io.Copy` moves 32 KiB at a time (`cio/pipe.go`), so a 32 KiB write on one side
+    /// must reach the other as a single 32 KiB write (one SSH data packet), not four of 8 KiB.
+    #[tokio::test]
+    async fn pipe_forwards_a_32_kib_read_as_one_write() {
+        let (mut backend, mut feed) = tokio::io::duplex(64 * 1024);
+        feed.write_all(&vec![1u8; 32 * 1024]).await.unwrap();
+        feed.shutdown().await.unwrap();
+        let sizes = Arc::new(Mutex::new(Vec::new()));
+        pipe(&mut backend, &mut WriteSizes(sizes.clone())).await;
+        assert_eq!(*sizes.lock().unwrap(), [32 * 1024]);
     }
 
     #[test]
