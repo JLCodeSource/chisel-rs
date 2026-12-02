@@ -7,6 +7,7 @@
 mod socks;
 mod socks_relay;
 mod socks_udp;
+pub mod ssh;
 pub mod stats;
 pub mod tcp;
 pub mod udp;
