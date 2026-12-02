@@ -8,15 +8,21 @@ exclude = ["vendor"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-publish = false
+rust-version = "1.89"
+repository = "https://github.com/JLCodeSource/chisel-rs"
+homepage = "https://github.com/JLCodeSource/chisel-rs#readme"
+publish = true
 
 [workspace.dependencies]
-chisel-core = { path = "crates/core" }
-chisel-tunnel = { path = "crates/tunnel" }
-chisel-client = { path = "crates/client" }
-chisel-server = { path = "crates/server" }
-# Patched fork, see vendor/russh/CHISEL_PATCHES.md and docs/decisions/0001-ssh-library.md
-russh = { path = "vendor/russh" }
+# Published as chisel-rs-*; the dependency keys keep the `chisel_core::…` import paths.
+# `cargo publish` needs a version next to each path (docs/publishing.md).
+chisel-core = { package = "chisel-rs-core", version = "0.1.0", path = "crates/core" }
+chisel-tunnel = { package = "chisel-rs-tunnel", version = "0.1.0", path = "crates/tunnel" }
+chisel-client = { package = "chisel-rs-client", version = "0.1.0", path = "crates/client" }
+chisel-server = { package = "chisel-rs-server", version = "0.1.0", path = "crates/server" }
+# Patched fork, published as chisel-rs-russh: see vendor/russh/CHISEL_PATCHES.md and
+# docs/decisions/0001-ssh-library.md. Its lib is still named `russh`.
+russh = { package = "chisel-rs-russh", version = "0.65.4", path = "vendor/russh" }
 clap = { version = "4", features = ["derive", "env"] }
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = "0.27"

@@ -1,4 +1,8 @@
 //! chisel server mode. Flag names match `chisel server --help` of the Go original.
+//!
+//! This crate is an internal building block of the [chisel-rs](https://crates.io/crates/chisel-rs)
+//! binary, published only so that `cargo install chisel-rs` works. It has no stable API yet:
+//! any release may change it.
 
 use clap::Args;
 

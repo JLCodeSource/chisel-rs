@@ -1,9 +1,21 @@
 [package]
-name = "chisel-tunnel"
+name = "chisel-rs-tunnel"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
 publish.workspace = true
+description = "Internal building block of the chisel-rs binary (SSH over WebSocket tunnel plumbing); no stable API yet."
+readme = "README.md"
+keywords = ["chisel", "tunnel", "ssh", "websocket"]
+categories = ["network-programming"]
+include = ["/src/**/*.rs", "/Cargo.toml", "/README.md", "/LICENSE"]
+
+# The lib keeps its pre-crates.io name, so the code says `use chisel_tunnel::…`.
+[lib]
+name = "chisel_tunnel"
 
 [dependencies]
 chisel-core.workspace = true

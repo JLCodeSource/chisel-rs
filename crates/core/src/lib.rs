@@ -1,4 +1,8 @@
 //! Shared types for chisel-rs: version, (later) settings, remote parsing, crypto.
+//!
+//! This crate is an internal building block of the [chisel-rs](https://crates.io/crates/chisel-rs)
+//! binary, published only so that `cargo install chisel-rs` works. It has no stable API yet:
+//! any release may change it.
 
 mod go_regex;
 mod json;

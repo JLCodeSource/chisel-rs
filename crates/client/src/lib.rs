@@ -1,4 +1,8 @@
 //! chisel client mode. Flag names match `chisel client --help` of the Go original.
+//!
+//! This crate is an internal building block of the [chisel-rs](https://crates.io/crates/chisel-rs)
+//! binary, published only so that `cargo install chisel-rs` works. It has no stable API yet:
+//! any release may change it.
 
 use chisel_core::duration::{env_duration, parse_duration};
 use chisel_core::remote::{Remote, decode_remote};

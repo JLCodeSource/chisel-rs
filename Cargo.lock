@@ -373,25 +373,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "chisel"
+name = "chisel-rs"
 version = "0.1.0"
 dependencies = [
- "chisel-client",
- "chisel-core",
- "chisel-server",
+ "chisel-rs-client",
+ "chisel-rs-core",
+ "chisel-rs-server",
  "clap",
  "rustls",
  "rustls-pki-types",
 ]
 
 [[package]]
-name = "chisel-client"
+name = "chisel-rs-client"
 version = "0.1.0"
 dependencies = [
- "chisel-core",
- "chisel-tunnel",
+ "chisel-rs-core",
+ "chisel-rs-russh",
+ "chisel-rs-tunnel",
  "clap",
- "russh",
  "rustls",
  "serde",
  "serde_json",
@@ -399,16 +399,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "chisel-core"
+name = "chisel-rs-core"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "chisel-rs-russh",
  "chrono",
  "getrandom 0.4.3",
  "md5",
  "p256",
  "regex",
- "russh",
  "rustls",
  "rustls-native-certs",
  "serde",
@@ -418,15 +418,83 @@ dependencies = [
 ]
 
 [[package]]
-name = "chisel-server"
+name = "chisel-rs-russh"
+version = "0.65.4"
+dependencies = [
+ "aes",
+ "aws-lc-rs",
+ "bitflags",
+ "block-padding",
+ "byteorder",
+ "bytes",
+ "cbc",
+ "cipher",
+ "crypto-bigint",
+ "ctr",
+ "curve25519-dalek",
+ "data-encoding",
+ "delegate",
+ "der",
+ "digest 0.11.3",
+ "ecdsa",
+ "ed25519-dalek",
+ "elliptic-curve",
+ "enum_dispatch",
+ "flate2",
+ "futures",
+ "getrandom 0.4.3",
+ "ghash",
+ "hex-literal",
+ "hmac",
+ "inout",
+ "keccak",
+ "log",
+ "md5",
+ "ml-kem",
+ "module-lattice",
+ "num-bigint 0.5.1",
+ "p256",
+ "p384",
+ "p521",
+ "pageant",
+ "pbkdf2",
+ "pkcs1",
+ "pkcs5",
+ "pkcs8",
+ "polyval",
+ "rand 0.10.4",
+ "rand_core 0.10.1",
+ "rsa",
+ "russh-cryptovec",
+ "russh-util",
+ "salsa20",
+ "scrypt",
+ "sec1",
+ "sha1 0.11.0",
+ "sha2",
+ "sha3",
+ "signature",
+ "spki",
+ "ssh-encoding",
+ "ssh-key",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "typenum",
+ "universal-hash",
+ "zeroize",
+]
+
+[[package]]
+name = "chisel-rs-server"
 version = "0.1.0"
 dependencies = [
- "chisel-core",
- "chisel-tunnel",
+ "chisel-rs-core",
+ "chisel-rs-russh",
+ "chisel-rs-tunnel",
  "clap",
  "instant-acme",
  "rcgen",
- "russh",
  "serde_json",
  "time",
  "tokio",
@@ -435,12 +503,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "chisel-tunnel"
+name = "chisel-rs-tunnel"
 version = "0.1.0"
 dependencies = [
- "chisel-core",
+ "chisel-rs-core",
+ "chisel-rs-russh",
  "futures-util",
- "russh",
  "serde_json",
  "tokio",
  "tokio-rustls",
@@ -2037,74 +2105,6 @@ dependencies = [
  "sha2",
  "signature",
  "spki",
- "zeroize",
-]
-
-[[package]]
-name = "russh"
-version = "0.65.4"
-dependencies = [
- "aes",
- "aws-lc-rs",
- "bitflags",
- "block-padding",
- "byteorder",
- "bytes",
- "cbc",
- "cipher",
- "crypto-bigint",
- "ctr",
- "curve25519-dalek",
- "data-encoding",
- "delegate",
- "der",
- "digest 0.11.3",
- "ecdsa",
- "ed25519-dalek",
- "elliptic-curve",
- "enum_dispatch",
- "flate2",
- "futures",
- "getrandom 0.4.3",
- "ghash",
- "hex-literal",
- "hmac",
- "inout",
- "keccak",
- "log",
- "md5",
- "ml-kem",
- "module-lattice",
- "num-bigint 0.5.1",
- "p256",
- "p384",
- "p521",
- "pageant",
- "pbkdf2",
- "pkcs1",
- "pkcs5",
- "pkcs8",
- "polyval",
- "rand 0.10.4",
- "rand_core 0.10.1",
- "rsa",
- "russh-cryptovec",
- "russh-util",
- "salsa20",
- "scrypt",
- "sec1",
- "sha1 0.11.0",
- "sha2",
- "sha3",
- "signature",
- "spki",
- "ssh-encoding",
- "ssh-key",
- "subtle",
- "thiserror",
- "tokio",
- "typenum",
- "universal-hash",
  "zeroize",
 ]
 

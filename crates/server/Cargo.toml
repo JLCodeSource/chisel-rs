@@ -1,9 +1,21 @@
 [package]
-name = "chisel-server"
+name = "chisel-rs-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
 publish.workspace = true
+description = "Internal building block of the chisel-rs binary (server mode); no stable API yet."
+readme = "README.md"
+keywords = ["chisel", "tunnel", "ssh", "websocket"]
+categories = ["network-programming"]
+include = ["/src/**/*.rs", "/Cargo.toml", "/README.md", "/LICENSE"]
+
+# The lib keeps its pre-crates.io name, so the code says `use chisel_server::…`.
+[lib]
+name = "chisel_server"
 
 [dependencies]
 chisel-core.workspace = true

@@ -59,6 +59,17 @@ tar -xzf chisel-rs_<version>_linux_x86_64.tar.gz
 ./chisel-rs_<version>_linux_x86_64/chisel --version
 ```
 
+### From crates.io
+
+With a Rust toolchain (1.89 or later):
+
+```sh
+cargo install chisel-rs
+chisel --version
+```
+
+The crate is `chisel-rs` (the name `chisel` on crates.io belongs to an unrelated project); the binary it installs is `chisel`. Its libraries (`chisel-rs-core`, `-tunnel`, `-client`, `-server`) and the patched SSH library `chisel-rs-russh` are published only as its building blocks and have no stable API yet.
+
 ### Building from source
 
 With a Rust toolchain:

@@ -1,9 +1,17 @@
 [package]
-name = "chisel"
+name = "chisel-rs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
 publish.workspace = true
+description = "Fast TCP/UDP tunnel over HTTP, secured via SSH: a wire-compatible Rust port of jpillora/chisel. Installs the `chisel` binary."
+readme = "../../README.md"
+keywords = ["chisel", "tunnel", "ssh", "websocket", "proxy"]
+categories = ["command-line-utilities", "network-programming"]
+include = ["/src/**/*.rs", "/src/help/*.txt", "/Cargo.toml", "/LICENSE"]
 
 [dependencies]
 chisel-core.workspace = true
