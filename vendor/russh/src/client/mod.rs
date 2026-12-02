@@ -1265,6 +1265,7 @@ where
 
     write_buffer.send_ssh_id(&config.as_ref().client_id);
     map_err!(stream.write_all(&write_buffer.buffer).await)?;
+    map_err!(stream.flush().await)?; // CHISEL PATCH 12
 
     // Reading SSH id and allocating a session if correct.
     let mut stream = SshRead::new(stream);

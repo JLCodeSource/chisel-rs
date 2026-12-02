@@ -113,3 +113,8 @@ Test: conformance `TestClientLogsConnectionErrorOnReset` (`rust-go`, `rust-rust`
 russh queues many packets and wrote them with one `write_all`; chisel's websocket turns each write into a
 message, so messages straddled packets. `PacketWriter` records packet ends and `flush_into` writes
 one packet per `write_all`, as Go's transport does. Test: `sshbuffer::flush_into_writes_one_packet_per_write`.
+
+### 12. Flush the SSH id (`src/server/mod.rs`, `src/client/mod.rs`)
+The id line was written with `write_all` and no flush, which a buffering transport (chisel's websocket)
+holds back. Flushing it lets the transport stop flushing every write. Test: the conformance handshake
+combos (`go-rust`, `rust-go`, `rust-rust`) and `ws::tests::write_does_not_flush`.

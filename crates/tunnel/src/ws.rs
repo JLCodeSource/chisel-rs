@@ -100,9 +100,8 @@ where
         Pin::new(&mut self.inner)
             .start_send(Message::Binary(data.to_vec().into()))
             .map_err(io_err)?;
-        // russh does not always flush after a write, so flush eagerly. A pending flush
-        // is finished by the next poll_write/poll_flush.
-        let _ = Pin::new(&mut self.inner).poll_flush(cx);
+        // No flush here: russh flushes after each batch of packets (`flush_into`) and after
+        // the SSH id (CHISEL_PATCHES.md 12), so a batch shares one flush.
         Poll::Ready(Ok(data.len()))
     }
 
