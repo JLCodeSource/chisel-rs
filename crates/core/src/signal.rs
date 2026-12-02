@@ -61,7 +61,9 @@ pub fn stats_line(tasks: usize, rss_bytes: u64) -> String {
     )
 }
 
-/// Resident set size in bytes (`VmRSS`); 0 where `/proc` is unavailable.
+/// Resident set size in bytes (`VmRSS`); 0 where `/proc` is unavailable. Only the POSIX
+/// SIGUSR2 stats logger reports it.
+#[cfg(unix)]
 fn resident_bytes() -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .ok()

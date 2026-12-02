@@ -55,6 +55,11 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      # tests/go_server.rs builds the upstream Go binary to interoperate with.
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo build --release

@@ -268,6 +268,7 @@ fn keygen_ignores_chisel_key_env_like_go() {
     assert_ne!(s, CHISEL_KEY, "env seed must not be used by --keygen");
 }
 
+#[cfg(unix)]
 #[test]
 fn keygen_to_file_writes_key_with_mode_0600() {
     use std::os::unix::fs::PermissionsExt;
