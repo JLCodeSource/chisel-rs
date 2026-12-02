@@ -252,7 +252,7 @@ mod tests {
 
     /// Records every message handed to the sink.
     #[derive(Default)]
-    struct Collect(Vec<Message>);
+    struct Collect(Vec<Message>, usize);
 
     impl Sink<Message> for Collect {
         type Error = WsError;
@@ -263,7 +263,8 @@ mod tests {
             self.0.push(m);
             Ok(())
         }
-        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+            self.1 += 1;
             Poll::Ready(Ok(()))
         }
         fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), WsError>> {
@@ -309,6 +310,19 @@ mod tests {
             1,
             "one packet went out in several messages"
         );
+    }
+
+    /// russh flushes after each batch of packets, so a write need not flush: with one flush
+    /// per message every packet costs a syscall instead of the batch sharing one.
+    #[tokio::test]
+    async fn write_does_not_flush() {
+        let mut ws = WsStream::new(Collect::default());
+        for _ in 0..4 {
+            ws.write_all(&[1u8; 1000]).await.unwrap();
+        }
+        assert_eq!(ws.inner.1, 0, "writes flushed the sink");
+        ws.flush().await.unwrap();
+        assert_eq!(ws.inner.1, 1);
     }
 
     /// Go's dialer takes `CHISEL_WS_BUFF_SIZE` as both buffer sizes (`client_connect.go:93-94`).
