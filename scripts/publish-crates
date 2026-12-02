@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Publish the six chisel-rs crates to crates.io, in dependency order (docs/publishing.md).
+
+usage: publish-crates --tag vX.Y.Z      publish what is not on crates.io yet
+       publish-crates --dry-run [--tag vX.Y.Z]   package and verify, never upload
+
+Run from a clean checkout of the release tag. It:
+  * checks the workspace crates' versions equal the tag minus its `v` (chisel-rs-russh
+    keeps its own version, which must match its [workspace.dependencies] entry);
+  * for each crate, asks the crates.io API whether that name and version exist, and skips
+    it if so, so a rerun after a partial failure continues where it stopped;
+  * runs `cargo publish`, retrying HTTP 429 (crates.io's new-crate rate limit) with a
+    doubling, capped backoff, then waits until the API shows the crate before the next one.
+
+cargo reads the token from CARGO_REGISTRY_TOKEN; this script never reads or prints it.
+"""
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+import time
+import tomllib
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+API = "https://crates.io/api/v1/crates"
+# crates.io asks API clients for a User-Agent that says who they are.
+USER_AGENT = "chisel-rs-publish-crates (https://github.com/JLCodeSource/chisel-rs)"
+RUSSH_MANIFEST = "vendor/russh/Cargo.toml"
+RUSSH_OVERLAY = 'patch.crates-io.chisel-rs-russh.path="vendor/russh"'
+# Workspace crates in dependency order: (package name, directory under crates/).
+WORKSPACE_CRATES = (
+    ("chisel-rs-core", "core"),
+    ("chisel-rs-tunnel", "tunnel"),
+    ("chisel-rs-client", "client"),
+    ("chisel-rs-server", "server"),
+    ("chisel-rs", "cli"),
+)
+TAG_RE = re.compile(r"v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)")
+
+
+class VersionMismatch(Exception):
+    pass
+
+
+class RateLimited(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Crate:
+    name: str
+    version: str
+    args: list  # cargo arguments selecting the crate
+
+
+def tag_version(tag):
+    m = TAG_RE.fullmatch(tag or "")
+    if not m:
+        raise ValueError(f"not a release tag (vX.Y.Z): {tag!r}")
+    return m.group(1)
+
+
+def _load(path):
+    with open(path, "rb") as f:
+        return tomllib.load(f)
+
+
+def plan(root, tag):
+    """The crates to publish, in order, after checking their versions agree (and match tag)."""
+    workspace = _load(root / "Cargo.toml")["workspace"]
+    version = workspace["package"]["version"]
+    if tag is not None and tag_version(tag) != version:
+        raise VersionMismatch(
+            f"tag {tag} is version {tag_version(tag)}, the workspace is {version}")
+    russh = _load(root / RUSSH_MANIFEST)["package"]
+    crates = [Crate(russh["name"], russh["version"], ["--manifest-path", RUSSH_MANIFEST])]
+    for name, directory in WORKSPACE_CRATES:
+        own = _load(root / "crates" / directory / "Cargo.toml")["package"].get("version")
+        if own != {"workspace": True}:
+            raise VersionMismatch(f"{name} sets its own version {own!r}; use version.workspace")
+        crates.append(Crate(name, version, ["-p", name]))
+
+    _check_path_dependencies(workspace, {c.name: c.version for c in crates})
+    return crates
+
+
+def _check_path_dependencies(workspace, versions):
+    """Each path entry in [workspace.dependencies] must carry the version of its crate."""
+    for spec in workspace["dependencies"].values():
+        if isinstance(spec, dict) and "path" in spec:
+            name = spec.get("package")
+            if spec.get("version") != versions.get(name):
+                raise VersionMismatch(
+                    f"[workspace.dependencies] has {name} at {spec.get('version')!r}, the "
+                    f"crate is {versions.get(name)}")
+
+
+def with_backoff(call, sleep=time.sleep, attempts=6, base=60, cap=600):
+    """call(), retrying RateLimited with a doubling delay capped at `cap` seconds."""
+    for attempt in range(attempts):
+        try:
+            return call()
+        except RateLimited as e:
+            if attempt == attempts - 1:
+                raise
+            delay = min(cap, base * 2 ** attempt)
+            print(f"rate limited ({e}); retrying in {delay}s", flush=True)
+            sleep(delay)
+
+
+def fetch(url):
+    """GET url -> (status, body)."""
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status, resp.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode(errors="replace")
+
+
+def is_published(name, version, fetch=fetch, sleep=time.sleep):
+    url = f"{API}/{name}/{version}"
+
+    def ask():
+        status, body = fetch(url)
+        if status == 200:
+            return True
+        if status == 404:
+            return False
+        if status == 429:
+            raise RateLimited(f"crates.io API {url}")
+        raise RuntimeError(f"crates.io API {url}: HTTP {status}: {body[:200]}")
+
+    return with_backoff(ask, sleep=sleep, base=5, cap=60)
+
+
+def wait_until_published(name, version, fetch=fetch, sleep=time.sleep, attempts=60, delay=5):
+    """Poll the API until name@version shows up (crates.io indexes asynchronously)."""
+    for _ in range(attempts):
+        if is_published(name, version, fetch, sleep):
+            return
+        sleep(delay)
+    raise TimeoutError(f"{name} {version} not visible on crates.io after publishing")
+
+
+def run(cmd):
+    """Run cmd, echoing its output, -> (returncode, output)."""
+    print("$ " + " ".join(cmd), flush=True)
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    print(proc.stdout, end="", flush=True)
+    return proc.returncode, proc.stdout
+
+
+def publish(crate, run=run, sleep=time.sleep):
+    def attempt():
+        code, output = run(["cargo", "publish", *crate.args])
+        if code == 0:
+            return
+        if "429 Too Many Requests" in output:
+            raise RateLimited(f"publishing {crate.name}")
+        raise RuntimeError(f"cargo publish {crate.name} failed (exit {code})")
+
+    with_backoff(attempt, sleep=sleep)
+
+
+def dry_run(crates, run=run):
+    """Package and verify everything without uploading. The workspace crates need
+    chisel-rs-russh from crates.io, so the local copy is overlaid for them."""
+    russh, rest = crates[0], crates[1:]
+    commands = [
+        ["cargo", "publish", "--dry-run", "--allow-dirty", *russh.args],
+        ["cargo", "package", "--allow-dirty", "--config", RUSSH_OVERLAY,
+         *[a for c in rest for a in c.args]],
+    ]
+    for cmd in commands:
+        code, _ = run(cmd)
+        if code != 0:
+            raise RuntimeError(f"{' '.join(cmd[:2])} failed (exit {code})")
+
+
+def main(argv=None, root=ROOT, fetch=fetch, run=run, sleep=time.sleep):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--tag", help="release tag, e.g. v0.1.0")
+    parser.add_argument("--dry-run", action="store_true", help="package and verify only")
+    args = parser.parse_args(argv)
+    if not args.dry_run and not args.tag:
+        parser.error("--tag is required unless --dry-run")
+
+    try:
+        crates = plan(Path(root), args.tag)
+        if args.dry_run:
+            dry_run(crates, run)
+            return 0
+        for crate in crates:
+            if is_published(crate.name, crate.version, fetch, sleep):
+                print(f"{crate.name} {crate.version} is already on crates.io; skipping",
+                      flush=True)
+                continue
+            publish(crate, run, sleep)
+            wait_until_published(crate.name, crate.version, fetch, sleep)
+            print(f"{crate.name} {crate.version} published", flush=True)
+    except (ValueError, VersionMismatch, RateLimited, RuntimeError, TimeoutError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
