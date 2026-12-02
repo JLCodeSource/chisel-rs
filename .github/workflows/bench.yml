@@ -64,7 +64,7 @@ jobs:
           sudo chown -R "$USER" profile
           {
             echo "## Profile (go client, 100 MB x3)"
-            for combo in go-go go-rust; do echo "### $combo"; echo '```'; cat "profile/$combo.sizes.txt"; echo '```'; done
+            for combo in go-go go-rust; do echo "### $combo"; echo '```'; echo server:; cat "profile/$combo.server.sizes.txt"; echo client:; cat "profile/$combo.client.sizes.txt"; echo '```'; done
             for combo in go-go go-rust; do echo "### $combo client perf (top)"; echo '```'; grep -v '^#' "profile/$combo.perf.txt" | grep '%' | head -25; echo '```'; done
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload profile
