@@ -1,5 +1,6 @@
 """Guards for the v0.1.0 release documents: version, changelog, README and perf page."""
 
+import json
 import re
 import unittest
 from pathlib import Path
@@ -46,6 +47,11 @@ class ReleaseDocs(unittest.TestCase):
         text = read("README.md")
         self.assertIn(RUN_LINK, text)
         self.assertNotIn("215 tests", text)
+
+    def test_readme_shows_all_four_combos_from_the_recorded_bench_run(self):
+        recorded = json.loads(read("docs/bench/latest.json"))
+        self.assertEqual(recorded["run"]["id"], BENCH_RUN)
+        self.assertIn("| Metric | Better | go-go | rust-go | go-rust | rust-rust |", read("README.md"))
 
 
 if __name__ == "__main__":
