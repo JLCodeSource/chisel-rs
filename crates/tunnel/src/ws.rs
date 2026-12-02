@@ -152,16 +152,11 @@ fn bad_data(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
-/// The write buffer when `CHISEL_WS_BUFF_SIZE` is unset: a message of an SSH packet's size is
-/// written at once, as Go's gorilla does, instead of waiting in tungstenite's 128 KiB default
-/// to leave as 64-160 KB writes that the Go peer reads in bursts.
-const DEFAULT_WRITE_BUFFER: usize = 4096;
-
 /// The websocket config for `CHISEL_WS_BUFF_SIZE`: both buffer sizes, where 0 keeps the default.
 fn buffer_config(buff_size: usize) -> WebSocketConfig {
     let config = WebSocketConfig::default();
     if buff_size == 0 {
-        return config.write_buffer_size(DEFAULT_WRITE_BUFFER);
+        return config;
     }
     config
         .read_buffer_size(buff_size)
@@ -401,24 +396,5 @@ mod tests {
         let config = ws.inner.get_config();
         assert_eq!(config.read_buffer_size, 4096);
         assert_eq!(config.write_buffer_size, 4096);
-    }
-
-    /// Go's gorilla writes every message to the socket at once, so the Go peer reads message by
-    /// message. tungstenite holds frames back until 128 KiB are buffered unless told otherwise,
-    /// which put 64-160 KB writes on the wire; a 32 KiB message must reach the socket without a
-    /// flush.
-    #[tokio::test]
-    async fn a_default_config_message_reaches_the_socket_unflushed() {
-        let (near, mut far) = tokio::io::duplex(1 << 20);
-        let mut ws = WsStream::new(
-            WebSocketStream::from_raw_socket(near, Role::Server, Some(buffer_config(0))).await,
-        );
-        ws.write_all(&vec![7u8; 32 * 1024]).await.unwrap();
-        let mut buf = vec![0u8; 64 * 1024];
-        let n = tokio::time::timeout(std::time::Duration::from_millis(200), far.read(&mut buf))
-            .await
-            .expect("the message stayed in the websocket write buffer")
-            .unwrap();
-        assert!(n >= 32 * 1024, "{n} bytes written");
     }
 }
