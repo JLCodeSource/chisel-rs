@@ -26,7 +26,7 @@ Then, still on the branch:
 `-X subtree=upstream/chisel` makes git match upstream's root-level files (`main.go`, `share/`,
 `client/`, ...) to `upstream/chisel/`. Upstream's own `.github/` files merge to
 `upstream/chisel/.github/` too: its `goreleaser.yml`, `ko-base.Dockerfile` and `releases/` live
-there (our release pipeline is disabled, see `.github/workflows/ci.yml`), and its
+there (they are unused: our own release pipeline is `.github/workflows/release.yml`), and its
 `.github/workflows/*` arrive as inert files under `upstream/chisel/.github/workflows/`; our real
 workflows are in `.github/workflows/` at the root and are never touched by a sync.
 
