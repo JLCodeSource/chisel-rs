@@ -55,16 +55,20 @@ jobs:
           sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 kernel.yama.ptrace_scope=0
           (cd upstream/chisel && go build -trimpath -o "$RUNNER_TEMP/chisel-go-sym" .)
           mkdir -p profile
+          printf '{"Replace":{"%s":"%s"}}' "$GITHUB_WORKSPACE/upstream/chisel/pprof_hook.go" "$GITHUB_WORKSPACE/scripts/pprof_hook.go.txt" > "$RUNNER_TEMP/overlay.json"
+          (cd upstream/chisel && go build -trimpath -overlay "$RUNNER_TEMP/overlay.json" -o "$RUNNER_TEMP/chisel-go-pprof" .)
           for combo in go-go go-rust; do
             server="$RUNNER_TEMP/chisel-go-sym"
             [ "$combo" = go-rust ] && server="$GITHUB_WORKSPACE/target/release/chisel"
             sudo env "PATH=$PATH" python3 scripts/bench_profile.py --name "$combo" \
-              --client "$RUNNER_TEMP/chisel-go-sym" --server "$server" --out profile | tee "profile/$combo.log"
+              --pprof-client "$RUNNER_TEMP/chisel-go-pprof" --client "$RUNNER_TEMP/chisel-go-sym" --server "$server" --out profile | tee "profile/$combo.log"
           done
           sudo chown -R "$USER" profile
           {
             echo "## Profile (go client, 100 MB x3)"
             for combo in go-go go-rust; do echo "### $combo"; echo '```'; echo server:; cat "profile/$combo.server.sizes.txt"; echo client:; cat "profile/$combo.client.sizes.txt"; echo '```'; done
+            for combo in go-go go-rust; do echo "### $combo context switches"; cat "profile/$combo.ctxt.txt"; done
+            for combo in go-go go-rust; do echo "### $combo client allocations (top)"; echo '```'; go tool pprof -top -sample_index=alloc_space -nodecount=15 "$RUNNER_TEMP/chisel-go-pprof" "profile/$combo.allocs.pprof" 2>&1 | head -25; echo '```'; done
             for combo in go-go go-rust; do echo "### $combo client perf (top)"; echo '```'; grep -v '^#' "profile/$combo.perf.txt" | grep '%' | head -25; echo '```'; done
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload profile

@@ -172,12 +172,38 @@ func (r Report) Markdown() string {
 			b.WriteString(" - |\n")
 		}
 	}
+	b.WriteString(r.spreadMarkdown())
 	if len(r.Errors) > 0 {
 		b.WriteString("\n**Failed trials** (their completed metrics are kept; the rest are missing from the medians):\n\n")
 		b.WriteString("| Combo | Iteration | Metric | Error |\n|---|---:|---|---|\n")
 		for _, e := range r.Errors {
 			fmt.Fprintf(&b, "| %s | %d | %s | %s |\n", e.Combo, e.Iteration, e.Metric, e.Error)
 		}
+	}
+	return b.String()
+}
+
+// spreadMarkdown tabulates the Go client against the Rust server: the go-rust median over the
+// go-go median, with the range from go-rust's min and max over the same median, so a ratio
+// comes with the run-to-run noise it has to be read against. Empty without both combos.
+func (r Report) spreadMarkdown() string {
+	var b strings.Builder
+	for _, m := range r.Metrics {
+		base, ok1 := m.Combos[Baseline]
+		gr, ok2 := m.Combos["go-rust"]
+		if !ok1 || !ok2 {
+			continue
+		}
+		mid, ok := Ratio(gr.Median, base.Median)
+		lo, ok3 := Ratio(gr.Min, base.Median)
+		hi, ok4 := Ratio(gr.Max, base.Median)
+		if !ok || !ok3 || !ok4 {
+			continue
+		}
+		if b.Len() == 0 {
+			b.WriteString("\n**go-rust / go-go** (median ratio, range of go-rust min-max over the go-go median):\n\n| Metric | Ratio |\n|---|---:|\n")
+		}
+		fmt.Fprintf(&b, "| %s | %.2f (%.2f-%.2f) |\n", m.Name, mid, lo, hi)
 	}
 	return b.String()
 }

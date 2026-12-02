@@ -1,0 +1,38 @@
+package main
+
+// Overlaid onto the Go client by the Bench profile job only (go build -overlay); the Go tree
+// is never changed. With CHISEL_PPROF_DIR set it writes a CPU and an allocation profile when
+// it receives SIGUSR1.
+
+import (
+	"os"
+	"os/signal"
+	"runtime"
+	"runtime/pprof"
+	"syscall"
+)
+
+func init() {
+	dir := os.Getenv("CHISEL_PPROF_DIR")
+	if dir == "" {
+		return
+	}
+	runtime.MemProfileRate = 4096
+	cpu, err := os.Create(dir + "/cpu.pprof")
+	if err != nil {
+		return
+	}
+	_ = pprof.StartCPUProfile(cpu)
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGUSR1)
+	go func() {
+		<-ch
+		pprof.StopCPUProfile()
+		cpu.Close()
+		if f, err := os.Create(dir + "/allocs.pprof"); err == nil {
+			_ = pprof.Lookup("allocs").WriteTo(f, 0)
+			f.Close()
+		}
+		os.Exit(0)
+	}()
+}

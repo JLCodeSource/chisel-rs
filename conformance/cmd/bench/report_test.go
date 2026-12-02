@@ -80,3 +80,20 @@ func TestRegressionsAreDirectionAware(t *testing.T) {
 		t.Error("an improvement must not be a regression")
 	}
 }
+
+func TestMarkdownShowsSpreadOfGoClientAgainstRustServer(t *testing.T) {
+	defs := []MetricDef{{Name: "throughput_100MB_MBps", Unit: "MB/s", HigherBetter: true}}
+	var s []Sample
+	for _, v := range []float64{400, 400, 400} {
+		s = append(s, Sample{"go-go", "throughput_100MB_MBps", v})
+	}
+	for _, v := range []float64{320, 360, 380} {
+		s = append(s, Sample{"go-rust", "throughput_100MB_MBps", v})
+	}
+	md := BuildReport(Meta{Iterations: 3}, defs, s).Markdown()
+	for _, want := range []string{"go-rust / go-go", "0.90 (0.80-0.95)"} {
+		if !strings.Contains(md, want) {
+			t.Errorf("markdown lacks %q:\n%s", want, md)
+		}
+	}
+}
