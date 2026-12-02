@@ -55,6 +55,13 @@ class ScriptTest(unittest.TestCase):
     def setUp(self):
         self.sleeps = []
 
+    def needs_tmp_outside_a_workspace(self):
+        """Fixtures live in the temp dir; with a cargo workspace above it, publish-crates
+        rightly refuses them (e.g. TMPDIR set inside a checkout)."""
+        outer = self.pc.enclosing_workspace(Path(tempfile.gettempdir()) / "probe")
+        if outer:
+            self.skipTest(f"the temp dir is inside the cargo workspace of {outer}")
+
 
 def workspace_version():
     with open(ROOT / "Cargo.toml", "rb") as f:
@@ -240,6 +247,7 @@ class EnclosingWorkspace(ScriptTest):
     is claimed by the outer one and cargo refuses it (crs-tve)."""
 
     def test_none_above_a_flat_tree(self):
+        self.needs_tmp_outside_a_workspace()
         with Fixture() as root:
             self.assertIsNone(self.pc.enclosing_workspace(root))
 
@@ -248,6 +256,7 @@ class EnclosingWorkspace(ScriptTest):
             self.assertEqual(self.pc.enclosing_workspace(root), root.parent / "Cargo.toml")
 
     def test_ignores_a_plain_package_above(self):
+        self.needs_tmp_outside_a_workspace()
         with Fixture(nested=True) as root:
             (root.parent / "Cargo.toml").write_text('[package]\nname = "x"\nversion = "0.1.0"\n')
             self.assertIsNone(self.pc.enclosing_workspace(root))
@@ -263,6 +272,7 @@ class EnclosingWorkspace(ScriptTest):
     @unittest.skipUnless(shutil.which("cargo"), "needs cargo")
     def test_agrees_with_cargo(self):
         """The guard flags exactly the layout cargo rejects (run 46992726488's error)."""
+        self.needs_tmp_outside_a_workspace()
         for nested in (False, True):
             with self.subTest(nested=nested), tempfile.TemporaryDirectory() as tmp:
                 top = Path(tmp)
@@ -450,6 +460,7 @@ class Main(ScriptTest):
         self.assertEqual(set(cargo.cwds), {ROOT})
 
     def test_root_option_publishes_another_tree(self):
+        self.needs_tmp_outside_a_workspace()
         with Fixture() as other:
             api = FakeApi()
             cargo = FakeCargo(api, {"chisel-rs-russh": "0.65.4",
@@ -461,6 +472,7 @@ class Main(ScriptTest):
             self.assertIn(("chisel-rs", "1.2.3"), api.published)
 
     def test_root_option_applies_to_the_dry_run(self):
+        self.needs_tmp_outside_a_workspace()
         with Fixture() as other:
             cargo = FakeCargo(FakeApi(), self.versions)
             self.assertEqual(self.run_main(["--dry-run", "--root", str(other)],
