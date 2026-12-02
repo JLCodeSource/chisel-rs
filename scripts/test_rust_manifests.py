@@ -6,6 +6,7 @@ turns into an error) flags a dependency only tests use; those belong in
 """
 
 import re
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -13,14 +14,9 @@ CRATES = Path(__file__).resolve().parent.parent / "crates"
 
 
 def normal_dependencies(manifest):
-    names, in_section = [], False
-    for line in manifest.read_text().splitlines():
-        line = line.strip()
-        if line.startswith("["):
-            in_section = line == "[dependencies]"
-        elif in_section and line and not line.startswith("#"):
-            names.append(re.split(r"[.\s=]", line, maxsplit=1)[0])
-    return names
+    """Names under [dependencies], in either table form (`foo = …` or `[dependencies.foo]`)."""
+    with open(manifest, "rb") as f:
+        return list(tomllib.load(f).get("dependencies", {}))
 
 
 def crate_dirs():
