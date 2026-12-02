@@ -5,7 +5,10 @@
 //! Pebble's `test/certs` directory (it holds `pebble.minica.pem` and `localhost/{cert,key}.pem`).
 //! Without both the test skips, saying why. CI sets them (`.github/workflows/rust.yml`).
 
-use std::net::{TcpListener, TcpStream};
+mod common;
+
+use common::free_port;
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -15,14 +18,6 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use rustls_pki_types::pem::PemObject;
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 /// Kills the child on drop so a failed assertion leaves nothing running.
 struct Proc(Child);
