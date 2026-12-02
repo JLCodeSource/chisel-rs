@@ -200,6 +200,52 @@ fn installing_a_cipher_starts_a_new_write_key_epoch() {
     assert_eq!(writer.buffer().bytes, b"encrypted epoch".len());
 }
 
+/// CHISEL PATCH 5: `flush_into` writes each queued packet with its own `write` call, so a
+/// message-oriented transport (chisel's websocket) can send one packet per message.
+#[cfg(test)]
+#[tokio::test]
+async fn flush_into_writes_one_packet_per_write() {
+    struct Writes(Vec<usize>);
+    impl tokio::io::AsyncWrite for Writes {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.0.push(buf.len());
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    let mut writer = PacketWriter::clear();
+    writer.packet_raw(&[94; 100]).unwrap();
+    writer.write_packet(|buf| {
+        buf.extend_from_slice(&[94; 200]);
+        Ok(())
+    })
+    .unwrap();
+    writer.packet_raw(&[94; 300]).unwrap();
+    let total = writer.buffer().buffer.len();
+
+    let mut out = Writes(Vec::new());
+    writer.flush_into(&mut out).await.unwrap();
+
+    assert_eq!(out.0.len(), 3, "write sizes {:?}", out.0);
+    assert_eq!(out.0.iter().sum::<usize>(), total);
+}
+
 // `tokio::test` is resolved even in non-test builds, and the WASM target's
 // tokio has no `macros` feature; `#[cfg(test)]` drops the item first.
 #[cfg(test)]

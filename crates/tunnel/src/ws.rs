@@ -295,6 +295,20 @@ mod tests {
         assert_eq!(got, data);
     }
 
+    /// One framed SSH packet (32 KiB of channel data plus header, padding and tag) is one
+    /// message, as Go's server writes it: splitting it leaves a tiny tail message.
+    #[tokio::test]
+    async fn framed_ssh_packet_is_one_message() {
+        let mut ws = WsStream::new(Collect::default());
+        let packet = vec![7u8; 32 * 1024 + 64];
+        ws.write_all(&packet).await.unwrap();
+        assert_eq!(
+            ws.inner.0.len(),
+            1,
+            "one packet went out in several messages"
+        );
+    }
+
     /// Go's dialer takes `CHISEL_WS_BUFF_SIZE` as both buffer sizes (`client_connect.go:93-94`).
     #[tokio::test]
     async fn client_upgrade_applies_the_buffer_size() {
