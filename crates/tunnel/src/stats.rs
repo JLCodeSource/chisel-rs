@@ -194,16 +194,26 @@ mod tests {
         }
     }
 
-    /// Go's `io.Copy` moves 32 KiB at a time (`cio/pipe.go`), so a 32 KiB write on one side
-    /// must reach the other as a single 32 KiB write (one SSH data packet), not four of 8 KiB.
+    /// A copy chunk is read at most `COPY_BUF_SIZE` at a time and written as one write.
     #[tokio::test]
-    async fn pipe_forwards_a_32_kib_read_as_one_write() {
+    async fn pipe_forwards_a_full_buffer_as_one_write() {
         let (mut backend, mut feed) = tokio::io::duplex(64 * 1024);
-        feed.write_all(&vec![1u8; 32 * 1024]).await.unwrap();
+        feed.write_all(&vec![1u8; COPY_BUF_SIZE]).await.unwrap();
         feed.shutdown().await.unwrap();
         let sizes = Arc::new(Mutex::new(Vec::new()));
         pipe(&mut backend, &mut WriteSizes(sizes.clone())).await;
-        assert_eq!(*sizes.lock().unwrap(), [32 * 1024]);
+        assert_eq!(*sizes.lock().unwrap(), [COPY_BUF_SIZE]);
+    }
+
+    /// Go's websocket reader (`gorilla` `ReadMessage`) grows its buffer with `io.ReadAll`, and a
+    /// message over 32 KiB ends up in a 40 KiB buffer, a large allocation (`maxSmallSize` is
+    /// 32768) that the Go client pays for in zeroing and GC. Go's own server never sends one: its
+    /// SSH packets stay within the channel's 32 KiB maximum packet size. So one SSH packet carrying
+    /// a copy chunk, framing included (length, padding, message header, tag or MAC), must fit.
+    #[test]
+    fn a_copy_chunk_framed_as_an_ssh_packet_fits_32_kib() {
+        const FRAMING_ALLOWANCE: usize = 128;
+        assert!(COPY_BUF_SIZE + FRAMING_ALLOWANCE <= 32 * 1024);
     }
 
     #[test]
