@@ -42,6 +42,20 @@ def load_script():
     return module
 
 
+class ScriptTest(unittest.TestCase):
+    """Base for the publish-crates tests: the script, loaded once, and a recording sleep."""
+
+    pc = None
+
+    @classmethod
+    def setUpClass(cls):
+        if ScriptTest.pc is None:
+            ScriptTest.pc = load_script()
+
+    def setUp(self):
+        self.sleeps = []
+
+
 def workspace_version():
     with open(ROOT / "Cargo.toml", "rb") as f:
         return tomllib.load(f)["workspace"]["package"]["version"]
@@ -177,10 +191,7 @@ class Fixture:
         self.dir.cleanup()
 
 
-class Versions(unittest.TestCase):
-    def setUp(self):
-        self.pc = load_script()
-
+class Versions(ScriptTest):
     def test_tag_version_strips_the_v(self):
         self.assertEqual(self.pc.tag_version("v0.1.0"), "0.1.0")
         self.assertEqual(self.pc.tag_version("v1.2.3-rc.1"), "1.2.3-rc.1")
@@ -223,13 +234,10 @@ class Versions(unittest.TestCase):
             self.pc.plan(root, None)
 
 
-class EnclosingWorkspace(unittest.TestCase):
+class EnclosingWorkspace(ScriptTest):
     """cargo walks up from a crate looking for a workspace that does not exclude it. The
     release tree must have none above it, or chisel-rs-russh (excluded from our workspace)
     is claimed by the outer one and cargo refuses it (crs-tve)."""
-
-    def setUp(self):
-        self.pc = load_script()
 
     def test_none_above_a_flat_tree(self):
         with Fixture() as root:
@@ -248,7 +256,7 @@ class EnclosingWorkspace(unittest.TestCase):
         with Fixture(nested=True) as root:
             cargo = FakeCargo(FakeApi(), {})
             code = self.pc.main(["--dry-run", "--root", str(root)], root=ROOT,
-                                fetch=FakeApi(), run=cargo, sleep=lambda s: None)
+                                fetch=FakeApi(), run=cargo, sleep=self.sleeps.append)
         self.assertEqual(code, 1)
         self.assertEqual(cargo.commands, [])
 
@@ -306,11 +314,7 @@ class FakeApi:
         return (200, "{}") if key in self.published else (404, "")
 
 
-class Api(unittest.TestCase):
-    def setUp(self):
-        self.pc = load_script()
-        self.sleeps = []
-
+class Api(ScriptTest):
     def test_user_agent_names_the_repository_and_no_person(self):
         self.assertIn("github.com/JLCodeSource/chisel-rs", self.pc.USER_AGENT)
         self.assertNotIn("@", self.pc.USER_AGENT)
@@ -390,10 +394,9 @@ class FakeCargo:
         return 0, "ok"
 
 
-class Main(unittest.TestCase):
+class Main(ScriptTest):
     def setUp(self):
-        self.pc = load_script()
-        self.sleeps = []
+        super().setUp()
         self.version = workspace_version()
         self.versions = {c.name: c.version for c in self.pc.plan(ROOT, "v" + self.version)}
 
