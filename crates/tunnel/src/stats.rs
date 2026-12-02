@@ -145,6 +145,54 @@ mod tests {
         );
     }
 
+    /// Records the size of every `poll_write`; reads as an empty stream.
+    struct WriteSizes(std::sync::Arc<Mutex<Vec<usize>>>);
+
+    impl tokio::io::AsyncRead for WriteSizes {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl tokio::io::AsyncWrite for WriteSizes {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.0.lock().unwrap().push(buf.len());
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Go's `io.Copy` moves 32 KiB at a time (`cio/pipe.go`), so a 32 KiB write on one side
+    /// must reach the other as a single 32 KiB write (one SSH data packet), not four of 8 KiB.
+    #[tokio::test]
+    async fn pipe_forwards_a_32_kib_read_as_one_write() {
+        let (mut backend, mut feed) = tokio::io::duplex(64 * 1024);
+        feed.write_all(&vec![1u8; 32 * 1024]).await.unwrap();
+        feed.shutdown().await.unwrap();
+        let sizes = std::sync::Arc::new(Mutex::new(Vec::new()));
+        pipe(&mut backend, &mut WriteSizes(sizes.clone())).await;
+        assert_eq!(*sizes.lock().unwrap(), [32 * 1024]);
+    }
+
     #[test]
     fn size_str_matches_sizestr() {
         let cases = [
