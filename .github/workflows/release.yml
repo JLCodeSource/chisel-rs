@@ -3,14 +3,17 @@ name: Release
 #
 #  * Push of a `v*` tag: build every target, then create a DRAFT GitHub release holding the
 #    archives and SHA256SUMS. A human reviews and publishes it; nothing is published here.
-#  * Manual run (workflow_dispatch): a dry run. It builds and verifies everything and uploads
-#    the archives as workflow artifacts, but never creates a release.
+#  * Manual run (workflow_dispatch) or a pull request that changes this file: a dry run. It
+#    builds and verifies everything and uploads the archives as workflow artifacts, but never
+#    creates a release.
 #
 # Each target is built natively on a runner of its own architecture (plain `cargo build`, no
 # `cross`), so the binary can also be executed to check `--version` before it is archived.
 on:
   push:
     tags: ["v*"]
+  pull_request:
+    paths: [".github/workflows/release.yml"]
   workflow_dispatch:
     inputs:
       version:
@@ -64,10 +67,10 @@ jobs:
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = push ]; then
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
             version="${GITHUB_REF_NAME#v}"
           else
-            version="$INPUT_VERSION"
+            version="${INPUT_VERSION:-0.0.0-dryrun}"
           fi
           test -n "$version"
           echo "VERSION=$version" >> "$GITHUB_ENV"
