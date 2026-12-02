@@ -249,9 +249,12 @@ where
 mod tests {
     use super::*;
 
-    /// Records every message handed to the sink.
+    /// Records every message handed to the sink, and how often it was flushed.
     #[derive(Default)]
-    struct Collect(Vec<Message>, usize);
+    struct Collect {
+        messages: Vec<Message>,
+        flushes: usize,
+    }
 
     impl Sink<Message> for Collect {
         type Error = WsError;
@@ -259,11 +262,11 @@ mod tests {
             Poll::Ready(Ok(()))
         }
         fn start_send(mut self: Pin<&mut Self>, m: Message) -> Result<(), WsError> {
-            self.0.push(m);
+            self.messages.push(m);
             Ok(())
         }
         fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), WsError>> {
-            self.1 += 1;
+            self.flushes += 1;
             Poll::Ready(Ok(()))
         }
         fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), WsError>> {
@@ -280,7 +283,7 @@ mod tests {
         let mut ws = WsStream::new(Collect::default());
         let data: Vec<u8> = (0..1 << 20).map(|i| (i % 251) as u8).collect();
         ws.write_all(&data).await.unwrap();
-        let msgs = &ws.inner.0;
+        let msgs = &ws.inner.messages;
         assert!(
             msgs.len() >= 16,
             "1 MiB went out in {} message(s)",
@@ -305,7 +308,7 @@ mod tests {
         let packet = vec![7u8; 32 * 1024 + 64];
         ws.write_all(&packet).await.unwrap();
         assert_eq!(
-            ws.inner.0.len(),
+            ws.inner.messages.len(),
             1,
             "one packet went out in several messages"
         );
@@ -319,9 +322,9 @@ mod tests {
         for _ in 0..4 {
             ws.write_all(&[1u8; 1000]).await.unwrap();
         }
-        assert_eq!(ws.inner.1, 0, "writes flushed the sink");
+        assert_eq!(ws.inner.flushes, 0, "writes flushed the sink");
         ws.flush().await.unwrap();
-        assert_eq!(ws.inner.1, 1);
+        assert_eq!(ws.inner.flushes, 1);
     }
 
     /// Go's dialer takes `CHISEL_WS_BUFF_SIZE` as both buffer sizes (`client_connect.go:93-94`).
