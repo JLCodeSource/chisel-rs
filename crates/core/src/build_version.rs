@@ -26,8 +26,11 @@ pub fn build_version<'a>(
     packaged: bool,
     crate_version: &'a str,
 ) -> &'a str {
-    let _ = (packaged, crate_version);
-    stamped.unwrap_or(SOURCE_VERSION)
+    match stamped {
+        Some(v) => v,
+        None if packaged => crate_version,
+        None => SOURCE_VERSION,
+    }
 }
 
 #[cfg(test)]

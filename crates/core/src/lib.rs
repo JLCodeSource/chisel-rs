@@ -11,12 +11,11 @@ mod go_regex;
 mod json;
 pub mod users;
 
-/// Build version. Go's `share.BuildVersion` defaults to `0.0.0-src` and is overridden
-/// at release time; here set `CHISEL_BUILD_VERSION` when compiling.
-pub const BUILD_VERSION: &str = match option_env!("CHISEL_BUILD_VERSION") {
-    Some(v) => v,
-    None => "0.0.0-src",
-};
+/// Build version, as Go's `share.BuildVersion` (`share/version.go:16-36`): the
+/// `CHISEL_BUILD_VERSION` stamp when compiling (release archives); otherwise the crate
+/// version for a packaged crate (`cargo install chisel-rs`, like `go install pkg@version`);
+/// otherwise `0.0.0-src` for a git checkout. build.rs decides, see src/build_version.rs.
+pub const BUILD_VERSION: &str = env!("CHISEL_RESOLVED_VERSION");
 
 pub mod config;
 pub mod duration;

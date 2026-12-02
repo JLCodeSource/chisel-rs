@@ -70,9 +70,18 @@ cargo package --list -p chisel-rs
 Once `chisel-rs-russh` is on crates.io, `cargo publish --dry-run --workspace` works without
 the overlay.
 
-## Known gaps
+## What `chisel --version` reports
 
-- A crates.io build is not stamped with `CHISEL_BUILD_VERSION`, so `chisel --version`
-  reports `0.0.0-src`, like an unstamped Go build. Go's `go install pkg@version` falls back
-  to the module version (B-002 in [behaviour.md](behaviour.md)); chisel-rs has no such
-  fallback yet.
+- A crates.io build (`cargo install chisel-rs`) reports the crate version, e.g. `0.1.0`, as
+  Go's `go install pkg@version` reports the module version (B-002 in
+  [behaviour.md](behaviour.md)). chisel-rs-core's `build.rs` spots a packaged crate by the
+  `.cargo_vcs_info.json` that cargo writes into every `.crate` it packages from a git
+  checkout (src/build_version.rs). Publish from the release tag's checkout, as above, so
+  the marker is there.
+- A build from a git checkout reports `0.0.0-src`, like an unstamped Go build. The
+  conformance suite and the tests rely on that.
+- `CHISEL_BUILD_VERSION` set at compile time wins over both. The release archives use it.
+
+To check a packaged build before publishing, build `chisel` from the unpacked `.crate`
+files that `cargo package --workspace` leaves in `target/package/`, with each `chisel-rs-*`
+patched to its unpacked directory. It prints the crate version.

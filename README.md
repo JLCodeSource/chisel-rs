@@ -97,7 +97,7 @@ cargo build --release
 ./target/release/chisel --help
 ```
 
-The binary is `target/release/chisel`. A plain source build reports `0.0.0-src` for `--version`, exactly like an unstamped Go build; release archives are stamped with the tag's version (set `CHISEL_BUILD_VERSION` when compiling to do the same). Its subcommands and flags match the Go version's (`chisel server`, `chisel client`), so the usage documentation below applies to both.
+The binary is `target/release/chisel`. A plain source build reports `0.0.0-src` for `--version`, exactly like an unstamped Go build; `cargo install chisel-rs` reports the crate version, as `go install` reports the module version; release archives are stamped with the tag's version (set `CHISEL_BUILD_VERSION` when compiling to do the same). Its subcommands and flags match the Go version's (`chisel server`, `chisel client`), so the usage documentation below applies to both.
 
 The Go original builds from its own module: `cd upstream/chisel && go build`.
 
