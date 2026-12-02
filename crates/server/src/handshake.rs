@@ -30,13 +30,14 @@ pub fn check_config(
     Ok(cfg)
 }
 
-/// Whether to log "Client version differs" (`server_handler.go:117-127`): a leading `v` is
-/// ignored, and unset or `0.0.0*` dev builds on either side never count.
-pub fn versions_differ(client: &str, server: &str) -> bool {
+/// The `(client, server)` versions to log as "Client version differs", or `None`
+/// (`server_handler.go:114-123`). Like Go's `cv`/`sv`, both lose a leading `v`, which is
+/// then ignored, and unset or `0.0.0*` dev builds on either side never count.
+pub fn version_mismatch<'a>(client: &'a str, server: &'a str) -> Option<(&'a str, &'a str)> {
     let client = client.strip_prefix('v').unwrap_or(client);
     let server = server.strip_prefix('v').unwrap_or(server);
     let dev = |v: &str| v.is_empty() || v.starts_with("0.0.0");
-    client != server && !dev(client) && !dev(server)
+    (client != server && !dev(client) && !dev(server)).then_some((client, server))
 }
 
 /// The per-channel ACL (`tunnel_out_ssh.go:50-58`): the destination without its `/tcp` or
@@ -177,23 +178,26 @@ mod tests {
 
     #[test]
     fn differing_release_versions_are_reported() {
-        assert!(versions_differ("1.10.0", "1.11.1"));
-        assert!(!versions_differ("1.11.1", "1.11.1"));
+        assert!(version_mismatch("1.10.0", "1.11.1").is_some());
+        assert!(version_mismatch("1.11.1", "1.11.1").is_none());
     }
 
     #[test]
     fn a_leading_v_is_ignored() {
-        assert!(!versions_differ("v1.11.1", "1.11.1"));
-        assert!(!versions_differ("1.11.1", "v1.11.1"));
-        assert!(versions_differ("v1.10.0", "1.11.1"));
+        assert!(version_mismatch("v1.11.1", "1.11.1").is_none());
+        assert!(version_mismatch("1.11.1", "v1.11.1").is_none());
+        assert_eq!(
+            version_mismatch("v1.10.0", "1.11.1"),
+            Some(("1.10.0", "1.11.1"))
+        );
     }
 
     #[test]
     fn dev_builds_never_differ() {
-        assert!(!versions_differ("", "1.11.1"));
-        assert!(!versions_differ("1.11.1", ""));
-        assert!(!versions_differ("0.0.0-src", "1.11.1"));
-        assert!(!versions_differ("1.11.1", "0.0.0-src"));
-        assert!(!versions_differ("v0.0.0-dev", "1.11.1"));
+        assert!(version_mismatch("", "1.11.1").is_none());
+        assert!(version_mismatch("1.11.1", "").is_none());
+        assert!(version_mismatch("0.0.0-src", "1.11.1").is_none());
+        assert!(version_mismatch("1.11.1", "0.0.0-src").is_none());
+        assert!(version_mismatch("v0.0.0-dev", "1.11.1").is_none());
     }
 }

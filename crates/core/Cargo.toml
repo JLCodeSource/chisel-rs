@@ -11,7 +11,7 @@ description = "Internal building block of the chisel-rs binary (settings, remote
 readme = "README.md"
 keywords = ["chisel", "tunnel", "ssh"]
 categories = ["network-programming"]
-include = ["/src/**/*.rs", "/Cargo.toml", "/README.md", "/LICENSE"]
+include = ["/src/**/*.rs", "/build.rs", "/Cargo.toml", "/README.md", "/LICENSE"]
 
 # The lib keeps its pre-crates.io name, so the code says `use chisel_core::…`.
 [lib]

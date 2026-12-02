@@ -20,7 +20,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::acme::Manager;
 
 use crate::env;
-use crate::handshake::{channel_allowed, check_config, versions_differ};
+use crate::handshake::{channel_allowed, check_config, version_mismatch};
 use crate::http::{Backend, Head, Route, reject, serve_plain};
 use crate::log::{debug, info};
 use crate::reverse::{bind_reverse, can_listen};
@@ -426,12 +426,8 @@ impl ChiselHandler {
                 return GlobalRequestReply::Failure(msg.into_bytes());
             }
         };
-        if versions_differ(&cfg.version, BUILD_VERSION) {
-            info!(
-                "session#{id}: Client version ({}) differs from server version ({})",
-                cfg.version.strip_prefix('v').unwrap_or(&cfg.version),
-                BUILD_VERSION.strip_prefix('v').unwrap_or(BUILD_VERSION),
-            );
+        if let Some((cv, sv)) = version_mismatch(&cfg.version, BUILD_VERSION) {
+            info!("session#{id}: Client version ({cv}) differs from server version ({sv})");
         }
         info!(
             "session#{id}: {}",
