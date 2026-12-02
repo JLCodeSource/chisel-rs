@@ -1,6 +1,6 @@
 import unittest
 
-from bench_profile import summarize_strace
+from bench_profile import ctxt_switches, summarize_strace
 
 LINES = [
     '[pid 10] write(7, "\\0\\0\\0"..., 32768) = 32768\n',
@@ -27,6 +27,12 @@ class SummarizeStrace(unittest.TestCase):
         got = summarize_strace(LINES)
         self.assertNotIn(100, got["write"]["sizes"])
         self.assertNotIn("read", got)
+
+
+class CtxtSwitches(unittest.TestCase):
+    def test_reads_voluntary_and_nonvoluntary_counts(self):
+        status = "Name:\tchisel\nvoluntary_ctxt_switches:\t120\nnonvoluntary_ctxt_switches:\t7\n"
+        self.assertEqual(ctxt_switches(status), (120, 7))
 
 
 if __name__ == "__main__":
