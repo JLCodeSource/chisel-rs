@@ -117,6 +117,8 @@ def run_pass(args, label, wrap_server=(), wrap_client=None, prefix_client=()):
         stdout=devnull, stderr=devnull)
     wait_port(lport)
     side = wrap_client(client) if wrap_client else None
+    if side:
+        time.sleep(2)  # let perf attach before the transfer starts
     for attempt in range(20):  # warm up; the tunnel may need a moment after the port opens
         try:
             transfer(lport, 1 << 20)
@@ -157,7 +159,7 @@ def main():
     def perf(client):
         return subprocess.Popen(
             ["perf", "record", "-F", "999", "-g", "-p", str(client.pid), "-o", path("perf.data")],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            stdout=open(path("perf.log"), "w"), stderr=subprocess.STDOUT)
 
     run_pass(args, args.name + " perf", wrap_client=perf)
     with open(path("perf.txt"), "w") as f:
