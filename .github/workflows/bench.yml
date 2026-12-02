@@ -10,6 +10,10 @@ on:
       threshold:
         description: "Flag Rust/Go regressions beyond this fraction (0 = off)"
         default: "0.25"
+      profile:
+        description: "Also profile the Go client (perf) and server write sizes (strace) in go-go and go-rust"
+        type: boolean
+        default: false
   schedule:
     - cron: "17 3 * * 1" # weekly, Monday 03:17 UTC
   push:
@@ -43,6 +47,32 @@ jobs:
           go run ./cmd/bench -n "$ITERATIONS" -budget 8m -threshold "$THRESHOLD" \
             -go "$RUNNER_TEMP/chisel-go" -rust "$GITHUB_WORKSPACE/target/release/chisel" \
             -json "$GITHUB_WORKSPACE/bench.json" -md "$GITHUB_WORKSPACE/bench.md"
+      - name: Profile go-go and go-rust (opt-in)
+        if: ${{ inputs.profile }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq strace linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -qq strace linux-tools-generic
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 kernel.yama.ptrace_scope=0
+          (cd upstream/chisel && go build -trimpath -o "$RUNNER_TEMP/chisel-go-sym" .)
+          mkdir -p profile
+          for combo in go-go go-rust; do
+            server="$RUNNER_TEMP/chisel-go-sym"
+            [ "$combo" = go-rust ] && server="$GITHUB_WORKSPACE/target/release/chisel"
+            sudo env "PATH=$PATH" python3 scripts/bench_profile.py --name "$combo" \
+              --client "$RUNNER_TEMP/chisel-go-sym" --server "$server" --out profile | tee "profile/$combo.log"
+          done
+          sudo chown -R "$USER" profile
+          {
+            echo "## Profile (go client, 100 MB x3)"
+            for combo in go-go go-rust; do echo "### $combo"; echo '```'; echo server:; cat "profile/$combo.server.sizes.txt"; echo client:; cat "profile/$combo.client.sizes.txt"; echo '```'; done
+            for combo in go-go go-rust; do echo "### $combo client perf (top)"; echo '```'; grep -v '^#' "profile/$combo.perf.txt" | grep '%' | head -25; echo '```'; done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload profile
+        if: ${{ inputs.profile }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: bench-profile
+          path: profile/
       - name: Job summary
         if: always()
         run: test -f bench.md && cat bench.md >> "$GITHUB_STEP_SUMMARY" || true

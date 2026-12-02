@@ -21,12 +21,13 @@ pub const PROTOCOL_VERSION: &str = "chisel-v3";
 
 type WsError = tokio_tungstenite::tungstenite::Error;
 
-/// Largest binary message written. russh writes one framed SSH packet per write (a 32 KiB
-/// channel packet, `x/crypto/ssh` `channelMaxPacket`, plus framing), and the cap leaves room
-/// for it, so each packet is one message as in Go's transport. Go's `wsConn.Read` re-copies the
-/// remainder of a message on every short read (`share/cnet/conn_ws.go:61-69`), so messages
-/// holding many packets are costly for the Go peer. Well below Go's read limit
-/// (`conn_ws.go:20-21`).
+/// Largest binary message written. russh writes one framed SSH packet per write and the cap
+/// leaves room for it, so each packet is one message. The tunnel's copy chunk is sized so that
+/// packet stays under 32768 bytes (`stats::COPY_BUF_SIZE`): Go's `ReadMessage` buffers a
+/// message with `io.ReadAll`, and anything over 32 KiB becomes a large (40 KiB) allocation.
+/// Go's `wsConn.Read` also re-copies the remainder of a message on every short read
+/// (`share/cnet/conn_ws.go:61-69`), so messages holding many packets are costly for the Go peer.
+/// Well below Go's read limit (`conn_ws.go:20-21`).
 const MAX_MESSAGE: usize = 64 * 1024;
 
 /// Adapts a WebSocket of binary messages to a byte stream (Go's `cnet.wsConn`).
