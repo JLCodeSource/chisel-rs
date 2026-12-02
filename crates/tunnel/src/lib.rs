@@ -3,6 +3,10 @@
 //! chisel runs SSH over a WebSocket: every write becomes one binary message and reads
 //! are a plain byte stream (docs/protocol.md §2.5). [`WsStream`] is that adapter and
 //! [`ws_upgrade`] is the client side of the upgrade.
+//!
+//! This crate is an internal building block of the [chisel-rs](https://crates.io/crates/chisel-rs)
+//! binary, published only so that `cargo install chisel-rs` works. It has no stable API yet:
+//! any release may change it.
 
 mod socks;
 mod socks_relay;

@@ -1,3 +1,25 @@
+# chisel-rs-russh
+
+**This is a patched fork of [russh](https://github.com/warp-tech/russh) 0.65.4**, published
+as `chisel-rs-russh` so that [chisel-rs](https://github.com/JLCodeSource/chisel-rs) (a
+wire-compatible Rust port of [jpillora/chisel](https://github.com/jpillora/chisel)) can be
+installed from crates.io. Its library is still called `russh`.
+
+- The patches (the `SSH-chisel-v3-` banner, hooks for chisel's custom channels and global
+  requests, and the transport fixes chisel needs) are listed one by one, each with the test
+  that drives it, in [CHISEL_PATCHES.md](CHISEL_PATCHES.md). Patched sites are marked
+  `CHISEL PATCH` in the source.
+- The aim is to upstream them to russh and drop this fork; that work is tracked in the
+  chisel-rs bead `crs-xaa`.
+- Use upstream [`russh`](https://crates.io/crates/russh) for anything else: this fork has
+  no API promises beyond what chisel-rs needs.
+
+russh is written by Pierre-Étienne Meunier and the russh contributors and is licensed under
+the Apache License, Version 2.0 ([LICENSE](LICENSE)). The patches are under the same licence.
+The original README follows.
+
+---
+
 # Russh
 
 [![Crate](https://img.shields.io/crates/v/russh.svg)](https://crates.io/crates/russh) 

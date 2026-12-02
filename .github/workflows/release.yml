@@ -88,7 +88,7 @@ jobs:
         # protocol config carry the tag's version, like Go's -ldflags -X BuildVersion.
         env:
           CHISEL_BUILD_VERSION: ${{ env.VERSION }}
-        run: cargo build --release --locked -p chisel --target ${{ matrix.target }}
+        run: cargo build --release --locked -p chisel-rs --target ${{ matrix.target }}
       - name: Package
         run: |
           name="chisel-rs_${VERSION}_${{ matrix.label }}"

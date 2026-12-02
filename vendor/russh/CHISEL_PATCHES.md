@@ -3,6 +3,8 @@
 Base: russh **0.65.4** (crates.io, unmodified), minus `examples/` and `benches/`
 (and their `[[example]]`/`[[bench]]` entries in `Cargo.toml`). This is the single
 russh used by every chisel-rs crate (the workspace's crates).
+It is published on crates.io as `chisel-rs-russh` (its lib is still `russh`), see
+`docs/publishing.md`; the manifest changes for that are package metadata only.
 
 Every chisel change is listed below with the test that drives it, so each can be
 upstreamed on its own. Patched sites are marked `CHISEL PATCH` in the source.
