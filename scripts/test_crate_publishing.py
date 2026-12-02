@@ -104,7 +104,7 @@ class CrateManifests(unittest.TestCase):
         pkg = package(RUSSH)
         self.assertIn("Pierre-Étienne Meunier <pe@pijul.org>", pkg["authors"])
         self.assertTrue((RUSSH / "LICENSE").is_file())
-        self.assertIn("LICENSE", pkg["include"])
+        self.assertIn("LICENSE", [e.lstrip("/") for e in pkg["include"]])
         readme = (RUSSH / pkg["readme"]).read_text()
         for needle in ("patched fork", "0.65.4", "CHISEL_PATCHES.md", "crs-xaa"):
             self.assertIn(needle, readme)
