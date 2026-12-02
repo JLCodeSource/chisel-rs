@@ -294,7 +294,7 @@ where
         .write_all(req.as_bytes())
         .await
         .map_err(|e| e.to_string())?;
-    tokio::io::copy_bidirectional(client, &mut upstream)
+    chisel_tunnel::stats::copy_both(client, &mut upstream)
         .await
         .map(|_| ())
         .map_err(|e| e.to_string())

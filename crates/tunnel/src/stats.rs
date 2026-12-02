@@ -79,6 +79,21 @@ fn to_precision(n: f64, p: f64) -> f64 {
     }
 }
 
+/// The copy buffer of each direction: 32 KiB like Go's `io.Copy`, so every read (and so every
+/// SSH data packet and websocket message) is as big as the one a Go peer sends. tokio's default
+/// is 8 KiB, which made the Go client handle four times the packets per byte.
+pub const COPY_BUF_SIZE: usize = 32 * 1024;
+
+/// [`tokio::io::copy_bidirectional`] with [`COPY_BUF_SIZE`] buffers: the copy to use at every
+/// tunnel site.
+pub async fn copy_both<A, B>(a: &mut A, b: &mut B) -> std::io::Result<(u64, u64)>
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
+{
+    tokio::io::copy_bidirectional_with_sizes(a, b, COPY_BUF_SIZE, COPY_BUF_SIZE).await
+}
+
 /// Copy both ways until either side finishes (Go's `cio.Pipe`), returning the bytes sent
 /// (`a` to `b`) and received (`b` to `a`); a failed copy counts what it moved before failing.
 pub async fn pipe<A, B>(a: &mut A, b: &mut B) -> (u64, u64)
@@ -86,7 +101,7 @@ where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
 {
-    tokio::io::copy_bidirectional(a, b).await.unwrap_or((0, 0))
+    copy_both(a, b).await.unwrap_or((0, 0))
 }
 
 /// Pipe one tunnelled connection (`a` is the tunnel side, `b` the target or local side) and

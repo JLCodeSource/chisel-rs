@@ -66,7 +66,7 @@ where
         }
     };
     reply(&mut stream, SUCCESS, upstream.local_addr().ok()).await?;
-    tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+    crate::stats::copy_both(&mut stream, &mut upstream).await?;
     Ok(())
 }
 

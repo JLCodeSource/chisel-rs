@@ -330,7 +330,7 @@ where
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS handshake timed out"))??;
     match setup {
         Setup::Connect(mut ch) => {
-            tokio::io::copy_bidirectional(&mut src, &mut ch).await?;
+            crate::stats::copy_both(&mut src, &mut ch).await?;
             Ok(())
         }
         Setup::Associate(ch, port) => associate(shared, src, ch, port).await,
