@@ -5,7 +5,9 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BENCH_RUN = "46793938160"
+BENCH_RUN = "46804292139"
+# The README and the perf page must cite the same Bench run.
+RUN_LINK = f"actions/runs/{BENCH_RUN}"
 
 
 def read(name):
@@ -27,7 +29,7 @@ class ReleaseDocs(unittest.TestCase):
     def test_perf_page_has_the_bench_results(self):
         text = read("docs/perf.md")
         self.assertNotIn("None recorded yet", text)
-        self.assertIn(f"actions/runs/{BENCH_RUN}", text)
+        self.assertIn(RUN_LINK, text)
         self.assertIn("throughput_100MB_MBps", text)
 
     def test_readme_relative_links_resolve(self):
@@ -42,7 +44,7 @@ class ReleaseDocs(unittest.TestCase):
 
     def test_readme_summarises_performance_and_links_the_run(self):
         text = read("README.md")
-        self.assertIn(f"actions/runs/{BENCH_RUN}", text)
+        self.assertIn(RUN_LINK, text)
         self.assertNotIn("215 tests", text)
 
 
