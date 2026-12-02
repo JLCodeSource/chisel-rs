@@ -18,6 +18,7 @@ cargo reads the token from CARGO_REGISTRY_TOKEN; this script never reads or prin
 """
 
 import argparse
+import functools
 import json
 import re
 import subprocess
@@ -160,9 +161,9 @@ def run(cmd, cwd=None):
     return proc.returncode, proc.stdout
 
 
-def publish(crate, root, run=run, sleep=time.sleep):
+def publish(crate, run=run, sleep=time.sleep):
     def attempt():
-        code, output = run(["cargo", "publish", *crate.args], cwd=root)
+        code, output = run(["cargo", "publish", *crate.args])
         if code == 0:
             return
         if "429 Too Many Requests" in output:
@@ -172,7 +173,7 @@ def publish(crate, root, run=run, sleep=time.sleep):
     with_backoff(attempt, sleep=sleep)
 
 
-def dry_run(crates, root, run=run):
+def dry_run(crates, run=run):
     """Package and verify everything without uploading. The workspace crates need
     chisel-rs-russh from crates.io, so the local copy is overlaid for them."""
     russh, rest = crates[0], crates[1:]
@@ -182,7 +183,7 @@ def dry_run(crates, root, run=run):
          *[a for c in rest for a in c.args]],
     ]
     for cmd in commands:
-        code, _ = run(cmd, cwd=root)
+        code, _ = run(cmd)
         if code != 0:
             raise RuntimeError(f"{' '.join(cmd[:2])} failed (exit {code})")
 
@@ -199,15 +200,16 @@ def main(argv=None, root=ROOT, fetch=fetch, run=run, sleep=time.sleep):
     try:
         root = args.root or Path(root)
         crates = plan(root, args.tag)
+        run = functools.partial(run, cwd=root)  # cargo works in the tree being published
         if args.dry_run:
-            dry_run(crates, root, run)
+            dry_run(crates, run)
             return 0
         for crate in crates:
             if is_published(crate.name, crate.version, fetch, sleep):
                 print(f"{crate.name} {crate.version} is already on crates.io; skipping",
                       flush=True)
                 continue
-            publish(crate, root, run, sleep)
+            publish(crate, run, sleep)
             wait_until_published(crate.name, crate.version, fetch, sleep)
             print(f"{crate.name} {crate.version} published", flush=True)
     except (ValueError, VersionMismatch, RateLimited, RuntimeError, TimeoutError) as e:
