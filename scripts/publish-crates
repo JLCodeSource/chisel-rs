@@ -104,6 +104,17 @@ def _check_path_dependencies(workspace, versions):
                     f"crate is {versions.get(name)}")
 
 
+def enclosing_workspace(root):
+    """The Cargo.toml of a workspace in a directory above root, if any. cargo walks up
+    from a crate to find its workspace, and chisel-rs-russh (excluded from ours) would be
+    claimed by such an outer one and refused."""
+    for parent in Path(root).absolute().parents:
+        manifest = parent / "Cargo.toml"
+        if manifest.is_file() and "workspace" in _load(manifest):
+            return manifest
+    return None
+
+
 def with_backoff(call, sleep=time.sleep, attempts=6, base=60, cap=600):
     """call(), retrying RateLimited with a doubling delay capped at `cap` seconds."""
     for attempt in range(attempts):
@@ -199,6 +210,10 @@ def main(argv=None, root=ROOT, fetch=fetch, run=run, sleep=time.sleep):
 
     try:
         root = args.root or Path(root)
+        outer = enclosing_workspace(root)
+        if outer:
+            raise ValueError(f"{root} is inside the cargo workspace of {outer}; check the "
+                             "release tree out where no Cargo.toml sits above it")
         crates = plan(root, args.tag)
         run = functools.partial(run, cwd=root)  # cargo works in the tree being published
         if args.dry_run:

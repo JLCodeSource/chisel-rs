@@ -33,9 +33,12 @@ run `cargo publish` or `cargo login`, and never handle a crates.io token.
 
 The job, which only runs in `JLCodeSource/chisel-rs` (never from a fork):
 
-- checks out the tag into `release/`, beside the workflow's own checkout, and runs the
-  script from the workflow's commit with `--root release` (so a tag older than the script,
-  such as `v0.1.0`, still publishes);
+- copies `scripts/publish-crates` from the workflow's own commit to `$RUNNER_TEMP`, then
+  checks the tag out over the workspace root and runs the copy with `--root .` (so a tag
+  older than the script, such as `v0.1.0`, still publishes). The tag's tree must not sit
+  inside another checkout: cargo looks for a workspace in every directory above a crate,
+  and an outer `Cargo.toml` would claim `chisel-rs-russh`. The script refuses such a
+  layout, and the pull-request dry run uses exactly the same checkout steps;
 - checks the workspace crates' versions equal the tag minus `v`, and that the
   `[workspace.dependencies]` versions agree (`chisel-rs-russh` keeps its own version);
 - publishes in dependency order: `vendor/russh` (`chisel-rs-russh`), `chisel-rs-core`,
