@@ -33,7 +33,9 @@ run `cargo publish` or `cargo login`, and never handle a crates.io token.
 
 The job, which only runs in `JLCodeSource/chisel-rs` (never from a fork):
 
-- checks out the tag;
+- checks out the tag into `release/`, beside the workflow's own checkout, and runs the
+  script from the workflow's commit with `--root release` (so a tag older than the script,
+  such as `v0.1.0`, still publishes);
 - checks the workspace crates' versions equal the tag minus `v`, and that the
   `[workspace.dependencies]` versions agree (`chisel-rs-russh` keeps its own version);
 - publishes in dependency order: `vendor/russh` (`chisel-rs-russh`), `chisel-rs-core`,
