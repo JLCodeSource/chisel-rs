@@ -29,3 +29,5 @@ jobs:
         run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
       - name: behaviour.md matches conformance tests
         run: python3 scripts/behaviour-check --check
+      - name: README status matches the expectations files
+        run: python3 scripts/readme-status --check

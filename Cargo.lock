@@ -374,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "chisel"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "chisel-client",
  "chisel-core",
@@ -386,7 +386,7 @@ dependencies = [
 
 [[package]]
 name = "chisel-client"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "chisel-core",
  "chisel-tunnel",
@@ -400,7 +400,7 @@ dependencies = [
 
 [[package]]
 name = "chisel-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "chisel-server"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "chisel-core",
  "chisel-tunnel",
@@ -436,7 +436,7 @@ dependencies = [
 
 [[package]]
 name = "chisel-tunnel"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "chisel-core",
  "futures-util",
