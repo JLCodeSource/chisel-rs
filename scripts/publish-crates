@@ -78,26 +78,27 @@ def plan(root, tag):
     if tag is not None and tag_version(tag) != version:
         raise VersionMismatch(
             f"tag {tag} is version {tag_version(tag)}, the workspace is {version}")
-    deps = {d.get("package"): d for d in workspace["dependencies"].values()
-            if isinstance(d, dict)}
-
     russh = _load(root / RUSSH_MANIFEST)["package"]
     crates = [Crate(russh["name"], russh["version"], ["--manifest-path", RUSSH_MANIFEST])]
     for name, directory in WORKSPACE_CRATES:
-        pkg = _load(root / "crates" / directory / "Cargo.toml")["package"]
-        own = pkg.get("version")
+        own = _load(root / "crates" / directory / "Cargo.toml")["package"].get("version")
         if own != {"workspace": True}:
             raise VersionMismatch(f"{name} sets its own version {own!r}; use version.workspace")
         crates.append(Crate(name, version, ["-p", name]))
 
-    for crate in crates:
-        dep = deps.get(crate.name)
-        if crate.name != "chisel-rs" and (dep is None or dep.get("version") != crate.version):
-            got = dep and dep.get("version")
-            raise VersionMismatch(
-                f"[workspace.dependencies] has {crate.name} at {got!r}, the crate is "
-                f"{crate.version}")
+    _check_path_dependencies(workspace, {c.name: c.version for c in crates})
     return crates
+
+
+def _check_path_dependencies(workspace, versions):
+    """Each path entry in [workspace.dependencies] must carry the version of its crate."""
+    for spec in workspace["dependencies"].values():
+        if isinstance(spec, dict) and "path" in spec:
+            name = spec.get("package")
+            if spec.get("version") != versions.get(name):
+                raise VersionMismatch(
+                    f"[workspace.dependencies] has {name} at {spec.get('version')!r}, the "
+                    f"crate is {versions.get(name)}")
 
 
 def with_backoff(call, sleep=time.sleep, attempts=6, base=60, cap=600):
