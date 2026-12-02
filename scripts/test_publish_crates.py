@@ -80,10 +80,20 @@ class Workflow(unittest.TestCase):
     def test_publish_job_runs_in_the_crates_io_environment(self):
         self.assertRegex(self.publish, r"\n    environment: crates-io\n")
 
-    def test_checks_out_the_tag(self):
-        self.assertIn("ref: refs/tags/${{ env.TAG }}", self.publish)
+    def test_checks_out_the_tag_into_its_own_path(self):
+        # The script comes from the workflow's own commit; the tag's tree (which may predate
+        # the script, as v0.1.0 does) is checked out beside it and only published from.
+        checkouts = re.findall(r"uses: actions/checkout@\S+\n((?:        .*\n)*)", self.publish)
+        self.assertEqual(len(checkouts), 2, checkouts)
+        self.assertNotIn("ref:", checkouts[0])
+        self.assertIn("ref: refs/tags/${{ env.TAG }}", checkouts[1])
+        self.assertIn("path: release", checkouts[1])
         self.assertIn("github.event.release.tag_name", self.publish)
         self.assertIn("inputs.tag", self.publish)
+
+    def test_the_tag_is_checked_before_any_checkout(self):
+        self.assertLess(self.publish.index("Check the tag"),
+                        self.publish.index("actions/checkout"))
 
     def test_trusted_publishing_with_a_pinned_release_and_a_token_fallback(self):
         self.assertRegex(self.publish, r"uses: rust-lang/crates-io-auth-action@v\d+\.\d+\.\d+\n")
@@ -91,7 +101,7 @@ class Workflow(unittest.TestCase):
         self.assertIn("steps.auth.outputs.token", self.publish)
 
     def test_publishes_through_the_script_for_the_tag(self):
-        self.assertIn('scripts/publish-crates --tag "$TAG"', self.publish)
+        self.assertIn('scripts/publish-crates --tag "$TAG" --root release', self.publish)
 
     def test_never_echoes_the_token(self):
         for line in self.text.splitlines():
@@ -282,9 +292,11 @@ class FakeCargo:
         self.versions = versions
         self.rate_limit_once = set(rate_limit_once)
         self.commands = []
+        self.cwds = []
 
-    def __call__(self, cmd):
+    def __call__(self, cmd, cwd=None):
         self.commands.append(cmd)
+        self.cwds.append(cwd)
         name = cmd[cmd.index("-p") + 1] if "-p" in cmd else "chisel-rs-russh"
         if cmd[:2] == ["cargo", "publish"] and "--dry-run" not in cmd:
             if name in self.rate_limit_once:
@@ -339,12 +351,36 @@ class Main(unittest.TestCase):
     def test_stops_on_a_failed_publish(self):
         api = FakeApi()
 
-        def cargo(cmd):
+        def cargo(cmd, cwd=None):
             return (101, "error: boom") if cmd[-1] == "chisel-rs-tunnel" else \
-                FakeCargo(api, self.versions)(cmd)
+                FakeCargo(api, self.versions)(cmd, cwd)
 
         self.assertEqual(self.run_main(["--tag", "v" + self.version], api, cargo), 1)
         self.assertNotIn(("chisel-rs-client", self.version), api.published)
+
+    def test_cargo_runs_in_the_root(self):
+        api = FakeApi()
+        cargo = FakeCargo(api, self.versions)
+        self.run_main(["--tag", "v" + self.version], api, cargo)
+        self.assertEqual(set(cargo.cwds), {ROOT})
+
+    def test_root_option_publishes_another_tree(self):
+        with Fixture() as other:
+            api = FakeApi()
+            cargo = FakeCargo(api, {"chisel-rs-russh": "0.65.4",
+                                    **{n: "1.2.3" for n in ORDER[1:]}})
+            self.assertEqual(self.run_main(["--tag", "v1.2.3", "--root", str(other)],
+                                           api, cargo), 0)
+            self.assertEqual(len(cargo.commands), 6)
+            self.assertEqual(set(cargo.cwds), {other})
+            self.assertIn(("chisel-rs", "1.2.3"), api.published)
+
+    def test_root_option_applies_to_the_dry_run(self):
+        with Fixture() as other:
+            cargo = FakeCargo(FakeApi(), self.versions)
+            self.assertEqual(self.run_main(["--dry-run", "--root", str(other)],
+                                           FakeApi(), cargo), 0)
+            self.assertEqual(set(cargo.cwds), {other})
 
     def test_a_wrong_tag_publishes_nothing(self):
         api = FakeApi()
