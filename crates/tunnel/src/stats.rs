@@ -128,8 +128,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::Arc;
     use std::sync::Mutex;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
     #[tokio::test]
     async fn counted_pipe_logs_open_traffic_and_close() {
@@ -161,38 +165,32 @@ mod tests {
     }
 
     /// Records the size of every `poll_write`; reads as an empty stream.
-    struct WriteSizes(std::sync::Arc<Mutex<Vec<usize>>>);
+    struct WriteSizes(Arc<Mutex<Vec<usize>>>);
 
-    impl tokio::io::AsyncRead for WriteSizes {
+    impl AsyncRead for WriteSizes {
         fn poll_read(
-            self: std::pin::Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-            _: &mut tokio::io::ReadBuf<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            std::task::Poll::Ready(Ok(()))
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
         }
     }
 
-    impl tokio::io::AsyncWrite for WriteSizes {
+    impl AsyncWrite for WriteSizes {
         fn poll_write(
-            self: std::pin::Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
             buf: &[u8],
-        ) -> std::task::Poll<std::io::Result<usize>> {
+        ) -> Poll<io::Result<usize>> {
             self.0.lock().unwrap().push(buf.len());
-            std::task::Poll::Ready(Ok(buf.len()))
+            Poll::Ready(Ok(buf.len()))
         }
-        fn poll_flush(
-            self: std::pin::Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            std::task::Poll::Ready(Ok(()))
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
         }
-        fn poll_shutdown(
-            self: std::pin::Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            std::task::Poll::Ready(Ok(()))
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
         }
     }
 
@@ -203,7 +201,7 @@ mod tests {
         let (mut backend, mut feed) = tokio::io::duplex(64 * 1024);
         feed.write_all(&vec![1u8; 32 * 1024]).await.unwrap();
         feed.shutdown().await.unwrap();
-        let sizes = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let sizes = Arc::new(Mutex::new(Vec::new()));
         pipe(&mut backend, &mut WriteSizes(sizes.clone())).await;
         assert_eq!(*sizes.lock().unwrap(), [32 * 1024]);
     }
