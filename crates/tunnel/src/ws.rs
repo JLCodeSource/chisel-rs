@@ -135,11 +135,16 @@ fn bad_data(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
+/// The write buffer when `CHISEL_WS_BUFF_SIZE` is unset: a message of an SSH packet's size is
+/// written at once, as Go's gorilla does, instead of waiting in tungstenite's 128 KiB default
+/// to leave as 64-160 KB writes that the Go peer reads in bursts.
+const DEFAULT_WRITE_BUFFER: usize = 4096;
+
 /// The websocket config for `CHISEL_WS_BUFF_SIZE`: both buffer sizes, where 0 keeps the default.
 fn buffer_config(buff_size: usize) -> WebSocketConfig {
     let config = WebSocketConfig::default();
     if buff_size == 0 {
-        return config;
+        return config.write_buffer_size(DEFAULT_WRITE_BUFFER);
     }
     config
         .read_buffer_size(buff_size)
