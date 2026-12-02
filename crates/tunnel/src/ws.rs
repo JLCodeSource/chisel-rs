@@ -30,11 +30,20 @@ type WsError = tokio_tungstenite::tungstenite::Error;
 /// Well below Go's read limit (`conn_ws.go:20-21`).
 const MAX_MESSAGE: usize = 64 * 1024;
 
+/// The first message of an SSH packet: Go's transport writes through a 4096-byte `bufio.Writer`,
+/// which sends the first 4096 bytes of a packet as one message and the rest as another, and
+/// reads the same way (a 4096-byte `bufio.Reader` fill, then the packet's remainder in one read).
+/// Cut there, `wsConn.Read` never has a remainder to re-copy (`share/cnet/conn_ws.go:61-69`),
+/// which was a fifth of the Go client's allocations against a Rust server.
+const HEAD: usize = 4096;
+
 /// Adapts a WebSocket of binary messages to a byte stream (Go's `cnet.wsConn`).
 pub struct WsStream<S> {
     inner: S,
     buf: tokio_tungstenite::tungstenite::Bytes,
     pos: usize,
+    /// The last write sent the head of a packet, so the next one is its rest.
+    after_head: bool,
 }
 
 impl<S> WsStream<S> {
@@ -43,6 +52,7 @@ impl<S> WsStream<S> {
             inner,
             buf: Default::default(),
             pos: 0,
+            after_head: false,
         }
     }
 }
@@ -96,8 +106,15 @@ where
             Poll::Ready(Err(e)) => return Poll::Ready(Err(io_err(e))),
             Poll::Ready(Ok(())) => {}
         }
-        // One message per write, capped (see `MAX_MESSAGE`). The caller loops on the short count.
-        let data = &data[..data.len().min(MAX_MESSAGE)];
+        // A packet goes out as its first `HEAD` bytes, then the rest (see `HEAD`); anything
+        // shorter is one message. Capped (see `MAX_MESSAGE`). The caller loops on the short count.
+        let len = if !self.after_head && data.len() > HEAD {
+            HEAD
+        } else {
+            data.len().min(MAX_MESSAGE)
+        };
+        self.after_head = len == HEAD && data.len() > HEAD;
+        let data = &data[..len];
         Pin::new(&mut self.inner)
             .start_send(Message::Binary(data.to_vec().into()))
             .map_err(io_err)?;
