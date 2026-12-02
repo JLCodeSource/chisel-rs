@@ -89,7 +89,8 @@ def wait_port(port, within=10):
 
 def transfer(port, nbytes):
     t = time.time()
-    with socket.create_connection(("127.0.0.1", port)) as c:
+    with socket.create_connection(("127.0.0.1", port), 30) as c:
+        c.settimeout(60)
         c.sendall(f"{nbytes}\n".encode())
         left = nbytes
         while left:
@@ -100,7 +101,7 @@ def transfer(port, nbytes):
     return nbytes / (1 << 20) / (time.time() - t)
 
 
-def run_pass(args, label, wrap_server=(), wrap_client=None):
+def run_pass(args, label, wrap_server=(), wrap_client=None, prefix_client=()):
     """One server+client pair; returns (client proc after exit, MB/s list)."""
     bport, sport, lport = free_port(), free_port(), free_port()
     nbytes = args.mb << 20
@@ -111,7 +112,7 @@ def run_pass(args, label, wrap_server=(), wrap_client=None):
         stdout=devnull, stderr=devnull)
     wait_port(sport)
     client = subprocess.Popen(
-        [args.client, "client", f"http://127.0.0.1:{sport}", f"127.0.0.1:{lport}:127.0.0.1:{bport}"],
+        [*prefix_client, args.client, "client", f"http://127.0.0.1:{sport}", f"127.0.0.1:{lport}:127.0.0.1:{bport}"],
         stdout=devnull, stderr=devnull)
     wait_port(lport)
     side = wrap_client(client) if wrap_client else None
@@ -125,12 +126,14 @@ def run_pass(args, label, wrap_server=(), wrap_client=None):
             time.sleep(0.2)
     rates = [transfer(lport, nbytes) for _ in range(args.rounds)]
     print(f"{label}: {[round(r) for r in rates]} MB/s", flush=True)
-    if side:
-        side.terminate()
-        side.wait()
-    for p in (client, server):
-        p.terminate()
-        p.wait()
+    for p in (side, client, server):
+        if p:
+            p.terminate()
+            try:
+                p.wait(10)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
     return rates
 
 
@@ -162,11 +165,8 @@ def main():
               "-o", path("server.strace")]
     run_pass(args, args.name + " strace(server)", wrap_server=strace)
     # Pass 3: strace the client's reads.
-    def strace_client(client):
-        return subprocess.Popen(
-            ["strace", "-f", "-qq", "-e", "trace=read,recvfrom", "-p", str(client.pid),
-             "-o", path("client.strace")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    run_pass(args, args.name + " strace(client)", wrap_client=strace_client)
+    strace_client = ["strace", "-f", "-qq", "-e", "trace=read,recvfrom", "-o", path("client.strace")]
+    run_pass(args, args.name + " strace(client)", prefix_client=strace_client)
 
     report = {}
     for side in ("server", "client"):
