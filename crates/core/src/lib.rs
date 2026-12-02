@@ -5,6 +5,8 @@
 //! binary, published only so that `cargo install chisel-rs` works. It has no stable API yet:
 //! any release may change it.
 
+#[cfg(test)]
+mod build_version;
 mod go_regex;
 mod json;
 pub mod users;
