@@ -61,9 +61,13 @@ jobs:
             echo "::error::not a release tag: $TAG"
             exit 1
           fi
+      # The script comes from the workflow's own commit; the release is published from a
+      # separate checkout of the tag, which may predate the script (v0.1.0 does).
+      - uses: actions/checkout@v7
       - uses: actions/checkout@v7
         with:
           ref: refs/tags/${{ env.TAG }}
+          path: release
       - uses: dtolnay/rust-toolchain@stable
       - name: Trusted Publishing token
         id: auth
@@ -79,4 +83,4 @@ jobs:
           else
             echo "Auth: crates.io Trusted Publishing"
           fi
-          python3 scripts/publish-crates --tag "$TAG"
+          python3 scripts/publish-crates --tag "$TAG" --root release
