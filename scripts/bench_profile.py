@@ -14,6 +14,7 @@ import collections
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -126,7 +127,10 @@ def run_pass(args, label, wrap_server=(), wrap_client=None, prefix_client=()):
             time.sleep(0.2)
     rates = [transfer(lport, nbytes) for _ in range(args.rounds)]
     print(f"{label}: {[round(r) for r in rates]} MB/s", flush=True)
-    for p in (side, client, server):
+    if side:  # perf writes its data file on SIGINT
+        side.send_signal(signal.SIGINT)
+        side.wait()
+    for p in (client, server):
         if p:
             p.terminate()
             try:
@@ -158,7 +162,7 @@ def main():
     run_pass(args, args.name + " perf", wrap_client=perf)
     with open(path("perf.txt"), "w") as f:
         subprocess.run(["perf", "report", "-i", path("perf.data"), "--no-children", "--stdio",
-                        "--percent-limit", "0.5"], stdout=f, stderr=subprocess.DEVNULL)
+                        "--percent-limit", "0.5"], stdout=f)
 
     # Pass 2: strace the server's writes.
     strace = ["strace", "-f", "-qq", "-e", "trace=write,sendto,sendmsg,writev",
