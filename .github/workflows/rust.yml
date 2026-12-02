@@ -39,3 +39,22 @@ jobs:
       - run: cargo test --workspace
       - name: Release binary is where the conformance matrix looks
         run: cargo build --release && test -x target/release/chisel && target/release/chisel --version
+
+  # The same workspace on the other release platforms. Windows compiles core::signal's
+  # non-unix ctrl_c fallback (crs-o7t), which Linux never builds.
+  os:
+    name: build, clippy, test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo build --release
