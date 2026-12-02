@@ -79,10 +79,12 @@ fn to_precision(n: f64, p: f64) -> f64 {
     }
 }
 
-/// The copy buffer of each direction: 32 KiB like Go's `io.Copy`, so every read (and so every
-/// SSH data packet and websocket message) is as big as the one a Go peer sends. tokio's default
-/// is 8 KiB, which made the Go client handle four times the packets per byte.
-pub const COPY_BUF_SIZE: usize = 32 * 1024;
+/// The copy buffer of each direction, close to Go's 32 KiB `io.Copy` buffer so reads (and so SSH
+/// packets) are about as big as a Go peer's, yet 128 bytes short of 32 KiB: the SSH packet that
+/// carries a chunk (length, padding, headers, tag) then stays within 32768 bytes. Go's websocket
+/// reader grows a buffer for each message, and a message over 32768 bytes lands in a large
+/// (40 KiB) allocation, which cost the Go client extra zeroing and GC (crs-0yi profile).
+pub const COPY_BUF_SIZE: usize = 32 * 1024 - 128;
 
 /// [`tokio::io::copy_bidirectional`] with [`COPY_BUF_SIZE`] buffers: the copy to use at every
 /// tunnel site.
