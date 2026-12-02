@@ -105,6 +105,8 @@ fn load_ca_pool(ca: &str) -> Result<RootCertStore, String> {
 mod tests {
     use super::*;
 
+    // POSIX wording; Go and Windows say "The system cannot find the path specified.".
+    #[cfg(unix)]
     #[test]
     fn io_errors_read_like_gos_path_errors() {
         let missing = std::fs::read("/definitely/not/here").unwrap_err();
@@ -114,6 +116,8 @@ mod tests {
         );
     }
 
+    // POSIX wording; Go and Windows say "The system cannot find the path specified.".
+    #[cfg(unix)]
     #[test]
     fn key_pair_errors_name_the_missing_file() {
         let err = load_key_pair("/no/cert.pem", "/no/key.pem").unwrap_err();

@@ -1,0 +1,175 @@
+name: Release
+# chisel-rs's own release pipeline for the Rust `chisel` binary.
+#
+#  * Push of a `v*` tag: build every target, then create a DRAFT GitHub release holding the
+#    archives and SHA256SUMS. A human reviews and publishes it; nothing is published here.
+#  * Manual run (workflow_dispatch) or a pull request that changes this file: a dry run. It
+#    builds and verifies everything and uploads the archives as workflow artifacts, but never
+#    creates a release.
+#
+# Each target is built natively on a runner of its own architecture (plain `cargo build`, no
+# `cross`), so the binary can also be executed to check `--version` before it is archived.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [".github/workflows/release.yml"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to stamp into the dry-run binaries (no leading v)"
+        default: "0.0.0-dryrun"
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  build:
+    name: Build ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            label: linux_x86_64
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            label: linux_aarch64
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            label: linux_x86_64_musl
+            musl: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            label: linux_aarch64_musl
+            musl: true
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            label: darwin_x86_64
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            label: darwin_aarch64
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            label: windows_x86_64
+            windows: true
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Work out the version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="${INPUT_VERSION:-0.0.0-dryrun}"
+          fi
+          test -n "$version"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install musl tools
+        if: matrix.musl
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Build
+        # chisel_core::BUILD_VERSION reads this at compile time, so `chisel --version` and the
+        # protocol config carry the tag's version, like Go's -ldflags -X BuildVersion.
+        env:
+          CHISEL_BUILD_VERSION: ${{ env.VERSION }}
+        run: cargo build --release --locked -p chisel --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          name="chisel-rs_${VERSION}_${{ matrix.label }}"
+          bin=chisel
+          if [ "${{ matrix.windows }}" = true ]; then bin=chisel.exe; fi
+          echo "BIN=$bin" >> "$GITHUB_ENV"
+          mkdir -p "dist/$name"
+          cp "target/${{ matrix.target }}/release/$bin" LICENSE README.md "dist/$name/"
+          cd dist
+          if [ "${{ matrix.windows }}" = true ]; then
+            7z a -tzip "$name.zip" "$name" >/dev/null
+            echo "ARCHIVE=$name.zip" >> "$GITHUB_ENV"
+          else
+            tar -czf "$name.tar.gz" "$name"
+            echo "ARCHIVE=$name.tar.gz" >> "$GITHUB_ENV"
+          fi
+          echo "NAME=$name" >> "$GITHUB_ENV"
+      - name: Verify the archive unpacks and the binary reports the version
+        working-directory: dist
+        run: |
+          rm -rf "$NAME"
+          mkdir unpack
+          case "$ARCHIVE" in
+            *.zip) 7z x -ounpack "$ARCHIVE" >/dev/null ;;
+            *) tar -xzf "$ARCHIVE" -C unpack ;;
+          esac
+          ls -l "unpack/$NAME"
+          for f in LICENSE README.md; do test -s "unpack/$NAME/$f"; done
+          got="$("unpack/$NAME/$BIN" --version | tr -d '\r')"
+          echo "chisel --version: $got"
+          test "$got" = "$VERSION"
+          rm -rf unpack
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.NAME }}
+          path: dist/${{ env.ARCHIVE }}
+          if-no-files-found: error
+          retention-days: 14
+
+  checksums:
+    name: Checksums
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: chisel-rs_*
+          path: archives
+          merge-multiple: true
+      - name: SHA256SUMS
+        working-directory: archives
+        run: |
+          ls -l
+          test "$(ls | wc -l)" -eq 7
+          sha256sum chisel-rs_* > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: SHA256SUMS
+          path: archives/SHA256SUMS
+          retention-days: 14
+
+  release:
+    name: Draft release
+    # Only a pushed version tag in this repository ever creates a release, and only a draft.
+    if: github.repository == 'JLCodeSource/chisel-rs' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: checksums
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd assets && sha256sum -c SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" assets/* \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes \
+            --title "chisel-rs ${GITHUB_REF_NAME#v}"

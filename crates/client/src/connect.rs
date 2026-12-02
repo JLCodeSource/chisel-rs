@@ -916,6 +916,8 @@ mod tests {
         assert_eq!(credentials(Some("a:b:c")), ("a".into(), "b:c".into()));
     }
 
+    // errno 104 is ECONNRESET on Linux only; other platforms word (and number) it differently.
+    #[cfg(target_os = "linux")]
     #[test]
     fn reset_connections_read_like_go() {
         let reset = std::io::Error::from_raw_os_error(104); // ECONNRESET on Linux

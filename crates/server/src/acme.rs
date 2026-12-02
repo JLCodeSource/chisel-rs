@@ -75,6 +75,7 @@ impl Settings {
 }
 
 /// The home directory of `uid` in `passwd` (`/etc/passwd` format), like Go's `user.Current`.
+#[cfg(unix)]
 fn home_from_passwd(passwd: &str, uid: u32) -> Option<String> {
     passwd.lines().find_map(|line| {
         // name:password:uid:gid:gecos:home:shell
@@ -85,10 +86,17 @@ fn home_from_passwd(passwd: &str, uid: u32) -> Option<String> {
 
 /// The current user's home from the OS user database. Without `libc` (this crate has no
 /// `unsafe`), the uid is the owner of `/proc/self`, so this finds nothing off Linux.
+#[cfg(unix)]
 pub fn os_user_home() -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     let uid = std::fs::metadata("/proc/self").ok()?.uid();
     home_from_passwd(&std::fs::read_to_string("/etc/passwd").ok()?, uid)
+}
+
+/// There is no passwd database off unix; `$HOME` (or the cache flag) is the only source.
+#[cfg(not(unix))]
+pub fn os_user_home() -> Option<String> {
+    None
 }
 
 /// The account key as autocert stores it: a SEC1 `EC PRIVATE KEY` PEM
@@ -780,6 +788,7 @@ AwEHoUQDQgAERTKi72IsUeWF7I5uEFq5LxvVQFfo1mr5VxYwnLd5j7ZkKfYfPU3e
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn passwd_lookup_finds_the_uid_home() {
         let passwd = "root:x:0:0:root:/root:/bin/bash\n# c\nbob:x:1000:1000:Bob,,,:/home/bob:/bin/zsh\nbad line\n";

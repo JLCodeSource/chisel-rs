@@ -160,13 +160,16 @@ fn keygen_cases_write_the_expected_key() {
                 std::fs::read_to_string(&path).unwrap(),
                 expect["file_content"].as_str().unwrap()
             );
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(
-                format!("{mode:04o}"),
-                expect["file_mode"].as_str().unwrap(),
-                "{name}"
-            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(
+                    format!("{mode:04o}"),
+                    expect["file_mode"].as_str().unwrap(),
+                    "{name}"
+                );
+            }
         }
     }
 }
