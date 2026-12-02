@@ -1,0 +1,155 @@
+"""Guard: every crate is ready for crates.io (bead crs-46e, docs/publishing.md).
+
+- Packages are named `chisel-rs` (crates/cli) and `chisel-rs-<dir>` (the libraries and
+  the patched russh fork in vendor/russh). `chisel` on crates.io is an unrelated crate.
+- The binary is still called `chisel`, so `cargo install chisel-rs` installs `chisel`.
+- Every manifest carries the crates.io metadata, an `include` list (no tests or fixtures
+  ship) and `publish = true`.
+- Every dependency on one of our crates has a `version` next to its `path`, which
+  `cargo publish` needs.
+"""
+
+import re
+import tomllib
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+REPOSITORY = "https://github.com/JLCodeSource/chisel-rs"
+REQUIRED = (
+    "description",
+    "repository",
+    "homepage",
+    "readme",
+    "keywords",
+    "categories",
+    "license",
+    "rust-version",
+    "include",
+)
+LIBRARIES = ("core", "tunnel", "client", "server")
+RUSSH = ROOT / "vendor" / "russh"
+
+
+def load(path):
+    with open(path, "rb") as f:
+        return tomllib.load(f)
+
+
+WORKSPACE = load(ROOT / "Cargo.toml")["workspace"]
+
+
+def package(crate_dir):
+    """The [package] table, with `field.workspace = true` resolved."""
+    pkg = dict(load(crate_dir / "Cargo.toml")["package"])
+    for key, value in list(pkg.items()):
+        if isinstance(value, dict) and value.get("workspace"):
+            pkg[key] = WORKSPACE["package"][key]
+    return pkg
+
+
+def crates():
+    """(dir, expected package name, expected license) for every published crate."""
+    yield ROOT / "crates" / "cli", "chisel-rs", "MIT"
+    for lib in LIBRARIES:
+        yield ROOT / "crates" / lib, f"chisel-rs-{lib}", "MIT"
+    yield RUSSH, "chisel-rs-russh", "Apache-2.0"
+
+
+def dependency_tables(manifest):
+    for key in ("dependencies", "dev-dependencies", "build-dependencies"):
+        yield key, manifest.get(key, {})
+    for target, table in manifest.get("target", {}).items():
+        for key in ("dependencies", "dev-dependencies", "build-dependencies"):
+            yield f"target.{target}.{key}", table.get(key, {})
+
+
+class CrateManifests(unittest.TestCase):
+    def test_every_crate_dir_is_covered(self):
+        dirs = sorted(p.name for p in (ROOT / "crates").iterdir() if (p / "Cargo.toml").is_file())
+        self.assertEqual(dirs, sorted(("cli",) + LIBRARIES))
+
+    def test_package_names(self):
+        for crate, name, _ in crates():
+            with self.subTest(crate=crate.name):
+                self.assertEqual(package(crate)["name"], name)
+
+    def test_required_metadata_and_publish(self):
+        for crate, name, license in crates():
+            pkg = package(crate)
+            with self.subTest(crate=name):
+                for field in REQUIRED:
+                    self.assertTrue(pkg.get(field), f"{name} has no `{field}`")
+                self.assertEqual(pkg.get("repository"), REPOSITORY)
+                self.assertEqual(pkg.get("license"), license)
+                self.assertIs(pkg.get("publish"), True, f"{name} must set publish = true")
+                self.assertTrue((crate / pkg["readme"]).is_file(), f"{name} readme is missing")
+                self.assertLessEqual(len(pkg["keywords"]), 5, "crates.io allows 5 keywords")
+
+    def test_packages_ship_no_tests_or_fixtures(self):
+        for crate, name, _ in crates():
+            for entry in package(crate).get("include", []):
+                with self.subTest(crate=name, entry=entry):
+                    self.assertNotRegex(entry, r"^/?(tests|benches|fixtures|examples)\b")
+
+    def test_libraries_say_they_are_internal(self):
+        for lib in LIBRARIES:
+            crate = ROOT / "crates" / lib
+            with self.subTest(crate=lib):
+                self.assertIn("internal", package(crate)["description"].lower())
+                docs = (crate / "src" / "lib.rs").read_text()
+                self.assertIn("no stable API", docs)
+
+    def test_russh_fork_keeps_its_attribution(self):
+        pkg = package(RUSSH)
+        self.assertIn("Pierre-Étienne Meunier <pe@pijul.org>", pkg["authors"])
+        self.assertTrue((RUSSH / "LICENSE").is_file())
+        self.assertIn("LICENSE", pkg["include"])
+        readme = (RUSSH / pkg["readme"]).read_text()
+        for needle in ("patched fork", "0.65.4", "CHISEL_PATCHES.md", "crs-xaa"):
+            self.assertIn(needle, readme)
+
+
+class Binary(unittest.TestCase):
+    def test_binary_is_still_called_chisel(self):
+        manifest = load(ROOT / "crates" / "cli" / "Cargo.toml")
+        self.assertEqual([b["name"] for b in manifest["bin"]], ["chisel"])
+
+    def test_readme_installs_from_crates_io(self):
+        self.assertIn("cargo install chisel-rs", (ROOT / "README.md").read_text())
+
+    def test_release_builds_the_renamed_package(self):
+        text = (ROOT / ".github" / "workflows" / "release.yml").read_text()
+        self.assertRegex(text, r"cargo build [^\n]*-p chisel-rs ")
+
+
+class Dependencies(unittest.TestCase):
+    def test_workspace_path_dependencies_have_versions(self):
+        for name, spec in WORKSPACE["dependencies"].items():
+            if isinstance(spec, dict) and "path" in spec:
+                with self.subTest(dep=name):
+                    self.assertIn("version", spec, f"workspace dependency {name} needs a version")
+                    self.assertTrue(spec.get("package", "").startswith("chisel-rs-"))
+
+    def test_crate_path_dependencies_have_versions(self):
+        for crate, name, _ in crates():
+            for table, deps in dependency_tables(load(crate / "Cargo.toml")):
+                for dep, spec in deps.items():
+                    if isinstance(spec, dict) and "path" in spec:
+                        with self.subTest(crate=name, table=table, dep=dep):
+                            self.assertIn("version", spec)
+
+    def test_versions_match_the_crates_they_point_at(self):
+        for name, spec in WORKSPACE["dependencies"].items():
+            if isinstance(spec, dict) and "path" in spec:
+                with self.subTest(dep=name):
+                    target = package(ROOT / spec["path"])
+                    self.assertEqual(target["name"], spec.get("package"))
+                    self.assertTrue(
+                        re.fullmatch(rf"=?{re.escape(target['version'])}", spec.get("version", "")),
+                        f"{name}: version {spec.get('version')} != {target['version']}",
+                    )
+
+
+if __name__ == "__main__":
+    unittest.main()
