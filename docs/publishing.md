@@ -19,11 +19,72 @@ versions on path dependencies.
 
 ## Publishing a release
 
-Only the maintainer publishes, from their own crates.io account. Agents never run
-`cargo publish` or `cargo login`, and never handle a crates.io token.
+Publishing the GitHub release publishes the crates. The `Publish crates` workflow
+([`.github/workflows/crates.yml`](../.github/workflows/crates.yml)) runs
+[`scripts/publish-crates`](../scripts/publish-crates) for the release's tag. Agents never
+run `cargo publish` or `cargo login`, and never handle a crates.io token.
 
-From a clean checkout of the release tag (`cargo publish` refuses a dirty tree), logged in
-with `cargo login`, publish in dependency order:
+### Normal flow
+
+1. Push the `vX.Y.Z` tag. `release.yml` builds the archives and drafts the GitHub release.
+2. Review the draft and publish it.
+3. The `release: published` event starts `Publish crates`. If the `crates-io` environment
+   requires approval, approve the run. The crates follow.
+
+The job, which only runs in `JLCodeSource/chisel-rs` (never from a fork):
+
+- checks out the tag;
+- checks the workspace crates' versions equal the tag minus `v`, and that the
+  `[workspace.dependencies]` versions agree (`chisel-rs-russh` keeps its own version);
+- publishes in dependency order: `vendor/russh` (`chisel-rs-russh`), `chisel-rs-core`,
+  `chisel-rs-tunnel`, `chisel-rs-client`, `chisel-rs-server`, `chisel-rs`.
+
+Before each crate it asks the crates.io API whether that name and version already exist,
+and skips it if so. A rerun after a failure therefore continues where it stopped, and
+`chisel-rs-russh` is only uploaded when its version changes. HTTP 429 (crates.io's limit on
+brand-new crate names) is retried with a doubling backoff capped at 10 minutes, six tries in
+all. After each upload it waits until the API shows the crate before publishing the next.
+
+To publish an existing release tag, or to resume a failed run, start the workflow by hand
+(Actions → Publish crates → Run workflow) with the tag, e.g. `v0.1.0`.
+
+### Which credential runs when
+
+| `CARGO_REGISTRY_TOKEN` repository secret | Auth used |
+| ---------------------------------------- | --------- |
+| present | the secret. Needed for the first publish of a crate, before Trusted Publishing can be configured for it. |
+| absent | crates.io [Trusted Publishing](https://crates.io/docs/trusted-publishing): `rust-lang/crates-io-auth-action` exchanges the job's OIDC token for a short-lived crates.io token, revoked when the job ends. |
+
+Only the `publish` job gets `id-token: write`. The log says which path ran and never
+prints a token.
+
+### One-time setup
+
+Done once by the maintainer, for the first publish (v0.1.0, an existing GitHub release
+whose crates are not yet on crates.io):
+
+1. On crates.io, Account Settings → API Tokens → New Token: scopes `publish-new` and
+   `publish-update`, crate pattern `chisel-rs*`, a short expiry.
+2. In the GitHub repository, Settings → Secrets and variables → Actions → New repository
+   secret: name `CARGO_REGISTRY_TOKEN`, value the token.
+3. Optional: Settings → Environments → New environment `crates-io`, with required
+   reviewers (yourself) and deployments limited to tags `v*` and the default branch. The
+   job names this environment; without protection rules it runs straight away.
+4. Actions → Publish crates → Run workflow, tag `v0.1.0`. Rerun it if it stops on a 429;
+   it skips what is already published.
+5. For each of the six crates, on its crates.io page → Settings → Trusted Publishing → Add:
+   owner `JLCodeSource`, repository `chisel-rs`, workflow file `crates.yml`, environment
+   `crates-io`.
+6. Delete the `CARGO_REGISTRY_TOKEN` secret and revoke the token on crates.io. From now on
+   the workflow uses Trusted Publishing.
+
+A crate added to the workspace later is new on crates.io, so it needs the token path once
+(steps 1, 2, 4, 5 and 6 for that crate).
+
+### By hand
+
+If the workflow cannot be used, from a clean checkout of the release tag (`cargo publish`
+refuses a dirty tree), logged in with `cargo login`, publish in dependency order:
 
 ```sh
 cargo publish --manifest-path vendor/russh/Cargo.toml
@@ -35,11 +96,12 @@ cargo publish -p chisel-rs
 ```
 
 Each `cargo publish` waits until the crate is visible in the index before it returns, so
-the next one resolves it. crates.io rate-limits brand-new crate names: if a publish is
-refused with HTTP 429, wait the time it names and rerun that command and the ones after it.
+the next one resolves it. If a publish is refused with HTTP 429, wait the time it names
+and rerun that command and the ones after it. (`scripts/publish-crates --tag vX.Y.Z` does
+all of this, skipping what is already published.)
 
-`chisel-rs-russh` is only republished when `vendor/russh` changes. It is not a workspace
-member, so `cargo publish --workspace` does not cover it.
+`chisel-rs-russh` is not a workspace member, so `cargo publish --workspace` does not cover
+it.
 
 ## Bumping versions
 
@@ -52,7 +114,9 @@ member, so `cargo publish --workspace` does not cover it.
 
 ## Dry run
 
-These never upload:
+`python3 scripts/publish-crates --dry-run` runs the first two commands below; the
+`Publish crates` workflow runs it on every pull request that touches the workflow or the
+script. These never upload:
 
 ```sh
 # chisel-rs-russh: all its dependencies are on crates.io, so this fully verifies it.
