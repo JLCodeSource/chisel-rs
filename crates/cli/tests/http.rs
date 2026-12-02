@@ -2,81 +2,36 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
-struct Server(Child);
+mod common;
 
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
+use common::{Proc, StartError, free_port};
 
-/// A free port. The check-then-bind gap is real on a busy machine (other test suites also
-/// grab ports), so [`start`] retries when the server dies at bind time.
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+const CHISEL: &str = env!("CARGO_BIN_EXE_chisel");
 
-/// Starts are serialised: with two servers racing for one just-released port, a test could
-/// probe the other test's server and then lose it when that test finishes.
-fn start(extra: &[&str]) -> (Server, u16) {
+fn start(extra: &[&str]) -> (Proc, u16) {
     start_with_env(extra, &[])
 }
 
-fn start_with_env(extra: &[&str], env: &[(&str, &str)]) -> (Server, u16) {
-    static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one_at_a_time = STARTING.lock().unwrap_or_else(|e| e.into_inner());
-    for _ in 0..10 {
-        let port = free_port();
-        if let Some(server) = try_start_on(port, extra, env) {
-            return (server, port);
-        }
-    }
-    panic!("could not start a server");
+fn start_with_env(extra: &[&str], env: &[(&str, &str)]) -> (Proc, u16) {
+    common::start_server(CHISEL, extra, env)
 }
 
-/// Spawns a server on `port`; `None` when it died at bind time.
-fn try_start_on(port: u16, extra: &[&str], env: &[(&str, &str)]) -> Option<Server> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_chisel"))
-        .args(["server", "--host", "127.0.0.1", "--port", &port.to_string()])
-        .args(extra)
-        .envs(env.iter().copied())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if child.try_wait().unwrap().is_some() {
-            return None; // lost the port to someone else: pick another
-        }
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return Some(Server(child));
-        }
-        assert!(Instant::now() < deadline, "server never listened");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// Regression for the flaky `ConnectionRefused` / empty responses: when something else owns
-/// the port, the readiness probe connects to *that* listener, so the helper reported a server
-/// that had already died of EADDRINUSE. Another test's backend that just bound the port the
-/// kernel handed back is exactly such a listener.
+/// Regression for the flaky `ConnectionRefused` / empty responses: readiness used to be a
+/// connect probe, which any listener on the port satisfies. Another test's backend that had just
+/// bound the port the kernel handed back made the helper report a server that had already died
+/// of EADDRINUSE. Readiness is now the server's own `Listening on` line.
 #[test]
 fn a_foreign_listener_on_the_port_is_not_mistaken_for_the_server() {
     let decoy = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = decoy.local_addr().unwrap().port();
-    assert!(
-        try_start_on(port, &[], &[]).is_none(),
-        "reported a server on port {port}, which another listener owns"
-    );
+    match Proc::start_server_on(CHISEL, port, &[], &[]) {
+        Err(StartError::AddrInUse(_)) => {}
+        Err(other) => panic!("expected an address-in-use failure, got {other:?}"),
+        Ok(_) => panic!("reported a server on port {port}, which another listener owns"),
+    }
 }
 
 /// Sends `request` and returns the whole response (the server closes after one).

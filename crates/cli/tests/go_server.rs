@@ -8,20 +8,15 @@
 //!   round-trips bytes through the Go server;
 //! - patch 7 (server-opened `chisel` channels): a reverse tunnel served by the Go server.
 
-use std::io::{BufRead, BufReader, Read, Write};
+mod common;
+
+use common::{Proc, free_port};
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::process::Command;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 /// The Go chisel binary: `$CHISEL_GO_BIN`, else built once from `upstream/chisel`.
 fn go_chisel() -> &'static PathBuf {
@@ -42,64 +37,6 @@ fn go_chisel() -> &'static PathBuf {
         assert!(status.success(), "go build of upstream/chisel failed");
         out
     })
-}
-
-/// A running chisel whose stderr is collected on a background thread; killed on drop.
-struct Proc {
-    child: Child,
-    log: Arc<Mutex<String>>,
-}
-
-impl Proc {
-    fn start(bin: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Self {
-        let mut child = Command::new(bin)
-            .args(args)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("run chisel");
-        let log = Arc::new(Mutex::new(String::new()));
-        let sink = Arc::clone(&log);
-        let stderr = child.stderr.take().unwrap();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                let mut log = sink.lock().unwrap();
-                log.push_str(&line);
-                log.push('\n');
-            }
-        });
-        Proc { child, log }
-    }
-
-    fn logs(&self) -> String {
-        self.log.lock().unwrap().clone()
-    }
-
-    fn wait_log(&self, needle: &str) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            if self.logs().contains(needle) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        panic!("no {needle:?} within 10s:\n{}", self.logs());
-    }
-}
-
-impl Drop for Proc {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn wait_for_port(port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "port {port} never opened");
-        std::thread::sleep(Duration::from_millis(50));
-    }
 }
 
 /// An echo server on a free port.
@@ -123,13 +60,9 @@ fn spawn_echo() -> u16 {
 }
 
 fn start_go_server(extra: &[&str]) -> (Proc, u16) {
-    let port = free_port();
-    let port_arg = port.to_string();
-    let mut args = vec!["server", "--auth", "user:pass", "--port", &port_arg];
+    let mut args = vec!["--auth", "user:pass"];
     args.extend_from_slice(extra);
-    let server = Proc::start(go_chisel(), &args);
-    wait_for_port(port);
-    (server, port)
+    common::start_server(go_chisel(), &args, &[])
 }
 
 fn start_rust_client(server_port: u16, remote: &str) -> Proc {
@@ -137,11 +70,17 @@ fn start_rust_client(server_port: u16, remote: &str) -> Proc {
     Proc::start(
         env!("CARGO_BIN_EXE_chisel"),
         &["client", "--auth", "user:pass", &url, remote],
+        &[],
     )
 }
 
-/// Connects to `port` (retrying while the tunnel comes up) and checks the payload echoes back.
-fn assert_echoes_through(port: u16, payload: &[u8]) {
+/// Waits for `client` to report it is connected, then checks the payload echoes back through
+/// `port`. A forward tunnel's local listener is up *before* the session is, so connecting on the
+/// listener alone would race the handshake and get a dropped connection; "Connected" is what
+/// proves the tunnel can carry bytes. The connect retry only covers a reverse listener that the
+/// server opens a moment after the handshake.
+fn assert_echoes_through(client: &Proc, port: u16, payload: &[u8]) {
+    client.wait_log("Connected");
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut conn = loop {
         match TcpStream::connect(("127.0.0.1", port)) {
@@ -164,8 +103,8 @@ fn rust_client_roundtrips_through_go_server() {
     let (_server, port) = start_go_server(&[]);
     let echo = spawn_echo();
     let local = free_port();
-    let _client = start_rust_client(port, &format!("{local}:127.0.0.1:{echo}"));
-    assert_echoes_through(local, b"hello chisel from rust");
+    let client = start_rust_client(port, &format!("{local}:127.0.0.1:{echo}"));
+    assert_echoes_through(&client, local, b"hello chisel from rust");
 }
 
 /// The Go server refuses a reverse remote with the error text in the *failure* reply payload
@@ -184,6 +123,6 @@ fn rust_client_serves_server_opened_chisel_channels() {
     let (_server, port) = start_go_server(&["--reverse"]);
     let echo = spawn_echo();
     let reverse_port = free_port();
-    let _client = start_rust_client(port, &format!("R:{reverse_port}:127.0.0.1:{echo}"));
-    assert_echoes_through(reverse_port, b"through reverse");
+    let client = start_rust_client(port, &format!("R:{reverse_port}:127.0.0.1:{echo}"));
+    assert_echoes_through(&client, reverse_port, b"through reverse");
 }
