@@ -352,4 +352,23 @@ mod tests {
         assert_eq!(config.read_buffer_size, 4096);
         assert_eq!(config.write_buffer_size, 4096);
     }
+
+    /// Go's gorilla writes every message to the socket at once, so the Go peer reads message by
+    /// message. tungstenite holds frames back until 128 KiB are buffered unless told otherwise,
+    /// which put 64-160 KB writes on the wire; a 32 KiB message must reach the socket without a
+    /// flush.
+    #[tokio::test]
+    async fn a_default_config_message_reaches_the_socket_unflushed() {
+        let (near, mut far) = tokio::io::duplex(1 << 20);
+        let mut ws = WsStream::new(
+            WebSocketStream::from_raw_socket(near, Role::Server, Some(buffer_config(0))).await,
+        );
+        ws.write_all(&vec![7u8; 32 * 1024]).await.unwrap();
+        let mut buf = vec![0u8; 64 * 1024];
+        let n = tokio::time::timeout(std::time::Duration::from_millis(200), far.read(&mut buf))
+            .await
+            .expect("the message stayed in the websocket write buffer")
+            .unwrap();
+        assert!(n >= 32 * 1024, "{n} bytes written");
+    }
 }
