@@ -35,27 +35,48 @@ fn start_with_env(extra: &[&str], env: &[(&str, &str)]) -> (Server, u16) {
     let _one_at_a_time = STARTING.lock().unwrap_or_else(|e| e.into_inner());
     for _ in 0..10 {
         let port = free_port();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_chisel"))
-            .args(["server", "--host", "127.0.0.1", "--port", &port.to_string()])
-            .args(extra)
-            .envs(env.iter().copied())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if child.try_wait().unwrap().is_some() {
-                break; // lost the port to someone else: pick another
-            }
-            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                return (Server(child), port);
-            }
-            assert!(Instant::now() < deadline, "server never listened");
-            std::thread::sleep(Duration::from_millis(20));
+        if let Some(server) = try_start_on(port, extra, env) {
+            return (server, port);
         }
     }
     panic!("could not start a server");
+}
+
+/// Spawns a server on `port`; `None` when it died at bind time.
+fn try_start_on(port: u16, extra: &[&str], env: &[(&str, &str)]) -> Option<Server> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_chisel"))
+        .args(["server", "--host", "127.0.0.1", "--port", &port.to_string()])
+        .args(extra)
+        .envs(env.iter().copied())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return None; // lost the port to someone else: pick another
+        }
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return Some(Server(child));
+        }
+        assert!(Instant::now() < deadline, "server never listened");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Regression for the flaky `ConnectionRefused` / empty responses: when something else owns
+/// the port, the readiness probe connects to *that* listener, so the helper reported a server
+/// that had already died of EADDRINUSE. Another test's backend that just bound the port the
+/// kernel handed back is exactly such a listener.
+#[test]
+fn a_foreign_listener_on_the_port_is_not_mistaken_for_the_server() {
+    let decoy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = decoy.local_addr().unwrap().port();
+    assert!(
+        try_start_on(port, &[], &[]).is_none(),
+        "reported a server on port {port}, which another listener owns"
+    );
 }
 
 /// Sends `request` and returns the whole response (the server closes after one).
