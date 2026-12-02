@@ -86,6 +86,12 @@ fn to_precision(n: f64, p: f64) -> f64 {
 /// (40 KiB) allocation, which cost the Go client extra zeroing and GC (crs-0yi profile).
 pub const COPY_BUF_SIZE: usize = 32 * 1024 - 128;
 
+/// Room for the SSH framing around a chunk (length, padding, message header, tag or MAC).
+const SSH_FRAMING_ALLOWANCE: usize = 128;
+
+// One SSH packet carrying a chunk must stay within 32768 bytes (see above).
+const _: () = assert!(COPY_BUF_SIZE + SSH_FRAMING_ALLOWANCE <= 32 * 1024);
+
 /// [`tokio::io::copy_bidirectional`] with [`COPY_BUF_SIZE`] buffers: the copy to use at every
 /// tunnel site.
 pub async fn copy_both<A, B>(a: &mut A, b: &mut B) -> std::io::Result<(u64, u64)>
@@ -205,17 +211,6 @@ mod tests {
         let sizes = Arc::new(Mutex::new(Vec::new()));
         pipe(&mut backend, &mut WriteSizes(sizes.clone())).await;
         assert_eq!(*sizes.lock().unwrap(), [COPY_BUF_SIZE]);
-    }
-
-    /// Go's websocket reader (`gorilla` `ReadMessage`) grows its buffer with `io.ReadAll`, and a
-    /// message over 32 KiB ends up in a 40 KiB buffer, a large allocation (`maxSmallSize` is
-    /// 32768) that the Go client pays for in zeroing and GC. Go's own server never sends one: its
-    /// SSH packets stay within the channel's 32 KiB maximum packet size. So one SSH packet carrying
-    /// a copy chunk, framing included (length, padding, message header, tag or MAC), must fit.
-    #[test]
-    fn a_copy_chunk_framed_as_an_ssh_packet_fits_32_kib() {
-        const FRAMING_ALLOWANCE: usize = 128;
-        assert!(COPY_BUF_SIZE + FRAMING_ALLOWANCE <= 32 * 1024);
     }
 
     #[test]
