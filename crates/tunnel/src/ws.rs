@@ -306,18 +306,46 @@ mod tests {
         assert_eq!(got, data);
     }
 
-    /// One framed SSH packet (32 KiB of channel data plus header, padding and tag) is one
-    /// message, as Go's server writes it: splitting it leaves a tiny tail message.
+    /// Go's server writes an SSH packet through a 4096-byte `bufio.Writer`: the first 4096 bytes
+    /// go out as one message and the rest as another (strace of a go-go transfer: a 4100-byte
+    /// frame, then 28712 or 25640). Its reader mirrors that: the transport's `bufio.Reader` reads
+    /// 4096 bytes, then the rest of the packet in one read. Messages cut at those places leave
+    /// `wsConn.Read` nothing to re-copy (`conn_ws.go:61-69`); one message per packet made it
+    /// copy 254 MB of remainders in a 300 MB transfer. This replaces
+    /// `framed_ssh_packet_is_one_message`, whose premise the trace disproved.
     #[tokio::test]
-    async fn framed_ssh_packet_is_one_message() {
+    async fn a_packet_is_cut_after_4096_bytes_like_gos_buffered_writer() {
         let mut ws = WsStream::new(Collect::default());
-        let packet = vec![7u8; 32 * 1024 + 64];
-        ws.write_all(&packet).await.unwrap();
-        assert_eq!(
-            ws.inner.messages.len(),
-            1,
-            "one packet went out in several messages"
-        );
+        ws.write_all(&vec![7u8; 32 * 1024 + 64]).await.unwrap();
+        let sizes: Vec<usize> = ws
+            .inner
+            .messages
+            .iter()
+            .map(|m| match m {
+                Message::Binary(b) => b.len(),
+                _ => panic!("non-binary message"),
+            })
+            .collect();
+        assert_eq!(sizes, [4096, 32 * 1024 + 64 - 4096]);
+    }
+
+    /// Writes that fit Go's 4096-byte buffer stay whole, and the next packet is cut again.
+    #[tokio::test]
+    async fn small_writes_are_whole_messages_and_each_packet_is_cut() {
+        let mut ws = WsStream::new(Collect::default());
+        ws.write_all(&[1u8; 100]).await.unwrap();
+        ws.write_all(&[2u8; 5000]).await.unwrap();
+        ws.write_all(&[3u8; 5000]).await.unwrap();
+        let sizes: Vec<usize> = ws
+            .inner
+            .messages
+            .iter()
+            .map(|m| match m {
+                Message::Binary(b) => b.len(),
+                _ => panic!("non-binary message"),
+            })
+            .collect();
+        assert_eq!(sizes, [100, 4096, 904, 4096, 904]);
     }
 
     /// russh flushes after each batch of packets, so a write need not flush: with one flush
