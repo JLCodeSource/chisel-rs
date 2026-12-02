@@ -13,6 +13,8 @@ Nothing here talks to crates.io or runs cargo: the API and cargo are faked.
 import importlib.machinery
 import importlib.util
 import re
+import shutil
+import subprocess
 import tempfile
 import tomllib
 import unittest
@@ -51,6 +53,7 @@ class Workflow(unittest.TestCase):
         # The publish job: from its key to the end of the file.
         start = self.text.index("\n  publish:\n")
         self.publish = self.text[start:]
+        self.dry_run = self.text[self.text.index("\n  dry-run:\n"):start]
         self.top = self.text[: self.text.index("\njobs:\n")]
 
     def test_triggers_on_a_published_release_and_by_hand_with_a_tag(self):
@@ -61,7 +64,7 @@ class Workflow(unittest.TestCase):
         self.assertRegex(self.text, r"pull_request:\n\s+paths:")
         self.assertIn(".github/workflows/crates.yml", self.text)
         self.assertIn("scripts/publish-crates", self.text)
-        self.assertIn("scripts/publish-crates --dry-run", self.text)
+        self.assertIn('publish-crates" --dry-run --root .', self.dry_run)
 
     def test_workflow_default_permissions_are_read_only(self):
         self.assertRegex(self.top, r"(?m)^permissions:\n  contents: read\n")
@@ -80,16 +83,35 @@ class Workflow(unittest.TestCase):
     def test_publish_job_runs_in_the_crates_io_environment(self):
         self.assertRegex(self.publish, r"\n    environment: crates-io\n")
 
-    def test_checks_out_the_tag_into_its_own_path(self):
-        # The script comes from the workflow's own commit; the tag's tree (which may predate
-        # the script, as v0.1.0 does) is checked out beside it and only published from.
-        checkouts = re.findall(r"uses: actions/checkout@\S+\n((?:        .*\n)*)", self.publish)
+    @staticmethod
+    def layout(job):
+        """The checkout steps: from the first actions/checkout to the end of the last one."""
+        first = job.index("      - uses: actions/checkout@")
+        last = job.rindex("      - uses: actions/checkout@")
+        end = re.compile(r"\n      - (?!uses: actions/checkout)").search(job, last).start()
+        return job[first:end + 1]
+
+    def test_checks_out_the_tag_over_the_workflow_checkout(self):
+        # The script comes from the workflow's own commit and is kept in RUNNER_TEMP; the
+        # release tree (which may predate the script, as v0.1.0 does) then replaces the
+        # checkout at the workspace root, so no other Cargo.toml sits above it.
+        layout = self.layout(self.publish)
+        checkouts = re.findall(r"uses: actions/checkout@\S+\n((?:        .*\n)*)", layout)
         self.assertEqual(len(checkouts), 2, checkouts)
         self.assertNotIn("ref:", checkouts[0])
-        self.assertIn("ref: refs/tags/${{ env.TAG }}", checkouts[1])
-        self.assertIn("path: release", checkouts[1])
-        self.assertIn("github.event.release.tag_name", self.publish)
-        self.assertIn("inputs.tag", self.publish)
+        self.assertIn("ref: ${{ env.REF }}", checkouts[1])
+        self.assertIn('cp scripts/publish-crates "$RUNNER_TEMP/publish-crates"', layout)
+        self.assertRegex(self.publish, r"REF: refs/tags/\$\{\{ github.event_name == 'release' "
+                                       r"&& github.event.release.tag_name \|\| inputs.tag \}\}")
+
+    def test_no_checkout_is_nested_in_another(self):
+        # cargo looks for a workspace in every directory above a crate (crs-tve).
+        self.assertNotRegex(self.text, r"\n\s+path:")
+
+    def test_dry_run_uses_the_publish_jobs_layout(self):
+        # So a layout bug fails on the pull request, not in a real run.
+        self.assertEqual(self.layout(self.dry_run), self.layout(self.publish))
+        self.assertIn("REF: ${{ github.event.pull_request.head.sha }}", self.dry_run)
 
     def test_the_tag_is_checked_before_any_checkout(self):
         self.assertLess(self.publish.index("Check the tag"),
@@ -101,7 +123,7 @@ class Workflow(unittest.TestCase):
         self.assertIn("steps.auth.outputs.token", self.publish)
 
     def test_publishes_through_the_script_for_the_tag(self):
-        self.assertIn('scripts/publish-crates --tag "$TAG" --root release', self.publish)
+        self.assertIn('python3 "$RUNNER_TEMP/publish-crates" --tag "$TAG" --root .', self.publish)
 
     def test_never_echoes_the_token(self):
         for line in self.text.splitlines():
@@ -112,9 +134,15 @@ class Workflow(unittest.TestCase):
 class Fixture:
     """A throwaway workspace laid out like ours, for the version checks."""
 
-    def __init__(self, version="1.2.3", dep_version=None, member_version=None):
+    def __init__(self, version="1.2.3", dep_version=None, member_version=None, nested=False):
         self.dir = tempfile.TemporaryDirectory()
         root = Path(self.dir.name)
+        if nested:
+            # Another cargo workspace above the tree, as when the tag was checked out into a
+            # directory of the workflow's own checkout (crs-tve).
+            (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n')
+            root = root / "release"
+            root.mkdir()
         dep_version = dep_version or version
         deps = "\n".join(
             f'chisel-{d} = {{ package = "chisel-rs-{d}", version = "{dep_version}", '
@@ -122,7 +150,7 @@ class Fixture:
             for d in ("core", "tunnel", "client", "server")
         )
         (root / "Cargo.toml").write_text(
-            '[workspace]\nmembers = ["crates/*"]\n\n'
+            '[workspace]\nmembers = ["crates/*"]\nexclude = ["vendor"]\n\n'
             f'[workspace.package]\nversion = "{version}"\n\n'
             f'[workspace.dependencies]\n{deps}\n'
             'russh = { package = "chisel-rs-russh", version = "0.65.4", path = "vendor/russh" }\n'
@@ -193,6 +221,60 @@ class Versions(unittest.TestCase):
             self.assertEqual(len(self.pc.plan(root, None)), 6)
         with Fixture(dep_version="1.2.2") as root, self.assertRaises(self.pc.VersionMismatch):
             self.pc.plan(root, None)
+
+
+class EnclosingWorkspace(unittest.TestCase):
+    """cargo walks up from a crate looking for a workspace that does not exclude it. The
+    release tree must have none above it, or chisel-rs-russh (excluded from our workspace)
+    is claimed by the outer one and cargo refuses it (crs-tve)."""
+
+    def setUp(self):
+        self.pc = load_script()
+
+    def test_none_above_a_flat_tree(self):
+        with Fixture() as root:
+            self.assertIsNone(self.pc.enclosing_workspace(root))
+
+    def test_finds_the_workspace_above_a_nested_tree(self):
+        with Fixture(nested=True) as root:
+            self.assertEqual(self.pc.enclosing_workspace(root), root.parent / "Cargo.toml")
+
+    def test_ignores_a_plain_package_above(self):
+        with Fixture(nested=True) as root:
+            (root.parent / "Cargo.toml").write_text('[package]\nname = "x"\nversion = "0.1.0"\n')
+            self.assertIsNone(self.pc.enclosing_workspace(root))
+
+    def test_main_refuses_a_nested_tree_before_running_cargo(self):
+        with Fixture(nested=True) as root:
+            cargo = FakeCargo(FakeApi(), {})
+            code = self.pc.main(["--dry-run", "--root", str(root)], root=ROOT,
+                                fetch=FakeApi(), run=cargo, sleep=lambda s: None)
+        self.assertEqual(code, 1)
+        self.assertEqual(cargo.commands, [])
+
+    @unittest.skipUnless(shutil.which("cargo"), "needs cargo")
+    def test_agrees_with_cargo(self):
+        """The guard flags exactly the layout cargo rejects (run 46992726488's error)."""
+        for nested in (False, True):
+            with self.subTest(nested=nested), tempfile.TemporaryDirectory() as tmp:
+                top = Path(tmp)
+                root = top / "release" if nested else top
+                if nested:
+                    (top / "Cargo.toml").write_text("[workspace]\n")
+                crate = root / "vendor" / "dep"
+                (crate / "src").mkdir(parents=True)
+                (root / "Cargo.toml").write_text('[workspace]\nexclude = ["vendor"]\n')
+                (crate / "Cargo.toml").write_text(
+                    '[package]\nname = "dep"\nversion = "0.1.0"\nedition = "2021"\n'
+                    'description = "x"\nlicense = "MIT"\n')
+                (crate / "src" / "lib.rs").write_text("")
+                out = subprocess.run(
+                    ["cargo", "package", "--list", "--allow-dirty", "--offline",
+                     "--manifest-path", "vendor/dep/Cargo.toml"],
+                    cwd=root, capture_output=True, text=True)
+                cargo_refuses = "believes it's in a workspace when it's not" in out.stderr
+                self.assertEqual(cargo_refuses, nested, out.stderr)
+                self.assertEqual(self.pc.enclosing_workspace(root) is not None, nested)
 
 
 class FakeApi:
