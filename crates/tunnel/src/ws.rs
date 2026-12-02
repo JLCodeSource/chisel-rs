@@ -21,11 +21,13 @@ pub const PROTOCOL_VERSION: &str = "chisel-v3";
 
 type WsError = tokio_tungstenite::tungstenite::Error;
 
-/// Largest binary message written: one SSH channel packet (`x/crypto/ssh` `channelMaxPacket`,
-/// 32 KiB). Go's `wsConn.Read` re-copies the remainder of a message on every short read
-/// (`share/cnet/conn_ws.go:61-69`), so a message holding many packets costs the Go peer a copy
-/// per packet. Well below Go's read limit (`conn_ws.go:20-21`).
-const MAX_MESSAGE: usize = 32 * 1024;
+/// Largest binary message written. russh writes one framed SSH packet per write (a 32 KiB
+/// channel packet, `x/crypto/ssh` `channelMaxPacket`, plus framing), and the cap leaves room
+/// for it, so each packet is one message as in Go's transport. Go's `wsConn.Read` re-copies the
+/// remainder of a message on every short read (`share/cnet/conn_ws.go:61-69`), so messages
+/// holding many packets are costly for the Go peer. Well below Go's read limit
+/// (`conn_ws.go:20-21`).
+const MAX_MESSAGE: usize = 64 * 1024;
 
 /// Adapts a WebSocket of binary messages to a byte stream (Go's `cnet.wsConn`).
 pub struct WsStream<S> {
@@ -280,7 +282,7 @@ mod tests {
         ws.write_all(&data).await.unwrap();
         let msgs = &ws.inner.0;
         assert!(
-            msgs.len() >= 32,
+            msgs.len() >= 16,
             "1 MiB went out in {} message(s)",
             msgs.len()
         );
@@ -289,7 +291,7 @@ mod tests {
             let Message::Binary(b) = m else {
                 panic!("non-binary message")
             };
-            assert!(b.len() <= 32 * 1024, "message of {} bytes", b.len());
+            assert!(b.len() <= MAX_MESSAGE, "message of {} bytes", b.len());
             got.extend_from_slice(b);
         }
         assert_eq!(got, data);

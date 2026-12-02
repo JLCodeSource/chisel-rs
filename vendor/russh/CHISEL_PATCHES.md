@@ -108,3 +108,8 @@ error end reaches `disconnected(DisconnectReason::Error(..))` first. Go logs
 `Connection error: <cause>` for these.
 
 Test: conformance `TestClientLogsConnectionErrorOnReset` (`rust-go`, `rust-rust`).
+
+### 11. One packet per write (`src/sshbuffer.rs`)
+russh queues many packets and wrote them with one `write_all`; chisel's websocket turns each write into a
+message, so messages straddled packets. `PacketWriter` records packet ends and `flush_into` writes
+one packet per `write_all`, as Go's transport does. Test: `sshbuffer::flush_into_writes_one_packet_per_write`.

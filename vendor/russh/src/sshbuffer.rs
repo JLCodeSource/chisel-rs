@@ -200,7 +200,7 @@ fn installing_a_cipher_starts_a_new_write_key_epoch() {
     assert_eq!(writer.buffer().bytes, b"encrypted epoch".len());
 }
 
-/// CHISEL PATCH 5: `flush_into` writes each queued packet with its own `write` call, so a
+/// CHISEL PATCH 11: `flush_into` writes each queued packet with its own `write` call, so a
 /// message-oriented transport (chisel's websocket) can send one packet per message.
 #[cfg(test)]
 #[tokio::test]
@@ -443,6 +443,8 @@ pub(crate) struct PacketWriter {
     compress: Compress,
     packet_buffer: Vec<u8>,
     write_buffer: SSHBuffer,
+    /// End offset in `write_buffer` of each queued packet (CHISEL PATCH 11).
+    packet_ends: Vec<usize>,
 }
 
 impl Debug for PacketWriter {
@@ -466,7 +468,12 @@ impl PacketWriter {
             compress,
             packet_buffer: Vec::new(),
             write_buffer: SSHBuffer::new(),
+            packet_ends: Vec::new(),
         }
+    }
+
+    fn mark_packet_end(&mut self) {
+        self.packet_ends.push(self.write_buffer.buffer.len());
     }
 
     fn prepare_packet<F: FnOnce(&mut Vec<u8>) -> Result<(), Error>>(
@@ -515,6 +522,7 @@ impl PacketWriter {
 
                 self.cipher
                     .finish_packet(offset, payload_len, &mut self.write_buffer);
+                self.mark_packet_end();
                 Ok(())
             }
             Err(err) => {
@@ -541,6 +549,7 @@ impl PacketWriter {
 
                 self.cipher
                     .finish_packet(offset, payload_len, &mut self.write_buffer);
+                self.mark_packet_end();
                 Ok(())
             }
             Err(err) => {
@@ -555,6 +564,7 @@ impl PacketWriter {
             debug!("> msg type {message_type:?}, len {}", buf.len());
             if matches!(&self.compress, Compress::None) {
                 self.cipher.write(buf, &mut self.write_buffer);
+                self.mark_packet_end();
             } else {
                 self.write_compressed_payload_into_output(buf)?;
             }
@@ -653,12 +663,26 @@ impl PacketWriter {
         self.write_buffer.seqn = Wrapping(0);
     }
 
+    /// Writes the queued bytes one packet per `write_all`, so a message-oriented transport
+    /// (chisel's websocket) sends one packet per message, as Go's SSH transport does
+    /// (CHISEL PATCH 11).
     pub async fn flush_into<W: AsyncWrite + Unpin>(&mut self, w: &mut W) -> std::io::Result<()> {
-        if !self.write_buffer.buffer.is_empty() {
-            w.write_all(&self.write_buffer.buffer).await?;
+        let buffer = &self.write_buffer.buffer;
+        if !buffer.is_empty() {
+            let mut start = 0;
+            for &end in &self.packet_ends {
+                if end > start && end <= buffer.len() {
+                    w.write_all(&buffer[start..end]).await?;
+                    start = end;
+                }
+            }
+            if start < buffer.len() {
+                w.write_all(&buffer[start..]).await?;
+            }
             w.flush().await?;
             self.write_buffer.buffer.clear();
         }
+        self.packet_ends.clear();
         Ok(())
     }
 }
