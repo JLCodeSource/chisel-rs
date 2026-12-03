@@ -7,35 +7,19 @@
 
 mod common;
 
-use common::{StartError, free_port};
+use common::{Proc, StartError, address_in_use, free_port, with_free_ports};
 use std::ffi::OsStr;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use rustls_pki_types::pem::PemObject;
 
-/// Kills the child on drop so a failed assertion leaves nothing running.
-struct Proc(Child);
-impl Drop for Proc {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn wait_for_port(port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "port {port} never opened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
+const CHISEL: &str = env!("CARGO_BIN_EXE_chisel");
 
 #[derive(Debug)]
 struct AcceptAny;
@@ -75,6 +59,11 @@ impl ServerCertVerifier for AcceptAny {
 
 /// TLS handshake with `sni`; the served leaf certificate, or the handshake error.
 fn leaf_for(port: u16, sni: &str) -> Result<Vec<u8>, String> {
+    leaf_within(port, sni, Duration::from_secs(60))
+}
+
+/// [`leaf_for`], giving up on a peer that stays silent for `timeout`.
+fn leaf_within(port: u16, sni: &str, timeout: Duration) -> Result<Vec<u8>, String> {
     let config = ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAny))
@@ -82,7 +71,7 @@ fn leaf_for(port: u16, sni: &str) -> Result<Vec<u8>, String> {
     let name = ServerName::try_from(sni.to_string()).unwrap();
     let mut conn = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
     let mut tcp = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
-    tcp.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    tcp.set_read_timeout(Some(timeout)).unwrap();
     while conn.is_handshaking() {
         conn.complete_io(&mut tcp).map_err(|e| e.to_string())?;
     }
@@ -105,12 +94,18 @@ fn pebble_config(dir: &Path, certs: &Path, listen: u16, mgmt: u16, tls_port: u16
     path
 }
 
-struct Chisel {
-    _proc: Proc,
-    log: PathBuf,
+/// The certificate Pebble serves its directory with (`localhost/cert.pem`).
+fn pebble_leaf(certs: &Path) -> Vec<u8> {
+    let pem = std::fs::read(certs.join("localhost").join("cert.pem")).unwrap();
+    let leaf = CertificateDer::pem_slice_iter(&pem)
+        .next()
+        .unwrap()
+        .unwrap();
+    leaf.as_ref().to_vec()
 }
 
-/// Starts Pebble with its directory on `listen`; ready once Pebble serves on that port.
+/// Starts Pebble with its directory on `listen`. Pebble logs "Listening on" before it binds
+/// (cmd/pebble/main.go), so it is ready only once `listen` serves Pebble's own certificate.
 fn start_pebble(
     bin: &OsStr,
     dir: &Path,
@@ -118,55 +113,33 @@ fn start_pebble(
     [listen, mgmt, tls_port]: [u16; 3],
 ) -> Result<Proc, StartError> {
     let config = pebble_config(dir, certs, listen, mgmt, tls_port);
-    let pebble = Proc(
-        Command::new(bin)
-            .arg("-config")
-            .arg(&config)
-            .env("PEBBLE_VA_NOSLEEP", "1")
-            .env("PEBBLE_WFE_NONCEREJECT", "0")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("run pebble"),
-    );
-    wait_for_port(listen);
-    Ok(pebble)
+    let own = pebble_leaf(certs);
+    Proc::start_ready(
+        bin,
+        &["-config", config.to_str().unwrap()],
+        &[("PEBBLE_VA_NOSLEEP", "1"), ("PEBBLE_WFE_NONCEREJECT", "0")],
+        |_| leaf_within(listen, "localhost", Duration::from_secs(1)).is_ok_and(|l| l == own),
+        address_in_use,
+    )
 }
 
-fn start_chisel(
-    dir: &Path,
-    port: u16,
-    directory: &str,
-    ca: &Path,
-    tag: &str,
-) -> Result<Chisel, StartError> {
-    let log = dir.join(format!("{tag}.log"));
-    let file = std::fs::File::create(&log).unwrap();
-    let proc = Command::new(env!("CARGO_BIN_EXE_chisel"))
-        .args([
-            "server",
-            "--port",
-            &port.to_string(),
-            "--tls-domain",
-            "localhost",
-        ])
-        .env("HOME", dir)
-        .env("CHISEL_LE_CACHE", dir.join("cache"))
-        .env("CHISEL_LE_DIRECTORY", directory)
-        .env("CHISEL_LE_DIRECTORY_CA", ca)
-        .stdout(Stdio::null())
-        .stderr(file)
-        .spawn()
-        .expect("run chisel");
-    wait_for_port(port);
-    Ok(Chisel {
-        _proc: Proc(proc),
-        log,
-    })
-}
-
-fn read_log(c: &Chisel) -> String {
-    std::fs::read_to_string(&c.log).unwrap()
+/// Starts `chisel server --port <port> --tls-domain localhost` against the ACME `directory`;
+/// ready once it logs `Listening on`, which it does only after binding.
+fn start_chisel(dir: &Path, port: u16, directory: &str, ca: &Path) -> Result<Proc, StartError> {
+    let cache = dir.join("cache");
+    let port = port.to_string();
+    Proc::start_ready(
+        CHISEL,
+        &["server", "--port", &port, "--tls-domain", "localhost"],
+        &[
+            ("HOME", dir.to_str().unwrap()),
+            ("CHISEL_LE_CACHE", cache.to_str().unwrap()),
+            ("CHISEL_LE_DIRECTORY", directory),
+            ("CHISEL_LE_DIRECTORY_CA", ca.to_str().unwrap()),
+        ],
+        |chisel| chisel.logs().contains("Listening on"),
+        address_in_use,
+    )
 }
 
 #[test]
@@ -183,15 +156,19 @@ fn tls_domain_obtains_a_certificate_from_the_acme_server_and_caches_it() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    let (listen, mgmt, port) = (free_port(), free_port(), free_port());
-    let _pebble = start_pebble(&bin, &dir, &certs, [listen, mgmt, port]).unwrap();
-    let directory = format!("https://localhost:{listen}/dir");
     let ca = certs.join("pebble.minica.pem");
 
+    // Pebble validates tls-alpn-01 on its tlsPort, so chisel takes that port: the two start
+    // together, on fresh ports again if either loses one.
+    let ((_pebble, first), [_, _, port]) = with_free_ports(|ports @ [listen, _, port]| {
+        let pebble = start_pebble(&bin, &dir, &certs, ports)?;
+        let directory = format!("https://localhost:{listen}/dir");
+        Ok((pebble, start_chisel(&dir, port, &directory, &ca)?))
+    });
+
     // First start: nothing cached, so the handshake triggers an ACME order (tls-alpn-01).
-    let first = start_chisel(&dir, port, &directory, &ca, "first").unwrap();
     let leaf = leaf_for(port, "localhost").expect("handshake after ordering");
-    let log = read_log(&first);
+    let log = first.logs();
     assert!(
         log.contains(&format!(
             "LetsEncrypt cache directory {}",
@@ -223,10 +200,11 @@ fn tls_domain_obtains_a_certificate_from_the_acme_server_and_caches_it() {
     drop(first);
 
     // Restart with the ACME server unreachable: the cached certificate is served.
-    let second = start_chisel(&dir, port, "https://localhost:1/dir", &ca, "second").unwrap();
+    let (second, [port]) =
+        with_free_ports(|[port]| start_chisel(&dir, port, "https://localhost:1/dir", &ca));
     assert_eq!(leaf_for(port, "localhost").unwrap(), leaf);
     assert!(
-        !read_log(&second).contains("Accepting LetsEncrypt TOS"),
+        !second.logs().contains("Accepting LetsEncrypt TOS"),
         "no new account when cached"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -249,7 +227,7 @@ fn a_foreign_listener_on_the_port_is_not_mistaken_for_chisel() {
     let decoy = TcpListener::bind("0.0.0.0:0").unwrap();
     let port = decoy.local_addr().unwrap().port();
     let ca = dir.join("unused-ca.pem");
-    match start_chisel(&dir, port, "https://localhost:1/dir", &ca, "decoy") {
+    match start_chisel(&dir, port, "https://localhost:1/dir", &ca) {
         Err(StartError::AddrInUse(_)) => {}
         Err(other) => panic!("expected an address-in-use failure, got {other:?}"),
         Ok(_) => panic!("reported chisel on port {port}, which another listener owns"),
