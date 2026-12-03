@@ -334,12 +334,7 @@ async fn write_out<S>(
     let socket = match sockets.get(&v4) {
         Some(s) => s.clone(),
         None => {
-            let bind: SocketAddr = if v4 {
-                ([0, 0, 0, 0], 0).into()
-            } else {
-                ([0u16; 8], 0).into()
-            };
-            let Ok(s) = crate::udp::bind(bind).await else {
+            let Ok(s) = crate::udp::bind_any(v4).await else {
                 return;
             };
             let s = Arc::new(s);

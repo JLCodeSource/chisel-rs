@@ -26,6 +26,17 @@ pub async fn bind(addr: impl tokio::net::ToSocketAddrs) -> io::Result<UdpSocket>
     Ok(socket)
 }
 
+/// [`bind`] on the unspecified address of one IP family, any port: the local end of a socket
+/// that sends to IPv4 (`0.0.0.0:0`) or IPv6 (`[::]:0`) targets.
+pub(crate) async fn bind_any(ipv4: bool) -> io::Result<UdpSocket> {
+    let addr: SocketAddr = if ipv4 {
+        ([0, 0, 0, 0], 0).into()
+    } else {
+        ([0u16; 8], 0).into()
+    };
+    bind(addr).await
+}
+
 #[cfg(windows)]
 mod windows {
     use std::io;
@@ -431,12 +442,7 @@ where
         .await?
         .next()
         .ok_or_else(|| io::Error::other(format!("lookup {host_port}: no such host")))?;
-    let bind: SocketAddr = if target.is_ipv4() {
-        ([0, 0, 0, 0], 0).into()
-    } else {
-        ([0u16; 8], 0).into()
-    };
-    let socket = self::bind(bind).await?;
+    let socket = bind_any(target.is_ipv4()).await?;
     socket.connect(target).await?;
     let socket = Arc::new(socket);
     let mut map = flows.lock().unwrap();
