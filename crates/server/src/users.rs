@@ -28,14 +28,7 @@ impl Users {
     /// Build the index from `--auth` and `--authfile`; `Err` is the fatal startup message.
     /// The `--auth` user is pinned: it wins name clashes with the authfile.
     pub fn load(auth: Option<&str>, authfile: Option<&str>) -> Result<Users, String> {
-        let mut pinned = Vec::new();
-        if let Some(auth) = auth.filter(|a| !a.is_empty()) {
-            let (name, pass) = parse_auth(auth);
-            if name.is_empty() {
-                return Err("server: invalid auth string, expected <user>:<pass>".into());
-            }
-            pinned.push(User::allow_all(&name, &pass));
-        }
+        let pinned = pinned_users(auth)?;
         let authfile = authfile.filter(|p| !p.is_empty()).map(str::to_owned);
         let users = Users {
             current: RwLock::default(),
@@ -60,8 +53,33 @@ impl Users {
         };
         users.retain(|u| !self.pinned.iter().any(|p| p.name == u.name));
         users.extend(self.pinned.iter().cloned());
-        *self.current.write().unwrap_or_else(|e| e.into_inner()) = users;
+        *self.write() = users;
         Ok(())
+    }
+
+    /// Add `user`, replacing any user of the same name (Go `Users.AddUser`, `users.go:59-61`).
+    pub fn upsert(&self, user: User) {
+        let mut users = self.write();
+        match users.iter_mut().find(|u| u.name == user.name) {
+            Some(slot) => *slot = user,
+            None => users.push(user),
+        }
+    }
+
+    /// Remove the user named `name`, pinned or not (Go `Users.Del`, `users.go:52-56`).
+    pub fn remove(&self, name: &str) {
+        self.write().retain(|u| u.name != name);
+    }
+
+    /// Replace every user, the pinned ones included; the last of a name wins (Go
+    /// `Users.Reset`, `users.go:65-73`). The next authfile reload restores the pinned users.
+    pub fn replace(&self, users: Vec<User>) {
+        let mut unique: Vec<User> = Vec::with_capacity(users.len());
+        for user in users {
+            unique.retain(|u| u.name != user.name);
+            unique.push(user);
+        }
+        *self.write() = unique;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -91,6 +109,10 @@ impl Users {
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Vec<User>> {
         self.current.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, Vec<User>> {
+        self.current.write().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Reload the authfile whenever it changes, until the task is dropped. Returns at once
@@ -124,6 +146,19 @@ impl Users {
             }
         }
     }
+}
+
+/// The `--auth` user, if set: allowed everywhere and pinned across reloads (`server.go:62-70`).
+/// `Err` is Go's message for a string without a user.
+pub fn pinned_users(auth: Option<&str>) -> Result<Vec<User>, String> {
+    let Some(auth) = auth.filter(|a| !a.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let (name, pass) = parse_auth(auth);
+    if name.is_empty() {
+        return Err("server: invalid auth string, expected <user>:<pass>".into());
+    }
+    Ok(vec![User::allow_all(&name, &pass)])
 }
 
 /// What identifies the file's current content: its resolved path (a retargeted symlink
