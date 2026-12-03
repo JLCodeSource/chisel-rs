@@ -41,7 +41,7 @@ func failure(t outcome.Test) Failure {
 }
 
 // Render writes one section per combo: its failing tests with their first
-// error line, then the ratchet's REGRESSION / UNEXPECTED PASS findings.
+// error line, then the ratchet's findings (REGRESSION, UNEXPECTED PASS, FLAKY).
 func Render(w io.Writer, expectDir, resultsDir string, combos []string) error {
 	reports, err := ratchet.CheckDir(expectDir, resultsDir, combos)
 	if err != nil {
@@ -66,14 +66,11 @@ func Render(w io.Writer, expectDir, resultsDir string, combos []string) error {
 				fmt.Fprintln(w)
 			}
 		}
-		r := reports[c]
-		for _, n := range r.Regressions {
-			fmt.Fprintf(w, "- REGRESSION %s\n", n)
+		findings := reports[c].Findings(c)
+		for _, line := range findings {
+			fmt.Fprintf(w, "- %s\n", line)
 		}
-		for _, n := range r.Unexpected {
-			fmt.Fprintf(w, "- UNEXPECTED PASS %s (add it to %s.txt)\n", n, c)
-		}
-		if len(r.Regressions)+len(r.Unexpected) > 0 {
+		if len(findings) > 0 {
 			fmt.Fprintln(w)
 		}
 	}

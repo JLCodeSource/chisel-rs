@@ -56,10 +56,16 @@ clean:
 conformance:
 	cd conformance && go run ./cmd/matrix
 
-# Matrix plus the ratchet gate (what CI runs).
+# Matrix plus the ratchet gate. CI runs it as ratchet-stable.
 .PHONY: ratchet
 ratchet: conformance
 	cd conformance && go run ./cmd/ratchet
+
+# The ratchet with every test run twice (COUNT=2), so a test that flaps is
+# reported as FLAKY instead of passing or failing at random (what CI runs).
+.PHONY: ratchet-stable
+ratchet-stable:
+	COUNT=2 $(MAKE) ratchet
 
 # Go-chisel coverage gap report: conformance/coverage/report.md (see conformance/coverage/README.md).
 .PHONY: coverage

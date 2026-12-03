@@ -67,6 +67,8 @@ jobs:
       - name: Run the suite for this combo
         env:
           COMBO: ${{ matrix.combo }}
+          # Every test runs twice, so the ratchet sees a test that flaps (make ratchet-stable).
+          COUNT: 2
         run: |
           chmod +x bins/*
           export CHISEL_GO_BIN="$PWD/bins/chisel-go" CHISEL_RUST_BIN="$PWD/bins/chisel-rust"

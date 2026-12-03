@@ -67,6 +67,21 @@ incremental (`cargo build --release`), so it is reused when nothing changed.
     make ratchet                      # all four combos, gated
     make ratchet COMBO=rust-go        # one or more combos (comma separated)
     make ratchet RUN=TestTLS          # `go test -run` filter; the gate is skipped
+    make ratchet-stable               # every test twice (COUNT=2), as CI runs it
+
+### Flaky tests
+
+With `COUNT=n` each combo runs every test n times in one `go test` process
+(`-count=n`), and the ratchet compares each test's outcomes across the runs.
+A test passes only if it passed every run. A test whose outcome differed is
+reported as flaky:
+
+- listed in `<combo>.txt`: `REGRESSION <test> (flaky: ...)`, which fails the gate;
+- not listed: `FLAKY <test> (not listed; ...)`, a warning only. Don't add it
+  until it is stable.
+
+Stable tests get the same verdict as with one run. CI runs `COUNT=2`, which
+costs about one extra suite run (~100s) per combo job.
 
 Timings (4 cores, warm build, identical ratchet verdict: all four combos ok):
 
