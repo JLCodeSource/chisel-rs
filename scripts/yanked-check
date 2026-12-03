@@ -103,8 +103,8 @@ def main(argv=None, fetch=fetch_index, out=sys.stdout):
     if found:
         print("Fix with a minimal `cargo update -p <name>` in that lockfile's directory.", file=out)
         return 1
-    total = sum(len(p) for p in pins.values())
-    print(f"No yanked versions in {len(pins)} lockfile(s), {total} crates.io pins.", file=out)
+    distinct = len(set().union(*pins.values()))
+    print(f"No yanked versions in {len(pins)} lockfile(s), {distinct} distinct crates.io pins.", file=out)
     return 0
 
 
