@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"io"
 	"net"
@@ -19,14 +20,7 @@ func version(bin string) string {
 	if err != nil {
 		return "unknown"
 	}
-	return string(trimNL(out))
-}
-
-func trimNL(b []byte) []byte {
-	for len(b) > 0 && (b[len(b)-1] == '\n' || b[len(b)-1] == '\r') {
-		b = b[:len(b)-1]
-	}
-	return b
+	return string(bytes.TrimRight(out, "\r\n"))
 }
 
 func freePort() (int, error) {
@@ -159,6 +153,20 @@ func get(c *http.Client, port, size int) error {
 	return nil
 }
 
+// startListening starts bin with args and waits until addr accepts a TCP
+// connection (waitDial, up to 10 s), stopping the process if it never does.
+func startListening(addr, bin string, args ...string) (*proc, error) {
+	p, err := start(bin, args...)
+	if err != nil {
+		return nil, err
+	}
+	if err := waitDial(addr, 10*time.Second, p.done); err != nil {
+		p.stop()
+		return nil, err
+	}
+	return p, nil
+}
+
 // startServer starts serverBin on a free local port and waits until it
 // accepts connections, returning it with the URL a client connects to.
 func startServer(serverBin string) (*proc, string, error) {
@@ -166,13 +174,9 @@ func startServer(serverBin string) (*proc, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	srv, err := start(serverBin, "server", "--host", "127.0.0.1", "--port", strconv.Itoa(port))
-	if err != nil {
-		return nil, "", err
-	}
 	addr := "127.0.0.1:" + strconv.Itoa(port)
-	if err := waitDial(addr, 10*time.Second, srv.done); err != nil {
-		srv.stop()
+	srv, err := startListening(addr, serverBin, "server", "--host", "127.0.0.1", "--port", strconv.Itoa(port))
+	if err != nil {
 		return nil, "", err
 	}
 	return srv, "http://" + addr, nil
@@ -217,12 +221,9 @@ func runTrial(cfg Config, clientBin, serverBin string) (map[string]float64, erro
 		}
 	}()
 	t0 := time.Now()
-	cli, err = start(clientBin, "client", serverURL,
+	cli, err = startListening("127.0.0.1:"+strconv.Itoa(lport), clientBin, "client", serverURL,
 		fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%d", lport, bport))
 	if err != nil {
-		return nil, err
-	}
-	if err := waitDial("127.0.0.1:"+strconv.Itoa(lport), 10*time.Second, cli.done); err != nil {
 		return nil, err
 	}
 	out := map[string]float64{"connect_ms": ms(time.Since(t0))}
