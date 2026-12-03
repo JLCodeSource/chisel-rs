@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chisel_core::BUILD_VERSION;
+use chisel_core::config::Config;
 use chisel_core::keys::{
     FingerprintMatch, fingerprint_sha256, legacy_md5_notice, verify_fingerprint,
 };
@@ -20,7 +21,6 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
-use crate::config::encode_config;
 use crate::log::{debug, info};
 use crate::proxy::Proxy;
 use crate::retry::{Backoff, Retry, exhausted};
@@ -637,7 +637,11 @@ where
 
 /// The chisel `config` handshake; the server's refusal text becomes the error.
 async fn send_config(session: &Handle<Handler>, remotes: &[Remote]) -> Result<(), String> {
-    let cfg = encode_config(BUILD_VERSION, remotes);
+    let cfg = Config {
+        version: BUILD_VERSION.into(),
+        remotes: remotes.to_vec(),
+    }
+    .encode();
     match session
         .global_request("config", cfg.as_bytes())
         .await
