@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use chisel_core::duration::{env_duration, parse_duration};
 use chisel_core::lifecycle::Lifecycle;
+use chisel_core::log::{LogSink, Logger};
 use chisel_core::remote::{Remote, decode_remote};
 use chisel_core::users::parse_auth;
 use tokio::sync::{oneshot, watch};
@@ -47,8 +48,10 @@ pub struct Config {
     pub headers: Vec<(String, String)>,
     /// TLS settings for `https://` and `wss://` servers.
     pub tls: TlsConfig,
-    /// Debug logging. The logger is process-wide, so the last handle created sets it.
+    /// Debug lines, for this client only (Go `c.Debug`).
     pub verbose: bool,
+    /// Where this client's log lines go. `None`: Go's stamped `client: …` lines on stderr.
+    pub log: Option<LogSink>,
 }
 
 impl Default for Config {
@@ -66,6 +69,7 @@ impl Default for Config {
             headers: Vec::new(),
             tls: TlsConfig::default(),
             verbose: false,
+            log: None,
         }
     }
 }
@@ -157,6 +161,7 @@ struct Prepared {
     proxy: Option<Proxy>,
     keepalive: Duration,
     retry: Retry,
+    log: Logger,
     /// The live SSH connection, watched by [`Client::ready`].
     live: Live,
 }
@@ -189,16 +194,19 @@ impl Client {
                 "invalid auth string, expected <user>:<pass>".into(),
             ));
         }
-        chisel_core::log::set_verbose(config.verbose);
+        let log = Logger::new("client", config.verbose, config.log.clone());
         let tls = server
             .tls
             .then(|| {
-                tls::client_config(tls::TlsOptions {
-                    skip_verify: config.tls.skip_verify,
-                    ca: non_empty(&config.tls.ca),
-                    cert: non_empty(&config.tls.cert),
-                    key: non_empty(&config.tls.key),
-                })
+                tls::client_config(
+                    tls::TlsOptions {
+                        skip_verify: config.tls.skip_verify,
+                        ca: non_empty(&config.tls.ca),
+                        cert: non_empty(&config.tls.cert),
+                        key: non_empty(&config.tls.key),
+                    },
+                    &log,
+                )
             })
             .transpose()
             .map_err(Error::Tls)?;
@@ -207,6 +215,7 @@ impl Client {
             max_count,
             config.min_retry_interval,
             config.max_retry_interval,
+            &log,
         );
         Ok(Client {
             prepared: Arc::new(Prepared {
@@ -220,6 +229,7 @@ impl Client {
                 proxy,
                 keepalive: config.keepalive,
                 retry,
+                log,
                 live: watch::Sender::new(None),
             }),
             lifecycle: Lifecycle::default(),
@@ -240,6 +250,7 @@ impl Client {
             let p = &*prepared;
             let env = |k: &str| std::env::var(k).ok();
             let opts = connect::Options {
+                log: &p.log,
                 auth: non_empty(&p.auth),
                 fingerprint: &p.fingerprint,
                 tls: p.tls.as_ref(),

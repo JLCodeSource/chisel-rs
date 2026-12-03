@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use chisel_core::duration::format_duration;
+use chisel_core::log::Logger;
 
 /// The reconnect policy from `--max-retry-count`, `--min-retry-interval` and `--max-retry-interval`.
 #[derive(Debug, Clone, Copy)]
@@ -16,12 +17,13 @@ pub struct Retry {
 impl Retry {
     /// Go's defaults and clamping (client/client.go:101-111, `NewClient`): a zero interval
     /// means 1s / 5m, and a maximum below the minimum is raised to it (and logged).
-    pub fn new(max_count: i64, min: Duration, max: Duration) -> Self {
+    pub fn new(max_count: i64, min: Duration, max: Duration, log: &Logger) -> Self {
         let or = |d: Duration, default: Duration| if d.is_zero() { default } else { d };
         let min_interval = or(min, Duration::from_secs(1));
         let mut max_interval = or(max, Duration::from_secs(300));
         if max_interval < min_interval {
             crate::log::info!(
+                log,
                 "max-retry-interval ({}) raised to min-retry-interval ({})",
                 format_duration(max_interval),
                 format_duration(min_interval)
@@ -116,13 +118,13 @@ mod tests {
 
     #[test]
     fn flags_default_and_clamp_like_go() {
-        let r = Retry::new(-1, Duration::ZERO, Duration::ZERO);
+        let r = Retry::new(-1, Duration::ZERO, Duration::ZERO, crate::log::stderr());
         assert_eq!((r.min_interval, r.max_interval), (MS(1000), MS(300_000)));
-        let r = Retry::new(3, MS(2000), MS(500));
+        let r = Retry::new(3, MS(2000), MS(500), crate::log::stderr());
         assert_eq!((r.min_interval, r.max_interval), (MS(2000), MS(2000)));
         assert_eq!(r.max_label(), "3");
         assert_eq!(
-            Retry::new(-1, MS(1000), MS(300_000)).max_label(),
+            Retry::new(-1, MS(1000), MS(300_000), crate::log::stderr()).max_label(),
             "unlimited"
         );
     }

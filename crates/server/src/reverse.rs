@@ -7,6 +7,7 @@ use russh::server;
 use std::sync::Arc;
 
 use crate::log::{debug, info};
+use chisel_core::log::Logger;
 use chisel_tunnel::stats::{Unopened, pipe_remote};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
@@ -28,30 +29,34 @@ pub async fn listen(remote: &Remote) -> std::io::Result<TcpListener> {
 /// Listen for a reverse remote and tunnel each connection to the client over a
 /// server-opened `chisel` channel whose extra data is the destination
 /// (`tunnel_in_proxy.go:174`). Runs until the task is aborted; a bind failure
-/// closes the session, as in Go (`server_handler.go:160-175`). `log` is the line prefix of the
-/// session's tunnel (`session#N: tun`).
-pub async fn bind_reverse(handle: server::Handle, remote: Remote, log: String) {
+/// closes the session, as in Go (`server_handler.go:160-175`). `prefix` is the line prefix of
+/// the session's tunnel (`session#N: tun`).
+pub async fn bind_reverse(log: Logger, handle: server::Handle, remote: Remote, prefix: String) {
     if remote.local_proto == "udp" {
-        bind_reverse_udp(handle, remote).await;
+        bind_reverse_udp(log, handle, remote).await;
         return;
     }
     let listener = match listen(&remote).await {
         Ok(listener) => listener,
         Err(e) => {
-            info!("session: reverse listen on {} failed: {e}", remote.local());
+            info!(
+                log,
+                "session: reverse listen on {} failed: {e}",
+                remote.local()
+            );
             let _ = handle
                 .disconnect(Disconnect::ByApplication, e.to_string(), String::new())
                 .await;
             return;
         }
     };
-    let name = format!("{log}: proxy#{remote}");
+    let name = format!("{prefix}: proxy#{remote}");
     if remote.udpsocks {
-        info!("{name}: Listening");
-        serve_udpsocks(handle, listener, name).await;
+        info!(log, "{name}: Listening");
+        serve_udpsocks(log, handle, listener, name).await;
         return;
     }
-    info!("{name}: Listening");
+    info!(log, "{name}: Listening");
     let dest = remote.remote();
     let mut count = 0;
     // Dropped (aborting every tunnelled connection) when this task is aborted.
@@ -64,6 +69,7 @@ pub async fn bind_reverse(handle: server::Handle, remote: Remote, log: String) {
                 let dest = dest.clone();
                 count += 1;
                 let name = format!("{name}: conn#{count}");
+                let log = log.clone();
                 conns.spawn(async move {
                     let open = async {
                         handle
@@ -75,8 +81,8 @@ pub async fn bind_reverse(handle: server::Handle, remote: Remote, log: String) {
                     pipe_remote(
                         conn,
                         open,
-                        |line| debug!("{name}: {line}"),
-                        |line| info!("{name}: {line}"),
+                        |line| debug!(log, "{name}: {line}"),
+                        |line| info!(log, "{name}: {line}"),
                     )
                     .await;
                 });
@@ -89,9 +95,9 @@ pub async fn bind_reverse(handle: server::Handle, remote: Remote, log: String) {
 /// A reverse `udpsocks` remote: SOCKS5 on the TCP listener and `UDP ASSOCIATE` relayed on a UDP
 /// socket bound to the same port; the client is the exit (Go `newSocksProxy`). A UDP bind failure
 /// keeps TCP SOCKS available.
-async fn serve_udpsocks(handle: server::Handle, listener: TcpListener, name: String) {
-    let log: chisel_tunnel::Log = Arc::new(move |line| info!("{name}: {line}"));
-    chisel_tunnel::serve_udpsocks(listener, log, move |dest| {
+async fn serve_udpsocks(log: Logger, handle: server::Handle, listener: TcpListener, name: String) {
+    let lines: chisel_tunnel::Log = Arc::new(move |line| info!(log, "{name}: {line}"));
+    chisel_tunnel::serve_udpsocks(listener, lines, move |dest| {
         let handle = handle.clone();
         async move {
             let chan = handle
@@ -106,11 +112,15 @@ async fn serve_udpsocks(handle: server::Handle, listener: TcpListener, name: Str
 
 /// The UDP flavour: datagrams for the local socket go through one `chisel` channel to the client
 /// (`dest/udp`), which talks to the target. A bind failure closes the session like TCP.
-async fn bind_reverse_udp(handle: server::Handle, remote: Remote) {
+async fn bind_reverse_udp(log: Logger, handle: server::Handle, remote: Remote) {
     let socket = match tokio::net::UdpSocket::bind(remote.local()).await {
         Ok(s) => s,
         Err(e) => {
-            info!("session: reverse listen on {} failed: {e}", remote.local());
+            info!(
+                log,
+                "session: reverse listen on {} failed: {e}",
+                remote.local()
+            );
             let _ = handle
                 .disconnect(Disconnect::ByApplication, e.to_string(), String::new())
                 .await;

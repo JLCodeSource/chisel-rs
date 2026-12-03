@@ -27,6 +27,7 @@ use crate::retry::{Backoff, Retry, exhausted};
 use crate::reverse;
 use crate::server_url::ServerUrl;
 use chisel_core::duration::format_duration;
+use chisel_core::log::Logger;
 
 /// Go's tunnel `connStats`: numbers the connections the server opens to this client (`R:`).
 static CONNS: ConnCount = ConnCount::new();
@@ -46,9 +47,9 @@ fn handshake_failed(cause: impl std::fmt::Display) -> String {
 }
 
 /// [`handshake_failed`], also logged the way Go's `connectionOnce` does before it returns it.
-fn log_handshake_failed(cause: impl std::fmt::Display) -> String {
+fn log_handshake_failed(log: &Logger, cause: impl std::fmt::Display) -> String {
     let text = handshake_failed(cause);
-    info!("{text}");
+    info!(log, "{text}");
     text
 }
 
@@ -101,6 +102,8 @@ pub(crate) struct Handler {
     socks: bool,
     /// Why the session ended, for the retry loop's `Connection error` line.
     cause: Cause,
+    /// The client handle's logger; the handler runs on russh's own task.
+    log: Logger,
     /// Dropped with the handler, i.e. when russh's session task ends, however it ends.
     _closed: oneshot::Sender<()>,
 }
@@ -114,11 +117,11 @@ impl client::Handler for Handler {
     ) -> Result<bool, Self::Error> {
         let blob = host_key_blob(key).map_err(|_| russh::Error::UnknownKey)?;
         if let Some(notice) = legacy_md5_notice(&self.fingerprint, &blob) {
-            info!("{notice}");
+            info!(self.log, "{notice}");
         }
         match verify_fingerprint(&self.fingerprint, &blob) {
             Ok(matched) => {
-                log_match(&blob, &matched);
+                log_match(&self.log, &blob, &matched);
                 Ok(true)
             }
             Err(msg) => {
@@ -153,7 +156,7 @@ impl client::Handler for Handler {
         if name == "ping" {
             return Ok(GlobalRequestReply::Success(b"pong".to_vec()));
         }
-        debug!("tun: Unknown request: {name}");
+        debug!(self.log, "tun: Unknown request: {name}");
         Ok(GlobalRequestReply::Failure(Vec::new()))
     }
 
@@ -168,7 +171,7 @@ impl client::Handler for Handler {
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         if !self.outbound {
-            debug!("tun: Denied outbound connection");
+            debug!(self.log, "tun: Denied outbound connection");
             reply
                 .reject(ChannelOpenFailure::AdministrativelyProhibited)
                 .await;
@@ -182,7 +185,7 @@ impl client::Handler for Handler {
                     let _ = chisel_tunnel::serve_socks(channel.into_stream()).await;
                 });
             } else {
-                debug!("tun: Denied socks request, please enable socks");
+                debug!(self.log, "tun: Denied socks request, please enable socks");
                 reply
                     .reject(ChannelOpenFailure::AdministrativelyProhibited)
                     .await;
@@ -197,14 +200,20 @@ impl client::Handler for Handler {
                     let _ = chisel_tunnel::serve_socks_udp(channel.into_stream(), limits).await;
                 });
             } else {
-                debug!("tun: Denied socks request, please enable socks");
+                debug!(self.log, "tun: Denied socks request, please enable socks");
                 reply
                     .reject(ChannelOpenFailure::AdministrativelyProhibited)
                     .await;
             }
             return Ok(());
         }
-        tokio::spawn(reverse::serve(channel, reply, target, &CONNS));
+        tokio::spawn(reverse::serve(
+            self.log.clone(),
+            channel,
+            reply,
+            target,
+            &CONNS,
+        ));
         Ok(())
     }
 }
@@ -219,9 +228,9 @@ fn host_key_blob(key: &PublicKeyOrCertificate) -> Result<Vec<u8>, russh::keys::s
 
 /// Go's log line for an accepted SHA-256 fingerprint. The legacy MD5 notice is logged earlier,
 /// before verifying, so it also appears on a mismatch.
-fn log_match(blob: &[u8], matched: &FingerprintMatch) {
+fn log_match(log: &Logger, blob: &[u8], matched: &FingerprintMatch) {
     if matches!(matched, FingerprintMatch::Sha256) {
-        info!("Fingerprint {}", fingerprint_sha256(blob));
+        info!(log, "Fingerprint {}", fingerprint_sha256(blob));
     }
 }
 
@@ -231,8 +240,10 @@ pub fn credentials(auth: Option<&str>) -> (String, String) {
 }
 
 /// How the client identifies itself and checks the server.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct Options<'a> {
+    /// The client handle's logger.
+    pub log: &'a Logger,
     /// `--auth` / `$AUTH` as `user:pass`.
     pub auth: Option<&'a str>,
     /// `--fingerprint`; empty accepts any host key.
@@ -256,6 +267,25 @@ pub struct Options<'a> {
     pub keepalive: Duration,
     /// `$CHISEL_PING_TIMEOUT`: how long a ping may stay unanswered; the keepalive interval when unset.
     pub ping_timeout: Option<Duration>,
+}
+
+impl Default for Options<'_> {
+    fn default() -> Self {
+        Options {
+            log: crate::log::stderr(),
+            auth: None,
+            fingerprint: "",
+            tls: None,
+            headers: &[],
+            server_name: None,
+            proxy: None,
+            ws_timeout: None,
+            ws_buff_size: 0,
+            ssh_wait: Duration::ZERO,
+            keepalive: Duration::ZERO,
+            ping_timeout: None,
+        }
+    }
 }
 
 /// A session that ran for at least this long resets the backoff (Go: `connected`).
@@ -283,16 +313,17 @@ pub async fn run(
     // Go binds the local listeners before connecting (`tunnel.BindRemotes`); a connection made
     // while the tunnel is down waits for it. Every way out awaits `listeners.shutdown()`, so no
     // local port is still bound once `run` returns.
+    let log = opts.log;
     let slot = live.subscribe();
     let mut listeners = JoinSet::new();
-    if let Err(e) = bind_remotes(&remotes, &slot, opts.ssh_wait, &mut listeners).await {
+    if let Err(e) = bind_remotes(log, &remotes, &slot, opts.ssh_wait, &mut listeners).await {
         listeners.shutdown().await;
         return Err(Failure::Listen(e));
     }
     // Go's `BindRemotes` only runs, and so only logs, when there are inbound remotes.
     let bound = !listeners.is_empty();
     if bound {
-        debug!("tun: Bound proxies");
+        debug!(log, "tun: Bound proxies");
     }
     tokio::select! {
         result = retry_loop(&server, &remotes, opts, retry, live) => {
@@ -302,9 +333,9 @@ pub async fn run(
         () = shutdown => {
             if bound {
                 listeners.shutdown().await;
-                debug!("tun: Unbound proxies");
+                debug!(log, "tun: Unbound proxies");
             }
-            info!("Cancelled");
+            info!(log, "Cancelled");
             Ok(())
         }
     }
@@ -317,6 +348,7 @@ async fn retry_loop(
     retry: Retry,
     live: &Live,
 ) -> Result<(), Failure> {
+    let log = opts.log;
     let mut backoff = Backoff::new(retry.min_interval, retry.max_interval);
     loop {
         let end = run_session(server, remotes, opts, live).await;
@@ -327,19 +359,20 @@ async fn retry_loop(
         if let Some(err) = &end.error {
             if attempt > 0 {
                 info!(
+                    log,
                     "Connection error: {err} (Attempt: {attempt}/{})",
                     retry.max_label()
                 );
             } else {
-                info!("Connection error: {err}");
+                info!(log, "Connection error: {err}");
             }
         }
         if exhausted(attempt, retry.max_count) {
-            info!("Give up");
+            info!(log, "Give up");
             return Err(Failure::GaveUp);
         }
         let delay = backoff.next_delay();
-        info!("Retrying in {}...", format_duration(delay));
+        info!(log, "Retrying in {}...", format_duration(delay));
         chisel_core::signal::sleep_or_hangup(delay).await;
     }
 }
@@ -352,9 +385,10 @@ async fn run_session(
     opts: Options<'_>,
     live: &Live,
 ) -> SessionEnd {
+    let log = opts.log;
     match opts.proxy {
-        Some(p) => info!("Connecting to {} via {}", server.to_url(), p.raw),
-        None => info!("Connecting to {}", server.to_url()),
+        Some(p) => info!(log, "Connecting to {} via {}", server.to_url(), p.raw),
+        None => info!(log, "Connecting to {}", server.to_url()),
     }
     let fail = |error: String| SessionEnd {
         stable: false,
@@ -367,15 +401,20 @@ async fn run_session(
     };
     let session = Arc::new(session);
     let t0 = Instant::now();
-    debug!("Sending config");
+    debug!(log, "Sending config");
     if let Err(e) = send_config(&session, remotes).await {
         return fail(e);
     }
-    info!("Connected (Latency {:?})", t0.elapsed());
-    debug!("tun: SSH connected");
+    info!(log, "Connected (Latency {:?})", t0.elapsed());
+    debug!(log, "tun: SSH connected");
     let pinger = (!opts.keepalive.is_zero()).then(|| {
         let timeout = opts.ping_timeout.unwrap_or(opts.keepalive);
-        tokio::spawn(keep_alive(session.clone(), opts.keepalive, timeout))
+        tokio::spawn(keep_alive(
+            log.clone(),
+            session.clone(),
+            opts.keepalive,
+            timeout,
+        ))
     });
     live.send_replace(Some(session));
     // Resolves (as an error) when russh drops the handler, however the session ended.
@@ -384,8 +423,8 @@ async fn run_session(
     if let Some(pinger) = pinger {
         pinger.abort();
     }
-    debug!("tun: SSH disconnected");
-    info!("Disconnected");
+    debug!(log, "tun: SSH disconnected");
+    info!(log, "Disconnected");
     SessionEnd {
         stable: t0.elapsed() > STABLE_AFTER,
         error: cause.lock().unwrap().take(),
@@ -426,6 +465,7 @@ async fn session_for(slot: &mut Slot, wait: Duration) -> Option<Arc<Handle<Handl
 /// Bind every local listener of the non-reverse remotes and start serving them; they outlive
 /// individual SSH connections.
 async fn bind_remotes(
+    log: &Logger,
     remotes: &[Remote],
     slot: &Slot,
     wait: Duration,
@@ -433,14 +473,25 @@ async fn bind_remotes(
 ) -> Result<(), String> {
     for remote in remotes.iter().filter(|r| !r.reverse) {
         if remote.stdio {
-            log_listening(remote);
-            listeners.spawn(serve_stdio(slot.clone(), wait, remote.remote()));
+            log_listening(log, remote);
+            listeners.spawn(serve_stdio(
+                log.clone(),
+                slot.clone(),
+                wait,
+                remote.remote(),
+            ));
         } else if remote.local_proto == "udp" {
             let socket = UdpSocket::bind(remote.local())
                 .await
                 .map_err(|e| format!("listen: {e}"))?;
-            log_listening(remote);
-            listeners.spawn(serve_udp(slot.clone(), wait, socket, remote.remote()));
+            log_listening(log, remote);
+            listeners.spawn(serve_udp(
+                log.clone(),
+                slot.clone(),
+                wait,
+                socket,
+                remote.remote(),
+            ));
         } else {
             let listener = TcpListener::bind(remote.local()).await.map_err(|e| {
                 // Go's `Proxy.Errorf("tcp: %s", err)`, prefixed with the client's logger.
@@ -449,9 +500,10 @@ async fn bind_remotes(
                     listen_error(&remote.local(), &e)
                 )
             })?;
-            log_listening(remote);
+            log_listening(log, remote);
             if remote.udpsocks {
                 listeners.spawn(serve_udpsocks(
+                    log.clone(),
                     slot.clone(),
                     wait,
                     listener,
@@ -460,6 +512,7 @@ async fn bind_remotes(
                 continue;
             }
             listeners.spawn(serve_remote(
+                log.clone(),
                 slot.clone(),
                 wait,
                 listener,
@@ -472,12 +525,17 @@ async fn bind_remotes(
 }
 
 /// Go's `Proxy.listen` info line, logged once a proxy's listener is up.
-fn log_listening(remote: &Remote) {
-    info!("tun: proxy#{remote}: Listening");
+fn log_listening(log: &Logger, remote: &Remote) {
+    info!(log, "tun: proxy#{remote}: Listening");
 }
 
 /// Go's `keepAliveLoop`: ping the server, and close the connection on the first failed ping.
-async fn keep_alive(session: Arc<Handle<Handler>>, interval: Duration, timeout: Duration) {
+async fn keep_alive(
+    log: Logger,
+    session: Arc<Handle<Handler>>,
+    interval: Duration,
+    timeout: Duration,
+) {
     let ping = || async {
         chisel_core::keepalive::check_pong(
             session
@@ -487,7 +545,7 @@ async fn keep_alive(session: Arc<Handle<Handler>>, interval: Duration, timeout: 
         )
     };
     let why = chisel_core::keepalive::run(interval, timeout, ping).await;
-    debug!("tun: ping failed: {why}");
+    debug!(log, "tun: ping failed: {why}");
     let _ = session
         .disconnect(russh::Disconnect::ByApplication, "", "en")
         .await;
@@ -596,11 +654,13 @@ async fn ssh_session<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    debug!("Handshaking...");
+    let log = opts.log;
+    debug!(log, "Handshaking...");
     let rejection = Rejection::default();
     let (closed_tx, closed) = oneshot::channel();
     let cause = Cause::default();
     let handler = Handler {
+        log: log.clone(),
         cause: cause.clone(),
         fingerprint: opts.fingerprint.to_string(),
         rejection: rejection.clone(),
@@ -612,6 +672,7 @@ where
         .await
         .map_err(|e| {
             log_handshake_failed(
+                log,
                 rejection
                     .lock()
                     .unwrap()
@@ -623,13 +684,13 @@ where
     let result = session
         .authenticate_password(user, pass)
         .await
-        .map_err(log_handshake_failed)?;
+        .map_err(|e| log_handshake_failed(log, e))?;
     if !result.success() {
-        info!("Authentication failed");
+        info!(log, "Authentication failed");
         let text = handshake_failed(
             "ssh: unable to authenticate, attempted methods [none password], no supported methods remain",
         );
-        debug!("{text}");
+        debug!(log, "{text}");
         return Err(text);
     }
     Ok((session, (closed, cause)))
@@ -655,13 +716,14 @@ async fn send_config(session: &Handle<Handler>, remotes: &[Remote]) -> Result<()
 /// A `stdio:` remote: this process's stdin/stdout are the one local connection (Go `runStdio`).
 /// Like Go, it never gives up: each pass that finds no tunnel in time, fails to open the channel,
 /// or sees the channel end starts the next one (`share/tunnel/tunnel_in_proxy.go:113-123`).
-async fn serve_stdio(slot: Slot, wait: Duration, dest: String) {
+async fn serve_stdio(log: Logger, slot: Slot, wait: Duration, dest: String) {
     repeat_forever(|| {
         let mut slot = slot.clone();
         let dest = dest.clone();
+        let log = log.clone();
         async move {
             if let Some(session) = session_for(&mut slot, wait).await {
-                pipe_stdio(&session, &dest).await;
+                pipe_stdio(&log, &session, &dest).await;
             }
         }
     })
@@ -671,8 +733,8 @@ async fn serve_stdio(slot: Slot, wait: Duration, dest: String) {
 /// One stdio pass: opens a channel and relays stdin/stdout until the channel's output ends.
 /// Nothing can reach stdout after that, so unlike a socket the pass does not wait for stdin to
 /// hit EOF (Go's `Pipe` ends it with the next stdin byte, whose write fails on the closed channel).
-async fn pipe_stdio(session: &Handle<Handler>, dest: &str) {
-    let Some(chan) = open_logged(session, dest).await else {
+async fn pipe_stdio(log: &Logger, session: &Handle<Handler>, dest: &str) {
+    let Some(chan) = open_logged(log, session, dest).await else {
         return;
     };
     let (mut from_chan, mut to_chan) = tokio::io::split(chan.into_stream());
@@ -705,7 +767,7 @@ where
 }
 
 /// Forwards local datagrams through a `chisel` channel whose destination is `dest/udp`.
-async fn serve_udp(slot: Slot, wait: Duration, socket: UdpSocket, dest: String) {
+async fn serve_udp(log: Logger, slot: Slot, wait: Duration, socket: UdpSocket, dest: String) {
     let limits = chisel_tunnel::udp::Limits::from_env(&|k| std::env::var(k).ok());
     let dest = format!("{dest}/udp");
     let result = chisel_tunnel::udp::listen(socket, limits, || async {
@@ -720,16 +782,22 @@ async fn serve_udp(slot: Slot, wait: Duration, socket: UdpSocket, dest: String) 
     })
     .await;
     if let Err(e) = result {
-        debug!("tun: udp listener stopped: {e}");
+        debug!(log, "tun: udp listener stopped: {e}");
     }
 }
 
 /// A `udpsocks` remote: SOCKS5 on the TCP listener, with `UDP ASSOCIATE` relayed on a UDP socket
 /// bound to the same port (Go `newSocksProxy`, `socks_proxy.go:37-54`). A UDP bind failure keeps
 /// TCP SOCKS available.
-async fn serve_udpsocks(slot: Slot, wait: Duration, listener: TcpListener, name: String) {
-    let log: chisel_tunnel::Log = Arc::new(move |line| info!("tun: proxy#{name}: {line}"));
-    chisel_tunnel::serve_udpsocks(listener, log, move |dest| {
+async fn serve_udpsocks(
+    log: Logger,
+    slot: Slot,
+    wait: Duration,
+    listener: TcpListener,
+    name: String,
+) {
+    let lines: chisel_tunnel::Log = Arc::new(move |line| info!(log, "tun: proxy#{name}: {line}"));
+    chisel_tunnel::serve_udpsocks(listener, lines, move |dest| {
         let mut slot = slot.clone();
         async move {
             let session = session_for(&mut slot, wait)
@@ -748,6 +816,7 @@ async fn serve_udpsocks(slot: Slot, wait: Duration, listener: TcpListener, name:
 /// Accepts local connections and tunnels each through a `chisel` channel, dropping a
 /// connection that finds no tunnel within `wait`.
 async fn serve_remote(
+    log: Logger,
     slot: Slot,
     wait: Duration,
     listener: TcpListener,
@@ -755,12 +824,18 @@ async fn serve_remote(
     dest: String,
 ) {
     let accept = || chisel_tunnel::tcp::accept(&listener);
-    serve_accepted(accept, slot, wait, name, dest).await;
+    serve_accepted(log, accept, slot, wait, name, dest).await;
 }
 
 /// [`serve_remote`]'s loop over any source of accepted connections.
-async fn serve_accepted<A, F>(mut accept: A, slot: Slot, wait: Duration, name: String, dest: String)
-where
+async fn serve_accepted<A, F>(
+    log: Logger,
+    mut accept: A,
+    slot: Slot,
+    wait: Duration,
+    name: String,
+    dest: String,
+) where
     A: FnMut() -> F,
     F: Future<Output = std::io::Result<TcpStream>>,
 {
@@ -770,7 +845,7 @@ where
         let conn = match accept().await {
             Ok(conn) => conn,
             Err(e) => {
-                info!("tun: proxy#{name}: Accept error: {e}");
+                info!(log, "tun: proxy#{name}: Accept error: {e}");
                 return;
             }
         };
@@ -778,6 +853,7 @@ where
         let dest = dest.clone();
         count += 1;
         let name = format!("{name}: conn#{count}");
+        let log = log.clone();
         tokio::spawn(async move {
             let open = async {
                 let session = session_for(&mut slot, wait)
@@ -792,8 +868,8 @@ where
             pipe_remote(
                 conn,
                 open,
-                |line| debug!("tun: proxy#{name}: {line}"),
-                |line| info!("tun: proxy#{name}: {line}"),
+                |line| debug!(log, "tun: proxy#{name}: {line}"),
+                |line| info!(log, "tun: proxy#{name}: {line}"),
             )
             .await;
         });
@@ -802,11 +878,11 @@ where
 
 /// Opens the stdio pass's `chisel` channel to `dest`; a refusal is logged as Go's
 /// `Stream error` and yields `None`.
-async fn open_logged(session: &Handle<Handler>, dest: &str) -> Option<Channel<Msg>> {
+async fn open_logged(log: &Logger, session: &Handle<Handler>, dest: &str) -> Option<Channel<Msg>> {
     match session.channel_open_custom("chisel", dest.as_bytes()).await {
         Ok(chan) => Some(chan),
         Err(e) => {
-            info!("Stream error: {}", chisel_tunnel::open_error_text(&e));
+            info!(log, "Stream error: {}", chisel_tunnel::open_error_text(&e));
             None
         }
     }
@@ -849,7 +925,14 @@ mod tests {
             tokio::task::yield_now().await;
             Err(std::io::Error::other("too many open files"))
         };
-        let served = serve_accepted(fails, slot, Duration::ZERO, "p".into(), "d".into());
+        let served = serve_accepted(
+            crate::log::stderr().clone(),
+            fails,
+            slot,
+            Duration::ZERO,
+            "p".into(),
+            "d".into(),
+        );
         tokio::time::timeout(Duration::from_millis(200), served)
             .await
             .expect("serve loop kept spinning after an accept error");

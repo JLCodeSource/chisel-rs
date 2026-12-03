@@ -10,6 +10,7 @@ use chisel_core::remote::{Remote, l4_proto};
 use chisel_core::users::User;
 
 use chisel_core::keys::HostKey;
+use chisel_core::log::Logger;
 use russh::server::{self, Auth, GlobalRequestReply, Handler, Msg, Session};
 use russh::{Channel, ChannelOpenFailure};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -104,9 +105,9 @@ pub struct Options {
     pub tls: Option<Tls>,
     /// `--backend`/`--proxy`: where non-chisel HTTP requests go.
     pub backend: Option<Backend>,
-    /// `-v`: log every HTTP request on stdout, like Go's requestlog wrapper
-    /// (`server/server.go:175-179`).
-    pub request_log: bool,
+    /// The handle's logger; with `-v` it also logs every HTTP request, like Go's requestlog
+    /// wrapper (`server/server.go:175-179`).
+    pub log: Logger,
 }
 
 /// How a connection's TLS is terminated.
@@ -149,7 +150,7 @@ impl Default for Options {
             users: Arc::default(),
             tls: None,
             backend: None,
-            request_log: false,
+            log: crate::log::stderr(),
         }
     }
 }
@@ -184,7 +185,9 @@ async fn connection(
         }
         Some(Tls::Acme(manager)) => match manager.accept(tcp).await.inspect_err(|e| {
             // Go's net/http logs a failed handshake (autocert's errors included) like this.
-            chisel_core::log::print_stamped(&format!("http: TLS handshake error from {peer}: {e}"));
+            options
+                .log
+                .unprefixed(format_args!("http: TLS handshake error from {peer}: {e}"));
         })? {
             Some(tls) => session(config, tls, options, origin).await,
             None => Ok(()),
@@ -213,12 +216,25 @@ where
         head = Head::read(&mut stream) => head?,
         () = stopped(&mut stop) => return Ok(()),
     };
-    let log = options.request_log.then(|| RequestLog::start(&head, ip));
-    let key = match head.route() {
+    let request = options
+        .log
+        .verbose()
+        .then(|| RequestLog::start(&head, ip, options.log.clone()));
+    let key = match head.route(&options.log) {
         Route::Chisel(key) => key,
-        Route::Rejected(rejection) => return reject(&mut stream, rejection, log.as_ref()).await,
+        Route::Rejected(rejection) => {
+            return reject(&mut stream, rejection, request.as_ref()).await;
+        }
         Route::Plain => {
-            return serve_plain(stream, head, options.backend.as_ref(), ip, log.as_ref()).await;
+            return serve_plain(
+                stream,
+                head,
+                options.backend.as_ref(),
+                ip,
+                request.as_ref(),
+                &options.log,
+            )
+            .await;
         }
     };
     // Tunnels are hijacked connections in Go: shutdown closes them at once, only plain
@@ -229,8 +245,8 @@ where
     };
     // Go logs a hijacked request once its handler returns, i.e. when the session ends, and
     // as a 200 with no body: the upgrade never went through `WriteHeader` or `Write`.
-    if let Some(log) = log {
-        log.finish(200, 0);
+    if let Some(request) = request {
+        request.finish(200, 0);
     }
     ended
 }
@@ -257,7 +273,8 @@ where
     let ws = chisel_tunnel::ws_accept(stream, key, options.ws_buff_size)
         .await
         .map_err(|e| e.to_string())?;
-    debug!("session#{id}: Handshaking with {peer}...");
+    let log = options.log.clone();
+    debug!(log, "session#{id}: Handshaking with {peer}...");
     let config_timeout = options.config_timeout;
     let first_request = Arc::new(AtomicBool::new(false));
     let authenticated = Arc::new(tokio::sync::Notify::new());
@@ -284,18 +301,22 @@ where
     let ended = tokio::select! {
         ended = &mut running => ended.map_err(|e| e.to_string()),
         () = config_deadline(config_timeout, &authenticated, &first_request) => {
-            debug!("session#{id}: Timeout waiting for configuration");
+            debug!(log, "session#{id}: Timeout waiting for configuration");
             // The SSH task runs on its own; dropping `running` would leave it open.
             hang_up(&running.handle()).await;
             Ok(())
         }
     };
     if let Some(opened) = opened.lock().unwrap().take() {
-        debug!("session#{id}: tun: SSH disconnected");
+        debug!(log, "session#{id}: tun: SSH disconnected");
         if opened.bound {
-            debug!("session#{id}: tun: Unbound proxies");
+            debug!(log, "session#{id}: tun: Unbound proxies");
         }
-        info!("session#{id}: {}", opened.close_line(ended.as_ref().err()));
+        info!(
+            log,
+            "session#{id}: {}",
+            opened.close_line(ended.as_ref().err())
+        );
     }
     ended
 }
@@ -362,12 +383,17 @@ impl Opened {
 
 /// Dial the target within `timeout`; on failure, the channel-open rejection Go sends
 /// (`ssh.ConnectionFailed` carrying the dial error, `tunnel_out_ssh.go:69-75`).
-async fn dial(id: u32, dest: &str, timeout: Duration) -> Result<TcpStream, ChannelOpenFailure> {
+async fn dial(
+    log: &Logger,
+    id: u32,
+    dest: &str,
+    timeout: Duration,
+) -> Result<TcpStream, ChannelOpenFailure> {
     let dialed = tokio::time::timeout(timeout, chisel_tunnel::tcp::connect(dest))
         .await
         .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
     dialed.map_err(|e| {
-        debug!("session#{id}: tun: Failed to dial {dest}: {e}");
+        debug!(log, "session#{id}: tun: Failed to dial {dest}: {e}");
         chisel_tunnel::tcp::connect_failed(dest, &e)
     })
 }
@@ -423,7 +449,7 @@ impl ChiselHandler {
     /// The `config` request: validate it, start the reverse listeners, reply.
     fn handle_config(&mut self, payload: &[u8], session: &Session) -> GlobalRequestReply {
         let id = self.id;
-        debug!("session#{id}: Verifying configuration");
+        debug!(self.options.log, "session#{id}: Verifying configuration");
         let cfg = match check_config(
             payload,
             self.user.as_ref(),
@@ -432,33 +458,39 @@ impl ChiselHandler {
         ) {
             Ok(cfg) => cfg,
             Err(msg) => {
-                debug!("session#{id}: Failed: {msg}");
+                debug!(self.options.log, "session#{id}: Failed: {msg}");
                 return GlobalRequestReply::Failure(msg.into_bytes());
             }
         };
         if let Some((cv, sv)) = version_mismatch(&cfg.version, BUILD_VERSION) {
-            info!("session#{id}: Client version ({cv}) differs from server version ({sv})");
+            info!(
+                self.options.log,
+                "session#{id}: Client version ({cv}) differs from server version ({sv})"
+            );
         }
         info!(
+            self.options.log,
             "session#{id}: {}",
             open_line(self.user.as_ref(), &self.peer, &cfg.remotes)
         );
         let bound = cfg.remotes.iter().any(|r| r.reverse);
         *self.opened.lock().unwrap() = Some(Opened::new(self.user.as_ref(), &self.peer, bound));
-        debug!("session#{id}: tun: Created");
+        debug!(self.options.log, "session#{id}: tun: Created");
         for remote in cfg.remotes.into_iter().filter(|r| r.reverse) {
             self.spawn(bind_reverse(
+                self.options.log.clone(),
                 session.handle(),
                 remote,
                 format!("session#{id}: tun"),
             ));
         }
         if bound {
-            debug!("session#{id}: tun: Bound proxies");
+            debug!(self.options.log, "session#{id}: tun: Bound proxies");
         }
-        debug!("session#{id}: tun: SSH connected");
+        debug!(self.options.log, "session#{id}: tun: SSH connected");
         if !self.options.keepalive.is_zero() {
             self.spawn(keep_alive(
+                self.options.log.clone(),
                 session.handle(),
                 self.id,
                 self.options.keepalive,
@@ -470,7 +502,13 @@ impl ChiselHandler {
 }
 
 /// Go's `keepAliveLoop`: ping the client, and close the connection on the first failed ping.
-async fn keep_alive(handle: server::Handle, id: u32, interval: Duration, timeout: Duration) {
+async fn keep_alive(
+    log: Logger,
+    handle: server::Handle,
+    id: u32,
+    interval: Duration,
+    timeout: Duration,
+) {
     let ping = || async {
         chisel_core::keepalive::check_pong(
             handle
@@ -480,7 +518,7 @@ async fn keep_alive(handle: server::Handle, id: u32, interval: Duration, timeout
         )
     };
     let why = chisel_core::keepalive::run(interval, timeout, ping).await;
-    debug!("session#{id}: tun: ping failed: {why}");
+    debug!(log, "session#{id}: tun: ping failed: {why}");
     hang_up(&handle).await;
 }
 
@@ -501,7 +539,10 @@ impl ChiselHandler {
         if self.options.users.get(&user.name).is_some() {
             return Ok(false);
         }
-        info!("session#{}: User {} no longer exists", self.id, user.name);
+        info!(
+            self.options.log,
+            "session#{}: User {} no longer exists", self.id, user.name
+        );
         session.disconnect(russh::Disconnect::ByApplication, "", "en")?;
         Ok(true)
     }
@@ -528,7 +569,10 @@ impl Handler for ChiselHandler {
                 Ok(Auth::Accept)
             }
             None => {
-                info!("Login failed for user {user:?} ({})", self.peer);
+                info!(
+                    self.options.log,
+                    "Login failed for user {user:?} ({})", self.peer
+                );
                 Ok(Auth::reject())
             }
         }
@@ -548,7 +592,10 @@ impl Handler for ChiselHandler {
             let reply = if name == "config" {
                 self.handle_config(data, session)
             } else {
-                debug!("session#{}: Failed: expecting config request", self.id);
+                debug!(
+                    self.options.log,
+                    "session#{}: Failed: expecting config request", self.id
+                );
                 GlobalRequestReply::Failure(b"server: expecting config request".to_vec())
             };
             let accepted = matches!(reply, GlobalRequestReply::Success(_));
@@ -574,7 +621,10 @@ impl Handler for ChiselHandler {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         if self.phase != Phase::Configured {
-            debug!("session#{}: Denied channel before config", self.id);
+            debug!(
+                self.options.log,
+                "session#{}: Denied channel before config", self.id
+            );
             reply
                 .reject(ChannelOpenFailure::AdministrativelyProhibited)
                 .await;
@@ -595,8 +645,8 @@ impl Handler for ChiselHandler {
         let socks = addr == chisel_tunnel::SOCKS_DESTINATION;
         if socks && !self.options.socks5 {
             debug!(
-                "session#{}: tun: Denied socks request, please enable socks",
-                self.id
+                self.options.log,
+                "session#{}: tun: Denied socks request, please enable socks", self.id
             );
             reply.reject(prohibited("SOCKS5 is not enabled")).await;
             return Ok(());
@@ -608,7 +658,7 @@ impl Handler for ChiselHandler {
             live.is_some_and(|live| channel_allowed(Some(&live), &dest))
         });
         if !allowed {
-            info!("Denied connection to {addr} (ACL)");
+            info!(self.options.log, "Denied connection to {addr} (ACL)");
             reply.reject(prohibited("access denied")).await;
             return Ok(());
         }
@@ -634,14 +684,14 @@ impl Handler for ChiselHandler {
             });
             return Ok(());
         }
-        match dial(self.id, &dest, self.options.dial_timeout).await {
+        match dial(&self.options.log, self.id, &dest, self.options.dial_timeout).await {
             Ok(dst) => {
                 reply.accept().await;
-                let (id, conns) = (self.id, self.conns.clone());
+                let (id, conns, log) = (self.id, self.conns.clone(), self.options.log.clone());
                 self.spawn(async move {
                     let (mut channel, mut dst) = (channel.into_stream(), dst);
                     counted_pipe(&conns, &mut channel, &mut dst, |l| {
-                        debug!("session#{id}: tun: {l}");
+                        debug!(log, "session#{id}: tun: {l}");
                     })
                     .await;
                 });
@@ -1017,7 +1067,7 @@ mod tests {
     fn authfile_with_two_users(tag: &str) -> (std::path::PathBuf, Arc<Users>) {
         let path = std::env::temp_dir().join(format!("chisel-{tag}-{}.json", std::process::id()));
         std::fs::write(&path, r#"{"gone:pw": ["*"], "kept:pw": ["*"]}"#).unwrap();
-        let users = Arc::new(Users::load(Vec::new(), path.to_str()).unwrap());
+        let users = Arc::new(Users::load(Vec::new(), path.to_str(), crate::log::stderr()).unwrap());
         (path, users)
     }
 

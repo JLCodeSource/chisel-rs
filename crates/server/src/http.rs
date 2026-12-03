@@ -16,6 +16,7 @@ use tokio_rustls::rustls::ClientConfig;
 use tokio_rustls::rustls::pki_types::ServerName;
 
 use crate::log::info;
+use chisel_core::log::Logger;
 
 /// A parsed request head. Only the parts routing needs.
 pub struct Head {
@@ -70,7 +71,7 @@ impl Head {
 
     /// Decides what this request is (`server_handler.go:19-31`). Upgrades with another
     /// subprotocol are logged and treated as plain HTTP.
-    pub fn route(&self) -> Route {
+    pub fn route(&self, log: &Logger) -> Route {
         let upgrade = self.header("Upgrade").unwrap_or("");
         if !upgrade.eq_ignore_ascii_case("websocket") {
             return Route::Plain;
@@ -78,6 +79,7 @@ impl Head {
         let protocol = self.header("Sec-WebSocket-Protocol").unwrap_or("");
         if protocol != PROTOCOL_VERSION {
             info!(
+                log,
                 "ignored client connection using protocol '{protocol}', expected '{PROTOCOL_VERSION}'"
             );
             return Route::Plain;
@@ -238,7 +240,7 @@ fn is_valid_challenge_key(key: &str) -> bool {
 pub async fn reject<S: AsyncWrite + Unpin>(
     stream: &mut S,
     (status, reason): (u16, &str),
-    log: Option<&RequestLog>,
+    request: Option<&RequestLog>,
 ) -> Result<(), String> {
     let body = format!("{reason}\n");
     let resp = text_response(
@@ -246,7 +248,7 @@ pub async fn reject<S: AsyncWrite + Unpin>(
         "Sec-Websocket-Version: 13\r\n",
         &body,
     );
-    respond(stream, resp.as_bytes(), (status, body.len()), log).await?;
+    respond(stream, resp.as_bytes(), (status, body.len()), request).await?;
     stream.shutdown().await.map_err(|e| e.to_string())
 }
 
@@ -256,11 +258,11 @@ async fn respond<S: AsyncWrite + Unpin>(
     stream: &mut S,
     resp: &[u8],
     (status, body_len): (u16, usize),
-    log: Option<&RequestLog>,
+    request: Option<&RequestLog>,
 ) -> Result<(), String> {
     stream.write_all(resp).await.map_err(|e| e.to_string())?;
-    if let Some(log) = log {
-        log.finish(status, body_len as u64);
+    if let Some(request) = request {
+        request.finish(status, body_len as u64);
     }
     Ok(())
 }
@@ -333,13 +335,14 @@ pub async fn serve_plain<S>(
     head: Head,
     backend: Option<&Backend>,
     peer: Option<IpAddr>,
-    log: Option<&RequestLog>,
+    request: Option<&RequestLog>,
+    log: &Logger,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     if let Some(backend) = backend {
-        return proxy(stream, &head, backend, peer, log).await;
+        return proxy(stream, &head, backend, peer, request, log).await;
     }
     let (code, status, body) = match head.path() {
         "/health" => (200, "200 OK", "OK\n"),
@@ -347,7 +350,7 @@ where
         _ => (404, "404 Not Found", "Not found"),
     };
     let resp = text_response(status, "", body);
-    respond(&mut stream, resp.as_bytes(), (code, body.len()), log).await?;
+    respond(&mut stream, resp.as_bytes(), (code, body.len()), request).await?;
     discard_body(&mut stream, &head).await;
     stream.shutdown().await.map_err(|e| e.to_string())
 }
@@ -372,7 +375,8 @@ async fn proxy<S>(
     head: &Head,
     backend: &Backend,
     peer: Option<IpAddr>,
-    log: Option<&RequestLog>,
+    request: Option<&RequestLog>,
+    log: &Logger,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -381,7 +385,7 @@ where
         Ok(tcp) => tcp,
         Err(e) => {
             let err = chisel_tunnel::tcp::dial_error_text(&backend.addr, &e);
-            return bad_gateway(&mut stream, &err, log).await;
+            return bad_gateway(&mut stream, &err, request, log).await;
         }
     };
     let upgrading = head.header("Upgrade").is_some();
@@ -406,12 +410,12 @@ where
     let (piped, answer) = match &backend.tls {
         Some((connector, name)) => match connector.connect(name.clone(), tcp).await {
             Ok(upstream) => relay(&mut stream, upstream, &req).await,
-            Err(e) => return bad_gateway(&mut stream, &e.to_string(), log).await,
+            Err(e) => return bad_gateway(&mut stream, &e.to_string(), request, log).await,
         },
         None => relay(&mut stream, tcp, &req).await,
     };
-    if let (Some(log), Some((code, size))) = (log, answer) {
-        log.finish(code, size);
+    if let (Some(request), Some((code, size))) = (request, answer) {
+        request.finish(code, size);
     }
     piped
 }
@@ -422,11 +426,12 @@ where
 async fn bad_gateway<S: AsyncWrite + Unpin>(
     stream: &mut S,
     err: &str,
-    log: Option<&RequestLog>,
+    request: Option<&RequestLog>,
+    log: &Logger,
 ) -> Result<(), String> {
-    chisel_core::log::print_stamped(&format!("http: proxy error: {err}"));
+    log.unprefixed(format_args!("http: proxy error: {err}"));
     let resp = b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    respond(stream, resp, (502, 0), log).await?;
+    respond(stream, resp, (502, 0), request).await?;
     stream.shutdown().await.map_err(|e| e.to_string())
 }
 
@@ -457,6 +462,7 @@ where
 /// once a request is answered,
 /// `<2006/01/02 15:04:05.000> <METHOD> <path> <code> <duration>[ <size>][ (<ip>)]`.
 pub struct RequestLog {
+    log: Logger,
     start: Instant,
     stamp: String,
     method: String,
@@ -465,9 +471,10 @@ pub struct RequestLog {
 }
 
 impl RequestLog {
-    /// Starts the clock for the request `head` from `peer`.
-    pub fn start(head: &Head, peer: Option<IpAddr>) -> Self {
+    /// Starts the clock for the request `head` from `peer`, to be logged through `log`.
+    pub fn start(head: &Head, peer: Option<IpAddr>, log: Logger) -> Self {
         RequestLog {
+            log,
             start: Instant::now(),
             stamp: chrono::Local::now()
                 .format("%Y/%m/%d %H:%M:%S%.3f")
@@ -478,9 +485,10 @@ impl RequestLog {
         }
     }
 
-    /// Prints the line for an answer with status `code` and a body of `size` bytes.
+    /// Logs the line for an answer with status `code` and a body of `size` bytes.
     pub fn finish(&self, code: u16, size: u64) {
-        println!("{}", self.line(code, size, self.start.elapsed()));
+        self.log
+            .request(&self.line(code, size, self.start.elapsed()));
     }
 
     fn line(&self, code: u16, size: u64, took: Duration) -> String {
@@ -749,7 +757,11 @@ mod tests {
     /// non-empty body, IP only when known.
     #[test]
     fn request_log_line_shape() {
-        let log = RequestLog::start(&head("POST /x?y=1 HTTP/1.1\r\n\r\n"), None);
+        let log = RequestLog::start(
+            &head("POST /x?y=1 HTTP/1.1\r\n\r\n"),
+            None,
+            crate::log::stderr(),
+        );
         let line = log.line(404, 1_500, Duration::from_micros(42));
         let (stamp, rest) = line.split_at(23);
         assert_eq!(stamp.len(), "2006/01/02 15:04:05.000".len());
@@ -757,6 +769,7 @@ mod tests {
         let log = RequestLog::start(
             &head("GET / HTTP/1.1\r\nX-Real-Ip: 198.51.100.9\r\n\r\n"),
             None,
+            crate::log::stderr(),
         );
         assert!(
             log.line(200, 0, Duration::from_secs(1))

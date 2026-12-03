@@ -26,6 +26,7 @@ use tokio_rustls::rustls::sign::{CertifiedKey, SingleCertAndKey};
 use tokio_rustls::{LazyConfigAcceptor, server::TlsStream};
 
 use crate::log::info;
+use chisel_core::log::Logger;
 
 /// LetsEncrypt's production directory, `autocert.DefaultACMEDirectory`.
 pub const LETSENCRYPT_DIRECTORY: &str = "https://acme-v02.api.letsencrypt.org/directory";
@@ -263,6 +264,7 @@ enum Renewal {
 
 /// autocert's per-domain renewal timer: sleep until `renewal_wait`, attempt `renew`, repeat.
 async fn renew_loop<F: Future<Output = Renewal>>(
+    log: Logger,
     now: impl Fn() -> i64,
     mut jitter: impl FnMut() -> f64,
     (mut not_before, mut not_after): (i64, i64),
@@ -280,7 +282,7 @@ async fn renew_loop<F: Future<Output = Renewal>>(
                 renewal_wait(not_before, not_after, now(), jitter())
             }
             Renewal::Retry(why) => {
-                info!("acme/autocert: renewal failed: {why}");
+                info!(log, "acme/autocert: renewal failed: {why}");
                 retry_wait(jitter())
             }
             Renewal::Stop => return,
@@ -301,6 +303,7 @@ fn random_fraction() -> f64 {
 pub struct Manager {
     domains: Vec<String>,
     settings: Settings,
+    log: Logger,
     account: tokio::sync::OnceCell<Account>,
     /// Serialises ordering and cache reads so concurrent handshakes order a host once.
     ordering: tokio::sync::Mutex<()>,
@@ -315,13 +318,14 @@ pub struct Manager {
 
 impl Manager {
     /// Logs the cache directory like `tlsLetsEncrypt` (`server_listen.go:77-80`).
-    pub fn new(domains: Vec<String>, settings: Settings) -> Arc<Self> {
+    pub fn new(domains: Vec<String>, settings: Settings, log: Logger) -> Arc<Self> {
         if let Some(cache) = &settings.cache {
-            info!("LetsEncrypt cache directory {}", cache.display());
+            info!(log, "LetsEncrypt cache directory {}", cache.display());
         }
         Arc::new_cyclic(|me| Manager {
             domains,
             settings,
+            log,
             me: me.clone(),
             account: tokio::sync::OnceCell::new(),
             ordering: tokio::sync::Mutex::new(()),
@@ -344,6 +348,7 @@ impl Manager {
         }
         let (me, host) = (self.me.clone(), host.to_string());
         tokio::spawn(renew_loop(
+            self.log.clone(),
             now,
             random_fraction,
             (issued.not_before, issued.not_after),
@@ -458,7 +463,10 @@ impl Manager {
                     None => KeyPair::generate().map_err(|e| e.to_string())?,
                 };
                 if fresh {
-                    info!("Accepting LetsEncrypt TOS and fetching certificate...");
+                    info!(
+                        self.log,
+                        "Accepting LetsEncrypt TOS and fetching certificate..."
+                    );
                     self.write_cache(ACCOUNT_KEY, account_key_to_pem(&key)?.as_bytes())?;
                 }
                 let builder = match &self.settings.directory_ca {
@@ -734,6 +742,7 @@ AwEHoUQDQgAERTKi72IsUeWF7I5uEFq5LxvVQFfo1mr5VxYwnLd5j7ZkKfYfPU3e
         let calls = Arc::new(Mutex::new(Vec::new()));
         let log = calls.clone();
         renew_loop(
+            crate::log::stderr(),
             move || BASE + elapsed(),
             || 0.0,
             (BASE, BASE + 90 * DAY),
@@ -779,7 +788,7 @@ AwEHoUQDQgAERTKi72IsUeWF7I5uEFq5LxvVQFfo1mr5VxYwnLd5j7ZkKfYfPU3e
             cache: Some(dir.clone()),
             ..Settings::from_env(&env(&[]), &|| None)
         };
-        let manager = Manager::new(domains(&["a.example"]), settings);
+        let manager = Manager::new(domains(&["a.example"]), settings, crate::log::stderr());
         manager.config_for("a.example").await.unwrap();
         assert_eq!(
             manager.renewing_hosts(),

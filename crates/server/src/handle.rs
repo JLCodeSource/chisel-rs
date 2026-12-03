@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use chisel_core::keys::HostKey;
 use chisel_core::lifecycle::Lifecycle;
+use chisel_core::log::{LogSink, Logger};
 use tokio::sync::{oneshot, watch};
 
 use crate::log::info;
@@ -38,8 +39,10 @@ pub struct Config {
     pub keepalive: Duration,
     /// TLS termination.
     pub tls: TlsConfig,
-    /// Debug logging. The logger is process-wide, so the last handle started sets it.
+    /// Debug lines, for this server only (Go `s.Debug`).
     pub verbose: bool,
+    /// Where this server's log lines go. `None`: Go's stamped `server: …` lines on stderr.
+    pub log: Option<LogSink>,
 }
 
 impl Default for Config {
@@ -55,6 +58,7 @@ impl Default for Config {
             keepalive: Duration::from_secs(25),
             tls: TlsConfig::default(),
             verbose: false,
+            log: None,
         }
     }
 }
@@ -175,6 +179,7 @@ pub struct Server {
     key: Arc<HostKey>,
     fingerprint: String,
     pub(crate) users: Arc<Users>,
+    log: Logger,
     backend: Option<http::Backend>,
     tls: Option<session::Tls>,
     lifecycle: Lifecycle<String>,
@@ -193,8 +198,10 @@ impl Server {
     /// Load the users, the host key, the backend and the TLS files (Go `NewServer`). Does not
     /// touch the network.
     pub fn new(config: Config) -> Result<Server, Error> {
+        let log = Logger::new("server", config.verbose, config.log.clone());
         let pinned = pinned_users(non_empty(&config.auth)).map_err(Error::Auth)?;
-        let users = Users::load(pinned, non_empty(&config.auth_file)).map_err(Error::AuthFile)?;
+        let users = Users::load(pinned, non_empty(&config.auth_file), log.clone())
+            .map_err(Error::AuthFile)?;
         let users = Arc::new(users);
         let key = chisel_core::keys::server_key(
             non_empty(&config.key_file),
@@ -213,13 +220,14 @@ impl Server {
             non_empty(&config.tls.cert),
         )
         .map_err(Error::Tls)?;
-        let tls = tls_acceptor(&config.tls)
+        let tls = tls_acceptor(&config.tls, &log)
             .map_err(Error::Tls)?
             .map(session::Tls::Static);
         Ok(Server {
             fingerprint: key.fingerprint(),
             key: Arc::new(key),
             users,
+            log,
             backend,
             tls,
             config,
@@ -247,19 +255,18 @@ impl Server {
     }
 
     async fn serve(&self, host: &str, port: &str) -> Result<(), Error> {
-        chisel_core::log::set_verbose(self.config.verbose);
         let watcher = tokio::spawn(self.users.clone().watch());
         if self.config.reverse {
-            info!("Reverse tunnelling enabled");
+            info!(self.log, "Reverse tunnelling enabled");
         }
-        info!("Fingerprint {}", self.fingerprint);
+        info!(self.log, "Fingerprint {}", self.fingerprint);
         if !self.users.is_empty() {
-            info!("User authentication enabled");
+            info!(self.log, "User authentication enabled");
         }
         if self.backend.is_some() {
-            info!("Reverse proxy enabled");
+            info!(self.log, "Reverse proxy enabled");
         }
-        let (tls, extra) = with_acme(&self.config.tls.domains, self.tls.clone(), port);
+        let (tls, extra) = with_acme(&self.config.tls.domains, self.tls.clone(), port, &self.log);
         let listener = match bind(host, port).await {
             Ok(listener) => listener,
             Err(e) => {
@@ -269,7 +276,7 @@ impl Server {
         };
         let addr = listener.local_addr().map_err(Error::Listen)?;
         let proto = if tls.is_some() { "https" } else { "http" };
-        info!("Listening on {proto}://{host}:{port}{extra}");
+        info!(self.log, "Listening on {proto}://{host}:{port}{extra}");
         let options = session::Options {
             keepalive: self.config.keepalive,
             reverse: self.config.reverse,
@@ -277,7 +284,7 @@ impl Server {
             users: self.users.clone(),
             tls,
             backend: self.backend.clone(),
-            request_log: self.config.verbose,
+            log: self.log.clone(),
             ..session::Options::from_env(&|k| std::env::var(k).ok())
         };
         let (stop, stopped) = oneshot::channel();
@@ -407,14 +414,17 @@ async fn bind(host: &str, port: &str) -> std::io::Result<tokio::net::TcpListener
 }
 
 /// TLS is on when both the key and the cert are set (`server/server_listen.go:26`).
-fn tls_acceptor(tls: &TlsConfig) -> Result<Option<tokio_rustls::TlsAcceptor>, String> {
+fn tls_acceptor(
+    tls: &TlsConfig,
+    log: &Logger,
+) -> Result<Option<tokio_rustls::TlsAcceptor>, String> {
     let (Some(key), Some(cert)) = (non_empty(&tls.key), non_empty(&tls.cert)) else {
         return Ok(None);
     };
     let ca = non_empty(&tls.ca);
     let config = chisel_core::tls::server_config(key, cert, ca)?;
     if let Some(ca) = ca {
-        info!("Loaded CA path: {ca}");
+        info!(log, "Loaded CA path: {ca}");
     }
     Ok(Some(tokio_rustls::TlsAcceptor::from(config)))
 }
@@ -426,12 +436,13 @@ fn with_acme(
     domains: &[String],
     tls: Option<session::Tls>,
     port: &str,
+    log: &Logger,
 ) -> (Option<session::Tls>, &'static str) {
     if tls.is_some() || domains.is_empty() {
         return (tls, "");
     }
     let settings = acme::Settings::from_env(&|k| std::env::var(k).ok(), &acme::os_user_home);
-    let manager = acme::Manager::new(domains.to_vec(), settings);
+    let manager = acme::Manager::new(domains.to_vec(), settings, log.clone());
     (Some(session::Tls::Acme(manager)), acme::port_warning(port))
 }
 
