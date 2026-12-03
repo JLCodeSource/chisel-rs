@@ -905,6 +905,68 @@ mod tests {
         (handle, stop)
     }
 
+    /// Serve one session over an in-memory pipe and return a client that has upgraded and
+    /// finished the key exchange, but not authenticated, with the sender that stops the server.
+    /// No sockets: a paused clock then only moves when every task is idle.
+    async fn connect_in_memory(
+        options: Options,
+    ) -> (client::Handle<Client>, tokio::sync::watch::Sender<bool>) {
+        let key = chisel_core::keys::PrivateKey::from_seed(b"in-memory").host_key();
+        let config = Arc::new(ssh_config(&key).unwrap());
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let (stop_tx, stop) = tokio::sync::watch::channel(false);
+        let origin = Origin {
+            id: 1,
+            peer: "in-memory".into(),
+            ip: None,
+            stop,
+        };
+        tokio::spawn(async move {
+            let _ = session(config, server_io, options, origin).await;
+        });
+        let ws = chisel_tunnel::ws_upgrade(client_io, "in-memory", "/", &[], 0)
+            .await
+            .unwrap();
+        let handle = client::connect_stream(Arc::new(client::Config::default()), ws, Client)
+            .await
+            .unwrap();
+        (handle, stop_tx)
+    }
+
+    /// Waits until the server has closed `handle`, failing if it never does.
+    async fn wait_closed(handle: &client::Handle<Client>) {
+        for _ in 0..1000 {
+            if handle.is_closed() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        panic!("server kept a config-less connection open");
+    }
+
+    /// Go starts `CONFIG_TIMEOUT` once `ssh.NewServerConn` returns, that is after the key
+    /// exchange and authentication (`server_handler.go:63-92`). A client slow to authenticate
+    /// (or a loaded machine) must not eat into it.
+    #[tokio::test(start_paused = true)]
+    async fn config_timeout_starts_after_authentication() {
+        let timeout = Duration::from_secs(10);
+        let (mut handle, _stop) = connect_in_memory(Options {
+            config_timeout: timeout,
+            ..Options::default()
+        })
+        .await;
+        tokio::time::sleep(timeout * 2).await;
+        let auth = handle.authenticate_password("", "").await;
+        assert!(
+            matches!(&auth, Ok(reply) if reply.success()),
+            "authentication after a slow handshake: {auth:?}"
+        );
+        tokio::time::sleep(timeout - Duration::from_millis(1)).await;
+        assert!(!handle.is_closed(), "closed before the config timeout");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        wait_closed(&handle).await;
+    }
+
     /// `server_handler.go:86-95`: no first request within `CONFIG_TIMEOUT` closes the connection.
     #[tokio::test]
     async fn connection_without_config_is_closed_after_the_config_timeout() {
