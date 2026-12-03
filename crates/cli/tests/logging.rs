@@ -172,3 +172,46 @@ async fn request_log_lines_reach_the_sink_of_a_verbose_server_only() {
         }
     }
 }
+
+/// Go's reverse proxy logs a failed backend on the standard logger (`http: proxy error: …`,
+/// no `server: ` prefix, with or without `-v`). That line belongs to the handle too: its
+/// sink gets it as an Info record whose line has no prefix.
+#[tokio::test]
+async fn proxy_errors_reach_the_sink_without_a_prefix() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let backend = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let (sink, lines) = capture();
+    let mut config = server::Config::default();
+    config.key_seed = "logging-proxy-error".into();
+    config.backend = backend;
+    config.log = Some(sink);
+    let server = server::Server::new(config).unwrap();
+    server.start("127.0.0.1", "0").await.unwrap();
+    let mut conn = tokio::net::TcpStream::connect(server.local_addr().unwrap())
+        .await
+        .unwrap();
+    conn.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut answer = Vec::new();
+    timeout(Duration::from_secs(10), conn.read_to_end(&mut answer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        answer.starts_with(b"HTTP/1.1 502"),
+        "{}",
+        String::from_utf8_lossy(&answer)
+    );
+    server.shutdown();
+    server.wait().await.unwrap();
+    let lines = lines.lock().unwrap();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("info http: proxy error: ")),
+        "{lines:?}"
+    );
+}
