@@ -114,7 +114,7 @@ func LockFixedPort(t testing.TB, port int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+	if err := lockExclusive(f); err != nil {
 		f.Close()
 		t.Fatal(err)
 	}
