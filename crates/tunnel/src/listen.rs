@@ -11,6 +11,7 @@
 use std::io;
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6, ToSocketAddrs};
 
+use chisel_core::remote::Remote;
 use socket2::{Domain, Protocol, Socket, Type};
 
 /// A TCP listener on `addr` (`host:port`), dual-stack for a wildcard IPv4 host.
@@ -20,9 +21,16 @@ pub async fn tcp(addr: &str) -> io::Result<tokio::net::TcpListener> {
     tokio::net::TcpListener::from_std(listener)
 }
 
-/// Whether a TCP listener could be opened on `addr` right now (Go's listen-then-close probe).
-pub fn can_listen_tcp(addr: &str) -> bool {
-    tcp_std(addr).is_ok()
+/// Go's `Remote.CanListen` (`share/settings/remote.go:254-277`): can `remote`'s local
+/// address be listened on right now, for its protocol? The client probes its forward
+/// remotes with it, the server a client's reverse ones.
+pub fn can_listen(remote: &Remote) -> bool {
+    let addr = remote.local();
+    match remote.local_proto.as_str() {
+        "tcp" => tcp_std(&addr).is_ok(),
+        "udp" => udp_std(&addr).is_ok(),
+        _ => false,
+    }
 }
 
 /// [`tcp`] as a blocking std listener.
@@ -44,11 +52,6 @@ pub async fn udp(addr: &str) -> io::Result<tokio::net::UdpSocket> {
     // As every UDP socket chisel binds (Go's too): no WSAECONNRESET on Windows (crs-k84).
     crate::udp::quiet_icmp_errors(&socket)?;
     Ok(socket)
-}
-
-/// Whether a UDP socket could be bound on `addr` right now.
-pub fn can_listen_udp(addr: &str) -> bool {
-    udp_std(addr).is_ok()
 }
 
 /// [`udp`] as a blocking std socket.
@@ -162,9 +165,9 @@ mod tests {
     fn taken_port_cannot_be_listened_on() {
         let held = tcp_std("0.0.0.0:0").unwrap();
         let port = held.local_addr().unwrap().port();
-        assert!(!can_listen_tcp(&format!("0.0.0.0:{port}")));
+        assert!(tcp_std(&format!("0.0.0.0:{port}")).is_err());
         let v4 = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
         let port = v4.local_addr().unwrap().port();
-        assert!(!can_listen_tcp(&format!("0.0.0.0:{port}")));
+        assert!(tcp_std(&format!("0.0.0.0:{port}")).is_err());
     }
 }

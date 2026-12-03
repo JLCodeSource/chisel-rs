@@ -12,20 +12,6 @@ use chisel_tunnel::stats::{Unopened, pipe_remote};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
-/// Go's `Remote.CanListen` for TCP: can the local address be bound right now?
-pub fn can_listen(remote: &Remote) -> bool {
-    match remote.local_proto.as_str() {
-        "tcp" => chisel_tunnel::listen::can_listen_tcp(&remote.local()),
-        "udp" => chisel_tunnel::listen::can_listen_udp(&remote.local()),
-        _ => false,
-    }
-}
-
-/// Bind the local side of a reverse remote.
-pub async fn listen(remote: &Remote) -> std::io::Result<TcpListener> {
-    chisel_tunnel::listen::tcp(&remote.local()).await
-}
-
 /// Listen for a reverse remote and tunnel each connection to the client over a
 /// server-opened `chisel` channel whose extra data is the destination
 /// (`tunnel_in_proxy.go:174`). Runs until the task is aborted; a bind failure
@@ -36,7 +22,7 @@ pub async fn bind_reverse(log: Logger, handle: server::Handle, remote: Remote, p
         bind_reverse_udp(log, handle, remote).await;
         return;
     }
-    let listener = match listen(&remote).await {
+    let listener = match chisel_tunnel::listen::tcp(&remote.local()).await {
         Ok(listener) => listener,
         Err(e) => {
             info!(
@@ -141,7 +127,6 @@ async fn bind_reverse_udp(log: Logger, handle: server::Handle, remote: Remote) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use chisel_core::remote::decode_remote;
 
     #[tokio::test]
@@ -149,6 +134,6 @@ mod tests {
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = taken.local_addr().unwrap().port();
         let remote = decode_remote(&format!("R:127.0.0.1:{port}:127.0.0.1:1")).unwrap();
-        assert!(listen(&remote).await.is_err());
+        assert!(chisel_tunnel::listen::tcp(&remote.local()).await.is_err());
     }
 }

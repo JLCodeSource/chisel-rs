@@ -24,8 +24,9 @@ use crate::env;
 use crate::handshake::{channel_allowed, check_config, version_mismatch};
 use crate::http::{Backend, Head, Prefixed, RequestLog, Route, reject, serve_plain};
 use crate::log::{debug, info};
-use crate::reverse::{bind_reverse, can_listen};
+use crate::reverse::bind_reverse;
 use crate::users::Users;
+use chisel_tunnel::listen::can_listen;
 use chisel_tunnel::stats::{ConnCount, counted_pipe};
 use chisel_tunnel::udp::Limits;
 
