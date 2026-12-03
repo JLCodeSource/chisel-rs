@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Keep every recorded Bench run, and show the trend across them (bead pf-rbf).
+
+usage: bench-history append --history FILE --bench bench.json --id RUN_ID --sha SHA
+                            --event EVENT --branch BRANCH --date YYYY-MM-DD
+       bench-history trend --history FILE|- [--last N] [--threshold F]
+
+The history is `history.jsonl` on the `bench-results` branch: one line per Bench run, each the
+run's bench.json plus a `run` object (id, sha, event, branch, date), the shape of
+docs/bench/latest.json. The Bench workflow's `record` job appends to it on main and v* tags.
+
+  append  add one run; a run already in the history is left alone (a rerun of the job).
+  trend   print markdown: per metric, each run's median ratio over go-go for rust-rust and
+          go-rust, oldest run first. A ratio that moved the wrong way by more than THRESHOLD
+          (a fraction, default 0.25; 0 = off) against the previous run is marked ⚠.
+
+To see the trend locally:
+  git fetch origin bench-results
+  git show origin/bench-results:history.jsonl | scripts/bench-history trend --history -
+"""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+REPO = "JLCodeSource/chisel-rs"
+BASELINE = "go-go"
+RATIOS = ("rust-rust", "go-rust")
+
+
+def ratio(metric, combo):
+    base = metric["combos"].get(BASELINE, {}).get("median")
+    value = metric["combos"].get(combo, {}).get("median")
+    if not base or value is None:
+        return None
+    return value / base
+
+
+def better(metric):
+    return "↑ higher" if metric.get("higher_better") else "↓ lower"
+
+
+def read_history(path):
+    text = sys.stdin.read() if str(path) == "-" else Path(path).read_text()
+    return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+def append(args):
+    history = Path(args.history)
+    runs = read_history(history) if history.exists() else []
+    if any(r["run"]["id"] == args.id for r in runs):
+        print(f"run {args.id} already recorded in {history}")
+        return 0
+    data = json.loads(Path(args.bench).read_text())
+    data["run"] = {"id": args.id, "sha": args.sha, "event": args.event,
+                   "branch": args.branch, "date": args.date}
+    history.parent.mkdir(parents=True, exist_ok=True)
+    with history.open("a") as f:
+        f.write(json.dumps(data, separators=(",", ":")) + "\n")
+    print(f"recorded run {args.id} in {history} ({len(runs) + 1} runs)")
+    return 0
+
+
+def worse(metric, previous, current, threshold):
+    """Whether `current` moved the wrong way from `previous` by more than `threshold`."""
+    if not threshold or previous is None or current is None:
+        return False
+    if metric.get("higher_better"):
+        return current < previous * (1 - threshold)
+    return current > previous * (1 + threshold)
+
+
+def trend(args):
+    runs = read_history(args.history)
+    if not runs:
+        print("No Bench runs recorded yet.")
+        return 0
+    shown = runs[-args.last:] if args.last else runs
+    first = len(runs) - len(shown)
+    # Metrics in order of first appearance; the newest definition wins (unit, direction).
+    metrics = {}
+    for r in runs:
+        for m in r["metrics"]:
+            metrics[m["name"]] = m
+    by_run = [{m["name"]: m for m in r["metrics"]} for r in runs]
+
+    out = [
+        "## Bench trend",
+        "",
+        f"Each metric's median ratio over {BASELINE}, one column per recorded Bench run, oldest "
+        "first. **Better** says which way is better: ↑ higher for throughput, ↓ lower for "
+        "everything else."
+        + (f" ⚠ marks a ratio that moved the wrong way by more than {args.threshold * 100:g}% "
+           "against the previous run." if args.threshold else ""),
+    ]
+    flagged = 0
+    for combo in RATIOS:
+        out += ["", f"### {combo} / {BASELINE}", ""]
+        labels = [f"{r['run']['date']} {r['run']['branch']}" for r in shown]
+        out.append(f"| Metric | Better | {' | '.join(labels)} |")
+        out.append("|---|---|" + "---:|" * len(shown))
+        for name, metric in metrics.items():
+            cells = []
+            for i in range(first, len(runs)):
+                m = by_run[i].get(name)
+                q = ratio(m, combo) if m else None
+                p = by_run[i - 1].get(name) if i else None
+                prev = ratio(p, combo) if p else None
+                if q is None:
+                    cells.append("-")
+                elif worse(metric, prev, q, args.threshold):
+                    flagged += 1
+                    cells.append(f"**{q:.2f}x** ⚠")
+                else:
+                    cells.append(f"{q:.2f}x")
+            out.append(f"| {name} | {better(metric)} | {' | '.join(cells)} |")
+    links = ", ".join(
+        f"[{r['run']['id']}](https://github.com/{REPO}/actions/runs/{r['run']['id']}) "
+        f"(`{r['run']['sha'][:7]}`, {r['run']['event']})" for r in shown)
+    out += ["", f"Runs, oldest first: {links}."]
+    if args.threshold:
+        out += ["", f"{flagged} regression(s) beyond {args.threshold * 100:g}% against the previous run."
+                if flagged else f"No regressions beyond {args.threshold * 100:g}% against the previous run."]
+    print("\n".join(out))
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="command", required=True)
+    a = sub.add_parser("append", help="record one Bench run")
+    a.add_argument("--history", required=True)
+    a.add_argument("--bench", required=True)
+    for name in ("id", "sha", "event", "branch", "date"):
+        a.add_argument(f"--{name}", required=True)
+    t = sub.add_parser("trend", help="print the median-ratio trend")
+    t.add_argument("--history", required=True)
+    t.add_argument("--last", type=int, default=0, help="only the newest N runs (0 = all)")
+    t.add_argument("--threshold", type=float, default=0.25)
+    args = ap.parse_args()
+    return append(args) if args.command == "append" else trend(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
