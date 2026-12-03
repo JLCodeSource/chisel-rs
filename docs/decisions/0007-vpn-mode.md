@@ -1,0 +1,332 @@
+# 0007: VPN mode over the SSH session (option A)
+
+Status: proposed (bead crs-10g.2.1, parent crs-10g.2, epic crs-10g). Design only; the
+orchestrator reviews it before any implementation. Numbered 0007: 0006 is reserved for the client
+identity design (crs-10g.6.1).
+
+Builds on [0004](0004-embedding-api.md) (embedding API) and [0005](0005-extension-mode.md)
+(`--extended`, the capability offer in `config`, `name@domain` wire names, extensions only add).
+Go source references are relative to `upstream/chisel/`; protocol sections (§) refer to
+[protocol.md](../protocol.md).
+
+## Context
+
+The maintainer wants "connect to a chisel server and get a VPN", with these decisions already made
+(crs-10g.2 notes):
+
+- **No WireGuard.** VPN traffic rides the existing chisel SSH session (option A): its key exchange
+  and ciphers, and the client's ed25519 identity (crs-10g.6).
+- **No TCP-over-TCP.** The carrier is TCP (WebSocket over TCP), so an inner TCP connection must not
+  be tunnelled as IP packets: two congestion-control loops and two retransmission timers stacked
+  on each other collapse throughput under loss ("TCP meltdown"). Start with **userspace
+  networking** (crs-10g.3), which terminates TCP locally.
+- **No privileges where avoidable**, on either side. The server egresses through a userspace
+  forwarder: ordinary sockets, like today's `chisel` channels.
+- **The same approach on every device:** one Rust engine with one packet interface ("give me a TUN
+  file descriptor or a packet stream") and thin per-platform adapters that only obtain that fd and
+  set routes. Userspace mode is the universal fallback and needs no adapter.
+
+## Decision
+
+### 1. Architecture: flows, not packets
+
+```text
+ apps ──► [TUN fd | packet stream | local SOCKS5/HTTP]          client
+              │
+        userspace TCP/IP stack (smoltcp) ── terminates every TCP and UDP flow
+              │ one SSH channel per flow                 one packet channel (ICMP)
+  ════════════╪══════════ chisel SSH session over WebSocket ═══╪════════════
+              ▼                                                 ▼         server
+        egress forwarder: connect()/UDP sockets      unprivileged ICMP sockets
+              │                                                 │
+            destination                                     destination
+```
+
+The client engine owns a userspace TCP/IP stack (smoltcp, 0BSD) fed by a **packet device**: a TUN
+file descriptor, a platform packet stream, or nothing at all in pure userspace mode (§8). The
+stack accepts each new TCP connection and UDP flow addressed to a VPN route, and the engine carries
+it to the server as an ordinary **flow**:
+
+- **TCP:** the client stack completes the handshake locally only once the server has connected to
+  the destination (§5), then pipes bytes both ways over one SSH channel. The server opens a plain
+  TCP socket. Only bytes cross the tunnel; each side runs its own TCP, so there is no TCP-in-TCP.
+- **UDP:** one SSH channel per (source, destination) flow, datagrams length-framed. The server uses
+  a plain UDP socket. Idle flows close after `CHISEL_UDP_DEADLINE`, as chisel's UDP forwarding does.
+- **Everything else** (ICMP echo for `ping`; later possibly other protocols) goes as IP packets on
+  a single **packet channel** (§2.2), and the server answers from an unprivileged ICMP socket (§4).
+
+So the server never sees the client's virtual IP packets for TCP or UDP. It sees "connect to
+10.0.0.5:443 for this identity", which is what chisel already does, with the same unprivileged
+code. This is the same split as Tailscale's userspace networking and tun2socks, with chisel's SSH
+session as the transport.
+
+A full layer-3 mode (raw IP packets in both directions, server-side TUN, NAT) is explicitly **out
+of scope**: it is TCP-in-TCP, and it needs privileges on the server. If it is ever wanted it is a
+separate extension (`vpn-l3`) with its own design.
+
+### 2. Wire: channel types and framing
+
+All names follow 0005 §4: `<name>@<domain>`, where `<domain>` is the project domain still open in
+0005 (written `@D` below). The extension's capability name is `vpn`, version 1. Every channel and
+request below is refused (channel open failure, request failure) unless `vpn` was agreed for the
+session (0005 §4).
+
+**Why not `tun@openssh.com`.** OpenSSH's `tun@openssh.com` (PROTOCOL §2.3) opens *a numbered TUN
+device on the peer*: tunnel mode 1 (layer 3) or 2 (Ethernet), and a remote unit number, with
+layer-3 data framed as `uint32 length, uint32 address family (2 or 24), packet`. Its meaning is
+"the server creates or opens a TUN interface", which is privileged and is the model this design
+rejects. Reusing the name would promise those semantics to anything that recognises it, and buys
+no interoperability: chisel's SSH runs inside chisel's WebSocket, so no OpenSSH peer ever speaks
+to it. We take the framing idea and use our own names.
+
+#### 2.1 Setup: the `vpn-setup@D` global request
+
+Sent by the client once after `config` succeeds and `vpn` was agreed, with `want_reply`.
+
+- Request payload (JSON, so fields can be added in v1): `{"Routes":["10.0.0.0/8"],"Mtu":1500}`,
+  the prefixes the client would like to reach, and its packet-device MTU.
+- Success reply: `{"Address4":"100.64.3.7/32","Address6":"fd7a:...:7/128","Routes":[...],
+  "Mtu":1400,"Dns":["10.0.0.53"]}`, which is what the server grants (§3): the client's virtual
+  addresses, the routes it may use (the requested ones intersected with policy, or the policy's
+  routes if none were requested), the packet-channel MTU, and optional resolvers.
+- Failure reply: a reason string (`vpn not allowed for this user`), which the client logs and turns
+  into a VPN error. Plain remotes in the same session keep working (0005 §3).
+
+#### 2.2 Packet channel: `vpn-packets@D`
+
+One per session, opened by the client after setup. No extra data. Channel data is a stream of
+frames, in both directions:
+
+```text
+uint32  length N (big-endian, 20 <= N <= MTU)
+byte[N] one IPv4 or IPv6 packet (the version nibble says which; no AF field, no link header)
+```
+
+A frame may span SSH data messages, and one message may carry several frames: SSH channel data is a
+byte stream to the application. A length outside the range closes the channel (a framing error is
+a bug, not loss). It carries ICMP/ICMPv6 only in v1. Anything else that arrives is dropped and
+counted.
+
+#### 2.3 Flow channels: `vpn-tcp@D` and `vpn-udp@D`
+
+Opened by the client per flow. Extra data (JSON): `{"Dst":"10.0.0.5:443","Src":"100.64.3.7:51123"}`.
+`Src` is informational (logs and stats); the server never uses it to route.
+
+- `vpn-tcp@D`: after the open succeeds, the channel is the TCP byte stream, exactly like a `chisel`
+  channel (protocol.md §5.4). EOF is half-close; a channel close is a reset. An open failure carries the dial
+  error, so the client stack can answer the original SYN with a RST, or with ICMP unreachable for
+  "no route".
+- `vpn-udp@D`: datagrams framed as `uint16 length` (big-endian), then the payload, in both
+  directions, up to `CHISEL_UDP_MAX_SIZE`. This is not chisel's gob framing (protocol.md §6): that exists for
+  Go compatibility, and this channel never meets a Go peer.
+
+Why not reuse the `chisel` channel and its `host:port` / `host:port/udp` destinations? It would
+work on the wire, but 0005 forbids changing the meaning of an existing message, and the meaning
+differs in two ways. VPN flows are authorised by the VPN policy (CIDR prefixes, §7), not by the
+authfile's address regexes. And they belong to the VPN in stats and logs. Separate types keep the
+plain path, and its parity tests, untouched.
+
+#### 2.4 Session wiring
+
+- `vpn` is offered as `{"vpn":[1]}` in `ChiselRsExtensions.Offer`, and accepted by an `--extended`
+  server only when started with `--vpn` (§3) (0005 §2, §4).
+- The client opens nothing VPN-related unless `vpn` was agreed **and** `vpn-setup@D` succeeded.
+  Against a Go server, or a chisel-rs server without `--extended --vpn`, the VPN fails with
+  "server did not negotiate the vpn extension (Go chisel, or chisel-rs without --extended --vpn)",
+  and plain remotes still run (0005 §3).
+
+### 3. Addressing and routing
+
+Because the server egresses with its own sockets, the client's virtual address is not visible
+beyond the server: it is the source address apps on the client see, and the key in server logs and
+stats. Nothing on the wire depends on it. So:
+
+- **Addresses are assigned by the server, per identity.** `--vpn` on the server enables the pool,
+  by default `100.64.0.0/10` (shared address space, as Tailscale uses) and an IPv6 ULA `/48` drawn
+  at random once and kept in the server's state file. A key identity (crs-10g.6) gets the same
+  address on every connection: it is derived from the key fingerprint, with collisions resolved by
+  probing. A password user gets one per session. crs-10g.2.4 implements this, and may add static
+  addresses in the authfile.
+- **Routes are the intersection of what the client asks for and what policy allows** (§7). The
+  client installs only granted routes (TUN adapters) or accepts only flows to them (userspace mode).
+  The server enforces policy on every flow open anyway, so a client that lies about its routes gains
+  nothing.
+- **Full tunnel** (`0.0.0.0/0`, `::/0`) is allowed when policy allows it. The adapter must exclude
+  the chisel server's own address (and the proxy's, when there is one) from the VPN route, or
+  traffic loops. That is part of every adapter's contract (§8).
+- **DNS**: if the server grants resolvers, the client engine answers queries sent to the virtual
+  resolver address by forwarding them as `vpn-udp@D` flows. TUN adapters point the OS resolver
+  there (split DNS where the platform supports it).
+
+### 4. The server's egress forwarder
+
+Everything the server does for a VPN flow is what an unprivileged process can do:
+
+- `vpn-tcp@D`: `connect()` with `CHISEL_DIAL_TIMEOUT`, then pipe. This reuses the existing dial
+  and pipe code, so behaviour such as the dial-failure texts matches the `chisel` channel.
+- `vpn-udp@D`: a connected UDP socket per flow, with chisel's UDP limits
+  (`CHISEL_UDP_MAX_CONNS`, `_MAX_SIZE`, `_DEADLINE`, B-163).
+- `vpn-packets@D`: ICMP echo through **unprivileged ICMP datagram sockets** (Linux `SOCK_DGRAM`
+  ICMP, allowed by `net.ipv4.ping_group_range`; macOS allows them by default). The server rewrites
+  the identifier and relays the reply back with the client's virtual addresses restored. If the
+  platform refuses (ping sockets disabled, Windows), ICMP echo is unsupported: the forwarder logs
+  it once per session and the client stack answers pings with ICMP "administratively prohibited".
+  Other ICMP types and protocols are dropped and counted.
+
+No TUN, no raw sockets, no NAT tables, no `CAP_NET_ADMIN` on the server.
+
+### 5. TCP and UDP handling, and flow control
+
+- **TCP connect semantics.** The client stack holds the incoming SYN, opens `vpn-tcp@D`, and
+  completes the local handshake only on open success. On failure it answers RST (refused or timed
+  out) or ICMP unreachable (policy). So an app sees "connection refused" for a closed port behind
+  the VPN, as it would on a real network, instead of an accepted connection that drops at once.
+- **Flow control is per flow.** Each TCP flow is its own SSH channel with its own SSH window, so a
+  slow receiver backs up only its own flow. The client stack advertises a TCP window that reflects
+  the channel's free space, and the server stops reading its socket when the channel's window is
+  exhausted. A bulk transfer cannot starve an interactive session the way one shared packet queue
+  would.
+- **UDP and the packet channel never block.** Each has a bounded queue. When the SSH window or the
+  queue is full, new datagrams or packets are **dropped** (tail drop, counted, debug-logged), as a
+  router would. Waiting would hand the outer TCP's stalls to every flow.
+- **Head-of-line blocking** remains: every flow shares one TCP connection to the server, so a lost
+  outer segment delays all flows briefly. That is inherent in option A over WebSocket and accepted.
+  The QUIC data path (crs-10g.10) is where that would be addressed.
+
+### 6. MTU
+
+- **TCP and UDP flows are unaffected by the tunnel's packet size.** TCP terminates in the client
+  stack, so the TUN MTU only bounds local segments, and the byte stream is re-segmented into SSH
+  packets (russh's maximum packet size) and WebSocket messages under `CHISEL_WS_READ_LIMIT`
+  (512 KiB, B-167). UDP datagrams travel whole on their channel, up to `CHISEL_UDP_MAX_SIZE`.
+- **The device MTU** (TUN adapters) defaults to 1500, so local apps and path-MTU discovery behave
+  normally. Userspace mode has no device MTU.
+- **The packet channel MTU** is granted in setup, default 1400, minimum 1280 (IPv6's minimum).
+  ICMP payloads larger than it are answered by the client stack with ICMP "fragmentation needed" or
+  "packet too big". The server never fragments.
+
+### 7. Per-identity ACLs (with crs-10g.6)
+
+VPN access is opt-in **per identity**, in the authfile. The schema itself belongs to the identity
+design (0006, crs-10g.6.1); what VPN needs from it:
+
+- a `vpn` entry per user or key, absent meaning "no VPN for this identity", which is a setup failure;
+- `allow`: CIDR prefixes (and optionally ports and protocols, `10.0.0.0/8`, `10.1.2.3/32:443/tcp`)
+  that this identity may reach, and that bound the routes it is granted;
+- optionally a static address, and resolvers.
+
+The server checks every flow open and every packet against the session's identity's `allow`
+list, and refuses with `prohibited` otherwise. The authfile's existing address regexes keep
+governing plain `chisel` channels only. CIDRs, not regexes, because the destination is an IP and
+port: prefix matching is exact, whereas unanchored regexes over addresses are the trap documented
+in Go's `--authfile` help. Reloading the authfile applies to new flows, and does not interrupt
+established ones, like Go's remotes.
+
+### 8. The platform adapter interface
+
+The engine is one Rust crate, `chisel-rs-vpn` (internal), behind a `vpn` feature of `chisel-rs`
+(off by default, so plain embedders do not build smoltcp). Its single seam to the platform:
+
+```rust
+/// A source and sink of IP packets: a TUN fd, a platform packet stream, or a test double.
+pub trait PacketDevice: Send + 'static {
+    /// One whole IPv4/IPv6 packet into `buf`, or an error when the device is gone.
+    fn recv(&mut self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
+    /// One whole IPv4/IPv6 packet out.
+    fn send(&mut self, packet: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
+    /// The device MTU.
+    fn mtu(&self) -> usize;
+}
+```
+
+Provided implementations:
+
+| Device | Where | Who obtains it, who sets routes |
+|---|---|---|
+| `TunFd::from_raw_fd(fd)` | Linux (a user-owned TUN, crs-10g.4), Android `VpnService`, iOS/macOS Network Extension packet tunnel (via `packetFlow` bridged to an fd or callbacks) | the platform adapter, from `VpnSetup` (below) |
+| `Wintun` | Windows, through a privileged helper or service (crs-10g.5, crs-10g.14) | the helper |
+| none: `Userspace { socks5, http }` | everywhere, unprivileged (crs-10g.3) | nobody: apps use the local SOCKS5/HTTP proxy, which feeds the stack directly |
+
+The adapter's whole job is to obtain the device and apply `VpnSetup`: addresses, routes (minus the
+server's own address), DNS and MTU. Everything else (stack, flows, policy errors, stats,
+reconnects) is the engine's, identical on every platform. On a reconnect the engine keeps the
+device and re-runs setup. If the granted addresses or routes change, it reports a new `VpnSetup`
+for the adapter to re-apply.
+
+### 9. Embedding API (0004)
+
+Additive, extension-gated (0005 §7):
+
+```rust
+// chisel_rs::vpn (feature "vpn")
+pub struct VpnConfig { pub routes: Vec<IpNet>, pub device: Device, /* non_exhaustive */ }
+pub enum Device { Packets(Box<dyn DynPacketDevice>), Userspace { socks5: Option<SocketAddr>, http: Option<SocketAddr> } }
+pub struct VpnSetup { pub address4: Option<IpNet>, pub address6: Option<IpNet>, pub routes: Vec<IpNet>, pub mtu: usize, pub dns: Vec<IpAddr> }
+
+client::Config.vpn: Option<VpnConfig>        // requires extended = true, else Client::new fails
+client::Client::vpn_setup(&self) -> impl Stream<Item = VpnSetup>   // what to apply, on each (re)connect
+server::Config.vpn: Option<ServerVpnConfig>  // pool prefixes; requires extended = true
+```
+
+Errors gain variants (`Error::Vpn(...)`), additive under `#[non_exhaustive]`. The CLI maps flags
+onto this: `chisel client --extended --vpn-route 10.0.0.0/8 --vpn-socks 127.0.0.1:1080 …` for
+userspace mode, `--vpn-tun-fd N` for an fd handed over by a launcher, and `chisel server --extended
+--vpn`. Flag details are crs-10g.2.4's.
+
+### 10. Test plan
+
+None of this touches the parity suite: no `expectations/<combo>.txt` line changes, and the
+extended-but-alone lane (0005 §5) must stay green with `vpn` compiled in.
+
+- **Unit (Rust):** frame codecs (packet, UDP), setup JSON, route intersection, address derivation
+  and collision probing, CIDR policy matching, ICMP identifier rewriting.
+- **Engine, in process (no privileges):** a test `PacketDevice` that injects hand-built IPv4 and
+  IPv6 packets, against an embedded server.
+  - a SYN to a listening test socket completes and echoes bytes;
+  - a SYN to a closed port gets RST;
+  - a SYN to a disallowed prefix gets ICMP unreachable;
+  - UDP round trips, and idle flows expire;
+  - an oversized ICMP gets "too big";
+  - backpressure: a slow reader does not delay another flow;
+  - reconnect re-runs setup and keeps the device.
+- **Extension suite (`conformance/ext/`, 0005 §6):**
+  - rust-rust `TestExtVpn…` in userspace mode: `curl` through the VPN's SOCKS5 port to a test
+    server behind the chisel server, UDP via a DNS-style echo, policy refusal, address stability
+    per key, and a reload changing policy for new flows only;
+  - go-rust / rust-go `TestExtVpnFallback…`: the VPN fails with the named error, and plain remotes
+    in the same session work.
+- **Linux TUN lane (CI, GitHub-hosted, `sudo` only to create a user-owned TUN once):** the same
+  `curl` and `ping` through a real TUN device opened unprivileged by the client.
+- **Benchmarks:** crs-10g.2.6 and crs-10g.11, GitHub-hosted runners only, as for all benchmarks.
+
+## Consequences
+
+- One engine and one wire protocol on every platform. The platform code is device and route
+  plumbing only.
+- No TCP-in-TCP, no privileges on the server, and none on the client in userspace mode.
+- The VPN is NAT-like: clients reach destinations through the server, and destinations cannot
+  reach clients (use `R:` remotes for that). Peer-to-peer between clients is not a goal of v1.
+- Each flow costs an SSH channel open (one round trip to the server) before the client's TCP
+  handshake completes. A connection's first byte therefore takes one extra RTT, like any proxy.
+- New dependency: smoltcp, behind the off-by-default `vpn` feature.
+
+## Open questions for review
+
+1. The `@D` domain (inherited from 0005).
+2. Default pool `100.64.0.0/10`: it collides with Tailscale's (and with CGNAT) on machines that
+   run both. Should the default instead be drawn from a random `/16` of `100.64.0.0/10` per server?
+3. ICMP on Windows servers has no unprivileged route. Is "unsupported" acceptable there for v1?
+4. Should a client whose VPN cannot be set up exit (VPN as the reason for running), or keep running
+   with plain remotes only? This design picks "keep running, log an error" for embedders, and makes
+   the CLI exit when `--vpn-*` was the only thing asked for.
+
+## Implementation order (after acceptance, against the existing child beads)
+
+1. crs-10g.2.2: the `vpn` capability, `vpn-setup@D`, the three channel types and their framing,
+   behind `--extended --vpn`, exercised with a test `PacketDevice` and stub egress.
+2. crs-10g.2.3: the server's egress forwarder: TCP dial and UDP sockets through the existing code,
+   the per-flow policy check, and unprivileged ICMP sockets.
+3. crs-10g.3: the client engine (smoltcp) and userspace mode (SOCKS5/HTTP front).
+4. crs-10g.2.4: addresses, routes, DNS, and the flags.
+5. crs-10g.2.5: UDP, ICMP and MTU end to end; then the platform adapters (crs-10g.4, .5, .14-.16)
+   and crs-10g.2.6 (benchmarks, docs).
