@@ -22,6 +22,20 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "crates.yml"
+# The only events that may publish. Anything else (a push, a pull request) only dry-runs.
+PUBLISH_EVENTS = "github.event_name == 'release' || github.event_name == 'workflow_dispatch'"
+# Pull requests touching these get the packaging dry run (crs-rji). Globs, so a new crate's
+# manifest, build script, readme or licence is covered without editing the workflow.
+PACKAGING_PATHS = [
+    "**/Cargo.toml",
+    "Cargo.lock",
+    "**/build.rs",
+    "**/README.md",
+    "**/LICENSE",
+    "vendor/russh/**",
+    ".github/workflows/crates.yml",
+    "scripts/publish-crates",
+]
 SCRIPT = ROOT / "scripts" / "publish-crates"
 
 ORDER = [
@@ -68,24 +82,47 @@ def workspace_version():
         return tomllib.load(f)["workspace"]["package"]["version"]
 
 
+def split_jobs(text):
+    """{job id: its text, from the newline before its key to the next job's}, by key rather
+    than by position, so adding or reordering jobs cannot hand a test the wrong job."""
+    body = text[text.index("\njobs:\n") + len("\njobs:"):]
+    keys = list(re.finditer(r"(?m)^  ([\w-]+):\n", body))
+    ends = [k.start() - 1 for k in keys[1:]] + [len(body)]
+    return {k.group(1): body[k.start() - 1:end] for k, end in zip(keys, ends)}
+
+
 class Workflow(unittest.TestCase):
     def setUp(self):
         self.text = WORKFLOW.read_text()
-        # The publish job: from its key to the end of the file.
-        start = self.text.index("\n  publish:\n")
-        self.publish = self.text[start:]
-        self.dry_run = self.text[self.text.index("\n  dry-run:\n"):start]
+        jobs = split_jobs(self.text)
+        self.publish = jobs["publish"]
+        self.dry_run = jobs["dry-run"]
         self.top = self.text[: self.text.index("\njobs:\n")]
 
     def test_triggers_on_a_published_release_and_by_hand_with_a_tag(self):
         self.assertRegex(self.text, r"release:\n\s+types: \[published\]")
         self.assertRegex(self.text, r"workflow_dispatch:\n\s+inputs:\n\s+tag:")
 
-    def test_pull_requests_touching_it_get_a_dry_run(self):
-        self.assertRegex(self.text, r"pull_request:\n\s+paths:")
-        self.assertIn(".github/workflows/crates.yml", self.text)
-        self.assertIn("scripts/publish-crates", self.text)
+    def test_pull_requests_touching_packaging_get_a_dry_run(self):
+        m = re.search(r"\n  pull_request:\n    paths:\n((?:      - .*\n)+)", self.top)
+        self.assertIsNotNone(m, "pull_request needs a paths filter")
+        paths = re.findall(r'- "(.*)"', m.group(1))
+        self.assertEqual(sorted(paths), sorted(PACKAGING_PATHS))
         self.assertIn('publish-crates" --dry-run --root .', self.dry_run)
+
+    def test_every_push_to_main_gets_a_dry_run(self):
+        self.assertRegex(self.top, r"\n  push:\n    branches: \[main\]\n")
+        guard = self.guard(self.dry_run)
+        self.assertEqual(guard, "github.event_name == 'pull_request' || "
+                                "github.event_name == 'push'")
+        self.assertIn("REF: ${{ github.event.pull_request.head.sha || github.sha }}",
+                      self.dry_run)
+
+    def test_dry_runs_never_queue_behind_a_publish(self):
+        # A publish may wait for approval in the crates-io environment; dry runs on a
+        # branch or PR get their own concurrency group.
+        group = re.search(r"\n  group: (.+)\n", self.top).group(1)
+        self.assertIn(f"({PUBLISH_EVENTS}) && 'publish' || github.ref", group)
 
     def test_workflow_default_permissions_are_read_only(self):
         self.assertRegex(self.top, r"(?m)^permissions:\n  contents: read\n")
@@ -96,13 +133,19 @@ class Workflow(unittest.TestCase):
         self.assertIn("id-token: write", self.publish)
         self.assertNotIn("contents: write", self.text)
 
-    def test_publish_job_only_runs_in_this_repository_and_never_on_pull_requests(self):
-        guard = re.search(r"\n    if: (.+)\n", self.publish).group(1)
-        self.assertIn("github.repository == 'JLCodeSource/chisel-rs'", guard)
-        self.assertIn("github.event_name != 'pull_request'", guard)
+    def test_publish_job_only_runs_in_this_repository_for_a_release_or_by_hand(self):
+        # An allow-list: a push or a pull request must never reach the publish job.
+        guard = self.guard(self.publish)
+        self.assertEqual(guard, f"github.repository == 'JLCodeSource/chisel-rs' && "
+                                f"({PUBLISH_EVENTS})")
 
     def test_publish_job_runs_in_the_crates_io_environment(self):
         self.assertRegex(self.publish, r"\n    environment: crates-io\n")
+
+    @staticmethod
+    def guard(job):
+        """A job's `if:` condition."""
+        return re.search(r"\n    if: (.+)\n", job).group(1)
 
     @staticmethod
     def layout(job):
@@ -132,7 +175,6 @@ class Workflow(unittest.TestCase):
     def test_dry_run_uses_the_publish_jobs_layout(self):
         # So a layout bug fails on the pull request, not in a real run.
         self.assertEqual(self.layout(self.dry_run), self.layout(self.publish))
-        self.assertIn("REF: ${{ github.event.pull_request.head.sha }}", self.dry_run)
 
     def test_the_tag_is_checked_before_any_checkout(self):
         self.assertLess(self.publish.index("Check the tag"),

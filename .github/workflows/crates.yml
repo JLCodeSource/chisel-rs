@@ -5,9 +5,11 @@ name: Publish crates
 #    publish the crates for its tag.
 #  * Manual run (workflow_dispatch) with a tag: the same, for an existing release tag, e.g.
 #    to publish v0.1.0 or to resume after a failure. Crates already on crates.io are skipped.
-#  * A pull request that changes this file or the script: a dry run that packages and
-#    verifies every crate and uploads nothing. It checks out exactly as the publish job does
-#    (with the PR head as the release tree), so a layout bug fails here, not in a real run.
+#  * Every push to main, and a pull request that touches packaging (any Cargo.toml,
+#    Cargo.lock, build.rs, README.md or LICENSE, vendor/russh, this file or the script): a
+#    dry run that packages and verifies every crate and uploads nothing (crs-rji). It checks
+#    out exactly as the publish job does (with the PR head or the pushed commit as the
+#    release tree), so a layout or packaging bug fails here, not in a real run.
 #
 # Layout: the script is taken from the workflow's own commit (an older tag such as v0.1.0
 # predates it) and kept in RUNNER_TEMP; the release tree is then checked out over the
@@ -25,24 +27,33 @@ on:
       tag:
         description: "Release tag to publish to crates.io, e.g. v0.1.0"
         required: true
+  push:
+    branches: [main]
   pull_request:
     paths:
+      - "**/Cargo.toml"
+      - "Cargo.lock"
+      - "**/build.rs"
+      - "**/README.md"
+      - "**/LICENSE"
+      - "vendor/russh/**"
       - ".github/workflows/crates.yml"
       - "scripts/publish-crates"
 permissions:
   contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || 'publish' }}
+  # Publishes share one group; a dry run never queues behind a publish awaiting approval.
+  group: ${{ github.workflow }}-${{ (github.event_name == 'release' || github.event_name == 'workflow_dispatch') && 'publish' || github.ref }}
   cancel-in-progress: false
 env:
   CARGO_TERM_COLOR: always
 jobs:
   dry-run:
     name: Dry run
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
     env:
-      REF: ${{ github.event.pull_request.head.sha }}
+      REF: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@v7
       - name: Keep the workflow's publish script
@@ -57,8 +68,9 @@ jobs:
 
   publish:
     name: Publish to crates.io
-    # Never from a fork, and never for a pull request.
-    if: github.repository == 'JLCodeSource/chisel-rs' && github.event_name != 'pull_request'
+    # Never from a fork, and only for a published release or a manual run: a push or a
+    # pull request only ever dry-runs.
+    if: github.repository == 'JLCodeSource/chisel-rs' && (github.event_name == 'release' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     # The maintainer can require approval on this environment; it works without rules too.
     environment: crates-io
