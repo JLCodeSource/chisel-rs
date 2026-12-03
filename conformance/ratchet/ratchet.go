@@ -89,20 +89,42 @@ func (r Report) Findings(combo string) []string {
 // nothing passed, e.g. the binary was absent).
 func CheckDir(expectDir, resultsDir string, combos []string) (map[string]Report, error) {
 	reports := make(map[string]Report, len(combos))
-	for _, c := range combos {
-		exp, err := os.ReadFile(filepath.Join(expectDir, c+".txt"))
+	for _, name := range combos {
+		c, err := load(expectDir, resultsDir, name)
 		if err != nil {
-			return nil, fmt.Errorf("expectations for %s: %w", c, err)
+			return nil, err
 		}
-		tests, _, err := outcome.ReadResults(resultsDir, c)
-		if err != nil {
-			return nil, fmt.Errorf("results for %s: %w", c, err)
-		}
-		r := Check(ParseExpectations(exp), outcome.Passed(tests))
-		r.Flaky = outcome.Flaky(tests)
-		reports[c] = r
+		reports[name] = c.report()
 	}
 	return reports, nil
+}
+
+// combo is one combo's expectations file and results, as CheckDir and Update
+// read them.
+type combo struct {
+	path     string // expectDir/<combo>.txt
+	raw      []byte // its contents
+	expected []string
+	tests    []outcome.Test // empty if the combo has no results
+}
+
+func load(expectDir, resultsDir, name string) (combo, error) {
+	path := filepath.Join(expectDir, name+".txt")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return combo{}, fmt.Errorf("expectations for %s: %w", name, err)
+	}
+	tests, _, err := outcome.ReadResults(resultsDir, name)
+	if err != nil {
+		return combo{}, fmt.Errorf("results for %s: %w", name, err)
+	}
+	return combo{path: path, raw: raw, expected: ParseExpectations(raw), tests: tests}, nil
+}
+
+func (c combo) report() Report {
+	r := Check(c.expected, outcome.Passed(c.tests))
+	r.Flaky = outcome.Flaky(c.tests)
+	return r
 }
 
 // Changes is what Update did to one combo's expectations file.
@@ -118,28 +140,23 @@ type Changes struct {
 // add is not rewritten.
 func Update(expectDir, resultsDir string, combos []string) (map[string]Changes, error) {
 	changes := make(map[string]Changes, len(combos))
-	for _, c := range combos {
-		path := filepath.Join(expectDir, c+".txt")
-		exp, err := os.ReadFile(path)
+	for _, name := range combos {
+		c, err := load(expectDir, resultsDir, name)
 		if err != nil {
-			return nil, fmt.Errorf("expectations for %s: %w", c, err)
+			return nil, err
 		}
-		tests, _, err := outcome.ReadResults(resultsDir, c)
-		if err != nil {
-			return nil, fmt.Errorf("results for %s: %w", c, err)
-		}
-		runs := outcome.Runs(tests)
+		runs := outcome.Runs(c.tests)
 		var ch Changes
-		for _, n := range Check(ParseExpectations(exp), outcome.Passed(tests)).Unexpected {
+		for _, n := range c.report().Unexpected {
 			if runs[n] >= 2 {
 				ch.Added = append(ch.Added, n)
 			} else {
 				ch.Skipped = append(ch.Skipped, n)
 			}
 		}
-		changes[c] = ch
+		changes[name] = ch
 		if len(ch.Added) > 0 {
-			if err := os.WriteFile(path, insertSorted(exp, ch.Added), 0o644); err != nil {
+			if err := os.WriteFile(c.path, insertSorted(c.raw, ch.Added), 0o644); err != nil {
 				return nil, err
 			}
 		}
