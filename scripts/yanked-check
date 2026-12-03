@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Fail when a Cargo.lock pins a version that is yanked on crates.io (bead crs-fxj).
+
+usage: yanked-check [LOCKFILE ...]     default: Cargo.lock and vendor/russh/Cargo.lock
+
+`cargo install --locked chisel-rs` uses the lockfile packaged with the crate, and
+`cargo publish` only warns about yanked versions, so a yank would otherwise go unnoticed.
+Each crates.io package in the lockfiles is looked up in the crates.io sparse index
+(index.crates.io, one CDN-served file per crate name listing every version and its
+`yanked` flag), so no API rate limit applies. Git and path dependencies are skipped.
+
+Exit status: 0 when nothing is yanked, 1 when something is (one line per pin), 2 when the
+index cannot be read.
+"""
+
+import argparse
+import json
+import sys
+import tomllib
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+LOCKFILES = ("Cargo.lock", "vendor/russh/Cargo.lock")
+INDEX = "https://index.crates.io"
+# crates.io asks clients of its index and API for a User-Agent that says who they are.
+USER_AGENT = "chisel-rs-yanked-check (https://github.com/JLCodeSource/chisel-rs)"
+CRATES_IO_SOURCES = (
+    "registry+https://github.com/rust-lang/crates.io-index",
+    "sparse+https://index.crates.io/",
+)
+
+
+def locked_packages(lockfile):
+    """The (name, version) pairs a lockfile takes from crates.io."""
+    with open(lockfile, "rb") as f:
+        lock = tomllib.load(f)
+    return {
+        (p["name"], p["version"])
+        for p in lock.get("package", [])
+        if p.get("source") in CRATES_IO_SOURCES
+    }
+
+
+def index_path(name):
+    """The sparse-index path of a crate (cargo's layout: 1/, 2/, 3/x/, ab/cd/)."""
+    name = name.lower()
+    if len(name) <= 2:
+        return f"{len(name)}/{name}"
+    if len(name) == 3:
+        return f"3/{name[0]}/{name}"
+    return f"{name[:2]}/{name[2:4]}/{name}"
+
+
+def fetch_index(name):
+    """The index file of a crate: one JSON object per line, one line per version."""
+    req = urllib.request.Request(
+        f"{INDEX}/{index_path(name)}", headers={"User-Agent": USER_AGENT}
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return resp.read().decode()
+
+
+def yanked_versions(index_text):
+    return {
+        entry["vers"]
+        for entry in map(json.loads, filter(None, index_text.splitlines()))
+        if entry.get("yanked")
+    }
+
+
+def find_yanked(pins_by_lockfile, fetch=fetch_index, workers=8):
+    """[(lockfile, name, version)] for each yanked pin, sorted. `fetch` reads one index file."""
+    names = sorted({name for pins in pins_by_lockfile.values() for name, _ in pins})
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        yanked = dict(zip(names, pool.map(lambda n: yanked_versions(fetch(n)), names)))
+    return sorted(
+        (str(lockfile), name, version)
+        for lockfile, pins in pins_by_lockfile.items()
+        for name, version in pins
+        if version in yanked[name]
+    )
+
+
+def shown(path):
+    """A lockfile path as reported: relative to the checkout when inside it."""
+    path = path.resolve()
+    return path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
+
+
+def main(argv=None, fetch=fetch_index, out=sys.stdout):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("lockfiles", nargs="*", type=Path)
+    args = parser.parse_args(argv)
+    lockfiles = args.lockfiles or [ROOT / p for p in LOCKFILES]
+    pins = {shown(lockfile): locked_packages(lockfile) for lockfile in lockfiles}
+    try:
+        found = find_yanked(pins, fetch)
+    except (urllib.error.URLError, OSError) as e:
+        print(f"yanked-check: cannot read the crates.io index: {e}", file=out)
+        return 2
+    for lockfile, name, version in found:
+        print(f"{lockfile}: {name} {version} is yanked on crates.io", file=out)
+    if found:
+        print("Fix with a minimal `cargo update -p <name>` in that lockfile's directory.", file=out)
+        return 1
+    distinct = len(set().union(*pins.values()))
+    print(f"No yanked versions in {len(pins)} lockfile(s), {distinct} distinct crates.io pins.", file=out)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
