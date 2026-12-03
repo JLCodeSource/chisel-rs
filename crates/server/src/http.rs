@@ -240,7 +240,7 @@ fn is_valid_challenge_key(key: &str) -> bool {
 pub async fn reject<S: AsyncWrite + Unpin>(
     stream: &mut S,
     (status, reason): (u16, &str),
-    log: Option<&RequestLog>,
+    request: Option<&RequestLog>,
 ) -> Result<(), String> {
     let body = format!("{reason}\n");
     let resp = text_response(
@@ -248,7 +248,7 @@ pub async fn reject<S: AsyncWrite + Unpin>(
         "Sec-Websocket-Version: 13\r\n",
         &body,
     );
-    respond(stream, resp.as_bytes(), (status, body.len()), log).await?;
+    respond(stream, resp.as_bytes(), (status, body.len()), request).await?;
     stream.shutdown().await.map_err(|e| e.to_string())
 }
 
@@ -258,11 +258,11 @@ async fn respond<S: AsyncWrite + Unpin>(
     stream: &mut S,
     resp: &[u8],
     (status, body_len): (u16, usize),
-    log: Option<&RequestLog>,
+    request: Option<&RequestLog>,
 ) -> Result<(), String> {
     stream.write_all(resp).await.map_err(|e| e.to_string())?;
-    if let Some(log) = log {
-        log.finish(status, body_len as u64);
+    if let Some(request) = request {
+        request.finish(status, body_len as u64);
     }
     Ok(())
 }
@@ -335,13 +335,13 @@ pub async fn serve_plain<S>(
     head: Head,
     backend: Option<&Backend>,
     peer: Option<IpAddr>,
-    log: Option<&RequestLog>,
+    request: Option<&RequestLog>,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     if let Some(backend) = backend {
-        return proxy(stream, &head, backend, peer, log).await;
+        return proxy(stream, &head, backend, peer, request).await;
     }
     let (code, status, body) = match head.path() {
         "/health" => (200, "200 OK", "OK\n"),
@@ -349,7 +349,7 @@ where
         _ => (404, "404 Not Found", "Not found"),
     };
     let resp = text_response(status, "", body);
-    respond(&mut stream, resp.as_bytes(), (code, body.len()), log).await?;
+    respond(&mut stream, resp.as_bytes(), (code, body.len()), request).await?;
     discard_body(&mut stream, &head).await;
     stream.shutdown().await.map_err(|e| e.to_string())
 }
@@ -374,7 +374,7 @@ async fn proxy<S>(
     head: &Head,
     backend: &Backend,
     peer: Option<IpAddr>,
-    log: Option<&RequestLog>,
+    request: Option<&RequestLog>,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -383,7 +383,7 @@ where
         Ok(tcp) => tcp,
         Err(e) => {
             let err = chisel_tunnel::tcp::dial_error_text(&backend.addr, &e);
-            return bad_gateway(&mut stream, &err, log).await;
+            return bad_gateway(&mut stream, &err, request).await;
         }
     };
     let upgrading = head.header("Upgrade").is_some();
@@ -408,12 +408,12 @@ where
     let (piped, answer) = match &backend.tls {
         Some((connector, name)) => match connector.connect(name.clone(), tcp).await {
             Ok(upstream) => relay(&mut stream, upstream, &req).await,
-            Err(e) => return bad_gateway(&mut stream, &e.to_string(), log).await,
+            Err(e) => return bad_gateway(&mut stream, &e.to_string(), request).await,
         },
         None => relay(&mut stream, tcp, &req).await,
     };
-    if let (Some(log), Some((code, size))) = (log, answer) {
-        log.finish(code, size);
+    if let (Some(request), Some((code, size))) = (request, answer) {
+        request.finish(code, size);
     }
     piped
 }
@@ -424,11 +424,11 @@ where
 async fn bad_gateway<S: AsyncWrite + Unpin>(
     stream: &mut S,
     err: &str,
-    log: Option<&RequestLog>,
+    request: Option<&RequestLog>,
 ) -> Result<(), String> {
     chisel_core::log::print_stamped(&format!("http: proxy error: {err}"));
     let resp = b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    respond(stream, resp, (502, 0), log).await?;
+    respond(stream, resp, (502, 0), request).await?;
     stream.shutdown().await.map_err(|e| e.to_string())
 }
 

@@ -214,8 +214,10 @@ where
         head = Head::read(&mut stream) => head?,
         () = stopped(&mut stop) => return Ok(()),
     };
-    let request =
-        (options.log.verbose()).then(|| RequestLog::start(&head, ip, options.log.clone()));
+    let request = options
+        .log
+        .verbose()
+        .then(|| RequestLog::start(&head, ip, options.log.clone()));
     let key = match head.route(&options.log) {
         Route::Chisel(key) => key,
         Route::Rejected(rejection) => {
