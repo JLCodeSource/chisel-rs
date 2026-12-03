@@ -9,3 +9,30 @@ pub mod server;
 fn non_empty(v: Option<&str>) -> Option<&str> {
     v.filter(|v| !v.is_empty())
 }
+
+/// Run `main` on a multi-threaded runtime, as both subcommands do; errors become the line
+/// `main.rs` prints.
+fn block_on<E: std::fmt::Display>(main: impl Future<Output = Result<(), E>>) -> Result<(), String> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?
+        .block_on(main)
+        .map_err(|e| e.to_string())
+}
+
+/// Go's `cos.InterruptContext` around a started handle: wait for it to end on its own, or at
+/// SIGINT/SIGTERM `stop` it and wait for that.
+async fn wait_or_interrupt<E, W: Future<Output = Result<(), E>>>(
+    interrupt: impl Future<Output = ()>,
+    wait: impl Fn() -> W,
+    stop: impl FnOnce(),
+) -> Result<(), E> {
+    tokio::select! {
+        result = wait() => result,
+        () = interrupt => {
+            stop();
+            wait().await
+        }
+    }
+}

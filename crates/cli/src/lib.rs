@@ -1,9 +1,77 @@
 //! Embed chisel, a fast TCP/UDP tunnel over HTTP secured via SSH, wire-compatible with
-//! [jpillora/chisel](https://github.com/jpillora/chisel). The API mirrors Go's `server` and
-//! `client` packages (decision 0004 in the repository's `docs/decisions`).
+//! [jpillora/chisel](https://github.com/jpillora/chisel).
 //!
-//! The `server` and `client` features (both on by default) gate the two modules; `cli`
-//! (on by default) builds the `chisel` binary and is not needed to embed.
+//! The API mirrors Go's `server` and `client` packages: [`server::Server`] is Go's
+//! `server.Server` and [`client::Client`] is Go's `client.Client`, with Go's context
+//! replaced by explicit methods and Go's `error` by typed [`server::Error`] and
+//! [`client::Error`] enums. The `chisel` binary is built on this same API.
+//!
+//! | Go | Rust |
+//! |---|---|
+//! | `server.NewServer(c)` | [`Server::new(config)`](server::Server::new) |
+//! | `s.Start(host, port)` / `s.Run(host, port)` | [`start`](server::Server::start) / [`run`](server::Server::run) |
+//! | cancel `StartContext`'s context | [`shutdown`](server::Server::shutdown) (graceful) |
+//! | `s.Close()` / `s.Wait()` | [`close`](server::Server::close) / [`wait`](server::Server::wait) |
+//! | `s.GetFingerprint()` | [`fingerprint`](server::Server::fingerprint) |
+//! | `s.AddUser` / `DeleteUser` / `ResetUsers` | [`add_user`](server::Server::add_user) / [`delete_user`](server::Server::delete_user) / [`reset_users`](server::Server::reset_users) |
+//! | `client.NewClient(c)` | [`Client::new(config)`](client::Client::new) |
+//! | `c.Start(ctx)` / `c.Run()` | [`start`](client::Client::start) / [`run`](client::Client::run) |
+//! | `c.Ready(ctx)` | [`ready`](client::Client::ready), under `tokio::time::timeout` |
+//! | `c.Close()` / `c.Wait()` | [`close`](client::Client::close) / [`wait`](client::Client::wait) |
+//!
+//! The handles run on the caller's tokio runtime. The library installs no signal handlers
+//! and writes no pid file (the binary does), and reads none of the CLI's `$HOST`, `$PORT`,
+//! `$AUTH` or `$CHISEL_KEY` fallbacks; it does read the `CHISEL_*` tuning variables, as
+//! Go's library does. The configs are `#[non_exhaustive]`: start from `Config::default()`
+//! and set fields, so new fields can arrive in 0.2.x.
+//!
+//! # Example
+//!
+//! A server with a user added at run time, and a client forwarding a local port through it:
+//!
+//! ```
+//! use chisel_rs::{client, server};
+//! use std::time::Duration;
+//!
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let mut config = server::Config::default();
+//! config.key_seed = "a seed fixes the fingerprint".into();
+//! let server = server::Server::new(config)?;
+//! server.start("127.0.0.1", "0").await?; // port 0: any free port
+//! server.add_user("me", "secret", &["^127\\.0\\.0\\.1:22$"])?;
+//!
+//! let mut config = client::Config::default();
+//! config.server = format!("http://{}", server.local_addr().unwrap());
+//! config.fingerprint = server.fingerprint().to_owned();
+//! config.auth = "me:secret".into();
+//! # let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+//! config.remotes = vec![format!("127.0.0.1:{port}:127.0.0.1:22")]; // local:remote
+//! let client = client::Client::new(config)?;
+//! client.start().await?;
+//! assert!(tokio::time::timeout(Duration::from_secs(10), client.ready()).await?);
+//!
+//! client.close();
+//! client.wait().await?;
+//! server.shutdown();
+//! server.wait().await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Features
+//!
+//! `server` and `client` gate the two modules; `cli` builds the `chisel` binary and pulls in
+//! clap. All three are on by default. To embed one side only:
+//!
+//! ```toml
+//! chisel-rs = { version = "0.2", default-features = false, features = ["client"] }
+//! ```
+//!
+//! # Stability
+//!
+//! This crate's API follows semver: within 0.2.x, changes are additive. The `chisel-rs-*`
+//! crates it is built from are internal and have no stable API.
 
 /// The build version, as `chisel --version` prints it.
 pub const VERSION: &str = chisel_core::BUILD_VERSION;

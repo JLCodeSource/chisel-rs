@@ -7,7 +7,7 @@ use chisel_core::duration::parse_duration;
 use chisel_rs::client::{Client, Config};
 use clap::Args;
 
-use super::{headers, non_empty};
+use super::{block_on, headers, non_empty, wait_or_interrupt};
 
 /// Run chisel in client mode.
 #[derive(Args, Debug, Clone)]
@@ -106,22 +106,11 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
     if args.pid {
         chisel_core::pid::write_pid_file()?;
     }
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?
-        .block_on(async {
-            let interrupt = chisel_core::signal::install();
-            client.start().await?;
-            tokio::select! {
-                result = client.wait() => result,
-                () = interrupt => {
-                    client.close();
-                    client.wait().await
-                }
-            }
-        })
-        .map_err(|e| e.to_string())
+    block_on(async {
+        let interrupt = chisel_core::signal::install();
+        client.start().await?;
+        wait_or_interrupt(interrupt, || client.wait(), || client.close()).await
+    })
 }
 
 /// A `--min-retry-interval` / `--max-retry-interval` value; the error is Go's flag-parse text.

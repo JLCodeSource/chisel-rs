@@ -86,7 +86,17 @@ cargo install chisel-rs
 chisel --version
 ```
 
-The crate is `chisel-rs` (the name `chisel` on crates.io belongs to an unrelated project); the binary it installs is `chisel`. Its libraries (`chisel-rs-core`, `-tunnel`, `-client`, `-server`) and the patched SSH library `chisel-rs-russh` are published only as its building blocks and have no stable API yet.
+The crate is `chisel-rs` (the name `chisel` on crates.io belongs to an unrelated project); the binary it installs is `chisel`. Its internal crates (`chisel-rs-core`, `-tunnel`, `-client`, `-server`) and the patched SSH library `chisel-rs-russh` are published only as its building blocks and have no stable API.
+
+### Embedding
+
+`chisel-rs` is also a library. `chisel_rs::server` and `chisel_rs::client` mirror Go's `server` and `client` packages (`Server::new`, `start`, `wait`, `close`, `fingerprint`, `add_user`; `Client::new`, `start`, `ready`, `wait`, `close`) on your own tokio runtime, with typed errors. The `chisel` binary is built on the same API. To embed one side without the CLI:
+
+```toml
+chisel-rs = { version = "0.2", default-features = false, features = ["client"] }
+```
+
+See the [crate documentation](https://docs.rs/chisel-rs), [`crates/cli/examples/embed.rs`](crates/cli/examples/embed.rs) (`cargo run -p chisel-rs --example embed`) and [decision 0004](docs/decisions/0004-embedding-api.md).
 
 ### Building from source
 

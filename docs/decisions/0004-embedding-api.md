@@ -1,6 +1,6 @@
 # 0004: A stable embedding API for v0.2
 
-Status: proposed (bead crs-5pn; resolves crs-mkj's rows once implemented).
+Status: accepted and implemented (bead crs-5pn: crs-lxw, crs-00s, crs-caq, crs-foa). crs-mkj's rows are B-168 to B-182 in [behaviour.md](../behaviour.md).
 
 ## Context
 
@@ -189,6 +189,11 @@ same lines and the conformance ratchet keeps checking them. Indicative variants:
 - client: `Remote { spec, reason }`, `ServerUrl`, `Proxy`, `Auth`, `Tls`, `Header`,
   `Listen(io::Error)`, `Connection` (retries exhausted, or a fatal handshake error such as a
   fingerprint mismatch or a version check failure), `AlreadyStarted`, `NotStarted`.
+
+As implemented, two client variants differ from the sketch: `Remote(String)` instead of
+`Remote { spec, reason }`, because the remote errors are three different Go messages, kept
+word for word; and no `Header` variant, because headers arrive as pairs and parsing
+`--header` is the binary's job.
 
 The `String`-returning functions in the internal crates keep returning `String` for now. Each
 public variant wraps one of them at the boundary. Converting the internals is a cleanup that
