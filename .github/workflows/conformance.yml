@@ -24,6 +24,9 @@ jobs:
           check-latest: true
           cache-dependency-path: conformance/go.sum
       - run: cd conformance && go vet ./... && go test ./matrix/... ./outcome/... ./ratchet/... ./summary/... ./harness/...
+      # Known vulnerabilities in conformance/ (our module) fail the build (pf-3c2).
+      - name: govulncheck conformance/
+        run: scripts/govulncheck-conformance
 
   build:
     name: Build Go and Rust binaries

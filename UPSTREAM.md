@@ -60,3 +60,20 @@ root, four levels up from `upstream/chisel/share/<pkg>`); if the layout ever cha
 `.gitattributes` at the root pins `upstream/chisel/share/ccrypto/testdata/**` to LF.
 
 When you add or remove a change inside `upstream/chisel/`, update this list in the same PR.
+
+## Known vulnerability findings in upstream's dependencies
+
+`upstream/chisel/go.mod` only moves with an upstream merge, so we don't bump its dependencies to
+silence govulncheck. Instead they're listed here until upstream fixes them or a sync takes them in
+(bead crs-9ax). Our own `conformance/` module is gated in CI by `scripts/govulncheck-conformance`.
+
+As of govulncheck v1.10.0 (binary mode on `upstream/chisel` built with its `toolchain go1.27.0`),
+the findings its code reaches are:
+
+- `github.com/gorilla/websocket` v1.5.3, GO-2026-6278: the client's WebSocket mask key comes from
+  a weak PRNG. The fix is only in v1.5.4-0.20240701034025-d67f41855da4 and later (no tagged release).
+  Conformance is unaffected: masking only hides bytes from intermediaries, and frames still unmask
+  correctly at the other end.
+- Standard library: GO-2026-6603, 6605, 6607, 6608, 6610, 6611, 6612, 6613, 6617, 6809 and 6859,
+  all fixed in go1.27.4. CI builds the Go binary with the latest stable Go (`check-latest: true`),
+  so CI-built binaries already have them. A local build uses go1.27.0 unless a newer Go is installed.
