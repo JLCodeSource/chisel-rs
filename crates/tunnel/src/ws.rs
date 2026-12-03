@@ -273,6 +273,19 @@ mod tests {
         flushes: usize,
     }
 
+    impl Collect {
+        /// The size of each message sent, all of which must be binary.
+        fn sizes(&self) -> Vec<usize> {
+            self.messages
+                .iter()
+                .map(|m| match m {
+                    Message::Binary(b) => b.len(),
+                    _ => panic!("non-binary message"),
+                })
+                .collect()
+        }
+    }
+
     impl Sink<Message> for Collect {
         type Error = WsError;
         fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), WsError>> {
@@ -328,15 +341,7 @@ mod tests {
     async fn a_packet_is_cut_after_4096_bytes_like_gos_buffered_writer() {
         let mut ws = WsStream::new(Collect::default());
         ws.write_all(&vec![7u8; 32 * 1024 + 64]).await.unwrap();
-        let sizes: Vec<usize> = ws
-            .inner
-            .messages
-            .iter()
-            .map(|m| match m {
-                Message::Binary(b) => b.len(),
-                _ => panic!("non-binary message"),
-            })
-            .collect();
+        let sizes = ws.inner.sizes();
         assert_eq!(sizes, [4096, 32 * 1024 + 64 - 4096]);
     }
 
@@ -347,15 +352,7 @@ mod tests {
         ws.write_all(&[1u8; 100]).await.unwrap();
         ws.write_all(&[2u8; 5000]).await.unwrap();
         ws.write_all(&[3u8; 5000]).await.unwrap();
-        let sizes: Vec<usize> = ws
-            .inner
-            .messages
-            .iter()
-            .map(|m| match m {
-                Message::Binary(b) => b.len(),
-                _ => panic!("non-binary message"),
-            })
-            .collect();
+        let sizes = ws.inner.sizes();
         assert_eq!(sizes, [100, 4096, 904, 4096, 904]);
     }
 
@@ -395,5 +392,26 @@ mod tests {
         let config = ws.inner.get_config();
         assert_eq!(config.read_buffer_size, 4096);
         assert_eq!(config.write_buffer_size, 4096);
+    }
+
+    /// `CHISEL_WS_BUFF_SIZE` unset (0) keeps the library defaults, as Go's 0 does.
+    #[test]
+    fn zero_buffer_size_keeps_the_defaults() {
+        let default = WebSocketConfig::default();
+        let config = buffer_config(0);
+        assert_eq!(config.read_buffer_size, default.read_buffer_size);
+        assert_eq!(config.write_buffer_size, default.write_buffer_size);
+    }
+
+    /// Go's upgrader takes `CHISEL_WS_BUFF_SIZE` as both buffer sizes too (`server.go:51-52`).
+    #[tokio::test]
+    async fn server_accept_applies_the_buffer_size() {
+        let (server, _client) = tokio::io::duplex(4096);
+        let ws = ws_accept(server, "dGhlIHNhbXBsZSBub25jZQ==", 8192)
+            .await
+            .unwrap();
+        let config = ws.inner.get_config();
+        assert_eq!(config.read_buffer_size, 8192);
+        assert_eq!(config.write_buffer_size, 8192);
     }
 }
