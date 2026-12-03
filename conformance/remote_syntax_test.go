@@ -28,24 +28,28 @@ func decodedAddr(t *testing.T, srv *harness.Server, remote string) string {
 // conformance:tags viable
 func TestRemoteFormsDecodeToServerAddress(t *testing.T) {
 	srv := aclEchoServer(t)
-	local, remote := harness.FreePort(t), harness.FreePort(t)
+	// %[1]d is the case's local port and %[2]d its remote port. Each case takes its own
+	// ports: several cases bind the remote port locally, so sharing one across cases would
+	// have every client bind the same port in turn (crs-6pq).
 	cases := []struct{ remote, want string }{
-		{fmt.Sprint(remote), fmt.Sprintf("127.0.0.1:%d", remote)},
-		{fmt.Sprintf("example.com:%d", remote), fmt.Sprintf("example.com:%d", remote)},
-		{fmt.Sprintf("%d:example.com:%d", local, remote), fmt.Sprintf("example.com:%d", remote)},
-		{fmt.Sprintf("127.0.0.1:%d:example.com:%d", local, remote), fmt.Sprintf("example.com:%d", remote)},
-		{fmt.Sprintf("[::1]:%d", remote), fmt.Sprintf("[::1]:%d", remote)},
-		{fmt.Sprintf("%d:[::1]:%d", local, remote), fmt.Sprintf("[::1]:%d", remote)},
-		{fmt.Sprintf("%d/TCP", remote), fmt.Sprintf("127.0.0.1:%d", remote)},
-		{fmt.Sprintf("%d/tcp", remote), fmt.Sprintf("127.0.0.1:%d", remote)},
-		{fmt.Sprintf("R:%d", remote), fmt.Sprintf("R:0.0.0.0:%d", remote)},
-		{fmt.Sprintf("R:%d:example.com:%d", local, remote), fmt.Sprintf("R:0.0.0.0:%d", local)},
-		{fmt.Sprintf("R:127.0.0.1:%d:example.com:%d", local, remote), fmt.Sprintf("R:127.0.0.1:%d", local)},
+		{"%[2]d", "127.0.0.1:%[2]d"},
+		{"example.com:%[2]d", "example.com:%[2]d"},
+		{"%[1]d:example.com:%[2]d", "example.com:%[2]d"},
+		{"127.0.0.1:%[1]d:example.com:%[2]d", "example.com:%[2]d"},
+		{"[::1]:%[2]d", "[::1]:%[2]d"},
+		{"%[1]d:[::1]:%[2]d", "[::1]:%[2]d"},
+		{"%[2]d/TCP", "127.0.0.1:%[2]d"},
+		{"%[2]d/tcp", "127.0.0.1:%[2]d"},
+		{"R:%[2]d", "R:0.0.0.0:%[2]d"},
+		{"R:%[1]d:example.com:%[2]d", "R:0.0.0.0:%[1]d"},
+		{"R:127.0.0.1:%[1]d:example.com:%[2]d", "R:127.0.0.1:%[1]d"},
 	}
 	for _, c := range cases {
 		t.Run(c.remote, func(t *testing.T) {
-			if got := decodedAddr(t, srv, c.remote); got != c.want {
-				t.Fatalf("remote %q decoded to %q, want %q", c.remote, got, c.want)
+			local, remote := harness.FreePort(t), harness.FreePort(t)
+			in, want := fmt.Sprintf(c.remote, local, remote), fmt.Sprintf(c.want, local, remote)
+			if got := decodedAddr(t, srv, in); got != want {
+				t.Fatalf("remote %q decoded to %q, want %q", in, got, want)
 			}
 		})
 	}
