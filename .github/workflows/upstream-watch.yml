@@ -1,0 +1,45 @@
+name: Upstream watch
+# Weekly: is there a jpillora/chisel release newer than UPSTREAM.md's "Current upstream"? If so,
+# open one issue for it (docs/upstream-sync.md, bead crs-cl3.4). It only reads the repository and
+# writes issues: syncing is always a reviewed bead branch and PR, never automatic.
+on:
+  schedule:
+    - cron: "41 4 * * 2" # weekly, Tuesday 04:41 UTC
+  workflow_dispatch: {}
+permissions:
+  contents: read
+  issues: write
+jobs:
+  watch:
+    name: Check for a new jpillora/chisel release
+    if: github.repository == 'JLCodeSource/chisel-rs'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compare with UPSTREAM.md, open an issue for a new release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          out=$(python3 scripts/upstream-sync --check)
+          status=$?
+          set -e
+          echo "$out"
+          [ "$status" -eq 0 ] && exit 0
+          [ "$status" -eq 3 ] || exit "$status"
+          tag=$(sed -E 's/^new upstream release: (v[^ ]+) .*/\1/' <<<"$out")
+          title="Upstream jpillora/chisel $tag released"
+          if gh issue list --state open --search "\"$title\" in:title" --json title --jq '.[].title' \
+              | grep -Fxq "$title"; then
+            echo "already open: $title"
+            exit 0
+          fi
+          gh issue create --title "$title" --body "$out
+
+          A new jpillora/chisel release is available. Sync it as a bead on its own branch,
+          following [docs/upstream-sync.md](../blob/main/docs/upstream-sync.md): the dry run first,
+          then the merge, then the post-sync checklist (go-go ratchet, behaviour diff, beads for Rust
+          gaps, govulncheck). This workflow never merges anything.
+
+          Release: https://github.com/jpillora/chisel/releases/tag/$tag"

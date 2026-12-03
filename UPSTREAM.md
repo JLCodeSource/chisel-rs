@@ -7,40 +7,45 @@ a subtree-style merge finds a common ancestor and brings in only what changed.
 
 ## Pulling a new upstream release
 
+The procedure and the post-sync checklist are in [docs/upstream-sync.md](docs/upstream-sync.md).
+In short, on a fresh bead branch:
+
 ```bash
-git remote add upstream https://github.com/jpillora/chisel   # once
-git fetch upstream --tags
-git switch -c bead/<id> origin/main
-git merge -X subtree=upstream/chisel upstream/<tag>           # e.g. upstream/v1.13.1
+scripts/upstream-sync --check            # is there a newer release?
+scripts/upstream-sync --dry-run v1.13.1  # what would change, or conflict
+scripts/upstream-sync v1.13.1            # the merge commit, and UPSTREAM.md's "Current upstream"
 ```
 
-Then, still on the branch:
-
-1. Resolve conflicts (see below), keeping every item of the list in "Our additions" intact.
-2. Run `cd upstream/chisel && go test ./...`, then `make ratchet` twice. A new upstream behaviour
-   usually means new conformance tests and, for the Rust port, a bead per difference (red, green,
-   refactor as usual).
-3. Open the PR as for any bead. It lands with a merge commit like every other PR; never squash or
-   rebase it, which would lose the shared history the next sync depends on.
+The script fetches the tag from https://github.com/jpillora/chisel into `refs/upstream/tags/`
+and does `git merge -X subtree=upstream/chisel` of it. It stops on conflicts (keep every item of
+the lists in "Our changes inside upstream's tree" intact). It lands with a merge commit like every
+other PR; never squash or rebase it, which would lose the shared history the next sync depends on.
 
 `-X subtree=upstream/chisel` makes git match upstream's root-level files (`main.go`, `share/`,
 `client/`, ...) to `upstream/chisel/`. Upstream's own `.github/` files merge to
 `upstream/chisel/.github/` too: its `goreleaser.yml`, `ko-base.Dockerfile` and `releases/` live
 there (they are unused: our own release pipeline is `.github/workflows/release.yml`), and its
-`.github/workflows/*` arrive as inert files under `upstream/chisel/.github/workflows/`; our real
-workflows are in `.github/workflows/` at the root and are never touched by a sync.
+`.github/workflows/*` arrive as inert files under `upstream/chisel/.github/workflows/`, except the
+ones listed under "Upstream files not kept here"; our real workflows are in `.github/workflows/` at
+the root and are never touched by a sync.
 
 Upstream's `README.md` is the source of the user documentation in our root `README.md` (below its
-first rule). A sync adds or changes `upstream/chisel/README.md` if upstream edits it; copy any wanted
-change over by hand. Its `LICENSE` is kept at `upstream/chisel/LICENSE` (the root `LICENSE` also
-names us).
+first rule). It is not kept under `upstream/chisel/`, so an upstream edit to it shows up as a
+modify/delete conflict; copy any wanted change to the root by hand. Its `LICENSE` is kept at
+`upstream/chisel/LICENSE` (the root `LICENSE` also names us).
 
-## Our additions inside upstream's tree
+## Our changes inside upstream's tree
 
-Keep these to the list. All are tests, test data or documentation; none changes production Go code.
-Merges stay clean because upstream does not touch these files.
+Current upstream: `v1.13.0` (`5ee6c74d60d96a75afb18bc866eb19327170aeed`)
 
-New files (upstream has no file at these paths):
+That is the jpillora/chisel commit `upstream/chisel/` was last synced to. The lists below are
+**every** difference between it and `upstream/chisel/`. `scripts/test_upstream_tree.py` diffs the
+two trees and fails if a change is missing from the lists, or if a listed entry no longer differs.
+None of them changes production Go code.
+
+### New files
+
+Upstream has no file at these paths. Merges stay clean because upstream never touches them.
 
 - `share/ccrypto/fixtures_test.go`: regenerates `fixtures/keys.json` and runs its key CLI cases.
 - `share/ccrypto/fixtures_formats_test.go`: key-file format cases.
@@ -48,18 +53,38 @@ New files (upstream has no file at these paths):
 - `share/ccrypto/testdata/*.pem`: key files for those tests.
 - `share/settings/fixtures_test.go`: asserts `share/settings` against `fixtures/remotes.json`, `users.json` and `config.json`.
 - `share/tunnel/udp_fixtures_test.go`: UDP framing golden bytes (`fixtures/udp.json`).
-- `LICENSE`: upstream's licence text (a copy; upstream's own file would merge onto it).
 
-Edits to upstream files (these can conflict; re-apply on conflict):
+### Edited upstream files
+
+These can conflict on a sync. Re-apply the change on conflict.
 
 - `test/e2e/setup_test.go`, `test/e2e/socks_udp_test.go`: a race-free SOCKS UDP disconnect test (pf-pln).
 - `test/bench/perf.md`: a link to our benchmark workflow and results (crs-cl3.1).
+- `go.mod`, `go.sum`: `golang.org/x/net` 0.63.0, `x/crypto` 0.59.0, `x/sync` 0.25.0, `x/sys` 0.50.0,
+  `x/text` 0.44.0 and `go 1.26.0`, from a Dependabot bump (0c90dcb, reviewed in pf-u21) merged
+  before the no-bump rule below. On a sync, take upstream's `go.mod` unless it is older than these,
+  then `go mod tidy`. Never bump it otherwise (crs-bme stopped Dependabot doing it).
+
+### Upstream files not kept here
+
+When the Go tree moved under `upstream/chisel/` (07f4a6c), these upstream root files went to the
+repository root, which now has its own version of each. If a sync changes one upstream, git
+reports a modify/delete conflict: keep it deleted (`git rm`), and port any change we want to the
+root file by hand.
+
+- `README.md`: the root `README.md` carries upstream's user documentation below its first rule.
+- `Makefile`, `.gitignore`, `.codespellrc`: the root's, which also cover the Rust workspace.
+- `.github/dependabot.yml`, `.github/workflows/ci.yml`, `.github/workflows/promote.yml`: our own
+  workflows live in the root `.github/`. Upstream's other `.github/` files (goreleaser, ko,
+  release notes) are kept, inert, under `upstream/chisel/.github/`.
+
+`LICENSE` is upstream's own file, unchanged; the root `LICENSE` also names us.
 
 The three fixtures tests read `../../../../fixtures/` and `../../../../.gitattributes` (the repository
 root, four levels up from `upstream/chisel/share/<pkg>`); if the layout ever changes, so do those paths.
 `.gitattributes` at the root pins `upstream/chisel/share/ccrypto/testdata/**` to LF.
 
-When you add or remove a change inside `upstream/chisel/`, update this list in the same PR.
+When you add or remove a change inside `upstream/chisel/`, update these lists in the same PR.
 
 ## Known vulnerability findings in upstream's dependencies
 
