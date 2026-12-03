@@ -28,6 +28,14 @@ touch different lines and merge cleanly. `TestExpectationsFilesAreSortedAndUniqu
 enforces this. Lines are only ever added. (No `merge=union` gitattribute: it
 silently drops deletions, so a removed line could reappear after a rebase.)
 
+An unlisted test that passes fails the ratchet (`UNEXPECTED PASS`), so a new
+test has to be listed in every combo where it passes. `make ratchet-update`
+does that for you: it runs every test twice (`COUNT=2`) and inserts each
+combo's unlisted passes in sorted position, keeping the header and every
+existing line. It only adds a test that passed every run, so a flaky test
+(`FLAKY`) is never added, and with results from a single run it adds nothing
+and names what it skipped. Review the diff before committing it.
+
 ## Harness (`harness/`)
 
 `FreePort`, `Spawn` (log capture, dumped on failure, process-group teardown via
@@ -68,6 +76,7 @@ incremental (`cargo build --release`), so it is reused when nothing changed.
     make ratchet COMBO=rust-go        # one or more combos (comma separated)
     make ratchet RUN=TestTLS          # `go test -run` filter; the gate is skipped
     make ratchet-stable               # every test twice (COUNT=2), as CI runs it
+    make ratchet-update               # as ratchet-stable, adding new stable passes to the expectations first
 
 ### Flaky tests
 
