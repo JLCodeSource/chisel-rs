@@ -4,16 +4,12 @@
 //! binary, published only so that `cargo install chisel-rs` works. It has no stable API yet:
 //! any release may change it.
 
-use chisel_core::duration::{env_duration, parse_duration};
-use chisel_core::remote::{Remote, decode_remote};
-use chisel_core::users::parse_auth;
+use chisel_core::duration::parse_duration;
 use clap::Args;
-use retry::Retry;
-use server_url::parse_server_url;
-use std::time::Duration;
 
 pub mod config;
 mod connect;
+mod handle;
 mod headers;
 mod log;
 mod proxy;
@@ -21,6 +17,8 @@ mod retry;
 mod reverse;
 pub mod server_url;
 mod tls;
+
+pub use handle::{Client, Config, Error, TlsConfig};
 
 /// Run chisel in client mode.
 #[derive(Args, Debug, Clone)]
@@ -87,40 +85,42 @@ fn non_empty(v: Option<&str>) -> Option<&str> {
     v.filter(|v| !v.is_empty())
 }
 
-/// Run the client, reconnecting per `--max-retry-count`.
+/// Run the client, reconnecting per `--max-retry-count`, until SIGINT/SIGTERM.
 pub fn run(args: ClientArgs) -> Result<(), String> {
-    // Go parses --keepalive as a duration while parsing flags, so a bad value fails first.
+    // Go parses the durations while parsing flags, so a bad value fails first.
     let keepalive = parse_duration(&args.keepalive)
         .map_err(|e| format!("invalid value for flag --keepalive: {e}"))?;
+    let min_retry_interval = retry::parse_interval(&args.min_retry_interval)?;
+    let max_retry_interval = retry::parse_interval(&args.max_retry_interval)?;
     let mut headers = headers::parse_headers(&args.header)?;
-    // Go moves --hostname onto the Host header and the TLS name; --sni overrides only the latter.
+    // Go moves --hostname onto the Host header and the TLS name; --sni overrides only the
+    // latter (main.go:341-347).
     if let Some(h) = non_empty(args.hostname.as_deref()) {
         headers::set_header(&mut headers, "Host", h);
     }
     let server_name = non_empty(args.sni.as_deref()).or(non_empty(args.hostname.as_deref()));
-    let remotes = validate_remotes(&args.remotes)?;
-    let server = parse_server_url(&args.server)?;
-    let proxy = non_empty(args.proxy.as_deref())
-        .map(proxy::Proxy::parse)
-        .transpose()?;
-    validate_auth(args.auth.as_deref())?;
-    chisel_core::log::set_verbose(args.verbose);
-    let tls = server
-        .tls
-        .then(|| {
-            tls::client_config(tls::TlsOptions {
-                skip_verify: args.tls_skip_verify,
-                ca: args.tls_ca.as_deref(),
-                cert: args.tls_cert.as_deref(),
-                key: args.tls_key.as_deref(),
-            })
-        })
-        .transpose()?;
-    let retry = Retry::from_flags(
-        args.max_retry_count,
-        &args.min_retry_interval,
-        &args.max_retry_interval,
-    )?;
+    let config = Config {
+        tls: TlsConfig {
+            skip_verify: args.tls_skip_verify,
+            ca: args.tls_ca.unwrap_or_default(),
+            cert: args.tls_cert.unwrap_or_default(),
+            key: args.tls_key.unwrap_or_default(),
+            server_name: server_name.unwrap_or_default().to_owned(),
+        },
+        server: args.server,
+        remotes: args.remotes,
+        fingerprint: args.fingerprint.unwrap_or_default(),
+        auth: args.auth.unwrap_or_default(),
+        keepalive,
+        // A negative count (the default -1) retries forever.
+        max_retry_count: u32::try_from(args.max_retry_count).ok(),
+        min_retry_interval,
+        max_retry_interval,
+        proxy: args.proxy.unwrap_or_default(),
+        headers,
+        verbose: args.verbose,
+    };
+    let client = Client::new(config).map_err(|e| e.to_string())?;
     // Go writes it after building the client, before connecting (main.go:356).
     if args.pid {
         chisel_core::pid::write_pid_file()?;
@@ -130,90 +130,15 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?
         .block_on(async {
-            connect::run(
-                server,
-                remotes,
-                connect::Options {
-                    auth: args.auth.as_deref(),
-                    fingerprint: args.fingerprint.as_deref().unwrap_or_default(),
-                    tls: tls.as_ref(),
-                    headers: &headers,
-                    server_name,
-                    proxy: proxy.as_ref(),
-                    ssh_wait: env_duration(
-                        &|k| std::env::var(k).ok(),
-                        "SSH_WAIT",
-                        Duration::from_secs(35),
-                    ),
-                    keepalive,
-                    ping_timeout: std::env::var("CHISEL_PING_TIMEOUT")
-                        .ok()
-                        .and_then(|v| parse_duration(&v).ok()),
-                    ws_buff_size: std::env::var("CHISEL_WS_BUFF_SIZE")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(0),
-                    ws_timeout: Some(env_duration(
-                        &|k| std::env::var(k).ok(),
-                        "WS_TIMEOUT",
-                        Duration::from_secs(45),
-                    )),
-                },
-                retry,
-                chisel_core::signal::install(),
-            )
-            .await
+            let interrupt = chisel_core::signal::install();
+            client.start().await?;
+            tokio::select! {
+                result = client.wait() => result,
+                () = interrupt => {
+                    client.close();
+                    client.wait().await
+                }
+            }
         })
-}
-
-/// Whether `remote`'s local TCP address can be bound right now (Go `Remote.CanListen`).
-fn can_listen(remote: &Remote) -> bool {
-    std::net::TcpListener::bind(remote.local()).is_ok()
-}
-
-/// Go `NewClient`'s remote validation (client/client.go:154-174), in Go's order.
-fn validate_remotes(specs: &[String]) -> Result<Vec<Remote>, String> {
-    let remotes = specs
-        .iter()
-        .map(|s| decode_remote(s).map_err(|e| format!("Failed to decode remote '{s}': {e}")))
-        .collect::<Result<Vec<_>, _>>()?;
-    if remotes.iter().filter(|r| r.stdio).count() > 1 {
-        return Err("Only one stdio is allowed".into());
-    }
-    // Confirm every non-reverse TCP listener can bind before connecting.
-    if let Some(r) = remotes
-        .iter()
-        .find(|r| !r.reverse && !r.stdio && r.local_proto == "tcp" && !can_listen(r))
-    {
-        return Err(format!("Client cannot listen on {r}"));
-    }
-    Ok(remotes)
-}
-
-/// Go: an `--auth` that parses to an empty user is fatal (client/client.go:185-187).
-fn validate_auth(auth: Option<&str>) -> Result<(), String> {
-    match non_empty(auth) {
-        Some(a) if parse_auth(a).0.is_empty() => {
-            Err("invalid auth string, expected <user>:<pass>".into())
-        }
-        _ => Ok(()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `udpsocks` is a real remote now (B-096/B-106), no longer "not implemented yet".
-    #[test]
-    fn udpsocks_remotes_are_accepted() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let spec = format!("127.0.0.1:{port}:udpsocks");
-        let remotes = validate_remotes(&[spec]).expect("udpsocks must validate");
-        assert!(remotes[0].udpsocks);
-    }
+        .map_err(|e| e.to_string())
 }
