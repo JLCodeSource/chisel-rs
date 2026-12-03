@@ -1,11 +1,11 @@
 //! The embedding API's client handle (decision 0004), a port of Go's `client.Client`
 //! (`client/client.go:74-330`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chisel_core::duration::{env_duration, parse_duration};
+use chisel_core::lifecycle::Lifecycle;
 use chisel_core::remote::{Remote, decode_remote};
 use chisel_core::users::parse_auth;
 use tokio::sync::{oneshot, watch};
@@ -165,10 +165,8 @@ struct Prepared {
 /// Dropping it stops it at once.
 pub struct Client {
     prepared: Arc<Prepared>,
-    started: AtomicBool,
+    lifecycle: Lifecycle<Failure>,
     running: Mutex<Option<Running>>,
-    /// `None` while running, then how the client stopped.
-    done: watch::Sender<Option<Result<(), Failure>>>,
 }
 
 struct Running {
@@ -224,21 +222,20 @@ impl Client {
                 retry,
                 live: watch::Sender::new(None),
             }),
-            started: AtomicBool::new(false),
+            lifecycle: Lifecycle::default(),
             running: Mutex::new(None),
-            done: watch::Sender::new(None),
         })
     }
 
     /// Bind the local listeners and keep a connection to the server in the background,
     /// reconnecting per the retry settings (Go `Start`).
     pub async fn start(&self) -> Result<(), Error> {
-        if self.started.swap(true, Ordering::SeqCst) {
+        if !self.lifecycle.begin() {
             return Err(Error::AlreadyStarted);
         }
         let (stop, stopped) = oneshot::channel();
         let prepared = self.prepared.clone();
-        let done = self.done.clone();
+        let finisher = self.lifecycle.finisher();
         let task = tokio::spawn(async move {
             let p = &*prepared;
             let env = |k: &str| std::env::var(k).ok();
@@ -269,7 +266,7 @@ impl Client {
                 shutdown,
             )
             .await;
-            done.send_replace(Some(result));
+            finisher.finish(result);
         });
         *self.lock() = Some(Running {
             task,
@@ -281,11 +278,10 @@ impl Client {
     /// Wait for a live connection to the server (Go `Ready`): `true` once connected, `false`
     /// if the client stops first. Wrap it in `tokio::time::timeout` for a deadline.
     pub async fn ready(&self) -> bool {
-        let mut done = self.done.subscribe();
         let mut live = self.prepared.live.subscribe();
         tokio::select! {
             biased;
-            _ = done.wait_for(Option::is_some) => false,
+            () = self.lifecycle.ended() => false,
             up = live.wait_for(Option::is_some) => up.is_ok(),
         }
     }
@@ -293,16 +289,10 @@ impl Client {
     /// Wait until the client stops (Go `Wait`). [`Client::close`] is `Ok`; running out of
     /// retries is [`Error::Connection`]. Several tasks may wait at once.
     pub async fn wait(&self) -> Result<(), Error> {
-        if !self.started.load(Ordering::SeqCst) {
-            return Err(Error::NotStarted);
+        match self.lifecycle.wait().await {
+            None => Err(Error::NotStarted),
+            Some(result) => result.map_err(Error::from),
         }
-        let mut done = self.done.subscribe();
-        let result = done
-            .wait_for(Option::is_some)
-            .await
-            .map(|r| r.clone().unwrap_or(Ok(())))
-            .unwrap_or(Ok(()));
-        result.map_err(Error::from)
     }
 
     /// [`Client::start`], then [`Client::wait`] (Go `Run`).
