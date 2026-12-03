@@ -697,20 +697,13 @@ func TestSocksUDPDestinationLimit(t *testing.T) {
 // reply marks it.
 func awaitSocksUDPDelivery(t *testing.T, c *net.UDPConn, relay *net.UDPAddr, host string, port int, deadline time.Duration) {
 	t.Helper()
-	end := time.Now().Add(deadline)
-	buf := make([]byte, 65535)
-	for attempt := 0; time.Now().Before(end); attempt++ {
-		payload := fmt.Sprintf("after idle expiry %d", attempt)
-		if _, err := c.WriteToUDP(socksUDPPacket(host, port, payload), relay); err != nil {
-			t.Fatal(err)
-		}
-		c.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
-		if n, from, err := c.ReadFromUDP(buf); err == nil {
-			checkSocksUDPReply(t, buf[:n], from, relay, port, payload)
-			return
-		}
+	const payload = "after idle expiry"
+	everyReply := func([]byte) bool { return true }
+	reply, from, err := harness.UDPRoundTripRetryMatch(c, relay, socksUDPPacket(host, port, payload), deadline, 250*time.Millisecond, everyReply)
+	if err != nil {
+		t.Fatalf("no datagram reached %s:%d within %s: idle expiry never freed the capacity: %v", host, port, deadline, err)
 	}
-	t.Fatalf("no datagram reached %s:%d within %s: idle expiry never freed the capacity", host, port, deadline)
+	checkSocksUDPReply(t, reply, from, relay, port, payload)
 }
 
 // conformance:tags parity
