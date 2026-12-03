@@ -265,7 +265,7 @@ where
     Fut: Future<Output = Result<S, OpenFailure>> + Send + 'static,
 {
     let udp = match tcp.local_addr() {
-        Ok(addr) => match crate::udp::bind(addr).await {
+        Ok(addr) => match crate::listen::udp(&addr.to_string()).await {
             Ok(s) => {
                 log(&format!("Listening for SOCKS UDP on {addr}"));
                 Some(s)

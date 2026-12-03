@@ -34,6 +34,28 @@ pub fn tcp_std(addr: &str) -> io::Result<std::net::TcpListener> {
     })
 }
 
+/// A UDP socket listening on `addr` (`host:port`), dual-stack for a wildcard host
+/// (Go's `net.ListenUDP`). Replies go to the address `recv_from` reported, as received:
+/// an IPv4 client on a dual-stack socket is `::ffff:a.b.c.d`, which that socket can answer.
+pub async fn udp(addr: &str) -> io::Result<tokio::net::UdpSocket> {
+    let socket = udp_std(addr)?;
+    socket.set_nonblocking(true)?;
+    let socket = tokio::net::UdpSocket::from_std(socket)?;
+    // As every UDP socket chisel binds (Go's too): no WSAECONNRESET on Windows (crs-k84).
+    crate::udp::quiet_icmp_errors(&socket)?;
+    Ok(socket)
+}
+
+/// Whether a UDP socket could be bound on `addr` right now.
+pub fn can_listen_udp(addr: &str) -> bool {
+    udp_std(addr).is_ok()
+}
+
+/// [`udp`] as a blocking std socket.
+pub fn udp_std(addr: &str) -> io::Result<std::net::UdpSocket> {
+    first_bound(addr, |a| Ok(bind(a, Type::DGRAM, Protocol::UDP)?.into()))
+}
+
 /// Binds the first address `addr` resolves to that binds, like std's `bind`.
 fn first_bound<T>(addr: &str, bind: impl Fn(SocketAddr) -> io::Result<T>) -> io::Result<T> {
     let mut last = None;
@@ -61,17 +83,11 @@ fn bind(addr: SocketAddr, ty: Type, protocol: Protocol) -> io::Result<Socket> {
     socket(addr, ty, protocol, false)
 }
 
-/// `[::]:p` for the IPv4 wildcard `0.0.0.0:p`.
+/// The dual-stack `[::]:p` for a wildcard address: Go treats both `0.0.0.0` and `::` that way.
 fn dual_stack(addr: SocketAddr) -> Option<SocketAddr> {
-    match addr {
-        SocketAddr::V4(v4) if v4.ip().is_unspecified() => Some(SocketAddr::V6(SocketAddrV6::new(
-            Ipv6Addr::UNSPECIFIED,
-            v4.port(),
-            0,
-            0,
-        ))),
-        _ => None,
-    }
+    addr.ip()
+        .is_unspecified()
+        .then(|| SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, addr.port(), 0, 0)))
 }
 
 fn socket(addr: SocketAddr, ty: Type, protocol: Protocol, dual: bool) -> io::Result<Socket> {
@@ -112,6 +128,33 @@ mod tests {
     fn specific_host_is_not_widened() {
         let listener = tcp_std("127.0.0.1:0").unwrap();
         assert!(listener.local_addr().unwrap().is_ipv4());
+    }
+
+    /// A wildcard UDP socket answers each client in its own family.
+    #[test]
+    fn wildcard_udp_socket_answers_ipv4_and_ipv6_clients() {
+        let server = udp_std("0.0.0.0:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let mut clients = vec![std::net::UdpSocket::bind("127.0.0.1:0").unwrap()];
+        if has_ipv6() {
+            clients.push(std::net::UdpSocket::bind("[::1]:0").unwrap());
+        }
+        for client in clients {
+            let target = if client.local_addr().unwrap().is_ipv4() {
+                "127.0.0.1"
+            } else {
+                "::1"
+            };
+            client.send_to(b"ping", (target, port)).unwrap();
+            let mut buf = [0u8; 8];
+            let (n, from) = server.recv_from(&mut buf).unwrap();
+            server.send_to(&buf[..n], from).unwrap();
+            client
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let n = client.recv(&mut buf).unwrap();
+            assert_eq!(&buf[..n], b"ping");
+        }
     }
 
     /// A taken port is reported, whichever family holds it.

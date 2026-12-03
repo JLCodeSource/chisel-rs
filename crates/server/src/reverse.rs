@@ -16,7 +16,7 @@ use tokio::task::JoinSet;
 pub fn can_listen(remote: &Remote) -> bool {
     match remote.local_proto.as_str() {
         "tcp" => chisel_tunnel::listen::can_listen_tcp(&remote.local()),
-        "udp" => std::net::UdpSocket::bind(remote.local()).is_ok(),
+        "udp" => chisel_tunnel::listen::can_listen_udp(&remote.local()),
         _ => false,
     }
 }
@@ -113,7 +113,7 @@ async fn serve_udpsocks(log: Logger, handle: server::Handle, listener: TcpListen
 /// The UDP flavour: datagrams for the local socket go through one `chisel` channel to the client
 /// (`dest/udp`), which talks to the target. A bind failure closes the session like TCP.
 async fn bind_reverse_udp(log: Logger, handle: server::Handle, remote: Remote) {
-    let socket = match chisel_tunnel::udp::bind(remote.local()).await {
+    let socket = match chisel_tunnel::listen::udp(&remote.local()).await {
         Ok(s) => s,
         Err(e) => {
             info!(

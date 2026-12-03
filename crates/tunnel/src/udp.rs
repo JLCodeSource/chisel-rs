@@ -21,9 +21,18 @@ use tokio::task::JoinHandle;
 /// WSAECONNRESET, and a relay reading it would stop (crs-k84). Elsewhere this is a plain bind.
 pub async fn bind(addr: impl tokio::net::ToSocketAddrs) -> io::Result<UdpSocket> {
     let socket = UdpSocket::bind(addr).await?;
-    #[cfg(windows)]
-    windows::no_icmp_unreachable_errors(&socket)?;
+    quiet_icmp_errors(&socket)?;
     Ok(socket)
+}
+
+/// Windows' ICMP-unreachable errors off on `socket`, as [`bind`] does; nothing elsewhere. For
+/// sockets bound another way, such as `listen::udp`'s dual-stack listeners.
+pub(crate) fn quiet_icmp_errors(socket: &UdpSocket) -> io::Result<()> {
+    #[cfg(windows)]
+    windows::no_icmp_unreachable_errors(socket)?;
+    #[cfg(not(windows))]
+    let _ = socket;
+    Ok(())
 }
 
 /// [`bind`] on the unspecified address of one IP family, any port: the local end of a socket
