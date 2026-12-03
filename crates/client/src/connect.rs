@@ -500,13 +500,15 @@ async fn bind_remotes(
                 remote.remote(),
             ));
         } else {
-            let listener = TcpListener::bind(remote.local()).await.map_err(|e| {
-                // Go's `Proxy.Errorf("tcp: %s", err)`, prefixed with the client's logger.
-                format!(
-                    "client: tun: proxy#{remote}: tcp: {}",
-                    listen_error(&remote.local(), &e)
-                )
-            })?;
+            let listener = chisel_tunnel::listen::tcp(&remote.local())
+                .await
+                .map_err(|e| {
+                    // Go's `Proxy.Errorf("tcp: %s", err)`, prefixed with the client's logger.
+                    format!(
+                        "client: tun: proxy#{remote}: tcp: {}",
+                        listen_error(&remote.local(), &e)
+                    )
+                })?;
             log_listening(log, remote);
             if remote.udpsocks {
                 listeners.spawn(serve_udpsocks(

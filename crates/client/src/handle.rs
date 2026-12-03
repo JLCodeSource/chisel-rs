@@ -349,7 +349,7 @@ fn non_empty(v: &str) -> Option<&str> {
 
 /// Whether `remote`'s local TCP address can be bound right now (Go `Remote.CanListen`).
 fn can_listen(remote: &Remote) -> bool {
-    std::net::TcpListener::bind(remote.local()).is_ok()
+    chisel_tunnel::listen::can_listen_tcp(&remote.local())
 }
 
 /// Go `NewClient`'s remote validation (client/client.go:154-174), in Go's order.

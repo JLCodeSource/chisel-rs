@@ -15,7 +15,7 @@ use tokio::task::JoinSet;
 /// Go's `Remote.CanListen` for TCP: can the local address be bound right now?
 pub fn can_listen(remote: &Remote) -> bool {
     match remote.local_proto.as_str() {
-        "tcp" => std::net::TcpListener::bind(remote.local()).is_ok(),
+        "tcp" => chisel_tunnel::listen::can_listen_tcp(&remote.local()),
         "udp" => std::net::UdpSocket::bind(remote.local()).is_ok(),
         _ => false,
     }
@@ -23,7 +23,7 @@ pub fn can_listen(remote: &Remote) -> bool {
 
 /// Bind the local side of a reverse remote.
 pub async fn listen(remote: &Remote) -> std::io::Result<TcpListener> {
-    TcpListener::bind(remote.local()).await
+    chisel_tunnel::listen::tcp(&remote.local()).await
 }
 
 /// Listen for a reverse remote and tunnel each connection to the client over a

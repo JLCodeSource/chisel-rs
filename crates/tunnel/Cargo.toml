@@ -24,6 +24,7 @@ tokio-tungstenite.workspace = true
 futures-util.workspace = true
 tokio-rustls.workspace = true
 russh.workspace = true
+socket2 = "0.6.5"
 
 # Go turns off ICMP-unreachable reporting on every Windows UDP socket (udp::bind).
 [target.'cfg(windows)'.dependencies]

@@ -452,7 +452,10 @@ where
         shared: shared.clone(),
         id,
     };
-    let bound = ip_port(src.local_addr()?.ip(), udp.local_addr()?.port());
+    let bound = ip_port(
+        src.local_addr()?.ip().to_canonical(),
+        udp.local_addr()?.port(),
+    );
     reply(&mut src, REP_SUCCESS, Some(bound)).await?;
     let (mut from_exit, mut to_exit) = tokio::io::split(ch);
     // Every worker ends the association; dropping the set aborts the rest.

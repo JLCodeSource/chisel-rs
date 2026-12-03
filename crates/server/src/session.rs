@@ -170,7 +170,11 @@ async fn connection(
     id: u32,
     stop: Stop,
 ) -> Result<(), String> {
-    let peer_addr = tcp.peer_addr().ok();
+    // Canonical: a dual-stack listener reports IPv4 peers as ::ffff:a.b.c.d (B-111).
+    let peer_addr = tcp
+        .peer_addr()
+        .ok()
+        .map(|a| std::net::SocketAddr::new(a.ip().to_canonical(), a.port()));
     let peer = peer_addr.map(|a| a.to_string()).unwrap_or_default();
     let origin = Origin {
         id,
