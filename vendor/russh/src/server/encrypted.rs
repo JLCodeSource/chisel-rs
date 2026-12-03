@@ -2038,7 +2038,11 @@ impl Session {
 
                 if let Some(channel_sender) = self.channels.remove(&channel_num) {
                     channel_sender
-                        .send(ChannelMsg::OpenFailure(reason))
+                        // CHISEL PATCH 15: keep the peer's description (Go's reject text).
+                        .send(ChannelMsg::OpenFailure(ChannelOpenFailure::Other {
+                            code: reason.code(),
+                            reason: description,
+                        }))
                         .await
                         .map_err(|_| crate::Error::SendError)?;
                 }

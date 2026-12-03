@@ -20,3 +20,44 @@ fn tuned(stream: TcpStream) -> io::Result<TcpStream> {
     stream.set_nodelay(true)?;
     Ok(stream)
 }
+
+/// The channel-open rejection Go's exit side sends when the target dial fails:
+/// `ssh.ConnectionFailed` carrying `err.Error()` of `net.Dialer` (`tunnel_out_ssh.go:69-75`).
+pub fn connect_failed(dest: &str, err: &io::Error) -> russh::ChannelOpenFailure {
+    russh::ChannelOpenFailure::Other {
+        code: 2,
+        reason: dial_error_text(dest, err),
+    }
+}
+
+/// Go's `net.Dialer` error text for a failed dial of `dest`.
+fn dial_error_text(dest: &str, err: &io::Error) -> String {
+    match err.kind() {
+        io::ErrorKind::TimedOut => format!("dial tcp {dest}: i/o timeout"),
+        _ => {
+            let os = err.to_string();
+            let os = os.split(" (os error").next().unwrap_or(&os).to_lowercase();
+            format!("dial tcp {dest}: connect: {os}")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Go's `net.Dialer` error texts, which Go sends as the channel reject reason.
+    #[test]
+    fn dial_failures_read_like_gos_net_errors() {
+        let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
+        assert_eq!(
+            dial_error_text("127.0.0.1:1", &refused),
+            "dial tcp 127.0.0.1:1: connect: connection refused"
+        );
+        let timed_out = io::Error::from(io::ErrorKind::TimedOut);
+        assert_eq!(
+            dial_error_text("10.0.0.1:81", &timed_out),
+            "dial tcp 10.0.0.1:81: i/o timeout"
+        );
+    }
+}

@@ -2,6 +2,8 @@ package conformance_test
 
 import (
 	"fmt"
+	"io"
+	"net"
 	"strings"
 	"syscall"
 	"testing"
@@ -102,4 +104,78 @@ func TestQuietOmitsTunnelDebugLines(t *testing.T) {
 			}
 		}
 	}
+}
+
+// startAsymmetric serves a target that reads a 4-byte request, answers 100
+// bytes and closes, so the two directions carry different byte counts.
+func startAsymmetric(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				if _, err := io.ReadFull(c, make([]byte, 4)); err == nil {
+					_, _ = c.Write(make([]byte, 100))
+				}
+			}()
+		}
+	}()
+	return l.Addr().String()
+}
+
+// askAsymmetric sends the 4-byte request through local and reads the 100-byte answer.
+func askAsymmetric(t *testing.T, local string) {
+	t.Helper()
+	c, err := net.Dial("tcp", local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(c)
+	if err != nil || len(got) != 100 {
+		t.Fatalf("read %d bytes (%v), want 100", len(got), err)
+	}
+}
+
+// The byte counts follow cio.Pipe's argument order (share/cio/pipe.go:19-40):
+// the listening side's "sent" is what its local connection sent into the tunnel
+// (tunnel_in_proxy.go:181), the exit side's "sent" what it wrote to the target
+// (tunnel_out_ssh.go:118). A forward remote: the client listens, the server dials.
+//
+// conformance:tags parity
+func TestVerboseLogsCountForwardTrafficFromEachSide(t *testing.T) {
+	srv := harness.StartServer(t, "-v")
+	port := harness.FreePort(t)
+	client := harness.StartClient(t, srv.Via("-v"), fmt.Sprintf("127.0.0.1:%d:%s", port, startAsymmetric(t)))
+	local := fmt.Sprintf("127.0.0.1:%d", port)
+	harness.WaitPort(t, local, 5*time.Second)
+	askAsymmetric(t, local)
+	client.WaitLog(t, ": Close (sent 4B received 100B)", 5*time.Second)
+	srv.WaitLog(t, "sent 4B received 100B", 5*time.Second)
+}
+
+// The same for a reverse remote: the server listens, the client dials.
+//
+// conformance:tags parity
+func TestVerboseLogsCountReverseTrafficFromEachSide(t *testing.T) {
+	srv := harness.StartServer(t, "-v", "--reverse")
+	port := harness.FreePort(t)
+	client := harness.StartClient(t, srv.Via("-v"), fmt.Sprintf("R:127.0.0.1:%d:%s", port, startAsymmetric(t)))
+	local := fmt.Sprintf("127.0.0.1:%d", port)
+	harness.WaitPort(t, local, 5*time.Second)
+	askAsymmetric(t, local)
+	srv.WaitLog(t, ": Close (sent 4B received 100B)", 5*time.Second)
+	client.WaitLog(t, "sent 4B received 100B", 5*time.Second)
 }

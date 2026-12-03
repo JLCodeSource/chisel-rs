@@ -4,7 +4,6 @@
 use chisel_core::remote::l4_proto;
 use chisel_tunnel::udp::Limits;
 use russh::Channel;
-use russh::ChannelOpenFailure;
 use russh::client::{ChannelOpenHandle, Msg};
 
 use crate::log::debug;
@@ -35,7 +34,9 @@ pub async fn serve(
         }
         Err(e) => {
             debug!("tun: Failed to dial {target}: {e}");
-            reply.reject(ChannelOpenFailure::ConnectFailed).await;
+            reply
+                .reject(chisel_tunnel::tcp::connect_failed(&target, &e))
+                .await;
         }
     }
 }

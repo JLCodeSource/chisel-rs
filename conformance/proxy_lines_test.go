@@ -2,6 +2,7 @@ package conformance_test
 
 import (
 	"fmt"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -54,4 +55,42 @@ func TestClientBindFailureNamesTheProxy(t *testing.T) {
 	assertContains(t, "client logs", out,
 		fmt.Sprintf("tun: proxy#127.0.0.1:%d=>1: Listening", port),
 		fmt.Sprintf("tun: proxy#127.0.0.1:%d=>2: tcp: listen tcp 127.0.0.1:%d: bind: address already in use", port, port))
+}
+
+// B-145: when the exit side cannot reach the target it rejects the channel
+// (share/tunnel/tunnel_out_ssh.go:66-76), and the client's listening proxy logs
+// the refusal at info level under its conn logger
+// (share/tunnel/tunnel_in_proxy.go:166,176).
+//
+// conformance:tags parity
+func TestClientLogsStreamErrorWhenTheTargetRefuses(t *testing.T) {
+	srv := harness.StartServer(t)
+	port, closed := harness.FreePort(t), harness.FreePort(t)
+	client := harness.StartClient(t, srv, fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%d", port, closed))
+	proxy := fmt.Sprintf("client: tun: proxy#127.0.0.1:%d=>%d", port, closed)
+	client.WaitLog(t, proxy+": Listening", 5*time.Second)
+	conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	client.WaitLog(t, fmt.Sprintf("%s: conn#1: Stream error: ssh: rejected: connect failed (\"dial tcp 127.0.0.1:%d: connect: connection refused\")", proxy, closed), 5*time.Second)
+}
+
+// B-145: the same line from the server's listening proxy for a reverse remote,
+// under the session prefix.
+//
+// conformance:tags parity
+func TestServerLogsStreamErrorWhenTheReverseTargetRefuses(t *testing.T) {
+	srv := harness.StartServer(t, "--reverse")
+	port, closed := harness.FreePort(t), harness.FreePort(t)
+	harness.StartClient(t, srv, fmt.Sprintf("R:127.0.0.1:%d:127.0.0.1:%d", port, closed))
+	proxy := fmt.Sprintf("session#1: tun: proxy#R:127.0.0.1:%d=>%d", port, closed)
+	srv.WaitLog(t, proxy+": Listening", 5*time.Second)
+	conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	srv.WaitLog(t, fmt.Sprintf("%s: conn#1: Stream error: ssh: rejected: connect failed (\"dial tcp 127.0.0.1:%d: connect: connection refused\")", proxy, closed), 5*time.Second)
 }

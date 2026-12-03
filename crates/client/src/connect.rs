@@ -10,7 +10,7 @@ use chisel_core::keys::{
 };
 use chisel_core::remote::Remote;
 use chisel_core::users::parse_auth;
-use chisel_tunnel::stats::{ConnCount, copy_one_way, size_str};
+use chisel_tunnel::stats::{ConnCount, Unopened, copy_one_way, pipe_remote};
 use chisel_tunnel::{ws_upgrade, ws_upgrade_tls};
 use russh::client::{self, ChannelOpenHandle, Handle, Msg};
 use russh::keys::PublicKeyOrCertificate;
@@ -779,34 +779,29 @@ where
         count += 1;
         let name = format!("{name}: conn#{count}");
         tokio::spawn(async move {
-            debug!("tun: proxy#{name}: Open");
-            let Some(session) = session_for(&mut slot, wait).await else {
-                debug!("tun: proxy#{name}: No remote connection");
-                return;
+            let open = async {
+                let session = session_for(&mut slot, wait)
+                    .await
+                    .ok_or(Unopened::NoTunnel)?;
+                let chan = session
+                    .channel_open_custom("chisel", dest.as_bytes())
+                    .await
+                    .map_err(|e| Unopened::Refused(chisel_tunnel::open_error_text(&e)))?;
+                Ok(chan.into_stream())
             };
-            if let Some((sent, received)) = pipe_through_channel(&session, &dest, conn).await {
-                debug!(
-                    "tun: proxy#{name}: Close (sent {} received {})",
-                    size_str(sent),
-                    size_str(received)
-                );
-            }
+            pipe_remote(
+                conn,
+                open,
+                |line| debug!("tun: proxy#{name}: {line}"),
+                |line| info!("tun: proxy#{name}: {line}"),
+            )
+            .await;
         });
     }
 }
 
-/// Open a `chisel` channel to `dest` and copy both ways until either side closes, returning
-/// the bytes sent and received; `None` when the channel could not be opened.
-async fn pipe_through_channel(
-    session: &Handle<Handler>,
-    dest: &str,
-    mut local: impl AsyncRead + AsyncWrite + Unpin,
-) -> Option<(u64, u64)> {
-    let chan = open_logged(session, dest).await?;
-    Some(chisel_tunnel::stats::pipe(&mut local, &mut chan.into_stream()).await)
-}
-
-/// Opens a `chisel` channel to `dest`; a refusal is logged as Go's `Stream error` and yields `None`.
+/// Opens the stdio pass's `chisel` channel to `dest`; a refusal is logged as Go's
+/// `Stream error` and yields `None`.
 async fn open_logged(session: &Handle<Handler>, dest: &str) -> Option<Channel<Msg>> {
     match session.channel_open_custom("chisel", dest.as_bytes()).await {
         Ok(chan) => Some(chan),
