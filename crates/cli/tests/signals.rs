@@ -3,7 +3,11 @@
 //! share/cos/signal.go:16-31), and the debug `tun: Unbound proxies` line (share/tunnel/tunnel.go:185).
 #![cfg(unix)]
 
+mod common;
+
+use common::StartError;
 use std::io::{BufRead, BufReader};
+use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -84,11 +88,16 @@ const SECS: fn(u64) -> Duration = Duration::from_secs;
 /// A client whose server is unreachable, so it sits in the retry loop. `extra` goes before the
 /// server argument.
 fn retrying_client(extra: &[&str], min_retry: &str) -> Proc {
-    let port = std::net::TcpListener::bind("0.0.0.0:0")
+    let port = TcpListener::bind("0.0.0.0:0")
         .unwrap()
         .local_addr()
         .unwrap()
         .port();
+    retrying_client_on(port, extra, min_retry).unwrap()
+}
+
+/// The same, with its local listener on `port`.
+fn retrying_client_on(port: u16, extra: &[&str], min_retry: &str) -> Result<Proc, StartError> {
     let remote = format!("{port}:127.0.0.1:9");
     let mut args = vec!["client"];
     args.extend_from_slice(extra);
@@ -99,7 +108,24 @@ fn retrying_client(extra: &[&str], min_retry: &str) -> Proc {
         min_retry,
     ]);
     args.extend(["127.0.0.1:1", &remote]);
-    Proc::start(&args)
+    Ok(Proc::start(&args))
+}
+
+/// The hazard (crs-y6w): the client must bind the port the helper picked, and another process
+/// can take it first. The client then exits ("Client cannot listen on"), and every test waited
+/// 10 s for a "Retrying in" that never came. The helper must see the lost port, not wait on it.
+#[test]
+fn a_taken_client_port_is_reported_not_waited_on() {
+    let decoy = TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = decoy.local_addr().unwrap().port();
+    match retrying_client_on(port, &[], "30s") {
+        Err(StartError::AddrInUse(_)) => {}
+        Err(other) => panic!("expected an address-in-use failure, got {other:?}"),
+        Ok(client) => panic!(
+            "reported a retrying client on port {port}, which another listener owns:\n{}",
+            client.logs()
+        ),
+    }
 }
 
 fn assert_stats_line(logs: &str) {

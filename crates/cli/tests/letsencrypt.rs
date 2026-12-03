@@ -7,8 +7,9 @@
 
 mod common;
 
-use common::free_port;
-use std::net::TcpStream;
+use common::{StartError, free_port};
+use std::ffi::OsStr;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -109,7 +110,36 @@ struct Chisel {
     log: PathBuf,
 }
 
-fn start_chisel(dir: &Path, port: u16, directory: &str, ca: &Path, tag: &str) -> Chisel {
+/// Starts Pebble with its directory on `listen`; ready once Pebble serves on that port.
+fn start_pebble(
+    bin: &OsStr,
+    dir: &Path,
+    certs: &Path,
+    [listen, mgmt, tls_port]: [u16; 3],
+) -> Result<Proc, StartError> {
+    let config = pebble_config(dir, certs, listen, mgmt, tls_port);
+    let pebble = Proc(
+        Command::new(bin)
+            .arg("-config")
+            .arg(&config)
+            .env("PEBBLE_VA_NOSLEEP", "1")
+            .env("PEBBLE_WFE_NONCEREJECT", "0")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("run pebble"),
+    );
+    wait_for_port(listen);
+    Ok(pebble)
+}
+
+fn start_chisel(
+    dir: &Path,
+    port: u16,
+    directory: &str,
+    ca: &Path,
+    tag: &str,
+) -> Result<Chisel, StartError> {
     let log = dir.join(format!("{tag}.log"));
     let file = std::fs::File::create(&log).unwrap();
     let proc = Command::new(env!("CARGO_BIN_EXE_chisel"))
@@ -129,10 +159,10 @@ fn start_chisel(dir: &Path, port: u16, directory: &str, ca: &Path, tag: &str) ->
         .spawn()
         .expect("run chisel");
     wait_for_port(port);
-    Chisel {
+    Ok(Chisel {
         _proc: Proc(proc),
         log,
-    }
+    })
 }
 
 fn read_log(c: &Chisel) -> String {
@@ -154,24 +184,12 @@ fn tls_domain_obtains_a_certificate_from_the_acme_server_and_caches_it() {
     std::fs::create_dir_all(&dir).unwrap();
 
     let (listen, mgmt, port) = (free_port(), free_port(), free_port());
-    let config = pebble_config(&dir, &certs, listen, mgmt, port);
-    let _pebble = Proc(
-        Command::new(bin)
-            .arg("-config")
-            .arg(&config)
-            .env("PEBBLE_VA_NOSLEEP", "1")
-            .env("PEBBLE_WFE_NONCEREJECT", "0")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("run pebble"),
-    );
-    wait_for_port(listen);
+    let _pebble = start_pebble(&bin, &dir, &certs, [listen, mgmt, port]).unwrap();
     let directory = format!("https://localhost:{listen}/dir");
     let ca = certs.join("pebble.minica.pem");
 
     // First start: nothing cached, so the handshake triggers an ACME order (tls-alpn-01).
-    let first = start_chisel(&dir, port, &directory, &ca, "first");
+    let first = start_chisel(&dir, port, &directory, &ca, "first").unwrap();
     let leaf = leaf_for(port, "localhost").expect("handshake after ordering");
     let log = read_log(&first);
     assert!(
@@ -205,11 +223,59 @@ fn tls_domain_obtains_a_certificate_from_the_acme_server_and_caches_it() {
     drop(first);
 
     // Restart with the ACME server unreachable: the cached certificate is served.
-    let second = start_chisel(&dir, port, "https://localhost:1/dir", &ca, "second");
+    let second = start_chisel(&dir, port, "https://localhost:1/dir", &ca, "second").unwrap();
     assert_eq!(leaf_for(port, "localhost").unwrap(), leaf);
     assert!(
         !read_log(&second).contains("Accepting LetsEncrypt TOS"),
         "no new account when cached"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A scratch directory for one test, removed first so a rerun starts clean.
+fn scratch(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("chisel-le-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// The hazard (crs-y6w): readiness was a connect probe, which any listener on the port
+/// satisfies, so a chisel that had died of EADDRINUSE was reported as up and the TLS handshake
+/// then went to a stranger. Readiness must come from chisel itself.
+#[test]
+fn a_foreign_listener_on_the_port_is_not_mistaken_for_chisel() {
+    let dir = scratch("decoy");
+    let decoy = TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = decoy.local_addr().unwrap().port();
+    let ca = dir.join("unused-ca.pem");
+    match start_chisel(&dir, port, "https://localhost:1/dir", &ca, "decoy") {
+        Err(StartError::AddrInUse(_)) => {}
+        Err(other) => panic!("expected an address-in-use failure, got {other:?}"),
+        Ok(_) => panic!("reported chisel on port {port}, which another listener owns"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same hazard for Pebble: its log says "Listening on" before it binds, so only Pebble's
+/// own TLS certificate on the port proves it is Pebble.
+#[test]
+fn a_foreign_listener_on_the_port_is_not_mistaken_for_pebble() {
+    let (Some(bin), Some(certs)) = (
+        std::env::var_os("PEBBLE_BIN"),
+        std::env::var_os("PEBBLE_CERTS"),
+    ) else {
+        eprintln!("SKIP: set PEBBLE_BIN and PEBBLE_CERTS to run the Pebble readiness test");
+        return;
+    };
+    let dir = scratch("pebble-decoy");
+    let decoy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = decoy.local_addr().unwrap().port();
+    let ports = [listen, free_port(), free_port()];
+    match start_pebble(&bin, &dir, Path::new(&certs), ports) {
+        Err(StartError::AddrInUse(_)) => {}
+        Err(other) => panic!("expected an address-in-use failure, got {other:?}"),
+        Ok(_) => panic!("reported Pebble on port {listen}, which another listener owns"),
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
