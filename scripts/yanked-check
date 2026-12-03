@@ -84,15 +84,18 @@ def find_yanked(pins_by_lockfile, fetch=fetch_index, workers=8):
     )
 
 
+def shown(path):
+    """A lockfile path as reported: relative to the checkout when inside it."""
+    path = path.resolve()
+    return path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
+
+
 def main(argv=None, fetch=fetch_index, out=sys.stdout):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("lockfiles", nargs="*", type=Path)
     args = parser.parse_args(argv)
     lockfiles = args.lockfiles or [ROOT / p for p in LOCKFILES]
-    pins = {
-        (p.relative_to(ROOT) if p.is_relative_to(ROOT) else p): locked_packages(p)
-        for p in (lf.resolve() for lf in lockfiles)
-    }
+    pins = {shown(lockfile): locked_packages(lockfile) for lockfile in lockfiles}
     try:
         found = find_yanked(pins, fetch)
     except (urllib.error.URLError, OSError) as e:
