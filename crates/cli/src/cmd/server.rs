@@ -3,7 +3,7 @@
 
 use chisel_rs::server::{Config, Server};
 
-use super::non_empty;
+use super::{block_on, non_empty, wait_or_interrupt};
 use clap::Args;
 
 /// Run chisel in server mode.
@@ -138,21 +138,9 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
     if args.pid {
         chisel_core::pid::write_pid_file()?;
     }
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?;
-    runtime
-        .block_on(async {
-            server.start(&host, &port).await?;
-            let interrupt = chisel_core::signal::install();
-            tokio::select! {
-                result = server.wait() => result,
-                () = interrupt => {
-                    server.shutdown();
-                    server.wait().await
-                }
-            }
-        })
-        .map_err(|e| e.to_string())
+    block_on(async {
+        server.start(&host, &port).await?;
+        let interrupt = chisel_core::signal::install();
+        wait_or_interrupt(interrupt, || server.wait(), || server.shutdown()).await
+    })
 }
