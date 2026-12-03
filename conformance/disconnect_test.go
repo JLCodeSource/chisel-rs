@@ -79,6 +79,16 @@ func TestClientGivesUpAfterMaxRetryCount(t *testing.T) {
 // which the client logs as "Connection error: <cause>"; a clean disconnect
 // logs only "Disconnected" (client/client_connect.go connectionLoop).
 //
+// The reset must reach an idle client. After an RST, Linux reports
+// ECONNRESET once, to whichever syscall comes first: if the client is
+// writing at that moment, its write takes it and the read loop then sees a
+// plain EOF ("unexpected EOF", like a clean close). Go's client does this
+// whichever server it talks to (the Rust client still names the reset). So the
+// test waits for "Connected" (handshake and config done,
+// nothing left to send; keepalive is 25s) rather than probing the tunnel,
+// since a probe makes the client open and close a channel just as the reset
+// lands (crs-8ub).
+//
 // conformance:tags mvp
 func TestClientLogsConnectionErrorOnReset(t *testing.T) {
 	srv := harness.StartServer(t)
@@ -88,13 +98,13 @@ func TestClientLogsConnectionErrorOnReset(t *testing.T) {
 	via.Port = proxy.Port
 	local := harness.FreePort(t)
 	client := harness.StartClient(t, via, fmt.Sprintf("127.0.0.1:%d:%s", local, echo))
-	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", local), 5*time.Second)
+	client.WaitLog(t, "Connected", 5*time.Second)
 
 	proxy.ResetExisting()
 
 	client.WaitLog(t, "Connection error: ", 5*time.Second)
-	// The RST reaches the client as a failed read ("connection reset by peer") or, if a
-	// write got there first, a failed write ("broken pipe"); either is a non-EOF drop.
+	// The idle client's read fails with "connection reset by peer"; "broken pipe"
+	// (a failed write) is accepted too, as either names a reset, not a clean EOF.
 	time.Sleep(200 * time.Millisecond)
 	if logs := client.Logs(); !strings.Contains(logs, "connection reset by peer") && !strings.Contains(logs, "broken pipe") {
 		t.Fatalf("Connection error does not name the reset:\n%s", logs)
