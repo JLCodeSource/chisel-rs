@@ -118,7 +118,7 @@ class Append(Fixture):
 
 def table(out, title):
     """The rows of the markdown table under the `title` heading, as lists of cells."""
-    section = out.split(f"### {title}\n", 1)[1].split("\n\n", 2)[1]
+    section = out.split(f"### {title}\n\n", 1)[1].split("\n\n", 1)[0]
     return [[c.strip() for c in line.strip("|").split("|")] for line in section.splitlines()]
 
 
@@ -173,7 +173,7 @@ class RecordJob(unittest.TestCase):
     def setUp(self):
         text = WORKFLOW.read_text()
         self.top = text[: text.index("\njobs:\n")]
-        self.assertIn("\n  record:\n", text, "bench.yml has no `record` job")
+        self.assertTrue("\n  record:\n" in text, "bench.yml has no `record` job")
         self.record = text[text.index("\n  record:\n"):]
         self.bench = text[text.index("\n  bench:\n"): text.index("\n  record:\n")]
 
