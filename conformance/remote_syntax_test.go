@@ -119,6 +119,7 @@ func TestRemoteProtocolSuffixIsCaseInsensitive(t *testing.T) {
 // B-090 (omitted local host listens on every interface)
 // conformance:tags viable
 func TestRemoteLocalHostDefaultsToAllInterfaces(t *testing.T) {
+	harness.RequireSecondLoopback(t)
 	srv := harness.StartServer(t)
 	echo := harness.StartEcho(t)
 	open, loop := harness.FreePort(t), harness.FreePort(t)
