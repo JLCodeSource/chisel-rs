@@ -82,13 +82,21 @@ def workspace_version():
         return tomllib.load(f)["workspace"]["package"]["version"]
 
 
+def split_jobs(text):
+    """{job id: its text, from the newline before its key to the next job's}, by key rather
+    than by position, so adding or reordering jobs cannot hand a test the wrong job."""
+    body = text[text.index("\njobs:\n") + len("\njobs:"):]
+    keys = list(re.finditer(r"(?m)^  ([\w-]+):\n", body))
+    ends = [k.start() - 1 for k in keys[1:]] + [len(body)]
+    return {k.group(1): body[k.start() - 1:end] for k, end in zip(keys, ends)}
+
+
 class Workflow(unittest.TestCase):
     def setUp(self):
         self.text = WORKFLOW.read_text()
-        # The publish job: from its key to the end of the file.
-        start = self.text.index("\n  publish:\n")
-        self.publish = self.text[start:]
-        self.dry_run = self.text[self.text.index("\n  dry-run:\n"):start]
+        jobs = split_jobs(self.text)
+        self.publish = jobs["publish"]
+        self.dry_run = jobs["dry-run"]
         self.top = self.text[: self.text.index("\njobs:\n")]
 
     def test_triggers_on_a_published_release_and_by_hand_with_a_tag(self):
@@ -104,7 +112,7 @@ class Workflow(unittest.TestCase):
 
     def test_every_push_to_main_gets_a_dry_run(self):
         self.assertRegex(self.top, r"\n  push:\n    branches: \[main\]\n")
-        guard = re.search(r"\n    if: (.+)\n", self.dry_run).group(1)
+        guard = self.guard(self.dry_run)
         self.assertEqual(guard, "github.event_name == 'pull_request' || "
                                 "github.event_name == 'push'")
         self.assertIn("REF: ${{ github.event.pull_request.head.sha || github.sha }}",
@@ -127,12 +135,17 @@ class Workflow(unittest.TestCase):
 
     def test_publish_job_only_runs_in_this_repository_for_a_release_or_by_hand(self):
         # An allow-list: a push or a pull request must never reach the publish job.
-        guard = re.search(r"\n    if: (.+)\n", self.publish).group(1)
+        guard = self.guard(self.publish)
         self.assertEqual(guard, f"github.repository == 'JLCodeSource/chisel-rs' && "
                                 f"({PUBLISH_EVENTS})")
 
     def test_publish_job_runs_in_the_crates_io_environment(self):
         self.assertRegex(self.publish, r"\n    environment: crates-io\n")
+
+    @staticmethod
+    def guard(job):
+        """A job's `if:` condition."""
+        return re.search(r"\n    if: (.+)\n", job).group(1)
 
     @staticmethod
     def layout(job):
