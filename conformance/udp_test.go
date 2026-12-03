@@ -112,22 +112,29 @@ func udpTunnel(t testing.TB, env []string, reverse bool, remote string, serverAr
 	return harness.StartClientEnv(t, srv, env, remote)
 }
 
+// udpExchange sends msg to addr from a fresh socket (so a new source flow)
+// and returns the first reply within timeout.
+func udpExchange(t testing.TB, addr, msg string, timeout time.Duration) (string, error) {
+	t.Helper()
+	conn, err := net.Dial("udp4", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.Write([]byte(msg))
+	buf := make([]byte, 128)
+	conn.SetReadDeadline(time.Now().Add(timeout))
+	n, err := conn.Read(buf)
+	return string(buf[:n]), err
+}
+
 // udpRoundTripRetry sends msg to inbound until the tunnel (which may still be
 // binding its listener) returns want.
 func udpRoundTripRetry(t testing.TB, inbound, msg, want string) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		conn, err := net.Dial("udp4", inbound)
-		if err != nil {
-			t.Fatal(err)
-		}
-		conn.Write([]byte(msg))
-		buf := make([]byte, 128)
-		conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-		n, err := conn.Read(buf)
-		conn.Close()
-		if err == nil && string(buf[:n]) == want {
+		if got, err := udpExchange(t, inbound, msg, 200*time.Millisecond); err == nil && got == want {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -162,18 +169,7 @@ func TestUDPConnCapRecovery(t *testing.T) {
 	udpTunnel(t, udpEnv("", "1", "300ms"), false, fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%d/udp", inbound, end.Port))
 	addr := fmt.Sprintf("127.0.0.1:%d", inbound)
 	// Each call uses a fresh source port, i.e. a new flow.
-	echo := func(msg string) (string, error) {
-		conn, err := net.Dial("udp4", addr)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.Close()
-		conn.Write([]byte(msg))
-		b := make([]byte, 128)
-		conn.SetReadDeadline(time.Now().Add(time.Second))
-		n, err := conn.Read(b)
-		return string(b[:n]), err
-	}
+	echo := func(msg string) (string, error) { return udpExchange(t, addr, msg, time.Second) }
 	// The listener may still be binding: retry flow 1 until it is served.
 	deadline := time.Now().Add(5 * time.Second)
 	for {
