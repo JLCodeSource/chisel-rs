@@ -3,6 +3,7 @@ package conformance_test
 import (
 	"fmt"
 	"net"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -93,4 +94,61 @@ func TestServerLogsStreamErrorWhenTheReverseTargetRefuses(t *testing.T) {
 	}
 	defer conn.Close()
 	srv.WaitLog(t, fmt.Sprintf("%s: conn#1: Stream error: ssh: rejected: connect failed (\"dial tcp 127.0.0.1:%d: connect: connection refused\")", proxy, closed), 5*time.Second)
+}
+
+// crs-9iy: a stdio remote runs each pass through the same Proxy.pipeRemote as
+// a TCP listener (share/tunnel/tunnel_in_proxy.go:113-123,158-183), so with -v
+// the client logs "conn#N: Open" and "conn#N: Close (sent X received Y)" under
+// the stdio proxy, numbering the passes 1, 2, ... When the one-shot target
+// closes the first channel, a later stdin byte ends pass 1 and opens pass 2.
+// How many pokes pass 1 sent before its channel closed is a race, so only the
+// received count is fixed.
+//
+// conformance:tags parity
+func TestStdioClientLogsConnOpenAndClose(t *testing.T) {
+	target := harness.StartOneShotEcho(t)
+	srv := harness.StartServer(t)
+	c := harness.StartStdioClient(t, srv.Via("-v"), "stdio:"+target.Addr)
+	c.AssertEcho(t, "first")
+	proxy := "client: tun: proxy#stdio=>" + portOf(t, target.Addr)
+	c.WaitLog(t, proxy+": conn#1: Open", 5*time.Second)
+	deadline := time.Now().Add(10 * time.Second)
+	for target.Conns() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("target saw %d connection(s), want a second pass", target.Conns())
+		}
+		c.Poke(t)
+		time.Sleep(200 * time.Millisecond)
+	}
+	c.WaitLog(t, proxy+": conn#2: Open", 5*time.Second)
+	closed := regexp.MustCompile(regexp.QuoteMeta(proxy+": conn#1: Close (sent ") + `\d+B received 5B\)`)
+	if !closed.MatchString(c.Logs()) {
+		t.Fatalf("no %q line in the stdio client log", closed)
+	}
+}
+
+// crs-9iy: a stdio pass whose channel the server refuses logs Go's info-level
+// "conn#N: Stream error: ..." under the stdio proxy, and the next pass takes
+// the next number (share/tunnel/tunnel_in_proxy.go:113-123,174-177).
+//
+// conformance:tags parity
+func TestStdioClientLogsStreamErrorPerPass(t *testing.T) {
+	srv := harness.StartServer(t)
+	port := harness.FreePort(t)
+	c := harness.StartStdioClient(t, srv, fmt.Sprintf("stdio:127.0.0.1:%d", port))
+	refused := fmt.Sprintf("Stream error: ssh: rejected: connect failed (\"dial tcp 127.0.0.1:%d: connect: connection refused\")", port)
+	proxy := fmt.Sprintf("client: tun: proxy#stdio=>%d", port)
+	c.WaitLog(t, proxy+": conn#1: "+refused, 10*time.Second)
+	c.WaitLog(t, proxy+": conn#2: "+refused, 10*time.Second)
+}
+
+// portOf is the port of a host:port address. Go's Remote.String drops a
+// 127.0.0.1 host, so a proxy for one is named by its port alone.
+func portOf(t *testing.T, addr string) string {
+	t.Helper()
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return port
 }

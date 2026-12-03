@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"os/exec"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -114,3 +115,19 @@ func (c *StdioClient) Poke(t testing.TB) {
 		t.Fatalf("write stdin: %v", err)
 	}
 }
+
+// WaitLog fails the test unless substr appears in the client's stderr within
+// timeout.
+func (c *StdioClient) WaitLog(t testing.TB, substr string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for !strings.Contains(c.Logs(), substr) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out after %s waiting for stdio client log %q", timeout, substr)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+// Logs returns the client's stderr so far.
+func (c *StdioClient) Logs() string { return c.stderr.String() }
