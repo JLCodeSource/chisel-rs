@@ -125,7 +125,7 @@ jobs:
           else
             git worktree add --detach "$data"
             git -C "$data" checkout -q --orphan bench-results
-            git -C "$data" rm -rq .
+            git -C "$data" rm -rqf .
           fi
           python3 "$GITHUB_WORKSPACE/scripts/bench-history" append --history "$data/history.jsonl" \
             --bench "$RUNNER_TEMP/results/bench.json" --id "$RUN_ID" --sha "$SHA" \
