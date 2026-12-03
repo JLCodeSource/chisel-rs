@@ -79,3 +79,21 @@ func TestFreePortReclaimsAPortWhoseClaimantHasExited(t *testing.T) {
 		t.Fatalf("claim file holds %q (%v), want this process's pid", b, err)
 	}
 }
+
+// Outside the matrix (no CHISEL_PORT_RANGE) FreePort asks the kernel for a port, and the
+// kernel may hand back one it handed out moments ago: `local, remote := FreePort(t),
+// FreePort(t)` could then be one port. FreePort promises a port it has not returned before.
+//
+// conformance:tags mvp
+func TestFreePortWithoutARangeNeverRepeatsAPort(t *testing.T) {
+	t.Setenv("CHISEL_PORT_RANGE", "")
+	t.Setenv("CHISEL_PORT_CLAIMS", t.TempDir())
+	seen := map[int]bool{}
+	for range 3000 {
+		p := FreePort(t)
+		if seen[p] {
+			t.Fatalf("FreePort returned %d twice", p)
+		}
+		seen[p] = true
+	}
+}
