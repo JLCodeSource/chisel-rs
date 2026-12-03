@@ -19,7 +19,10 @@ CONFIG = ROOT / ".github" / "dependabot.yml"
 
 
 def entries(text):
-    """The `updates:` entries as {"ecosystem", "directory", "text"} dicts."""
+    """The `updates:` entries as {"ecosystem", "directories", "text"} dicts.
+
+    `directories` merges the `directory:` value and any `directories:` list.
+    """
     body = text[text.index("\nupdates:\n"):]
     blocks = re.split(r"^  - (?=package-ecosystem:)", body, flags=re.M)[1:]
     found = []
@@ -46,10 +49,14 @@ class Dependabot(unittest.TestCase):
         self.assertEqual(len(matches), 1, f"one {ecosystem} entry for {directory}")
         return matches[0]
 
-    def test_never_bumps_the_go_reference_implementation(self):
+    def assert_no_entry_under(self, top):
+        """No entry of any ecosystem points into the top-level directory `top`."""
         for e in self.entries:
             for d in e["directories"]:
-                self.assertFalse(d.strip("/").startswith("upstream"), f"{e['ecosystem']} {d}")
+                self.assertFalse(d.strip("/").startswith(top), f"{e['ecosystem']} {d}")
+
+    def test_never_bumps_the_go_reference_implementation(self):
+        self.assert_no_entry_under("upstream")
 
     def test_conformance_keeps_gomod_updates(self):
         self.assertTrue((ROOT / "conformance" / "go.mod").is_file())
@@ -58,9 +65,7 @@ class Dependabot(unittest.TestCase):
     def test_rust_workspace_gets_cargo_updates_without_vendor_russh(self):
         cargo = self.entry("cargo", "/")
         self.assertRegex(cargo["text"], r'exclude-paths:\n\s+- "vendor/\*\*"')
-        for e in self.entries:
-            for d in e["directories"]:
-                self.assertFalse(d.strip("/").startswith("vendor"), f"{e['ecosystem']} {d}")
+        self.assert_no_entry_under("vendor")
 
     def test_github_actions_keep_updates(self):
         self.entry("github-actions", "/")
