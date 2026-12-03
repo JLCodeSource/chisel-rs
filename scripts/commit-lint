@@ -31,7 +31,6 @@ TYPES = ("test", "feat", "fix", "refactor", "docs", "chore", "ci")
 MAX_SUBJECT = 100
 SUBJECT_RE = re.compile(r"^(%s)(\([^()\s]+\))?!?: \S.*$" % "|".join(TYPES))
 CODE_DIRS = ("crates/", "vendor/", "conformance/")
-EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # git's empty tree, for root commits
 BOT_EMAIL_RE = re.compile(r"^(\d+\+)?dependabot\[bot\]@users\.noreply\.github\.com$")
 
 
@@ -76,22 +75,22 @@ def commits(before, after, branch):
 
 
 def describe(sha):
-    subject = git("log", "-1", "--format=%s", sha).stdout.rstrip("\n")
+    """(subject, changed files, authored by Dependabot, refactor: diff is whitespace only)."""
+    email, subject = git("log", "-1", "--format=%ae%x00%s", sha).stdout.rstrip("\n").split("\0", 1)
     files = git("diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha).stdout.split()
     ws_only = bool(files) and kind(subject) == "refactor" and whitespace_only(sha)
-    return subject, files, is_dependabot(sha), ws_only
+    return subject, files, is_dependabot(email), ws_only
 
 
 def whitespace_only(sha):
-    """True when the commit's diff against its first parent ignores to nothing under -w."""
-    parent = sha + "^" if commit_exists(sha + "^") else EMPTY_TREE
-    return git("diff", "-w", "--quiet", parent, sha, check=False).returncode == 0
+    """True when the commit's patch is empty under -w. git show diffs a root commit
+    against the empty tree itself, and still shows mode changes and new files."""
+    return git("show", "-w", "--format=", sha).stdout == ""
 
 
-def is_dependabot(sha):
-    """True when the commit's author is the Dependabot bot (by email, not subject)."""
-    email = git("log", "-1", "--format=%ae", sha).stdout.strip()
-    return bool(BOT_EMAIL_RE.match(email))
+def is_dependabot(email):
+    """True when the author email is the Dependabot bot's (by email, not subject)."""
+    return bool(BOT_EMAIL_RE.match(email.strip()))
 
 
 def kind(subject):
