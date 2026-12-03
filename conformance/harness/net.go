@@ -18,24 +18,20 @@ var (
 // FreePort returns a TCP port on 127.0.0.1 that was free a moment ago and has
 // not been returned before by this process. With CHISEL_PORT_RANGE=lo-hi (set
 // by the matrix so concurrent combos cannot collide) it picks from that range,
-// skipping ports that another live process has claimed (portclaim.go), so a
-// second suite running on the same machine cannot be handed the same port.
+// else it asks the kernel. Either way it skips ports another live process has
+// claimed (portclaim.go), so a second suite running on the same machine cannot
+// be handed the same port.
 func FreePort(t testing.TB) int {
 	t.Helper()
+	candidate, where := func() int { return kernelFreePort(t) }, "from the kernel"
 	var lo, hi int
+	if _, err := fmt.Sscanf(os.Getenv("CHISEL_PORT_RANGE"), "%d-%d", &lo, &hi); err == nil && hi >= lo {
+		candidate, where = func() int { return lo + rand.IntN(hi-lo+1) }, fmt.Sprintf("in %d-%d", lo, hi)
+	}
 	portMu.Lock()
 	defer portMu.Unlock()
-	if _, err := fmt.Sscanf(os.Getenv("CHISEL_PORT_RANGE"), "%d-%d", &lo, &hi); err != nil || hi < lo {
-		for range 1000 {
-			if p := kernelFreePort(t); !portUsed[p] {
-				portUsed[p] = true
-				return p
-			}
-		}
-		t.Fatal("no free port the kernel had not already handed out")
-	}
 	for range 1000 {
-		p := lo + rand.IntN(hi-lo+1)
+		p := candidate()
 		if portUsed[p] || !claimPort(p) {
 			continue
 		}
@@ -45,7 +41,7 @@ func FreePort(t testing.TB) int {
 			return p
 		}
 	}
-	t.Fatalf("no free port in %d-%d", lo, hi)
+	t.Fatalf("no free port %s", where)
 	return 0
 }
 
