@@ -144,7 +144,8 @@ top of the signature's own, all in pure Rust, on every connection. chisel signs 
 with an aws-lc-rs key pair prepared once (`chisel_core::keys::HostKey::signer`), with a random
 nonce like Go's `crypto/ecdsa`. The signature format on the wire is unchanged. Test:
 `session::tests::key_exchange_signs_through_the_host_key_signer` (chisel-rs-server) and
-`host_key_signatures_are_randomized_like_gos_and_verify` (chisel-rs-core `tests/keys.rs`).
+`host_key_signatures_are_randomized_like_gos_and_verify` (chisel-rs-core `tests/keys.rs`), and
+`tests/test_host_key_signer.rs` here.
 
 ## Running the suite
 

@@ -85,6 +85,10 @@ name = "test_data_stream"
 path = "tests/test_data_stream.rs"
 
 [[test]]
+name = "test_host_key_signer"
+path = "tests/test_host_key_signer.rs"
+
+[[test]]
 name = "test_keepalive_before_auth"
 path = "tests/test_keepalive_before_auth.rs"
 
