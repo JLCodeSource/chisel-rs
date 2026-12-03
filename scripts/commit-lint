@@ -7,6 +7,9 @@ Hard failures (exit 1):
   * (commits authored by dependabot[bot] are exempt from this rule)
   * a subject that is not `type(scope)?!?: description` with type in
     test|feat|fix|refactor|docs|chore|ci, or is longer than 100 characters.
+  * an empty commit: no file changed (AGENTS.md forbids --allow-empty);
+  * a refactor: commit whose diff is whitespace only: a refactor must fix
+    something real, and formatting is already enforced by cargo fmt/gofmt.
 Warnings (GitHub `::warning::` annotations; failures with --strict):
   * a feat:/fix: commit touching non-markdown files under crates/, vendor/ or
     conformance/ with no earlier test: commit in the same range;
@@ -72,15 +75,22 @@ def commits(before, after, branch):
 
 
 def describe(sha):
-    subject = git("log", "-1", "--format=%s", sha).stdout.rstrip("\n")
+    """(subject, changed files, authored by Dependabot, refactor: diff is whitespace only)."""
+    email, subject = git("log", "-1", "--format=%ae%x00%s", sha).stdout.rstrip("\n").split("\0", 1)
     files = git("diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha).stdout.split()
-    return subject, files, is_dependabot(sha)
+    ws_only = bool(files) and kind(subject) == "refactor" and whitespace_only(sha)
+    return subject, files, is_dependabot(email), ws_only
 
 
-def is_dependabot(sha):
-    """True when the commit's author is the Dependabot bot (by email, not subject)."""
-    email = git("log", "-1", "--format=%ae", sha).stdout.strip()
-    return bool(BOT_EMAIL_RE.match(email))
+def whitespace_only(sha):
+    """True when the commit's patch is empty under -w. git show diffs a root commit
+    against the empty tree itself, and still shows mode changes and new files."""
+    return git("show", "-w", "--format=", sha).stdout == ""
+
+
+def is_dependabot(email):
+    """True when the author email is the Dependabot bot's (by email, not subject)."""
+    return bool(BOT_EMAIL_RE.match(email.strip()))
 
 
 def kind(subject):
@@ -104,11 +114,15 @@ def lint(items):
     errors, warnings = [], []
     seen_test = False
     any_work = any_refactor = False
-    for sha, subject, files, bot in items:
+    for sha, subject, files, bot, ws_only in items:
         short = sha[:8]
         t = kind(subject)
         if not bot:
             errors.extend(subject_errors(short, subject, t))
+        if not files:
+            errors.append("%s: %r is an empty commit (no file changed); AGENTS.md forbids --allow-empty" % (short, subject))
+        elif ws_only:
+            errors.append("%s: %r changes only whitespace; a refactor: must fix something real" % (short, subject))
         if t == "test":
             seen_test = True
         elif t == "refactor":

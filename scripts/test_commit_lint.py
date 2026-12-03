@@ -43,6 +43,20 @@ class Repo:
     def head(self):
         return self.git("rev-parse", "HEAD")
 
+    def empty_commit(self, subject):
+        """A commit whose tree is its parent's (git commit --allow-empty)."""
+        self.git("commit", "-q", "--allow-empty", "-m", subject)
+        return self.head()
+
+    def write_commit(self, subject, name, body):
+        """Commit name with exactly body, so a test controls what changes."""
+        p = Path(self.path, name)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", subject)
+        return self.head()
+
     def lint(self, before, after, *extra):
         return subprocess.run(
             [sys.executable, str(SCRIPT), before, after, *extra],
@@ -139,6 +153,66 @@ class CommitLintTest(unittest.TestCase):
         self.repo.git("merge", "--no-ff", "-q", "-m", "Merge branch 'side'", "side")
         r = self.run_range()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_merge_without_its_own_changes_is_exempt(self):
+        # "-s ours" records a merge whose tree is the first parent's: empty, but
+        # merges are not linted, so it must not count as an empty commit.
+        self.repo.git("checkout", "-q", "-b", "side")
+        self.repo.commit("docs: side", {"docs/s.md": "s"})
+        self.repo.git("checkout", "-q", "main")
+        self.repo.git("merge", "--no-ff", "-q", "-s", "ours", "-m", "Merge branch 'side'", "side")
+        r = self.run_range()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    # --- empty commits (hard failures; AGENTS.md forbids --allow-empty) ---
+
+    def test_empty_commit_fails(self):
+        sha = self.repo.empty_commit("docs: nothing changed")
+        r = self.run_range()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("::error", r.stdout)
+        self.assertIn(sha[:8], r.stdout)
+        self.assertIn("empty commit", r.stdout)
+
+    def test_empty_refactor_fails(self):
+        self.repo.commit("feat: work", {"docs/w.md": "w"})
+        sha = self.repo.empty_commit("refactor: nothing to do")
+        r = self.run_range()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(sha[:8], r.stdout)
+        self.assertIn("empty commit", r.stdout)
+
+    def test_whitespace_only_refactor_fails(self):
+        # Formatting is enforced by cargo fmt and gofmt, so a refactor that only
+        # moves whitespace fixes nothing real: churn, which AGENTS.md forbids.
+        self.repo.write_commit("docs: add notes", "docs/n.md", "alpha\nbeta\n")
+        sha = self.repo.write_commit("refactor: tidy notes", "docs/n.md", "alpha  \n    beta\n")
+        r = self.run_range()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(sha[:8], r.stdout)
+        self.assertIn("only whitespace", r.stdout)
+
+    def test_whitespace_only_change_is_fine_outside_refactor(self):
+        # A chore: or style fix may legitimately be whitespace only (for
+        # example stripping trailing spaces); only refactor: must be real.
+        self.repo.write_commit("docs: add notes", "docs/n.md", "alpha  \nbeta\n")
+        self.repo.write_commit("chore: strip trailing spaces", "docs/n.md", "alpha\nbeta\n")
+        r = self.run_range()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_refactor_with_a_real_change_passes(self):
+        self.repo.write_commit("docs: add notes", "docs/n.md", "alpha\nbeta\n")
+        self.repo.write_commit("refactor: rename beta", "docs/n.md", "alpha\ngamma\n")
+        r = self.run_range()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_empty_commit_fails_on_a_first_push(self):
+        # BEFORE all zeros: the range falls back to commits since main.
+        self.repo.git("checkout", "-q", "-b", "topic")
+        self.repo.empty_commit("docs: placeholder")
+        r = self.repo.lint(ZEROS, self.repo.head())
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("empty commit", r.stdout)
 
     # --- TDD order (warnings) ---
 
