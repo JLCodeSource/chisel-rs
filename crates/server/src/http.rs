@@ -1,12 +1,15 @@
 //! The server's front door (`server/server_handler.go:19-53`): reads one request head and
 //! decides between a chisel WebSocket, the `--backend` reverse proxy, and chisel's own routes.
 
+use std::io;
 use std::net::IpAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use chisel_core::BUILD_VERSION;
 use chisel_tunnel::PROTOCOL_VERSION;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::ClientConfig;
 use tokio_rustls::rustls::pki_types::ServerName;
@@ -21,8 +24,9 @@ pub struct Head {
 }
 
 impl Head {
-    pub async fn read<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Head, String> {
-        let raw = chisel_tunnel::read_head(stream, chisel_tunnel::MAX_HEAD)
+    pub async fn read<S: AsyncRead + Unpin>(stream: &mut Prefixed<S>) -> Result<Head, String> {
+        let raw = stream
+            .read_head(chisel_tunnel::MAX_HEAD)
             .await
             .map_err(|e| e.to_string())?;
         let text = String::from_utf8_lossy(&raw).into_owned();
@@ -100,6 +104,63 @@ impl Head {
             return Some(bad);
         }
         None
+    }
+}
+
+/// The client connection, with the bytes read past the request head (if any) replayed
+/// before the socket's own.
+pub struct Prefixed<S> {
+    inner: S,
+}
+
+impl<S: AsyncRead + Unpin> Prefixed<S> {
+    pub fn new(inner: S) -> Self {
+        Prefixed { inner }
+    }
+
+    /// Reads the request head, up to and including the blank line.
+    async fn read_head(&mut self, max: usize) -> io::Result<Vec<u8>> {
+        chisel_tunnel::read_head(&mut self.inner, max).await
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Prefixed<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -298,4 +359,95 @@ where
         .await
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A client socket that hands out `data` at most `chunk` bytes per read and counts reads.
+    struct Socket {
+        data: Vec<u8>,
+        pos: usize,
+        chunk: usize,
+        reads: usize,
+    }
+
+    impl Socket {
+        fn new(data: Vec<u8>, chunk: usize) -> Prefixed<Socket> {
+            Prefixed::new(Socket {
+                data,
+                pos: 0,
+                chunk,
+                reads: 0,
+            })
+        }
+    }
+
+    impl AsyncRead for Socket {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.reads += 1;
+            let n = buf
+                .remaining()
+                .min(self.chunk)
+                .min(self.data.len() - self.pos);
+            buf.put_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    const UPGRADE: &str = "GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\n\r\n";
+    /// A websocket frame the client sent right behind its head.
+    const FRAME: &[u8] = b"\x82\x05hello";
+
+    async fn rest<S: AsyncRead + Unpin>(stream: &mut Prefixed<S>) -> Vec<u8> {
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).await.unwrap();
+        rest
+    }
+
+    #[tokio::test]
+    async fn head_is_read_in_one_read_not_one_per_byte() {
+        let mut stream = Socket::new([UPGRADE.as_bytes(), FRAME].concat(), usize::MAX);
+        let head = Head::read(&mut stream).await.unwrap();
+        assert_eq!(head.header("Upgrade"), Some("websocket"));
+        assert_eq!(
+            stream.inner.reads,
+            1,
+            "reads to get a {}-byte head",
+            UPGRADE.len()
+        );
+        assert_eq!(rest(&mut stream).await, FRAME);
+    }
+
+    #[tokio::test]
+    async fn bytes_after_a_head_split_across_reads_reach_the_websocket() {
+        for chunk in 1..=UPGRADE.len() + FRAME.len() {
+            let mut stream = Socket::new([UPGRADE.as_bytes(), FRAME].concat(), chunk);
+            let head = Head::read(&mut stream).await.unwrap();
+            assert_eq!(head.header("Host"), Some("example.com"), "chunk {chunk}");
+            assert_eq!(rest(&mut stream).await, FRAME, "chunk {chunk}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_oversized_head_is_refused() {
+        let endless = vec![b'a'; chisel_tunnel::MAX_HEAD + 1];
+        let mut stream = Socket::new(endless, 4096);
+        assert_eq!(
+            Head::read(&mut stream).await.err().as_deref(),
+            Some("HTTP head too large")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_connection_closed_mid_head_is_an_error() {
+        let mut stream = Socket::new(b"GET / HTTP/1.1\r\n".to_vec(), usize::MAX);
+        assert!(Head::read(&mut stream).await.is_err());
+    }
 }
