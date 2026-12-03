@@ -662,12 +662,13 @@ pub async fn fuzz_read_head(data: &[u8], chunk: usize) -> Result<(usize, Vec<u8>
         .await
         .map_err(|e| e.to_string())?;
     let head = Head::parse(&raw);
-    // Routing logs only for an upgrade with another subprotocol; skip that to keep fuzzing quiet.
-    let other_protocol = head.header("Upgrade").is_some()
-        && head.header("Sec-WebSocket-Protocol") != Some(PROTOCOL_VERSION);
-    if !other_protocol {
-        let _ = head.route();
-    }
+    // Routing may log (an upgrade with another subprotocol); a discarding sink keeps it quiet.
+    let quiet = Logger::new(
+        "server",
+        false,
+        Some(chisel_core::log::LogSink::new(|_| {})),
+    );
+    let _ = head.route(&quiet);
     let mut rest = Vec::new();
     stream
         .read_to_end(&mut rest)
