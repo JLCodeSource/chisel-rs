@@ -185,7 +185,9 @@ async fn connection(
         }
         Some(Tls::Acme(manager)) => match manager.accept(tcp).await.inspect_err(|e| {
             // Go's net/http logs a failed handshake (autocert's errors included) like this.
-            chisel_core::log::print_stamped(&format!("http: TLS handshake error from {peer}: {e}"));
+            options
+                .log
+                .unprefixed(format_args!("http: TLS handshake error from {peer}: {e}"));
         })? {
             Some(tls) => session(config, tls, options, origin).await,
             None => Ok(()),
