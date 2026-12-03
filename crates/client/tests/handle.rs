@@ -18,6 +18,13 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// Nothing accepts on the local `port`. A blocking connect never yields to the runtime, so a
+/// listener that a not-yet-polled task still owns is caught on every platform.
+fn not_listening(port: u16) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_err()
+}
+
 async fn server() -> chisel_server::Server {
     let mut config = chisel_server::Config::default();
     config.key_seed = "client-handle-test".into();
@@ -100,7 +107,7 @@ async fn ready_once_connected_and_close_ends_wait() {
     drop(TcpStream::connect(("127.0.0.1", local)).await.unwrap());
     client.close();
     timeout(LONG, client.wait()).await.unwrap().unwrap();
-    assert!(TcpStream::connect(("127.0.0.1", local)).await.is_err());
+    assert!(not_listening(local), "still listening after wait returned");
     assert!(!client.ready().await, "a stopped client is not ready");
 }
 
@@ -116,6 +123,23 @@ async fn a_wrong_fingerprint_gives_up_with_a_connection_error() {
     assert!(matches!(err, Error::Connection(_)), "{err:?}");
     assert_eq!(err.to_string(), "connection attempts exhausted");
     assert!(!client.ready().await);
+}
+
+/// On a multi-threaded runtime (the CLI's) the waiter can resume on another worker while the
+/// listener tasks are still being cancelled, so repeat to catch the race.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn giving_up_releases_the_local_listeners_before_wait_returns() {
+    let server = server().await;
+    for _ in 0..30 {
+        let local = free_port();
+        let mut config = config(&server, local);
+        config.fingerprint = "a".repeat(43) + "=";
+        config.max_retry_count = Some(0);
+        let client = Client::new(config).unwrap();
+        client.start().await.unwrap();
+        timeout(LONG, client.wait()).await.unwrap().unwrap_err();
+        assert!(not_listening(local), "still listening after wait returned");
+    }
 }
 
 #[tokio::test]
