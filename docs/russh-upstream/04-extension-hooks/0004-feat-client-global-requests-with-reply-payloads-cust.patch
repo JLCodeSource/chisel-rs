@@ -1,0 +1,377 @@
+From e7aa1bf1472c256a669da22bfac99d32ecb3239c Mon Sep 17 00:00:00 2001
+From: chisel <chisel@localhost>
+Date: Thu, 3 Dec 2026 04:25:58 +0000
+Subject: [PATCH 4/7] feat(client): global requests with reply payloads, custom
+ channel opens, and a hook for server-opened channels of unknown type
+
+---
+ russh/src/client/encrypted.rs |  32 +++++----
+ russh/src/client/mod.rs       | 124 ++++++++++++++++++++++++++++------
+ russh/src/client/session.rs   |  16 ++++-
+ russh/src/lib_inner.rs        |  11 +++
+ russh/src/msg.rs              |   2 +
+ russh/src/parsing.rs          |   2 +
+ russh/src/server/mod.rs       |   9 +--
+ russh/src/session.rs          |   6 +-
+ 8 files changed, 154 insertions(+), 48 deletions(-)
+
+diff --git a/russh/src/client/encrypted.rs b/russh/src/client/encrypted.rs
+index 4d161b5..4129fd1 100644
+--- a/russh/src/client/encrypted.rs
++++ b/russh/src/client/encrypted.rs
+@@ -970,17 +970,12 @@ impl Session {
+                             .server_channel_open_agent_forward(channel, reply, self)
+                             .await?
+                     }
+-                    ChannelType::Unknown { typ, .. } => {
+-                        if client.should_accept_unknown_server_channel(id, typ).await {
+-                            client
+-                                .server_channel_open_unknown(channel, reply, self)
+-                                .await?;
+-                        } else {
+-                            debug!("unknown channel type: {typ}");
+-                            if let Some(ref mut enc) = self.common.encrypted {
+-                                msg.unknown_type(&mut enc.write)?;
+-                            }
+-                        }
++                    // hand unknown types to the handler together with their extra data.
++                    ChannelType::Unknown { typ, data } => {
++                        debug!("unknown channel type: {typ}");
++                        client
++                            .server_channel_open_custom(channel, typ, data, reply, self)
++                            .await?;
+                     }
+                 };
+                 Ok(())
+@@ -1055,7 +1050,8 @@ impl Session {
+                         let _ = return_channel.send(result);
+                     }
+                     Some(GlobalRequestResponse::Other(return_channel)) => {
+-                        let _ = return_channel.send(Some(CryptoVec::from_slice(r)));
++                        let _ = return_channel
++                            .send(crate::GlobalRequestReply::Success(r.to_vec()));
+                     }
+                     None => {
+                         error!("Received global request failure for unknown request!")
+@@ -1065,8 +1061,13 @@ impl Session {
+             }
+             Some((&msg::REQUEST_FAILURE, r)) => {
+                 trace!("global request failure");
+-                map_err!(ensure_end(&r))?;
+-                match self.open_global_requests.pop_front() {
++                let pending = self.open_global_requests.pop_front();
++                // a custom request keeps the failure payload (some peers send one);
++                // every other request must not carry trailing bytes.
++                if !matches!(pending, Some(GlobalRequestResponse::Other(_))) {
++                    map_err!(ensure_end(&r))?;
++                }
++                match pending {
+                     Some(GlobalRequestResponse::Keepalive) => {
+                         // ignore keepalives
+                     }
+@@ -1092,7 +1093,8 @@ impl Session {
+                         let _ = return_channel.send(Err(crate::Error::RequestDenied));
+                     }
+                     Some(GlobalRequestResponse::Other(return_channel)) => {
+-                        let _ = return_channel.send(None);
++                        let _ = return_channel
++                            .send(crate::GlobalRequestReply::Failure(r.to_vec()));
+                     }
+                     None => {
+                         error!("Received global request failure for unknown request!")
+diff --git a/russh/src/client/mod.rs b/russh/src/client/mod.rs
+index 442f1c7..261c5e6 100644
+--- a/russh/src/client/mod.rs
++++ b/russh/src/client/mod.rs
+@@ -257,7 +257,13 @@ pub enum Msg {
+         name: String,
+         data: CryptoVec,
+         /// Provide a channel for the reply result to request a reply from the server
+-        reply_channel: Option<oneshot::Sender<Option<CryptoVec>>>,
++        reply_channel: Option<oneshot::Sender<crate::GlobalRequestReply>>,
++    },
++    ///
++    ChannelOpenCustom {
++        kind: String,
++        extra: Vec<u8>,
++        channel_ref: ChannelRef,
+     },
+ }
+ 
+@@ -855,6 +861,30 @@ impl<H: Handler> Handle<H> {
+             .await
+     }
+ 
++    /// open a channel of arbitrary type `kind` with raw `extra` data after
++    /// the channel-open header (for example a tunnel destination, as a
++    /// `host:port`).
++    pub async fn channel_open_custom<A: Into<String>>(
++        &self,
++        kind: A,
++        extra: &[u8],
++    ) -> Result<Channel<Msg>, crate::Error> {
++        let (sender, receiver) = channel(self.channel_buffer_size);
++        let channel_ref = ChannelRef::new(sender);
++        let window_size_ref = channel_ref.window_size().clone();
++
++        self.sender
++            .send(Msg::ChannelOpenCustom {
++                kind: kind.into(),
++                extra: extra.to_vec(),
++                channel_ref,
++            })
++            .await
++            .map_err(|_| crate::Error::SendError)?;
++        self.wait_channel_confirmation(receiver, window_size_ref)
++            .await
++    }
++
+     /// Request an X11 channel, on which the X11 protocol may be tunneled.
+     pub async fn channel_open_x11<A: Into<String>>(
+         &self,
+@@ -1135,32 +1165,45 @@ impl<H: Handler> Handle<H> {
+         data: &[u8],
+         want_reply: bool,
+     ) -> Result<Option<CryptoVec>, Error> {
+-        let (reply_channel, reply_recv) = if want_reply {
+-            let (send, recv) = oneshot::channel();
+-            (Some(send), Some(recv))
+-        } else {
+-            (None, None)
+-        };
++        if !want_reply {
++            self.sender
++                .send(Msg::SendGlobalRequest {
++                    name: name.into(),
++                    data: CryptoVec::from_slice(data),
++                    reply_channel: None,
++                })
++                .await
++                .map_err(|_| Error::SendError)?;
++            return Ok(None);
++        }
++        match self.global_request(name, data).await? {
++            crate::GlobalRequestReply::Success(data) => Ok(Some(CryptoVec::from_slice(&data))),
++            crate::GlobalRequestReply::Failure(_) => Err(Error::RequestDenied),
++        }
++    }
++
++    /// send a global request with a custom name and wait for the peer's
++    /// reply. Unlike [`send_global_request`](Self::send_global_request) a failure reply is
++    /// returned as [`GlobalRequestReply::Failure`](crate::GlobalRequestReply::Failure)
++    /// with its payload.
++    pub async fn global_request<A: Into<String>>(
++        &self,
++        name: A,
++        data: &[u8],
++    ) -> Result<crate::GlobalRequestReply, Error> {
++        let (send, recv) = oneshot::channel();
+         self.sender
+             .send(Msg::SendGlobalRequest {
+                 name: name.into(),
+                 data: CryptoVec::from_slice(data),
+-                reply_channel,
++                reply_channel: Some(send),
+             })
+             .await
+             .map_err(|_| Error::SendError)?;
+-
+-        match reply_recv {
+-            Some(reply_recv) => match reply_recv.await {
+-                Ok(Some(data)) => Ok(Some(data)),
+-                Ok(None) => Err(Error::RequestDenied),
+-                Err(e) => {
+-                    error!("Unable to receive send_global_request result: {e:?}");
+-                    Err(Error::Disconnect)
+-                }
+-            },
+-            None => Ok(None),
+-        }
++        recv.await.map_err(|e| {
++            error!("Unable to receive global_request result: {e:?}");
++            Error::Disconnect
++        })
+     }
+ }
+ 
+@@ -1648,6 +1691,14 @@ impl Session {
+                 let id = self.channel_open_session()?;
+                 self.channels.insert(id, channel_ref);
+             }
++            Msg::ChannelOpenCustom {
++                kind,
++                extra,
++                channel_ref,
++            } => {
++                let id = self.channel_open_custom(&kind, &extra)?;
++                self.channels.insert(id, channel_ref);
++            }
+             Msg::ChannelOpenX11 {
+                 originator_address,
+                 originator_port,
+@@ -3010,6 +3061,39 @@ pub trait Handler: Sized + Send {
+         }
+     }
+ 
++    /// called when the server opens a channel of a type russh does not know,
++    /// with the raw extra data that follows the channel-open header (for example a reverse
++    /// tunnel's destination `host:port`).
++    ///
++    /// The default keeps stock behaviour: it asks
++    /// [`should_accept_unknown_server_channel`](Handler::should_accept_unknown_server_channel)
++    /// and then calls [`server_channel_open_unknown`](Handler::server_channel_open_unknown),
++    /// or rejects with `UnknownChannelType`.
++    #[allow(unused_variables)]
++    fn server_channel_open_custom(
++        &mut self,
++        channel: Channel<Msg>,
++        typ: &str,
++        data: &[u8],
++        reply: ChannelOpenHandle,
++        session: &mut Session,
++    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
++        async move {
++            if self
++                .should_accept_unknown_server_channel(channel.id(), typ)
++                .await
++            {
++                self.server_channel_open_unknown(channel, reply, session)
++                    .await
++            } else {
++                reply
++                    .reject(crate::ChannelOpenFailure::UnknownChannelType)
++                    .await;
++                Ok(())
++            }
++        }
++    }
++
+     /// Called when the server attempts to open a channel of unknown type. It may return `true`,
+     /// if the channel of unknown type should be accepted. In this case,
+     /// [Handler::server_channel_open_unknown] will be called soon after. If it returns `false`,
+diff --git a/russh/src/client/session.rs b/russh/src/client/session.rs
+index b18c052..a28943e 100644
+--- a/russh/src/client/session.rs
++++ b/russh/src/client/session.rs
+@@ -4,7 +4,7 @@ use tokio::sync::oneshot;
+ 
+ use crate::client::Session;
+ use crate::session::EncryptedState;
+-use crate::{ChannelId, CryptoVec, Disconnect, Pty, Sig, map_err, msg};
++use crate::{ChannelId, Disconnect, Pty, Sig, map_err, msg};
+ 
+ impl Session {
+     fn channel_open_generic<F>(
+@@ -55,6 +55,18 @@ impl Session {
+         Ok(result)
+     }
+ 
++    /// open a channel of arbitrary type with raw extra data.
++    pub fn channel_open_custom(
++        &mut self,
++        kind: &str,
++        extra: &[u8],
++    ) -> Result<ChannelId, crate::Error> {
++        self.channel_open_generic(kind.as_bytes(), |write| {
++            write.extend_from_slice(extra);
++            Ok(())
++        })
++    }
++
+     pub fn channel_open_session(&mut self) -> Result<ChannelId, crate::Error> {
+         self.channel_open_generic(b"session", |_| Ok(()))
+     }
+@@ -420,7 +432,7 @@ impl Session {
+     /// on failure.
+     pub fn send_global_request(
+         &mut self,
+-        reply_channel: Option<oneshot::Sender<Option<CryptoVec>>>,
++        reply_channel: Option<oneshot::Sender<crate::GlobalRequestReply>>,
+         name: &str,
+         data: &[u8],
+     ) -> Result<(), crate::Error> {
+diff --git a/russh/src/lib_inner.rs b/russh/src/lib_inner.rs
+index 5bb73a1..c902a54 100644
+--- a/russh/src/lib_inner.rs
++++ b/russh/src/lib_inner.rs
+@@ -617,3 +617,14 @@ impl<M: Send> Drop for ChannelOpenHandleInner<M> {
+         }
+     }
+ }
++
++/// the peer's answer to a global request with a custom name, payload
++/// included. On the server side a [`server::Handler::global_request_unknown`] returns
++/// one; on the client side [`client::Handle::global_request`] yields one. The payload is
++/// the raw bytes after `SSH_MSG_REQUEST_SUCCESS` / `SSH_MSG_REQUEST_FAILURE`. RFC 4254
++/// defines none for failure, but Go's `x/crypto/ssh` sends one.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum GlobalRequestReply {
++    Success(Vec<u8>),
++    Failure(Vec<u8>),
++}
+diff --git a/russh/src/msg.rs b/russh/src/msg.rs
+index 4f5e482..557dc31 100644
+--- a/russh/src/msg.rs
++++ b/russh/src/msg.rs
+@@ -84,6 +84,8 @@ pub const CHANNEL_FAILURE: u8 = 100;
+ 
+ #[allow(dead_code)]
+ pub const SSH_OPEN_CONNECT_FAILED: u8 = 2;
++// unused now that unknown channel types go to the handlers.
++#[allow(dead_code)]
+ pub const SSH_OPEN_UNKNOWN_CHANNEL_TYPE: u8 = 3;
+ #[allow(dead_code)]
+ pub const SSH_OPEN_RESOURCE_SHORTAGE: u8 = 4;
+diff --git a/russh/src/parsing.rs b/russh/src/parsing.rs
+index 130831f..70bee1c 100644
+--- a/russh/src/parsing.rs
++++ b/russh/src/parsing.rs
+@@ -124,6 +124,8 @@ impl OpenChannelMessage {
+     }
+ 
+     /// Pushes an unknown type error to the vec.
++    // unused now that unknown channel types go to the handlers.
++    #[allow(dead_code)]
+     pub fn unknown_type(&self, buffer: &mut Vec<u8>) -> Result<(), crate::Error> {
+         self.fail(
+             buffer,
+diff --git a/russh/src/server/mod.rs b/russh/src/server/mod.rs
+index 1e37086..4c2f056 100644
+--- a/russh/src/server/mod.rs
++++ b/russh/src/server/mod.rs
+@@ -157,14 +157,7 @@ impl Debug for Config {
+     }
+ }
+ 
+-/// a handler's answer to an unknown global request
+-/// (see [`Handler::global_request_unknown`]). The payload is appended verbatim
+-/// to `SSH_MSG_REQUEST_SUCCESS` / `SSH_MSG_REQUEST_FAILURE`.
+-#[derive(Debug, Clone, PartialEq, Eq)]
+-pub enum GlobalRequestReply {
+-    Success(Vec<u8>),
+-    Failure(Vec<u8>),
+-}
++pub use crate::GlobalRequestReply;
+ 
+ /// A client's response in a challenge-response authentication.
+ ///
+diff --git a/russh/src/session.rs b/russh/src/session.rs
+index 882bb36..ed5a1ea 100644
+--- a/russh/src/session.rs
++++ b/russh/src/session.rs
+@@ -868,9 +868,9 @@ pub(crate) enum GlobalRequestResponse {
+         return_channel: oneshot::Sender<Result<(), crate::Error>>,
+         keys: Vec<crate::keys::PublicKey>,
+     },
+-    /// request had a custom name; sends `Some` with the response-specific
+-    /// payload on success or `None` on failure
+-    Other(oneshot::Sender<Option<CryptoVec>>),
++    /// request had a custom name; sends the peer's reply with its payload
++    /// (failure payloads are kept too)
++    Other(oneshot::Sender<crate::GlobalRequestReply>),
+ }
+ 
+ #[cfg(test)]
+-- 
+2.53.0
+

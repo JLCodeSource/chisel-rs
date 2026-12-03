@@ -1,0 +1,215 @@
+From 9f6e0297951b0260bd5f732233782eee5a22dffa Mon Sep 17 00:00:00 2001
+From: chisel <chisel@localhost>
+Date: Thu, 3 Dec 2026 04:25:59 +0000
+Subject: [PATCH 6/7] feat(client): let the handler answer unknown global
+ requests, with a reply payload
+
+---
+ russh/src/client/encrypted.rs | 29 ++++++++---
+ russh/src/client/mod.rs       | 19 +++++++
+ russh/src/lib_inner.rs        |  5 +-
+ russh/src/tests.rs            | 95 +++++++++++++++++++++++++++++++++++
+ 4 files changed, 140 insertions(+), 8 deletions(-)
+
+diff --git a/russh/src/client/encrypted.rs b/russh/src/client/encrypted.rs
+index 4129fd1..4a230d3 100644
+--- a/russh/src/client/encrypted.rs
++++ b/russh/src/client/encrypted.rs
+@@ -796,6 +796,29 @@ impl Session {
+             Some((&msg::GLOBAL_REQUEST, mut r)) => {
+                 let req = map_err!(String::decode(&mut r))?;
+                 let wants_reply = map_err!(u8::decode(&mut r))?;
++                // let the handler answer global requests russh does not know
++                // (an application-defined request), reply payload included.
++                if !req.starts_with("keepalive") && req != "hostkeys-00@openssh.com" {
++                    let mut data = vec![0u8; r.remaining_len()];
++                    map_err!(r.read(&mut data).map_err(|_| crate::Error::Inconsistent))?;
++                    debug!("handler.global_request_unknown {req:?}");
++                    let reply = client.global_request_unknown(&req, &data, self).await?;
++                    if wants_reply == 1
++                        && let Some(ref mut enc) = self.common.encrypted
++                    {
++                        self.common.wants_reply = false;
++                        let (code, payload) = match reply {
++                            crate::GlobalRequestReply::Success(p) => (msg::REQUEST_SUCCESS, p),
++                            crate::GlobalRequestReply::Failure(p) => (msg::REQUEST_FAILURE, p),
++                        };
++                        push_packet!(enc.write, {
++                            enc.write.push(code);
++                            enc.write.extend(&payload);
++                        })
++                    }
++                    self.common.received_data = false;
++                    return Ok(());
++                }
+                 if let Some(ref mut enc) = self.common.encrypted {
+                     if req.starts_with("keepalive") {
+                         map_err!(ensure_end(&r))?;
+@@ -821,12 +844,6 @@ impl Session {
+                         }
+                         map_err!(ensure_end(&r))?;
+                         return client.openssh_ext_host_keys_announced(keys, self).await;
+-                    } else {
+-                        warn!("Unhandled global request: {req:?} {wants_reply:?}",);
+-                        if wants_reply == 1 {
+-                            self.common.wants_reply = false;
+-                            push_packet!(enc.write, enc.write.push(msg::REQUEST_FAILURE))
+-                        }
+                     }
+                 }
+                 self.common.received_data = false;
+diff --git a/russh/src/client/mod.rs b/russh/src/client/mod.rs
+index 261c5e6..a2ea342 100644
+--- a/russh/src/client/mod.rs
++++ b/russh/src/client/mod.rs
+@@ -3312,6 +3312,25 @@ pub trait Handler: Sized + Send {
+         }
+     }
+ 
++    /// called for a global request from the server that russh does not know
++    /// (an application-defined request). `data` is the raw request-specific payload.
++    /// The returned [`GlobalRequestReply`](crate::GlobalRequestReply) is sent if the server
++    /// asked for a reply, payload included. Mirror of `server::Handler::global_request_unknown`.
++    ///
++    /// The default answers with an empty failure, as stock russh does.
++    #[allow(unused_variables)]
++    fn global_request_unknown(
++        &mut self,
++        name: &str,
++        data: &[u8],
++        session: &mut Session,
++    ) -> impl Future<Output = Result<crate::GlobalRequestReply, Self::Error>> + Send {
++        async move {
++            warn!("Unhandled global request: {name:?}");
++            Ok(crate::GlobalRequestReply::Failure(Vec::new()))
++        }
++    }
++
+     /// Called when the server sent a disconnect message
+     ///
+     /// If reason is an Error, this function should re-return the error so the join can also evaluate it
+diff --git a/russh/src/lib_inner.rs b/russh/src/lib_inner.rs
+index c902a54..6f2e5cc 100644
+--- a/russh/src/lib_inner.rs
++++ b/russh/src/lib_inner.rs
+@@ -619,8 +619,9 @@ impl<M: Send> Drop for ChannelOpenHandleInner<M> {
+ }
+ 
+ /// the peer's answer to a global request with a custom name, payload
+-/// included. On the server side a [`server::Handler::global_request_unknown`] returns
+-/// one; on the client side [`client::Handle::global_request`] yields one. The payload is
++/// included. A [`server::Handler::global_request_unknown`] or
++/// [`client::Handler::global_request_unknown`] returns one; [`client::Handle::global_request`]
++/// and `server::Handle::global_request` yield one. The payload is
+ /// the raw bytes after `SSH_MSG_REQUEST_SUCCESS` / `SSH_MSG_REQUEST_FAILURE`. RFC 4254
+ /// defines none for failure, but Go's `x/crypto/ssh` sends one.
+ #[derive(Debug, Clone, PartialEq, Eq)]
+diff --git a/russh/src/tests.rs b/russh/src/tests.rs
+index 8b85a1a..dee956b 100644
+--- a/russh/src/tests.rs
++++ b/russh/src/tests.rs
+@@ -328,6 +328,101 @@ mod channels {
+         .await;
+     }
+ 
++    /// A server that accepts any public key, for the global request tests.
++    struct AcceptAll;
++
++    impl server::Handler for AcceptAll {
++        type Error = crate::Error;
++
++        async fn auth_publickey(
++            &mut self,
++            _: &str,
++            _: server::VerifiedPublicKey<'_>,
++        ) -> Result<server::Auth, Self::Error> {
++            Ok(server::Auth::Accept)
++        }
++    }
++
++    /// `client::Handler::global_request_unknown` answers a global request
++    /// russh does not know, and its reply (payload included) reaches the server.
++    #[tokio::test]
++    async fn test_client_answers_unknown_global_request() {
++        struct Client;
++
++        impl client::Handler for Client {
++            type Error = crate::Error;
++
++            async fn check_server_key(
++                &mut self,
++                _: &PublicKeyOrCertificate,
++            ) -> Result<bool, Self::Error> {
++                Ok(true)
++            }
++
++            async fn global_request_unknown(
++                &mut self,
++                name: &str,
++                data: &[u8],
++                _: &mut client::Session,
++            ) -> Result<GlobalRequestReply, Self::Error> {
++                Ok(match name {
++                    "ping" => GlobalRequestReply::Success([&b"pong:"[..], data].concat()),
++                    _ => GlobalRequestReply::Failure(b"unknown".to_vec()),
++                })
++            }
++        }
++
++        test_session(
++            Client,
++            AcceptAll,
++            |c| async move { c },
++            |s| async move {
++                assert_eq!(
++                    s.global_request("ping", b"x").await.unwrap(),
++                    GlobalRequestReply::Success(b"pong:x".to_vec())
++                );
++                assert_eq!(
++                    s.global_request("other", b"").await.unwrap(),
++                    GlobalRequestReply::Failure(b"unknown".to_vec())
++                );
++                s
++            },
++        )
++        .await;
++    }
++
++    /// without the hook, an unknown global request gets an empty failure,
++    /// as from stock russh.
++    #[tokio::test]
++    async fn test_client_refuses_unknown_global_request_by_default() {
++        struct Client;
++
++        impl client::Handler for Client {
++            type Error = crate::Error;
++
++            async fn check_server_key(
++                &mut self,
++                _: &PublicKeyOrCertificate,
++            ) -> Result<bool, Self::Error> {
++                Ok(true)
++            }
++        }
++
++        test_session(
++            Client,
++            AcceptAll,
++            |c| async move { c },
++            |s| async move {
++                assert_eq!(
++                    s.global_request("ping", b"").await.unwrap(),
++                    GlobalRequestReply::Failure(Vec::new())
++                );
++                s
++            },
++        )
++        .await;
++    }
++
+     #[tokio::test]
+     async fn test_auth_banner_is_sent_once() {
+         use std::sync::atomic::{AtomicUsize, Ordering};
+-- 
+2.53.0
+

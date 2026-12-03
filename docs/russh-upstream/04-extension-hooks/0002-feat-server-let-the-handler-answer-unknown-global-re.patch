@@ -1,0 +1,124 @@
+From 4002d80117f3498412fc737dcea2bfcd6df5c952 Mon Sep 17 00:00:00 2001
+From: chisel <chisel@localhost>
+Date: Thu, 3 Dec 2026 04:25:58 +0000
+Subject: [PATCH 2/7] feat(server): let the handler answer unknown global
+ requests, with a reply payload
+
+---
+ russh/src/server/encrypted.rs | 16 ++++++++++++++--
+ russh/src/server/mod.rs       | 24 ++++++++++++++++++++++++
+ russh/src/server/session.rs   | 29 +++++++++++++++++++++++++++++
+ 3 files changed, 67 insertions(+), 2 deletions(-)
+
+diff --git a/russh/src/server/encrypted.rs b/russh/src/server/encrypted.rs
+index 9ac7976..69751de 100644
+--- a/russh/src/server/encrypted.rs
++++ b/russh/src/server/encrypted.rs
+@@ -1999,8 +1999,20 @@ impl Session {
+                         }
+                         Ok(())
+                     }
+-                    _ => {
+-                        self.request_failure();
++                    // let the handler answer unknown global requests
++                    // (application-defined requests), including the reply payload.
++                    name => {
++                        let mut data = vec![0u8; r.remaining_len()];
++                        map_err!(r.read(&mut data).map_err(|_| crate::Error::Inconsistent))?;
++                        debug!("handler.global_request_unknown {name:?}");
++                        match handler.global_request_unknown(name, &data, self).await? {
++                            GlobalRequestReply::Success(payload) => {
++                                self.request_success_with(&payload)
++                            }
++                            GlobalRequestReply::Failure(payload) => {
++                                self.request_failure_with(&payload)
++                            }
++                        }
+                         Ok(())
+                     }
+                 }
+diff --git a/russh/src/server/mod.rs b/russh/src/server/mod.rs
+index f25afe8..1e37086 100644
+--- a/russh/src/server/mod.rs
++++ b/russh/src/server/mod.rs
+@@ -157,6 +157,15 @@ impl Debug for Config {
+     }
+ }
+ 
++/// a handler's answer to an unknown global request
++/// (see [`Handler::global_request_unknown`]). The payload is appended verbatim
++/// to `SSH_MSG_REQUEST_SUCCESS` / `SSH_MSG_REQUEST_FAILURE`.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum GlobalRequestReply {
++    Success(Vec<u8>),
++    Failure(Vec<u8>),
++}
++
+ /// A client's response in a challenge-response authentication.
+ ///
+ /// You should iterate it to get `&[u8]` response slices.
+@@ -430,6 +439,21 @@ pub trait Handler: Sized {
+         }
+     }
+ 
++    /// called for a global request russh does not know (application-defined
++    /// requests). `data` is the raw request-specific payload. The returned
++    /// [`GlobalRequestReply`] is sent if the client asked for a reply, payload included.
++    ///
++    /// The default answers with an empty failure, as stock russh does.
++    #[allow(unused_variables)]
++    fn global_request_unknown(
++        &mut self,
++        name: &str,
++        data: &[u8],
++        session: &mut Session,
++    ) -> impl Future<Output = Result<GlobalRequestReply, Self::Error>> + Send {
++        async { Ok(GlobalRequestReply::Failure(Vec::new())) }
++    }
++
+     /// Called when a new X11 channel is requested by the client.
+     ///
+     /// The handler receives a [`ChannelOpenHandle`] that must be used to accept or
+diff --git a/russh/src/server/session.rs b/russh/src/server/session.rs
+index 423e64d..9b0dc84 100644
+--- a/russh/src/server/session.rs
++++ b/russh/src/server/session.rs
+@@ -1045,6 +1045,35 @@ impl Session {
+         }
+     }
+ 
++    /// like [`request_success`](Self::request_success) but with a
++    /// response-specific payload appended verbatim (RFC 4254 section 4).
++    pub fn request_success_with(&mut self, payload: &[u8]) {
++        if self.common.wants_reply
++            && let Some(ref mut enc) = self.common.encrypted
++        {
++            self.common.wants_reply = false;
++            push_packet!(enc.write, {
++                enc.write.push(msg::REQUEST_SUCCESS);
++                enc.write.extend(payload);
++            })
++        }
++    }
++
++    /// like [`request_failure`](Self::request_failure) but with a
++    /// payload appended. RFC 4254 defines none; the Go `x/crypto/ssh` peer
++    /// delivers it to the requester.
++    pub fn request_failure_with(&mut self, payload: &[u8]) {
++        if self.common.wants_reply
++            && let Some(ref mut enc) = self.common.encrypted
++        {
++            self.common.wants_reply = false;
++            push_packet!(enc.write, {
++                enc.write.push(msg::REQUEST_FAILURE);
++                enc.write.extend(payload);
++            })
++        }
++    }
++
+     /// Send a "failure" reply to a global request (it checks whether the
+     /// client expects an answer).
+     pub fn request_failure(&mut self) {
+-- 
+2.53.0
+

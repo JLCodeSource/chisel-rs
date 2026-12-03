@@ -1,0 +1,160 @@
+From 69caddd3224b13a4710332d5118115ffc39b51af Mon Sep 17 00:00:00 2001
+From: chisel <chisel@localhost>
+Date: Thu, 3 Dec 2026 04:26:14 +0000
+Subject: [PATCH] feat(server): Config::host_key_signer, a hook that signs the
+ key exchange hash
+
+---
+ russh/src/server/kex.rs             | 19 ++++++--
+ russh/src/server/mod.rs             |  9 ++++
+ russh/tests/test_host_key_signer.rs | 74 +++++++++++++++++++++++++++++
+ 3 files changed, 97 insertions(+), 5 deletions(-)
+ create mode 100644 russh/tests/test_host_key_signer.rs
+
+diff --git a/russh/src/server/kex.rs b/russh/src/server/kex.rs
+index d7076ca..36000d8 100644
+--- a/russh/src/server/kex.rs
++++ b/russh/src/server/kex.rs
+@@ -350,11 +350,20 @@ impl ServerKex {
+ 
+                 // Hash signature
+                 debug!("signing with key {key:?}");
+-                let signature = sign_with_hash_alg(
+-                    &PrivateKeyWithHashAlg::new(Arc::new(key.clone()), signature_hash_alg),
+-                    &hash,
+-                )
+-                .map_err(Into::into)?;
++                // a configured host key signer goes first.
++                let signature = match self
++                    .config
++                    .host_key_signer
++                    .as_ref()
++                    .and_then(|signer| signer(key, &hash))
++                {
++                    Some(signature) => signature,
++                    None => sign_with_hash_alg(
++                        &PrivateKeyWithHashAlg::new(Arc::new(key.clone()), signature_hash_alg),
++                        &hash,
++                    )
++                    .map_err(Into::into)?,
++                };
+ 
+                 output.write_packet(|w| {
+                     match kex.is_dh_gex() {
+diff --git a/russh/src/server/mod.rs b/russh/src/server/mod.rs
+index 1a6279d..fa4451b 100644
+--- a/russh/src/server/mod.rs
++++ b/russh/src/server/mod.rs
+@@ -61,6 +61,11 @@ mod session;
+ pub use self::session::*;
+ mod encrypted;
+ 
++/// signs the key exchange hash with a host key, in place of russh's own
++/// signing. Returns the encoded signature (what `ssh_key::Signature` encodes to), or `None`
++/// to let russh sign as usual.
++pub type HostKeySigner = dyn Fn(&PrivateKey, &[u8]) -> Option<Vec<u8>> + Send + Sync;
++
+ /// Configuration of a server.
+ pub struct Config {
+     /// The server ID string sent at the beginning of the protocol.
+@@ -99,6 +104,9 @@ pub struct Config {
+     pub keepalive_max: usize,
+     /// If active, invoke `set_nodelay(true)` on client sockets; disabled by default (i.e. Nagle's algorithm is active).
+     pub nodelay: bool,
++    /// signs the key exchange hash, for example with a key pair prepared
++    /// once instead of per connection. `None` (the default) signs with ssh-key.
++    pub host_key_signer: Option<std::sync::Arc<HostKeySigner>>,
+ }
+ 
+ impl Default for Config {
+@@ -126,6 +134,7 @@ impl Default for Config {
+             keepalive_interval: None,
+             keepalive_max: 3,
+             nodelay: false,
++            host_key_signer: None,
+         }
+     }
+ }
+diff --git a/russh/tests/test_host_key_signer.rs b/russh/tests/test_host_key_signer.rs
+new file mode 100644
+index 0000000..c0a8dbe
+--- /dev/null
++++ b/russh/tests/test_host_key_signer.rs
+@@ -0,0 +1,74 @@
++#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
++
++//! `server::Config::host_key_signer` signs the key exchange hash.
++
++use std::sync::Arc;
++use std::sync::atomic::{AtomicUsize, Ordering};
++
++use russh::keys::PublicKeyOrCertificate;
++use russh::*;
++use ssh_key::PrivateKey;
++
++struct TestServer;
++
++impl server::Handler for TestServer {
++    type Error = russh::Error;
++}
++
++struct TestClient;
++
++impl client::Handler for TestClient {
++    type Error = russh::Error;
++
++    async fn check_server_key(&mut self, _: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
++        Ok(true)
++    }
++}
++
++/// Runs one key exchange against a server using `signer`; `Ok` once the client accepted it.
++async fn handshake(signer: Arc<server::HostKeySigner>) -> Result<(), russh::Error> {
++    let mut config = server::Config::default();
++    config.inactivity_timeout = None;
++    config
++        .keys
++        .push(PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap());
++    config.host_key_signer = Some(signer);
++    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
++    tokio::spawn(async move {
++        if let Ok(running) = server::run_stream(Arc::new(config), server_io, TestServer).await {
++            let _ = running.await;
++        }
++    });
++    let mut session =
++        client::connect_stream(Arc::new(client::Config::default()), client_io, TestClient).await?;
++    session.authenticate_none("user").await?;
++    Ok(())
++}
++
++#[tokio::test]
++async fn a_signer_returning_none_leaves_signing_to_russh() {
++    let calls = Arc::new(AtomicUsize::new(0));
++    let counted = calls.clone();
++    handshake(Arc::new(move |_: &PrivateKey, _: &[u8]| {
++        counted.fetch_add(1, Ordering::SeqCst);
++        None
++    }))
++    .await
++    .unwrap();
++    assert_eq!(calls.load(Ordering::SeqCst), 1);
++}
++
++#[tokio::test]
++async fn the_signers_signature_is_what_the_client_checks() {
++    let bad = handshake(Arc::new(|key: &PrivateKey, _: &[u8]| {
++        // A well-formed signature over the wrong data.
++        let signature: ssh_key::Signature =
++            signature::Signer::try_sign(key.key_data(), b"not the exchange hash").unwrap();
++        Some(ssh_encoding::Encode::encode_vec(&signature).unwrap())
++    }))
++    .await;
++    assert!(
++        bad.is_err(),
++        "client accepted a signature over the wrong data"
++    );
++}
+-- 
+2.53.0
+

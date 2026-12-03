@@ -1,0 +1,145 @@
+From 63703821f1b8e1e9a02a0e15ed79f2e487dfbd68 Mon Sep 17 00:00:00 2001
+From: chisel <chisel@localhost>
+Date: Thu, 3 Dec 2026 04:25:58 +0000
+Subject: [PATCH 5/7] feat(server): send global requests with a custom name and
+ read the reply payload
+
+---
+ russh/src/server/encrypted.rs | 22 +++++++++++++--
+ russh/src/server/session.rs   | 52 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 72 insertions(+), 2 deletions(-)
+
+diff --git a/russh/src/server/encrypted.rs b/russh/src/server/encrypted.rs
+index 69751de..425b50e 100644
+--- a/russh/src/server/encrypted.rs
++++ b/russh/src/server/encrypted.rs
+@@ -2084,6 +2084,13 @@ impl Session {
+                         map_err!(ensure_end(r))?;
+                         let _ = return_channel.send(true);
+                     }
++                    // a custom request keeps the success payload.
++                    Some(GlobalRequestResponse::Other(return_channel)) => {
++                        let mut payload = vec![0u8; r.remaining_len()];
++                        map_err!(r.read(&mut payload).map_err(|_| crate::Error::Inconsistent))?;
++                        let _ = return_channel
++                            .send(crate::GlobalRequestReply::Success(payload));
++                    }
+                     _ => {
+                         error!("Received global request failure for unknown request!")
+                     }
+@@ -2092,8 +2099,13 @@ impl Session {
+             }
+             msg::REQUEST_FAILURE => {
+                 trace!("global request failure");
+-                map_err!(ensure_end(r))?;
+-                match self.open_global_requests.pop_front() {
++                let pending = self.open_global_requests.pop_front();
++                // a custom request keeps the failure payload; every other
++                // request must not carry trailing bytes.
++                if !matches!(pending, Some(GlobalRequestResponse::Other(_))) {
++                    map_err!(ensure_end(r))?;
++                }
++                match pending {
+                     Some(GlobalRequestResponse::Keepalive) => {
+                         // ignore keepalives
+                     }
+@@ -2106,6 +2118,12 @@ impl Session {
+                     Some(GlobalRequestResponse::CancelTcpIpForward(return_channel)) => {
+                         let _ = return_channel.send(false);
+                     }
++                    Some(GlobalRequestResponse::Other(return_channel)) => {
++                        let mut payload = vec![0u8; r.remaining_len()];
++                        map_err!(r.read(&mut payload).map_err(|_| crate::Error::Inconsistent))?;
++                        let _ = return_channel
++                            .send(crate::GlobalRequestReply::Failure(payload));
++                    }
+                     _ => {
+                         error!("Received global request failure for unknown request!")
+                     }
+diff --git a/russh/src/server/session.rs b/russh/src/server/session.rs
+index 76e4cca..cd9b77e 100644
+--- a/russh/src/server/session.rs
++++ b/russh/src/server/session.rs
+@@ -89,6 +89,12 @@ pub enum Msg {
+         description: String,
+         language_tag: String,
+     },
++    ///
++    SendGlobalRequest {
++        name: String,
++        data: Vec<u8>,
++        reply_channel: oneshot::Sender<crate::GlobalRequestReply>,
++    },
+     Channel(ChannelId, ChannelMsg),
+     ChannelOpenReply {
+         pending: PendingChannelOpen,
+@@ -402,6 +408,25 @@ impl Handle {
+             .await
+     }
+ 
++    /// send a global request with a custom name to the client and wait for its
++    /// reply, payload included.
++    pub async fn global_request<A: Into<String>>(
++        &self,
++        name: A,
++        data: &[u8],
++    ) -> Result<crate::GlobalRequestReply, Error> {
++        let (reply_channel, recv) = oneshot::channel();
++        self.sender
++            .send(Msg::SendGlobalRequest {
++                name: name.into(),
++                data: data.to_vec(),
++                reply_channel,
++            })
++            .await
++            .map_err(|_| Error::SendError)?;
++        recv.await.map_err(|_| Error::Disconnect)
++    }
++
+     pub async fn channel_open_x11<A: Into<String>>(
+         &self,
+         originator_address: A,
+@@ -625,6 +650,13 @@ impl Session {
+                 let id = self.channel_open_custom(&kind, &extra)?;
+                 self.channels.insert(id, channel_ref);
+             }
++            Msg::SendGlobalRequest {
++                name,
++                data,
++                reply_channel,
++            } => {
++                self.send_global_request(reply_channel, &name, &data)?;
++            }
+             Msg::ChannelOpenX11 {
+                 originator_address,
+                 originator_port,
+@@ -1446,6 +1478,26 @@ impl Session {
+         })
+     }
+ 
++    /// send a global request with a custom name and raw payload, wanting a reply.
++    pub fn send_global_request(
++        &mut self,
++        reply_channel: oneshot::Sender<crate::GlobalRequestReply>,
++        name: &str,
++        data: &[u8],
++    ) -> Result<(), Error> {
++        if let Some(ref mut enc) = self.common.encrypted {
++            self.open_global_requests
++                .push_back(GlobalRequestResponse::Other(reply_channel));
++            push_packet!(enc.write, {
++                msg::GLOBAL_REQUEST.encode(&mut enc.write)?;
++                name.encode(&mut enc.write)?;
++                1u8.encode(&mut enc.write)?;
++                enc.write.extend_from_slice(data);
++            })
++        }
++        Ok(())
++    }
++
+     /// open a channel of arbitrary type with raw extra data.
+     pub fn channel_open_custom(&mut self, kind: &str, extra: &[u8]) -> Result<ChannelId, Error> {
+         self.channel_open_generic(kind.as_bytes(), |write| {
+-- 
+2.53.0
+
