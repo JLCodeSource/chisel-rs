@@ -912,7 +912,7 @@ mod tests {
     fn authfile_with_two_users(tag: &str) -> (std::path::PathBuf, Arc<Users>) {
         let path = std::env::temp_dir().join(format!("chisel-{tag}-{}.json", std::process::id()));
         std::fs::write(&path, r#"{"gone:pw": ["*"], "kept:pw": ["*"]}"#).unwrap();
-        let users = Arc::new(Users::load(None, path.to_str()).unwrap());
+        let users = Arc::new(Users::load(Vec::new(), path.to_str()).unwrap());
         (path, users)
     }
 

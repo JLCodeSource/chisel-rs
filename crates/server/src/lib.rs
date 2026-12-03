@@ -6,8 +6,6 @@
 
 use clap::Args;
 
-use crate::log::info;
-
 /// Run chisel in server mode.
 #[derive(Args, Debug, Clone, Default)]
 #[command(override_usage = "chisel server [options]")]
@@ -70,12 +68,15 @@ pub struct ServerArgs {
 
 mod acme;
 mod env;
+mod handle;
 mod handshake;
 mod http;
 mod log;
 mod reverse;
 mod session;
 mod users;
+
+pub use handle::{Config, Error, Server, TlsConfig, User};
 
 /// An option that is set and non-empty (Go treats an empty flag/env value as unset).
 fn non_empty(v: &Option<String>) -> Option<String> {
@@ -92,49 +93,39 @@ fn listen_addr(args: &ServerArgs) -> (String, String) {
     )
 }
 
-/// Listen like Go's `net.Listen("tcp", host:port)`, with its error text for a port
-/// outside 0..=65535.
-async fn bind(host: &str, port: &str) -> Result<tokio::net::TcpListener, String> {
-    if port.parse::<u64>().is_ok_and(|p| p > 65535) {
-        return Err(format!("listen tcp: address {port}: invalid port"));
-    }
-    tokio::net::TcpListener::bind(format!("{host}:{port}"))
-        .await
-        .map_err(|e| e.to_string())
-}
-
-/// TLS is on when both `--tls-key` and `--tls-cert` are set (`server/server_listen.go:26`).
-fn tls_acceptor(args: &ServerArgs) -> Result<Option<tokio_rustls::TlsAcceptor>, String> {
-    let (Some(key), Some(cert)) = (non_empty(&args.tls_key), non_empty(&args.tls_cert)) else {
-        return Ok(None);
-    };
-    let ca = non_empty(&args.tls_ca);
-    let config = chisel_core::tls::server_config(&key, &cert, ca.as_deref())?;
-    if let Some(ca) = &ca {
-        info!("Loaded CA path: {ca}");
-    }
-    Ok(Some(tokio_rustls::TlsAcceptor::from(config)))
-}
-
-/// Adds `--tls-domain`'s ACME manager when no key/cert pair is set (`server_listen.go:31-36`),
-/// logging its cache directory; the second value is the `Listening on` line's port warning.
-fn with_acme(
+/// The library config for `args`, with `main.go`'s `$CHISEL_KEY_FILE` / `$CHISEL_KEY`
+/// fallbacks (`main.go:198-203`) read through `env`. `--proxy` is `--backend`'s alias
+/// (`server.go:121-134`).
+fn config(
     args: &ServerArgs,
-    tls: Option<session::Tls>,
-    port: &str,
-) -> (Option<session::Tls>, &'static str) {
-    if tls.is_some() || args.tls_domain.is_empty() {
-        return (tls, "");
+    keepalive: std::time::Duration,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Config {
+    let or_env = |flag: &Option<String>, var: &str| {
+        non_empty(flag)
+            .or_else(|| env(var).filter(|v| !v.is_empty()))
+            .unwrap_or_default()
+    };
+    Config {
+        key_seed: or_env(&args.key, "CHISEL_KEY"),
+        key_file: or_env(&args.keyfile, "CHISEL_KEY_FILE"),
+        auth_file: non_empty(&args.authfile).unwrap_or_default(),
+        auth: non_empty(&args.auth).unwrap_or_default(),
+        backend: [&args.backend, &args.proxy]
+            .into_iter()
+            .find_map(non_empty)
+            .unwrap_or_default(),
+        socks5: args.socks5,
+        reverse: args.reverse,
+        keepalive,
+        tls: TlsConfig {
+            key: non_empty(&args.tls_key).unwrap_or_default(),
+            cert: non_empty(&args.tls_cert).unwrap_or_default(),
+            domains: args.tls_domain.clone(),
+            ca: non_empty(&args.tls_ca).unwrap_or_default(),
+        },
+        verbose: args.verbose,
     }
-    let settings = acme::Settings::from_env(&|k| std::env::var(k).ok(), &acme::os_user_home);
-    let manager = acme::Manager::new(args.tls_domain.clone(), settings);
-    (Some(session::Tls::Acme(manager)), acme::port_warning(port))
-}
-
-/// `--backend`, with `--proxy` as its alias (`server.go:121-134`).
-fn backend(args: &ServerArgs) -> Result<Option<http::Backend>, String> {
-    let url = [&args.backend, &args.proxy].into_iter().find_map(non_empty);
-    url.map(|u| http::Backend::parse(&u)).transpose()
 }
 
 /// Go main.go:181-184: only the `--key` flag warns (not `$CHISEL_KEY`), without a prefix.
@@ -160,22 +151,8 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
     warn_key_deprecated(&args);
     let keepalive = chisel_core::duration::parse_duration(&args.keepalive)
         .map_err(|e| format!("invalid value for flag --keepalive: {e}"))?;
-    let users = std::sync::Arc::new(users::Users::load(
-        args.auth.as_deref(),
-        args.authfile.as_deref(),
-    )?);
-    let key = chisel_core::keys::server_key(args.keyfile.as_deref(), args.key.as_deref(), &|k| {
-        std::env::var(k).ok()
-    })
-    // Go's `server.Errorf` (server/server.go:99,107,111) prefixes `server: `.
-    .map_err(|e| format!("server: {e}"))?;
-    let backend = backend(&args)?;
-    acme::check_exclusive(
-        &args.tls_domain,
-        args.tls_key.as_deref(),
-        args.tls_cert.as_deref(),
-    )?;
-    let tls = tls_acceptor(&args)?.map(session::Tls::Static);
+    let server = Server::new(config(&args, keepalive, &|k| std::env::var(k).ok()))
+        .map_err(|e| e.to_string())?;
     let (host, port) = listen_addr(&args);
     if args.pid {
         chisel_core::pid::write_pid_file()?;
@@ -184,37 +161,17 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    chisel_core::log::set_verbose(args.verbose);
-    runtime.block_on(async {
-        tokio::spawn(users.clone().watch());
-        if args.reverse {
-            info!("Reverse tunnelling enabled");
-        }
-        info!("Fingerprint {}", key.fingerprint());
-        if !users.is_empty() {
-            info!("User authentication enabled");
-        }
-        if backend.is_some() {
-            info!("Reverse proxy enabled");
-        }
-        let (tls, extra) = with_acme(&args, tls, &port);
-        let listener = bind(&host, &port).await?;
-        let proto = if tls.is_some() { "https" } else { "http" };
-        info!("Listening on {proto}://{host}:{port}{extra}");
-        session::serve(
-            listener,
-            &key,
-            session::Options {
-                keepalive,
-                reverse: args.reverse,
-                socks5: args.socks5,
-                users,
-                tls,
-                backend,
-                ..session::Options::from_env(&|k| std::env::var(k).ok())
-            },
-            chisel_core::signal::install(),
-        )
-        .await
-    })
+    runtime
+        .block_on(async {
+            server.start(&host, &port).await?;
+            let interrupt = chisel_core::signal::install();
+            tokio::select! {
+                result = server.wait() => result,
+                () = interrupt => {
+                    server.shutdown();
+                    server.wait().await
+                }
+            }
+        })
+        .map_err(|e| e.to_string())
 }

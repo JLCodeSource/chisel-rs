@@ -1,0 +1,473 @@
+//! The embedding API's server handle (decision 0004), a port of Go's `server.Server`
+//! (`server/server.go:56-246`).
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chisel_core::keys::HostKey;
+use chisel_core::lifecycle::Lifecycle;
+use tokio::sync::{oneshot, watch};
+
+use crate::log::info;
+use crate::users::{Users, pinned_users};
+use crate::{acme, http, session};
+
+/// A server's settings: Go's `server.Config`. `""` means unset, as an empty flag does.
+///
+/// Unlike the `chisel` binary, the library reads none of `$AUTH`, `$CHISEL_KEY` or
+/// `$CHISEL_KEY_FILE`; it does read the `CHISEL_*` tuning variables, as Go's library does.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Config {
+    /// Seed for the ECDSA host key (Go `KeySeed`, the deprecated `--key`). Empty: random.
+    pub key_seed: String,
+    /// Path to a PEM SSH private key, or the inline `ck-` key; wins over `key_seed`.
+    pub key_file: String,
+    /// Path to a `users.json`, reloaded whenever it changes.
+    pub auth_file: String,
+    /// `<user>:<pass>`: a user with full access, kept across authfile reloads.
+    pub auth: String,
+    /// Another HTTP server to proxy plain HTTP requests to (Go `Proxy`, `--backend`).
+    pub backend: String,
+    /// Let clients use the built-in SOCKS5 proxy.
+    pub socks5: bool,
+    /// Let clients ask for reverse (`R:`) remotes.
+    pub reverse: bool,
+    /// SSH keepalive interval; zero disables it.
+    pub keepalive: Duration,
+    /// TLS termination.
+    pub tls: TlsConfig,
+    /// Debug logging. The logger is process-wide, so the last handle started sets it.
+    pub verbose: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            key_seed: String::new(),
+            key_file: String::new(),
+            auth_file: String::new(),
+            auth: String::new(),
+            backend: String::new(),
+            socks5: false,
+            reverse: false,
+            keepalive: Duration::from_secs(25),
+            tls: TlsConfig::default(),
+            verbose: false,
+        }
+    }
+}
+
+/// A server's TLS settings (Go `server.TLSConfig`).
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct TlsConfig {
+    /// PEM private key; TLS is on when both `key` and `cert` are set.
+    pub key: String,
+    /// PEM certificate chain.
+    pub cert: String,
+    /// Domains to get LetsEncrypt certificates for; exclusive with `key`/`cert`.
+    pub domains: Vec<String>,
+    /// PEM CA bundle (file or directory) that client certificates must chain to (mutual TLS).
+    pub ca: String,
+}
+
+/// A user for [`Server::reset_users`]: a name, a password and the address patterns
+/// (Go regex sources, unanchored; `""` matches anything) the user may reach.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct User {
+    pub name: String,
+    pub pass: String,
+    pub addrs: Vec<String>,
+}
+
+impl User {
+    pub fn new(
+        name: impl Into<String>,
+        pass: impl Into<String>,
+        addrs: impl IntoIterator<Item = impl Into<String>>,
+    ) -> User {
+        User {
+            name: name.into(),
+            pass: pass.into(),
+            addrs: addrs.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    /// Compile the patterns, failing on the first bad one (`server.go:221-228`).
+    fn compile(self) -> Result<chisel_core::users::User, Error> {
+        let addrs = self
+            .addrs
+            .into_iter()
+            .map(|pattern| {
+                chisel_core::users::AddrPattern::new(pattern.clone())
+                    .map_err(|_| Error::UserPattern { pattern })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(chisel_core::users::User {
+            name: self.name,
+            pass: self.pass,
+            addrs,
+        })
+    }
+}
+
+/// Why a server could not be built, started or kept running. `Display` is the line the
+/// `chisel` binary prints.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// `auth` is not `<user>:<pass>`.
+    Auth(String),
+    /// The authfile cannot be read or parsed.
+    AuthFile(String),
+    /// The host key cannot be read or parsed.
+    Key(String),
+    /// The backend URL is invalid.
+    Backend(String),
+    /// The TLS settings are invalid or their files unreadable.
+    Tls(String),
+    /// An address pattern given to [`Server::add_user`] or [`Server::reset_users`] is not a
+    /// valid regex.
+    UserPattern { pattern: String },
+    /// The listening socket could not be opened.
+    Listen(std::io::Error),
+    /// Accepting connections failed while running.
+    Serve(String),
+    /// [`Server::start`] was called on a server that is already started.
+    AlreadyStarted,
+    /// [`Server::wait`] was called before [`Server::start`].
+    NotStarted,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Auth(m)
+            | Error::AuthFile(m)
+            | Error::Key(m)
+            | Error::Backend(m)
+            | Error::Tls(m)
+            | Error::Serve(m) => f.write_str(m),
+            Error::UserPattern { pattern } => write!(f, "Invalid address regex: {pattern}"),
+            Error::Listen(e) => e.fmt(f),
+            Error::AlreadyStarted => f.write_str("already started"),
+            Error::NotStarted => f.write_str("not started yet"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Listen(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// A chisel server (Go `server.Server`). Needs a tokio runtime from [`Server::start`] on.
+/// Dropping it closes it.
+pub struct Server {
+    config: Config,
+    key: Arc<HostKey>,
+    fingerprint: String,
+    pub(crate) users: Arc<Users>,
+    backend: Option<http::Backend>,
+    tls: Option<session::Tls>,
+    lifecycle: Lifecycle<String>,
+    running: Mutex<Option<Running>>,
+}
+
+struct Running {
+    addr: SocketAddr,
+    /// [`Server::shutdown`]: the graceful stop.
+    stop: Option<oneshot::Sender<()>>,
+    /// [`Server::close`]: the immediate stop. Dropping it (with the server) stops it too.
+    kill: watch::Sender<bool>,
+}
+
+impl Server {
+    /// Load the users, the host key, the backend and the TLS files (Go `NewServer`). Does not
+    /// touch the network.
+    pub fn new(config: Config) -> Result<Server, Error> {
+        let pinned = pinned_users(non_empty(&config.auth)).map_err(Error::Auth)?;
+        let users = Users::load(pinned, non_empty(&config.auth_file)).map_err(Error::AuthFile)?;
+        let users = Arc::new(users);
+        let key = chisel_core::keys::server_key(
+            non_empty(&config.key_file),
+            non_empty(&config.key_seed),
+            &|_| None,
+        )
+        // Go's `server.Errorf` (server/server.go:99,107,111) prefixes `server: `.
+        .map_err(|e| Error::Key(format!("server: {e}")))?;
+        let backend = non_empty(&config.backend)
+            .map(http::Backend::parse)
+            .transpose()
+            .map_err(Error::Backend)?;
+        acme::check_exclusive(
+            &config.tls.domains,
+            non_empty(&config.tls.key),
+            non_empty(&config.tls.cert),
+        )
+        .map_err(Error::Tls)?;
+        let tls = tls_acceptor(&config.tls)
+            .map_err(Error::Tls)?
+            .map(session::Tls::Static);
+        Ok(Server {
+            fingerprint: key.fingerprint(),
+            key: Arc::new(key),
+            users,
+            backend,
+            tls,
+            config,
+            lifecycle: Lifecycle::default(),
+            running: Mutex::new(None),
+        })
+    }
+
+    /// The host key's SHA256 fingerprint, for clients' `--fingerprint` (Go `GetFingerprint`).
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    /// Listen on `host:port` and serve in the background (Go `Start`). Port `"0"` picks a
+    /// free port; see [`Server::local_addr`].
+    pub async fn start(&self, host: &str, port: &str) -> Result<(), Error> {
+        if !self.lifecycle.begin() {
+            return Err(Error::AlreadyStarted);
+        }
+        let started = self.serve(host, port).await;
+        if started.is_err() {
+            self.lifecycle.abandon();
+        }
+        started
+    }
+
+    async fn serve(&self, host: &str, port: &str) -> Result<(), Error> {
+        chisel_core::log::set_verbose(self.config.verbose);
+        let watcher = tokio::spawn(self.users.clone().watch());
+        if self.config.reverse {
+            info!("Reverse tunnelling enabled");
+        }
+        info!("Fingerprint {}", self.fingerprint);
+        if !self.users.is_empty() {
+            info!("User authentication enabled");
+        }
+        if self.backend.is_some() {
+            info!("Reverse proxy enabled");
+        }
+        let (tls, extra) = with_acme(&self.config.tls.domains, self.tls.clone(), port);
+        let listener = match bind(host, port).await {
+            Ok(listener) => listener,
+            Err(e) => {
+                watcher.abort();
+                return Err(Error::Listen(e));
+            }
+        };
+        let addr = listener.local_addr().map_err(Error::Listen)?;
+        let proto = if tls.is_some() { "https" } else { "http" };
+        info!("Listening on {proto}://{host}:{port}{extra}");
+        let options = session::Options {
+            keepalive: self.config.keepalive,
+            reverse: self.config.reverse,
+            socks5: self.config.socks5,
+            users: self.users.clone(),
+            tls,
+            backend: self.backend.clone(),
+            ..session::Options::from_env(&|k| std::env::var(k).ok())
+        };
+        let (stop, stopped) = oneshot::channel();
+        let (kill, mut killed) = watch::channel(false);
+        let key = self.key.clone();
+        let finisher = self.lifecycle.finisher();
+        tokio::spawn(async move {
+            let shutdown = async {
+                let _ = stopped.await;
+            };
+            let result = tokio::select! {
+                result = session::serve(listener, &key, options, shutdown) => result,
+                _ = killed.wait_for(|k| *k) => Ok(()),
+            };
+            // The serve future, with the listener and every session, is dropped by now, so
+            // nothing listens once `wait` returns.
+            watcher.abort();
+            finisher.finish(result);
+        });
+        *self.lock() = Some(Running {
+            addr,
+            stop: Some(stop),
+            kill,
+        });
+        Ok(())
+    }
+
+    /// The address the server listens on, once started.
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.lock().as_ref().map(|r| r.addr)
+    }
+
+    /// Wait until the server stops (Go `Wait`). A shutdown or close is `Ok`. Several tasks
+    /// may wait at once.
+    pub async fn wait(&self) -> Result<(), Error> {
+        match self.lifecycle.wait().await {
+            None => Err(Error::NotStarted),
+            Some(result) => result.map_err(Error::Serve),
+        }
+    }
+
+    /// [`Server::start`], then [`Server::wait`] (Go `Run`).
+    pub async fn run(&self, host: &str, port: &str) -> Result<(), Error> {
+        self.start(host, port).await?;
+        self.wait().await
+    }
+
+    /// Stop gracefully, like cancelling Go's `StartContext` context: stop accepting, close
+    /// the tunnels and give plain HTTP requests `CHISEL_SHUTDOWN_GRACE` (5s) to finish.
+    pub fn shutdown(&self) {
+        if let Some(stop) = self.lock().as_mut().and_then(|r| r.stop.take()) {
+            let _ = stop.send(());
+        }
+    }
+
+    /// Stop now, dropping every connection (Go `Close`). Once [`Server::wait`] returns,
+    /// nothing listens.
+    pub fn close(&self) {
+        if let Some(running) = self.lock().as_ref() {
+            running.kill.send_replace(true);
+        }
+    }
+
+    /// Add a user, or replace the one of that name (Go `AddUser`). Each address pattern is a
+    /// Go regex source; the first bad one is an error and nothing changes. An authfile reload
+    /// drops users added here.
+    pub fn add_user(&self, name: &str, pass: &str, addrs: &[&str]) -> Result<(), Error> {
+        let user = User::new(name, pass, addrs.iter().copied()).compile()?;
+        self.users.upsert(user);
+        Ok(())
+    }
+
+    /// Remove a user, the `auth` user included (Go `DeleteUser`).
+    pub fn delete_user(&self, name: &str) {
+        self.users.remove(name);
+    }
+
+    /// Replace every user, the `auth` user included; an empty list turns authentication off
+    /// (Go `ResetUsers`). On a bad pattern nothing changes. An authfile reload replaces them
+    /// with the file's users plus the `auth` user.
+    pub fn reset_users(&self, users: Vec<User>) -> Result<(), Error> {
+        let users = users
+            .into_iter()
+            .map(User::compile)
+            .collect::<Result<_, _>>()?;
+        self.users.replace(users);
+        Ok(())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Running>> {
+        self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl std::fmt::Debug for Server {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Server")
+            .field("fingerprint", &self.fingerprint)
+            .field("local_addr", &self.local_addr())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Dropping a server closes it. Drop cannot wait, so the listener is released as soon as the
+/// runtime next runs the serving task.
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// A setting that is not empty (Go treats an empty flag or env value as unset).
+fn non_empty(v: &str) -> Option<&str> {
+    Some(v).filter(|v| !v.is_empty())
+}
+
+/// Listen like Go's `net.Listen("tcp", host:port)`, with its error text for a port
+/// outside 0..=65535.
+async fn bind(host: &str, port: &str) -> std::io::Result<tokio::net::TcpListener> {
+    if port.parse::<u64>().is_ok_and(|p| p > 65535) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("listen tcp: address {port}: invalid port"),
+        ));
+    }
+    tokio::net::TcpListener::bind(format!("{host}:{port}")).await
+}
+
+/// TLS is on when both the key and the cert are set (`server/server_listen.go:26`).
+fn tls_acceptor(tls: &TlsConfig) -> Result<Option<tokio_rustls::TlsAcceptor>, String> {
+    let (Some(key), Some(cert)) = (non_empty(&tls.key), non_empty(&tls.cert)) else {
+        return Ok(None);
+    };
+    let ca = non_empty(&tls.ca);
+    let config = chisel_core::tls::server_config(key, cert, ca)?;
+    if let Some(ca) = ca {
+        info!("Loaded CA path: {ca}");
+    }
+    Ok(Some(tokio_rustls::TlsAcceptor::from(config)))
+}
+
+/// Adds the ACME manager for `domains` when no key/cert pair is set
+/// (`server_listen.go:31-36`), logging its cache directory; the second value is the
+/// `Listening on` line's port warning.
+fn with_acme(
+    domains: &[String],
+    tls: Option<session::Tls>,
+    port: &str,
+) -> (Option<session::Tls>, &'static str) {
+    if tls.is_some() || domains.is_empty() {
+        return (tls, "");
+    }
+    let settings = acme::Settings::from_env(&|k| std::env::var(k).ok(), &acme::os_user_home);
+    let manager = acme::Manager::new(domains.to_vec(), settings);
+    (Some(session::Tls::Acme(manager)), acme::port_warning(port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Config, Server, User};
+
+    /// `Server.AddUser`/`DeleteUser`/`ResetUsers` (`server/server.go:220-246`) act on the
+    /// index the SSH handshake authenticates against.
+    #[test]
+    fn runtime_user_management_reaches_the_live_index() {
+        let config = Config {
+            key_seed: "users".into(),
+            auth: "pinned:pw".into(),
+            ..Config::default()
+        };
+        let server = Server::new(config).unwrap();
+        server
+            .add_user("alice", "a", &["^10\\.0\\.0\\.1:80$"])
+            .unwrap();
+        let alice = server.users.authenticate("alice", "a").unwrap();
+        assert!(alice.has_access("10.0.0.1:80"));
+        assert!(!alice.has_access("10.0.0.2:80"));
+        server.delete_user("alice");
+        assert!(server.users.get("alice").is_none());
+        server
+            .reset_users(vec![User::new("bob", "b", [""])])
+            .unwrap();
+        assert!(server.users.get("pinned").is_none());
+        assert!(
+            server
+                .users
+                .authenticate("bob", "b")
+                .unwrap()
+                .has_access("any:1")
+        );
+        server.reset_users(Vec::new()).unwrap();
+        assert!(server.users.is_empty());
+    }
+}

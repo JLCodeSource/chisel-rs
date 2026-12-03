@@ -25,17 +25,9 @@ pub struct Users {
 }
 
 impl Users {
-    /// Build the index from `--auth` and `--authfile`; `Err` is the fatal startup message.
-    /// The `--auth` user is pinned: it wins name clashes with the authfile.
-    pub fn load(auth: Option<&str>, authfile: Option<&str>) -> Result<Users, String> {
-        let mut pinned = Vec::new();
-        if let Some(auth) = auth.filter(|a| !a.is_empty()) {
-            let (name, pass) = parse_auth(auth);
-            if name.is_empty() {
-                return Err("server: invalid auth string, expected <user>:<pass>".into());
-            }
-            pinned.push(User::allow_all(&name, &pass));
-        }
+    /// Build the index from the [`pinned_users`] and `--authfile`; `Err` is the fatal
+    /// startup message. Pinned users win name clashes with the authfile.
+    pub fn load(pinned: Vec<User>, authfile: Option<&str>) -> Result<Users, String> {
         let authfile = authfile.filter(|p| !p.is_empty()).map(str::to_owned);
         let users = Users {
             current: RwLock::default(),
@@ -60,8 +52,33 @@ impl Users {
         };
         users.retain(|u| !self.pinned.iter().any(|p| p.name == u.name));
         users.extend(self.pinned.iter().cloned());
-        *self.current.write().unwrap_or_else(|e| e.into_inner()) = users;
+        *self.write() = users;
         Ok(())
+    }
+
+    /// Add `user`, replacing any user of the same name (Go `Users.AddUser`, `users.go:59-61`).
+    pub fn upsert(&self, user: User) {
+        let mut users = self.write();
+        match users.iter_mut().find(|u| u.name == user.name) {
+            Some(slot) => *slot = user,
+            None => users.push(user),
+        }
+    }
+
+    /// Remove the user named `name`, pinned or not (Go `Users.Del`, `users.go:52-56`).
+    pub fn remove(&self, name: &str) {
+        self.write().retain(|u| u.name != name);
+    }
+
+    /// Replace every user, the pinned ones included; the last of a name wins (Go
+    /// `Users.Reset`, `users.go:65-73`). The next authfile reload restores the pinned users.
+    pub fn replace(&self, users: Vec<User>) {
+        let mut unique: Vec<User> = Vec::with_capacity(users.len());
+        for user in users {
+            unique.retain(|u| u.name != user.name);
+            unique.push(user);
+        }
+        *self.write() = unique;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -91,6 +108,10 @@ impl Users {
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Vec<User>> {
         self.current.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, Vec<User>> {
+        self.current.write().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Reload the authfile whenever it changes, until the task is dropped. Returns at once
@@ -124,6 +145,19 @@ impl Users {
             }
         }
     }
+}
+
+/// The `--auth` user, if set: allowed everywhere and pinned across reloads (`server.go:62-70`).
+/// `Err` is Go's message for a string without a user.
+pub fn pinned_users(auth: Option<&str>) -> Result<Vec<User>, String> {
+    let Some(auth) = auth.filter(|a| !a.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let (name, pass) = parse_auth(auth);
+    if name.is_empty() {
+        return Err("server: invalid auth string, expected <user>:<pass>".into());
+    }
+    Ok(vec![User::allow_all(&name, &pass)])
 }
 
 /// What identifies the file's current content: its resolved path (a retargeted symlink
@@ -169,6 +203,11 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 mod tests {
     use super::*;
 
+    /// `--auth` and `--authfile` as the server passes them.
+    fn load(auth: Option<&str>, authfile: Option<&str>) -> Result<Users, String> {
+        Users::load(pinned_users(auth)?, authfile)
+    }
+
     fn authfile(content: &str) -> (tempdir::Guard, String) {
         let dir = tempdir::Guard::new();
         let path = dir.path().join("users.json");
@@ -212,13 +251,13 @@ mod tests {
 
     #[test]
     fn no_auth_means_everybody_may_connect() {
-        let users = Users::load(None, None).unwrap();
+        let users = load(None, None).unwrap();
         assert!(users.is_empty());
     }
 
     #[test]
     fn auth_flag_defines_one_user() {
-        let users = Users::load(Some("foo:bar"), None).unwrap();
+        let users = load(Some("foo:bar"), None).unwrap();
         assert!(!users.is_empty());
         assert!(users.authenticate("foo", "bar").is_some());
         assert!(users.authenticate("foo", "wrong").is_none());
@@ -229,14 +268,14 @@ mod tests {
 
     #[test]
     fn auth_string_without_a_colon_is_fatal() {
-        let err = Users::load(Some("../bench/userfile"), None).unwrap_err();
+        let err = load(Some("../bench/userfile"), None).unwrap_err();
         assert_eq!(err, "server: invalid auth string, expected <user>:<pass>");
     }
 
     #[test]
     fn authfile_users_carry_their_address_patterns() {
         let (_dir, path) = authfile(r#"{"alice:s3cret": ["^db:5432$"], "bob:pw": [""]}"#);
-        let users = Users::load(None, Some(&path)).unwrap();
+        let users = load(None, Some(&path)).unwrap();
         assert!(
             users
                 .authenticate("alice", "s3cret")
@@ -249,7 +288,7 @@ mod tests {
 
     #[test]
     fn missing_authfile_is_fatal_with_gos_message() {
-        let err = Users::load(None, Some("/nonexistent/users.json")).unwrap_err();
+        let err = load(None, Some("/nonexistent/users.json")).unwrap_err();
         assert!(
             err.starts_with("Failed to read auth file: /nonexistent/users.json, error: "),
             "{err}"
@@ -260,12 +299,12 @@ mod tests {
     fn bad_authfile_contents_use_the_core_error_text() {
         let (_dir, path) = authfile(r#"{"nopass": []}"#);
         assert_eq!(
-            Users::load(None, Some(&path)).unwrap_err(),
+            load(None, Some(&path)).unwrap_err(),
             "Invalid user:pass string"
         );
         let (_dir, path) = authfile("[");
         assert!(
-            Users::load(None, Some(&path))
+            load(None, Some(&path))
                 .unwrap_err()
                 .starts_with("Invalid JSON: ")
         );
@@ -274,7 +313,7 @@ mod tests {
     #[test]
     fn auth_flag_wins_a_name_clash_with_the_authfile() {
         let (_dir, path) = authfile(r#"{"foo:other": ["^only:1$"]}"#);
-        let users = Users::load(Some("foo:bar"), Some(&path)).unwrap();
+        let users = load(Some("foo:bar"), Some(&path)).unwrap();
         assert!(users.authenticate("foo", "bar").is_some());
         assert!(users.authenticate("foo", "other").is_none());
         assert!(users.get("foo").unwrap().has_access("anything:2"));
@@ -283,7 +322,7 @@ mod tests {
     #[test]
     fn reload_picks_up_added_removed_and_changed_users() {
         let (dir, path) = authfile(r#"{"alice:old": [""], "bob:pw": [""]}"#);
-        let users = Users::load(None, Some(&path)).unwrap();
+        let users = load(None, Some(&path)).unwrap();
         rewrite(&dir, r#"{"alice:new": ["^x:1$"], "carol:pw": [""]}"#);
         users.reload().unwrap();
         assert!(users.authenticate("alice", "new").is_some());
@@ -296,7 +335,7 @@ mod tests {
     #[test]
     fn reload_keeps_the_pinned_auth_user() {
         let (dir, path) = authfile(r#"{"alice:pw": [""]}"#);
-        let users = Users::load(Some("pinned:pw"), Some(&path)).unwrap();
+        let users = load(Some("pinned:pw"), Some(&path)).unwrap();
         rewrite(&dir, r#"{"bob:pw": [""]}"#);
         users.reload().unwrap();
         assert!(users.get("pinned").is_some());
@@ -305,9 +344,54 @@ mod tests {
     }
 
     #[test]
+    fn upsert_adds_a_user_or_replaces_one_of_the_same_name() {
+        let users = load(None, None).unwrap();
+        users.upsert(User::allow_all("alice", "a"));
+        assert!(users.authenticate("alice", "a").is_some());
+        users.upsert(User::allow_all("alice", "b"));
+        assert!(users.authenticate("alice", "a").is_none());
+        assert!(users.authenticate("alice", "b").is_some());
+    }
+
+    #[test]
+    fn remove_deletes_any_user_including_the_pinned_one() {
+        let users = load(Some("pinned:pw"), None).unwrap();
+        users.remove("pinned");
+        assert!(users.is_empty());
+        users.remove("nobody");
+    }
+
+    #[test]
+    fn replace_swaps_every_user_and_the_last_of_a_name_wins() {
+        // Go's Users.Reset (share/settings/users.go:65-73) drops pinned users too.
+        let users = load(Some("pinned:pw"), None).unwrap();
+        users.replace(vec![
+            User::allow_all("bob", "1"),
+            User::allow_all("bob", "2"),
+        ]);
+        assert!(users.get("pinned").is_none());
+        assert!(users.authenticate("bob", "2").is_some());
+        assert!(users.authenticate("bob", "1").is_none());
+        users.replace(Vec::new());
+        assert!(users.is_empty());
+    }
+
+    #[test]
+    fn reload_drops_users_added_at_run_time_and_restores_the_pinned_one() {
+        // Go's loadUserIndex resets to the file plus the pinned users (users.go:238-239).
+        let (_dir, path) = authfile(r#"{"alice:pw": [""]}"#);
+        let users = load(Some("pinned:pw"), Some(&path)).unwrap();
+        users.replace(vec![User::allow_all("runtime", "pw")]);
+        users.reload().unwrap();
+        assert!(users.get("runtime").is_none());
+        assert!(users.get("pinned").is_some());
+        assert!(users.get("alice").is_some());
+    }
+
+    #[test]
     fn failed_reload_keeps_the_old_users() {
         let (dir, path) = authfile(r#"{"alice:pw": [""]}"#);
-        let users = Users::load(None, Some(&path)).unwrap();
+        let users = load(None, Some(&path)).unwrap();
         rewrite(&dir, r#"{"trunc"#);
         assert!(users.reload().unwrap_err().starts_with("Invalid JSON: "));
         assert!(users.get("alice").is_some());

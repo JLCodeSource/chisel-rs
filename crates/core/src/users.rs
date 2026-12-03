@@ -21,7 +21,8 @@ pub struct AddrPattern {
 }
 
 impl AddrPattern {
-    fn new(source: String) -> Result<Self, AuthfileError> {
+    /// Compile a Go regex source (`""` matches anything; `*` is not special here).
+    pub fn new(source: String) -> Result<Self, AuthfileError> {
         let translated = go_regex::translate(&source).ok_or(AuthfileError::InvalidAddressRegex)?;
         let regex = Regex::new(&translated).map_err(|_| AuthfileError::InvalidAddressRegex)?;
         Ok(Self { source, regex })

@@ -21,6 +21,7 @@ pub mod config;
 pub mod duration;
 pub mod keepalive;
 pub mod keys;
+pub mod lifecycle;
 pub mod log;
 pub mod pid;
 pub mod remote;

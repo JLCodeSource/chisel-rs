@@ -1,0 +1,200 @@
+//! The embedding API's server handle (decision 0004): `Server::new`, `start`, `wait`,
+//! `shutdown`, `close`, typed errors. Mirrors Go's `server.NewServer`/`Start`/`Wait`/`Close`
+//! (`server/server.go:56-196`).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use chisel_server::{Config, Error, Server, User};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+
+fn config() -> Config {
+    let mut config = Config::default();
+    config.key_seed = "handle-test-seed".into();
+    config
+}
+
+/// Nothing accepts on `addr`. A blocking connect never yields to the runtime, so a listener
+/// that a not-yet-polled task still owns is caught on every platform, not only when the
+/// scheduler happens to run that task first.
+fn not_listening(addr: std::net::SocketAddr) -> bool {
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_err()
+}
+
+async fn started() -> Server {
+    let server = Server::new(config()).unwrap();
+    server.start("127.0.0.1", "0").await.unwrap();
+    server
+}
+
+#[test]
+fn default_config_matches_the_cli_defaults() {
+    let config = Config::default();
+    assert_eq!(config.keepalive, Duration::from_secs(25));
+    assert!(!config.reverse && !config.socks5 && !config.verbose);
+    assert!(config.auth.is_empty() && config.key_file.is_empty());
+}
+
+#[test]
+fn the_fingerprint_is_fixed_by_the_seed() {
+    let a = Server::new(config()).unwrap();
+    let b = Server::new(config()).unwrap();
+    assert_eq!(a.fingerprint(), b.fingerprint());
+    assert_eq!(a.fingerprint().len(), 44, "{}", a.fingerprint());
+    let mut other = config();
+    other.key_seed = "another-seed".into();
+    assert_ne!(Server::new(other).unwrap().fingerprint(), a.fingerprint());
+}
+
+#[test]
+fn an_invalid_auth_string_is_an_auth_error_with_gos_text() {
+    let mut config = config();
+    config.auth = "no-colon".into();
+    let err = Server::new(config).unwrap_err();
+    assert!(matches!(err, Error::Auth(_)), "{err:?}");
+    assert_eq!(
+        err.to_string(),
+        "server: invalid auth string, expected <user>:<pass>"
+    );
+}
+
+#[test]
+fn a_missing_authfile_is_an_authfile_error() {
+    let mut config = config();
+    config.auth_file = "/nonexistent/users.json".into();
+    let err = Server::new(config).unwrap_err();
+    assert!(matches!(err, Error::AuthFile(_)), "{err:?}");
+    assert!(
+        err.to_string().starts_with("Failed to read auth file"),
+        "{err}"
+    );
+}
+
+#[test]
+fn an_unreadable_key_file_is_a_key_error() {
+    let mut config = config();
+    config.key_file = "/nonexistent/key.pem".into();
+    let err = Server::new(config).unwrap_err();
+    assert!(matches!(err, Error::Key(_)), "{err:?}");
+    assert!(
+        err.to_string()
+            .starts_with("server: Failed to read key file /nonexistent/key.pem"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_backend_without_a_scheme_is_a_backend_error() {
+    let mut config = config();
+    config.backend = "example.com".into();
+    let err = Server::new(config).unwrap_err();
+    assert!(matches!(err, Error::Backend(_)), "{err:?}");
+}
+
+#[test]
+fn tls_domains_and_a_key_pair_are_exclusive() {
+    let mut config = config();
+    config.tls.domains = vec!["example.com".into()];
+    config.tls.key = "key.pem".into();
+    config.tls.cert = "cert.pem".into();
+    let err = Server::new(config).unwrap_err();
+    assert!(matches!(err, Error::Tls(_)), "{err:?}");
+    assert_eq!(err.to_string(), "cannot use key/cert and domains");
+}
+
+#[test]
+fn add_user_rejects_a_bad_pattern_and_reset_users_too() {
+    let server = Server::new(config()).unwrap();
+    let err = server.add_user("u", "p", &["*"]).unwrap_err();
+    assert!(matches!(err, Error::UserPattern { .. }), "{err:?}");
+    let err = server
+        .reset_users(vec![User::new("u", "p", ["("])])
+        .unwrap_err();
+    assert!(matches!(err, Error::UserPattern { .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn start_listens_and_shutdown_ends_wait() {
+    let server = started().await;
+    let addr = server.local_addr().expect("bound");
+    assert_ne!(addr.port(), 0);
+    drop(TcpStream::connect(addr).await.unwrap());
+    server.shutdown();
+    timeout(Duration::from_secs(10), server.wait())
+        .await
+        .expect("wait returns after shutdown")
+        .unwrap();
+    assert!(not_listening(addr), "still listening after wait returned");
+}
+
+#[tokio::test]
+async fn close_ends_wait_at_once() {
+    let server = started().await;
+    let addr = server.local_addr().unwrap();
+    let _idle = TcpStream::connect(addr).await.unwrap();
+    server.close();
+    timeout(Duration::from_secs(2), server.wait())
+        .await
+        .expect("close does not wait for the grace period")
+        .unwrap();
+    assert!(not_listening(addr), "still listening after wait returned");
+}
+
+#[tokio::test]
+async fn several_tasks_can_wait() {
+    let server = Arc::new(started().await);
+    let waiters: Vec<_> = (0..2)
+        .map(|_| {
+            let server = server.clone();
+            tokio::spawn(async move { server.wait().await })
+        })
+        .collect();
+    server.shutdown();
+    for waiter in waiters {
+        timeout(Duration::from_secs(10), waiter)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn wait_before_start_is_not_started() {
+    let server = Server::new(config()).unwrap();
+    assert!(server.local_addr().is_none());
+    let err = server.wait().await.unwrap_err();
+    assert!(matches!(err, Error::NotStarted), "{err:?}");
+}
+
+#[tokio::test]
+async fn starting_twice_is_an_error() {
+    let server = started().await;
+    let err = server.start("127.0.0.1", "0").await.unwrap_err();
+    assert!(matches!(err, Error::AlreadyStarted), "{err:?}");
+}
+
+#[tokio::test]
+async fn a_port_out_of_range_is_a_listen_error_with_gos_text() {
+    let server = Server::new(config()).unwrap();
+    let err = server.start("127.0.0.1", "70000").await.unwrap_err();
+    assert!(matches!(err, Error::Listen(_)), "{err:?}");
+    assert_eq!(err.to_string(), "listen tcp: address 70000: invalid port");
+}
+
+#[tokio::test]
+async fn dropping_a_running_server_closes_its_listener() {
+    let server = started().await;
+    let addr = server.local_addr().unwrap();
+    drop(server);
+    // Drop cannot wait, so the listener goes once the runtime runs the stopped task.
+    let released = async {
+        while !not_listening(addr) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(Duration::from_secs(5), released)
+        .await
+        .expect("the listener outlived the dropped server");
+}
