@@ -280,3 +280,4 @@ TestWSLargeConfigMessageAccepted
 TestWSReadLimitEnvLowersLimit
 TestWSTimeoutAbortsStalledHandshake
 TestWebSocketOriginIsNotChecked
+TestWildcardListenersAcceptIPv6Clients
