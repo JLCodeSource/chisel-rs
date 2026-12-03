@@ -4,7 +4,6 @@
 //! published only because `chisel-rs` depends on it. It has no stable API: embed chisel
 //! through `chisel_rs::server` and `chisel_rs::client` instead.
 
-mod config;
 mod connect;
 mod handle;
 mod log;

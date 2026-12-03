@@ -249,3 +249,60 @@ func TestFixtureUsers(t *testing.T) {
 		})
 	}
 }
+
+type configCase struct {
+	Name    string   `json:"name"`
+	Version string   `json:"version"`
+	Remotes []string `json:"remotes"`
+	JSON    string   `json:"json"`
+}
+
+type configFixture struct {
+	Schema string       `json:"schema"`
+	Cases  []configCase `json:"cases"`
+}
+
+// fixtureString is how a value is written into a fixture file: JSON without HTML escaping, so a
+// mismatch report can be pasted into the fixture as it stands.
+func fixtureString(s string) string {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(s)
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
+// TestFixtureConfig pins the exact bytes of EncodeConfig (the client's `config` request,
+// docs/protocol.md §4.1) and that DecodeConfig reads them back unchanged.
+func TestFixtureConfig(t *testing.T) {
+	var f configFixture
+	loadFixture(t, "config.json", &f)
+	if f.Schema != "chisel-rs/config/v1" {
+		t.Fatalf("schema %q", f.Schema)
+	}
+	if len(f.Cases) == 0 {
+		t.Fatal("no cases")
+	}
+	for _, c := range f.Cases {
+		var remotes Remotes
+		for _, s := range c.Remotes {
+			r, err := DecodeRemote(s)
+			if err != nil {
+				t.Fatalf("%s: DecodeRemote(%q): %s", c.Name, s, err)
+			}
+			remotes = append(remotes, r)
+		}
+		got := EncodeConfig(Config{Version: c.Version, Remotes: remotes})
+		if string(got) != c.JSON {
+			t.Errorf("%s: EncodeConfig gave\n\t\"json\": %s", c.Name, fixtureString(string(got)))
+			continue
+		}
+		back, err := DecodeConfig(got)
+		if err != nil {
+			t.Fatalf("%s: DecodeConfig: %s", c.Name, err)
+		}
+		if again := EncodeConfig(*back); !bytes.Equal(again, got) {
+			t.Errorf("%s: round trip gave %s", c.Name, again)
+		}
+	}
+}

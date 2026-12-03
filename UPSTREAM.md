@@ -46,7 +46,7 @@ New files (upstream has no file at these paths):
 - `share/ccrypto/fixtures_formats_test.go`: key-file format cases.
 - `share/ccrypto/fixtures_portability_test.go`: pins the LF `.gitattributes` entries and the Windows exe suffix.
 - `share/ccrypto/testdata/*.pem`: key files for those tests.
-- `share/settings/fixtures_test.go`: asserts `share/settings` against `fixtures/remotes.json` and `users.json`.
+- `share/settings/fixtures_test.go`: asserts `share/settings` against `fixtures/remotes.json`, `users.json` and `config.json`.
 - `share/tunnel/udp_fixtures_test.go`: UDP framing golden bytes (`fixtures/udp.json`).
 - `LICENSE`: upstream's licence text (a copy; upstream's own file would merge onto it).
 
