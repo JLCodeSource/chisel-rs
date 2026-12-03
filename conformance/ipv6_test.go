@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/jpillora/chisel/conformance/harness"
 )
@@ -53,4 +54,48 @@ func TestWildcardListenersAcceptIPv6Clients(t *testing.T) {
 			t.Fatalf("/health over IPv6: %+v", r)
 		}
 	})
+}
+
+// udpRoundTripFrom is udpRoundTripRetry from a socket of the given family
+// ("udp4" or "udp6"), so a dual-stack listener is reached over each.
+func udpRoundTripFrom(t *testing.T, network, addr, msg, want string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		conn, err := net.Dial(network, addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.Write([]byte(msg))
+		buf := make([]byte, 128)
+		conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		n, err := conn.Read(buf)
+		conn.Close()
+		if err == nil && string(buf[:n]) == want {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("%s %q did not round-trip to %q via %s", network, msg, want, addr)
+}
+
+// B-111: a UDP remote on the default wildcard host is dual-stack too (Go's
+// net.ListenUDP("udp", 0.0.0.0:p), tunnel_in_proxy_udp.go:39), and each
+// client is answered in its own family: an IPv4 client arrives on the
+// dual-stack socket as ::ffff:a.b.c.d and must still get its reply.
+//
+// conformance:tags parity
+func TestWildcardUDPListenersAcceptIPv6Clients(t *testing.T) {
+	needIPv6Loopback(t)
+	end := udpEcho(t, "udp4", "127.0.0.1:0")
+	for _, reverse := range []bool{false, true} {
+		name := map[bool]string{false: "forward", true: "reverse"}[reverse]
+		t.Run(name, func(t *testing.T) {
+			inbound := harness.FreePort(t)
+			udpTunnel(t, nil, reverse, fmt.Sprintf("%d:127.0.0.1:%d/udp", inbound, end.Port))
+			udpRoundTripFrom(t, "udp4", fmt.Sprintf("127.0.0.1:%d", inbound), "four", "four")
+			udpRoundTripFrom(t, "udp6", fmt.Sprintf("[::1]:%d", inbound), "six", "six")
+			udpRoundTripFrom(t, "udp4", fmt.Sprintf("127.0.0.1:%d", inbound), "again", "again")
+		})
+	}
 }

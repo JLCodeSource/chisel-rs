@@ -281,3 +281,4 @@ TestWSReadLimitEnvLowersLimit
 TestWSTimeoutAbortsStalledHandshake
 TestWebSocketOriginIsNotChecked
 TestWildcardListenersAcceptIPv6Clients
+TestWildcardUDPListenersAcceptIPv6Clients
