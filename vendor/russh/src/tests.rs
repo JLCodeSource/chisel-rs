@@ -328,6 +328,101 @@ mod channels {
         .await;
     }
 
+    /// A server that accepts any public key, for the global request tests.
+    struct AcceptAll;
+
+    impl server::Handler for AcceptAll {
+        type Error = crate::Error;
+
+        async fn auth_publickey(
+            &mut self,
+            _: &str,
+            _: server::VerifiedPublicKey<'_>,
+        ) -> Result<server::Auth, Self::Error> {
+            Ok(server::Auth::Accept)
+        }
+    }
+
+    /// CHISEL PATCH 13: `client::Handler::global_request_unknown` answers a global request
+    /// russh does not know, and its reply (payload included) reaches the server.
+    #[tokio::test]
+    async fn test_client_answers_unknown_global_request() {
+        struct Client;
+
+        impl client::Handler for Client {
+            type Error = crate::Error;
+
+            async fn check_server_key(
+                &mut self,
+                _: &PublicKeyOrCertificate,
+            ) -> Result<bool, Self::Error> {
+                Ok(true)
+            }
+
+            async fn global_request_unknown(
+                &mut self,
+                name: &str,
+                data: &[u8],
+                _: &mut client::Session,
+            ) -> Result<GlobalRequestReply, Self::Error> {
+                Ok(match name {
+                    "ping" => GlobalRequestReply::Success([&b"pong:"[..], data].concat()),
+                    _ => GlobalRequestReply::Failure(b"unknown".to_vec()),
+                })
+            }
+        }
+
+        test_session(
+            Client,
+            AcceptAll,
+            |c| async move { c },
+            |s| async move {
+                assert_eq!(
+                    s.global_request("ping", b"x").await.unwrap(),
+                    GlobalRequestReply::Success(b"pong:x".to_vec())
+                );
+                assert_eq!(
+                    s.global_request("other", b"").await.unwrap(),
+                    GlobalRequestReply::Failure(b"unknown".to_vec())
+                );
+                s
+            },
+        )
+        .await;
+    }
+
+    /// CHISEL PATCH 13: without the hook, an unknown global request gets an empty failure,
+    /// as from stock russh.
+    #[tokio::test]
+    async fn test_client_refuses_unknown_global_request_by_default() {
+        struct Client;
+
+        impl client::Handler for Client {
+            type Error = crate::Error;
+
+            async fn check_server_key(
+                &mut self,
+                _: &PublicKeyOrCertificate,
+            ) -> Result<bool, Self::Error> {
+                Ok(true)
+            }
+        }
+
+        test_session(
+            Client,
+            AcceptAll,
+            |c| async move { c },
+            |s| async move {
+                assert_eq!(
+                    s.global_request("ping", b"").await.unwrap(),
+                    GlobalRequestReply::Failure(Vec::new())
+                );
+                s
+            },
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn test_auth_banner_is_sent_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};

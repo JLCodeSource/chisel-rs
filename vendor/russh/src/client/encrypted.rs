@@ -800,6 +800,29 @@ impl Session {
             Some((&msg::GLOBAL_REQUEST, mut r)) => {
                 let req = map_err!(String::decode(&mut r))?;
                 let wants_reply = map_err!(u8::decode(&mut r))?;
+                // CHISEL PATCH 13: let the handler answer global requests russh does not know
+                // (the chisel server's keepalive `ping`), reply payload included.
+                if !req.starts_with("keepalive") && req != "hostkeys-00@openssh.com" {
+                    let mut data = vec![0u8; r.remaining_len()];
+                    map_err!(r.read(&mut data).map_err(|_| crate::Error::Inconsistent))?;
+                    debug!("handler.global_request_unknown {req:?}");
+                    let reply = client.global_request_unknown(&req, &data, self).await?;
+                    if wants_reply == 1
+                        && let Some(ref mut enc) = self.common.encrypted
+                    {
+                        self.common.wants_reply = false;
+                        let (code, payload) = match reply {
+                            crate::GlobalRequestReply::Success(p) => (msg::REQUEST_SUCCESS, p),
+                            crate::GlobalRequestReply::Failure(p) => (msg::REQUEST_FAILURE, p),
+                        };
+                        push_packet!(enc.write, {
+                            enc.write.push(code);
+                            enc.write.extend(&payload);
+                        })
+                    }
+                    self.common.received_data = false;
+                    return Ok(());
+                }
                 if let Some(ref mut enc) = self.common.encrypted {
                     if req.starts_with("keepalive") {
                         map_err!(ensure_end(&r))?;
@@ -825,12 +848,6 @@ impl Session {
                         }
                         map_err!(ensure_end(&r))?;
                         return client.openssh_ext_host_keys_announced(keys, self).await;
-                    } else {
-                        warn!("Unhandled global request: {req:?} {wants_reply:?}",);
-                        if wants_reply == 1 {
-                            self.common.wants_reply = false;
-                            push_packet!(enc.write, enc.write.push(msg::REQUEST_FAILURE))
-                        }
                     }
                 }
                 self.common.received_data = false;

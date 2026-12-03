@@ -121,6 +121,21 @@ The id line was written with `write_all` and no flush, which a buffering transpo
 holds back. Flushing it lets the transport stop flushing every write. Test: the conformance handshake
 combos (`go-rust`, `rust-go`, `rust-rust`) and `ws::tests::write_does_not_flush`.
 
+### 13. Client hook for unknown global requests with a reply payload
+(`src/client/mod.rs`, `src/client/encrypted.rs`)
+The chisel server's keepalive sends a `ping` global request to the client and Go's peer answers
+success with payload `pong` (`share/tunnel/tunnel_out_ssh.go:18-27`). Stock russh clients answer
+any global request other than `keepalive*` and `hostkeys-00@openssh.com` with a bare
+`REQUEST_FAILURE` and give the handler no say. Mirror of patch 3 for the client side.
+- New `client::Handler::global_request_unknown(name, data, session) -> GlobalRequestReply`;
+  `data` is the raw request payload. The reply is sent if the server asked for one, payload
+  included. The default logs the request and answers an empty `Failure` (stock behaviour).
+
+Tests: `tests::channels::test_client_answers_unknown_global_request` and
+`test_client_refuses_unknown_global_request_by_default` (loopback russh server, using patch 8),
+and conformance `TestClientAnswersServerPingWithPong` (`rust-go`, `rust-rust`; a Go fake server
+pings the client).
+
 ## Running the suite
 
 `cargo test` in `vendor/russh` runs in CI (`.github/workflows/rust.yml`, job `russh`). The agent
