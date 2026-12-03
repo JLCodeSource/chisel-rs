@@ -291,3 +291,38 @@ green.
   not a 0.2 promise.
 - Five workspace crates stay published. The four internal ones are noise on crates.io, but
   they are harmless and are documented as internal.
+
+## Addendum A: per-handle logging (crs-d0y)
+
+Status: accepted (bead crs-d0y). Supersedes the "process-wide state" consequence above for
+logging.
+
+**Problem.** Every log line goes through one process-wide verbosity flag and straight to
+stderr. Two embedded handles share the flag (the last one started wins), and an embedder can
+neither route a handle's lines into its own logging nor tell two handles' lines apart. Go
+gives each `Server` and `Client` its own `*cio.Logger` (`share/cio/logger.go:10-58`), with its
+own `Info`/`Debug` switches and `SetOutput`.
+
+**Decision.** Each handle owns a logger, built from its config, and passes it explicitly to
+everything that logs on its behalf.
+
+- `chisel_rs::log` exports `Record` (`level`, `prefix`, `message`, and `line()`, the Go text
+  `<prefix>: <message>`), `Level` (`Info`, `Debug`) and `LogSink`, a cloneable
+  `Arc<dyn Fn(&Record) + Send + Sync>` wrapper. All three are `#[non_exhaustive]` where it
+  matters, so fields can be added in 0.2.x.
+- `server::Config` and `client::Config` gain `log: Option<LogSink>`. `None`, the default,
+  writes Go's stamped `server: …` / `client: …` lines to stderr, exactly as today; the CLI
+  uses that, so its output, timestamps and `-v` behaviour are unchanged (the ratchet checks
+  them). A sink receives that handle's records only. Debug records reach it only when that
+  handle's `verbose` is set, as Go's `Debugf` does.
+- `verbose` becomes per handle. The process-wide flag (`chisel_core::log::set_verbose`) goes.
+- The logger travels explicitly: in the handle, the user index, the ACME manager, the
+  server's per-connection options and SSH handler, and the client's connect options and SSH
+  handler. A task-local logger was rejected: russh spawns its own session task, where our
+  SSH handler callbacks run, and tokio tasks do not inherit task-locals, so lines from inside
+  the SSH session would silently fall back to the default.
+- No new dependency. Bridging to the `log` or `tracing` facade is a few lines in a sink,
+  shown in the crate docs, and leaves the choice of facade (and its version) to the embedder.
+
+**Compatibility.** Additive: one new config field with a default, and a new module. The
+process-wide `set_verbose` was internal (`chisel-rs-core` has no stable API).
