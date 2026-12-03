@@ -388,6 +388,25 @@ where
 
 #[cfg(test)]
 mod tests {
+    /// Go's socksUDPTooLarge (share/tunnel/socks.go:117-122): an oversize datagram is dropped,
+    /// whether the read truncated it (Unix: n reaches max+1) or refused it (Windows:
+    /// WSAEMSGSIZE, 10040), and neither ends the relay (crs-k84). Other errors are not drops.
+    #[test]
+    fn an_oversize_datagram_is_dropped_whether_truncated_or_refused() {
+        let at: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        assert!(too_large(&Ok((11, at)), 10));
+        assert!(!too_large(&Ok((10, at)), 10));
+        assert!(!too_large(
+            &Err(std::io::ErrorKind::ConnectionRefused.into()),
+            10
+        ));
+        #[cfg(windows)]
+        assert!(too_large(
+            &Err(std::io::Error::from_raw_os_error(10040)),
+            10
+        ));
+    }
+
     use super::*;
 
     fn datagram(addr: &[u8], payload: &[u8]) -> Vec<u8> {
