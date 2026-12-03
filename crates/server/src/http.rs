@@ -6,6 +6,7 @@ use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use chisel_core::BUILD_VERSION;
 use chisel_tunnel::PROTOCOL_VERSION;
@@ -237,6 +238,7 @@ fn is_valid_challenge_key(key: &str) -> bool {
 pub async fn reject<S: AsyncWrite + Unpin>(
     stream: &mut S,
     (status, reason): (u16, &str),
+    log: Option<&RequestLog>,
 ) -> Result<(), String> {
     let body = format!("{reason}\n");
     let resp = text_response(
@@ -248,6 +250,9 @@ pub async fn reject<S: AsyncWrite + Unpin>(
         .write_all(resp.as_bytes())
         .await
         .map_err(|e| e.to_string())?;
+    if let Some(log) = log {
+        log.finish(status, body.len() as u64);
+    }
     stream.shutdown().await.map_err(|e| e.to_string())
 }
 
@@ -319,23 +324,27 @@ pub async fn serve_plain<S>(
     head: Head,
     backend: Option<&Backend>,
     peer: Option<IpAddr>,
+    log: Option<&RequestLog>,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     if let Some(backend) = backend {
-        return proxy(stream, &head, backend, peer).await;
+        return proxy(stream, &head, backend, peer, log).await;
     }
-    let (status, body) = match head.path() {
-        "/health" => ("200 OK", "OK\n"),
-        "/version" => ("200 OK", BUILD_VERSION),
-        _ => ("404 Not Found", "Not found"),
+    let (code, status, body) = match head.path() {
+        "/health" => (200, "200 OK", "OK\n"),
+        "/version" => (200, "200 OK", BUILD_VERSION),
+        _ => (404, "404 Not Found", "Not found"),
     };
     let resp = text_response(status, "", body);
     stream
         .write_all(resp.as_bytes())
         .await
         .map_err(|e| e.to_string())?;
+    if let Some(log) = log {
+        log.finish(code, body.len() as u64);
+    }
     discard_body(&mut stream, &head).await;
     stream.shutdown().await.map_err(|e| e.to_string())
 }
@@ -360,6 +369,7 @@ async fn proxy<S>(
     head: &Head,
     backend: &Backend,
     peer: Option<IpAddr>,
+    log: Option<&RequestLog>,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -386,32 +396,226 @@ where
         req.push_str("Connection: close\r\n");
     }
     req.push_str("\r\n");
-    match &backend.tls {
+    let (piped, answer) = match &backend.tls {
         Some((connector, name)) => {
             let upstream = connector
                 .connect(name.clone(), tcp)
                 .await
                 .map_err(|e| e.to_string())?;
-            pipe(&mut stream, upstream, &req).await
+            relay(&mut stream, upstream, &req).await
         }
-        None => pipe(&mut stream, tcp, &req).await,
+        None => relay(&mut stream, tcp, &req).await,
+    };
+    if let (Some(log), Some((code, size))) = (log, answer) {
+        log.finish(code, size);
     }
+    piped
 }
 
-/// Sends `req` upstream, then copies both ways until either side closes.
-async fn pipe<C, U>(client: &mut C, mut upstream: U, req: &str) -> Result<(), String>
+/// Sends `req` upstream, then copies both ways until either side closes. Also returns the
+/// backend's status and body size for the request log, once its response head went by.
+async fn relay<C, U>(
+    client: &mut C,
+    upstream: U,
+    req: &str,
+) -> (Result<(), String>, Option<(u16, u64)>)
 where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
 {
-    upstream
-        .write_all(req.as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
-    chisel_tunnel::stats::copy_both(client, &mut upstream)
-        .await
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    let mut upstream = Metered::new(upstream);
+    let piped = match upstream.write_all(req.as_bytes()).await {
+        Ok(()) => chisel_tunnel::stats::copy_both(client, &mut upstream)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    (piped, upstream.answer())
+}
+
+/// One line of Go's request log: with `-v` the server wraps its handler in
+/// jpillora/requestlog with `TrustProxy` (`server/server.go:175-179`), which prints on stdout,
+/// once a request is answered,
+/// `<2006/01/02 15:04:05.000> <METHOD> <path> <code> <duration>[ <size>][ (<ip>)]`.
+pub struct RequestLog {
+    start: Instant,
+    stamp: String,
+    method: String,
+    path: String,
+    ip: String,
+}
+
+impl RequestLog {
+    /// Starts the clock for the request `head` from `peer`.
+    pub fn start(head: &Head, peer: Option<IpAddr>) -> Self {
+        RequestLog {
+            start: Instant::now(),
+            stamp: chrono::Local::now()
+                .format("%Y/%m/%d %H:%M:%S%.3f")
+                .to_string(),
+            method: head.method.clone(),
+            path: head.path().to_owned(),
+            ip: client_ip(head, peer),
+        }
+    }
+
+    /// Prints the line for an answer with status `code` and a body of `size` bytes.
+    pub fn finish(&self, code: u16, size: u64) {
+        println!("{}", self.line(code, size, self.start.elapsed()));
+    }
+
+    fn line(&self, code: u16, size: u64, took: Duration) -> String {
+        let mut line = format!(
+            "{} {} {} {code} {}",
+            self.stamp,
+            self.method,
+            self.path,
+            whole_duration(took)
+        );
+        // sizestr, and only for a non-empty body.
+        if size > 0 {
+            line.push(' ');
+            line.push_str(&chisel_core::signal::size_string(size));
+        }
+        if !self.ip.is_empty() {
+            line.push_str(&format!(" ({})", self.ip));
+        }
+        line
+    }
+}
+
+/// requestlog's `fmtDuration`: Go's `Duration.String` with every fraction cut off
+/// (`2.5µs` -> `2µs`, `1m5.2s` -> `1m5s`).
+fn whole_duration(d: Duration) -> String {
+    let full = chisel_core::duration::format_duration(d);
+    let mut out = String::with_capacity(full.len());
+    let mut chars = full.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '.' && chars.peek().is_some_and(char::is_ascii_digit) {
+            while chars.peek().is_some_and(char::is_ascii_digit) {
+                chars.next();
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The client IP the request log shows: tomasen/realip's `FromRequest` (the first public
+/// address in `X-Forwarded-For`, else `X-Real-Ip`, else the peer), blank for localhost.
+fn client_ip(head: &Head, peer: Option<IpAddr>) -> String {
+    let real = head.header("X-Real-Ip").unwrap_or("");
+    let forwarded = head.header("X-Forwarded-For").unwrap_or("");
+    let ip = if real.is_empty() && forwarded.is_empty() {
+        peer.map(|p| p.to_string()).unwrap_or_default()
+    } else {
+        forwarded
+            .split(',')
+            .map(str::trim)
+            .find(|a| a.parse::<IpAddr>().is_ok_and(|ip| !is_private(ip)))
+            .unwrap_or(real)
+            .to_owned()
+    };
+    if ip == "127.0.0.1" || ip == "::1" {
+        String::new()
+    } else {
+        ip
+    }
+}
+
+/// realip's private blocks: loopback, RFC 1918, link-local, and IPv6 unique-local.
+fn is_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            v6.is_loopback() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80
+        }
+    }
+}
+
+/// The backend's side of a proxied request, read as it passes: the status code from its
+/// response head, then the body bytes after it (what Go's `ResponseWriter` counts).
+struct Metered<U> {
+    inner: U,
+    head: Vec<u8>,
+    code: Option<u16>,
+    body: u64,
+}
+
+impl<U> Metered<U> {
+    fn new(inner: U) -> Self {
+        Metered {
+            inner,
+            head: Vec::new(),
+            code: None,
+            body: 0,
+        }
+    }
+
+    /// The status and body size, once a response head went by. A `101` upgrade has no
+    /// body: Go's proxy hijacks the connection after it.
+    fn answer(&self) -> Option<(u16, u64)> {
+        self.code
+            .map(|code| (code, if code == 101 { 0 } else { self.body }))
+    }
+
+    fn observe(&mut self, bytes: &[u8]) {
+        if self.code.is_some() {
+            self.body += bytes.len() as u64;
+            return;
+        }
+        if self.head.len() >= chisel_tunnel::MAX_HEAD {
+            return;
+        }
+        self.head.extend_from_slice(bytes);
+        let Some(end) = self.head.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return;
+        };
+        let status = String::from_utf8_lossy(&self.head[..end]);
+        self.code = status
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse().ok());
+        self.body = (self.head.len() - end - 4) as u64;
+        self.head = Vec::new();
+    }
+}
+
+impl<U: AsyncRead + Unpin> AsyncRead for Metered<U> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = polled {
+            let fresh = buf.filled()[before..].to_vec();
+            self.observe(&fresh);
+        }
+        polled
+    }
+}
+
+impl<U: AsyncWrite + Unpin> AsyncWrite for Metered<U> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 #[cfg(test)]
@@ -462,6 +666,104 @@ mod tests {
         let mut rest = Vec::new();
         stream.read_to_end(&mut rest).await.unwrap();
         rest
+    }
+
+    fn head(text: &str) -> Head {
+        let mut stream = Prefixed::new(text.as_bytes());
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(Head::read(&mut stream))
+            .unwrap()
+    }
+
+    /// requestlog's `fmtDuration` cuts every fraction off Go's `Duration.String`.
+    #[test]
+    fn request_log_durations_have_no_fraction() {
+        let cases = [
+            (Duration::ZERO, "0s"),
+            (Duration::from_nanos(750), "750ns"),
+            (Duration::from_nanos(2_500), "2µs"),
+            (Duration::from_micros(26_400), "26ms"),
+            (Duration::from_millis(1_500), "1s"),
+            (Duration::from_millis(65_200), "1m5s"),
+            (Duration::from_secs(3_725), "1h2m5s"),
+        ];
+        for (d, want) in cases {
+            assert_eq!(whole_duration(d), want, "{d:?}");
+        }
+    }
+
+    /// realip: the first public address in `X-Forwarded-For`, else `X-Real-Ip`, else the
+    /// peer; requestlog then hides localhost.
+    #[test]
+    fn request_log_client_ip_follows_realip() {
+        let peer: IpAddr = "192.0.2.1".parse().unwrap();
+        let ip = |headers: &str, peer| {
+            client_ip(&head(&format!("GET / HTTP/1.1\r\n{headers}\r\n")), peer)
+        };
+        assert_eq!(ip("", Some(peer)), "192.0.2.1");
+        assert_eq!(ip("", Some("127.0.0.1".parse().unwrap())), "");
+        assert_eq!(ip("", Some("::1".parse().unwrap())), "");
+        assert_eq!(
+            ip(
+                "X-Forwarded-For: 10.0.0.1, 172.16.0.1, 192.168.1.1, 203.0.113.7\r\n",
+                None
+            ),
+            "203.0.113.7"
+        );
+        assert_eq!(
+            ip("X-Forwarded-For: fd00::1, 2001:db8::5\r\n", None),
+            "2001:db8::5"
+        );
+        assert_eq!(ip("X-Forwarded-For: fe80::1, 169.254.0.1\r\n", None), "");
+        assert_eq!(
+            ip(
+                "X-Forwarded-For: 10.0.0.1\r\nX-Real-Ip: 198.51.100.9\r\n",
+                Some(peer)
+            ),
+            "198.51.100.9"
+        );
+        assert_eq!(ip("X-Real-Ip: 127.0.0.1\r\n", Some(peer)), "");
+    }
+
+    /// The line: timestamp, method, path without query, code, duration, size only for a
+    /// non-empty body, IP only when known.
+    #[test]
+    fn request_log_line_shape() {
+        let log = RequestLog::start(&head("POST /x?y=1 HTTP/1.1\r\n\r\n"), None);
+        let line = log.line(404, 1_500, Duration::from_micros(42));
+        let (stamp, rest) = line.split_at(23);
+        assert_eq!(stamp.len(), "2006/01/02 15:04:05.000".len());
+        assert_eq!(rest, " POST /x 404 42µs 1.5KB");
+        let log = RequestLog::start(
+            &head("GET / HTTP/1.1\r\nX-Real-Ip: 198.51.100.9\r\n\r\n"),
+            None,
+        );
+        assert!(
+            log.line(200, 0, Duration::from_secs(1))
+                .ends_with(" GET / 200 1s (198.51.100.9)")
+        );
+    }
+
+    /// The backend's status and body size are read off its byte stream, however it is cut.
+    #[test]
+    fn metered_backend_reads_status_and_body_size() {
+        let mut m = Metered::new(());
+        for chunk in [
+            &b"HTTP/1.1 404 Not"[..],
+            b" Found\r\nContent-Length: 19\r",
+            b"\n\r\n404 page",
+            b" not found\n",
+        ] {
+            m.observe(chunk);
+        }
+        assert_eq!(m.answer(), Some((404, 19)));
+
+        let mut m = Metered::new(());
+        assert_eq!(m.answer(), None, "no response head yet");
+        m.observe(b"HTTP/1.1 101 Switching Protocols\r\n\r\n\x82\x05hello");
+        assert_eq!(m.answer(), Some((101, 0)), "an upgrade has no body");
     }
 
     #[test]

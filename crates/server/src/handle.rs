@@ -277,6 +277,7 @@ impl Server {
             users: self.users.clone(),
             tls,
             backend: self.backend.clone(),
+            request_log: self.config.verbose,
             ..session::Options::from_env(&|k| std::env::var(k).ok())
         };
         let (stop, stopped) = oneshot::channel();
