@@ -7,6 +7,7 @@ the fake upstream with --url.
 """
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -187,6 +188,35 @@ class Check(Repos):
         r = self.sync("--check")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(r.stdout.strip(), "up to date: v1.0.0")
+
+
+class WatchWorkflow(unittest.TestCase):
+    """.github/workflows/upstream-watch.yml: weekly, opens an issue for a new release, never more."""
+
+    def setUp(self):
+        path = SCRIPT.parent.parent / ".github" / "workflows" / "upstream-watch.yml"
+        self.assertTrue(path.exists(), "no .github/workflows/upstream-watch.yml")
+        self.text = path.read_text()
+
+    def test_runs_weekly_and_by_hand_in_this_repository(self):
+        self.assertRegex(self.text, r"schedule:\n\s+- cron: ")
+        self.assertIn("workflow_dispatch:", self.text)
+        self.assertIn("github.repository == 'JLCodeSource/chisel-rs'", self.text)
+
+    def test_can_only_read_code_and_write_issues(self):
+        perms = set(re.findall(r"^\s+(contents|issues|pull-requests|actions|packages): (\w+)$",
+                               self.text, re.M))
+        self.assertEqual(perms, {("contents", "read"), ("issues", "write")})
+
+    def test_checks_and_opens_one_issue_per_release(self):
+        self.assertIn("scripts/upstream-sync --check", self.text)
+        self.assertIn("gh issue create", self.text)
+        self.assertIn("gh issue list", self.text, "looks for an open issue first")
+        self.assertIn("docs/upstream-sync.md", self.text)
+
+    def test_never_merges_pushes_or_opens_a_pr(self):
+        for forbidden in ("git push", "gh pr", "git merge", "upstream-sync v", "--dry-run"):
+            self.assertNotIn(forbidden, self.text)
 
 
 if __name__ == "__main__":
