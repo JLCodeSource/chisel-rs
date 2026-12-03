@@ -218,3 +218,39 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
         .await
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Config, Server, User};
+
+    /// `Server.AddUser`/`DeleteUser`/`ResetUsers` (`server/server.go:220-246`) act on the
+    /// index the SSH handshake authenticates against.
+    #[test]
+    fn runtime_user_management_reaches_the_live_index() {
+        let mut config = Config::default();
+        config.key_seed = "users".into();
+        config.auth = "pinned:pw".into();
+        let server = Server::new(config).unwrap();
+        server
+            .add_user("alice", "a", &["^10\\.0\\.0\\.1:80$"])
+            .unwrap();
+        let alice = server.users.authenticate("alice", "a").unwrap();
+        assert!(alice.has_access("10.0.0.1:80"));
+        assert!(!alice.has_access("10.0.0.2:80"));
+        server.delete_user("alice");
+        assert!(server.users.get("alice").is_none());
+        server
+            .reset_users(vec![User::new("bob", "b", [""])])
+            .unwrap();
+        assert!(server.users.get("pinned").is_none());
+        assert!(
+            server
+                .users
+                .authenticate("bob", "b")
+                .unwrap()
+                .has_access("any:1")
+        );
+        server.reset_users(Vec::new()).unwrap();
+        assert!(server.users.is_empty());
+    }
+}

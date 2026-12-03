@@ -305,6 +305,51 @@ mod tests {
     }
 
     #[test]
+    fn upsert_adds_a_user_or_replaces_one_of_the_same_name() {
+        let users = Users::load(None, None).unwrap();
+        users.upsert(User::allow_all("alice", "a"));
+        assert!(users.authenticate("alice", "a").is_some());
+        users.upsert(User::allow_all("alice", "b"));
+        assert!(users.authenticate("alice", "a").is_none());
+        assert!(users.authenticate("alice", "b").is_some());
+    }
+
+    #[test]
+    fn remove_deletes_any_user_including_the_pinned_one() {
+        let users = Users::load(Some("pinned:pw"), None).unwrap();
+        users.remove("pinned");
+        assert!(users.is_empty());
+        users.remove("nobody");
+    }
+
+    #[test]
+    fn replace_swaps_every_user_and_the_last_of_a_name_wins() {
+        // Go's Users.Reset (share/settings/users.go:65-73) drops pinned users too.
+        let users = Users::load(Some("pinned:pw"), None).unwrap();
+        users.replace(vec![
+            User::allow_all("bob", "1"),
+            User::allow_all("bob", "2"),
+        ]);
+        assert!(users.get("pinned").is_none());
+        assert!(users.authenticate("bob", "2").is_some());
+        assert!(users.authenticate("bob", "1").is_none());
+        users.replace(Vec::new());
+        assert!(users.is_empty());
+    }
+
+    #[test]
+    fn reload_drops_users_added_at_run_time_and_restores_the_pinned_one() {
+        // Go's loadUserIndex resets to the file plus the pinned users (users.go:238-239).
+        let (_dir, path) = authfile(r#"{"alice:pw": [""]}"#);
+        let users = Users::load(Some("pinned:pw"), Some(&path)).unwrap();
+        users.replace(vec![User::allow_all("runtime", "pw")]);
+        users.reload().unwrap();
+        assert!(users.get("runtime").is_none());
+        assert!(users.get("pinned").is_some());
+        assert!(users.get("alice").is_some());
+    }
+
+    #[test]
     fn failed_reload_keeps_the_old_users() {
         let (dir, path) = authfile(r#"{"alice:pw": [""]}"#);
         let users = Users::load(None, Some(&path)).unwrap();
