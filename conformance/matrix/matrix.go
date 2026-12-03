@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -43,15 +44,6 @@ func SelectCombos(spec string) ([]Combo, error) {
 		return nil, fmt.Errorf("unknown combo %q (valid: go-go, rust-go, go-rust, rust-rust)", n)
 	}
 	return out, nil
-}
-
-// TestArgs returns the `go test` arguments for one combo; run, if set, is a -run pattern.
-func TestArgs(run string) []string {
-	args := []string{"test", "-json", "-count=1"}
-	if run != "" {
-		args = append(args, "-run", run)
-	}
-	return append(args, ".")
 }
 
 // PortRangeEnv names the env var carrying a combo's "lo-hi" FreePort range, so
@@ -187,15 +179,21 @@ func PrebuiltBins(getenv func(string) string) (Bins, bool) {
 type Lane struct {
 	Slow       bool
 	Run        string   // `go test -run` pattern; empty runs everything
+	Count      int      // runs of each test (go test -count), so flakes show; 1 by default
 	ExpectDir  string   // where <combo>.txt expectations live
 	ResultsDir string   // where <combo>.json results are written
 	Env        []string // extra environment for the test process
 }
 
-// LaneFor reads SLOW and RUN via getenv. The slow lane runs only TestSlow*
-// tests against expectations/slow, and sets CHISEL_SLOW=1 so they stop skipping.
+// LaneFor reads SLOW, RUN and COUNT via getenv. The slow lane runs only
+// TestSlow* tests against expectations/slow, and sets CHISEL_SLOW=1 so they
+// stop skipping. COUNT (default 1; FromEnv rejects a bad value) is how many
+// times each test runs.
 func LaneFor(getenv func(string) string) Lane {
-	l := Lane{Run: getenv("RUN"), ExpectDir: "expectations", ResultsDir: "results"}
+	l := Lane{Run: getenv("RUN"), Count: 1, ExpectDir: "expectations", ResultsDir: "results"}
+	if n, err := strconv.Atoi(getenv("COUNT")); err == nil && n > 0 {
+		l.Count = n
+	}
 	if getenv("SLOW") == "" {
 		return l
 	}
@@ -207,13 +205,19 @@ func LaneFor(getenv func(string) string) Lane {
 	return l
 }
 
-// Args returns the `go test` arguments for the lane.
+// Args returns the `go test` arguments for the lane: JSON output, Count runs
+// of each test (at least one), the Run filter if any, and a 30 minute timeout
+// for the slow lane.
 func (l Lane) Args() []string {
-	args := TestArgs(l.Run)
+	args := []string{"test"}
 	if l.Slow {
-		args = append([]string{"test", "-timeout", "30m"}, args[1:]...)
+		args = append(args, "-timeout", "30m")
 	}
-	return args
+	args = append(args, "-json", fmt.Sprintf("-count=%d", max(l.Count, 1)))
+	if l.Run != "" {
+		args = append(args, "-run", l.Run)
+	}
+	return append(args, ".")
 }
 
 // Selection is what one run of a conformance command covers: the lane and
@@ -224,9 +228,14 @@ type Selection struct {
 	Combos []Combo
 }
 
-// FromEnv reads the lane (SLOW, RUN; see LaneFor) and the combos (COMBO, a
+// FromEnv reads the lane (SLOW, RUN, COUNT; see LaneFor) and the combos (COMBO, a
 // comma-separated list; empty selects all) via getenv.
 func FromEnv(getenv func(string) string) (Selection, error) {
+	if c := getenv("COUNT"); c != "" {
+		if n, err := strconv.Atoi(c); err != nil || n < 1 {
+			return Selection{}, fmt.Errorf("COUNT=%q: want a positive number of runs per test", c)
+		}
+	}
 	combos, err := SelectCombos(getenv("COMBO"))
 	if err != nil {
 		return Selection{}, err

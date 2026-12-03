@@ -38,13 +38,14 @@ type Test struct {
 	Error string
 }
 
-// Parse returns the top-level tests in jsonOut in the order they finished,
-// followed by any unfinished ones in the order they started. Package-level
+// Parse returns one Test per run of each top-level test (go test -count=n
+// runs each n times), in the order the runs finished, followed by any runs
+// that never finished, in the order their tests first started. Package-level
 // events and non-JSON lines are ignored.
 func Parse(jsonOut []byte) []Test {
 	firstErr := map[string]string{}
-	started, finished := map[string]bool{}, map[string]bool{}
-	var order []string // top-level tests in the order they started
+	started, finished := map[string]int{}, map[string]int{}
+	var order []string // top-level tests in the order they first started
 	var out []Test
 	sc := bufio.NewScanner(bytes.NewReader(jsonOut))
 	sc.Buffer(nil, 1<<20)
@@ -56,9 +57,11 @@ func Parse(jsonOut []byte) []Test {
 		top, _, sub := strings.Cut(ev.Test, "/")
 		switch ev.Action {
 		case "run":
-			if !sub && !started[top] {
-				started[top] = true
-				order = append(order, top)
+			if !sub {
+				if started[top] == 0 {
+					order = append(order, top)
+				}
+				started[top]++
 			}
 		case "output":
 			if _, seen := firstErr[top]; !seen {
@@ -68,13 +71,13 @@ func Parse(jsonOut []byte) []Test {
 			}
 		case "pass", "fail", "skip":
 			if !sub {
-				finished[top] = true
+				finished[top]++
 				out = append(out, Test{Name: top, Status: Status(ev.Action), Error: firstErr[top]})
 			}
 		}
 	}
 	for _, name := range order {
-		if !finished[name] {
+		for range started[name] - finished[name] {
 			out = append(out, Test{Name: name, Status: Unfinished, Error: firstErr[name]})
 		}
 	}
@@ -92,16 +95,36 @@ func errorLine(s string) string {
 	return s
 }
 
-// Passed returns the sorted, de-duplicated names of the tests that passed.
+// Passed returns the sorted names of the tests that passed in every run.
 func Passed(tests []Test) []string {
-	var out []string
+	return names(tests, func(statuses []Status) bool {
+		return !slices.ContainsFunc(statuses, func(s Status) bool { return s != Pass })
+	})
+}
+
+// Flaky returns the sorted names of the tests whose outcome differed between
+// runs (e.g. passed, then failed or never finished). One run cannot flap.
+func Flaky(tests []Test) []string {
+	return names(tests, func(statuses []Status) bool {
+		return slices.ContainsFunc(statuses, func(s Status) bool { return s != statuses[0] })
+	})
+}
+
+// names returns the sorted names of the tests whose statuses over all their
+// runs satisfy keep.
+func names(tests []Test, keep func([]Status) bool) []string {
+	runs := map[string][]Status{}
 	for _, t := range tests {
-		if t.Status == Pass {
-			out = append(out, t.Name)
+		runs[t.Name] = append(runs[t.Name], t.Status)
+	}
+	var out []string
+	for name, statuses := range runs {
+		if keep(statuses) {
+			out = append(out, name)
 		}
 	}
 	slices.Sort(out)
-	return slices.Compact(out)
+	return out
 }
 
 // Failed returns the tests that failed or never finished, in Parse order.

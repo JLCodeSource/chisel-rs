@@ -18,6 +18,7 @@ import (
 type Report struct {
 	Regressions []string // expected to pass, did not
 	Unexpected  []string // passed, not listed in expectations
+	Flaky       []string // outcome differed between runs (COUNT>1); a listed one is also a regression
 }
 
 // OK reports whether the ratchet holds.
@@ -60,6 +61,29 @@ func Check(expected, passed []string) Report {
 	return r
 }
 
+// Findings returns one line per offending test of combo: regressions (marked
+// when the test flapped), unexpected passes, and unlisted flaky tests, which
+// only warn.
+func (r Report) Findings(combo string) []string {
+	var out []string
+	for _, n := range r.Regressions {
+		if slices.Contains(r.Flaky, n) {
+			out = append(out, fmt.Sprintf("REGRESSION %s (flaky: its outcome differed between runs)", n))
+		} else {
+			out = append(out, "REGRESSION "+n)
+		}
+	}
+	for _, n := range r.Unexpected {
+		out = append(out, fmt.Sprintf("UNEXPECTED PASS %s (add it to %s.txt)", n, combo))
+	}
+	for _, n := range r.Flaky {
+		if !slices.Contains(r.Regressions, n) {
+			out = append(out, fmt.Sprintf("FLAKY %s (not listed; leave it out until it is stable)", n))
+		}
+	}
+	return out
+}
+
 // CheckDir checks every combo: expectations come from expectDir/<combo>.txt
 // (required) and results from resultsDir/<combo>.json (a missing file means
 // nothing passed, e.g. the binary was absent).
@@ -74,7 +98,9 @@ func CheckDir(expectDir, resultsDir string, combos []string) (map[string]Report,
 		if err != nil {
 			return nil, fmt.Errorf("results for %s: %w", c, err)
 		}
-		reports[c] = Check(ParseExpectations(exp), outcome.Passed(tests))
+		r := Check(ParseExpectations(exp), outcome.Passed(tests))
+		r.Flaky = outcome.Flaky(tests)
+		reports[c] = r
 	}
 	return reports, nil
 }
@@ -91,15 +117,12 @@ func Verify(w io.Writer, expectDir, resultsDir string, combos []string) error {
 		r := reports[c]
 		if r.OK() {
 			fmt.Fprintf(w, "%s ok\n", c)
-			continue
+		} else {
+			bad = append(bad, c)
+			fmt.Fprintf(w, "%s FAIL\n", c)
 		}
-		bad = append(bad, c)
-		fmt.Fprintf(w, "%s FAIL\n", c)
-		for _, n := range r.Regressions {
-			fmt.Fprintf(w, "  REGRESSION %s\n", n)
-		}
-		for _, n := range r.Unexpected {
-			fmt.Fprintf(w, "  UNEXPECTED PASS %s (add it to %s.txt)\n", n, c)
+		for _, line := range r.Findings(c) {
+			fmt.Fprintf(w, "  %s\n", line)
 		}
 	}
 	if len(bad) > 0 {

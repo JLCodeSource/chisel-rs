@@ -129,3 +129,54 @@ func TestVerifyOKReturnsNil(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// With COUNT=2 each test runs twice. A listed test that flaps is a regression
+// labelled as a flake; an unlisted one is a warning, not an UNEXPECTED PASS
+// (it must not be added while it flaps). Stable tests are judged as before.
+func TestVerifyFlagsFlappingTests(t *testing.T) {
+	exp, res := t.TempDir(), t.TempDir()
+	write(t, exp, "go-rust.txt", "TestFlap\nTestStable\n")
+	write(t, res, "go-rust.json", `{"Action":"pass","Test":"TestStable"}
+{"Action":"pass","Test":"TestFlap"}
+{"Action":"pass","Test":"TestNewFlap"}
+{"Action":"pass","Test":"TestStable"}
+{"Action":"fail","Test":"TestFlap"}
+{"Action":"fail","Test":"TestNewFlap"}
+`)
+	reports, err := ratchet.CheckDir(exp, res, []string{"go-rust"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := reports["go-rust"]
+	if !slices.Equal(r.Regressions, []string{"TestFlap"}) || len(r.Unexpected) != 0 || !slices.Equal(r.Flaky, []string{"TestFlap", "TestNewFlap"}) {
+		t.Fatalf("got %+v", r)
+	}
+	var buf strings.Builder
+	if err := ratchet.Verify(&buf, exp, res, []string{"go-rust"}); err == nil {
+		t.Fatal("a listed test that flaps must fail the ratchet")
+	}
+	for _, want := range []string{
+		"REGRESSION TestFlap (flaky: its outcome differed between runs)",
+		"FLAKY TestNewFlap (not listed; leave it out until it is stable)",
+	} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("output missing %q:\n%s", want, buf.String())
+		}
+	}
+}
+
+// An unlisted flake alone warns but does not fail the ratchet.
+func TestVerifyUnlistedFlakeOnlyWarns(t *testing.T) {
+	exp, res := t.TempDir(), t.TempDir()
+	write(t, exp, "go-rust.txt", "")
+	write(t, res, "go-rust.json", `{"Action":"fail","Test":"TestNewFlap"}
+{"Action":"pass","Test":"TestNewFlap"}
+`)
+	var buf strings.Builder
+	if err := ratchet.Verify(&buf, exp, res, []string{"go-rust"}); err != nil {
+		t.Fatalf("err = %v\n%s", err, buf.String())
+	}
+	if !strings.Contains(buf.String(), "FLAKY TestNewFlap") {
+		t.Fatalf("missing warning:\n%s", buf.String())
+	}
+}
