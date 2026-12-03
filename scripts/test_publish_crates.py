@@ -540,10 +540,32 @@ class Main(ScriptTest):
              "--manifest-path", "vendor/russh/Cargo.toml"],
             ["cargo", "package", "--allow-dirty",
              "--config", 'patch.crates-io.chisel-rs-russh.path="vendor/russh"',
+             "--config", 'patch.crates-io.chisel-rs-core.path="crates/core"',
+             "--config", 'patch.crates-io.chisel-rs-tunnel.path="crates/tunnel"',
+             "--config", 'patch.crates-io.chisel-rs-client.path="crates/client"',
+             "--config", 'patch.crates-io.chisel-rs-server.path="crates/server"',
              "-p", "chisel-rs-core", "-p", "chisel-rs-tunnel", "-p", "chisel-rs-client",
              "-p", "chisel-rs-server", "-p", "chisel-rs"],
         ])
         self.assertEqual(api.published, set())
+
+    # crs-7w8: verifying a packaged crate resolves its workspace dependencies as crates.io
+    # ones. cargo normally overlays the crates it just packaged, but a crate of the same
+    # version on crates.io (v0.1.0's code) was picked instead on one machine, so the dry
+    # run checked old code. Every workspace crate is patched onto its local path, and a
+    # run whose cargo output still shows one taken from crates.io fails.
+    def test_dry_run_fails_if_cargo_took_a_workspace_crate_from_crates_io(self):
+        api = FakeApi()
+        cargo = FakeCargo(api, self.versions)
+        real = cargo.__call__
+
+        def shadowed(cmd, cwd=None):
+            code, out = real(cmd, cwd)
+            if cmd[:2] == ["cargo", "package"]:
+                out = "  Downloaded chisel-rs-core v0.1.0\n   Compiling chisel-rs-core v0.1.0\n"
+            return code, out
+
+        self.assertEqual(self.run_main(["--dry-run"], api, shadowed), 1)
 
 
 if __name__ == "__main__":

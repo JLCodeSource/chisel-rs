@@ -374,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "chisel-rs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chisel-rs-client",
  "chisel-rs-core",
@@ -387,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "chisel-rs-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chisel-rs-core",
  "chisel-rs-russh",
@@ -399,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "chisel-rs-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "chisel-rs-russh",
@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "chisel-rs-russh"
-version = "0.65.4"
+version = "0.65.5"
 dependencies = [
  "aes",
  "aws-lc-rs",
@@ -487,7 +487,7 @@ dependencies = [
 
 [[package]]
 name = "chisel-rs-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chisel-rs-core",
  "chisel-rs-russh",
@@ -504,7 +504,7 @@ dependencies = [
 
 [[package]]
 name = "chisel-rs-tunnel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chisel-rs-core",
  "chisel-rs-russh",

@@ -116,8 +116,12 @@ it.
   crate with a stable API, and the pins keep an internal crate's change from reaching an
   embedder who stays on one `chisel-rs` version (decision 0004).
 - `chisel-rs-russh` has its own version in `vendor/russh/Cargo.toml`, matched by the `russh`
-  entry in `[workspace.dependencies]`. It starts at russh's 0.65.4. A republish with new
-  patches on the same base needs a new version.
+  entry in `[workspace.dependencies]`. It started at russh's 0.65.4. A republish with new
+  patches on the same base needs a new version: bump the **patch number** (0.65.4 had
+  patches 1 to 12, 0.65.5 adds 13 to 15), and record which patches each version carries in
+  `vendor/russh/CHISEL_PATCHES.md`. The base russh version is named there and in the fork's
+  README, not in its version number. A rebase onto a newer russh takes that russh's version
+  (for example 0.66.0) and starts its own patch count from there.
 
 ## Dry run
 
@@ -132,17 +136,27 @@ rather than at publish time. These never upload:
 # chisel-rs-russh: all its dependencies are on crates.io, so this fully verifies it.
 cargo publish --dry-run --manifest-path vendor/russh/Cargo.toml
 
-# The workspace crates need chisel-rs-russh from crates.io. Before it is published,
-# overlay the local copy. cargo then packages and verifies the five crates in order,
-# against each other's .crate files.
-cargo package --workspace --config 'patch.crates-io.chisel-rs-russh.path="vendor/russh"'
+# The workspace crates, verified against this tree only: chisel-rs-russh and every
+# library crate are patched onto their local paths, so a crate of the same version
+# already on crates.io (an older release's code) can never be built in their place.
+cargo package --allow-dirty \
+  --config 'patch.crates-io.chisel-rs-russh.path="vendor/russh"' \
+  --config 'patch.crates-io.chisel-rs-core.path="crates/core"' \
+  --config 'patch.crates-io.chisel-rs-tunnel.path="crates/tunnel"' \
+  --config 'patch.crates-io.chisel-rs-client.path="crates/client"' \
+  --config 'patch.crates-io.chisel-rs-server.path="crates/server"' \
+  -p chisel-rs-core -p chisel-rs-tunnel -p chisel-rs-client -p chisel-rs-server -p chisel-rs
 
 # What goes into each package.
 cargo package --list -p chisel-rs
 ```
 
-Once `chisel-rs-russh` is on crates.io, `cargo publish --dry-run --workspace` works without
-the overlay.
+The patches stay even once everything is published. Without them, cargo may verify a
+crate against a published one of the same version: in v0.2's preparation the dry run
+checked chisel-rs-server against chisel-rs-core 0.1.0 from crates.io instead of the local
+crate (crs-7w8). The script also fails if cargo's output shows one of our crates taken
+from crates.io. cargo warns that a patch a given crate does not use "was not used in the
+crate graph"; that is expected.
 
 ## What `chisel --version` reports
 

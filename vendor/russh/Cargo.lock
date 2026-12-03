@@ -383,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "chisel-rs-russh"
-version = "0.65.4"
+version = "0.65.5"
 dependencies = [
  "aes",
  "anyhow",
