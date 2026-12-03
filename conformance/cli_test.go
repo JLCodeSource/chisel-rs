@@ -193,6 +193,8 @@ func TestSingleDashLongFlags(t *testing.T) {
 // even when it starts with a dash, such as a negative number. jpillora/opts
 // (parse.go parseFlags) sets a non-bool flag from args[i+1] whatever it
 // looks like, for both -name and --name.
+//
+// conformance:tags parity
 func TestFlagValuesThatStartWithADash(t *testing.T) {
 	for _, flag := range []string{"--max-retry-count", "-max-retry-count"} {
 		for _, value := range []string{"-1", "-10"} {
