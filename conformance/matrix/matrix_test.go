@@ -375,3 +375,30 @@ func TestLaneSlowSelectsSlowTestsAndOwnFiles(t *testing.T) {
 		t.Fatalf("slow Args = %v", args)
 	}
 }
+
+// CONFORMANCE_OS=macos|windows gives a platform its own expectations and results
+// (crs-82p), so the Linux files stay the gate. Windows sets OS=Windows_NT itself,
+// so the variable is not called OS.
+func TestLaneOSHasItsOwnFiles(t *testing.T) {
+	env := func(vars map[string]string) func(string) string {
+		return func(k string) string { return vars[k] }
+	}
+	l := matrix.LaneFor(env(map[string]string{"CONFORMANCE_OS": "windows", "OS": "Windows_NT"}))
+	if l.ExpectDir != "expectations/windows" || l.ResultsDir != "results/windows" || l.Slow {
+		t.Fatalf("windows lane = %+v", l)
+	}
+	l = matrix.LaneFor(env(map[string]string{"CONFORMANCE_OS": "macos", "SLOW": "1"}))
+	if l.ExpectDir != "expectations/macos/slow" || l.ResultsDir != "results/macos/slow" || !l.Slow {
+		t.Fatalf("macos slow lane = %+v", l)
+	}
+	if l := matrix.LaneFor(env(map[string]string{"OS": "Windows_NT"})); l.ExpectDir != "expectations" {
+		t.Fatalf("OS alone must not change the lane: %+v", l)
+	}
+}
+
+func TestFromEnvRejectsAnUnknownOS(t *testing.T) {
+	_, err := matrix.FromEnv(func(k string) string { return map[string]string{"CONFORMANCE_OS": "linux"}[k] })
+	if err == nil || !strings.Contains(err.Error(), "CONFORMANCE_OS") {
+		t.Fatalf("err = %v, want one naming CONFORMANCE_OS (linux is the default lane, not a value)", err)
+	}
+}
