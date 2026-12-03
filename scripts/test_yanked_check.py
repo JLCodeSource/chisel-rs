@@ -134,7 +134,21 @@ class Main(unittest.TestCase):
             "tokio": index(("1.48.0", False)),
         }))
         self.assertEqual(status, 0)
-        self.assertIn("2 crates.io pins", out)
+        self.assertIn("2 distinct crates.io pins", out)
+
+    def test_a_pin_shared_by_two_lockfiles_counts_once(self):
+        fake = FakeIndex({
+            "pin-project-lite": index(("0.2.18", False)),
+            "tokio": index(("1.48.0", False)),
+        })
+        with tempfile.TemporaryDirectory() as d:
+            for sub in ("a", "b"):
+                (Path(d) / sub).mkdir()
+                (Path(d) / sub / "Cargo.lock").write_text(LOCK)
+            out = io.StringIO()
+            status = yc.main([f"{d}/a/Cargo.lock", f"{d}/b/Cargo.lock"], fetch=fake, out=out)
+        self.assertEqual(status, 0)
+        self.assertIn("2 lockfile(s), 2 distinct crates.io pins", out.getvalue())
 
     def test_an_unreachable_index_is_an_error_not_a_pass(self):
         def down(name):
