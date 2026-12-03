@@ -1,0 +1,4 @@
+# Tests in ../go-go.txt that are not expected on macos: reasons in docs/conformance-platforms.md
+TestRemoteLocalHostDefaultsToAllInterfaces
+TestReverseLocalHostOverride
+TestTLSClientTrustsSystemRootsViaSSLCertFile
