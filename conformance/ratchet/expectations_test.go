@@ -19,14 +19,33 @@ func expectationsPath(name string) string {
 }
 
 func TestEveryComboHasAnExpectationsFile(t *testing.T) {
-	dirs := []string{""}
-	for _, lane := range matrix.PlatformLanes {
-		dirs = append(dirs, lane) // the macOS and Windows lanes (crs-82p) have their own files
+	for _, c := range matrix.Combos() {
+		if _, err := os.Stat(expectationsPath(c.Name() + ".txt")); err != nil {
+			t.Errorf("%s: %v", c.Name(), err)
+		}
 	}
-	for _, dir := range dirs {
+}
+
+// A platform lane (crs-82p) expects the Linux list minus expectations/<os>/<combo>.exclude.
+// Each combo has one, and every excluded test is one the Linux list expects: an exclusion
+// that names nothing (a renamed or deleted test) is stale.
+func TestPlatformExclusionsExistAndNameLinuxTests(t *testing.T) {
+	for _, lane := range matrix.PlatformLanes {
 		for _, c := range matrix.Combos() {
-			if _, err := os.Stat(expectationsPath(filepath.Join(dir, c.Name()+".txt"))); err != nil {
-				t.Errorf("%s: %v", c.Name(), err)
+			ex, err := os.ReadFile(expectationsPath(filepath.Join(lane, c.Name()+".exclude")))
+			if err != nil {
+				t.Errorf("%s %s: %v", lane, c.Name(), err)
+				continue
+			}
+			linux, err := os.ReadFile(expectationsPath(c.Name() + ".txt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := ratchet.ParseExpectations(linux)
+			for _, n := range ratchet.ParseExpectations(ex) {
+				if !slices.Contains(want, n) {
+					t.Errorf("%s/%s.exclude: %s is not in %s.txt", lane, c.Name(), n, c.Name())
+				}
 			}
 		}
 	}
@@ -65,8 +84,10 @@ func TestGoGoExpectsEveryTest(t *testing.T) {
 // ascending (so no duplicates), ending in a newline.
 func TestExpectationsFilesAreSortedAndUnique(t *testing.T) {
 	files, err := filepath.Glob(expectationsPath("*.txt"))
-	for _, sub := range append([]string{"slow"}, matrix.PlatformLanes...) {
-		more, _ := filepath.Glob(expectationsPath(sub + "/*.txt"))
+	slow, _ := filepath.Glob(expectationsPath("slow/*.txt"))
+	files = append(files, slow...)
+	for _, lane := range matrix.PlatformLanes {
+		more, _ := filepath.Glob(expectationsPath(lane + "/*.exclude"))
 		files = append(files, more...)
 	}
 	if err != nil || len(files) == 0 {
