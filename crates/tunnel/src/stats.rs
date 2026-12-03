@@ -1,4 +1,5 @@
-//! What the debug-level tunnel lines print: Go's `cnet.ConnCount` (`[open/total]`) and
+//! The tunnel copies and what their debug-level lines print: the copy helpers every tunnel
+//! site uses ([`COPY_BUF_SIZE`] chunks), Go's `cnet.ConnCount` (`[open/total]`) and
 //! `sizestr.ToString` (`28B`, `1.5KB`).
 
 use std::fmt;
@@ -114,7 +115,8 @@ where
 }
 
 /// Copy both ways until either side finishes (Go's `cio.Pipe`), returning the bytes sent
-/// (`a` to `b`) and received (`b` to `a`); a failed copy counts what it moved before failing.
+/// (`a` to `b`) and received (`b` to `a`). A failed copy reports `(0, 0)`: tokio's
+/// bidirectional copy does not say how much it moved before the error.
 pub async fn pipe<A, B>(a: &mut A, b: &mut B) -> (u64, u64)
 where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
@@ -186,6 +188,14 @@ mod tests {
     /// Records the size of every `poll_write`; reads as an empty stream.
     struct WriteSizes(Arc<Mutex<Vec<usize>>>);
 
+    impl WriteSizes {
+        /// A recorder and the shared list of the write sizes it sees.
+        fn recorder() -> (WriteSizes, Arc<Mutex<Vec<usize>>>) {
+            let sizes = Arc::new(Mutex::new(Vec::new()));
+            (WriteSizes(sizes.clone()), sizes)
+        }
+    }
+
     impl AsyncRead for WriteSizes {
         fn poll_read(
             self: Pin<&mut Self>,
@@ -219,8 +229,8 @@ mod tests {
         let (mut backend, mut feed) = tokio::io::duplex(64 * 1024);
         feed.write_all(&vec![1u8; COPY_BUF_SIZE]).await.unwrap();
         feed.shutdown().await.unwrap();
-        let sizes = Arc::new(Mutex::new(Vec::new()));
-        pipe(&mut backend, &mut WriteSizes(sizes.clone())).await;
+        let (mut writer, sizes) = WriteSizes::recorder();
+        pipe(&mut backend, &mut writer).await;
         assert_eq!(*sizes.lock().unwrap(), [COPY_BUF_SIZE]);
     }
 
@@ -228,10 +238,8 @@ mod tests {
     #[tokio::test]
     async fn copy_one_way_forwards_a_full_buffer_as_one_write() {
         let data = vec![1u8; COPY_BUF_SIZE];
-        let sizes = Arc::new(Mutex::new(Vec::new()));
-        let copied = copy_one_way(&mut &data[..], &mut WriteSizes(sizes.clone()))
-            .await
-            .unwrap();
+        let (mut writer, sizes) = WriteSizes::recorder();
+        let copied = copy_one_way(&mut &data[..], &mut writer).await.unwrap();
         assert_eq!(copied, COPY_BUF_SIZE as u64);
         assert_eq!(*sizes.lock().unwrap(), [COPY_BUF_SIZE]);
     }
