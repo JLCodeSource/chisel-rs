@@ -273,6 +273,19 @@ mod tests {
         flushes: usize,
     }
 
+    impl Collect {
+        /// The size of each message sent, all of which must be binary.
+        fn sizes(&self) -> Vec<usize> {
+            self.messages
+                .iter()
+                .map(|m| match m {
+                    Message::Binary(b) => b.len(),
+                    _ => panic!("non-binary message"),
+                })
+                .collect()
+        }
+    }
+
     impl Sink<Message> for Collect {
         type Error = WsError;
         fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), WsError>> {
@@ -328,15 +341,7 @@ mod tests {
     async fn a_packet_is_cut_after_4096_bytes_like_gos_buffered_writer() {
         let mut ws = WsStream::new(Collect::default());
         ws.write_all(&vec![7u8; 32 * 1024 + 64]).await.unwrap();
-        let sizes: Vec<usize> = ws
-            .inner
-            .messages
-            .iter()
-            .map(|m| match m {
-                Message::Binary(b) => b.len(),
-                _ => panic!("non-binary message"),
-            })
-            .collect();
+        let sizes = ws.inner.sizes();
         assert_eq!(sizes, [4096, 32 * 1024 + 64 - 4096]);
     }
 
@@ -347,15 +352,7 @@ mod tests {
         ws.write_all(&[1u8; 100]).await.unwrap();
         ws.write_all(&[2u8; 5000]).await.unwrap();
         ws.write_all(&[3u8; 5000]).await.unwrap();
-        let sizes: Vec<usize> = ws
-            .inner
-            .messages
-            .iter()
-            .map(|m| match m {
-                Message::Binary(b) => b.len(),
-                _ => panic!("non-binary message"),
-            })
-            .collect();
+        let sizes = ws.inner.sizes();
         assert_eq!(sizes, [100, 4096, 904, 4096, 904]);
     }
 

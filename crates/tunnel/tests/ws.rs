@@ -8,6 +8,8 @@ use std::time::Duration;
 use chisel_tunnel::{MAX_HEAD, PROTOCOL_VERSION, WsStream, read_head, ws_accept, ws_upgrade};
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -504,21 +506,60 @@ async fn pongs_are_skipped() {
 
 // ---- TLS ----
 
-/// `ws_upgrade_tls` upgrades over a verified TLS connection, and bytes flow through it.
-#[tokio::test]
-async fn upgrade_over_tls() {
-    use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+/// A TLS acceptor on a loopback listener with a self-signed certificate for `cert_name`,
+/// and a client config that trusts exactly that certificate.
+async fn tls_listener(
+    cert_name: &str,
+) -> (
+    tokio::net::TcpListener,
+    tokio_rustls::TlsAcceptor,
+    Arc<tokio_rustls::rustls::ClientConfig>,
+) {
+    use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
     use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
 
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert = rcgen::generate_simple_self_signed(vec![cert_name.to_string()]).unwrap();
     let cert_der = cert.cert.der().clone();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
     let server_config = ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert_der.clone()], key)
         .unwrap();
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+    let mut roots = RootCertStore::empty();
+    roots.add(cert_der).unwrap();
+    let client_config = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    (
+        listener,
+        tokio_rustls::TlsAcceptor::from(Arc::new(server_config)),
+        Arc::new(client_config),
+    )
+}
+
+/// `ws_upgrade_tls` to `addr`, verifying the name `localhost`.
+async fn upgrade_tls_to(
+    addr: std::net::SocketAddr,
+    config: Arc<tokio_rustls::rustls::ClientConfig>,
+) -> std::io::Result<WsStream<WebSocketStream<TlsStream<tokio::net::TcpStream>>>> {
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    chisel_tunnel::ws_upgrade_tls(
+        tcp,
+        &format!("localhost:{}", addr.port()),
+        ServerName::try_from("localhost").unwrap(),
+        config,
+        "/",
+        &[],
+        0,
+    )
+    .await
+}
+
+/// `ws_upgrade_tls` upgrades over a verified TLS connection, and bytes flow through it.
+#[tokio::test]
+async fn upgrade_over_tls() {
+    let (listener, acceptor, client_config) = tls_listener("localhost").await;
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
@@ -533,23 +574,7 @@ async fn upgrade_over_tls() {
         (req, ws)
     });
 
-    let mut roots = RootCertStore::empty();
-    roots.add(cert_der).unwrap();
-    let client_config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let mut ws = chisel_tunnel::ws_upgrade_tls(
-        tcp,
-        &format!("localhost:{}", addr.port()),
-        ServerName::try_from("localhost").unwrap(),
-        Arc::new(client_config),
-        "/",
-        &[],
-        0,
-    )
-    .await
-    .unwrap();
+    let mut ws = upgrade_tls_to(addr, client_config).await.unwrap();
     ws.write_all(b"hello").await.unwrap();
     ws.flush().await.unwrap();
     assert_eq!(read_n(&mut ws, 5).await, b"hello");
@@ -561,39 +586,12 @@ async fn upgrade_over_tls() {
 /// A certificate for another name fails the TLS handshake.
 #[tokio::test]
 async fn upgrade_over_tls_rejects_a_certificate_for_another_name() {
-    use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
-    use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
-
-    let cert = rcgen::generate_simple_self_signed(vec!["other.example".to_string()]).unwrap();
-    let cert_der = cert.cert.der().clone();
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
-    let server_config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der.clone()], key)
-        .unwrap();
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (listener, acceptor, client_config) = tls_listener("other.example").await;
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
         let _ = acceptor.accept(tcp).await;
     });
-
-    let mut roots = RootCertStore::empty();
-    roots.add(cert_der).unwrap();
-    let client_config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let r = chisel_tunnel::ws_upgrade_tls(
-        tcp,
-        "localhost:1",
-        ServerName::try_from("localhost").unwrap(),
-        Arc::new(client_config),
-        "/",
-        &[],
-        0,
-    )
-    .await;
+    let r = upgrade_tls_to(addr, client_config).await;
     assert!(r.is_err(), "upgrade succeeded against the wrong name");
 }
