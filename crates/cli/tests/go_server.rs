@@ -89,13 +89,12 @@ fn connected_rust_client(server_port: u16, remote: &str) -> Result<Proc, StartEr
     )
 }
 
-/// Waits for `client` to report it is connected, then checks the payload echoes back through
-/// `port`. A forward tunnel's local listener is up *before* the session is, so connecting on the
-/// listener alone would race the handshake and get a dropped connection; "Connected" is what
-/// proves the tunnel can carry bytes. The connect retry only covers a reverse listener that the
-/// server opens a moment after the handshake.
-fn assert_echoes_through(client: &Proc, port: u16, payload: &[u8]) {
-    client.wait_log("Connected");
+/// Checks the payload echoes back through `port` of a client from [`connected_rust_client`].
+/// A forward tunnel's local listener is up *before* the session is, so connecting on the
+/// listener alone would race the handshake and get a dropped connection; the client being
+/// "Connected" is what proves the tunnel can carry bytes. The connect retry only covers a
+/// reverse listener that the server opens a moment after the handshake.
+fn assert_echoes_through(port: u16, payload: &[u8]) {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut conn = loop {
         match TcpStream::connect(("127.0.0.1", port)) {
@@ -135,10 +134,10 @@ fn a_taken_local_port_is_reported_not_waited_on() {
 fn rust_client_roundtrips_through_go_server() {
     let (_server, port) = start_go_server(&[]);
     let echo = spawn_echo();
-    let (client, [local]) = with_free_ports(|[local]| {
+    let (_client, [local]) = with_free_ports(|[local]| {
         connected_rust_client(port, &format!("{local}:127.0.0.1:{echo}"))
     });
-    assert_echoes_through(&client, local, b"hello chisel from rust");
+    assert_echoes_through(local, b"hello chisel from rust");
 }
 
 /// The Go server refuses a reverse remote with the error text in the *failure* reply payload
@@ -156,8 +155,8 @@ fn rust_client_reads_config_error_text_from_go_server() {
 fn rust_client_serves_server_opened_chisel_channels() {
     let (_server, port) = start_go_server(&["--reverse"]);
     let echo = spawn_echo();
-    let (client, [reverse_port]) = with_free_ports(|[reverse]| {
+    let (_client, [reverse_port]) = with_free_ports(|[reverse]| {
         connected_rust_client(port, &format!("R:{reverse}:127.0.0.1:{echo}"))
     });
-    assert_echoes_through(&client, reverse_port, b"through reverse");
+    assert_echoes_through(reverse_port, b"through reverse");
 }

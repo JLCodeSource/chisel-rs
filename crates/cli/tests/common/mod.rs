@@ -1,10 +1,11 @@
 //! Shared process and port helpers for the CLI integration tests.
 //!
 //! The hazard these exist for: a port picked with [`free_port`] is free only until the next
-//! `bind`, and any other listener on it makes a TCP connect probe succeed. So a server is never
-//! declared ready by connecting to its port. [`Proc::start_server_on`] waits for the server's own
-//! `Listening on` log line (printed only after a successful bind, by Go and Rust alike) and
-//! treats a death by address-in-use as "pick another port".
+//! `bind`, and any other listener on it makes a TCP connect probe succeed. So a process is never
+//! declared ready by connecting to its port. [`Proc::start_ready`] waits for something only that
+//! process can produce (for a chisel server, its `Listening on` line, printed only after a
+//! successful bind, by Go and Rust alike: [`Proc::start_server_on`]) and treats a death by a lost
+//! port as "pick another port" ([`with_free_ports`]).
 
 #![allow(dead_code)] // each test binary uses a different subset
 
@@ -169,31 +170,13 @@ impl Proc {
         let port_arg = port.to_string();
         let mut args = vec!["server", "--host", "127.0.0.1", "--port", &port_arg];
         args.extend_from_slice(extra);
-        let mut proc = Proc::start(bin, &args, env);
-        let deadline = Instant::now() + READY_WITHIN;
-        loop {
-            if proc.logs().contains("Listening on") {
-                return Ok(proc);
-            }
-            if proc.child.try_wait().unwrap().is_some() {
-                // Let the reader drain what the dead process wrote.
-                if let Some(reader) = proc.reader.take() {
-                    let _ = reader.join();
-                }
-                let log = proc.logs();
-                return Err(if address_in_use(&log) {
-                    StartError::AddrInUse(log)
-                } else {
-                    StartError::Failed(log)
-                });
-            }
-            assert!(
-                Instant::now() < deadline,
-                "server never reported Listening on:\n{}",
-                proc.logs()
-            );
-            std::thread::sleep(POLL);
-        }
+        Proc::start_ready(
+            bin,
+            &args,
+            env,
+            |server| server.logs().contains("Listening on"),
+            address_in_use,
+        )
     }
 }
 
@@ -214,23 +197,15 @@ impl Drop for Proc {
 static STARTING: Mutex<()> = Mutex::new(());
 
 /// Starts a server on a free port, picking another port if it loses the race for this one.
-/// Starts are serialised so two servers cannot race for one just-released port.
 pub fn start_server(bin: impl AsRef<OsStr>, extra: &[&str], env: &[(&str, &str)]) -> (Proc, u16) {
-    let _one_at_a_time = STARTING.lock().unwrap_or_else(|e| e.into_inner());
-    for _ in 0..10 {
-        let port = free_port();
-        match Proc::start_server_on(bin.as_ref(), port, extra, env) {
-            Ok(proc) => return (proc, port),
-            Err(StartError::AddrInUse(_)) => continue,
-            Err(StartError::Failed(log)) => panic!("server failed to start:\n{log}"),
-        }
-    }
-    panic!("could not find a free port for a server");
+    let (server, [port]) =
+        with_free_ports(|[port]| Proc::start_server_on(bin.as_ref(), port, extra, env));
+    (server, port)
 }
 
 /// Runs `start` on `N` fresh ports until it does not lose one of them to another process (at
-/// most 10 tries); returns its result and the ports. Starts are serialised with
-/// [`start_server`]'s so two of them cannot race for one just-released port.
+/// most 10 tries); returns its result and the ports. Starts are serialised so two of them
+/// cannot race for one just-released port.
 pub fn with_free_ports<const N: usize, T>(
     mut start: impl FnMut([u16; N]) -> Result<T, StartError>,
 ) -> (T, [u16; N]) {
