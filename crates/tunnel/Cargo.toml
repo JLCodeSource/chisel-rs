@@ -26,4 +26,5 @@ tokio-rustls.workspace = true
 russh.workspace = true
 
 [dev-dependencies]
+rcgen = "0.14.10"
 serde_json = "1.0.154"

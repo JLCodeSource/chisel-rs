@@ -509,6 +509,7 @@ dependencies = [
  "chisel-rs-core",
  "chisel-rs-russh",
  "futures-util",
+ "rcgen",
  "serde_json",
  "tokio",
  "tokio-rustls",

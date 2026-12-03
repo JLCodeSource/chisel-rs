@@ -396,4 +396,25 @@ mod tests {
         assert_eq!(config.read_buffer_size, 4096);
         assert_eq!(config.write_buffer_size, 4096);
     }
+
+    /// `CHISEL_WS_BUFF_SIZE` unset (0) keeps the library defaults, as Go's 0 does.
+    #[test]
+    fn zero_buffer_size_keeps_the_defaults() {
+        let default = WebSocketConfig::default();
+        let config = buffer_config(0);
+        assert_eq!(config.read_buffer_size, default.read_buffer_size);
+        assert_eq!(config.write_buffer_size, default.write_buffer_size);
+    }
+
+    /// Go's upgrader takes `CHISEL_WS_BUFF_SIZE` as both buffer sizes too (`server.go:51-52`).
+    #[tokio::test]
+    async fn server_accept_applies_the_buffer_size() {
+        let (server, _client) = tokio::io::duplex(4096);
+        let ws = ws_accept(server, "dGhlIHNhbXBsZSBub25jZQ==", 8192)
+            .await
+            .unwrap();
+        let config = ws.inner.get_config();
+        assert_eq!(config.read_buffer_size, 8192);
+        assert_eq!(config.write_buffer_size, 8192);
+    }
 }
