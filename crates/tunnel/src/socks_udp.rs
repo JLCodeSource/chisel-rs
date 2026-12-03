@@ -339,7 +339,7 @@ async fn write_out<S>(
             } else {
                 ([0u16; 8], 0).into()
             };
-            let Ok(s) = UdpSocket::bind(bind).await else {
+            let Ok(s) = crate::udp::bind(bind).await else {
                 return;
             };
             let s = Arc::new(s);
@@ -370,7 +370,7 @@ where
     let max = exit.limits.max_size;
     let mut buf = vec![0u8; max + 1];
     loop {
-        let Ok((n, from)) = socket.recv_from(&mut buf).await else {
+        let Ok((n, from)) = crate::udp::skip_resets!(socket.recv_from(&mut buf)) else {
             return;
         };
         if too_large(n, max) {

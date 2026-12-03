@@ -113,7 +113,7 @@ async fn serve_udpsocks(log: Logger, handle: server::Handle, listener: TcpListen
 /// The UDP flavour: datagrams for the local socket go through one `chisel` channel to the client
 /// (`dest/udp`), which talks to the target. A bind failure closes the session like TCP.
 async fn bind_reverse_udp(log: Logger, handle: server::Handle, remote: Remote) {
-    let socket = match tokio::net::UdpSocket::bind(remote.local()).await {
+    let socket = match chisel_tunnel::udp::bind(remote.local()).await {
         Ok(s) => s,
         Err(e) => {
             info!(

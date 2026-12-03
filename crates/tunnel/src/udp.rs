@@ -15,6 +15,71 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, Wr
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 
+/// Bind a UDP socket as Go does: on Windows, with ICMP port- and network-unreachable reporting
+/// off (Go `net/fd_windows.go`: `SIO_UDP_CONNRESET`, `SIO_UDP_NETRESET`; go.dev/issue/5834 and
+/// 68614). Otherwise a datagram to a closed port fails the socket's next receive with
+/// WSAECONNRESET, and a relay reading it would stop (crs-k84). Elsewhere this is a plain bind.
+pub async fn bind(addr: impl tokio::net::ToSocketAddrs) -> io::Result<UdpSocket> {
+    let socket = UdpSocket::bind(addr).await?;
+    #[cfg(windows)]
+    windows::no_icmp_unreachable_errors(&socket)?;
+    Ok(socket)
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::io;
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{SOCKET_ERROR, WSAIoctl};
+
+    const IOC_IN: u32 = 0x8000_0000;
+    const IOC_VENDOR: u32 = 0x1800_0000;
+    const SIO_UDP_CONNRESET: u32 = IOC_IN | IOC_VENDOR | 12;
+    const SIO_UDP_NETRESET: u32 = IOC_IN | IOC_VENDOR | 15;
+
+    pub(super) fn no_icmp_unreachable_errors(socket: &impl AsRawSocket) -> io::Result<()> {
+        for code in [SIO_UDP_CONNRESET, SIO_UDP_NETRESET] {
+            let off: u32 = 0;
+            let mut returned: u32 = 0;
+            // SAFETY: a valid socket handle, a 4-byte input buffer, no output or overlapped I/O.
+            let rc = unsafe {
+                WSAIoctl(
+                    socket.as_raw_socket() as usize,
+                    code,
+                    (&off as *const u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                    None,
+                )
+            };
+            if rc == SOCKET_ERROR {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Await a UDP receive, retrying it on a ConnectionReset: the ICMP error Windows reports on a
+/// socket's next receive. Go never sees one ([`bind`] turns them off, as Go does); skipping them
+/// as well covers any socket not made by `bind`. Linux and macOS never report it on UDP, and every
+/// other error (a connected flow's ECONNREFUSED included) is returned. `$recv` is re-evaluated
+/// on each try, so it may borrow the receive buffer.
+macro_rules! skip_resets {
+    ($recv:expr) => {
+        loop {
+            match $recv.await {
+                Err(e) if e.kind() == ::std::io::ErrorKind::ConnectionReset => continue,
+                other => break other,
+            }
+        }
+    };
+}
+pub(crate) use skip_resets;
+
 /// One datagram and the source address it belongs to (`host:port`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Packet {
@@ -371,7 +436,7 @@ where
     } else {
         ([0u16; 8], 0).into()
     };
-    let socket = UdpSocket::bind(bind).await?;
+    let socket = self::bind(bind).await?;
     socket.connect(target).await?;
     let socket = Arc::new(socket);
     let mut map = flows.lock().unwrap();
@@ -410,7 +475,8 @@ async fn read_replies<S>(
 {
     let mut buf = vec![0u8; limits.max_size];
     loop {
-        let n = match tokio::time::timeout(limits.deadline, socket.recv(&mut buf)).await {
+        let recv = async { skip_resets!(socket.recv(&mut buf)) };
+        let n = match tokio::time::timeout(limits.deadline, recv).await {
             Ok(Ok(n)) => n,
             _ => break,
         };
@@ -495,7 +561,7 @@ where
     let mut next_id = 0;
     let mut buf = vec![0u8; limits.max_size];
     loop {
-        let (n, addr) = socket.recv_from(&mut buf).await?;
+        let (n, addr) = skip_resets!(socket.recv_from(&mut buf))?;
         peers.lock().unwrap().remember(addr);
         let current = chan
             .lock()
