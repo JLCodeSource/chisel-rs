@@ -132,6 +132,25 @@ func get(c *http.Client, port, size int) error {
 	return nil
 }
 
+// startServer starts serverBin on a free local port and waits until it
+// accepts connections, returning it with the URL a client connects to.
+func startServer(serverBin string) (*proc, string, error) {
+	port, err := freePort()
+	if err != nil {
+		return nil, "", err
+	}
+	srv, err := start(serverBin, "server", "--host", "127.0.0.1", "--port", strconv.Itoa(port))
+	if err != nil {
+		return nil, "", err
+	}
+	addr := "127.0.0.1:" + strconv.Itoa(port)
+	if err := waitDial(addr, 10*time.Second, srv.done); err != nil {
+		srv.stop()
+		return nil, "", err
+	}
+	return srv, "http://" + addr, nil
+}
+
 // StageError names the metric whose workload failed, so a failed trial can
 // still report the metrics measured before it.
 type StageError struct {
@@ -152,15 +171,11 @@ func runTrial(cfg Config, clientBin, serverBin string) (map[string]float64, erro
 		return nil, err
 	}
 	defer closeBackend()
-	sport, err := freePort()
-	if err != nil {
-		return nil, err
-	}
 	lport, err := freePort()
 	if err != nil {
 		return nil, err
 	}
-	srv, err := start(serverBin, "server", "--host", "127.0.0.1", "--port", strconv.Itoa(sport))
+	srv, serverURL, err := startServer(serverBin)
 	if err != nil {
 		return nil, err
 	}
@@ -174,11 +189,8 @@ func runTrial(cfg Config, clientBin, serverBin string) (map[string]float64, erro
 			srv.stop()
 		}
 	}()
-	if err := waitDial("127.0.0.1:"+strconv.Itoa(sport), 10*time.Second, srv.done); err != nil {
-		return nil, err
-	}
 	t0 := time.Now()
-	cli, err = start(clientBin, "client", "http://127.0.0.1:"+strconv.Itoa(sport),
+	cli, err = start(clientBin, "client", serverURL,
 		fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%d", lport, bport))
 	if err != nil {
 		return nil, err
@@ -259,19 +271,12 @@ func stdioMetric(cfg Config) string {
 // uses a server of its own, so the main trial's CPU and RSS figures are
 // unaffected.
 func stdioThroughput(clientBin, serverBin string, bport, size int) (float64, error) {
-	sport, err := freePort()
-	if err != nil {
-		return 0, err
-	}
-	srv, err := start(serverBin, "server", "--host", "127.0.0.1", "--port", strconv.Itoa(sport))
+	srv, serverURL, err := startServer(serverBin)
 	if err != nil {
 		return 0, err
 	}
 	defer srv.stop()
-	if err := waitDial("127.0.0.1:"+strconv.Itoa(sport), 10*time.Second, srv.done); err != nil {
-		return 0, err
-	}
-	cmd := exec.Command(clientBin, "client", "http://127.0.0.1:"+strconv.Itoa(sport),
+	cmd := exec.Command(clientBin, "client", serverURL,
 		fmt.Sprintf("stdio:127.0.0.1:%d", bport))
 	cmd.Stderr = io.Discard
 	stdin, err := cmd.StdinPipe()
