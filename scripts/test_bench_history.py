@@ -7,6 +7,7 @@ fixture history in a temp directory.
 """
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -203,6 +204,86 @@ class RecordJob(unittest.TestCase):
 
     def test_runs_one_at_a_time(self):
         self.assertRegex(self.record, r"concurrency:\n\s+group: bench-results\n\s+cancel-in-progress: false")
+
+
+def append_step_script():
+    """The shell of the record job's "Append this run to history.jsonl" step, dedented."""
+    text = WORKFLOW.read_text()
+    step = text[text.index("- name: Append this run to history.jsonl"):]
+    block = step[step.index("run: |\n") + len("run: |\n"):]
+    lines = []
+    for line in block.splitlines():
+        if line.strip() and not line.startswith(" " * 10):
+            break
+        lines.append(line[10:])
+    return "\n".join(lines) + "\n"
+
+
+class RecordStep(unittest.TestCase):
+    """Runs the record step's own shell against a local origin, as the Actions runner would."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.origin = self.dir / "origin.git"
+        self.checkout = self.dir / "checkout"
+        self.runner_temp = self.dir / "runner"
+        (self.runner_temp / "results").mkdir(parents=True)
+        self.summary = self.dir / "summary.md"
+        self.env = {
+            "PATH": os.environ["PATH"],
+            "HOME": str(self.dir),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
+        }
+        self.git("init", "-q", "--bare", "-b", "main", self.origin)
+        self.git("init", "-q", "-b", "main", self.checkout)
+        # A checkout of main has files, so an orphan branch starts with all of them staged.
+        (self.checkout / "README.md").write_text("main\n")
+        (self.checkout / "src").mkdir()
+        (self.checkout / "src" / "lib.rs").write_text("// main\n")
+        self.git("-C", self.checkout, "add", ".")
+        self.git("-C", self.checkout, "commit", "-qm", "main")
+        self.git("-C", self.checkout, "remote", "add", "origin", self.origin)
+        self.git("-C", self.checkout, "push", "-q", "origin", "main")
+
+    def git(self, *args):
+        r = subprocess.run(["git", *map(str, args)], capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def record(self, run_id):
+        (self.runner_temp / "results" / "bench.json").write_text(json.dumps(
+            bench({"rust-go": 120, "go-rust": 100, "rust-rust": 150},
+                  {"rust-go": 3.0, "go-rust": 5.0, "rust-rust": 2.5})))
+        env = dict(self.env, RUNNER_TEMP=str(self.runner_temp), GITHUB_WORKSPACE=str(ROOT),
+                   GITHUB_STEP_SUMMARY=str(self.summary), RUN_ID=run_id, SHA="d" * 40,
+                   EVENT="workflow_dispatch", REF_NAME="main")
+        # GitHub runs `run:` steps with `bash --noprofile --norc -eo pipefail {0}`.
+        return subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c",
+                               append_step_script()],
+                              cwd=self.checkout, capture_output=True, text=True, env=env)
+
+    def history(self):
+        return self.git("--git-dir", self.origin, "show", "bench-results:history.jsonl")
+
+    def test_first_run_creates_bench_results_holding_only_the_history(self):
+        r = self.record("201")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        files = self.git("--git-dir", self.origin, "ls-tree", "-r", "--name-only", "bench-results")
+        self.assertEqual(files.split(), ["history.jsonl"])
+        self.assertEqual([json.loads(line)["run"]["id"] for line in self.history().splitlines()],
+                         ["201"])
+        self.assertIn("rust-rust / go-go", self.summary.read_text())
+
+    def test_a_later_run_appends_to_the_existing_branch(self):
+        self.assertEqual(self.record("201").returncode, 0)
+        r = self.record("202")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([json.loads(line)["run"]["id"] for line in self.history().splitlines()],
+                         ["201", "202"])
 
 
 if __name__ == "__main__":
