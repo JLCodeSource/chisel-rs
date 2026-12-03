@@ -21,6 +21,7 @@ chisel-rs becomes embeddable, keeps its performance lead, and closes more gaps w
 - The server advertises only password authentication, as Go's does.
 - The config timeout starts after authentication, as in Go.
 - The client answers the server's keepalive ping.
+- The client gives up dialling a reverse remote's target after `CHISEL_DIAL_TIMEOUT`, as Go's client does.
 - Local listening proxies report `Stream error` and close counts like Go.
 - A flag value that starts with a dash is never rewritten.
 - The `config` handshake JSON is byte-for-byte Go's.
@@ -33,7 +34,7 @@ chisel-rs becomes embeddable, keeps its performance lead, and closes more gaps w
 ### Releases and testing
 
 - Releases publish all six crates to crates.io from the release tag, and every push to `main` dry-runs the packaging against this tree's code only. `chisel-rs-russh` is 0.65.5, adding three russh patches (`vendor/russh/CHISEL_PATCHES.md`).
-- The conformance suite grew from 258 to 279 tests, all passing in all four client-server combinations, with a slow lane for the 30 s and 35 s defaults. CI runs every test twice to catch flaky ones, and conformance runs no longer collide over ports.
+- The conformance suite grew from 258 to 280 tests, all passing in all four client-server combinations, with a slow lane for the 30 s and 35 s defaults. CI runs every test twice to catch flaky ones, and conformance runs no longer collide over ports.
 - Multi-hop chaining is tested in all four combinations and documented in [docs/chaining.md](docs/chaining.md).
 - Design records for v0.3's opt-in extensions are proposed (decisions 0005 to 0011: extension mode, client keys, VPN mode, a QUIC data path, MASQUE, a GUI, dynamic port mappings). None is implemented in 0.2.
 
