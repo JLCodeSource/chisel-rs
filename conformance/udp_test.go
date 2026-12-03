@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -111,22 +112,29 @@ func udpTunnel(t testing.TB, env []string, reverse bool, remote string, serverAr
 	return harness.StartClientEnv(t, srv, env, remote)
 }
 
+// udpExchange sends msg to addr from a fresh socket (so a new source flow)
+// and returns the first reply within timeout.
+func udpExchange(t testing.TB, addr, msg string, timeout time.Duration) (string, error) {
+	t.Helper()
+	conn, err := net.Dial("udp4", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.Write([]byte(msg))
+	buf := make([]byte, 128)
+	conn.SetReadDeadline(time.Now().Add(timeout))
+	n, err := conn.Read(buf)
+	return string(buf[:n]), err
+}
+
 // udpRoundTripRetry sends msg to inbound until the tunnel (which may still be
 // binding its listener) returns want.
 func udpRoundTripRetry(t testing.TB, inbound, msg, want string) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		conn, err := net.Dial("udp4", inbound)
-		if err != nil {
-			t.Fatal(err)
-		}
-		conn.Write([]byte(msg))
-		buf := make([]byte, 128)
-		conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-		n, err := conn.Read(buf)
-		conn.Close()
-		if err == nil && string(buf[:n]) == want {
+		if got, err := udpExchange(t, inbound, msg, 200*time.Millisecond); err == nil && got == want {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -161,18 +169,7 @@ func TestUDPConnCapRecovery(t *testing.T) {
 	udpTunnel(t, udpEnv("", "1", "300ms"), false, fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%d/udp", inbound, end.Port))
 	addr := fmt.Sprintf("127.0.0.1:%d", inbound)
 	// Each call uses a fresh source port, i.e. a new flow.
-	echo := func(msg string) (string, error) {
-		conn, err := net.Dial("udp4", addr)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.Close()
-		conn.Write([]byte(msg))
-		b := make([]byte, 128)
-		conn.SetReadDeadline(time.Now().Add(time.Second))
-		n, err := conn.Read(b)
-		return string(b[:n]), err
-	}
+	echo := func(msg string) (string, error) { return udpExchange(t, addr, msg, time.Second) }
 	// The listener may still be binding: retry flow 1 until it is served.
 	deadline := time.Now().Add(5 * time.Second)
 	for {
@@ -322,10 +319,62 @@ func socksUDPRoundTrip(t *testing.T, c *net.UDPConn, relay *net.UDPAddr, host st
 	if err != nil {
 		t.Fatal(err)
 	}
-	if from.Port != relay.Port || n < 3 || !bytes.Equal(buf[:3], []byte{0, 0, 0}) {
-		t.Fatalf("invalid UDP relay response: %v from %s", buf[:n], from)
+	checkSocksUDPReply(t, buf[:n], from, relay, port, payload)
+}
+
+// socksUDPRoundTripRetry is socksUDPRoundTrip for tests that only need the
+// datagram to get through: a lost one is re-sent, and a late duplicate reply
+// to an earlier payload on c is skipped (harness.UDPRoundTripRetryMatch). Not
+// for tests that count datagrams, check that one is dropped, check a limit, or
+// compare a source over time: there a re-sent datagram changes what is
+// measured, so those keep socksUDPRoundTrip.
+func socksUDPRoundTripRetry(t *testing.T, c *net.UDPConn, relay *net.UDPAddr, host string, port int, payload string) {
+	t.Helper()
+	done := socksUDPPayloadsDone(c)
+	late := func(reply []byte) bool {
+		if len(reply) < 3 {
+			return false
+		}
+		r := bytes.NewReader(reply[3:])
+		if _, _, err := readSocksWireAddress(r); err != nil {
+			return false
+		}
+		b, _ := io.ReadAll(r)
+		return done[string(b)]
 	}
-	r := bytes.NewReader(buf[3:n])
+	reply, from, err := harness.UDPRoundTripRetryMatch(c, relay, socksUDPPacket(host, port, payload), 3*time.Second, 500*time.Millisecond,
+		func(reply []byte) bool { return !late(reply) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkSocksUDPReply(t, reply, from, relay, port, payload)
+	done[payload] = true
+}
+
+// socksUDPDone records, per client socket, the payloads whose retried round
+// trip has completed: a reply carrying one of them later is a late duplicate.
+var (
+	socksUDPDoneMu sync.Mutex
+	socksUDPDone   = map[*net.UDPConn]map[string]bool{}
+)
+
+func socksUDPPayloadsDone(c *net.UDPConn) map[string]bool {
+	socksUDPDoneMu.Lock()
+	defer socksUDPDoneMu.Unlock()
+	if socksUDPDone[c] == nil {
+		socksUDPDone[c] = map[string]bool{}
+	}
+	return socksUDPDone[c]
+}
+
+// checkSocksUDPReply checks a SOCKS UDP reply: from the relay, a zero RSV/FRAG
+// header, the responder's port and the echoed payload.
+func checkSocksUDPReply(t *testing.T, reply []byte, from, relay *net.UDPAddr, port int, payload string) {
+	t.Helper()
+	if from.Port != relay.Port || len(reply) < 3 || !bytes.Equal(reply[:3], []byte{0, 0, 0}) {
+		t.Fatalf("invalid UDP relay response: %v from %s", reply, from)
+	}
+	r := bytes.NewReader(reply[3:])
 	_, responsePort, err := readSocksWireAddress(r)
 	if err != nil || responsePort != port {
 		t.Fatalf("responder port %d, want %d: %v", responsePort, port, err)
@@ -395,16 +444,16 @@ func TestSocksUDP(t *testing.T) {
 				t.Fatalf("UDP ASSOCIATE code=%d relay=%s, want %s", code, relay, addr)
 			}
 			v4 := udpEcho(t, "udp4", "127.0.0.1:0")
-			socksUDPRoundTrip(t, udp, relay, v4.IP.String(), v4.Port, "IPv4")
+			socksUDPRoundTripRetry(t, udp, relay, v4.IP.String(), v4.Port, "IPv4")
 			domain := udpEcho(t, "udp", ":0")
-			socksUDPRoundTrip(t, udp, relay, "localhost", domain.Port, "domain")
+			socksUDPRoundTripRetry(t, udp, relay, "localhost", domain.Port, "domain")
 			t.Run("IPv6", func(t *testing.T) {
 				v6 := udpEcho(t, "udp6", "[::1]:0")
-				socksUDPRoundTrip(t, udp, relay, "::1", v6.Port, "IPv6")
+				socksUDPRoundTripRetry(t, udp, relay, "::1", v6.Port, "IPv6")
 			})
 			// TCP and UDP share the SOCKS port and work concurrently.
 			socksTCPFetch(t, addr)
-			socksUDPRoundTrip(t, udp, relay, v4.IP.String(), v4.Port, "still UDP")
+			socksUDPRoundTripRetry(t, udp, relay, v4.IP.String(), v4.Port, "still UDP")
 		})
 	}
 }
@@ -421,7 +470,7 @@ func TestSocksUDPAssociations(t *testing.T) {
 	if _, _, code = socksUDPControl(t, addr, 0); code != 1 {
 		t.Fatalf("ambiguous pending association accepted: %d", code)
 	}
-	socksUDPRoundTrip(t, u1, relay, echo.IP.String(), echo.Port, "one")
+	socksUDPRoundTripRetry(t, u1, relay, echo.IP.String(), echo.Port, "one")
 	c2, relay2, code := socksUDPControl(t, addr, 0)
 	if code != 0 {
 		t.Fatalf("second association rejected after pinning: %d", code)
@@ -429,8 +478,8 @@ func TestSocksUDPAssociations(t *testing.T) {
 	if relay.String() != addr || relay2.String() != addr {
 		t.Fatalf("associations must share configured UDP port %s, got %s and %s", addr, relay, relay2)
 	}
-	socksUDPRoundTrip(t, u2, relay, echo.IP.String(), echo.Port, "two")
-	socksUDPRoundTrip(t, u1, relay, echo.IP.String(), echo.Port, "one again")
+	socksUDPRoundTripRetry(t, u2, relay, echo.IP.String(), echo.Port, "two")
+	socksUDPRoundTripRetry(t, u1, relay, echo.IP.String(), echo.Port, "one again")
 	if _, _, code = socksUDPControl(t, addr, u1.LocalAddr().(*net.UDPAddr).Port); code != 1 {
 		t.Fatalf("conflicting reservation accepted: %d", code)
 	}
@@ -447,7 +496,7 @@ func TestSocksUDPAssociations(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	socksUDPRoundTrip(t, u2, relay, echo.IP.String(), echo.Port, "surviving association")
+	socksUDPRoundTripRetry(t, u2, relay, echo.IP.String(), echo.Port, "surviving association")
 	c2.Close()
 }
 
@@ -473,7 +522,7 @@ func TestSocksUDPRejectsUnassociatedAndMalformedPackets(t *testing.T) {
 	if _, _, err := allowed.ReadFromUDP(make([]byte, 11000)); err == nil {
 		t.Fatal("malformed packet received a response")
 	}
-	socksUDPRoundTrip(t, allowed, relay, echo.IP.String(), echo.Port, "valid after invalid")
+	socksUDPRoundTripRetry(t, allowed, relay, echo.IP.String(), echo.Port, "valid after invalid")
 }
 
 // A UDP bind failure refuses ASSOCIATE (reply 1) but TCP SOCKS keeps working.
@@ -560,14 +609,14 @@ func TestSocksUDPAssociationLimit(t *testing.T) {
 					t.Fatalf("association %d exceeded cap with reply %d", limit+1, code)
 				}
 				// Exhaustion preserves existing UDP and ordinary CONNECT.
-				socksUDPRoundTrip(t, clients[0], relay, echo.IP.String(), echo.Port, "at capacity")
+				socksUDPRoundTripRetry(t, clients[0], relay, echo.IP.String(), echo.Port, "at capacity")
 				socksTCPFetch(t, addr)
 				controls[0].Close()
 				deadline := time.Now().Add(3 * time.Second)
 				for {
 					c, nextRelay, code := socksUDPControl(t, addr, extra.LocalAddr().(*net.UDPAddr).Port)
 					if code == 0 {
-						socksUDPRoundTrip(t, extra, nextRelay, echo.IP.String(), echo.Port, "recovered capacity")
+						socksUDPRoundTripRetry(t, extra, nextRelay, echo.IP.String(), echo.Port, "recovered capacity")
 						c.Close()
 						break
 					}

@@ -11,23 +11,39 @@ import (
 // packet is re-sent every interval until a reply arrives or window elapses.
 // It returns the reply, or the last read error once the window is spent.
 func UDPRoundTripRetry(conn *net.UDPConn, relay *net.UDPAddr, pkt []byte, window, interval time.Duration) ([]byte, error) {
+	reply, _, err := UDPRoundTripRetryMatch(conn, relay, pkt, window, interval, nil)
+	return reply, err
+}
+
+// UDPRoundTripRetryMatch is UDPRoundTripRetry that also returns the reply's
+// source, and discards replies for which keep (if not nil) returns false:
+// once a datagram has been re-sent, a reply that was only late arrives after
+// the exchange it belonged to, and the next exchange on conn must not take it
+// as its own. A discarded reply does not trigger a re-send; reading goes on
+// until the interval ends.
+func UDPRoundTripRetryMatch(conn *net.UDPConn, relay *net.UDPAddr, pkt []byte, window, interval time.Duration, keep func(reply []byte) bool) ([]byte, *net.UDPAddr, error) {
 	deadline := time.Now().Add(window)
-	buf := make([]byte, 2048)
+	buf := make([]byte, 65535)
 	for {
 		if _, err := conn.WriteToUDP(pkt, relay); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		wait := time.Now().Add(interval)
 		if wait.After(deadline) {
 			wait = deadline
 		}
 		conn.SetReadDeadline(wait)
-		n, _, err := conn.ReadFromUDP(buf)
-		if err == nil {
-			return buf[:n], nil
-		}
-		if e, ok := err.(net.Error); !ok || !e.Timeout() || !time.Now().Before(deadline) {
-			return nil, err
+		for {
+			n, from, err := conn.ReadFromUDP(buf)
+			if err != nil {
+				if e, ok := err.(net.Error); !ok || !e.Timeout() || !time.Now().Before(deadline) {
+					return nil, nil, err
+				}
+				break // interval over: re-send
+			}
+			if keep == nil || keep(buf[:n]) {
+				return append([]byte(nil), buf[:n]...), from, nil
+			}
 		}
 	}
 }
