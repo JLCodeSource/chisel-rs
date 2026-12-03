@@ -21,7 +21,7 @@ use crate::acme::Manager;
 
 use crate::env;
 use crate::handshake::{channel_allowed, check_config, version_mismatch};
-use crate::http::{Backend, Head, Route, reject, serve_plain};
+use crate::http::{Backend, Head, Prefixed, Route, reject, serve_plain};
 use crate::log::{debug, info};
 use crate::reverse::{bind_reverse, can_listen};
 use crate::users::Users;
@@ -200,7 +200,7 @@ where
         ip,
         mut stop,
     } = origin;
-    let mut stream = stream;
+    let mut stream = Prefixed::new(stream);
     let head = tokio::select! {
         head = Head::read(&mut stream) => head?,
         () = stopped(&mut stop) => return Ok(()),
