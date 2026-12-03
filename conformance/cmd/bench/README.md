@@ -8,7 +8,7 @@ tunnel:
 
 | Metric | Meaning |
 |---|---|
-| `connect_ms` | client start until the local tunnel port accepts |
+| `connect_ms` | client start until the local tunnel port accepts a TCP connection, polled every 100 µs. Both clients bind that port before their SSH session is up, so this is client start-up, not the tunnel handshake (crs-q9y) |
 | `latency_median_ms`, `latency_p95_ms` | sequential 1 B-1 KB requests |
 | `throughput_<N>MB_MBps` | one transfer of 1, 10, 100 MB |
 | `concurrent_total_ms` | 50 simultaneous tunnelled connections, 100 KB each |

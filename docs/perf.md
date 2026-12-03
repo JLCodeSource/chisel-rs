@@ -57,6 +57,8 @@ One run is indicative only: hosted runners vary close to 2× in speed between ru
 - **rust-go and rust-rust** are ahead of go-go on every metric in all three runs: 1.6 to 2.2× the throughput, about 0.6× the connect time, and less CPU on both sides (the Rust client uses 0.3 to 0.45× the Go client's).
 - **go-rust** (the Go client against the Rust server) is at throughput parity (0.91 to 1.02), connects at 1.03 to 1.10× go-go, and uses less server CPU (0.76 to 0.94×). Its client CPU is the Go client's own, so it stays near 1.0×.
 
+**Note on connect_ms (crs-16c, crs-q9y).** Until crs-16c the readiness poll slept 2 ms between dials, so connect_ms moved in 2 ms steps, the size of the gaps it was compared on. It now polls every 100 µs. It also measures only client start-up: both clients bind the local port before the SSH session exists, and the port accepts even when the server never answers. Differences between combos with the same client (go-rust vs go-go) are therefore noise, not the server's connect path; a tunnel-ready metric is crs-q9y.
+
 Earlier context: the three confirming runs in PR 93 put go-rust's throughput at 0.95 to 1.03 of go-go's. crs-li4 (PR 105) cut most of go-rust's connect gap; crs-mle tracks the server's per-connection host-key signature, the next connect-path cost.
 
 To record a newer run in the table above: `scripts/readme-perf --import <run id>`, then `scripts/readme-perf --write`, and point `BENCH_RUN` in `scripts/test_release_docs.py` at it.
