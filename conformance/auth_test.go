@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -117,4 +118,18 @@ func TestAuthWrongPasswordLogsHandshakeFailed(t *testing.T) {
 	srv := harness.StartServer(t, "--auth", "foo:bar")
 	c := harness.SpawnClient(t, srv.Via("--auth", "foo:wrong"), freeRemote(t, echo))
 	c.WaitLog(t, "Connection error: ssh: handshake failed: ssh: unable to authenticate, attempted methods [none password], no supported methods remain", 10*time.Second)
+}
+
+// The server's only SSH auth method is password (server/server.go:118: just a
+// PasswordCallback), so after a failed attempt it lists "password" alone: a
+// client that could also do publickey or keyboard-interactive never gets to
+// try them. Seen only by a raw SSH peer; Go's client always uses a password.
+//
+// B-183
+// conformance:tags parity
+func TestServerOffersOnlyPasswordAuth(t *testing.T) {
+	srv := harness.StartServer(t, "--auth", "foo:bar")
+	if got, want := harness.SSHAuthMethodsOffered(t, srv.Port), []string{"password"}; !slices.Equal(got, want) {
+		t.Fatalf("server advertises %v, want only %v", got, want)
+	}
 }

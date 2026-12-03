@@ -1,6 +1,8 @@
 package harness
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -139,4 +141,66 @@ func parseRemote(t testing.TB, s string) map[string]any {
 		"RemoteHost": parts[2], "RemotePort": parts[3], "RemoteProto": "tcp",
 		"Socks": false, "UDPSocks": false, "Reverse": rev, "Stdio": false,
 	}
+}
+
+// SSHAuthMethodsOffered reports which of password, publickey and
+// keyboard-interactive the server on 127.0.0.1:port advertises to a client
+// whose first attempts fail, in that order. x/crypto only attempts a method
+// the server lists as allowed, so an attempt is the evidence:
+//   - one connection offers a wrong password and a throwaway key, and records
+//     which of the two x/crypto asked for;
+//   - a second offers only keyboard-interactive: if it is not advertised,
+//     x/crypto gives up with "attempted methods [none]".
+//
+// The server must require auth (--auth or --authfile); the test fails if a
+// connection is accepted.
+func SSHAuthMethodsOffered(t testing.TB, port int) []string {
+	t.Helper()
+	var offered []string
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshAuthAttempt(t, port,
+		ssh.PasswordCallback(func() (string, error) {
+			offered = append(offered, "password")
+			return "wrong password", nil
+		}),
+		ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
+			offered = append(offered, "publickey")
+			return []ssh.Signer{signer}, nil
+		}))
+	err = sshAuthAttempt(t, port, ssh.KeyboardInteractive(func(string, string, []string, []bool) ([]string, error) { return nil, nil }))
+	if !strings.Contains(err.Error(), "attempted methods [none]") {
+		offered = append(offered, "keyboard-interactive")
+	}
+	return offered
+}
+
+// sshAuthAttempt runs one SSH handshake over a chisel websocket with the given
+// auth methods, expects it to fail, and returns the error.
+func sshAuthAttempt(t testing.TB, port int, auth ...ssh.AuthMethod) error {
+	t.Helper()
+	ws, _, err := (&websocket.Dialer{
+		HandshakeTimeout: 5 * time.Second,
+		Subprotocols:     []string{"chisel-v3"},
+	}).Dial(fmt.Sprintf("ws://127.0.0.1:%d", port), http.Header{})
+	if err != nil {
+		t.Fatalf("websocket dial: %v", err)
+	}
+	defer ws.Close()
+	_, _, _, err = ssh.NewClientConn(&wsConn{ws: ws}, "", &ssh.ClientConfig{
+		User:            "nobody",
+		Auth:            auth,
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	})
+	if err == nil {
+		t.Fatal("ssh handshake succeeded with bad credentials")
+	}
+	return err
 }
