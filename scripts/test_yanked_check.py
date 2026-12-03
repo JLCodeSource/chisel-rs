@@ -1,0 +1,162 @@
+"""Guards for scripts/yanked-check (bead crs-fxj): no lockfile pins a yanked crates.io version.
+
+The crates.io index is faked here; CI runs the script itself against the real index.
+"""
+
+import importlib.machinery
+import importlib.util
+import io
+import json
+import tempfile
+import unittest
+import urllib.error
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = ROOT / "scripts" / "yanked-check"
+WORKFLOW = ROOT / ".github" / "workflows" / "commit-lint.yml"
+
+LOCK = """\
+version = 4
+
+[[package]]
+name = "chisel-rs-core"
+version = "0.1.0"
+
+[[package]]
+name = "pin-project-lite"
+version = "0.2.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "tokio"
+version = "1.48.0"
+source = "sparse+https://index.crates.io/"
+
+[[package]]
+name = "forked"
+version = "0.1.0"
+source = "git+https://example.invalid/forked#abc"
+"""
+
+
+def load_script():
+    loader = importlib.machinery.SourceFileLoader("yanked_check", str(SCRIPT))
+    spec = importlib.util.spec_from_loader("yanked_check", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+yc = load_script()
+
+
+def index(*versions):
+    """A fake sparse-index file: (version, yanked) pairs."""
+    return "\n".join(json.dumps({"name": "x", "vers": v, "yanked": y}) for v, y in versions) + "\n"
+
+
+class FakeIndex:
+    def __init__(self, files):
+        self.files = files
+        self.asked = []
+
+    def __call__(self, name):
+        self.asked.append(name)
+        return self.files[name]
+
+
+class Lockfile(unittest.TestCase):
+    def test_takes_only_crates_io_packages(self):
+        with tempfile.TemporaryDirectory() as d:
+            lock = Path(d) / "Cargo.lock"
+            lock.write_text(LOCK)
+            self.assertEqual(
+                yc.locked_packages(lock),
+                {("pin-project-lite", "0.2.18"), ("tokio", "1.48.0")},
+            )
+
+
+class IndexPath(unittest.TestCase):
+    def test_follows_cargos_sparse_index_layout(self):
+        self.assertEqual(yc.index_path("a"), "1/a")
+        self.assertEqual(yc.index_path("cc"), "2/cc")
+        self.assertEqual(yc.index_path("syn"), "3/s/syn")
+        self.assertEqual(yc.index_path("Tokio"), "to/ki/tokio")
+        self.assertEqual(yc.index_path("pin-project-lite"), "pi/n-/pin-project-lite")
+
+
+class FindYanked(unittest.TestCase):
+    def test_reports_a_yanked_pin_once_per_lockfile(self):
+        fake = FakeIndex({
+            "pin-project-lite": index(("0.2.17", False), ("0.2.18", True), ("0.2.19", False)),
+            "tokio": index(("1.48.0", False)),
+        })
+        pins = {
+            "Cargo.lock": {("pin-project-lite", "0.2.18"), ("tokio", "1.48.0")},
+            "vendor/russh/Cargo.lock": {("pin-project-lite", "0.2.18")},
+        }
+        self.assertEqual(
+            yc.find_yanked(pins, fake),
+            [
+                ("Cargo.lock", "pin-project-lite", "0.2.18"),
+                ("vendor/russh/Cargo.lock", "pin-project-lite", "0.2.18"),
+            ],
+        )
+        # One index read per crate name, however many lockfiles pin it.
+        self.assertEqual(sorted(fake.asked), ["pin-project-lite", "tokio"])
+
+    def test_a_newer_unyanked_pin_passes(self):
+        fake = FakeIndex({"pin-project-lite": index(("0.2.18", True), ("0.2.19", False))})
+        self.assertEqual(yc.find_yanked({"Cargo.lock": {("pin-project-lite", "0.2.19")}}, fake), [])
+
+
+class Main(unittest.TestCase):
+    def run_main(self, fetch, lock_text=LOCK):
+        with tempfile.TemporaryDirectory() as d:
+            lock = Path(d) / "Cargo.lock"
+            lock.write_text(lock_text)
+            out = io.StringIO()
+            return yc.main([str(lock)], fetch=fetch, out=out), out.getvalue()
+
+    def test_fails_naming_the_yanked_pin(self):
+        status, out = self.run_main(FakeIndex({
+            "pin-project-lite": index(("0.2.18", True)),
+            "tokio": index(("1.48.0", False)),
+        }))
+        self.assertEqual(status, 1)
+        self.assertIn("pin-project-lite 0.2.18 is yanked on crates.io", out)
+        self.assertIn("cargo update -p", out)
+
+    def test_passes_when_nothing_is_yanked(self):
+        status, out = self.run_main(FakeIndex({
+            "pin-project-lite": index(("0.2.18", False)),
+            "tokio": index(("1.48.0", False)),
+        }))
+        self.assertEqual(status, 0)
+        self.assertIn("2 crates.io pins", out)
+
+    def test_an_unreachable_index_is_an_error_not_a_pass(self):
+        def down(name):
+            raise urllib.error.URLError("offline")
+
+        status, out = self.run_main(down)
+        self.assertEqual(status, 2)
+        self.assertIn("cannot read the crates.io index", out)
+
+    def test_defaults_to_both_lockfiles(self):
+        self.assertEqual(yc.LOCKFILES, ("Cargo.lock", "vendor/russh/Cargo.lock"))
+        for lockfile in yc.LOCKFILES:
+            self.assertTrue((ROOT / lockfile).is_file(), lockfile)
+
+
+class Wiring(unittest.TestCase):
+    def test_ci_runs_the_check(self):
+        self.assertIn("python3 scripts/yanked-check", WORKFLOW.read_text())
+
+    def test_user_agent_names_the_repo(self):
+        self.assertIn("github.com/JLCodeSource/chisel-rs", yc.USER_AGENT)
+
+
+if __name__ == "__main__":
+    unittest.main()
