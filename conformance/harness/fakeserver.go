@@ -8,19 +8,22 @@ import (
 	"net/http"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"golang.org/x/crypto/ssh"
 )
 
 // FakeServer is a minimal chisel server peer: it accepts any client, accepts
-// the config request, answers the client's keepalive pings and counts them.
-// It lets tests observe client-side behaviour (ping cadence) a real server
-// does not expose.
+// the config request, answers the client's keepalive pings and counts them,
+// and can ping the client itself. It lets tests observe client-side behaviour
+// (ping cadence, ping replies) a real server does not expose.
 type FakeServer struct {
 	Port  int
 	pings atomic.Int32
 	conns atomic.Int32
+	// last is the most recent connection that completed the config handshake.
+	last atomic.Pointer[ssh.ServerConn]
 }
 
 // Pings is the number of "ping" requests received from clients so far.
@@ -28,6 +31,37 @@ func (f *FakeServer) Pings() int { return int(f.pings.Load()) }
 
 // Conns is the number of client connections that completed the config handshake.
 func (f *FakeServer) Conns() int { return int(f.conns.Load()) }
+
+// PingClient sends the "ping" global request a chisel server's keepalive sends
+// (share/tunnel/tunnel.go keepAlivePing) to the most recently configured
+// client, and returns the client's reply.
+func (f *FakeServer) PingClient(t testing.TB) (ok bool, payload []byte) {
+	t.Helper()
+	sc := f.last.Load()
+	if sc == nil {
+		t.Fatal("no client has completed the config handshake")
+	}
+	type reply struct {
+		ok      bool
+		payload []byte
+		err     error
+	}
+	done := make(chan reply, 1)
+	go func() {
+		ok, payload, err := sc.SendRequest("ping", true, nil)
+		done <- reply{ok, payload, err}
+	}()
+	select {
+	case r := <-done:
+		if r.err != nil {
+			t.Fatalf("ping: %v", r.err)
+		}
+		return r.ok, r.payload
+	case <-time.After(5 * time.Second):
+		t.Fatal("the client did not answer the ping")
+		return false, nil
+	}
+}
 
 // Server returns a handle clients can connect through (Via, StartClient).
 func (f *FakeServer) Server() *Server { return &Server{Port: f.Port} }
@@ -83,6 +117,7 @@ func (f *FakeServer) serve(c net.Conn, cfg *ssh.ServerConfig) {
 	for r := range reqs {
 		switch r.Type {
 		case "config":
+			f.last.Store(sc)
 			f.conns.Add(1)
 			r.Reply(true, nil)
 		case "ping":
