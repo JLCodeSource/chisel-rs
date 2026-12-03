@@ -215,3 +215,38 @@ async fn proxy_errors_reach_the_sink_without_a_prefix() {
         "{lines:?}"
     );
 }
+
+/// Go's net/http logs a failed TLS handshake on the standard logger
+/// (`http: TLS handshake error from <addr>: <err>`); with `--tls-domain` that line belongs to
+/// the handle too. A client that sends no TLS at all fails the handshake at once, before any
+/// certificate is needed.
+#[tokio::test]
+async fn tls_handshake_errors_reach_the_sink_without_a_prefix() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (sink, lines) = capture();
+    let mut config = server::Config::default();
+    config.key_seed = "logging-tls-handshake".into();
+    config.tls.domains = vec!["example.com".into()];
+    config.log = Some(sink);
+    // No ACME cache at all (`-` disables it), so nothing is written under the user's home.
+    unsafe { std::env::set_var("CHISEL_LE_CACHE", "-") };
+    let server = server::Server::new(config).unwrap();
+    server.start("127.0.0.1", "0").await.unwrap();
+    let mut conn = tokio::net::TcpStream::connect(server.local_addr().unwrap())
+        .await
+        .unwrap();
+    conn.write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        .await
+        .unwrap();
+    let mut rest = Vec::new();
+    let _ = timeout(Duration::from_secs(10), conn.read_to_end(&mut rest)).await;
+    server.shutdown();
+    server.wait().await.unwrap();
+    let lines = lines.lock().unwrap();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("info http: TLS handshake error from 127.0.0.1:")),
+        "{lines:?}"
+    );
+}
