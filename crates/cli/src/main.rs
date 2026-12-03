@@ -1,14 +1,15 @@
 //! The `chisel` binary: `chisel server` and `chisel client`.
 
 mod argv;
+mod cmd;
 mod help;
 
 use std::process::ExitCode;
 
-use chisel_client::ClientArgs;
 use chisel_core::BUILD_VERSION;
-use chisel_server::ServerArgs;
 use clap::{CommandFactory, Parser, Subcommand};
+use cmd::client::ClientArgs;
+use cmd::server::ServerArgs;
 
 #[derive(Parser, Debug)]
 #[command(name = "chisel", disable_version_flag = true)]
@@ -72,8 +73,8 @@ fn run(cli: Cli) -> Result<(), String> {
         return Ok(());
     }
     match cli.command {
-        Some(Command::Server(args)) => chisel_server::run(args),
-        Some(Command::Client(args)) => chisel_client::run(args),
+        Some(Command::Server(args)) => cmd::server::run(args),
+        Some(Command::Client(args)) => cmd::client::run(args),
         None => Err("a command is required".into()),
     }
 }

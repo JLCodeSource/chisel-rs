@@ -4,25 +4,33 @@
 //! are a plain byte stream (docs/protocol.md §2.5). [`WsStream`] is that adapter and
 //! [`ws_upgrade`] is the client side of the upgrade.
 //!
-//! This crate is an internal building block of the [chisel-rs](https://crates.io/crates/chisel-rs)
-//! binary, published only so that `cargo install chisel-rs` works. It has no stable API yet:
-//! any release may change it.
+//! This crate is an internal building block of [chisel-rs](https://crates.io/crates/chisel-rs),
+//! published only because `chisel-rs` depends on it. It has no stable API: embed chisel
+//! through `chisel_rs::server` and `chisel_rs::client` instead.
 
 mod socks;
 mod socks_relay;
 mod socks_udp;
+#[doc(hidden)]
 pub mod ssh;
+#[doc(hidden)]
 pub mod stats;
+#[doc(hidden)]
 pub mod tcp;
+#[doc(hidden)]
 pub mod udp;
 mod ws;
 
+#[doc(hidden)]
 pub use socks::{DESTINATION as SOCKS_DESTINATION, serve as serve_socks};
+#[doc(hidden)]
 pub use socks_relay::{Log, OpenFailure, OpenKind, open_error_text, serve_udpsocks};
+#[doc(hidden)]
 pub use socks_udp::{
     UDP_DESTINATION as SOCKS_UDP_DESTINATION, limits_from_env as socks_udp_limits,
     serve_exit as serve_socks_udp,
 };
+#[doc(hidden)]
 pub use ws::{
     MAX_HEAD, PROTOCOL_VERSION, WsStream, read_head, ws_accept, ws_upgrade, ws_upgrade_tls,
 };

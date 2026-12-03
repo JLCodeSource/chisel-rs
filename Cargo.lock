@@ -382,6 +382,7 @@ dependencies = [
  "clap",
  "rustls",
  "rustls-pki-types",
+ "tokio",
 ]
 
 [[package]]
@@ -392,7 +393,6 @@ dependencies = [
  "chisel-rs-russh",
  "chisel-rs-server",
  "chisel-rs-tunnel",
- "clap",
  "rustls",
  "serde",
  "serde_json",
@@ -494,7 +494,6 @@ dependencies = [
  "chisel-rs-core",
  "chisel-rs-russh",
  "chisel-rs-tunnel",
- "clap",
  "instant-acme",
  "rcgen",
  "serde_json",

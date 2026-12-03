@@ -111,8 +111,10 @@ it.
 ## Bumping versions
 
 - Our crates share `version` in `[workspace.package]` of the root `Cargo.toml`. Bump it and
-  the `version = "…"` of the four `chisel-*` entries in `[workspace.dependencies]` together
-  (the guard checks that they match).
+  the `version = "=…"` of the four `chisel-*` entries in `[workspace.dependencies]` together
+  (the guard checks that they match). Those four are exact (`=`) pins: `chisel-rs` is the only
+  crate with a stable API, and the pins keep an internal crate's change from reaching an
+  embedder who stays on one `chisel-rs` version (decision 0004).
 - `chisel-rs-russh` has its own version in `vendor/russh/Cargo.toml`, matched by the `russh`
   entry in `[workspace.dependencies]`. It starts at russh's 0.65.4. A republish with new
   patches on the same base needs a new version.
