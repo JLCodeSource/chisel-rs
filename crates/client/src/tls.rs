@@ -9,6 +9,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 
 use crate::log::info;
+use chisel_core::log::Logger;
 
 /// The `--tls-*` flags that shape the client's handshake.
 #[derive(Debug, Default, Clone, Copy)]
@@ -24,15 +25,15 @@ pub struct TlsOptions<'a> {
 }
 
 /// Go's `tls.Config` assembly in `NewClient`, with its log lines and error texts.
-pub fn client_config(opts: TlsOptions<'_>) -> Result<Arc<ClientConfig>, String> {
+pub fn client_config(opts: TlsOptions<'_>, log: &Logger) -> Result<Arc<ClientConfig>, String> {
     let builder = ClientConfig::builder();
     let builder = if opts.skip_verify {
-        info!("TLS verification disabled");
+        info!(log, "TLS verification disabled");
         builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AcceptAny))
     } else {
-        builder.with_root_certificates(roots(opts.ca)?)
+        builder.with_root_certificates(roots(opts.ca, log)?)
     };
     let config = match client_identity(opts.cert, opts.key)? {
         Some((chain, key)) => builder
@@ -62,7 +63,7 @@ fn client_identity(
 }
 
 /// `--tls-ca` if given, else the operating system's roots (Go's default).
-fn roots(ca: Option<&str>) -> Result<RootCertStore, String> {
+fn roots(ca: Option<&str>, log: &Logger) -> Result<RootCertStore, String> {
     let mut roots = RootCertStore::empty();
     match ca.filter(|c| !c.is_empty()) {
         Some(path) => {
@@ -70,7 +71,7 @@ fn roots(ca: Option<&str>) -> Result<RootCertStore, String> {
             if add_pem_certs(&mut roots, &pem) == 0 {
                 return Err(format!("Failed to decode PEM: {path}"));
             }
-            info!("TLS verification using CA {path}");
+            info!(log, "TLS verification using CA {path}");
         }
         None => roots = chisel_core::tls::system_roots(),
     }

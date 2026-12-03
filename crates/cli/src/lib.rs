@@ -59,6 +59,24 @@
 //! # }
 //! ```
 //!
+//! # Logging
+//!
+//! Each handle logs on its own, like Go's per-instance `cio.Logger`. By default a handle
+//! writes Go's stamped `server: …` / `client: …` lines to stderr, debug lines only when its
+//! `verbose` is set. Set `config.log` to a [`log::LogSink`] to take that handle's lines
+//! instead, for example into the `log` facade:
+//!
+//! ```
+//! use chisel_rs::log::{Level, LogSink, Record};
+//!
+//! let mut config = chisel_rs::server::Config::default();
+//! config.verbose = true;
+//! config.log = Some(LogSink::new(|record: &Record<'_>| match record.level {
+//!     Level::Debug => eprintln!("[debug] {}", record.line()), // or log::debug!(...)
+//!     _ => eprintln!("[info] {}", record.line()),            // or log::info!(...)
+//! }));
+//! ```
+//!
 //! # Features
 //!
 //! `server` and `client` gate the two modules; `cli` builds the `chisel` binary and pulls in
@@ -75,6 +93,11 @@
 
 /// The build version, as `chisel --version` prints it.
 pub const VERSION: &str = chisel_core::BUILD_VERSION;
+
+/// Per-handle logging: a handle's records and where they go (Go's `cio.Logger`).
+pub mod log {
+    pub use chisel_core::log::{Level, LogSink, Record};
+}
 
 /// A chisel server: Go's `server` package.
 #[cfg(feature = "server")]

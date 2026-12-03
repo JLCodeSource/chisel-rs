@@ -1,6 +1,7 @@
 //! The server's user index: `--auth` plus `--authfile` (`server.go:60-77`, `users.go`).
 
 use crate::log::{debug, info};
+use chisel_core::log::Logger;
 use chisel_core::users::{User, parse_auth, parse_authfile};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
@@ -11,33 +12,49 @@ const DEBOUNCE: Duration = Duration::from_millis(100);
 
 /// Who may connect. Empty means authentication is off and everybody may.
 /// The authfile's users are swapped in place by [`Users::reload`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Users {
     /// The live index: authfile users, then the pinned ones.
     current: RwLock<Vec<User>>,
     /// The `--auth` user, which survives reloads (`users.go:75-79`).
     pinned: Vec<User>,
     authfile: Option<String>,
+    log: Logger,
     /// Test seam: reload the authfile right after a successful [`Users::authenticate`], to
     /// model a reload landing between authentication and the end of the SSH handshake.
     #[cfg(test)]
     pub(crate) reload_after_authenticate: std::sync::atomic::AtomicBool,
 }
 
+impl Default for Users {
+    /// Nobody, so everybody may connect; logs to stderr.
+    fn default() -> Self {
+        Users {
+            current: RwLock::default(),
+            pinned: Vec::new(),
+            authfile: None,
+            log: crate::log::stderr(),
+            #[cfg(test)]
+            reload_after_authenticate: Default::default(),
+        }
+    }
+}
+
 impl Users {
     /// Build the index from the [`pinned_users`] and `--authfile`; `Err` is the fatal
     /// startup message. Pinned users win name clashes with the authfile.
-    pub fn load(pinned: Vec<User>, authfile: Option<&str>) -> Result<Users, String> {
+    pub fn load(pinned: Vec<User>, authfile: Option<&str>, log: Logger) -> Result<Users, String> {
         let authfile = authfile.filter(|p| !p.is_empty()).map(str::to_owned);
         let users = Users {
             current: RwLock::default(),
             pinned,
             authfile,
+            log,
             #[cfg(test)]
             reload_after_authenticate: Default::default(),
         };
         if let Some(path) = &users.authfile {
-            info!("users: Loading configuration file {path}");
+            info!(users.log, "users: Loading configuration file {path}");
         }
         users.reload()?;
         Ok(users)
@@ -47,7 +64,7 @@ impl Users {
     /// On error the previous users stay (`users.go:213-247`).
     pub fn reload(&self) -> Result<(), String> {
         let mut users = match &self.authfile {
-            Some(path) => read_authfile(path)?,
+            Some(path) => read_authfile(path, &self.log)?,
             None => Vec::new(),
         };
         users.retain(|u| !self.pinned.iter().any(|p| p.name == u.name));
@@ -138,9 +155,15 @@ impl Users {
             } else if std::mem::take(&mut pending) {
                 match self.reload() {
                     Ok(()) => {
-                        debug!("users: Users configuration successfully reloaded from: {path}")
+                        debug!(
+                            self.log,
+                            "users: Users configuration successfully reloaded from: {path}"
+                        )
                     }
-                    Err(e) => info!("users: Failed to reload the users configuration: {e}"),
+                    Err(e) => info!(
+                        self.log,
+                        "users: Failed to reload the users configuration: {e}"
+                    ),
                 }
             }
         }
@@ -176,7 +199,7 @@ fn file_identity(path: &Path) -> Option<Identity> {
 
 /// Read and parse the authfile, logging a notice for each unanchored pattern
 /// (`users.go:213-247`).
-fn read_authfile(path: &str) -> Result<Vec<User>, String> {
+fn read_authfile(path: &str, log: &Logger) -> Result<Vec<User>, String> {
     let content = std::fs::read_to_string(path)
         .map_err(|e| format!("Failed to read auth file: {path}, error: {e}"))?;
     let users = parse_authfile(&content).map_err(|e| e.to_string())?;
@@ -184,6 +207,7 @@ fn read_authfile(path: &str) -> Result<Vec<User>, String> {
         for pattern in user.addrs.iter().map(|a| a.source()) {
             if !pattern.is_empty() && !(pattern.starts_with('^') && pattern.ends_with('$')) {
                 info!(
+                    log,
                     "users: authfile: pattern {pattern:?} (user {}) is unanchored and \
                      may match unintended addresses; anchor it with ^ and $",
                     user.name
@@ -205,7 +229,7 @@ mod tests {
 
     /// `--auth` and `--authfile` as the server passes them.
     fn load(auth: Option<&str>, authfile: Option<&str>) -> Result<Users, String> {
-        Users::load(pinned_users(auth)?, authfile)
+        Users::load(pinned_users(auth)?, authfile, crate::log::stderr())
     }
 
     fn authfile(content: &str) -> (tempdir::Guard, String) {

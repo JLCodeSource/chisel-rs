@@ -16,6 +16,7 @@ use tokio_rustls::rustls::ClientConfig;
 use tokio_rustls::rustls::pki_types::ServerName;
 
 use crate::log::info;
+use chisel_core::log::Logger;
 
 /// A parsed request head. Only the parts routing needs.
 pub struct Head {
@@ -70,7 +71,7 @@ impl Head {
 
     /// Decides what this request is (`server_handler.go:19-31`). Upgrades with another
     /// subprotocol are logged and treated as plain HTTP.
-    pub fn route(&self) -> Route {
+    pub fn route(&self, log: &Logger) -> Route {
         let upgrade = self.header("Upgrade").unwrap_or("");
         if !upgrade.eq_ignore_ascii_case("websocket") {
             return Route::Plain;
@@ -78,6 +79,7 @@ impl Head {
         let protocol = self.header("Sec-WebSocket-Protocol").unwrap_or("");
         if protocol != PROTOCOL_VERSION {
             info!(
+                log,
                 "ignored client connection using protocol '{protocol}', expected '{PROTOCOL_VERSION}'"
             );
             return Route::Plain;

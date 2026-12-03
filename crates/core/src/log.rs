@@ -1,57 +1,107 @@
 //! Go's `cio.Logger`: `<prefix>: <msg>` lines with an info level and a `-v` debug level.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// Go's two log levels: `Infof` always prints, `Debugf` only with `-v`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Level {
     Info,
     Debug,
 }
 
-static VERBOSE: AtomicBool = AtomicBool::new(false);
-
-/// Turn `-v` on or off for the whole process (Go sets `Debug` on the root logger).
-pub fn set_verbose(on: bool) {
-    VERBOSE.store(on, Ordering::Relaxed);
+/// One log line of a handle, before it is written anywhere.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct Record<'a> {
+    pub level: Level,
+    /// The handle's prefix: `server` or `client`.
+    pub prefix: &'a str,
+    /// The text after the prefix, which may carry a sub-scope (`users: …`, `session#1: …`).
+    pub message: &'a str,
 }
 
-/// The line to print, or `None` when its level is switched off.
-pub fn render(level: Level, verbose: bool, prefix: &str, msg: &str) -> Option<String> {
-    match level {
-        Level::Debug if !verbose => None,
-        _ => Some(format!("{prefix}: {msg}")),
+impl Record<'_> {
+    /// Go's text for the line, without the timestamp: `<prefix>: <message>`.
+    pub fn line(&self) -> String {
+        format!("{}: {}", self.prefix, self.message)
     }
 }
 
-/// One info-level line under `prefix` (`server`, `client`).
+/// Where a handle's records go instead of stderr (Go's `Logger.SetOutput`). It receives that
+/// handle's records only, debug ones only when the handle is verbose.
+#[derive(Clone)]
+pub struct LogSink(Arc<dyn Fn(&Record<'_>) + Send + Sync>);
+
+impl LogSink {
+    pub fn new(sink: impl Fn(&Record<'_>) + Send + Sync + 'static) -> LogSink {
+        LogSink(Arc::new(sink))
+    }
+}
+
+impl fmt::Debug for LogSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LogSink")
+    }
+}
+
+/// A handle's logger (Go's `cio.Logger`): a prefix, a debug switch, and a destination. Cheap
+/// to clone; everything that logs for a handle carries one.
+#[derive(Debug, Clone)]
+pub struct Logger {
+    prefix: &'static str,
+    verbose: bool,
+    sink: Option<LogSink>,
+}
+
+impl Logger {
+    /// `sink: None` writes Go's stamped lines to stderr.
+    pub fn new(prefix: &'static str, verbose: bool, sink: Option<LogSink>) -> Logger {
+        Logger {
+            prefix,
+            verbose,
+            sink,
+        }
+    }
+
+    /// Log one line at `level`; a debug line only when verbose.
+    pub fn emit(&self, level: Level, message: fmt::Arguments<'_>) {
+        if level == Level::Debug && !self.verbose {
+            return;
+        }
+        let message = message.to_string();
+        let record = Record {
+            level,
+            prefix: self.prefix,
+            message: &message,
+        };
+        match &self.sink {
+            Some(sink) => (sink.0)(&record),
+            None => print_stamped(&record.line()),
+        }
+    }
+}
+
+/// One info-level line through `logger`.
 #[macro_export]
 macro_rules! log_info {
-    ($prefix:expr, $($arg:tt)*) => {
-        $crate::log::emit($crate::log::Level::Info, $prefix, format_args!($($arg)*))
+    ($logger:expr, $($arg:tt)*) => {
+        $logger.emit($crate::log::Level::Info, format_args!($($arg)*))
     };
 }
 
-/// One debug-level line under `prefix`, printed only with `-v`.
+/// One debug-level line through `logger`, written only when it is verbose.
 #[macro_export]
 macro_rules! log_debug {
-    ($prefix:expr, $($arg:tt)*) => {
-        $crate::log::emit($crate::log::Level::Debug, $prefix, format_args!($($arg)*))
+    ($logger:expr, $($arg:tt)*) => {
+        $logger.emit($crate::log::Level::Debug, format_args!($($arg)*))
     };
 }
 
 /// Go's `log.Ldate|log.Ltime` stamp for local time `now`.
 pub fn timestamp(now: chrono::NaiveDateTime) -> String {
     now.format("%Y/%m/%d %H:%M:%S").to_string()
-}
-
-/// Print one line to stderr at `level`, stamped like Go's `log.Printf`.
-pub fn emit(level: Level, prefix: &str, msg: fmt::Arguments<'_>) {
-    let verbose = VERBOSE.load(Ordering::Relaxed);
-    if let Some(line) = render(level, verbose, prefix, &msg.to_string()) {
-        print_stamped(&line);
-    }
 }
 
 /// Print `line` to stderr with Go's timestamp, as `log.Print` does.
@@ -72,23 +122,31 @@ mod tests {
         assert_eq!(timestamp(now), "2026/01/02 03:04:05");
     }
 
+    /// A logger whose records land in the returned list, as `Record::line` text.
+    fn captured(
+        prefix: &'static str,
+        verbose: bool,
+    ) -> (Logger, Arc<std::sync::Mutex<Vec<String>>>) {
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = lines.clone();
+        let sink = LogSink::new(move |r: &Record<'_>| kept.lock().unwrap().push(r.line()));
+        (Logger::new(prefix, verbose, Some(sink)), lines)
+    }
+
     #[test]
     fn info_lines_are_always_rendered_with_their_prefix() {
-        assert_eq!(
-            render(Level::Info, false, "server", "Listening"),
-            Some("server: Listening".to_string())
-        );
+        let (log, lines) = captured("server", false);
+        crate::log_info!(log, "Listening");
+        assert_eq!(*lines.lock().unwrap(), ["server: Listening"]);
     }
 
     #[test]
     fn debug_lines_need_verbose() {
-        assert_eq!(
-            render(Level::Debug, false, "client", "Sending config"),
-            None
-        );
-        assert_eq!(
-            render(Level::Debug, true, "client", "Sending config"),
-            Some("client: Sending config".to_string())
-        );
+        let (quiet, quiet_lines) = captured("client", false);
+        crate::log_debug!(quiet, "Sending config");
+        assert!(quiet_lines.lock().unwrap().is_empty());
+        let (loud, loud_lines) = captured("client", true);
+        crate::log_debug!(loud, "Sending config");
+        assert_eq!(*loud_lines.lock().unwrap(), ["client: Sending config"]);
     }
 }
