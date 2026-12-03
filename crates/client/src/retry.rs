@@ -2,12 +2,7 @@
 
 use std::time::Duration;
 
-use chisel_core::duration::{format_duration, parse_duration};
-
-/// A `--min-retry-interval` / `--max-retry-interval` value; the error is Go's flag-parse text.
-pub fn parse_interval(value: &str) -> Result<Duration, String> {
-    parse_duration(value).map_err(|e| format!("chisel client: {e}"))
-}
+use chisel_core::duration::format_duration;
 
 /// The reconnect policy from `--max-retry-count`, `--min-retry-interval` and `--max-retry-interval`.
 #[derive(Debug, Clone, Copy)]
@@ -121,19 +116,10 @@ mod tests {
 
     #[test]
     fn flags_default_and_clamp_like_go() {
-        let r = Retry::new(
-            -1,
-            parse_interval("0s").unwrap(),
-            parse_interval("0s").unwrap(),
-        );
+        let r = Retry::new(-1, Duration::ZERO, Duration::ZERO);
         assert_eq!((r.min_interval, r.max_interval), (MS(1000), MS(300_000)));
-        let r = Retry::new(
-            3,
-            parse_interval("2s").unwrap(),
-            parse_interval("500ms").unwrap(),
-        );
+        let r = Retry::new(3, MS(2000), MS(500));
         assert_eq!((r.min_interval, r.max_interval), (MS(2000), MS(2000)));
-        assert!(parse_interval("soon").is_err());
         assert_eq!(r.max_label(), "3");
         assert_eq!(
             Retry::new(-1, MS(1000), MS(300_000)).max_label(),

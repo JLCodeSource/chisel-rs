@@ -94,11 +94,13 @@ def plan(root, tag):
 
 
 def _check_path_dependencies(workspace, versions):
-    """Each path entry in [workspace.dependencies] must carry the version of its crate."""
+    """Each path entry in [workspace.dependencies] must carry the version of its crate,
+    optionally pinned exactly with `=`."""
     for spec in workspace["dependencies"].values():
         if isinstance(spec, dict) and "path" in spec:
             name = spec.get("package")
-            if spec.get("version") != versions.get(name):
+            # An exact pin (`=0.2.0`, decision 0004) names the same version.
+            if spec.get("version", "").removeprefix("=") != versions.get(name):
                 raise VersionMismatch(
                     f"[workspace.dependencies] has {name} at {spec.get('version')!r}, the "
                     f"crate is {versions.get(name)}")

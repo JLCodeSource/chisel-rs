@@ -1,0 +1,161 @@
+//! `chisel server`: the flags, `main.go`'s env fallbacks and process concerns (keygen, pid
+//! file, signals) around the [`Server`] handle. Flag names match the Go original's.
+
+use chisel_rs::server::{Config, Server};
+use clap::Args;
+
+/// Run chisel in server mode.
+#[derive(Args, Debug, Clone, Default)]
+#[command(override_usage = "chisel server [options]")]
+pub struct ServerArgs {
+    /// HTTP listening host (defaults to $HOST, else 0.0.0.0).
+    #[arg(long, env = "HOST")]
+    pub host: Option<String>,
+    /// HTTP listening port (defaults to $PORT, else 8080).
+    #[arg(long, short, env = "PORT")]
+    pub port: Option<String>,
+    /// Path to write a newly generated PEM-encoded SSH private key ("-" for stdout).
+    #[arg(long)]
+    pub keygen: Option<String>,
+    /// (deprecated, use --keygen and --keyfile) Seed for the ECDSA key pair ($CHISEL_KEY).
+    #[arg(long)]
+    pub key: Option<String>,
+    /// Path to a PEM-encoded SSH private key, or the inline "ck-" key ($CHISEL_KEY_FILE).
+    #[arg(long)]
+    pub keyfile: Option<String>,
+    /// Path to a users.json file of {"<user:pass>": ["<addr-regex>", ...]}.
+    #[arg(long)]
+    pub authfile: Option<String>,
+    /// A single user with full access, "<user:pass>" ($AUTH).
+    #[arg(long, env = "AUTH")]
+    pub auth: Option<String>,
+    /// Another HTTP server to proxy ordinary HTTP requests to.
+    #[arg(long)]
+    pub backend: Option<String>,
+    /// Allow clients to access the internal SOCKS5 proxy.
+    #[arg(long)]
+    pub socks5: bool,
+    /// Allow clients to specify reverse port forwarding remotes.
+    #[arg(long)]
+    pub reverse: bool,
+    /// Keepalive interval with a unit, e.g. '5s' or '2m' (default 25s; 0s disables).
+    #[arg(long, default_value = "25s")]
+    pub keepalive: String,
+    /// Enable TLS with this PEM private key (requires --tls-cert).
+    #[arg(long)]
+    pub tls_key: Option<String>,
+    /// Enable TLS with this PEM certificate (requires --tls-key).
+    #[arg(long)]
+    pub tls_cert: Option<String>,
+    /// Enable TLS with an automatic LetsEncrypt certificate (repeatable).
+    #[arg(long)]
+    pub tls_domain: Vec<String>,
+    /// PEM CA bundle (file or directory) used to validate client certificates (mutual TLS).
+    #[arg(long)]
+    pub tls_ca: Option<String>,
+    /// Alias for --backend.
+    #[arg(long)]
+    pub proxy: Option<String>,
+    /// Generate pid file in the current working directory.
+    #[arg(long)]
+    pub pid: bool,
+    /// Enable verbose logging.
+    #[arg(long, short)]
+    pub verbose: bool,
+}
+
+/// An option that is set and non-empty (Go treats an empty flag/env value as unset).
+fn non_empty(v: &Option<String>) -> Option<String> {
+    v.clone().filter(|v| !v.is_empty())
+}
+
+/// Go's defaults: `--host`/`$HOST` else 0.0.0.0, `--port`/`$PORT` else 8080.
+fn listen_addr(args: &ServerArgs) -> (String, String) {
+    let or_default =
+        |v: &Option<String>, default: &str| non_empty(v).unwrap_or_else(|| default.to_string());
+    (
+        or_default(&args.host, "0.0.0.0"),
+        or_default(&args.port, "8080"),
+    )
+}
+
+/// The library config for `args`, with `main.go`'s `$CHISEL_KEY_FILE` / `$CHISEL_KEY`
+/// fallbacks (`main.go:198-203`) read through `env`. `--proxy` is `--backend`'s alias
+/// (`server.go:121-134`).
+fn config(
+    args: &ServerArgs,
+    keepalive: std::time::Duration,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Config {
+    let or_env = |flag: &Option<String>, var: &str| {
+        non_empty(flag)
+            .or_else(|| env(var).filter(|v| !v.is_empty()))
+            .unwrap_or_default()
+    };
+    let mut config = Config::default();
+    config.key_seed = or_env(&args.key, "CHISEL_KEY");
+    config.key_file = or_env(&args.keyfile, "CHISEL_KEY_FILE");
+    config.auth_file = non_empty(&args.authfile).unwrap_or_default();
+    config.auth = non_empty(&args.auth).unwrap_or_default();
+    config.backend = [&args.backend, &args.proxy]
+        .into_iter()
+        .find_map(non_empty)
+        .unwrap_or_default();
+    config.socks5 = args.socks5;
+    config.reverse = args.reverse;
+    config.keepalive = keepalive;
+    config.tls.key = non_empty(&args.tls_key).unwrap_or_default();
+    config.tls.cert = non_empty(&args.tls_cert).unwrap_or_default();
+    config.tls.domains = args.tls_domain.clone();
+    config.tls.ca = non_empty(&args.tls_ca).unwrap_or_default();
+    config.verbose = args.verbose;
+    config
+}
+
+/// Go main.go:181-184: only the `--key` flag warns (not `$CHISEL_KEY`), without a prefix.
+fn warn_key_deprecated(args: &ServerArgs) {
+    if args.key.as_deref().is_none_or(str::is_empty) {
+        return;
+    }
+    chisel_core::log::print_stamped(
+        "Option `--key` is deprecated and will be removed in a future version of chisel.",
+    );
+    chisel_core::log::print_stamped(
+        "Please use `chisel server --keygen /file/path`, followed by `chisel server --keyfile /file/path` to specify the SSH private key",
+    );
+}
+
+/// Run the server: resolve the host key, listen, and serve until SIGINT/SIGTERM.
+pub fn run(args: ServerArgs) -> Result<(), String> {
+    // Like Go, --keygen runs before env fallbacks, so $CHISEL_KEY never seeds it.
+    if let Some(path) = args.keygen.as_deref().filter(|p| !p.is_empty()) {
+        let seed = args.key.as_deref().unwrap_or_default();
+        return chisel_core::keys::generate_key_file(path, seed, &mut std::io::stdout());
+    }
+    warn_key_deprecated(&args);
+    let keepalive = chisel_core::duration::parse_duration(&args.keepalive)
+        .map_err(|e| format!("invalid value for flag --keepalive: {e}"))?;
+    let server = Server::new(config(&args, keepalive, &|k| std::env::var(k).ok()))
+        .map_err(|e| e.to_string())?;
+    let (host, port) = listen_addr(&args);
+    if args.pid {
+        chisel_core::pid::write_pid_file()?;
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    runtime
+        .block_on(async {
+            server.start(&host, &port).await?;
+            let interrupt = chisel_core::signal::install();
+            tokio::select! {
+                result = server.wait() => result,
+                () = interrupt => {
+                    server.shutdown();
+                    server.wait().await
+                }
+            }
+        })
+        .map_err(|e| e.to_string())
+}
