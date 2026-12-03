@@ -30,6 +30,20 @@ fn has(lines: &Arc<Mutex<Vec<String>>>, needle: &str) -> bool {
     lines.lock().unwrap().iter().any(|l| l.contains(needle))
 }
 
+/// Sends `request` raw to `addr` and returns what the server answers before it closes the
+/// connection, which it must do within 10 s. A reset ends the answer early, without failing.
+async fn raw_exchange(addr: std::net::SocketAddr, request: &[u8]) -> Vec<u8> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+    conn.write_all(request).await.unwrap();
+    let mut answer = Vec::new();
+    let read = conn.read_to_end(&mut answer);
+    let _ = timeout(Duration::from_secs(10), read)
+        .await
+        .expect("the server did not close the connection");
+    answer
+}
+
 async fn server(seed: &str, verbose: bool, sink: LogSink) -> server::Server {
     let mut config = server::Config::default();
     config.key_seed = seed.into();
@@ -131,21 +145,11 @@ fn lines_logged_inside_new_reach_the_sink_too() {
 /// request, in requestlog's format with no `server: ` prefix, and a quiet server's gets none.
 #[tokio::test]
 async fn request_log_lines_reach_the_sink_of_a_verbose_server_only() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     for verbose in [true, false] {
         let (sink, lines) = capture();
         let server = server(&format!("logging-requests-{verbose}"), verbose, sink).await;
-        let mut conn = tokio::net::TcpStream::connect(server.local_addr().unwrap())
-            .await
-            .unwrap();
-        conn.write_all(b"GET /no-such-page HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-            .await
-            .unwrap();
-        let mut answer = Vec::new();
-        timeout(Duration::from_secs(10), conn.read_to_end(&mut answer))
-            .await
-            .unwrap()
-            .unwrap();
+        let request = b"GET /no-such-page HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        let answer = raw_exchange(server.local_addr().unwrap(), request).await;
         assert!(
             answer.starts_with(b"HTTP/1.1 404"),
             "{}",
@@ -178,7 +182,6 @@ async fn request_log_lines_reach_the_sink_of_a_verbose_server_only() {
 /// sink gets it as an Info record whose line has no prefix.
 #[tokio::test]
 async fn proxy_errors_reach_the_sink_without_a_prefix() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let backend = format!("http://{}", closed.local_addr().unwrap());
     drop(closed);
@@ -189,17 +192,8 @@ async fn proxy_errors_reach_the_sink_without_a_prefix() {
     config.log = Some(sink);
     let server = server::Server::new(config).unwrap();
     server.start("127.0.0.1", "0").await.unwrap();
-    let mut conn = tokio::net::TcpStream::connect(server.local_addr().unwrap())
-        .await
-        .unwrap();
-    conn.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-        .await
-        .unwrap();
-    let mut answer = Vec::new();
-    timeout(Duration::from_secs(10), conn.read_to_end(&mut answer))
-        .await
-        .unwrap()
-        .unwrap();
+    let request = b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let answer = raw_exchange(server.local_addr().unwrap(), request).await;
     assert!(
         answer.starts_with(b"HTTP/1.1 502"),
         "{}",
@@ -222,7 +216,6 @@ async fn proxy_errors_reach_the_sink_without_a_prefix() {
 /// certificate is needed.
 #[tokio::test]
 async fn tls_handshake_errors_reach_the_sink_without_a_prefix() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (sink, lines) = capture();
     let mut config = server::Config::default();
     config.key_seed = "logging-tls-handshake".into();
@@ -232,14 +225,11 @@ async fn tls_handshake_errors_reach_the_sink_without_a_prefix() {
     unsafe { std::env::set_var("CHISEL_LE_CACHE", "-") };
     let server = server::Server::new(config).unwrap();
     server.start("127.0.0.1", "0").await.unwrap();
-    let mut conn = tokio::net::TcpStream::connect(server.local_addr().unwrap())
-        .await
-        .unwrap();
-    conn.write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
-        .await
-        .unwrap();
-    let mut rest = Vec::new();
-    let _ = timeout(Duration::from_secs(10), conn.read_to_end(&mut rest)).await;
+    raw_exchange(
+        server.local_addr().unwrap(),
+        b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+    )
+    .await;
     server.shutdown();
     server.wait().await.unwrap();
     let lines = lines.lock().unwrap();
