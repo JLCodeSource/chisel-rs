@@ -87,5 +87,35 @@ class RustCiPerOs(unittest.TestCase):
         self.assertIn("macos-latest", text)
 
 
+NEXT_JOB = re.compile(r"^  [\w-]+:\n", re.M)
+
+
+class RusshSuite(unittest.TestCase):
+    """The vendored russh fork's own test suite runs in CI (crs-5yd), so the patches listed in
+    vendor/russh/CHISEL_PATCHES.md stay covered. Its agent and OpenSSH-interop tests run the
+    ssh, ssh-agent and ssh-keygen binaries, so the job installs openssh-client."""
+
+    def setUp(self):
+        text = read("rust.yml")
+        self.assertTrue("\n  russh:\n" in text, "rust.yml has no `russh` job")
+        rest = text[text.index("\n  russh:\n") + 1:]
+        # The job: up to the next job key, or the end of the file.
+        nxt = NEXT_JOB.search(rest, 1)
+        self.job = rest[: nxt.start()] if nxt else rest
+
+    def test_installs_openssh_client(self):
+        self.assertRegex(self.job, r"apt-get install\b.*\bopenssh-client\b")
+
+    def test_runs_the_russh_suite_in_its_own_directory(self):
+        self.assertRegex(
+            self.job,
+            r"- run: cargo test --no-fail-fast\n\s+working-directory: vendor/russh\n",
+        )
+
+    def test_caches_the_russh_target_dir(self):
+        self.assertRegex(self.job, r"Swatinem/rust-cache@\S+\n\s+with:\n\s+workspaces: vendor/russh")
+
+
+
 if __name__ == "__main__":
     unittest.main()
