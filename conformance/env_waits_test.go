@@ -139,3 +139,27 @@ func TestDialTimeoutRejectsUnreachableTarget(t *testing.T) {
 	}
 	client.WaitLog(t, "i/o timeout", 5*time.Second)
 }
+
+// The client is an exit side too: for a reverse remote it dials the target, with the
+// same CHISEL_DIAL_TIMEOUT, and rejects the channel with Go's net error text, which the
+// server (the inbound side here) reports (share/tunnel/tunnel_out_ssh.go:66-76).
+//
+// conformance:tags viable
+func TestDialTimeoutRejectsUnreachableReverseTarget(t *testing.T) {
+	const blackhole = "10.255.255.1:81" // RFC 1918, expected to swallow SYNs
+	if c, err := net.DialTimeout("tcp", blackhole, 500*time.Millisecond); err == nil {
+		c.Close()
+		t.Skip("blackhole address answered")
+	} else if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+		t.Skipf("environment fails fast instead of timing out: %v", err)
+	}
+	srv := harness.StartServer(t, "--reverse")
+	local := harness.FreePort(t)
+	harness.StartClientEnv(t, srv, []string{"CHISEL_DIAL_TIMEOUT=1s"}, fmt.Sprintf("R:127.0.0.1:%d:%s", local, blackhole))
+	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", local), 5*time.Second)
+	// Closed after the client's 1s dial timeout, not after the OS gives up on the SYN.
+	if d := dialUntilClosed(t, local, 6*time.Second); d < 700*time.Millisecond {
+		t.Fatalf("connection closed after %s, before CHISEL_DIAL_TIMEOUT=1s", d)
+	}
+	srv.WaitLog(t, "i/o timeout", 5*time.Second)
+}
