@@ -270,8 +270,15 @@ impl HostKey {
 impl PrivateKey {
     /// This key as a [`HostKey`].
     pub fn host_key(&self) -> HostKey {
-        let key = russh::keys::decode_secret_key(&self.pem(), None).expect("own PEM decodes");
-        HostKey::new(key)
+        let secret = p256::SecretKey::from_bytes(&self.scalar.into()).expect("scalar in range");
+        let keypair = EcdsaKeypair::NistP256 {
+            public: p256::elliptic_curve::sec1::ToSec1Point::to_sec1_point(
+                &secret.public_key(),
+                false,
+            ),
+            private: secret.into(),
+        };
+        HostKey::new(keypair.into())
     }
 }
 
