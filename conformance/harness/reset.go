@@ -2,6 +2,7 @@ package harness
 
 import (
 	"net"
+	"strconv"
 	"sync"
 	"testing"
 )
@@ -20,29 +21,20 @@ type ResetProxy struct {
 // (host:port) until test cleanup.
 func StartResetProxy(t testing.TB, target string) *ResetProxy {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := &ResetProxy{Port: l.Addr().(*net.TCPAddr).Port}
-	t.Cleanup(func() { l.Close() })
-	go func() {
-		for {
-			src, err := l.Accept()
-			if err != nil {
-				return
-			}
-			dst, err := net.Dial("tcp", target)
-			if err != nil {
-				src.Close()
-				continue
-			}
-			p.mu.Lock()
-			p.conns = append(p.conns, src.(*net.TCPConn))
-			p.mu.Unlock()
-			go pipe(src, dst)
+	p := &ResetProxy{}
+	addr := startListener(t, func(src net.Conn) {
+		dst, err := net.Dial("tcp", target)
+		if err != nil {
+			src.Close()
+			return
 		}
-	}()
+		p.mu.Lock()
+		p.conns = append(p.conns, src.(*net.TCPConn))
+		p.mu.Unlock()
+		pipe(src, dst)
+	})
+	_, port, _ := net.SplitHostPort(addr)
+	p.Port, _ = strconv.Atoi(port)
 	return p
 }
 
