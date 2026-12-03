@@ -1,0 +1,63 @@
+[package]
+name = "chisel-rs-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "cargo-fuzz targets for chisel-rs's untrusted-input parsers (docs/fuzzing.md)"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Its own workspace: never part of the published crates or the root `cargo test`.
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+regex = "1"
+serde_json = "1"
+chisel-core = { package = "chisel-rs-core", path = "../crates/core", features = ["fuzzing"] }
+chisel-tunnel = { package = "chisel-rs-tunnel", path = "../crates/tunnel" }
+chisel-server = { package = "chisel-rs-server", path = "../crates/server", features = ["fuzzing"] }
+
+[[bin]]
+name = "remote"
+path = "fuzz_targets/remote.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "udp_frames"
+path = "fuzz_targets/udp_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_head"
+path = "fuzz_targets/http_head.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "authfile"
+path = "fuzz_targets/authfile.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "go_regex"
+path = "fuzz_targets/go_regex.rs"
+test = false
+doc = false
+bench = false

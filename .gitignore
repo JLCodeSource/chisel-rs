@@ -46,3 +46,10 @@ __pycache__/
 conformance/coverage/*
 !conformance/coverage/README.md
 target/
+
+# cargo-fuzz (docs/fuzzing.md): generated corpora, findings and the fuzz workspace's lockfile
+fuzz/corpus/
+fuzz/artifacts/
+fuzz/coverage/
+fuzz/crash-*
+fuzz/Cargo.lock

@@ -649,6 +649,55 @@ impl<U: AsyncWrite + Unpin> AsyncWrite for Metered<U> {
     }
 }
 
+/// The head reader and parser over `data`, handed out `chunk` bytes per read, for `fuzz/`
+/// (feature `fuzzing`): the length of the head and every byte read after it.
+#[cfg(feature = "fuzzing")]
+pub async fn fuzz_read_head(data: &[u8], chunk: usize) -> Result<(usize, Vec<u8>), String> {
+    let mut stream = Prefixed::new(Chunks {
+        data,
+        chunk: chunk.max(1),
+    });
+    let raw = stream
+        .read_head(chisel_tunnel::MAX_HEAD)
+        .await
+        .map_err(|e| e.to_string())?;
+    let head = Head::parse(&raw);
+    // Routing logs only for an upgrade with another subprotocol; skip that to keep fuzzing quiet.
+    let other_protocol = head.header("Upgrade").is_some()
+        && head.header("Sec-WebSocket-Protocol") != Some(PROTOCOL_VERSION);
+    if !other_protocol {
+        let _ = head.route();
+    }
+    let mut rest = Vec::new();
+    stream
+        .read_to_end(&mut rest)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok((raw.len(), rest))
+}
+
+/// A byte slice read at most `chunk` bytes at a time.
+#[cfg(feature = "fuzzing")]
+struct Chunks<'a> {
+    data: &'a [u8],
+    chunk: usize,
+}
+
+#[cfg(feature = "fuzzing")]
+impl AsyncRead for Chunks<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let n = self.chunk.min(buf.remaining()).min(self.data.len());
+        let (now, later) = self.data.split_at(n);
+        buf.put_slice(now);
+        self.data = later;
+        Poll::Ready(Ok(()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

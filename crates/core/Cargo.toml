@@ -17,6 +17,10 @@ include = ["/src/**/*.rs", "/build.rs", "/Cargo.toml", "/README.md", "/LICENSE"]
 [lib]
 name = "chisel_core"
 
+[features]
+# Hidden entry points for the fuzz/ crate (docs/fuzzing.md); not an API.
+fuzzing = []
+
 [dependencies]
 # ECDSA P-256 host-key signing (already in the tree through rcgen); see HostKey.
 ring = "0.17"

@@ -15,3 +15,10 @@ mod session;
 mod users;
 
 pub use handle::{Config, Error, Server, TlsConfig, User};
+
+/// Entry points for the `fuzz/` crate only (feature `fuzzing`); not an API.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing {
+    pub use crate::http::fuzz_read_head as read_head;
+}

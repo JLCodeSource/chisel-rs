@@ -39,3 +39,10 @@ pub mod remote;
 pub mod signal;
 #[doc(hidden)]
 pub mod tls;
+
+/// Entry points for the `fuzz/` crate only (feature `fuzzing`); not an API.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing {
+    pub use crate::go_regex::translate as go_regex_translate;
+}
