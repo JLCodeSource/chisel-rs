@@ -301,10 +301,18 @@ func TestPrebuiltBinsNeedsGoBin(t *testing.T) {
 	}
 }
 
-func TestSelectNames(t *testing.T) {
-	got, err := matrix.SelectNames("rust-go,go-go")
-	if err != nil || !slices.Equal(got, []string{"go-go", "rust-go"}) {
-		t.Fatalf("got %v, %v", got, err)
+// FromEnv is the one place the commands read COMBO, SLOW and RUN.
+func TestFromEnvReadsCombosAndLane(t *testing.T) {
+	env := map[string]string{"COMBO": "rust-go,go-go", "SLOW": "1"}
+	sel, err := matrix.FromEnv(func(k string) string { return env[k] })
+	if err != nil || !slices.Equal(sel.Names(), []string{"go-go", "rust-go"}) {
+		t.Fatalf("names = %v, %v", sel.Names(), err)
+	}
+	if !sel.Slow || sel.ResultsDir != "results/slow" {
+		t.Fatalf("lane = %+v", sel.Lane)
+	}
+	if _, err := matrix.FromEnv(func(k string) string { return map[string]string{"COMBO": "bogus"}[k] }); err == nil {
+		t.Fatal("want an error for an unknown combo")
 	}
 }
 

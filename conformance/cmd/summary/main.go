@@ -22,8 +22,7 @@ func main() {
 }
 
 func run() error {
-	lane := matrix.LaneFor(os.Getenv)
-	names, err := matrix.SelectNames(os.Getenv("COMBO"))
+	sel, err := matrix.FromEnv(os.Getenv)
 	if err != nil {
 		return err
 	}
@@ -37,5 +36,5 @@ func run() error {
 		fmt.Fprintln(f, "## Conformance results")
 		w = io.MultiWriter(os.Stdout, f)
 	}
-	return summary.Render(w, lane.ExpectDir, lane.ResultsDir, names)
+	return summary.Render(w, sel.ExpectDir, sel.ResultsDir, sel.Names())
 }

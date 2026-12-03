@@ -11,7 +11,7 @@ ratchet and run in an opt-in lane.
   only `^TestSlow` with a 30 minute timeout, writes `conformance/results/slow/<combo>.json`
   and gates it against `conformance/expectations/slow/<combo>.txt`
   (same sorted-file rules; add a test to each combo where it passes).
-  `COMBO=` works as usual. The lane logic is `matrix.LaneFor`.
+  `COMBO=` works as usual. The lane logic is `matrix.LaneFor`; every command reads it, with the combos, through `matrix.FromEnv`.
 - `slow_*_test.go` files are excluded from the "go-go lists every test" check,
   since go-go's slow tests live in `expectations/slow/`.
 - CI: `.github/workflows/conformance-slow.yml` runs it nightly and on demand.
