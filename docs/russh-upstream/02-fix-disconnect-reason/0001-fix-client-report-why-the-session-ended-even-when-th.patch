@@ -1,0 +1,31 @@
+From 6241629522ae648110b5e2c685ecf26da466aa0f Mon Sep 17 00:00:00 2001
+From: chisel <chisel@localhost>
+Date: Thu, 3 Dec 2026 04:25:50 +0000
+Subject: [PATCH] fix(client): report why the session ended even when the
+ shutdown fails
+
+---
+ russh/src/client/mod.rs | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/russh/src/client/mod.rs b/russh/src/client/mod.rs
+index 442f1c7..0b03f25 100644
+--- a/russh/src/client/mod.rs
++++ b/russh/src/client/mod.rs
+@@ -1361,9 +1361,12 @@ impl Session {
+         self.receiver.close();
+         self.priority_receiver.close();
+         self.inbound_channel_receiver.close();
+-        map_err!(stream_write.shutdown().await)?;
++        // a failed shutdown (e.g. after a connection reset) must not hide the
++        // error that ended the session from `Handler::disconnected`.
++        let shutdown = map_err!(stream_write.shutdown().await);
+         match result {
+             Ok(v) => {
++                shutdown?;
+                 handler
+                     .disconnected(DisconnectReason::ReceivedDisconnect(v))
+                     .await?;
+-- 
+2.53.0
+

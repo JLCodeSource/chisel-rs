@@ -1,0 +1,91 @@
+From 4d1140af15477783d788c2aeabcd83dd153d0040 Mon Sep 17 00:00:00 2001
+From: chisel <chisel@localhost>
+Date: Thu, 3 Dec 2026 04:25:58 +0000
+Subject: [PATCH 3/7] feat(server): open channels of any type with raw extra
+ data
+
+---
+ russh/src/server/session.rs | 46 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 46 insertions(+)
+
+diff --git a/russh/src/server/session.rs b/russh/src/server/session.rs
+index 9b0dc84..76e4cca 100644
+--- a/russh/src/server/session.rs
++++ b/russh/src/server/session.rs
+@@ -61,6 +61,12 @@ pub enum Msg {
+         server_socket_path: String,
+         channel_ref: ChannelRef,
+     },
++    ///
++    ChannelOpenCustom {
++        kind: String,
++        extra: Vec<u8>,
++        channel_ref: ChannelRef,
++    },
+     ChannelOpenX11 {
+         originator_address: String,
+         originator_port: u32,
+@@ -372,6 +378,30 @@ impl Handle {
+             .await
+     }
+ 
++    /// open a channel of arbitrary type `kind` towards the client, with
++    /// `extra` appended verbatim after the channel-open header (for example a reverse tunnel
++    /// whose extra data is its destination `host:port`).
++    pub async fn channel_open_custom<A: Into<String>>(
++        &self,
++        kind: A,
++        extra: &[u8],
++    ) -> Result<Channel<Msg>, Error> {
++        let (sender, receiver) = channel(self.channel_buffer_size);
++        let channel_ref = ChannelRef::new(sender);
++        let window_size_ref = channel_ref.window_size().clone();
++
++        self.sender
++            .send(Msg::ChannelOpenCustom {
++                kind: kind.into(),
++                extra: extra.to_vec(),
++                channel_ref,
++            })
++            .await
++            .map_err(|_| Error::SendError)?;
++        self.wait_channel_confirmation(receiver, window_size_ref)
++            .await
++    }
++
+     pub async fn channel_open_x11<A: Into<String>>(
+         &self,
+         originator_address: A,
+@@ -587,6 +617,14 @@ impl Session {
+                 let id = self.channel_open_forwarded_streamlocal(&server_socket_path)?;
+                 self.channels.insert(id, channel_ref);
+             }
++            Msg::ChannelOpenCustom {
++                kind,
++                extra,
++                channel_ref,
++            } => {
++                let id = self.channel_open_custom(&kind, &extra)?;
++                self.channels.insert(id, channel_ref);
++            }
+             Msg::ChannelOpenX11 {
+                 originator_address,
+                 originator_port,
+@@ -1408,6 +1446,14 @@ impl Session {
+         })
+     }
+ 
++    /// open a channel of arbitrary type with raw extra data.
++    pub fn channel_open_custom(&mut self, kind: &str, extra: &[u8]) -> Result<ChannelId, Error> {
++        self.channel_open_generic(kind.as_bytes(), |write| {
++            write.extend_from_slice(extra);
++            Ok(())
++        })
++    }
++
+     /// Open a new X11 channel, when a connection comes to a
+     /// local port. See [RFC4254](https://tools.ietf.org/html/rfc4254#section-6.3.2).
+     /// TCP/IP packets can then be tunneled through the channel using `.data()`.
+-- 
+2.53.0
+

@@ -1,0 +1,112 @@
+From d997354884b0aaed7a7ced74889f3c81f6ea4ad8 Mon Sep 17 00:00:00 2001
+From: chisel <chisel@localhost>
+Date: Thu, 3 Dec 2026 04:25:58 +0000
+Subject: [PATCH 1/7] feat(server): hand channel types russh does not know to
+ the handler, with their extra data
+
+---
+ russh/src/client/encrypted.rs |  2 +-
+ russh/src/parsing.rs          | 10 +++++++++-
+ russh/src/server/encrypted.rs | 10 +++++-----
+ russh/src/server/mod.rs       | 22 ++++++++++++++++++++++
+ 4 files changed, 37 insertions(+), 7 deletions(-)
+
+diff --git a/russh/src/client/encrypted.rs b/russh/src/client/encrypted.rs
+index 5b7a676..4d161b5 100644
+--- a/russh/src/client/encrypted.rs
++++ b/russh/src/client/encrypted.rs
+@@ -970,7 +970,7 @@ impl Session {
+                             .server_channel_open_agent_forward(channel, reply, self)
+                             .await?
+                     }
+-                    ChannelType::Unknown { typ } => {
++                    ChannelType::Unknown { typ, .. } => {
+                         if client.should_accept_unknown_server_channel(id, typ).await {
+                             client
+                                 .server_channel_open_unknown(channel, reply, self)
+diff --git a/russh/src/parsing.rs b/russh/src/parsing.rs
+index d73490a..130831f 100644
+--- a/russh/src/parsing.rs
++++ b/russh/src/parsing.rs
+@@ -88,7 +88,13 @@ impl OpenChannelMessage {
+                 ensure_end(r)?;
+                 ChannelType::AgentForward
+             }
+-            _ => ChannelType::Unknown { typ },
++            // keep the opaque extra data so a handler can implement
++            // extension channels (the extra data identifies what to connect to).
++            _ => {
++                let mut data = vec![0u8; r.remaining_len()];
++                r.read(&mut data).map_err(|_| crate::Error::Inconsistent)?;
++                ChannelType::Unknown { typ, data }
++            }
+         };
+ 
+         Ok(Self {
+@@ -141,6 +147,8 @@ pub enum ChannelType {
+     AgentForward,
+     Unknown {
+         typ: String,
++        /// raw bytes following the channel-open header.
++        data: Vec<u8>,
+     },
+ }
+ 
+diff --git a/russh/src/server/encrypted.rs b/russh/src/server/encrypted.rs
+index 559771e..9ac7976 100644
+--- a/russh/src/server/encrypted.rs
++++ b/russh/src/server/encrypted.rs
+@@ -2219,12 +2219,12 @@ impl Session {
+                 }
+                 Ok(())
+             }
+-            ChannelType::Unknown { typ } => {
++            // dispatch unknown channel types (with their extra data) to the handler.
++            ChannelType::Unknown { typ, data } => {
+                 debug!("unknown channel type: {typ}");
+-                if let Some(ref mut enc) = self.common.encrypted {
+-                    msg.unknown_type(&mut enc.write)?;
+-                }
+-                Ok(())
++                handler
++                    .channel_open_unknown(channel, typ, data, reply, self)
++                    .await
+             }
+         }
+     }
+diff --git a/russh/src/server/mod.rs b/russh/src/server/mod.rs
+index 1a6279d..f25afe8 100644
+--- a/russh/src/server/mod.rs
++++ b/russh/src/server/mod.rs
+@@ -408,6 +408,28 @@ pub trait Handler: Sized {
+         async { Ok(()) }
+     }
+ 
++    /// called when the client opens a channel of a type russh does not
++    /// know (an application-defined type). `data` is the raw extra data that follows
++    /// the channel-open header (for example a destination `host:port`).
++    ///
++    /// The default rejects the channel with `UnknownChannelType`, as stock russh does.
++    #[allow(unused_variables)]
++    fn channel_open_unknown(
++        &mut self,
++        channel: Channel<Msg>,
++        typ: &str,
++        data: &[u8],
++        reply: ChannelOpenHandle,
++        session: &mut Session,
++    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
++        async {
++            reply
++                .reject(crate::ChannelOpenFailure::UnknownChannelType)
++                .await;
++            Ok(())
++        }
++    }
++
+     /// Called when a new X11 channel is requested by the client.
+     ///
+     /// The handler receives a [`ChannelOpenHandle`] that must be used to accept or
+-- 
+2.53.0
+

@@ -1,0 +1,30 @@
+From 616bf8d30550aa97ecb7bf6af6144e67af9007dd Mon Sep 17 00:00:00 2001
+From: chisel <chisel@localhost>
+Date: Thu, 3 Dec 2026 04:25:50 +0000
+Subject: [PATCH 2/2] fix(server): keep the description of a refused channel
+ open
+
+---
+ russh/src/server/encrypted.rs | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/russh/src/server/encrypted.rs b/russh/src/server/encrypted.rs
+index 559771e..ccabdbe 100644
+--- a/russh/src/server/encrypted.rs
++++ b/russh/src/server/encrypted.rs
+@@ -2026,7 +2026,11 @@ impl Session {
+ 
+                 if let Some(channel_sender) = self.channels.remove(&channel_num) {
+                     channel_sender
+-                        .send(ChannelMsg::OpenFailure(reason))
++                        // keep the peer's description (the reason text the peer sent).
++                        .send(ChannelMsg::OpenFailure(ChannelOpenFailure::Other {
++                            code: reason.code(),
++                            reason: description,
++                        }))
+                         .await
+                         .map_err(|_| crate::Error::SendError)?;
+                 }
+-- 
+2.53.0
+

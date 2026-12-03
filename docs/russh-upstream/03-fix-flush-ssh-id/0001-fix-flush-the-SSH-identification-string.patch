@@ -1,0 +1,37 @@
+From d2e60fb09dd97ee651dc6754d340f86aef305a81 Mon Sep 17 00:00:00 2001
+From: chisel <chisel@localhost>
+Date: Thu, 3 Dec 2026 04:25:50 +0000
+Subject: [PATCH] fix: flush the SSH identification string
+
+---
+ russh/src/client/mod.rs | 1 +
+ russh/src/server/mod.rs | 1 +
+ 2 files changed, 2 insertions(+)
+
+diff --git a/russh/src/client/mod.rs b/russh/src/client/mod.rs
+index 442f1c7..c730871 100644
+--- a/russh/src/client/mod.rs
++++ b/russh/src/client/mod.rs
+@@ -1222,6 +1222,7 @@ where
+ 
+     write_buffer.send_ssh_id(&config.as_ref().client_id);
+     map_err!(stream.write_all(&write_buffer.buffer).await)?;
++    map_err!(stream.flush().await)?;
+ 
+     // Reading SSH id and allocating a session if correct.
+     let mut stream = SshRead::new(stream);
+diff --git a/russh/src/server/mod.rs b/russh/src/server/mod.rs
+index 1a6279d..4552cea 100644
+--- a/russh/src/server/mod.rs
++++ b/russh/src/server/mod.rs
+@@ -1103,6 +1103,7 @@ where
+     let mut write_buffer = SSHBuffer::new();
+     write_buffer.send_ssh_id(&config.as_ref().server_id);
+     map_err!(stream.write_all(&write_buffer.buffer[..]).await)?;
++    map_err!(stream.flush().await)?;
+ 
+     // Reading SSH id and allocating a session.
+     let mut stream = SshRead::new(stream);
+-- 
+2.53.0
+
