@@ -17,7 +17,9 @@ var (
 
 // FreePort returns a TCP port on 127.0.0.1 that was free a moment ago and has
 // not been returned before by this process. With CHISEL_PORT_RANGE=lo-hi (set
-// by the matrix so concurrent combos cannot collide) it picks from that range.
+// by the matrix so concurrent combos cannot collide) it picks from that range,
+// skipping ports that another live process has claimed (portclaim.go), so a
+// second suite running on the same machine cannot be handed the same port.
 func FreePort(t testing.TB) int {
 	t.Helper()
 	var lo, hi int
@@ -28,7 +30,7 @@ func FreePort(t testing.TB) int {
 	defer portMu.Unlock()
 	for range 1000 {
 		p := lo + rand.IntN(hi-lo+1)
-		if portUsed[p] {
+		if portUsed[p] || !claimPort(p) {
 			continue
 		}
 		if l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p)); err == nil {
