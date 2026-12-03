@@ -563,3 +563,61 @@ async fn return_packets<S>(
         *c = None;
     }
 }
+
+#[cfg(test)]
+mod reset_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    /// A scripted receive: each call yields the next outcome; the buffer is the caller's.
+    fn script(
+        outcomes: Vec<io::Result<usize>>,
+    ) -> impl FnMut(&mut [u8]) -> std::future::Ready<io::Result<usize>> {
+        let mut q: VecDeque<_> = outcomes.into();
+        move |_buf| std::future::ready(q.pop_front().expect("no more outcomes"))
+    }
+
+    /// Windows reports an ICMP port-unreachable as WSAECONNRESET on the socket's next receive
+    /// (crs-k84). Go never sees it (net/fd_windows.go turns it off), so a relay loop must not stop.
+    #[tokio::test]
+    async fn a_connection_reset_does_not_end_a_receive() {
+        let mut recv = script(vec![
+            Err(io::ErrorKind::ConnectionReset.into()),
+            Err(io::ErrorKind::ConnectionReset.into()),
+            Ok(5),
+        ]);
+        let mut buf = [0u8; 8];
+        assert_eq!(skip_resets!(recv(&mut buf)).unwrap(), 5);
+    }
+
+    /// Other errors still end it: on Linux a connected flow socket reports ECONNREFUSED after an
+    /// ICMP port-unreachable, and Go's handleRead stops that flow too.
+    #[tokio::test]
+    async fn other_errors_still_end_a_receive() {
+        let mut recv = script(vec![Err(io::ErrorKind::ConnectionRefused.into())]);
+        let mut buf = [0u8; 8];
+        let err = skip_resets!(recv(&mut buf)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+    }
+
+    /// The socket itself: after a datagram to a closed port, the next receive must wait for data,
+    /// not fail. Windows fails it with WSAECONNRESET unless SIO_UDP_CONNRESET is off, as Go sets
+    /// it on every UDP socket; Linux and macOS never report it on an unconnected socket.
+    #[tokio::test]
+    async fn a_bound_socket_does_not_report_icmp_port_unreachable() {
+        let closed = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let socket = bind("127.0.0.1:0").await.unwrap();
+        socket.send_to(b"x", closed).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut buf = [0u8; 16];
+        let got =
+            tokio::time::timeout(Duration::from_millis(300), socket.recv_from(&mut buf)).await;
+        assert!(
+            got.is_err(),
+            "expected no datagram and no error, got {got:?}"
+        );
+    }
+}
