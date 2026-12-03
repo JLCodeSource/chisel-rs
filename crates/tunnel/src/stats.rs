@@ -109,7 +109,8 @@ where
     R: tokio::io::AsyncRead + Unpin + ?Sized,
     W: tokio::io::AsyncWrite + Unpin + ?Sized,
 {
-    tokio::io::copy(reader, writer).await
+    let mut reader = tokio::io::BufReader::with_capacity(COPY_BUF_SIZE, reader);
+    tokio::io::copy_buf(&mut reader, writer).await
 }
 
 /// Copy both ways until either side finishes (Go's `cio.Pipe`), returning the bytes sent
