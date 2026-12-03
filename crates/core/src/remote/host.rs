@@ -58,11 +58,18 @@ fn valid_optional_port(s: &str) -> bool {
 
 /// Go's `parseHost`.
 fn valid_host(host: &str) -> bool {
+    // Go 1.27's `parseHost`: a '[' anywhere but at the start is an invalid IP-literal.
+    if host.rfind('[').is_some_and(|i| i > 0) {
+        return false;
+    }
     if host.starts_with('[') {
         let Some(end) = host.rfind(']') else {
             return false;
         };
         if !valid_optional_port(&host[end + 1..]) {
+            return false;
+        }
+        if !valid_ipv6_literal(&host[1..end]) {
             return false;
         }
         // An IPv6 zone follows "%25" and is unescaped with its own, looser rules.
@@ -77,6 +84,20 @@ fn valid_host(host: &str) -> bool {
         return false;
     }
     host_escapes_ok(host, false)
+}
+
+/// Go 1.27's `parseHost` for the inside of `[…]`: an IPv6 address (`netip.ParseAddr`, IPv4
+/// refused), optionally followed by a zone introduced by `%25` that must not be empty. The
+/// address itself cannot contain escapes: Go only lets a host escape non-ASCII bytes, which no
+/// IPv6 address has.
+fn valid_ipv6_literal(inside: &str) -> bool {
+    let (address, zone) = match inside.find("%25") {
+        Some(i) => (&inside[..i], Some(&inside[i + 3..])),
+        None => (inside, None),
+    };
+    !address.contains('%')
+        && address.parse::<std::net::Ipv6Addr>().is_ok()
+        && zone.is_none_or(|z| !z.is_empty())
 }
 
 /// Go's `unescape(s, encodeHost)` (or `encodeZone` when `zone`) validity: `%XX` escapes
