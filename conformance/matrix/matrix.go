@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -45,15 +44,6 @@ func SelectCombos(spec string) ([]Combo, error) {
 		return nil, fmt.Errorf("unknown combo %q (valid: go-go, rust-go, go-rust, rust-rust)", n)
 	}
 	return out, nil
-}
-
-// TestArgs returns the `go test` arguments for one combo; run, if set, is a -run pattern.
-func TestArgs(run string) []string {
-	args := []string{"test", "-json", "-count=1"}
-	if run != "" {
-		args = append(args, "-run", run)
-	}
-	return append(args, ".")
 }
 
 // PortRangeEnv names the env var carrying a combo's "lo-hi" FreePort range, so
@@ -215,16 +205,19 @@ func LaneFor(getenv func(string) string) Lane {
 	return l
 }
 
-// Args returns the `go test` arguments for the lane.
+// Args returns the `go test` arguments for the lane: JSON output, Count runs
+// of each test (at least one), the Run filter if any, and a 30 minute timeout
+// for the slow lane.
 func (l Lane) Args() []string {
-	args := TestArgs(l.Run)
-	if l.Count > 1 {
-		args[slices.Index(args, "-count=1")] = fmt.Sprintf("-count=%d", l.Count)
-	}
+	args := []string{"test"}
 	if l.Slow {
-		args = append([]string{"test", "-timeout", "30m"}, args[1:]...)
+		args = append(args, "-timeout", "30m")
 	}
-	return args
+	args = append(args, "-json", fmt.Sprintf("-count=%d", max(l.Count, 1)))
+	if l.Run != "" {
+		args = append(args, "-run", l.Run)
+	}
+	return append(args, ".")
 }
 
 // Selection is what one run of a conformance command covers: the lane and

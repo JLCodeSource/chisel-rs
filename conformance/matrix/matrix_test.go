@@ -217,13 +217,21 @@ func TestRunOnlyRunsSelectedCombos(t *testing.T) {
 	}
 }
 
-func TestTestArgs(t *testing.T) {
-	base := []string{"test", "-json", "-count=1"}
-	if got := matrix.TestArgs(""); !slices.Equal(got, append(base, ".")) {
-		t.Errorf("TestArgs(\"\") = %v", got)
-	}
-	if got := matrix.TestArgs("TestTLS"); !slices.Equal(got, append(base, "-run", "TestTLS", ".")) {
-		t.Errorf("TestArgs(TestTLS) = %v", got)
+// Exact go test arguments per lane: the order matters to nobody but go test,
+// yet pinning it keeps Args from drifting.
+func TestLaneArgs(t *testing.T) {
+	for _, c := range []struct {
+		lane matrix.Lane
+		want []string
+	}{
+		{matrix.Lane{}, []string{"test", "-json", "-count=1", "."}},
+		{matrix.Lane{Run: "TestTLS"}, []string{"test", "-json", "-count=1", "-run", "TestTLS", "."}},
+		{matrix.Lane{Count: 2}, []string{"test", "-json", "-count=2", "."}},
+		{matrix.Lane{Slow: true, Run: "^TestSlow", Count: 2}, []string{"test", "-timeout", "30m", "-json", "-count=2", "-run", "^TestSlow", "."}},
+	} {
+		if got := c.lane.Args(); !slices.Equal(got, c.want) {
+			t.Errorf("%+v: Args = %v, want %v", c.lane, got, c.want)
+		}
 	}
 }
 
