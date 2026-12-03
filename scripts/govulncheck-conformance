@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# govulncheck over the conformance/ module (bead pf-3c2); exits non-zero on any finding.
+#
+# Binary mode: it builds conformance/'s commands and test binaries and scans each one.
+# Source mode cannot be used: govulncheck v1.10.0 fails to type-check the go1.27 standard
+# library ("... requires go1.27 or later"), whatever the module's go directive. Binary mode
+# also reports the standard library of the toolchain that really built the code.
+#
+# upstream/chisel is not scanned here: it only moves with an upstream merge (UPSTREAM.md),
+# and its known findings are recorded in UPSTREAM.md.
+set -euo pipefail
+
+GOVULNCHECK_VERSION=v1.10.0
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+bins="$(mktemp -d)"
+trap 'rm -rf "$bins"' EXIT
+
+cd "$root/conformance"
+GOBIN="$bins/tool" go install "golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION"
+go build -o "$bins/bin/" ./cmd/...
+# One test binary per package with tests, named after its path (cmd/matrix and matrix
+# would both be matrix.test).
+for pkg in $(go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./...); do
+  name="${pkg#github.com/jpillora/chisel/}"
+  go test -c -o "$bins/bin/${name//\//_}.test" "$pkg"
+done
+
+status=0
+for bin in "$bins"/bin/*; do
+  echo "== govulncheck $(basename "$bin")"
+  "$bins/tool/govulncheck" -mode binary "$bin" || status=1
+done
+exit "$status"
