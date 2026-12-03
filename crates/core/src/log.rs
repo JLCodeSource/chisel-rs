@@ -79,6 +79,16 @@ impl Logger {
         self.verbose
     }
 
+    /// Hand `record` to the sink, or write it where Go would: a request-log line bare on
+    /// stdout, any other line stamped on stderr.
+    fn deliver(&self, record: &Record<'_>) {
+        match &self.sink {
+            Some(sink) => (sink.0)(record),
+            None if record.level == Level::Request => println!("{}", record.line()),
+            None => print_stamped(&record.line()),
+        }
+    }
+
     /// One info line with no prefix, like a line Go writes on its standard logger (for
     /// example `http: proxy error: …` from its reverse proxy). Always on, as in Go.
     pub fn unprefixed(&self, message: fmt::Arguments<'_>) {
@@ -88,10 +98,7 @@ impl Logger {
             prefix: "",
             message: &message,
         };
-        match &self.sink {
-            Some(sink) => (sink.0)(&record),
-            None => print_stamped(&message),
-        }
+        self.deliver(&record);
     }
 
     /// One request-log line, only when verbose (Go wraps its handler in requestlog only with
@@ -105,10 +112,7 @@ impl Logger {
             prefix: self.prefix,
             message: line,
         };
-        match &self.sink {
-            Some(sink) => (sink.0)(&record),
-            None => println!("{line}"),
-        }
+        self.deliver(&record);
     }
 
     /// Log one line at `level`; a debug line only when verbose.
@@ -122,10 +126,7 @@ impl Logger {
             prefix: self.prefix,
             message: &message,
         };
-        match &self.sink {
-            Some(sink) => (sink.0)(&record),
-            None => print_stamped(&record.line()),
-        }
+        self.deliver(&record);
     }
 }
 
