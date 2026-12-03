@@ -20,10 +20,7 @@ func TestBase(t *testing.T) {
 	local := harness.FreePort(t)
 	srv := harness.StartServer(t)
 	harness.StartClient(t, srv, fmt.Sprintf("%d:%s", local, file.Port))
-	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", local), portWait)
-	if got := harness.Post(t, fmt.Sprintf("http://localhost:%d", local), "foo"); got != "foo!" {
-		t.Fatalf("expected exclamation mark added, got %q", got)
-	}
+	harness.AssertAppendPost(t, local, "foo")
 }
 
 // conformance:tags mvp
@@ -32,10 +29,7 @@ func TestReverse(t *testing.T) {
 	local := harness.FreePort(t)
 	srv := harness.StartServer(t, "--reverse")
 	harness.StartClient(t, srv, fmt.Sprintf("R:%d:%s", local, file.Port))
-	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", local), portWait)
-	if got := harness.Post(t, fmt.Sprintf("http://localhost:%d", local), "foo"); got != "foo!" {
-		t.Fatalf("expected exclamation mark added, got %q", got)
-	}
+	harness.AssertAppendPost(t, local, "foo")
 }
 
 // conformance:tags mvp
@@ -153,10 +147,7 @@ func TestReverseListenerReleasedOnDisconnect(t *testing.T) {
 	first.Stop()
 
 	second := harness.StartClient(t, srv, remote)
-	harness.WaitPort(t, addr, portWait)
-	if got := harness.Post(t, fmt.Sprintf("http://localhost:%d", local), "foo"); got != "foo!" {
-		t.Fatalf("expected exclamation mark added, got %q", got)
-	}
+	harness.AssertAppendPost(t, local, "foo")
 	if second.Exited() {
 		t.Fatalf("second client exited:\n%s", second.Logs())
 	}

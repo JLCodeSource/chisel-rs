@@ -163,6 +163,35 @@ func Post(t testing.TB, url, body string) string {
 	return string(b)
 }
 
+// AssertAppendPost waits for a tunnel's local end on 127.0.0.1:local and checks
+// that a POST of body through it comes back from the append server
+// (StartAppendServer) with "!" added: the original e2e tunnel check.
+func AssertAppendPost(t testing.TB, local int, body string) {
+	t.Helper()
+	WaitPort(t, fmt.Sprintf("127.0.0.1:%d", local), 5*time.Second)
+	if got, want := Post(t, fmt.Sprintf("http://localhost:%d", local), body), body+"!"; got != want {
+		t.Fatalf("POST %q through port %d: got %q, want %q (the append server adds \"!\")", body, local, got, want)
+	}
+}
+
+// AssertPostTunnel starts an append server, connects a client to s forwarding
+// a free local port to it, and checks a POST through the tunnel
+// (AssertAppendPost).
+func AssertPostTunnel(t testing.TB, s *Server) {
+	t.Helper()
+	AssertPostTunnelEnv(t, s, nil)
+}
+
+// AssertPostTunnelEnv is AssertPostTunnel with extra KEY=VALUE environment
+// entries for the client.
+func AssertPostTunnelEnv(t testing.TB, s *Server, env []string) {
+	t.Helper()
+	file := StartAppendServer(t)
+	local := FreePort(t)
+	StartClientEnv(t, s, env, fmt.Sprintf("%d:127.0.0.1:%s", local, file.Port))
+	AssertAppendPost(t, local, "foo")
+}
+
 // AssertTunnel starts an echo server, connects a client to s forwarding a
 // free local port to it, and checks a payload round-trips through the tunnel.
 func AssertTunnel(t testing.TB, s *Server) {
