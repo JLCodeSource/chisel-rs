@@ -45,19 +45,6 @@ func SelectCombos(spec string) ([]Combo, error) {
 	return out, nil
 }
 
-// SelectNames is SelectCombos returning combo names, for tools that only need those.
-func SelectNames(spec string) ([]string, error) {
-	combos, err := SelectCombos(spec)
-	if err != nil {
-		return nil, err
-	}
-	var names []string
-	for _, c := range combos {
-		names = append(names, c.Name())
-	}
-	return names, nil
-}
-
 // TestArgs returns the `go test` arguments for one combo; run, if set, is a -run pattern.
 func TestArgs(run string) []string {
 	args := []string{"test", "-json", "-count=1"}
@@ -227,4 +214,31 @@ func (l Lane) Args() []string {
 		args = append([]string{"test", "-timeout", "30m"}, args[1:]...)
 	}
 	return args
+}
+
+// Selection is what one run of a conformance command covers: the lane and
+// the combos. cmd/matrix, cmd/ratchet and cmd/summary all read it with FromEnv,
+// so they always agree on which results and expectations they mean.
+type Selection struct {
+	Lane
+	Combos []Combo
+}
+
+// FromEnv reads the lane (SLOW, RUN; see LaneFor) and the combos (COMBO, a
+// comma-separated list; empty selects all) via getenv.
+func FromEnv(getenv func(string) string) (Selection, error) {
+	combos, err := SelectCombos(getenv("COMBO"))
+	if err != nil {
+		return Selection{}, err
+	}
+	return Selection{Lane: LaneFor(getenv), Combos: combos}, nil
+}
+
+// Names returns the selected combo names, in Combos() order.
+func (s Selection) Names() []string {
+	names := make([]string, len(s.Combos))
+	for i, c := range s.Combos {
+		names[i] = c.Name()
+	}
+	return names
 }

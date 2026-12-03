@@ -29,6 +29,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	sel, err := matrix.FromEnv(os.Getenv)
+	if err != nil {
+		return err
+	}
 	root := filepath.Dir(confDir)
 	tmp, err := os.MkdirTemp("", "chisel-matrix-")
 	if err != nil {
@@ -43,16 +47,11 @@ func run() error {
 			return err
 		}
 	}
-	combos, err := matrix.SelectCombos(os.Getenv("COMBO"))
-	if err != nil {
-		return err
-	}
-	lane := matrix.LaneFor(os.Getenv)
 	results, err := matrix.Run(matrix.Config{
-		Combos: combos,
+		Combos: sel.Combos,
 		Bins:   bins,
-		OutDir: filepath.Join(confDir, lane.ResultsDir),
-		Runner: goTestRunner(confDir, lane),
+		OutDir: filepath.Join(confDir, sel.ResultsDir),
+		Runner: goTestRunner(confDir, sel.Lane),
 	})
 	if err != nil {
 		return err

@@ -23,7 +23,7 @@ jobs:
           go-version: stable
           check-latest: true
           cache-dependency-path: conformance/go.sum
-      - run: cd conformance && go vet ./... && go test ./matrix/... ./ratchet/... ./summary/... ./harness/...
+      - run: cd conformance && go vet ./... && go test ./matrix/... ./outcome/... ./ratchet/... ./summary/... ./harness/...
 
   build:
     name: Build Go and Rust binaries

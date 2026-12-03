@@ -42,6 +42,24 @@ func TestFailuresListsTopLevelWithFirstErrorLine(t *testing.T) {
 	}
 }
 
+// When the suite times out (or a test exits the binary), go test emits only a
+// package-level "fail": the hung test has a "run" event and nothing else. The
+// ratchet already counts it as not passed; the summary must name it too, since
+// it is the test to look at.
+func TestFailuresIncludesTestsThatNeverFinished(t *testing.T) {
+	got := summary.Failures([]byte(`{"Action":"run","Test":"TestOK"}
+{"Action":"pass","Test":"TestOK"}
+{"Action":"run","Test":"TestHang"}
+{"Action":"output","Test":"TestHang","Output":"    h_test.go:7: waiting\n"}
+{"Action":"output","Package":"p","Output":"panic: test timed out after 10m0s\n"}
+{"Action":"fail","Package":"p"}
+`))
+	want := []summary.Failure{{Test: "TestHang", Error: "did not finish (timed out or exited): h_test.go:7: waiting"}}
+	if len(got) != 1 || got[0] != want[0] {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
 func write(t *testing.T, dir, name, body string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
