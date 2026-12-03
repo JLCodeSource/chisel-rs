@@ -6,7 +6,6 @@ import (
 	"net"
 	"os/exec"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -23,7 +22,7 @@ type StdioClient struct {
 func StartStdioClient(t testing.TB, s *Server, remote string) *StdioClient {
 	t.Helper()
 	cmd := exec.Command(ClientBin(t), s.clientArgs([]string{remote})...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.SysProcAttr = groupAttr()
 	c := &StdioClient{stderr: &syncBuf{}}
 	cmd.Stderr = c.stderr
 	var err error
@@ -39,7 +38,7 @@ func StartStdioClient(t testing.TB, s *Server, remote string) *StdioClient {
 	done := make(chan struct{})
 	go func() { cmd.Wait(); close(done) }()
 	t.Cleanup(func() {
-		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		killGroup(cmd.Process)
 		<-done
 		if t.Failed() {
 			t.Logf("---- stdio client stderr ----\n%s", c.stderr.String())
