@@ -82,7 +82,7 @@ impl std::fmt::Display for RemoteError {
 
 impl std::error::Error for RemoteError {}
 
-/// Mirrors Go's `regexp.MustCompile(`(\[[^\[\]]+\]|[^\[\]:]+):?`).FindAllStringSubmatch`,
+/// Mirrors Go's ``regexp.MustCompile(`(\[[^\[\]]+\]|[^\[\]:]+):?`).FindAllStringSubmatch``,
 /// returning capture group 1 of every match. Stray `[`, `]` and `:` are skipped silently.
 fn tokenize(s: &str) -> Vec<&str> {
     let bytes = s.as_bytes();

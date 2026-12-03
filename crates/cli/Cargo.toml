@@ -13,6 +13,10 @@ keywords = ["chisel", "tunnel", "ssh", "websocket", "proxy"]
 categories = ["command-line-utilities", "network-programming"]
 include = ["/src/**/*.rs", "/src/help/*.txt", "/Cargo.toml", "/LICENSE"]
 
+# docs.rs documents the `server` and `client` modules whatever the defaults are.
+[package.metadata.docs.rs]
+all-features = true
+
 [lib]
 name = "chisel_rs"
 path = "src/lib.rs"
