@@ -2,11 +2,9 @@ package harness
 
 import (
 	"fmt"
-	"net/http"
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -14,10 +12,7 @@ import (
 // handshake error instead of failing the test. The caller closes the result.
 func TryDialSSH(t testing.TB, port int, user, pass string) (*SSHConn, error) {
 	t.Helper()
-	ws, _, err := (&websocket.Dialer{
-		HandshakeTimeout: 5 * time.Second,
-		Subprotocols:     []string{"chisel-v3"},
-	}).Dial(fmt.Sprintf("ws://127.0.0.1:%d", port), http.Header{})
+	ws, err := DialChiselWS(port)
 	if err != nil {
 		return nil, fmt.Errorf("websocket dial: %w", err)
 	}

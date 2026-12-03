@@ -69,6 +69,9 @@ fn ssh_config(key: &HostKey) -> Result<server::Config, String> {
             format!("SSH-{}-server", chisel_tunnel::PROTOCOL_VERSION).into(),
         ),
         keys: vec![key.ssh_key().clone()],
+        // Go's server has only a PasswordCallback (server/server.go:118), so a failed attempt
+        // lists `password` alone; russh's default would also offer publickey and the rest.
+        methods: russh::MethodSet::from(&[russh::MethodKind::Password][..]),
         auth_rejection_time: std::time::Duration::from_millis(10),
         preferred: chisel_tunnel::ssh::preferred(),
         host_key_signer: Some(key.signer()),

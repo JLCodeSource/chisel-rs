@@ -3,9 +3,7 @@ package conformance_test
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"net"
-	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -18,10 +16,7 @@ import (
 
 func dialRawWS(t *testing.T, port int) *websocket.Conn {
 	t.Helper()
-	ws, _, err := (&websocket.Dialer{
-		HandshakeTimeout: 5 * time.Second,
-		Subprotocols:     []string{"chisel-v3"},
-	}).Dial(fmt.Sprintf("ws://127.0.0.1:%d", port), http.Header{})
+	ws, err := harness.DialChiselWS(port)
 	if err != nil {
 		t.Fatal(err)
 	}
