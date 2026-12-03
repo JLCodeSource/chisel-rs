@@ -378,7 +378,7 @@ where
         Ok(tcp) => tcp,
         Err(e) => {
             let err = chisel_tunnel::tcp::dial_error_text(&backend.addr, &e);
-            return bad_gateway(&mut stream, &err).await;
+            return bad_gateway(&mut stream, &err, log).await;
         }
     };
     let upgrading = head.header("Upgrade").is_some();
@@ -403,7 +403,7 @@ where
     let (piped, answer) = match &backend.tls {
         Some((connector, name)) => match connector.connect(name.clone(), tcp).await {
             Ok(upstream) => relay(&mut stream, upstream, &req).await,
-            Err(e) => return bad_gateway(&mut stream, &e.to_string()).await,
+            Err(e) => return bad_gateway(&mut stream, &e.to_string(), log).await,
         },
         None => relay(&mut stream, tcp, &req).await,
     };
@@ -415,13 +415,20 @@ where
 
 /// What Go's `httputil.ReverseProxy` does when the backend fails (`defaultErrorHandler`):
 /// logs `http: proxy error: <err>` on the standard logger, then answers `502 Bad Gateway`
-/// with no body.
-async fn bad_gateway<S: AsyncWrite + Unpin>(stream: &mut S, err: &str) -> Result<(), String> {
+/// with no body, which the request log records as a 502 with no size.
+async fn bad_gateway<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    err: &str,
+    log: Option<&RequestLog>,
+) -> Result<(), String> {
     chisel_core::log::print_stamped(&format!("http: proxy error: {err}"));
     stream
         .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         .await
         .map_err(|e| e.to_string())?;
+    if let Some(log) = log {
+        log.finish(502, 0);
+    }
     stream.shutdown().await.map_err(|e| e.to_string())
 }
 
