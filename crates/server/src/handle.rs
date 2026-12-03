@@ -2,11 +2,11 @@
 //! (`server/server.go:56-246`).
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chisel_core::keys::HostKey;
+use chisel_core::lifecycle::Lifecycle;
 use tokio::sync::{oneshot, watch};
 
 use crate::log::info;
@@ -177,10 +177,8 @@ pub struct Server {
     pub(crate) users: Arc<Users>,
     backend: Option<http::Backend>,
     tls: Option<session::Tls>,
-    started: AtomicBool,
+    lifecycle: Lifecycle<String>,
     running: Mutex<Option<Running>>,
-    /// `None` while running, then how serving ended.
-    done: watch::Sender<Option<Result<(), String>>>,
 }
 
 struct Running {
@@ -225,9 +223,8 @@ impl Server {
             backend,
             tls,
             config,
-            started: AtomicBool::new(false),
+            lifecycle: Lifecycle::default(),
             running: Mutex::new(None),
-            done: watch::Sender::new(None),
         })
     }
 
@@ -239,12 +236,12 @@ impl Server {
     /// Listen on `host:port` and serve in the background (Go `Start`). Port `"0"` picks a
     /// free port; see [`Server::local_addr`].
     pub async fn start(&self, host: &str, port: &str) -> Result<(), Error> {
-        if self.started.swap(true, Ordering::SeqCst) {
+        if !self.lifecycle.begin() {
             return Err(Error::AlreadyStarted);
         }
         let started = self.serve(host, port).await;
         if started.is_err() {
-            self.started.store(false, Ordering::SeqCst);
+            self.lifecycle.abandon();
         }
         started
     }
@@ -285,7 +282,7 @@ impl Server {
         let (stop, stopped) = oneshot::channel();
         let (kill, mut killed) = watch::channel(false);
         let key = self.key.clone();
-        let done = self.done.clone();
+        let finisher = self.lifecycle.finisher();
         tokio::spawn(async move {
             let shutdown = async {
                 let _ = stopped.await;
@@ -295,9 +292,9 @@ impl Server {
                 _ = killed.wait_for(|k| *k) => Ok(()),
             };
             // The serve future, with the listener and every session, is dropped by now, so
-            // nothing listens once `wait` sees `done`.
+            // nothing listens once `wait` returns.
             watcher.abort();
-            done.send_replace(Some(result));
+            finisher.finish(result);
         });
         *self.lock() = Some(Running {
             addr,
@@ -315,16 +312,10 @@ impl Server {
     /// Wait until the server stops (Go `Wait`). A shutdown or close is `Ok`. Several tasks
     /// may wait at once.
     pub async fn wait(&self) -> Result<(), Error> {
-        if !self.started.load(Ordering::SeqCst) {
-            return Err(Error::NotStarted);
+        match self.lifecycle.wait().await {
+            None => Err(Error::NotStarted),
+            Some(result) => result.map_err(Error::Serve),
         }
-        let mut done = self.done.subscribe();
-        let result = done
-            .wait_for(Option::is_some)
-            .await
-            .map(|r| r.clone().unwrap_or(Ok(())))
-            .unwrap_or(Ok(()));
-        result.map_err(Error::Serve)
     }
 
     /// [`Server::start`], then [`Server::wait`] (Go `Run`).
