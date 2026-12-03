@@ -258,6 +258,7 @@ impl Client {
                 server_name: non_empty(&p.server_name),
                 proxy: p.proxy.as_ref(),
                 ssh_wait: env_duration(&env, "SSH_WAIT", Duration::from_secs(35)),
+                dial_timeout: env_duration(&env, "DIAL_TIMEOUT", Duration::from_secs(30)),
                 keepalive: p.keepalive,
                 ping_timeout: env("CHISEL_PING_TIMEOUT").and_then(|v| parse_duration(&v).ok()),
                 ws_buff_size: env("CHISEL_WS_BUFF_SIZE")

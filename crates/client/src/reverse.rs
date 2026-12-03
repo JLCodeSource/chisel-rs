@@ -18,6 +18,7 @@ pub async fn serve(
     reply: ChannelOpenHandle,
     target: String,
     conns: &ConnCount,
+    dial_timeout: std::time::Duration,
 ) {
     let (target, proto) = l4_proto(&target);
     if proto == "udp" {
@@ -26,7 +27,7 @@ pub async fn serve(
         let _ = chisel_tunnel::udp::handle(channel.into_stream(), &target, limits).await;
         return;
     }
-    match chisel_tunnel::tcp::connect(&target).await {
+    match chisel_tunnel::tcp::connect_within(&target, dial_timeout).await {
         Ok(mut conn) => {
             reply.accept().await;
             chisel_tunnel::stats::counted_pipe(conns, &mut channel.into_stream(), &mut conn, |l| {
