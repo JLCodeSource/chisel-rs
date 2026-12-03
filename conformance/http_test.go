@@ -3,6 +3,7 @@ package conformance_test
 import (
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -151,6 +152,26 @@ func TestBackendLogsReverseProxyEnabled(t *testing.T) {
 	addr, _ := backendServer(t)
 	srv := harness.StartServer(t, "--backend", "http://"+addr)
 	assertContains(t, "server logs", srv.Logs(), "server: Reverse proxy enabled")
+}
+
+// B-127: an unreachable backend is answered "502 Bad Gateway" with an empty
+// body, and the dial error is logged as Go's httputil.ReverseProxy does
+// (defaultErrorHandler: log.Printf("http: proxy error: %v", err), then
+// WriteHeader(502)): stamped by the standard logger, with no "server:" prefix.
+//
+// conformance:tags parity
+func TestBackendUnreachableIsBadGatewayAndLogged(t *testing.T) {
+	port := harness.FreePort(t)
+	srv := harness.StartServer(t, "--backend", fmt.Sprintf("http://127.0.0.1:%d", port))
+	r := harness.Get(t, httpURL(srv, "/x"))
+	if r.Status != http.StatusBadGateway || r.Body != "" || r.Header.Get("Content-Length") != "0" {
+		t.Fatalf("got %d %q (Content-Length %q), want 502 with an empty body",
+			r.Status, r.Body, r.Header.Get("Content-Length"))
+	}
+	line := regexp.MustCompile(fmt.Sprintf(
+		`(?m)^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d http: proxy error: dial tcp 127\.0\.0\.1:%d: connect: connection refused$`,
+		port))
+	waitFor(t, 5*time.Second, "proxy error line", func() bool { return line.MatchString(srv.Logs()) })
 }
 
 // B-025

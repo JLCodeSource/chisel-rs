@@ -30,8 +30,22 @@ pub fn connect_failed(dest: &str, err: &io::Error) -> russh::ChannelOpenFailure 
     }
 }
 
-/// Go's `net.Dialer` error text for a failed dial of `dest`.
-fn dial_error_text(dest: &str, err: &io::Error) -> String {
+/// Go's `net.Dialer` error text for a failed dial of `dest`: a tunnel's channel reject reason
+/// and the server's `--backend` proxy error.
+pub fn dial_error_text(dest: &str, err: &io::Error) -> String {
+    let text = err.to_string();
+    // A host that does not resolve: Go's `*net.DNSError` ("no such host" for NXDOMAIN).
+    if let Some(reason) = text.strip_prefix("failed to lookup address information: ") {
+        let host = dest.rsplit_once(':').map_or(dest, |(host, _)| host);
+        let host = host.trim_matches(['[', ']']);
+        let reason = match reason {
+            "Name or service not known" | "nodename nor servname provided, or not known" => {
+                "no such host".to_owned()
+            }
+            other => other.to_lowercase(),
+        };
+        return format!("dial tcp: lookup {host}: {reason}");
+    }
     match err.kind() {
         io::ErrorKind::TimedOut => format!("dial tcp {dest}: i/o timeout"),
         _ => {
@@ -59,5 +73,15 @@ mod tests {
             dial_error_text("10.0.0.1:81", &timed_out),
             "dial tcp 10.0.0.1:81: i/o timeout"
         );
+        // An unknown host fails in the lookup, before any connect: Go's `*net.DNSError`.
+        for unknown in [
+            "failed to lookup address information: Name or service not known",
+            "failed to lookup address information: nodename nor servname provided, or not known",
+        ] {
+            assert_eq!(
+                dial_error_text("nohost.invalid:80", &io::Error::other(unknown)),
+                "dial tcp: lookup nohost.invalid: no such host"
+            );
+        }
     }
 }

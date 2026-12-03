@@ -57,7 +57,7 @@ Legend for the harness: `srv.Via(args…)` starts a client with extra flags; `St
 | B-027 | `--reverse` allows `R:` remotes. Logs `server: Reverse tunnelling enabled` at startup. Without it a reverse request is rejected with `Reverse port forwarding not enabled on server`. | `server/server.go:32,139-142`, `server/server_handler.go:136-140` | `TestReverse`, `TestMultipleRemotesMixedDirections`, `TestReverseListenerReleasedOnDisconnect`, `TestSocksReverse`, `TestReverseRejectedWithoutFlag`, `TestServerReverseLogsEnabled` | ✅ per expectations (`server/src/lib.rs:187`) |
 | B-028 | `--keepalive` (default `25s`, `0s` disables, needs a unit). Sets the ping interval for server sessions. | `main.go:169`, `server/server.go:33`, `server/server_handler.go:164`, `share/tunnel/tunnel.go:187-234` | `TestServerKeepaliveNeedsUnit` (flag units), `TestServerSendsKeepalivePings`, `TestServerKeepaliveZeroSendsNoPings` (raw SSH peer counts pings), `TestSlowServerDefaultKeepaliveIs25s` (slow lane: no ping in 20s, one by 30s) | ✅ server pings configured sessions every `--keepalive` (`server/src/session.rs` `keep_alive`, `core/src/keepalive.rs`); answers client pings with `pong` |
 | B-029 | `--pid` writes the process id (decimal, no newline) to `chisel.pid` in the working directory, mode 0644, before serving. Same flag on the client. | `main.go:135-138,163,212-216,318,356-360` | `TestServerPidFile`, `TestClientPidFile` | ✅ per expectations (`core/src/pid.rs`) |
-| B-030 | `--verbose`/`-v` sets debug logging (`Debug=true`); also wraps the HTTP handler in a request logger (jpillora/requestlog, `TrustProxy`): one stdout line per request once answered, `<2006/01/02 15:04:05.000> <METHOD> <path> <code> <duration without fraction>[ <size>][ (<ip>)]`, path without query, size as sizestr and only when the body is non-empty, ip from `X-Forwarded-For` (first public address) or `X-Real-Ip`, never localhost; a chisel session logs `GET / 200 <duration>` when it ends. Without it only info lines print. | `main.go:164,211`, `server/server.go:175-179`; requestlog `wrap.go`, `writer.go`; realip `realip.go` | `TestServerVerboseLogsDebugLines`, `TestServerQuietOmitsDebugLines`, `TestServerVerboseLogsHTTPRequests`, `TestServerVerboseLogsTheForwardedClientIP`, `TestServerVerboseLogsBackendRequests`, `TestServerVerboseLogsUpgrades`, `TestServerQuietLogsNoHTTPRequests` | ✅ per expectations |
+| B-030 | `--verbose`/`-v` sets debug logging (`Debug=true`); also wraps the HTTP handler in a request logger (jpillora/requestlog, `TrustProxy`): one stdout line per request once answered, `<2006/01/02 15:04:05.000> <METHOD> <path> <code> <duration without fraction>[ <size>][ (<ip>)]`, path without query, size as sizestr and only when the body is non-empty, ip from `X-Forwarded-For` (first public address) or `X-Real-Ip`, never localhost; a chisel session logs `GET / 200 <duration>` when it ends. Without it only info lines print. | `main.go:164,211`, `server/server.go:175-179`; requestlog `wrap.go`, `writer.go`; realip `realip.go` | `TestServerVerboseLogsDebugLines`, `TestServerQuietOmitsDebugLines`, `TestServerVerboseLogsHTTPRequests`, `TestServerVerboseLogsTheForwardedClientIP`, `TestServerVerboseLogsBackendRequests`, `TestServerVerboseLogsUpgrades`, `TestServerVerboseLogsBadGateway`, `TestServerQuietLogsNoHTTPRequests` | ✅ per expectations |
 | B-031 | Environment fallbacks are applied **after** `--keygen`: `HOST`, `PORT`, `CHISEL_KEY_FILE` (when `--keyfile` empty), `CHISEL_KEY` (when `--key` empty), `AUTH`. Flags always beat env. | `main.go:186-206` | `TestChiselKeyEnvironmentVariable`, `TestChiselKeyEnvironmentVariableConsistency`, `TestChiselKeyFlagOverridesEnvironment`, `TestAuthFromEnvironment`, `TestServerHostFromEnvironment`, `TestServerPortFromEnvironment`, `TestServerKeyFileFromEnvironment`, `TestKeygenIgnoresChiselKeyEnvironment` | ✅ `AUTH`, `CHISEL_KEY`; `HOST`/`PORT`/`CHISEL_KEY_FILE` ✅ in code (`server/src/lib.rs:12,15`, `core/src/keys.rs:288`) |
 
 ## 3. Client flags and environment
@@ -167,6 +167,7 @@ coverage through the real binaries.
 | B-124 | `GET /version` → `200` with the bare build version, no newline. | `server/server_handler.go:42-44` | `TestVersionEndpointMatchesCLIVersion` | ✅ per expectations |
 | B-125 | Everything else → `404` body `Not found`. | `server/server_handler.go:47-48` | `TestUnknownPathIsNotFound` | ✅ per expectations |
 | B-126 | WebSocket origin is not checked. | `server/server.go:49-52` | `TestWebSocketOriginIsNotChecked` | ✅ |
+| B-127 | With `--backend`, a backend that cannot be reached is answered `502 Bad Gateway` with `Content-Length: 0` and an empty body, and logged as `http: proxy error: <dial error>` (standard logger, no `server:` prefix), e.g. `dial tcp 127.0.0.1:1: connect: connection refused`. | `server/server.go:132-136` (`httputil.NewSingleHostReverseProxy`); Go `net/http/httputil` `defaultErrorHandler` | `TestBackendUnreachableIsBadGatewayAndLogged` | ✅ per expectations |
 
 ## 10. Process lifecycle, signals, retries
 
@@ -274,11 +275,11 @@ Generated by `scripts/behaviour-check --write`; CI runs `--check`.
 | TLS | 8 | 0 | 0 | 8 |
 | Remote syntax (`<remote>` strings) | 9 | 0 | 0 | 9 |
 | Tunnelling behaviour | 11 | 0 | 0 | 11 |
-| HTTP surface of the server | 6 | 0 | 0 | 6 |
+| HTTP surface of the server | 7 | 0 | 0 | 7 |
 | Process lifecycle, signals, retries | 9 | 0 | 0 | 9 |
 | Logging | 6 | 0 | 0 | 6 |
 | Environment variables (complete list) | 14 | 0 | 0 | 14 |
-| **Total** | **116** | **0** | **0** | **116** |
+| **Total** | **117** | **0** | **0** | **117** |
 
 ### UNCOVERED, by area
 
