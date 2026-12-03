@@ -46,6 +46,17 @@ class Ci(unittest.TestCase):
         self.assertIn("run: scripts/govulncheck-conformance", unit)
         self.assertRegex(unit, r"go-version: stable\n\s+check-latest: true")
 
+    def test_every_setup_go_takes_the_latest_patch_release(self):
+        """Without check-latest, setup-go may use the runner's cached Go, an older patch release
+        without the latest stdlib security fixes."""
+        workflows = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+        missing = []
+        for wf in workflows:
+            for step in re.findall(r"uses: actions/setup-go@\S+\n((?:\s{8,}.*\n)*)", wf.read_text()):
+                if "check-latest: true" not in step:
+                    missing.append(wf.name)
+        self.assertEqual(missing, [])
+
 
 class ConformanceToolchain(unittest.TestCase):
     def test_conformance_builds_with_a_fixed_toolchain(self):
