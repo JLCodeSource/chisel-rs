@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"net"
@@ -237,5 +238,69 @@ func runTrial(cfg Config, clientBin, serverBin string) (map[string]float64, erro
 	cli = nil
 	out["server_cpu_s"], out["server_rss_mb"] = srv.stop()
 	srvStopped = true
+
+	if cfg.StdioBytes > 0 {
+		v, err := stdioThroughput(clientBin, serverBin, bport, cfg.StdioBytes)
+		if err != nil {
+			return out, &StageError{Metric: stdioMetric(cfg), Err: err}
+		}
+		out[stdioMetric(cfg)] = v
+	}
 	return out, nil
+}
+
+func stdioMetric(cfg Config) string {
+	return fmt.Sprintf("stdio_%dMB_MBps", cfg.StdioBytes/mb)
+}
+
+// stdioThroughput downloads size bytes from the backend through a client's
+// stdio remote (an HTTP request written to its stdin, the response read from
+// its stdout) and returns MB/s from the response head to the last byte. It
+// uses a server of its own, so the main trial's CPU and RSS figures are
+// unaffected.
+func stdioThroughput(clientBin, serverBin string, bport, size int) (float64, error) {
+	sport, err := freePort()
+	if err != nil {
+		return 0, err
+	}
+	srv, err := start(serverBin, "server", "--host", "127.0.0.1", "--port", strconv.Itoa(sport))
+	if err != nil {
+		return 0, err
+	}
+	defer srv.stop()
+	if err := waitDial("127.0.0.1:"+strconv.Itoa(sport), 10*time.Second, srv.done); err != nil {
+		return 0, err
+	}
+	cmd := exec.Command(clientBin, "client", "http://127.0.0.1:"+strconv.Itoa(sport),
+		fmt.Sprintf("stdio:127.0.0.1:%d", bport))
+	cmd.Stderr = io.Discard
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return 0, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return 0, err
+	}
+	if err := cmd.Start(); err != nil {
+		return 0, err
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	req := fmt.Sprintf("GET /%d HTTP/1.1\r\nHost: backend\r\nConnection: close\r\n\r\n", size)
+	if _, err := io.WriteString(stdin, req); err != nil {
+		return 0, err
+	}
+	resp, err := http.ReadResponse(bufio.NewReaderSize(stdout, 64<<10), nil)
+	if err != nil {
+		return 0, err
+	}
+	t := time.Now()
+	n, err := io.Copy(io.Discard, resp.Body)
+	if err != nil {
+		return 0, err
+	}
+	if int(n) != size {
+		return 0, fmt.Errorf("got %d bytes, want %d", n, size)
+	}
+	return float64(size) / mb / time.Since(t).Seconds(), nil
 }
