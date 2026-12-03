@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use chisel_core::keys::HostKey;
 use tokio::sync::{oneshot, watch};
-use tokio::task::JoinHandle;
 
 use crate::log::info;
 use crate::users::{Users, pinned_users};
@@ -186,8 +185,10 @@ pub struct Server {
 
 struct Running {
     addr: SocketAddr,
-    serve: JoinHandle<()>,
+    /// [`Server::shutdown`]: the graceful stop.
     stop: Option<oneshot::Sender<()>>,
+    /// [`Server::close`]: the immediate stop. Dropping it (with the server) stops it too.
+    kill: watch::Sender<bool>,
 }
 
 impl Server {
@@ -282,20 +283,26 @@ impl Server {
             ..session::Options::from_env(&|k| std::env::var(k).ok())
         };
         let (stop, stopped) = oneshot::channel();
+        let (kill, mut killed) = watch::channel(false);
         let key = self.key.clone();
         let done = self.done.clone();
-        let serve = tokio::spawn(async move {
+        tokio::spawn(async move {
             let shutdown = async {
                 let _ = stopped.await;
             };
-            let result = session::serve(listener, &key, options, shutdown).await;
+            let result = tokio::select! {
+                result = session::serve(listener, &key, options, shutdown) => result,
+                _ = killed.wait_for(|k| *k) => Ok(()),
+            };
+            // The serve future, with the listener and every session, is dropped by now, so
+            // nothing listens once `wait` sees `done`.
             watcher.abort();
             done.send_replace(Some(result));
         });
         *self.lock() = Some(Running {
             addr,
-            serve,
             stop: Some(stop),
+            kill,
         });
         Ok(())
     }
@@ -334,14 +341,11 @@ impl Server {
         }
     }
 
-    /// Stop now, dropping every connection (Go `Close`).
+    /// Stop now, dropping every connection (Go `Close`). Once [`Server::wait`] returns,
+    /// nothing listens.
     pub fn close(&self) {
         if let Some(running) = self.lock().as_ref() {
-            running.serve.abort();
-            self.done.send_if_modified(|done| {
-                done.get_or_insert(Ok(()));
-                true
-            });
+            running.kill.send_replace(true);
         }
     }
 
@@ -385,6 +389,8 @@ impl std::fmt::Debug for Server {
     }
 }
 
+/// Dropping a server closes it. Drop cannot wait, so the listener is released as soon as the
+/// runtime next runs the serving task.
 impl Drop for Server {
     fn drop(&mut self) {
         self.close();
