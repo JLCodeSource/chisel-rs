@@ -23,11 +23,17 @@ var (
 func FreePort(t testing.TB) int {
 	t.Helper()
 	var lo, hi int
-	if _, err := fmt.Sscanf(os.Getenv("CHISEL_PORT_RANGE"), "%d-%d", &lo, &hi); err != nil || hi < lo {
-		return kernelFreePort(t)
-	}
 	portMu.Lock()
 	defer portMu.Unlock()
+	if _, err := fmt.Sscanf(os.Getenv("CHISEL_PORT_RANGE"), "%d-%d", &lo, &hi); err != nil || hi < lo {
+		for range 1000 {
+			if p := kernelFreePort(t); !portUsed[p] {
+				portUsed[p] = true
+				return p
+			}
+		}
+		t.Fatal("no free port the kernel had not already handed out")
+	}
 	for range 1000 {
 		p := lo + rand.IntN(hi-lo+1)
 		if portUsed[p] || !claimPort(p) {
