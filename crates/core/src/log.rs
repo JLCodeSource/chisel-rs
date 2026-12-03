@@ -26,11 +26,13 @@ pub struct Record<'a> {
 }
 
 impl Record<'_> {
-    /// Go's text for the line: `<prefix>: <message>` without the timestamp, or for a
-    /// [`Level::Request`] record the request-log line as it is (it carries its own stamp).
+    /// Go's text for the line, without the timestamp: `<prefix>: <message>`, or the message
+    /// alone for a line with no prefix (Go's standard logger) and for a [`Level::Request`]
+    /// record (the request-log line, which carries its own stamp).
     pub fn line(&self) -> String {
         match self.level {
             Level::Request => self.message.to_string(),
+            _ if self.prefix.is_empty() => self.message.to_string(),
             _ => format!("{}: {}", self.prefix, self.message),
         }
     }
@@ -75,6 +77,21 @@ impl Logger {
     /// Whether debug lines (and the request log) are on.
     pub fn verbose(&self) -> bool {
         self.verbose
+    }
+
+    /// One info line with no prefix, like a line Go writes on its standard logger (for
+    /// example `http: proxy error: …` from its reverse proxy). Always on, as in Go.
+    pub fn unprefixed(&self, message: fmt::Arguments<'_>) {
+        let message = message.to_string();
+        let record = Record {
+            level: Level::Info,
+            prefix: "",
+            message: &message,
+        };
+        match &self.sink {
+            Some(sink) => (sink.0)(&record),
+            None => print_stamped(&message),
+        }
     }
 
     /// One request-log line, only when verbose (Go wraps its handler in requestlog only with

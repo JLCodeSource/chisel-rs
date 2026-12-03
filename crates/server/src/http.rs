@@ -336,12 +336,13 @@ pub async fn serve_plain<S>(
     backend: Option<&Backend>,
     peer: Option<IpAddr>,
     request: Option<&RequestLog>,
+    log: &Logger,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     if let Some(backend) = backend {
-        return proxy(stream, &head, backend, peer, request).await;
+        return proxy(stream, &head, backend, peer, request, log).await;
     }
     let (code, status, body) = match head.path() {
         "/health" => (200, "200 OK", "OK\n"),
@@ -375,6 +376,7 @@ async fn proxy<S>(
     backend: &Backend,
     peer: Option<IpAddr>,
     request: Option<&RequestLog>,
+    log: &Logger,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -383,7 +385,7 @@ where
         Ok(tcp) => tcp,
         Err(e) => {
             let err = chisel_tunnel::tcp::dial_error_text(&backend.addr, &e);
-            return bad_gateway(&mut stream, &err, request).await;
+            return bad_gateway(&mut stream, &err, request, log).await;
         }
     };
     let upgrading = head.header("Upgrade").is_some();
@@ -408,7 +410,7 @@ where
     let (piped, answer) = match &backend.tls {
         Some((connector, name)) => match connector.connect(name.clone(), tcp).await {
             Ok(upstream) => relay(&mut stream, upstream, &req).await,
-            Err(e) => return bad_gateway(&mut stream, &e.to_string(), request).await,
+            Err(e) => return bad_gateway(&mut stream, &e.to_string(), request, log).await,
         },
         None => relay(&mut stream, tcp, &req).await,
     };
@@ -425,8 +427,9 @@ async fn bad_gateway<S: AsyncWrite + Unpin>(
     stream: &mut S,
     err: &str,
     request: Option<&RequestLog>,
+    log: &Logger,
 ) -> Result<(), String> {
-    chisel_core::log::print_stamped(&format!("http: proxy error: {err}"));
+    log.unprefixed(format_args!("http: proxy error: {err}"));
     let resp = b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     respond(stream, resp, (502, 0), request).await?;
     stream.shutdown().await.map_err(|e| e.to_string())

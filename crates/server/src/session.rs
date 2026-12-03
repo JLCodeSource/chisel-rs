@@ -224,7 +224,15 @@ where
             return reject(&mut stream, rejection, request.as_ref()).await;
         }
         Route::Plain => {
-            return serve_plain(stream, head, options.backend.as_ref(), ip, request.as_ref()).await;
+            return serve_plain(
+                stream,
+                head,
+                options.backend.as_ref(),
+                ip,
+                request.as_ref(),
+                &options.log,
+            )
+            .await;
         }
     };
     // Tunnels are hijacked connections in Go: shutdown closes them at once, only plain
