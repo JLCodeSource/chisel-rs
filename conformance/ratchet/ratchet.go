@@ -19,6 +19,10 @@ type Report struct {
 	Regressions []string // expected to pass, did not
 	Unexpected  []string // passed, not listed in expectations
 	Flaky       []string // outcome differed between runs (COUNT>1); a listed one is also a regression
+
+	// fixUnexpected says what to do about an unexpected pass, when it is not "add it to
+	// <combo>.txt" (a platform lane: remove it from its exclusions).
+	fixUnexpected string
 }
 
 // OK reports whether the ratchet holds.
@@ -73,8 +77,12 @@ func (r Report) Findings(combo string) []string {
 			out = append(out, "REGRESSION "+n)
 		}
 	}
+	fix := r.fixUnexpected
+	if fix == "" {
+		fix = fmt.Sprintf("add it to %s.txt", combo)
+	}
 	for _, n := range r.Unexpected {
-		out = append(out, fmt.Sprintf("UNEXPECTED PASS %s (add it to %s.txt)", n, combo))
+		out = append(out, fmt.Sprintf("UNEXPECTED PASS %s (%s)", n, fix))
 	}
 	for _, n := range r.Flaky {
 		if !slices.Contains(r.Regressions, n) {
@@ -88,9 +96,16 @@ func (r Report) Findings(combo string) []string {
 // (required) and results from resultsDir/<combo>.json (a missing file means
 // nothing passed, e.g. the binary was absent).
 func CheckDir(expectDir, resultsDir string, combos []string) (map[string]Report, error) {
+	return CheckDirExcluding(expectDir, "", resultsDir, combos)
+}
+
+// CheckDirExcluding is CheckDir for a platform lane (crs-82p): each combo expects
+// expectDir/<combo>.txt minus excludeDir/<combo>.exclude (required when excludeDir is set),
+// so a test added to the Linux lists is expected on the platform too. "" means no exclusions.
+func CheckDirExcluding(expectDir, excludeDir, resultsDir string, combos []string) (map[string]Report, error) {
 	reports := make(map[string]Report, len(combos))
 	for _, name := range combos {
-		c, err := load(expectDir, resultsDir, name)
+		c, err := load(expectDir, excludeDir, resultsDir, name)
 		if err != nil {
 			return nil, err
 		}
@@ -106,24 +121,39 @@ type combo struct {
 	raw      []byte // its contents
 	expected []string
 	tests    []outcome.Test // empty if the combo has no results
+	exclude  string         // excludeDir/<combo>.exclude, if the lane has exclusions
 }
 
-func load(expectDir, resultsDir, name string) (combo, error) {
+func load(expectDir, excludeDir, resultsDir, name string) (combo, error) {
 	path := filepath.Join(expectDir, name+".txt")
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return combo{}, fmt.Errorf("expectations for %s: %w", name, err)
 	}
+	expected := ParseExpectations(raw)
+	var exclude string
+	if excludeDir != "" {
+		exclude = filepath.Join(excludeDir, name+".exclude")
+		ex, err := os.ReadFile(exclude)
+		if err != nil {
+			return combo{}, fmt.Errorf("exclusions for %s: %w", name, err)
+		}
+		excluded := ParseExpectations(ex)
+		expected = slices.DeleteFunc(expected, func(n string) bool { return slices.Contains(excluded, n) })
+	}
 	tests, _, err := outcome.ReadResults(resultsDir, name)
 	if err != nil {
 		return combo{}, fmt.Errorf("results for %s: %w", name, err)
 	}
-	return combo{path: path, raw: raw, expected: ParseExpectations(raw), tests: tests}, nil
+	return combo{path: path, raw: raw, expected: expected, tests: tests, exclude: exclude}, nil
 }
 
 func (c combo) report() Report {
 	r := Check(c.expected, outcome.Passed(c.tests))
 	r.Flaky = outcome.Flaky(c.tests)
+	if c.exclude != "" {
+		r.fixUnexpected = "remove it from " + c.exclude
+	}
 	return r
 }
 
@@ -141,7 +171,7 @@ type Changes struct {
 func Update(expectDir, resultsDir string, combos []string) (map[string]Changes, error) {
 	changes := make(map[string]Changes, len(combos))
 	for _, name := range combos {
-		c, err := load(expectDir, resultsDir, name)
+		c, err := load(expectDir, "", resultsDir, name)
 		if err != nil {
 			return nil, err
 		}
@@ -184,7 +214,12 @@ func insertSorted(data []byte, names []string) []byte {
 // Verify runs CheckDir, prints a line per combo (and per offending test) to w,
 // and returns an error if any combo breaks the ratchet.
 func Verify(w io.Writer, expectDir, resultsDir string, combos []string) error {
-	reports, err := CheckDir(expectDir, resultsDir, combos)
+	return VerifyExcluding(w, expectDir, "", resultsDir, combos)
+}
+
+// VerifyExcluding is Verify for a platform lane: see CheckDirExcluding.
+func VerifyExcluding(w io.Writer, expectDir, excludeDir, resultsDir string, combos []string) error {
+	reports, err := CheckDirExcluding(expectDir, excludeDir, resultsDir, combos)
 	if err != nil {
 		return err
 	}

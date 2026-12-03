@@ -36,5 +36,5 @@ func run() error {
 		fmt.Fprintln(f, "## Conformance results")
 		w = io.MultiWriter(os.Stdout, f)
 	}
-	return summary.Render(w, sel.ExpectDir, sel.ResultsDir, sel.Names())
+	return summary.RenderExcluding(w, sel.ExpectDir, sel.ExcludeDir, sel.ResultsDir, sel.Names())
 }

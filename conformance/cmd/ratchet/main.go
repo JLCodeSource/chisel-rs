@@ -36,6 +36,9 @@ func run(update bool) error {
 	if err != nil {
 		return err
 	}
+	if update && sel.ExcludeDir != "" {
+		return fmt.Errorf("-update does not apply to a platform lane: it expects the Linux lists minus %s/<combo>.exclude; edit those (docs/conformance-platforms.md)", sel.ExcludeDir)
+	}
 	if update {
 		changes, err := ratchet.Update(sel.ExpectDir, sel.ResultsDir, sel.Names())
 		if err != nil {
@@ -55,5 +58,5 @@ func run(update bool) error {
 			return nil
 		}
 	}
-	return ratchet.Verify(os.Stdout, sel.ExpectDir, sel.ResultsDir, sel.Names())
+	return ratchet.VerifyExcluding(os.Stdout, sel.ExpectDir, sel.ExcludeDir, sel.ResultsDir, sel.Names())
 }
