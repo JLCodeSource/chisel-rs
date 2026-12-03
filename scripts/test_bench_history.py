@@ -14,6 +14,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from workflow_jobs import jobs, top
+
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "bench-history"
 WORKFLOW = ROOT / ".github" / "workflows" / "bench.yml"
@@ -172,10 +174,11 @@ class RecordJob(unittest.TestCase):
 
     def setUp(self):
         text = WORKFLOW.read_text()
-        self.top = text[: text.index("\njobs:\n")]
-        self.assertTrue("\n  record:\n" in text, "bench.yml has no `record` job")
-        self.record = text[text.index("\n  record:\n"):]
-        self.bench = text[text.index("\n  bench:\n"): text.index("\n  record:\n")]
+        by_id = jobs(text)
+        self.top = top(text)
+        self.assertIn("record", by_id, "bench.yml has no `record` job")
+        self.record = by_id["record"]
+        self.bench = by_id["bench"]
 
     def test_only_the_record_job_can_write(self):
         self.assertRegex(self.top, r"(?m)^permissions:\n  contents: read$")

@@ -9,6 +9,8 @@ import re
 import unittest
 from pathlib import Path
 
+from workflow_jobs import job
+
 WORKFLOWS = Path(__file__).resolve().parent.parent / ".github" / "workflows"
 
 # (cargo target, archive os_arch label)
@@ -25,20 +27,6 @@ TARGETS = {
 
 def read(name):
     return (WORKFLOWS / name).read_text()
-
-
-JOB_KEY = re.compile(r"^  [\w-]+:\n", re.M)
-
-
-def job(text, name):
-    """The `name` job of a workflow, from its key to the next job key (or the end); None if absent."""
-    jobs = text[text.index("\njobs:\n") :]
-    start = re.search(rf"^  {re.escape(name)}:\n", jobs, re.M)
-    if not start:
-        return None
-    rest = jobs[start.start() :]
-    nxt = JOB_KEY.search(rest, 1)
-    return rest[: nxt.start()] if nxt else rest
 
 
 class ReleaseWorkflow(unittest.TestCase):

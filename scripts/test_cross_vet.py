@@ -15,6 +15,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from workflow_jobs import job
+
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "cross-vet"
 CONFORMANCE_CI = ROOT / ".github" / "workflows" / "conformance.yml"
@@ -93,7 +95,7 @@ class Script(unittest.TestCase):
 
 class Ci(unittest.TestCase):
     def test_the_gating_conformance_unit_job_runs_it(self):
-        unit = re.search(r"^  unit:\n(?:(?:    .*)?\n)*", CONFORMANCE_CI.read_text(), re.M).group(0)
+        unit = job(CONFORMANCE_CI.read_text(), "unit")
         self.assertIn("run: scripts/cross-vet", unit)
 
 
