@@ -246,6 +246,7 @@ where
     debug!("session#{id}: Handshaking with {peer}...");
     let config_timeout = options.config_timeout;
     let first_request = Arc::new(AtomicBool::new(false));
+    let authenticated = Arc::new(tokio::sync::Notify::new());
     let opened = Arc::new(Mutex::new(None));
     let running = server::run_stream(
         config,
@@ -257,6 +258,7 @@ where
             user: None,
             phase: Phase::AwaitingConfig,
             first_request: first_request.clone(),
+            authenticated: authenticated.clone(),
             opened: opened.clone(),
             conns: Arc::default(),
             tasks: JoinSet::new(),
@@ -267,7 +269,7 @@ where
     tokio::pin!(running);
     let ended = tokio::select! {
         ended = &mut running => ended.map_err(|e| e.to_string()),
-        () = config_deadline(config_timeout, &first_request) => {
+        () = config_deadline(config_timeout, &authenticated, &first_request) => {
             debug!("session#{id}: Timeout waiting for configuration");
             // The SSH task runs on its own; dropping `running` would leave it open.
             hang_up(&running.handle()).await;
@@ -284,9 +286,16 @@ where
     ended
 }
 
-/// Resolves after `timeout` unless the client's first request has arrived by then
-/// (`server_handler.go:86-95`); the deadline covers that request only.
-async fn config_deadline(timeout: Duration, first_request: &AtomicBool) {
+/// Resolves `timeout` after the client authenticated, unless its first request has arrived by
+/// then (`server_handler.go:86-95`). Like Go's, the clock starts once `ssh.NewServerConn` has
+/// returned, so the key exchange and authentication do not count; the deadline covers that
+/// first request only.
+async fn config_deadline(
+    timeout: Duration,
+    authenticated: &tokio::sync::Notify,
+    first_request: &AtomicBool,
+) {
+    authenticated.notified().await;
     tokio::time::sleep(timeout).await;
     if first_request.load(Ordering::Acquire) {
         std::future::pending::<()>().await;
@@ -395,6 +404,8 @@ struct ChiselHandler {
     phase: Phase,
     /// Set once the first request has arrived, to stop the config deadline.
     first_request: Arc<AtomicBool>,
+    /// Notified once the client has authenticated: the config deadline starts then.
+    authenticated: Arc<tokio::sync::Notify>,
     /// Set when the config is accepted; `session` logs the `Close` line from it.
     opened: Arc<Mutex<Option<Opened>>>,
     /// Go's `connStats`: the numbering and open count of this session's tunnelled connections.
@@ -503,6 +514,8 @@ impl Handler for ChiselHandler {
 
     /// Go checks for a removed user straight after the SSH handshake, before it waits for `config`.
     async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
+        // A stored permit if the deadline is not waiting yet.
+        self.authenticated.notify_one();
         self.close_if_user_removed(session).map(drop)
     }
 
