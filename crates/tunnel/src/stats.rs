@@ -102,6 +102,16 @@ where
     tokio::io::copy_bidirectional_with_sizes(a, b, COPY_BUF_SIZE, COPY_BUF_SIZE).await
 }
 
+/// One-way copy from `reader` to `writer` until `reader`'s EOF (Go's `io.Copy`), sized like
+/// [`copy_both`], for the copies that are not a socket pair (stdio, discarded bodies).
+pub async fn copy_one_way<R, W>(reader: &mut R, writer: &mut W) -> std::io::Result<u64>
+where
+    R: tokio::io::AsyncRead + Unpin + ?Sized,
+    W: tokio::io::AsyncWrite + Unpin + ?Sized,
+{
+    tokio::io::copy(reader, writer).await
+}
+
 /// Copy both ways until either side finishes (Go's `cio.Pipe`), returning the bytes sent
 /// (`a` to `b`) and received (`b` to `a`); a failed copy counts what it moved before failing.
 pub async fn pipe<A, B>(a: &mut A, b: &mut B) -> (u64, u64)
@@ -210,6 +220,18 @@ mod tests {
         feed.shutdown().await.unwrap();
         let sizes = Arc::new(Mutex::new(Vec::new()));
         pipe(&mut backend, &mut WriteSizes(sizes.clone())).await;
+        assert_eq!(*sizes.lock().unwrap(), [COPY_BUF_SIZE]);
+    }
+
+    /// The one-way copy reads and writes a chunk the same size as the tunnel copies do.
+    #[tokio::test]
+    async fn copy_one_way_forwards_a_full_buffer_as_one_write() {
+        let data = vec![1u8; COPY_BUF_SIZE];
+        let sizes = Arc::new(Mutex::new(Vec::new()));
+        let copied = copy_one_way(&mut &data[..], &mut WriteSizes(sizes.clone()))
+            .await
+            .unwrap();
+        assert_eq!(copied, COPY_BUF_SIZE as u64);
         assert_eq!(*sizes.lock().unwrap(), [COPY_BUF_SIZE]);
     }
 
