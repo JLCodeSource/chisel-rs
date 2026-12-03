@@ -27,6 +27,20 @@ def read(name):
     return (WORKFLOWS / name).read_text()
 
 
+JOB_KEY = re.compile(r"^  [\w-]+:\n", re.M)
+
+
+def job(text, name):
+    """The `name` job of a workflow, from its key to the next job key (or the end); None if absent."""
+    jobs = text[text.index("\njobs:\n") :]
+    start = re.search(rf"^  {re.escape(name)}:\n", jobs, re.M)
+    if not start:
+        return None
+    rest = jobs[start.start() :]
+    nxt = JOB_KEY.search(rest, 1)
+    return rest[: nxt.start()] if nxt else rest
+
+
 class ReleaseWorkflow(unittest.TestCase):
     def setUp(self):
         self.text = read("release.yml")
@@ -64,6 +78,7 @@ class ReleaseWorkflow(unittest.TestCase):
     def test_write_permission_is_only_on_the_release_job(self):
         self.assertRegex(self.text, r"(?m)^permissions:\n  contents: read\n")
         self.assertEqual(self.text.count("contents: write"), 1)
+        self.assertIn("contents: write", job(self.text, "release"))
 
     def test_never_runs_the_disabled_upstream_pipeline(self):
         lowered = self.text.lower()
@@ -87,9 +102,6 @@ class RustCiPerOs(unittest.TestCase):
         self.assertIn("macos-latest", text)
 
 
-NEXT_JOB = re.compile(r"^  [\w-]+:\n", re.M)
-
-
 class RusshSuite(unittest.TestCase):
     """The vendored russh fork's own test suite runs in CI (crs-5yd), so the patches listed in
     vendor/russh/CHISEL_PATCHES.md stay covered. Its agent tests spawn ssh-agent
@@ -97,12 +109,8 @@ class RusshSuite(unittest.TestCase):
     (openssh-server), so the job installs both."""
 
     def setUp(self):
-        text = read("rust.yml")
-        self.assertTrue("\n  russh:\n" in text, "rust.yml has no `russh` job")
-        rest = text[text.index("\n  russh:\n") + 1:]
-        # The job: up to the next job key, or the end of the file.
-        nxt = NEXT_JOB.search(rest, 1)
-        self.job = rest[: nxt.start()] if nxt else rest
+        self.job = job(read("rust.yml"), "russh")
+        self.assertIsNotNone(self.job, "rust.yml has no `russh` job")
 
     def test_installs_openssh_client(self):
         self.assertRegex(self.job, r"apt-get install\b.*\bopenssh-client\b")
