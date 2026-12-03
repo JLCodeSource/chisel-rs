@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 )
@@ -43,7 +44,7 @@ func BuildGoStamped(t testing.TB, version string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := filepath.Join(t.TempDir(), "chisel-stamped")
+	out := filepath.Join(t.TempDir(), exeName("chisel-stamped"))
 	if err := goBuild(modDir, out, "-ldflags", "-X github.com/jpillora/chisel/share.BuildVersion="+version); err != nil {
 		t.Fatalf("stamped build: %v", err)
 	}
@@ -59,9 +60,12 @@ func goModuleDir() (string, error) {
 	}
 	for {
 		mod := filepath.Join(dir, "upstream", "chisel")
-		if b, err := os.ReadFile(filepath.Join(mod, "go.mod")); err == nil &&
-			bytes.HasPrefix(b, []byte("module github.com/jpillora/chisel\n")) {
-			return mod, nil
+		// The first line, without a CR: a Windows checkout may have CRLF line endings.
+		if b, err := os.ReadFile(filepath.Join(mod, "go.mod")); err == nil {
+			first, _, _ := bytes.Cut(b, []byte("\n"))
+			if string(bytes.TrimSuffix(first, []byte("\r"))) == "module github.com/jpillora/chisel" {
+				return mod, nil
+			}
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
@@ -80,7 +84,7 @@ func buildGo() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	out := filepath.Join(dir, "chisel")
+	out := filepath.Join(dir, exeName("chisel"))
 	if err := goBuild(modDir, out); err != nil {
 		return "", err
 	}
@@ -97,3 +101,14 @@ func goBuild(dir, out string, flags ...string) error {
 	}
 	return nil
 }
+
+// exeSuffix is what a runnable binary's name needs on this platform: ".exe" on Windows.
+var exeSuffix = func() string {
+	if runtime.GOOS == "windows" {
+		return ".exe"
+	}
+	return ""
+}()
+
+// exeName is name with the platform's executable suffix.
+func exeName(name string) string { return name + exeSuffix }

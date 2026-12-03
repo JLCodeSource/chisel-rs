@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -181,6 +183,7 @@ type Lane struct {
 	Run        string   // `go test -run` pattern; empty runs everything
 	Count      int      // runs of each test (go test -count), so flakes show; 1 by default
 	ExpectDir  string   // where <combo>.txt expectations live
+	ExcludeDir string   // a platform lane's <combo>.exclude files, subtracted from ExpectDir's lists ("" = none)
 	ResultsDir string   // where <combo>.json results are written
 	Env        []string // extra environment for the test process
 }
@@ -194,16 +197,31 @@ func LaneFor(getenv func(string) string) Lane {
 	if n, err := strconv.Atoi(getenv("COUNT")); err == nil && n > 0 {
 		l.Count = n
 	}
+	// A platform lane (CONFORMANCE_OS) expects Linux's lists minus its own exclusions, and has its
+	// own results. Linux, the gate, has no exclusions.
+	if goos := getenv(OSEnv); goos != "" {
+		l.ExcludeDir, l.ResultsDir = path.Join(l.ExpectDir, goos), path.Join(l.ResultsDir, goos)
+	}
 	if getenv("SLOW") == "" {
 		return l
 	}
-	l.Slow, l.ExpectDir, l.ResultsDir = true, "expectations/slow", "results/slow"
+	l.Slow, l.ExpectDir, l.ResultsDir = true, path.Join(l.ExpectDir, "slow"), path.Join(l.ResultsDir, "slow")
+	if l.ExcludeDir != "" {
+		l.ExcludeDir = path.Join(l.ExcludeDir, "slow")
+	}
 	l.Env = []string{"CHISEL_SLOW=1"}
 	if l.Run == "" {
 		l.Run = "^TestSlow"
 	}
 	return l
 }
+
+// OSEnv names the platform lane: "macos" or "windows" (crs-82p). Unset is Linux, whose
+// expectations are the gate. Not "OS": Windows sets OS=Windows_NT itself.
+const OSEnv = "CONFORMANCE_OS"
+
+// PlatformLanes are the values OSEnv accepts.
+var PlatformLanes = []string{"macos", "windows"}
 
 // Args returns the `go test` arguments for the lane: JSON output, Count runs
 // of each test (at least one), the Run filter if any, and a 30 minute timeout
@@ -235,6 +253,9 @@ func FromEnv(getenv func(string) string) (Selection, error) {
 		if n, err := strconv.Atoi(c); err != nil || n < 1 {
 			return Selection{}, fmt.Errorf("COUNT=%q: want a positive number of runs per test", c)
 		}
+	}
+	if goos := getenv(OSEnv); goos != "" && !slices.Contains(PlatformLanes, goos) {
+		return Selection{}, fmt.Errorf("%s=%q: want one of %v (Linux is the default lane)", OSEnv, goos, PlatformLanes)
 	}
 	combos, err := SelectCombos(getenv("COMBO"))
 	if err != nil {

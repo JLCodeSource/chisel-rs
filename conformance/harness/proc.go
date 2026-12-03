@@ -80,7 +80,7 @@ func Spawn(t testing.TB, c Cmd) *Proc {
 	cmd := exec.Command(c.Bin, c.Args...)
 	cmd.Env = append(os.Environ(), c.Env...)
 	cmd.Dir = c.Dir
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.SysProcAttr = groupAttr()
 	buf := &syncBuf{}
 	cmd.Stdout, cmd.Stderr = buf, buf
 	if err := cmd.Start(); err != nil {
@@ -118,27 +118,26 @@ func (p *Proc) Exited() bool {
 	}
 }
 
-// Signal sends sig to the process itself (not its group), like `kill -SIG pid`.
+// Signal sends sig to the process itself (not its group), like `kill -SIG pid`. On Windows it
+// skips the test instead, with the reason (procgroup_windows.go).
 func (p *Proc) Signal(t testing.TB, sig syscall.Signal) {
 	t.Helper()
-	if err := p.cmd.Process.Signal(sig); err != nil {
-		t.Fatalf("signal %s to %s: %v", sig, p.name, err)
-	}
+	signal(t, p.cmd.Process, p.name, sig)
 }
 
-// Stop terminates the process group (SIGTERM, then SIGKILL) and waits.
+// Stop terminates the process group (SIGTERM, then SIGKILL after 2s) and waits. On Windows
+// it kills the process at once.
 func (p *Proc) Stop() {
 	if p.Exited() {
 		return
 	}
-	pgid := p.cmd.Process.Pid
-	syscall.Kill(-pgid, syscall.SIGTERM)
+	terminateGroup(p.cmd.Process)
 	select {
 	case <-p.done:
 		return
 	case <-time.After(2 * time.Second):
 	}
-	syscall.Kill(-pgid, syscall.SIGKILL)
+	killGroup(p.cmd.Process)
 	<-p.done
 }
 

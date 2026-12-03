@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/http"
 	"os/exec"
-	"runtime"
 	"strconv"
 	"sync"
 	"syscall"
@@ -64,16 +63,7 @@ func (p *proc) stop() (cpu, rss float64) {
 		_ = p.cmd.Process.Kill()
 		<-p.done
 	}
-	ru, ok := p.cmd.ProcessState.SysUsage().(*syscall.Rusage)
-	if !ok {
-		return 0, 0
-	}
-	cpu = float64(ru.Utime.Nano()+ru.Stime.Nano()) / 1e9
-	rss = float64(ru.Maxrss) / 1024 // KB on linux
-	if runtime.GOOS == "darwin" {
-		rss = float64(ru.Maxrss) / (1024 * 1024) // bytes
-	}
-	return cpu, rss
+	return usage(p.cmd.ProcessState)
 }
 
 func waitDial(addr string, within time.Duration, dead <-chan struct{}) error {

@@ -1,0 +1,78 @@
+name: Conformance on macOS and Windows
+# The four-combo conformance matrix on macos-latest and windows-latest (crs-82p), each with its
+# own ratchet (CONFORMANCE_OS: conformance/expectations/<os>/). Linux (conformance.yml) stays
+# the gate for pull requests; these lanes run nightly, on main, by hand, and on pull requests that
+# change this workflow or a platform's expectations. See docs/conformance-platforms.md.
+on:
+  schedule:
+    - cron: "23 2 * * *" # nightly, 02:23 UTC
+  workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths-ignore: ["docs/**", "**/*.md"]
+  pull_request:
+    paths:
+      - ".github/workflows/conformance-platforms.yml"
+      - "conformance/expectations/macos/**"
+      - "conformance/expectations/windows/**"
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  platform:
+    name: Conformance (${{ matrix.lane }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            lane: macos
+            exe: ""
+          - os: windows-latest
+            lane: windows
+            exe: ".exe"
+    defaults:
+      run:
+        shell: bash
+    env:
+      CONFORMANCE_OS: ${{ matrix.lane }}
+      CHISEL_GO_BIN: ${{ github.workspace }}/bins/chisel-go${{ matrix.exe }}
+      CHISEL_RUST_BIN: ${{ github.workspace }}/target/release/chisel${{ matrix.exe }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+          cache-dependency-path: |
+            conformance/go.sum
+            upstream/chisel/go.sum
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the Go and Rust binaries
+        run: |
+          mkdir -p bins
+          (cd upstream/chisel && go build -o "$CHISEL_GO_BIN" .)
+          cargo build --release
+          "$CHISEL_GO_BIN" --version && "$CHISEL_RUST_BIN" --version
+      # Every test runs twice (COUNT=2) so the ratchet can tell a flaky test from a failing one.
+      # A failing go-go run is not fatal here: the platform's ratchet below is the gate.
+      - name: Run the four combos
+        env:
+          COUNT: 2
+        run: cd conformance && { go run ./cmd/matrix || echo "::notice::matrix reported failures; the ratchet decides"; }
+      - name: Failing tests
+        if: always()
+        run: cd conformance && go run ./cmd/summary
+      - name: Platform ratchet (conformance/expectations/${{ matrix.lane }})
+        run: cd conformance && go run ./cmd/ratchet
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: conformance-results-${{ matrix.lane }}
+          path: conformance/results/${{ matrix.lane }}/
+          retention-days: 14

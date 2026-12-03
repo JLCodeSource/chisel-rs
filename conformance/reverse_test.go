@@ -110,6 +110,7 @@ func TestReverseMultipleRemotes(t *testing.T) {
 //
 // conformance:tags viable
 func TestReverseLocalHostOverride(t *testing.T) {
+	harness.RequireSecondLoopback(t)
 	srv := harness.StartServer(t, "--reverse")
 	echo := harness.StartEcho(t)
 	pinned, open := harness.FreePort(t), harness.FreePort(t)

@@ -81,3 +81,15 @@ func WaitPort(t testing.TB, addr string, timeout time.Duration) {
 		t.Fatal(err)
 	}
 }
+
+// RequireSecondLoopback skips the test when 127.0.0.2 is not a local address. Linux routes all
+// of 127.0.0.0/8 to lo; macOS configures only 127.0.0.1 on lo0, so dialing 127.0.0.2 there times
+// out (docs/conformance-platforms.md). It probes by listening, not by OS name.
+func RequireSecondLoopback(t testing.TB) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.2:0")
+	if err != nil {
+		t.Skipf("127.0.0.2 is not a local address on this host (macOS has only 127.0.0.1 on lo0): %v", err)
+	}
+	l.Close()
+}

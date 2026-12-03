@@ -375,3 +375,31 @@ func TestLaneSlowSelectsSlowTestsAndOwnFiles(t *testing.T) {
 		t.Fatalf("slow Args = %v", args)
 	}
 }
+
+// CONFORMANCE_OS=macos|windows runs a platform lane (crs-82p): it expects Linux's list
+// (ExpectDir unchanged) minus that platform's exclusions (ExcludeDir), so a new Linux test
+// is expected everywhere without editing more files. Results go to their own directory.
+// Windows sets OS=Windows_NT, so the variable is not called OS.
+func TestLaneOSExcludesFromLinuxAndHasOwnResults(t *testing.T) {
+	env := func(vars map[string]string) func(string) string {
+		return func(k string) string { return vars[k] }
+	}
+	l := matrix.LaneFor(env(map[string]string{"CONFORMANCE_OS": "windows", "OS": "Windows_NT"}))
+	if l.ExpectDir != "expectations" || l.ExcludeDir != "expectations/windows" || l.ResultsDir != "results/windows" || l.Slow {
+		t.Fatalf("windows lane = %+v", l)
+	}
+	l = matrix.LaneFor(env(map[string]string{"CONFORMANCE_OS": "macos", "SLOW": "1"}))
+	if l.ExpectDir != "expectations/slow" || l.ExcludeDir != "expectations/macos/slow" || l.ResultsDir != "results/macos/slow" || !l.Slow {
+		t.Fatalf("macos slow lane = %+v", l)
+	}
+	if l := matrix.LaneFor(env(map[string]string{"OS": "Windows_NT"})); l.ExpectDir != "expectations" || l.ExcludeDir != "" {
+		t.Fatalf("OS alone must not change the lane: %+v", l)
+	}
+}
+
+func TestFromEnvRejectsAnUnknownOS(t *testing.T) {
+	_, err := matrix.FromEnv(func(k string) string { return map[string]string{"CONFORMANCE_OS": "linux"}[k] })
+	if err == nil || !strings.Contains(err.Error(), "CONFORMANCE_OS") {
+		t.Fatalf("err = %v, want one naming CONFORMANCE_OS (linux is the default lane, not a value)", err)
+	}
+}

@@ -1,0 +1,3 @@
+# Tests in ../rust-rust.txt that are not expected on macos: reasons in docs/conformance-platforms.md
+TestRemoteLocalHostDefaultsToAllInterfaces
+TestReverseLocalHostOverride

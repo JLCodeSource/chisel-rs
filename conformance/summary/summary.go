@@ -43,7 +43,13 @@ func failure(t outcome.Test) Failure {
 // Render writes one section per combo: its failing tests with their first
 // error line, then the ratchet's findings (REGRESSION, UNEXPECTED PASS, FLAKY).
 func Render(w io.Writer, expectDir, resultsDir string, combos []string) error {
-	reports, err := ratchet.CheckDir(expectDir, resultsDir, combos)
+	return RenderExcluding(w, expectDir, "", resultsDir, combos)
+}
+
+// RenderExcluding is Render for a platform lane, whose expectations are expectDir's minus
+// excludeDir's exclusions (ratchet.CheckDirExcluding).
+func RenderExcluding(w io.Writer, expectDir, excludeDir, resultsDir string, combos []string) error {
+	reports, err := ratchet.CheckDirExcluding(expectDir, excludeDir, resultsDir, combos)
 	if err != nil {
 		return err
 	}
