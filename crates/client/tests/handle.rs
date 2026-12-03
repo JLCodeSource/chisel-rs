@@ -1,0 +1,154 @@
+//! The embedding API's client handle (decision 0004): `Client::new`, `start`, `ready`,
+//! `wait`, `close`, typed errors. Mirrors Go's `client.NewClient`/`Start`/`Ready`/`Wait`/
+//! `Close` (`client/client.go:74-330`), against an embedded server.
+
+use std::time::Duration;
+
+use chisel_client::{Client, Config, Error};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+
+const LONG: Duration = Duration::from_secs(10);
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+async fn server() -> chisel_server::Server {
+    let mut config = chisel_server::Config::default();
+    config.key_seed = "client-handle-test".into();
+    let server = chisel_server::Server::new(config).unwrap();
+    server.start("127.0.0.1", "0").await.unwrap();
+    server
+}
+
+/// A client of `server` forwarding a free local port to `127.0.0.1:1`.
+fn config(server: &chisel_server::Server, local: u16) -> Config {
+    let mut config = Config::default();
+    config.server = format!("127.0.0.1:{}", server.local_addr().unwrap().port());
+    config.remotes = vec![format!("127.0.0.1:{local}:127.0.0.1:1")];
+    config.fingerprint = server.fingerprint().to_owned();
+    config
+}
+
+#[test]
+fn default_config_matches_the_cli_defaults() {
+    let config = Config::default();
+    assert_eq!(config.keepalive, Duration::from_secs(25));
+    assert_eq!(config.max_retry_count, None);
+    assert_eq!(config.min_retry_interval, Duration::from_secs(1));
+    assert_eq!(config.max_retry_interval, Duration::from_secs(300));
+    assert!(config.headers.is_empty() && !config.tls.skip_verify && !config.verbose);
+}
+
+#[test]
+fn a_bad_remote_is_a_remote_error_with_gos_text() {
+    let mut config = Config::default();
+    config.server = "127.0.0.1:1".into();
+    config.remotes = vec!["a:b:c:d:e".into()];
+    let err = Client::new(config).unwrap_err();
+    assert!(matches!(err, Error::Remote(_)), "{err:?}");
+    assert!(
+        err.to_string()
+            .starts_with("Failed to decode remote 'a:b:c:d:e'"),
+        "{err}"
+    );
+}
+
+#[test]
+fn an_invalid_auth_string_is_an_auth_error_with_gos_text() {
+    let mut config = Config::default();
+    config.server = "127.0.0.1:1".into();
+    config.auth = "no-colon".into();
+    let err = Client::new(config).unwrap_err();
+    assert!(matches!(err, Error::Auth(_)), "{err:?}");
+    assert_eq!(
+        err.to_string(),
+        "invalid auth string, expected <user>:<pass>"
+    );
+}
+
+#[test]
+fn an_unreadable_ca_is_a_tls_error() {
+    let mut config = Config::default();
+    config.server = "https://127.0.0.1:1".into();
+    config.tls.ca = "/nonexistent/ca.pem".into();
+    let err = Client::new(config).unwrap_err();
+    assert!(matches!(err, Error::Tls(_)), "{err:?}");
+}
+
+#[test]
+fn a_bad_proxy_url_is_a_proxy_error() {
+    let mut config = Config::default();
+    config.server = "127.0.0.1:1".into();
+    config.proxy = "no-scheme:1".into();
+    let err = Client::new(config).unwrap_err();
+    assert!(matches!(err, Error::Proxy(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn ready_once_connected_and_close_ends_wait() {
+    let server = server().await;
+    let local = free_port();
+    let client = Client::new(config(&server, local)).unwrap();
+    client.start().await.unwrap();
+    assert!(timeout(LONG, client.ready()).await.expect("connects"));
+    drop(TcpStream::connect(("127.0.0.1", local)).await.unwrap());
+    client.close();
+    timeout(LONG, client.wait()).await.unwrap().unwrap();
+    assert!(TcpStream::connect(("127.0.0.1", local)).await.is_err());
+    assert!(!client.ready().await, "a stopped client is not ready");
+}
+
+#[tokio::test]
+async fn a_wrong_fingerprint_gives_up_with_a_connection_error() {
+    let server = server().await;
+    let mut config = config(&server, free_port());
+    config.fingerprint = "a".repeat(43) + "=";
+    config.max_retry_count = Some(0);
+    let client = Client::new(config).unwrap();
+    client.start().await.unwrap();
+    let err = timeout(LONG, client.wait()).await.unwrap().unwrap_err();
+    assert!(matches!(err, Error::Connection(_)), "{err:?}");
+    assert_eq!(err.to_string(), "connection attempts exhausted");
+    assert!(!client.ready().await);
+}
+
+#[tokio::test]
+async fn a_local_port_taken_after_new_is_a_listen_error() {
+    let server = server().await;
+    let local = free_port();
+    let client = Client::new(config(&server, local)).unwrap();
+    let _taken = std::net::TcpListener::bind(("127.0.0.1", local)).unwrap();
+    client.start().await.unwrap();
+    let err = timeout(LONG, client.wait()).await.unwrap().unwrap_err();
+    assert!(matches!(err, Error::Listen(_)), "{err:?}");
+    assert!(err.to_string().contains("address already in use"), "{err}");
+}
+
+#[tokio::test]
+async fn wait_before_start_is_not_started_and_start_twice_is_an_error() {
+    let server = server().await;
+    let client = Client::new(config(&server, free_port())).unwrap();
+    let err = client.wait().await.unwrap_err();
+    assert!(matches!(err, Error::NotStarted), "{err:?}");
+    client.start().await.unwrap();
+    let err = client.start().await.unwrap_err();
+    assert!(matches!(err, Error::AlreadyStarted), "{err:?}");
+}
+
+#[tokio::test]
+async fn dropping_a_running_client_closes_its_listeners() {
+    let server = server().await;
+    let local = free_port();
+    let client = Client::new(config(&server, local)).unwrap();
+    client.start().await.unwrap();
+    assert!(timeout(LONG, client.ready()).await.unwrap());
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(TcpStream::connect(("127.0.0.1", local)).await.is_err());
+}
