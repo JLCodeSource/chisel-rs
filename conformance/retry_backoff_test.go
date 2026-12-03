@@ -110,21 +110,29 @@ func TestClientBackoffResetsAfterStableSession(t *testing.T) {
 	}
 }
 
-// The logged delays are really waited: the gap between consecutive
-// "Retrying in" lines is at least the announced delay (the attempt in between
-// is an instant refusal, so it is not much more), and every delay lies inside
-// the --min/--max window. Bounds are generous for loaded CI runners.
+// The logged delays are really waited: the gaps between consecutive
+// "Retrying in" lines add up to the announced delays (the attempt in between is
+// an instant refusal, so not much more), and every delay lies inside the
+// --min/--max window. The bounds allow for the harness reading lines late on a
+// loaded machine (see the comment in the test).
 //
 // conformance:tags viable
 func TestClientBackoffDelaysAreActuallyWaited(t *testing.T) {
-	const min, max = 200 * time.Millisecond, 800 * time.Millisecond
+	const min, max = 500 * time.Millisecond, 2 * time.Second
 	srv := harness.StartServer(t)
 	echo := harness.StartEcho(t)
 	client := startRetryClient(t, srv, echo, "--min-retry-interval", min.String(), "--max-retry-interval", max.String())
 	srv.Stop()
-	client.WaitLogCount(t, "Retrying in", 6, 30*time.Second)
+	client.WaitLogCount(t, "Retrying in", 6, 60*time.Second)
 	ds := retryDelays(t, client.Logs())[:6]
 	at := client.LogTimes("Retrying in")[:6]
+	// The harness stamps a line when it reads it, so a measured gap is the client's real wait
+	// plus the read lag of line i minus that of line i-1. On a loaded machine a late read of
+	// line i-1 shortens the next gap by that lag (crs-79a). So each gap is held only to half
+	// its delay, which a client that does not wait cannot reach (a refused dial is instant),
+	// and the total over all gaps, where the lags cancel except the first line's and the
+	// last's, to the logged sum within 500 ms.
+	var waited, logged time.Duration
 	for i, d := range ds {
 		if d < min || d > max {
 			t.Fatalf("delay %d (%s) outside [%s, %s]; all: %v", i, d, min, max, ds)
@@ -132,10 +140,15 @@ func TestClientBackoffDelaysAreActuallyWaited(t *testing.T) {
 		if i == 0 {
 			continue
 		}
-		gap := at[i].Sub(at[i-1])
-		if want := ds[i-1]; gap < want-50*time.Millisecond || gap > want+3*time.Second {
+		gap, want := at[i].Sub(at[i-1]), ds[i-1]
+		if gap < want/2 || gap > want+3*time.Second {
 			t.Fatalf("gap before retry %d was %s, want about %s (delays %v)", i, gap, want, ds)
 		}
+		waited += gap
+		logged += want
+	}
+	if waited < logged-500*time.Millisecond {
+		t.Fatalf("retries waited %s in total, want about %s (delays %v)", waited, logged, ds)
 	}
 }
 

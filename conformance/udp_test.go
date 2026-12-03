@@ -636,11 +636,14 @@ func TestSocksUDPDestinationLimit(t *testing.T) {
 	for _, reverse := range bothDirections {
 		for _, limit := range []int{2, 100} {
 			t.Run(fmt.Sprintf("reverse=%t/limit=%d", reverse, limit), func(t *testing.T) {
-				setting, idle := "", 2*time.Second
+				setting := ""
 				if limit != 100 {
-					setting, idle = strconv.Itoa(limit), 500*time.Millisecond
+					setting = strconv.Itoa(limit)
 				}
-				addr := setupSocksUDP(t, udpEnv("", setting, idle.String()), reverse)
+				// No flow may expire while the cap is checked: with an idle deadline far
+				// beyond the test, the drop below depends on the cap alone, not on how fast
+				// a loaded machine gets from the first round trip to the drop (crs-79a).
+				addr := setupSocksUDP(t, udpEnv("", setting, "10m"), reverse)
 				u := socksUDPClient(t, "127.0.0.1")
 				_, relay, code := socksUDPControl(t, addr, u.LocalAddr().(*net.UDPAddr).Port)
 				if code != 0 {
@@ -664,14 +667,43 @@ func TestSocksUDPDestinationLimit(t *testing.T) {
 					t.Fatal(code)
 				}
 				socksUDPRoundTrip(t, other, otherRelay, blocked.IP.String(), blocked.Port, "independent cap")
-				if limit == 2 {
-					// Expiry frees capacity without replacing the control.
-					time.Sleep(idle + 250*time.Millisecond)
-					socksUDPRoundTrip(t, u, relay, blocked.IP.String(), blocked.Port, "after idle expiry")
-				}
 			})
 		}
+		// Expiry frees capacity without replacing the control. One destination fills a cap
+		// of one, the drop is checked at once (one round trip and a 300 ms check against a
+		// 3 s idle deadline), and then the test waits for the freed capacity to be observable
+		// rather than sleeping a fixed margin past the deadline: a loaded machine runs the
+		// expiry late, never early.
+		t.Run(fmt.Sprintf("reverse=%t/expiry", reverse), func(t *testing.T) {
+			const idle = 3 * time.Second
+			addr := setupSocksUDP(t, udpEnv("", "1", idle.String()), reverse)
+			u := socksUDPClient(t, "127.0.0.1")
+			_, relay, code := socksUDPControl(t, addr, u.LocalAddr().(*net.UDPAddr).Port)
+			if code != 0 {
+				t.Fatal(code)
+			}
+			echo := udpEcho(t, "udp4", "127.0.0.1:0")
+			socksUDPRoundTrip(t, u, relay, echo.IP.String(), echo.Port, "fills the cap")
+			blocked, observed := udpServe(t, "udp4", "127.0.0.1:0", nil)
+			assertSocksUDPDrop(t, u, relay, socksUDPPacket(blocked.IP.String(), blocked.Port, "x"), observed)
+			awaitSocksUDPDelivery(t, u, relay, blocked.IP.String(), blocked.Port, idle+30*time.Second)
+		})
 	}
+}
+
+// awaitSocksUDPDelivery re-sends a datagram to host:port through relay until a reply arrives
+// or deadline passes. It is for waiting on an event with no fixed time, such as an idle flow
+// expiring and freeing capacity: datagrams sent before the event are dropped, so the first
+// reply marks it.
+func awaitSocksUDPDelivery(t *testing.T, c *net.UDPConn, relay *net.UDPAddr, host string, port int, deadline time.Duration) {
+	t.Helper()
+	const payload = "after idle expiry"
+	everyReply := func([]byte) bool { return true }
+	reply, from, err := harness.UDPRoundTripRetryMatch(c, relay, socksUDPPacket(host, port, payload), deadline, 250*time.Millisecond, everyReply)
+	if err != nil {
+		t.Fatalf("no datagram reached %s:%d within %s: idle expiry never freed the capacity: %v", host, port, deadline, err)
+	}
+	checkSocksUDPReply(t, reply, from, relay, port, payload)
 }
 
 // conformance:tags parity
