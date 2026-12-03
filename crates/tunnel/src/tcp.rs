@@ -33,6 +33,19 @@ pub fn connect_failed(dest: &str, err: &io::Error) -> russh::ChannelOpenFailure 
 /// Go's `net.Dialer` error text for a failed dial of `dest`: a tunnel's channel reject reason
 /// and the server's `--backend` proxy error.
 pub fn dial_error_text(dest: &str, err: &io::Error) -> String {
+    let text = err.to_string();
+    // A host that does not resolve: Go's `*net.DNSError` ("no such host" for NXDOMAIN).
+    if let Some(reason) = text.strip_prefix("failed to lookup address information: ") {
+        let host = dest.rsplit_once(':').map_or(dest, |(host, _)| host);
+        let host = host.trim_matches(['[', ']']);
+        let reason = match reason {
+            "Name or service not known" | "nodename nor servname provided, or not known" => {
+                "no such host".to_owned()
+            }
+            other => other.to_lowercase(),
+        };
+        return format!("dial tcp: lookup {host}: {reason}");
+    }
     match err.kind() {
         io::ErrorKind::TimedOut => format!("dial tcp {dest}: i/o timeout"),
         _ => {
