@@ -40,14 +40,23 @@ target on stable. That is what a pull request runs first.
 
 ## In CI
 
-`.github/workflows/fuzz.yml`, on GitHub-hosted runners only:
+`.github/workflows/fuzz.yml`, on GitHub-hosted runners only.
 
-- **Pull requests** that touch `crates/core`, `crates/tunnel`, `crates/server`, `vendor/`,
-  `fixtures/` or `fuzz/`: the stable replay (`cargo fmt`, `clippy`, `cargo test` in `fuzz/`), then
-  **60 seconds** of libFuzzer per target, in parallel.
-- **Weekly** (Wednesday) and **on demand** (`gh workflow run fuzz.yml -f seconds=600`):
-  **10 minutes** per target.
-- A crash fails the job and uploads the crashing input as the `fuzz-<target>-crash` artifact.
+**Pull requests** that touch `crates/core`, `crates/tunnel`, `crates/server`, `vendor/`, `fixtures/`
+or `fuzz/` get:
+
+- **a deterministic, blocking check**:
+  - the stable replay (`cargo fmt`, `clippy` and `cargo test` in `fuzz/`);
+  - then, per target, the instrumented build replaying its seeds and `fuzz/regressions/<target>/`
+    once (`-runs=0`). The same inputs give the same result every time.
+- **60 seconds of random fuzzing per target, advisory only.** Each random run explores new inputs,
+  so a finding has nothing to do with the pull request that happened to run it. A finding does not
+  fail the PR: it shows as a warning in the job summary, and the input is uploaded as the
+  `fuzz-<target>-crash` artifact (its Base64 is also in the job log).
+
+**Weekly** (Wednesday) and **on demand** (`gh workflow run fuzz.yml -f seconds=600`) runs fuzz each
+target for **10 minutes**, and a finding **fails the run**. That's where new findings are meant to
+surface, to be triaged as below.
 
 ## When a target finds something
 
