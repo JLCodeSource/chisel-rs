@@ -8,8 +8,6 @@ import (
 	"github.com/jpillora/chisel/conformance/harness"
 )
 
-const portWait = 5 * time.Second
-
 // Ported from test/e2e/base_test.go (TestBase, TestReverse), proxy_test.go
 // (TODO placeholders: CONNECT and SOCKS5 proxy) and setup_test.go (the
 // fileserver that appends "!" to the request body).
@@ -20,10 +18,7 @@ func TestBase(t *testing.T) {
 	local := harness.FreePort(t)
 	srv := harness.StartServer(t)
 	harness.StartClient(t, srv, fmt.Sprintf("%d:%s", local, file.Port))
-	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", local), portWait)
-	if got := harness.Post(t, fmt.Sprintf("http://localhost:%d", local), "foo"); got != "foo!" {
-		t.Fatalf("expected exclamation mark added, got %q", got)
-	}
+	harness.AssertAppendPost(t, local, "foo")
 }
 
 // conformance:tags mvp
@@ -32,10 +27,7 @@ func TestReverse(t *testing.T) {
 	local := harness.FreePort(t)
 	srv := harness.StartServer(t, "--reverse")
 	harness.StartClient(t, srv, fmt.Sprintf("R:%d:%s", local, file.Port))
-	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", local), portWait)
-	if got := harness.Post(t, fmt.Sprintf("http://localhost:%d", local), "foo"); got != "foo!" {
-		t.Fatalf("expected exclamation mark added, got %q", got)
-	}
+	harness.AssertAppendPost(t, local, "foo")
 }
 
 // conformance:tags mvp
@@ -51,7 +43,7 @@ func TestMultipleRemotes(t *testing.T) {
 	}
 	harness.StartClient(t, srv, remotes...)
 	for _, l := range locals {
-		harness.WaitPort(t, l, portWait)
+		harness.WaitPort(t, l, harness.PortWait)
 		harness.AssertRoundTrip(t, l)
 	}
 }
@@ -66,7 +58,7 @@ func TestMultipleRemotesMixedDirections(t *testing.T) {
 		fmt.Sprintf("R:127.0.0.1:%d:%s", rev, revEcho))
 	for _, p := range []int{fwd, rev} {
 		a := fmt.Sprintf("127.0.0.1:%d", p)
-		harness.WaitPort(t, a, portWait)
+		harness.WaitPort(t, a, harness.PortWait)
 		harness.AssertRoundTrip(t, a)
 	}
 }
@@ -78,7 +70,7 @@ func TestConcurrentConnectionsOneRemote(t *testing.T) {
 	srv := harness.StartServer(t)
 	harness.StartClient(t, srv, fmt.Sprintf("127.0.0.1:%d:%s", local, echo))
 	a := fmt.Sprintf("127.0.0.1:%d", local)
-	harness.WaitPort(t, a, portWait)
+	harness.WaitPort(t, a, harness.PortWait)
 	done := make(chan struct{}, 8)
 	for i := 0; i < 8; i++ {
 		go func() { defer func() { done <- struct{}{} }(); harness.AssertRoundTrip(t, a) }()
@@ -149,14 +141,11 @@ func TestReverseListenerReleasedOnDisconnect(t *testing.T) {
 	addr := fmt.Sprintf("127.0.0.1:%d", local)
 
 	first := harness.StartClient(t, srv, remote)
-	harness.WaitPort(t, addr, portWait)
+	harness.WaitPort(t, addr, harness.PortWait)
 	first.Stop()
 
 	second := harness.StartClient(t, srv, remote)
-	harness.WaitPort(t, addr, portWait)
-	if got := harness.Post(t, fmt.Sprintf("http://localhost:%d", local), "foo"); got != "foo!" {
-		t.Fatalf("expected exclamation mark added, got %q", got)
-	}
+	harness.AssertAppendPost(t, local, "foo")
 	if second.Exited() {
 		t.Fatalf("second client exited:\n%s", second.Logs())
 	}

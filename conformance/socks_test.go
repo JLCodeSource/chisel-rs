@@ -84,7 +84,7 @@ func TestSocksConnectRefusedReportsFailure(t *testing.T) {
 	local := harness.FreePort(t)
 	harness.StartClient(t, srv, fmt.Sprintf("127.0.0.1:%d:socks", local))
 	addr := fmt.Sprintf("127.0.0.1:%d", local)
-	harness.WaitPort(t, addr, portWait)
+	harness.WaitPort(t, addr, harness.PortWait)
 	closed := harness.FreePort(t)
 	conn, err := harness.SocksConnect(addr, fmt.Sprintf("127.0.0.1:%d", closed))
 	if err == nil {
@@ -115,7 +115,7 @@ func TestSocksDisabledWithoutFlag(t *testing.T) {
 	local := harness.FreePort(t)
 	harness.StartClient(t, srv, fmt.Sprintf("127.0.0.1:%d:socks", local))
 	addr := fmt.Sprintf("127.0.0.1:%d", local)
-	harness.WaitPort(t, addr, portWait)
+	harness.WaitPort(t, addr, harness.PortWait)
 	if conn, err := harness.SocksConnect(addr, file.Addr); err == nil {
 		// a connection may be accepted before the channel is refused; it
 		// must not carry traffic.

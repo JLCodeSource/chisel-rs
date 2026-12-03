@@ -34,14 +34,14 @@ func TestTLSCARejectsCertNotCoveringDialledHost(t *testing.T) {
 // conformance:tags viable
 func TestTLSSNIOverrideVerifiesAgainstCA(t *testing.T) {
 	srv, cert := sniServer(t)
-	assertTLSTunnel(t, srv.Via("--tls-ca", cert, "--sni", sniName))
+	harness.AssertPostTunnel(t, srv.Via("--tls-ca", cert, "--sni", sniName))
 }
 
 // --hostname also becomes the TLS ServerName (main.go:343-344).
 // conformance:tags viable
 func TestTLSHostnameVerifiesAgainstCA(t *testing.T) {
 	srv, cert := sniServer(t)
-	assertTLSTunnel(t, srv.Via("--tls-ca", cert, "--hostname", sniName))
+	harness.AssertPostTunnel(t, srv.Via("--tls-ca", cert, "--hostname", sniName))
 }
 
 // --sni wins over --hostname for the ServerName (main.go:346-348), so a
@@ -50,7 +50,7 @@ func TestTLSHostnameVerifiesAgainstCA(t *testing.T) {
 // conformance:tags viable
 func TestTLSSNIWinsOverHostname(t *testing.T) {
 	srv, cert := sniServer(t)
-	assertTLSTunnel(t, srv.Via("--tls-ca", cert, "--hostname", "other.example.test", "--sni", sniName))
+	harness.AssertPostTunnel(t, srv.Via("--tls-ca", cert, "--hostname", "other.example.test", "--sni", sniName))
 }
 
 // conformance:tags viable
@@ -63,7 +63,7 @@ func TestTLSWrongSNIRejected(t *testing.T) {
 // conformance:tags viable
 func TestTLSSkipVerifyIgnoresSNIMismatch(t *testing.T) {
 	srv, _ := sniServer(t)
-	assertTLSTunnel(t, srv.Via("--tls-skip-verify", "--sni", "other.example.test"))
+	harness.AssertPostTunnel(t, srv.Via("--tls-skip-verify", "--sni", "other.example.test"))
 }
 
 // Server --tls-domain together with key and cert (server/server_listen.go:

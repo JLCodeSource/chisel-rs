@@ -69,7 +69,7 @@ func TestLargeTransfersKeepAlive(t *testing.T) {
 	srv := harness.StartServer(t)
 	harness.StartClient(t, srv, fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%s", local, backend))
 	addr := fmt.Sprintf("127.0.0.1:%d", local)
-	harness.WaitPort(t, addr, portWait)
+	harness.WaitPort(t, addr, harness.PortWait)
 
 	client := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 8}}
 	defer client.CloseIdleConnections()

@@ -22,14 +22,8 @@ func TestAuth(t *testing.T) {
 	harness.StartClient(t, srv.Via("--auth", "foo:bar"),
 		fmt.Sprintf("0.0.0.0:%d:127.0.0.1:%s", p1, file.Port),
 		fmt.Sprintf("0.0.0.0:%d:localhost:%s", p2, file.Port))
-	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", p1), portWait)
-	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", p2), portWait)
-	if got := harness.Post(t, fmt.Sprintf("http://localhost:%d", p1), "foo"); got != "foo!" {
-		t.Fatalf("expected exclamation mark added, got %q", got)
-	}
-	if got := harness.Post(t, fmt.Sprintf("http://localhost:%d", p2), "bar"); got != "bar!" {
-		t.Fatalf("expected exclamation mark added again, got %q", got)
-	}
+	harness.AssertAppendPost(t, p1, "foo")
+	harness.AssertAppendPost(t, p2, "bar")
 }
 
 // assertAuthRejected fails unless the client reports an authentication failure
@@ -74,7 +68,7 @@ func TestAuthFromEnvironment(t *testing.T) {
 	srv := harness.StartServerEnv(t, []string{"AUTH=env:secret"})
 	harness.StartClientEnv(t, srv, []string{"AUTH=env:secret"}, fmt.Sprintf("127.0.0.1:%d:%s", local, echo))
 	a := fmt.Sprintf("127.0.0.1:%d", local)
-	harness.WaitPort(t, a, portWait)
+	harness.WaitPort(t, a, harness.PortWait)
 	harness.AssertRoundTrip(t, a)
 }
 

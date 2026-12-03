@@ -31,7 +31,7 @@ func TestMTLSServerLogsLoadedCAPath(t *testing.T) {
 func TestTLSServerWithoutCAIgnoresClientCert(t *testing.T) {
 	c := harness.NewTLSCerts(t)
 	srv := tlsServer(t, c)
-	assertTLSTunnel(t, srv.Via(c.ClientAuthArgs("--tls-ca", c.ServerCert)...))
+	harness.AssertPostTunnel(t, srv.Via(c.ClientAuthArgs("--tls-ca", c.ServerCert)...))
 }
 
 // A client certificate the server's CA did not sign is rejected (file CA).
@@ -74,7 +74,7 @@ func TestMTLSCADirectoryMultipleFiles(t *testing.T) {
 		}
 	}
 	srv := tlsServer(t, c, "--tls-ca", dir)
-	assertTLSTunnel(t, srv.Via(c.ClientAuthArgs("--tls-ca", c.ServerCert)...))
+	harness.AssertPostTunnel(t, srv.Via(c.ClientAuthArgs("--tls-ca", c.ServerCert)...))
 }
 
 // Client log line (client/client.go:136).
@@ -107,7 +107,7 @@ func TestTLSClientCAReplacesSystemRoots(t *testing.T) {
 func TestTLSClientTrustsSystemRootsViaSSLCertFile(t *testing.T) {
 	c := harness.NewTLSCerts(t)
 	srv := harness.StartServer(t, "--tls-key", c.LeafKey, "--tls-cert", c.LeafCert).At("https://localhost")
-	assertTLSTunnelEnv(t, srv, []string{"SSL_CERT_FILE=" + c.RootCA})
+	harness.AssertPostTunnelEnv(t, srv, []string{"SSL_CERT_FILE=" + c.RootCA})
 }
 
 // Same server, but SSL_CERT_FILE names a different CA (so the system pool

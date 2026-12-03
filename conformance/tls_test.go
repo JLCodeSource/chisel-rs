@@ -24,25 +24,6 @@ func tlsServer(t *testing.T, c *harness.TLSCerts, extra ...string) *harness.Serv
 	return harness.StartServer(t, args...).At("https://localhost")
 }
 
-// assertTLSTunnel runs the original e2e check: a request through the tunnel
-// reaches the append server and comes back with the "!" suffix.
-func assertTLSTunnel(t *testing.T, srv *harness.Server) {
-	t.Helper()
-	assertTLSTunnelEnv(t, srv, nil)
-}
-
-// assertTLSTunnelEnv is assertTLSTunnel with extra client environment.
-func assertTLSTunnelEnv(t *testing.T, srv *harness.Server, env []string) {
-	t.Helper()
-	file := harness.StartAppendServer(t)
-	local := harness.FreePort(t)
-	harness.StartClientEnv(t, srv, env, fmt.Sprintf("%d:127.0.0.1:%s", local, file.Port))
-	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", local), portWait)
-	if got := harness.Post(t, fmt.Sprintf("http://localhost:%d", local), "foo"); got != "foo!" {
-		t.Fatalf("expected exclamation mark added, got %q", got)
-	}
-}
-
 // assertTLSRejected fails unless the client logs a connection error, never
 // reports "Connected", and carries no data (the client listens locally
 // before the tunnel is up, so the port itself may be open).
@@ -82,7 +63,7 @@ func assertNoTunnel(t *testing.T, addr string) {
 // conformance:tags viable
 func TestTLS(t *testing.T) {
 	c := harness.NewTLSCerts(t)
-	assertTLSTunnel(t, tlsServer(t, c).Via("--tls-ca", c.ServerCert))
+	harness.AssertPostTunnel(t, tlsServer(t, c).Via("--tls-ca", c.ServerCert))
 }
 
 // conformance:tags viable
@@ -98,7 +79,7 @@ func TestTLSServerLogsHTTPS(t *testing.T) {
 func TestTLSSkipVerify(t *testing.T) {
 	c := harness.NewTLSCerts(t)
 	srv := tlsServer(t, c).Via("--tls-skip-verify")
-	assertTLSTunnel(t, srv)
+	harness.AssertPostTunnel(t, srv)
 }
 
 // conformance:tags viable
@@ -127,14 +108,14 @@ func TestTLSWrongCARejected(t *testing.T) {
 func TestTLSCASignedServerCert(t *testing.T) {
 	c := harness.NewTLSCerts(t)
 	srv := harness.StartServer(t, "--tls-key", c.LeafKey, "--tls-cert", c.LeafCert).At("https://localhost")
-	assertTLSTunnel(t, srv.Via("--tls-ca", c.RootCA))
+	harness.AssertPostTunnel(t, srv.Via("--tls-ca", c.RootCA))
 }
 
 // conformance:tags viable
 func TestMTLS(t *testing.T) {
 	c := harness.NewTLSCerts(t)
 	srv := tlsServer(t, c, "--tls-ca", c.ClientCert)
-	assertTLSTunnel(t, srv.Via(c.ClientAuthArgs("--tls-ca", c.ServerCert)...))
+	harness.AssertPostTunnel(t, srv.Via(c.ClientAuthArgs("--tls-ca", c.ServerCert)...))
 }
 
 // The original TestMTLS points the server's --tls-ca at a directory holding
@@ -143,7 +124,7 @@ func TestMTLS(t *testing.T) {
 func TestMTLSCADirectory(t *testing.T) {
 	c := harness.NewTLSCerts(t)
 	srv := tlsServer(t, c, "--tls-ca", c.ClientCertDir)
-	assertTLSTunnel(t, srv.Via(c.ClientAuthArgs("--tls-ca", c.ServerCert)...))
+	harness.AssertPostTunnel(t, srv.Via(c.ClientAuthArgs("--tls-ca", c.ServerCert)...))
 }
 
 // conformance:tags viable
@@ -165,7 +146,7 @@ func TestTLSMissingClientCA(t *testing.T) {
 func TestMTLSWithSkipVerify(t *testing.T) {
 	c := harness.NewTLSCerts(t)
 	srv := tlsServer(t, c, "--tls-ca", c.ClientCert)
-	assertTLSTunnel(t, srv.Via(c.ClientAuthArgs("--tls-skip-verify")...))
+	harness.AssertPostTunnel(t, srv.Via(c.ClientAuthArgs("--tls-skip-verify")...))
 }
 
 // conformance:tags viable

@@ -15,10 +15,7 @@ func TestChiselKeyEnvironmentVariable(t *testing.T) {
 	local := harness.FreePort(t)
 	srv := harness.StartServerEnv(t, []string{"CHISEL_KEY=test-key-value"})
 	harness.StartClient(t, srv, fmt.Sprintf("%d:%s", local, file.Port))
-	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", local), portWait)
-	if got := harness.Post(t, fmt.Sprintf("http://localhost:%d", local), "env-key-test"); got != "env-key-test!" {
-		t.Fatalf("expected exclamation mark added, got: %s", got)
-	}
+	harness.AssertAppendPost(t, local, "env-key-test")
 }
 
 // Same key value gives the same fingerprint, whether it arrives via the
