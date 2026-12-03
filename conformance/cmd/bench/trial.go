@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"net"
@@ -131,6 +132,25 @@ func get(c *http.Client, port, size int) error {
 	return nil
 }
 
+// startServer starts serverBin on a free local port and waits until it
+// accepts connections, returning it with the URL a client connects to.
+func startServer(serverBin string) (*proc, string, error) {
+	port, err := freePort()
+	if err != nil {
+		return nil, "", err
+	}
+	srv, err := start(serverBin, "server", "--host", "127.0.0.1", "--port", strconv.Itoa(port))
+	if err != nil {
+		return nil, "", err
+	}
+	addr := "127.0.0.1:" + strconv.Itoa(port)
+	if err := waitDial(addr, 10*time.Second, srv.done); err != nil {
+		srv.stop()
+		return nil, "", err
+	}
+	return srv, "http://" + addr, nil
+}
+
 // StageError names the metric whose workload failed, so a failed trial can
 // still report the metrics measured before it.
 type StageError struct {
@@ -151,15 +171,11 @@ func runTrial(cfg Config, clientBin, serverBin string) (map[string]float64, erro
 		return nil, err
 	}
 	defer closeBackend()
-	sport, err := freePort()
-	if err != nil {
-		return nil, err
-	}
 	lport, err := freePort()
 	if err != nil {
 		return nil, err
 	}
-	srv, err := start(serverBin, "server", "--host", "127.0.0.1", "--port", strconv.Itoa(sport))
+	srv, serverURL, err := startServer(serverBin)
 	if err != nil {
 		return nil, err
 	}
@@ -173,11 +189,8 @@ func runTrial(cfg Config, clientBin, serverBin string) (map[string]float64, erro
 			srv.stop()
 		}
 	}()
-	if err := waitDial("127.0.0.1:"+strconv.Itoa(sport), 10*time.Second, srv.done); err != nil {
-		return nil, err
-	}
 	t0 := time.Now()
-	cli, err = start(clientBin, "client", "http://127.0.0.1:"+strconv.Itoa(sport),
+	cli, err = start(clientBin, "client", serverURL,
 		fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%d", lport, bport))
 	if err != nil {
 		return nil, err
@@ -237,5 +250,62 @@ func runTrial(cfg Config, clientBin, serverBin string) (map[string]float64, erro
 	cli = nil
 	out["server_cpu_s"], out["server_rss_mb"] = srv.stop()
 	srvStopped = true
+
+	if cfg.StdioBytes > 0 {
+		v, err := stdioThroughput(clientBin, serverBin, bport, cfg.StdioBytes)
+		if err != nil {
+			return out, &StageError{Metric: stdioMetric(cfg), Err: err}
+		}
+		out[stdioMetric(cfg)] = v
+	}
 	return out, nil
+}
+
+func stdioMetric(cfg Config) string {
+	return fmt.Sprintf("stdio_%dMB_MBps", cfg.StdioBytes/mb)
+}
+
+// stdioThroughput downloads size bytes from the backend through a client's
+// stdio remote (an HTTP request written to its stdin, the response read from
+// its stdout) and returns MB/s from the response head to the last byte. It
+// uses a server of its own, so the main trial's CPU and RSS figures are
+// unaffected.
+func stdioThroughput(clientBin, serverBin string, bport, size int) (float64, error) {
+	srv, serverURL, err := startServer(serverBin)
+	if err != nil {
+		return 0, err
+	}
+	defer srv.stop()
+	cmd := exec.Command(clientBin, "client", serverURL,
+		fmt.Sprintf("stdio:127.0.0.1:%d", bport))
+	cmd.Stderr = io.Discard
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return 0, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return 0, err
+	}
+	if err := cmd.Start(); err != nil {
+		return 0, err
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	req := fmt.Sprintf("GET /%d HTTP/1.1\r\nHost: backend\r\nConnection: close\r\n\r\n", size)
+	if _, err := io.WriteString(stdin, req); err != nil {
+		return 0, err
+	}
+	resp, err := http.ReadResponse(bufio.NewReaderSize(stdout, 64<<10), nil)
+	if err != nil {
+		return 0, err
+	}
+	t := time.Now()
+	n, err := io.Copy(io.Discard, resp.Body)
+	if err != nil {
+		return 0, err
+	}
+	if int(n) != size {
+		return 0, fmt.Errorf("got %d bytes, want %d", n, size)
+	}
+	return float64(size) / mb / time.Since(t).Seconds(), nil
 }

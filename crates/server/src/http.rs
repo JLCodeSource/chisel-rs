@@ -350,7 +350,7 @@ async fn discard_body<S: AsyncRead + Unpin>(stream: &mut S, head: &Head) {
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0)
         .min(MAX_DISCARD);
-    let _ = tokio::io::copy(&mut stream.take(len), &mut tokio::io::sink()).await;
+    let _ = chisel_tunnel::stats::copy_one_way(&mut stream.take(len), &mut tokio::io::sink()).await;
 }
 
 /// Forwards the request with `Host` rewritten to the backend's (`server.go:132-136`), then

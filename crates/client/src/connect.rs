@@ -9,7 +9,7 @@ use chisel_core::keys::{
 };
 use chisel_core::remote::Remote;
 use chisel_core::users::parse_auth;
-use chisel_tunnel::stats::{ConnCount, size_str};
+use chisel_tunnel::stats::{ConnCount, copy_one_way, size_str};
 use chisel_tunnel::{ws_upgrade, ws_upgrade_tls};
 use russh::client::{self, ChannelOpenHandle, Handle, Msg};
 use russh::keys::PublicKeyOrCertificate;
@@ -633,11 +633,11 @@ async fn pipe_stdio(session: &Handle<Handler>, dest: &str) {
     let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let upstream = async {
-        let _ = tokio::io::copy(&mut stdin, &mut to_chan).await;
+        let _ = copy_one_way(&mut stdin, &mut to_chan).await;
         let _ = to_chan.shutdown().await;
         std::future::pending::<()>().await;
     };
-    let downstream = tokio::io::copy(&mut from_chan, &mut stdout);
+    let downstream = copy_one_way(&mut from_chan, &mut stdout);
     tokio::select! {
         _ = upstream => {}
         _ = downstream => {}

@@ -19,6 +19,7 @@ type Config struct {
 	Quick       bool
 	LatencyReqs int           // sequential small requests per trial
 	Sizes       []int         // bulk transfer sizes in bytes
+	StdioBytes  int           // download size through a stdio remote; 0 = skip
 	Concurrency int           // simultaneous tunnelled connections
 	ConcBytes   int           // bytes per concurrent connection
 	Budget      time.Duration // stop starting new rounds after this; 0 = none
@@ -27,13 +28,13 @@ type Config struct {
 // DefaultConfig is what CI runs.
 func DefaultConfig() Config {
 	return Config{Iterations: 7, LatencyReqs: 500, Sizes: []int{1 * mb, 10 * mb, 100 * mb},
-		Concurrency: 50, ConcBytes: 100 * kb, Budget: 8 * time.Minute}
+		StdioBytes: 10 * mb, Concurrency: 50, ConcBytes: 100 * kb, Budget: 8 * time.Minute}
 }
 
 // QuickConfig is a local smoke run.
 func QuickConfig() Config {
 	return Config{Iterations: 1, Quick: true, LatencyReqs: 30, Sizes: []int{1 * mb},
-		Concurrency: 8, ConcBytes: 10 * kb}
+		StdioBytes: 1 * mb, Concurrency: 8, ConcBytes: 10 * kb}
 }
 
 // Metrics lists the metrics a trial produces for cfg, in report order.
@@ -45,6 +46,9 @@ func Metrics(cfg Config) []MetricDef {
 	}
 	for _, s := range cfg.Sizes {
 		defs = append(defs, MetricDef{Name: fmt.Sprintf("throughput_%dMB_MBps", s/mb), Unit: "MB/s", HigherBetter: true})
+	}
+	if cfg.StdioBytes > 0 {
+		defs = append(defs, MetricDef{Name: stdioMetric(cfg), Unit: "MB/s", HigherBetter: true})
 	}
 	return append(defs,
 		MetricDef{Name: "concurrent_total_ms", Unit: "ms"},
