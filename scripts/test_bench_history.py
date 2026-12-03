@@ -228,8 +228,6 @@ class RecordStep(unittest.TestCase):
         self.dir = Path(self.tmp.name)
         self.origin = self.dir / "origin.git"
         self.checkout = self.dir / "checkout"
-        self.runner_temp = self.dir / "runner"
-        (self.runner_temp / "results").mkdir(parents=True)
         self.summary = self.dir / "summary.md"
         self.env = {
             "PATH": os.environ["PATH"],
@@ -255,10 +253,13 @@ class RecordStep(unittest.TestCase):
         return r.stdout
 
     def record(self, run_id):
-        (self.runner_temp / "results" / "bench.json").write_text(json.dumps(
+        # Every job gets a fresh runner, so each run has its own RUNNER_TEMP.
+        runner_temp = self.dir / f"runner-{run_id}"
+        (runner_temp / "results").mkdir(parents=True)
+        (runner_temp / "results" / "bench.json").write_text(json.dumps(
             bench({"rust-go": 120, "go-rust": 100, "rust-rust": 150},
                   {"rust-go": 3.0, "go-rust": 5.0, "rust-rust": 2.5})))
-        env = dict(self.env, RUNNER_TEMP=str(self.runner_temp), GITHUB_WORKSPACE=str(ROOT),
+        env = dict(self.env, RUNNER_TEMP=str(runner_temp), GITHUB_WORKSPACE=str(ROOT),
                    GITHUB_STEP_SUMMARY=str(self.summary), RUN_ID=run_id, SHA="d" * 40,
                    EVENT="workflow_dispatch", REF_NAME="main")
         # GitHub runs `run:` steps with `bash --noprofile --norc -eo pipefail {0}`.
