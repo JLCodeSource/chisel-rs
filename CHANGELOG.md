@@ -25,6 +25,8 @@ chisel-rs becomes embeddable, keeps its performance lead, and closes more gaps w
 - Local listening proxies report `Stream error` and close counts like Go.
 - A flag value that starts with a dash is never rewritten.
 - The `config` handshake JSON is byte-for-byte Go's.
+- Wildcard listeners (`0.0.0.0`, an empty host, or `::`) are dual-stack for TCP and UDP, as Go's are: they accept IPv6 and IPv4 clients, and a UDP reply goes back in the client's own family. A port already held by an IPv4-only listener counts as taken on macOS and Windows too.
+- On Windows, UDP remotes and SOCKS UDP survive the ICMP-unreachable errors Windows reports on a later receive, and SOCKS UDP drops an oversize datagram that Windows refuses to send, as Go does on each.
 
 ### Performance
 
@@ -34,14 +36,15 @@ chisel-rs becomes embeddable, keeps its performance lead, and closes more gaps w
 ### Releases and testing
 
 - Releases publish all six crates to crates.io from the release tag, and every push to `main` dry-runs the packaging against this tree's code only. `chisel-rs-russh` is 0.65.5, adding three russh patches (`vendor/russh/CHISEL_PATCHES.md`).
-- The conformance suite grew from 258 to 280 tests, all passing in all four client-server combinations, with a slow lane for the 30 s and 35 s defaults. CI runs every test twice to catch flaky ones, and conformance runs no longer collide over ports.
+- The conformance suite grew from 258 to 282 tests, all passing in all four client-server combinations, with a slow lane for the 30 s and 35 s defaults. CI runs every test twice to catch flaky ones, and conformance runs no longer collide over ports.
+- The conformance suite also runs on macOS and Windows ([docs/conformance-platforms.md](docs/conformance-platforms.md)), nightly and on every push to `main`, each platform with its own ratchet: it expects the Linux list minus a short list of exclusions, each with its reason. The Linux run still gates every pull request.
 - Multi-hop chaining is tested in all four combinations and documented in [docs/chaining.md](docs/chaining.md).
 - Design records for v0.3's opt-in extensions are proposed (decisions 0005 to 0011: extension mode, client keys, VPN mode, a QUIC data path, MASQUE, a GUI, dynamic port mappings). None is implemented in 0.2.
 
 ### Known limits
 
 - **go-rust connect time**: a Go client connects to a Rust server at 1.03 to 1.10 times Go-Go's connect time; throughput and CPU are at parity or better.
-- **Windows and macOS conformance**: the conformance suite runs on Linux only; the other platforms are covered by the Rust unit and integration tests.
+- **Windows and macOS conformance**: a few tests are excluded on those platforms ([docs/conformance-platforms.md](docs/conformance-platforms.md)), because the platform itself differs, for Go and Rust alike: on Windows, POSIX signals cannot be sent to another process, there are no POSIX file modes, an authfile cannot be renamed over while open, and error messages carry the platform's own wording; macOS has no `127.0.0.2`. A Go client on either ignores `SSL_CERT_FILE`, which the Rust client honours.
 - The other limits of 0.1.0 still apply (TLS policy and other behaviours that are not observable, the version string of an unstamped build, the SIGUSR2 stats).
 
 ## [0.1.0] - 2026-12-02
