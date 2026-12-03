@@ -15,6 +15,13 @@ fn config() -> Config {
     config
 }
 
+/// Nothing accepts on `addr`. A blocking connect never yields to the runtime, so a listener
+/// that a not-yet-polled task still owns is caught on every platform, not only when the
+/// scheduler happens to run that task first.
+fn not_listening(addr: std::net::SocketAddr) -> bool {
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_err()
+}
+
 async fn started() -> Server {
     let server = Server::new(config()).unwrap();
     server.start("127.0.0.1", "0").await.unwrap();
@@ -118,7 +125,7 @@ async fn start_listens_and_shutdown_ends_wait() {
         .await
         .expect("wait returns after shutdown")
         .unwrap();
-    assert!(TcpStream::connect(addr).await.is_err());
+    assert!(not_listening(addr), "still listening after wait returned");
 }
 
 #[tokio::test]
@@ -131,7 +138,7 @@ async fn close_ends_wait_at_once() {
         .await
         .expect("close does not wait for the grace period")
         .unwrap();
-    assert!(TcpStream::connect(addr).await.is_err());
+    assert!(not_listening(addr), "still listening after wait returned");
 }
 
 #[tokio::test]
@@ -181,6 +188,13 @@ async fn dropping_a_running_server_closes_its_listener() {
     let server = started().await;
     let addr = server.local_addr().unwrap();
     drop(server);
-    tokio::task::yield_now().await;
-    assert!(TcpStream::connect(addr).await.is_err());
+    // Drop cannot wait, so the listener goes once the runtime runs the stopped task.
+    let released = async {
+        while !not_listening(addr) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(Duration::from_secs(5), released)
+        .await
+        .expect("the listener outlived the dropped server");
 }
