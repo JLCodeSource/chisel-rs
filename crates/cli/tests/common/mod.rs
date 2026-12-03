@@ -1,10 +1,11 @@
 //! Shared process and port helpers for the CLI integration tests.
 //!
 //! The hazard these exist for: a port picked with [`free_port`] is free only until the next
-//! `bind`, and any other listener on it makes a TCP connect probe succeed. So a server is never
-//! declared ready by connecting to its port. [`Proc::start_server_on`] waits for the server's own
-//! `Listening on` log line (printed only after a successful bind, by Go and Rust alike) and
-//! treats a death by address-in-use as "pick another port".
+//! `bind`, and any other listener on it makes a TCP connect probe succeed. So a process is never
+//! declared ready by connecting to its port. [`Proc::start_ready`] waits for something only that
+//! process can produce (for a chisel server, its `Listening on` line, printed only after a
+//! successful bind, by Go and Rust alike: [`Proc::start_server_on`]) and treats a death by a lost
+//! port as "pick another port" ([`with_free_ports`]).
 
 #![allow(dead_code)] // each test binary uses a different subset
 
@@ -77,14 +78,85 @@ impl Proc {
 
     /// Waits until the log contains `needle`; panics with the log after 10 s.
     pub fn wait_log(&self, needle: &str) {
-        let deadline = Instant::now() + READY_WITHIN;
+        self.wait_log_count(needle, 1, READY_WITHIN);
+    }
+
+    /// Waits until the log has at least `n` occurrences of `needle`; panics with the log after
+    /// `within`.
+    pub fn wait_log_count(&self, needle: &str, n: usize, within: Duration) {
+        let deadline = Instant::now() + within;
         while Instant::now() < deadline {
-            if self.logs().contains(needle) {
+            if self.logs().matches(needle).count() >= n {
                 return;
             }
             std::thread::sleep(POLL);
         }
-        panic!("no {needle:?} within {READY_WITHIN:?}:\n{}", self.logs());
+        panic!("no {n}x {needle:?} within {within:?}:\n{}", self.logs());
+    }
+
+    /// Sends signal `name` (as `kill -s` spells it) to the process.
+    #[cfg(unix)]
+    pub fn signal(&self, name: &str) {
+        let status = Command::new("kill")
+            .args(["-s", name, &self.child.id().to_string()])
+            .status()
+            .expect("run kill");
+        assert!(status.success());
+    }
+
+    /// Waits for the process to exit and returns its exit code, with its whole log collected;
+    /// panics with the log after `within`.
+    pub fn wait_exit(&mut self, within: Duration) -> Option<i32> {
+        let deadline = Instant::now() + within;
+        while Instant::now() < deadline {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                self.drain_log();
+                return status.code();
+            }
+            std::thread::sleep(POLL);
+        }
+        panic!("still running after {within:?}:\n{}", self.logs());
+    }
+
+    /// Lets the reader collect what an exited process wrote.
+    fn drain_log(&mut self) {
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+
+    /// Starts `bin args` and returns once `ready` holds for it. A process that exits first lost
+    /// its port if `port_taken` says so of its log (retry on another port), and failed otherwise.
+    /// Readiness must be something only this process can produce, never a connect probe.
+    pub fn start_ready(
+        bin: impl AsRef<OsStr>,
+        args: &[&str],
+        env: &[(&str, &str)],
+        ready: impl Fn(&Proc) -> bool,
+        port_taken: impl Fn(&str) -> bool,
+    ) -> Result<Self, StartError> {
+        let mut proc = Proc::start(bin, args, env);
+        let deadline = Instant::now() + READY_WITHIN;
+        loop {
+            if proc.child.try_wait().unwrap().is_some() {
+                proc.drain_log();
+                let log = proc.logs();
+                return Err(if port_taken(&log) {
+                    StartError::AddrInUse(log)
+                } else {
+                    StartError::Failed(log)
+                });
+            }
+            if ready(&proc) {
+                return Ok(proc);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "never became ready within {READY_WITHIN:?}:\n{}",
+                proc.logs()
+            );
+            std::thread::sleep(POLL);
+        }
     }
 
     /// Starts `bin server --host 127.0.0.1 --port <port> <extra>` and returns once it reports
@@ -98,35 +170,18 @@ impl Proc {
         let port_arg = port.to_string();
         let mut args = vec!["server", "--host", "127.0.0.1", "--port", &port_arg];
         args.extend_from_slice(extra);
-        let mut proc = Proc::start(bin, &args, env);
-        let deadline = Instant::now() + READY_WITHIN;
-        loop {
-            if proc.logs().contains("Listening on") {
-                return Ok(proc);
-            }
-            if proc.child.try_wait().unwrap().is_some() {
-                // Let the reader drain what the dead process wrote.
-                if let Some(reader) = proc.reader.take() {
-                    let _ = reader.join();
-                }
-                let log = proc.logs();
-                return Err(if address_in_use(&log) {
-                    StartError::AddrInUse(log)
-                } else {
-                    StartError::Failed(log)
-                });
-            }
-            assert!(
-                Instant::now() < deadline,
-                "server never reported Listening on:\n{}",
-                proc.logs()
-            );
-            std::thread::sleep(POLL);
-        }
+        Proc::start_ready(
+            bin,
+            &args,
+            env,
+            |server| server.logs().contains("Listening on"),
+            address_in_use,
+        )
     }
 }
 
-fn address_in_use(log: &str) -> bool {
+/// Whether a log reports a failed bind because the address is taken (Go's and Rust's wording).
+pub fn address_in_use(log: &str) -> bool {
     let log = log.to_lowercase();
     log.contains("address already in use") || log.contains("only one usage of each socket")
 }
@@ -138,18 +193,30 @@ impl Drop for Proc {
     }
 }
 
+/// Held while a process is being started on just-picked ports.
+static STARTING: Mutex<()> = Mutex::new(());
+
 /// Starts a server on a free port, picking another port if it loses the race for this one.
-/// Starts are serialised so two servers cannot race for one just-released port.
 pub fn start_server(bin: impl AsRef<OsStr>, extra: &[&str], env: &[(&str, &str)]) -> (Proc, u16) {
-    static STARTING: Mutex<()> = Mutex::new(());
+    let (server, [port]) =
+        with_free_ports(|[port]| Proc::start_server_on(bin.as_ref(), port, extra, env));
+    (server, port)
+}
+
+/// Runs `start` on `N` fresh ports until it does not lose one of them to another process (at
+/// most 10 tries); returns its result and the ports. Starts are serialised so two of them
+/// cannot race for one just-released port.
+pub fn with_free_ports<const N: usize, T>(
+    mut start: impl FnMut([u16; N]) -> Result<T, StartError>,
+) -> (T, [u16; N]) {
     let _one_at_a_time = STARTING.lock().unwrap_or_else(|e| e.into_inner());
     for _ in 0..10 {
-        let port = free_port();
-        match Proc::start_server_on(bin.as_ref(), port, extra, env) {
-            Ok(proc) => return (proc, port),
+        let ports = std::array::from_fn(|_| free_port());
+        match start(ports) {
+            Ok(started) => return (started, ports),
             Err(StartError::AddrInUse(_)) => continue,
-            Err(StartError::Failed(log)) => panic!("server failed to start:\n{log}"),
+            Err(StartError::Failed(log)) => panic!("failed to start:\n{log}"),
         }
     }
-    panic!("could not find a free port for a server");
+    panic!("could not find {N} free port(s)");
 }
