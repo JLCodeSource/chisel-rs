@@ -179,7 +179,7 @@ func TestServerPidFile(t *testing.T) {
 	dir := t.TempDir()
 	port := harness.FreePort(t)
 	p := harness.Spawn(t, harness.Cmd{Bin: harness.ServerBin(t), Args: []string{"server", "--port", fmt.Sprint(port), "--pid"}, Dir: dir})
-	p.WaitLog(t, "Listening", harness.StartWait)
+	p.WaitListening(t)
 	assertPidFile(t, dir, p.Pid())
 }
 
