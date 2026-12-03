@@ -6,17 +6,21 @@ its own ratchet, in `.github/workflows/conformance-platforms.yml`.
 
 ## How the lanes work
 
-- `CONFORMANCE_OS=macos` or `windows` selects a platform lane (`conformance/matrix`): it uses
-  expectations from `conformance/expectations/<os>/<combo>.txt` and writes results to
+- `CONFORMANCE_OS=macos` or `windows` selects a platform lane (`conformance/matrix`). The lane
+  expects **the Linux list minus that platform's exclusions**: `conformance/expectations/<combo>.txt`
+  minus `conformance/expectations/<os>/<combo>.exclude`. Its results go to
   `conformance/results/<os>/`. The variable is not called `OS`, because Windows sets
-  `OS=Windows_NT` itself. Unset means Linux, whose files under `conformance/expectations/` are
-  the gate.
+  `OS=Windows_NT` itself. Unset means Linux, which is the gate and has no exclusions.
+- So **a new test is expected on every platform as soon as it joins the Linux list.** If it
+  fails on one, that platform's lane reports a regression, and the fix is a bug fix or an
+  exclusion with its reason in the tables below.
 - Each lane builds both binaries on its own OS (`chisel-go.exe` and `chisel.exe` on Windows),
-  runs every test twice (`COUNT=2`), then that OS's ratchet. A regression, or a stable pass that
-  isn't listed, fails the lane, exactly as on Linux.
-- The platform expectations follow the same rules as Linux's: sorted, one test per line, and a
-  line is only removed by a bead that allows it. They were seeded from the lanes' first runs
-  (PR #146), from tests that passed both times.
+  runs every test twice (`COUNT=2`), then its ratchet. A regression fails the lane, as on Linux.
+  An excluded test that passes also fails it, with `remove it from expectations/<os>/<combo>.exclude`.
+- The `.exclude` files are sorted, with a `#` header, like every expectations file. Tests guard
+  that each exclusion names a test the Linux list expects, and that it is named in this document
+  under its platform. `make ratchet-update` does not apply to a platform lane (it refuses); edit
+  the `.exclude` file instead.
 - Benchmarks are unaffected (they stay Linux-only, in bench.yml).
 
 ## When they run, and why they don't gate every pull request
@@ -40,9 +44,9 @@ that touch `crates/`, `vendor/` or `conformance/`.
 
 ## Tests not expected on a platform, and why
 
-These are the only differences from the Linux lists. Each is either a skip with a specific reason
-in the test, or a test left out of that OS's expectations because Go itself (the reference)
-behaves differently there.
+These are the platforms' `.exclude` files, the only differences from the Linux lists. Each test is
+either skipped there with a specific reason in the test, or behaves differently because Go itself
+(the reference) does, or hits a Rust bug with a bead.
 
 ### macOS
 
@@ -59,7 +63,7 @@ behaves differently there.
 | `TestAuthFileReloadRenameOver`, `TestAuthFileReloadSymlinkSwap` | all | **Skipped** on Windows: they replace the authfile by renaming over it, and Windows refuses to rename over a file another process may have open ("Access is denied"), so the swap is racy (RenameOver) or always fails (the `..data` symlink swap). |
 | `TestClientPidFile`, `TestServerPidFile`, `TestKeygenWritesKeyFileMode0600` | all | No POSIX file modes: Windows reports `-rw-rw-rw-`. |
 | `TestTLSServerMissingCAIsFatal`, `TestTLSServerMissingCertFileIsFatal` | all | Error wording: Windows says "The system cannot find the file specified", where the test pins POSIX's "no such file". |
-| `TestClientLogsStreamErrorWhenTheTargetRefuses`, `TestServerLogsStreamErrorWhenTheReverseTargetRefuses` | all | Error wording: Go's dial error on Windows is `connectex: No connection could be made…`, where the test pins `connect: connection refused`. |
+| `TestClientLogsStreamErrorWhenTheTargetRefuses`, `TestServerLogsStreamErrorWhenTheReverseTargetRefuses`, `TestBackendUnreachableIsBadGatewayAndLogged` | all | Error wording: Go's dial error on Windows is `connectex: No connection could be made…`, where the test pins `connect: connection refused`. |
 | `TestClientLogsConnectionErrorOnReset` | all | Error wording for a reset connection (`wsarecv: An existing connection was forcibly closed…` rather than ECONNRESET's text). |
 | `TestClientBindFailureNamesTheProxy`, `TestClientDuplicateLocalPortFails` | all | Bind errors: Windows words "address already in use" differently, and its bind rules for a port already held differ from POSIX's. |
 | `TestSocksUDPDisconnectClosesControl` | all | Windows ends the SOCKS control connection with a reset (`forcibly closed by the remote host`) where POSIX sees a clean close. |
@@ -67,7 +71,7 @@ behaves differently there.
 | `TestReverseBindFailureRejectsSession`, `TestReverseBindFailureLeavesServerUsable`, `TestReverseBindFailureOneOfManyRejectsAll` | go-rust, rust-rust (a **Rust server**) | **A Rust bug, bead crs-w2b.** Go listens on a dual-stack socket for a wildcard address; the Rust server binds IPv4-only, which Windows allows beside the test's dual-stack holder, so it fails to reject a busy reverse port. The same gap exists on every platform (an IPv6 client is refused by a Rust wildcard listener). |
 | `TestSocksUDPRejectsUnassociatedAndMalformedPackets` | rust-go, rust-rust (a **Rust client**) | **A Rust bug, bead crs-k84** (likely `WSAECONNRESET` on a UDP socket ending the relay). |
 
-When a Rust bug above is fixed, its bead adds the tests back to that OS's expectations.
+When a Rust bug above is fixed, its bead removes the tests from that OS's `.exclude` files.
 
 The Windows lane does not run upstream's own Go unit tests (`upstream/chisel`, `go test ./...`).
 Their Windows failures are tracked separately in pf-qh3k, and upstream's behaviour is never
@@ -76,6 +80,6 @@ changed here.
 ## Running a lane locally
 
 A lane needs its OS: on a Mac, `CONFORMANCE_OS=macos make ratchet`. On Windows, run the same
-from Git Bash with Go and Rust installed. `CONFORMANCE_OS` on Linux would just check Linux results
-against another OS's list, so don't. The CI artifacts (`conformance-results-<os>`, kept 14 days)
+from Git Bash with Go and Rust installed. On Linux, `CONFORMANCE_OS` would hold Linux results to
+another platform's exclusions, so don't use it there. The CI artifacts (`conformance-results-<os>`, kept 14 days)
 hold every run's JSON results.
