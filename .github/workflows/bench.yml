@@ -88,3 +88,57 @@ jobs:
           path: |
             bench.json
             bench.md
+
+  # Keeps every run on main or a v* tag: appends it to history.jsonl on the bench-results branch
+  # and shows the trend (scripts/bench-history, docs/perf.md "Trend"). Artifacts expire after 90
+  # days at most, so they cannot hold a history across releases. This is the only job that can
+  # write; it runs only the workflow's own script and pushes nothing but bench-results.
+  # Pushes made with the job's GITHUB_TOKEN start no other workflows.
+  record:
+    name: Record in the bench-results history
+    needs: bench
+    if: github.repository == 'JLCodeSource/chisel-rs' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency:
+      group: bench-results
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: bench-results
+          path: ${{ runner.temp }}/results
+      - name: Append this run to history.jsonl
+        env:
+          RUN_ID: ${{ github.run_id }}
+          SHA: ${{ github.sha }}
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          data="$RUNNER_TEMP/bench-data"
+          if git ls-remote --exit-code --heads origin bench-results >/dev/null; then
+            git fetch --no-tags --depth=1 origin bench-results
+            git worktree add --detach "$data" FETCH_HEAD
+          else
+            git worktree add --detach "$data"
+            git -C "$data" checkout -q --orphan bench-results
+            git -C "$data" rm -rq .
+          fi
+          python3 "$GITHUB_WORKSPACE/scripts/bench-history" append --history "$data/history.jsonl" \
+            --bench "$RUNNER_TEMP/results/bench.json" --id "$RUN_ID" --sha "$SHA" \
+            --event "$EVENT" --branch "$REF_NAME" --date "$(date -u +%F)"
+          cd "$data"
+          git add history.jsonl
+          if git diff --cached --quiet; then
+            echo "run $RUN_ID is already in the history"
+          else
+            git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -qm "chore: record Bench run $RUN_ID ($REF_NAME)"
+            git push origin HEAD:refs/heads/bench-results
+          fi
+          python3 "$GITHUB_WORKSPACE/scripts/bench-history" trend --history history.jsonl --last 12 \
+            >> "$GITHUB_STEP_SUMMARY"

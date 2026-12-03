@@ -61,4 +61,23 @@ Earlier context: the three confirming runs in PR 93 put go-rust's throughput at 
 
 To record a newer run in the table above: `scripts/readme-perf --import <run id>`, then `scripts/readme-perf --write`, and point `BENCH_RUN` in `scripts/test_release_docs.py` at it.
 
+## Trend
+
+Every Bench run on `main` (weekly or by hand) and on a `v*` tag is kept: the workflow's `record`
+job appends the run's `bench.json`, with the run that produced it, as one line of `history.jsonl`
+on the [`bench-results`](https://github.com/JLCodeSource/chisel-rs/tree/bench-results) branch, and
+puts the trend in the job summary. That job is the only one in the workflow that can write, and it
+pushes only `bench-results` (never `main`). A data branch, not artifacts: artifacts expire after 90
+days at most, which would lose the history across releases.
+
+[`scripts/bench-history`](../scripts/bench-history) `trend` turns the history into one table per
+ratio (rust-rust / go-go and go-rust / go-go): each metric's median ratio over go-go, one column
+per run, oldest first. A ratio that moved the wrong way by more than 25% (`--threshold`) against
+the previous run is marked ⚠. To see it locally:
+
+```sh
+git fetch origin bench-results
+git show origin/bench-results:history.jsonl | scripts/bench-history trend --history - --last 12
+```
+
 Upstream's original single-sample numbers are kept, marked historical, in [`upstream/chisel/test/bench/perf.md`](../upstream/chisel/test/bench/perf.md).

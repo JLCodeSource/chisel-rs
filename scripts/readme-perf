@@ -24,12 +24,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+from bench_report import BASELINE, REPO, better, ratio
 from generated_block import Missing, fail, sync
 
 START = "<!-- PERF:START -->"
 END = "<!-- PERF:END -->"
-REPO = "JLCodeSource/chisel-rs"
-BASELINE = "go-go"
 # Combos are written client-server, in the order conformance/cmd/bench reports them.
 COMBOS = ("go-go", "rust-go", "go-rust", "rust-rust")
 # The two ratios over BASELINE: the gain from Rust on both ends, and Go-client parity.
@@ -63,18 +62,6 @@ def label(metric):
     m = THROUGHPUT.match(metric["name"])
     name = f"Throughput, {m.group(1)} MB" if m else LABELS.get(metric["name"], metric["name"])
     return f"{name} ({metric['unit']})"
-
-
-def better(metric):
-    return "↑ higher" if metric.get("higher_better") else "↓ lower"
-
-
-def ratio(metric, combo, field="median"):
-    base = metric["combos"].get(BASELINE, {}).get("median")
-    value = metric["combos"].get(combo, {}).get(field)
-    if not base or value is None:
-        return None
-    return value / base
 
 
 def ratio_cell(metric, combo):
