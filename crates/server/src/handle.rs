@@ -284,7 +284,6 @@ impl Server {
             users: self.users.clone(),
             tls,
             backend: self.backend.clone(),
-            request_log: self.config.verbose,
             log: self.log.clone(),
             ..session::Options::from_env(&|k| std::env::var(k).ok())
         };

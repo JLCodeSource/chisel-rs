@@ -105,10 +105,8 @@ pub struct Options {
     pub tls: Option<Tls>,
     /// `--backend`/`--proxy`: where non-chisel HTTP requests go.
     pub backend: Option<Backend>,
-    /// `-v`: log every HTTP request on stdout, like Go's requestlog wrapper
-    /// (`server/server.go:175-179`).
-    pub request_log: bool,
-    /// The handle's logger.
+    /// The handle's logger; with `-v` it also logs every HTTP request, like Go's requestlog
+    /// wrapper (`server/server.go:175-179`).
     pub log: Logger,
 }
 
@@ -152,7 +150,6 @@ impl Default for Options {
             users: Arc::default(),
             tls: None,
             backend: None,
-            request_log: false,
             log: crate::log::stderr(),
         }
     }
@@ -217,12 +214,15 @@ where
         head = Head::read(&mut stream) => head?,
         () = stopped(&mut stop) => return Ok(()),
     };
-    let log = options.request_log.then(|| RequestLog::start(&head, ip));
+    let request =
+        (options.log.verbose()).then(|| RequestLog::start(&head, ip, options.log.clone()));
     let key = match head.route(&options.log) {
         Route::Chisel(key) => key,
-        Route::Rejected(rejection) => return reject(&mut stream, rejection, log.as_ref()).await,
+        Route::Rejected(rejection) => {
+            return reject(&mut stream, rejection, request.as_ref()).await;
+        }
         Route::Plain => {
-            return serve_plain(stream, head, options.backend.as_ref(), ip, log.as_ref()).await;
+            return serve_plain(stream, head, options.backend.as_ref(), ip, request.as_ref()).await;
         }
     };
     // Tunnels are hijacked connections in Go: shutdown closes them at once, only plain
@@ -233,8 +233,8 @@ where
     };
     // Go logs a hijacked request once its handler returns, i.e. when the session ends, and
     // as a 200 with no body: the upgrade never went through `WriteHeader` or `Write`.
-    if let Some(log) = log {
-        log.finish(200, 0);
+    if let Some(request) = request {
+        request.finish(200, 0);
     }
     ended
 }

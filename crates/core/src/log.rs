@@ -9,6 +9,9 @@ use std::sync::Arc;
 pub enum Level {
     Info,
     Debug,
+    /// One line of the `-v` HTTP request log (Go's jpillora/requestlog wrapper), in its own
+    /// format and with no prefix.
+    Request,
 }
 
 /// One log line of a handle, before it is written anywhere.
@@ -23,9 +26,13 @@ pub struct Record<'a> {
 }
 
 impl Record<'_> {
-    /// Go's text for the line, without the timestamp: `<prefix>: <message>`.
+    /// Go's text for the line: `<prefix>: <message>` without the timestamp, or for a
+    /// [`Level::Request`] record the request-log line as it is (it carries its own stamp).
     pub fn line(&self) -> String {
-        format!("{}: {}", self.prefix, self.message)
+        match self.level {
+            Level::Request => self.message.to_string(),
+            _ => format!("{}: {}", self.prefix, self.message),
+        }
     }
 }
 
@@ -62,6 +69,28 @@ impl Logger {
             prefix,
             verbose,
             sink,
+        }
+    }
+
+    /// Whether debug lines (and the request log) are on.
+    pub fn verbose(&self) -> bool {
+        self.verbose
+    }
+
+    /// One request-log line, only when verbose (Go wraps its handler in requestlog only with
+    /// `-v`). Without a sink it goes to stdout bare, as requestlog prints it.
+    pub fn request(&self, line: &str) {
+        if !self.verbose {
+            return;
+        }
+        let record = Record {
+            level: Level::Request,
+            prefix: self.prefix,
+            message: line,
+        };
+        match &self.sink {
+            Some(sink) => (sink.0)(&record),
+            None => println!("{line}"),
         }
     }
 

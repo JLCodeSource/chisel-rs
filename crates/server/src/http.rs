@@ -459,6 +459,7 @@ where
 /// once a request is answered,
 /// `<2006/01/02 15:04:05.000> <METHOD> <path> <code> <duration>[ <size>][ (<ip>)]`.
 pub struct RequestLog {
+    log: Logger,
     start: Instant,
     stamp: String,
     method: String,
@@ -467,9 +468,10 @@ pub struct RequestLog {
 }
 
 impl RequestLog {
-    /// Starts the clock for the request `head` from `peer`.
-    pub fn start(head: &Head, peer: Option<IpAddr>) -> Self {
+    /// Starts the clock for the request `head` from `peer`, to be logged through `log`.
+    pub fn start(head: &Head, peer: Option<IpAddr>, log: Logger) -> Self {
         RequestLog {
+            log,
             start: Instant::now(),
             stamp: chrono::Local::now()
                 .format("%Y/%m/%d %H:%M:%S%.3f")
@@ -480,9 +482,10 @@ impl RequestLog {
         }
     }
 
-    /// Prints the line for an answer with status `code` and a body of `size` bytes.
+    /// Logs the line for an answer with status `code` and a body of `size` bytes.
     pub fn finish(&self, code: u16, size: u64) {
-        println!("{}", self.line(code, size, self.start.elapsed()));
+        self.log
+            .request(&self.line(code, size, self.start.elapsed()));
     }
 
     fn line(&self, code: u16, size: u64, took: Duration) -> String {
@@ -751,7 +754,11 @@ mod tests {
     /// non-empty body, IP only when known.
     #[test]
     fn request_log_line_shape() {
-        let log = RequestLog::start(&head("POST /x?y=1 HTTP/1.1\r\n\r\n"), None);
+        let log = RequestLog::start(
+            &head("POST /x?y=1 HTTP/1.1\r\n\r\n"),
+            None,
+            crate::log::stderr(),
+        );
         let line = log.line(404, 1_500, Duration::from_micros(42));
         let (stamp, rest) = line.split_at(23);
         assert_eq!(stamp.len(), "2006/01/02 15:04:05.000".len());
@@ -759,6 +766,7 @@ mod tests {
         let log = RequestLog::start(
             &head("GET / HTTP/1.1\r\nX-Real-Ip: 198.51.100.9\r\n\r\n"),
             None,
+            crate::log::stderr(),
         );
         assert!(
             log.line(200, 0, Duration::from_secs(1))
