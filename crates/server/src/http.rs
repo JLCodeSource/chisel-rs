@@ -396,42 +396,42 @@ where
         req.push_str("Connection: close\r\n");
     }
     req.push_str("\r\n");
-    let answer = match &backend.tls {
+    let (piped, answer) = match &backend.tls {
         Some((connector, name)) => {
             let upstream = connector
                 .connect(name.clone(), tcp)
                 .await
                 .map_err(|e| e.to_string())?;
-            let mut upstream = Metered::new(upstream);
-            let piped = pipe(&mut stream, &mut upstream, &req).await;
-            (piped, upstream.answer())
+            relay(&mut stream, upstream, &req).await
         }
-        None => {
-            let mut upstream = Metered::new(tcp);
-            let piped = pipe(&mut stream, &mut upstream, &req).await;
-            (piped, upstream.answer())
-        }
+        None => relay(&mut stream, tcp, &req).await,
     };
-    if let (Some(log), (_, Some((code, size)))) = (log, &answer) {
-        log.finish(*code, *size);
+    if let (Some(log), Some((code, size))) = (log, answer) {
+        log.finish(code, size);
     }
-    answer.0
+    piped
 }
 
-/// Sends `req` upstream, then copies both ways until either side closes.
-async fn pipe<C, U>(client: &mut C, mut upstream: U, req: &str) -> Result<(), String>
+/// Sends `req` upstream, then copies both ways until either side closes. Also returns the
+/// backend's status and body size for the request log, once its response head went by.
+async fn relay<C, U>(
+    client: &mut C,
+    upstream: U,
+    req: &str,
+) -> (Result<(), String>, Option<(u16, u64)>)
 where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
 {
-    upstream
-        .write_all(req.as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
-    chisel_tunnel::stats::copy_both(client, &mut upstream)
-        .await
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    let mut upstream = Metered::new(upstream);
+    let piped = match upstream.write_all(req.as_bytes()).await {
+        Ok(()) => chisel_tunnel::stats::copy_both(client, &mut upstream)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    (piped, upstream.answer())
 }
 
 /// One line of Go's request log: with `-v` the server wraps its handler in
