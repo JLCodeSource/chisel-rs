@@ -173,3 +173,21 @@ fn keygen_cases_write_the_expected_key() {
         }
     }
 }
+
+/// Go's server signs with `crypto/ecdsa`, whose nonce is random (hedged), so the same
+/// exchange hash signs differently each time; RFC 6979's deterministic nonce repeats.
+/// Either way the signature must verify against the host key.
+#[test]
+fn host_key_signatures_are_randomized_like_gos_and_verify() {
+    use russh::keys::signature::Verifier;
+    use russh::keys::ssh_encoding::Decode;
+    let key = chisel_core::keys::PrivateKey::from_seed(b"sign").host_key();
+    let data = b"exchange hash";
+    let a = key.sign(data).unwrap();
+    let b = key.sign(data).unwrap();
+    assert_ne!(a, b, "same signature twice: a deterministic nonce");
+    for blob in [a, b] {
+        let signature = russh::keys::ssh_key::Signature::decode(&mut &blob[..]).unwrap();
+        Verifier::verify(key.ssh_key().public_key().key_data(), data, &signature).unwrap();
+    }
+}

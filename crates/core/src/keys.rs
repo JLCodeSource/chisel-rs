@@ -195,12 +195,35 @@ impl PrivateKey {
 }
 
 /// A server host key: any key `ssh.ParsePrivateKey` accepts, not only the P-256 keys chisel derives.
+#[derive(Clone)]
 pub struct HostKey(russh::keys::PrivateKey);
 
 impl HostKey {
     /// The key in the form the SSH server takes.
     pub fn ssh_key(&self) -> &russh::keys::PrivateKey {
         &self.0
+    }
+
+    /// Signs `data` (the key exchange hash) with this key, returning the encoded SSH
+    /// signature, or `None` if the key cannot sign.
+    pub fn sign(&self, data: &[u8]) -> Option<Vec<u8>> {
+        use russh::keys::signature::Signer;
+        use russh::keys::ssh_encoding::Encode;
+        let signature: russh::keys::ssh_key::Signature = self.0.key_data().try_sign(data).ok()?;
+        signature.encode_vec().ok()
+    }
+
+    /// The SSH server's [`russh::server::HostKeySigner`] for this key: it signs with
+    /// [`HostKey::sign`] when russh asks for this key, and leaves any other key to russh.
+    pub fn signer(&self) -> std::sync::Arc<russh::server::HostKeySigner> {
+        let host = self.clone();
+        std::sync::Arc::new(move |key: &russh::keys::PrivateKey, data: &[u8]| {
+            if key.public_key() == host.0.public_key() {
+                host.sign(data)
+            } else {
+                None
+            }
+        })
     }
 
     /// Base64 SHA-256 of the ssh public key blob (the `Fingerprint <fp>` log line).
