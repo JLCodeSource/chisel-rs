@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -194,16 +196,27 @@ func LaneFor(getenv func(string) string) Lane {
 	if n, err := strconv.Atoi(getenv("COUNT")); err == nil && n > 0 {
 		l.Count = n
 	}
+	// A platform lane (CONFORMANCE_OS) has its own files; Linux, the gate, has none.
+	if goos := getenv(OSEnv); goos != "" {
+		l.ExpectDir, l.ResultsDir = path.Join(l.ExpectDir, goos), path.Join(l.ResultsDir, goos)
+	}
 	if getenv("SLOW") == "" {
 		return l
 	}
-	l.Slow, l.ExpectDir, l.ResultsDir = true, "expectations/slow", "results/slow"
+	l.Slow, l.ExpectDir, l.ResultsDir = true, path.Join(l.ExpectDir, "slow"), path.Join(l.ResultsDir, "slow")
 	l.Env = []string{"CHISEL_SLOW=1"}
 	if l.Run == "" {
 		l.Run = "^TestSlow"
 	}
 	return l
 }
+
+// OSEnv names the platform lane: "macos" or "windows" (crs-82p). Unset is Linux, whose
+// expectations are the gate. Not "OS": Windows sets OS=Windows_NT itself.
+const OSEnv = "CONFORMANCE_OS"
+
+// PlatformLanes are the values OSEnv accepts.
+var PlatformLanes = []string{"macos", "windows"}
 
 // Args returns the `go test` arguments for the lane: JSON output, Count runs
 // of each test (at least one), the Run filter if any, and a 30 minute timeout
@@ -235,6 +248,9 @@ func FromEnv(getenv func(string) string) (Selection, error) {
 		if n, err := strconv.Atoi(c); err != nil || n < 1 {
 			return Selection{}, fmt.Errorf("COUNT=%q: want a positive number of runs per test", c)
 		}
+	}
+	if goos := getenv(OSEnv); goos != "" && !slices.Contains(PlatformLanes, goos) {
+		return Selection{}, fmt.Errorf("%s=%q: want one of %v (Linux is the default lane)", OSEnv, goos, PlatformLanes)
 	}
 	combos, err := SelectCombos(getenv("COMBO"))
 	if err != nil {
