@@ -30,8 +30,9 @@ pub fn connect_failed(dest: &str, err: &io::Error) -> russh::ChannelOpenFailure 
     }
 }
 
-/// Go's `net.Dialer` error text for a failed dial of `dest`.
-fn dial_error_text(dest: &str, err: &io::Error) -> String {
+/// Go's `net.Dialer` error text for a failed dial of `dest`: a tunnel's channel reject reason
+/// and the server's `--backend` proxy error.
+pub fn dial_error_text(dest: &str, err: &io::Error) -> String {
     match err.kind() {
         io::ErrorKind::TimedOut => format!("dial tcp {dest}: i/o timeout"),
         _ => {

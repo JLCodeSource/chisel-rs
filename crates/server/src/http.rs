@@ -374,9 +374,13 @@ async fn proxy<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let tcp = chisel_tunnel::tcp::connect(&backend.addr)
-        .await
-        .map_err(|e| e.to_string())?;
+    let tcp = match chisel_tunnel::tcp::connect(&backend.addr).await {
+        Ok(tcp) => tcp,
+        Err(e) => {
+            let err = chisel_tunnel::tcp::dial_error_text(&backend.addr, &e);
+            return bad_gateway(&mut stream, &err).await;
+        }
+    };
     let upgrading = head.header("Upgrade").is_some();
     let mut req = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\n",
@@ -397,19 +401,28 @@ where
     }
     req.push_str("\r\n");
     let (piped, answer) = match &backend.tls {
-        Some((connector, name)) => {
-            let upstream = connector
-                .connect(name.clone(), tcp)
-                .await
-                .map_err(|e| e.to_string())?;
-            relay(&mut stream, upstream, &req).await
-        }
+        Some((connector, name)) => match connector.connect(name.clone(), tcp).await {
+            Ok(upstream) => relay(&mut stream, upstream, &req).await,
+            Err(e) => return bad_gateway(&mut stream, &e.to_string()).await,
+        },
         None => relay(&mut stream, tcp, &req).await,
     };
     if let (Some(log), Some((code, size))) = (log, answer) {
         log.finish(code, size);
     }
     piped
+}
+
+/// What Go's `httputil.ReverseProxy` does when the backend fails (`defaultErrorHandler`):
+/// logs `http: proxy error: <err>` on the standard logger, then answers `502 Bad Gateway`
+/// with no body.
+async fn bad_gateway<S: AsyncWrite + Unpin>(stream: &mut S, err: &str) -> Result<(), String> {
+    chisel_core::log::print_stamped(&format!("http: proxy error: {err}"));
+    stream
+        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await
+        .map_err(|e| e.to_string())?;
+    stream.shutdown().await.map_err(|e| e.to_string())
 }
 
 /// Sends `req` upstream, then copies both ways until either side closes. Also returns the
