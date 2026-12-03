@@ -119,3 +119,34 @@ func TestExpectationsFilesAreSortedAndUnique(t *testing.T) {
 		}
 	}
 }
+
+// Every platform exclusion has its reason in docs/conformance-platforms.md: the test is named
+// there, in the table for its platform.
+func TestPlatformExclusionsAreDocumented(t *testing.T) {
+	doc, err := os.ReadFile(filepath.Join("..", "..", "docs", "conformance-platforms.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sections := map[string]string{"macos": "### macOS", "windows": "### Windows"}
+	for _, lane := range matrix.PlatformLanes {
+		start := strings.Index(string(doc), sections[lane]+"\n")
+		if start < 0 {
+			t.Fatalf("docs/conformance-platforms.md has no %q section", sections[lane])
+		}
+		section := string(doc[start:])
+		if end := strings.Index(section[1:], "\n### "); end >= 0 {
+			section = section[:end+1]
+		}
+		for _, c := range matrix.Combos() {
+			ex, err := os.ReadFile(expectationsPath(filepath.Join(lane, c.Name()+".exclude")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, n := range ratchet.ParseExpectations(ex) {
+				if !strings.Contains(section, "`"+n+"`") {
+					t.Errorf("%s/%s.exclude: %s has no reason under %q", lane, c.Name(), n, sections[lane])
+				}
+			}
+		}
+	}
+}
