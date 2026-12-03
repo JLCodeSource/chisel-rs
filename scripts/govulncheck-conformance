@@ -20,8 +20,9 @@ GOBIN="$bins/tool" go install "golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VE
 go build -o "$bins/bin/" ./cmd/...
 # One test binary per package with tests, named after its path (cmd/matrix and matrix
 # would both be matrix.test).
+module="$(go list -m)"
 for pkg in $(go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./...); do
-  name="${pkg#github.com/jpillora/chisel/}"
+  name="conformance${pkg#"$module"}"
   go test -c -o "$bins/bin/${name//\//_}.test" "$pkg"
 done
 

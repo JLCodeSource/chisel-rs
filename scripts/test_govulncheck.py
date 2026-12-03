@@ -41,8 +41,8 @@ class Script(unittest.TestCase):
 
 class Ci(unittest.TestCase):
     def test_the_conformance_unit_job_runs_the_gate_on_the_latest_go(self):
-        text = CONFORMANCE_CI.read_text()
-        unit = text[text.index("\n  unit:\n") : text.index("\n  build:\n")]
+        # The unit job: from its key up to the next job key, whichever job comes next.
+        unit = re.search(r"^  unit:\n(?:(?:    .*)?\n)*", CONFORMANCE_CI.read_text(), re.M).group(0)
         self.assertIn("run: scripts/govulncheck-conformance", unit)
         self.assertRegex(unit, r"go-version: stable\n\s+check-latest: true")
 
