@@ -239,17 +239,26 @@ pub async fn reject<S: AsyncWrite + Unpin>(
     (status, reason): (u16, &str),
 ) -> Result<(), String> {
     let body = format!("{reason}\n");
-    let resp = format!(
-        "HTTP/1.1 {status} {reason}\r\nSec-Websocket-Version: 13\r\n\
-         Content-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n\
-         Connection: close\r\n\r\n{body}",
-        body.len()
+    let resp = text_response(
+        &format!("{status} {reason}"),
+        "Sec-Websocket-Version: 13\r\n",
+        &body,
     );
     stream
         .write_all(resp.as_bytes())
         .await
         .map_err(|e| e.to_string())?;
     stream.shutdown().await.map_err(|e| e.to_string())
+}
+
+/// A complete `text/plain` response that closes the connection, the shape of everything
+/// the server answers itself; `extra` is any further header lines, each ending in CRLF.
+fn text_response(status: &str, extra: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\n{extra}Content-Type: text/plain; charset=utf-8\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
 }
 
 /// `--backend` target: where plain HTTP requests are proxied to.
@@ -322,11 +331,7 @@ where
         "/version" => ("200 OK", BUILD_VERSION),
         _ => ("404 Not Found", "Not found"),
     };
-    let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
+    let resp = text_response(status, "", body);
     stream
         .write_all(resp.as_bytes())
         .await
@@ -457,6 +462,25 @@ mod tests {
         let mut rest = Vec::new();
         stream.read_to_end(&mut rest).await.unwrap();
         rest
+    }
+
+    #[test]
+    fn text_responses_keep_their_exact_bytes() {
+        assert_eq!(
+            text_response("404 Not Found", "", "Not found"),
+            "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\n\
+             Content-Length: 9\r\nConnection: close\r\n\r\nNot found"
+        );
+        assert_eq!(
+            text_response(
+                "400 Bad Request",
+                "Sec-Websocket-Version: 13\r\n",
+                "Bad Request\n"
+            ),
+            "HTTP/1.1 400 Bad Request\r\nSec-Websocket-Version: 13\r\n\
+             Content-Type: text/plain; charset=utf-8\r\nContent-Length: 12\r\n\
+             Connection: close\r\n\r\nBad Request\n"
+        );
     }
 
     #[tokio::test]
