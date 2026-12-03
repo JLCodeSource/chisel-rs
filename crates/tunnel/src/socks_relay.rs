@@ -265,7 +265,7 @@ where
     Fut: Future<Output = Result<S, OpenFailure>> + Send + 'static,
 {
     let udp = match tcp.local_addr() {
-        Ok(addr) => match crate::udp::bind(addr).await {
+        Ok(addr) => match crate::listen::udp(&addr.to_string()).await {
             Ok(s) => {
                 log(&format!("Listening for SOCKS UDP on {addr}"));
                 Some(s)
@@ -452,7 +452,10 @@ where
         shared: shared.clone(),
         id,
     };
-    let bound = ip_port(src.local_addr()?.ip(), udp.local_addr()?.port());
+    let bound = ip_port(
+        src.local_addr()?.ip().to_canonical(),
+        udp.local_addr()?.port(),
+    );
     reply(&mut src, REP_SUCCESS, Some(bound)).await?;
     let (mut from_exit, mut to_exit) = tokio::io::split(ch);
     // Every worker ends the association; dropping the set aborts the rest.

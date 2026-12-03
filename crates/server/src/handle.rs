@@ -410,7 +410,7 @@ async fn bind(host: &str, port: &str) -> std::io::Result<tokio::net::TcpListener
             format!("listen tcp: address {port}: invalid port"),
         ));
     }
-    tokio::net::TcpListener::bind(format!("{host}:{port}")).await
+    chisel_tunnel::listen::tcp(&format!("{host}:{port}")).await
 }
 
 /// TLS is on when both the key and the cert are set (`server/server_listen.go:26`).

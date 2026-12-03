@@ -68,7 +68,6 @@ either skipped there with a specific reason in the test, or behaves differently 
 | `TestClientBindFailureNamesTheProxy`, `TestClientDuplicateLocalPortFails` | all | Bind errors: Windows words "address already in use" differently, and its bind rules for a port already held differ from POSIX's. |
 | `TestSocksUDPDisconnectClosesControl` | all | Windows ends the SOCKS control connection with a reset (`forcibly closed by the remote host`) where POSIX sees a clean close. |
 | `TestTLSClientTrustsSystemRootsViaSSLCertFile` | go-go, go-rust (a **Go** client) | As on macOS: Go on Windows verifies with the system certificate store and ignores `SSL_CERT_FILE`. The Rust client passes. |
-| `TestReverseBindFailureRejectsSession`, `TestReverseBindFailureLeavesServerUsable`, `TestReverseBindFailureOneOfManyRejectsAll` | go-rust, rust-rust (a **Rust server**) | **A Rust bug, bead crs-w2b.** Go listens on a dual-stack socket for a wildcard address; the Rust server binds IPv4-only, which Windows allows beside the test's dual-stack holder, so it fails to reject a busy reverse port. The same gap exists on every platform (an IPv6 client is refused by a Rust wildcard listener). |
 
 When a Rust bug above is fixed, its bead removes the tests from that OS's `.exclude` files.
 

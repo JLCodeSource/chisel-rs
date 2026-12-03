@@ -347,11 +347,6 @@ fn non_empty(v: &str) -> Option<&str> {
     Some(v).filter(|v| !v.is_empty())
 }
 
-/// Whether `remote`'s local TCP address can be bound right now (Go `Remote.CanListen`).
-fn can_listen(remote: &Remote) -> bool {
-    std::net::TcpListener::bind(remote.local()).is_ok()
-}
-
 /// Go `NewClient`'s remote validation (client/client.go:154-174), in Go's order.
 fn validate_remotes(specs: &[String]) -> Result<Vec<Remote>, String> {
     let remotes = specs
@@ -362,10 +357,9 @@ fn validate_remotes(specs: &[String]) -> Result<Vec<Remote>, String> {
         return Err("Only one stdio is allowed".into());
     }
     // Confirm every non-reverse TCP listener can bind before connecting.
-    if let Some(r) = remotes
-        .iter()
-        .find(|r| !r.reverse && !r.stdio && r.local_proto == "tcp" && !can_listen(r))
-    {
+    if let Some(r) = remotes.iter().find(|r| {
+        !r.reverse && !r.stdio && r.local_proto == "tcp" && !chisel_tunnel::listen::can_listen(r)
+    }) {
         return Err(format!("Client cannot listen on {r}"));
     }
     Ok(remotes)

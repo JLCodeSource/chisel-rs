@@ -24,8 +24,9 @@ use crate::env;
 use crate::handshake::{channel_allowed, check_config, version_mismatch};
 use crate::http::{Backend, Head, Prefixed, RequestLog, Route, reject, serve_plain};
 use crate::log::{debug, info};
-use crate::reverse::{bind_reverse, can_listen};
+use crate::reverse::bind_reverse;
 use crate::users::Users;
+use chisel_tunnel::listen::can_listen;
 use chisel_tunnel::stats::{ConnCount, counted_pipe};
 use chisel_tunnel::udp::Limits;
 
@@ -170,7 +171,11 @@ async fn connection(
     id: u32,
     stop: Stop,
 ) -> Result<(), String> {
-    let peer_addr = tcp.peer_addr().ok();
+    // Canonical: a dual-stack listener reports IPv4 peers as ::ffff:a.b.c.d (B-111).
+    let peer_addr = tcp
+        .peer_addr()
+        .ok()
+        .map(|a| std::net::SocketAddr::new(a.ip().to_canonical(), a.port()));
     let peer = peer_addr.map(|a| a.to_string()).unwrap_or_default();
     let origin = Origin {
         id,

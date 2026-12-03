@@ -511,6 +511,7 @@ dependencies = [
  "futures-util",
  "rcgen",
  "serde_json",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
