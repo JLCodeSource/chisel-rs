@@ -168,7 +168,7 @@ func Post(t testing.TB, url, body string) string {
 // (StartAppendServer) with "!" added: the original e2e tunnel check.
 func AssertAppendPost(t testing.TB, local int, body string) {
 	t.Helper()
-	WaitPort(t, fmt.Sprintf("127.0.0.1:%d", local), 5*time.Second)
+	WaitPort(t, fmt.Sprintf("127.0.0.1:%d", local), PortWait)
 	if got, want := Post(t, fmt.Sprintf("http://localhost:%d", local), body), body+"!"; got != want {
 		t.Fatalf("POST %q through port %d: got %q, want %q (the append server adds \"!\")", body, local, got, want)
 	}
@@ -206,6 +206,6 @@ func AssertTunnelEnv(t testing.TB, s *Server, env []string) {
 	local := FreePort(t)
 	StartClientEnv(t, s, env, fmt.Sprintf("127.0.0.1:%d:%s", local, echo))
 	addr := fmt.Sprintf("127.0.0.1:%d", local)
-	WaitPort(t, addr, 5*time.Second)
+	WaitPort(t, addr, PortWait)
 	AssertRoundTrip(t, addr)
 }

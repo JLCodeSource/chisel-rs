@@ -67,6 +67,9 @@ func TryWaitPort(addr string, timeout time.Duration) error {
 	}
 }
 
+// PortWait is how long tests wait for a tunnel's local end to listen.
+const PortWait = 5 * time.Second
+
 // WaitPort fails the test if addr does not accept connections within timeout.
 func WaitPort(t testing.TB, addr string, timeout time.Duration) {
 	t.Helper()

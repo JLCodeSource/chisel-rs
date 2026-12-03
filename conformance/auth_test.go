@@ -68,7 +68,7 @@ func TestAuthFromEnvironment(t *testing.T) {
 	srv := harness.StartServerEnv(t, []string{"AUTH=env:secret"})
 	harness.StartClientEnv(t, srv, []string{"AUTH=env:secret"}, fmt.Sprintf("127.0.0.1:%d:%s", local, echo))
 	a := fmt.Sprintf("127.0.0.1:%d", local)
-	harness.WaitPort(t, a, portWait)
+	harness.WaitPort(t, a, harness.PortWait)
 	harness.AssertRoundTrip(t, a)
 }
 

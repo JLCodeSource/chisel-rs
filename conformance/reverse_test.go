@@ -67,7 +67,7 @@ func TestReverseBindFailureLeavesServerUsable(t *testing.T) {
 	free := harness.FreePort(t)
 	harness.StartClient(t, srv, fmt.Sprintf("R:127.0.0.1:%d:%s", free, echo))
 	a := fmt.Sprintf("127.0.0.1:%d", free)
-	harness.WaitPort(t, a, portWait)
+	harness.WaitPort(t, a, harness.PortWait)
 	harness.AssertRoundTrip(t, a)
 }
 
@@ -100,7 +100,7 @@ func TestReverseMultipleRemotes(t *testing.T) {
 	}
 	harness.StartClient(t, srv, remotes...)
 	for _, a := range addrs {
-		harness.WaitPort(t, a, portWait)
+		harness.WaitPort(t, a, harness.PortWait)
 		harness.AssertRoundTrip(t, a)
 	}
 }
@@ -116,8 +116,8 @@ func TestReverseLocalHostOverride(t *testing.T) {
 	harness.StartClient(t, srv,
 		fmt.Sprintf("R:127.0.0.1:%d:%s", pinned, echo),
 		fmt.Sprintf("R:%d:%s", open, echo))
-	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", pinned), portWait)
-	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", open), portWait)
+	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", pinned), harness.PortWait)
+	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", open), harness.PortWait)
 	harness.AssertRoundTrip(t, fmt.Sprintf("127.0.0.2:%d", open))
 	if c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.2:%d", pinned), time.Second); err == nil {
 		c.Close()
@@ -135,7 +135,7 @@ func TestReverseClientDialFailureLogged(t *testing.T) {
 	rev := harness.FreePort(t)
 	c := harness.StartClient(t, srv.Via("-v"), fmt.Sprintf("R:127.0.0.1:%d:127.0.0.1:%d", rev, dead))
 	a := fmt.Sprintf("127.0.0.1:%d", rev)
-	harness.WaitPort(t, a, portWait)
+	harness.WaitPort(t, a, harness.PortWait)
 	conn, err := net.Dial("tcp", a)
 	if err != nil {
 		t.Fatal(err)
