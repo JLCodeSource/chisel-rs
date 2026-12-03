@@ -75,9 +75,18 @@ fn first_bound<T>(addr: &str, bind: impl Fn(SocketAddr) -> io::Result<T>) -> io:
 /// A socket bound to `addr`; for `0.0.0.0:p`, a dual-stack `[::]:p` if this host has IPv6.
 fn bind(addr: SocketAddr, ty: Type, protocol: Protocol) -> io::Result<Socket> {
     if let Some(any) = dual_stack(addr) {
+        // Linux refuses a dual-stack bind while an IPv4-only socket holds the port; macOS
+        // and Windows let it through beside that socket. Probe the IPv4 side first so a
+        // port held by either family is taken everywhere (no sharing, no stolen traffic).
+        if addr.is_ipv4()
+            && let Err(e) = socket(addr, ty, protocol, false)
+            && e.kind() == io::ErrorKind::AddrInUse
+        {
+            return Err(e);
+        }
         match socket(any, ty, protocol, true) {
             Ok(socket) => return Ok(socket),
-            // The port is taken (also by an IPv4-only listener): that is the answer.
+            // The port is taken (also by a dual-stack listener): that is the answer.
             Err(e) if e.kind() == io::ErrorKind::AddrInUse => return Err(e),
             // No usable IPv6 here: IPv4 only, as Go falls back to.
             Err(_) => {}
