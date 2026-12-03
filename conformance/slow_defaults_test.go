@@ -1,0 +1,69 @@
+package conformance_test
+
+import (
+	"testing"
+	"time"
+
+	"github.com/jpillora/chisel/conformance/harness"
+)
+
+// Real defaults of the timing environment variables and the server port,
+// slow lane only (docs/slow-lane.md). The fast tests in env_waits_test.go,
+// env_timeouts_test.go and server_flags_test.go prove each mechanism with a
+// short override; these pin the value used when nothing is set.
+
+// With no SSH connection yet, a local connection is dropped after the default
+// CHISEL_SSH_WAIT of 35s (B-137, B-160; share/tunnel/tunnel.go:127).
+//
+// conformance:tags viable
+func TestSlowSSHWaitDefaultIs35s(t *testing.T) {
+	harness.RequireSlow(t)
+	local := unconnectedClientPort(t, nil)
+	assertClosedBetween(t, "local connection", 30*time.Second, dialUntilClosed(t, local, 45*time.Second))
+}
+
+// A udpsocks client that never completes its SOCKS handshake is cut off after
+// the default CHISEL_DIAL_TIMEOUT of 30s (B-162; share/tunnel/socks_proxy.go:179).
+//
+// conformance:tags viable
+func TestSlowDialTimeoutDefaultIs30s(t *testing.T) {
+	harness.RequireSlow(t)
+	local := udpsocksClientPort(t, nil)
+	assertClosedBetween(t, "stalled SOCKS handshake", 25*time.Second, dialUntilClosed(t, local, 40*time.Second))
+}
+
+// The server closes an SSH connection that sends no config request after the
+// default CHISEL_CONFIG_TIMEOUT of 10s (B-109, B-159;
+// server/server_handler.go:89). The deadline starts once the client has
+// authenticated, as Go's does, and configlessConnectionLifetime measures from
+// the end of the SSH handshake, so the two line up.
+//
+// conformance:tags viable
+func TestSlowConfigTimeoutDefaultIs10s(t *testing.T) {
+	harness.RequireSlow(t)
+	assertClosedBetween(t, "config-less connection", 8*time.Second, configlessConnectionLifetime(t, nil, 15*time.Second))
+}
+
+// With neither --port nor $PORT the server listens on 8080 (B-021;
+// main.go:192-197). 8080 is a fixed port: the test binds it on 127.0.0.2
+// (HOST, B-152) so a local service on 127.0.0.1:8080 does not get in the
+// way, and holds harness.LockFixedPort so the combos, which run
+// concurrently, take turns.
+//
+// conformance:tags viable
+func TestSlowServerDefaultPortIs8080(t *testing.T) {
+	harness.RequireSlow(t)
+	harness.LockFixedPort(t, 8080)
+	p := serverProc(t, []string{"PORT=", "HOST=127.0.0.2"})
+	p.WaitLog(t, "Listening on http://127.0.0.2:8080", 10*time.Second)
+	harness.WaitPort(t, "127.0.0.2:8080", harness.PortWait)
+}
+
+// assertClosedBetween fails if what was closed after less than min: the
+// upper bound is the caller's read or wait limit.
+func assertClosedBetween(t *testing.T, what string, min, took time.Duration) {
+	t.Helper()
+	if took < min {
+		t.Fatalf("%s closed after %s, before the default (want at least %s)", what, took.Round(time.Millisecond), min)
+	}
+}
