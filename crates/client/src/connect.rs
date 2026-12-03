@@ -488,7 +488,7 @@ async fn bind_remotes(
                 remote.remote(),
             ));
         } else if remote.local_proto == "udp" {
-            let socket = UdpSocket::bind(remote.local())
+            let socket = chisel_tunnel::udp::bind(remote.local())
                 .await
                 .map_err(|e| format!("listen: {e}"))?;
             log_listening(log, remote);

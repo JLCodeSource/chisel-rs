@@ -200,10 +200,18 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, b: &[u8], max: usize)
     w.write_all(&out).await
 }
 
-/// A datagram read with a one-byte-larger buffer than `max` is oversize (the read truncates).
-pub fn too_large(n: usize, max: usize) -> bool {
-    n > max
+/// Go `socksUDPTooLarge` (`share/tunnel/socks.go:117-122`): whether a UDP read was an oversize
+/// datagram, to be dropped rather than end the relay. Unix truncates the read, so `n` reaches
+/// `max + 1` (the buffers have one spare byte); Windows refuses it with WSAEMSGSIZE (10040).
+pub fn too_large(read: &io::Result<(usize, SocketAddr)>, max: usize) -> bool {
+    match read {
+        Ok((n, _)) => *n > max,
+        Err(e) => cfg!(windows) && e.raw_os_error() == Some(WSAEMSGSIZE),
+    }
 }
+
+/// Windows' "message too long" for a datagram larger than the receive buffer.
+const WSAEMSGSIZE: i32 = 10040;
 
 // ---- exit side ----
 
@@ -334,12 +342,7 @@ async fn write_out<S>(
     let socket = match sockets.get(&v4) {
         Some(s) => s.clone(),
         None => {
-            let bind: SocketAddr = if v4 {
-                ([0, 0, 0, 0], 0).into()
-            } else {
-                ([0u16; 8], 0).into()
-            };
-            let Ok(s) = UdpSocket::bind(bind).await else {
+            let Ok(s) = crate::udp::bind_any(v4).await else {
                 return;
             };
             let s = Arc::new(s);
@@ -370,12 +373,13 @@ where
     let max = exit.limits.max_size;
     let mut buf = vec![0u8; max + 1];
     loop {
-        let Ok((n, from)) = socket.recv_from(&mut buf).await else {
-            return;
-        };
-        if too_large(n, max) {
+        let read = crate::udp::skip_resets!(socket.recv_from(&mut buf));
+        if too_large(&read, max) {
             continue;
         }
+        let Ok((n, from)) = read else {
+            return;
+        };
         let mut packet = vec![0, 0, 0];
         packet.extend(ip_port(from.ip(), from.port()));
         if n > max - packet.len() {
@@ -393,6 +397,25 @@ where
 
 #[cfg(test)]
 mod tests {
+    /// Go's socksUDPTooLarge (share/tunnel/socks.go:117-122): an oversize datagram is dropped,
+    /// whether the read truncated it (Unix: n reaches max+1) or refused it (Windows:
+    /// WSAEMSGSIZE, 10040), and neither ends the relay (crs-k84). Other errors are not drops.
+    #[test]
+    fn an_oversize_datagram_is_dropped_whether_truncated_or_refused() {
+        let at: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        assert!(too_large(&Ok((11, at)), 10));
+        assert!(!too_large(&Ok((10, at)), 10));
+        assert!(!too_large(
+            &Err(std::io::ErrorKind::ConnectionRefused.into()),
+            10
+        ));
+        #[cfg(windows)]
+        assert!(too_large(
+            &Err(std::io::Error::from_raw_os_error(10040)),
+            10
+        ));
+    }
+
     use super::*;
 
     fn datagram(addr: &[u8], payload: &[u8]) -> Vec<u8> {

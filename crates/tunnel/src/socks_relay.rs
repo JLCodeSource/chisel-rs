@@ -241,8 +241,11 @@ where
                 Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
             },
             read = recv(shared.udp.as_deref(), &mut buf) => {
+                if too_large(&read, limits.max_size) {
+                    continue;
+                }
                 let (n, peer) = read?;
-                if !too_large(n, limits.max_size) && parse_datagram(&buf[..n]).is_ok() {
+                if parse_datagram(&buf[..n]).is_ok() {
                     shared.route(peer, &buf[..n]);
                 }
             }
@@ -262,7 +265,7 @@ where
     Fut: Future<Output = Result<S, OpenFailure>> + Send + 'static,
 {
     let udp = match tcp.local_addr() {
-        Ok(addr) => match UdpSocket::bind(addr).await {
+        Ok(addr) => match crate::udp::bind(addr).await {
             Ok(s) => {
                 log(&format!("Listening for SOCKS UDP on {addr}"));
                 Some(s)
@@ -285,7 +288,7 @@ where
 /// The next datagram on the shared UDP socket; never ready without one.
 async fn recv(udp: Option<&UdpSocket>, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
     match udp {
-        Some(u) => u.recv_from(buf).await,
+        Some(u) => crate::udp::skip_resets!(u.recv_from(buf)),
         None => std::future::pending().await,
     }
 }
