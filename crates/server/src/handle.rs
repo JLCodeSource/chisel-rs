@@ -194,10 +194,9 @@ impl Server {
     /// Load the users, the host key, the backend and the TLS files (Go `NewServer`). Does not
     /// touch the network.
     pub fn new(config: Config) -> Result<Server, Error> {
-        let auth = non_empty(&config.auth);
-        pinned_users(auth).map_err(Error::Auth)?;
-        let users =
-            Arc::new(Users::load(auth, non_empty(&config.auth_file)).map_err(Error::AuthFile)?);
+        let pinned = pinned_users(non_empty(&config.auth)).map_err(Error::Auth)?;
+        let users = Users::load(pinned, non_empty(&config.auth_file)).map_err(Error::AuthFile)?;
+        let users = Arc::new(users);
         let key = chisel_core::keys::server_key(
             non_empty(&config.key_file),
             non_empty(&config.key_seed),
@@ -436,4 +435,42 @@ fn with_acme(
     let settings = acme::Settings::from_env(&|k| std::env::var(k).ok(), &acme::os_user_home);
     let manager = acme::Manager::new(domains.to_vec(), settings);
     (Some(session::Tls::Acme(manager)), acme::port_warning(port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Config, Server, User};
+
+    /// `Server.AddUser`/`DeleteUser`/`ResetUsers` (`server/server.go:220-246`) act on the
+    /// index the SSH handshake authenticates against.
+    #[test]
+    fn runtime_user_management_reaches_the_live_index() {
+        let config = Config {
+            key_seed: "users".into(),
+            auth: "pinned:pw".into(),
+            ..Config::default()
+        };
+        let server = Server::new(config).unwrap();
+        server
+            .add_user("alice", "a", &["^10\\.0\\.0\\.1:80$"])
+            .unwrap();
+        let alice = server.users.authenticate("alice", "a").unwrap();
+        assert!(alice.has_access("10.0.0.1:80"));
+        assert!(!alice.has_access("10.0.0.2:80"));
+        server.delete_user("alice");
+        assert!(server.users.get("alice").is_none());
+        server
+            .reset_users(vec![User::new("bob", "b", [""])])
+            .unwrap();
+        assert!(server.users.get("pinned").is_none());
+        assert!(
+            server
+                .users
+                .authenticate("bob", "b")
+                .unwrap()
+                .has_access("any:1")
+        );
+        server.reset_users(Vec::new()).unwrap();
+        assert!(server.users.is_empty());
+    }
 }
