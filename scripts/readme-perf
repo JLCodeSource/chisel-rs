@@ -33,7 +33,9 @@ BASELINE = "go-go"
 # Combos are written client-server, in the order conformance/cmd/bench reports them.
 COMBOS = ("go-go", "rust-go", "go-rust", "rust-rust")
 # The two ratios over BASELINE: the gain from Rust on both ends, and Go-client parity.
-RATIOS = ("rust-rust", "go-rust")
+GAIN = "rust-rust"
+PARITY = "go-rust"
+RATIOS = (GAIN, PARITY)
 LABELS = {
     "connect_ms": "Connect time",
     "latency_median_ms": "Latency, median",
@@ -112,8 +114,8 @@ def readme_block(data):
     up = [m for m in metrics if m.get("higher_better")]
     headline = ""
     if up:
-        rr = [ratio(m, "rust-rust") for m in up]
-        gr = [ratio(m, "go-rust") for m in up]
+        rr = [ratio(m, GAIN) for m in up]
+        gr = [ratio(m, PARITY) for m in up]
         if None not in rr and None not in gr:
             headline = (f" In this run rust-rust moves {span(rr)} go-go's throughput, "
                         f"and go-rust reaches {span(gr)} of it.")
@@ -144,9 +146,9 @@ def perf_block(data):
     for m in metrics:
         cells = [cell(m, c, p95=True) for c in COMBOS] + [ratio_cell(m, c) for c in RATIOS]
         rows.append(f"| {m['name']} | {m['unit']} | {better(m)} | {' | '.join(cells)} |")
-    spread = ["| Metric | go-rust / go-go |", "|---|---:|"]
+    spread = [f"| Metric | {PARITY} / {BASELINE} |", "|---|---:|"]
     for m in metrics:
-        mid, lo, hi = (ratio(m, "go-rust", f) for f in ("median", "min", "max"))
+        mid, lo, hi = (ratio(m, PARITY, f) for f in ("median", "min", "max"))
         if None not in (mid, lo, hi):
             spread.append(f"| {m['name']} | {mid:.2f} ({lo:.2f}-{hi:.2f}) |")
     return (
