@@ -31,7 +31,12 @@ impl Head {
             .read_head(chisel_tunnel::MAX_HEAD)
             .await
             .map_err(|e| e.to_string())?;
-        let text = String::from_utf8_lossy(&raw).into_owned();
+        Ok(Head::parse(&raw))
+    }
+
+    /// Parses a request head as read by [`Prefixed::read_head`] (up to the blank line).
+    fn parse(raw: &[u8]) -> Head {
+        let text = String::from_utf8_lossy(raw).into_owned();
         let mut lines = text.split("\r\n");
         let mut request_line = lines.next().unwrap_or("").split_whitespace();
         let method = request_line.next().unwrap_or("").to_owned();
@@ -40,11 +45,11 @@ impl Head {
             .filter_map(|l| l.split_once(':'))
             .map(|(n, v)| (n.trim().to_owned(), v.trim().to_owned()))
             .collect();
-        Ok(Head {
+        Head {
             method,
             target,
             headers,
-        })
+        }
     }
 
     /// First value of header `name` (case-insensitive).
