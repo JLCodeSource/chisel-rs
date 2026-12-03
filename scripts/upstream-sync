@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Merge a jpillora/chisel release into upstream/chisel/ (bead crs-cl3.4, docs/upstream-sync.md).
+
+usage: upstream-sync [--url URL] [--dry-run] TAG    merge upstream tag TAG (e.g. v1.13.1)
+       upstream-sync [--url URL] --check            is there a newer upstream release?
+
+The merge is git's subtree merge (`-X subtree=upstream/chisel`) of the tag, made on the current
+branch as a merge commit "Merge upstream jpillora/chisel TAG", with UPSTREAM.md's
+"Current upstream" line moved to the tag. It refuses to run on main or with uncommitted
+changes, and refuses a tag that does not contain the current upstream commit (an older or
+unrelated release). On a conflict it stops with the merge in progress and lists the files.
+--dry-run does the merge in a throwaway worktree and reports the outcome without changing
+anything; it may run anywhere.
+
+--check prints the newest stable upstream release (vX.Y.Z, prereleases ignored) and exits 3 if
+it is newer than the current one, 0 if not. Upstream tags are fetched into refs/upstream/tags/.
+
+Exit status: 0 done (or up to date), 1 conflicts, 2 refused or failed, 3 (--check) newer release.
+"""
+
+import argparse
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+URL = "https://github.com/jpillora/chisel"
+SUBTREE = "upstream/chisel"
+CURRENT = re.compile(r"^Current upstream: `(v[^`]+)` \(`([0-9a-f]{40})`\)", re.M)
+STABLE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+GUIDE = "docs/upstream-sync.md"
+
+
+class Refused(Exception):
+    pass
+
+
+def git(*args, cwd=None, check=True):
+    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    if check and r.returncode:
+        raise Refused(f"git {' '.join(args)}: {r.stderr.strip() or r.stdout.strip()}")
+    return r
+
+
+def current(root):
+    m = CURRENT.search((root / "UPSTREAM.md").read_text())
+    if not m:
+        raise Refused("UPSTREAM.md has no `Current upstream: `vX` (`<sha>`)` line")
+    return m.groups()
+
+
+def record(root, tag, sha):
+    """Move UPSTREAM.md's "Current upstream" line to `tag` and stage it."""
+    path = root / "UPSTREAM.md"
+    path.write_text(CURRENT.sub(f"Current upstream: `{tag}` (`{sha}`)", path.read_text(), count=1))
+    git("add", "UPSTREAM.md", cwd=root)
+
+
+def fetch_tag(root, url, tag):
+    r = git("fetch", "-q", "--no-tags", url, f"+refs/tags/{tag}:refs/upstream/tags/{tag}",
+            cwd=root, check=False)
+    if r.returncode:
+        raise Refused(f"cannot fetch tag {tag} from {url}: {r.stderr.strip()}")
+    return git("rev-parse", f"refs/upstream/tags/{tag}^{{commit}}", cwd=root).stdout.strip()
+
+
+def conflicts(cwd):
+    """[(path, note)] for every unmerged path."""
+    out = []
+    for line in git("status", "--porcelain", cwd=cwd).stdout.splitlines():
+        code, path = line[:2], line[3:]
+        if code == "DU":
+            out.append((path, "upstream changed a file not kept here: keep it deleted (git rm), "
+                              "port any wanted change to the root file by hand"))
+        elif code in ("UU", "AA", "UD", "AU", "UA", "DD"):
+            out.append((path, "both changed: re-apply our listed change on top of upstream's"))
+    return out
+
+
+def merge(cwd, tag, sha):
+    return git("merge", "--no-ff", "--no-edit", "-X", f"subtree={SUBTREE}",
+               "-m", f"Merge upstream jpillora/chisel {tag}", sha, cwd=cwd, check=False)
+
+
+def report_conflicts(found):
+    print(f"{len(found)} conflict(s):")
+    for path, note in found:
+        print(f"  {path}: {note}")
+
+
+def dry_run(root, tag, sha):
+    tmp = Path(tempfile.mkdtemp(prefix="upstream-sync-"))
+    try:
+        git("worktree", "add", "-q", "--detach", str(tmp / "tree"), "HEAD", cwd=root)
+        r = merge(tmp / "tree", tag, sha)
+        found = conflicts(tmp / "tree")
+        if r.returncode == 0:
+            changed = git("diff", "--name-status", "HEAD^1", "HEAD", cwd=tmp / "tree").stdout.splitlines()
+            print(f"dry run: {tag} merges cleanly; {len(changed)} file(s) change:")
+            for line in changed:
+                print(f"  {line}")
+            return 0
+        if not found:
+            raise Refused(f"merge failed: {r.stderr.strip() or r.stdout.strip()}")
+        print(f"dry run: {tag} does not merge cleanly.")
+        report_conflicts(found)
+        git("merge", "--abort", cwd=tmp / "tree", check=False)
+        return 1
+    finally:
+        git("worktree", "remove", "--force", str(tmp / "tree"), cwd=root, check=False)
+        git("worktree", "prune", cwd=root, check=False)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def sync(root, url, tag, dry):
+    have_tag, have_sha = current(root)
+    sha = fetch_tag(root, url, tag)
+    if git("merge-base", "--is-ancestor", sha, "HEAD", cwd=root, check=False).returncode == 0:
+        print(f"already contains upstream {tag} ({sha[:7]}); current upstream is {have_tag}")
+        return 0
+    if git("merge-base", "--is-ancestor", have_sha, sha, cwd=root, check=False).returncode:
+        raise Refused(f"{tag} ({sha[:7]}) does not contain the current upstream {have_tag} "
+                      f"({have_sha[:7]}): an older or unrelated release")
+    if dry:
+        return dry_run(root, tag, sha)
+    branch = git("symbolic-ref", "-q", "--short", "HEAD", cwd=root, check=False).stdout.strip()
+    if branch in ("", "main", "master"):
+        raise Refused("sync on a bead branch, never on main (or a detached HEAD)")
+    if git("status", "--porcelain", cwd=root).stdout.strip():
+        raise Refused("uncommitted changes: commit or stash them first")
+
+    r = merge(root, tag, sha)
+    found = conflicts(root)
+    if r.returncode and not found:
+        raise Refused(f"merge failed: {r.stderr.strip() or r.stdout.strip()}")
+    record(root, tag, sha)
+    if found:
+        print(f"merging upstream {tag} stopped on conflicts; the merge is in progress "
+              "(UPSTREAM.md already names the new upstream).")
+        report_conflicts(found)
+        print(f"Resolve them, `git commit`, then follow the checklist in {GUIDE}.")
+        return 1
+    git("commit", "-q", "--amend", "--no-edit", cwd=root)
+    print(f"merged upstream {tag} ({sha[:7]}) into {SUBTREE}/ on {branch}.")
+    print(f"Next: the post-sync checklist in {GUIDE}.")
+    return 0
+
+
+def check(root, url):
+    have_tag, _ = current(root)
+    r = git("ls-remote", "--tags", "--refs", url, cwd=root, check=False)
+    if r.returncode:
+        raise Refused(f"cannot list tags at {url}: {r.stderr.strip()}")
+    tags = [line.split("refs/tags/", 1)[1] for line in r.stdout.splitlines() if "refs/tags/" in line]
+    stable = [(tuple(map(int, m.groups())), t) for t in tags if (m := STABLE.match(t))]
+    if not stable:
+        raise Refused(f"no vX.Y.Z tags at {url}")
+    newest = max(stable)
+    have = STABLE.match(have_tag)
+    if have and newest[0] <= tuple(map(int, have.groups())):
+        print(f"up to date: {have_tag}")
+        return 0
+    print(f"new upstream release: {newest[1]} (current {have_tag})")
+    return 3
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--url", default=URL)
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--check", action="store_true")
+    ap.add_argument("tag", nargs="?")
+    args = ap.parse_args()
+    if args.check == bool(args.tag):
+        ap.error("give a TAG, or --check")
+    try:
+        root = Path(git("rev-parse", "--show-toplevel").stdout.strip())
+        return check(root, args.url) if args.check else sync(root, args.url, args.tag, args.dry_run)
+    except Refused as e:
+        print(f"upstream-sync: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

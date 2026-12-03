@@ -7,21 +7,19 @@ a subtree-style merge finds a common ancestor and brings in only what changed.
 
 ## Pulling a new upstream release
 
+The procedure and the post-sync checklist are in [docs/upstream-sync.md](docs/upstream-sync.md).
+In short, on a fresh bead branch:
+
 ```bash
-git remote add upstream https://github.com/jpillora/chisel   # once
-git fetch upstream --tags
-git switch -c bead/<id> origin/main
-git merge -X subtree=upstream/chisel upstream/<tag>           # e.g. upstream/v1.13.1
+scripts/upstream-sync --check            # is there a newer release?
+scripts/upstream-sync --dry-run v1.13.1  # what would change, or conflict
+scripts/upstream-sync v1.13.1            # the merge commit, and UPSTREAM.md's "Current upstream"
 ```
 
-Then, still on the branch:
-
-1. Resolve conflicts (see below), keeping every item of the lists in "Our changes inside upstream's tree" intact.
-2. Run `cd upstream/chisel && go test ./...`, then `make ratchet` twice. A new upstream behaviour
-   usually means new conformance tests and, for the Rust port, a bead per difference (red, green,
-   refactor as usual).
-3. Open the PR as for any bead. It lands with a merge commit like every other PR; never squash or
-   rebase it, which would lose the shared history the next sync depends on.
+The script fetches the tag from https://github.com/jpillora/chisel into `refs/upstream/tags/`
+and does `git merge -X subtree=upstream/chisel` of it. It stops on conflicts (keep every item of
+the lists in "Our changes inside upstream's tree" intact). It lands with a merge commit like every
+other PR; never squash or rebase it, which would lose the shared history the next sync depends on.
 
 `-X subtree=upstream/chisel` makes git match upstream's root-level files (`main.go`, `share/`,
 `client/`, ...) to `upstream/chisel/`. Upstream's own `.github/` files merge to
