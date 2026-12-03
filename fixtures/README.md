@@ -153,6 +153,24 @@ Behaviours pinned by these cases (several are Go quirks Rust must keep):
 `--keyfile` value starting with `ck-` is the key itself, not a path; key files
 are not trimmed but Go's base64 decoder skips `\r`/`\n`.
 
+## config.json (`chisel-rs/config/v1`)
+
+Source of truth: `EncodeConfig` / `DecodeConfig` in `share/settings/config.go`, the client's
+`config` request (docs/protocol.md §4.1). Test: `TestFixtureConfig`.
+
+```json
+{
+  "schema": "chisel-rs/config/v1",
+  "cases": [ {"name": "...", "version": "1.2.3", "remotes": ["3000"], "json": "<exact bytes>"}, ... ]
+}
+```
+
+Each case decodes `remotes` with `DecodeRemote`, encodes `Config{Version, Remotes}` and must give
+`json` byte for byte: Go struct field order, `"Remotes":null` for none, and `json.Marshal`'s
+escaping (`<`, `>`, `&`, U+2028 and U+2029 as `\u` escapes; DEL is left raw). `DecodeConfig`
+of `json` must encode back to the same bytes. On a mismatch the Go test prints the `"json"`
+line to paste in.
+
 ## udp.json (`chisel-rs/udp-frames/v1`)
 
 Source of truth: `udpChannel.encode`/`decode` and `udpPacket` in

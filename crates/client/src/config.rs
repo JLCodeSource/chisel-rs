@@ -88,6 +88,36 @@ mod tests {
         assert_eq!(json["Remotes"].as_array().unwrap().len(), 2);
     }
 
+    /// `fixtures/config.json`: the exact bytes Go's `EncodeConfig` sends (asserted against Go by
+    /// `TestFixtureConfig`), and the server's decode reads them back to the same bytes.
+    #[test]
+    fn matches_go_byte_for_byte_and_round_trips() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/config.json");
+        let fx: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(fx["schema"], "chisel-rs/config/v1");
+        let cases = fx["cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let version = case["version"].as_str().unwrap();
+            let want = case["json"].as_str().unwrap();
+            let remotes: Vec<Remote> = case["remotes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| decode_remote(r.as_str().unwrap()).unwrap())
+                .collect();
+            assert_eq!(encode_config(version, &remotes), want, "{name}");
+            let back = chisel_core::config::Config::decode(want.as_bytes()).unwrap();
+            assert_eq!(
+                encode_config(&back.version, &back.remotes),
+                want,
+                "{name}: round trip"
+            );
+        }
+    }
+
     #[test]
     fn no_remotes_is_null_like_go() {
         assert_eq!(encode_config("v", &[]), r#"{"Version":"v","Remotes":null}"#);

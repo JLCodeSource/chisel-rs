@@ -1,0 +1,55 @@
+{
+  "schema": "chisel-rs/config/v1",
+  "cases": [
+    {
+      "name": "protocol doc example",
+      "version": "1.2.3",
+      "remotes": [
+        "3000"
+      ],
+      "json": "{\"Version\":\"1.2.3\",\"Remotes\":[{\"LocalHost\":\"0.0.0.0\",\"LocalPort\":\"3000\",\"LocalProto\":\"tcp\",\"RemoteHost\":\"127.0.0.1\",\"RemotePort\":\"3000\",\"RemoteProto\":\"tcp\",\"Socks\":false,\"UDPSocks\":false,\"Reverse\":false,\"Stdio\":false}]}"
+    },
+    {
+      "name": "no remotes is null",
+      "version": "v",
+      "remotes": [],
+      "json": "{\"Version\":\"v\",\"Remotes\":null}"
+    },
+    {
+      "name": "reverse udp socks and stdio",
+      "version": "0.0.0-src",
+      "remotes": [
+        "R:8080:localhost:80",
+        "1.1.1.1:53/udp",
+        "socks",
+        "R:socks",
+        "stdio:example.com:22"
+      ],
+      "json": "{\"Version\":\"0.0.0-src\",\"Remotes\":[{\"LocalHost\":\"0.0.0.0\",\"LocalPort\":\"8080\",\"LocalProto\":\"tcp\",\"RemoteHost\":\"localhost\",\"RemotePort\":\"80\",\"RemoteProto\":\"tcp\",\"Socks\":false,\"UDPSocks\":false,\"Reverse\":true,\"Stdio\":false},{\"LocalHost\":\"0.0.0.0\",\"LocalPort\":\"53\",\"LocalProto\":\"udp\",\"RemoteHost\":\"1.1.1.1\",\"RemotePort\":\"53\",\"RemoteProto\":\"udp\",\"Socks\":false,\"UDPSocks\":false,\"Reverse\":false,\"Stdio\":false},{\"LocalHost\":\"127.0.0.1\",\"LocalPort\":\"1080\",\"LocalProto\":\"tcp\",\"RemoteHost\":\"\",\"RemotePort\":\"\",\"RemoteProto\":\"tcp\",\"Socks\":true,\"UDPSocks\":false,\"Reverse\":false,\"Stdio\":false},{\"LocalHost\":\"127.0.0.1\",\"LocalPort\":\"1080\",\"LocalProto\":\"tcp\",\"RemoteHost\":\"\",\"RemotePort\":\"\",\"RemoteProto\":\"tcp\",\"Socks\":true,\"UDPSocks\":false,\"Reverse\":true,\"Stdio\":false},{\"LocalHost\":\"0.0.0.0\",\"LocalPort\":\"22\",\"LocalProto\":\"tcp\",\"RemoteHost\":\"example.com\",\"RemotePort\":\"22\",\"RemoteProto\":\"tcp\",\"Socks\":false,\"UDPSocks\":false,\"Reverse\":false,\"Stdio\":true}]}"
+    },
+    {
+      "name": "ipv6 hosts keep brackets",
+      "version": "1.10.1",
+      "remotes": [
+        "[::1]:8080:[::1]:80"
+      ],
+      "json": "{\"Version\":\"1.10.1\",\"Remotes\":[{\"LocalHost\":\"[::1]\",\"LocalPort\":\"8080\",\"LocalProto\":\"tcp\",\"RemoteHost\":\"[::1]\",\"RemotePort\":\"80\",\"RemoteProto\":\"tcp\",\"Socks\":false,\"UDPSocks\":false,\"Reverse\":false,\"Stdio\":false}]}"
+    },
+    {
+      "name": "html characters are escaped like json.Marshal",
+      "version": "1.2.3<&>",
+      "remotes": [
+        "3000:a&b<c>:80"
+      ],
+      "json": "{\"Version\":\"1.2.3\\u003c\\u0026\\u003e\",\"Remotes\":[{\"LocalHost\":\"0.0.0.0\",\"LocalPort\":\"3000\",\"LocalProto\":\"tcp\",\"RemoteHost\":\"a\\u0026b\\u003cc\\u003e\",\"RemotePort\":\"80\",\"RemoteProto\":\"tcp\",\"Socks\":false,\"UDPSocks\":false,\"Reverse\":false,\"Stdio\":false}]}"
+    },
+    {
+      "name": "unicode, line separators and control characters",
+      "version": "é  \t\n\"\\\u0001",
+      "remotes": [
+        "3000"
+      ],
+      "json": "{\"Version\":\"é\\u2028\\u2029\\t\\n\\\"\\\\\\u0001\",\"Remotes\":[{\"LocalHost\":\"0.0.0.0\",\"LocalPort\":\"3000\",\"LocalProto\":\"tcp\",\"RemoteHost\":\"127.0.0.1\",\"RemotePort\":\"3000\",\"RemoteProto\":\"tcp\",\"Socks\":false,\"UDPSocks\":false,\"Reverse\":false,\"Stdio\":false}]}"
+    }
+  ]
+}
