@@ -24,21 +24,9 @@ import json
 import sys
 from pathlib import Path
 
-REPO = "JLCodeSource/chisel-rs"
-BASELINE = "go-go"
+from bench_report import BASELINE, REPO, better, ratio
+
 RATIOS = ("rust-rust", "go-rust")
-
-
-def ratio(metric, combo):
-    base = metric["combos"].get(BASELINE, {}).get("median")
-    value = metric["combos"].get(combo, {}).get("median")
-    if not base or value is None:
-        return None
-    return value / base
-
-
-def better(metric):
-    return "↑ higher" if metric.get("higher_better") else "↓ lower"
 
 
 def read_history(path):
