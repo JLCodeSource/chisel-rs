@@ -40,6 +40,27 @@ jobs:
       - name: Release binary is where the conformance matrix looks
         run: cargo build --release && test -x target/release/chisel && target/release/chisel --version
 
+  # The vendored russh fork's own suite (crs-5yd), so the patches in
+  # vendor/russh/CHISEL_PATCHES.md stay covered. vendor/russh is its own package, outside
+  # the workspace, with its own Cargo.lock and target dir. Nothing in it is skipped.
+  russh:
+    name: vendored russh tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: vendor/russh
+      # The agent tests spawn ssh-agent (openssh-client); russh_matches_openssh in
+      # tests/auth_agent_req_channel_reply.rs runs /usr/sbin/sshd -i (openssh-server).
+      - name: Install OpenSSH
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssh-client openssh-server
+      - run: cargo test --no-fail-fast
+        working-directory: vendor/russh
+
   # The same workspace on the other release platforms. Windows compiles core::signal's
   # non-unix ctrl_c fallback (crs-o7t), which Linux never builds.
   os:
