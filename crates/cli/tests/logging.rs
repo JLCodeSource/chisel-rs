@@ -16,6 +16,7 @@ fn capture() -> (LogSink, Arc<Mutex<Vec<String>>>) {
         let level = match record.level {
             Level::Info => "info",
             Level::Debug => "debug",
+            Level::Request => "request",
             _ => "other",
         };
         kept.lock()
@@ -123,4 +124,51 @@ fn lines_logged_inside_new_reach_the_sink_too() {
         path.display()
     );
     assert_eq!(*lines.lock().unwrap(), vec![expected]);
+}
+
+/// Go's `-v` request log (jpillora/requestlog, `server/server.go:175-179`) goes through the
+/// handle's logger too: a verbose server's sink gets one `Request` record per answered HTTP
+/// request, in requestlog's format with no `server: ` prefix, and a quiet server's gets none.
+#[tokio::test]
+async fn request_log_lines_reach_the_sink_of_a_verbose_server_only() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for verbose in [true, false] {
+        let (sink, lines) = capture();
+        let server = server(&format!("logging-requests-{verbose}"), verbose, sink).await;
+        let mut conn = tokio::net::TcpStream::connect(server.local_addr().unwrap())
+            .await
+            .unwrap();
+        conn.write_all(b"GET /no-such-page HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        timeout(Duration::from_secs(10), conn.read_to_end(&mut answer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            answer.starts_with(b"HTTP/1.1 404"),
+            "{}",
+            String::from_utf8_lossy(&answer)
+        );
+        server.shutdown();
+        server.wait().await.unwrap();
+        let requests: Vec<String> = lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.starts_with("request "))
+            .cloned()
+            .collect();
+        if verbose {
+            assert_eq!(requests.len(), 1, "{:?}", lines.lock().unwrap());
+            assert!(
+                requests[0].contains(" GET /no-such-page 404 "),
+                "{requests:?}"
+            );
+            assert!(!requests[0].contains("server: "), "{requests:?}");
+        } else {
+            assert!(requests.is_empty(), "{requests:?}");
+        }
+    }
 }
