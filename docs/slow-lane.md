@@ -25,5 +25,9 @@ else observes the default:
 - `harness.StartFakeServer` is a fake chisel server that counts client pings,
   for client-side timing.
 
-Still not covered: `CHISEL_SSH_WAIT`, `CHISEL_DIAL_TIMEOUT` defaults, B-109
-10s config timeout, B-021 default port 8080 (crs-44f follow-ons).
+Defaults pinned here (`slow_defaults_test.go`, pf-31as): `CHISEL_SSH_WAIT`
+35s, `CHISEL_DIAL_TIMEOUT` 30s (the SOCKS handshake site), the B-109 10s
+config timeout, and the B-021 default port 8080. The port test binds
+`127.0.0.2:8080` (so a local service on `127.0.0.1:8080` is no obstacle) and
+holds a lock file in the temp dir, so concurrently running combos take turns
+on the fixed port; the fixed-port guard (`portguard`) allows it by name.
