@@ -60,5 +60,15 @@ mod tests {
             dial_error_text("10.0.0.1:81", &timed_out),
             "dial tcp 10.0.0.1:81: i/o timeout"
         );
+        // An unknown host fails in the lookup, before any connect: Go's `*net.DNSError`.
+        for unknown in [
+            "failed to lookup address information: Name or service not known",
+            "failed to lookup address information: nodename nor servname provided, or not known",
+        ] {
+            assert_eq!(
+                dial_error_text("nohost.invalid:80", &io::Error::other(unknown)),
+                "dial tcp: lookup nohost.invalid: no such host"
+            );
+        }
     }
 }
