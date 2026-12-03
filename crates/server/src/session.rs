@@ -21,7 +21,7 @@ use crate::acme::Manager;
 
 use crate::env;
 use crate::handshake::{channel_allowed, check_config, version_mismatch};
-use crate::http::{Backend, Head, Prefixed, Route, reject, serve_plain};
+use crate::http::{Backend, Head, Prefixed, RequestLog, Route, reject, serve_plain};
 use crate::log::{debug, info};
 use crate::reverse::{bind_reverse, can_listen};
 use crate::users::Users;
@@ -101,6 +101,9 @@ pub struct Options {
     pub tls: Option<Tls>,
     /// `--backend`/`--proxy`: where non-chisel HTTP requests go.
     pub backend: Option<Backend>,
+    /// `-v`: log every HTTP request on stdout, like Go's requestlog wrapper
+    /// (`server/server.go:175-179`).
+    pub request_log: bool,
 }
 
 /// How a connection's TLS is terminated.
@@ -143,6 +146,7 @@ impl Default for Options {
             users: Arc::default(),
             tls: None,
             backend: None,
+            request_log: false,
         }
     }
 }
@@ -206,19 +210,26 @@ where
         head = Head::read(&mut stream) => head?,
         () = stopped(&mut stop) => return Ok(()),
     };
+    let log = options.request_log.then(|| RequestLog::start(&head, ip));
     let key = match head.route() {
         Route::Chisel(key) => key,
-        Route::Rejected(rejection) => return reject(&mut stream, rejection).await,
+        Route::Rejected(rejection) => return reject(&mut stream, rejection, log.as_ref()).await,
         Route::Plain => {
-            return serve_plain(stream, head, options.backend.as_ref(), ip).await;
+            return serve_plain(stream, head, options.backend.as_ref(), ip, log.as_ref()).await;
         }
     };
     // Tunnels are hijacked connections in Go: shutdown closes them at once, only plain
     // requests are drained.
-    tokio::select! {
+    let ended = tokio::select! {
         ended = tunnel_session(config, stream, &key, options, id, peer) => ended,
         () = stopped(&mut stop) => Ok(()),
+    };
+    // Go logs a hijacked request once its handler returns, i.e. when the session ends, and
+    // as a 200 with no body: the upgrade never went through `WriteHeader` or `Write`.
+    if let Some(log) = log {
+        log.finish(200, 0);
     }
+    ended
 }
 
 /// Receives shutdown: the flag turns true when `serve` stops.

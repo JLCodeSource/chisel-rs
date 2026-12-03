@@ -18,6 +18,7 @@ include = ["/src/**/*.rs", "/Cargo.toml", "/README.md", "/LICENSE"]
 name = "chisel_server"
 
 [dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 chisel-core.workspace = true
 chisel-tunnel.workspace = true
 instant-acme = "0.8.5"
