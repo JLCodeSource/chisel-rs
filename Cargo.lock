@@ -410,6 +410,7 @@ dependencies = [
  "md5",
  "p256",
  "regex",
+ "ring",
  "rustls",
  "rustls-native-certs",
  "serde",

@@ -71,6 +71,7 @@ fn ssh_config(key: &HostKey) -> Result<server::Config, String> {
         keys: vec![key.ssh_key().clone()],
         auth_rejection_time: std::time::Duration::from_millis(10),
         preferred: chisel_tunnel::ssh::preferred(),
+        host_key_signer: Some(key.signer()),
         ..Default::default()
     })
 }
@@ -814,6 +815,40 @@ mod tests {
             dial_failure_text("10.0.0.1:81", &timed_out),
             "dial tcp 10.0.0.1:81: i/o timeout"
         );
+    }
+
+    /// A server that accepts nothing: enough to finish a key exchange.
+    struct Bare;
+
+    impl server::Handler for Bare {
+        type Error = russh::Error;
+    }
+
+    /// Every handshake signs the exchange hash once, through the host key's own signer
+    /// (a P-256 key pair prepared once), not russh's per-call ssh-key signing.
+    #[tokio::test]
+    async fn key_exchange_signs_through_the_host_key_signer() {
+        let key = chisel_core::keys::PrivateKey::from_seed(b"signer").host_key();
+        let mut config = ssh_config(&key).unwrap();
+        let signer = config.host_key_signer.take().expect("a host key signer");
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = calls.clone();
+        config.host_key_signer = Some(Arc::new(move |k: &russh::keys::PrivateKey, data: &[u8]| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            signer(k, data)
+        }));
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            if let Ok(running) = server::run_stream(Arc::new(config), server_io, Bare).await {
+                let _ = running.await;
+            }
+        });
+        let mut handle =
+            client::connect_stream(Arc::new(client::Config::default()), client_io, Client)
+                .await
+                .unwrap();
+        let _ = handle.authenticate_none("").await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "host key signer calls");
     }
 
     struct Client;

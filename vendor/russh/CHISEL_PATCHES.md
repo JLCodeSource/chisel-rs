@@ -136,6 +136,17 @@ Tests: `tests::channels::test_client_answers_unknown_global_request` and
 and conformance `TestClientAnswersServerPingWithPong` (`rust-go`, `rust-rust`; a Go fake server
 pings the client).
 
+### 14. Server host key signer hook (`src/server/mod.rs`, `src/server/kex.rs`)
+`server::Config::host_key_signer` (default `None`) signs the key exchange hash in place of russh's
+own signing; returning `None` falls back to it. ssh-key's ECDSA signing rebuilds a `SigningKey` from
+the private scalar on every call, which derives the public point (a P-256 scalar multiplication) on
+top of the signature's own, all in pure Rust, on every connection. chisel signs its P-256 host keys
+with a ring key pair prepared once (`chisel_core::keys::HostKey::signer`), with a random
+nonce like Go's `crypto/ecdsa`. The signature format on the wire is unchanged. Test:
+`session::tests::key_exchange_signs_through_the_host_key_signer` (chisel-rs-server) and
+`host_key_signatures_are_randomized_like_gos_and_verify` (chisel-rs-core `tests/keys.rs`), and
+`tests/test_host_key_signer.rs` here.
+
 ## Running the suite
 
 `cargo test` in `vendor/russh` runs in CI (`.github/workflows/rust.yml`, job `russh`). The agent

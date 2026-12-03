@@ -1,7 +1,13 @@
 //! Key derivation, bit-compatible with Go's `share/ccrypto`.
 
+use std::sync::Arc;
+
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+use ring::rand::SystemRandom;
+use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
+use russh::keys::ssh_encoding::Encode;
+use russh::keys::ssh_key::private::{EcdsaKeypair, KeypairData};
 use sha2::{Digest, Sha256, Sha512};
 
 const DETERM_RAND_ITER: usize = 2048;
@@ -195,17 +201,71 @@ impl PrivateKey {
 }
 
 /// A server host key: any key `ssh.ParsePrivateKey` accepts, not only the P-256 keys chisel derives.
-pub struct HostKey(russh::keys::PrivateKey);
+#[derive(Clone)]
+pub struct HostKey {
+    key: russh::keys::PrivateKey,
+    /// For an ECDSA P-256 key, the ring key pair it signs with (assembly P-256, like Go's).
+    /// Built once: setting it up checks the public point (a scalar multiplication), which
+    /// ssh-key's own signing repeats for every signature. ring, not aws-lc-rs: aws-lc's ECDSA
+    /// draws its nonce from its own DRBG, whose first use seeds from CPU jitter entropy, tens
+    /// of milliseconds of CPU per process; ring takes the nonce from `getrandom`.
+    p256: Option<Arc<EcdsaKeyPair>>,
+}
 
 impl HostKey {
+    fn new(key: russh::keys::PrivateKey) -> HostKey {
+        let p256 = match key.key_data() {
+            KeypairData::Ecdsa(EcdsaKeypair::NistP256 { private, public }) => {
+                EcdsaKeyPair::from_private_key_and_public_key(
+                    &ECDSA_P256_SHA256_FIXED_SIGNING,
+                    private.as_slice(),
+                    public.as_bytes(),
+                    &SystemRandom::new(),
+                )
+                .ok()
+                .map(Arc::new)
+            }
+            _ => None,
+        };
+        HostKey { key, p256 }
+    }
+
     /// The key in the form the SSH server takes.
     pub fn ssh_key(&self) -> &russh::keys::PrivateKey {
-        &self.0
+        &self.key
+    }
+
+    /// Signs `data` (the key exchange hash) as an `ecdsa-sha2-nistp256` SSH signature, with
+    /// a random nonce like Go's `crypto/ecdsa`. `None` for other key types, which russh signs
+    /// itself (an RSA signature depends on the negotiated hash, which this does not see).
+    pub fn sign(&self, data: &[u8]) -> Option<Vec<u8>> {
+        let pair = self.p256.as_ref()?;
+        let fixed = pair.sign(&SystemRandom::new(), data).ok()?;
+        let signature = p256::ecdsa::Signature::from_slice(fixed.as_ref()).ok()?;
+        let signature = russh::keys::ssh_key::Signature::try_from(signature).ok()?;
+        signature.encode_vec().ok()
+    }
+
+    /// The SSH server's [`russh::server::HostKeySigner`] for this key: it signs with
+    /// [`HostKey::sign`] when russh asks for this key, and leaves any other key to russh.
+    pub fn signer(&self) -> Arc<russh::server::HostKeySigner> {
+        let host = self.clone();
+        Arc::new(move |key: &russh::keys::PrivateKey, data: &[u8]| {
+            if key.public_key() == host.key.public_key() {
+                host.sign(data)
+            } else {
+                None
+            }
+        })
     }
 
     /// Base64 SHA-256 of the ssh public key blob (the `Fingerprint <fp>` log line).
     pub fn fingerprint(&self) -> String {
-        let blob = self.0.public_key().to_bytes().expect("public key encodes");
+        let blob = self
+            .key
+            .public_key()
+            .to_bytes()
+            .expect("public key encodes");
         fingerprint_sha256(&blob)
     }
 }
@@ -213,8 +273,15 @@ impl HostKey {
 impl PrivateKey {
     /// This key as a [`HostKey`].
     pub fn host_key(&self) -> HostKey {
-        let key = russh::keys::decode_secret_key(&self.pem(), None).expect("own PEM decodes");
-        HostKey(key)
+        let secret = p256::SecretKey::from_bytes(&self.scalar.into()).expect("scalar in range");
+        let keypair = EcdsaKeypair::NistP256 {
+            public: p256::elliptic_curve::sec1::ToSec1Point::to_sec1_point(
+                &secret.public_key(),
+                false,
+            ),
+            private: secret.into(),
+        };
+        HostKey::new(keypair.into())
     }
 }
 
@@ -353,7 +420,7 @@ fn parse_pem(pem: &str) -> Result<HostKey, String> {
         russh::keys::Error::KeyIsEncrypted => PASSPHRASE_PROTECTED.to_string(),
         e => e.to_string(),
     })?;
-    Ok(HostKey(key))
+    Ok(HostKey::new(key))
 }
 
 fn is_chisel_key(s: &str) -> bool {

@@ -61,6 +61,11 @@ mod session;
 pub use self::session::*;
 mod encrypted;
 
+/// CHISEL PATCH 14: signs the key exchange hash with a host key, in place of russh's own
+/// signing. Returns the encoded signature (what `ssh_key::Signature` encodes to), or `None`
+/// to let russh sign as usual.
+pub type HostKeySigner = dyn Fn(&PrivateKey, &[u8]) -> Option<Vec<u8>> + Send + Sync;
+
 /// Configuration of a server.
 pub struct Config {
     /// The server ID string sent at the beginning of the protocol.
@@ -99,6 +104,9 @@ pub struct Config {
     pub keepalive_max: usize,
     /// If active, invoke `set_nodelay(true)` on client sockets; disabled by default (i.e. Nagle's algorithm is active).
     pub nodelay: bool,
+    /// CHISEL PATCH 14: signs the key exchange hash, for example with a key pair prepared
+    /// once instead of per connection. `None` (the default) signs with ssh-key.
+    pub host_key_signer: Option<std::sync::Arc<HostKeySigner>>,
 }
 
 impl Default for Config {
@@ -126,6 +134,7 @@ impl Default for Config {
             keepalive_interval: None,
             keepalive_max: 3,
             nodelay: false,
+            host_key_signer: None,
         }
     }
 }
