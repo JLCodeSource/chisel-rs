@@ -382,6 +382,7 @@ dependencies = [
  "clap",
  "rustls",
  "rustls-pki-types",
+ "tokio",
 ]
 
 [[package]]

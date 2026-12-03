@@ -24,5 +24,6 @@ name = "chisel"
 path = "src/main.rs"
 
 [dev-dependencies]
+tokio.workspace = true
 rustls.workspace = true
 rustls-pki-types = "1"

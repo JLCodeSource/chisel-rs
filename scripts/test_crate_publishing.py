@@ -151,5 +151,33 @@ class Dependencies(unittest.TestCase):
                     )
 
 
+class EmbeddingApi(unittest.TestCase):
+    """Decision 0004: `chisel-rs` is the one public crate; the libraries carry no CLI."""
+
+    def test_libraries_do_not_depend_on_clap(self):
+        for lib in LIBRARIES:
+            with self.subTest(crate=lib):
+                for table, deps in dependency_tables(load(ROOT / "crates" / lib / "Cargo.toml")):
+                    self.assertNotIn("clap", deps, f"chisel-rs-{lib} [{table}] still uses clap")
+
+    def test_internal_crates_are_pinned_exactly(self):
+        # A change in an internal crate must never reach an embedder on one chisel-rs version.
+        for lib in LIBRARIES:
+            spec = WORKSPACE["dependencies"][f"chisel-{lib}"]
+            with self.subTest(dep=lib):
+                self.assertTrue(spec["version"].startswith("="), f"{lib}: {spec['version']}")
+
+    def test_facade_features_and_cli_gating(self):
+        manifest = load(ROOT / "crates" / "cli" / "Cargo.toml")
+        features = manifest.get("features", {})
+        self.assertEqual(sorted(features.get("default", [])), ["cli", "client", "server"])
+        self.assertEqual(manifest["lib"]["name"], "chisel_rs")
+        self.assertEqual([b.get("required-features") for b in manifest["bin"]], [["cli"]])
+        deps = manifest["dependencies"]
+        for dep in ("clap", "chisel-client", "chisel-server"):
+            with self.subTest(dep=dep):
+                self.assertIs(deps[dep].get("optional"), True, f"{dep} must be optional")
+
+
 if __name__ == "__main__":
     unittest.main()
