@@ -92,8 +92,9 @@ NEXT_JOB = re.compile(r"^  [\w-]+:\n", re.M)
 
 class RusshSuite(unittest.TestCase):
     """The vendored russh fork's own test suite runs in CI (crs-5yd), so the patches listed in
-    vendor/russh/CHISEL_PATCHES.md stay covered. Its agent and OpenSSH-interop tests run the
-    ssh, ssh-agent and ssh-keygen binaries, so the job installs openssh-client."""
+    vendor/russh/CHISEL_PATCHES.md stay covered. Its agent tests spawn ssh-agent
+    (openssh-client), and tests/auth_agent_req_channel_reply.rs spawns /usr/sbin/sshd
+    (openssh-server), so the job installs both."""
 
     def setUp(self):
         text = read("rust.yml")
@@ -106,6 +107,9 @@ class RusshSuite(unittest.TestCase):
     def test_installs_openssh_client(self):
         self.assertRegex(self.job, r"apt-get install\b.*\bopenssh-client\b")
 
+    def test_installs_openssh_server_for_sshd(self):
+        self.assertRegex(self.job, r"apt-get install\b.*\bopenssh-server\b")
+
     def test_runs_the_russh_suite_in_its_own_directory(self):
         self.assertRegex(
             self.job,
@@ -114,7 +118,6 @@ class RusshSuite(unittest.TestCase):
 
     def test_caches_the_russh_target_dir(self):
         self.assertRegex(self.job, r"Swatinem/rust-cache@\S+\n\s+with:\n\s+workspaces: vendor/russh")
-
 
 
 if __name__ == "__main__":
