@@ -219,3 +219,21 @@ fn bare_stdio_is_accepted_like_go() {
         assert_eq!(r.to_string(), "stdio=>");
     }
 }
+
+/// Go 1.27's `net/url` accepts a bracketed host only if it is an IPv6 address, so these
+/// remotes are `Invalid host` in Go (checked against `DecodeRemote`). The first one was found
+/// by the `remote` fuzz target.
+#[test]
+fn bracketed_hosts_must_be_ipv6_addresses_like_go() {
+    for input in [
+        "R[::gg:[:.o:]:3",
+        "R:3:[:.o:]:3",
+        "3000:[abc]:80",
+        "3000:[1.2.3.4]:80",
+    ] {
+        let err = decode_remote(input).expect_err(input);
+        assert_eq!(err.to_string(), "Invalid host", "{input}");
+    }
+    let r = decode_remote("3000:[::1]:80").unwrap();
+    assert_eq!(r.remote(), "[::1]:80");
+}
