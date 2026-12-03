@@ -14,14 +14,25 @@ import (
 // B-159
 // conformance:tags viable
 func TestConfigTimeoutClosesConnectionWithoutConfig(t *testing.T) {
-	srv := harness.StartServerEnv(t, []string{"CHISEL_CONFIG_TIMEOUT=1s"})
+	configlessConnectionLifetime(t, []string{"CHISEL_CONFIG_TIMEOUT=1s"}, 6*time.Second)
+}
+
+// configlessConnectionLifetime starts a server (with env), opens an SSH
+// connection that never sends its config request, and returns how long the
+// server kept it open, failing if that exceeds limit.
+func configlessConnectionLifetime(t *testing.T, env []string, limit time.Duration) time.Duration {
+	t.Helper()
+	srv := harness.StartServerEnv(t, env)
 	c := harness.DialSSH(t, srv.Port, "", "")
-	done := make(chan struct{})
-	go func() { c.Wait(); close(done) }()
+	start := time.Now()
+	done := make(chan time.Duration, 1)
+	go func() { c.Wait(); done <- time.Since(start) }()
 	select {
-	case <-done:
-	case <-time.After(6 * time.Second):
-		t.Fatalf("server kept a config-less connection open past CHISEL_CONFIG_TIMEOUT=1s:\n%s", srv.Logs())
+	case d := <-done:
+		return d
+	case <-time.After(limit):
+		t.Fatalf("server kept a config-less connection open for %s (env %v):\n%s", limit, env, srv.Logs())
+		return 0
 	}
 }
 

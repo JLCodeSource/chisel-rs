@@ -1,7 +1,6 @@
 package conformance_test
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -22,13 +21,7 @@ import (
 // conformance:tags viable
 func TestSlowSSHWaitDefaultIs35s(t *testing.T) {
 	harness.RequireSlow(t)
-	silent := harness.StartSilentListener(t) // the tunnel never comes up
-	local := harness.FreePort(t)
-	harness.Spawn(t, harness.Cmd{
-		Bin:  harness.ClientBin(t),
-		Args: []string{"client", fmt.Sprintf("127.0.0.1:%d", silent), fmt.Sprintf("127.0.0.1:%d:127.0.0.1:1", local)},
-	})
-	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", local), harness.PortWait)
+	local := unconnectedClientPort(t, nil)
 	assertClosedBetween(t, "local connection", 30*time.Second, dialUntilClosed(t, local, 45*time.Second))
 }
 
@@ -38,10 +31,7 @@ func TestSlowSSHWaitDefaultIs35s(t *testing.T) {
 // conformance:tags viable
 func TestSlowDialTimeoutDefaultIs30s(t *testing.T) {
 	harness.RequireSlow(t)
-	srv := harness.StartServer(t, "--socks5")
-	local := harness.FreePort(t)
-	harness.StartClient(t, srv, fmt.Sprintf("127.0.0.1:%d:udpsocks", local))
-	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", local), harness.PortWait)
+	local := udpsocksClientPort(t, nil)
 	assertClosedBetween(t, "stalled SOCKS handshake", 25*time.Second, dialUntilClosed(t, local, 40*time.Second))
 }
 
@@ -52,17 +42,7 @@ func TestSlowDialTimeoutDefaultIs30s(t *testing.T) {
 // conformance:tags viable
 func TestSlowConfigTimeoutDefaultIs10s(t *testing.T) {
 	harness.RequireSlow(t)
-	srv := harness.StartServer(t)
-	c := harness.DialSSH(t, srv.Port, "", "")
-	start := time.Now()
-	done := make(chan time.Duration, 1)
-	go func() { c.Wait(); done <- time.Since(start) }()
-	select {
-	case d := <-done:
-		assertClosedBetween(t, "config-less connection", 8*time.Second, d)
-	case <-time.After(15 * time.Second):
-		t.Fatalf("server kept a config-less connection open for 15s; the default CHISEL_CONFIG_TIMEOUT is 10s:\n%s", srv.Logs())
-	}
+	assertClosedBetween(t, "config-less connection", 8*time.Second, configlessConnectionLifetime(t, nil, 15*time.Second))
 }
 
 // With neither --port nor $PORT the server listens on 8080 (B-021;

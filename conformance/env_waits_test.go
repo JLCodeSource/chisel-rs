@@ -43,19 +43,38 @@ func dialUntilClosed(t *testing.T, port int, limit time.Duration) time.Duration 
 	return readUntilClosed(t, c, limit)
 }
 
+// unconnectedClientPort starts a client (with extra env) whose server never
+// answers, so its tunnel never comes up, and returns its listening local port.
+func unconnectedClientPort(t *testing.T, env []string) int {
+	t.Helper()
+	silent := harness.StartSilentListener(t)
+	local := harness.FreePort(t)
+	harness.Spawn(t, harness.Cmd{
+		Bin:  harness.ClientBin(t),
+		Args: []string{"client", fmt.Sprintf("127.0.0.1:%d", silent), fmt.Sprintf("127.0.0.1:%d:127.0.0.1:1", local)},
+		Env:  env,
+	})
+	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", local), harness.PortWait)
+	return local
+}
+
+// udpsocksClientPort starts a --socks5 server and a client (with extra env)
+// with a udpsocks remote, and returns the remote's listening local port.
+func udpsocksClientPort(t *testing.T, env []string) int {
+	t.Helper()
+	srv := harness.StartServer(t, "--socks5")
+	local := harness.FreePort(t)
+	harness.StartClientEnv(t, srv, env, fmt.Sprintf("127.0.0.1:%d:udpsocks", local))
+	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", local), harness.PortWait)
+	return local
+}
+
 // With no SSH connection yet, a local connection waits CHISEL_SSH_WAIT and is
 // then dropped (share/tunnel/tunnel.go:127; default 35s).
 //
 // conformance:tags viable
 func TestSSHWaitDropsLocalConnectionWhenNotConnected(t *testing.T) {
-	silent := harness.StartSilentListener(t) // the tunnel never comes up
-	local := harness.FreePort(t)
-	harness.Spawn(t, harness.Cmd{
-		Bin:  harness.ClientBin(t),
-		Args: []string{"client", fmt.Sprintf("127.0.0.1:%d", silent), fmt.Sprintf("127.0.0.1:%d:127.0.0.1:1", local)},
-		Env:  []string{"CHISEL_SSH_WAIT=1s"},
-	})
-	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", local), 5*time.Second)
+	local := unconnectedClientPort(t, []string{"CHISEL_SSH_WAIT=1s"})
 	if d := dialUntilClosed(t, local, 10*time.Second); d < 700*time.Millisecond {
 		t.Fatalf("connection dropped after %s, before CHISEL_SSH_WAIT=1s", d)
 	}
@@ -93,10 +112,7 @@ func TestClientPingTimeoutDetectsDeadLinkSooner(t *testing.T) {
 //
 // conformance:tags viable
 func TestDialTimeoutCutsOffStalledSocksHandshake(t *testing.T) {
-	srv := harness.StartServer(t, "--socks5")
-	local := harness.FreePort(t)
-	harness.StartClientEnv(t, srv, []string{"CHISEL_DIAL_TIMEOUT=1s"}, fmt.Sprintf("127.0.0.1:%d:udpsocks", local))
-	harness.WaitPort(t, fmt.Sprintf("127.0.0.1:%d", local), 5*time.Second)
+	local := udpsocksClientPort(t, []string{"CHISEL_DIAL_TIMEOUT=1s"})
 	if d := dialUntilClosed(t, local, 10*time.Second); d < 700*time.Millisecond {
 		t.Fatalf("handshake cut off after %s, before CHISEL_DIAL_TIMEOUT=1s", d)
 	}
