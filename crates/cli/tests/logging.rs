@@ -1,0 +1,126 @@
+//! Per-handle logging (decision 0004, addendum A): each handle's lines go to its own sink,
+//! with its own `verbose`, and nothing of one handle reaches another's sink.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chisel_rs::log::{Level, LogSink, Record};
+use chisel_rs::{client, server};
+use tokio::time::timeout;
+
+/// A sink that keeps `<level> <line>` for every record it receives.
+fn capture() -> (LogSink, Arc<Mutex<Vec<String>>>) {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let kept = lines.clone();
+    let sink = LogSink::new(move |record: &Record<'_>| {
+        let level = match record.level {
+            Level::Info => "info",
+            Level::Debug => "debug",
+            _ => "other",
+        };
+        kept.lock()
+            .unwrap()
+            .push(format!("{level} {}", record.line()));
+    });
+    (sink, lines)
+}
+
+fn has(lines: &Arc<Mutex<Vec<String>>>, needle: &str) -> bool {
+    lines.lock().unwrap().iter().any(|l| l.contains(needle))
+}
+
+async fn server(seed: &str, verbose: bool, sink: LogSink) -> server::Server {
+    let mut config = server::Config::default();
+    config.key_seed = seed.into();
+    config.verbose = verbose;
+    config.log = Some(sink);
+    let server = server::Server::new(config).unwrap();
+    server.start("127.0.0.1", "0").await.unwrap();
+    server
+}
+
+#[tokio::test]
+async fn each_handle_logs_to_its_own_sink_at_its_own_verbosity() {
+    let (sink_a, a) = capture();
+    let (sink_b, b) = capture();
+    let (sink_c, c) = capture();
+    let quiet = server("logging-a", false, sink_a).await;
+    let loud = server("logging-b", true, sink_b).await;
+
+    // A verbose client of the verbose server: a full session, handshake to close.
+    let local = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut config = client::Config::default();
+    config.server = format!("http://{}", loud.local_addr().unwrap());
+    config.fingerprint = loud.fingerprint().to_owned();
+    config.remotes = vec![format!("127.0.0.1:{local}:127.0.0.1:1")];
+    config.verbose = true;
+    config.log = Some(sink_c);
+    let client = client::Client::new(config).unwrap();
+    client.start().await.unwrap();
+    assert!(
+        timeout(Duration::from_secs(10), client.ready())
+            .await
+            .unwrap()
+    );
+    client.close();
+    client.wait().await.unwrap();
+    quiet.shutdown();
+    loud.shutdown();
+    quiet.wait().await.unwrap();
+    loud.wait().await.unwrap();
+
+    // Each server's own fingerprint line, in Go's text, and only there.
+    let fp_a = format!("info server: Fingerprint {}", quiet.fingerprint());
+    let fp_b = format!("info server: Fingerprint {}", loud.fingerprint());
+    assert!(has(&a, &fp_a) && !has(&a, &fp_b), "{:?}", a.lock().unwrap());
+    assert!(has(&b, &fp_b) && !has(&b, &fp_a), "{:?}", b.lock().unwrap());
+
+    // The SSH session's lines (logged from russh's own task) reach the verbose server's
+    // sink, debug ones included; the quiet server saw no session and logs no debug.
+    assert!(
+        has(&b, "debug server: session#1: Handshaking"),
+        "{:?}",
+        b.lock().unwrap()
+    );
+    assert!(
+        has(&b, "info server: session#1: Open"),
+        "{:?}",
+        b.lock().unwrap()
+    );
+    assert!(!has(&a, "session#"), "{:?}", a.lock().unwrap());
+    assert!(!a.lock().unwrap().iter().any(|l| l.starts_with("debug ")));
+
+    // The client's lines go to the client's sink, debug included, and to no server's.
+    assert!(has(&c, "info client: Connected"), "{:?}", c.lock().unwrap());
+    assert!(
+        has(&c, "debug client: Sending config"),
+        "{:?}",
+        c.lock().unwrap()
+    );
+    assert!(has(&c, "info client: Cancelled"), "{:?}", c.lock().unwrap());
+    assert!(!has(&a, "client: ") && !has(&b, "client: "));
+    assert!(!has(&c, "server: "));
+}
+
+#[test]
+fn lines_logged_inside_new_reach_the_sink_too() {
+    let path = std::env::temp_dir().join(format!("chisel-logging-{}.json", std::process::id()));
+    std::fs::write(&path, r#"{"me:pw": [""]}"#).unwrap();
+    let (sink, lines) = capture();
+    let mut config = server::Config::default();
+    config.key_seed = "logging-new".into();
+    config.auth_file = path.to_string_lossy().into_owned();
+    config.log = Some(sink);
+    let built = server::Server::new(config);
+    let _ = std::fs::remove_file(&path);
+    built.unwrap();
+    let expected = format!(
+        "info server: users: Loading configuration file {}",
+        path.display()
+    );
+    assert_eq!(*lines.lock().unwrap(), vec![expected]);
+}
