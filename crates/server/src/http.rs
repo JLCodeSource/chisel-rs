@@ -246,14 +246,23 @@ pub async fn reject<S: AsyncWrite + Unpin>(
         "Sec-Websocket-Version: 13\r\n",
         &body,
     );
-    stream
-        .write_all(resp.as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
-    if let Some(log) = log {
-        log.finish(status, body.len() as u64);
-    }
+    respond(stream, resp.as_bytes(), (status, body.len()), log).await?;
     stream.shutdown().await.map_err(|e| e.to_string())
+}
+
+/// Writes `resp`, a complete response the server answers itself, then records its status
+/// and body length in the request log (`answer` is `(status, body length)`).
+async fn respond<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    resp: &[u8],
+    (status, body_len): (u16, usize),
+    log: Option<&RequestLog>,
+) -> Result<(), String> {
+    stream.write_all(resp).await.map_err(|e| e.to_string())?;
+    if let Some(log) = log {
+        log.finish(status, body_len as u64);
+    }
+    Ok(())
 }
 
 /// A complete `text/plain` response that closes the connection, the shape of everything
@@ -338,13 +347,7 @@ where
         _ => (404, "404 Not Found", "Not found"),
     };
     let resp = text_response(status, "", body);
-    stream
-        .write_all(resp.as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
-    if let Some(log) = log {
-        log.finish(code, body.len() as u64);
-    }
+    respond(&mut stream, resp.as_bytes(), (code, body.len()), log).await?;
     discard_body(&mut stream, &head).await;
     stream.shutdown().await.map_err(|e| e.to_string())
 }
@@ -422,13 +425,8 @@ async fn bad_gateway<S: AsyncWrite + Unpin>(
     log: Option<&RequestLog>,
 ) -> Result<(), String> {
     chisel_core::log::print_stamped(&format!("http: proxy error: {err}"));
-    stream
-        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-        .await
-        .map_err(|e| e.to_string())?;
-    if let Some(log) = log {
-        log.finish(502, 0);
-    }
+    let resp = b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    respond(stream, resp, (502, 0), log).await?;
     stream.shutdown().await.map_err(|e| e.to_string())
 }
 
