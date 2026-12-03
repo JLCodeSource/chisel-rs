@@ -1,17 +1,41 @@
 version: 2
+# Guarded by scripts/test_dependabot.py.
+# No entry for /upstream/chisel: it is the Go reference implementation and its go.mod
+# only moves with an upstream jpillora/chisel merge (UPSTREAM.md).
+# Minor and patch bumps are grouped into one PR per ecosystem; majors stay separate.
 updates:
-  # Maintain dependencies for GitHub Actions
+  # GitHub Actions used by .github/workflows
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "monthly"
     commit-message:
       prefix: "chore(deps)"
+    groups:
+      github-actions-minor-patch:
+        update-types: ["minor", "patch"]
 
-  # Dependencies listed in go.mod
-  - package-ecosystem: "gomod"
-    directory: "/upstream/chisel" # Location of package manifests
+  # The Rust workspace (Cargo.toml, Cargo.lock). vendor/russh is the patched russh fork,
+  # updated by hand (vendor/russh/CHISEL_PATCHES.md), so Dependabot leaves it alone.
+  - package-ecosystem: "cargo"
+    directory: "/"
+    exclude-paths:
+      - "vendor/**"
     schedule:
       interval: "monthly"
     commit-message:
       prefix: "chore(deps)"
+    groups:
+      cargo-minor-patch:
+        update-types: ["minor", "patch"]
+
+  # The black-box conformance suite's own Go module
+  - package-ecosystem: "gomod"
+    directory: "/conformance"
+    schedule:
+      interval: "monthly"
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      gomod-minor-patch:
+        update-types: ["minor", "patch"]
