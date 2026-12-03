@@ -19,9 +19,15 @@ func expectationsPath(name string) string {
 }
 
 func TestEveryComboHasAnExpectationsFile(t *testing.T) {
-	for _, c := range matrix.Combos() {
-		if _, err := os.Stat(expectationsPath(c.Name() + ".txt")); err != nil {
-			t.Errorf("%s: %v", c.Name(), err)
+	dirs := []string{""}
+	for _, lane := range matrix.PlatformLanes {
+		dirs = append(dirs, lane) // the macOS and Windows lanes (crs-82p) have their own files
+	}
+	for _, dir := range dirs {
+		for _, c := range matrix.Combos() {
+			if _, err := os.Stat(expectationsPath(filepath.Join(dir, c.Name()+".txt"))); err != nil {
+				t.Errorf("%s: %v", c.Name(), err)
+			}
 		}
 	}
 }
@@ -59,8 +65,10 @@ func TestGoGoExpectsEveryTest(t *testing.T) {
 // ascending (so no duplicates), ending in a newline.
 func TestExpectationsFilesAreSortedAndUnique(t *testing.T) {
 	files, err := filepath.Glob(expectationsPath("*.txt"))
-	slow, _ := filepath.Glob(expectationsPath("slow/*.txt"))
-	files = append(files, slow...)
+	for _, sub := range append([]string{"slow"}, matrix.PlatformLanes...) {
+		more, _ := filepath.Glob(expectationsPath(sub + "/*.txt"))
+		files = append(files, more...)
+	}
 	if err != nil || len(files) == 0 {
 		t.Fatalf("no expectations files: %v", err)
 	}
