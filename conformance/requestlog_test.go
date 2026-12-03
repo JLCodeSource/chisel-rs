@@ -101,6 +101,16 @@ func TestServerVerboseLogsBackendRequests(t *testing.T) {
 	waitForLine(t, srv.Proc, requestLine("GET", "/missing", 404, ` 19B`))
 }
 
+// B-030 B-127: an unreachable backend's 502 is logged too, with no size (the
+// proxy's error handler writes no body).
+//
+// conformance:tags parity
+func TestServerVerboseLogsBadGateway(t *testing.T) {
+	srv := harness.StartServer(t, "-v", "--backend", fmt.Sprintf("http://127.0.0.1:%d", harness.FreePort(t)))
+	send(t, "GET", fmt.Sprintf("http://127.0.0.1:%d/x", srv.Port), nil)
+	waitForLine(t, srv.Proc, requestLine("GET", "/x", 502, ``))
+}
+
 // B-030: a refused websocket upgrade is logged with its status and body size
 // (gorilla's http.Error text), and a chisel session as "GET / 200" with no
 // size once it ends (a hijacked connection never calls WriteHeader).
