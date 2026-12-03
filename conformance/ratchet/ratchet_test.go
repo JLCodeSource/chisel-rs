@@ -242,3 +242,44 @@ func TestUpdateMissingExpectationsFileIsAnError(t *testing.T) {
 		t.Fatal("want error for missing go-go.txt")
 	}
 }
+
+// A platform lane (crs-82p) expects the Linux list minus its exclusions: a new Linux test is
+// expected there too, an excluded test that passes asks to be removed from the exclusions,
+// and a listed test that fails is a regression as usual.
+func TestVerifyExcludingSubtractsTheExclusions(t *testing.T) {
+	exp, excl, res := t.TempDir(), t.TempDir(), t.TempDir()
+	write(t, exp, "go-go.txt", "TestA\nTestB\nTestNew\nTestPosix\n")
+	write(t, excl, "go-go.exclude", "# windows: see docs\nTestPosix\n")
+	write(t, res, "go-go.json", `{"Action":"pass","Test":"TestA"}
+{"Action":"pass","Test":"TestNew"}
+{"Action":"pass","Test":"TestPosix"}
+{"Action":"fail","Test":"TestB"}
+`)
+	var buf strings.Builder
+	err := ratchet.VerifyExcluding(&buf, exp, excl, res, []string{"go-go"})
+	if err == nil {
+		t.Fatal("want error")
+	}
+	out := buf.String()
+	for _, want := range []string{"REGRESSION TestB", "UNEXPECTED PASS TestPosix (remove it from " + filepath.Join(excl, "go-go.exclude") + ")"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "TestNew") || strings.Contains(out, "TestA") {
+		t.Errorf("a passing Linux test is expected on the platform:\n%s", out)
+	}
+}
+
+func TestVerifyExcludingPassesWhenOnlyExclusionsFail(t *testing.T) {
+	exp, excl, res := t.TempDir(), t.TempDir(), t.TempDir()
+	write(t, exp, "rust-go.txt", "TestA\nTestPosix\n")
+	write(t, excl, "rust-go.exclude", "TestPosix\n")
+	write(t, res, "rust-go.json", `{"Action":"pass","Test":"TestA"}
+{"Action":"fail","Test":"TestPosix"}
+`)
+	var buf strings.Builder
+	if err := ratchet.VerifyExcluding(&buf, exp, excl, res, []string{"rust-go"}); err != nil {
+		t.Fatalf("%v\n%s", err, buf.String())
+	}
+}
