@@ -950,6 +950,16 @@ mod tests {
         (handle, stop_tx)
     }
 
+    /// Authenticates against a server without users, which takes any credentials (as Go's does
+    /// with no authfile): these are made up per run, nothing the test depends on.
+    async fn authenticate_to_open_server(handle: &mut client::Handle<Client>) -> bool {
+        let anyone = format!("anyone-{}", std::process::id());
+        handle
+            .authenticate_password(anyone.clone(), anyone)
+            .await
+            .is_ok_and(|reply| reply.success())
+    }
+
     /// Waits until the server has closed `handle`, failing if it never does.
     async fn wait_closed(handle: &client::Handle<Client>) {
         for _ in 0..1000 {
@@ -973,10 +983,9 @@ mod tests {
         })
         .await;
         tokio::time::sleep(timeout * 2).await;
-        let auth = handle.authenticate_password("", "").await;
         assert!(
-            matches!(&auth, Ok(reply) if reply.success()),
-            "authentication after a slow handshake: {auth:?}"
+            authenticate_to_open_server(&mut handle).await,
+            "authentication failed after a slow handshake"
         );
         tokio::time::sleep(timeout - Duration::from_millis(1)).await;
         assert!(!handle.is_closed(), "closed before the config timeout");
@@ -994,13 +1003,7 @@ mod tests {
             ..Options::default()
         })
         .await;
-        assert!(
-            handle
-                .authenticate_password("", "")
-                .await
-                .unwrap()
-                .success()
-        );
+        assert!(authenticate_to_open_server(&mut handle).await);
         tokio::time::sleep(timeout - Duration::from_millis(1)).await;
         assert!(!handle.is_closed(), "closed before the config timeout");
         tokio::time::sleep(Duration::from_millis(2)).await;
