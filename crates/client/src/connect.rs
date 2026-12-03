@@ -265,19 +265,24 @@ pub async fn run(
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), Failure> {
     // Go binds the local listeners before connecting (`tunnel.BindRemotes`); a connection made
-    // while the tunnel is down waits for it. Dropping `listeners` stops them on shutdown.
+    // while the tunnel is down waits for it. Every way out awaits `listeners.shutdown()`, so no
+    // local port is still bound once `run` returns.
     let slot = live.subscribe();
     let mut listeners = JoinSet::new();
-    bind_remotes(&remotes, &slot, opts.ssh_wait, &mut listeners)
-        .await
-        .map_err(Failure::Listen)?;
+    if let Err(e) = bind_remotes(&remotes, &slot, opts.ssh_wait, &mut listeners).await {
+        listeners.shutdown().await;
+        return Err(Failure::Listen(e));
+    }
     // Go's `BindRemotes` only runs, and so only logs, when there are inbound remotes.
     let bound = !listeners.is_empty();
     if bound {
         debug!("tun: Bound proxies");
     }
     tokio::select! {
-        result = retry_loop(&server, &remotes, opts, retry, live) => result,
+        result = retry_loop(&server, &remotes, opts, retry, live) => {
+            listeners.shutdown().await;
+            result
+        }
         () = shutdown => {
             if bound {
                 listeners.shutdown().await;
