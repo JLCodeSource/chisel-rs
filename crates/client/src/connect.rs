@@ -668,7 +668,7 @@ async fn serve_stdio(slot: Slot, wait: Duration, dest: String) {
 /// Nothing can reach stdout after that, so unlike a socket the pass does not wait for stdin to
 /// hit EOF (Go's `Pipe` ends it with the next stdin byte, whose write fails on the closed channel).
 async fn pipe_stdio(session: &Handle<Handler>, dest: &str) {
-    let Some(chan) = open_logged(session, dest).await else {
+    let Some(chan) = open_logged(session, dest, "").await else {
         return;
     };
     let (mut from_chan, mut to_chan) = tokio::io::split(chan.into_stream());
@@ -780,7 +780,10 @@ where
                 debug!("tun: proxy#{name}: No remote connection");
                 return;
             };
-            if let Some((sent, received)) = pipe_through_channel(&session, &dest, conn).await {
+            let prefix = format!("tun: proxy#{name}: ");
+            if let Some((sent, received)) =
+                pipe_through_channel(&session, &dest, &prefix, conn).await
+            {
                 debug!(
                     "tun: proxy#{name}: Close (sent {} received {})",
                     size_str(sent),
@@ -796,18 +799,27 @@ where
 async fn pipe_through_channel(
     session: &Handle<Handler>,
     dest: &str,
+    log_prefix: &str,
     mut local: impl AsyncRead + AsyncWrite + Unpin,
 ) -> Option<(u64, u64)> {
-    let chan = open_logged(session, dest).await?;
+    let chan = open_logged(session, dest, log_prefix).await?;
     Some(chisel_tunnel::stats::pipe(&mut local, &mut chan.into_stream()).await)
 }
 
-/// Opens a `chisel` channel to `dest`; a refusal is logged as Go's `Stream error` and yields `None`.
-async fn open_logged(session: &Handle<Handler>, dest: &str) -> Option<Channel<Msg>> {
+/// Opens a `chisel` channel to `dest`; a refusal is logged as Go's `Stream error` after
+/// `log_prefix` (the connection's logger, `tunnel_in_proxy.go:166,176`) and yields `None`.
+async fn open_logged(
+    session: &Handle<Handler>,
+    dest: &str,
+    log_prefix: &str,
+) -> Option<Channel<Msg>> {
     match session.channel_open_custom("chisel", dest.as_bytes()).await {
         Ok(chan) => Some(chan),
         Err(e) => {
-            info!("Stream error: {}", chisel_tunnel::open_error_text(&e));
+            info!(
+                "{log_prefix}Stream error: {}",
+                chisel_tunnel::open_error_text(&e)
+            );
             None
         }
     }

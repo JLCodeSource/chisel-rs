@@ -337,19 +337,6 @@ impl Opened {
     }
 }
 
-/// The reject text Go sends when the target dial fails: `err.Error()` of `net.Dialer`
-/// (`tunnel_out_ssh.go:70-75`).
-fn dial_failure_text(dest: &str, err: &std::io::Error) -> String {
-    match err.kind() {
-        std::io::ErrorKind::TimedOut => format!("dial tcp {dest}: i/o timeout"),
-        _ => {
-            let os = err.to_string();
-            let os = os.split(" (os error").next().unwrap_or(&os).to_lowercase();
-            format!("dial tcp {dest}: connect: {os}")
-        }
-    }
-}
-
 /// Dial the target within `timeout`; on failure, the channel-open rejection Go sends
 /// (`ssh.ConnectionFailed` carrying the dial error, `tunnel_out_ssh.go:69-75`).
 async fn dial(id: u32, dest: &str, timeout: Duration) -> Result<TcpStream, ChannelOpenFailure> {
@@ -358,10 +345,7 @@ async fn dial(id: u32, dest: &str, timeout: Duration) -> Result<TcpStream, Chann
         .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
     dialed.map_err(|e| {
         debug!("session#{id}: tun: Failed to dial {dest}: {e}");
-        ChannelOpenFailure::Other {
-            code: 2,
-            reason: dial_failure_text(dest, &e),
-        }
+        chisel_tunnel::tcp::connect_failed(dest, &e)
     })
 }
 
@@ -799,22 +783,6 @@ mod tests {
             .expect("serve kept draining after the request completed")
             .unwrap();
         assert_eq!(served, Ok(()));
-    }
-
-    /// Go's `net.Dialer` error texts, which Go sends as the channel reject reason.
-    #[test]
-    fn dial_failures_read_like_gos_net_errors() {
-        use std::io::{Error, ErrorKind};
-        let refused = Error::from(ErrorKind::ConnectionRefused);
-        assert_eq!(
-            dial_failure_text("127.0.0.1:1", &refused),
-            "dial tcp 127.0.0.1:1: connect: connection refused"
-        );
-        let timed_out = Error::from(ErrorKind::TimedOut);
-        assert_eq!(
-            dial_failure_text("10.0.0.1:81", &timed_out),
-            "dial tcp 10.0.0.1:81: i/o timeout"
-        );
     }
 
     /// A server that accepts nothing: enough to finish a key exchange.

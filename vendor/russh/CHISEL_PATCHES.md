@@ -147,6 +147,14 @@ nonce like Go's `crypto/ecdsa`. The signature format on the wire is unchanged. T
 `host_key_signatures_are_randomized_like_gos_and_verify` (chisel-rs-core `tests/keys.rs`), and
 `tests/test_host_key_signer.rs` here.
 
+### 15. Server keeps the description of a refused channel open (`src/server/encrypted.rs`)
+Patch 9's fix on the server side. `server::Handle::channel_open_custom` failed with a bare
+`ChannelOpenFailure` reason code, dropping the description, so a reverse remote's listening proxy
+could not log Go's `Stream error: ssh: rejected: connect failed ("dial tcp ...")`
+(`tunnel_in_proxy.go:176`). The error is now `ChannelOpenFailure::Other { code, reason: description }`.
+
+Test: conformance `TestServerLogsStreamErrorWhenTheReverseTargetRefuses` (`go-rust`, `rust-rust`).
+
 ## Running the suite
 
 `cargo test` in `vendor/russh` runs in CI (`.github/workflows/rust.yml`, job `russh`). The agent

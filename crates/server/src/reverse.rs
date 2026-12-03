@@ -67,10 +67,12 @@ pub async fn bind_reverse(handle: server::Handle, remote: Remote, log: String) {
                 let name = format!("{name}: conn#{count}");
                 conns.spawn(async move {
                     debug!("{name}: Open");
-                    let Ok(chan) =
-                        handle.channel_open_custom("chisel", dest.as_bytes()).await
-                    else {
-                        return;
+                    let chan = match handle.channel_open_custom("chisel", dest.as_bytes()).await {
+                        Ok(chan) => chan,
+                        Err(e) => {
+                            info!("{name}: Stream error: {}", chisel_tunnel::open_error_text(&e));
+                            return;
+                        }
                     };
                     let (sent, received) = pipe(chan.into_stream(), conn).await;
                     debug!(
