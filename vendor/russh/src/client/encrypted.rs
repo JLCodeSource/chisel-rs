@@ -69,6 +69,18 @@ fn verify_hostkeys_proof(
 }
 
 impl Session {
+    /// Answers the global request being handled with `code` (`REQUEST_SUCCESS` or
+    /// `REQUEST_FAILURE`) and a reply payload (CHISEL PATCH 13; empty for stock replies).
+    fn reply_global_request(&mut self, code: u8, payload: &[u8]) {
+        if let Some(ref mut enc) = self.common.encrypted {
+            self.common.wants_reply = false;
+            push_packet!(enc.write, {
+                enc.write.push(code);
+                enc.write.extend(payload);
+            })
+        }
+    }
+
     pub(crate) async fn client_read_encrypted<H: Handler>(
         &mut self,
         client: &mut H,
@@ -800,54 +812,47 @@ impl Session {
             Some((&msg::GLOBAL_REQUEST, mut r)) => {
                 let req = map_err!(String::decode(&mut r))?;
                 let wants_reply = map_err!(u8::decode(&mut r))?;
-                // CHISEL PATCH 13: let the handler answer global requests russh does not know
-                // (the chisel server's keepalive `ping`), reply payload included.
-                if !req.starts_with("keepalive") && req != "hostkeys-00@openssh.com" {
+                if self.common.encrypted.is_none() {
+                    self.common.received_data = false;
+                    return Ok(());
+                }
+                if req.starts_with("keepalive") {
+                    map_err!(ensure_end(&r))?;
+                    if wants_reply == 1 {
+                        trace!("Received keep alive message: {req:?}",);
+                        self.reply_global_request(msg::REQUEST_SUCCESS, &[]);
+                    } else {
+                        warn!("Received keepalive without reply request!");
+                    }
+                } else if req == "hostkeys-00@openssh.com" {
+                    let mut keys = vec![];
+                    while !r.is_empty() {
+                        let key_blob = map_err!(Bytes::decode(&mut r))?;
+                        match parse_public_key(&key_blob) {
+                            Ok(key) => keys.push(key),
+                            Err(ref err) => {
+                                debug!("failed to parse announced host key {key_blob:?}: {err:?}",)
+                            }
+                        }
+                    }
+                    map_err!(ensure_end(&r))?;
+                    return client.openssh_ext_host_keys_announced(keys, self).await;
+                } else {
+                    // CHISEL PATCH 13: let the handler answer global requests russh does not
+                    // know (the chisel server's keepalive `ping`), reply payload included.
                     let mut data = vec![0u8; r.remaining_len()];
                     map_err!(r.read(&mut data).map_err(|_| crate::Error::Inconsistent))?;
                     debug!("handler.global_request_unknown {req:?}");
                     let reply = client.global_request_unknown(&req, &data, self).await?;
-                    if wants_reply == 1
-                        && let Some(ref mut enc) = self.common.encrypted
-                    {
-                        self.common.wants_reply = false;
-                        let (code, payload) = match reply {
-                            crate::GlobalRequestReply::Success(p) => (msg::REQUEST_SUCCESS, p),
-                            crate::GlobalRequestReply::Failure(p) => (msg::REQUEST_FAILURE, p),
-                        };
-                        push_packet!(enc.write, {
-                            enc.write.push(code);
-                            enc.write.extend(&payload);
-                        })
-                    }
-                    self.common.received_data = false;
-                    return Ok(());
-                }
-                if let Some(ref mut enc) = self.common.encrypted {
-                    if req.starts_with("keepalive") {
-                        map_err!(ensure_end(&r))?;
-                        if wants_reply == 1 {
-                            trace!("Received keep alive message: {req:?}",);
-                            self.common.wants_reply = false;
-                            push_packet!(enc.write, enc.write.push(msg::REQUEST_SUCCESS));
-                        } else {
-                            warn!("Received keepalive without reply request!");
-                        }
-                    } else if req == "hostkeys-00@openssh.com" {
-                        let mut keys = vec![];
-                        while !r.is_empty() {
-                            let key_blob = map_err!(Bytes::decode(&mut r))?;
-                            match parse_public_key(&key_blob) {
-                                Ok(key) => keys.push(key),
-                                Err(ref err) => {
-                                    debug!(
-                                        "failed to parse announced host key {key_blob:?}: {err:?}",
-                                    )
-                                }
+                    if wants_reply == 1 {
+                        match reply {
+                            crate::GlobalRequestReply::Success(p) => {
+                                self.reply_global_request(msg::REQUEST_SUCCESS, &p)
+                            }
+                            crate::GlobalRequestReply::Failure(p) => {
+                                self.reply_global_request(msg::REQUEST_FAILURE, &p)
                             }
                         }
-                        map_err!(ensure_end(&r))?;
-                        return client.openssh_ext_host_keys_announced(keys, self).await;
                     }
                 }
                 self.common.received_data = false;
