@@ -116,8 +116,12 @@ it.
   crate with a stable API, and the pins keep an internal crate's change from reaching an
   embedder who stays on one `chisel-rs` version (decision 0004).
 - `chisel-rs-russh` has its own version in `vendor/russh/Cargo.toml`, matched by the `russh`
-  entry in `[workspace.dependencies]`. It starts at russh's 0.65.4. A republish with new
-  patches on the same base needs a new version.
+  entry in `[workspace.dependencies]`. It started at russh's 0.65.4. A republish with new
+  patches on the same base needs a new version: bump the **patch number** (0.65.4 had
+  patches 1 to 12, 0.65.5 adds 13 to 15), and record which patches each version carries in
+  `vendor/russh/CHISEL_PATCHES.md`. The base russh version is named there and in the fork's
+  README, not in its version number. A rebase onto a newer russh takes that russh's version
+  (for example 0.66.0) and starts its own patch count from there.
 
 ## Dry run
 
