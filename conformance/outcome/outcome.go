@@ -110,6 +110,15 @@ func Flaky(tests []Test) []string {
 	})
 }
 
+// Runs returns how many times each top-level test ran, finished or not.
+func Runs(tests []Test) map[string]int {
+	runs := map[string]int{}
+	for _, t := range tests {
+		runs[t.Name]++
+	}
+	return runs
+}
+
 // names returns the sorted names of the tests whose statuses over all their
 // runs satisfy keep.
 func names(tests []Test, keep func([]Status) bool) []string {

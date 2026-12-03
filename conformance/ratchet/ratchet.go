@@ -89,20 +89,96 @@ func (r Report) Findings(combo string) []string {
 // nothing passed, e.g. the binary was absent).
 func CheckDir(expectDir, resultsDir string, combos []string) (map[string]Report, error) {
 	reports := make(map[string]Report, len(combos))
-	for _, c := range combos {
-		exp, err := os.ReadFile(filepath.Join(expectDir, c+".txt"))
+	for _, name := range combos {
+		c, err := load(expectDir, resultsDir, name)
 		if err != nil {
-			return nil, fmt.Errorf("expectations for %s: %w", c, err)
+			return nil, err
 		}
-		tests, _, err := outcome.ReadResults(resultsDir, c)
-		if err != nil {
-			return nil, fmt.Errorf("results for %s: %w", c, err)
-		}
-		r := Check(ParseExpectations(exp), outcome.Passed(tests))
-		r.Flaky = outcome.Flaky(tests)
-		reports[c] = r
+		reports[name] = c.report()
 	}
 	return reports, nil
+}
+
+// combo is one combo's expectations file and results, as CheckDir and Update
+// read them.
+type combo struct {
+	path     string // expectDir/<combo>.txt
+	raw      []byte // its contents
+	expected []string
+	tests    []outcome.Test // empty if the combo has no results
+}
+
+func load(expectDir, resultsDir, name string) (combo, error) {
+	path := filepath.Join(expectDir, name+".txt")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return combo{}, fmt.Errorf("expectations for %s: %w", name, err)
+	}
+	tests, _, err := outcome.ReadResults(resultsDir, name)
+	if err != nil {
+		return combo{}, fmt.Errorf("results for %s: %w", name, err)
+	}
+	return combo{path: path, raw: raw, expected: ParseExpectations(raw), tests: tests}, nil
+}
+
+func (c combo) report() Report {
+	r := Check(c.expected, outcome.Passed(c.tests))
+	r.Flaky = outcome.Flaky(c.tests)
+	return r
+}
+
+// Changes is what Update did to one combo's expectations file.
+type Changes struct {
+	Added   []string // stable unlisted passes, now listed
+	Skipped []string // unlisted passes from a single run: not added (rerun with COUNT=2)
+}
+
+// Update adds each combo's unlisted passes to expectDir/<combo>.txt, keeping
+// the # header and every existing line, with the names in byte order
+// (LC_ALL=C). Only a test that passed every run of at least two is added, so
+// a flaky test, or one seen in a single run, never is. A file with nothing to
+// add is not rewritten.
+func Update(expectDir, resultsDir string, combos []string) (map[string]Changes, error) {
+	changes := make(map[string]Changes, len(combos))
+	for _, name := range combos {
+		c, err := load(expectDir, resultsDir, name)
+		if err != nil {
+			return nil, err
+		}
+		runs := outcome.Runs(c.tests)
+		var ch Changes
+		for _, n := range c.report().Unexpected {
+			if runs[n] >= 2 {
+				ch.Added = append(ch.Added, n)
+			} else {
+				ch.Skipped = append(ch.Skipped, n)
+			}
+		}
+		changes[name] = ch
+		if len(ch.Added) > 0 {
+			if err := os.WriteFile(c.path, insertSorted(c.raw, ch.Added), 0o644); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return changes, nil
+}
+
+// insertSorted adds names to an expectations file: its leading # header
+// stays first, then the existing and new names together in byte order. No
+// line is removed.
+func insertSorted(data []byte, names []string) []byte {
+	var lines []string
+	if len(data) > 0 {
+		lines = strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	}
+	h := 0
+	for h < len(lines) && strings.HasPrefix(lines[h], "#") {
+		h++
+	}
+	body := append(slices.Clone(lines[h:]), names...)
+	slices.Sort(body)
+	return []byte(strings.Join(append(lines[:h:h], body...), "\n") + "\n")
 }
 
 // Verify runs CheckDir, prints a line per combo (and per offending test) to w,

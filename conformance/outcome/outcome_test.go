@@ -143,3 +143,17 @@ func TestFlakyReportsTestsWhoseOutcomeDiffersBetweenRuns(t *testing.T) {
 		t.Fatalf("a single run cannot flap, got %v", got)
 	}
 }
+
+// Runs counts how many times each top-level test ran, finished or not.
+func TestRunsCountsEveryRunOfEachTest(t *testing.T) {
+	got := outcome.Runs(outcome.Parse([]byte(twoRuns)))
+	want := map[string]int{"TestStable": 2, "TestFlap": 2, "TestHang": 2, "TestSkip": 2}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+}

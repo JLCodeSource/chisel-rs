@@ -180,3 +180,65 @@ func TestVerifyUnlistedFlakeOnlyWarns(t *testing.T) {
 		t.Fatalf("missing warning:\n%s", buf.String())
 	}
 }
+
+// Update adds a combo's stable unlisted passes to its expectations file, in
+// byte order (LC_ALL=C), keeping the header and every existing line. Only a
+// test that passed every run of at least two (COUNT=2) is added: one run
+// cannot tell a flake from a pass.
+func TestUpdateAddsStableUnlistedPassesInSortedOrder(t *testing.T) {
+	exp, res := t.TempDir(), t.TempDir()
+	write(t, exp, "go-rust.txt", "# Only add lines.\n# header two\nTestB\nTestD\n")
+	run := `{"Action":"pass","Test":"TestAb"}
+{"Action":"pass","Test":"TestA_b"}
+{"Action":"pass","Test":"TestB"}
+{"Action":"pass","Test":"TestC"}
+{"Action":"fail","Test":"TestD"}
+`
+	write(t, res, "go-rust.json", run+run+`{"Action":"pass","Test":"TestFlap"}
+{"Action":"fail","Test":"TestFlap"}
+{"Action":"pass","Test":"TestOnce"}
+`)
+	changes, err := ratchet.Update(exp, res, []string{"go-rust"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(exp, "go-rust.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// TestD regressed but stays listed; TestFlap flapped and TestOnce ran
+	// once, so neither is added. '_' (0x5F) sorts before 'b' (0x62).
+	if want := "# Only add lines.\n# header two\nTestA_b\nTestAb\nTestB\nTestC\nTestD\n"; string(got) != want {
+		t.Fatalf("file =\n%s\nwant\n%s", got, want)
+	}
+	c := changes["go-rust"]
+	if !slices.Equal(c.Added, []string{"TestA_b", "TestAb", "TestC"}) || !slices.Equal(c.Skipped, []string{"TestOnce"}) {
+		t.Fatalf("changes = %+v", c)
+	}
+}
+
+// Nothing to add (or no results at all, e.g. the binary was absent) leaves
+// the file byte-for-byte as it was.
+func TestUpdateWithoutNewPassesLeavesFileUntouched(t *testing.T) {
+	exp, res := t.TempDir(), t.TempDir()
+	const body = "# header\nTestA\n"
+	write(t, exp, "go-go.txt", body)
+	write(t, exp, "rust-go.txt", "")
+	write(t, res, "go-go.json", `{"Action":"pass","Test":"TestA"}`+"\n"+`{"Action":"pass","Test":"TestA"}`+"\n")
+	changes, err := ratchet.Update(exp, res, []string{"go-go", "rust-go"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for c, want := range map[string]string{"go-go": body, "rust-go": ""} {
+		got, _ := os.ReadFile(filepath.Join(exp, c+".txt"))
+		if string(got) != want || len(changes[c].Added) != 0 {
+			t.Errorf("%s: file %q (want %q), changes %+v", c, got, want, changes[c])
+		}
+	}
+}
+
+func TestUpdateMissingExpectationsFileIsAnError(t *testing.T) {
+	if _, err := ratchet.Update(t.TempDir(), t.TempDir(), []string{"go-go"}); err == nil {
+		t.Fatal("want error for missing go-go.txt")
+	}
+}

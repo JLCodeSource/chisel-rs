@@ -67,6 +67,14 @@ ratchet: conformance
 ratchet-stable:
 	COUNT=2 $(MAKE) ratchet
 
+# Run every test twice (COUNT=2), add each combo's stable unlisted passes to
+# its expectations file (sorted, never removing a line; flaky or once-seen
+# tests are not added), then gate. COMBO= and SLOW=1 work as usual.
+.PHONY: ratchet-update
+ratchet-update:
+	COUNT=2 $(MAKE) conformance
+	cd conformance && go run ./cmd/ratchet -update
+
 # Go-chisel coverage gap report: conformance/coverage/report.md (see conformance/coverage/README.md).
 .PHONY: coverage
 coverage:
