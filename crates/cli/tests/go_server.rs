@@ -10,7 +10,7 @@
 
 mod common;
 
-use common::{Proc, free_port};
+use common::{Proc, StartError, free_port};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -74,6 +74,11 @@ fn start_rust_client(server_port: u16, remote: &str) -> Proc {
     )
 }
 
+/// A Rust client through the Go server whose `remote` needs a port bound.
+fn connected_rust_client(server_port: u16, remote: &str) -> Result<Proc, StartError> {
+    Ok(start_rust_client(server_port, remote))
+}
+
 /// Waits for `client` to report it is connected, then checks the payload echoes back through
 /// `port`. A forward tunnel's local listener is up *before* the session is, so connecting on the
 /// listener alone would race the handshake and get a dropped connection; "Connected" is what
@@ -96,6 +101,24 @@ fn assert_echoes_through(client: &Proc, port: u16, payload: &[u8]) {
     let mut got = vec![0u8; payload.len()];
     conn.read_exact(&mut got).expect("echo through the tunnel");
     assert_eq!(got, payload);
+}
+
+/// The hazard (crs-y6w): the client must bind the local port the test picked, and another
+/// process can take it first. The client then exits ("Client cannot listen on") and the test
+/// waited 10 s for a "Connected" that never came. The helper must see the lost port.
+#[test]
+fn a_taken_local_port_is_reported_not_waited_on() {
+    let (_server, port) = start_go_server(&[]);
+    let decoy = TcpListener::bind("0.0.0.0:0").unwrap();
+    let local = decoy.local_addr().unwrap().port();
+    match connected_rust_client(port, &format!("{local}:127.0.0.1:9")) {
+        Err(StartError::AddrInUse(_)) => {}
+        Err(other) => panic!("expected an address-in-use failure, got {other:?}"),
+        Ok(client) => panic!(
+            "reported a connected client on port {local}, which another listener owns:\n{}",
+            client.logs()
+        ),
+    }
 }
 
 #[test]
