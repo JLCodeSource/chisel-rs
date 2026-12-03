@@ -46,6 +46,8 @@ pub fn run(target: &str, data: &[u8]) {
 ///   `stdio:127.0.0.1:` and then refuses that (`Missing ports`);
 /// - a stdio remote's wire form never carries its local host and port (`Local()` is `stdio`), so
 ///   those come back as defaults (`stdio:.0.1:22.1:22` loses `.0.1`).
+/// - a forward remote whose local host is literally `R`: its wire form starts with `R:` and so
+///   reads back as a reverse remote (`8080/tcp:R:[::]:25` encodes to `R:8080:[::]:25`).
 pub fn remote(data: &[u8]) {
     let Ok(s) = std::str::from_utf8(data) else {
         return;
@@ -53,7 +55,7 @@ pub fn remote(data: &[u8]) {
     let _ = chisel_core::remote::l4_proto(s);
     if let Ok(r) = decode_remote(s) {
         let wire = r.encode();
-        if r.remote_port.is_empty() && !r.socks {
+        if (r.remote_port.is_empty() && !r.socks) || (!r.reverse && r.local_host == "R") {
             return;
         }
         let again = decode_remote(&wire)
