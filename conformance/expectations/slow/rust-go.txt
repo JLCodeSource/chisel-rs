@@ -1,3 +1,7 @@
 # slow lane (SLOW=1): see docs/slow-lane.md
 TestSlowClientDefaultKeepaliveIs25s
+TestSlowConfigTimeoutDefaultIs10s
+TestSlowDialTimeoutDefaultIs30s
+TestSlowSSHWaitDefaultIs35s
 TestSlowServerDefaultKeepaliveIs25s
+TestSlowServerDefaultPortIs8080
