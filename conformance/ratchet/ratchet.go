@@ -4,15 +4,14 @@ package ratchet
 import (
 	"bufio"
 	"bytes"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/jpillora/chisel/conformance/outcome"
 )
 
 // Report is the outcome of comparing results with expectations.
@@ -42,20 +41,7 @@ func ParseExpectations(data []byte) []string {
 // Passed returns the sorted names of top-level tests that passed in `go test -json` output.
 // Subtests and non-JSON lines are ignored.
 func Passed(jsonOut []byte) []string {
-	var out []string
-	sc := bufio.NewScanner(bytes.NewReader(jsonOut))
-	sc.Buffer(nil, 1<<20)
-	for sc.Scan() {
-		var ev struct{ Action, Test string }
-		if json.Unmarshal(sc.Bytes(), &ev) != nil {
-			continue
-		}
-		if ev.Action == "pass" && ev.Test != "" && !strings.Contains(ev.Test, "/") {
-			out = append(out, ev.Test)
-		}
-	}
-	slices.Sort(out)
-	return slices.Compact(out)
+	return outcome.Passed(outcome.Parse(jsonOut))
 }
 
 // Check compares the expected list with the tests that passed.
@@ -84,11 +70,11 @@ func CheckDir(expectDir, resultsDir string, combos []string) (map[string]Report,
 		if err != nil {
 			return nil, fmt.Errorf("expectations for %s: %w", c, err)
 		}
-		res, err := os.ReadFile(filepath.Join(resultsDir, c+".json"))
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		tests, _, err := outcome.ReadResults(resultsDir, c)
+		if err != nil {
 			return nil, fmt.Errorf("results for %s: %w", c, err)
 		}
-		reports[c] = Check(ParseExpectations(exp), Passed(res))
+		reports[c] = Check(ParseExpectations(exp), outcome.Passed(tests))
 	}
 	return reports, nil
 }

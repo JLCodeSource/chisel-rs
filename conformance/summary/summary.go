@@ -4,17 +4,10 @@
 package summary
 
 import (
-	"bufio"
-	"bytes"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
-	"io/fs"
-	"os"
-	"path/filepath"
-	"strings"
 
+	"github.com/jpillora/chisel/conformance/outcome"
 	"github.com/jpillora/chisel/conformance/ratchet"
 )
 
@@ -22,48 +15,29 @@ import (
 // looks like an error.
 type Failure struct{ Test, Error string }
 
-// Failures returns the failed top-level tests in jsonOut, in order of failure.
+// Failures returns the failed top-level tests in jsonOut, in order of failure,
+// then any that never finished (the suite timed out or the binary exited).
 // Subtest output counts towards its parent; non-JSON lines are ignored.
 func Failures(jsonOut []byte) []Failure {
-	first := map[string]string{}
 	var out []Failure
-	sc := bufio.NewScanner(bytes.NewReader(jsonOut))
-	sc.Buffer(nil, 1<<20)
-	for sc.Scan() {
-		var ev struct{ Action, Test, Output string }
-		if json.Unmarshal(sc.Bytes(), &ev) != nil || ev.Test == "" {
-			continue
-		}
-		top, _, sub := strings.Cut(ev.Test, "/")
-		switch ev.Action {
-		case "output":
-			if _, seen := first[top]; !seen {
-				if line := errorLine(ev.Output); line != "" {
-					first[top] = line
-				}
-			}
-		case "fail":
-			if !sub {
-				msg := first[top]
-				if msg == "" {
-					msg = "(no output)"
-				}
-				out = append(out, Failure{top, msg})
-			}
-		}
+	for _, t := range outcome.Failed(outcome.Parse(jsonOut)) {
+		out = append(out, failure(t))
 	}
 	return out
 }
 
-// errorLine returns the trimmed line if it is test-authored output (a
-// file.go:N: message), not go test's own === RUN / --- FAIL framing.
-func errorLine(s string) string {
-	s = strings.TrimSpace(s)
-	if s == "" || strings.HasPrefix(s, "===") || strings.HasPrefix(s, "---") ||
-		s == "FAIL" || s == "PASS" || strings.HasPrefix(s, "exit status") {
-		return ""
+// failure labels a failed or unfinished test with its first error line.
+func failure(t outcome.Test) Failure {
+	const unfinished = "did not finish (timed out or exited)"
+	switch {
+	case t.Status == outcome.Unfinished && t.Error != "":
+		return Failure{t.Name, unfinished + ": " + t.Error}
+	case t.Status == outcome.Unfinished:
+		return Failure{t.Name, unfinished}
+	case t.Error == "":
+		return Failure{t.Name, "(no output)"}
 	}
-	return s
+	return Failure{t.Name, t.Error}
 }
 
 // Render writes one section per combo: its failing tests with their first
@@ -75,16 +49,17 @@ func Render(w io.Writer, expectDir, resultsDir string, combos []string) error {
 	}
 	for _, c := range combos {
 		fmt.Fprintf(w, "### %s\n\n", c)
-		res, err := os.ReadFile(filepath.Join(resultsDir, c+".json"))
-		if errors.Is(err, fs.ErrNotExist) {
+		tests, ok, err := outcome.ReadResults(resultsDir, c)
+		if err != nil {
+			return err
+		} else if !ok {
 			fmt.Fprintln(w, "no results (the matrix job did not produce them)")
 			fmt.Fprintln(w)
-		} else if err != nil {
-			return err
 		} else {
-			fails := Failures(res)
+			fails := outcome.Failed(tests)
 			fmt.Fprintf(w, "%d failing test(s)\n\n", len(fails))
-			for _, f := range fails {
+			for _, t := range fails {
+				f := failure(t)
 				fmt.Fprintf(w, "- `%s`: %s\n", f.Test, f.Error)
 			}
 			if len(fails) > 0 {
