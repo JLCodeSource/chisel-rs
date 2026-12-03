@@ -69,7 +69,6 @@ either skipped there with a specific reason in the test, or behaves differently 
 | `TestSocksUDPDisconnectClosesControl` | all | Windows ends the SOCKS control connection with a reset (`forcibly closed by the remote host`) where POSIX sees a clean close. |
 | `TestTLSClientTrustsSystemRootsViaSSLCertFile` | go-go, go-rust (a **Go** client) | As on macOS: Go on Windows verifies with the system certificate store and ignores `SSL_CERT_FILE`. The Rust client passes. |
 | `TestReverseBindFailureRejectsSession`, `TestReverseBindFailureLeavesServerUsable`, `TestReverseBindFailureOneOfManyRejectsAll` | go-rust, rust-rust (a **Rust server**) | **A Rust bug, bead crs-w2b.** Go listens on a dual-stack socket for a wildcard address; the Rust server binds IPv4-only, which Windows allows beside the test's dual-stack holder, so it fails to reject a busy reverse port. The same gap exists on every platform (an IPv6 client is refused by a Rust wildcard listener). |
-| `TestSocksUDPRejectsUnassociatedAndMalformedPackets` | rust-go, rust-rust (a **Rust client**) | **A Rust bug, bead crs-k84** (likely `WSAECONNRESET` on a UDP socket ending the relay). |
 
 When a Rust bug above is fixed, its bead removes the tests from that OS's `.exclude` files.
 
