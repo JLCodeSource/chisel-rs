@@ -52,6 +52,11 @@ clean:
 
 .PHONY: all freebsd linux windows docker dep lint test release clean
 
+# go vet with GOOS=windows and GOOS=darwin over conformance/ and upstream/chisel (crs-2wq).
+.PHONY: cross-vet
+cross-vet:
+	scripts/cross-vet
+
 .PHONY: conformance
 conformance:
 	cd conformance && go run ./cmd/matrix
