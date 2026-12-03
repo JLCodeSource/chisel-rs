@@ -1,0 +1,69 @@
+name: Fuzz
+# cargo-fuzz targets in fuzz/ (docs/fuzzing.md), on GitHub-hosted runners only.
+# - Pull requests that touch a parser's crate: replay every seed and saved crash on stable,
+#   then 60 seconds of libFuzzer per target.
+# - Weekly and on demand: 10 minutes per target (the `seconds` input changes it).
+on:
+  pull_request:
+    paths: ["crates/core/**", "crates/tunnel/**", "crates/server/**", "vendor/**", "fixtures/**", "fuzz/**", "Cargo.toml", ".github/workflows/fuzz.yml"]
+  schedule:
+    - cron: "41 4 * * 3" # weekly, Wednesday 04:41 UTC
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Seconds of libFuzzer per target"
+        default: "600"
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  replay:
+    name: replay seeds and regressions (stable)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo fmt --check
+        working-directory: fuzz
+      - run: cargo clippy --all-targets -- -D warnings
+        working-directory: fuzz
+      - run: cargo test
+        working-directory: fuzz
+  fuzz:
+    name: fuzz ${{ matrix.target }}
+    needs: replay
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [remote, config, udp_frames, http_head, authfile, go_regex]
+    env:
+      FUZZ_SECONDS: ${{ github.event_name == 'pull_request' && '60' || inputs.seconds || '600' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+          key: nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Seed the corpus from fixtures/
+        run: cargo run --example seed
+        working-directory: fuzz
+      - name: Fuzz for ${{ env.FUZZ_SECONDS }} s
+        run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=$FUZZ_SECONDS
+      - name: Upload the crashing input
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-${{ matrix.target }}-crash
+          path: fuzz/artifacts/
