@@ -120,8 +120,11 @@ it.
 ## Dry run
 
 `python3 scripts/publish-crates --dry-run` runs the first two commands below; the
-`Publish crates` workflow runs it on every pull request that touches the workflow or the
-script. These never upload:
+`Publish crates` workflow runs it, in the publish job's checkout layout, on every push to
+`main` and on every pull request that touches packaging: any `Cargo.toml`, `Cargo.lock`,
+`build.rs`, `README.md` or `LICENSE`, `vendor/russh`, the workflow or the script. A file
+missing from an `include` list, or a packaged build that no longer compiles, fails there
+rather than at publish time. These never upload:
 
 ```sh
 # chisel-rs-russh: all its dependencies are on crates.io, so this fully verifies it.
