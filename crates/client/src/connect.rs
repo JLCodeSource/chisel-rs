@@ -92,7 +92,7 @@ fn io_cause(err: &(dyn std::error::Error + 'static)) -> Option<String> {
     Some(err.to_string())
 }
 
-struct Handler {
+pub(crate) struct Handler {
     fingerprint: String,
     rejection: Rejection,
     /// Go's `Config.Outbound`: only a client with `R:` remotes dials targets for the server.
@@ -277,20 +277,28 @@ pub async fn run(
     remotes: Vec<Remote>,
     opts: Options<'_>,
     retry: Retry,
+    live: &Live,
     shutdown: impl Future<Output = ()>,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     // Go binds the local listeners before connecting (`tunnel.BindRemotes`); a connection made
-    // while the tunnel is down waits for it. Dropping `listeners` stops them on shutdown.
-    let (live, slot) = watch::channel(None);
+    // while the tunnel is down waits for it. Every way out awaits `listeners.shutdown()`, so no
+    // local port is still bound once `run` returns.
+    let slot = live.subscribe();
     let mut listeners = JoinSet::new();
-    bind_remotes(&remotes, &slot, opts.ssh_wait, &mut listeners).await?;
+    if let Err(e) = bind_remotes(&remotes, &slot, opts.ssh_wait, &mut listeners).await {
+        listeners.shutdown().await;
+        return Err(Failure::Listen(e));
+    }
     // Go's `BindRemotes` only runs, and so only logs, when there are inbound remotes.
     let bound = !listeners.is_empty();
     if bound {
         debug!("tun: Bound proxies");
     }
     tokio::select! {
-        result = retry_loop(&server, &remotes, opts, retry, &live) => result,
+        result = retry_loop(&server, &remotes, opts, retry, live) => {
+            listeners.shutdown().await;
+            result
+        }
         () = shutdown => {
             if bound {
                 listeners.shutdown().await;
@@ -308,7 +316,7 @@ async fn retry_loop(
     opts: Options<'_>,
     retry: Retry,
     live: &Live,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let mut backoff = Backoff::new(retry.min_interval, retry.max_interval);
     loop {
         let end = run_session(server, remotes, opts, live).await;
@@ -328,7 +336,7 @@ async fn retry_loop(
         }
         if exhausted(attempt, retry.max_count) {
             info!("Give up");
-            return Err("connection attempts exhausted".into());
+            return Err(Failure::GaveUp);
         }
         let delay = backoff.next_delay();
         info!("Retrying in {}...", format_duration(delay));
@@ -384,8 +392,26 @@ async fn run_session(
     }
 }
 
+/// Why [`run`] stopped short of a shutdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failure {
+    /// A local listener could not be bound; Go's message.
+    Listen(String),
+    /// The retries ran out.
+    GaveUp,
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Failure::Listen(m) => f.write_str(m),
+            Failure::GaveUp => f.write_str("connection attempts exhausted"),
+        }
+    }
+}
+
 /// The current SSH connection: `None` while (re)connecting.
-type Live = watch::Sender<Option<Arc<Handle<Handler>>>>;
+pub(crate) type Live = watch::Sender<Option<Arc<Handle<Handler>>>>;
 type Slot = watch::Receiver<Option<Arc<Handle<Handler>>>>;
 
 /// Go's `getSSH`: the SSH connection, waiting up to `wait` for one to come up.
@@ -855,9 +881,16 @@ mod tests {
         let server = crate::server_url::parse_server_url(&addr).unwrap();
         let result = tokio::time::timeout(
             Duration::from_secs(5),
-            run(server, Vec::new(), Options::default(), UNLIMITED, async {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-            }),
+            run(
+                server,
+                Vec::new(),
+                Options::default(),
+                UNLIMITED,
+                &watch::channel(None).0,
+                async {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                },
+            ),
         )
         .await
         .expect("retry loop ignored the shutdown");
@@ -880,10 +913,11 @@ mod tests {
             Vec::new(),
             Options::default(),
             retry,
+            &watch::channel(None).0,
             std::future::pending(),
         )
         .await;
-        assert_eq!(result, Err("connection attempts exhausted".into()));
+        assert_eq!(result, Err(Failure::GaveUp));
     }
 
     /// Go logs "Cancelled" and returns nil when its context is cancelled, even mid-connect:
@@ -896,9 +930,16 @@ mod tests {
         let opts = Options::default();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            run(server, Vec::new(), opts, UNLIMITED, async {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }),
+            run(
+                server,
+                Vec::new(),
+                opts,
+                UNLIMITED,
+                &watch::channel(None).0,
+                async {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                },
+            ),
         )
         .await
         .expect("client ignored the shutdown");
