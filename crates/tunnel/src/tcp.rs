@@ -11,6 +11,17 @@ pub async fn connect(addr: impl ToSocketAddrs) -> io::Result<TcpStream> {
     tuned(TcpStream::connect(addr).await?)
 }
 
+/// Dial `addr`, giving up after `timeout` with an `io::ErrorKind::TimedOut` error, which
+/// [`dial_error_text`] renders as Go's `dial tcp …: i/o timeout` (`net.Dialer{Timeout}`).
+pub async fn connect_within(
+    addr: impl ToSocketAddrs,
+    timeout: std::time::Duration,
+) -> io::Result<TcpStream> {
+    tokio::time::timeout(timeout, connect(addr))
+        .await
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+}
+
 /// Accept the next connection on `listener`.
 pub async fn accept(listener: &TcpListener) -> io::Result<TcpStream> {
     tuned(listener.accept().await?.0)

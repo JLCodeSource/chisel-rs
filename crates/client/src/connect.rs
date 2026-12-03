@@ -106,6 +106,8 @@ pub(crate) struct Handler {
     log: Logger,
     /// Dropped with the handler, i.e. when russh's session task ends, however it ends.
     _closed: oneshot::Sender<()>,
+    /// `$CHISEL_DIAL_TIMEOUT`: how long dialling a reverse remote's target may take.
+    dial_timeout: Duration,
 }
 
 impl client::Handler for Handler {
@@ -213,6 +215,7 @@ impl client::Handler for Handler {
             reply,
             target,
             &CONNS,
+            self.dial_timeout,
         ));
         Ok(())
     }
@@ -263,6 +266,9 @@ pub struct Options<'a> {
     pub ws_buff_size: usize,
     /// `$CHISEL_SSH_WAIT`: how long a local connection waits for the tunnel before it is dropped.
     pub ssh_wait: Duration,
+    /// `$CHISEL_DIAL_TIMEOUT`: how long dialling a reverse remote's target may take (Go's
+    /// exit side, `tunnel_out_ssh.go:69`).
+    pub dial_timeout: Duration,
     /// `--keepalive`: how often to ping the server; zero disables pings.
     pub keepalive: Duration,
     /// `$CHISEL_PING_TIMEOUT`: how long a ping may stay unanswered; the keepalive interval when unset.
@@ -282,6 +288,7 @@ impl Default for Options<'_> {
             ws_timeout: None,
             ws_buff_size: 0,
             ssh_wait: Duration::ZERO,
+            dial_timeout: Duration::from_secs(30),
             keepalive: Duration::ZERO,
             ping_timeout: None,
         }
@@ -666,6 +673,7 @@ where
         rejection: rejection.clone(),
         outbound: serves.outbound,
         socks: serves.socks,
+        dial_timeout: opts.dial_timeout,
         _closed: closed_tx,
     };
     let mut session = client::connect_stream(Arc::new(ssh_config()), ws, handler)

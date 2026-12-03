@@ -389,13 +389,12 @@ async fn dial(
     dest: &str,
     timeout: Duration,
 ) -> Result<TcpStream, ChannelOpenFailure> {
-    let dialed = tokio::time::timeout(timeout, chisel_tunnel::tcp::connect(dest))
+    chisel_tunnel::tcp::connect_within(dest, timeout)
         .await
-        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
-    dialed.map_err(|e| {
-        debug!(log, "session#{id}: tun: Failed to dial {dest}: {e}");
-        chisel_tunnel::tcp::connect_failed(dest, &e)
-    })
+        .map_err(|e| {
+            debug!(log, "session#{id}: tun: Failed to dial {dest}: {e}");
+            chisel_tunnel::tcp::connect_failed(dest, &e)
+        })
 }
 
 /// `ssh.Prohibited` with Go's reject message (`tunnel_out_ssh.go:38-62`).
