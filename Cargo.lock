@@ -402,6 +402,7 @@ dependencies = [
 name = "chisel-rs-core"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "chisel-rs-russh",
  "chrono",

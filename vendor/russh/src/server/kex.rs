@@ -350,11 +350,20 @@ impl ServerKex {
 
                 // Hash signature
                 debug!("signing with key {key:?}");
-                let signature = sign_with_hash_alg(
-                    &PrivateKeyWithHashAlg::new(Arc::new(key.clone()), signature_hash_alg),
-                    &hash,
-                )
-                .map_err(Into::into)?;
+                // CHISEL PATCH 14: a configured host key signer goes first.
+                let signature = match self
+                    .config
+                    .host_key_signer
+                    .as_ref()
+                    .and_then(|signer| signer(key, &hash))
+                {
+                    Some(signature) => signature,
+                    None => sign_with_hash_alg(
+                        &PrivateKeyWithHashAlg::new(Arc::new(key.clone()), signature_hash_alg),
+                        &hash,
+                    )
+                    .map_err(Into::into)?,
+                };
 
                 output.write_packet(|w| {
                     match kex.is_dh_gex() {
