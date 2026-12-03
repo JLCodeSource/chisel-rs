@@ -31,6 +31,13 @@ SUBTREE = "upstream/chisel"
 CURRENT = re.compile(r"^Current upstream: `(v[^`]+)` \(`([0-9a-f]{40})`\)", re.M)
 STABLE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 GUIDE = "docs/upstream-sync.md"
+BOTH = "both changed: re-apply our listed change on top of upstream's"
+# `git status --porcelain` codes of unmerged paths, and what to do about each.
+UNMERGED = {
+    "DU": "upstream changed a file not kept here: keep it deleted (git rm), "
+          "port any wanted change to the root file by hand",
+    "UU": BOTH, "AA": BOTH, "UD": BOTH, "AU": BOTH, "UA": BOTH, "DD": BOTH,
+}
 
 
 class Refused(Exception):
@@ -71,11 +78,8 @@ def conflicts(cwd):
     out = []
     for line in git("status", "--porcelain", cwd=cwd).stdout.splitlines():
         code, path = line[:2], line[3:]
-        if code == "DU":
-            out.append((path, "upstream changed a file not kept here: keep it deleted (git rm), "
-                              "port any wanted change to the root file by hand"))
-        elif code in ("UU", "AA", "UD", "AU", "UA", "DD"):
-            out.append((path, "both changed: re-apply our listed change on top of upstream's"))
+        if code in UNMERGED:
+            out.append((path, UNMERGED[code]))
     return out
 
 
@@ -109,8 +113,8 @@ def dry_run(root, tag, sha):
         git("merge", "--abort", cwd=tmp / "tree", check=False)
         return 1
     finally:
+        # Only our own worktree: `git worktree prune` would touch every worktree of the clone.
         git("worktree", "remove", "--force", str(tmp / "tree"), cwd=root, check=False)
-        git("worktree", "prune", cwd=root, check=False)
         shutil.rmtree(tmp, ignore_errors=True)
 
 
