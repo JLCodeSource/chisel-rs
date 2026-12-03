@@ -200,10 +200,18 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, b: &[u8], max: usize)
     w.write_all(&out).await
 }
 
-/// A datagram read with a one-byte-larger buffer than `max` is oversize (the read truncates).
-pub fn too_large(n: usize, max: usize) -> bool {
-    n > max
+/// Go `socksUDPTooLarge` (`share/tunnel/socks.go:117-122`): whether a UDP read was an oversize
+/// datagram, to be dropped rather than end the relay. Unix truncates the read, so `n` reaches
+/// `max + 1` (the buffers have one spare byte); Windows refuses it with WSAEMSGSIZE (10040).
+pub fn too_large(read: &io::Result<(usize, SocketAddr)>, max: usize) -> bool {
+    match read {
+        Ok((n, _)) => *n > max,
+        Err(e) => cfg!(windows) && e.raw_os_error() == Some(WSAEMSGSIZE),
+    }
 }
+
+/// Windows' "message too long" for a datagram larger than the receive buffer.
+const WSAEMSGSIZE: i32 = 10040;
 
 // ---- exit side ----
 
@@ -365,12 +373,13 @@ where
     let max = exit.limits.max_size;
     let mut buf = vec![0u8; max + 1];
     loop {
-        let Ok((n, from)) = crate::udp::skip_resets!(socket.recv_from(&mut buf)) else {
-            return;
-        };
-        if too_large(n, max) {
+        let read = crate::udp::skip_resets!(socket.recv_from(&mut buf));
+        if too_large(&read, max) {
             continue;
         }
+        let Ok((n, from)) = read else {
+            return;
+        };
         let mut packet = vec![0, 0, 0];
         packet.extend(ip_port(from.ip(), from.port()));
         if n > max - packet.len() {

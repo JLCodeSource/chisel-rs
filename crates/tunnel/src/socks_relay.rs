@@ -241,8 +241,11 @@ where
                 Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
             },
             read = recv(shared.udp.as_deref(), &mut buf) => {
+                if too_large(&read, limits.max_size) {
+                    continue;
+                }
                 let (n, peer) = read?;
-                if !too_large(n, limits.max_size) && parse_datagram(&buf[..n]).is_ok() {
+                if parse_datagram(&buf[..n]).is_ok() {
                     shared.route(peer, &buf[..n]);
                 }
             }
