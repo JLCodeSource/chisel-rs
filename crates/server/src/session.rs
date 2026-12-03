@@ -758,11 +758,15 @@ mod tests {
     /// Serves with `CHISEL_SHUTDOWN_GRACE=grace`, holds a plain request open (its body is
     /// incomplete, so Go counts it as active) and fires the shutdown. Returns the open
     /// connection, the shutdown instant and the running `serve` task.
+    ///
+    /// Run it on a paused clock: the sleep before the shutdown then ends only once every task
+    /// is idle, that is once the server has read the request head and waits for the body, so
+    /// a loaded machine cannot fire the shutdown before the request is in flight.
     async fn shutdown_with_request_in_flight(
         grace: &'static str,
     ) -> (
         TcpStream,
-        Instant,
+        tokio::time::Instant,
         tokio::task::JoinHandle<Result<(), String>>,
     ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -782,12 +786,12 @@ mod tests {
             .unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
         stop.send(()).unwrap();
-        (conn, Instant::now(), server)
+        (conn, tokio::time::Instant::now(), server)
     }
 
     /// Go's `HTTPServer.GoServe` drains in-flight requests for `CHISEL_SHUTDOWN_GRACE`
     /// (share/cnet/http_server.go:63-69), then force-closes what is left.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn shutdown_drains_an_in_flight_request_until_the_grace_ends() {
         let (_conn, stopped_at, server) = shutdown_with_request_in_flight("1500ms").await;
         tokio::time::sleep(Duration::from_millis(400)).await;
@@ -801,7 +805,7 @@ mod tests {
     }
 
     /// The drain ends as soon as the request does, without waiting out the grace.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn shutdown_ends_the_drain_when_the_request_completes() {
         let (mut conn, _, server) = shutdown_with_request_in_flight("60s").await;
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -980,21 +984,27 @@ mod tests {
         wait_closed(&handle).await;
     }
 
-    /// `server_handler.go:86-95`: no first request within `CONFIG_TIMEOUT` closes the connection.
-    #[tokio::test]
+    /// `server_handler.go:86-95`: no first request within `CONFIG_TIMEOUT` closes the connection,
+    /// and not before. On a paused clock over an in-memory pipe, so machine load cannot move it.
+    #[tokio::test(start_paused = true)]
     async fn connection_without_config_is_closed_after_the_config_timeout() {
-        let options = Options {
-            config_timeout: Duration::from_millis(300),
+        let timeout = Duration::from_millis(300);
+        let (mut handle, _stop) = connect_in_memory(Options {
+            config_timeout: timeout,
             ..Options::default()
-        };
-        let (handle, _stop) = connect_raw(options).await;
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !handle.is_closed() {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
         })
-        .await
-        .expect("server kept a config-less connection open");
+        .await;
+        assert!(
+            handle
+                .authenticate_password("", "")
+                .await
+                .unwrap()
+                .success()
+        );
+        tokio::time::sleep(timeout - Duration::from_millis(1)).await;
+        assert!(!handle.is_closed(), "closed before the config timeout");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        wait_closed(&handle).await;
     }
 
     /// `server_handler.go:99-102`: the first request must be `config`.
