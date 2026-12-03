@@ -41,9 +41,11 @@ pub fn run(target: &str, data: &[u8]) {
 /// A remote string (`chisel client` arguments, `R:…`, `socks`, `…/udp`): parsing never panics,
 /// and a parsed remote's wire form parses again to the same remote.
 ///
-/// Except a remote with no remote port that is not SOCKS: Go accepts a bare `stdio`, encodes it
-/// as `stdio:127.0.0.1:` and then refuses that (`Missing ports`), and chisel-rs matches it
-/// (`regressions/remote/stdio-without-a-port`, found by this target).
+/// Two exceptions, both Go's behaviour too (found by this target, kept in `regressions/remote/`):
+/// - a remote with no remote port that is not SOCKS: Go accepts a bare `stdio`, encodes it as
+///   `stdio:127.0.0.1:` and then refuses that (`Missing ports`);
+/// - a stdio remote's wire form never carries its local host and port (`Local()` is `stdio`), so
+///   those come back as defaults (`stdio:.0.1:22.1:22` loses `.0.1`).
 pub fn remote(data: &[u8]) {
     let Ok(s) = std::str::from_utf8(data) else {
         return;
@@ -56,7 +58,21 @@ pub fn remote(data: &[u8]) {
         }
         let again = decode_remote(&wire)
             .unwrap_or_else(|e| panic!("{s:?} parsed, but its wire form {wire:?} did not: {e:?}"));
+        let (again, r) = if r.stdio {
+            (without_local(again), without_local(r))
+        } else {
+            (again, r)
+        };
         assert_eq!(again, r, "{s:?} -> {wire:?} changed the remote");
+    }
+}
+
+/// `r` without its local host and port, which a stdio remote's wire form does not carry.
+fn without_local(r: chisel_core::remote::Remote) -> chisel_core::remote::Remote {
+    chisel_core::remote::Remote {
+        local_host: String::new(),
+        local_port: String::new(),
+        ..r
     }
 }
 
