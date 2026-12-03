@@ -34,8 +34,8 @@ ROOT = Path(__file__).resolve().parent.parent
 API = "https://crates.io/api/v1/crates"
 # crates.io asks API clients for a User-Agent that says who they are.
 USER_AGENT = "chisel-rs-publish-crates (https://github.com/JLCodeSource/chisel-rs)"
-RUSSH_MANIFEST = "vendor/russh/Cargo.toml"
-RUSSH_OVERLAY = 'patch.crates-io.chisel-rs-russh.path="vendor/russh"'
+RUSSH_DIR = "vendor/russh"
+RUSSH_MANIFEST = f"{RUSSH_DIR}/Cargo.toml"
 # cargo output that says a crate came from crates.io rather than from this tree: a download,
 # or an unpack from any registry but cargo's own overlay of the crates it just packaged.
 FROM_REGISTRY_RE = re.compile(
@@ -197,9 +197,10 @@ def local_overlays():
     libraries) in place of its crates.io namesake, so verifying a packaged crate can only
     build this tree's code. Without them cargo may verify against a published crate of the
     same version, which holds an older release's code (crs-7w8)."""
-    libraries = [(name, f"crates/{d}") for name, d in WORKSPACE_CRATES if name != "chisel-rs"]
-    patches = [RUSSH_OVERLAY] + [f'patch.crates-io.{n}.path="{p}"' for n, p in libraries]
-    return [arg for patch in patches for arg in ("--config", patch)]
+    ours = [("chisel-rs-russh", RUSSH_DIR)]
+    ours += [(name, f"crates/{d}") for name, d in WORKSPACE_CRATES if name != "chisel-rs"]
+    return [arg for name, path in ours
+            for arg in ("--config", f'patch.crates-io.{name}.path="{path}"')]
 
 
 def dry_run(crates, run=run):
