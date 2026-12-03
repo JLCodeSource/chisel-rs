@@ -24,6 +24,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: stable
+          check-latest: true
           cache: false
       - name: Install Pebble
         run: |
@@ -80,6 +81,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: stable
+          check-latest: true
           cache: false
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # --no-fail-fast: one platform quirk must not hide the others.
