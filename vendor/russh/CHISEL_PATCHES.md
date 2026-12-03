@@ -120,3 +120,13 @@ one packet per `write_all`, as Go's transport does. Test: `sshbuffer::flush_into
 The id line was written with `write_all` and no flush, which a buffering transport (chisel's websocket)
 holds back. Flushing it lets the transport stop flushing every write. Test: the conformance handshake
 combos (`go-rust`, `rust-go`, `rust-rust`) and `ws::tests::write_does_not_flush`.
+
+## Running the suite
+
+`cargo test` in `vendor/russh` runs in CI (`.github/workflows/rust.yml`, job `russh`). The agent
+tests spawn `ssh-agent` (openssh-client) and `russh_matches_openssh`
+(`tests/auth_agent_req_channel_reply.rs`) runs `/usr/sbin/sshd -i` (openssh-server); both are
+installed there. Nothing is skipped: the 8 ignored doctests in `src/server/mod.rs` are upstream's
+` ```ignore ` snippets of handler bodies, not tests. The `keys::load_public_key` doctest reads
+`../files/id_ed25519.pub`, upstream's repository layout; that fixture is
+`vendor/files/id_ed25519.pub` (a throwaway public key, not part of the published crate).
