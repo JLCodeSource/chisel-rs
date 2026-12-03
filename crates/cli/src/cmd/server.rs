@@ -2,6 +2,8 @@
 //! file, signals) around the [`Server`] handle. Flag names match the Go original's.
 
 use chisel_rs::server::{Config, Server};
+
+use super::non_empty;
 use clap::Args;
 
 /// Run chisel in server mode.
@@ -64,15 +66,10 @@ pub struct ServerArgs {
     pub verbose: bool,
 }
 
-/// An option that is set and non-empty (Go treats an empty flag/env value as unset).
-fn non_empty(v: &Option<String>) -> Option<String> {
-    v.clone().filter(|v| !v.is_empty())
-}
-
 /// Go's defaults: `--host`/`$HOST` else 0.0.0.0, `--port`/`$PORT` else 8080.
 fn listen_addr(args: &ServerArgs) -> (String, String) {
     let or_default =
-        |v: &Option<String>, default: &str| non_empty(v).unwrap_or_else(|| default.to_string());
+        |v: &Option<String>, default: &str| non_empty(v.as_deref()).unwrap_or(default).to_owned();
     (
         or_default(&args.host, "0.0.0.0"),
         or_default(&args.port, "8080"),
@@ -87,27 +84,27 @@ fn config(
     keepalive: std::time::Duration,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Config {
-    let or_env = |flag: &Option<String>, var: &str| {
-        non_empty(flag)
-            .or_else(|| env(var).filter(|v| !v.is_empty()))
-            .unwrap_or_default()
+    let or_env = |flag: &Option<String>, var: &str| match non_empty(flag.as_deref()) {
+        Some(v) => v.to_owned(),
+        None => env(var).unwrap_or_default(),
     };
     let mut config = Config::default();
     config.key_seed = or_env(&args.key, "CHISEL_KEY");
     config.key_file = or_env(&args.keyfile, "CHISEL_KEY_FILE");
-    config.auth_file = non_empty(&args.authfile).unwrap_or_default();
-    config.auth = non_empty(&args.auth).unwrap_or_default();
+    config.auth_file = args.authfile.clone().unwrap_or_default();
+    config.auth = args.auth.clone().unwrap_or_default();
     config.backend = [&args.backend, &args.proxy]
         .into_iter()
-        .find_map(non_empty)
-        .unwrap_or_default();
+        .find_map(|v| non_empty(v.as_deref()))
+        .unwrap_or_default()
+        .to_owned();
     config.socks5 = args.socks5;
     config.reverse = args.reverse;
     config.keepalive = keepalive;
-    config.tls.key = non_empty(&args.tls_key).unwrap_or_default();
-    config.tls.cert = non_empty(&args.tls_cert).unwrap_or_default();
+    config.tls.key = args.tls_key.clone().unwrap_or_default();
+    config.tls.cert = args.tls_cert.clone().unwrap_or_default();
     config.tls.domains = args.tls_domain.clone();
-    config.tls.ca = non_empty(&args.tls_ca).unwrap_or_default();
+    config.tls.ca = args.tls_ca.clone().unwrap_or_default();
     config.verbose = args.verbose;
     config
 }

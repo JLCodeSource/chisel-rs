@@ -7,7 +7,7 @@ use chisel_core::duration::parse_duration;
 use chisel_rs::client::{Client, Config};
 use clap::Args;
 
-use super::headers;
+use super::{headers, non_empty};
 
 /// Run chisel in client mode.
 #[derive(Args, Debug, Clone)]
@@ -67,11 +67,6 @@ pub struct ClientArgs {
     /// Generate pid file in the current working directory.
     #[arg(long)]
     pub pid: bool,
-}
-
-/// An option that is set and non-empty (Go treats an empty flag value as unset).
-fn non_empty(v: Option<&str>) -> Option<&str> {
-    v.filter(|v| !v.is_empty())
 }
 
 /// Run the client, reconnecting per `--max-retry-count`, until SIGINT/SIGTERM.
