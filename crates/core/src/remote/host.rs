@@ -58,25 +58,35 @@ fn valid_optional_port(s: &str) -> bool {
 
 /// Go's `parseHost`.
 fn valid_host(host: &str) -> bool {
-    if host.starts_with('[') {
-        let Some(end) = host.rfind(']') else {
+    // Go 1.27's `parseHost`: a '[' anywhere but at the start is an invalid IP-literal.
+    if host.rfind('[').is_some_and(|i| i > 0) {
+        return false;
+    }
+    if let Some(bracketed) = host.strip_prefix('[') {
+        let Some(end) = bracketed.rfind(']') else {
             return false;
         };
-        if !valid_optional_port(&host[end + 1..]) {
-            return false;
-        }
-        // An IPv6 zone follows "%25" and is unescaped with its own, looser rules.
-        if let Some(zone) = host[..end].find("%25") {
-            return host_escapes_ok(&host[..zone], false)
-                && host_escapes_ok(&host[zone..end], true)
-                && host_escapes_ok(&host[end..], false);
-        }
-    } else if let Some(colon) = host.rfind(':')
+        return valid_optional_port(&bracketed[end + 1..]) && valid_ip_literal(&bracketed[..end]);
+    }
+    if let Some(colon) = host.rfind(':')
         && !valid_optional_port(&host[colon..])
     {
         return false;
     }
     host_escapes_ok(host, false)
+}
+
+/// Go 1.27's `parseHost` for the inside of `[…]`: an IPv6 address (`netip.ParseAddr`, IPv4
+/// refused), optionally followed by a zone introduced by `%25`, which must not be empty and is
+/// unescaped with its own, looser rules. The address itself cannot contain escapes: Go only
+/// lets a host escape non-ASCII bytes, which no IPv6 address has.
+fn valid_ip_literal(inside: &str) -> bool {
+    let (address, zone) = match inside.find("%25") {
+        Some(i) => inside.split_at(i),
+        None => (inside, ""),
+    };
+    address.parse::<std::net::Ipv6Addr>().is_ok()
+        && (zone.is_empty() || (zone.len() > 3 && host_escapes_ok(zone, true)))
 }
 
 /// Go's `unescape(s, encodeHost)` (or `encodeZone` when `zone`) validity: `%XX` escapes
@@ -187,6 +197,39 @@ mod tests {
         ("[::1%25a%41]", true),
         ("[::1%25a%7f]", false),
         ("[fe80::1%25e n0]", false),
+        // Go 1.27 also parses a bracketed host as an IPv6 address (netip.ParseAddr, not IPv4)
+        // and refuses a '[' anywhere but at the start (net/url parseHost).
+        ("[:.o:]", false),
+        ("[abc]", false),
+        ("[1.2.3.4]", false),
+        ("[::g]", false),
+        ("[:]", false),
+        ("[::]", true),
+        ("[a::b]", true),
+        ("[FE80::1]", true),
+        ("[fe80::01]", true),
+        ("[fe80::00001]", false),
+        ("[1::2::3]", false),
+        ("[12345::]", false),
+        ("[0:0:0:0:0:0:0:0]", true),
+        ("[0:0:0:0:0:0:0:0:0]", false),
+        ("[1:2:3:4:5:6:7::]", true),
+        ("[::ffff:1.2.3.4]", true),
+        ("[::ffff:01.2.3.4]", false),
+        ("[::1.2.3.4]", true),
+        ("[v1.x]", false),
+        ("[fe80::1%25eth0]", true),
+        ("[::1%25a]", true),
+        ("[::1%2525]", true),
+        ("[::1%25]", false),
+        ("[1.2.3.4%25x]", false),
+        ("[%3A%3A1]", false),
+        ("u@[::1]", true),
+        ("u@[abc]", false),
+        ("[::1]%41", false),
+        ("a[b", false),
+        ("ab[", false),
+        ("[::1]x[", false),
     ];
 
     #[test]

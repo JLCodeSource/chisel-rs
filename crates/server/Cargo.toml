@@ -17,6 +17,10 @@ include = ["/src/**/*.rs", "/Cargo.toml", "/README.md", "/LICENSE"]
 [lib]
 name = "chisel_server"
 
+[features]
+# Hidden entry points for the fuzz/ crate (docs/fuzzing.md); not an API.
+fuzzing = []
+
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 chisel-core.workspace = true

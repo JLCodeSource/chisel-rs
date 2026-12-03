@@ -319,6 +319,23 @@ func TestClientRemoteValidation(t *testing.T) {
 	}
 }
 
+// B-052: Go's net/url accepts a bracketed host only if it is an IPv6 address, so a remote
+// with "[abc]" or "[1.2.3.4]" as its host fails to decode (Invalid host).
+// conformance:tags viable
+func TestClientRejectsABracketedHostThatIsNotIPv6(t *testing.T) {
+	srv := harness.StartServer(t)
+	for _, host := range []string{"[abc]", "[1.2.3.4]"} {
+		remote := fmt.Sprintf("127.0.0.1:%d:%s:%d", harness.FreePort(t), host, harness.FreePort(t))
+		t.Run(host, func(t *testing.T) {
+			r, out := failingClient(t, srv.Addr(), remote)
+			if r.Code != 1 {
+				t.Fatalf("exit %d, want 1:\n%s", r.Code, out)
+			}
+			assertContains(t, "client logs", out, "Failed to decode remote '"+remote+"': Invalid host")
+		})
+	}
+}
+
 // B-052 (two remotes cannot share a local port)
 // conformance:tags viable
 func TestClientDuplicateLocalPortFails(t *testing.T) {
