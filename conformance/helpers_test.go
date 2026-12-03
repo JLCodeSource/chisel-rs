@@ -57,7 +57,7 @@ func fingerprintOf(t *testing.T, p *harness.Proc) string {
 func listeningServer(t *testing.T, env []string, args ...string) *harness.Proc {
 	t.Helper()
 	p := serverProc(t, env, append([]string{"--port", fmt.Sprint(harness.FreePort(t))}, args...)...)
-	p.WaitLog(t, "Listening", 10*time.Second)
+	p.WaitLog(t, "Listening", harness.StartWait)
 	return p
 }
 

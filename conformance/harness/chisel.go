@@ -20,6 +20,13 @@ type Server struct {
 	args      []string // server args after --port, replayed by Restart
 }
 
+// StartWait is how long tests wait for a server to log "Listening". A healthy
+// server takes well under a second, but on a loaded host (several matrix runs
+// and builds at once) process start has stalled past 10s and failed a passing
+// test (crs-28u). The wait ends early when the server exits, so a real failure
+// still fails fast.
+const StartWait = 30 * time.Second
+
 // StartServer spawns `chisel server --port <free>` with extra args and waits
 // until it is listening.
 func StartServer(t testing.TB, args ...string) *Server {
@@ -32,7 +39,7 @@ func StartServerEnv(t testing.TB, env []string, args ...string) *Server {
 	t.Helper()
 	port := FreePort(t)
 	p := spawnServer(t, env, append([]string{"--port", fmt.Sprint(port)}, args...))
-	p.WaitLog(t, "Listening", 10*time.Second)
+	p.WaitLog(t, "Listening", StartWait)
 	return &Server{Proc: p, Port: port, env: env, args: args}
 }
 
@@ -43,7 +50,7 @@ func (s *Server) Restart(t testing.TB) {
 	t.Helper()
 	s.Stop()
 	s.Proc = spawnServer(t, s.env, append([]string{"--port", fmt.Sprint(s.Port)}, s.args...))
-	s.Proc.WaitLog(t, "Listening", 10*time.Second)
+	s.Proc.WaitLog(t, "Listening", StartWait)
 }
 
 // SpawnServer spawns `chisel server <args>` without waiting for it to listen,

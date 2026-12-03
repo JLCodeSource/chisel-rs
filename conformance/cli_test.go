@@ -170,7 +170,7 @@ func TestParseErrorsExitOne(t *testing.T) {
 func TestShortFlags(t *testing.T) {
 	port := harness.FreePort(t)
 	p := harness.Spawn(t, harness.Cmd{Bin: harness.ServerBin(t), Args: []string{"server", "-p", fmt.Sprint(port), "-v"}})
-	p.WaitLog(t, "Listening", 10*time.Second)
+	p.WaitLog(t, "Listening", harness.StartWait)
 	// -v is --verbose: debug lines appear once a client handshakes.
 	harness.StartClient(t, &harness.Server{Proc: p, Port: port}, fmt.Sprintf("127.0.0.1:%d:%s", harness.FreePort(t), harness.StartEcho(t)))
 	p.WaitLog(t, "Handshaking", 10*time.Second)
