@@ -188,3 +188,26 @@ func TestSingleDashLongFlags(t *testing.T) {
 	p := harness.Spawn(t, harness.Cmd{Bin: harness.ServerBin(t), Args: []string{"server", "-port", fmt.Sprint(port)}})
 	p.WaitLog(t, "Listening on http://0.0.0.0:"+fmt.Sprint(port), 10*time.Second)
 }
+
+// B-012: a flag that takes a value takes the next argument as that value,
+// even when it starts with a dash, such as a negative number. jpillora/opts
+// (parse.go parseFlags) sets a non-bool flag from args[i+1] whatever it
+// looks like, for both -name and --name.
+//
+// conformance:tags parity
+func TestFlagValuesThatStartWithADash(t *testing.T) {
+	for _, flag := range []string{"--max-retry-count", "-max-retry-count"} {
+		for _, value := range []string{"-1", "-10"} {
+			t.Run("client "+flag+" "+value, func(t *testing.T) {
+				srv := harness.StartServer(t)
+				remote := fmt.Sprintf("127.0.0.1:%d:127.0.0.1:1", harness.FreePort(t))
+				harness.StartClient(t, srv.Via(flag, value), remote)
+			})
+		}
+	}
+	for _, flag := range []string{"--key", "-key"} {
+		t.Run("server "+flag+" -10", func(t *testing.T) {
+			harness.StartServer(t, flag, "-10")
+		})
+	}
+}
