@@ -125,6 +125,42 @@ where
     copy_both(a, b).await.unwrap_or((0, 0))
 }
 
+/// Why [`pipe_remote`] had no channel to pipe through.
+#[derive(Debug)]
+pub enum Unopened {
+    /// There was no SSH session to open it on (Go: `No remote connection`).
+    NoTunnel,
+    /// The peer refused the channel; the text Go logs after `Stream error: `.
+    Refused(String),
+}
+
+/// Go's `Proxy.pipeRemote` (`share/tunnel/tunnel_in_proxy.go:158-183`) for one connection a
+/// listening proxy accepted: `Open`, then the channel `open` yields, piped both ways (`local`
+/// first, so "sent" is what `local` sent into the tunnel), then `Close (sent X received Y)`.
+/// `debug` and `info` print a line at that level under the connection's logger (`conn#N`).
+pub async fn pipe_remote<L, S>(
+    mut local: L,
+    open: impl std::future::Future<Output = Result<S, Unopened>>,
+    debug: impl Fn(&str),
+    info: impl Fn(&str),
+) where
+    L: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    debug("Open");
+    let mut remote = match open.await {
+        Ok(remote) => remote,
+        Err(Unopened::NoTunnel) => return debug("No remote connection"),
+        Err(Unopened::Refused(text)) => return info(&format!("Stream error: {text}")),
+    };
+    let (sent, received) = pipe(&mut local, &mut remote).await;
+    debug(&format!(
+        "Close (sent {} received {})",
+        size_str(sent),
+        size_str(received)
+    ));
+}
+
 /// Pipe one tunnelled connection (`a` is the tunnel side, `b` the target or local side) and
 /// report Go's `tun: conn#N` lines through `log`: `Open [a/b]`, `sent X received Y`, `Close [a/b]`
 /// (`tunnel_out_ssh.go:93-119`).
@@ -181,6 +217,83 @@ mod tests {
                 "conn#1: Open [1/1]",
                 "conn#1: sent 5B received 5B",
                 "conn#1: Close [0/1]"
+            ]
+        );
+    }
+
+    /// The lines [`pipe_remote`] printed, as `(level, line)`.
+    type Lines = Mutex<Vec<(&'static str, String)>>;
+
+    async fn run_pipe_remote<S>(
+        local: tokio::io::DuplexStream,
+        open: Result<S, Unopened>,
+    ) -> Vec<(&'static str, String)>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let lines = Lines::default();
+        pipe_remote(
+            local,
+            std::future::ready(open),
+            |l| lines.lock().unwrap().push(("debug", l.to_owned())),
+            |l| lines.lock().unwrap().push(("info", l.to_owned())),
+        )
+        .await;
+        lines.into_inner().unwrap()
+    }
+
+    /// Go's order: the accepted side's bytes into the tunnel are "sent".
+    #[tokio::test]
+    async fn pipe_remote_logs_open_and_close_with_the_local_side_sending() {
+        let (local, mut user) = tokio::io::duplex(1024);
+        let (remote, mut target) = tokio::io::duplex(1024);
+        let user = tokio::spawn(async move {
+            user.write_all(b"ping").await.unwrap();
+            user.shutdown().await.unwrap();
+            let mut answer = Vec::new();
+            user.read_to_end(&mut answer).await.unwrap();
+            answer.len()
+        });
+        let target = tokio::spawn(async move {
+            let mut request = Vec::new();
+            target.read_to_end(&mut request).await.unwrap();
+            target.write_all(&[0; 100]).await.unwrap();
+            target.shutdown().await.unwrap();
+        });
+        let lines = run_pipe_remote(local, Ok(remote)).await;
+        target.await.unwrap();
+        assert_eq!(user.await.unwrap(), 100);
+        assert_eq!(
+            lines,
+            [
+                ("debug", "Open".to_owned()),
+                ("debug", "Close (sent 4B received 100B)".to_owned())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn pipe_remote_logs_a_refused_channel_as_a_stream_error() {
+        let (local, _user) = tokio::io::duplex(64);
+        let refused = Err::<tokio::io::DuplexStream, _>(Unopened::Refused("ssh: rejected".into()));
+        assert_eq!(
+            run_pipe_remote(local, refused).await,
+            [
+                ("debug", "Open".to_owned()),
+                ("info", "Stream error: ssh: rejected".to_owned())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn pipe_remote_logs_a_missing_tunnel() {
+        let (local, _user) = tokio::io::duplex(64);
+        let missing = Err::<tokio::io::DuplexStream, _>(Unopened::NoTunnel);
+        assert_eq!(
+            run_pipe_remote(local, missing).await,
+            [
+                ("debug", "Open".to_owned()),
+                ("debug", "No remote connection".to_owned())
             ]
         );
     }

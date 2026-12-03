@@ -7,9 +7,8 @@ use russh::server;
 use std::sync::Arc;
 
 use crate::log::{debug, info};
-use chisel_tunnel::stats::size_str;
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpListener, TcpStream};
+use chisel_tunnel::stats::{Unopened, pipe_remote};
+use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
 /// Go's `Remote.CanListen` for TCP: can the local address be bound right now?
@@ -66,20 +65,20 @@ pub async fn bind_reverse(handle: server::Handle, remote: Remote, log: String) {
                 count += 1;
                 let name = format!("{name}: conn#{count}");
                 conns.spawn(async move {
-                    debug!("{name}: Open");
-                    let chan = match handle.channel_open_custom("chisel", dest.as_bytes()).await {
-                        Ok(chan) => chan,
-                        Err(e) => {
-                            info!("{name}: Stream error: {}", chisel_tunnel::open_error_text(&e));
-                            return;
-                        }
+                    let open = async {
+                        handle
+                            .channel_open_custom("chisel", dest.as_bytes())
+                            .await
+                            .map(|chan| chan.into_stream())
+                            .map_err(|e| Unopened::Refused(chisel_tunnel::open_error_text(&e)))
                     };
-                    let (sent, received) = pipe(conn, chan.into_stream()).await;
-                    debug!(
-                        "{name}: Close (sent {} received {})",
-                        size_str(sent),
-                        size_str(received)
-                    );
+                    pipe_remote(
+                        conn,
+                        open,
+                        |line| debug!("{name}: {line}"),
+                        |line| info!("{name}: {line}"),
+                    )
+                    .await;
                 });
             }
             Some(_) = conns.join_next() => {}
@@ -128,16 +127,6 @@ async fn bind_reverse_udp(handle: server::Handle, remote: Remote) {
         Ok(chan.into_stream())
     })
     .await;
-}
-
-/// Copy both ways until either side finishes (Go's `cio.Pipe(src, dst)`, `src` being the
-/// accepted connection, `tunnel_in_proxy.go:181`): the bytes `tcp` sent into the tunnel and
-/// the bytes it received.
-pub async fn pipe(
-    mut tcp: TcpStream,
-    mut channel: impl AsyncRead + AsyncWrite + Unpin,
-) -> (u64, u64) {
-    chisel_tunnel::stats::pipe(&mut tcp, &mut channel).await
 }
 
 #[cfg(test)]
