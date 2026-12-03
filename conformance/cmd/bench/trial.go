@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"io"
 	"net"
@@ -18,14 +19,7 @@ func version(bin string) string {
 	if err != nil {
 		return "unknown"
 	}
-	return string(trimNL(out))
-}
-
-func trimNL(b []byte) []byte {
-	for len(b) > 0 && (b[len(b)-1] == '\n' || b[len(b)-1] == '\r') {
-		b = b[:len(b)-1]
-	}
-	return b
+	return string(bytes.TrimRight(out, "\r\n"))
 }
 
 func freePort() (int, error) {
@@ -66,19 +60,46 @@ func (p *proc) stop() (cpu, rss float64) {
 	return usage(p.cmd.ProcessState)
 }
 
+// pollInterval is how long waitDial sleeps between dials. It bounds how late
+// readiness is seen, so it must stay well under the gaps connect_ms compares
+// (about 0.5 ms between combos, crs-16c); a refused dial to a port that is not
+// listening yet costs tens of microseconds, so polling this often is cheap.
+const pollInterval = 100 * time.Microsecond
+
+// poller is waitDial's clock, sleep and dial, injectable so its resolution can
+// be tested on virtual time.
+type poller struct {
+	now   func() time.Time
+	sleep func(time.Duration)
+	dial  func(addr string) error
+}
+
+var realPoller = poller{now: time.Now, sleep: time.Sleep, dial: func(addr string) error {
+	c, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+	if err == nil {
+		c.Close()
+	}
+	return err
+}}
+
+// waitDial polls addr until a TCP connection succeeds, the process behind it
+// exits (dead), or within passes.
 func waitDial(addr string, within time.Duration, dead <-chan struct{}) error {
-	deadline := time.Now().Add(within)
-	for time.Now().Before(deadline) {
+	return realPoller.waitDial(addr, within, dead)
+}
+
+func (p poller) waitDial(addr string, within time.Duration, dead <-chan struct{}) error {
+	deadline := p.now().Add(within)
+	for p.now().Before(deadline) {
 		select {
 		case <-dead:
 			return fmt.Errorf("process exited before %s was ready", addr)
 		default:
 		}
-		if c, err := net.DialTimeout("tcp", addr, 200*time.Millisecond); err == nil {
-			c.Close()
+		if p.dial(addr) == nil {
 			return nil
 		}
-		time.Sleep(2 * time.Millisecond)
+		p.sleep(pollInterval)
 	}
 	return fmt.Errorf("%s not ready after %s", addr, within)
 }
@@ -122,6 +143,20 @@ func get(c *http.Client, port, size int) error {
 	return nil
 }
 
+// startListening starts bin with args and waits until addr accepts a TCP
+// connection (waitDial, up to 10 s), stopping the process if it never does.
+func startListening(addr, bin string, args ...string) (*proc, error) {
+	p, err := start(bin, args...)
+	if err != nil {
+		return nil, err
+	}
+	if err := waitDial(addr, 10*time.Second, p.done); err != nil {
+		p.stop()
+		return nil, err
+	}
+	return p, nil
+}
+
 // startServer starts serverBin on a free local port and waits until it
 // accepts connections, returning it with the URL a client connects to.
 func startServer(serverBin string) (*proc, string, error) {
@@ -129,13 +164,9 @@ func startServer(serverBin string) (*proc, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	srv, err := start(serverBin, "server", "--host", "127.0.0.1", "--port", strconv.Itoa(port))
-	if err != nil {
-		return nil, "", err
-	}
 	addr := "127.0.0.1:" + strconv.Itoa(port)
-	if err := waitDial(addr, 10*time.Second, srv.done); err != nil {
-		srv.stop()
+	srv, err := startListening(addr, serverBin, "server", "--host", "127.0.0.1", "--port", strconv.Itoa(port))
+	if err != nil {
 		return nil, "", err
 	}
 	return srv, "http://" + addr, nil
@@ -180,12 +211,9 @@ func runTrial(cfg Config, clientBin, serverBin string) (map[string]float64, erro
 		}
 	}()
 	t0 := time.Now()
-	cli, err = start(clientBin, "client", serverURL,
+	cli, err = startListening("127.0.0.1:"+strconv.Itoa(lport), clientBin, "client", serverURL,
 		fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%d", lport, bport))
 	if err != nil {
-		return nil, err
-	}
-	if err := waitDial("127.0.0.1:"+strconv.Itoa(lport), 10*time.Second, cli.done); err != nil {
 		return nil, err
 	}
 	out := map[string]float64{"connect_ms": ms(time.Since(t0))}
