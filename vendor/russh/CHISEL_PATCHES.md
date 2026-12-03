@@ -141,7 +141,7 @@ pings the client).
 own signing; returning `None` falls back to it. ssh-key's ECDSA signing rebuilds a `SigningKey` from
 the private scalar on every call, which derives the public point (a P-256 scalar multiplication) on
 top of the signature's own, all in pure Rust, on every connection. chisel signs its P-256 host keys
-with an aws-lc-rs key pair prepared once (`chisel_core::keys::HostKey::signer`), with a random
+with a ring key pair prepared once (`chisel_core::keys::HostKey::signer`), with a random
 nonce like Go's `crypto/ecdsa`. The signature format on the wire is unchanged. Test:
 `session::tests::key_exchange_signs_through_the_host_key_signer` (chisel-rs-server) and
 `host_key_signatures_are_randomized_like_gos_and_verify` (chisel-rs-core `tests/keys.rs`), and

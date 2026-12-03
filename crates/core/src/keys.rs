@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
-use aws_lc_rs::rand::SystemRandom;
-use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+use ring::rand::SystemRandom;
+use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
 use russh::keys::ssh_encoding::Encode;
 use russh::keys::ssh_key::private::{EcdsaKeypair, KeypairData};
 use sha2::{Digest, Sha256, Sha512};
@@ -204,9 +204,11 @@ impl PrivateKey {
 #[derive(Clone)]
 pub struct HostKey {
     key: russh::keys::PrivateKey,
-    /// For an ECDSA P-256 key, the aws-lc-rs key pair it signs with. Built once: setting it up
-    /// checks the public point (a scalar multiplication), which ssh-key's own signing repeats
-    /// for every signature.
+    /// For an ECDSA P-256 key, the ring key pair it signs with (assembly P-256, like Go's).
+    /// Built once: setting it up checks the public point (a scalar multiplication), which
+    /// ssh-key's own signing repeats for every signature. ring, not aws-lc-rs: aws-lc's ECDSA
+    /// draws its nonce from its own DRBG, whose first use seeds from CPU jitter entropy, tens
+    /// of milliseconds of CPU per process; ring takes the nonce from `getrandom`.
     p256: Option<Arc<EcdsaKeyPair>>,
 }
 
@@ -218,6 +220,7 @@ impl HostKey {
                     &ECDSA_P256_SHA256_FIXED_SIGNING,
                     private.as_slice(),
                     public.as_bytes(),
+                    &SystemRandom::new(),
                 )
                 .ok()
                 .map(Arc::new)

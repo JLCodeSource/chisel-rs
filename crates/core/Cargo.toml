@@ -18,8 +18,8 @@ include = ["/src/**/*.rs", "/build.rs", "/Cargo.toml", "/README.md", "/LICENSE"]
 name = "chisel_core"
 
 [dependencies]
-# ECDSA P-256 host-key signing (already in the tree through russh and rustls).
-aws-lc-rs = { version = "1.16", default-features = false, features = ["alloc", "aws-lc-sys"] }
+# ECDSA P-256 host-key signing (already in the tree through rcgen); see HostKey.
+ring = "0.17"
 base64 = "0.22"
 md5 = "0.8"
 getrandom = "0.4"
