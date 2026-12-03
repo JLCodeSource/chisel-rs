@@ -15,6 +15,17 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+// DialChiselWS opens a websocket to the chisel server on 127.0.0.1:port with
+// the chisel-v3 subprotocol (protocol.md §2.2): the transport every raw SSH
+// peer in the harness and tests starts from.
+func DialChiselWS(port int) (*websocket.Conn, error) {
+	ws, _, err := (&websocket.Dialer{
+		HandshakeTimeout: 5 * time.Second,
+		Subprotocols:     []string{"chisel-v3"},
+	}).Dial(fmt.Sprintf("ws://127.0.0.1:%d", port), http.Header{})
+	return ws, err
+}
+
 // SSHConn is a hand-rolled chisel peer: a websocket carrying an SSH session,
 // used to misbehave in ways the real client never does.
 type SSHConn struct {
@@ -44,10 +55,7 @@ func DialSSHPeer(t testing.TB, port int, user, pass string, answerPings bool) *S
 
 func dialSSH(t testing.TB, port int, user, pass string, answerPings *bool) *SSHConn {
 	t.Helper()
-	ws, _, err := (&websocket.Dialer{
-		HandshakeTimeout: 5 * time.Second,
-		Subprotocols:     []string{"chisel-v3"},
-	}).Dial(fmt.Sprintf("ws://127.0.0.1:%d", port), http.Header{})
+	ws, err := DialChiselWS(port)
 	if err != nil {
 		t.Fatalf("websocket dial: %v", err)
 	}
@@ -185,10 +193,7 @@ func SSHAuthMethodsOffered(t testing.TB, port int) []string {
 // auth methods, expects it to fail, and returns the error.
 func sshAuthAttempt(t testing.TB, port int, auth ...ssh.AuthMethod) error {
 	t.Helper()
-	ws, _, err := (&websocket.Dialer{
-		HandshakeTimeout: 5 * time.Second,
-		Subprotocols:     []string{"chisel-v3"},
-	}).Dial(fmt.Sprintf("ws://127.0.0.1:%d", port), http.Header{})
+	ws, err := DialChiselWS(port)
 	if err != nil {
 		t.Fatalf("websocket dial: %v", err)
 	}
