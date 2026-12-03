@@ -178,7 +178,7 @@ class RecordJob(unittest.TestCase):
         self.bench = text[text.index("\n  bench:\n"): text.index("\n  record:\n")]
 
     def test_only_the_record_job_can_write(self):
-        self.assertRegex(self.top, r"(?m)^permissions:\n  contents: read\n")
+        self.assertRegex(self.top, r"(?m)^permissions:\n  contents: read$")
         self.assertNotIn("contents: write", self.bench)
         self.assertRegex(self.record, r"\n    permissions:\n      contents: write\n")
 
