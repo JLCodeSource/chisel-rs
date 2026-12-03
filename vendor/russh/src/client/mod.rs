@@ -3316,6 +3316,25 @@ pub trait Handler: Sized + Send {
         }
     }
 
+    /// CHISEL PATCH 13: called for a global request from the server that russh does not know
+    /// (e.g. the chisel server's keepalive `ping`). `data` is the raw request-specific payload.
+    /// The returned [`GlobalRequestReply`](crate::GlobalRequestReply) is sent if the server
+    /// asked for a reply, payload included. Mirror of `server::Handler::global_request_unknown`.
+    ///
+    /// The default answers with an empty failure, as stock russh does.
+    #[allow(unused_variables)]
+    fn global_request_unknown(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        session: &mut Session,
+    ) -> impl Future<Output = Result<crate::GlobalRequestReply, Self::Error>> + Send {
+        async move {
+            warn!("Unhandled global request: {name:?}");
+            Ok(crate::GlobalRequestReply::Failure(Vec::new()))
+        }
+    }
+
     /// Called when the server sent a disconnect message
     ///
     /// If reason is an Error, this function should re-return the error so the join can also evaluate it

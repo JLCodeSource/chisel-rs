@@ -87,6 +87,21 @@ func TestClientSendsKeepalivePings(t *testing.T) {
 	waitFor(t, 5*time.Second, "3 pings from the client", func() bool { return fake.Pings() >= 3 })
 }
 
+// The client answers the server's keepalive "ping" with success and "pong",
+// as Go's tunnel does on both sides (share/tunnel/tunnel_out_ssh.go:18-27).
+// Go's keepAlivePing accepts an empty reply, so this is only visible on the
+// wire; a fake server peer pings the client and checks the answer.
+//
+// conformance:tags parity
+func TestClientAnswersServerPingWithPong(t *testing.T) {
+	fake := harness.StartFakeServer(t)
+	harness.StartClient(t, fake.Server().Via("--keepalive", "0s"), idleRemote(t))
+	ok, payload := fake.PingClient(t)
+	if !ok || string(payload) != "pong" {
+		t.Fatalf("ping answered with ok=%v payload=%q, want ok=true payload=\"pong\"", ok, payload)
+	}
+}
+
 // --keepalive 0s disables client pings.
 //
 // conformance:tags viable

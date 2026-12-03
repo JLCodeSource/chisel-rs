@@ -141,6 +141,22 @@ impl client::Handler for Handler {
         }
     }
 
+    /// The server's keepalive `ping` is answered with `pong`, as Go's tunnel does on both
+    /// sides (`handleSSHRequests`, `tunnel_out_ssh.go:18-27`). Other requests are logged and
+    /// refused.
+    async fn global_request_unknown(
+        &mut self,
+        name: &str,
+        _data: &[u8],
+        _session: &mut client::Session,
+    ) -> Result<GlobalRequestReply, Self::Error> {
+        if name == "ping" {
+            return Ok(GlobalRequestReply::Success(b"pong".to_vec()));
+        }
+        debug!("tun: Unknown request: {name}");
+        Ok(GlobalRequestReply::Failure(Vec::new()))
+    }
+
     /// A reverse tunnel connection: the server opens a `chisel` channel whose extra data is the
     /// target, and we dial it (Go `handleSSHChannel`, `tunnel_out_ssh.go`).
     async fn server_channel_open_custom(
