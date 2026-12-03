@@ -26,8 +26,7 @@ var fixedPortAllow = map[string]string{
 	"remote_syntax_test.go:18981:localhost:abc":          "invalid remote, rejected at parse time",
 	"remote_syntax_test.go:18981/tcp:127.0.0.1:8000/udp": "cross-protocol remote, rejected at parse time",
 	"server_flags_test.go:99999":                         "out-of-range port, rejected before listen",
-	"slow_defaults_test.go:8080":                         "the default port is the behaviour under test (B-021); serialised across combos by lockFixedPort",
-	"slow_defaults_test.go:127.0.0.2:8080":               "the default port is the behaviour under test (B-021), bound on 127.0.0.2; serialised by lockFixedPort",
+	"slow_defaults_test.go:127.0.0.2:8080":               "the default port is the behaviour under test (B-021), bound on 127.0.0.2; serialised by harness.LockFixedPort",
 }
 
 func TestNoFixedPortsInConformanceTests(t *testing.T) {

@@ -1,9 +1,6 @@
 package conformance_test
 
 import (
-	"os"
-	"path/filepath"
-	"syscall"
 	"testing"
 	"time"
 
@@ -37,7 +34,9 @@ func TestSlowDialTimeoutDefaultIs30s(t *testing.T) {
 
 // The server closes an SSH connection that sends no config request after the
 // default CHISEL_CONFIG_TIMEOUT of 10s (B-109, B-159;
-// server/server_handler.go:89).
+// server/server_handler.go:89). The deadline starts once the client has
+// authenticated, as Go's does, and configlessConnectionLifetime measures from
+// the end of the SSH handshake, so the two line up.
 //
 // conformance:tags viable
 func TestSlowConfigTimeoutDefaultIs10s(t *testing.T) {
@@ -48,13 +47,13 @@ func TestSlowConfigTimeoutDefaultIs10s(t *testing.T) {
 // With neither --port nor $PORT the server listens on 8080 (B-021;
 // main.go:192-197). 8080 is a fixed port: the test binds it on 127.0.0.2
 // (HOST, B-152) so a local service on 127.0.0.1:8080 does not get in the
-// way, and holds a lock file so the combos, which run concurrently, take
-// turns.
+// way, and holds harness.LockFixedPort so the combos, which run
+// concurrently, take turns.
 //
 // conformance:tags viable
 func TestSlowServerDefaultPortIs8080(t *testing.T) {
 	harness.RequireSlow(t)
-	lockFixedPort(t, "8080")
+	harness.LockFixedPort(t, 8080)
 	p := serverProc(t, []string{"PORT=", "HOST=127.0.0.2"})
 	p.WaitLog(t, "Listening on http://127.0.0.2:8080", 10*time.Second)
 	harness.WaitPort(t, "127.0.0.2:8080", harness.PortWait)
@@ -67,20 +66,4 @@ func assertClosedBetween(t *testing.T, what string, min, took time.Duration) {
 	if took < min {
 		t.Fatalf("%s closed after %s, before the default (want at least %s)", what, took.Round(time.Millisecond), min)
 	}
-}
-
-// lockFixedPort holds an exclusive lock, shared by every conformance process on
-// this machine, for the rest of the test, so tests of a fixed port in
-// concurrently running combos take turns.
-func lockFixedPort(t *testing.T, port string) {
-	t.Helper()
-	f, err := os.OpenFile(filepath.Join(os.TempDir(), "chisel-conformance-port-"+port+".lock"), os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		f.Close()
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { f.Close() }) // closing releases the lock
 }

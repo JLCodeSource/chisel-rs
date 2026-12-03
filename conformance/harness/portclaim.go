@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"testing"
 )
 
 // Cross-process port claims (crs-6pq). Each suite on a machine (the four combos of one
@@ -95,4 +96,27 @@ func alive(pid int) bool {
 	}
 	err = proc.Signal(syscall.Signal(0))
 	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+// LockFixedPort holds an exclusive lock on a fixed port (one a test must use as is, such as
+// the server's default 8080) for the rest of the test. It blocks while another process holds
+// it, so tests of that port in concurrently running combos take turns. Unlike FreePort's
+// claims it is released when the test ends. The lock file sits in the claim directory, so
+// every process of this user shares it whatever its $TMPDIR; without that directory it locks
+// nothing, as claimPort does.
+func LockFixedPort(t testing.TB, port int) {
+	t.Helper()
+	dir := claimDir()
+	if dir == "" {
+		return
+	}
+	f, err := os.OpenFile(filepath.Join(dir, strconv.Itoa(port)+".lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() }) // closing the file releases the lock
 }
