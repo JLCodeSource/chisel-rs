@@ -1,5 +1,6 @@
 //! The `chisel` binary: `chisel server` and `chisel client`.
 
+mod argv;
 mod help;
 
 use std::process::ExitCode;
@@ -61,7 +62,7 @@ fn main() -> ExitCode {
 /// Parse `args` (without argv[0]) after Go-style flag normalization.
 fn parse(args: &[String]) -> Result<Cli, clap::Error> {
     let argv =
-        std::iter::once("chisel".to_string()).chain(help::normalize_args(args, &Cli::command()));
+        std::iter::once("chisel".to_string()).chain(argv::normalize_args(args, &Cli::command()));
     Cli::try_parse_from(argv)
 }
 
