@@ -104,3 +104,42 @@ func TestReadResults(t *testing.T) {
 		t.Fatal("want an error for an unreadable results file")
 	}
 }
+
+// twoRuns is `go test -json -count=2` output: every test runs twice in one
+// process. TestFlap passes in run 1 and fails in run 2; TestHang passes in
+// run 1 and is still running when run 2 times out.
+const twoRuns = `{"Action":"run","Test":"TestStable"}
+{"Action":"pass","Test":"TestStable"}
+{"Action":"run","Test":"TestFlap"}
+{"Action":"pass","Test":"TestFlap"}
+{"Action":"run","Test":"TestHang"}
+{"Action":"pass","Test":"TestHang"}
+{"Action":"run","Test":"TestSkip"}
+{"Action":"skip","Test":"TestSkip"}
+{"Action":"run","Test":"TestStable"}
+{"Action":"pass","Test":"TestStable"}
+{"Action":"run","Test":"TestFlap"}
+{"Action":"output","Test":"TestFlap","Output":"    f_test.go:3: lost the race\n"}
+{"Action":"fail","Test":"TestFlap"}
+{"Action":"run","Test":"TestSkip"}
+{"Action":"skip","Test":"TestSkip"}
+{"Action":"run","Test":"TestHang"}
+{"Action":"fail","Package":"p"}
+`
+
+// A test that passed once and failed once did not pass: one run hiding the
+// other is exactly what lets a flake into (or out of) the expectations.
+func TestPassedRequiresEveryRunToPass(t *testing.T) {
+	if got, want := outcome.Passed(outcome.Parse([]byte(twoRuns))), []string{"TestStable"}; !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestFlakyReportsTestsWhoseOutcomeDiffersBetweenRuns(t *testing.T) {
+	if got, want := outcome.Flaky(outcome.Parse([]byte(twoRuns))), []string{"TestFlap", "TestHang"}; !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	if got := outcome.Flaky(outcome.Parse([]byte(sample))); len(got) != 0 {
+		t.Fatalf("a single run cannot flap, got %v", got)
+	}
+}

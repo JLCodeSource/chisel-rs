@@ -335,6 +335,18 @@ func TestLaneRunFilterPassesThrough(t *testing.T) {
 	}
 }
 
+// COUNT=n runs every test n times in one go test process, so a flapping test
+// shows two different outcomes in one results file (see outcome.Flaky).
+func TestLaneCountRunsEachTestNTimes(t *testing.T) {
+	l := matrix.LaneFor(func(k string) string { return map[string]string{"COUNT": "2"}[k] })
+	if args := l.Args(); !slices.Contains(args, "-count=2") || slices.Contains(args, "-count=1") {
+		t.Fatalf("Args = %v", args)
+	}
+	if args := matrix.LaneFor(func(string) string { return "" }).Args(); !slices.Contains(args, "-count=1") {
+		t.Fatalf("default Args = %v", args)
+	}
+}
+
 // SLOW=1 selects the opt-in lane: only TestSlow* tests, CHISEL_SLOW=1 so they
 // stop skipping, their own expectations and results, and a longer test timeout.
 func TestLaneSlowSelectsSlowTestsAndOwnFiles(t *testing.T) {
