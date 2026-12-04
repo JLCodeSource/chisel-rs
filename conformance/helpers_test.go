@@ -2,6 +2,7 @@ package conformance_test
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -87,4 +88,19 @@ func idleRemote(t *testing.T) string {
 func freeRemote(t *testing.T, target string) string {
 	t.Helper()
 	return fmt.Sprintf("%d:%s", harness.FreePort(t), target)
+}
+
+// refusedDial is Go's own error text for dialling 127.0.0.1:port with nothing
+// listening there, as the exit side's net.Dialer reports it in a channel reject
+// or a --backend proxy error. The wording is the platform's: "connect:
+// connection refused" on POSIX, "connectex: No connection could be made ..." on
+// Windows, so a test that pins the refusal must ask Go rather than hard-code it.
+func refusedDial(t *testing.T, port int) string {
+	t.Helper()
+	conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err == nil {
+		conn.Close()
+		t.Fatalf("127.0.0.1:%d accepted a connection; want it refused", port)
+	}
+	return err.Error()
 }

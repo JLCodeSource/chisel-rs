@@ -75,7 +75,7 @@ func TestClientLogsStreamErrorWhenTheTargetRefuses(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	client.WaitLog(t, fmt.Sprintf("%s: conn#1: Stream error: ssh: rejected: connect failed (\"dial tcp 127.0.0.1:%d: connect: connection refused\")", proxy, closed), 5*time.Second)
+	client.WaitLog(t, fmt.Sprintf("%s: conn#1: Stream error: ssh: rejected: connect failed (%q)", proxy, refusedDial(t, closed)), 5*time.Second)
 }
 
 // B-145: the same line from the server's listening proxy for a reverse remote,
@@ -93,7 +93,7 @@ func TestServerLogsStreamErrorWhenTheReverseTargetRefuses(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	srv.WaitLog(t, fmt.Sprintf("%s: conn#1: Stream error: ssh: rejected: connect failed (\"dial tcp 127.0.0.1:%d: connect: connection refused\")", proxy, closed), 5*time.Second)
+	srv.WaitLog(t, fmt.Sprintf("%s: conn#1: Stream error: ssh: rejected: connect failed (%q)", proxy, refusedDial(t, closed)), 5*time.Second)
 }
 
 // crs-9iy: a stdio remote runs each pass through the same Proxy.pipeRemote as
@@ -136,7 +136,7 @@ func TestStdioClientLogsStreamErrorPerPass(t *testing.T) {
 	srv := harness.StartServer(t)
 	port := harness.FreePort(t)
 	c := harness.StartStdioClient(t, srv, fmt.Sprintf("stdio:127.0.0.1:%d", port))
-	refused := fmt.Sprintf("Stream error: ssh: rejected: connect failed (\"dial tcp 127.0.0.1:%d: connect: connection refused\")", port)
+	refused := fmt.Sprintf("Stream error: ssh: rejected: connect failed (%q)", refusedDial(t, port))
 	proxy := fmt.Sprintf("client: tun: proxy#stdio=>%d", port)
 	c.WaitLog(t, proxy+": conn#1: "+refused, 10*time.Second)
 	c.WaitLog(t, proxy+": conn#2: "+refused, 10*time.Second)
