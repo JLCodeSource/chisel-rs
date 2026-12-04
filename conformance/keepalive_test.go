@@ -21,8 +21,7 @@ func TestKeepAliveReconnectsAfterDeadLink(t *testing.T) {
 	srv := harness.StartServer(t)
 	app := harness.StartAppendServer(t)
 	proxy := harness.StartFreezableProxy(t, srv.Addr())
-	via := srv.Via("--keepalive", "200ms", "--max-retry-interval", "1s")
-	via.Port = proxy.Port
+	via := srv.Via("--keepalive", "200ms", "--max-retry-interval", "1s").Through(proxy.Port)
 	local := harness.FreePort(t)
 	client := harness.StartClient(t, via, fmt.Sprintf("127.0.0.1:%d:%s", local, app.Addr))
 	url := fmt.Sprintf("http://127.0.0.1:%d", local)
