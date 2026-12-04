@@ -16,14 +16,18 @@ import (
 // suite's client then finds it taken ("Client cannot listen", crs-6pq). FreePort must
 // skip a port that another live process has claimed.
 
-// freePair finds p such that p and p+1 are both free, outside the kernel's ephemeral range so
-// that no kernel-chosen bind takes them while the test uses them (crs-ks5).
+// freePair finds p such that p and p+1 are both free and not yet returned by FreePort, outside
+// the kernel's ephemeral range so that no kernel-chosen bind takes them while the test uses
+// them (crs-ks5). Tests narrow FreePort's pool to the pair.
 func freePair(t *testing.T) int {
 	t.Helper()
 	elo, ehi := ephemeralRange()
 	for range 1000 {
 		p := defaultPortLo + rand.IntN(defaultPortHi-defaultPortLo)
-		if p+1 >= elo && p <= ehi {
+		portMu.Lock()
+		used := portUsed[p] || portUsed[p+1]
+		portMu.Unlock()
+		if used || p+1 >= elo && p <= ehi {
 			continue
 		}
 		if l, ok := probe(p); ok {
@@ -58,18 +62,10 @@ func deadPid(t *testing.T) int {
 
 // conformance:tags mvp
 func TestFreePortSkipsPortsClaimedByAnotherLiveProcess(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("CHISEL_PORT_CLAIMS", dir)
-	// Random picks from a two-port range: without claims, ten rounds all avoiding the
-	// claimed port by luck is a 1-in-1024 chance.
-	for range 10 {
-		p := freePair(t)
-		writeClaim(t, dir, p, os.Getppid()) // the go tool: alive for the whole test
-		t.Setenv("CHISEL_PORT_RANGE", fmt.Sprintf("%d-%d", p, p+1))
-		if got := FreePort(t); got != p+1 {
-			t.Fatalf("FreePort returned %d, which another live process claimed", got)
-		}
-	}
+	assertSkipsHeldPort(t, func(t *testing.T, p int) func() {
+		writeClaim(t, os.Getenv("CHISEL_PORT_CLAIMS"), p, os.Getppid()) // the go tool: alive for the whole test
+		return func() {}
+	})
 }
 
 // conformance:tags mvp

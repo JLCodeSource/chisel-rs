@@ -56,7 +56,7 @@ func assertSkipsHeldPort(t *testing.T, hold func(t *testing.T, p int) (release f
 	t.Helper()
 	t.Setenv("CHISEL_PORT_CLAIMS", t.TempDir())
 	for range 10 {
-		p := unusedPair(t)
+		p := freePair(t)
 		release := hold(t, p)
 		t.Setenv("CHISEL_PORT_RANGE", fmt.Sprintf("%d-%d", p, p+1))
 		got := FreePort(t)

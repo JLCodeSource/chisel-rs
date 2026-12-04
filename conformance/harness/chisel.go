@@ -58,27 +58,18 @@ func (s *Server) Restart(t testing.TB) {
 	s.Stop()
 	// Something can hold the freed port for a moment; a new server that finds it taken exits at
 	// once, so start another until one listens (crs-53e).
-	for deadline := time.Now().Add(startWait); ; time.Sleep(100 * time.Millisecond) {
+	deadline := time.Now().Add(startWait)
+	for {
 		s.Proc = spawnServer(t, s.env, append([]string{"--port", fmt.Sprint(s.Port)}, s.args...))
-		if s.Proc.startedListening() || !addrInUse(s.Proc.Logs()) || time.Now().After(deadline) {
-			break
+		err := s.Proc.awaitLogCount("Listening", 1, time.Until(deadline))
+		if err == nil {
+			return
 		}
+		if !addrInUse(s.Proc.Logs()) || time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
-	s.Proc.WaitListening(t)
-}
-
-// startedListening waits up to startWait for p to log "Listening", and is false if p exits
-// first.
-func (p *Proc) startedListening() bool {
-	for deadline := time.Now().Add(startWait); time.Now().Before(deadline); time.Sleep(25 * time.Millisecond) {
-		if strings.Contains(p.Logs(), "Listening") {
-			return true
-		}
-		if p.Exited() {
-			return strings.Contains(p.Logs(), "Listening")
-		}
-	}
-	return false
 }
 
 // addrInUse reports whether logs show a failed bind of a port in use (Go's and Rust's
