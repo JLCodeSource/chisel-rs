@@ -102,6 +102,13 @@ func newTrialError(tr Trial, err error) TrialError {
 
 // runSchedule runs every trial, recording failures and carrying on.
 func runSchedule(cfg Config, combos []Combo, fn TrialFunc, log io.Writer) Report {
+	samples, errs, meta := runTrials(cfg, combos, fn, log)
+	return BuildReport(meta, Metrics(cfg), samples).WithErrors(errs)
+}
+
+// runTrials runs the ABAB schedule of combos, recording failures and carrying
+// on, and returns the samples, the failed trials and the run's metadata.
+func runTrials(cfg Config, combos []Combo, fn TrialFunc, log io.Writer) ([]Sample, []TrialError, Meta) {
 	var samples []Sample
 	var errs []TrialError
 	start := time.Now()
@@ -128,5 +135,5 @@ func runSchedule(cfg Config, combos []Combo, fn TrialFunc, log io.Writer) Report
 	}
 	meta := Meta{Time: time.Now().UTC().Format(time.RFC3339), Iterations: done, Quick: cfg.Quick,
 		NumCPU: runtime.NumCPU(), GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}
-	return BuildReport(meta, Metrics(cfg), samples).WithErrors(errs)
+	return samples, errs, meta
 }

@@ -47,8 +47,11 @@ type MetricReport struct {
 
 // Report is the full benchmark result.
 type Report struct {
-	Meta    Meta           `json:"meta"`
-	Metrics []MetricReport `json:"metrics"`
+	Meta Meta `json:"meta"`
+	// Baseline is the combo the ratios are against: go-go, or the one-hop
+	// variant in a chain report.
+	Baseline string         `json:"baseline"`
+	Metrics  []MetricReport `json:"metrics"`
 	// Errors lists failed trials; ErrorCounts counts them per combo.
 	Errors      []TrialError   `json:"errors,omitempty"`
 	ErrorCounts map[string]int `json:"error_counts,omitempty"`
@@ -83,9 +86,26 @@ type Regression struct {
 	Ratio  float64 `json:"ratio"`
 }
 
-// BuildReport summarises samples per metric and combo, in defs order.
+// BuildReport summarises samples per metric and combo, in defs order, with
+// ratios against go-go.
 func BuildReport(meta Meta, defs []MetricDef, samples []Sample) Report {
-	r := Report{Meta: meta}
+	return buildReport(meta, defs, samples, Baseline)
+}
+
+// BuildChainReport is BuildReport for a chain run: ratios are against the
+// one-hop variant.
+func BuildChainReport(meta Meta, defs []MetricDef, samples []Sample) Report {
+	baseline := ""
+	for _, s := range samples {
+		if strings.HasSuffix(s.Combo, "-1hop") {
+			baseline = s.Combo
+		}
+	}
+	return buildReport(meta, defs, samples, baseline)
+}
+
+func buildReport(meta Meta, defs []MetricDef, samples []Sample, baseline string) Report {
+	r := Report{Meta: meta, Baseline: baseline}
 	for _, d := range defs {
 		by := map[string][]float64{}
 		for _, s := range samples {
@@ -97,9 +117,9 @@ func BuildReport(meta Meta, defs []MetricDef, samples []Sample) Report {
 		for c, xs := range by {
 			m.Combos[c] = Summarize(xs)
 		}
-		if base, ok := m.Combos[Baseline]; ok {
+		if base, ok := m.Combos[baseline]; ok {
 			for c, s := range m.Combos {
-				if c == Baseline {
+				if c == baseline {
 					continue
 				}
 				if q, ok := Ratio(s.Median, base.Median); ok {
@@ -141,22 +161,55 @@ func (r Report) combos() []string {
 	return append(out, rest...)
 }
 
-// Markdown renders a table: median (p95) per combo and the Rust/Go ratio.
+// ratioColumn is a ratio column of the markdown table: combo's median over
+// the baseline's, under label.
+type ratioColumn struct{ combo, label string }
+
+// chain reports whether r is a chain report (ratios against one hop).
+func (r Report) chain() bool { return r.Baseline != Baseline }
+
+// ratioColumns is Rust/Go for a combo report; for a chain report, every
+// longer chain against one hop.
+func (r Report) ratioColumns(cs []string) []ratioColumn {
+	if !r.chain() {
+		return []ratioColumn{{Headline, "Rust/Go"}}
+	}
+	hop := func(c string) string { return c[strings.LastIndex(c, "-")+1:] }
+	var out []ratioColumn
+	for _, c := range cs {
+		if c != r.Baseline {
+			out = append(out, ratioColumn{c, hop(c) + " / " + hop(r.Baseline)})
+		}
+	}
+	return out
+}
+
+// Markdown renders a table: median (p95) per combo and the ratio columns.
 func (r Report) Markdown() string {
 	cs := r.combos()
+	cols := r.ratioColumns(cs)
 	var b strings.Builder
-	fmt.Fprintf(&b, "### chisel benchmark: Rust vs Go\n\n")
-	fmt.Fprintf(&b, "%d iteration(s), quick=%v. Cells are median (p95); ratio is %s / %s median (lower is better except throughput).\n\n",
-		r.Meta.Iterations, r.Meta.Quick, Headline, Baseline)
+	if r.chain() {
+		fmt.Fprintf(&b, "### chisel chain overhead\n\n")
+		fmt.Fprintf(&b, "%d iteration(s), quick=%v. Cells are median (p95); each ratio is that chain's median / the %s median (lower is better except throughput).\n\n",
+			r.Meta.Iterations, r.Meta.Quick, r.Baseline)
+	} else {
+		fmt.Fprintf(&b, "### chisel benchmark: Rust vs Go\n\n")
+		fmt.Fprintf(&b, "%d iteration(s), quick=%v. Cells are median (p95); ratio is %s / %s median (lower is better except throughput).\n\n",
+			r.Meta.Iterations, r.Meta.Quick, Headline, Baseline)
+	}
 	b.WriteString("| Metric | Unit |")
 	for _, c := range cs {
 		b.WriteString(" " + c + " |")
 	}
-	b.WriteString(" Rust/Go |\n|---|---|")
-	for range cs {
+	for _, col := range cols {
+		b.WriteString(" " + col.label + " |")
+	}
+	b.WriteString("\n|---|---|")
+	for range len(cs) + len(cols) {
 		b.WriteString("---:|")
 	}
-	b.WriteString("---:|\n")
+	b.WriteString("\n")
 	for _, m := range r.Metrics {
 		fmt.Fprintf(&b, "| %s | %s |", m.Name, m.Unit)
 		for _, c := range cs {
@@ -166,11 +219,14 @@ func (r Report) Markdown() string {
 				b.WriteString(" - |")
 			}
 		}
-		if q, ok := m.Ratios[Headline]; ok {
-			fmt.Fprintf(&b, " %.2fx |\n", q)
-		} else {
-			b.WriteString(" - |\n")
+		for _, col := range cols {
+			if q, ok := m.Ratios[col.combo]; ok {
+				fmt.Fprintf(&b, " %.2fx |", q)
+			} else {
+				b.WriteString(" - |")
+			}
 		}
+		b.WriteString("\n")
 	}
 	b.WriteString(r.spreadMarkdown())
 	if len(r.Errors) > 0 {

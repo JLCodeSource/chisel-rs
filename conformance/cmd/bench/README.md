@@ -22,6 +22,23 @@ p95 per combo and the ratio to `go-go`; the **Rust/Go** column is
 `rust-rust` / `go-go` (for throughput, below 1 is worse; otherwise above 1 is
 worse).
 
+## Chain overhead (`-chain`)
+
+`-chain 1,2,3` measures one implementation (`rust-rust`, or `go-go` without
+`-rust`) over chains of one, two and three hops instead of the four combos.
+A chain of n hops is n-1 SOCKS hops (a server with `--socks5` and a client
+with a `socks` remote, each later client reaching its server through the
+previous hop's SOCKS remote, as in `conformance/chain_test.go`
+`TestChainThreeHopsTCP`) and then the measured client, which reaches the last
+server through the last SOCKS hop and forwards a local port to the backend.
+Earlier hops are up end to end before the measured client starts, so
+`connect_ms` and `tunnel_ready_ms` are its own set-up through the chain. The
+workloads are the combo trial's (no stdio), and `total_cpu_s` is the CPU of
+every chisel process in the chain. Variants are named `rust-rust-<n>hop`, run
+ABAB like the combos, and every ratio is against `rust-rust-1hop` in the same
+run. In CI: the Bench workflow's `chain` input (chain runs are not recorded
+in the history). Results: `docs/chaining.md`.
+
 ## Run it (CI)
 
 Benchmarks only count on a GitHub-hosted runner, so the real runs are the

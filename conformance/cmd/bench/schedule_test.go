@@ -54,14 +54,14 @@ func TestScheduleRotatesStart(t *testing.T) {
 }
 
 func TestScheduleSingleCombo(t *testing.T) {
-	if got := Schedule([]Combo{{"go", "go"}}, 3); len(got) != 3 {
+	if got := Schedule([]Combo{{Client: "go", Server: "go"}}, 3); len(got) != 3 {
 		t.Fatalf("got %d trials", len(got))
 	}
 }
 
 func TestParseCombos(t *testing.T) {
 	got, err := ParseCombos("go-rust, rust-go")
-	if err != nil || len(got) != 2 || got[0] != (Combo{"go", "rust"}) || got[1] != (Combo{"rust", "go"}) {
+	if err != nil || len(got) != 2 || got[0] != (Combo{Client: "go", Server: "rust"}) || got[1] != (Combo{Client: "rust", Server: "go"}) {
 		t.Fatalf("got %v, %v", got, err)
 	}
 	if got, err := ParseCombos(""); err != nil || len(got) != 4 {

@@ -5,15 +5,37 @@ import (
 	"strings"
 )
 
-// Combo is a client implementation talking to a server implementation.
-type Combo struct{ Client, Server string }
+// Combo is a client implementation talking to a server implementation,
+// directly or (Hops > 0) through a chain of that many hops.
+type Combo struct {
+	Client, Server string
+	Hops           int
+}
 
-// Name is "client-server", matching the conformance matrix naming.
-func (c Combo) Name() string { return c.Client + "-" + c.Server }
+// Name is "client-server", matching the conformance matrix naming, with
+// "-<n>hop" for a chain.
+func (c Combo) Name() string {
+	if c.Hops > 0 {
+		return fmt.Sprintf("%s-%s-%dhop", c.Client, c.Server, c.Hops)
+	}
+	return c.Client + "-" + c.Server
+}
+
+// ChainCombos is impl talking to impl over each of the given hop counts.
+func ChainCombos(impl string, hops []int) []Combo {
+	var out []Combo
+	for _, h := range hops {
+		out = append(out, Combo{Client: impl, Server: impl, Hops: h})
+	}
+	return out
+}
 
 // AllCombos lists the four combos, baseline (go-go) first.
 func AllCombos() []Combo {
-	return []Combo{{"go", "go"}, {"rust", "go"}, {"go", "rust"}, {"rust", "rust"}}
+	return []Combo{
+		{Client: "go", Server: "go"}, {Client: "rust", Server: "go"},
+		{Client: "go", Server: "rust"}, {Client: "rust", Server: "rust"},
+	}
 }
 
 // Trial is one scheduled run of a combo.

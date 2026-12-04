@@ -33,8 +33,10 @@ func freePort() (int, error) {
 
 // proc is a chisel child process whose resource usage is read after exit.
 type proc struct {
-	cmd  *exec.Cmd
-	done chan struct{}
+	cmd      *exec.Cmd
+	done     chan struct{}
+	stopOnce sync.Once
+	cpu, rss float64
 }
 
 func start(bin string, args ...string) (*proc, error) {
@@ -49,15 +51,19 @@ func start(bin string, args ...string) (*proc, error) {
 }
 
 // stop terminates the process and returns its CPU seconds and peak RSS in MB.
+// Later calls return the same figures, so a deferred stop is always safe.
 func (p *proc) stop() (cpu, rss float64) {
-	_ = p.cmd.Process.Signal(syscall.SIGTERM)
-	select {
-	case <-p.done:
-	case <-time.After(3 * time.Second):
-		_ = p.cmd.Process.Kill()
-		<-p.done
-	}
-	return usage(p.cmd.ProcessState)
+	p.stopOnce.Do(func() {
+		_ = p.cmd.Process.Signal(syscall.SIGTERM)
+		select {
+		case <-p.done:
+		case <-time.After(3 * time.Second):
+			_ = p.cmd.Process.Kill()
+			<-p.done
+		}
+		p.cpu, p.rss = usage(p.cmd.ProcessState)
+	})
+	return p.cpu, p.rss
 }
 
 // pollInterval is how long waitUntil sleeps between tries. It bounds how late
@@ -170,15 +176,17 @@ func startListening(addr, bin string, args ...string) (*proc, error) {
 	return p, nil
 }
 
-// startServer starts serverBin on a free local port and waits until it
-// accepts connections, returning it with the URL a client connects to.
-func startServer(serverBin string) (*proc, string, error) {
+// startServer starts serverBin (with any extra args) on a free local port and
+// waits until it accepts connections, returning it with the URL a client
+// connects to.
+func startServer(serverBin string, args ...string) (*proc, string, error) {
 	port, err := freePort()
 	if err != nil {
 		return nil, "", err
 	}
 	addr := "127.0.0.1:" + strconv.Itoa(port)
-	srv, err := startListening(addr, serverBin, "server", "--host", "127.0.0.1", "--port", strconv.Itoa(port))
+	srv, err := startListening(addr, serverBin,
+		append([]string{"server", "--host", "127.0.0.1", "--port", strconv.Itoa(port)}, args...)...)
 	if err != nil {
 		return nil, "", err
 	}
@@ -213,31 +221,43 @@ func runTrial(cfg Config, clientBin, serverBin string) (map[string]float64, erro
 	if err != nil {
 		return nil, err
 	}
-	srvStopped := false
-	var cli *proc
-	defer func() {
-		if cli != nil {
-			cli.stop()
-		}
-		if !srvStopped {
-			srv.stop()
-		}
-	}()
+	defer srv.stop()
 	t0 := time.Now()
-	cli, err = startListening("127.0.0.1:"+strconv.Itoa(lport), clientBin, "client", serverURL,
+	cli, err := startListening("127.0.0.1:"+strconv.Itoa(lport), clientBin, "client", serverURL,
 		fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%d", lport, bport))
 	if err != nil {
 		return nil, err
 	}
+	defer cli.stop()
 	out := map[string]float64{"connect_ms": ms(time.Since(t0))}
+	if err := driveTunnel(cfg, lport, t0, cli.done, out); err != nil {
+		return out, err
+	}
 
+	out["client_cpu_s"], out["client_rss_mb"] = cli.stop()
+	out["server_cpu_s"], out["server_rss_mb"] = srv.stop()
+
+	if cfg.StdioBytes > 0 {
+		v, err := stdioThroughput(clientBin, serverBin, bport, cfg.StdioBytes)
+		if err != nil {
+			return out, &StageError{Metric: stdioMetric(cfg), Err: err}
+		}
+		out[stdioMetric(cfg)] = v
+	}
+	return out, nil
+}
+
+// driveTunnel runs the workloads through a client's tunnel at local port
+// lport, started at t0 (cliDone closes if it exits), and records
+// tunnel_ready_ms, latency, throughput and concurrent_total_ms in out.
+func driveTunnel(cfg Config, lport int, t0 time.Time, cliDone <-chan struct{}, out map[string]float64) error {
 	// The first 1 B request to round-trip through the tunnel: the session is up
 	// end to end, which is what a user waits for (crs-q9y). It also warms up
 	// the keep-alive connection, so lazy setup is not billed to latency.
 	hc := &http.Client{Timeout: 2 * time.Minute}
 	probe := &http.Client{Timeout: 2 * time.Second, Transport: hc.Transport}
-	if err := realPoller.waitTunnel(func() error { return get(probe, lport, 1) }, 10*time.Second, cli.done); err != nil {
-		return out, &StageError{Metric: "tunnel_ready_ms", Err: err}
+	if err := realPoller.waitTunnel(func() error { return get(probe, lport, 1) }, 10*time.Second, cliDone); err != nil {
+		return &StageError{Metric: "tunnel_ready_ms", Err: err}
 	}
 	out["tunnel_ready_ms"] = ms(time.Since(t0))
 
@@ -247,7 +267,7 @@ func runTrial(cfg Config, clientBin, serverBin string) (map[string]float64, erro
 		size := 1 << (i % 11) // 1, 2, ... 1024
 		t := time.Now()
 		if err := get(hc, lport, size); err != nil {
-			return out, &StageError{Metric: "latency_median_ms", Err: fmt.Errorf("%d B request %d: %w", size, i, err)}
+			return &StageError{Metric: "latency_median_ms", Err: fmt.Errorf("%d B request %d: %w", size, i, err)}
 		}
 		lat = append(lat, ms(time.Since(t)))
 	}
@@ -258,7 +278,7 @@ func runTrial(cfg Config, clientBin, serverBin string) (map[string]float64, erro
 		t := time.Now()
 		name := fmt.Sprintf("throughput_%dMB_MBps", size/mb)
 		if err := get(hc, lport, size); err != nil {
-			return out, &StageError{Metric: name, Err: err}
+			return &StageError{Metric: name, Err: err}
 		}
 		out[name] = float64(size) / mb / time.Since(t).Seconds()
 	}
@@ -276,24 +296,11 @@ func runTrial(cfg Config, clientBin, serverBin string) (map[string]float64, erro
 	close(errs)
 	for e := range errs {
 		if e != nil {
-			return out, &StageError{Metric: "concurrent_total_ms", Err: e}
+			return &StageError{Metric: "concurrent_total_ms", Err: e}
 		}
 	}
 	out["concurrent_total_ms"] = ms(time.Since(t))
-
-	out["client_cpu_s"], out["client_rss_mb"] = cli.stop()
-	cli = nil
-	out["server_cpu_s"], out["server_rss_mb"] = srv.stop()
-	srvStopped = true
-
-	if cfg.StdioBytes > 0 {
-		v, err := stdioThroughput(clientBin, serverBin, bport, cfg.StdioBytes)
-		if err != nil {
-			return out, &StageError{Metric: stdioMetric(cfg), Err: err}
-		}
-		out[stdioMetric(cfg)] = v
-	}
-	return out, nil
+	return nil
 }
 
 func stdioMetric(cfg Config) string {

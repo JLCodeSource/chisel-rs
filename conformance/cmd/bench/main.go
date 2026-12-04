@@ -21,6 +21,7 @@ func main() {
 	mdOut := flag.String("md", "bench.md", "write the markdown report here")
 	threshold := flag.Float64("threshold", 0, "flag Rust/Go regressions beyond this fraction (0.25 = 25%); 0 disables")
 	only := flag.String("combos", "", "comma-separated combos to run, e.g. go-rust (default all four)")
+	chain := flag.String("chain", "", "comma-separated hop counts, e.g. 1,2,3: measure chain overhead (rust-rust, or go-go without -rust) instead of the combos")
 	flag.Parse()
 	if *quick {
 		n, budget := cfg.Iterations, cfg.Budget
@@ -34,18 +35,33 @@ func main() {
 			}
 		})
 	}
-	combos, err := ParseCombos(*only)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "bench:", err)
-		os.Exit(2)
+	var rep Report
+	var err error
+	if *chain != "" {
+		hops, perr := ParseHops(*chain)
+		if perr != nil {
+			fmt.Fprintln(os.Stderr, "bench:", perr)
+			os.Exit(2)
+		}
+		impl, bin := "rust", *rustBin
+		if bin == "" {
+			impl, bin = "go", *goBin
+		}
+		rep, err = RunChain(cfg, impl, bin, hops, os.Stderr)
+	} else {
+		combos, perr := ParseCombos(*only)
+		if perr != nil {
+			fmt.Fprintln(os.Stderr, "bench:", perr)
+			os.Exit(2)
+		}
+		rep, err = Run(cfg, map[string]string{"go": *goBin, "rust": *rustBin}, combos, os.Stderr)
 	}
-	rep, err := Run(cfg, map[string]string{"go": *goBin, "rust": *rustBin}, combos, os.Stderr)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "bench:", err)
 		os.Exit(1)
 	}
 	md := rep.Markdown()
-	if *threshold > 0 {
+	if *threshold > 0 && *chain == "" {
 		regs := rep.Regressions(*threshold)
 		md += fmt.Sprintf("\n**Regressions beyond %.0f%%:** ", *threshold*100)
 		if len(regs) == 0 {

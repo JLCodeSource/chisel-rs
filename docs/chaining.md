@@ -185,6 +185,45 @@ Each server enforces its own `--authfile` on the destinations its clients ask fo
   further along reconnect by themselves (their normal retry loop), in order, once the earlier hop is
   back.
 
+### Measured overhead
+
+The Bench workflow's `chain` input measures chisel-rs (rust-rust) over chains of one, two and three
+hops built as in [pattern 3](#3-three-hops): each extra hop is a `--socks5` server plus a client
+with a `socks` remote, and each later client reaches its server through the previous hop's SOCKS
+remote (`conformance/cmd/bench`, `-chain 1,2,3`; see its README). Earlier hops are up before the
+measured client starts. Ratios are against one hop in the same run, so they are comparable even
+though absolute numbers vary between runners.
+
+Run [47244665596](https://github.com/JLCodeSource/chisel-rs/actions/runs/47244665596), 4 December
+2026, GitHub-hosted `ubuntu-latest` (4 vCPU), 7 interleaved iterations, median (p95):
+
+| Metric | 1 hop | 2 hops | 3 hops | 2 / 1 | 3 / 1 |
+|---|---:|---:|---:|---:|---:|
+| `connect_ms` (local port bound) | 1.86 (1.99) | 1.97 (5.59) | 1.94 (2.05) | 1.06x | 1.04x |
+| `tunnel_ready_ms` (first request through) | 4.32 (4.62) | 5.59 (6.61) | 7.20 (7.43) | 1.29x | 1.67x |
+| `latency_median_ms` (1 B-1 KB requests) | 0.19 (0.20) | 0.31 (0.31) | 0.42 (0.43) | 1.59x | 2.21x |
+| `latency_p95_ms` | 0.22 (0.23) | 0.35 (0.36) | 0.47 (0.49) | 1.54x | 2.10x |
+| `throughput_1MB_MBps` | 476 (503) | 297 (323) | 243 (260) | 0.62x | 0.51x |
+| `throughput_10MB_MBps` | 851 (951) | 545 (558) | 366 (380) | 0.64x | 0.43x |
+| `throughput_100MB_MBps` | 1072 (1120) | 643 (654) | 448 (450) | 0.60x | 0.42x |
+| `concurrent_total_ms` (50 × 100 KB) | 14.5 (14.9) | 18.6 (19.8) | 23.2 (26.0) | 1.29x | 1.60x |
+| `total_cpu_s` (every chisel process) | 0.31 (0.33) | 0.62 (0.64) | 0.95 (0.97) | 1.97x | 3.01x |
+
+What it shows:
+
+- **Set-up**: binding the local port does not depend on the chain (`connect_ms` is flat). The
+  session through the chain, `tunnel_ready_ms`, costs about 1.4 ms more per hop here: the nested
+  TCP and SSH handshakes.
+- **Latency** grows linearly, about 0.12 ms per hop for a small request on loopback.
+- **Throughput** of one bulk transfer falls to about 0.6x at two hops and 0.4x at three, and the
+  **CPU** of the whole chain grows in proportion to the hop count (about 2x and 3x): every hop is
+  one more SSH session encrypting the data, and all of them run on the same four cores here.
+
+What it does not show: every hop runs on one machine over loopback, so there is no network round
+trip per hop. On real links each hop adds its own RTT to set-up and to every request, which will
+usually outweigh the per-hop processing measured here, and each machine carries only its own
+hop's CPU.
+
 ## Phase 2 (sketch): one command for a whole chain
 
 Today a chain is one process per hop, started in order, each with its own flags. A later chisel-rs
