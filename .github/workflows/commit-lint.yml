@@ -1,10 +1,14 @@
 name: Commit lint
-# Lints the pushed commit range (before..after) and runs the scripts/ tests.
+# Lints the pushed commit range (before..after), or a pull request's base..head, and runs
+# the scripts/ tests.
 # Bad subjects fail the job; TDD-order findings are ::warning:: annotations
 # until the orchestrator decides to pass --strict.
 on:
   push:
     branches: ["**"]
+  # A PR's whole range, so a branch pushed before its PR opened, or rebased since, is linted
+  # as it will merge (crs-8wt).
+  pull_request:
 permissions:
   contents: read
 concurrency:
@@ -18,8 +22,11 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - name: Lint pushed commits
-        run: python3 scripts/commit-lint "${{ github.event.before }}" "${{ github.sha }}" --default-branch "${{ github.event.repository.default_branch }}"
+      - name: Lint the pushed or pull request commits
+        env:
+          BEFORE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          AFTER: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: python3 scripts/commit-lint "$BEFORE" "$AFTER" --default-branch "${{ github.event.repository.default_branch }}"
   scripts-tests:
     name: scripts/ unit tests
     runs-on: ubuntu-latest

@@ -13,7 +13,10 @@ Hard failures (exit 1):
 Warnings (GitHub `::warning::` annotations; failures with --strict):
   * a feat:/fix: commit touching non-markdown files under crates/, vendor/ or
     conformance/ with no earlier test: commit in the same range;
-  * a range containing feat:/fix: work but no refactor: commit.
+  * a range containing feat:/fix: work but no refactor: commit;
+  * a test: commit touching crates/, vendor/, conformance/ or scripts/test_*.py
+    whose body has no failure summary (AGENTS.md's red step pastes the failing
+    run: FAILED, FAIL:, panicked, assertion …, error …).
 
 Range: BEFORE..AFTER as in github.event.before/after. When BEFORE is all
 zeros (new branch) or not present in this clone (force push), commits are
@@ -31,6 +34,8 @@ TYPES = ("test", "feat", "fix", "refactor", "docs", "chore", "ci")
 MAX_SUBJECT = 100
 SUBJECT_RE = re.compile(r"^(%s)(\([^()\s]+\))?!?: \S.*$" % "|".join(TYPES))
 CODE_DIRS = ("crates/", "vendor/", "conformance/")
+# A pasted failing run: cargo test, go test, unittest, rustc and assertion output.
+FAILURE_RE = re.compile(r"\b(fail(s|ed|ing|ure)?|panicked|assertion\w*|error)\b", re.I)
 BOT_EMAIL_RE = re.compile(r"^(\d+\+)?dependabot\[bot\]@users\.noreply\.github\.com$")
 
 
@@ -75,11 +80,11 @@ def commits(before, after, branch):
 
 
 def describe(sha):
-    """(subject, changed files, authored by Dependabot, refactor: diff is whitespace only)."""
-    email, subject = git("log", "-1", "--format=%ae%x00%s", sha).stdout.rstrip("\n").split("\0", 1)
+    """(subject, changed files, authored by Dependabot, refactor: diff is whitespace only, body)."""
+    email, subject, body = git("log", "-1", "--format=%ae%x00%s%x00%b", sha).stdout.split("\0", 2)
     files = git("diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha).stdout.split()
     ws_only = bool(files) and kind(subject) == "refactor" and whitespace_only(sha)
-    return subject, files, is_dependabot(email), ws_only
+    return subject, files, is_dependabot(email), ws_only, body
 
 
 def whitespace_only(sha):
@@ -102,6 +107,11 @@ def touches_code(files):
     return any(f.startswith(CODE_DIRS) and not f.endswith(".md") for f in files)
 
 
+def touches_tests(files):
+    """Paths where a test: commit adds a red test."""
+    return touches_code(files) or any(f.startswith("scripts/test_") and f.endswith(".py") for f in files)
+
+
 def subject_errors(short, subject, t):
     if t is None:
         return ["%s: subject %r is not '<%s>(scope)?: description'" % (short, subject, "|".join(TYPES))]
@@ -114,7 +124,7 @@ def lint(items):
     errors, warnings = [], []
     seen_test = False
     any_work = any_refactor = False
-    for sha, subject, files, bot, ws_only in items:
+    for sha, subject, files, bot, ws_only, body in items:
         short = sha[:8]
         t = kind(subject)
         if not bot:
@@ -125,6 +135,8 @@ def lint(items):
             errors.append("%s: %r changes only whitespace; a refactor: must fix something real" % (short, subject))
         if t == "test":
             seen_test = True
+            if not bot and touches_tests(files) and not FAILURE_RE.search(body):
+                warnings.append("%s: %r is a test: commit with no failure summary in its body (AGENTS.md red step: paste the failing run)" % (short, subject))
         elif t == "refactor":
             any_refactor = True
         elif t in ("feat", "fix"):
