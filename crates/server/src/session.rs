@@ -76,6 +76,9 @@ fn ssh_config(key: &HostKey) -> Result<server::Config, String> {
         // lists `password` alone; russh's default would also offer publickey and the rest.
         methods: russh::MethodSet::from(&[russh::MethodKind::Password][..]),
         auth_rejection_time: std::time::Duration::from_millis(10),
+        // Go's client opens with `none` to learn the methods, and Go's server refuses it at once:
+        // a wait here stalls every Go client's connect (crs-el3).
+        auth_rejection_time_initial: Some(Duration::ZERO),
         preferred: chisel_tunnel::ssh::preferred(),
         host_key_signer: Some(key.signer()),
         ..Default::default()
