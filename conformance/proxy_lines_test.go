@@ -92,12 +92,7 @@ func TestServerLogsStreamErrorWhenTheReverseTargetRefuses(t *testing.T) {
 //
 // conformance:tags parity
 func TestStdioClientLogsConnOpenAndClose(t *testing.T) {
-	target := harness.StartOneShotEcho(t)
-	srv := harness.StartServer(t)
-	c := harness.StartStdioClient(t, srv.Via("-v"), "stdio:"+target.Addr)
-	c.AssertEcho(t, "first")
-	proxy := "client: tun: proxy#stdio=>" + portOf(t, target.Addr)
-	c.WaitLog(t, proxy+": conn#1: Open", 5*time.Second)
+	target, c, proxy := startVerboseStdioPass(t)
 	deadline := time.Now().Add(10 * time.Second)
 	for target.Conns() < 2 {
 		if time.Now().After(deadline) {
@@ -157,15 +152,25 @@ func streamRefused(t *testing.T, port int) string {
 //
 // conformance:tags parity
 func TestStdioClientLogsNoListeningLine(t *testing.T) {
+	_, c, proxy := startVerboseStdioPass(t)
+	if strings.Contains(c.Logs(), proxy+": Listening") {
+		t.Fatalf("stdio client logged %q, which Go never does:\n%s", proxy+": Listening", c.Logs())
+	}
+}
+
+// startVerboseStdioPass starts a -v client whose stdio remote targets a
+// one-shot echo, and waits until its first pass has echoed and logged
+// "conn#1: Open". It returns the target, the client, and the stdio proxy's
+// log prefix.
+func startVerboseStdioPass(t *testing.T) (*harness.OneShotEcho, *harness.StdioClient, string) {
+	t.Helper()
 	target := harness.StartOneShotEcho(t)
 	srv := harness.StartServer(t)
 	c := harness.StartStdioClient(t, srv.Via("-v"), "stdio:"+target.Addr)
 	c.AssertEcho(t, "first")
 	proxy := "client: tun: proxy#stdio=>" + portOf(t, target.Addr)
 	c.WaitLog(t, proxy+": conn#1: Open", 5*time.Second)
-	if strings.Contains(c.Logs(), proxy+": Listening") {
-		t.Fatalf("stdio client logged %q, which Go never does:\n%s", proxy+": Listening", c.Logs())
-	}
+	return target, c, proxy
 }
 
 // portOf is the port of a host:port address. Go's Remote.String drops a
