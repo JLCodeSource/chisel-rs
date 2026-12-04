@@ -3342,6 +3342,11 @@
       "error": "Invalid address regex",
       "file": "{\"u:p\":[\"(?<é>a)\"]}",
       "name": "invalid-regex-group-name-non-ascii"
+    },
+    {
+      "error": "Invalid address regex",
+      "file": "{\"u:p\":[\"(?P<a\"]}",
+      "name": "invalid-regex-unclosed-group-name"
     }
   ],
   "parse_auth": [

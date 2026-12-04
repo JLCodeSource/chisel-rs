@@ -33,9 +33,21 @@ pub fn translate(pattern: &str) -> Option<String> {
     let mut chars = pattern.chars().peekable();
     // Go refuses a repeat operator straight after another one (`a**`).
     let mut after_repeat = false;
+    // A flag-only group (`(?i)`) pushes nothing in Go, so a repeat straight
+    // after it applies to the atom before it: its flags are held back until
+    // something else is written, and go after such a repeat.
+    let mut pending_flags = String::new();
     while let Some(&c) = chars.peek() {
+        let mark = out.len();
         let mut repeated = false;
         match c {
+            '(' => {
+                chars.next();
+                match group(&mut chars)? {
+                    Group::Open(open) => out.push_str(&open),
+                    Group::Flags(flags) => pending_flags.push_str(&flags),
+                }
+            }
             '\\' => translate_escape(&mut chars, &mut out)?,
             '[' => {
                 chars.next();
@@ -69,10 +81,77 @@ pub fn translate(pattern: &str) -> Option<String> {
             if chars.next_if_eq(&'?').is_some() {
                 out.push('?');
             }
+            out.push_str(&pending_flags);
+            pending_flags.clear();
+        } else if out.len() > mark {
+            out.insert_str(mark, &pending_flags);
+            pending_flags.clear();
         }
         after_repeat = repeated;
     }
+    out.push_str(&pending_flags);
     Some(out)
+}
+
+/// What a `(` starts, as Go's `parsePerlFlags` reads it.
+enum Group {
+    /// A group to write as is: a capture or a `(?flags:` group.
+    Open(String),
+    /// A flag-only group such as `(?i)` (empty if it changes nothing).
+    Flags(String),
+}
+
+/// Read a group opening; `chars` follows the `(`. Go has only the flags
+/// `i`, `m`, `s` and `U`, and names groups with ASCII letters, digits and
+/// `_`. A named group becomes a plain capture: names never affect a match,
+/// and Go allows a leading digit and a repeated name, which Rust does not.
+fn group(chars: &mut Chars<'_>) -> Option<Group> {
+    if chars.next_if_eq(&'?').is_none() {
+        return Some(Group::Open("(".to_owned()));
+    }
+    if chars.next_if_eq(&'<').is_some() || starts_with(chars, "P<") && chars.nth(1).is_some() {
+        let name = closed_by(chars, '>')?;
+        let valid = !name.is_empty() && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric());
+        return valid.then(|| Group::Open("(".to_owned()));
+    }
+    let (mut on, mut off) = (String::new(), String::new());
+    let (mut negated, mut saw_flag) = (false, false);
+    loop {
+        match chars.next()? {
+            flag @ ('i' | 'm' | 's' | 'U') => {
+                let set = if negated { &mut off } else { &mut on };
+                if !set.contains(flag) {
+                    set.push(flag);
+                }
+                saw_flag = true;
+            }
+            '-' if !negated => (negated, saw_flag) = (true, false),
+            end @ (':' | ')') => {
+                if negated && !saw_flag {
+                    return None;
+                }
+                // Turning a flag off wins: `(?i-i)` leaves it off.
+                on.retain(|flag| !off.contains(flag));
+                let flags = if off.is_empty() {
+                    on
+                } else {
+                    format!("{on}-{off}")
+                };
+                return Some(match (end, flags.is_empty()) {
+                    (':', _) => Group::Open(format!("(?{flags}:")),
+                    (_, true) => Group::Flags(String::new()),
+                    (_, false) => Group::Flags(format!("(?{flags})")),
+                });
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Whether `chars` starts with `prefix` (nothing consumed).
+fn starts_with(chars: &Chars<'_>, prefix: &str) -> bool {
+    let mut ahead = chars.clone();
+    prefix.chars().all(|c| ahead.next() == Some(c))
 }
 
 type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
@@ -181,7 +260,7 @@ fn class_escape(chars: &mut Chars<'_>) -> Read<String> {
 /// in braces, where Go allows a leading `^` to negate (`\p{^Greek}`).
 fn unicode_class(negated: bool, chars: &mut Chars<'_>) -> Option<String> {
     let mut name = match chars.next()? {
-        '{' => braced(chars)?,
+        '{' => closed_by(chars, '}')?,
         c => c.to_string(),
     };
     let mut negated = negated;
@@ -277,12 +356,12 @@ fn escaped_char(chars: &mut Chars<'_>) -> Option<char> {
     }
 }
 
-/// The text up to a closing `}`, consumed with it; `None` if there is none.
-fn braced(chars: &mut Chars<'_>) -> Option<String> {
+/// The text up to `close`, consumed with it; `None` if there is no `close`.
+fn closed_by(chars: &mut Chars<'_>, close: char) -> Option<String> {
     let mut text = String::new();
     loop {
         match chars.next()? {
-            '}' => return Some(text),
+            c if c == close => return Some(text),
             c => text.push(c),
         }
     }
@@ -291,7 +370,7 @@ fn braced(chars: &mut Chars<'_>) -> Option<String> {
 /// `\xHH` or `\x{H...}` after the `x`.
 fn hex_char(chars: &mut Chars<'_>) -> Option<char> {
     if chars.next_if_eq(&'{').is_some() {
-        let digits = braced(chars)?;
+        let digits = closed_by(chars, '}')?;
         if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
             return None;
         }
