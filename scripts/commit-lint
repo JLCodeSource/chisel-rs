@@ -17,8 +17,9 @@ Warnings (GitHub `::warning::` annotations; failures with --strict):
   * a red step with no failure summary in its body: the last test: commit
     touching crates/, vendor/, conformance/ or scripts/test_*.py before a
     feat:/fix: (AGENTS.md's red step pastes the failing run:
-    FAILED, FAIL:, panicked, assertion …, error …). Other test: commits (new
-    passing tests, a test corrected after the green) need none.
+    FAILED, FAIL:, panicked, assertion, error, undefined, timed out, or a
+    line starting with Red). Other test: commits (new passing tests, a test
+    corrected after the green) need none.
 
 Range: BEFORE..AFTER as in github.event.before/after. When BEFORE is all
 zeros (new branch) or not present in this clone (force push), commits are
@@ -37,8 +38,12 @@ TYPES = ("test", "feat", "fix", "refactor", "docs", "chore", "ci")
 MAX_SUBJECT = 100
 SUBJECT_RE = re.compile(r"^(%s)(\([^()\s]+\))?!?: \S.*$" % "|".join(TYPES))
 CODE_DIRS = ("crates/", "vendor/", "conformance/")
-# A pasted failing run: cargo test, go test, unittest, rustc and assertion output.
-FAILURE_RE = re.compile(r"\b(fail(s|ed|ing|ure)?|panicked|assertion\w*|error)\b", re.I)
+# A pasted failing run: cargo test, go test, unittest, rustc, go build and assertion output, a
+# timeout, or a section the author labels "Red" (a line starting with it).
+FAILURE_RE = re.compile(
+    r"\b(fail(s|ed|ing|ure)?|panicked|assertion\w*|error|undefined|timed out)\b|^\s*red\b",
+    re.I | re.M,
+)
 BOT_EMAIL_RE = re.compile(r"^(\d+\+)?dependabot\[bot\]@users\.noreply\.github\.com$")
 
 
