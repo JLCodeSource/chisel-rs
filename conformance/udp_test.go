@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -104,12 +105,19 @@ func udpEcho(t testing.TB, network, addr string) *net.UDPAddr {
 // extra server args are appended. env applies to both processes.
 func udpTunnel(t testing.TB, env []string, reverse bool, remote string, serverArgs ...string) *harness.Proc {
 	t.Helper()
+	_, client := udpTunnelProcs(t, env, reverse, remote, serverArgs...)
+	return client
+}
+
+// udpTunnelProcs is udpTunnel returning the server too.
+func udpTunnelProcs(t testing.TB, env []string, reverse bool, remote string, serverArgs ...string) (*harness.Server, *harness.Proc) {
+	t.Helper()
 	if reverse {
 		serverArgs = append([]string{"--reverse"}, serverArgs...)
 		remote = "R:" + remote
 	}
 	srv := harness.StartServerEnv(t, env, serverArgs...)
-	return harness.StartClientEnv(t, srv, env, remote)
+	return srv, harness.StartClientEnv(t, srv, env, remote)
 }
 
 // udpExchange sends msg to addr from a fresh socket (so a new source flow)
@@ -236,9 +244,33 @@ func readSocksWireAddress(r io.Reader) (string, int, error) {
 // TCP+UDP port and returns "127.0.0.1:port". Forward: the server is the
 // SOCKS exit (--socks5). Reverse: the client is the exit and the server
 // listens.
+//
+// The UDP relay binds the TCP listener's port number, but FreePort only knows
+// that the TCP side is free. A UDP socket elsewhere on the machine can hold the
+// same number, and then the relay is unavailable and every ASSOCIATE is refused
+// with reply 1 (crs-ebf). That is the machine, not chisel, so setup waits for the
+// relay to say whether it bound, and moves to a fresh port when it did not.
+// Tests of an unavailable relay pick their port (startSocksUDP).
 func setupSocksUDP(t testing.TB, env []string, reverse bool) string {
 	t.Helper()
-	return startSocksUDP(t, harness.FreePort(t), env, reverse)
+	const attempts = 5
+	for range attempts {
+		tun := startSocksUDPTunnel(t, harness.FreePort(t), env, reverse)
+		bound, unavailable := "Listening for SOCKS UDP on "+tun.addr, "SOCKS UDP unavailable on "+tun.addr
+		waitFor(t, 5*time.Second, "the SOCKS UDP relay to bind or fail", func() bool {
+			logs := tun.entry.Logs()
+			return strings.Contains(logs, bound) || strings.Contains(logs, unavailable)
+		})
+		if strings.Contains(tun.entry.Logs(), bound) {
+			harness.WaitPort(t, tun.addr, 5*time.Second)
+			return tun.addr
+		}
+		t.Logf("the UDP side of %s is held by another socket; setting up on a fresh port", tun.addr)
+		tun.client.Stop()
+		tun.server.Stop()
+	}
+	t.Fatalf("SOCKS UDP relay unavailable on %d fresh ports", attempts)
+	return ""
 }
 
 // startSocksUDP is setupSocksUDP on a caller-chosen port (for tests that
@@ -251,14 +283,34 @@ func startSocksUDP(t testing.TB, port int, env []string, reverse bool) string {
 
 func startSocksUDPProc(t testing.TB, port int, env []string, reverse bool) (string, *harness.Proc) {
 	t.Helper()
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	tun := startSocksUDPTunnel(t, port, env, reverse)
+	harness.WaitPort(t, tun.addr, 5*time.Second)
+	return tun.addr, tun.client
+}
+
+// socksUDPTunnel is a udpsocks remote on addr and the processes carrying it.
+type socksUDPTunnel struct {
+	addr   string
+	server *harness.Server
+	client *harness.Proc
+	entry  *harness.Proc // the side that listens on addr and holds the UDP relay
+}
+
+// startSocksUDPTunnel starts the tunnel for a udpsocks remote on 127.0.0.1:port
+// without waiting for its listener.
+func startSocksUDPTunnel(t testing.TB, port int, env []string, reverse bool) socksUDPTunnel {
+	t.Helper()
+	tun := socksUDPTunnel{addr: fmt.Sprintf("127.0.0.1:%d", port)}
 	var serverArgs []string
 	if !reverse {
 		serverArgs = []string{"--socks5"}
 	}
-	client := udpTunnel(t, env, reverse, addr+":udpsocks", serverArgs...)
-	harness.WaitPort(t, addr, 5*time.Second)
-	return addr, client
+	tun.server, tun.client = udpTunnelProcs(t, env, reverse, tun.addr+":udpsocks", serverArgs...)
+	tun.entry = tun.client
+	if reverse {
+		tun.entry = tun.server.Proc
+	}
+	return tun
 }
 
 // socksUDPControl performs a SOCKS5 UDP ASSOCIATE (declaring sourcePort, 0 =
