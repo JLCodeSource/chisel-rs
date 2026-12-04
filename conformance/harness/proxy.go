@@ -21,25 +21,6 @@ type Proxy struct {
 // Count is the number of connections the proxy has tunnelled.
 func (p *Proxy) Count() int { return int(p.n.Load()) }
 
-func startListener(t testing.TB, handle func(net.Conn)) string {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { l.Close() })
-	go func() {
-		for {
-			c, err := l.Accept()
-			if err != nil {
-				return
-			}
-			go handle(c)
-		}
-	}()
-	return l.Addr().String()
-}
-
 func pipe(a, b net.Conn) {
 	done := make(chan struct{}, 2)
 	cp := func(d, s net.Conn) { io.Copy(d, s); done <- struct{}{} }
@@ -60,7 +41,7 @@ func StartConnectProxy(t testing.TB) *Proxy {
 func startConnectProxy(t testing.TB, creds string) *Proxy {
 	t.Helper()
 	p := &Proxy{}
-	p.Addr = startListener(t, func(c net.Conn) {
+	p.Addr = StartTCP(t, func(c net.Conn) {
 		br := bufio.NewReader(c)
 		req, err := http.ReadRequest(br)
 		if err != nil || req.Method != http.MethodConnect {
@@ -99,7 +80,7 @@ func StartSocks5Proxy(t testing.TB) *Proxy {
 func startSocks5Proxy(t testing.TB, user, pass string) *Proxy {
 	t.Helper()
 	p := &Proxy{}
-	p.Addr = startListener(t, func(c net.Conn) {
+	p.Addr = StartTCP(t, func(c net.Conn) {
 		fail := func() { c.Close() }
 		h := make([]byte, 2)
 		if _, err := io.ReadFull(c, h); err != nil || h[0] != 5 {

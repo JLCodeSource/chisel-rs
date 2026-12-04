@@ -110,26 +110,12 @@ func TestQuietOmitsTunnelDebugLines(t *testing.T) {
 // bytes and closes, so the two directions carry different byte counts.
 func startAsymmetric(t *testing.T) string {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { l.Close() })
-	go func() {
-		for {
-			c, err := l.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				defer c.Close()
-				if _, err := io.ReadFull(c, make([]byte, 4)); err == nil {
-					_, _ = c.Write(make([]byte, 100))
-				}
-			}()
+	return harness.StartTCP(t, func(c net.Conn) {
+		defer c.Close()
+		if _, err := io.ReadFull(c, make([]byte, 4)); err == nil {
+			_, _ = c.Write(make([]byte, 100))
 		}
-	}()
-	return l.Addr().String()
+	})
 }
 
 // askAsymmetric sends the 4-byte request through local and reads the 100-byte answer.
@@ -180,44 +166,21 @@ func TestVerboseLogsCountReverseTrafficFromEachSide(t *testing.T) {
 	client.WaitLog(t, "sent 4B received 100B", 5*time.Second)
 }
 
-// reset closes c with SO_LINGER 0, so the peer's next read fails with ECONNRESET.
-func reset(t *testing.T, c net.Conn) {
-	t.Helper()
-	if err := c.(*net.TCPConn).SetLinger(0); err != nil {
-		t.Error(err)
-	}
-	c.Close()
-}
-
 // startResetting serves a target that reads a 4-byte request, answers 100
 // bytes, waits for one more byte and then resets the connection, so the exit
 // side's copy from the target fails after moving 5 bytes in and 100 out.
 func startResetting(t *testing.T) string {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { l.Close() })
-	go func() {
-		for {
-			c, err := l.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				defer reset(t, c)
-				if _, err := io.ReadFull(c, make([]byte, 4)); err != nil {
-					return
-				}
-				if _, err := c.Write(make([]byte, 100)); err != nil {
-					return
-				}
-				_, _ = io.ReadFull(c, make([]byte, 1))
-			}()
+	return harness.StartTCP(t, func(c net.Conn) {
+		defer harness.Reset(c)
+		if _, err := io.ReadFull(c, make([]byte, 4)); err != nil {
+			return
 		}
-	}()
-	return l.Addr().String()
+		if _, err := c.Write(make([]byte, 100)); err != nil {
+			return
+		}
+		_, _ = io.ReadFull(c, make([]byte, 1))
+	})
 }
 
 // askResetting sends the request through local, reads the 100-byte answer and
@@ -291,6 +254,6 @@ func TestVerboseLogsCountTrafficBeforeALocalReset(t *testing.T) {
 	if got, err := io.ReadAll(c); err != nil || len(got) != 100 {
 		t.Fatalf("read %d bytes (%v), want 100", len(got), err)
 	}
-	reset(t, c)
+	harness.Reset(c)
 	client.WaitLog(t, ": Close (sent 4B received 100B)", 5*time.Second)
 }

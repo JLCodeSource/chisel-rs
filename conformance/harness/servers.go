@@ -9,8 +9,9 @@ import (
 	"time"
 )
 
-// StartEcho starts a TCP echo server and returns its address.
-func StartEcho(t testing.TB) string {
+// StartTCP listens on a free local port until test cleanup, runs handle in
+// its own goroutine for every connection it accepts, and returns the address.
+func StartTCP(t testing.TB, handle func(net.Conn)) string {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -23,10 +24,16 @@ func StartEcho(t testing.TB) string {
 			if err != nil {
 				return
 			}
-			go func() { defer c.Close(); io.Copy(c, c) }()
+			go handle(c)
 		}
 	}()
 	return l.Addr().String()
+}
+
+// StartEcho starts a TCP echo server and returns its address.
+func StartEcho(t testing.TB) string {
+	t.Helper()
+	return StartTCP(t, func(c net.Conn) { defer c.Close(); io.Copy(c, c) })
 }
 
 // StartHTTP starts an HTTP server with h and returns its address.
