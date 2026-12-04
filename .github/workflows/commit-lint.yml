@@ -28,6 +28,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      # test_cross_vet.py vets throwaway Go modules (scripts/cross-vet).
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+          cache: false
       - name: unittest
         run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
       - name: behaviour.md matches conformance tests

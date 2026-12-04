@@ -20,6 +20,8 @@ import tomllib
 import unittest
 from pathlib import Path
 
+from workflow_jobs import jobs, top
+
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "crates.yml"
 # The only events that may publish. Anything else (a push, a pull request) only dry-runs.
@@ -82,22 +84,13 @@ def workspace_version():
         return tomllib.load(f)["workspace"]["package"]["version"]
 
 
-def split_jobs(text):
-    """{job id: its text, from the newline before its key to the next job's}, by key rather
-    than by position, so adding or reordering jobs cannot hand a test the wrong job."""
-    body = text[text.index("\njobs:\n") + len("\njobs:"):]
-    keys = list(re.finditer(r"(?m)^  ([\w-]+):\n", body))
-    ends = [k.start() - 1 for k in keys[1:]] + [len(body)]
-    return {k.group(1): body[k.start() - 1:end] for k, end in zip(keys, ends)}
-
-
 class Workflow(unittest.TestCase):
     def setUp(self):
         self.text = WORKFLOW.read_text()
-        jobs = split_jobs(self.text)
-        self.publish = jobs["publish"]
-        self.dry_run = jobs["dry-run"]
-        self.top = self.text[: self.text.index("\njobs:\n")]
+        by_id = jobs(self.text)
+        self.publish = by_id["publish"]
+        self.dry_run = by_id["dry-run"]
+        self.top = top(self.text)
 
     def test_triggers_on_a_published_release_and_by_hand_with_a_tag(self):
         self.assertRegex(self.text, r"release:\n\s+types: \[published\]")

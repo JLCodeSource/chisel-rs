@@ -42,6 +42,22 @@ platform's expectations.** Not on every pull request:
 Revisit this once the lanes have been green for a few weeks: they could then gate pull requests
 that touch `crates/`, `vendor/` or `conformance/`.
 
+### What does gate every pull request: it still compiles there
+
+A Unix-only call in a file without build constraints breaks the macOS or Windows build, and the
+non-gating lanes would only see it after the merge. That happened once: PR 151 put
+`syscall.Flock` in an untagged harness file, and main's Windows harness stopped compiling until
+PR 153. So the Linux checks also prove the code still compiles for the other platforms:
+
+- **Go:** `scripts/cross-vet` (or `make cross-vet`) runs `GOOS=windows go vet ./...` and
+  `GOOS=darwin go vet ./...` in `conformance/` and `upstream/chisel/`, test files included. The
+  `unit` job of `conformance.yml` runs it on every pull request; it takes seconds. It reports
+  every failing OS and module (`FAIL GOOS=windows <dir>`) before failing. Put platform-specific
+  code in a `_unix.go`/`_windows.go` file or behind a `//go:build` line, as the harness does.
+- **Rust:** the `build, clippy, test (windows-latest)` and `(macos-latest)` jobs of `rust.yml`
+  already build the workspace on both platforms for every pull request that touches the Rust code,
+  so no cross-check is needed there.
+
 ## Tests not expected on a platform, and why
 
 These are the platforms' `.exclude` files, the only differences from the Linux lists. Each test is

@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Cross-OS compile gate (bead crs-2wq): `go vet ./...` with GOOS=windows and GOOS=darwin over
+# each Go module, so the Linux PR checks catch a Unix-only call in an untagged file (PR 151's
+# syscall.Flock) in seconds, rather than the non-gating macOS/Windows lanes after a merge.
+#
+# Usage: scripts/cross-vet [module-dir...]   (default: conformance and upstream/chisel)
+# Every OS and module is vetted; any failure fails the run. Vetting compiles the test files
+# too, so it covers what the platform lanes build. See docs/conformance-platforms.md.
+set -uo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ "$#" -eq 0 ]; then
+  set -- "$root/conformance" "$root/upstream/chisel"
+fi
+
+status=0
+for dir in "$@"; do
+  for goos in windows darwin; do
+    if (cd "$dir" && GOOS="$goos" go vet ./...); then
+      echo "ok   GOOS=$goos $dir"
+    else
+      echo "FAIL GOOS=$goos $dir"
+      status=1
+    fi
+  done
+done
+exit "$status"
