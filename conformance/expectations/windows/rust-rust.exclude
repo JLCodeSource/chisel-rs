@@ -1,7 +1,6 @@
 # Tests in ../rust-rust.txt that are not expected on windows: reasons in docs/conformance-platforms.md
 TestAuthFileReloadRenameOver
 TestAuthFileReloadSymlinkSwap
-TestClientLogsConnectionErrorOnReset
 TestClientPidFile
 TestClientSIGHUPCutsBackoffShort
 TestClientSIGINTExitsZero
@@ -19,6 +18,4 @@ TestServerStatsSignalLogsStats
 TestServerVerboseLogsTunnelLines
 TestShutdownGraceBoundsInFlightRequests
 TestSocksUDPDisconnectClosesControl
-TestTLSServerMissingCAIsFatal
-TestTLSServerMissingCertFileIsFatal
 TestVerboseLogsReverseTunnelLines
