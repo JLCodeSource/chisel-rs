@@ -103,8 +103,20 @@ func TestReportListsPackagesAndUncoveredUserFacingFuncs(t *testing.T) {
 	}
 }
 
+// profileSample is `covdata textfmt` output for funcSample: main (main.go:33, 56.5%) ran
+// lines 33-40 but never the block at 41-43, nor the one at 45-46. The same block can
+// appear more than once (one line per counter set); a later line with a count wins.
+const profileSample = "mode: set\n" +
+	"github.com/jpillora/chisel/main.go:33.13,40.2 6 1\n" +
+	"github.com/jpillora/chisel/main.go:41.20,43.3 2 0\n" +
+	"github.com/jpillora/chisel/main.go:43.3,44.10 1 1\n" +
+	"github.com/jpillora/chisel/main.go:45.4,46.12 2 0\n" +
+	"github.com/jpillora/chisel/main.go:47.2,48.9 1 0\n" +
+	"github.com/jpillora/chisel/main.go:47.2,48.9 1 1\n" +
+	"github.com/jpillora/chisel/share/tunnel/wg.go:37.30,39.2 2 1\n"
+
 // fakeCovdata returns a Generate runner serving canned covdata output and
-// recording each call's args in calls (if non-nil).
+// recording each call's args in calls (if non-nil). textfmt writes profileSample to its -o file.
 func fakeCovdata(percent string, calls *[][]string) func(...string) (string, error) {
 	return func(args ...string) (string, error) {
 		if calls != nil {
@@ -115,6 +127,12 @@ func fakeCovdata(percent string, calls *[][]string) func(...string) (string, err
 			return percent, nil
 		case "func":
 			return funcSample, nil
+		case "textfmt":
+			for _, a := range args {
+				if out, ok := strings.CutPrefix(a, "-o="); ok {
+					return "", os.WriteFile(out, []byte(profileSample), 0o644)
+				}
+			}
 		}
 		return "", nil
 	}
@@ -144,5 +162,29 @@ func TestGenerateFailsWhenUserFacingPackagesMissing(t *testing.T) {
 	err := Generate("/cov", t.TempDir(), fakeCovdata(percentSample, nil))
 	if err == nil || !strings.Contains(err.Error(), "share/settings") {
 		t.Fatalf("want missing-package error, got %v", err)
+	}
+}
+
+// A partially covered function hides its untested branches from the 0% list, so the report
+// lists each one's never-executed lines (crs-1i1).
+func TestReportListsUncoveredBlocksOfPartiallyCoveredFuncs(t *testing.T) {
+	out := t.TempDir()
+	all := percentSample + "\tgithub.com/jpillora/chisel/server\t\tcoverage: 71.6% of statements\n" +
+		"\tgithub.com/jpillora/chisel/share/settings\t\tcoverage: 69.1% of statements\n"
+	if err := Generate("/cov", out, fakeCovdata(all, nil)); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(filepath.Join(out, "report.md"))
+	r := string(b)
+	for _, want := range []string{"`main.go:41-43`", "`main.go:45-46`"} {
+		if !strings.Contains(r, want) {
+			t.Errorf("report missing the gap %s in main:\n%s", want, r)
+		}
+	}
+	// Executed blocks are not gaps, including one a later counter set ran (47-48).
+	for _, bad := range []string{"main.go:33-40", "main.go:47-48", "wg.go:37"} {
+		if strings.Contains(r, bad) {
+			t.Errorf("report lists executed lines %s:\n%s", bad, r)
+		}
 	}
 }
