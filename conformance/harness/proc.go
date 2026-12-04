@@ -2,6 +2,7 @@ package harness
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -177,14 +178,23 @@ func (p *Proc) WaitExit(t testing.TB, timeout time.Duration) int {
 // output within timeout.
 func (p *Proc) WaitLogCount(t testing.TB, substr string, n int, timeout time.Duration) {
 	t.Helper()
+	if err := p.awaitLogCount(substr, n, timeout); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// awaitLogCount waits until substr appears at least n times in the output, and
+// fails if the process exits first or timeout passes.
+func (p *Proc) awaitLogCount(substr string, n int, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for strings.Count(p.Logs(), substr) < n {
 		if p.Exited() && strings.Count(p.Logs(), substr) < n {
-			t.Fatalf("%s exited before logging %q (x%d)", p.name, substr, n)
+			return fmt.Errorf("%s exited before logging %q (x%d)", p.name, substr, n)
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out after %s waiting for log %q x%d", timeout, substr, n)
+			return fmt.Errorf("timed out after %s waiting for log %q x%d", timeout, substr, n)
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
+	return nil
 }

@@ -15,8 +15,9 @@ import (
 // Cross-process port claims (crs-6pq). Each suite on a machine (the four combos of one
 // `make ratchet`, and any other worktree's run at the same time) records the ports it
 // hands out as files named after the port, holding the owner's pid. A port claimed by
-// another live process is skipped; a claim whose owner has exited is taken over. The
-// claims outlive the process on purpose: the next run reclaims them once that pid is gone.
+// another live process is skipped; a claim whose owner has exited is taken over. A claim is
+// released when the test that was handed the port ends; one left by a process that died
+// first is reclaimed by the next run once that pid is gone.
 
 // claimDir is where claims live: $CHISEL_PORT_CLAIMS, else a per-user directory shared by
 // every process of this user whatever its $TMPDIR. "" when none can be created.
@@ -35,35 +36,44 @@ func claimDir() string {
 	return dir
 }
 
-// claimPort records port p for this process. It is false when another live process holds
-// it. Without a usable claim directory (a read-only sandbox) it claims nothing and is true,
-// leaving FreePort's own probe as the only check, as before claims existed.
-func claimPort(p int) bool {
+// claimPort records port p for this process and returns the claim's path, for releaseClaim.
+// It is false when another live process holds it. Without a usable claim directory (a
+// read-only sandbox) it claims nothing and is true with no path, leaving FreePort's own probe
+// as the only check, as before claims existed.
+func claimPort(p int) (string, bool) {
 	dir := claimDir()
 	if dir == "" {
-		return true
+		return "", true
 	}
 	path := filepath.Join(dir, strconv.Itoa(p))
 	if create(path) {
-		return true
+		return path, true
 	}
 	if owner, ok := claimant(path); ok && (owner == os.Getpid() || alive(owner)) {
-		return false
+		return "", false
 	}
 	// The claimant has exited. One process takes the claim over: the one that creates the
 	// takeover lock. A lock left behind by a crash only retires that one port.
 	lock := path + ".takeover"
 	if !create(lock) {
-		return false
+		return "", false
 	}
 	defer os.Remove(lock)
 	if owner, ok := claimant(path); ok && alive(owner) {
-		return false
+		return "", false
 	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return false
+		return "", false
 	}
-	return create(path)
+	return path, create(path)
+}
+
+// releaseClaim gives up a claim claimPort made, once the test that was handed the port has
+// ended. It leaves a claim another process has taken over alone.
+func releaseClaim(path string) {
+	if owner, ok := claimant(path); path != "" && ok && owner == os.Getpid() {
+		os.Remove(path)
+	}
 }
 
 // create makes path exclusively, holding this process's pid; false if it exists.

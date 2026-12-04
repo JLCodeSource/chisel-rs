@@ -160,20 +160,23 @@ func TestClientBackoffDelaysAreActuallyWaited(t *testing.T) {
 
 // A connection that ends before the 5s stability threshold does NOT reset the
 // backoff: the next retry continues the doubling instead of starting at min.
+// The outages are the reset proxy going down, as in
+// TestClientBackoffResetsAfterStableSession (crs-53e).
 //
 // conformance:tags viable
 func TestClientBackoffKeepsGrowingAfterShortSession(t *testing.T) {
 	const min, max = 100 * time.Millisecond, 3 * time.Second
-	srv := harness.StartServer(t, "--key", "backoff-short")
+	srv := harness.StartServer(t)
 	echo := harness.StartEcho(t)
-	client := startRetryClient(t, srv, echo, "--min-retry-interval", min.String(), "--max-retry-interval", max.String())
-	srv.Stop()
+	proxy := harness.StartResetProxy(t, srv.Addr())
+	client := startRetryClient(t, srv.Through(proxy.Port), echo, "--min-retry-interval", min.String(), "--max-retry-interval", max.String())
+	proxy.Down()
 	client.WaitLogCount(t, "Retrying in", 3, 15*time.Second)
-	srv.Restart(t)
+	proxy.Up()
 	client.WaitLogCount(t, "Connected", 2, 15*time.Second)
 	grown := len(retryDelays(t, client.Logs()))
 	// drop the session well inside the 5s threshold
-	srv.Stop()
+	proxy.Down()
 	client.WaitLogCount(t, "Retrying in", grown+1, 10*time.Second)
 	ds := retryDelays(t, client.Logs())
 	want := min << grown
@@ -187,19 +190,21 @@ func TestClientBackoffKeepsGrowingAfterShortSession(t *testing.T) {
 
 // With --max-retry-count the attempt counter also restarts after a stable
 // session: a client that was one attempt from giving up gets a fresh budget.
-// (Timer-driven: the 5s stability threshold is part of the behaviour.)
+// (Timer-driven: the 5s stability threshold is part of the behaviour.) The
+// outages are the reset proxy going down (crs-53e).
 //
 // conformance:tags viable
 func TestClientRetryCountResetsAfterStableSession(t *testing.T) {
-	srv := harness.StartServer(t, "--key", "backoff-count")
+	srv := harness.StartServer(t)
 	echo := harness.StartEcho(t)
-	client := startRetryClient(t, srv, echo, "--max-retry-count", "3", "--min-retry-interval", "1s", "--max-retry-interval", "3s")
-	srv.Stop()
+	proxy := harness.StartResetProxy(t, srv.Addr())
+	client := startRetryClient(t, srv.Through(proxy.Port), echo, "--max-retry-count", "3", "--min-retry-interval", "1s", "--max-retry-interval", "3s")
+	proxy.Down()
 	client.WaitLog(t, "(Attempt: 2/3)", 15*time.Second) // one failed attempt from giving up
-	srv.Restart(t)
+	proxy.Up()
 	client.WaitLogCount(t, "Connected", 2, 15*time.Second)
 	time.Sleep(6 * time.Second) // stable session
-	srv.Stop()
+	proxy.Down()
 	// without a reset the very next failure would be attempt 3 and give up
 	client.WaitLogCount(t, "(Attempt: 1/3)", 2, 15*time.Second)
 	if strings.Contains(client.Logs(), "Give up") {

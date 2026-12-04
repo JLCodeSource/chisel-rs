@@ -69,7 +69,10 @@ never crashes the runner. Exit status is non-zero only if `go-go` fails.
 ### Speed
 
 Combos run concurrently, each with its own `CHISEL_PORT_RANGE` (honoured by
-`harness.FreePort`, which also never repeats a port). The Rust build is
+`harness.FreePort`, which never hands a port to two running tests and checks it
+is free for TCP and UDP on every local address). Without a range, as in a plain
+`go test`, FreePort draws from 10000-19999, outside the kernel's ephemeral
+range, so no kernel-chosen bind can take a port before chisel binds it. The Rust build is
 incremental (`cargo build --release`), so it is reused when nothing changed.
 
     make ratchet                      # all four combos, gated
