@@ -42,7 +42,7 @@ CODE_DIRS = ("crates/", "vendor/", "conformance/")
 # A pasted failing run: cargo test, go test, unittest, rustc, go build and assertion output, a
 # timeout, or a section the author labels "Red" (a line starting with it).
 FAILURE_RE = re.compile(
-    r"\b(fail(s|ed|ing|ure)?|panicked|assertion\w*|error|undefined|timed out)\b|^\s*red\b",
+    r"\b(fail|fails|failed|failing|failure|panicked|assertion\w*|error|undefined|timed out)\b|^\s*red\b",
     re.I | re.M,
 )
 BOT_EMAIL_RE = re.compile(r"^(\d+\+)?dependabot\[bot\]@users\.noreply\.github\.com$")
