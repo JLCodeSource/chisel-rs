@@ -8,6 +8,10 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+// Subprotocol is the WebSocket subprotocol a chisel peer offers and accepts
+// (protocol.md §2.2; "chisel-" + share/settings ProtocolVersion in Go).
+const Subprotocol = "chisel-v3"
+
 // wsConn adapts a websocket to net.Conn (binary messages as a byte stream).
 type wsConn struct {
 	ws *websocket.Conn

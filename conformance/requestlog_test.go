@@ -122,7 +122,7 @@ func TestServerVerboseLogsUpgrades(t *testing.T) {
 	send(t, "GET", url, map[string]string{
 		"Upgrade":                "websocket",
 		"Connection":             "Upgrade",
-		"Sec-WebSocket-Protocol": "chisel-v3",
+		"Sec-WebSocket-Protocol": harness.Subprotocol,
 		"Sec-WebSocket-Version":  "13",
 	})
 	waitForLine(t, srv.Proc, requestLine("GET", "/", 400, ` 12B`))

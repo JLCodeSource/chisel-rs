@@ -89,7 +89,7 @@ func StartFakeServer(t testing.TB) *FakeServer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	up := websocket.Upgrader{Subprotocols: []string{"chisel-v3"}}
+	up := websocket.Upgrader{Subprotocols: []string{Subprotocol}}
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ws, err := up.Upgrade(w, r, nil)
 		if err != nil {

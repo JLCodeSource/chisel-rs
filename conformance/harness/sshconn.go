@@ -21,7 +21,7 @@ import (
 func DialChiselWS(port int) (*websocket.Conn, error) {
 	ws, _, err := (&websocket.Dialer{
 		HandshakeTimeout: 5 * time.Second,
-		Subprotocols:     []string{"chisel-v3"},
+		Subprotocols:     []string{Subprotocol},
 	}).Dial(fmt.Sprintf("ws://127.0.0.1:%d", port), http.Header{})
 	return ws, err
 }
