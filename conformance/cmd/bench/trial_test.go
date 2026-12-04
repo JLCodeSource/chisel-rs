@@ -58,3 +58,51 @@ func TestWaitDialTimesOutAndNoticesExit(t *testing.T) {
 		t.Fatalf("err = %v after %d dials, want an exit error before dialling", err, c.dials)
 	}
 }
+
+// tunnel_ready_ms ends only when a request has round-tripped through the
+// tunnel: a local port that accepts while the SSH session is still coming up
+// (crs-q9y) must not count. The probe is retried until it succeeds, and the
+// wait notices it within 250 µs, gives up after within and reports an exit.
+func TestWaitTunnelNeedsARoundTrip(t *testing.T) {
+	for _, ready := range []time.Duration{0, 3 * time.Millisecond, 40 * time.Millisecond} {
+		c := &fakeClock{ready: ready}
+		p := c.poller()
+		probe := func() error {
+			if c.t < c.ready {
+				return errors.New("EOF: the tunnel is not up yet")
+			}
+			return nil
+		}
+		if err := p.waitTunnel(probe, 10*time.Second, nil); err != nil {
+			t.Fatalf("ready at %s: %v", ready, err)
+		}
+		if late := c.t - ready; late > 250*time.Microsecond {
+			t.Errorf("ready at %s, seen at %s: %s late", ready, c.t, late)
+		}
+		if c.dials != 0 {
+			t.Errorf("ready at %s: waitTunnel dialled %d times; only a round trip counts", ready, c.dials)
+		}
+	}
+	c := &fakeClock{ready: time.Hour}
+	never := func() error { return errors.New("EOF") }
+	if err := c.poller().waitTunnel(never, 10*time.Millisecond, nil); err == nil {
+		t.Fatal("want a timeout")
+	}
+	dead := make(chan struct{})
+	close(dead)
+	probes := 0
+	if err := c.poller().waitTunnel(func() error { probes++; return nil }, time.Second, dead); err == nil || probes != 0 {
+		t.Fatalf("err = %v after %d probes, want an exit error before probing", err, probes)
+	}
+}
+
+// tunnel_ready_ms is reported right after connect_ms, which stays for continuity.
+func TestMetricsReportTunnelReadyAfterConnect(t *testing.T) {
+	defs := Metrics(DefaultConfig())
+	if len(defs) < 2 || defs[0].Name != "connect_ms" || defs[1].Name != "tunnel_ready_ms" {
+		t.Fatalf("first metrics = %+v, want connect_ms then tunnel_ready_ms", defs[:2])
+	}
+	if defs[1].Unit != "ms" || defs[1].HigherBetter {
+		t.Errorf("tunnel_ready_ms = %+v, want ms, lower is better", defs[1])
+	}
+}

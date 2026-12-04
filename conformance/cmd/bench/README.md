@@ -8,7 +8,8 @@ tunnel:
 
 | Metric | Meaning |
 |---|---|
-| `connect_ms` | client start until the local tunnel port accepts a TCP connection, polled every 100 µs. Both clients bind that port before their SSH session is up, so this is client start-up, not the tunnel handshake (crs-q9y) |
+| `connect_ms` | client start until the local tunnel port accepts a TCP connection, polled every 100 µs. Both clients bind that port before their SSH session is up, so this is client start-up, not the tunnel handshake. Kept for continuity |
+| `tunnel_ready_ms` | client start until the first 1 B request round-trips through the tunnel (retried every 100 µs): the SSH session is up end to end, what a user waits for (crs-q9y). It is also the warm-up |
 | `latency_median_ms`, `latency_p95_ms` | sequential 1 B-1 KB requests |
 | `throughput_<N>MB_MBps` | one transfer of 1, 10, 100 MB |
 | `concurrent_total_ms` | 50 simultaneous tunnelled connections, 100 KB each |

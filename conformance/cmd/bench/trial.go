@@ -60,14 +60,14 @@ func (p *proc) stop() (cpu, rss float64) {
 	return usage(p.cmd.ProcessState)
 }
 
-// pollInterval is how long waitDial sleeps between dials. It bounds how late
+// pollInterval is how long waitUntil sleeps between tries. It bounds how late
 // readiness is seen, so it must stay well under the gaps connect_ms compares
 // (about 0.5 ms between combos, crs-16c); a refused dial to a port that is not
 // listening yet costs tens of microseconds, so polling this often is cheap.
 const pollInterval = 100 * time.Microsecond
 
-// poller is waitDial's clock, sleep and dial, injectable so its resolution can
-// be tested on virtual time.
+// poller is the readiness waits' clock, sleep and dial, injectable so their
+// resolution can be tested on virtual time.
 type poller struct {
 	now   func() time.Time
 	sleep func(time.Duration)
@@ -89,19 +89,32 @@ func waitDial(addr string, within time.Duration, dead <-chan struct{}) error {
 }
 
 func (p poller) waitDial(addr string, within time.Duration, dead <-chan struct{}) error {
+	return p.waitUntil(func() error { return p.dial(addr) }, addr, within, dead)
+}
+
+// waitTunnel retries probe (one request through the tunnel) until it
+// succeeds, the client exits (dead), or within passes.
+func (p poller) waitTunnel(probe func() error, within time.Duration, dead <-chan struct{}) error {
+	return p.waitUntil(probe, "the tunnel", within, dead)
+}
+
+// waitUntil calls try every pollInterval until it succeeds, the process
+// behind what is named exits (dead), or within passes.
+func (p poller) waitUntil(try func() error, what string, within time.Duration, dead <-chan struct{}) error {
 	deadline := p.now().Add(within)
+	var last error
 	for p.now().Before(deadline) {
 		select {
 		case <-dead:
-			return fmt.Errorf("process exited before %s was ready", addr)
+			return fmt.Errorf("process exited before %s was ready", what)
 		default:
 		}
-		if p.dial(addr) == nil {
+		if last = try(); last == nil {
 			return nil
 		}
 		p.sleep(pollInterval)
 	}
-	return fmt.Errorf("%s not ready after %s", addr, within)
+	return fmt.Errorf("%s not ready after %s: %v", what, within, last)
 }
 
 // backend serves N zero bytes at /N.
@@ -218,11 +231,15 @@ func runTrial(cfg Config, clientBin, serverBin string) (map[string]float64, erro
 	}
 	out := map[string]float64{"connect_ms": ms(time.Since(t0))}
 
-	// Warm up one request so lazy setup is not billed to the first metric.
+	// The first 1 B request to round-trip through the tunnel: the session is up
+	// end to end, which is what a user waits for (crs-q9y). It also warms up
+	// the keep-alive connection, so lazy setup is not billed to latency.
 	hc := &http.Client{Timeout: 2 * time.Minute}
-	if err := get(hc, lport, 1); err != nil {
-		return out, &StageError{Metric: "warmup", Err: err}
+	probe := &http.Client{Timeout: 2 * time.Second, Transport: hc.Transport}
+	if err := realPoller.waitTunnel(func() error { return get(probe, lport, 1) }, 10*time.Second, cli.done); err != nil {
+		return out, &StageError{Metric: "tunnel_ready_ms", Err: err}
 	}
+	out["tunnel_ready_ms"] = ms(time.Since(t0))
 
 	// Small-request latency: sequential, 1 B - 1 KB, on one keep-alive connection.
 	var lat []float64
