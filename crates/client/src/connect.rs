@@ -10,13 +10,15 @@ use chisel_core::keys::{
 };
 use chisel_core::remote::Remote;
 use chisel_core::users::parse_auth;
-use chisel_tunnel::stats::{ConnCount, Unopened, copy_one_way, pipe_remote, pipe_remote_with};
+use chisel_tunnel::stats::{
+    ConnCount, Counted, Unopened, copy_one_way, pipe_remote, pipe_remote_with,
+};
 use chisel_tunnel::{ws_upgrade, ws_upgrade_tls};
 use russh::client::{self, ChannelOpenHandle, Handle, Msg};
 use russh::keys::PublicKeyOrCertificate;
 use russh::{Channel, ChannelOpenFailure, GlobalRequestReply};
 use rustls::pki_types::ServerName;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
@@ -755,17 +757,11 @@ async fn serve_stdio(log: Logger, slot: Slot, wait: Duration, name: String, dest
 /// whose write fails on the closed channel).
 async fn pipe_stdio(chan: Channel<Msg>) -> (u64, u64) {
     let (mut from_chan, mut to_chan) = tokio::io::split(chan.into_stream());
+    let mut to_chan = Counted::new(&mut to_chan);
     let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
-    let mut sent = 0;
     let upstream = async {
-        let mut buf = vec![0; chisel_tunnel::stats::COPY_BUF_SIZE];
-        while let Ok(n @ 1..) = stdin.read(&mut buf).await {
-            if to_chan.write_all(&buf[..n]).await.is_err() {
-                break;
-            }
-            sent += n as u64;
-        }
+        let _ = copy_one_way(&mut stdin, &mut to_chan).await;
         let _ = to_chan.shutdown().await;
         std::future::pending::<()>().await;
     };
@@ -775,7 +771,7 @@ async fn pipe_stdio(chan: Channel<Msg>) -> (u64, u64) {
         copied = downstream => copied.unwrap_or(0),
     };
     let _ = stdout.flush().await;
-    (sent, received)
+    (to_chan.written(), received)
 }
 
 /// Runs `pass` back to back for ever, yielding between passes so a pass that returns at once

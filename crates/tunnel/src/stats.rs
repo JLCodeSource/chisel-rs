@@ -124,22 +124,29 @@ where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
 {
-    let mut a = Counted {
-        inner: a,
-        written: 0,
-    };
-    let mut b = Counted {
-        inner: b,
-        written: 0,
-    };
+    let mut a = Counted::new(a);
+    let mut b = Counted::new(b);
     let _ = copy_both(&mut a, &mut b).await;
-    (b.written, a.written)
+    (b.written(), a.written())
 }
 
-/// A stream that counts the bytes written into it.
-struct Counted<'a, T: ?Sized> {
+/// A stream that counts the bytes written into it, so a copy that fails still says what it
+/// moved (Go's `io.Copy` count).
+pub struct Counted<'a, T: ?Sized> {
     inner: &'a mut T,
     written: u64,
+}
+
+impl<'a, T: ?Sized> Counted<'a, T> {
+    /// Wraps `inner` with nothing written yet.
+    pub fn new(inner: &'a mut T) -> Self {
+        Counted { inner, written: 0 }
+    }
+
+    /// The bytes written through this wrapper so far.
+    pub fn written(&self) -> u64 {
+        self.written
+    }
 }
 
 impl<T: tokio::io::AsyncRead + Unpin + ?Sized> tokio::io::AsyncRead for Counted<'_, T> {
