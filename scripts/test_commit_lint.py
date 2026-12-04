@@ -317,6 +317,11 @@ class CommitLintTest(unittest.TestCase):
         self.green()
         self.assertEqual(self.run_range("--strict").returncode, 1)
 
+    def test_a_scripts_only_cycle_is_checked_too(self):
+        self.repo.commit("test: red", {"scripts/test_x.py": "a"})
+        self.repo.commit("feat: green", {"scripts/x": "a"})
+        self.assertIn("no failure summary", self.run_range().stdout)
+
     def test_test_commit_with_no_green_after_it_needs_no_summary(self):
         # New passing tests or harness work: nothing went red, so nothing to paste.
         self.repo.commit("test: more cases", {"crates/core/tests/t.rs": "a"})
