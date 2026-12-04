@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jpillora/chisel/conformance/harness"
@@ -135,4 +136,23 @@ func startSocksHop(bin, proxy, serverURL string, bport int) (string, *proc, erro
 		return "", cli, fmt.Errorf("SOCKS hop at %s: %w", addr, err)
 	}
 	return addr, cli, nil
+}
+
+// ParseHops parses -chain's comma-separated hop counts, such as "1,2,3":
+// distinct and positive, including 1, the baseline.
+func ParseHops(s string) ([]int, error) {
+	var hops []int
+	seen := map[int]bool{}
+	for _, f := range strings.Split(s, ",") {
+		n, err := strconv.Atoi(strings.TrimSpace(f))
+		if err != nil || n < 1 || seen[n] {
+			return nil, fmt.Errorf("-chain %q: want distinct hop counts of at least 1, such as 1,2,3", s)
+		}
+		seen[n] = true
+		hops = append(hops, n)
+	}
+	if !seen[1] {
+		return nil, fmt.Errorf("-chain %q: include 1, the hop count the ratios are against", s)
+	}
+	return hops, nil
 }

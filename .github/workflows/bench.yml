@@ -10,6 +10,10 @@ on:
       threshold:
         description: "Flag Rust/Go regressions beyond this fraction (0 = off)"
         default: "0.25"
+      chain:
+        description: "Measure chain overhead instead: rust-rust over 1, 2 and 3 chained SOCKS hops, ratios against 1 hop (not recorded in the history)"
+        type: boolean
+        default: false
       profile:
         description: "Also profile the Go client (perf) and server write sizes (strace) in go-go and go-rust"
         type: boolean
@@ -39,6 +43,7 @@ jobs:
           (cd upstream/chisel && go build -trimpath -ldflags "-s -w" -o "$RUNNER_TEMP/chisel-go" .)
           cargo build --release
       - name: Run benchmark (~10 min budget)
+        if: ${{ !inputs.chain }}
         env:
           ITERATIONS: ${{ inputs.iterations || '7' }}
           THRESHOLD: ${{ inputs.threshold || '0.25' }}
@@ -46,6 +51,15 @@ jobs:
           cd conformance
           go run ./cmd/bench -n "$ITERATIONS" -budget 8m -threshold "$THRESHOLD" \
             -go "$RUNNER_TEMP/chisel-go" -rust "$GITHUB_WORKSPACE/target/release/chisel" \
+            -json "$GITHUB_WORKSPACE/bench.json" -md "$GITHUB_WORKSPACE/bench.md"
+      - name: Run chain overhead benchmark (~10 min budget)
+        if: ${{ inputs.chain }}
+        env:
+          ITERATIONS: ${{ inputs.iterations || '7' }}
+        run: |
+          cd conformance
+          go run ./cmd/bench -n "$ITERATIONS" -budget 8m -chain 1,2,3 \
+            -rust "$GITHUB_WORKSPACE/target/release/chisel" \
             -json "$GITHUB_WORKSPACE/bench.json" -md "$GITHUB_WORKSPACE/bench.md"
       - name: Profile go-go and go-rust (opt-in)
         if: ${{ inputs.profile }}
@@ -97,7 +111,7 @@ jobs:
   record:
     name: Record in the bench-results history
     needs: bench
-    if: github.repository == 'JLCodeSource/chisel-rs' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    if: github.repository == 'JLCodeSource/chisel-rs' && !inputs.chain && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
