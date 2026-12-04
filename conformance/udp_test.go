@@ -255,29 +255,19 @@ func setupSocksUDP(t testing.TB, env []string, reverse bool) string {
 	t.Helper()
 	const attempts = 5
 	for range attempts {
-		port := harness.FreePort(t)
-		addr := fmt.Sprintf("127.0.0.1:%d", port)
-		var serverArgs []string
-		if !reverse {
-			serverArgs = []string{"--socks5"}
-		}
-		srv, client := udpTunnelProcs(t, env, reverse, addr+":udpsocks", serverArgs...)
-		entry := client
-		if reverse {
-			entry = srv.Proc
-		}
-		bound, unavailable := "Listening for SOCKS UDP on "+addr, "SOCKS UDP unavailable on "+addr
+		tun := startSocksUDPTunnel(t, harness.FreePort(t), env, reverse)
+		bound, unavailable := "Listening for SOCKS UDP on "+tun.addr, "SOCKS UDP unavailable on "+tun.addr
 		waitFor(t, 5*time.Second, "the SOCKS UDP relay to bind or fail", func() bool {
-			logs := entry.Logs()
+			logs := tun.entry.Logs()
 			return strings.Contains(logs, bound) || strings.Contains(logs, unavailable)
 		})
-		if strings.Contains(entry.Logs(), bound) {
-			harness.WaitPort(t, addr, 5*time.Second)
-			return addr
+		if strings.Contains(tun.entry.Logs(), bound) {
+			harness.WaitPort(t, tun.addr, 5*time.Second)
+			return tun.addr
 		}
-		t.Logf("UDP port %d is held by another socket; setting up on a fresh port", port)
-		client.Stop()
-		srv.Stop()
+		t.Logf("the UDP side of %s is held by another socket; setting up on a fresh port", tun.addr)
+		tun.client.Stop()
+		tun.server.Stop()
 	}
 	t.Fatalf("SOCKS UDP relay unavailable on %d fresh ports", attempts)
 	return ""
@@ -293,14 +283,34 @@ func startSocksUDP(t testing.TB, port int, env []string, reverse bool) string {
 
 func startSocksUDPProc(t testing.TB, port int, env []string, reverse bool) (string, *harness.Proc) {
 	t.Helper()
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	tun := startSocksUDPTunnel(t, port, env, reverse)
+	harness.WaitPort(t, tun.addr, 5*time.Second)
+	return tun.addr, tun.client
+}
+
+// socksUDPTunnel is a udpsocks remote on addr and the processes carrying it.
+type socksUDPTunnel struct {
+	addr   string
+	server *harness.Server
+	client *harness.Proc
+	entry  *harness.Proc // the side that listens on addr and holds the UDP relay
+}
+
+// startSocksUDPTunnel starts the tunnel for a udpsocks remote on 127.0.0.1:port
+// without waiting for its listener.
+func startSocksUDPTunnel(t testing.TB, port int, env []string, reverse bool) socksUDPTunnel {
+	t.Helper()
+	tun := socksUDPTunnel{addr: fmt.Sprintf("127.0.0.1:%d", port)}
 	var serverArgs []string
 	if !reverse {
 		serverArgs = []string{"--socks5"}
 	}
-	client := udpTunnel(t, env, reverse, addr+":udpsocks", serverArgs...)
-	harness.WaitPort(t, addr, 5*time.Second)
-	return addr, client
+	tun.server, tun.client = udpTunnelProcs(t, env, reverse, tun.addr+":udpsocks", serverArgs...)
+	tun.entry = tun.client
+	if reverse {
+		tun.entry = tun.server.Proc
+	}
+	return tun
 }
 
 // socksUDPControl performs a SOCKS5 UDP ASSOCIATE (declaring sourcePort, 0 =
