@@ -10,13 +10,13 @@ use chisel_core::keys::{
 };
 use chisel_core::remote::Remote;
 use chisel_core::users::parse_auth;
-use chisel_tunnel::stats::{ConnCount, Unopened, copy_one_way, pipe_remote};
+use chisel_tunnel::stats::{ConnCount, Unopened, copy_one_way, pipe_remote, pipe_remote_with};
 use chisel_tunnel::{ws_upgrade, ws_upgrade_tls};
 use russh::client::{self, ChannelOpenHandle, Handle, Msg};
 use russh::keys::PublicKeyOrCertificate;
 use russh::{Channel, ChannelOpenFailure, GlobalRequestReply};
 use rustls::pki_types::ServerName;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
@@ -485,6 +485,7 @@ async fn bind_remotes(
                 log.clone(),
                 slot.clone(),
                 wait,
+                remote.to_string(),
                 remote.remote(),
             ));
         } else if remote.local_proto == "udp" {
@@ -725,42 +726,66 @@ async fn send_config(session: &Handle<Handler>, remotes: &[Remote]) -> Result<()
 
 /// A `stdio:` remote: this process's stdin/stdout are the one local connection (Go `runStdio`).
 /// Like Go, it never gives up: each pass that finds no tunnel in time, fails to open the channel,
-/// or sees the channel end starts the next one (`share/tunnel/tunnel_in_proxy.go:113-123`).
-async fn serve_stdio(log: Logger, slot: Slot, wait: Duration, dest: String) {
+/// or sees the channel end starts the next one (`share/tunnel/tunnel_in_proxy.go:113-123`). Each
+/// pass is the proxy's next `conn#N`, logged as a listening proxy's connections are.
+async fn serve_stdio(log: Logger, slot: Slot, wait: Duration, name: String, dest: String) {
+    let mut count = 0;
     repeat_forever(|| {
         let mut slot = slot.clone();
         let dest = dest.clone();
         let log = log.clone();
+        count += 1;
+        let name = format!("{name}: conn#{count}");
         async move {
-            if let Some(session) = session_for(&mut slot, wait).await {
-                pipe_stdio(&log, &session, &dest).await;
-            }
+            let open = async {
+                let session = session_for(&mut slot, wait)
+                    .await
+                    .ok_or(Unopened::NoTunnel)?;
+                let chan = session
+                    .channel_open_custom("chisel", dest.as_bytes())
+                    .await
+                    .map_err(|e| Unopened::Refused(chisel_tunnel::open_error_text(&e)))?;
+                Ok(chan)
+            };
+            pipe_remote_with(
+                open,
+                pipe_stdio,
+                |line| debug!(log, "tun: proxy#{name}: {line}"),
+                |line| info!(log, "tun: proxy#{name}: {line}"),
+            )
+            .await;
         }
     })
     .await;
 }
 
-/// One stdio pass: opens a channel and relays stdin/stdout until the channel's output ends.
-/// Nothing can reach stdout after that, so unlike a socket the pass does not wait for stdin to
-/// hit EOF (Go's `Pipe` ends it with the next stdin byte, whose write fails on the closed channel).
-async fn pipe_stdio(log: &Logger, session: &Handle<Handler>, dest: &str) {
-    let Some(chan) = open_logged(log, session, dest).await else {
-        return;
-    };
+/// One stdio pass: relays stdin/stdout through `chan` until the channel's output ends, and
+/// returns the bytes (sent, received). Nothing can reach stdout after that, so unlike a socket
+/// the pass does not wait for stdin to hit EOF (Go's `Pipe` ends it with the next stdin byte,
+/// whose write fails on the closed channel).
+async fn pipe_stdio(chan: Channel<Msg>) -> (u64, u64) {
     let (mut from_chan, mut to_chan) = tokio::io::split(chan.into_stream());
     let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
+    let mut sent = 0;
     let upstream = async {
-        let _ = copy_one_way(&mut stdin, &mut to_chan).await;
+        let mut buf = vec![0; chisel_tunnel::stats::COPY_BUF_SIZE];
+        while let Ok(n @ 1..) = stdin.read(&mut buf).await {
+            if to_chan.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+            sent += n as u64;
+        }
         let _ = to_chan.shutdown().await;
         std::future::pending::<()>().await;
     };
     let downstream = copy_one_way(&mut from_chan, &mut stdout);
-    tokio::select! {
-        _ = upstream => {}
-        _ = downstream => {}
-    }
+    let received = tokio::select! {
+        _ = upstream => 0,
+        copied = downstream => copied.unwrap_or(0),
+    };
     let _ = stdout.flush().await;
+    (sent, received)
 }
 
 /// Runs `pass` back to back for ever, yielding between passes so a pass that returns at once
@@ -883,18 +908,6 @@ async fn serve_accepted<A, F>(
             )
             .await;
         });
-    }
-}
-
-/// Opens the stdio pass's `chisel` channel to `dest`; a refusal is logged as Go's
-/// `Stream error` and yields `None`.
-async fn open_logged(log: &Logger, session: &Handle<Handler>, dest: &str) -> Option<Channel<Msg>> {
-    match session.channel_open_custom("chisel", dest.as_bytes()).await {
-        Ok(chan) => Some(chan),
-        Err(e) => {
-            info!(log, "Stream error: {}", chisel_tunnel::open_error_text(&e));
-            None
-        }
     }
 }
 
