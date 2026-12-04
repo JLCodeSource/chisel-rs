@@ -6,20 +6,23 @@
 //! (and negations) are ASCII-only in Go but Unicode in Rust; `\Q..\E` is
 //! unsupported in Rust; Go rejects repeat counts above 1000 and stacked
 //! repeats (`a**`). Bracket expressions are re-read item by item and written
-//! with every literal escaped: Rust's class set operators (`&&`, `--`, `~~`)
-//! are plain characters in Go, and Go has its own escapes (octal,
-//! `\p{^Name}`) and rejections (unknown POSIX names, `\Q`, reversed ranges).
-//! Groups take only Go's flags (`i`, `m`, `s`, `U`) and Go's group names;
-//! `\p` names resolve as Go resolves them and match Go's code points (see
-//! `unicode`), so a class containing one is written out as explicit ranges;
-//! surrogate code points, which Go accepts and never matches, become classes
-//! matching nothing. The authfile cases in `fixtures/users.json` hold Go's verdicts.
+//! out as the explicit code points Go gives them: Rust's class set operators
+//! (`&&`, `--`, `~~`) are plain characters in Go, and Go has its own escapes
+//! (octal, `\p{^Name}`) and rejections (unknown POSIX names, `\Q`, reversed
+//! ranges). Groups take only Go's flags (`i`, `m`, `s`, `U`) and Go's group
+//! names; `\p` names resolve as Go resolves them and match Go's code points
+//! (see `unicode`). Case folding is Go's too (see `fold`): `(?i)` is never
+//! passed to Rust, and under it every character and class is written out with
+//! the characters Go folds it to. Surrogate code points, which Go accepts and
+//! never matches, become classes matching nothing. The authfile cases in
+//! `fixtures/users.json` hold Go's verdicts.
 
+mod fold;
 mod unicode;
 #[rustfmt::skip]
 mod unicode_tables;
 
-use regex_syntax::hir::{Class, ClassUnicode, HirKind};
+use regex_syntax::hir::{Class, ClassUnicode, ClassUnicodeRange, HirKind};
 
 const DIGIT: &str = "0-9";
 const WORD: &str = "0-9A-Za-z_";
@@ -59,17 +62,15 @@ pub fn translate(pattern: &str) -> Option<String> {
         match c {
             '(' => {
                 chars.next();
-                match group(&mut chars)? {
+                let (group, folds) = group(&mut chars)?;
+                match group {
                     Group::Open(open) => {
                         outer_folds.push(fold);
-                        fold = folds(&open, fold);
                         out.push_str(&open);
                     }
-                    Group::Flags(flags) => {
-                        fold = folds(&flags, fold);
-                        pending_flags.push_str(&flags);
-                    }
+                    Group::Flags(flags) => pending_flags.push_str(&flags),
                 }
+                fold = folds.unwrap_or(fold);
             }
             ')' => {
                 chars.next();
@@ -98,7 +99,10 @@ pub fn translate(pattern: &str) -> Option<String> {
             }
             _ => {
                 chars.next();
-                out.push(c);
+                match fold.then(|| fold::orbit(c.into())).flatten() {
+                    Some(orbit) => push_code_points(&orbit, &mut out),
+                    None => out.push(c),
+                }
             }
         }
         if repeated {
@@ -121,18 +125,6 @@ pub fn translate(pattern: &str) -> Option<String> {
     Some(out)
 }
 
-/// Whether `(?i)` is on after a group opening or flag group as `group`
-/// writes it (`(?i-m:`, `(?-i)`), given whether it was on before.
-fn folds(group: &str, fold: bool) -> bool {
-    let flags = group.trim_start_matches("(?");
-    let (on, off) = flags.split_once('-').unwrap_or((flags, ""));
-    if off.contains('i') {
-        false
-    } else {
-        fold || on.contains('i')
-    }
-}
-
 /// What a `(` starts, as Go's `parsePerlFlags` reads it.
 enum Group {
     /// A group to write as is: a capture or a `(?flags:` group.
@@ -145,14 +137,16 @@ enum Group {
 /// `i`, `m`, `s` and `U`, and names groups with ASCII letters, digits and
 /// `_`. A named group becomes a plain capture: names never affect a match,
 /// and Go allows a leading digit and a repeated name, which Rust does not.
-fn group(chars: &mut Chars<'_>) -> Option<Group> {
+/// The `i` flag is not written: it is returned instead, `Some(on)` if the
+/// group turns `(?i)` on or off, for the translation to fold as Go does.
+fn group(chars: &mut Chars<'_>) -> Option<(Group, Option<bool>)> {
     if chars.next_if_eq(&'?').is_none() {
-        return Some(Group::Open("(".to_owned()));
+        return Some((Group::Open("(".to_owned()), None));
     }
     if chars.next_if_eq(&'<').is_some() || starts_with(chars, "P<") && chars.nth(1).is_some() {
         let name = closed_by(chars, '>')?;
         let valid = !name.is_empty() && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric());
-        return valid.then(|| Group::Open("(".to_owned()));
+        return valid.then(|| (Group::Open("(".to_owned()), None));
     }
     let (mut on, mut off) = (String::new(), String::new());
     let (mut negated, mut saw_flag) = (false, false);
@@ -172,16 +166,24 @@ fn group(chars: &mut Chars<'_>) -> Option<Group> {
                 }
                 // Turning a flag off wins: `(?i-i)` leaves it off.
                 on.retain(|flag| !off.contains(flag));
+                let folds = if off.contains('i') {
+                    Some(false)
+                } else {
+                    on.contains('i').then_some(true)
+                };
+                on.retain(|flag| flag != 'i');
+                off.retain(|flag| flag != 'i');
                 let flags = if off.is_empty() {
                     on
                 } else {
                     format!("{on}-{off}")
                 };
-                return Some(match (end, flags.is_empty()) {
+                let group = match (end, flags.is_empty()) {
                     (':', _) => Group::Open(format!("(?{flags}:")),
                     (_, true) => Group::Flags(String::new()),
                     (_, false) => Group::Flags(format!("(?{flags})")),
-                });
+                };
+                return Some((group, folds));
             }
             _ => return None,
         }
@@ -215,10 +217,7 @@ const POSIX_CLASSES: [&str; 14] = [
 /// nested classes never come into play.
 fn translate_class(chars: &mut Chars<'_>, fold: bool, out: &mut String) -> Option<()> {
     let negated = chars.next_if_eq(&'^').is_some();
-    // The items Rust can read as Go does, and the code points of the `\p`
-    // classes, which it cannot.
-    let mut items = String::new();
-    let mut unicode: Option<ClassUnicode> = None;
+    let mut items = Vec::new();
     let mut first = true; // `]` is a literal as the first item
     loop {
         if *chars.peek()? == ']' && !first {
@@ -227,21 +226,12 @@ fn translate_class(chars: &mut Chars<'_>, fold: bool, out: &mut String) -> Optio
         }
         first = false;
         if let Some(class) = posix_class(chars)? {
-            items.push_str(&class);
+            items.push(class);
             continue;
         }
-        match class_escape(chars, fold)? {
-            Some(ClassEscape::Perl(class)) => {
-                items.push_str(&class);
-                continue;
-            }
-            Some(ClassEscape::Unicode(class)) => {
-                unicode
-                    .get_or_insert_with(ClassUnicode::empty)
-                    .union(&class);
-                continue;
-            }
-            None => {}
+        if let Some(class) = class_escape(chars, fold)? {
+            items.push(class);
+            continue;
         }
         let lo = class_code_point(chars)?;
         let mut hi = lo;
@@ -253,74 +243,112 @@ fn translate_class(chars: &mut Chars<'_>, fold: bool, out: &mut String) -> Optio
                 return None;
             }
         }
-        push_range(lo, hi, &mut items);
+        items.push(Item::Range(lo, hi));
     }
-    match unicode {
-        None => out.push_str(&format!("[{}{items}]", if negated { "^" } else { "" })),
-        Some(mut class) => {
-            // Go case-folds the other items under `(?i)` but not the `\p`
-            // classes, which come folded as Go folds them: Rust folds the
-            // items, and the whole class is written out unfolded.
-            if !items.is_empty() {
-                class.union(&rust_class(&items, fold)?);
+    push_class(&items, negated, fold, out)
+}
+
+/// An item of a bracket expression, or a class escape outside one.
+enum Item {
+    /// The code points `lo..=hi`.
+    Range(u32, u32),
+    /// An ASCII class (Perl or POSIX): its members as written inside a Rust
+    /// bracket expression (`0-9`, `[:alpha:]`), and whether it is negated.
+    Ascii(String, bool),
+    /// A Unicode class (`\pN`, `\p{Greek}`): its code points in Go, already
+    /// folded as Go folds it under `(?i)`.
+    Unicode(ClassUnicode),
+}
+
+/// Write the class `[items]` (`[^items]` if `negated`) as the code points
+/// Go gives it, folded if `fold`: Rust reads neither Go's `\p` classes nor
+/// its case folding.
+fn push_class(items: &[Item], negated: bool, fold: bool, out: &mut String) -> Option<()> {
+    let mut class = ClassUnicode::empty();
+    for item in items {
+        // Go folds each item, then negates a negated one (`appendGroup`).
+        let (mut members, negated) = match item {
+            Item::Range(lo, hi) => (code_point_range(*lo, *hi), false),
+            Item::Ascii(members, negated) => (rust_class(members)?, *negated),
+            Item::Unicode(members) => {
+                class.union(members);
+                continue;
             }
-            if negated {
-                class.negate();
-            }
-            push_code_points(&class, fold, out);
+        };
+        if fold {
+            fold::close(&mut members);
         }
+        if negated {
+            members.negate();
+        }
+        class.union(&members);
     }
+    if negated {
+        class.negate();
+    }
+    push_code_points(&class, out);
     Some(())
 }
 
-/// The code points Rust gives the bracket expression `[items]`, with case
-/// folding if `fold`.
-fn rust_class(items: &str, fold: bool) -> Option<ClassUnicode> {
-    let hir = regex_syntax::ParserBuilder::new()
-        .case_insensitive(fold)
-        .build()
+/// The code points Rust gives the bracket expression `[items]`.
+fn rust_class(items: &str) -> Option<ClassUnicode> {
+    let hir = regex_syntax::Parser::new()
         .parse(&format!("[{items}]"))
         .ok()?;
     match hir.kind() {
         HirKind::Class(Class::Unicode(class)) => Some(class.clone()),
-        HirKind::Class(Class::Bytes(class)) if class.ranges().is_empty() => {
-            Some(ClassUnicode::empty())
-        }
         // A one-character class is a literal.
         HirKind::Literal(literal) => {
             let c = std::str::from_utf8(&literal.0).ok()?.chars().next()?;
-            Some(ClassUnicode::new([
-                regex_syntax::hir::ClassUnicodeRange::new(c, c),
-            ]))
+            Some(code_point_range(c.into(), c.into()))
         }
         _ => None,
     }
 }
 
-/// Write `class` as an explicit Rust class, kept from case folding if `fold`
-/// (`(?i)` is on), since its code points are already the ones Go matches.
-fn push_code_points(class: &ClassUnicode, fold: bool, out: &mut String) {
-    if class.ranges().is_empty() {
-        out.push_str(NOTHING);
-        return;
+/// Write `class` as an explicit Rust class, or as a lone character if it
+/// is one.
+fn push_code_points(class: &ClassUnicode, out: &mut String) {
+    match class.ranges() {
+        [] => out.push_str(NOTHING),
+        [range] if range.start() == range.end() => push_literal(range.start(), out),
+        ranges => {
+            out.push('[');
+            for range in ranges {
+                push_literal(range.start(), out);
+                if range.end() != range.start() {
+                    out.push('-');
+                    push_literal(range.end(), out);
+                }
+            }
+            out.push(']');
+        }
     }
-    if fold {
-        out.push_str("(?-i:");
-    }
-    out.push('[');
-    for range in class.ranges() {
-        push_range(range.start().into(), range.end().into(), out);
-    }
-    out.push(']');
-    if fold {
-        out.push(')');
-    }
+}
+
+/// The code points `lo..=hi` as a class. Go accepts surrogate code points,
+/// which no valid text contains, so it never matches them; Rust has no
+/// `char` for them. They are left out, so a range of nothing but
+/// surrogates is a class that matches nothing.
+fn code_point_range(lo: u32, hi: u32) -> ClassUnicode {
+    ClassUnicode::new(char_range(lo, hi))
+}
+
+/// The `char`s in the code points `lo..=hi`, if any. A `char` range never
+/// holds surrogates, so one spanning them stays in one piece (split in two,
+/// its halves would not merge back) and an end in them moves out.
+pub(super) fn char_range(lo: u32, hi: u32) -> Option<ClassUnicodeRange> {
+    let surrogates = 0xD800..=0xDFFF;
+    let lo = if surrogates.contains(&lo) { 0xE000 } else { lo };
+    let hi = if surrogates.contains(&hi) { 0xD7FF } else { hi };
+    let (lo, hi) = (char::from_u32(lo)?, char::from_u32(hi)?);
+    (lo <= hi).then(|| ClassUnicodeRange::new(lo, hi))
 }
 
 /// A POSIX class such as `[:alpha:]` at the start of `chars`, found as Go's
 /// `parseNamedClass` does: the name runs to the next `:]`, even past a `]`.
 /// Go rejects an unknown name.
-fn posix_class(chars: &mut Chars<'_>) -> Read<String> {
+fn posix_class(chars: &mut Chars<'_>) -> Read<Item> {
     let mut ahead = chars.clone();
     if ahead.next() != Some('[') || ahead.next() != Some(':') {
         return Some(None);
@@ -330,25 +358,20 @@ fn posix_class(chars: &mut Chars<'_>) -> Read<String> {
         return Some(None);
     };
     let name = &rest[..end];
-    if !POSIX_CLASSES.contains(&name.strip_prefix('^').unwrap_or(name)) {
+    let (positive, negated) = match name.strip_prefix('^') {
+        Some(positive) => (positive, true),
+        None => (name, false),
+    };
+    if !POSIX_CLASSES.contains(&positive) {
         return None;
     }
-    let class = format!("[:{name}:]");
-    chars.nth(class.chars().count() - 1);
-    Some(Some(class))
-}
-
-/// A class escape, as `class_escape` reads it.
-enum ClassEscape {
-    /// A Perl class (`\d`), translated for use inside a bracket expression.
-    Perl(String),
-    /// A Unicode class (`\pN`, `\p{Greek}`): its code points in Go.
-    Unicode(ClassUnicode),
+    chars.nth(format!("[:{name}:]").chars().count() - 1);
+    Some(Some(Item::Ascii(format!("[:{positive}:]"), negated)))
 }
 
 /// A Perl or Unicode class escape at the start of `chars`; `fold` says
 /// whether `(?i)` is on.
-fn class_escape(chars: &mut Chars<'_>, fold: bool) -> Read<ClassEscape> {
+fn class_escape(chars: &mut Chars<'_>, fold: bool) -> Read<Item> {
     let mut ahead = chars.clone();
     if ahead.next() != Some('\\') {
         return Some(None);
@@ -356,16 +379,14 @@ fn class_escape(chars: &mut Chars<'_>, fold: bool) -> Read<ClassEscape> {
     let letter = ahead.next()?;
     if let Some(set) = perl_class(letter) {
         chars.nth(1);
-        return Some(Some(ClassEscape::Perl(if letter.is_ascii_uppercase() {
-            format!("[^{set}]")
-        } else {
-            set.to_owned()
-        })));
+        return Some(Some(Item::Ascii(
+            set.to_owned(),
+            letter.is_ascii_uppercase(),
+        )));
     }
     if matches!(letter, 'p' | 'P') {
         chars.nth(1);
-        return unicode::class(letter == 'P', fold, chars)
-            .map(|class| Some(ClassEscape::Unicode(class)));
+        return unicode::class(letter == 'P', fold, chars).map(|class| Some(Item::Unicode(class)));
     }
     Some(None)
 }
@@ -435,49 +456,17 @@ fn hex_code_point(chars: &mut Chars<'_>) -> Option<u32> {
     Some(hi * 16 + lo)
 }
 
-/// Append `c` to a Rust class so that it stands only for itself.
+/// Append `c` so that it stands only for itself, in a class or out of one.
 fn push_literal(c: char, out: &mut String) {
     out.push_str(&regex::escape(c.encode_utf8(&mut [0; 4])));
-}
-
-/// Append the code points `lo..=hi` to a Rust class (or, when `lo == hi`,
-/// as a single atom). Go accepts surrogate code points, which no valid text
-/// contains, so it never matches them; Rust has no `char` for them. They
-/// are left out, and a range of nothing but surrogates becomes a class that
-/// matches nothing.
-fn push_range(lo: u32, hi: u32, out: &mut String) {
-    let mut wrote = false;
-    for (lo, hi) in [(lo, hi.min(0xD7FF)), (lo.max(0xE000), hi)] {
-        if let (Some(lo), Some(hi)) = (char::from_u32(lo), char::from_u32(hi))
-            && lo <= hi
-        {
-            push_literal(lo, out);
-            if hi != lo {
-                out.push('-');
-                push_literal(hi, out);
-            }
-            wrote = true;
-        }
-    }
-    if !wrote {
-        out.push_str(NOTHING);
-    }
 }
 
 /// Translate an escape outside brackets, as Go's parser reads it; `chars`
 /// starts at the backslash and `fold` says whether `(?i)` is on. `None` if Go
 /// rejects it.
 fn translate_escape(chars: &mut Chars<'_>, fold: bool, out: &mut String) -> Option<()> {
-    match class_escape(chars, fold)? {
-        Some(ClassEscape::Perl(class)) => {
-            out.push_str(&format!("[{class}]"));
-            return Some(());
-        }
-        Some(ClassEscape::Unicode(class)) => {
-            push_code_points(&class, fold, out);
-            return Some(());
-        }
-        None => {}
+    if let Some(class) = class_escape(chars, fold)? {
+        return push_class(&[class], false, fold, out);
     }
     chars.next(); // the backslash
     match *chars.peek()? {
@@ -491,14 +480,23 @@ fn translate_escape(chars: &mut Chars<'_>, fold: bool, out: &mut String) -> Opti
         }
         'Q' => {
             chars.next();
-            out.push_str(&regex::escape(&quoted_literal(chars)));
+            for c in quoted_literal(chars).chars() {
+                push_code_point(c.into(), fold, out);
+            }
         }
         _ => {
             let code = escaped_code_point(chars)?;
-            push_range(code, code, out);
+            push_code_point(code, fold, out);
         }
     }
     Some(())
+}
+
+/// Append the code point `code` as an atom, with the characters it folds to
+/// if `fold`.
+fn push_code_point(code: u32, fold: bool, out: &mut String) {
+    let class = fold.then(|| fold::orbit(code)).flatten();
+    push_code_points(&class.unwrap_or_else(|| code_point_range(code, code)), out);
 }
 
 /// Consume text up to `\E` (or the end) after a `\Q`.

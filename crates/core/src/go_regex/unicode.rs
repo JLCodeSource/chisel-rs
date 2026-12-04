@@ -5,8 +5,8 @@
 //! pins.
 
 use super::unicode_tables::{CATEGORIES, CATEGORY_ALIASES, SCRIPTS, Table};
-use super::{Chars, closed_by};
-use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
+use super::{Chars, char_range, closed_by};
+use regex_syntax::hir::ClassUnicode;
 
 /// Every code point (Go's `anyTable`).
 const ANY: Table = &[(0, 0x10FFFF, 1)];
@@ -19,7 +19,7 @@ const ASCII_FOLD: Table = &[(0x17F, 0x17F, 1), (0x212A, 0x212A, 1)];
 /// one-letter name or one in braces, where Go allows a leading `^` to negate
 /// (`\p{^Greek}`). Under `(?i)` (`fold`) Go adds the table's own fold table
 /// (`unicode.FoldCategory`, `unicode.FoldScript`), not the case closure the
-/// regex crate would take, so the class must be written with case folding off.
+/// regex crate would take.
 pub(super) fn class(negated: bool, fold: bool, chars: &mut Chars<'_>) -> Option<ClassUnicode> {
     let mut name = match chars.next()? {
         '{' => closed_by(chars, '}')?,
@@ -85,28 +85,16 @@ fn code_points(table: Table) -> ClassUnicode {
     let mut ranges = Vec::new();
     for &(lo, hi, stride) in table {
         if stride == 1 {
-            push_chars(lo, hi, &mut ranges);
+            ranges.extend(char_range(lo, hi));
         } else {
-            for c in (lo..=hi).step_by(stride as usize) {
-                push_chars(c, c, &mut ranges);
-            }
+            ranges.extend(
+                (lo..=hi)
+                    .step_by(stride as usize)
+                    .filter_map(|c| char_range(c, c)),
+            );
         }
     }
     ClassUnicode::new(ranges)
-}
-
-/// Push the `char`s in the code points `lo..=hi`, if any. A `char` range
-/// never holds surrogates, so one spanning them stays in one piece (split in
-/// two, its halves would not merge back) and an end in them moves out.
-fn push_chars(lo: u32, hi: u32, ranges: &mut Vec<ClassUnicodeRange>) {
-    let surrogates = 0xD800..=0xDFFF;
-    let lo = if surrogates.contains(&lo) { 0xE000 } else { lo };
-    let hi = if surrogates.contains(&hi) { 0xD7FF } else { hi };
-    if let (Some(lo), Some(hi)) = (char::from_u32(lo), char::from_u32(hi))
-        && lo <= hi
-    {
-        ranges.push(ClassUnicodeRange::new(lo, hi));
-    }
 }
 
 /// Go's `canonicalName`: `_`, `-` and spaces dropped, the first letter
