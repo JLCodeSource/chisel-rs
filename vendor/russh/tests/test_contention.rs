@@ -16,6 +16,8 @@ use tokio::time::timeout;
 
 static DATA_SIZE: usize = 20_000_000;
 static THREADS: usize = 16;
+/// How late the server binds the forwarded listener (see `tcpip_forward`).
+const BIND_DELAY: Duration = Duration::from_millis(200);
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_contention() -> Result<(), anyhow::Error> {
@@ -139,6 +141,9 @@ impl russh::server::Handler for Server {
         let tcp_addr = self.0;
         let handle = session.handle();
         tokio::spawn(async move {
+            // A loaded runner can be this slow to get to the bind (crs-amf); the client
+            // must not connect before the listener is bound.
+            tokio::time::sleep(BIND_DELAY).await;
             let listener = TcpListener::bind(tcp_addr).await.unwrap();
             while let Ok((mut stream, _)) = listener.accept().await {
                 let handle = handle.clone();
