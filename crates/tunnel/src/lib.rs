@@ -10,6 +10,7 @@
 
 #[doc(hidden)]
 pub mod listen;
+mod prefixed;
 mod socks;
 mod socks_relay;
 mod socks_udp;
@@ -23,6 +24,8 @@ pub mod tcp;
 pub mod udp;
 mod ws;
 
+#[doc(hidden)]
+pub use prefixed::Prefixed;
 #[doc(hidden)]
 pub use socks::{DESTINATION as SOCKS_DESTINATION, serve as serve_socks};
 #[doc(hidden)]

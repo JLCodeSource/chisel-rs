@@ -5,7 +5,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chisel_tunnel::{MAX_HEAD, PROTOCOL_VERSION, WsStream, read_head, ws_accept, ws_upgrade};
+use chisel_tunnel::{
+    MAX_HEAD, PROTOCOL_VERSION, Prefixed, WsStream, read_head, ws_accept, ws_upgrade,
+};
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio_rustls::client::TlsStream;
@@ -16,6 +18,9 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::Role;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The client end `ws_upgrade` returns over a duplex pipe.
+type ClientWs = WsStream<WebSocketStream<Prefixed<DuplexStream>>>;
 
 /// A parsed upgrade request: its request line and headers in order.
 struct Request {
@@ -69,11 +74,7 @@ fn go_101(req: &Request) -> String {
 async fn upgrade_against(
     headers: &[(&str, &str)],
     respond: impl FnOnce(&Request) -> String + Send + 'static,
-) -> (
-    std::io::Result<WsStream<WebSocketStream<DuplexStream>>>,
-    Request,
-    DuplexStream,
-) {
+) -> (std::io::Result<ClientWs>, Request, DuplexStream) {
     let (client, mut server) = tokio::io::duplex(1 << 20);
     let peer = tokio::spawn(async move {
         let req = Request::read(&mut server).await;
@@ -96,20 +97,14 @@ async fn upgrade_against(
 
 /// A connected pair: the chisel client (`ws_upgrade`) and a raw tungstenite server on the
 /// other end, to see exactly which messages the client sends and to send it any message.
-async fn client_and_raw_server() -> (
-    WsStream<WebSocketStream<DuplexStream>>,
-    WebSocketStream<DuplexStream>,
-) {
+async fn client_and_raw_server() -> (ClientWs, WebSocketStream<DuplexStream>) {
     let (ws, _req, server) = upgrade_against(&[], go_101).await;
     let raw = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
     (ws.unwrap(), raw)
 }
 
 /// A connected pair of chisel ends: `ws_upgrade` against `ws_accept`.
-async fn client_and_server() -> (
-    WsStream<WebSocketStream<DuplexStream>>,
-    WsStream<WebSocketStream<DuplexStream>>,
-) {
+async fn client_and_server() -> (ClientWs, WsStream<WebSocketStream<DuplexStream>>) {
     let (client, mut server) = tokio::io::duplex(1 << 20);
     let accept = tokio::spawn(async move {
         let req = Request::read(&mut server).await;
@@ -542,7 +537,7 @@ async fn tls_listener(
 async fn upgrade_tls_to(
     addr: std::net::SocketAddr,
     config: Arc<tokio_rustls::rustls::ClientConfig>,
-) -> std::io::Result<WsStream<WebSocketStream<TlsStream<tokio::net::TcpStream>>>> {
+) -> std::io::Result<WsStream<WebSocketStream<Prefixed<TlsStream<tokio::net::TcpStream>>>>> {
     let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
     chisel_tunnel::ws_upgrade_tls(
         tcp,

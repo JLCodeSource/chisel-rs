@@ -16,6 +16,8 @@ use tokio_tungstenite::tungstenite::handshake::client::generate_key;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
+use crate::prefixed::Prefixed;
+
 /// The WebSocket subprotocol and SSH banner infix (`share/version.go:12`).
 pub const PROTOCOL_VERSION: &str = "chisel-v3";
 
@@ -172,7 +174,7 @@ pub async fn ws_upgrade_tls(
     path: &str,
     headers: &[(String, String)],
     buff_size: usize,
-) -> io::Result<WsStream<WebSocketStream<TlsStream<TcpStream>>>> {
+) -> io::Result<WsStream<WebSocketStream<Prefixed<TlsStream<TcpStream>>>>> {
     let tls = TlsConnector::from(config).connect(server_name, tcp).await?;
     ws_upgrade(tls, host_port, path, headers, buff_size).await
 }
@@ -191,7 +193,7 @@ pub async fn ws_upgrade<S>(
     path: &str,
     headers: &[(String, String)],
     buff_size: usize,
-) -> io::Result<WsStream<WebSocketStream<S>>>
+) -> io::Result<WsStream<WebSocketStream<Prefixed<S>>>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -215,7 +217,9 @@ where
     req.push_str("\r\n");
     tcp.write_all(req.as_bytes()).await?;
 
-    let head = read_head(&mut tcp, MAX_HEAD).await?;
+    // In chunks; frames the server sent with the 101 stay in `tcp` for the websocket.
+    let mut tcp = Prefixed::new(tcp);
+    let head = tcp.read_head(MAX_HEAD).await?;
     let head = String::from_utf8_lossy(&head);
     let status = head.lines().next().unwrap_or("");
     if !status.starts_with("HTTP/1.1 101") {
