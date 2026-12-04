@@ -18,7 +18,7 @@ var (
 )
 
 // FreePort returns a port that was free a moment ago, for TCP and UDP on every local address,
-// and has not been returned before by this process. With CHISEL_PORT_RANGE=lo-hi (set by the
+// and that this process has not handed to a test still running. With CHISEL_PORT_RANGE=lo-hi (set by the
 // matrix so concurrent combos cannot collide) it picks from that range, else from
 // defaultPortRange outside the kernel's ephemeral range, so no kernel-chosen bind can take the
 // port before the test binds it (crs-rpo). Either way it skips ports another live process has
@@ -47,8 +47,8 @@ func listenLocal(t testing.TB) net.Listener {
 // A port that a host's kernel would still pick is skipped.
 const defaultPortLo, defaultPortHi = 10000, 19999
 
-// reservePort finds a port as FreePort describes, marks it returned, and hands back the
-// listener that proved it free.
+// reservePort finds a port as FreePort describes, marks it returned until the test ends, and
+// hands back the listener that proved it free.
 func reservePort(t testing.TB) net.Listener {
 	t.Helper()
 	lo, hi := defaultPortLo, defaultPortHi
@@ -61,16 +61,31 @@ func reservePort(t testing.TB) net.Listener {
 	defer portMu.Unlock()
 	for range 1000 {
 		p := lo + rand.IntN(hi-lo+1)
-		if p >= elo && p <= ehi || portUsed[p] || !claimPort(p) {
+		if p >= elo && p <= ehi || portUsed[p] {
+			continue
+		}
+		claim, ok := claimPort(p)
+		if !ok {
 			continue
 		}
 		if l, ok := probe(p); ok {
 			portUsed[p] = true
+			t.Cleanup(func() { releasePort(p, claim) })
 			return l
 		}
+		releaseClaim(claim)
 	}
 	t.Fatalf("no free port %s", where)
 	return nil
+}
+
+// releasePort returns port p to the pool, and gives up its claim, when the test it was handed
+// to has ended: every process and listener the test started on it has been stopped by then.
+func releasePort(p int, claim string) {
+	portMu.Lock()
+	defer portMu.Unlock()
+	delete(portUsed, p)
+	releaseClaim(claim)
 }
 
 // probe reports whether port p is free for every bind a test makes of it: TCP and UDP on the
