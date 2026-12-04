@@ -257,7 +257,7 @@ where
 /// A `udpsocks` remote on an already bound TCP listener (Go `newSocksProxy` + `run`): binds the
 /// UDP relay beside it (a bind failure keeps TCP SOCKS available), reads the `CHISEL_UDP_*`
 /// limits, serves until the listener fails, and reports Go's info lines through `log`. `open` is
-/// as for [`serve`].
+/// as for `serve`.
 pub async fn serve_udpsocks<S, F, Fut>(tcp: TcpListener, log: Log, open: F)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,

@@ -85,7 +85,7 @@ pub fn usage_message(e: &clap::Error, original: &[String]) -> Option<String> {
 }
 
 /// Returns the help screen Go would print on stdout (exit 0) for `args`
-/// (without argv[0]), or `None` if the arguments are not a help request and
+/// (without `argv[0]`), or `None` if the arguments are not a help request and
 /// should be parsed normally. No arguments at all prints root help, like Go.
 pub fn for_args(args: &[String], version: &str) -> Option<String> {
     let template = match args.first().map(String::as_str) {

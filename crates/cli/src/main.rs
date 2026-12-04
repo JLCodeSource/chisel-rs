@@ -60,7 +60,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// Parse `args` (without argv[0]) after Go-style flag normalization.
+/// Parse `args` (without `argv[0]`) after Go-style flag normalization.
 fn parse(args: &[String]) -> Result<Cli, clap::Error> {
     let argv =
         std::iter::once("chisel".to_string()).chain(argv::normalize_args(args, &Cli::command()));

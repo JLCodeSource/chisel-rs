@@ -84,3 +84,8 @@ coverage:
 .PHONY: ratchet-slow
 ratchet-slow:
 	SLOW=1 $(MAKE) ratchet
+
+# The Rust API docs with rustdoc warnings denied, as CI builds them (crs-14d).
+.PHONY: doc
+doc:
+	RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --workspace --all-features

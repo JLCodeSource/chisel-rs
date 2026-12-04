@@ -25,7 +25,7 @@ pub struct ServerArgs {
     /// Path to a PEM-encoded SSH private key, or the inline "ck-" key ($CHISEL_KEY_FILE).
     #[arg(long)]
     pub keyfile: Option<String>,
-    /// Path to a users.json file of {"<user:pass>": ["<addr-regex>", ...]}.
+    /// Path to a users.json file of `{"<user:pass>": ["<addr-regex>", ...]}`.
     #[arg(long)]
     pub authfile: Option<String>,
     /// A single user with full access, "<user:pass>" ($AUTH).

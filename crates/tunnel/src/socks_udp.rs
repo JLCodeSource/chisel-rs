@@ -267,7 +267,7 @@ impl<S> Exit<S> {
 
 type Sockets = HashMap<bool, Arc<UdpSocket>>;
 
-/// Serve one association on the exit (Go `handleSocksUDP`): announce [`READY`], then relay each
+/// Serve one association on the exit (Go `handleSocksUDP`): announce `READY`, then relay each
 /// framed datagram to its destination and each reply back. Returns when the channel ends.
 pub async fn serve_exit<S>(mut stream: S, limits: Limits) -> io::Result<()>
 where

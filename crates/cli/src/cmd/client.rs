@@ -22,7 +22,7 @@ pub struct ClientArgs {
     /// Fingerprint of the server's public key for host-key validation.
     #[arg(long)]
     pub fingerprint: Option<String>,
-    /// "<user>:<pass>" credentials ($AUTH).
+    /// `<user>:<pass>` credentials (`$AUTH`).
     #[arg(long, env = "AUTH")]
     pub auth: Option<String>,
     /// Keepalive interval with a unit, e.g. '5s' or '2m' (default 25s; 0s disables).
