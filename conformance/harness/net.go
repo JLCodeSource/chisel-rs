@@ -112,3 +112,16 @@ func RequireSecondLoopback(t testing.TB) {
 	}
 	l.Close()
 }
+
+// ephemeralRange is the kernel's ephemeral port range, the ports it picks for a bind to port 0
+// and for the local end of an outgoing connection: Linux's ip_local_port_range, else the IANA
+// range that macOS and Windows use by default.
+func ephemeralRange() (lo, hi int) {
+	b, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range")
+	if err == nil {
+		if _, err := fmt.Sscanf(string(b), "%d %d", &lo, &hi); err == nil && hi >= lo {
+			return lo, hi
+		}
+	}
+	return 49152, 65535
+}
