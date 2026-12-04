@@ -23,6 +23,10 @@ func TestHarnessListenersNeverTakeAPortFreePortHandedOut(t *testing.T) {
 		"StartHTTP":           func(t *testing.T) int { return portOf(t, StartHTTP(t, http.NotFoundHandler())) },
 		"StartOneShotEcho":    func(t *testing.T) int { return portOf(t, StartOneShotEcho(t).Addr) },
 		"StartSilentListener": func(t *testing.T) int { return StartSilentListener(t) },
+		"StartStalledWSServer": func(t *testing.T) int {
+			port, _ := StartStalledWSServer(t)
+			return port
+		},
 		"StartFreezableProxy": func(t *testing.T) int { return StartFreezableProxy(t, "127.0.0.1:1").Port },
 	} {
 		t.Run(name, func(t *testing.T) { assertListensBesideHandedOut(t, start) })
