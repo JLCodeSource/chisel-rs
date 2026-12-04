@@ -150,6 +150,24 @@ func streamRefused(t *testing.T, port int) string {
 	return fmt.Sprintf("Stream error: ssh: rejected: connect failed (%q)", refusedDial(t, port))
 }
 
+// crs-1xx: Go's Proxy.listen does nothing for a stdio remote
+// (share/tunnel/tunnel_in_proxy.go:47-48), so unlike a TCP or UDP remote it
+// never logs "tun: proxy#stdio=>...: Listening", even with -v. The first pass
+// opening shows the remotes are bound, after which the line would be there.
+//
+// conformance:tags parity
+func TestStdioClientLogsNoListeningLine(t *testing.T) {
+	target := harness.StartOneShotEcho(t)
+	srv := harness.StartServer(t)
+	c := harness.StartStdioClient(t, srv.Via("-v"), "stdio:"+target.Addr)
+	c.AssertEcho(t, "first")
+	proxy := "client: tun: proxy#stdio=>" + portOf(t, target.Addr)
+	c.WaitLog(t, proxy+": conn#1: Open", 5*time.Second)
+	if strings.Contains(c.Logs(), proxy+": Listening") {
+		t.Fatalf("stdio client logged %q, which Go never does:\n%s", proxy+": Listening", c.Logs())
+	}
+}
+
 // portOf is the port of a host:port address. Go's Remote.String drops a
 // 127.0.0.1 host, so a proxy for one is named by its port alone.
 func portOf(t *testing.T, addr string) string {
