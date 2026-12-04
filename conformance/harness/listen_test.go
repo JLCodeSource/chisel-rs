@@ -3,6 +3,7 @@ package harness
 import (
 	"fmt"
 	"net"
+	"net/http"
 	"strconv"
 	"testing"
 )
@@ -27,12 +28,39 @@ func twoFreePorts(t *testing.T) int {
 // harness's own listeners draw from FreePort's pool, which never repeats a port. With the
 // pool narrowed to two ports and one handed out, StartEcho must listen on the other.
 func TestStartEchoNeverTakesAPortFreePortHandedOut(t *testing.T) {
+	assertListensBesideHandedOut(t, func(t *testing.T) int { return portOf(t, StartEcho(t)) })
+}
+
+// The same holds for every harness listener, not just StartEcho.
+func TestHarnessListenersNeverTakeAPortFreePortHandedOut(t *testing.T) {
+	for name, start := range map[string]func(t *testing.T) int{
+		"StartHTTP":           func(t *testing.T) int { return portOf(t, StartHTTP(t, http.NotFoundHandler())) },
+		"StartOneShotEcho":    func(t *testing.T) int { return portOf(t, StartOneShotEcho(t).Addr) },
+		"StartSilentListener": func(t *testing.T) int { return StartSilentListener(t) },
+		"StartFreezableProxy": func(t *testing.T) int { return StartFreezableProxy(t, "127.0.0.1:1").Port },
+	} {
+		t.Run(name, func(t *testing.T) { assertListensBesideHandedOut(t, start) })
+	}
+}
+
+// assertListensBesideHandedOut narrows FreePort's pool to two free ports, has FreePort hand
+// one out, and requires start's listener to be on the other.
+func assertListensBesideHandedOut(t *testing.T, start func(t *testing.T) int) {
+	t.Helper()
 	lo := twoFreePorts(t)
 	t.Setenv("CHISEL_PORT_RANGE", fmt.Sprintf("%d-%d", lo, lo+1))
 	handed := FreePort(t)
-	_, p, _ := net.SplitHostPort(StartEcho(t))
-	port, _ := strconv.Atoi(p)
-	if want := 2*lo + 1 - handed; port != want {
-		t.Fatalf("StartEcho listens on %d; FreePort handed out %d from its pool %d-%d, so the echo server should have the other port, %d", port, handed, lo, lo+1, want)
+	if port, want := start(t), 2*lo+1-handed; port != want {
+		t.Fatalf("the listener is on %d; FreePort handed out %d from its pool %d-%d, so the listener should have the other port, %d", port, handed, lo, lo+1, want)
 	}
+}
+
+func portOf(t *testing.T, addr string) int {
+	t.Helper()
+	_, p, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, _ := strconv.Atoi(p)
+	return port
 }
