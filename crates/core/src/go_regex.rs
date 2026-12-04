@@ -16,7 +16,6 @@
 //! matching nothing. The authfile cases in `fixtures/users.json` hold Go's verdicts.
 
 mod unicode;
-mod unicode_names;
 #[rustfmt::skip]
 mod unicode_tables;
 

@@ -1,10 +1,10 @@
 //! Go's `\p{Name}` classes: how Go's regexp resolves a property name
-//! (`unicodeTable` in regexp/syntax), over the name lists in
-//! `unicode_names.rs`, and the code points it gives the class, from Go's own
-//! tables in `unicode_tables.rs` rather than the regex crate's. Everything
-//! here follows the Go toolchain upstream/chisel pins.
+//! (`unicodeTable` in regexp/syntax) and the code points it gives the class,
+//! from Go's own tables and names in `unicode_tables.rs` rather than the
+//! regex crate's. Everything here follows the Go toolchain upstream/chisel
+//! pins.
 
-use super::unicode_tables::{CATEGORIES, SCRIPTS, Table};
+use super::unicode_tables::{CATEGORIES, CATEGORY_ALIASES, SCRIPTS, Table};
 use super::{Chars, closed_by};
 use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
 
@@ -48,40 +48,34 @@ pub(super) fn class(negated: bool, fold: bool, chars: &mut Chars<'_>) -> Option<
 /// forms of the category long names and of the script names. `None` if Go
 /// does not know the name.
 fn tables(name: &str) -> Option<(Table, Table, bool)> {
-    use super::unicode_names::{
-        CATEGORIES as CATEGORY_NAMES, CATEGORY_ALIASES, SCRIPTS as SCRIPT_NAMES,
-    };
     let name = canonical_name(name);
     let (table, fold) = match name.as_str() {
         "Any" => (ANY, ANY),
         "Assigned" => {
-            let cn = lookup(&CATEGORIES, "Cn")?;
-            return Some((cn.0, cn.0, true));
+            let (cn, _) = named(&CATEGORIES, |n| n == "Cn")?;
+            return Some((cn, cn, true));
         }
         "Ascii" => (ASCII, ASCII_FOLD),
-        "Lc" => lookup(&CATEGORIES, "LC")?,
-        c if CATEGORY_NAMES.contains(&c) => lookup(&CATEGORIES, c)?,
-        c if SCRIPT_NAMES.contains(&c) => lookup(&SCRIPTS, c)?,
-        c => {
-            if let Some((_, category)) = CATEGORY_ALIASES
-                .iter()
-                .find(|(alias, _)| canonical_name(alias) == c)
-            {
-                lookup(&CATEGORIES, category)?
-            } else {
-                let script = SCRIPT_NAMES.iter().find(|s| canonical_name(s) == c)?;
-                lookup(&SCRIPTS, script)?
-            }
-        }
+        "Lc" => named(&CATEGORIES, |n| n == "LC")?,
+        c => named(&CATEGORIES, |n| n == c)
+            .or_else(|| named(&SCRIPTS, |n| n == c))
+            .or_else(|| {
+                let (_, category) = CATEGORY_ALIASES
+                    .iter()
+                    .find(|(alias, _)| canonical_name(alias) == c)?;
+                named(&CATEGORIES, |n| n == *category)
+            })
+            .or_else(|| named(&SCRIPTS, |n| canonical_name(n) == c))?,
     };
     Some((table, fold, false))
 }
 
-/// The table and fold table named `name` in `tables`.
-fn lookup(tables: &[(&str, Table, Table)], name: &str) -> Option<(Table, Table)> {
+/// The table and fold table of the first entry of `tables` whose name
+/// satisfies `is`.
+fn named(tables: &[(&str, Table, Table)], is: impl Fn(&str) -> bool) -> Option<(Table, Table)> {
     tables
         .iter()
-        .find(|(n, ..)| *n == name)
+        .find(|(name, ..)| is(name))
         .map(|&(_, table, fold)| (table, fold))
 }
 
