@@ -140,11 +140,12 @@ impl russh::server::Handler for Server {
     ) -> Result<bool, Self::Error> {
         let tcp_addr = self.0;
         let handle = session.handle();
+        // Bind before replying: the client connects as soon as its tcpip_forward
+        // returns, so the reply is what says the listener is ready. A loaded runner
+        // can be this slow to get to the bind (crs-amf).
+        tokio::time::sleep(BIND_DELAY).await;
+        let listener = TcpListener::bind(tcp_addr).await?;
         tokio::spawn(async move {
-            // A loaded runner can be this slow to get to the bind (crs-amf); the client
-            // must not connect before the listener is bound.
-            tokio::time::sleep(BIND_DELAY).await;
-            let listener = TcpListener::bind(tcp_addr).await.unwrap();
             while let Ok((mut stream, _)) = listener.accept().await {
                 let handle = handle.clone();
                 tokio::spawn(async move {
