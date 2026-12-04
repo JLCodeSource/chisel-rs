@@ -737,18 +737,8 @@ async fn serve_stdio(log: Logger, slot: Slot, wait: Duration, name: String, dest
         count += 1;
         let name = format!("{name}: conn#{count}");
         async move {
-            let open = async {
-                let session = session_for(&mut slot, wait)
-                    .await
-                    .ok_or(Unopened::NoTunnel)?;
-                let chan = session
-                    .channel_open_custom("chisel", dest.as_bytes())
-                    .await
-                    .map_err(|e| Unopened::Refused(chisel_tunnel::open_error_text(&e)))?;
-                Ok(chan)
-            };
             pipe_remote_with(
-                open,
+                open_channel(&mut slot, wait, &dest),
                 pipe_stdio,
                 |line| debug!(log, "tun: proxy#{name}: {line}"),
                 |line| info!(log, "tun: proxy#{name}: {line}"),
@@ -890,16 +880,7 @@ async fn serve_accepted<A, F>(
         let name = format!("{name}: conn#{count}");
         let log = log.clone();
         tokio::spawn(async move {
-            let open = async {
-                let session = session_for(&mut slot, wait)
-                    .await
-                    .ok_or(Unopened::NoTunnel)?;
-                let chan = session
-                    .channel_open_custom("chisel", dest.as_bytes())
-                    .await
-                    .map_err(|e| Unopened::Refused(chisel_tunnel::open_error_text(&e)))?;
-                Ok(chan.into_stream())
-            };
+            let open = async { Ok(open_channel(&mut slot, wait, &dest).await?.into_stream()) };
             pipe_remote(
                 conn,
                 open,
@@ -909,6 +890,20 @@ async fn serve_accepted<A, F>(
             .await;
         });
     }
+}
+
+/// A proxy connection's `chisel` channel to `dest`: Go's `pipeRemote` waits up to `wait` for the
+/// tunnel (`getSSH`), then opens the channel; either failure is what Go logs for it.
+async fn open_channel(
+    slot: &mut Slot,
+    wait: Duration,
+    dest: &str,
+) -> Result<Channel<Msg>, Unopened> {
+    let session = session_for(slot, wait).await.ok_or(Unopened::NoTunnel)?;
+    session
+        .channel_open_custom("chisel", dest.as_bytes())
+        .await
+        .map_err(|e| Unopened::Refused(chisel_tunnel::open_error_text(&e)))
 }
 
 /// The SSH client settings: Go's cipher order (see [`chisel_tunnel::ssh::preferred`]).
