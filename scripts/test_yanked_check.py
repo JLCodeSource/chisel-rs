@@ -3,8 +3,6 @@
 The crates.io index is faked here; CI runs the script itself against the real index.
 """
 
-import importlib.machinery
-import importlib.util
 import io
 import json
 import re
@@ -14,6 +12,8 @@ import unittest
 from collections import Counter
 import urllib.error
 from pathlib import Path
+
+from script_module import load_script
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "yanked-check"
@@ -44,15 +44,7 @@ source = "git+https://example.invalid/forked#abc"
 """
 
 
-def load_script():
-    loader = importlib.machinery.SourceFileLoader("yanked_check", str(SCRIPT))
-    spec = importlib.util.spec_from_loader("yanked_check", loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
-
-
-yc = load_script()
+yc = load_script(SCRIPT)
 
 
 def index(*versions):
