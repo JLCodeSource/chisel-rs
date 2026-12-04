@@ -60,28 +60,92 @@ pub fn dial_error_text(dest: &str, err: &io::Error) -> String {
     }
     match err.kind() {
         io::ErrorKind::TimedOut => format!("dial tcp {dest}: i/o timeout"),
-        _ => format!("dial tcp {dest}: connect: {}", os_error_text(err)),
+        _ => format!("dial tcp {dest}: {}", os_error_text(Syscall::Connect, err)),
     }
 }
 
 /// Go's `*net.OpError` text for a failed read on the connection from `local` to `peer`.
 pub fn read_error_text(local: SocketAddr, peer: SocketAddr, err: &io::Error) -> String {
-    format!("read tcp {local}->{peer}: read: {}", os_error_text(err))
+    format!(
+        "read tcp {local}->{peer}: {}",
+        os_error_text(Syscall::Read, err)
+    )
 }
 
-/// An OS error as Go's `syscall.Errno` prints it: lower case, without Rust's
-/// ` (os error N)` suffix.
-fn os_error_text(err: &io::Error) -> String {
-    let text = err.to_string();
-    text.split(" (os error")
-        .next()
-        .unwrap_or(&text)
-        .to_lowercase()
+/// The syscall a Go `*net.OpError` names before the OS error text.
+#[derive(Clone, Copy)]
+enum Syscall {
+    Connect,
+    Read,
+}
+
+/// `call` failing with `err`, as Go's `os.SyscallError` prints it on this platform.
+/// Errors that did not come from the OS (no errno) read the POSIX way.
+fn os_error_text(call: Syscall, err: &io::Error) -> String {
+    let windows = cfg!(windows) && err.raw_os_error().is_some();
+    syscall_error_text(call, &chisel_core::errno::os_message(err), windows)
+}
+
+/// `call` failing with the OS's `message`: POSIX Go names the syscall and lower-cases the
+/// errno text; Windows Go names the Winsock call and keeps `FormatMessage`'s text as is.
+fn syscall_error_text(call: Syscall, message: &str, windows: bool) -> String {
+    let name = call.name(windows);
+    if windows {
+        format!("{name}: {message}")
+    } else {
+        format!("{name}: {}", message.to_lowercase())
+    }
+}
+
+impl Syscall {
+    /// The call's name in Go's error text on POSIX or on Windows.
+    fn name(self, windows: bool) -> &'static str {
+        match (self, windows) {
+            (Syscall::Connect, false) => "connect",
+            (Syscall::Read, false) => "read",
+            (Syscall::Connect, true) => "connectex",
+            (Syscall::Read, true) => "wsarecv",
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go's `*net.OpError` names the syscall before the OS text, and the names and wording
+    /// are the platform's: POSIX `connect`/`read` with the errno's lower-case text, Windows
+    /// `connectex`/`wsarecv` with `FormatMessage`'s own text, capitals and full stop kept.
+    /// Checked for both platforms on every OS, since only one of them runs each lane.
+    #[test]
+    fn syscall_errors_read_like_gos_on_each_platform() {
+        let refused = "No connection could be made because the target machine actively refused it.";
+        let reset = "An existing connection was forcibly closed by the remote host.";
+        let cases = [
+            (
+                Syscall::Connect,
+                "Connection refused",
+                false,
+                "connect: connection refused",
+            ),
+            (
+                Syscall::Read,
+                "Connection reset by peer",
+                false,
+                "read: connection reset by peer",
+            ),
+            (
+                Syscall::Connect,
+                refused,
+                true,
+                &format!("connectex: {refused}"),
+            ),
+            (Syscall::Read, reset, true, &format!("wsarecv: {reset}")),
+        ];
+        for (call, message, windows, want) in cases {
+            assert_eq!(syscall_error_text(call, message, windows), want);
+        }
+    }
 
     /// Go's `net.Dialer` error texts, which Go sends as the channel reject reason.
     #[test]

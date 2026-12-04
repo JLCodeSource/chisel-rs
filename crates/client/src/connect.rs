@@ -80,8 +80,7 @@ fn io_cause(err: &(dyn std::error::Error + 'static)) -> Option<String> {
             if io.kind() == std::io::ErrorKind::UnexpectedEof {
                 return None;
             }
-            let text = io.to_string();
-            let text = text.split(" (os error").next().unwrap_or(&text);
+            let text = chisel_core::errno::os_message(io);
             let mut chars = text.chars();
             return Some(
                 chars

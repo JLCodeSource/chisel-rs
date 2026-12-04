@@ -1,10 +1,7 @@
 # Tests in ../rust-rust.txt that are not expected on windows: reasons in docs/conformance-platforms.md
 TestAuthFileReloadRenameOver
 TestAuthFileReloadSymlinkSwap
-TestBackendHangupBeforeAnswerIsBadGatewayAndLogged
-TestBackendUnreachableIsBadGatewayAndLogged
 TestClientLogsConnectionErrorOnReset
-TestClientLogsStreamErrorWhenTheTargetRefuses
 TestClientPidFile
 TestClientSIGHUPCutsBackoffShort
 TestClientSIGINTExitsZero
@@ -13,7 +10,6 @@ TestClientStatsSignalLogsStats
 TestKeygenWritesKeyFileMode0600
 TestQuietOmitsTunnelDebugLines
 TestServerLogsSessionClose
-TestServerLogsStreamErrorWhenTheReverseTargetRefuses
 TestServerPidFile
 TestServerSIGINTExitsZero
 TestServerSIGTERMClosesClientTunnels
@@ -23,7 +19,6 @@ TestServerStatsSignalLogsStats
 TestServerVerboseLogsTunnelLines
 TestShutdownGraceBoundsInFlightRequests
 TestSocksUDPDisconnectClosesControl
-TestStdioClientLogsStreamErrorPerPass
 TestTLSServerMissingCAIsFatal
 TestTLSServerMissingCertFileIsFatal
 TestVerboseLogsReverseTunnelLines
