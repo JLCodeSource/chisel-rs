@@ -336,6 +336,36 @@ mod tests {
         }
     }
 
+    /// A read that fails like a peer's reset.
+    struct ResetRead;
+
+    impl AsyncRead for ResetRead {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+        }
+    }
+
+    /// A stream that yields `data` and then fails to read; its writes are discarded.
+    fn resets_after(data: &'static [u8]) -> impl AsyncRead + AsyncWrite + Unpin {
+        tokio::io::join(data.chain(ResetRead), tokio::io::sink())
+    }
+
+    /// A stream with nothing to read; its writes are discarded.
+    fn quiet() -> impl AsyncRead + AsyncWrite + Unpin {
+        tokio::io::join(tokio::io::empty(), tokio::io::sink())
+    }
+
+    /// Go's `cio.Pipe` keeps each direction's `io.Copy` count when the copy fails.
+    #[tokio::test]
+    async fn pipe_counts_what_a_failed_copy_moved() {
+        assert_eq!(pipe(&mut resets_after(b"hello"), &mut quiet()).await, (5, 0));
+        assert_eq!(pipe(&mut quiet(), &mut resets_after(b"abc")).await, (0, 3));
+    }
+
     /// A copy chunk is read at most `COPY_BUF_SIZE` at a time and written as one write.
     #[tokio::test]
     async fn pipe_forwards_a_full_buffer_as_one_write() {
