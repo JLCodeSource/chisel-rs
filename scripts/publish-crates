@@ -124,9 +124,8 @@ def claiming_workspace(root):
 
 
 def enclosing_workspace(root):
-    """The Cargo.toml of a workspace in a directory above root, if any. cargo walks up
-    from a crate to find its workspace, and chisel-rs-russh (excluded from ours) would be
-    claimed by such an outer one and refused."""
+    """The Cargo.toml of a workspace in a directory above root, if any: where cargo's
+    walk up from a crate without a workspace of its own ends (see claiming_workspace)."""
     for parent in Path(root).absolute().parents:
         manifest = parent / "Cargo.toml"
         if manifest.is_file() and "workspace" in _load(manifest):
