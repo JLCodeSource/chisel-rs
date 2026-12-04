@@ -3,10 +3,9 @@
 The crates.io index is faked here; CI runs the script itself against the real index.
 """
 
-import importlib.machinery
-import importlib.util
 import io
 import json
+import re
 import tempfile
 import threading
 import unittest
@@ -14,9 +13,12 @@ from collections import Counter
 import urllib.error
 from pathlib import Path
 
+from script_module import load_script
+
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "yanked-check"
 WORKFLOW = ROOT / ".github" / "workflows" / "commit-lint.yml"
+SCHEDULED = ROOT / ".github" / "workflows" / "yanked-check.yml"
 
 LOCK = """\
 version = 4
@@ -42,15 +44,7 @@ source = "git+https://example.invalid/forked#abc"
 """
 
 
-def load_script():
-    loader = importlib.machinery.SourceFileLoader("yanked_check", str(SCRIPT))
-    spec = importlib.util.spec_from_loader("yanked_check", loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
-
-
-yc = load_script()
+yc = load_script(SCRIPT)
 
 
 def index(*versions):
@@ -246,6 +240,32 @@ class Wiring(unittest.TestCase):
 
     def test_user_agent_names_the_repo(self):
         self.assertIn("github.com/JLCodeSource/chisel-rs", yc.USER_AGENT)
+
+
+class Scheduled(unittest.TestCase):
+    """A crate yanked between pushes shows up on its own, weekly (bead crs-wsf), instead of
+    failing the next unrelated push."""
+
+    def setUp(self):
+        self.assertTrue(SCHEDULED.is_file(), "no .github/workflows/yanked-check.yml")
+        self.text = SCHEDULED.read_text()
+
+    def test_runs_weekly(self):
+        cron = re.search(r"\n  schedule:\n    - cron: [\"']([^\"']+)[\"'](?: #.*)?\n", self.text)
+        self.assertIsNotNone(cron, "no schedule trigger")
+        minute, hour, day, month, weekday = cron.group(1).split()
+        # Once a week: one fixed time on one day of the week.
+        self.assertTrue(minute.isdigit() and hour.isdigit(), cron.group(1))
+        self.assertEqual((day, month), ("*", "*"))
+        self.assertRegex(weekday, r"^[0-6]$")
+
+    def test_can_be_run_by_hand(self):
+        self.assertIn("\n  workflow_dispatch:\n", self.text)
+
+    def test_runs_the_check_with_read_only_permissions(self):
+        self.assertIn("run: python3 scripts/yanked-check", self.text)
+        self.assertRegex(self.text, r"(?m)^permissions:\n  contents: read$")
+        self.assertNotIn(": write", self.text)
 
 
 if __name__ == "__main__":

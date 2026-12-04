@@ -10,8 +10,6 @@
 Nothing here talks to crates.io or runs cargo: the API and cargo are faked.
 """
 
-import importlib.machinery
-import importlib.util
 import re
 import shutil
 import subprocess
@@ -20,6 +18,7 @@ import tomllib
 import unittest
 from pathlib import Path
 
+from script_module import load_script
 from workflow_jobs import jobs, top
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -50,14 +49,6 @@ ORDER = [
 ]
 
 
-def load_script():
-    loader = importlib.machinery.SourceFileLoader("publish_crates", str(SCRIPT))
-    spec = importlib.util.spec_from_loader("publish_crates", loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
-
-
 class ScriptTest(unittest.TestCase):
     """Base for the publish-crates tests: the script, loaded once, and a recording sleep."""
 
@@ -66,7 +57,7 @@ class ScriptTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if ScriptTest.pc is None:
-            ScriptTest.pc = load_script()
+            ScriptTest.pc = load_script(SCRIPT)
 
     def setUp(self):
         self.sleeps = []
