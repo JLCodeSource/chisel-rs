@@ -321,6 +321,13 @@ class CommitLintTest(unittest.TestCase):
         self.green()
         self.assertEqual(self.run_range("--strict").returncode, 1)
 
+    def test_a_summary_anywhere_in_the_cycle_covers_it(self):
+        # #136: the red step, then corrections to its tests, then the green.
+        self.repo.commit("test: red", {"scripts/test_x.py": "a"}, body=RED_BODY)
+        self.repo.commit("test: fix the regex", {"scripts/test_x.py": "b"}, body="It never matched.")
+        self.green()
+        self.assertNotIn("no failure summary", self.run_range().stdout)
+
     def test_a_scripts_only_cycle_is_checked_too(self):
         self.repo.commit("test: red", {"scripts/test_x.py": "a"})
         self.repo.commit("feat: green", {"scripts/x": "a"})
