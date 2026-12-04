@@ -63,6 +63,15 @@ One run is indicative only: hosted runners vary close to 2× in speed between ru
 
 **Note on connect_ms (crs-16c, crs-q9y).** Until crs-16c the readiness poll slept 2 ms between dials, so connect_ms moved in 2 ms steps, the size of the gaps it was compared on. It now polls every 100 µs. It also measures only client start-up: both clients bind the local port before the SSH session exists, and the port accepts even when the server never answers. Differences between combos with the same client (go-rust vs go-go) are therefore noise, not the server's connect path. Since crs-q9y the Bench also reports `tunnel_ready_ms`, client start until the first request round-trips through the tunnel, which includes the server's side of the handshake; runs before crs-q9y, including the ones above, do not have it.
 
+**Server key exchange (crs-ypg).** Go and Rust clients both prefer `mlkem768x25519-sha256`, so on go-rust and rust-rust the Rust server runs ML-KEM-768 encapsulation (RustCrypto `ml-kem`, pure Rust) and X25519 (`curve25519-dalek`) on every connection. The **KEX cost** workflow times that server half against Go's `crypto/mlkem` and `crypto/ecdh` (`crates/core/examples/kex_cost.rs`, `conformance/cmd/kexcost`; three alternating rounds, µs per handshake, median of 15 batch means):
+
+| Runner | Rust ML-KEM | Go ML-KEM | Rust X25519 | Go X25519 | Rust total | Go total |
+|---|---:|---:|---:|---:|---:|---:|
+| [Intel Xeon 6975P-C](https://github.com/JLCodeSource/chisel-rs/actions/runs/47243547761/attempts/1) | 62.5 | 46.2 | 48.6 | 68.7 | 111.1 | 115.0 |
+| [AMD EPYC 7763](https://github.com/JLCodeSource/chisel-rs/actions/runs/47243547761/attempts/2) | 104.3 | 77.9 | 77.8 | 104.0 | 182.1 | 181.9 |
+
+Rust's ML-KEM encapsulation is about 1.35× Go's (16 to 27 µs more), and its X25519 is faster by about as much, so the server's whole key exchange costs the same as Go's. Either way it is 0.1 to 0.2 ms, about 1% of go-rust's `tunnel_ready_ms` (about 18 ms), and ML-KEM's gap to Go about 0.1%. Not worth an assembly-backed ML-KEM (aws-lc-rs would also bring its jitter-DRBG seeding, see crs-mle); the question is closed. The rest of go-rust's `tunnel_ready_ms` gap to go-go lies elsewhere.
+
 Earlier context: the previous series (runs 47005887816, 47005901722 and 47005915390 at `5408b17`) put rust-rust at 1.70 to 2.21× go-go's throughput and go-rust at 0.91 to 1.02. The three confirming runs in PR 93 put go-rust's throughput at 0.95 to 1.03 of go-go's. crs-li4 (PR 105) cut most of go-rust's connect gap; crs-mle tracks the server's per-connection host-key signature, the next connect-path cost.
 
 To record a newer run in the table above: `scripts/readme-perf --import <run id>`, then `scripts/readme-perf --write`, and point `BENCH_RUN` in `scripts/test_release_docs.py` at it.

@@ -37,3 +37,9 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 rustls.workspace = true
 rustls-native-certs = "0.8.5"
 russh.workspace = true
+
+[dev-dependencies]
+# examples/kex_cost.rs: the crates and versions russh's hybrid ML-KEM key exchange uses.
+curve25519-dalek = "5"
+ml-kem = "0.3"
+rand = { version = "0.10", features = ["thread_rng"] }
