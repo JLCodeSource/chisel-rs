@@ -10,8 +10,10 @@ permissions:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-# Lanes: "unit" and "build" start together; each of the four "combo" jobs
-# needs the binaries from "build"; "ratchet" is the gate over their results.
+# Lanes: "unit", "build" and "coverage" start together; each of the four
+# "combo" jobs needs the binaries from "build"; "ratchet" is the gate over their
+# results. "coverage" builds its own instrumented Go binary, and the gate never
+# waits for it (pf-wrt).
 jobs:
   unit:
     name: Conformance tooling tests
@@ -117,6 +119,19 @@ jobs:
         with:
           name: conformance-results
           path: conformance/results/
+
+  coverage:
+    name: Go coverage gap report
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+          cache-dependency-path: |
+            conformance/go.sum
+            upstream/chisel/go.sum
       - name: Go coverage gap report
         run: make coverage
       - name: Upload coverage report
