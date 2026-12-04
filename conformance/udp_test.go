@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -104,12 +105,19 @@ func udpEcho(t testing.TB, network, addr string) *net.UDPAddr {
 // extra server args are appended. env applies to both processes.
 func udpTunnel(t testing.TB, env []string, reverse bool, remote string, serverArgs ...string) *harness.Proc {
 	t.Helper()
+	_, client := udpTunnelProcs(t, env, reverse, remote, serverArgs...)
+	return client
+}
+
+// udpTunnelProcs is udpTunnel returning the server too.
+func udpTunnelProcs(t testing.TB, env []string, reverse bool, remote string, serverArgs ...string) (*harness.Server, *harness.Proc) {
+	t.Helper()
 	if reverse {
 		serverArgs = append([]string{"--reverse"}, serverArgs...)
 		remote = "R:" + remote
 	}
 	srv := harness.StartServerEnv(t, env, serverArgs...)
-	return harness.StartClientEnv(t, srv, env, remote)
+	return srv, harness.StartClientEnv(t, srv, env, remote)
 }
 
 // udpExchange sends msg to addr from a fresh socket (so a new source flow)
@@ -236,9 +244,43 @@ func readSocksWireAddress(r io.Reader) (string, int, error) {
 // TCP+UDP port and returns "127.0.0.1:port". Forward: the server is the
 // SOCKS exit (--socks5). Reverse: the client is the exit and the server
 // listens.
+//
+// The UDP relay binds the TCP listener's port number, but FreePort only knows
+// that the TCP side is free. A UDP socket elsewhere on the machine can hold the
+// same number, and then the relay is unavailable and every ASSOCIATE is refused
+// with reply 1 (crs-ebf). That is the machine, not chisel, so setup waits for the
+// relay to say whether it bound, and moves to a fresh port when it did not.
+// Tests of an unavailable relay pick their port (startSocksUDP).
 func setupSocksUDP(t testing.TB, env []string, reverse bool) string {
 	t.Helper()
-	return startSocksUDP(t, harness.FreePort(t), env, reverse)
+	const attempts = 5
+	for range attempts {
+		port := harness.FreePort(t)
+		addr := fmt.Sprintf("127.0.0.1:%d", port)
+		var serverArgs []string
+		if !reverse {
+			serverArgs = []string{"--socks5"}
+		}
+		srv, client := udpTunnelProcs(t, env, reverse, addr+":udpsocks", serverArgs...)
+		entry := client
+		if reverse {
+			entry = srv.Proc
+		}
+		bound, unavailable := "Listening for SOCKS UDP on "+addr, "SOCKS UDP unavailable on "+addr
+		waitFor(t, 5*time.Second, "the SOCKS UDP relay to bind or fail", func() bool {
+			logs := entry.Logs()
+			return strings.Contains(logs, bound) || strings.Contains(logs, unavailable)
+		})
+		if strings.Contains(entry.Logs(), bound) {
+			harness.WaitPort(t, addr, 5*time.Second)
+			return addr
+		}
+		t.Logf("UDP port %d is held by another socket; setting up on a fresh port", port)
+		client.Stop()
+		srv.Stop()
+	}
+	t.Fatalf("SOCKS UDP relay unavailable on %d fresh ports", attempts)
+	return ""
 }
 
 // startSocksUDP is setupSocksUDP on a caller-chosen port (for tests that

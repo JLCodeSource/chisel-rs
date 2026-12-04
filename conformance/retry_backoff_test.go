@@ -220,7 +220,7 @@ func waitPostEquals(t *testing.T, url, body, want string, timeout time.Duration)
 }
 
 // waitFor polls cond every 50ms until it holds or the timeout expires.
-func waitFor(t *testing.T, timeout time.Duration, what string, cond func() bool) {
+func waitFor(t testing.TB, timeout time.Duration, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for !cond() {
