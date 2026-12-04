@@ -5,7 +5,7 @@ runs the conformance suite against it (go-go combo, `GOCOVERDIR` set) and writes
 
 | File | Content |
 |---|---|
-| `report.md` | per-package coverage and every never-executed function in the user-facing packages |
+| `report.md` | per-package coverage, every never-executed function in the user-facing packages, and the never-executed lines of their partially covered functions, each range tagged with the `docs/behaviour.md` items whose Go source it overlaps |
 | `percent.txt`, `func.txt` | raw `go tool covdata percent` / `func` output |
 | `coverage.out` | text profile, for `go tool cover -html=conformance/coverage/coverage.out` |
 
@@ -41,5 +41,13 @@ suite can never reach them; Go importers and the root `test/e2e` suite use them.
 catalogues each one against the `chisel_rs` method that stands for it (crs-mkj), which the Rust
 crate's own tests cover.
 
-The report only lists functions at 0%. Partially covered functions can hide untested branches;
-that needs line-level analysis (`coverage.out`).
+### Partially covered functions
+
+The report also lists the never-executed lines of every partially covered function in the
+user-facing packages (from `coverage.out`). A range is tagged with a B-item when the item's Go
+source citation in `docs/behaviour.md` overlaps it; an untagged range is code no item cites. In
+the first snapshot (crs-1i1, 2026-12-04) 58 functions had 140 such ranges, 171 statements in
+all, none over 4 statements: mostly I/O error branches (SOCKS UDP write/resolve/listen failures,
+`Accept` errors). The user-visible ones became beads: the server's `expecting config request` /
+`invalid config` replies (crs-wfs), the client's `Denied outbound connection` (crs-wi3x) and
+B-083's non-PEM `--tls-ca` failure (crs-tvth).
