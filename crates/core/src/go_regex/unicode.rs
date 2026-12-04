@@ -1,13 +1,26 @@
 //! Go's `\p{Name}` classes: how Go's regexp resolves a property name
-//! (`unicodeTable` in regexp/syntax), over the name lists in
-//! `unicode_names.rs`. Everything here follows the Go toolchain
-//! upstream/chisel pins.
+//! (`unicodeTable` in regexp/syntax) and the code points it gives the class,
+//! from Go's own tables and names in `unicode_tables.rs` rather than the
+//! regex crate's. Everything here follows the Go toolchain upstream/chisel
+//! pins.
 
-use super::{ANYTHING, Chars, NOTHING, closed_by};
+use super::unicode_tables::{CATEGORIES, CATEGORY_ALIASES, SCRIPTS, Table};
+use super::{Chars, closed_by};
+use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
 
-/// The rest of a `\p`/`\P` class after its letter: a one-letter name or one
-/// in braces, where Go allows a leading `^` to negate (`\p{^Greek}`).
-pub(super) fn class(negated: bool, chars: &mut Chars<'_>) -> Option<String> {
+/// Every code point (Go's `anyTable`).
+const ANY: Table = &[(0, 0x10FFFF, 1)];
+/// Go's `asciiTable` and `asciiFoldTable` (regexp/syntax): `\p{ASCII}` and
+/// what `(?i)` adds to it.
+const ASCII: Table = &[(0, 0x7F, 1)];
+const ASCII_FOLD: Table = &[(0x17F, 0x17F, 1), (0x212A, 0x212A, 1)];
+
+/// The code points of a `\p`/`\P` class, given the rest after its letter: a
+/// one-letter name or one in braces, where Go allows a leading `^` to negate
+/// (`\p{^Greek}`). Under `(?i)` (`fold`) Go adds the table's own fold table
+/// (`unicode.FoldCategory`, `unicode.FoldScript`), not the case closure the
+/// regex crate would take, so the class must be written with case folding off.
+pub(super) fn class(negated: bool, fold: bool, chars: &mut Chars<'_>) -> Option<ClassUnicode> {
     let mut name = match chars.next()? {
         '{' => closed_by(chars, '}')?,
         c => c.to_string(),
@@ -17,43 +30,83 @@ pub(super) fn class(negated: bool, chars: &mut Chars<'_>) -> Option<String> {
         negated = !negated;
         name = rest.to_owned();
     }
-    let property = property(&name)?;
-    if property == "gc=Cs" {
-        // Surrogates: a class Go accepts, which never matches valid text.
-        return Some(if negated { ANYTHING } else { NOTHING }.to_owned());
+    let (table, fold_table, inverted) = tables(&name)?;
+    let mut class = code_points(table);
+    if fold {
+        class.union(&code_points(fold_table));
     }
-    Some(format!(
-        "\\{}{{{property}}}",
-        if negated { 'P' } else { 'p' }
-    ))
+    if negated != inverted {
+        class.negate();
+    }
+    Some(class)
 }
 
-/// The Rust property for a Go `\p` name, resolved as Go's `unicodeTable`
-/// does: by its canonical form, against the special names, the general
-/// categories and the scripts, then the canonical forms of the category long
-/// names and of the script names. `None` if Go does not know the name. Categories and scripts are qualified (`gc=`, `sc=`) so
-/// Rust never reads them as some other property.
-fn property(name: &str) -> Option<String> {
-    use super::unicode_names::{CATEGORIES, CATEGORY_ALIASES, SCRIPTS};
+/// Go's `unicodeTable`: the table for a `\p` name, its fold table, and
+/// whether the class is the table's complement (only `Assigned`, Go's
+/// inverted `Cn`). The name is resolved by its canonical form, against the
+/// special names, the general categories and the scripts, then the canonical
+/// forms of the category long names and of the script names. `None` if Go
+/// does not know the name.
+fn tables(name: &str) -> Option<(Table, Table, bool)> {
     let name = canonical_name(name);
-    let property = match name.as_str() {
-        "Any" | "Assigned" => name,
-        "Ascii" => "ASCII".to_owned(),
-        "Lc" => "gc=LC".to_owned(),
-        c if CATEGORIES.contains(&c) => format!("gc={c}"),
-        c if SCRIPTS.contains(&c) => format!("sc={c}"),
-        c => {
-            if let Some((_, category)) = CATEGORY_ALIASES
-                .iter()
-                .find(|(alias, _)| canonical_name(alias) == c)
-            {
-                format!("gc={category}")
-            } else {
-                format!("sc={}", SCRIPTS.iter().find(|s| canonical_name(s) == c)?)
+    let (table, fold) = match name.as_str() {
+        "Any" => (ANY, ANY),
+        "Assigned" => {
+            let (cn, _) = named(&CATEGORIES, |n| n == "Cn")?;
+            return Some((cn, cn, true));
+        }
+        "Ascii" => (ASCII, ASCII_FOLD),
+        "Lc" => named(&CATEGORIES, |n| n == "LC")?,
+        c => named(&CATEGORIES, |n| n == c)
+            .or_else(|| named(&SCRIPTS, |n| n == c))
+            .or_else(|| {
+                let (_, category) = CATEGORY_ALIASES
+                    .iter()
+                    .find(|(alias, _)| canonical_name(alias) == c)?;
+                named(&CATEGORIES, |n| n == *category)
+            })
+            .or_else(|| named(&SCRIPTS, |n| canonical_name(n) == c))?,
+    };
+    Some((table, fold, false))
+}
+
+/// The table and fold table of the first entry of `tables` whose name
+/// satisfies `is`.
+fn named(tables: &[(&str, Table, Table)], is: impl Fn(&str) -> bool) -> Option<(Table, Table)> {
+    tables
+        .iter()
+        .find(|(name, ..)| is(name))
+        .map(|&(_, table, fold)| (table, fold))
+}
+
+/// The code points of a Go range table. Surrogates, which no valid text
+/// contains, are left out (a `char` cannot hold one).
+fn code_points(table: Table) -> ClassUnicode {
+    let mut ranges = Vec::new();
+    for &(lo, hi, stride) in table {
+        if stride == 1 {
+            push_chars(lo, hi, &mut ranges);
+        } else {
+            for c in (lo..=hi).step_by(stride as usize) {
+                push_chars(c, c, &mut ranges);
             }
         }
-    };
-    Some(property)
+    }
+    ClassUnicode::new(ranges)
+}
+
+/// Push the `char`s in the code points `lo..=hi`, if any. A `char` range
+/// never holds surrogates, so one spanning them stays in one piece (split in
+/// two, its halves would not merge back) and an end in them moves out.
+fn push_chars(lo: u32, hi: u32, ranges: &mut Vec<ClassUnicodeRange>) {
+    let surrogates = 0xD800..=0xDFFF;
+    let lo = if surrogates.contains(&lo) { 0xE000 } else { lo };
+    let hi = if surrogates.contains(&hi) { 0xD7FF } else { hi };
+    if let (Some(lo), Some(hi)) = (char::from_u32(lo), char::from_u32(hi))
+        && lo <= hi
+    {
+        ranges.push(ClassUnicodeRange::new(lo, hi));
+    }
 }
 
 /// Go's `canonicalName`: `_`, `-` and spaces dropped, the first letter

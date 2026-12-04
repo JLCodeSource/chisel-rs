@@ -1,5 +1,6 @@
 [codespell]
-# go_regex/unicode_names.rs is generated from Go's unicode tables: its Unicode
-# category and script names (Nd, Vai, ...) are not words.
-skip = go.sum,go.mod,.git,dist,TASKS.md,Cargo.lock,./vendor,./crates/core/src/go_regex/unicode_names.rs
-ignore-words-list = unparseable,fo,ser
+# go_regex/unicode_tables.rs is generated from Go's unicode tables: its Unicode
+# category and script names (Nd, Vai, ...) are not words. The authfile fixtures
+# use category names in \p{...} patterns too, so nd (Nd) is ignored everywhere.
+skip = go.sum,go.mod,.git,dist,TASKS.md,Cargo.lock,./vendor,./crates/core/src/go_regex/unicode_tables.rs
+ignore-words-list = unparseable,fo,ser,nd

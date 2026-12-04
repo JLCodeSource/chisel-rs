@@ -411,6 +411,7 @@ dependencies = [
  "p256",
  "rand 0.10.4",
  "regex",
+ "regex-syntax",
  "ring",
  "rustls",
  "rustls-native-certs",
