@@ -1047,6 +1047,26 @@ mod tests {
         wait_closed(&handle).await;
     }
 
+    /// Go's client always opens authentication with the `none` method, to learn which methods
+    /// the server takes (x/crypto `ssh/client_auth.go:72`), then sends the password. Go's server
+    /// refuses `none` at once (x/crypto `ssh/server.go` never waits on a failed attempt), so a
+    /// delayed refusal is a stall on every Go client's connect (crs-el3: go-rust
+    /// tunnel_ready_ms was 11 ms over go-go). On a paused clock, any wait on a timer shows up
+    /// as elapsed time.
+    #[tokio::test(start_paused = true)]
+    async fn go_clients_opening_none_attempt_is_refused_without_delay() {
+        let (mut handle, _stop) = connect_in_memory(Options::default()).await;
+        let start = tokio::time::Instant::now();
+        let none = handle.authenticate_none("chisel").await.unwrap();
+        assert!(!none.success(), "the server took `none`");
+        assert!(authenticate_to_open_server(&mut handle).await);
+        assert_eq!(
+            start.elapsed(),
+            Duration::ZERO,
+            "authentication waited on a timer"
+        );
+    }
+
     /// `server_handler.go:99-102`: the first request must be `config`.
     #[tokio::test]
     async fn first_request_other_than_config_is_refused() {
