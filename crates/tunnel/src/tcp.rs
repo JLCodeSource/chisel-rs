@@ -60,23 +60,43 @@ pub fn dial_error_text(dest: &str, err: &io::Error) -> String {
     }
     match err.kind() {
         io::ErrorKind::TimedOut => format!("dial tcp {dest}: i/o timeout"),
-        _ => format!("dial tcp {dest}: connect: {}", os_error_text(err)),
+        _ => format!("dial tcp {dest}: {}", os_error_text(Syscall::Connect, err)),
     }
 }
 
 /// Go's `*net.OpError` text for a failed read on the connection from `local` to `peer`.
 pub fn read_error_text(local: SocketAddr, peer: SocketAddr, err: &io::Error) -> String {
-    format!("read tcp {local}->{peer}: read: {}", os_error_text(err))
+    format!(
+        "read tcp {local}->{peer}: {}",
+        os_error_text(Syscall::Read, err)
+    )
 }
 
-/// An OS error as Go's `syscall.Errno` prints it: lower case, without Rust's
-/// ` (os error N)` suffix.
-fn os_error_text(err: &io::Error) -> String {
+/// The syscall a Go `*net.OpError` names before the OS error text.
+#[derive(Clone, Copy)]
+enum Syscall {
+    Connect,
+    Read,
+}
+
+/// `call` failing with `err`, as Go's `os.SyscallError` prints it on this platform.
+/// Errors that did not come from the OS (no errno) read the POSIX way.
+fn os_error_text(call: Syscall, err: &io::Error) -> String {
     let text = err.to_string();
-    text.split(" (os error")
-        .next()
-        .unwrap_or(&text)
-        .to_lowercase()
+    let message = text.split(" (os error").next().unwrap_or(&text);
+    let windows = cfg!(windows) && err.raw_os_error().is_some();
+    syscall_error_text(call, message, windows)
+}
+
+/// `call` failing with the OS's `message`: POSIX Go names the syscall and lower-cases the
+/// errno text; Windows Go names the Winsock call and keeps `FormatMessage`'s text as is.
+fn syscall_error_text(call: Syscall, message: &str, windows: bool) -> String {
+    match (call, windows) {
+        (Syscall::Connect, false) => format!("connect: {}", message.to_lowercase()),
+        (Syscall::Read, false) => format!("read: {}", message.to_lowercase()),
+        (Syscall::Connect, true) => format!("connectex: {message}"),
+        (Syscall::Read, true) => format!("wsarecv: {message}"),
+    }
 }
 
 #[cfg(test)]
