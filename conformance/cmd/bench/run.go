@@ -41,6 +41,7 @@ func QuickConfig() Config {
 func Metrics(cfg Config) []MetricDef {
 	defs := []MetricDef{
 		{Name: "connect_ms", Unit: "ms"},
+		{Name: "tunnel_ready_ms", Unit: "ms"},
 		{Name: "latency_median_ms", Unit: "ms"},
 		{Name: "latency_p95_ms", Unit: "ms"},
 	}

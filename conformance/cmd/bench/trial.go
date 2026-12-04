@@ -104,6 +104,25 @@ func (p poller) waitDial(addr string, within time.Duration, dead <-chan struct{}
 	return fmt.Errorf("%s not ready after %s", addr, within)
 }
 
+// waitTunnel retries probe (one request through the tunnel) until it
+// succeeds, the client exits (dead), or within passes.
+func (p poller) waitTunnel(probe func() error, within time.Duration, dead <-chan struct{}) error {
+	deadline := p.now().Add(within)
+	var last error
+	for p.now().Before(deadline) {
+		select {
+		case <-dead:
+			return fmt.Errorf("client exited before the tunnel was ready")
+		default:
+		}
+		if last = probe(); last == nil {
+			return nil
+		}
+		p.sleep(pollInterval)
+	}
+	return fmt.Errorf("tunnel not ready after %s: %v", within, last)
+}
+
 // backend serves N zero bytes at /N.
 func backend() (port int, closeFn func(), err error) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -218,11 +237,15 @@ func runTrial(cfg Config, clientBin, serverBin string) (map[string]float64, erro
 	}
 	out := map[string]float64{"connect_ms": ms(time.Since(t0))}
 
-	// Warm up one request so lazy setup is not billed to the first metric.
+	// The first 1 B request to round-trip through the tunnel: the session is up
+	// end to end, which is what a user waits for (crs-q9y). It also warms up
+	// the keep-alive connection, so lazy setup is not billed to latency.
 	hc := &http.Client{Timeout: 2 * time.Minute}
-	if err := get(hc, lport, 1); err != nil {
-		return out, &StageError{Metric: "warmup", Err: err}
+	probe := &http.Client{Timeout: 2 * time.Second, Transport: hc.Transport}
+	if err := realPoller.waitTunnel(func() error { return get(probe, lport, 1) }, 10*time.Second, cli.done); err != nil {
+		return out, &StageError{Metric: "tunnel_ready_ms", Err: err}
 	}
+	out["tunnel_ready_ms"] = ms(time.Since(t0))
 
 	// Small-request latency: sequential, 1 B - 1 KB, on one keep-alive connection.
 	var lat []float64
