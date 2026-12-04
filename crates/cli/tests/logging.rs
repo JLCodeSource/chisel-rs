@@ -182,10 +182,11 @@ async fn request_log_lines_reach_the_sink_of_a_verbose_server_only() {
 /// sink gets it as an Info record whose line has no prefix.
 #[tokio::test]
 async fn proxy_errors_reach_the_sink_without_a_prefix() {
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // Bound but never listening: a connect is refused, and the port stays ours.
+    let closed = tokio::net::TcpSocket::new_v4().unwrap();
+    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let closed_addr = closed.local_addr().unwrap();
     let backend = format!("http://{closed_addr}");
-    drop(closed);
     // The backend must stay closed for the whole test: if another process could listen on
     // its port, the answer would not be a 502 (crs-izc).
     assert!(
