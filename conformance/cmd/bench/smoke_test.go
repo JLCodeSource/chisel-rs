@@ -58,7 +58,7 @@ func TestSmokeQuick(t *testing.T) {
 			}
 		}
 	}
-	for _, want := range []string{"connect_ms", "latency_median_ms", "latency_p95_ms",
+	for _, want := range []string{"connect_ms", "tunnel_ready_ms", "latency_median_ms", "latency_p95_ms",
 		"throughput_1MB_MBps", "stdio_1MB_MBps", "concurrent_total_ms",
 		"server_cpu_s", "client_cpu_s", "server_rss_mb", "client_rss_mb"} {
 		if !names[want] {
