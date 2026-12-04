@@ -6,7 +6,7 @@ russh used by every chisel-rs crate (the workspace's crates).
 It is published on crates.io as `chisel-rs-russh` (its lib is still `russh`), see
 `docs/publishing.md`; the manifest changes for that are package metadata only, plus an
 empty `[workspace]` table so cargo never looks for a workspace above it (crs-4vzw).
-`chisel-rs-russh` 0.65.4 carried patches 1 to 12; 0.65.5 (chisel-rs 0.2.0) adds 13 to 15.
+`chisel-rs-russh` 0.65.4 carried patches 1 to 12; 0.65.5 (chisel-rs 0.2.0) adds 13 to 16.
 The fork's version is no longer russh's: its patch number goes up with each republish.
 
 Every chisel change is listed below with the test that drives it, so each can be
@@ -157,6 +157,14 @@ could not log Go's `Stream error: ssh: rejected: connect failed ("dial tcp ...")
 (`tunnel_in_proxy.go:176`). The error is now `ChannelOpenFailure::Other { code, reason: description }`.
 
 Test: conformance `TestServerLogsStreamErrorWhenTheReverseTargetRefuses` (`go-rust`, `rust-rust`).
+
+### 16. No timer sleep for a rejection wait that is already over (`src/server/encrypted.rs`)
+`reject_auth_request` always awaited `sleep_until(until)`. tokio rounds a deadline up to its next
+1 ms tick, so even a zero wait (chisel sets `auth_rejection_time_initial` to zero, as Go's server
+refuses at once) slept up to 1 ms. Every Go client meets it, because Go's client opens with a `none`
+attempt: on hosted runners the refusal took 1.10 ms against Go's 0.04 ms (crs-byw4). It now
+sleeps only while the deadline is ahead. Test: chisel-rs-server
+`session::tests::go_clients_opening_none_attempt_is_refused_without_delay`.
 
 ## Running the suite
 

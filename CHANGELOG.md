@@ -36,7 +36,7 @@ chisel-rs becomes embeddable, keeps its performance lead, and closes more gaps w
 
 ### Releases and testing
 
-- Releases publish all six crates to crates.io from the release tag, and every push to `main` dry-runs the packaging against this tree's code only. `chisel-rs-russh` is 0.65.5, adding three russh patches (`vendor/russh/CHISEL_PATCHES.md`).
+- Releases publish all six crates to crates.io from the release tag, and every push to `main` dry-runs the packaging against this tree's code only. `chisel-rs-russh` is 0.65.5, adding four russh patches (`vendor/russh/CHISEL_PATCHES.md`).
 - The conformance suite grew from 258 to 283 tests, all passing in all four client-server combinations, with a slow lane for the 30 s and 35 s defaults. CI runs every test twice to catch flaky ones, and conformance runs no longer collide over ports.
 - The conformance suite also runs on macOS and Windows ([docs/conformance-platforms.md](docs/conformance-platforms.md)), nightly and on every push to `main`, each platform with its own ratchet: it expects the Linux list minus a short list of exclusions, each with its reason. The Linux run still gates every pull request.
 - cargo-fuzz targets cover the parsers that take untrusted input (remotes, the config JSON, UDP frames, the HTTP request head, the users file and Go-regex translation) ([docs/fuzzing.md](docs/fuzzing.md)). Pull requests replay the seeds and saved findings; random fuzzing runs weekly and on demand.
