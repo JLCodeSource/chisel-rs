@@ -164,17 +164,26 @@ type Cite struct {
 // citeRe matches a citation such as main.go:45-48,104-114.
 var citeRe = regexp.MustCompile(`([\w./-]+\.go):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)`)
 
-// ParseBehaviour reads the Go source column (the third) of every B-item row of
-// docs/behaviour.md.
+// ParseBehaviour reads the Go source column of every B-item row of docs/behaviour.md;
+// each table's header says which column that is.
 func ParseBehaviour(md string) []Cite {
 	var res []Cite
+	col := 0 // the current table's Go source column; 0 means none
 	for _, line := range strings.Split(md, "\n") {
 		cells := strings.Split(line, "|")
-		if len(cells) < 4 || !strings.HasPrefix(strings.TrimSpace(cells[1]), "B-") {
+		if len(cells) < 2 {
+			continue
+		}
+		if strings.TrimSpace(cells[1]) == "ID" {
+			col = slices.IndexFunc(cells, func(c string) bool { return strings.TrimSpace(c) == "Go source" })
+			col = max(col, 0)
+			continue
+		}
+		if col == 0 || col >= len(cells) || !strings.HasPrefix(strings.TrimSpace(cells[1]), "B-") {
 			continue
 		}
 		id := strings.TrimSpace(cells[1])
-		for _, m := range citeRe.FindAllStringSubmatch(cells[3], -1) {
+		for _, m := range citeRe.FindAllStringSubmatch(cells[col], -1) {
 			for _, r := range strings.Split(m[2], ",") {
 				lo, hi, _ := strings.Cut(r, "-")
 				start, _ := strconv.Atoi(lo)
