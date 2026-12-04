@@ -4,6 +4,7 @@
 //! `unicode_tables.rs`, so folding follows the Go toolchain upstream/chisel
 //! pins rather than the regex crate's Unicode version.
 
+use super::char_range;
 use super::unicode_tables::CASE_ORBITS;
 use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
 
@@ -28,12 +29,7 @@ pub(super) fn close(class: &mut ClassUnicode) {
 
 /// An orbit's code points as a class.
 fn members(orbit: &[u32]) -> ClassUnicode {
-    ClassUnicode::new(
-        orbit
-            .iter()
-            .filter_map(|&c| char::from_u32(c))
-            .map(|c| ClassUnicodeRange::new(c, c)),
-    )
+    ClassUnicode::new(orbit.iter().filter_map(|&c| char_range(c, c)))
 }
 
 /// Whether `class` holds the code point `c`.
