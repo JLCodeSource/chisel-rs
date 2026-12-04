@@ -54,6 +54,12 @@ pub fn translate(pattern: &str) -> Option<String> {
 
 type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
 
+/// What a reader found at the current position, for constructs that may or
+/// may not start there: `Some(Some(t))` it read one (and consumed it),
+/// `Some(None)` there is none here (nothing consumed), `None` Go rejects the
+/// pattern.
+type Read<T> = Option<Option<T>>;
+
 /// Go's POSIX class names (`[:name:]`, optionally `[:^name:]`); Rust's ASCII
 /// classes have the same names and members.
 const POSIX_CLASSES: [&str; 14] = [
@@ -106,9 +112,8 @@ fn translate_class(chars: &mut Chars<'_>, out: &mut String) -> Option<()> {
 
 /// A POSIX class such as `[:alpha:]` at the start of `chars`, found as Go's
 /// `parseNamedClass` does: the name runs to the next `:]`, even past a `]`.
-/// `Some(None)` if there is none here; `None` (Go rejects) if the name is
-/// unknown.
-fn posix_class(chars: &mut Chars<'_>) -> Option<Option<String>> {
+/// Go rejects an unknown name.
+fn posix_class(chars: &mut Chars<'_>) -> Read<String> {
     let mut ahead = chars.clone();
     if ahead.next() != Some('[') || ahead.next() != Some(':') {
         return Some(None);
@@ -127,9 +132,8 @@ fn posix_class(chars: &mut Chars<'_>) -> Option<Option<String>> {
 }
 
 /// A Perl (`\d`) or Unicode (`\pN`, `\p{Greek}`) class escape at the start of
-/// `chars`, translated for use inside a bracket expression. `Some(None)` if
-/// there is none here; `None` if Go rejects it.
-fn class_escape(chars: &mut Chars<'_>) -> Option<Option<String>> {
+/// `chars`, translated for use inside a bracket expression.
+fn class_escape(chars: &mut Chars<'_>) -> Read<String> {
     let mut ahead = chars.clone();
     if ahead.next() != Some('\\') {
         return Some(None);
@@ -241,24 +245,21 @@ fn translate_escape(chars: &mut Chars<'_>, out: &mut String) -> Option<()> {
         out.push_str(&format!("[{class}]"));
         return Some(());
     }
-    chars.next();
+    chars.next(); // the backslash
     match *chars.peek()? {
-        'A' | 'z' => out.push('\\'),
-        'b' | 'B' => out.push_str("(?-u:\\"),
+        letter @ ('A' | 'z') => {
+            chars.next();
+            out.push_str(&format!("\\{letter}"));
+        }
+        letter @ ('b' | 'B') => {
+            chars.next();
+            out.push_str(&format!("(?-u:\\{letter})"));
+        }
         'Q' => {
             chars.next();
             out.push_str(&regex::escape(&quoted_literal(chars)));
-            return Some(());
         }
-        _ => {
-            push_literal(escaped_char(chars)?, out);
-            return Some(());
-        }
-    }
-    let letter = chars.next()?;
-    out.push(letter);
-    if matches!(letter, 'b' | 'B') {
-        out.push(')');
+        _ => push_literal(escaped_char(chars)?, out),
     }
     Some(())
 }
@@ -277,9 +278,9 @@ fn quoted_literal(chars: &mut Chars<'_>) -> String {
 
 /// `chars` follows a `{` outside brackets. Go's `parseRepeat` reads `{n}`,
 /// `{n,}` or `{n,m}` (digits only, no leading zero) as a repeat, consumed and
-/// returned in canonical form; anything else leaves `{` a literal
-/// (`Some(None)`, nothing consumed). `None` if the counts are out of range.
-fn repeat(chars: &mut Chars<'_>) -> Option<Option<String>> {
+/// returned in canonical form; anything else is none, leaving `{` a literal.
+/// Go rejects counts out of range.
+fn repeat(chars: &mut Chars<'_>) -> Read<String> {
     let mut ahead = chars.clone();
     let Some(min) = repeat_count(&mut ahead) else {
         return Some(None);
