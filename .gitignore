@@ -53,3 +53,6 @@ fuzz/artifacts/
 fuzz/coverage/
 fuzz/crash-*
 fuzz/Cargo.lock
+
+# Local logs from make ratchet runs
+.ratchet*.log

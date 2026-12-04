@@ -482,7 +482,6 @@ async fn bind_remotes(
 ) -> Result<(), String> {
     for remote in remotes.iter().filter(|r| !r.reverse) {
         if remote.stdio {
-            log_listening(log, remote);
             listeners.spawn(serve_stdio(
                 log.clone(),
                 slot.clone(),
