@@ -17,10 +17,10 @@ Conformance tests passing in each client-server combination (the Go-Go row is th
 
 | Client | Server | Conformance tests | Slow lane |
 | ------ | ------ | ----------------- | --------- |
-| Go | Go | 291/291 | 6/6 |
-| Rust | Go | 291/291 | 6/6 |
-| Go | Rust | 291/291 | 6/6 |
-| Rust | Rust | 291/291 | 6/6 |
+| Go | Go | 292/292 | 6/6 |
+| Rust | Go | 292/292 | 6/6 |
+| Go | Rust | 292/292 | 6/6 |
+| Rust | Rust | 292/292 | 6/6 |
 
 Nightly, the slow lane adds 6 slow-lane tests that need real waits ([docs/slow-lane.md](docs/slow-lane.md)). [docs/behaviour.md](docs/behaviour.md) covers 119 of 119 observable behaviours with conformance tests (0 uncovered).
 
