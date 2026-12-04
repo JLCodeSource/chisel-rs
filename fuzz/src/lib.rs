@@ -39,17 +39,10 @@ pub fn run(target: &str, data: &[u8]) {
 }
 
 /// A remote string (`chisel client` arguments, `R:…`, `socks`, `…/udp`): parsing never panics,
-/// and a parsed remote's wire form parses again to the same remote.
-///
-/// Two exceptions, both Go's behaviour too (found by this target, kept in `regressions/remote/`):
-/// - a remote with no remote port that is not SOCKS: Go accepts a bare `stdio`, encodes it as
-///   `stdio:127.0.0.1:` and then refuses that (`Missing ports`);
-/// - a stdio remote's wire form never carries its local host and port (`Local()` is `stdio`), so
-///   those come back as defaults (`stdio:.0.1:22.1:22` loses `.0.1`).
-/// - a local host that is one of the words `DecodeRemote` reads at the start of a remote: the
-///   wire form starts with the local host, so a forward remote with local host `R` reads back as
-///   reverse (`8080/tcp:R:[::]:25` → `R:8080:[::]:25`), and a non-stdio remote with local host
-///   `stdio` reads back as stdio (`::2]stdio:0:socks` → `stdio:2:socks`).
+/// and a parsed remote's wire form parses again to the same remote, unless Go's cannot either
+/// (`go_cannot_round_trip`). A stdio remote's wire form never carries its local host and port
+/// (`Local()` is `stdio`), so those are left out of the comparison (`stdio:.0.1:22.1:22` loses
+/// `.0.1`, in Go too).
 pub fn remote(data: &[u8]) {
     let Ok(s) = std::str::from_utf8(data) else {
         return;
@@ -57,9 +50,7 @@ pub fn remote(data: &[u8]) {
     let _ = chisel_core::remote::l4_proto(s);
     if let Ok(r) = decode_remote(s) {
         let wire = r.encode();
-        let keyword_local_host =
-            (r.local_host == "R" && !r.reverse) || (r.local_host == "stdio" && !r.stdio);
-        if (r.remote_port.is_empty() && !r.socks) || keyword_local_host {
+        if go_cannot_round_trip(&r) {
             return;
         }
         let again = decode_remote(&wire)
@@ -71,6 +62,26 @@ pub fn remote(data: &[u8]) {
         };
         assert_eq!(again, r, "{s:?} -> {wire:?} changed the remote");
     }
+}
+
+/// Remotes whose wire form does not read back as the same remote in Go either (each found by
+/// the `remote` target, its input kept in `regressions/remote/`).
+fn go_cannot_round_trip(r: &chisel_core::remote::Remote) -> bool {
+    // A remote with no remote port that is not SOCKS: Go accepts a bare `stdio`, encodes it as
+    // `stdio:127.0.0.1:` and then refuses that (`Missing ports`).
+    let no_remote_port = r.remote_port.is_empty() && !r.socks;
+    // A local host that is one of the words `DecodeRemote` reads at the start of a remote: the
+    // wire form starts with the local host, so a forward remote with local host `R` reads back
+    // as reverse (`8080/tcp:R:[::]:25` → `R:8080:[::]:25`), and a non-stdio remote with local
+    // host `stdio` reads back as stdio (`::2]stdio:0:socks` → `stdio:2:socks`).
+    let keyword_local_host =
+        (r.local_host == "R" && !r.reverse) || (r.local_host == "stdio" && !r.stdio);
+    // A remote host that ends in a protocol suffix (`/tcp`, `/udp`): the wire form writes the
+    // host as a bare token, which `DecodeRemote` reads as host and protocol, so the suffix is
+    // dropped (`tcp/3/tcp/tcp::53` → host `tcp/3`) or the remote is refused as cross-protocol
+    // (`h/udp/tcp:1`).
+    let protocol_remote_host = !chisel_core::remote::l4_proto(&r.remote_host).1.is_empty();
+    no_remote_port || keyword_local_host || protocol_remote_host
 }
 
 /// `r` without its local host and port, which a stdio remote's wire form does not carry.
