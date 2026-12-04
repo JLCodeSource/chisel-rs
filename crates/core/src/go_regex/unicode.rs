@@ -19,7 +19,7 @@ const ASCII_FOLD: Table = &[(0x17F, 0x17F, 1), (0x212A, 0x212A, 1)];
 /// one-letter name or one in braces, where Go allows a leading `^` to negate
 /// (`\p{^Greek}`). Under `(?i)` (`fold`) Go adds the table's own fold table
 /// (`unicode.FoldCategory`, `unicode.FoldScript`), not the case closure the
-/// regex crate would take, so the class must be written with case folding off.
+/// regex crate would take.
 pub(super) fn class(negated: bool, fold: bool, chars: &mut Chars<'_>) -> Option<ClassUnicode> {
     let mut name = match chars.next()? {
         '{' => closed_by(chars, '}')?,
@@ -92,6 +92,13 @@ fn code_points(table: Table) -> ClassUnicode {
             }
         }
     }
+    ClassUnicode::new(ranges)
+}
+
+/// The code points `lo..=hi` as a class (surrogates left out).
+pub(super) fn code_point_range(lo: u32, hi: u32) -> ClassUnicode {
+    let mut ranges = Vec::new();
+    push_chars(lo, hi, &mut ranges);
     ClassUnicode::new(ranges)
 }
 
