@@ -1,6 +1,7 @@
 # Tests in ../go-rust.txt that are not expected on windows: reasons in docs/conformance-platforms.md
 TestAuthFileReloadRenameOver
 TestAuthFileReloadSymlinkSwap
+TestBackendHangupBeforeAnswerIsBadGatewayAndLogged
 TestBackendUnreachableIsBadGatewayAndLogged
 TestClientBindFailureNamesTheProxy
 TestClientDuplicateLocalPortFails
