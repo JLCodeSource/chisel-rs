@@ -10,21 +10,25 @@
 //! are plain characters in Go, and Go has its own escapes (octal,
 //! `\p{^Name}`) and rejections (unknown POSIX names, `\Q`, reversed ranges).
 //! Groups take only Go's flags (`i`, `m`, `s`, `U`) and Go's group names;
-//! `\p` names resolve as Go resolves them (see `unicode`); surrogate code
-//! points, which Go accepts and never matches, become classes matching
-//! nothing. The authfile cases in `fixtures/users.json` hold Go's verdicts.
+//! `\p` names resolve as Go resolves them and match Go's code points (see
+//! `unicode`), so a class containing one is written out as explicit ranges;
+//! surrogate code points, which Go accepts and never matches, become classes
+//! matching nothing. The authfile cases in `fixtures/users.json` hold Go's verdicts.
 
 mod unicode;
 mod unicode_names;
+#[rustfmt::skip]
+mod unicode_tables;
+
+use regex_syntax::hir::{Class, ClassUnicode, HirKind};
 
 const DIGIT: &str = "0-9";
 const WORD: &str = "0-9A-Za-z_";
 const SPACE: &str = r"\t\n\f\r ";
 const MAX_REPEAT: u64 = 1000;
 const MAX_CODE_POINT: u32 = 0x10FFFF;
-/// Rust classes matching no character and every character.
-pub(super) const NOTHING: &str = r"[^\x{0}-\x{10FFFF}]";
-pub(super) const ANYTHING: &str = r"[\x{0}-\x{10FFFF}]";
+/// A Rust class matching no character.
+const NOTHING: &str = r"[^\x{0}-\x{10FFFF}]";
 
 /// Ranges of an ASCII Perl class, by its lowercase letter.
 fn perl_class(letter: char) -> Option<&'static str> {
@@ -47,6 +51,9 @@ pub fn translate(pattern: &str) -> Option<String> {
     // after it applies to the atom before it: its flags are held back until
     // something else is written, and go after such a repeat.
     let mut pending_flags = String::new();
+    // Whether `(?i)` is on, and its state outside each open group.
+    let mut fold = false;
+    let mut outer_folds = Vec::new();
     while let Some(&c) = chars.peek() {
         let mark = out.len();
         let mut repeated = false;
@@ -54,14 +61,26 @@ pub fn translate(pattern: &str) -> Option<String> {
             '(' => {
                 chars.next();
                 match group(&mut chars)? {
-                    Group::Open(open) => out.push_str(&open),
-                    Group::Flags(flags) => pending_flags.push_str(&flags),
+                    Group::Open(open) => {
+                        outer_folds.push(fold);
+                        fold = folds(&open, fold);
+                        out.push_str(&open);
+                    }
+                    Group::Flags(flags) => {
+                        fold = folds(&flags, fold);
+                        pending_flags.push_str(&flags);
+                    }
                 }
             }
-            '\\' => translate_escape(&mut chars, &mut out)?,
+            ')' => {
+                chars.next();
+                fold = outer_folds.pop().unwrap_or(fold);
+                out.push(c);
+            }
+            '\\' => translate_escape(&mut chars, fold, &mut out)?,
             '[' => {
                 chars.next();
-                translate_class(&mut chars, &mut out)?;
+                translate_class(&mut chars, fold, &mut out)?;
             }
             '{' => {
                 chars.next();
@@ -101,6 +120,18 @@ pub fn translate(pattern: &str) -> Option<String> {
     }
     out.push_str(&pending_flags);
     Some(out)
+}
+
+/// Whether `(?i)` is on after a group opening or flag group as `group`
+/// writes it (`(?i-m:`, `(?-i)`), given whether it was on before.
+fn folds(group: &str, fold: bool) -> bool {
+    let flags = group.trim_start_matches("(?");
+    let (on, off) = flags.split_once('-').unwrap_or((flags, ""));
+    if off.contains('i') {
+        false
+    } else {
+        fold || on.contains('i')
+    }
 }
 
 /// What a `(` starts, as Go's `parsePerlFlags` reads it.
@@ -180,13 +211,15 @@ const POSIX_CLASSES: [&str; 14] = [
 ];
 
 /// Translate a bracket expression the way Go's `parseClass` reads it; `chars`
-/// follows the opening `[`. Every literal is escaped, so Rust's class set
-/// operators (`&&`, `--`, `~~`) and nested classes never come into play.
-fn translate_class(chars: &mut Chars<'_>, out: &mut String) -> Option<()> {
-    out.push('[');
-    if chars.next_if_eq(&'^').is_some() {
-        out.push('^');
-    }
+/// follows the opening `[` and `fold` says whether `(?i)` is on. Every
+/// literal is escaped, so Rust's class set operators (`&&`, `--`, `~~`) and
+/// nested classes never come into play.
+fn translate_class(chars: &mut Chars<'_>, fold: bool, out: &mut String) -> Option<()> {
+    let negated = chars.next_if_eq(&'^').is_some();
+    // The items Rust can read as Go does, and the code points of the `\p`
+    // classes, which it cannot.
+    let mut items = String::new();
+    let mut unicode: Option<ClassUnicode> = None;
     let mut first = true; // `]` is a literal as the first item
     loop {
         if *chars.peek()? == ']' && !first {
@@ -195,12 +228,21 @@ fn translate_class(chars: &mut Chars<'_>, out: &mut String) -> Option<()> {
         }
         first = false;
         if let Some(class) = posix_class(chars)? {
-            out.push_str(&class);
+            items.push_str(&class);
             continue;
         }
-        if let Some(class) = class_escape(chars)? {
-            out.push_str(&class);
-            continue;
+        match class_escape(chars, fold)? {
+            Some(ClassEscape::Perl(class)) => {
+                items.push_str(&class);
+                continue;
+            }
+            Some(ClassEscape::Unicode(class)) => {
+                unicode
+                    .get_or_insert_with(ClassUnicode::empty)
+                    .union(&class);
+                continue;
+            }
+            None => {}
         }
         let lo = class_code_point(chars)?;
         let mut hi = lo;
@@ -212,10 +254,68 @@ fn translate_class(chars: &mut Chars<'_>, out: &mut String) -> Option<()> {
                 return None;
             }
         }
-        push_range(lo, hi, out);
+        push_range(lo, hi, &mut items);
+    }
+    match unicode {
+        None => out.push_str(&format!("[{}{items}]", if negated { "^" } else { "" })),
+        Some(mut class) => {
+            // Go case-folds the other items under `(?i)` but not the `\p`
+            // classes, which come folded as Go folds them: Rust folds the
+            // items, and the whole class is written out unfolded.
+            if !items.is_empty() {
+                class.union(&rust_class(&items, fold)?);
+            }
+            if negated {
+                class.negate();
+            }
+            push_code_points(&class, fold, out);
+        }
+    }
+    Some(())
+}
+
+/// The code points Rust gives the bracket expression `[items]`, with case
+/// folding if `fold`.
+fn rust_class(items: &str, fold: bool) -> Option<ClassUnicode> {
+    let hir = regex_syntax::ParserBuilder::new()
+        .case_insensitive(fold)
+        .build()
+        .parse(&format!("[{items}]"))
+        .ok()?;
+    match hir.kind() {
+        HirKind::Class(Class::Unicode(class)) => Some(class.clone()),
+        HirKind::Class(Class::Bytes(class)) if class.ranges().is_empty() => {
+            Some(ClassUnicode::empty())
+        }
+        // A one-character class is a literal.
+        HirKind::Literal(literal) => {
+            let c = std::str::from_utf8(&literal.0).ok()?.chars().next()?;
+            Some(ClassUnicode::new([
+                regex_syntax::hir::ClassUnicodeRange::new(c, c),
+            ]))
+        }
+        _ => None,
+    }
+}
+
+/// Write `class` as an explicit Rust class, kept from case folding if `fold`
+/// (`(?i)` is on), since its code points are already the ones Go matches.
+fn push_code_points(class: &ClassUnicode, fold: bool, out: &mut String) {
+    if class.ranges().is_empty() {
+        out.push_str(NOTHING);
+        return;
+    }
+    if fold {
+        out.push_str("(?-i:");
+    }
+    out.push('[');
+    for range in class.ranges() {
+        push_range(range.start().into(), range.end().into(), out);
     }
     out.push(']');
-    Some(())
+    if fold {
+        out.push(')');
+    }
 }
 
 /// A POSIX class such as `[:alpha:]` at the start of `chars`, found as Go's
@@ -239,9 +339,17 @@ fn posix_class(chars: &mut Chars<'_>) -> Read<String> {
     Some(Some(class))
 }
 
-/// A Perl (`\d`) or Unicode (`\pN`, `\p{Greek}`) class escape at the start of
-/// `chars`, translated for use inside a bracket expression.
-fn class_escape(chars: &mut Chars<'_>) -> Read<String> {
+/// A class escape, as `class_escape` reads it.
+enum ClassEscape {
+    /// A Perl class (`\d`), translated for use inside a bracket expression.
+    Perl(String),
+    /// A Unicode class (`\pN`, `\p{Greek}`): its code points in Go.
+    Unicode(ClassUnicode),
+}
+
+/// A Perl or Unicode class escape at the start of `chars`; `fold` says
+/// whether `(?i)` is on.
+fn class_escape(chars: &mut Chars<'_>, fold: bool) -> Read<ClassEscape> {
     let mut ahead = chars.clone();
     if ahead.next() != Some('\\') {
         return Some(None);
@@ -249,15 +357,16 @@ fn class_escape(chars: &mut Chars<'_>) -> Read<String> {
     let letter = ahead.next()?;
     if let Some(set) = perl_class(letter) {
         chars.nth(1);
-        return Some(Some(if letter.is_ascii_uppercase() {
+        return Some(Some(ClassEscape::Perl(if letter.is_ascii_uppercase() {
             format!("[^{set}]")
         } else {
             set.to_owned()
-        }));
+        })));
     }
     if matches!(letter, 'p' | 'P') {
         chars.nth(1);
-        return unicode::class(letter == 'P', chars).map(Some);
+        return unicode::class(letter == 'P', fold, chars)
+            .map(|class| Some(ClassEscape::Unicode(class)));
     }
     Some(None)
 }
@@ -357,11 +466,19 @@ fn push_range(lo: u32, hi: u32, out: &mut String) {
 }
 
 /// Translate an escape outside brackets, as Go's parser reads it; `chars`
-/// starts at the backslash. `None` if Go rejects it.
-fn translate_escape(chars: &mut Chars<'_>, out: &mut String) -> Option<()> {
-    if let Some(class) = class_escape(chars)? {
-        out.push_str(&format!("[{class}]"));
-        return Some(());
+/// starts at the backslash and `fold` says whether `(?i)` is on. `None` if Go
+/// rejects it.
+fn translate_escape(chars: &mut Chars<'_>, fold: bool, out: &mut String) -> Option<()> {
+    match class_escape(chars, fold)? {
+        Some(ClassEscape::Perl(class)) => {
+            out.push_str(&format!("[{class}]"));
+            return Some(());
+        }
+        Some(ClassEscape::Unicode(class)) => {
+            push_code_points(&class, fold, out);
+            return Some(());
+        }
+        None => {}
     }
     chars.next(); // the backslash
     match *chars.peek()? {

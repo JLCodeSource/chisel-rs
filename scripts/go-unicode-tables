@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Generate (or check) crates/core/src/go_regex/unicode_tables.rs, Go's \\p tables.
+
+usage: go-unicode-tables [--root DIR] [--write | --check]
+
+Runs scripts/go_unicode_tables.go inside upstream/chisel, so the Go toolchain upstream pins
+(its go.mod `toolchain` line) supplies the unicode package: the tables follow Go, not whatever
+Go is installed. Rerun with --write after bumping that toolchain.
+
+  --write  rewrite the table file.
+  --check  exit 1 if the table file is stale (CI runs this).
+  neither  print the tables.
+
+Exit status 2: go failed or a file is missing.
+"""
+
+import argparse
+import subprocess
+import sys
+from pathlib import Path
+
+GENERATOR = Path("scripts") / "go_unicode_tables.go"
+TABLES = Path("crates") / "core" / "src" / "go_regex" / "unicode_tables.rs"
+
+
+def generate(root):
+    """The table file's text, or None (with the error printed) if go fails."""
+    run = subprocess.run(
+        ["go", "run", str((root / GENERATOR).resolve())],
+        cwd=root / "upstream" / "chisel",
+        capture_output=True,
+        text=True,
+    )
+    if run.returncode != 0:
+        print(f"go-unicode-tables: go run failed:\n{run.stderr}", file=sys.stderr)
+        return None
+    return run.stdout
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--write", action="store_true")
+    mode.add_argument("--check", action="store_true")
+    args = ap.parse_args(argv)
+    tables = generate(args.root)
+    if tables is None:
+        return 2
+    path = args.root / TABLES
+    if args.write:
+        path.write_text(tables)
+        return 0
+    if not args.check:
+        sys.stdout.write(tables)
+        return 0
+    try:
+        current = path.read_text()
+    except OSError as e:
+        print(f"go-unicode-tables: cannot read {path}: {e}", file=sys.stderr)
+        return 2
+    if current != tables:
+        print(f"go-unicode-tables: {TABLES} is stale; run scripts/go-unicode-tables --write",
+              file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
