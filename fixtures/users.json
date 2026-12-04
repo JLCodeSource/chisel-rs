@@ -2181,6 +2181,11 @@
       "error": "Invalid address regex",
       "file": "{\"u:p\":[\"[\\\\p{Greek]\"]}",
       "name": "invalid-regex-bracket-unclosed-unicode-class"
+    },
+    {
+      "error": "Invalid address regex",
+      "file": "{\"u:p\":[\"^\\\\x{41\"]}",
+      "name": "invalid-regex-unclosed-hex-escape"
     }
   ],
   "parse_auth": [
