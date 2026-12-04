@@ -41,6 +41,9 @@ CRATES_IO_SOURCES = (
 ATTEMPTS = 4
 BACKOFF = 1.0
 RETRY_HTTP = frozenset({429, 500, 502, 503, 504})
+# What a failed index read raises: urllib's URLError and HTTPError are OSErrors, and
+# http.client raises HTTPException (IncompleteRead, RemoteDisconnected's parent) on a cut read.
+INDEX_ERRORS = (OSError, http.client.HTTPException)
 
 
 class RegistryUnreachable(Exception):
@@ -81,7 +84,7 @@ def transient(error):
     """Whether an index read is worth retrying: not a 404 or other definite HTTP answer."""
     if isinstance(error, urllib.error.HTTPError):
         return error.code in RETRY_HTTP
-    return isinstance(error, (urllib.error.URLError, http.client.HTTPException, OSError))
+    return isinstance(error, INDEX_ERRORS)
 
 
 def fetch_with_retry(fetch, name, sleep=time.sleep):
@@ -89,7 +92,7 @@ def fetch_with_retry(fetch, name, sleep=time.sleep):
     for attempt in range(ATTEMPTS):
         try:
             return fetch(name)
-        except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
+        except INDEX_ERRORS as e:
             if not transient(e):
                 raise
             last = e
@@ -145,7 +148,7 @@ def main(argv=None, fetch=fetch_index, out=sys.stdout, sleep=time.sleep):
             file=out,
         )
         return 2
-    except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
+    except INDEX_ERRORS as e:
         print(f"yanked-check: cannot read the crates.io index: {e}", file=out)
         return 2
     for lockfile, name, version in found:

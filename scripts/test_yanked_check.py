@@ -10,6 +10,7 @@ import json
 import tempfile
 import threading
 import unittest
+from collections import Counter
 import urllib.error
 from pathlib import Path
 
@@ -58,12 +59,26 @@ def index(*versions):
 
 
 class FakeIndex:
-    def __init__(self, files):
+    """A fake index: files by crate name. Given errors, it raises them in turn, per crate,
+    before answering (a flaky registry). Thread-safe: find_yanked reads in parallel."""
+
+    def __init__(self, files, *errors):
         self.files = files
+        self.errors = errors
         self.asked = []
+        self.lock = threading.Lock()
+
+    @property
+    def calls(self):
+        """{crate name: how many times it was read}."""
+        return dict(Counter(self.asked))
 
     def __call__(self, name):
-        self.asked.append(name)
+        with self.lock:
+            self.asked.append(name)
+            n = self.asked.count(name)
+        if n <= len(self.errors):
+            raise self.errors[n - 1]
         return self.files[name]
 
 
@@ -116,23 +131,6 @@ def http_error(code):
     return urllib.error.HTTPError("https://index.crates.io/x", code, "status", {}, None)
 
 
-class Flaky:
-    """An index that raises the given errors, in turn and per crate, before answering."""
-
-    def __init__(self, files, *errors):
-        self.files = files
-        self.errors = errors
-        self.calls = {}
-        self.lock = threading.Lock()
-
-    def __call__(self, name):
-        with self.lock:
-            n = self.calls[name] = self.calls.get(name, 0) + 1
-        if n <= len(self.errors):
-            raise self.errors[n - 1]
-        return self.files[name]
-
-
 CLEAN = {
     "pin-project-lite": index(("0.2.18", False)),
     "tokio": index(("1.48.0", False)),
@@ -146,30 +144,30 @@ class Retry(unittest.TestCase):
         self.slept = []
 
     def test_a_network_error_is_retried_with_growing_backoff(self):
-        flaky = Flaky({"tokio": index(("1.48.0", False))}, urllib.error.URLError("reset"), TimeoutError("slow"))
-        self.assertEqual(yc.fetch_with_retry(flaky, "tokio", sleep=self.slept.append), index(("1.48.0", False)))
-        self.assertEqual(flaky.calls, {"tokio": 3})
+        fake = FakeIndex({"tokio": index(("1.48.0", False))}, urllib.error.URLError("reset"), TimeoutError("slow"))
+        self.assertEqual(yc.fetch_with_retry(fake, "tokio", sleep=self.slept.append), index(("1.48.0", False)))
+        self.assertEqual(fake.calls, {"tokio": 3})
         self.assertEqual(len(self.slept), 2)
         self.assertLess(self.slept[0], self.slept[1])
 
     def test_server_errors_and_rate_limits_are_retried(self):
         for code in (429, 500, 502, 503, 504):
-            flaky = Flaky({"tokio": "ok"}, http_error(code))
-            self.assertEqual(yc.fetch_with_retry(flaky, "tokio", sleep=self.slept.append), "ok", code)
-            self.assertEqual(flaky.calls, {"tokio": 2}, code)
+            fake = FakeIndex({"tokio": "ok"}, http_error(code))
+            self.assertEqual(yc.fetch_with_retry(fake, "tokio", sleep=self.slept.append), "ok", code)
+            self.assertEqual(fake.calls, {"tokio": 2}, code)
 
     def test_a_missing_crate_is_not_retried(self):
-        flaky = Flaky({}, http_error(404))
+        fake = FakeIndex({}, http_error(404))
         with self.assertRaises(urllib.error.HTTPError):
-            yc.fetch_with_retry(flaky, "nope", sleep=self.slept.append)
-        self.assertEqual(flaky.calls, {"nope": 1})
+            yc.fetch_with_retry(fake, "nope", sleep=self.slept.append)
+        self.assertEqual(fake.calls, {"nope": 1})
         self.assertEqual(self.slept, [])
 
     def test_gives_up_after_a_bounded_number_of_attempts(self):
-        flaky = Flaky({}, *[urllib.error.URLError("down")] * 100)
+        fake = FakeIndex({}, *[urllib.error.URLError("down")] * 100)
         with self.assertRaises(yc.RegistryUnreachable) as caught:
-            yc.fetch_with_retry(flaky, "tokio", sleep=self.slept.append)
-        self.assertEqual(flaky.calls, {"tokio": yc.ATTEMPTS})
+            yc.fetch_with_retry(fake, "tokio", sleep=self.slept.append)
+        self.assertEqual(fake.calls, {"tokio": yc.ATTEMPTS})
         self.assertEqual(len(self.slept), yc.ATTEMPTS - 1)
         self.assertIn("tokio", str(caught.exception))
         self.assertIn("down", str(caught.exception))
@@ -185,12 +183,12 @@ class Main(unittest.TestCase):
             return status, out.getvalue()
 
     def test_a_transient_error_then_a_clean_index_passes(self):
-        status, out = self.run_main(Flaky(CLEAN, urllib.error.URLError("reset"), http_error(503)))
+        status, out = self.run_main(FakeIndex(CLEAN, urllib.error.URLError("reset"), http_error(503)))
         self.assertEqual(status, 0, out)
         self.assertIn("No yanked versions", out)
 
     def test_a_registry_that_stays_down_fails_saying_so_not_as_a_yank(self):
-        status, out = self.run_main(Flaky(CLEAN, *[urllib.error.URLError("down")] * 100))
+        status, out = self.run_main(FakeIndex(CLEAN, *[urllib.error.URLError("down")] * 100))
         self.assertEqual(status, 2)
         self.assertIn("could not reach the crates.io registry", out)
         self.assertIn(f"after {yc.ATTEMPTS} attempts", out)
