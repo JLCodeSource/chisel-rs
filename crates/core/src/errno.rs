@@ -109,3 +109,40 @@ mod windows_tests {
         );
     }
 }
+
+/// Go's casing of an OS error's text, checked for both platforms on every OS: POSIX Go's
+/// errno table is lower case where Rust's strerror text is capitalised; Windows Go keeps
+/// the system's own text. Text that did not come from the OS is never recased.
+#[cfg(test)]
+mod casing_tests {
+    use super::*;
+
+    #[test]
+    fn os_text_is_cased_like_go_on_each_platform() {
+        let reset = "An existing connection was forcibly closed by the remote host.";
+        let cases = [
+            (
+                "Connection reset by peer",
+                true,
+                false,
+                "connection reset by peer",
+            ),
+            (reset, true, true, reset),
+            ("Boom", false, false, "Boom"),
+            ("Boom", false, true, "Boom"),
+        ];
+        for (message, os, windows, want) in cases {
+            assert_eq!(go_case(message, os, windows), want);
+        }
+    }
+
+    /// The op Go's os.Stat names: POSIX `stat`; Windows `GetFileAttributesEx` for a path
+    /// that does not exist, `CreateFile` for the calls it falls back on otherwise.
+    #[test]
+    fn stat_errors_name_gos_call_on_each_platform() {
+        assert_eq!(stat_op(true, false), "stat");
+        assert_eq!(stat_op(false, false), "stat");
+        assert_eq!(stat_op(true, true), "GetFileAttributesEx");
+        assert_eq!(stat_op(false, true), "CreateFile");
+    }
+}
