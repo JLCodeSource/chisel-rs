@@ -6,7 +6,7 @@ russh used by every chisel-rs crate (the workspace's crates).
 It is published on crates.io as `chisel-rs-russh` (its lib is still `russh`), see
 `docs/publishing.md`; the manifest changes for that are package metadata only, plus an
 empty `[workspace]` table so cargo never looks for a workspace above it (crs-4vzw).
-`chisel-rs-russh` 0.65.4 carried patches 1 to 12; 0.65.5 (chisel-rs 0.2.0) adds 13 to 15.
+`chisel-rs-russh` 0.65.4 carried patches 1 to 12; 0.65.5 (chisel-rs 0.2.0) adds 13 to 16.
 The fork's version is no longer russh's: its patch number goes up with each republish.
 
 Every chisel change is listed below with the test that drives it, so each can be
