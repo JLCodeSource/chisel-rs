@@ -83,6 +83,40 @@ fn os_error_text(err: &io::Error) -> String {
 mod tests {
     use super::*;
 
+    /// Go's `*net.OpError` names the syscall before the OS text, and the names and wording
+    /// are the platform's: POSIX `connect`/`read` with the errno's lower-case text, Windows
+    /// `connectex`/`wsarecv` with `FormatMessage`'s own text, capitals and full stop kept.
+    /// Checked for both platforms on every OS, since only one of them runs each lane.
+    #[test]
+    fn syscall_errors_read_like_gos_on_each_platform() {
+        let refused = "No connection could be made because the target machine actively refused it.";
+        let reset = "An existing connection was forcibly closed by the remote host.";
+        let cases = [
+            (
+                Syscall::Connect,
+                "Connection refused",
+                false,
+                "connect: connection refused",
+            ),
+            (
+                Syscall::Read,
+                "Connection reset by peer",
+                false,
+                "read: connection reset by peer",
+            ),
+            (
+                Syscall::Connect,
+                refused,
+                true,
+                &format!("connectex: {refused}"),
+            ),
+            (Syscall::Read, reset, true, &format!("wsarecv: {reset}")),
+        ];
+        for (call, message, windows, want) in cases {
+            assert_eq!(syscall_error_text(call, message, windows), want);
+        }
+    }
+
     /// Go's `net.Dialer` error texts, which Go sends as the channel reject reason.
     #[test]
     fn dial_failures_read_like_gos_net_errors() {
