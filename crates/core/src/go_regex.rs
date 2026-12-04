@@ -15,6 +15,10 @@ const DIGIT: &str = "0-9";
 const WORD: &str = "0-9A-Za-z_";
 const SPACE: &str = r"\t\n\f\r ";
 const MAX_REPEAT: u64 = 1000;
+const MAX_CODE_POINT: u32 = 0x10FFFF;
+/// Rust classes matching no character and every character.
+const NOTHING: &str = r"[^\x{0}-\x{10FFFF}]";
+const ANYTHING: &str = r"[\x{0}-\x{10FFFF}]";
 
 /// Ranges of an ASCII Perl class, by its lowercase letter.
 fn perl_class(letter: char) -> Option<&'static str> {
@@ -202,11 +206,7 @@ fn translate_class(chars: &mut Chars<'_>, out: &mut String) -> Option<()> {
                 return None;
             }
         }
-        push_literal(lo, out);
-        if hi != lo {
-            out.push('-');
-            push_literal(hi, out);
-        }
+        push_range(lo, hi, out);
     }
     out.push(']');
     Some(())
@@ -269,6 +269,10 @@ fn unicode_class(negated: bool, chars: &mut Chars<'_>) -> Option<String> {
         name = rest.to_owned();
     }
     let property = unicode_property(&name)?;
+    if property == "gc=Cs" {
+        // Surrogates: a class Go accepts, which never matches valid text.
+        return Some(if negated { ANYTHING } else { NOTHING }.to_owned());
+    }
     Some(format!(
         "\\{}{{{property}}}",
         if negated { 'P' } else { 'p' }
@@ -320,16 +324,16 @@ fn canonical_name(name: &str) -> String {
 /// One character in a bracket expression: a literal or an escape (Go's
 /// `parseClassChar`). `None` at the end of the pattern or on an escape Go
 /// rejects.
-fn class_char(chars: &mut Chars<'_>) -> Option<char> {
+fn class_char(chars: &mut Chars<'_>) -> Option<u32> {
     match chars.next()? {
         '\\' => escaped_char(chars),
-        c => Some(c),
+        c => Some(c.into()),
     }
 }
 
 /// The character a `\` escape stands for, as Go's `parseEscape` reads it;
 /// `chars` follows the backslash.
-fn escaped_char(chars: &mut Chars<'_>) -> Option<char> {
+fn escaped_char(chars: &mut Chars<'_>) -> Option<u32> {
     let c = chars.next()?;
     match c {
         // A lone \1-\7 would be a backreference, which Go rejects.
@@ -342,16 +346,16 @@ fn escaped_char(chars: &mut Chars<'_>) -> Option<char> {
                 };
                 code = code * 8 + d.to_digit(8)?;
             }
-            char::from_u32(code)
+            Some(code)
         }
         'x' => hex_char(chars),
-        'a' => Some('\x07'),
-        'f' => Some('\x0c'),
-        'n' => Some('\n'),
-        'r' => Some('\r'),
-        't' => Some('\t'),
-        'v' => Some('\x0b'),
-        c if c.is_ascii() && !c.is_ascii_alphanumeric() => Some(c),
+        'a' => Some(0x07),
+        'f' => Some(0x0c),
+        'n' => Some(0x0a),
+        'r' => Some(0x0d),
+        't' => Some(0x09),
+        'v' => Some(0x0b),
+        c if c.is_ascii() && !c.is_ascii_alphanumeric() => Some(c.into()),
         _ => None,
     }
 }
@@ -368,22 +372,47 @@ fn closed_by(chars: &mut Chars<'_>, close: char) -> Option<String> {
 }
 
 /// `\xHH` or `\x{H...}` after the `x`.
-fn hex_char(chars: &mut Chars<'_>) -> Option<char> {
+fn hex_char(chars: &mut Chars<'_>) -> Option<u32> {
     if chars.next_if_eq(&'{').is_some() {
         let digits = closed_by(chars, '}')?;
         if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
             return None;
         }
-        return char::from_u32(u32::from_str_radix(&digits, 16).ok()?);
+        let code = u32::from_str_radix(&digits, 16).ok()?;
+        return (code <= MAX_CODE_POINT).then_some(code);
     }
     let hi = chars.next()?.to_digit(16)?;
     let lo = chars.next()?.to_digit(16)?;
-    char::from_u32(hi * 16 + lo)
+    Some(hi * 16 + lo)
 }
 
 /// Append `c` to a Rust class so that it stands only for itself.
 fn push_literal(c: char, out: &mut String) {
     out.push_str(&regex::escape(c.encode_utf8(&mut [0; 4])));
+}
+
+/// Append the code points `lo..=hi` to a Rust class (or, when `lo == hi`,
+/// as a single atom). Go accepts surrogate code points, which no valid text
+/// contains, so it never matches them; Rust has no `char` for them. They
+/// are left out, and a range of nothing but surrogates becomes a class that
+/// matches nothing.
+fn push_range(lo: u32, hi: u32, out: &mut String) {
+    let mut wrote = false;
+    for (lo, hi) in [(lo, hi.min(0xD7FF)), (lo.max(0xE000), hi)] {
+        if let (Some(lo), Some(hi)) = (char::from_u32(lo), char::from_u32(hi))
+            && lo <= hi
+        {
+            push_literal(lo, out);
+            if hi != lo {
+                out.push('-');
+                push_literal(hi, out);
+            }
+            wrote = true;
+        }
+    }
+    if !wrote {
+        out.push_str(NOTHING);
+    }
 }
 
 /// Translate an escape outside brackets, as Go's parser reads it; `chars`
@@ -407,7 +436,10 @@ fn translate_escape(chars: &mut Chars<'_>, out: &mut String) -> Option<()> {
             chars.next();
             out.push_str(&regex::escape(&quoted_literal(chars)));
         }
-        _ => push_literal(escaped_char(chars)?, out),
+        _ => {
+            let code = escaped_char(chars)?;
+            push_range(code, code, out);
+        }
     }
     Some(())
 }
