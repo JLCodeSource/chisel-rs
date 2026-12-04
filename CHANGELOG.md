@@ -32,7 +32,7 @@ chisel-rs becomes embeddable, keeps its performance lead, and closes more gaps w
 ### Performance
 
 - The server reads the HTTP request head without a system call per byte, which closed most of the connect-time gap for Go clients against a Rust server; the SSH key exchange is signed with a key pair prepared once; stdio remotes copy in larger chunks.
-- Repeated Bench runs on GitHub-hosted runners ([docs/perf.md](docs/perf.md)): with a chisel-rs client (rust-go and rust-rust), every metric is ahead of Go-Go: 1.6 to 2.2 times the throughput, about 0.6 times the connect time, and less CPU on both sides. A Go client against the Rust server is at throughput parity (0.91 to 1.02) and uses less server CPU.
+- Repeated Bench runs on GitHub-hosted runners, on this release's code ([docs/perf.md](docs/perf.md)): with a chisel-rs client (rust-go and rust-rust), every metric is ahead of Go-Go: 1.6 to 2.2 times the TCP throughput, up to 1.5 times over stdio, about 0.4 times the connect time, and less CPU on both sides. A Go client against the Rust server is at throughput parity (0.94 to 1.09) and uses less server CPU (0.79 to 0.86 times).
 
 ### Releases and testing
 
@@ -45,7 +45,7 @@ chisel-rs becomes embeddable, keeps its performance lead, and closes more gaps w
 
 ### Known limits
 
-- **go-rust connect time**: a Go client connects to a Rust server at 1.03 to 1.10 times Go-Go's connect time; throughput and CPU are at parity or better.
+- **go-rust connect time**: a Go client connects to a Rust server at 0.87 to 1.10 times Go-Go's connect time, within the run-to-run spread; the metric measures only client start-up (crs-q9y). Throughput and CPU are at parity or better.
 - **Windows and macOS conformance**: a few tests are excluded on those platforms ([docs/conformance-platforms.md](docs/conformance-platforms.md)), because the platform itself differs, for Go and Rust alike: on Windows, POSIX signals cannot be sent to another process, there are no POSIX file modes, an authfile cannot be renamed over while open, and error messages carry the platform's own wording; macOS has no `127.0.0.2`. A Go client on either ignores `SSL_CERT_FILE`, which the Rust client honours.
 - The other limits of 0.1.0 still apply (TLS policy and other behaviours that are not observable, the version string of an unstamped build, the SIGUSR2 stats).
 

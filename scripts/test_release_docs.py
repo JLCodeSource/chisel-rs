@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BENCH_RUN = "46804292139"
+BENCH_RUN = "47231183573"
 # The README and the perf page must cite the same Bench run.
 RUN_LINK = f"actions/runs/{BENCH_RUN}"
 
