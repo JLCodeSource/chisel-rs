@@ -46,12 +46,10 @@ impl Users {
     pub fn load(pinned: Vec<User>, authfile: Option<&str>, log: Logger) -> Result<Users, String> {
         let authfile = authfile.filter(|p| !p.is_empty()).map(str::to_owned);
         let users = Users {
-            current: RwLock::default(),
             pinned,
             authfile,
             log,
-            #[cfg(test)]
-            reload_after_authenticate: Default::default(),
+            ..Users::default()
         };
         if let Some(path) = &users.authfile {
             info!(users.log, "users: Loading configuration file {path}");
@@ -138,11 +136,26 @@ impl Users {
     /// every second (`users.go:111-198`). Polling the resolved path's identity every
     /// [`DEBOUNCE`] sees the same changes (in-place writes, rename-over, symlink swaps)
     /// with no platform watcher, and a reload follows once the file has stopped changing.
-    pub async fn watch(self: std::sync::Arc<Self>) {
-        let Some(path) = self.authfile.clone() else {
-            return;
-        };
-        let mut seen = file_identity(Path::new(&path));
+    ///
+    /// The baseline is read here, when the watcher is made, not on the task's first poll: the
+    /// server makes it before logging `Listening`, so a change made after that is never taken
+    /// for the baseline (crs-ocy4).
+    pub fn watch(self: std::sync::Arc<Self>) -> impl Future<Output = ()> + Send + 'static {
+        let baseline = self
+            .authfile
+            .clone()
+            .map(|path| (file_identity(Path::new(&path)), path));
+        async move {
+            let Some((seen, path)) = baseline else {
+                return;
+            };
+            self.poll_authfile(path, seen).await
+        }
+    }
+
+    /// [`Users::watch`]'s loop: reload once the file at `path` has changed from `seen` and then
+    /// stopped changing.
+    async fn poll_authfile(&self, path: String, mut seen: Option<Identity>) {
         let mut pending = false;
         let mut tick = tokio::time::interval(DEBOUNCE);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -419,5 +432,21 @@ mod tests {
         rewrite(&dir, r#"{"trunc"#);
         assert!(users.reload().unwrap_err().starts_with("Invalid JSON: "));
         assert!(users.get("alice").is_some());
+    }
+
+    /// The server makes the watcher, spawns it and logs `Listening`; from then on a client may
+    /// rewrite the authfile, possibly before the task has first run (a loaded machine). That
+    /// change must still be reloaded, so the baseline is taken when the watcher is made, not on
+    /// its first poll (crs-ocy4). On a paused clock the debounce ticks pass at once.
+    #[tokio::test(start_paused = true)]
+    async fn change_made_before_the_watcher_first_runs_is_reloaded() {
+        let (dir, path) = authfile(r#"{"alice:pw": [""]}"#);
+        let users = std::sync::Arc::new(load(None, Some(&path)).unwrap());
+        let watcher = users.clone().watch();
+        rewrite(&dir, r#"{"bob:pw": [""], "carol:pw": [""]}"#);
+        let task = tokio::spawn(watcher);
+        tokio::time::sleep(DEBOUNCE * 5).await;
+        task.abort();
+        assert!(users.get("bob").is_some(), "the change was never reloaded");
     }
 }
