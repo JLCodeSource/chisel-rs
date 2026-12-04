@@ -157,6 +157,14 @@ type LineRange struct {
 	Items             []string
 }
 
+// String is the range as a source reference: "41-43", or "50" for one line.
+func (r LineRange) String() string {
+	if r.Start == r.End {
+		return strconv.Itoa(r.Start)
+	}
+	return fmt.Sprintf("%d-%d", r.Start, r.End)
+}
+
 // Cite is one Go source citation of a docs/behaviour.md item: lines Start-End of File,
 // relative to upstream/chisel.
 type Cite struct {
@@ -328,7 +336,7 @@ func Report(pkgs []PkgCov, fr FuncReport, gaps []FuncGap) string {
 	perPackage(&b, gaps, func(g FuncGap) FuncCov { return g.Func }, func(g FuncGap) string {
 		lines := make([]string, len(g.Ranges))
 		for i, r := range g.Ranges {
-			lines[i] = fmt.Sprintf("`%s:%d-%d`", g.Func.File, r.Start, r.End)
+			lines[i] = fmt.Sprintf("`%s:%s`", g.Func.File, r)
 			if len(r.Items) > 0 {
 				lines[i] += " (" + strings.Join(r.Items, ", ") + ")"
 			}
