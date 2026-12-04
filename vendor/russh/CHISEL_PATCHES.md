@@ -158,6 +158,14 @@ could not log Go's `Stream error: ssh: rejected: connect failed ("dial tcp ...")
 
 Test: conformance `TestServerLogsStreamErrorWhenTheReverseTargetRefuses` (`go-rust`, `rust-rust`).
 
+### 16. No timer sleep for a rejection wait that is already over (`src/server/encrypted.rs`)
+`reject_auth_request` always awaited `sleep_until(until)`. tokio rounds a deadline up to its next
+1 ms tick, so even a zero wait (chisel sets `auth_rejection_time_initial` to zero, as Go's server
+refuses at once) slept up to 1 ms. Every Go client meets it, because Go's client opens with a `none`
+attempt: on hosted runners the refusal took 1.10 ms against Go's 0.04 ms (crs-byw4). It now
+sleeps only while the deadline is ahead. Test: chisel-rs-server
+`session::tests::go_clients_opening_none_attempt_is_refused_without_delay`.
+
 ## Running the suite
 
 `cargo test` in `vendor/russh` runs in CI (`.github/workflows/rust.yml`, job `russh`). The agent

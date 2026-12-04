@@ -1418,7 +1418,11 @@ async fn reject_auth_request(
         auth_request.rejection_count += 1;
     }
     debug!("packet pushed");
-    tokio::time::sleep_until(until).await;
+    // CHISEL PATCH 16: tokio rounds a deadline up to its next 1 ms tick, so a wait that is already
+    // over would still sleep up to 1 ms; only sleep when the deadline is ahead.
+    if until > Instant::now() {
+        tokio::time::sleep_until(until).await;
+    }
     Ok(())
 }
 
