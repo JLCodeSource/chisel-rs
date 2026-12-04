@@ -467,7 +467,6 @@ impl ChiselHandler {
     /// The `config` request: validate it, start the reverse listeners, reply.
     fn handle_config(&mut self, payload: &[u8], session: &Session) -> GlobalRequestReply {
         let id = self.id;
-        debug!(self.options.log, "session#{id}: Verifying configuration");
         let cfg = match check_config(
             payload,
             self.user.as_ref(),
@@ -570,10 +569,17 @@ impl Handler for ChiselHandler {
     type Error = russh::Error;
 
     /// Go checks for a removed user straight after the SSH handshake, before it waits for `config`.
+    /// Then, like Go (`server_handler.go:82`), it logs `Verifying configuration` before any request.
     async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
         // A stored permit if the deadline is not waiting yet.
         self.authenticated.notify_one();
-        self.close_if_user_removed(session).map(drop)
+        if !self.close_if_user_removed(session)? {
+            debug!(
+                self.options.log,
+                "session#{}: Verifying configuration", self.id
+            );
+        }
+        Ok(())
     }
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
@@ -612,7 +618,7 @@ impl Handler for ChiselHandler {
             } else {
                 debug!(
                     self.options.log,
-                    "session#{}: Failed: expecting config request", self.id
+                    "session#{}: Failed: server: expecting config request", self.id
                 );
                 GlobalRequestReply::Failure(b"server: expecting config request".to_vec())
             };
