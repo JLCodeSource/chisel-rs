@@ -185,11 +185,7 @@ class Fixture:
         self.dir = tempfile.TemporaryDirectory()
         root = Path(self.dir.name)
         if nested:
-            # Another cargo workspace above the tree, as when the tag was checked out into a
-            # directory of the workflow's own checkout (crs-tve).
-            (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n')
-            root = root / "release"
-            root.mkdir()
+            root = outer_workspace(root, '[workspace]\nmembers = ["crates/*"]\n')
         dep_version = dep_version or version
         deps = "\n".join(
             f'chisel-{d} = {{ package = "chisel-rs-{d}", version = "{dep_version}", '
@@ -267,6 +263,16 @@ class Versions(ScriptTest):
             self.pc.plan(root, None)
 
 
+def outer_workspace(top, manifest="[workspace]\n"):
+    """Another cargo workspace at top, with an empty release tree directory below it (as a
+    tag checked out inside the workflow's checkout, crs-tve, or a worktree inside the main
+    clone, crs-4vzw); -> the release tree's root."""
+    (top / "Cargo.toml").write_text(manifest)
+    root = top / "release"
+    root.mkdir()
+    return root
+
+
 class EnclosingWorkspace(ScriptTest):
     """cargo walks up from a crate looking for a workspace that does not exclude it. The
     release tree must have none above it, or chisel-rs-russh (excluded from our workspace)
@@ -301,10 +307,7 @@ class EnclosingWorkspace(ScriptTest):
         self.needs_tmp_outside_a_workspace()
         for nested in (False, True):
             with self.subTest(nested=nested), tempfile.TemporaryDirectory() as tmp:
-                top = Path(tmp)
-                root = top / "release" if nested else top
-                if nested:
-                    (top / "Cargo.toml").write_text("[workspace]\n")
+                root = outer_workspace(Path(tmp)) if nested else Path(tmp)
                 crate = root / "vendor" / "dep"
                 (crate / "src").mkdir(parents=True)
                 (root / "Cargo.toml").write_text('[workspace]\nexclude = ["vendor"]\n')
@@ -319,6 +322,43 @@ class EnclosingWorkspace(ScriptTest):
                 cargo_refuses = "believes it's in a workspace when it's not" in out.stderr
                 self.assertEqual(cargo_refuses, nested, out.stderr)
                 self.assertEqual(self.pc.enclosing_workspace(root) is not None, nested)
+
+
+class NestedCheckout(ScriptTest):
+    """This repository checked out inside another cargo workspace, as a worktree inside the
+    main clone is (crs-4vzw): chisel-rs-russh carries its own empty [workspace], so cargo
+    stops there instead of walking up to the outer workspace, and the dry run runs."""
+
+    def nested_copy(self, tmp):
+        """The manifests of this tree (and russh's sources) under an outer workspace."""
+        root = outer_workspace(Path(tmp))
+        manifests = [ROOT / "Cargo.toml", ROOT / "Cargo.lock", ROOT / "vendor/russh/Cargo.toml"]
+        manifests += sorted(ROOT.glob("crates/*/Cargo.toml"))
+        for src in manifests:
+            dst = root / src.relative_to(ROOT)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(src, dst)
+        shutil.copytree(ROOT / "vendor/russh/src", root / "vendor/russh/src")
+        return root
+
+    def test_main_dry_runs_this_tree_inside_another_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.nested_copy(tmp)
+            cargo = FakeCargo(FakeApi(), {})
+            code = self.pc.main(["--dry-run", "--root", str(root)], root=ROOT,
+                                fetch=FakeApi(), run=cargo, sleep=self.sleeps.append)
+        self.assertEqual(code, 0)
+        self.assertNotEqual(cargo.commands, [])
+
+    @unittest.skipUnless(shutil.which("cargo"), "needs cargo")
+    def test_cargo_accepts_russh_inside_another_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.nested_copy(tmp)
+            out = subprocess.run(
+                ["cargo", "metadata", "--no-deps", "--offline", "--format-version", "1",
+                 "--manifest-path", "vendor/russh/Cargo.toml"],
+                cwd=root, capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
 
 
 class FakeApi:

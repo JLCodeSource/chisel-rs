@@ -15,6 +15,8 @@ name: Publish crates
 # predates it) and kept in RUNNER_TEMP; the release tree is then checked out over the
 # workspace root. It must not be nested in another checkout: cargo walks up from a crate
 # looking for a workspace, and would claim chisel-rs-russh for the outer one (crs-tve).
+# Since crs-4vzw russh's manifest is its own workspace root, so a newer tag would be
+# safe nested, but an older one (v0.1.0) is not, and publish-crates refuses it.
 #
 # Auth: if the CARGO_REGISTRY_TOKEN repository secret exists, it is used (needed for the
 # first publish of each crate, before Trusted Publishing can be configured). Otherwise the
