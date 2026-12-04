@@ -94,6 +94,14 @@ func (s *Server) Via(clientArgs ...string) *Server {
 	return &c
 }
 
+// Through returns a copy of s whose clients dial port instead of the server's,
+// for a proxy in front of it (StartResetProxy, StartFreezableProxy).
+func (s *Server) Through(port int) *Server {
+	c := *s
+	c.Port = port
+	return &c
+}
+
 // At returns a copy of s whose clients connect to base (e.g.
 // "https://localhost") instead of 127.0.0.1; the port is appended.
 func (s *Server) At(base string) *Server {

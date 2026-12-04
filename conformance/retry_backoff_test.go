@@ -98,8 +98,7 @@ func TestClientBackoffResetsAfterStableSession(t *testing.T) {
 	srv := harness.StartServer(t)
 	echo := harness.StartEcho(t)
 	proxy := harness.StartResetProxy(t, srv.Addr())
-	via := srv.Via()
-	via.Port = proxy.Port
+	via := srv.Through(proxy.Port)
 	client := startRetryClient(t, via, echo, "--min-retry-interval", "100ms", "--max-retry-interval", "1s")
 	// grow the backoff while the server is unreachable
 	proxy.Down()

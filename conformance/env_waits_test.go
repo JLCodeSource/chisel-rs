@@ -89,8 +89,7 @@ func TestClientPingTimeoutDetectsDeadLinkSooner(t *testing.T) {
 	srv := harness.StartServer(t)
 	app := harness.StartAppendServer(t)
 	proxy := harness.StartFreezableProxy(t, srv.Addr())
-	via := srv.Via("--keepalive", "5s", "--max-retry-interval", "1s")
-	via.Port = proxy.Port
+	via := srv.Via("--keepalive", "5s", "--max-retry-interval", "1s").Through(proxy.Port)
 	local := harness.FreePort(t)
 	client := harness.StartClientEnv(t, via, []string{"CHISEL_PING_TIMEOUT=300ms"}, fmt.Sprintf("127.0.0.1:%d:%s", local, app.Addr))
 	url := fmt.Sprintf("http://127.0.0.1:%d", local)

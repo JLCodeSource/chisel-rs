@@ -94,8 +94,7 @@ func TestClientLogsConnectionErrorOnReset(t *testing.T) {
 	srv := harness.StartServer(t)
 	echo := harness.StartEcho(t)
 	proxy := harness.StartResetProxy(t, srv.Addr())
-	via := srv.Via("--max-retry-count", "0")
-	via.Port = proxy.Port
+	via := srv.Via("--max-retry-count", "0").Through(proxy.Port)
 	local := harness.FreePort(t)
 	client := harness.StartClient(t, via, fmt.Sprintf("127.0.0.1:%d:%s", local, echo))
 	client.WaitLog(t, "Connected", 5*time.Second)
