@@ -27,6 +27,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@v7
         with:
           go-version: stable
@@ -36,7 +38,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build Go and Rust binaries
         run: |
-          (cd upstream/chisel && go build -trimpath -ldflags "-s -w" -o "$RUNNER_TEMP/chisel-go" .)
+          # crs-e0m A/B: the "go" binary is the Rust build of b3c3574, so go-go is old and rust-rust is new on one host.
+          git worktree add --detach "$RUNNER_TEMP/old" b3c3574
+          (cd "$RUNNER_TEMP/old" && cargo build --release && cp target/release/chisel "$RUNNER_TEMP/chisel-go")
           cargo build --release
       - name: Run benchmark (~10 min budget)
         env:
