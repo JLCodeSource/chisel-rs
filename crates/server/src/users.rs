@@ -138,11 +138,26 @@ impl Users {
     /// every second (`users.go:111-198`). Polling the resolved path's identity every
     /// [`DEBOUNCE`] sees the same changes (in-place writes, rename-over, symlink swaps)
     /// with no platform watcher, and a reload follows once the file has stopped changing.
-    pub async fn watch(self: std::sync::Arc<Self>) {
-        let Some(path) = self.authfile.clone() else {
-            return;
-        };
-        let mut seen = file_identity(Path::new(&path));
+    ///
+    /// The baseline is read here, when the watcher is made, not on the task's first poll: the
+    /// server makes it before logging `Listening`, so a change made after that is never taken
+    /// for the baseline (crs-ocy4).
+    pub fn watch(self: std::sync::Arc<Self>) -> impl Future<Output = ()> + Send + 'static {
+        let baseline = self
+            .authfile
+            .clone()
+            .map(|path| (file_identity(Path::new(&path)), path));
+        async move {
+            let Some((seen, path)) = baseline else {
+                return;
+            };
+            self.poll_authfile(path, seen).await
+        }
+    }
+
+    /// [`Users::watch`]'s loop: reload once the file at `path` has changed from `seen` and then
+    /// stopped changing.
+    async fn poll_authfile(&self, path: String, mut seen: Option<Identity>) {
         let mut pending = false;
         let mut tick = tokio::time::interval(DEBOUNCE);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
