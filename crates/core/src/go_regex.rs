@@ -29,7 +29,10 @@ fn perl_class(letter: char) -> Option<&'static str> {
 pub fn translate(pattern: &str) -> Option<String> {
     let mut out = String::with_capacity(pattern.len());
     let mut chars = pattern.chars().peekable();
+    // Go refuses a repeat operator straight after another one (`a**`).
+    let mut after_repeat = false;
     while let Some(&c) = chars.peek() {
+        let mut repeated = false;
         match c {
             '\\' => translate_escape(&mut chars, &mut out)?,
             '[' => {
@@ -39,15 +42,33 @@ pub fn translate(pattern: &str) -> Option<String> {
             '{' => {
                 chars.next();
                 match repeat(&mut chars)? {
-                    Some(counts) => out.push_str(&counts),
+                    Some(counts) => {
+                        out.push_str(&counts);
+                        repeated = true;
+                    }
                     None => out.push_str(r"\{"),
                 }
+            }
+            '*' | '+' | '?' => {
+                chars.next();
+                out.push(c);
+                repeated = true;
             }
             _ => {
                 chars.next();
                 out.push(c);
             }
         }
+        if repeated {
+            if after_repeat {
+                return None;
+            }
+            // A `?` after a repeat makes it lazy; it is not a second repeat.
+            if chars.next_if_eq(&'?').is_some() {
+                out.push('?');
+            }
+        }
+        after_repeat = repeated;
     }
     Some(out)
 }
