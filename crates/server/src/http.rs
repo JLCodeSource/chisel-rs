@@ -2,7 +2,7 @@
 //! decides between a chisel WebSocket, the `--backend` reverse proxy, and chisel's own routes.
 
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -316,17 +316,22 @@ where
         None => relay(&mut stream, tcp, &req).await,
     };
     if let Some(e) = hangup {
-        let err = match (e.kind(), ends) {
-            (io::ErrorKind::UnexpectedEof, _) => "EOF".to_owned(),
-            (_, (Ok(local), Ok(peer))) => chisel_tunnel::tcp::read_error_text(local, peer, &e),
-            _ => e.to_string(),
-        };
-        return bad_gateway(&mut stream, &err, request, log).await;
+        return bad_gateway(&mut stream, &hangup_text(&e, ends), request, log).await;
     }
     if let (Some(request), Some((code, size))) = (request, answer) {
         request.finish(code, size);
     }
     piped
+}
+
+/// Go's transport error for a backend that hung up on the connection between `ends`
+/// (local, peer) before answering: `EOF` for a clean close, else the read error.
+fn hangup_text(err: &io::Error, ends: (io::Result<SocketAddr>, io::Result<SocketAddr>)) -> String {
+    match (err.kind(), ends) {
+        (io::ErrorKind::UnexpectedEof, _) => "EOF".to_owned(),
+        (_, (Ok(local), Ok(peer))) => chisel_tunnel::tcp::read_error_text(local, peer, err),
+        _ => err.to_string(),
+    }
 }
 
 /// What Go's `httputil.ReverseProxy` does when the backend fails (`defaultErrorHandler`):

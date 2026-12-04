@@ -60,19 +60,23 @@ pub fn dial_error_text(dest: &str, err: &io::Error) -> String {
     }
     match err.kind() {
         io::ErrorKind::TimedOut => format!("dial tcp {dest}: i/o timeout"),
-        _ => {
-            let os = err.to_string();
-            let os = os.split(" (os error").next().unwrap_or(&os).to_lowercase();
-            format!("dial tcp {dest}: connect: {os}")
-        }
+        _ => format!("dial tcp {dest}: connect: {}", os_error_text(err)),
     }
 }
 
 /// Go's `*net.OpError` text for a failed read on the connection from `local` to `peer`.
 pub fn read_error_text(local: SocketAddr, peer: SocketAddr, err: &io::Error) -> String {
-    let os = err.to_string();
-    let os = os.split(" (os error").next().unwrap_or(&os).to_lowercase();
-    format!("read tcp {local}->{peer}: read: {os}")
+    format!("read tcp {local}->{peer}: read: {}", os_error_text(err))
+}
+
+/// An OS error as Go's `syscall.Errno` prints it: lower case, without Rust's
+/// ` (os error N)` suffix.
+fn os_error_text(err: &io::Error) -> String {
+    let text = err.to_string();
+    text.split(" (os error")
+        .next()
+        .unwrap_or(&text)
+        .to_lowercase()
 }
 
 #[cfg(test)]
