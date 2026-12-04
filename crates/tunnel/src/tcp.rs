@@ -3,6 +3,7 @@
 //! writes (~40 ms per transfer). Every socket the port creates goes through here.
 
 use std::io;
+use std::net::SocketAddr;
 
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 
@@ -65,6 +66,13 @@ pub fn dial_error_text(dest: &str, err: &io::Error) -> String {
             format!("dial tcp {dest}: connect: {os}")
         }
     }
+}
+
+/// Go's `*net.OpError` text for a failed read on the connection from `local` to `peer`.
+pub fn read_error_text(local: SocketAddr, peer: SocketAddr, err: &io::Error) -> String {
+    let os = err.to_string();
+    let os = os.split(" (os error").next().unwrap_or(&os).to_lowercase();
+    format!("read tcp {local}->{peer}: read: {os}")
 }
 
 #[cfg(test)]
