@@ -18,10 +18,10 @@ var (
 )
 
 // FreePort returns a port that was free a moment ago, for TCP and UDP on every local address,
-// and that this process has not handed to a test still running. With CHISEL_PORT_RANGE=lo-hi (set by the
-// matrix so concurrent combos cannot collide) it picks from that range, else from
-// defaultPortRange outside the kernel's ephemeral range, so no kernel-chosen bind can take the
-// port before the test binds it (crs-rpo). Either way it skips ports another live process has
+// and that this process has not handed to a test still running. It picks from currentPool:
+// CHISEL_PORT_RANGE (set by the matrix so concurrent combos cannot collide), else a default
+// range outside the kernel's ephemeral range, so no kernel-chosen bind can take the port
+// before the test binds it (crs-rpo). Either way it skips ports another live process has
 // claimed (portclaim.go), so a second suite running on the same machine cannot be handed the
 // same port, nor take one of this suite's while it is briefly unbound (a server restart).
 func FreePort(t testing.TB) int {
@@ -42,26 +42,49 @@ func listenLocal(t testing.TB) net.Listener {
 	return l
 }
 
-// defaultPortRange is FreePort's pool without CHISEL_PORT_RANGE: below the matrix's combo
-// ranges (20000-29999) and the kernel's default ephemeral range on Linux, macOS and Windows.
-// A port that a host's kernel would still pick is skipped.
-const defaultPortLo, defaultPortHi = 10000, 19999
+// portPool is a range of ports FreePort picks from, less the ports in skipLo-skipHi.
+type portPool struct{ lo, hi, skipLo, skipHi int }
+
+// defaultPool is FreePort's pool without CHISEL_PORT_RANGE: 10000-19999, below the matrix's
+// combo ranges (20000-29999) and the kernel's default ephemeral range on Linux, macOS and
+// Windows, less any port this host's kernel would still pick.
+func defaultPool() portPool {
+	elo, ehi := ephemeralRange()
+	return portPool{10000, 19999, elo, ehi}
+}
+
+// currentPool is CHISEL_PORT_RANGE=lo-hi when set, taken as given, else defaultPool.
+func currentPool() portPool {
+	var lo, hi int
+	if _, err := fmt.Sscanf(os.Getenv("CHISEL_PORT_RANGE"), "%d-%d", &lo, &hi); err == nil && hi >= lo {
+		return portPool{lo, hi, 0, -1}
+	}
+	return defaultPool()
+}
+
+// pick draws a port at random from the pool; false when it drew a skipped one.
+func (pp portPool) pick() (int, bool) {
+	p := pp.lo + rand.IntN(pp.hi-pp.lo+1)
+	return p, p < pp.skipLo || p > pp.skipHi
+}
+
+func (pp portPool) String() string {
+	if pp.skipLo > pp.skipHi {
+		return fmt.Sprintf("%d-%d", pp.lo, pp.hi)
+	}
+	return fmt.Sprintf("%d-%d outside the kernel's ephemeral range %d-%d", pp.lo, pp.hi, pp.skipLo, pp.skipHi)
+}
 
 // reservePort finds a port as FreePort describes, marks it returned until the test ends, and
 // hands back the listener that proved it free.
 func reservePort(t testing.TB) net.Listener {
 	t.Helper()
-	lo, hi := defaultPortLo, defaultPortHi
-	elo, ehi := ephemeralRange()
-	where := fmt.Sprintf("in %d-%d outside the kernel's ephemeral range %d-%d", lo, hi, elo, ehi)
-	if _, err := fmt.Sscanf(os.Getenv("CHISEL_PORT_RANGE"), "%d-%d", &lo, &hi); err == nil && hi >= lo {
-		elo, ehi, where = 0, -1, fmt.Sprintf("in %d-%d", lo, hi)
-	}
+	pool := currentPool()
 	portMu.Lock()
 	defer portMu.Unlock()
 	for range 1000 {
-		p := lo + rand.IntN(hi-lo+1)
-		if p >= elo && p <= ehi || portUsed[p] {
+		p, ok := pool.pick()
+		if !ok || portUsed[p] {
 			continue
 		}
 		claim, ok := claimPort(p)
@@ -75,7 +98,7 @@ func reservePort(t testing.TB) net.Listener {
 		}
 		releaseClaim(claim)
 	}
-	t.Fatalf("no free port %s", where)
+	t.Fatalf("no free port in %s", pool)
 	return nil
 }
 

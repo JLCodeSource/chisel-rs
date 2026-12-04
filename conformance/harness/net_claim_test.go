@@ -2,7 +2,6 @@ package harness
 
 import (
 	"fmt"
-	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,13 +20,15 @@ import (
 // them (crs-ks5). Tests narrow FreePort's pool to the pair.
 func freePair(t *testing.T) int {
 	t.Helper()
-	elo, ehi := ephemeralRange()
+	pool := defaultPool()
+	pool.hi-- // room for p+1
+	pool.skipLo--
 	for range 1000 {
-		p := defaultPortLo + rand.IntN(defaultPortHi-defaultPortLo)
+		p, ok := pool.pick()
 		portMu.Lock()
 		used := portUsed[p] || portUsed[p+1]
 		portMu.Unlock()
-		if used || p+1 >= elo && p <= ehi {
+		if !ok || used {
 			continue
 		}
 		if l, ok := probe(p); ok {
