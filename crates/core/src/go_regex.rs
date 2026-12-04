@@ -1,14 +1,20 @@
 //! Go (RE2) to Rust `regex` pattern translation.
 //!
-//! Differences handled: `\d \w \s \b` (and negations) are ASCII-only in Go but
-//! Unicode in Rust; `\Q..\E` is unsupported in Rust; Go rejects repeat counts
-//! above 1000. Bracket expressions are re-read item by item as Go's parser
-//! reads them and re-emitted with every literal escaped: Rust's class set
-//! operators (`&&`, `--`, `~~`) are plain characters in Go, and Go has its own
-//! escapes (octal, `\p{^Name}`) and rejections (unknown POSIX names, `\Q`,
-//! reversed ranges). The authfile cases in `fixtures/users.json` hold Go's
-//! verdicts.
+//! The pattern is re-read the way Go's regexp/syntax parser reads it and
+//! written back in Rust syntax, so that Rust accepts exactly the patterns Go
+//! accepts and they match the same text. Differences handled: `\d \w \s \b`
+//! (and negations) are ASCII-only in Go but Unicode in Rust; `\Q..\E` is
+//! unsupported in Rust; Go rejects repeat counts above 1000 and stacked
+//! repeats (`a**`). Bracket expressions are re-read item by item and written
+//! with every literal escaped: Rust's class set operators (`&&`, `--`, `~~`)
+//! are plain characters in Go, and Go has its own escapes (octal,
+//! `\p{^Name}`) and rejections (unknown POSIX names, `\Q`, reversed ranges).
+//! Groups take only Go's flags (`i`, `m`, `s`, `U`) and Go's group names;
+//! `\p` names resolve as Go resolves them (see `unicode`); surrogate code
+//! points, which Go accepts and never matches, become classes matching
+//! nothing. The authfile cases in `fixtures/users.json` hold Go's verdicts.
 
+mod unicode;
 mod unicode_names;
 
 const DIGIT: &str = "0-9";
@@ -17,8 +23,8 @@ const SPACE: &str = r"\t\n\f\r ";
 const MAX_REPEAT: u64 = 1000;
 const MAX_CODE_POINT: u32 = 0x10FFFF;
 /// Rust classes matching no character and every character.
-const NOTHING: &str = r"[^\x{0}-\x{10FFFF}]";
-const ANYTHING: &str = r"[\x{0}-\x{10FFFF}]";
+pub(super) const NOTHING: &str = r"[^\x{0}-\x{10FFFF}]";
+pub(super) const ANYTHING: &str = r"[\x{0}-\x{10FFFF}]";
 
 /// Ranges of an ASCII Perl class, by its lowercase letter.
 fn perl_class(letter: char) -> Option<&'static str> {
@@ -158,7 +164,7 @@ fn starts_with(chars: &Chars<'_>, prefix: &str) -> bool {
     prefix.chars().all(|c| ahead.next() == Some(c))
 }
 
-type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
+pub(super) type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
 
 /// What a reader found at the current position, for constructs that may or
 /// may not start there: `Some(Some(t))` it read one (and consumed it),
@@ -196,12 +202,12 @@ fn translate_class(chars: &mut Chars<'_>, out: &mut String) -> Option<()> {
             out.push_str(&class);
             continue;
         }
-        let lo = class_char(chars)?;
+        let lo = class_code_point(chars)?;
         let mut hi = lo;
         let mut ahead = chars.clone();
         if ahead.next() == Some('-') && ahead.next().is_some_and(|c| c != ']') {
             chars.next();
-            hi = class_char(chars)?;
+            hi = class_code_point(chars)?;
             if hi < lo {
                 return None;
             }
@@ -251,89 +257,24 @@ fn class_escape(chars: &mut Chars<'_>) -> Read<String> {
     }
     if matches!(letter, 'p' | 'P') {
         chars.nth(1);
-        return unicode_class(letter == 'P', chars).map(Some);
+        return unicode::class(letter == 'P', chars).map(Some);
     }
     Some(None)
-}
-
-/// The rest of a `\p`/`\P` class after its letter: a one-letter name or one
-/// in braces, where Go allows a leading `^` to negate (`\p{^Greek}`).
-fn unicode_class(negated: bool, chars: &mut Chars<'_>) -> Option<String> {
-    let mut name = match chars.next()? {
-        '{' => closed_by(chars, '}')?,
-        c => c.to_string(),
-    };
-    let mut negated = negated;
-    if let Some(rest) = name.strip_prefix('^') {
-        negated = !negated;
-        name = rest.to_owned();
-    }
-    let property = unicode_property(&name)?;
-    if property == "gc=Cs" {
-        // Surrogates: a class Go accepts, which never matches valid text.
-        return Some(if negated { ANYTHING } else { NOTHING }.to_owned());
-    }
-    Some(format!(
-        "\\{}{{{property}}}",
-        if negated { 'P' } else { 'p' }
-    ))
-}
-
-/// The Rust property for a Go `\p` name, resolved as Go's `unicodeTable`
-/// does: by its canonical form, against the special names, then the general
-/// categories and scripts, then their long names. `None` if Go does not
-/// know the name. Categories and scripts are qualified (`gc=`, `sc=`) so
-/// Rust never reads them as some other property.
-fn unicode_property(name: &str) -> Option<String> {
-    use unicode_names::{CATEGORIES, CATEGORY_ALIASES, SCRIPTS};
-    let name = canonical_name(name);
-    let property = match name.as_str() {
-        "Any" | "Assigned" => name,
-        "Ascii" => "ASCII".to_owned(),
-        "Lc" => "gc=LC".to_owned(),
-        c if CATEGORIES.contains(&c) => format!("gc={c}"),
-        c if SCRIPTS.contains(&c) => format!("sc={c}"),
-        c => {
-            if let Some((_, category)) = CATEGORY_ALIASES
-                .iter()
-                .find(|(alias, _)| canonical_name(alias) == c)
-            {
-                format!("gc={category}")
-            } else {
-                format!("sc={}", SCRIPTS.iter().find(|s| canonical_name(s) == c)?)
-            }
-        }
-    };
-    Some(property)
-}
-
-/// Go's `canonicalName`: `_`, `-` and spaces dropped, the first letter
-/// upper-cased and the rest lower-cased (ASCII only).
-fn canonical_name(name: &str) -> String {
-    let mut canonical = String::with_capacity(name.len());
-    for c in name.chars().filter(|c| !matches!(c, '_' | '-' | ' ')) {
-        if canonical.is_empty() {
-            canonical.push(c.to_ascii_uppercase());
-        } else {
-            canonical.push(c.to_ascii_lowercase());
-        }
-    }
-    canonical
 }
 
 /// One character in a bracket expression: a literal or an escape (Go's
 /// `parseClassChar`). `None` at the end of the pattern or on an escape Go
 /// rejects.
-fn class_char(chars: &mut Chars<'_>) -> Option<u32> {
+fn class_code_point(chars: &mut Chars<'_>) -> Option<u32> {
     match chars.next()? {
-        '\\' => escaped_char(chars),
+        '\\' => escaped_code_point(chars),
         c => Some(c.into()),
     }
 }
 
 /// The character a `\` escape stands for, as Go's `parseEscape` reads it;
 /// `chars` follows the backslash.
-fn escaped_char(chars: &mut Chars<'_>) -> Option<u32> {
+fn escaped_code_point(chars: &mut Chars<'_>) -> Option<u32> {
     let c = chars.next()?;
     match c {
         // A lone \1-\7 would be a backreference, which Go rejects.
@@ -348,7 +289,7 @@ fn escaped_char(chars: &mut Chars<'_>) -> Option<u32> {
             }
             Some(code)
         }
-        'x' => hex_char(chars),
+        'x' => hex_code_point(chars),
         'a' => Some(0x07),
         'f' => Some(0x0c),
         'n' => Some(0x0a),
@@ -361,7 +302,7 @@ fn escaped_char(chars: &mut Chars<'_>) -> Option<u32> {
 }
 
 /// The text up to `close`, consumed with it; `None` if there is no `close`.
-fn closed_by(chars: &mut Chars<'_>, close: char) -> Option<String> {
+pub(super) fn closed_by(chars: &mut Chars<'_>, close: char) -> Option<String> {
     let mut text = String::new();
     loop {
         match chars.next()? {
@@ -372,7 +313,7 @@ fn closed_by(chars: &mut Chars<'_>, close: char) -> Option<String> {
 }
 
 /// `\xHH` or `\x{H...}` after the `x`.
-fn hex_char(chars: &mut Chars<'_>) -> Option<u32> {
+fn hex_code_point(chars: &mut Chars<'_>) -> Option<u32> {
     if chars.next_if_eq(&'{').is_some() {
         let digits = closed_by(chars, '}')?;
         if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -437,7 +378,7 @@ fn translate_escape(chars: &mut Chars<'_>, out: &mut String) -> Option<()> {
             out.push_str(&regex::escape(&quoted_literal(chars)));
         }
         _ => {
-            let code = escaped_char(chars)?;
+            let code = escaped_code_point(chars)?;
             push_range(code, code, out);
         }
     }
