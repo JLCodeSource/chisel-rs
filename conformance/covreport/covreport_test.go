@@ -104,7 +104,7 @@ func TestReportListsPackagesAndUncoveredUserFacingFuncs(t *testing.T) {
 }
 
 // profileSample is `covdata textfmt` output for funcSample: main (main.go:33, 56.5%) ran
-// lines 33-40 but never the block at 41-43, nor the one at 45-46. The same block can
+// lines 33-40 but never the block at 41-43, nor the one at 45-46, nor line 50. The same block can
 // appear more than once (one line per counter set); a later line with a count wins.
 const profileSample = "mode: set\n" +
 	"github.com/jpillora/chisel/main.go:33.13,40.2 6 1\n" +
@@ -113,6 +113,7 @@ const profileSample = "mode: set\n" +
 	"github.com/jpillora/chisel/main.go:45.4,46.12 2 0\n" +
 	"github.com/jpillora/chisel/main.go:47.2,48.9 1 0\n" +
 	"github.com/jpillora/chisel/main.go:47.2,48.9 1 1\n" +
+	"github.com/jpillora/chisel/main.go:50.2,50.9 1 0\n" +
 	"github.com/jpillora/chisel/share/tunnel/wg.go:37.30,39.2 2 1\n"
 
 // fakeCovdata returns a Generate runner serving canned covdata output and
@@ -176,7 +177,7 @@ func TestReportListsUncoveredBlocksOfPartiallyCoveredFuncs(t *testing.T) {
 	}
 	b, _ := os.ReadFile(filepath.Join(out, "report.md"))
 	r := string(b)
-	for _, want := range []string{"`main.go:41-43`", "`main.go:45-46`"} {
+	for _, want := range []string{"`main.go:41-43`", "`main.go:45-46`", "`main.go:50`"} {
 		if !strings.Contains(r, want) {
 			t.Errorf("report missing the gap %s in main:\n%s", want, r)
 		}
@@ -186,6 +187,10 @@ func TestReportListsUncoveredBlocksOfPartiallyCoveredFuncs(t *testing.T) {
 		if strings.Contains(r, bad) {
 			t.Errorf("report lists executed lines %s:\n%s", bad, r)
 		}
+	}
+	// A one-line gap is named by its line, not as a range.
+	if strings.Contains(r, "main.go:50-50") {
+		t.Errorf("one-line gap written as a range:\n%s", r)
 	}
 }
 
