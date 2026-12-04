@@ -69,6 +69,26 @@ func TestWSTimeoutAbortsStalledHandshake(t *testing.T) {
 	}
 }
 
+// B-158: Go reads CHISEL_SSH_TIMEOUT into ssh.ClientConfig.Timeout but
+// connects with ssh.NewClientConn, which ignores it (client/client.go:193). So a
+// server that upgrades the WebSocket and then stalls keeps the client waiting
+// whatever the variable says. An upstream bug (docs/upstream-notes.md); the port
+// matches Go and does not read the variable.
+// conformance:tags viable
+func TestSSHTimeoutDoesNotAbortStalledSSHHandshake(t *testing.T) {
+	port, upgrades := harness.StartStalledWSServer(t)
+	p := harness.Spawn(t, harness.Cmd{
+		Bin:  harness.ClientBin(t),
+		Args: []string{"client", "--max-retry-count", "0", fmt.Sprintf("127.0.0.1:%d", port), idleRemote(t)},
+		Env:  []string{"CHISEL_SSH_TIMEOUT=1s"},
+	})
+	// Honoured, a 1s timeout would end the only attempt (and so the client) well before this.
+	time.Sleep(4 * time.Second)
+	if p.Exited() || upgrades() != 1 {
+		t.Fatalf("want the client still waiting on its one stalled SSH handshake 4s after CHISEL_SSH_TIMEOUT=1s; exited=%v, upgrades=%d", p.Exited(), upgrades())
+	}
+}
+
 // B-156
 // conformance:tags viable
 func TestWSBufferSizeEnvironmentKeepsTunnelsWorking(t *testing.T) {

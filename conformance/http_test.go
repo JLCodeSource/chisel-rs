@@ -89,7 +89,7 @@ func TestOtherSubprotocolIsLogged(t *testing.T) {
 // conformance:tags viable
 func TestWebSocketOriginIsNotChecked(t *testing.T) {
 	srv := harness.StartServer(t)
-	d := websocket.Dialer{Subprotocols: []string{"chisel-v3"}, HandshakeTimeout: 5 * time.Second}
+	d := websocket.Dialer{Subprotocols: []string{harness.Subprotocol}, HandshakeTimeout: 5 * time.Second}
 	ws, _, err := d.Dial(fmt.Sprintf("ws://%s", srv.Addr()), http.Header{"Origin": {"http://evil.example"}})
 	if err != nil {
 		t.Fatalf("cross-origin websocket upgrade refused: %v", err)
