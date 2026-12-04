@@ -196,13 +196,28 @@ pub async fn pipe_remote<L, S>(
     L: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    let piped = |mut remote: S| async move { pipe(&mut local, &mut remote).await };
+    pipe_remote_with(open, piped, debug, info).await;
+}
+
+/// [`pipe_remote`] with the pipe step given: `pipe` relays the opened channel and returns the
+/// bytes (sent, received), for a local side that is not one stream (a stdio pass).
+pub async fn pipe_remote_with<S, P, F>(
+    open: impl std::future::Future<Output = Result<S, Unopened>>,
+    pipe: P,
+    debug: impl Fn(&str),
+    info: impl Fn(&str),
+) where
+    P: FnOnce(S) -> F,
+    F: std::future::Future<Output = (u64, u64)>,
+{
     debug("Open");
-    let mut remote = match open.await {
+    let remote = match open.await {
         Ok(remote) => remote,
         Err(Unopened::NoTunnel) => return debug("No remote connection"),
         Err(Unopened::Refused(text)) => return info(&format!("Stream error: {text}")),
     };
-    let (sent, received) = pipe(&mut local, &mut remote).await;
+    let (sent, received) = pipe(remote).await;
     debug(&format!(
         "Close (sent {} received {})",
         size_str(sent),
