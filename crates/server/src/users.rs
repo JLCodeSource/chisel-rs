@@ -46,12 +46,10 @@ impl Users {
     pub fn load(pinned: Vec<User>, authfile: Option<&str>, log: Logger) -> Result<Users, String> {
         let authfile = authfile.filter(|p| !p.is_empty()).map(str::to_owned);
         let users = Users {
-            current: RwLock::default(),
             pinned,
             authfile,
             log,
-            #[cfg(test)]
-            reload_after_authenticate: Default::default(),
+            ..Users::default()
         };
         if let Some(path) = &users.authfile {
             info!(users.log, "users: Loading configuration file {path}");
