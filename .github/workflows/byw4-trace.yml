@@ -1,0 +1,27 @@
+name: crs-byw4 connect trace (experiment, never merge)
+on:
+  push:
+    branches: [bead/crs-byw4-trace]
+permissions:
+  contents: read
+jobs:
+  trace:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+          cache-dependency-path: conformance/go.sum
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: |
+          (cd upstream/chisel && go build -trimpath -ldflags "-s -w" -o "$RUNNER_TEMP/chisel-go" .)
+          cargo build --release
+      - name: Trace
+        run: |
+          sudo apt-get install -y -qq tcpdump >/dev/null || true
+          sudo python3 scripts/byw4_connect_trace.py "$RUNNER_TEMP/chisel-go" "$GITHUB_WORKSPACE/target/release/chisel" 30 | tee trace.txt
+          { echo '```'; cat trace.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
