@@ -9,6 +9,8 @@
 //! reversed ranges). The authfile cases in `fixtures/users.json` hold Go's
 //! verdicts.
 
+mod unicode_names;
+
 const DIGIT: &str = "0-9";
 const WORD: &str = "0-9A-Za-z_";
 const SPACE: &str = r"\t\n\f\r ";
@@ -187,7 +189,53 @@ fn unicode_class(negated: bool, chars: &mut Chars<'_>) -> Option<String> {
         negated = !negated;
         name = rest.to_owned();
     }
-    Some(format!("\\{}{{{name}}}", if negated { 'P' } else { 'p' }))
+    let property = unicode_property(&name)?;
+    Some(format!(
+        "\\{}{{{property}}}",
+        if negated { 'P' } else { 'p' }
+    ))
+}
+
+/// The Rust property for a Go `\p` name, resolved as Go's `unicodeTable`
+/// does: by its canonical form, against the special names, then the general
+/// categories and scripts, then their long names. `None` if Go does not
+/// know the name. Categories and scripts are qualified (`gc=`, `sc=`) so
+/// Rust never reads them as some other property.
+fn unicode_property(name: &str) -> Option<String> {
+    use unicode_names::{CATEGORIES, CATEGORY_ALIASES, SCRIPTS};
+    let name = canonical_name(name);
+    let property = match name.as_str() {
+        "Any" | "Assigned" => name,
+        "Ascii" => "ASCII".to_owned(),
+        "Lc" => "gc=LC".to_owned(),
+        c if CATEGORIES.contains(&c) => format!("gc={c}"),
+        c if SCRIPTS.contains(&c) => format!("sc={c}"),
+        c => {
+            if let Some((_, category)) = CATEGORY_ALIASES
+                .iter()
+                .find(|(alias, _)| canonical_name(alias) == c)
+            {
+                format!("gc={category}")
+            } else {
+                format!("sc={}", SCRIPTS.iter().find(|s| canonical_name(s) == c)?)
+            }
+        }
+    };
+    Some(property)
+}
+
+/// Go's `canonicalName`: `_`, `-` and spaces dropped, the first letter
+/// upper-cased and the rest lower-cased (ASCII only).
+fn canonical_name(name: &str) -> String {
+    let mut canonical = String::with_capacity(name.len());
+    for c in name.chars().filter(|c| !matches!(c, '_' | '-' | ' ')) {
+        if canonical.is_empty() {
+            canonical.push(c.to_ascii_uppercase());
+        } else {
+            canonical.push(c.to_ascii_lowercase());
+        }
+    }
+    canonical
 }
 
 /// One character in a bracket expression: a literal or an escape (Go's
