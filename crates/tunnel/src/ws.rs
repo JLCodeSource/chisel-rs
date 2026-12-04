@@ -394,6 +394,102 @@ mod tests {
         assert_eq!(config.write_buffer_size, 4096);
     }
 
+    /// A server that answers the upgrade request written to it with a 101 for its key,
+    /// followed by `after` in the same segment (a server's first frames can share the 101's),
+    /// and counts the reads made of it.
+    struct Scripted {
+        written: Vec<u8>,
+        reply: Vec<u8>,
+        pos: usize,
+        after: Vec<u8>,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Scripted {
+        /// The stream, and a count of the reads made of it.
+        fn new(after: Vec<u8>) -> (Self, Arc<std::sync::atomic::AtomicUsize>) {
+            let reads = Arc::default();
+            let stream = Scripted {
+                written: Vec::new(),
+                reply: Vec::new(),
+                pos: 0,
+                after,
+                reads: Arc::clone(&reads),
+            };
+            (stream, reads)
+        }
+    }
+
+    impl AsyncWrite for Scripted {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = &mut *self;
+            this.written.extend_from_slice(buf);
+            if this.reply.is_empty() && this.written.ends_with(b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&this.written);
+                let key = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Sec-WebSocket-Key: "))
+                    .unwrap();
+                let accept = derive_accept_key(key.as_bytes());
+                this.reply = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                     Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                )
+                .into_bytes();
+                this.reply.extend_from_slice(&this.after);
+            }
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncRead for Scripted {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = &mut *self;
+            this.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let n = buf.remaining().min(this.reply.len() - this.pos);
+            buf.put_slice(&this.reply[this.pos..this.pos + n]);
+            this.pos += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The client reads the server's 101 head in chunks, not a read (a syscall) per byte
+    /// (crs-bf5): the whole head, in one segment, takes one read.
+    #[tokio::test]
+    async fn client_upgrade_reads_the_head_in_chunks() {
+        let (server, reads) = Scripted::new(Vec::new());
+        ws_upgrade(server, "h:1", "/", &[], 0).await.unwrap();
+        let reads = reads.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(reads, 1, "{reads} reads for one 101 head");
+    }
+
+    /// A frame that arrives in the same segment as the 101 belongs to the websocket stream:
+    /// reading the head in chunks must not swallow it.
+    #[tokio::test]
+    async fn client_upgrade_keeps_bytes_after_the_head() {
+        let frame = [&[0x82, 5][..], b"hello"].concat(); // unmasked binary frame "hello"
+        let (server, _) = Scripted::new(frame);
+        let mut ws = ws_upgrade(server, "h:1", "/", &[], 0).await.unwrap();
+        let mut got = [0u8; 5];
+        ws.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"hello");
+    }
+
     /// `CHISEL_WS_BUFF_SIZE` unset (0) keeps the library defaults, as Go's 0 does.
     #[test]
     fn zero_buffer_size_keeps_the_defaults() {
