@@ -298,7 +298,11 @@ class CommitLintTest(unittest.TestCase):
 
     def test_red_test_with_a_failure_summary_is_clean(self):
         for body in (RED_BODY, "FAIL: test_x (AssertionError)", "thread 'x' panicked at a.rs:1",
-                     "--- FAIL: TestX (0.01s)", "error[E0425]: cannot find value"):
+                     "--- FAIL: TestX (0.01s)", "error[E0425]: cannot find value",
+                     "trial_test.go:16:30: undefined: poller",
+                     "requestlog_test.go:111: timed out after 5s waiting",
+                     "Red, for the right reason (the server under test is the variable):",
+                     "It is new.\nRed: the seams do not exist yet."):
             with self.subTest(body=body):
                 self.repo.commit("test: red", {"crates/core/tests/t.rs": "a"}, body=body)
                 self.green()
