@@ -8,7 +8,9 @@ import importlib.util
 import io
 import json
 import tempfile
+import threading
 import unittest
+from collections import Counter
 import urllib.error
 from pathlib import Path
 
@@ -57,12 +59,26 @@ def index(*versions):
 
 
 class FakeIndex:
-    def __init__(self, files):
+    """A fake index: files by crate name. Given errors, it raises them in turn, per crate,
+    before answering (a flaky registry). Thread-safe: find_yanked reads in parallel."""
+
+    def __init__(self, files, *errors):
         self.files = files
+        self.errors = errors
         self.asked = []
+        self.lock = threading.Lock()
+
+    @property
+    def calls(self):
+        """{crate name: how many times it was read}."""
+        return dict(Counter(self.asked))
 
     def __call__(self, name):
-        self.asked.append(name)
+        with self.lock:
+            self.asked.append(name)
+            n = self.asked.count(name)
+        if n <= len(self.errors):
+            raise self.errors[n - 1]
         return self.files[name]
 
 
@@ -111,13 +127,73 @@ class FindYanked(unittest.TestCase):
         self.assertEqual(yc.find_yanked({"Cargo.lock": {("pin-project-lite", "0.2.19")}}, fake), [])
 
 
+def http_error(code):
+    return urllib.error.HTTPError("https://index.crates.io/x", code, "status", {}, None)
+
+
+CLEAN = {
+    "pin-project-lite": index(("0.2.18", False)),
+    "tokio": index(("1.48.0", False)),
+}
+
+
+class Retry(unittest.TestCase):
+    """A crates.io hiccup (bead crs-0te: one CI failure with no yanked pin) is retried with backoff."""
+
+    def setUp(self):
+        self.slept = []
+
+    def test_a_network_error_is_retried_with_growing_backoff(self):
+        fake = FakeIndex({"tokio": index(("1.48.0", False))}, urllib.error.URLError("reset"), TimeoutError("slow"))
+        self.assertEqual(yc.fetch_with_retry(fake, "tokio", sleep=self.slept.append), index(("1.48.0", False)))
+        self.assertEqual(fake.calls, {"tokio": 3})
+        self.assertEqual(len(self.slept), 2)
+        self.assertLess(self.slept[0], self.slept[1])
+
+    def test_server_errors_and_rate_limits_are_retried(self):
+        for code in (429, 500, 502, 503, 504):
+            fake = FakeIndex({"tokio": "ok"}, http_error(code))
+            self.assertEqual(yc.fetch_with_retry(fake, "tokio", sleep=self.slept.append), "ok", code)
+            self.assertEqual(fake.calls, {"tokio": 2}, code)
+
+    def test_a_missing_crate_is_not_retried(self):
+        fake = FakeIndex({}, http_error(404))
+        with self.assertRaises(urllib.error.HTTPError):
+            yc.fetch_with_retry(fake, "nope", sleep=self.slept.append)
+        self.assertEqual(fake.calls, {"nope": 1})
+        self.assertEqual(self.slept, [])
+
+    def test_gives_up_after_a_bounded_number_of_attempts(self):
+        fake = FakeIndex({}, *[urllib.error.URLError("down")] * 100)
+        with self.assertRaises(yc.RegistryUnreachable) as caught:
+            yc.fetch_with_retry(fake, "tokio", sleep=self.slept.append)
+        self.assertEqual(fake.calls, {"tokio": yc.ATTEMPTS})
+        self.assertEqual(len(self.slept), yc.ATTEMPTS - 1)
+        self.assertIn("tokio", str(caught.exception))
+        self.assertIn("down", str(caught.exception))
+
+
 class Main(unittest.TestCase):
     def run_main(self, fetch, lock_text=LOCK):
         with tempfile.TemporaryDirectory() as d:
             lock = Path(d) / "Cargo.lock"
             lock.write_text(lock_text)
             out = io.StringIO()
-            return yc.main([str(lock)], fetch=fetch, out=out), out.getvalue()
+            status = yc.main([str(lock)], fetch=fetch, out=out, sleep=lambda s: None)
+            return status, out.getvalue()
+
+    def test_a_transient_error_then_a_clean_index_passes(self):
+        status, out = self.run_main(FakeIndex(CLEAN, urllib.error.URLError("reset"), http_error(503)))
+        self.assertEqual(status, 0, out)
+        self.assertIn("No yanked versions", out)
+
+    def test_a_registry_that_stays_down_fails_saying_so_not_as_a_yank(self):
+        status, out = self.run_main(FakeIndex(CLEAN, *[urllib.error.URLError("down")] * 100))
+        self.assertEqual(status, 2)
+        self.assertIn("could not reach the crates.io registry", out)
+        self.assertIn(f"after {yc.ATTEMPTS} attempts", out)
+        self.assertIn("not a yanked pin", out)
+        self.assertNotIn("is yanked on crates.io", out)
 
     def test_fails_naming_the_yanked_pin(self):
         status, out = self.run_main(FakeIndex({

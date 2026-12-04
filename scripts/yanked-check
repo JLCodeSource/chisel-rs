@@ -9,13 +9,19 @@ Each crates.io package in the lockfiles is looked up in the crates.io sparse ind
 (index.crates.io, one CDN-served file per crate name listing every version and its
 `yanked` flag), so no API rate limit applies. Git and path dependencies are skipped.
 
+A read that fails transiently (network error, timeout, HTTP 429 or 5xx) is retried with
+exponential backoff (bead crs-0te); if the registry stays unreachable, the script says so,
+distinct from a yanked pin.
+
 Exit status: 0 when nothing is yanked, 1 when something is (one line per pin), 2 when the
 index cannot be read.
 """
 
 import argparse
+import http.client
 import json
 import sys
+import time
 import tomllib
 import urllib.error
 import urllib.request
@@ -31,6 +37,17 @@ CRATES_IO_SOURCES = (
     "registry+https://github.com/rust-lang/crates.io-index",
     "sparse+https://index.crates.io/",
 )
+# Retries of a transient index error: attempts in all, sleeping BACKOFF, 2*BACKOFF, ... between.
+ATTEMPTS = 4
+BACKOFF = 1.0
+RETRY_HTTP = frozenset({429, 500, 502, 503, 504})
+# What a failed index read raises: urllib's URLError and HTTPError are OSErrors, and
+# http.client raises HTTPException (IncompleteRead, RemoteDisconnected's parent) on a cut read.
+INDEX_ERRORS = (OSError, http.client.HTTPException)
+
+
+class RegistryUnreachable(Exception):
+    """The index kept failing with transient errors for every attempt."""
 
 
 def locked_packages(lockfile):
@@ -63,6 +80,27 @@ def fetch_index(name):
         return resp.read().decode()
 
 
+def transient(error):
+    """Whether an index read is worth retrying: not a 404 or other definite HTTP answer."""
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code in RETRY_HTTP
+    return isinstance(error, INDEX_ERRORS)
+
+
+def fetch_with_retry(fetch, name, sleep=time.sleep):
+    """fetch(name), retrying transient errors with exponential backoff (ATTEMPTS in all)."""
+    for attempt in range(ATTEMPTS):
+        try:
+            return fetch(name)
+        except INDEX_ERRORS as e:
+            if not transient(e):
+                raise
+            last = e
+        if attempt + 1 < ATTEMPTS:
+            sleep(BACKOFF * 2**attempt)
+    raise RegistryUnreachable(f"{name}: {last}") from last
+
+
 def yanked_versions(index_text):
     return {
         entry["vers"]
@@ -71,11 +109,15 @@ def yanked_versions(index_text):
     }
 
 
-def find_yanked(pins_by_lockfile, fetch=fetch_index, workers=8):
+def find_yanked(pins_by_lockfile, fetch=fetch_index, workers=8, sleep=time.sleep):
     """[(lockfile, name, version)] for each yanked pin, sorted. `fetch` reads one index file."""
     names = sorted({name for pins in pins_by_lockfile.values() for name, _ in pins})
+
+    def yanked_of(name):
+        return yanked_versions(fetch_with_retry(fetch, name, sleep))
+
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        yanked = dict(zip(names, pool.map(lambda n: yanked_versions(fetch(n)), names)))
+        yanked = dict(zip(names, pool.map(yanked_of, names)))
     return sorted(
         (str(lockfile), name, version)
         for lockfile, pins in pins_by_lockfile.items()
@@ -90,15 +132,23 @@ def shown(path):
     return path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
 
 
-def main(argv=None, fetch=fetch_index, out=sys.stdout):
+def main(argv=None, fetch=fetch_index, out=sys.stdout, sleep=time.sleep):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("lockfiles", nargs="*", type=Path)
     args = parser.parse_args(argv)
     lockfiles = args.lockfiles or [ROOT / p for p in LOCKFILES]
     pins = {shown(lockfile): locked_packages(lockfile) for lockfile in lockfiles}
     try:
-        found = find_yanked(pins, fetch)
-    except (urllib.error.URLError, OSError) as e:
+        found = find_yanked(pins, fetch, sleep=sleep)
+    except RegistryUnreachable as e:
+        print(
+            "yanked-check: cannot read the crates.io index: could not reach the crates.io registry"
+            f" after {ATTEMPTS} attempts ({e}). This is a network or registry error, not a"
+            " yanked pin: rerun the job.",
+            file=out,
+        )
+        return 2
+    except INDEX_ERRORS as e:
         print(f"yanked-check: cannot read the crates.io index: {e}", file=out)
         return 2
     for lockfile, name, version in found:
