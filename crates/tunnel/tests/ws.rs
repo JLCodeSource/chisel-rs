@@ -5,9 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chisel_tunnel::{
-    MAX_HEAD, PROTOCOL_VERSION, Prefixed, WsStream, read_head, ws_accept, ws_upgrade,
-};
+use chisel_tunnel::{MAX_HEAD, PROTOCOL_VERSION, Prefixed, WsStream, ws_accept, ws_upgrade};
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio_rustls::client::TlsStream;
@@ -30,7 +28,11 @@ struct Request {
 
 impl Request {
     async fn read<S: AsyncRead + Unpin>(stream: &mut S) -> Request {
-        let head = read_head(stream, MAX_HEAD).await.unwrap();
+        // A peer sends nothing past its head before the other side answers, so the
+        // borrowed Prefixed has nothing to replay and the stream can be used as is.
+        let mut stream = Prefixed::new(stream);
+        let head = stream.read_head(MAX_HEAD).await.unwrap();
+        assert!(stream.buffer().is_empty(), "bytes past the head were read");
         let head = String::from_utf8(head).unwrap();
         let mut lines = head.split("\r\n").filter(|l| !l.is_empty());
         let line = lines.next().unwrap().to_string();

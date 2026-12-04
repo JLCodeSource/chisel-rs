@@ -33,6 +33,11 @@ impl<S: AsyncRead + Unpin> Prefixed<S> {
         &self.inner
     }
 
+    /// The bytes read past the head and not yet handed out.
+    pub fn buffer(&self) -> &[u8] {
+        &self.buf[self.pos..]
+    }
+
     /// Reads an HTTP head, up to and including the blank line, in chunks rather than a read
     /// (a syscall) per byte. Whatever came in after the head (a body, the first websocket
     /// frames) is kept and read back first.

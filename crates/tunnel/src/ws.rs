@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use futures_util::{Sink, Stream};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -136,19 +136,6 @@ where
 /// Longest HTTP head either side reads before giving up.
 pub const MAX_HEAD: usize = 64 * 1024;
 
-/// Reads an HTTP head up to and including the blank line. Byte-wise, so no body or
-/// websocket frame bytes are consumed with it.
-pub async fn read_head<S: AsyncRead + Unpin>(stream: &mut S, max: usize) -> io::Result<Vec<u8>> {
-    let mut head = Vec::new();
-    while !head.ends_with(b"\r\n\r\n") {
-        if head.len() >= max {
-            return Err(bad_data("HTTP head too large"));
-        }
-        head.push(stream.read_u8().await?);
-    }
-    Ok(head)
-}
-
 fn bad_data(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
@@ -269,6 +256,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
 
     /// Records every message handed to the sink, and how often it was flushed.
     #[derive(Default)]
@@ -376,23 +364,8 @@ mod tests {
     /// Go's dialer takes `CHISEL_WS_BUFF_SIZE` as both buffer sizes (`client_connect.go:93-94`).
     #[tokio::test]
     async fn client_upgrade_applies_the_buffer_size() {
-        let (client, mut server) = tokio::io::duplex(4096);
-        tokio::spawn(async move {
-            let head = String::from_utf8(read_head(&mut server, MAX_HEAD).await.unwrap()).unwrap();
-            let key = head
-                .lines()
-                .find_map(|l| l.strip_prefix("Sec-WebSocket-Key: "))
-                .unwrap()
-                .to_string();
-            let accept = derive_accept_key(key.as_bytes());
-            let resp = format!(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
-                 Sec-WebSocket-Accept: {accept}\r\n\r\n"
-            );
-            server.write_all(resp.as_bytes()).await.unwrap();
-            std::future::pending::<()>().await;
-        });
-        let ws = ws_upgrade(client, "h:1", "/", &[], 4096).await.unwrap();
+        let (server, _) = Scripted::new(Vec::new());
+        let ws = ws_upgrade(server, "h:1", "/", &[], 4096).await.unwrap();
         let config = ws.inner.get_config();
         assert_eq!(config.read_buffer_size, 4096);
         assert_eq!(config.write_buffer_size, 4096);
