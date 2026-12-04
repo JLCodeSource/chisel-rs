@@ -464,6 +464,13 @@ impl ChiselHandler {
         self.tasks.spawn(task);
     }
 
+    /// Go's `failed` (`server_handler.go:101-104`): log `Failed: <msg>` at debug and reply
+    /// with the same text, so the log line and the reply cannot drift apart.
+    fn refuse_config(&self, msg: String) -> GlobalRequestReply {
+        debug!(self.options.log, "session#{}: Failed: {msg}", self.id);
+        GlobalRequestReply::Failure(msg.into_bytes())
+    }
+
     /// The `config` request: validate it, start the reverse listeners, reply.
     fn handle_config(&mut self, payload: &[u8], session: &Session) -> GlobalRequestReply {
         let id = self.id;
@@ -474,10 +481,7 @@ impl ChiselHandler {
             &can_listen,
         ) {
             Ok(cfg) => cfg,
-            Err(msg) => {
-                debug!(self.options.log, "session#{id}: Failed: {msg}");
-                return GlobalRequestReply::Failure(msg.into_bytes());
-            }
+            Err(msg) => return self.refuse_config(msg),
         };
         if let Some((cv, sv)) = version_mismatch(&cfg.version, BUILD_VERSION) {
             info!(
@@ -616,11 +620,7 @@ impl Handler for ChiselHandler {
             let reply = if name == "config" {
                 self.handle_config(data, session)
             } else {
-                debug!(
-                    self.options.log,
-                    "session#{}: Failed: server: expecting config request", self.id
-                );
-                GlobalRequestReply::Failure(b"server: expecting config request".to_vec())
+                self.refuse_config("server: expecting config request".into())
             };
             let accepted = matches!(reply, GlobalRequestReply::Success(_));
             self.phase = if accepted {
