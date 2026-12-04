@@ -294,9 +294,10 @@ func GoToolCovdata(args ...string) (string, error) {
 }
 
 // Generate writes report.md, percent.txt, func.txt and coverage.out into outDir from the
-// covdata directory covDir. run invokes `go tool covdata <args>` and returns
-// its stdout.
-func Generate(covDir, outDir string, run func(args ...string) (string, error)) error {
+// covdata directory covDir. behaviour is the path of docs/behaviour.md, whose Go source
+// citations name the B-items a gap belongs to. run invokes `go tool covdata <args>` and
+// returns its stdout.
+func Generate(covDir, outDir, behaviour string, run func(args ...string) (string, error)) error {
 	in := "-i=" + covDir
 	pctOut, err := run("percent", in)
 	if err != nil {

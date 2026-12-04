@@ -143,7 +143,7 @@ func TestGenerateWritesReportFiles(t *testing.T) {
 	var calls [][]string
 	all := percentSample + "\tgithub.com/jpillora/chisel/server\t\tcoverage: 71.6% of statements\n" +
 		"\tgithub.com/jpillora/chisel/share/settings\t\tcoverage: 69.1% of statements\n"
-	if err := Generate("/cov", out, fakeCovdata(all, &calls)); err != nil {
+	if err := Generate("/cov", out, "", fakeCovdata(all, &calls)); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"report.md", "percent.txt", "func.txt"} {
@@ -159,7 +159,7 @@ func TestGenerateWritesReportFiles(t *testing.T) {
 
 func TestGenerateFailsWhenUserFacingPackagesMissing(t *testing.T) {
 	// percentSample has no server and no share/settings.
-	err := Generate("/cov", t.TempDir(), fakeCovdata(percentSample, nil))
+	err := Generate("/cov", t.TempDir(), "", fakeCovdata(percentSample, nil))
 	if err == nil || !strings.Contains(err.Error(), "share/settings") {
 		t.Fatalf("want missing-package error, got %v", err)
 	}
@@ -171,7 +171,7 @@ func TestReportListsUncoveredBlocksOfPartiallyCoveredFuncs(t *testing.T) {
 	out := t.TempDir()
 	all := percentSample + "\tgithub.com/jpillora/chisel/server\t\tcoverage: 71.6% of statements\n" +
 		"\tgithub.com/jpillora/chisel/share/settings\t\tcoverage: 69.1% of statements\n"
-	if err := Generate("/cov", out, fakeCovdata(all, nil)); err != nil {
+	if err := Generate("/cov", out, "", fakeCovdata(all, nil)); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(filepath.Join(out, "report.md"))
@@ -185,6 +185,44 @@ func TestReportListsUncoveredBlocksOfPartiallyCoveredFuncs(t *testing.T) {
 	for _, bad := range []string{"main.go:33-40", "main.go:47-48", "wg.go:37"} {
 		if strings.Contains(r, bad) {
 			t.Errorf("report lists executed lines %s:\n%s", bad, r)
+		}
+	}
+}
+
+// behaviourSample is a docs/behaviour.md excerpt: Go source citations are relative to
+// upstream/chisel, as ranges, lists, or both.
+const behaviourSample = `| ID | Behaviour | Go source | Conformance | Rust today |
+|---|---|---|---|---|
+| B-001 | version | ` + "`main.go:45-48,104-114`" + ` | T | ✅ |
+| B-024 | key deprecation | ` + "`main.go:42`" + ` | T | ✅ |
+| B-099 | other file | ` + "`server/main.go:41-46`" + ` | T | ✅ |
+| B-100 | later lines | ` + "`main.go:120`" + ` | T | ✅ |
+`
+
+// Each gap names the B-items whose cited Go source overlaps it, so a reader sees which
+// documented behaviour the untested lines belong to.
+func TestReportMapsGapsToBehaviourItems(t *testing.T) {
+	out := t.TempDir()
+	doc := filepath.Join(t.TempDir(), "behaviour.md")
+	if err := os.WriteFile(doc, []byte(behaviourSample), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	all := percentSample + "\tgithub.com/jpillora/chisel/server\t\tcoverage: 71.6% of statements\n" +
+		"\tgithub.com/jpillora/chisel/share/settings\t\tcoverage: 69.1% of statements\n"
+	if err := Generate("/cov", out, doc, fakeCovdata(all, nil)); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(filepath.Join(out, "report.md"))
+	r := string(b)
+	for _, want := range []string{"`main.go:41-43` (B-024)", "`main.go:45-46` (B-001)"} {
+		if !strings.Contains(r, want) {
+			t.Errorf("report missing %s:\n%s", want, r)
+		}
+	}
+	// server/main.go is another file, and main.go:120 is outside both gaps.
+	for _, bad := range []string{"B-099", "B-100"} {
+		if strings.Contains(r, bad) {
+			t.Errorf("report maps a gap to %s:\n%s", bad, r)
 		}
 	}
 }

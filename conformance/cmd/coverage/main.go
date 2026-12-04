@@ -44,7 +44,7 @@ func run() error {
 		fmt.Fprintln(os.Stderr, "coverage: conformance suite failed:", err)
 	}
 
-	return covreport.Generate(covDir, "coverage", covreport.GoToolCovdata)
+	return covreport.Generate(covDir, "coverage", "../docs/behaviour.md", covreport.GoToolCovdata)
 }
 
 func sh(c *exec.Cmd) error {
