@@ -154,10 +154,7 @@ fn class_escape(chars: &mut Chars<'_>) -> Option<Option<String>> {
 /// in braces, where Go allows a leading `^` to negate (`\p{^Greek}`).
 fn unicode_class(negated: bool, chars: &mut Chars<'_>) -> Option<String> {
     let mut name = match chars.next()? {
-        '{' => {
-            let name: String = chars.by_ref().take_while(|&c| c != '}').collect();
-            name
-        }
+        '{' => braced(chars)?,
         c => c.to_string(),
     };
     let mut negated = negated;
@@ -204,6 +201,17 @@ fn escaped_char(chars: &mut Chars<'_>) -> Option<char> {
         'v' => Some('\x0b'),
         c if c.is_ascii() && !c.is_ascii_alphanumeric() => Some(c),
         _ => None,
+    }
+}
+
+/// The text up to a closing `}`, consumed with it; `None` if there is none.
+fn braced(chars: &mut Chars<'_>) -> Option<String> {
+    let mut text = String::new();
+    loop {
+        match chars.next()? {
+            '}' => return Some(text),
+            c => text.push(c),
+        }
     }
 }
 
