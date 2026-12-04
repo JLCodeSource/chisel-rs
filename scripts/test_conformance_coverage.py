@@ -6,22 +6,13 @@ job produces, so it runs as its own job that starts with the others, and the gat
 for it. The `go-coverage` artifact is still uploaded.
 """
 
-import re
 import unittest
 from pathlib import Path
 
-from workflow_jobs import job, jobs
+from workflow_jobs import job, jobs, needs
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFORMANCE_CI = ROOT / ".github" / "workflows" / "conformance.yml"
-
-
-def needs(job_text):
-    """The job ids a job's `needs:` names (a single id or a [list]); empty without one."""
-    m = re.search(r"(?m)^    needs: (\[[^\]]*\]|[\w-]+)$", job_text)
-    if not m:
-        return []
-    return [n.strip() for n in m.group(1).strip("[]").split(",") if n.strip()]
 
 
 class CoverageJob(unittest.TestCase):
@@ -54,13 +45,6 @@ class CoverageJob(unittest.TestCase):
         self.assertEqual(needs(all_jobs["coverage"]), [], "coverage should start at once")
         for name, text in all_jobs.items():
             self.assertNotIn("coverage", needs(text), f"{name} waits for coverage")
-
-
-class Needs(unittest.TestCase):
-    def test_reads_a_single_id_a_list_or_none(self):
-        self.assertEqual(needs("  a:\n    needs: build\n"), ["build"])
-        self.assertEqual(needs("  a:\n    needs: [build, unit]\n"), ["build", "unit"])
-        self.assertEqual(needs("  a:\n    runs-on: x\n"), [])
 
 
 if __name__ == "__main__":

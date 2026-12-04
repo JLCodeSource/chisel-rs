@@ -26,3 +26,14 @@ def jobs(text):
 def job(text, name):
     """The `name` job's text, or None if the workflow has no such job."""
     return jobs(text).get(name)
+
+
+NEEDS = re.compile(r"(?m)^    needs: (\[[^\]]*\]|[\w-]+)$")
+
+
+def needs(job_text):
+    """The job ids a job's `needs:` names (one id or a [list]), in order; [] without one."""
+    m = NEEDS.search(job_text)
+    if not m:
+        return []
+    return [n.strip() for n in m.group(1).strip("[]").split(",") if n.strip()]

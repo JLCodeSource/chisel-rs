@@ -15,7 +15,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from workflow_jobs import jobs, top
+from workflow_jobs import jobs, needs, top
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "bench-history"
@@ -191,7 +191,7 @@ class RecordJob(unittest.TestCase):
         self.assertIn("github.repository == 'JLCodeSource/chisel-rs'", cond)
         self.assertIn("github.ref == 'refs/heads/main'", cond)
         self.assertIn("startsWith(github.ref, 'refs/tags/v')", cond)
-        self.assertIn("needs: bench", self.record)
+        self.assertEqual(needs(self.record), ["bench"])
 
     def test_pushes_only_the_bench_results_branch(self):
         pushes = re.findall(r"git push[^\n]*", self.record)
