@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lint the commits in a push: Conventional Commit subjects and TDD order.
+"""Lint a push's or a pull request's commits: Conventional Commit subjects and TDD order.
 
 usage: commit-lint BEFORE AFTER [--strict] [--default-branch NAME]
 
@@ -13,9 +13,16 @@ Hard failures (exit 1):
 Warnings (GitHub `::warning::` annotations; failures with --strict):
   * a feat:/fix: commit touching non-markdown files under crates/, vendor/ or
     conformance/ with no earlier test: commit in the same range;
-  * a range containing feat:/fix: work but no refactor: commit.
+  * a range containing feat:/fix: work but no refactor: commit;
+  * a red step with no failure summary: at a feat:/fix:, none of the test:
+    commits touching crates/, vendor/, conformance/ or scripts/test_*.py since
+    the previous feat:/fix: has one in its body. AGENTS.md's red step pastes
+    the failing run (FAILED, FAIL:, panicked, assertion, error, undefined,
+    timed out, or a line starting with Red). Other test: commits (new passing
+    tests, a test corrected after the green) need none.
 
-Range: BEFORE..AFTER as in github.event.before/after. When BEFORE is all
+Range: BEFORE..AFTER as in github.event.before/after, or a pull request's
+base.sha/head.sha (a base that moved on is handled as a rewrite). When BEFORE is all
 zeros (new branch) or not present in this clone (force push), commits are
 those reachable from AFTER but not from origin/<default-branch> (or the
 local branch). When BEFORE is not an ancestor of AFTER (rewritten branch),
@@ -26,12 +33,28 @@ import argparse
 import re
 import subprocess
 import sys
+from typing import NamedTuple
 
 TYPES = ("test", "feat", "fix", "refactor", "docs", "chore", "ci")
 MAX_SUBJECT = 100
 SUBJECT_RE = re.compile(r"^(%s)(\([^()\s]+\))?!?: \S.*$" % "|".join(TYPES))
 CODE_DIRS = ("crates/", "vendor/", "conformance/")
+# A pasted failing run: cargo test, go test, unittest, rustc, go build and assertion output, a
+# timeout, or a section the author labels "Red" (a line starting with it).
+FAILURE_RE = re.compile(
+    r"\b(fail|fails|failed|failing|failure|panicked|assertion\w*|error|undefined|timed out)\b|^\s*red\b",
+    re.I | re.M,
+)
 BOT_EMAIL_RE = re.compile(r"^(\d+\+)?dependabot\[bot\]@users\.noreply\.github\.com$")
+
+
+class Commit(NamedTuple):
+    sha: str
+    subject: str
+    files: list
+    bot: bool  # authored by Dependabot
+    ws_only: bool  # a refactor: whose diff is whitespace only
+    body: str
 
 
 def git(*args, check=True):
@@ -71,15 +94,15 @@ def commits(before, after, branch):
         shas = [after]
     else:
         shas = git("rev-list", "--reverse", "--no-merges", "%s..%s" % (base, after)).stdout.split()
-    return [(s, *describe(s)) for s in shas]
+    return [describe(s) for s in shas]
 
 
 def describe(sha):
-    """(subject, changed files, authored by Dependabot, refactor: diff is whitespace only)."""
-    email, subject = git("log", "-1", "--format=%ae%x00%s", sha).stdout.rstrip("\n").split("\0", 1)
+    """The Commit for sha."""
+    email, subject, body = git("log", "-1", "--format=%ae%x00%s%x00%b", sha).stdout.split("\0", 2)
     files = git("diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha).stdout.split()
     ws_only = bool(files) and kind(subject) == "refactor" and whitespace_only(sha)
-    return subject, files, is_dependabot(email), ws_only
+    return Commit(sha, subject, files, is_dependabot(email), ws_only, body)
 
 
 def whitespace_only(sha):
@@ -102,6 +125,11 @@ def touches_code(files):
     return any(f.startswith(CODE_DIRS) and not f.endswith(".md") for f in files)
 
 
+def touches_tests(files):
+    """Paths where a test: commit adds a red test."""
+    return touches_code(files) or any(f.startswith("scripts/test_") and f.endswith(".py") for f in files)
+
+
 def subject_errors(short, subject, t):
     if t is None:
         return ["%s: subject %r is not '<%s>(scope)?: description'" % (short, subject, "|".join(TYPES))]
@@ -113,26 +141,33 @@ def subject_errors(short, subject, t):
 def lint(items):
     errors, warnings = [], []
     seen_test = False
+    reds = []  # the test: commits since the last green: the next green's red step
     any_work = any_refactor = False
-    for sha, subject, files, bot, ws_only in items:
-        short = sha[:8]
+    for c in items:
+        short, subject, files = c.sha[:8], c.subject, c.files
         t = kind(subject)
-        if not bot:
+        if not c.bot:
             errors.extend(subject_errors(short, subject, t))
         if not files:
             errors.append("%s: %r is an empty commit (no file changed); AGENTS.md forbids --allow-empty" % (short, subject))
-        elif ws_only:
+        elif c.ws_only:
             errors.append("%s: %r changes only whitespace; a refactor: must fix something real" % (short, subject))
         if t == "test":
             seen_test = True
+            if not c.bot and touches_tests(files):
+                reds.append(c)
         elif t == "refactor":
             any_refactor = True
         elif t in ("feat", "fix"):
             any_work = True
             if touches_code(files) and not seen_test:
-                warnings.append("%s: %r touches crates/, vendor/ or conformance/ with no earlier test: commit in this push (red must come first)" % (short, subject))
+                warnings.append("%s: %r touches crates/, vendor/ or conformance/ with no earlier test: commit in this range (red must come first)" % (short, subject))
+            if reds and not any(FAILURE_RE.search(r.body) for r in reds):
+                red = reds[-1]
+                warnings.append("%s: %r, the red step before %s, has no failure summary in its body (AGENTS.md: paste the failing run)" % (red.sha[:8], red.subject, short))
+            reds = []
     if any_work and not any_refactor:
-        warnings.append("this push has feat:/fix: work but no refactor: commit (refactor is never skipped)")
+        warnings.append("this range has feat:/fix: work but no refactor: commit (refactor is never skipped)")
     return errors, warnings
 
 

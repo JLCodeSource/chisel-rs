@@ -11,8 +11,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-SCRIPT = Path(__file__).resolve().parent / "commit-lint"
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = ROOT / "scripts" / "commit-lint"
 ZEROS = "0" * 40
+# A red step's body, as AGENTS.md asks: the failing run, pasted.
+RED_BODY = "Red:\n\n  test t::adds ... FAILED\n  assertion `left == right` failed"
 
 
 class Repo:
@@ -29,15 +32,16 @@ class Repo:
             ["git", *args], cwd=self.path, check=True, capture_output=True, text=True
         ).stdout.strip()
 
-    def commit(self, subject, files=None, author=None):
+    def commit(self, subject, files=None, author=None, body=None):
         self.n += 1
-        for name, body in (files or {f"f{self.n}.txt": str(self.n)}).items():
+        for name, content in (files or {f"f{self.n}.txt": str(self.n)}).items():
             p = Path(self.path, name)
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(body + str(self.n))
+            p.write_text(content + str(self.n))
         self.git("add", "-A")
         extra = ["--author", author] if author else []
-        self.git("commit", "-q", "-m", subject, *extra)
+        message = ["-m", body] if body else []
+        self.git("commit", "-q", "-m", subject, *message, *extra)
         return self.head()
 
     def head(self):
@@ -238,7 +242,7 @@ class CommitLintTest(unittest.TestCase):
         self.assertEqual(self.run_range("--strict").returncode, 1)
 
     def test_test_before_feat_is_clean(self):
-        self.repo.commit("test: red", {"crates/core/tests/t.rs": "a"})
+        self.repo.commit("test: red", {"crates/core/tests/t.rs": "a"}, body=RED_BODY)
         self.repo.commit("feat: green", {"crates/core/src/lib.rs": "a"})
         self.repo.commit("refactor: tidy", {"crates/core/src/lib.rs": "b"})
         r = self.run_range()
@@ -257,7 +261,7 @@ class CommitLintTest(unittest.TestCase):
         self.assertNotIn("no earlier test:", self.run_range().stdout)
 
     def test_feat_without_any_refactor_warns(self):
-        self.repo.commit("test: red", {"crates/core/tests/t.rs": "a"})
+        self.repo.commit("test: red", {"crates/core/tests/t.rs": "a"}, body=RED_BODY)
         self.repo.commit("feat: green", {"crates/core/src/lib.rs": "a"})
         r = self.run_range()
         self.assertEqual(r.returncode, 0)
@@ -267,6 +271,88 @@ class CommitLintTest(unittest.TestCase):
         self.repo.commit("docs: a", {"docs/a.md": "a"})
         self.repo.commit("chore: b")
         self.assertEqual(self.run_range().stdout, "")
+
+    # --- red step: a failure summary in the body (warnings) ---
+    # The red step is the last test: commit before a feat:/fix: that touches code.
+
+    def green(self):
+        self.repo.commit("feat: green", {"crates/core/src/lib.rs": "g"})
+
+    def test_red_test_without_a_failure_summary_warns(self):
+        self.repo.commit("test: red", {"crates/core/tests/t.rs": "a"}, body="Adds a test.")
+        self.green()
+        r = self.run_range()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("::warning", r.stdout)
+        self.assertIn("no failure summary", r.stdout)
+
+    def test_red_test_with_no_body_warns(self):
+        self.repo.commit("test: red", {"conformance/a_test.go": "a"})
+        self.green()
+        self.assertIn("no failure summary", self.run_range().stdout)
+
+    def test_red_script_test_without_a_failure_summary_warns(self):
+        self.repo.commit("test: red", {"scripts/test_x.py": "a"})
+        self.green()
+        self.assertIn("no failure summary", self.run_range().stdout)
+
+    def test_red_test_with_a_failure_summary_is_clean(self):
+        for body in (RED_BODY, "FAIL: test_x (AssertionError)", "thread 'x' panicked at a.rs:1",
+                     "--- FAIL: TestX (0.01s)", "error[E0425]: cannot find value",
+                     "trial_test.go:16:30: undefined: poller",
+                     "requestlog_test.go:111: timed out after 5s waiting",
+                     "Red, for the right reason (the server under test is the variable):",
+                     "It is new.\nRed: the seams do not exist yet."):
+            with self.subTest(body=body):
+                self.repo.commit("test: red", {"crates/core/tests/t.rs": "a"}, body=body)
+                self.green()
+                self.assertNotIn("no failure summary", self.run_range().stdout)
+                self.base = self.repo.head()
+
+    def test_test_commit_outside_test_paths_needs_no_summary(self):
+        self.repo.commit("test: fixture", {"fixtures/a.json": "a"})
+        self.green()
+        self.repo.commit("test: docs", {"crates/core/README.md": "a"})
+        self.green()
+        self.assertNotIn("no failure summary", self.run_range().stdout)
+
+    def test_strict_turns_a_missing_failure_summary_into_a_failure(self):
+        self.repo.commit("test: red", {"crates/core/tests/t.rs": "a"})
+        self.green()
+        self.assertEqual(self.run_range("--strict").returncode, 1)
+
+    def test_a_summary_anywhere_in_the_cycle_covers_it(self):
+        # #136: the red step, then corrections to its tests, then the green.
+        self.repo.commit("test: red", {"scripts/test_x.py": "a"}, body=RED_BODY)
+        self.repo.commit("test: fix the regex", {"scripts/test_x.py": "b"}, body="It never matched.")
+        self.green()
+        self.assertNotIn("no failure summary", self.run_range().stdout)
+
+    def test_a_scripts_only_cycle_is_checked_too(self):
+        self.repo.commit("test: red", {"scripts/test_x.py": "a"})
+        self.repo.commit("feat: green", {"scripts/x": "a"})
+        self.assertIn("no failure summary", self.run_range().stdout)
+
+    def test_test_commit_with_no_green_after_it_needs_no_summary(self):
+        # New passing tests or harness work: nothing went red, so nothing to paste.
+        self.repo.commit("test: more cases", {"crates/core/tests/t.rs": "a"})
+        self.assertNotIn("no failure summary", self.run_range().stdout)
+
+    def test_a_test_fix_after_the_green_needs_no_summary(self):
+        # AGENTS.md: a wrong test is fixed in its own test: commit, with the reason.
+        self.repo.commit("test: red", {"crates/core/tests/t.rs": "a"}, body=RED_BODY)
+        self.green()
+        self.repo.commit("test: fix the port", {"crates/core/tests/t.rs": "b"}, body="Uses a free port.")
+        self.assertNotIn("no failure summary", self.run_range().stdout)
+
+    def test_only_the_last_test_before_the_green_is_the_red_step(self):
+        first = self.repo.commit("test: fuzz targets", {"crates/core/tests/f.rs": "a"}, body="Seeds.")
+        self.repo.commit("docs: fuzzing", {"docs/f.md": "a"})
+        last = self.repo.commit("test: red", {"crates/core/tests/t.rs": "a"}, body="Adds it.")
+        self.green()
+        out = self.run_range().stdout
+        self.assertIn(last[:8], out)
+        self.assertNotIn(first[:8], out)
 
     # --- range resolution ---
 
@@ -310,6 +396,22 @@ class CommitLintTest(unittest.TestCase):
     def test_empty_range_is_ok(self):
         head = self.repo.head()
         self.assertEqual(self.repo.lint(head, head).returncode, 0)
+
+
+class WorkflowTest(unittest.TestCase):
+    """The CI workflow lints pull requests too, over base..head (crs-8wt)."""
+
+    def setUp(self):
+        self.workflow = (ROOT / ".github" / "workflows" / "commit-lint.yml").read_text()
+
+    def test_runs_on_pull_requests(self):
+        on = self.workflow.split("\npermissions:", 1)[0]
+        self.assertIn("\n  pull_request:", on)
+        self.assertIn("\n  push:", on)
+
+    def test_lints_a_pull_request_over_base_to_head(self):
+        self.assertIn("github.event.pull_request.base.sha", self.workflow)
+        self.assertIn("github.event.pull_request.head.sha", self.workflow)
 
 
 if __name__ == "__main__":
