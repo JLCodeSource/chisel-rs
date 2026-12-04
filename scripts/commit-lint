@@ -14,9 +14,11 @@ Warnings (GitHub `::warning::` annotations; failures with --strict):
   * a feat:/fix: commit touching non-markdown files under crates/, vendor/ or
     conformance/ with no earlier test: commit in the same range;
   * a range containing feat:/fix: work but no refactor: commit;
-  * a test: commit touching crates/, vendor/, conformance/ or scripts/test_*.py
-    whose body has no failure summary (AGENTS.md's red step pastes the failing
-    run: FAILED, FAIL:, panicked, assertion …, error …).
+  * a red step with no failure summary in its body: the last test: commit
+    touching crates/, vendor/, conformance/ or scripts/test_*.py before a
+    feat:/fix: that touches code (AGENTS.md's red step pastes the failing run:
+    FAILED, FAIL:, panicked, assertion …, error …). Other test: commits (new
+    passing tests, a test corrected after the green) need none.
 
 Range: BEFORE..AFTER as in github.event.before/after. When BEFORE is all
 zeros (new branch) or not present in this clone (force push), commits are
@@ -133,6 +135,7 @@ def subject_errors(short, subject, t):
 def lint(items):
     errors, warnings = [], []
     seen_test = False
+    red = None  # the latest test: commit since the last green: the next green's red step
     any_work = any_refactor = False
     for c in items:
         short, subject, files = c.sha[:8], c.subject, c.files
@@ -145,14 +148,17 @@ def lint(items):
             errors.append("%s: %r changes only whitespace; a refactor: must fix something real" % (short, subject))
         if t == "test":
             seen_test = True
-            if not c.bot and touches_tests(files) and not FAILURE_RE.search(c.body):
-                warnings.append("%s: %r is a test: commit with no failure summary in its body (AGENTS.md red step: paste the failing run)" % (short, subject))
+            if not c.bot and touches_tests(files):
+                red = c
         elif t == "refactor":
             any_refactor = True
         elif t in ("feat", "fix"):
             any_work = True
             if touches_code(files) and not seen_test:
                 warnings.append("%s: %r touches crates/, vendor/ or conformance/ with no earlier test: commit in this push (red must come first)" % (short, subject))
+            if touches_code(files) and red and not FAILURE_RE.search(red.body):
+                warnings.append("%s: %r, the red step before %s, has no failure summary in its body (AGENTS.md: paste the failing run)" % (red.sha[:8], red.subject, short))
+            red = None
     if any_work and not any_refactor:
         warnings.append("this push has feat:/fix: work but no refactor: commit (refactor is never skipped)")
     return errors, warnings
