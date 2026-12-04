@@ -927,14 +927,10 @@ mod tests {
         );
     }
 
-    /// An address whose connects are refused for as long as the returned socket lives: it is
-    /// bound but never listens, so no other process can take the port meanwhile (crs-izc).
-    fn refused_addr() -> (tokio::net::TcpSocket, String) {
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let addr = socket.local_addr().unwrap().to_string();
-        (socket, addr)
-    }
+    /// An address every dial to fails at once, on every OS: port 0, which no process can
+    /// listen on (crs-izc). A bound socket that is not listening would do on Linux only:
+    /// macOS drops the SYN instead of refusing it (crs-bb55).
+    const REFUSED_ADDR: &str = "127.0.0.1:0";
 
     const UNLIMITED: Retry = Retry {
         max_count: -1,
@@ -984,8 +980,7 @@ mod tests {
     /// With the server gone every attempt fails; unlimited retries keep going until shutdown.
     #[tokio::test]
     async fn unlimited_retries_run_until_shutdown() {
-        let (_closed, addr) = refused_addr();
-        let server = crate::server_url::parse_server_url(&addr).unwrap();
+        let server = crate::server_url::parse_server_url(REFUSED_ADDR).unwrap();
         let result = tokio::time::timeout(
             Duration::from_secs(5),
             run(
@@ -1007,8 +1002,7 @@ mod tests {
     /// With N retries the client makes N+1 attempts, then gives up with an error.
     #[tokio::test]
     async fn gives_up_after_max_retry_count() {
-        let (_closed, addr) = refused_addr();
-        let server = crate::server_url::parse_server_url(&addr).unwrap();
+        let server = crate::server_url::parse_server_url(REFUSED_ADDR).unwrap();
         let retry = Retry {
             max_count: 2,
             ..UNLIMITED
