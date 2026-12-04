@@ -50,6 +50,10 @@ pub fn run(target: &str, data: &[u8]) {
 ///   wire form starts with the local host, so a forward remote with local host `R` reads back as
 ///   reverse (`8080/tcp:R:[::]:25` → `R:8080:[::]:25`), and a non-stdio remote with local host
 ///   `stdio` reads back as stdio (`::2]stdio:0:socks` → `stdio:2:socks`).
+/// - a remote host that ends in a protocol suffix (`/tcp`, `/udp`): the wire form writes the host
+///   as a bare token, which `DecodeRemote` reads as host and protocol, so the suffix is dropped
+///   (`tcp/3/tcp/tcp::53` → host `tcp/3`) or the remote is refused as cross-protocol
+///   (`h/udp/tcp:1`).
 pub fn remote(data: &[u8]) {
     let Ok(s) = std::str::from_utf8(data) else {
         return;
@@ -59,7 +63,8 @@ pub fn remote(data: &[u8]) {
         let wire = r.encode();
         let keyword_local_host =
             (r.local_host == "R" && !r.reverse) || (r.local_host == "stdio" && !r.stdio);
-        if (r.remote_port.is_empty() && !r.socks) || keyword_local_host {
+        let protocol_remote_host = !chisel_core::remote::l4_proto(&r.remote_host).1.is_empty();
+        if (r.remote_port.is_empty() && !r.socks) || keyword_local_host || protocol_remote_host {
             return;
         }
         let again = decode_remote(&wire)
