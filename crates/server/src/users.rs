@@ -420,4 +420,20 @@ mod tests {
         assert!(users.reload().unwrap_err().starts_with("Invalid JSON: "));
         assert!(users.get("alice").is_some());
     }
+
+    /// The server makes the watcher, spawns it and logs `Listening`; from then on a client may
+    /// rewrite the authfile, possibly before the task has first run (a loaded machine). That
+    /// change must still be reloaded, so the baseline is taken when the watcher is made, not on
+    /// its first poll (crs-ocy4). On a paused clock the debounce ticks pass at once.
+    #[tokio::test(start_paused = true)]
+    async fn change_made_before_the_watcher_first_runs_is_reloaded() {
+        let (dir, path) = authfile(r#"{"alice:pw": [""]}"#);
+        let users = std::sync::Arc::new(load(None, Some(&path)).unwrap());
+        let watcher = users.clone().watch();
+        rewrite(&dir, r#"{"bob:pw": [""], "carol:pw": [""]}"#);
+        let task = tokio::spawn(watcher);
+        tokio::time::sleep(DEBOUNCE * 5).await;
+        task.abort();
+        assert!(users.get("bob").is_some(), "the change was never reloaded");
+    }
 }
