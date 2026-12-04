@@ -330,6 +330,45 @@ class EnclosingWorkspace(ScriptTest):
                 self.assertEqual(self.pc.enclosing_workspace(root) is not None, nested)
 
 
+class NestedCheckout(ScriptTest):
+    """This repository checked out inside another cargo workspace, as a worktree inside the
+    main clone is (crs-4vzw): chisel-rs-russh carries its own empty [workspace], so cargo
+    stops there instead of walking up to the outer workspace, and the dry run runs."""
+
+    def nested_copy(self, tmp):
+        """The manifests of this tree (and russh's sources) under an outer workspace."""
+        top = Path(tmp)
+        (top / "Cargo.toml").write_text("[workspace]\n")
+        root = top / "release"
+        manifests = [ROOT / "Cargo.toml", ROOT / "Cargo.lock", ROOT / "vendor/russh/Cargo.toml"]
+        manifests += sorted(ROOT.glob("crates/*/Cargo.toml"))
+        for src in manifests:
+            dst = root / src.relative_to(ROOT)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(src, dst)
+        shutil.copytree(ROOT / "vendor/russh/src", root / "vendor/russh/src")
+        return root
+
+    def test_main_dry_runs_this_tree_inside_another_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.nested_copy(tmp)
+            cargo = FakeCargo(FakeApi(), {})
+            code = self.pc.main(["--dry-run", "--root", str(root)], root=ROOT,
+                                fetch=FakeApi(), run=cargo, sleep=self.sleeps.append)
+        self.assertEqual(code, 0)
+        self.assertNotEqual(cargo.commands, [])
+
+    @unittest.skipUnless(shutil.which("cargo"), "needs cargo")
+    def test_cargo_accepts_russh_inside_another_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.nested_copy(tmp)
+            out = subprocess.run(
+                ["cargo", "metadata", "--no-deps", "--offline", "--format-version", "1",
+                 "--manifest-path", "vendor/russh/Cargo.toml"],
+                cwd=root, capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+
+
 class FakeApi:
     """fetch(url) -> (status, body) answering from a set of published (name, version)."""
 
