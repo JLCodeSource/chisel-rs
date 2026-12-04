@@ -23,13 +23,12 @@ const BIND_DELAY: Duration = Duration::from_millis(200);
 async fn test_contention() -> Result<(), anyhow::Error> {
     env_logger::init();
 
-    let ssh_addr = addr().await;
-    let tcp_addr = addr().await;
-    tokio::spawn(Server::run(ssh_addr, tcp_addr));
-
-    while TcpStream::connect(ssh_addr).await.is_err() {
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    // Both listeners are bound before anything connects to them: the SSH one here, the
+    // forwarded one by the server before it answers tcpip_forward. No port is reserved
+    // and released, so no other test can take it in between.
+    let ssh_listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let ssh_addr = ssh_listener.local_addr()?;
+    tokio::spawn(Server::run(ssh_listener));
 
     let config = Arc::new(client::Config::default());
     let key = Arc::new(PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap());
@@ -51,10 +50,12 @@ async fn test_contention() -> Result<(), anyhow::Error> {
     {
         panic!("Authentication failed")
     };
-    session
-        .tcpip_forward("tcpip_forward", 12345)
+    // Port 0: the server binds a free port and replies with it.
+    let tcp_port = session
+        .tcpip_forward("tcpip_forward", 0)
         .await
         .expect("tcpip_forward failed");
+    let tcp_addr = SocketAddr::from(([127, 0, 0, 1], tcp_port as u16));
 
     timeout(Duration::from_secs(30), async move {
         let mut jh_vec = vec![];
@@ -86,19 +87,11 @@ async fn test_contention() -> Result<(), anyhow::Error> {
     Ok(())
 }
 
-async fn addr() -> SocketAddr {
-    TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-}
-
 #[derive(Clone)]
-struct Server(SocketAddr);
+struct Server;
 
 impl Server {
-    async fn run(ssh_addr: SocketAddr, tcp_addr: SocketAddr) {
+    async fn run(ssh_listener: TcpListener) {
         let config = Arc::new(server::Config {
             keys: vec![PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap()],
             preferred: russh::Preferred {
@@ -107,9 +100,7 @@ impl Server {
             },
             ..Default::default()
         });
-        let mut sh = Server(tcp_addr);
-
-        sh.run_on_address(config, ssh_addr).await.unwrap();
+        Server.run_on_socket(config, &ssh_listener).await.unwrap();
     }
 }
 
@@ -135,16 +126,16 @@ impl russh::server::Handler for Server {
     async fn tcpip_forward(
         &mut self,
         _address: &str,
-        _port: &mut u32,
+        port: &mut u32,
         session: &mut server::Session,
     ) -> Result<bool, Self::Error> {
-        let tcp_addr = self.0;
         let handle = session.handle();
         // Bind before replying: the client connects as soon as its tcpip_forward
         // returns, so the reply is what says the listener is ready. A loaded runner
         // can be this slow to get to the bind (crs-amf).
         tokio::time::sleep(BIND_DELAY).await;
-        let listener = TcpListener::bind(tcp_addr).await?;
+        let listener = TcpListener::bind(("127.0.0.1", *port as u16)).await?;
+        *port = listener.local_addr()?.port().into();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let handle = handle.clone();
