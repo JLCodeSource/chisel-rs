@@ -11,6 +11,10 @@ const percentSample = "\tgithub.com/jpillora/chisel\t\tcoverage: 58.5% of statem
 	"\tgithub.com/jpillora/chisel/client\t\tcoverage: 86.8% of statements\n" +
 	"\tgithub.com/jpillora/chisel/share/tunnel\t\tcoverage: 25.9% of statements\n"
 
+// percentAll is percentSample plus the user-facing packages it lacks, so Generate accepts it.
+const percentAll = percentSample + "\tgithub.com/jpillora/chisel/server\t\tcoverage: 71.6% of statements\n" +
+	"\tgithub.com/jpillora/chisel/share/settings\t\tcoverage: 69.1% of statements\n"
+
 const funcSample = "github.com/jpillora/chisel/main.go:33:\t\t\t\t\tmain\t\t\t\t\t56.5%\n" +
 	"github.com/jpillora/chisel/main.go:91:\t\t\t\t\thasHelpFlag\t\t\t\t0.0%\n" +
 	"github.com/jpillora/chisel/share/tunnel/wg.go:37:\t\t\t*waitGroup.Wait\t\t\t\t100.0%\n" +
@@ -142,9 +146,7 @@ func fakeCovdata(percent string, calls *[][]string) func(...string) (string, err
 func TestGenerateWritesReportFiles(t *testing.T) {
 	out := t.TempDir()
 	var calls [][]string
-	all := percentSample + "\tgithub.com/jpillora/chisel/server\t\tcoverage: 71.6% of statements\n" +
-		"\tgithub.com/jpillora/chisel/share/settings\t\tcoverage: 69.1% of statements\n"
-	if err := Generate("/cov", out, "", fakeCovdata(all, &calls)); err != nil {
+	if err := Generate("/cov", out, "", fakeCovdata(percentAll, &calls)); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"report.md", "percent.txt", "func.txt"} {
@@ -170,9 +172,7 @@ func TestGenerateFailsWhenUserFacingPackagesMissing(t *testing.T) {
 // lists each one's never-executed lines (crs-1i1).
 func TestReportListsUncoveredBlocksOfPartiallyCoveredFuncs(t *testing.T) {
 	out := t.TempDir()
-	all := percentSample + "\tgithub.com/jpillora/chisel/server\t\tcoverage: 71.6% of statements\n" +
-		"\tgithub.com/jpillora/chisel/share/settings\t\tcoverage: 69.1% of statements\n"
-	if err := Generate("/cov", out, "", fakeCovdata(all, nil)); err != nil {
+	if err := Generate("/cov", out, "", fakeCovdata(percentAll, nil)); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(filepath.Join(out, "report.md"))
@@ -216,9 +216,7 @@ func TestReportMapsGapsToBehaviourItems(t *testing.T) {
 	if err := os.WriteFile(doc, []byte(behaviourSample), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	all := percentSample + "\tgithub.com/jpillora/chisel/server\t\tcoverage: 71.6% of statements\n" +
-		"\tgithub.com/jpillora/chisel/share/settings\t\tcoverage: 69.1% of statements\n"
-	if err := Generate("/cov", out, doc, fakeCovdata(all, nil)); err != nil {
+	if err := Generate("/cov", out, doc, fakeCovdata(percentAll, nil)); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(filepath.Join(out, "report.md"))
