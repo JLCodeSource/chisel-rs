@@ -16,25 +16,11 @@ import (
 // replies with the data plus "!" and closes.
 func startReadAllReplier(t *testing.T) string {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { l.Close() })
-	go func() {
-		for {
-			c, err := l.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				b, _ := io.ReadAll(c)
-				c.Write(append(b, '!'))
-			}(c)
-		}
-	}()
-	return l.Addr().String()
+	return harness.StartTCP(t, func(c net.Conn) {
+		defer c.Close()
+		b, _ := io.ReadAll(c)
+		c.Write(append(b, '!'))
+	})
 }
 
 // The client sends, half-closes its write side, and the target only replies

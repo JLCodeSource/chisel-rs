@@ -22,7 +22,7 @@ type ResetProxy struct {
 func StartResetProxy(t testing.TB, target string) *ResetProxy {
 	t.Helper()
 	p := &ResetProxy{}
-	addr := startListener(t, func(src net.Conn) {
+	addr := StartTCP(t, func(src net.Conn) {
 		dst, err := net.Dial("tcp", target)
 		if err != nil {
 			src.Close()
@@ -43,8 +43,16 @@ func (p *ResetProxy) ResetExisting() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, c := range p.conns {
-		c.SetLinger(0)
-		c.Close()
+		Reset(c)
 	}
 	p.conns = nil
+}
+
+// Reset closes c with SO_LINGER 0 when it is a TCP connection, so its peer's
+// next read fails with "connection reset by peer" rather than a clean EOF.
+func Reset(c net.Conn) {
+	if tc, ok := c.(*net.TCPConn); ok {
+		tc.SetLinger(0)
+	}
+	c.Close()
 }
