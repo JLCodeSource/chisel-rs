@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lint the commits in a push: Conventional Commit subjects and TDD order.
+"""Lint a push's or a pull request's commits: Conventional Commit subjects and TDD order.
 
 usage: commit-lint BEFORE AFTER [--strict] [--default-branch NAME]
 
@@ -21,7 +21,8 @@ Warnings (GitHub `::warning::` annotations; failures with --strict):
     timed out, or a line starting with Red). Other test: commits (new passing
     tests, a test corrected after the green) need none.
 
-Range: BEFORE..AFTER as in github.event.before/after. When BEFORE is all
+Range: BEFORE..AFTER as in github.event.before/after, or a pull request's
+base.sha/head.sha (a base that moved on is handled as a rewrite). When BEFORE is all
 zeros (new branch) or not present in this clone (force push), commits are
 those reachable from AFTER but not from origin/<default-branch> (or the
 local branch). When BEFORE is not an ancestor of AFTER (rewritten branch),
@@ -160,13 +161,13 @@ def lint(items):
         elif t in ("feat", "fix"):
             any_work = True
             if touches_code(files) and not seen_test:
-                warnings.append("%s: %r touches crates/, vendor/ or conformance/ with no earlier test: commit in this push (red must come first)" % (short, subject))
+                warnings.append("%s: %r touches crates/, vendor/ or conformance/ with no earlier test: commit in this range (red must come first)" % (short, subject))
             if reds and not any(FAILURE_RE.search(r.body) for r in reds):
                 red = reds[-1]
                 warnings.append("%s: %r, the red step before %s, has no failure summary in its body (AGENTS.md: paste the failing run)" % (red.sha[:8], red.subject, short))
             reds = []
     if any_work and not any_refactor:
-        warnings.append("this push has feat:/fix: work but no refactor: commit (refactor is never skipped)")
+        warnings.append("this range has feat:/fix: work but no refactor: commit (refactor is never skipped)")
     return errors, warnings
 
 
