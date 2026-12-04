@@ -182,19 +182,13 @@ async fn request_log_lines_reach_the_sink_of_a_verbose_server_only() {
 /// sink gets it as an Info record whose line has no prefix.
 #[tokio::test]
 async fn proxy_errors_reach_the_sink_without_a_prefix() {
-    // Bound but never listening: a connect is refused, and the port stays ours.
-    let closed = tokio::net::TcpSocket::new_v4().unwrap();
-    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let closed_addr = closed.local_addr().unwrap();
+    // Port 0: no process can listen on it, so there is no port to race (crs-izc), and a
+    // dial to it fails at once on every OS (refused on Linux, address not available on
+    // macOS and Windows), unlike a bound socket that is not listening, whose SYN macOS
+    // drops (crs-bb55).
+    let closed_addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
     let backend = format!("http://{closed_addr}");
-    // The backend must stay closed for the whole test: if another process could listen on
-    // its port, the answer would not be a 502 (crs-izc).
-    assert!(
-        std::net::TcpListener::bind(closed_addr).is_err(),
-        "the closed backend's port {closed_addr} can be taken by another listener"
-    );
-    // The proxy's dial must fail at once on every OS, or the 502 never comes (crs-izc on
-    // macOS, where a SYN to a bound socket that is not listening is dropped, not refused).
+    // The proxy's dial must fail at once, or the 502 never comes.
     let dial = timeout(
         Duration::from_secs(2),
         tokio::net::TcpStream::connect(closed_addr),
