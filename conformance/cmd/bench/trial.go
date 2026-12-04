@@ -60,14 +60,14 @@ func (p *proc) stop() (cpu, rss float64) {
 	return usage(p.cmd.ProcessState)
 }
 
-// pollInterval is how long waitDial sleeps between dials. It bounds how late
+// pollInterval is how long waitUntil sleeps between tries. It bounds how late
 // readiness is seen, so it must stay well under the gaps connect_ms compares
 // (about 0.5 ms between combos, crs-16c); a refused dial to a port that is not
 // listening yet costs tens of microseconds, so polling this often is cheap.
 const pollInterval = 100 * time.Microsecond
 
-// poller is waitDial's clock, sleep and dial, injectable so its resolution can
-// be tested on virtual time.
+// poller is the readiness waits' clock, sleep and dial, injectable so their
+// resolution can be tested on virtual time.
 type poller struct {
 	now   func() time.Time
 	sleep func(time.Duration)
@@ -89,38 +89,32 @@ func waitDial(addr string, within time.Duration, dead <-chan struct{}) error {
 }
 
 func (p poller) waitDial(addr string, within time.Duration, dead <-chan struct{}) error {
-	deadline := p.now().Add(within)
-	for p.now().Before(deadline) {
-		select {
-		case <-dead:
-			return fmt.Errorf("process exited before %s was ready", addr)
-		default:
-		}
-		if p.dial(addr) == nil {
-			return nil
-		}
-		p.sleep(pollInterval)
-	}
-	return fmt.Errorf("%s not ready after %s", addr, within)
+	return p.waitUntil(func() error { return p.dial(addr) }, addr, within, dead)
 }
 
 // waitTunnel retries probe (one request through the tunnel) until it
 // succeeds, the client exits (dead), or within passes.
 func (p poller) waitTunnel(probe func() error, within time.Duration, dead <-chan struct{}) error {
+	return p.waitUntil(probe, "the tunnel", within, dead)
+}
+
+// waitUntil calls try every pollInterval until it succeeds, the process
+// behind what is named exits (dead), or within passes.
+func (p poller) waitUntil(try func() error, what string, within time.Duration, dead <-chan struct{}) error {
 	deadline := p.now().Add(within)
 	var last error
 	for p.now().Before(deadline) {
 		select {
 		case <-dead:
-			return fmt.Errorf("client exited before the tunnel was ready")
+			return fmt.Errorf("process exited before %s was ready", what)
 		default:
 		}
-		if last = probe(); last == nil {
+		if last = try(); last == nil {
 			return nil
 		}
 		p.sleep(pollInterval)
 	}
-	return fmt.Errorf("tunnel not ready after %s: %v", within, last)
+	return fmt.Errorf("%s not ready after %s: %v", what, within, last)
 }
 
 // backend serves N zero bytes at /N.
