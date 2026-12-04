@@ -38,17 +38,9 @@ func StartStdioClient(t testing.TB, s *Server, remote string) *StdioClient {
 	done := make(chan struct{})
 	go func() { cmd.Wait(); close(done) }()
 	t.Cleanup(func() {
-		// Exit cleanly, since a SIGKILLed client writes no coverage counters (crs-i0t):
-		// SIGTERM cancels the client, and closing stdin ends the pipe that Go's runStdio
-		// is blocked in, so it sees the cancel and returns.
-		terminateGroup(cmd.Process)
-		c.In.Close()
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			killGroup(cmd.Process)
-			<-done
-		}
+		// SIGTERM cancels the client; closing stdin then ends the pipe Go's runStdio is
+		// blocked in, so it sees the cancel and returns.
+		stopGroup(cmd.Process, done, func() { c.In.Close() })
 		if t.Failed() {
 			t.Logf("---- stdio client stderr ----\n%s", c.stderr.String())
 		}
