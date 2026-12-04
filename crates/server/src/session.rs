@@ -65,6 +65,16 @@ pub async fn serve(
     }
 }
 
+/// How long a failed login waits before it is refused. Go's server does not wait
+/// (x/crypto `ssh/server.go`); the Rust server has always kept this small brake on password
+/// guessing, which no client meets on a successful login.
+const FAILED_LOGIN_WAIT: Duration = Duration::from_millis(10);
+
+/// How long the client's opening `none` attempt waits before it is refused: not at all, as in
+/// Go. Go's client always opens with `none` to learn the methods (x/crypto
+/// `ssh/client_auth.go:72`), so any wait here stalls every Go client's connect (crs-el3).
+const PROBE_REFUSAL_WAIT: Duration = Duration::ZERO;
+
 /// The SSH server settings: chisel's banner and the chisel host key.
 fn ssh_config(key: &HostKey) -> Result<server::Config, String> {
     Ok(server::Config {
@@ -75,7 +85,8 @@ fn ssh_config(key: &HostKey) -> Result<server::Config, String> {
         // Go's server has only a PasswordCallback (server/server.go:118), so a failed attempt
         // lists `password` alone; russh's default would also offer publickey and the rest.
         methods: russh::MethodSet::from(&[russh::MethodKind::Password][..]),
-        auth_rejection_time: std::time::Duration::from_millis(10),
+        auth_rejection_time: FAILED_LOGIN_WAIT,
+        auth_rejection_time_initial: Some(PROBE_REFUSAL_WAIT),
         preferred: chisel_tunnel::ssh::preferred(),
         host_key_signer: Some(key.signer()),
         ..Default::default()
@@ -1045,6 +1056,26 @@ mod tests {
         assert!(!handle.is_closed(), "closed before the config timeout");
         tokio::time::sleep(Duration::from_millis(2)).await;
         wait_closed(&handle).await;
+    }
+
+    /// Go's client always opens authentication with the `none` method, to learn which methods
+    /// the server takes (x/crypto `ssh/client_auth.go:72`), then sends the password. Go's server
+    /// refuses `none` at once (x/crypto `ssh/server.go` never waits on a failed attempt), so a
+    /// delayed refusal is a stall on every Go client's connect (crs-el3: go-rust
+    /// tunnel_ready_ms was 11 ms over go-go). On a paused clock, any wait on a timer shows up
+    /// as elapsed time.
+    #[tokio::test(start_paused = true)]
+    async fn go_clients_opening_none_attempt_is_refused_without_delay() {
+        let (mut handle, _stop) = connect_in_memory(Options::default()).await;
+        let start = tokio::time::Instant::now();
+        let none = handle.authenticate_none("chisel").await.unwrap();
+        assert!(!none.success(), "the server took `none`");
+        assert!(authenticate_to_open_server(&mut handle).await);
+        assert_eq!(
+            start.elapsed(),
+            Duration::ZERO,
+            "authentication waited on a timer"
+        );
     }
 
     /// `server_handler.go:99-102`: the first request must be `config`.
