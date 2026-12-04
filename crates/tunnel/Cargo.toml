@@ -28,7 +28,7 @@ socket2 = "0.6.5"
 
 # Go turns off ICMP-unreachable reporting on every Windows UDP socket (udp::bind).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinSock", "Win32_System_IO"] }
+windows-sys = { workspace = true, features = ["Win32_Networking_WinSock", "Win32_System_IO"] }
 
 [dev-dependencies]
 rcgen = "0.14.10"
