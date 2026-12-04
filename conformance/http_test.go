@@ -168,9 +168,8 @@ func TestBackendUnreachableIsBadGatewayAndLogged(t *testing.T) {
 		t.Fatalf("got %d %q (Content-Length %q), want 502 with an empty body",
 			r.Status, r.Body, r.Header.Get("Content-Length"))
 	}
-	line := regexp.MustCompile(fmt.Sprintf(
-		`(?m)^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d http: proxy error: dial tcp 127\.0\.0\.1:%d: connect: connection refused$`,
-		port))
+	line := regexp.MustCompile(`(?m)^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d http: proxy error: ` +
+		regexp.QuoteMeta(refusedDial(t, port)) + `$`)
 	waitFor(t, 5*time.Second, "proxy error line", func() bool { return line.MatchString(srv.Logs()) })
 }
 

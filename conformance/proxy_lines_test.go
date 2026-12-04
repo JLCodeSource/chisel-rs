@@ -68,14 +68,7 @@ func TestClientLogsStreamErrorWhenTheTargetRefuses(t *testing.T) {
 	srv := harness.StartServer(t)
 	port, closed := harness.FreePort(t), harness.FreePort(t)
 	client := harness.StartClient(t, srv, fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%d", port, closed))
-	proxy := fmt.Sprintf("client: tun: proxy#127.0.0.1:%d=>%d", port, closed)
-	client.WaitLog(t, proxy+": Listening", 5*time.Second)
-	conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	client.WaitLog(t, fmt.Sprintf("%s: conn#1: Stream error: ssh: rejected: connect failed (\"dial tcp 127.0.0.1:%d: connect: connection refused\")", proxy, closed), 5*time.Second)
+	assertProxyLogsRefusal(t, client, fmt.Sprintf("client: tun: proxy#127.0.0.1:%d=>%d", port, closed), port, closed)
 }
 
 // B-145: the same line from the server's listening proxy for a reverse remote,
@@ -86,14 +79,7 @@ func TestServerLogsStreamErrorWhenTheReverseTargetRefuses(t *testing.T) {
 	srv := harness.StartServer(t, "--reverse")
 	port, closed := harness.FreePort(t), harness.FreePort(t)
 	harness.StartClient(t, srv, fmt.Sprintf("R:127.0.0.1:%d:127.0.0.1:%d", port, closed))
-	proxy := fmt.Sprintf("session#1: tun: proxy#R:127.0.0.1:%d=>%d", port, closed)
-	srv.WaitLog(t, proxy+": Listening", 5*time.Second)
-	conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	srv.WaitLog(t, fmt.Sprintf("%s: conn#1: Stream error: ssh: rejected: connect failed (\"dial tcp 127.0.0.1:%d: connect: connection refused\")", proxy, closed), 5*time.Second)
+	assertProxyLogsRefusal(t, srv.Proc, fmt.Sprintf("session#1: tun: proxy#R:127.0.0.1:%d=>%d", port, closed), port, closed)
 }
 
 // crs-9iy: a stdio remote runs each pass through the same Proxy.pipeRemote as
@@ -136,10 +122,32 @@ func TestStdioClientLogsStreamErrorPerPass(t *testing.T) {
 	srv := harness.StartServer(t)
 	port := harness.FreePort(t)
 	c := harness.StartStdioClient(t, srv, fmt.Sprintf("stdio:127.0.0.1:%d", port))
-	refused := fmt.Sprintf("Stream error: ssh: rejected: connect failed (\"dial tcp 127.0.0.1:%d: connect: connection refused\")", port)
+	refused := streamRefused(t, port)
 	proxy := fmt.Sprintf("client: tun: proxy#stdio=>%d", port)
 	c.WaitLog(t, proxy+": conn#1: "+refused, 10*time.Second)
 	c.WaitLog(t, proxy+": conn#2: "+refused, 10*time.Second)
+}
+
+// assertProxyLogsRefusal waits for the listening proxy named proxy (on port,
+// targeting the closed port) to log Listening, connects to it, and waits for
+// its "conn#1: Stream error" line for the exit side's refused dial.
+func assertProxyLogsRefusal(t *testing.T, p *harness.Proc, proxy string, port, closed int) {
+	t.Helper()
+	p.WaitLog(t, proxy+": Listening", 5*time.Second)
+	conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	p.WaitLog(t, proxy+": conn#1: "+streamRefused(t, closed), 5*time.Second)
+}
+
+// streamRefused is the text Go's listening proxy logs after "conn#N: " when
+// the exit side rejects the channel because nothing listens on 127.0.0.1:port
+// (ssh.OpenChannelError quotes the reject reason).
+func streamRefused(t *testing.T, port int) string {
+	t.Helper()
+	return fmt.Sprintf("Stream error: ssh: rejected: connect failed (%q)", refusedDial(t, port))
 }
 
 // portOf is the port of a host:port address. Go's Remote.String drops a

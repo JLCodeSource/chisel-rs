@@ -1,9 +1,7 @@
 # Tests in ../rust-go.txt that are not expected on windows: reasons in docs/conformance-platforms.md
 TestAuthFileReloadRenameOver
 TestAuthFileReloadSymlinkSwap
-TestBackendUnreachableIsBadGatewayAndLogged
 TestClientLogsConnectionErrorOnReset
-TestClientLogsStreamErrorWhenTheTargetRefuses
 TestClientPidFile
 TestClientSIGHUPCutsBackoffShort
 TestClientSIGINTExitsZero
