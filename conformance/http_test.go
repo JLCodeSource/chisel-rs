@@ -215,8 +215,6 @@ func TestBackendHangupBeforeAnswerIsBadGatewayAndLogged(t *testing.T) {
 // conformance:tags viable
 func TestBackendWithoutHostIsFatal(t *testing.T) {
 	p := serverProc(t, nil, "--port", fmt.Sprint(harness.FreePort(t)), "--backend", "nohost")
-	if code := p.WaitExit(t, 10*time.Second); code != 1 {
-		t.Fatalf("exit %d, want 1:\n%s", code, p.Logs())
-	}
+	assertExitCode(t, p, 1)
 	assertContains(t, "logs", p.Logs(), "server: Missing protocol (nohost)")
 }

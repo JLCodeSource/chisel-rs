@@ -3,7 +3,6 @@ package conformance_test
 import (
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/jpillora/chisel/conformance/harness"
 )
@@ -74,9 +73,7 @@ func TestTLSDomainWithKeyCertIsFatal(t *testing.T) {
 	p := spawnBadServer(t,
 		"--tls-domain", "example.test", "--tls-key", c.ServerKey, "--tls-cert", c.ServerCert)
 	assertFatal(t, p, "cannot use key/cert and domains")
-	if code := p.WaitExit(t, 10*time.Second); code != 1 {
-		t.Fatalf("exit code %d, want 1", code)
-	}
+	assertExitCode(t, p, 1)
 	if strings.Contains(p.Logs(), "Listening on") {
 		t.Fatalf("server listened despite the conflict:\n%s", p.Logs())
 	}

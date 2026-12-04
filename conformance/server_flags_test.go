@@ -72,9 +72,7 @@ func TestServerInvalidPortIsFatal(t *testing.T) {
 // conformance:tags parity
 func TestServerInvalidPortExitsOneAfterFingerprint(t *testing.T) {
 	p := serverProc(t, nil, "--port", "99999")
-	if code := p.WaitExit(t, 10*time.Second); code != 1 {
-		t.Fatalf("exit %d, want 1:\n%s", code, p.Logs())
-	}
+	assertExitCode(t, p, 1)
 	assertContains(t, "logs", p.Logs(), "server: Fingerprint ", "listen tcp: address 99999: invalid port")
 }
 
@@ -224,9 +222,7 @@ func TestServerKeyFileErrorsAreFatal(t *testing.T) {
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			p := serverProc(t, nil, "--port", fmt.Sprint(harness.FreePort(t)), "--keyfile", c.keyfile)
-			if code := p.WaitExit(t, 10*time.Second); code != 1 {
-				t.Fatalf("exit %d, want 1:\n%s", code, p.Logs())
-			}
+			assertExitCode(t, p, 1)
 			assertContains(t, "logs", p.Logs(), "server: "+c.want)
 		})
 	}

@@ -7,7 +7,6 @@ import (
 	"regexp"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/jpillora/chisel/conformance/harness"
 )
@@ -134,9 +133,7 @@ func TestMTLSServerNonPEMCAIsFatal(t *testing.T) {
 	}
 	for name, ca := range map[string]string{"file": bad, "dir": dir} {
 		p := spawnBadServer(t, "--tls-key", c.ServerKey, "--tls-cert", c.ServerCert, "--tls-ca", ca)
-		if code := p.WaitExit(t, 10*time.Second); code != 1 {
-			t.Fatalf("%s: exit %d, want 1:\n%s", name, code, p.Logs())
-		}
+		assertExitCode(t, p, 1)
 		line := regexp.MustCompile(`(?m)^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d Fail to load certificates from : ` +
 			regexp.QuoteMeta(bad) + `$`)
 		if !line.MatchString(p.Logs()) {
