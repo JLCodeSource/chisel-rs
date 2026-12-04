@@ -27,6 +27,12 @@ repository = "https://github.com/JLCodeSource/chisel-rs"
 include = ["/src/**/*.rs", "/Cargo.toml", "/README.md", "/LICENSE", "/CHISEL_PATCHES.md"]
 resolver = "2"
 
+# Its own workspace root (chisel-rs excludes vendor/ from its workspace): cargo stops here
+# instead of walking up, so a checkout inside another cargo workspace (a worktree inside
+# the main clone, a tag checked out inside the workflow's checkout) still builds and
+# packages it (crs-4vzw). cargo drops this table from the packaged manifest.
+[workspace]
+
 [package.metadata.docs.rs]
 all-features = true
 

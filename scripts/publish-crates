@@ -112,6 +112,17 @@ def _check_path_dependencies(workspace, versions):
                     f"crate is {versions.get(name)}")
 
 
+def claiming_workspace(root):
+    """The outer workspace that would claim chisel-rs-russh in root, if any. cargo stops
+    at a manifest with its own [workspace], so a russh that has one (crs-4vzw) packages
+    wherever the tree sits; one without it (an older tag) is claimed by any workspace
+    above root, and cargo refuses it (crs-tve)."""
+    russh = Path(root) / RUSSH_MANIFEST
+    if russh.is_file() and "workspace" in _load(russh):
+        return None
+    return enclosing_workspace(root)
+
+
 def enclosing_workspace(root):
     """The Cargo.toml of a workspace in a directory above root, if any. cargo walks up
     from a crate to find its workspace, and chisel-rs-russh (excluded from ours) would be
@@ -235,10 +246,11 @@ def main(argv=None, root=ROOT, fetch=fetch, run=run, sleep=time.sleep):
 
     try:
         root = args.root or Path(root)
-        outer = enclosing_workspace(root)
+        outer = claiming_workspace(root)
         if outer:
-            raise ValueError(f"{root} is inside the cargo workspace of {outer}; check the "
-                             "release tree out where no Cargo.toml sits above it")
+            raise ValueError(f"{root} is inside the cargo workspace of {outer}, which claims "
+                             f"{RUSSH_MANIFEST}; check the release tree out where no "
+                             "Cargo.toml sits above it")
         crates = plan(root, args.tag)
         run = functools.partial(run, cwd=root)  # cargo works in the tree being published
         if args.dry_run:
