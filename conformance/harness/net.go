@@ -45,6 +45,25 @@ func FreePort(t testing.TB) int {
 	return 0
 }
 
+// listenLocal listens on 127.0.0.1 at a port from FreePort, closed at test cleanup, for the
+// harness's own servers. A
+// kernel-chosen port (127.0.0.1:0) could be one FreePort has handed out for a chisel process to
+// bind later (crs-iq73); a FreePort port is never handed out twice. Another process may still
+// take the port between FreePort's probe and this listen, so a refused port is replaced.
+func listenLocal(t testing.TB) net.Listener {
+	t.Helper()
+	var err error
+	for range 10 {
+		var l net.Listener
+		if l, err = net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", FreePort(t))); err == nil {
+			t.Cleanup(func() { l.Close() })
+			return l
+		}
+	}
+	t.Fatalf("listen on a free port: %v", err)
+	return nil
+}
+
 func kernelFreePort(t testing.TB) int {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")

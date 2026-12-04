@@ -3,7 +3,6 @@ package harness
 import (
 	"bytes"
 	"io"
-	"net"
 	"os/exec"
 	"strings"
 	"sync/atomic"
@@ -84,10 +83,7 @@ func (o *OneShotEcho) Conns() int { return int(o.count.Load()) }
 // StartOneShotEcho starts a OneShotEcho.
 func StartOneShotEcho(t testing.TB) *OneShotEcho {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	l := listenLocal(t)
 	t.Cleanup(func() { l.Close() })
 	o := &OneShotEcho{Addr: l.Addr().String()}
 	go func() {
