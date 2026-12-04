@@ -10,9 +10,8 @@ use rustls::{RootCertStore, ServerConfig};
 
 /// Go's text for a failed file operation: `open <path>: no such file or directory`.
 pub fn go_io_error(op: &str, path: &str, err: &io::Error) -> String {
-    let text = err.to_string();
-    // Rust appends " (os error N)" and capitalises; Go prints the bare lowercase strerror.
-    let text = text.split(" (os error").next().unwrap_or(&text);
+    // Rust capitalises the OS text; Go prints the bare lowercase strerror.
+    let text = crate::errno::os_message(err);
     let mut chars = text.chars();
     let text = match chars.next() {
         Some(c) if err.raw_os_error().is_some() => c.to_lowercase().chain(chars).collect(),

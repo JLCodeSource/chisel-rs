@@ -82,20 +82,30 @@ enum Syscall {
 /// `call` failing with `err`, as Go's `os.SyscallError` prints it on this platform.
 /// Errors that did not come from the OS (no errno) read the POSIX way.
 fn os_error_text(call: Syscall, err: &io::Error) -> String {
-    let text = err.to_string();
-    let message = text.split(" (os error").next().unwrap_or(&text);
     let windows = cfg!(windows) && err.raw_os_error().is_some();
-    syscall_error_text(call, message, windows)
+    syscall_error_text(call, &chisel_core::errno::os_message(err), windows)
 }
 
 /// `call` failing with the OS's `message`: POSIX Go names the syscall and lower-cases the
 /// errno text; Windows Go names the Winsock call and keeps `FormatMessage`'s text as is.
 fn syscall_error_text(call: Syscall, message: &str, windows: bool) -> String {
-    match (call, windows) {
-        (Syscall::Connect, false) => format!("connect: {}", message.to_lowercase()),
-        (Syscall::Read, false) => format!("read: {}", message.to_lowercase()),
-        (Syscall::Connect, true) => format!("connectex: {message}"),
-        (Syscall::Read, true) => format!("wsarecv: {message}"),
+    let name = call.name(windows);
+    if windows {
+        format!("{name}: {message}")
+    } else {
+        format!("{name}: {}", message.to_lowercase())
+    }
+}
+
+impl Syscall {
+    /// The call's name in Go's error text on POSIX or on Windows.
+    fn name(self, windows: bool) -> &'static str {
+        match (self, windows) {
+            (Syscall::Connect, false) => "connect",
+            (Syscall::Read, false) => "read",
+            (Syscall::Connect, true) => "connectex",
+            (Syscall::Read, true) => "wsarecv",
+        }
     }
 }
 
