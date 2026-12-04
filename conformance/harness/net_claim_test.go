@@ -2,7 +2,7 @@ package harness
 
 import (
 	"fmt"
-	"net"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,14 +16,22 @@ import (
 // suite's client then finds it taken ("Client cannot listen", crs-6pq). FreePort must
 // skip a port that another live process has claimed.
 
-// freePair finds p such that p and p+1 are both free on 127.0.0.1.
+// freePair finds p such that p and p+1 are both free, outside the kernel's ephemeral range so
+// that no kernel-chosen bind takes them while the test uses them (crs-ks5).
 func freePair(t *testing.T) int {
 	t.Helper()
-	for range 100 {
-		p := kernelFreePort(t)
-		if l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p+1)); err == nil {
+	elo, ehi := ephemeralRange()
+	for range 1000 {
+		p := defaultPortLo + rand.IntN(defaultPortHi-defaultPortLo)
+		if p+1 >= elo && p <= ehi {
+			continue
+		}
+		if l, ok := probe(p); ok {
 			l.Close()
-			return p
+			if l, ok := probe(p + 1); ok {
+				l.Close()
+				return p
+			}
 		}
 	}
 	t.Fatal("no free port pair")
@@ -68,7 +76,7 @@ func TestFreePortSkipsPortsClaimedByAnotherLiveProcess(t *testing.T) {
 func TestFreePortReclaimsAPortWhoseClaimantHasExited(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("CHISEL_PORT_CLAIMS", dir)
-	p := kernelFreePort(t)
+	p := freePair(t)
 	writeClaim(t, dir, p, deadPid(t))
 	t.Setenv("CHISEL_PORT_RANGE", fmt.Sprintf("%d-%d", p, p))
 	if got := FreePort(t); got != p {

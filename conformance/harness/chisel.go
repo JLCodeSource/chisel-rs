@@ -56,8 +56,36 @@ func StartServerEnv(t testing.TB, env []string, args ...string) *Server {
 func (s *Server) Restart(t testing.TB) {
 	t.Helper()
 	s.Stop()
-	s.Proc = spawnServer(t, s.env, append([]string{"--port", fmt.Sprint(s.Port)}, s.args...))
+	// Something can hold the freed port for a moment; a new server that finds it taken exits at
+	// once, so start another until one listens (crs-53e).
+	for deadline := time.Now().Add(startWait); ; time.Sleep(100 * time.Millisecond) {
+		s.Proc = spawnServer(t, s.env, append([]string{"--port", fmt.Sprint(s.Port)}, s.args...))
+		if s.Proc.startedListening() || !addrInUse(s.Proc.Logs()) || time.Now().After(deadline) {
+			break
+		}
+	}
 	s.Proc.WaitListening(t)
+}
+
+// startedListening waits up to startWait for p to log "Listening", and is false if p exits
+// first.
+func (p *Proc) startedListening() bool {
+	for deadline := time.Now().Add(startWait); time.Now().Before(deadline); time.Sleep(25 * time.Millisecond) {
+		if strings.Contains(p.Logs(), "Listening") {
+			return true
+		}
+		if p.Exited() {
+			return strings.Contains(p.Logs(), "Listening")
+		}
+	}
+	return false
+}
+
+// addrInUse reports whether logs show a failed bind of a port in use (Go's and Rust's
+// wording on Unix, and Windows' WSAEADDRINUSE text).
+func addrInUse(logs string) bool {
+	l := strings.ToLower(logs)
+	return strings.Contains(l, "address already in use") || strings.Contains(l, "only one usage of each socket address")
 }
 
 // SpawnServer spawns `chisel server <args>` without waiting for it to listen,

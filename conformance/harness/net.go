@@ -2,9 +2,11 @@ package harness
 
 import (
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net"
 	"os"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -15,12 +17,13 @@ var (
 	portUsed = map[int]bool{}
 )
 
-// FreePort returns a TCP port on 127.0.0.1 that was free a moment ago and has
-// not been returned before by this process. With CHISEL_PORT_RANGE=lo-hi (set
-// by the matrix so concurrent combos cannot collide) it picks from that range,
-// else it asks the kernel. Either way it skips ports another live process has
-// claimed (portclaim.go), so a second suite running on the same machine cannot
-// be handed the same port.
+// FreePort returns a port that was free a moment ago, for TCP and UDP on every local address,
+// and has not been returned before by this process. With CHISEL_PORT_RANGE=lo-hi (set by the
+// matrix so concurrent combos cannot collide) it picks from that range, else from
+// defaultPortRange outside the kernel's ephemeral range, so no kernel-chosen bind can take the
+// port before the test binds it (crs-rpo). Either way it skips ports another live process has
+// claimed (portclaim.go), so a second suite running on the same machine cannot be handed the
+// same port, nor take one of this suite's while it is briefly unbound (a server restart).
 func FreePort(t testing.TB) int {
 	t.Helper()
 	l := reservePort(t)
@@ -39,23 +42,29 @@ func listenLocal(t testing.TB) net.Listener {
 	return l
 }
 
+// defaultPortRange is FreePort's pool without CHISEL_PORT_RANGE: below the matrix's combo
+// ranges (20000-29999) and the kernel's default ephemeral range on Linux, macOS and Windows.
+// A port that a host's kernel would still pick is skipped.
+const defaultPortLo, defaultPortHi = 10000, 19999
+
 // reservePort finds a port as FreePort describes, marks it returned, and hands back the
 // listener that proved it free.
 func reservePort(t testing.TB) net.Listener {
 	t.Helper()
-	candidate, where := func() int { return kernelFreePort(t) }, "from the kernel"
-	var lo, hi int
+	lo, hi := defaultPortLo, defaultPortHi
+	elo, ehi := ephemeralRange()
+	where := fmt.Sprintf("in %d-%d outside the kernel's ephemeral range %d-%d", lo, hi, elo, ehi)
 	if _, err := fmt.Sscanf(os.Getenv("CHISEL_PORT_RANGE"), "%d-%d", &lo, &hi); err == nil && hi >= lo {
-		candidate, where = func() int { return lo + rand.IntN(hi-lo+1) }, fmt.Sprintf("in %d-%d", lo, hi)
+		elo, ehi, where = 0, -1, fmt.Sprintf("in %d-%d", lo, hi)
 	}
 	portMu.Lock()
 	defer portMu.Unlock()
 	for range 1000 {
-		p := candidate()
-		if portUsed[p] || !claimPort(p) {
+		p := lo + rand.IntN(hi-lo+1)
+		if p >= elo && p <= ehi || portUsed[p] || !claimPort(p) {
 			continue
 		}
-		if l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p)); err == nil {
+		if l, ok := probe(p); ok {
 			portUsed[p] = true
 			return l
 		}
@@ -64,14 +73,35 @@ func reservePort(t testing.TB) net.Listener {
 	return nil
 }
 
-func kernelFreePort(t testing.TB) int {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("free port: %v", err)
+// probe reports whether port p is free for every bind a test makes of it: TCP and UDP on the
+// wildcard address, which a chisel server binds and which collides with a bind of p on any
+// local address, and on 127.0.0.1. It returns a TCP listener on 127.0.0.1:p as proof.
+func probe(p int) (net.Listener, bool) {
+	for _, nw := range []string{"tcp", "udp"} {
+		for _, host := range []string{"", "127.0.0.1"} {
+			if !bindable(nw, net.JoinHostPort(host, strconv.Itoa(p))) {
+				return nil, false
+			}
+		}
 	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port
+	l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(p)))
+	return l, err == nil
+}
+
+// bindable binds addr on network nw ("tcp" or "udp") and releases it at once.
+func bindable(nw, addr string) bool {
+	var c io.Closer
+	var err error
+	if nw == "tcp" {
+		c, err = net.Listen(nw, addr)
+	} else {
+		c, err = net.ListenPacket(nw, addr)
+	}
+	if err != nil {
+		return false
+	}
+	c.Close()
+	return true
 }
 
 // TryWaitPort polls addr until it accepts a TCP connection or timeout.
