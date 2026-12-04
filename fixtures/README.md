@@ -92,7 +92,13 @@ Most regexes in fixtures stay within the syntax shared by Go RE2 and the Rust
 cases: bracket expressions where the two disagree, with Go's verdicts. Inside
 `[...]` Go reads `&&`, `--` and `~~` as literal characters (Rust: set
 operators), accepts octal escapes, `\p{^Name}` and a `-` after a class such as
-`\pN`, and rejects unknown POSIX names, `\Q` and reversed ranges.
+`\pN`, and rejects unknown POSIX names, `\Q` and reversed ranges. The
+`top-level-escapes`, `brace-that-is-not-a-repeat-is-literal` and
+`invalid-regex-unknown-letter-escape` cases do the same outside brackets: Go
+reads `\<` and `\>` as literal characters (Rust: word boundaries), accepts
+octal and `\p{^Name}`, rejects letter escapes it does not know (`\u`), and
+reads a `{` that does not start a repeat exactly as Go parses one (`{n}`,
+`{n,}`, `{n,m}`, digits only, no leading zero) as a literal.
 
 Other Go RE2 vs Rust `regex` differences found while porting (the Rust side
 handles them in `crates/core/src/go_regex.rs`, covered by unit tests rather

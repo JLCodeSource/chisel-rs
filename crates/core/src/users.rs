@@ -192,7 +192,9 @@ mod tests {
             let got = parse_authfile(&c.file);
             match (c.users, c.error, c.error_prefix) {
                 (Some(users), None, None) => {
-                    let parsed = got.clone().unwrap();
+                    let parsed = got
+                        .clone()
+                        .unwrap_or_else(|e| panic!("case {}: {e}", c.name));
                     for a in &c.access {
                         let user = parsed.iter().find(|u| u.name == a.user).unwrap();
                         assert_eq!(
