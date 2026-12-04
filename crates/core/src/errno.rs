@@ -79,7 +79,9 @@ pub fn go_errno_text(err: &io::Error) -> String {
     )
 }
 
-fn go_case(message: &str, os: bool, windows: bool) -> String {
+/// [`go_errno_text`]'s casing, for callers that hold the message already: `os` says it came
+/// from the OS, `windows` whether to word it as Windows Go does.
+pub fn go_case(message: &str, os: bool, windows: bool) -> String {
     if !os || windows {
         return message.to_owned();
     }

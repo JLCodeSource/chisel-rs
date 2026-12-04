@@ -89,12 +89,8 @@ fn os_error_text(call: Syscall, err: &io::Error) -> String {
 /// `call` failing with the OS's `message`: POSIX Go names the syscall and lower-cases the
 /// errno text; Windows Go names the Winsock call and keeps `FormatMessage`'s text as is.
 fn syscall_error_text(call: Syscall, message: &str, windows: bool) -> String {
-    let name = call.name(windows);
-    if windows {
-        format!("{name}: {message}")
-    } else {
-        format!("{name}: {}", message.to_lowercase())
-    }
+    let text = chisel_core::errno::go_case(message, true, windows);
+    format!("{}: {text}", call.name(windows))
 }
 
 impl Syscall {
