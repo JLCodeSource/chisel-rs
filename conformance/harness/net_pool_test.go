@@ -79,3 +79,20 @@ func TestTestPortPairsStayOutOfTheKernelsEphemeralRange(t *testing.T) {
 		}
 	}
 }
+
+// FreePort's pool is finite (10000 ports by default) and `go test -count=N` reruns a suite in
+// one process, so a port must come back to the pool once the test it was handed to has ended,
+// claim included; until then it is never handed out again. With the pool narrowed to one
+// port, a second test gets the port the first one held.
+func TestFreePortReusesAPortOnceItsTestHasEnded(t *testing.T) {
+	t.Setenv("CHISEL_PORT_CLAIMS", t.TempDir())
+	p := freePair(t)
+	t.Setenv("CHISEL_PORT_RANGE", fmt.Sprintf("%d-%d", p, p))
+	for i := range 2 {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			if got := FreePort(t); got != p {
+				t.Fatalf("FreePort returned %d, want %d, the one port in its pool", got, p)
+			}
+		})
+	}
+}
