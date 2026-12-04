@@ -477,6 +477,1715 @@
       "error_prefix": "Invalid JSON: ",
       "file": "{\"u:p\": [\"*\"],}",
       "name": "invalid-json-trailing-comma"
+    },
+    {
+      "access": [
+        {
+          "addr": "5",
+          "allowed": false,
+          "user": "a"
+        },
+        {
+          "addr": "a",
+          "allowed": true,
+          "user": "a"
+        },
+        {
+          "addr": "_",
+          "allowed": true,
+          "user": "a"
+        },
+        {
+          "addr": "-",
+          "allowed": true,
+          "user": "a"
+        },
+        {
+          "addr": " ",
+          "allowed": true,
+          "user": "a"
+        },
+        {
+          "addr": "é",
+          "allowed": true,
+          "user": "a"
+        },
+        {
+          "addr": "٣",
+          "allowed": true,
+          "user": "a"
+        },
+        {
+          "addr": "K",
+          "allowed": true,
+          "user": "a"
+        },
+        {
+          "addr": "\n",
+          "allowed": true,
+          "user": "a"
+        },
+        {
+          "addr": "5",
+          "allowed": false,
+          "user": "b"
+        },
+        {
+          "addr": "a",
+          "allowed": true,
+          "user": "b"
+        },
+        {
+          "addr": "_",
+          "allowed": true,
+          "user": "b"
+        },
+        {
+          "addr": "-",
+          "allowed": true,
+          "user": "b"
+        },
+        {
+          "addr": " ",
+          "allowed": true,
+          "user": "b"
+        },
+        {
+          "addr": "é",
+          "allowed": true,
+          "user": "b"
+        },
+        {
+          "addr": "٣",
+          "allowed": true,
+          "user": "b"
+        },
+        {
+          "addr": "K",
+          "allowed": true,
+          "user": "b"
+        },
+        {
+          "addr": "\n",
+          "allowed": true,
+          "user": "b"
+        },
+        {
+          "addr": "5",
+          "allowed": true,
+          "user": "c"
+        },
+        {
+          "addr": "a",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": "_",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": "-",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": " ",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": "é",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": "٣",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": "K",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": "\n",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": "5",
+          "allowed": false,
+          "user": "d"
+        },
+        {
+          "addr": "a",
+          "allowed": false,
+          "user": "d"
+        },
+        {
+          "addr": "_",
+          "allowed": false,
+          "user": "d"
+        },
+        {
+          "addr": "-",
+          "allowed": true,
+          "user": "d"
+        },
+        {
+          "addr": " ",
+          "allowed": false,
+          "user": "d"
+        },
+        {
+          "addr": "é",
+          "allowed": true,
+          "user": "d"
+        },
+        {
+          "addr": "٣",
+          "allowed": true,
+          "user": "d"
+        },
+        {
+          "addr": "K",
+          "allowed": false,
+          "user": "d"
+        },
+        {
+          "addr": "\n",
+          "allowed": false,
+          "user": "d"
+        },
+        {
+          "addr": "5",
+          "allowed": true,
+          "user": "e"
+        },
+        {
+          "addr": "a",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "_",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "-",
+          "allowed": true,
+          "user": "e"
+        },
+        {
+          "addr": " ",
+          "allowed": true,
+          "user": "e"
+        },
+        {
+          "addr": "é",
+          "allowed": true,
+          "user": "e"
+        },
+        {
+          "addr": "٣",
+          "allowed": true,
+          "user": "e"
+        },
+        {
+          "addr": "K",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "\n",
+          "allowed": true,
+          "user": "e"
+        },
+        {
+          "addr": "5",
+          "allowed": true,
+          "user": "f"
+        },
+        {
+          "addr": "a",
+          "allowed": true,
+          "user": "f"
+        },
+        {
+          "addr": "_",
+          "allowed": true,
+          "user": "f"
+        },
+        {
+          "addr": "-",
+          "allowed": false,
+          "user": "f"
+        },
+        {
+          "addr": " ",
+          "allowed": false,
+          "user": "f"
+        },
+        {
+          "addr": "é",
+          "allowed": false,
+          "user": "f"
+        },
+        {
+          "addr": "٣",
+          "allowed": false,
+          "user": "f"
+        },
+        {
+          "addr": "K",
+          "allowed": true,
+          "user": "f"
+        },
+        {
+          "addr": "\n",
+          "allowed": false,
+          "user": "f"
+        },
+        {
+          "addr": "5",
+          "allowed": true,
+          "user": "g"
+        },
+        {
+          "addr": "a",
+          "allowed": true,
+          "user": "g"
+        },
+        {
+          "addr": "_",
+          "allowed": true,
+          "user": "g"
+        },
+        {
+          "addr": "-",
+          "allowed": true,
+          "user": "g"
+        },
+        {
+          "addr": " ",
+          "allowed": false,
+          "user": "g"
+        },
+        {
+          "addr": "é",
+          "allowed": true,
+          "user": "g"
+        },
+        {
+          "addr": "٣",
+          "allowed": true,
+          "user": "g"
+        },
+        {
+          "addr": "K",
+          "allowed": true,
+          "user": "g"
+        },
+        {
+          "addr": "\n",
+          "allowed": false,
+          "user": "g"
+        },
+        {
+          "addr": "5",
+          "allowed": false,
+          "user": "h"
+        },
+        {
+          "addr": "a",
+          "allowed": true,
+          "user": "h"
+        },
+        {
+          "addr": "_",
+          "allowed": true,
+          "user": "h"
+        },
+        {
+          "addr": "-",
+          "allowed": true,
+          "user": "h"
+        },
+        {
+          "addr": " ",
+          "allowed": true,
+          "user": "h"
+        },
+        {
+          "addr": "é",
+          "allowed": true,
+          "user": "h"
+        },
+        {
+          "addr": "٣",
+          "allowed": true,
+          "user": "h"
+        },
+        {
+          "addr": "K",
+          "allowed": true,
+          "user": "h"
+        },
+        {
+          "addr": "\n",
+          "allowed": true,
+          "user": "h"
+        }
+      ],
+      "file": "{\"a:p\":[\"^[^\\\\d]$\"],\"b:p\":[\"^[\\\\D]$\"],\"c:p\":[\"^[^\\\\D]$\"],\"d:p\":[\"^[^\\\\s\\\\w]$\"],\"e:p\":[\"^[\\\\W\\\\d]$\"],\"f:p\":[\"^[^\\\\W]$\"],\"g:p\":[\"^[\\\\S]$\"],\"h:p\":[\"^(?i)[^\\\\d]$\"]}",
+      "name": "bracket-negated-perl-classes",
+      "users": [
+        {
+          "name": "a",
+          "pass": "p",
+          "addrs": [
+            "^[^\\d]$"
+          ]
+        },
+        {
+          "name": "b",
+          "pass": "p",
+          "addrs": [
+            "^[\\D]$"
+          ]
+        },
+        {
+          "name": "c",
+          "pass": "p",
+          "addrs": [
+            "^[^\\D]$"
+          ]
+        },
+        {
+          "name": "d",
+          "pass": "p",
+          "addrs": [
+            "^[^\\s\\w]$"
+          ]
+        },
+        {
+          "name": "e",
+          "pass": "p",
+          "addrs": [
+            "^[\\W\\d]$"
+          ]
+        },
+        {
+          "name": "f",
+          "pass": "p",
+          "addrs": [
+            "^[^\\W]$"
+          ]
+        },
+        {
+          "name": "g",
+          "pass": "p",
+          "addrs": [
+            "^[\\S]$"
+          ]
+        },
+        {
+          "name": "h",
+          "pass": "p",
+          "addrs": [
+            "^(?i)[^\\d]$"
+          ]
+        }
+      ]
+    },
+    {
+      "access": [
+        {
+          "addr": "5",
+          "allowed": true,
+          "user": "a"
+        },
+        {
+          "addr": "a",
+          "allowed": true,
+          "user": "a"
+        },
+        {
+          "addr": "b",
+          "allowed": true,
+          "user": "a"
+        },
+        {
+          "addr": "~",
+          "allowed": false,
+          "user": "a"
+        },
+        {
+          "addr": "&",
+          "allowed": true,
+          "user": "a"
+        },
+        {
+          "addr": "-",
+          "allowed": false,
+          "user": "a"
+        },
+        {
+          "addr": ".",
+          "allowed": false,
+          "user": "a"
+        },
+        {
+          "addr": "x",
+          "allowed": true,
+          "user": "a"
+        },
+        {
+          "addr": "Z",
+          "allowed": true,
+          "user": "a"
+        },
+        {
+          "addr": "5",
+          "allowed": false,
+          "user": "b"
+        },
+        {
+          "addr": "a",
+          "allowed": true,
+          "user": "b"
+        },
+        {
+          "addr": "b",
+          "allowed": true,
+          "user": "b"
+        },
+        {
+          "addr": "~",
+          "allowed": true,
+          "user": "b"
+        },
+        {
+          "addr": "&",
+          "allowed": false,
+          "user": "b"
+        },
+        {
+          "addr": "-",
+          "allowed": false,
+          "user": "b"
+        },
+        {
+          "addr": ".",
+          "allowed": false,
+          "user": "b"
+        },
+        {
+          "addr": "x",
+          "allowed": false,
+          "user": "b"
+        },
+        {
+          "addr": "Z",
+          "allowed": false,
+          "user": "b"
+        },
+        {
+          "addr": "5",
+          "allowed": true,
+          "user": "c"
+        },
+        {
+          "addr": "a",
+          "allowed": true,
+          "user": "c"
+        },
+        {
+          "addr": "b",
+          "allowed": true,
+          "user": "c"
+        },
+        {
+          "addr": "~",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": "&",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": "-",
+          "allowed": true,
+          "user": "c"
+        },
+        {
+          "addr": ".",
+          "allowed": true,
+          "user": "c"
+        },
+        {
+          "addr": "x",
+          "allowed": true,
+          "user": "c"
+        },
+        {
+          "addr": "Z",
+          "allowed": true,
+          "user": "c"
+        },
+        {
+          "addr": "5",
+          "allowed": true,
+          "user": "d"
+        },
+        {
+          "addr": "a",
+          "allowed": false,
+          "user": "d"
+        },
+        {
+          "addr": "b",
+          "allowed": false,
+          "user": "d"
+        },
+        {
+          "addr": "~",
+          "allowed": false,
+          "user": "d"
+        },
+        {
+          "addr": "&",
+          "allowed": false,
+          "user": "d"
+        },
+        {
+          "addr": "-",
+          "allowed": true,
+          "user": "d"
+        },
+        {
+          "addr": ".",
+          "allowed": true,
+          "user": "d"
+        },
+        {
+          "addr": "x",
+          "allowed": false,
+          "user": "d"
+        },
+        {
+          "addr": "Z",
+          "allowed": false,
+          "user": "d"
+        },
+        {
+          "addr": "5",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "a",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "b",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "~",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "&",
+          "allowed": true,
+          "user": "e"
+        },
+        {
+          "addr": "-",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": ".",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "x",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "Z",
+          "allowed": false,
+          "user": "e"
+        }
+      ],
+      "file": "{\"a:p\":[\"^[\\\\d&&\\\\w]$\"],\"b:p\":[\"^[a~~b]$\"],\"c:p\":[\"^[--z]$\"],\"d:p\":[\"^[\\\\d--5]$\"],\"e:p\":[\"^[&&]$\"]}",
+      "name": "bracket-set-operator-chars-are-literal",
+      "users": [
+        {
+          "name": "a",
+          "pass": "p",
+          "addrs": [
+            "^[\\d&&\\w]$"
+          ]
+        },
+        {
+          "name": "b",
+          "pass": "p",
+          "addrs": [
+            "^[a~~b]$"
+          ]
+        },
+        {
+          "name": "c",
+          "pass": "p",
+          "addrs": [
+            "^[--z]$"
+          ]
+        },
+        {
+          "name": "d",
+          "pass": "p",
+          "addrs": [
+            "^[\\d--5]$"
+          ]
+        },
+        {
+          "name": "e",
+          "pass": "p",
+          "addrs": [
+            "^[&&]$"
+          ]
+        }
+      ]
+    },
+    {
+      "access": [
+        {
+          "addr": "A",
+          "allowed": true,
+          "user": "a"
+        },
+        {
+          "addr": "a",
+          "allowed": false,
+          "user": "a"
+        },
+        {
+          "addr": "5",
+          "allowed": false,
+          "user": "a"
+        },
+        {
+          "addr": "-",
+          "allowed": false,
+          "user": "a"
+        },
+        {
+          "addr": "z",
+          "allowed": false,
+          "user": "a"
+        },
+        {
+          "addr": "\u0000",
+          "allowed": false,
+          "user": "a"
+        },
+        {
+          "addr": "\u001f",
+          "allowed": false,
+          "user": "a"
+        },
+        {
+          "addr": "α",
+          "allowed": false,
+          "user": "a"
+        },
+        {
+          "addr": ":",
+          "allowed": false,
+          "user": "a"
+        },
+        {
+          "addr": "[",
+          "allowed": false,
+          "user": "a"
+        },
+        {
+          "addr": "A",
+          "allowed": false,
+          "user": "b"
+        },
+        {
+          "addr": "a",
+          "allowed": false,
+          "user": "b"
+        },
+        {
+          "addr": "5",
+          "allowed": false,
+          "user": "b"
+        },
+        {
+          "addr": "-",
+          "allowed": false,
+          "user": "b"
+        },
+        {
+          "addr": "z",
+          "allowed": false,
+          "user": "b"
+        },
+        {
+          "addr": "\u0000",
+          "allowed": true,
+          "user": "b"
+        },
+        {
+          "addr": "\u001f",
+          "allowed": true,
+          "user": "b"
+        },
+        {
+          "addr": "α",
+          "allowed": false,
+          "user": "b"
+        },
+        {
+          "addr": ":",
+          "allowed": false,
+          "user": "b"
+        },
+        {
+          "addr": "[",
+          "allowed": false,
+          "user": "b"
+        },
+        {
+          "addr": "A",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": "a",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": "5",
+          "allowed": true,
+          "user": "c"
+        },
+        {
+          "addr": "-",
+          "allowed": true,
+          "user": "c"
+        },
+        {
+          "addr": "z",
+          "allowed": true,
+          "user": "c"
+        },
+        {
+          "addr": "\u0000",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": "\u001f",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": "α",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": ":",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": "[",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": "A",
+          "allowed": true,
+          "user": "d"
+        },
+        {
+          "addr": "a",
+          "allowed": true,
+          "user": "d"
+        },
+        {
+          "addr": "5",
+          "allowed": true,
+          "user": "d"
+        },
+        {
+          "addr": "-",
+          "allowed": true,
+          "user": "d"
+        },
+        {
+          "addr": "z",
+          "allowed": true,
+          "user": "d"
+        },
+        {
+          "addr": "\u0000",
+          "allowed": true,
+          "user": "d"
+        },
+        {
+          "addr": "\u001f",
+          "allowed": true,
+          "user": "d"
+        },
+        {
+          "addr": "α",
+          "allowed": false,
+          "user": "d"
+        },
+        {
+          "addr": ":",
+          "allowed": true,
+          "user": "d"
+        },
+        {
+          "addr": "[",
+          "allowed": true,
+          "user": "d"
+        },
+        {
+          "addr": "A",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "a",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "5",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "-",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "z",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "\u0000",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "\u001f",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "α",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": ":",
+          "allowed": true,
+          "user": "e"
+        },
+        {
+          "addr": "[",
+          "allowed": true,
+          "user": "e"
+        },
+        {
+          "addr": "A",
+          "allowed": false,
+          "user": "f"
+        },
+        {
+          "addr": "a",
+          "allowed": false,
+          "user": "f"
+        },
+        {
+          "addr": "5",
+          "allowed": false,
+          "user": "f"
+        },
+        {
+          "addr": "-",
+          "allowed": true,
+          "user": "f"
+        },
+        {
+          "addr": "z",
+          "allowed": false,
+          "user": "f"
+        },
+        {
+          "addr": "\u0000",
+          "allowed": false,
+          "user": "f"
+        },
+        {
+          "addr": "\u001f",
+          "allowed": false,
+          "user": "f"
+        },
+        {
+          "addr": "α",
+          "allowed": false,
+          "user": "f"
+        },
+        {
+          "addr": ":",
+          "allowed": false,
+          "user": "f"
+        },
+        {
+          "addr": "[",
+          "allowed": false,
+          "user": "f"
+        },
+        {
+          "addr": "A",
+          "allowed": true,
+          "user": "g"
+        },
+        {
+          "addr": "a",
+          "allowed": true,
+          "user": "g"
+        },
+        {
+          "addr": "5",
+          "allowed": false,
+          "user": "g"
+        },
+        {
+          "addr": "-",
+          "allowed": true,
+          "user": "g"
+        },
+        {
+          "addr": "z",
+          "allowed": true,
+          "user": "g"
+        },
+        {
+          "addr": "\u0000",
+          "allowed": true,
+          "user": "g"
+        },
+        {
+          "addr": "\u001f",
+          "allowed": true,
+          "user": "g"
+        },
+        {
+          "addr": "α",
+          "allowed": true,
+          "user": "g"
+        },
+        {
+          "addr": ":",
+          "allowed": true,
+          "user": "g"
+        },
+        {
+          "addr": "[",
+          "allowed": true,
+          "user": "g"
+        }
+      ],
+      "file": "{\"a:p\":[\"^[\\\\101]$\"],\"b:p\":[\"^[\\\\0-\\\\x{1f}]$\"],\"c:p\":[\"^[\\\\pN-z]$\"],\"d:p\":[\"^[\\\\p{^Greek}]$\"],\"e:p\":[\"^[[:]$\"],\"f:p\":[\"^[\\\\-]$\"],\"g:p\":[\"^[\\\\D-z]$\"]}",
+      "name": "bracket-escapes-and-ranges",
+      "users": [
+        {
+          "name": "a",
+          "pass": "p",
+          "addrs": [
+            "^[\\101]$"
+          ]
+        },
+        {
+          "name": "b",
+          "pass": "p",
+          "addrs": [
+            "^[\\0-\\x{1f}]$"
+          ]
+        },
+        {
+          "name": "c",
+          "pass": "p",
+          "addrs": [
+            "^[\\pN-z]$"
+          ]
+        },
+        {
+          "name": "d",
+          "pass": "p",
+          "addrs": [
+            "^[\\p{^Greek}]$"
+          ]
+        },
+        {
+          "name": "e",
+          "pass": "p",
+          "addrs": [
+            "^[[:]$"
+          ]
+        },
+        {
+          "name": "f",
+          "pass": "p",
+          "addrs": [
+            "^[\\-]$"
+          ]
+        },
+        {
+          "name": "g",
+          "pass": "p",
+          "addrs": [
+            "^[\\D-z]$"
+          ]
+        }
+      ]
+    },
+    {
+      "error": "Invalid address regex",
+      "file": "{\"u:p\":[\"[a--b]\"]}",
+      "name": "invalid-regex-bracket-reversed-range"
+    },
+    {
+      "error": "Invalid address regex",
+      "file": "{\"u:p\":[\"[[:foo:]]\"]}",
+      "name": "invalid-regex-bracket-unknown-posix-class"
+    },
+    {
+      "error": "Invalid address regex",
+      "file": "{\"u:p\":[\"[[:a]b:]]\"]}",
+      "name": "invalid-regex-bracket-posix-name-spans-bracket"
+    },
+    {
+      "error": "Invalid address regex",
+      "file": "{\"u:p\":[\"[\\\\Q]\\\\E]\"]}",
+      "name": "invalid-regex-bracket-quote-meta"
+    },
+    {
+      "error": "Invalid address regex",
+      "file": "{\"u:p\":[\"[\\\\w--\\\\d]\"]}",
+      "name": "invalid-regex-bracket-class-as-range-end"
+    },
+    {
+      "access": [
+        {
+          "addr": "<a>",
+          "allowed": true,
+          "user": "a"
+        },
+        {
+          "addr": "a",
+          "allowed": false,
+          "user": "a"
+        },
+        {
+          "addr": "A",
+          "allowed": false,
+          "user": "a"
+        },
+        {
+          "addr": "\u0000",
+          "allowed": false,
+          "user": "a"
+        },
+        {
+          "addr": "α",
+          "allowed": false,
+          "user": "a"
+        },
+        {
+          "addr": "%_",
+          "allowed": false,
+          "user": "a"
+        },
+        {
+          "addr": "<a>",
+          "allowed": false,
+          "user": "b"
+        },
+        {
+          "addr": "a",
+          "allowed": false,
+          "user": "b"
+        },
+        {
+          "addr": "A",
+          "allowed": true,
+          "user": "b"
+        },
+        {
+          "addr": "\u0000",
+          "allowed": false,
+          "user": "b"
+        },
+        {
+          "addr": "α",
+          "allowed": false,
+          "user": "b"
+        },
+        {
+          "addr": "%_",
+          "allowed": false,
+          "user": "b"
+        },
+        {
+          "addr": "<a>",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": "a",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": "A",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": "\u0000",
+          "allowed": true,
+          "user": "c"
+        },
+        {
+          "addr": "α",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": "%_",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": "<a>",
+          "allowed": false,
+          "user": "d"
+        },
+        {
+          "addr": "a",
+          "allowed": true,
+          "user": "d"
+        },
+        {
+          "addr": "A",
+          "allowed": true,
+          "user": "d"
+        },
+        {
+          "addr": "\u0000",
+          "allowed": true,
+          "user": "d"
+        },
+        {
+          "addr": "α",
+          "allowed": false,
+          "user": "d"
+        },
+        {
+          "addr": "%_",
+          "allowed": false,
+          "user": "d"
+        },
+        {
+          "addr": "<a>",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "a",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "A",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "\u0000",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "α",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "%_",
+          "allowed": true,
+          "user": "e"
+        }
+      ],
+      "file": "{\"a:p\":[\"^\\\\<a\\\\>$\"],\"b:p\":[\"^\\\\101$\"],\"c:p\":[\"^\\\\0$\"],\"d:p\":[\"^\\\\p{^Greek}$\"],\"e:p\":[\"^\\\\%\\\\_$\"]}",
+      "name": "top-level-escapes",
+      "users": [
+        {
+          "name": "a",
+          "pass": "p",
+          "addrs": [
+            "^\\<a\\>$"
+          ]
+        },
+        {
+          "name": "b",
+          "pass": "p",
+          "addrs": [
+            "^\\101$"
+          ]
+        },
+        {
+          "name": "c",
+          "pass": "p",
+          "addrs": [
+            "^\\0$"
+          ]
+        },
+        {
+          "name": "d",
+          "pass": "p",
+          "addrs": [
+            "^\\p{^Greek}$"
+          ]
+        },
+        {
+          "name": "e",
+          "pass": "p",
+          "addrs": [
+            "^\\%\\_$"
+          ]
+        }
+      ]
+    },
+    {
+      "access": [
+        {
+          "addr": "a",
+          "allowed": false,
+          "user": "a"
+        },
+        {
+          "addr": "aa",
+          "allowed": false,
+          "user": "a"
+        },
+        {
+          "addr": "a{ 1 }",
+          "allowed": true,
+          "user": "a"
+        },
+        {
+          "addr": "a{01}",
+          "allowed": false,
+          "user": "a"
+        },
+        {
+          "addr": "a{1,2 }",
+          "allowed": false,
+          "user": "a"
+        },
+        {
+          "addr": "x{x}",
+          "allowed": false,
+          "user": "a"
+        },
+        {
+          "addr": "a{,2}",
+          "allowed": false,
+          "user": "a"
+        },
+        {
+          "addr": "a{}",
+          "allowed": false,
+          "user": "a"
+        },
+        {
+          "addr": "a{x}",
+          "allowed": false,
+          "user": "a"
+        },
+        {
+          "addr": "a",
+          "allowed": false,
+          "user": "b"
+        },
+        {
+          "addr": "aa",
+          "allowed": false,
+          "user": "b"
+        },
+        {
+          "addr": "a{ 1 }",
+          "allowed": false,
+          "user": "b"
+        },
+        {
+          "addr": "a{01}",
+          "allowed": true,
+          "user": "b"
+        },
+        {
+          "addr": "a{1,2 }",
+          "allowed": false,
+          "user": "b"
+        },
+        {
+          "addr": "x{x}",
+          "allowed": false,
+          "user": "b"
+        },
+        {
+          "addr": "a{,2}",
+          "allowed": false,
+          "user": "b"
+        },
+        {
+          "addr": "a{}",
+          "allowed": false,
+          "user": "b"
+        },
+        {
+          "addr": "a{x}",
+          "allowed": false,
+          "user": "b"
+        },
+        {
+          "addr": "a",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": "aa",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": "a{ 1 }",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": "a{01}",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": "a{1,2 }",
+          "allowed": true,
+          "user": "c"
+        },
+        {
+          "addr": "x{x}",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": "a{,2}",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": "a{}",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": "a{x}",
+          "allowed": false,
+          "user": "c"
+        },
+        {
+          "addr": "a",
+          "allowed": false,
+          "user": "d"
+        },
+        {
+          "addr": "aa",
+          "allowed": false,
+          "user": "d"
+        },
+        {
+          "addr": "a{ 1 }",
+          "allowed": false,
+          "user": "d"
+        },
+        {
+          "addr": "a{01}",
+          "allowed": false,
+          "user": "d"
+        },
+        {
+          "addr": "a{1,2 }",
+          "allowed": false,
+          "user": "d"
+        },
+        {
+          "addr": "x{x}",
+          "allowed": true,
+          "user": "d"
+        },
+        {
+          "addr": "a{,2}",
+          "allowed": false,
+          "user": "d"
+        },
+        {
+          "addr": "a{}",
+          "allowed": false,
+          "user": "d"
+        },
+        {
+          "addr": "a{x}",
+          "allowed": false,
+          "user": "d"
+        },
+        {
+          "addr": "a",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "aa",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "a{ 1 }",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "a{01}",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "a{1,2 }",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "x{x}",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "a{,2}",
+          "allowed": true,
+          "user": "e"
+        },
+        {
+          "addr": "a{}",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "a{x}",
+          "allowed": false,
+          "user": "e"
+        },
+        {
+          "addr": "a",
+          "allowed": false,
+          "user": "f"
+        },
+        {
+          "addr": "aa",
+          "allowed": false,
+          "user": "f"
+        },
+        {
+          "addr": "a{ 1 }",
+          "allowed": false,
+          "user": "f"
+        },
+        {
+          "addr": "a{01}",
+          "allowed": false,
+          "user": "f"
+        },
+        {
+          "addr": "a{1,2 }",
+          "allowed": false,
+          "user": "f"
+        },
+        {
+          "addr": "x{x}",
+          "allowed": false,
+          "user": "f"
+        },
+        {
+          "addr": "a{,2}",
+          "allowed": false,
+          "user": "f"
+        },
+        {
+          "addr": "a{}",
+          "allowed": true,
+          "user": "f"
+        },
+        {
+          "addr": "a{x}",
+          "allowed": false,
+          "user": "f"
+        },
+        {
+          "addr": "a",
+          "allowed": false,
+          "user": "g"
+        },
+        {
+          "addr": "aa",
+          "allowed": false,
+          "user": "g"
+        },
+        {
+          "addr": "a{ 1 }",
+          "allowed": false,
+          "user": "g"
+        },
+        {
+          "addr": "a{01}",
+          "allowed": false,
+          "user": "g"
+        },
+        {
+          "addr": "a{1,2 }",
+          "allowed": false,
+          "user": "g"
+        },
+        {
+          "addr": "x{x}",
+          "allowed": false,
+          "user": "g"
+        },
+        {
+          "addr": "a{,2}",
+          "allowed": false,
+          "user": "g"
+        },
+        {
+          "addr": "a{}",
+          "allowed": false,
+          "user": "g"
+        },
+        {
+          "addr": "a{x}",
+          "allowed": true,
+          "user": "g"
+        }
+      ],
+      "file": "{\"a:p\":[\"^a{ 1 }$\"],\"b:p\":[\"^a{01}$\"],\"c:p\":[\"^a{1,2 }$\"],\"d:p\":[\"^x{x}$\"],\"e:p\":[\"^a{,2}$\"],\"f:p\":[\"^a{}$\"],\"g:p\":[\"^a\\\\b{x}$\"]}",
+      "name": "brace-that-is-not-a-repeat-is-literal",
+      "users": [
+        {
+          "name": "a",
+          "pass": "p",
+          "addrs": [
+            "^a{ 1 }$"
+          ]
+        },
+        {
+          "name": "b",
+          "pass": "p",
+          "addrs": [
+            "^a{01}$"
+          ]
+        },
+        {
+          "name": "c",
+          "pass": "p",
+          "addrs": [
+            "^a{1,2 }$"
+          ]
+        },
+        {
+          "name": "d",
+          "pass": "p",
+          "addrs": [
+            "^x{x}$"
+          ]
+        },
+        {
+          "name": "e",
+          "pass": "p",
+          "addrs": [
+            "^a{,2}$"
+          ]
+        },
+        {
+          "name": "f",
+          "pass": "p",
+          "addrs": [
+            "^a{}$"
+          ]
+        },
+        {
+          "name": "g",
+          "pass": "p",
+          "addrs": [
+            "^a\\b{x}$"
+          ]
+        }
+      ]
+    },
+    {
+      "error": "Invalid address regex",
+      "file": "{\"u:p\":[\"\\\\u0041\"]}",
+      "name": "invalid-regex-unknown-letter-escape"
+    },
+    {
+      "error": "Invalid address regex",
+      "file": "{\"u:p\":[\"\\\\p{Greek\"]}",
+      "name": "invalid-regex-unclosed-unicode-class"
+    },
+    {
+      "error": "Invalid address regex",
+      "file": "{\"u:p\":[\"[\\\\p{Greek]\"]}",
+      "name": "invalid-regex-bracket-unclosed-unicode-class"
+    },
+    {
+      "error": "Invalid address regex",
+      "file": "{\"u:p\":[\"^\\\\x{41\"]}",
+      "name": "invalid-regex-unclosed-hex-escape"
     }
   ],
   "parse_auth": [

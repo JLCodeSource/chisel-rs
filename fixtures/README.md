@@ -87,12 +87,22 @@ regexes), and either:
 
 Order across users is not significant (Go iterates a map); error cases
 contain a single offending entry so the message does not depend on order.
-Regexes in fixtures stay within the syntax shared by Go RE2 and the Rust
-`regex` crate.
+Most regexes in fixtures stay within the syntax shared by Go RE2 and the Rust
+`regex` crate. The exceptions are the `bracket-*` and `invalid-regex-bracket-*`
+cases: bracket expressions where the two disagree, with Go's verdicts. Inside
+`[...]` Go reads `&&`, `--` and `~~` as literal characters (Rust: set
+operators), accepts octal escapes, `\p{^Name}` and a `-` after a class such as
+`\pN`, and rejects unknown POSIX names, `\Q` and reversed ranges. The
+`top-level-escapes`, `brace-that-is-not-a-repeat-is-literal` and
+`invalid-regex-unknown-letter-escape` cases do the same outside brackets: Go
+reads `\<` and `\>` as literal characters (Rust: word boundaries), accepts
+octal and `\p{^Name}`, rejects letter escapes it does not know (`\u`), and
+reads a `{` that does not start a repeat exactly as Go parses one (`{n}`,
+`{n,}`, `{n,m}`, digits only, no leading zero) as a literal.
 
-Go RE2 vs Rust `regex` differences found while porting (the Rust side handles
-them in `crates/core/src/go_regex.rs`, covered by unit tests rather than
-fixtures): `\d \w \s \b` (and negations) are ASCII-only in Go but Unicode in
+Other Go RE2 vs Rust `regex` differences found while porting (the Rust side
+handles them in `crates/core/src/go_regex.rs`, covered by unit tests rather
+than fixtures): `\d \w \s \b` (and negations) are ASCII-only in Go but Unicode in
 Rust (`\s` also excludes `\v` in Go); `\Q..\E` is unsupported in Rust; Go
 rejects repeat counts above 1000. Known gap: Go's `[[:alpha:]]`-style POSIX
 classes are already ASCII in both. Authfile JSON quirks mirrored from Go's
