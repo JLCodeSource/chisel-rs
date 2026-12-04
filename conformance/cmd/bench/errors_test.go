@@ -60,7 +60,7 @@ func TestRunScheduleWithoutFailures(t *testing.T) {
 
 func TestPlainErrorHasNoMetric(t *testing.T) {
 	fn := func(Trial) (map[string]float64, error) { return nil, fmt.Errorf("start server: boom") }
-	rep := runSchedule(testCfg(1), []Combo{{"go", "go"}}, fn, io.Discard)
+	rep := runSchedule(testCfg(1), []Combo{{Client: "go", Server: "go"}}, fn, io.Discard)
 	if len(rep.Errors) != 1 || rep.Errors[0].Metric != "" || rep.Errors[0].Error != "start server: boom" {
 		t.Fatalf("got %+v", rep.Errors)
 	}
