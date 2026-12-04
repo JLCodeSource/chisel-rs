@@ -72,7 +72,9 @@ const FAILED_LOGIN_WAIT: Duration = Duration::from_millis(10);
 
 /// How long the client's opening `none` attempt waits before it is refused: not at all, as in
 /// Go. Go's client always opens with `none` to learn the methods (x/crypto
-/// `ssh/client_auth.go:72`), so any wait here stalls every Go client's connect (crs-el3).
+/// `ssh/client_auth.go:72`), so any wait here stalls every Go client's connect (crs-el3). russh
+/// skips the timer for a zero wait (CHISEL PATCH 16), which would otherwise still cost up to a
+/// 1 ms tick (crs-byw4).
 const PROBE_REFUSAL_WAIT: Duration = Duration::ZERO;
 
 /// The SSH server settings: chisel's banner and the chisel host key.
@@ -1060,13 +1062,16 @@ mod tests {
 
     /// Go's client always opens authentication with the `none` method, to learn which methods
     /// the server takes (x/crypto `ssh/client_auth.go:72`), then sends the password. Go's server
-    /// refuses `none` at once (x/crypto `ssh/server.go` never waits on a failed attempt), so a
-    /// delayed refusal is a stall on every Go client's connect (crs-el3: go-rust
-    /// tunnel_ready_ms was 11 ms over go-go). On a paused clock, any wait on a timer shows up
-    /// as elapsed time.
+    /// refuses `none` at once (x/crypto `ssh/server.go` never waits on a failed attempt), so any
+    /// wait is a stall on every Go client's connect: 10 ms of rejection time (crs-el3), then the
+    /// up to 1 ms tokio's timer took to fire even a zero wait, since it rounds a deadline up to
+    /// its next millisecond tick (crs-byw4, russh CHISEL PATCH 16). On a paused clock any timer
+    /// wait shows as elapsed time; the clock starts on a tick boundary, so it is moved off it
+    /// first, as a real clock nearly always is.
     #[tokio::test(start_paused = true)]
     async fn go_clients_opening_none_attempt_is_refused_without_delay() {
         let (mut handle, _stop) = connect_in_memory(Options::default()).await;
+        tokio::time::advance(Duration::from_micros(500)).await;
         let start = tokio::time::Instant::now();
         let none = handle.authenticate_none("chisel").await.unwrap();
         assert!(!none.success(), "the server took `none`");
@@ -1075,25 +1080,6 @@ mod tests {
             start.elapsed(),
             Duration::ZERO,
             "authentication waited on a timer"
-        );
-    }
-
-    /// tokio rounds a timer's deadline up to its next millisecond tick, so a zero wait that still
-    /// goes through `sleep_until` sleeps until that tick, up to 1 ms, whenever the clock is
-    /// mid-tick, as a real one nearly always is. On hosted runners that was the whole of crs-byw4:
-    /// the `none` refusal took 1.10 ms against Go's 0.04 ms. The paused clock starts on a tick
-    /// boundary, so it is moved off it first.
-    #[tokio::test(start_paused = true)]
-    async fn none_refusal_mid_tick_does_not_wait_for_the_next_timer_tick() {
-        let (mut handle, _stop) = connect_in_memory(Options::default()).await;
-        tokio::time::advance(Duration::from_micros(500)).await;
-        let start = tokio::time::Instant::now();
-        let none = handle.authenticate_none("chisel").await.unwrap();
-        assert!(!none.success(), "the server took `none`");
-        assert_eq!(
-            start.elapsed(),
-            Duration::ZERO,
-            "the refusal waited for a timer tick"
         );
     }
 

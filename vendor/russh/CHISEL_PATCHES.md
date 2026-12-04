@@ -164,7 +164,7 @@ Test: conformance `TestServerLogsStreamErrorWhenTheReverseTargetRefuses` (`go-ru
 refuses at once) slept up to 1 ms. Every Go client meets it, because Go's client opens with a `none`
 attempt: on hosted runners the refusal took 1.10 ms against Go's 0.04 ms (crs-byw4). It now
 sleeps only while the deadline is ahead. Test: chisel-rs-server
-`session::tests::none_refusal_mid_tick_does_not_wait_for_the_next_timer_tick`.
+`session::tests::go_clients_opening_none_attempt_is_refused_without_delay`.
 
 ## Running the suite
 
