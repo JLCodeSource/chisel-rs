@@ -56,9 +56,7 @@ func fingerprintOf(t *testing.T, p *harness.Proc) string {
 // listeningServer spawns `chisel server --port <free> args...` and waits until it listens.
 func listeningServer(t *testing.T, env []string, args ...string) *harness.Proc {
 	t.Helper()
-	p := serverProc(t, env, append([]string{"--port", fmt.Sprint(harness.FreePort(t))}, args...)...)
-	p.WaitLog(t, "Listening", 10*time.Second)
-	return p
+	return harness.StartServerEnv(t, env, args...).Proc
 }
 
 // assertPidFile checks dir/chisel.pid holds pid in decimal with no newline, mode 0644.

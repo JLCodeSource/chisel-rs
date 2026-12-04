@@ -17,7 +17,7 @@ func TestSmokeLocalTCPForward(t *testing.T) {
 	harness.Spawn(t, harness.Cmd{
 		Bin:  harness.ServerBin(t),
 		Args: []string{"server", "--port", fmt.Sprint(srvPort)},
-	}).WaitLog(t, "Listening", 10*time.Second)
+	}).WaitListening(t)
 	harness.Spawn(t, harness.Cmd{
 		Bin:  harness.ClientBin(t),
 		Args: []string{"client", fmt.Sprintf("127.0.0.1:%d", srvPort), fmt.Sprintf("127.0.0.1:%d:%s", local, echo)},
