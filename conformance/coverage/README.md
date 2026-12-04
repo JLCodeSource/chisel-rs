@@ -15,40 +15,31 @@ of the Conformance workflow). The command fails if a user-facing package (`main`
 broke. The logic lives in `conformance/covreport` (unit-tested); `cmd/coverage` is the thin runner.
 
 Caveat: a process killed by an unhandled signal (SIGKILL) writes no counters. chisel handles
-SIGINT/SIGTERM gracefully, so the harness's SIGTERM-first teardown normally flushes.
+SIGINT/SIGTERM gracefully, and the harness stops every process with SIGTERM before any SIGKILL
+(`stopGroup` in `harness/proc.go`). A stdio client also has its stdin closed, because Go's
+`runStdio` only sees the cancel between pipes; until crs-i0t it was SIGKILLed, so `runStdio`
+read 0%. `cmd/coverage`'s `TestStdioRemoteCountsRunStdio` guards this.
 
 ## Gap cross-reference
 
-Snapshot of the 0%-covered functions in the user-facing packages (total statement coverage 51.9%,
-`share/tunnel` 25.9%), mapped to `docs/behaviour.md` items. Every row but the last is already an
-UNCOVERED item (or partial) in the catalogue and feeds crs-59x.14; nothing here needs a new bead.
+Snapshot of the 0%-covered functions in the user-facing packages (total statement coverage 85.4%,
+`share/tunnel` 87.4%), mapped to `docs/behaviour.md` items. Each was checked against the suite
+(crs-i0t): none is a function a test drives whose counters were lost.
 
-| Uncovered code | Catalogue item |
+| Uncovered code | Why |
 |---|---|
-| `main.go` `hasHelpFlag`, `isHelpExit`, `hasRootVersionFlag`, `optsTagValue` | B-001, B-004, B-005 |
-| `main.go` `generatePidFile` | B-029 |
-| `main.go` `sharedStringFlag.Set`, `setHeader` | B-048 (`--header`) |
-| `server_listen.go` `tlsLetsEncrypt` | B-082 |
-| `tunnel.go` `keepAlivePing` | B-028, B-044 |
-| `tunnel.go` `Tunnel.Ready` | B-137 |
-| `tunnel_in_proxy.go` `Proxy.Close` | B-145 (`Closed` log line) |
-| `tunnel_in_proxy.go` `runStdio` | B-097 (`TestStdioRemote` exists; see note) |
-| `socks*.go`, `socks_udp.go`, `socks_proxy.go` UDP paths | B-106, B-096, B-162, B-163 |
-| `tunnel_in_proxy_udp.go`, `tunnel_out_ssh_udp.go`, `udp.go` | B-107, B-163 |
-| `settings` `Users.Del`, `UserIndex.watchHit`, `samePath` | B-074 (authfile reload) |
-| `settings` `EnvBool` | B-165 (dead code, n/a) |
-| `server.go` `Run`, `Start`, `Close`, `GetFingerprint`, `AddUser`, `DeleteUser`, `ResetUsers`; `client.go` `Run`, `Ready` | **not catalogued** |
+| `main.go` `optsTagValue` | used only by Go's own `main_test.go` |
+| `server_listen.go` `tlsLetsEncrypt` | B-082: needs the network; `TestTLSDomainWithKeyCertIsFatal` stops before it |
+| `settings` `EnvBool` | B-165: dead code, n/a |
+| `server.go` `Run`, `Start`, `Close`, `GetFingerprint`, `AddUser`, `DeleteUser`, `ResetUsers`; `client.go` `Run`, `Ready`; `settings` `Users.Del` and `tunnel.go` `Tunnel.Ready` (reached only through them) | the Go embedding API, below |
 
-Note on `runStdio`: `TestStdioRemote` passes yet the function reports 0%, so it likely runs in a
-process whose counters are not flushed. Treat that row as unverified until checked.
+### The Go embedding API
 
-### Covered by neither the suite nor the catalogue
+`server.Server.Run/Start/Close/GetFingerprint/AddUser/DeleteUser/ResetUsers` and
+`client.Client.Run/Ready` are Go's library API. The CLI calls other entry points, so the black-box
+suite can never reach them; Go importers and the root `test/e2e` suite use them. `docs/behaviour.md`
+catalogues each one against the `chisel_rs` method that stands for it (crs-mkj), which the Rust
+crate's own tests cover.
 
-The Go **embedding API** (`server.Server.Run/Start/Close/GetFingerprint/AddUser/DeleteUser/ResetUsers`,
-`client.Client.Run/Ready`). The CLI calls other entry points, so the black-box suite can never
-reach these, and `docs/behaviour.md` has no row for them. They are used by Go importers and by the
-root `test/e2e` suite only. A Rust port is a binary, not a Go library, so the likely outcome is
-a catalogue row marked `n/a`; see the follow-on bead.
-
-The report only lists functions at 0%. Partially covered functions (e.g. `main.main` 56.5%) can
-hide untested branches; that needs line-level analysis, also filed as a follow-on.
+The report only lists functions at 0%. Partially covered functions can hide untested branches;
+that needs line-level analysis (`coverage.out`).
