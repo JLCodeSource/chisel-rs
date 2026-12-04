@@ -29,21 +29,24 @@ fn perl_class(letter: char) -> Option<&'static str> {
 pub fn translate(pattern: &str) -> Option<String> {
     let mut out = String::with_capacity(pattern.len());
     let mut chars = pattern.chars().peekable();
-    while let Some(c) = chars.next() {
+    while let Some(&c) = chars.peek() {
         match c {
-            '\\' => match chars.next() {
-                None => out.push('\\'),
-                Some('Q') => out.push_str(&regex::escape(&quoted_literal(&mut chars))),
-                Some(esc) => translate_escape(esc, &mut out),
-            },
-            '[' => translate_class(&mut chars, &mut out)?,
-            '{' => {
-                if repeat_too_large(chars.clone()) {
-                    return None;
-                }
-                out.push('{');
+            '\\' => translate_escape(&mut chars, &mut out)?,
+            '[' => {
+                chars.next();
+                translate_class(&mut chars, &mut out)?;
             }
-            _ => out.push(c),
+            '{' => {
+                chars.next();
+                match repeat(&mut chars)? {
+                    Some(counts) => out.push_str(&counts),
+                    None => out.push_str(r"\{"),
+                }
+            }
+            _ => {
+                chars.next();
+                out.push(c);
+            }
         }
     }
     Some(out)
@@ -223,8 +226,37 @@ fn push_literal(c: char, out: &mut String) {
     out.push_str(&regex::escape(c.encode_utf8(&mut [0; 4])));
 }
 
+/// Translate an escape outside brackets, as Go's parser reads it; `chars`
+/// starts at the backslash. `None` if Go rejects it.
+fn translate_escape(chars: &mut Chars<'_>, out: &mut String) -> Option<()> {
+    if let Some(class) = class_escape(chars)? {
+        out.push_str(&format!("[{class}]"));
+        return Some(());
+    }
+    chars.next();
+    match *chars.peek()? {
+        'A' | 'z' => out.push('\\'),
+        'b' | 'B' => out.push_str("(?-u:\\"),
+        'Q' => {
+            chars.next();
+            out.push_str(&regex::escape(&quoted_literal(chars)));
+            return Some(());
+        }
+        _ => {
+            push_literal(escaped_char(chars)?, out);
+            return Some(());
+        }
+    }
+    let letter = chars.next()?;
+    out.push(letter);
+    if matches!(letter, 'b' | 'B') {
+        out.push(')');
+    }
+    Some(())
+}
+
 /// Consume text up to `\E` (or the end) after a `\Q`.
-fn quoted_literal(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+fn quoted_literal(chars: &mut Chars<'_>) -> String {
     let mut literal = String::new();
     while let Some(l) = chars.next() {
         if l == '\\' && chars.next_if_eq(&'E').is_some() {
@@ -235,29 +267,46 @@ fn quoted_literal(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Strin
     literal
 }
 
-fn translate_escape(esc: char, out: &mut String) {
-    if let Some(set) = perl_class(esc) {
-        let negation = if esc.is_ascii_uppercase() { "^" } else { "" };
-        out.push_str(&format!("[{negation}{set}]"));
-    } else if matches!(esc, 'b' | 'B') {
-        out.push_str(&format!("(?-u:\\{esc})"));
-    } else {
-        out.push('\\');
-        out.push(esc);
+/// `chars` follows a `{` outside brackets. Go's `parseRepeat` reads `{n}`,
+/// `{n,}` or `{n,m}` (digits only, no leading zero) as a repeat, consumed and
+/// returned in canonical form; anything else leaves `{` a literal
+/// (`Some(None)`, nothing consumed). `None` if the counts are out of range.
+fn repeat(chars: &mut Chars<'_>) -> Option<Option<String>> {
+    let mut ahead = chars.clone();
+    let Some(min) = repeat_count(&mut ahead) else {
+        return Some(None);
+    };
+    let max = match ahead.next() {
+        Some('}') => Some(min),
+        Some(',') if ahead.next_if_eq(&'}').is_some() => None,
+        Some(',') => match (repeat_count(&mut ahead), ahead.next()) {
+            (Some(max), Some('}')) => Some(max),
+            _ => return Some(None),
+        },
+        _ => return Some(None),
+    };
+    if min > MAX_REPEAT || max.is_some_and(|max| max > MAX_REPEAT || max < min) {
+        return None;
     }
+    *chars = ahead;
+    Some(Some(match max {
+        Some(max) if max == min => format!("{{{min}}}"),
+        Some(max) => format!("{{{min},{max}}}"),
+        None => format!("{{{min},}}"),
+    }))
 }
 
-/// `chars` follows an opening `{`: is this a `{n}`, `{n,}` or `{n,m}` repeat
-/// with a count above Go's limit?
-fn repeat_too_large(chars: std::iter::Peekable<std::str::Chars<'_>>) -> bool {
-    let body: String = chars.clone().take_while(|&r| r != '}').collect();
-    let closed = chars.clone().nth(body.chars().count()) == Some('}');
-    closed
-        && !body.is_empty()
-        && body.chars().all(|r| r.is_ascii_digit() || r == ',')
-        && body
-            .split(',')
-            .any(|n| n.parse::<u64>().is_ok_and(|n| n > MAX_REPEAT))
+/// A repeat count as Go's `parseInt` reads it: decimal digits without a
+/// leading zero (a count too large to hold is `u64::MAX`, out of range).
+fn repeat_count(chars: &mut Chars<'_>) -> Option<u64> {
+    let mut digits = String::new();
+    while let Some(d) = chars.next_if(char::is_ascii_digit) {
+        digits.push(d);
+    }
+    if digits.is_empty() || (digits.len() > 1 && digits.starts_with('0')) {
+        return None;
+    }
+    Some(digits.parse().unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]
