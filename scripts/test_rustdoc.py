@@ -1,8 +1,8 @@
 """Guard: the Rust API docs build clean, and docs.rs builds chisel_rs with every feature (crs-14d).
 
-- CI runs `cargo doc` with rustdoc warnings denied, so a private intra-doc link, a stray
-  footnote or an unclosed HTML tag fails the PR instead of piling up;
-- `make doc` runs the same command locally;
+- `make doc` runs `cargo doc` with rustdoc warnings denied, so a private intra-doc link, a
+  stray footnote or an unclosed HTML tag fails instead of piling up;
+- CI runs `make doc`, so the command lives in one place and runs the same locally;
 - `chisel-rs` asks docs.rs for all features, so the feature-gated `server` and `client`
   modules appear on docs.rs whatever the defaults become.
 """
@@ -16,14 +16,13 @@ DOC_CMD = "RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --workspace --all-feat
 
 
 class Rustdoc(unittest.TestCase):
-    def test_ci_denies_rustdoc_warnings(self):
-        ci = (ROOT / ".github" / "workflows" / "rust.yml").read_text()
-        self.assertIn(DOC_CMD, ci)
-
-    def test_make_doc_runs_the_ci_command(self):
+    def test_make_doc_denies_rustdoc_warnings(self):
         makefile = (ROOT / "Makefile").read_text()
-        self.assertIn("\ndoc:\n", makefile)
-        self.assertIn(DOC_CMD, makefile)
+        self.assertIn(f"\ndoc:\n\t{DOC_CMD}\n", makefile)
+
+    def test_ci_runs_make_doc(self):
+        ci = (ROOT / ".github" / "workflows" / "rust.yml").read_text()
+        self.assertIn("      - run: make doc\n", ci)
 
     def test_docs_rs_builds_chisel_rs_with_all_features(self):
         with open(ROOT / "crates" / "cli" / "Cargo.toml", "rb") as f:
