@@ -97,3 +97,17 @@ func TestSmokeChainQuick(t *testing.T) {
 		}
 	}
 }
+
+// -chain takes a comma-separated list of distinct positive hop counts, one of
+// them 1 (the baseline every ratio is against).
+func TestParseHops(t *testing.T) {
+	got, err := ParseHops(" 1, 2,3 ")
+	if err != nil || len(got) != 3 || got[0] != 1 || got[1] != 2 || got[2] != 3 {
+		t.Fatalf("ParseHops = %v, %v; want [1 2 3]", got, err)
+	}
+	for _, bad := range []string{"", "2,3", "1,x", "1,0", "1,-2", "1,2,2"} {
+		if hops, err := ParseHops(bad); err == nil {
+			t.Errorf("ParseHops(%q) = %v, want an error", bad, hops)
+		}
+	}
+}
