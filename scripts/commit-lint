@@ -29,6 +29,7 @@ import argparse
 import re
 import subprocess
 import sys
+from typing import NamedTuple
 
 TYPES = ("test", "feat", "fix", "refactor", "docs", "chore", "ci")
 MAX_SUBJECT = 100
@@ -37,6 +38,15 @@ CODE_DIRS = ("crates/", "vendor/", "conformance/")
 # A pasted failing run: cargo test, go test, unittest, rustc and assertion output.
 FAILURE_RE = re.compile(r"\b(fail(s|ed|ing|ure)?|panicked|assertion\w*|error)\b", re.I)
 BOT_EMAIL_RE = re.compile(r"^(\d+\+)?dependabot\[bot\]@users\.noreply\.github\.com$")
+
+
+class Commit(NamedTuple):
+    sha: str
+    subject: str
+    files: list
+    bot: bool  # authored by Dependabot
+    ws_only: bool  # a refactor: whose diff is whitespace only
+    body: str
 
 
 def git(*args, check=True):
@@ -76,15 +86,15 @@ def commits(before, after, branch):
         shas = [after]
     else:
         shas = git("rev-list", "--reverse", "--no-merges", "%s..%s" % (base, after)).stdout.split()
-    return [(s, *describe(s)) for s in shas]
+    return [describe(s) for s in shas]
 
 
 def describe(sha):
-    """(subject, changed files, authored by Dependabot, refactor: diff is whitespace only, body)."""
+    """The Commit for sha."""
     email, subject, body = git("log", "-1", "--format=%ae%x00%s%x00%b", sha).stdout.split("\0", 2)
     files = git("diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha).stdout.split()
     ws_only = bool(files) and kind(subject) == "refactor" and whitespace_only(sha)
-    return subject, files, is_dependabot(email), ws_only, body
+    return Commit(sha, subject, files, is_dependabot(email), ws_only, body)
 
 
 def whitespace_only(sha):
@@ -124,18 +134,18 @@ def lint(items):
     errors, warnings = [], []
     seen_test = False
     any_work = any_refactor = False
-    for sha, subject, files, bot, ws_only, body in items:
-        short = sha[:8]
+    for c in items:
+        short, subject, files = c.sha[:8], c.subject, c.files
         t = kind(subject)
-        if not bot:
+        if not c.bot:
             errors.extend(subject_errors(short, subject, t))
         if not files:
             errors.append("%s: %r is an empty commit (no file changed); AGENTS.md forbids --allow-empty" % (short, subject))
-        elif ws_only:
+        elif c.ws_only:
             errors.append("%s: %r changes only whitespace; a refactor: must fix something real" % (short, subject))
         if t == "test":
             seen_test = True
-            if not bot and touches_tests(files) and not FAILURE_RE.search(body):
+            if not c.bot and touches_tests(files) and not FAILURE_RE.search(c.body):
                 warnings.append("%s: %r is a test: commit with no failure summary in its body (AGENTS.md red step: paste the failing run)" % (short, subject))
         elif t == "refactor":
             any_refactor = True
