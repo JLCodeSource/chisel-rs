@@ -87,22 +87,29 @@ func TestClientLogsAttemptCounts(t *testing.T) {
 
 // After a connection that lasted over 5s the backoff resets: the first retry
 // after the next drop is --min-retry-interval again, not the grown delay.
-// (Timer-driven: the 5s stability threshold is part of the behaviour.)
+// (Timer-driven: the 5s stability threshold is part of the behaviour.) The
+// outages are a proxy in front of the server going down and up, not a server
+// restart: a restart frees the server's port for the length of the backoff, and
+// on a busy machine anything that binds it meanwhile kills the restarted server
+// (crs-ifh).
 //
 // conformance:tags viable
 func TestClientBackoffResetsAfterStableSession(t *testing.T) {
-	srv := harness.StartServer(t, "--key", "backoff-reset")
+	srv := harness.StartServer(t)
 	echo := harness.StartEcho(t)
-	client := startRetryClient(t, srv, echo, "--min-retry-interval", "100ms", "--max-retry-interval", "1s")
-	// grow the backoff while the server is down
-	srv.Stop()
+	proxy := harness.StartResetProxy(t, srv.Addr())
+	via := srv.Via()
+	via.Port = proxy.Port
+	client := startRetryClient(t, via, echo, "--min-retry-interval", "100ms", "--max-retry-interval", "1s")
+	// grow the backoff while the server is unreachable
+	proxy.Down()
 	client.WaitLogCount(t, "Retrying in", 4, 15*time.Second)
-	srv.Restart(t)
+	proxy.Up()
 	client.WaitLogCount(t, "Connected", 2, 15*time.Second)
 	grown := len(retryDelays(t, client.Logs()))
 	// a stable session: longer than the 5s threshold
 	time.Sleep(6 * time.Second)
-	srv.Stop()
+	proxy.Down()
 	client.WaitLogCount(t, "Retrying in", grown+1, 10*time.Second)
 	ds := retryDelays(t, client.Logs())
 	if got := ds[grown]; got != 100*time.Millisecond {
