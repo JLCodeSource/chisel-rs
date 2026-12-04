@@ -10,6 +10,7 @@
 
 #[doc(hidden)]
 pub mod listen;
+mod prefixed;
 mod socks;
 mod socks_relay;
 mod socks_udp;
@@ -24,6 +25,8 @@ pub mod udp;
 mod ws;
 
 #[doc(hidden)]
+pub use prefixed::Prefixed;
+#[doc(hidden)]
 pub use socks::{DESTINATION as SOCKS_DESTINATION, serve as serve_socks};
 #[doc(hidden)]
 pub use socks_relay::{Log, OpenFailure, OpenKind, open_error_text, serve_udpsocks};
@@ -33,6 +36,4 @@ pub use socks_udp::{
     serve_exit as serve_socks_udp,
 };
 #[doc(hidden)]
-pub use ws::{
-    MAX_HEAD, PROTOCOL_VERSION, WsStream, read_head, ws_accept, ws_upgrade, ws_upgrade_tls,
-};
+pub use ws::{MAX_HEAD, PROTOCOL_VERSION, WsStream, ws_accept, ws_upgrade, ws_upgrade_tls};
