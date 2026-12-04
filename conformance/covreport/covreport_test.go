@@ -83,7 +83,7 @@ func TestMissingPackages(t *testing.T) {
 func TestReportListsPackagesAndUncoveredUserFacingFuncs(t *testing.T) {
 	pkgs, _ := ParsePercent(percentSample)
 	fr, _ := ParseFunc(funcSample)
-	r := Report(pkgs, fr)
+	r := Report(pkgs, fr, nil)
 	for _, want := range []string{
 		"# Go coverage report",
 		"| `github.com/jpillora/chisel/client` | 86.8% |",

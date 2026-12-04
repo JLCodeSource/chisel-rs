@@ -106,6 +106,111 @@ func ParseFunc(out string) (FuncReport, error) {
 	return res, nil
 }
 
+// Block is one basic block of a text coverage profile (`covdata textfmt`): File is
+// the import path of its source file.
+type Block struct {
+	File               string
+	StartLine, EndLine int
+	Stmts              int
+	Executed           bool
+}
+
+// ParseProfile parses a text coverage profile. A block listed more than once (one
+// line per counter set) counts as executed if any of its lines has a count.
+func ParseProfile(out string) ([]Block, error) {
+	var res []Block
+	index := map[string]int{}
+	for _, line := range strings.Split(out, "\n") {
+		if line == "" || strings.HasPrefix(line, "mode:") {
+			continue
+		}
+		// <file>:<l0>.<c0>,<l1>.<c1> <stmts> <count>
+		var b Block
+		var c0, c1, count int
+		pos, rest, ok := strings.Cut(line, " ")
+		i := strings.LastIndex(pos, ":")
+		if !ok || i < 0 {
+			return nil, fmt.Errorf("unrecognised profile line %q", line)
+		}
+		if _, err := fmt.Sscanf(pos[i+1:]+" "+rest, "%d.%d,%d.%d %d %d", &b.StartLine, &c0, &b.EndLine, &c1, &b.Stmts, &count); err != nil {
+			return nil, fmt.Errorf("unrecognised profile line %q: %w", line, err)
+		}
+		b.File, b.Executed = pos[:i], count > 0
+		if j, seen := index[pos]; seen {
+			res[j].Executed = res[j].Executed || b.Executed
+			continue
+		}
+		index[pos] = len(res)
+		res = append(res, b)
+	}
+	return res, nil
+}
+
+// LineRange is a run of never-executed source lines and how many statements it holds.
+type LineRange struct {
+	Start, End, Stmts int
+}
+
+// FuncGap is a partially covered function and its never-executed lines.
+type FuncGap struct {
+	Func   FuncCov
+	Ranges []LineRange
+}
+
+// Gaps returns the partially covered functions of the user-facing packages with their
+// never-executed line ranges, in fr's order. A block belongs to the last function of its
+// file that starts at or before it.
+func Gaps(fr FuncReport, blocks []Block) []FuncGap {
+	byFile := map[string][]Block{}
+	for _, b := range blocks {
+		if !b.Executed {
+			byFile[b.File] = append(byFile[b.File], b)
+		}
+	}
+	starts := map[string][]int{} // function start lines per file, ascending
+	for _, f := range fr.Funcs {
+		file := f.Pkg + "/" + f.File
+		starts[file] = append(starts[file], f.Line)
+	}
+	for _, s := range starts {
+		sort.Ints(s)
+	}
+	var res []FuncGap
+	for _, f := range fr.Funcs {
+		if !UserFacing(f.Pkg) || f.Percent == 0 || f.Percent == 100 {
+			continue
+		}
+		file := f.Pkg + "/" + f.File
+		s := starts[file]
+		next := s[sort.SearchInts(s, f.Line+1):]
+		var mine []Block
+		for _, b := range byFile[file] {
+			if b.StartLine >= f.Line && (len(next) == 0 || b.StartLine < next[0]) {
+				mine = append(mine, b)
+			}
+		}
+		if len(mine) > 0 {
+			res = append(res, FuncGap{Func: f, Ranges: mergeRanges(mine)})
+		}
+	}
+	return res
+}
+
+// mergeRanges joins blocks whose lines touch or overlap into ranges, in line order.
+func mergeRanges(blocks []Block) []LineRange {
+	sort.Slice(blocks, func(i, j int) bool { return blocks[i].StartLine < blocks[j].StartLine })
+	var res []LineRange
+	for _, b := range blocks {
+		if n := len(res); n > 0 && b.StartLine <= res[n-1].End {
+			res[n-1].End = max(res[n-1].End, b.EndLine)
+			res[n-1].Stmts += b.Stmts
+			continue
+		}
+		res = append(res, LineRange{Start: b.StartLine, End: b.EndLine, Stmts: b.Stmts})
+	}
+	return res
+}
+
 // UserFacing reports whether pkg is one of the user-facing packages.
 func UserFacing(pkg string) bool {
 	return slices.Contains(userFacing, pkg)
@@ -128,9 +233,10 @@ func MissingPackages(pkgs []PkgCov) []string {
 	return missing
 }
 
-// Report renders the markdown gap report: per-package coverage, then every
-// never-executed function in the user-facing packages.
-func Report(pkgs []PkgCov, fr FuncReport) string {
+// Report renders the markdown gap report: per-package coverage, every never-executed
+// function in the user-facing packages, then the never-executed lines of their partially
+// covered functions.
+func Report(pkgs []PkgCov, fr FuncReport, gaps []FuncGap) string {
 	var b strings.Builder
 	b.WriteString("# Go coverage report\n\n")
 	b.WriteString("Go chisel built with `go build -cover`, driven by the conformance suite (go-go combo).\n\n")
@@ -158,6 +264,24 @@ func Report(pkgs []PkgCov, fr FuncReport) string {
 		for _, f := range gaps {
 			fmt.Fprintf(&b, "- `%s:%d` `%s`\n", f.File, f.Line, f.Name)
 		}
+	}
+	b.WriteString("\n## Never-executed lines in partially covered functions\n\n" +
+		"Functions the suite enters but does not run through, with their unexecuted lines.\n")
+	pkg := ""
+	for _, g := range gaps {
+		if g.Func.Pkg != pkg {
+			pkg = g.Func.Pkg
+			fmt.Fprintf(&b, "\n### `%s`\n\n", pkg)
+		}
+		fmt.Fprintf(&b, "- `%s:%d` `%s` (%.1f%%):", g.Func.File, g.Func.Line, g.Func.Name, g.Func.Percent)
+		for i, r := range g.Ranges {
+			sep := ","
+			if i == 0 {
+				sep = ""
+			}
+			fmt.Fprintf(&b, "%s `%s:%d-%d`", sep, g.Func.File, r.Start, r.End)
+		}
+		b.WriteString("\n")
 	}
 	return b.String()
 }
@@ -196,14 +320,23 @@ func Generate(covDir, outDir string, run func(args ...string) (string, error)) e
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return err
 	}
-	// coverage.out feeds `go tool cover -html`.
-	if _, err := run("textfmt", in, "-o="+filepath.Join(outDir, "coverage.out")); err != nil {
+	// coverage.out feeds `go tool cover -html` and the line-level gaps.
+	profile := filepath.Join(outDir, "coverage.out")
+	if _, err := run("textfmt", in, "-o="+profile); err != nil {
 		return fmt.Errorf("covdata textfmt: %w", err)
+	}
+	text, err := os.ReadFile(profile)
+	if err != nil {
+		return fmt.Errorf("covdata textfmt: %w", err)
+	}
+	blocks, err := ParseProfile(string(text))
+	if err != nil {
+		return err
 	}
 	for name, content := range map[string]string{
 		"percent.txt": pctOut,
 		"func.txt":    funcOut,
-		"report.md":   Report(pkgs, fr),
+		"report.md":   Report(pkgs, fr, Gaps(fr, blocks)),
 	} {
 		if err := os.WriteFile(filepath.Join(outDir, name), []byte(content), 0o644); err != nil {
 			return err
