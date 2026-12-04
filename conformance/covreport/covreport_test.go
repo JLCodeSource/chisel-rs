@@ -197,6 +197,10 @@ const behaviourSample = `| ID | Behaviour | Go source | Conformance | Rust today
 | B-024 | key deprecation | ` + "`main.go:42`" + ` | T | ✅ |
 | B-099 | other file | ` + "`server/main.go:41-46`" + ` | T | ✅ |
 | B-100 | later lines | ` + "`main.go:120`" + ` | T | ✅ |
+
+| ID | Variable | Read by | Default | Go source | Conformance | Rust today |
+|---|---|---|---|---|---|---|
+| B-152 | ` + "`PORT`" + ` | server | ` + "`8080`" + ` | ` + "`main.go:46`" + ` | T | ✅ |
 `
 
 // Each gap names the B-items whose cited Go source overlaps it, so a reader sees which
@@ -214,7 +218,8 @@ func TestReportMapsGapsToBehaviourItems(t *testing.T) {
 	}
 	b, _ := os.ReadFile(filepath.Join(out, "report.md"))
 	r := string(b)
-	for _, want := range []string{"`main.go:41-43` (B-024)", "`main.go:45-46` (B-001)"} {
+	// The environment table has its Go source in the fifth column, not the third.
+	for _, want := range []string{"`main.go:41-43` (B-024)", "`main.go:45-46` (B-001, B-152)"} {
 		if !strings.Contains(r, want) {
 			t.Errorf("report missing %s:\n%s", want, r)
 		}
