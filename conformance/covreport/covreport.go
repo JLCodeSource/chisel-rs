@@ -39,6 +39,9 @@ type FuncCov struct {
 	Percent   float64
 }
 
+// importFile is the import path of f's source file, as profiles name it.
+func (f FuncCov) importFile() string { return f.Pkg + "/" + f.File }
+
 // FuncReport is the parsed `covdata func` output.
 type FuncReport struct {
 	Funcs []FuncCov
@@ -228,8 +231,7 @@ func Gaps(fr FuncReport, blocks []Block, cites []Cite) []FuncGap {
 	}
 	starts := map[string][]int{} // function start lines per file, ascending
 	for _, f := range fr.Funcs {
-		file := f.Pkg + "/" + f.File
-		starts[file] = append(starts[file], f.Line)
+		starts[f.importFile()] = append(starts[f.importFile()], f.Line)
 	}
 	for _, s := range starts {
 		sort.Ints(s)
@@ -239,7 +241,7 @@ func Gaps(fr FuncReport, blocks []Block, cites []Cite) []FuncGap {
 		if !UserFacing(f.Pkg) || f.Percent == 0 || f.Percent == 100 {
 			continue
 		}
-		file := f.Pkg + "/" + f.File
+		file := f.importFile()
 		s := starts[file]
 		next := s[sort.SearchInts(s, f.Line+1):]
 		var mine []Block
@@ -250,7 +252,7 @@ func Gaps(fr FuncReport, blocks []Block, cites []Cite) []FuncGap {
 		}
 		if len(mine) > 0 {
 			ranges := mergeRanges(mine)
-			rel := path.Join(strings.TrimPrefix(strings.TrimPrefix(f.Pkg, modPath), "/"), f.File)
+			rel := strings.TrimPrefix(strings.TrimPrefix(file, modPath), "/")
 			for i := range ranges {
 				ranges[i].Items = items(cites, rel, ranges[i].Start, ranges[i].End)
 			}
@@ -313,44 +315,55 @@ func Report(pkgs []PkgCov, fr FuncReport, gaps []FuncGap) string {
 		}
 		fmt.Fprintf(&b, "| `%s` | %.1f%% | %s |\n", p.Pkg, p.Percent, uf)
 	}
-	b.WriteString("\n## Uncovered functions in user-facing packages\n\nFunctions never executed (0.0%) by the suite.\n")
-	for _, pkg := range userFacing {
-		var gaps []FuncCov
-		for _, f := range fr.Funcs {
-			if f.Pkg == pkg && f.Percent == 0 {
-				gaps = append(gaps, f)
-			}
-		}
-		if len(gaps) == 0 {
-			continue
-		}
-		fmt.Fprintf(&b, "\n### `%s`\n\n", pkg)
-		for _, f := range gaps {
-			fmt.Fprintf(&b, "- `%s:%d` `%s`\n", f.File, f.Line, f.Name)
+	var never []FuncCov
+	for _, f := range fr.Funcs {
+		if f.Percent == 0 {
+			never = append(never, f)
 		}
 	}
+	b.WriteString("\n## Uncovered functions in user-facing packages\n\nFunctions never executed (0.0%) by the suite.\n")
+	perPackage(&b, never, func(f FuncCov) FuncCov { return f }, func(f FuncCov) string { return "" })
 	b.WriteString("\n## Never-executed lines in partially covered functions\n\n" +
 		"Functions the suite enters but does not run through, with their unexecuted lines.\n")
-	pkg := ""
-	for _, g := range gaps {
-		if g.Func.Pkg != pkg {
-			pkg = g.Func.Pkg
-			fmt.Fprintf(&b, "\n### `%s`\n\n", pkg)
-		}
-		fmt.Fprintf(&b, "- `%s:%d` `%s` (%.1f%%):", g.Func.File, g.Func.Line, g.Func.Name, g.Func.Percent)
+	perPackage(&b, gaps, func(g FuncGap) FuncCov { return g.Func }, func(g FuncGap) string {
+		lines := make([]string, len(g.Ranges))
 		for i, r := range g.Ranges {
-			sep := ","
-			if i == 0 {
-				sep = ""
-			}
-			fmt.Fprintf(&b, "%s `%s:%d-%d`", sep, g.Func.File, r.Start, r.End)
+			lines[i] = fmt.Sprintf("`%s:%d-%d`", g.Func.File, r.Start, r.End)
 			if len(r.Items) > 0 {
-				fmt.Fprintf(&b, " (%s)", strings.Join(r.Items, ", "))
+				lines[i] += " (" + strings.Join(r.Items, ", ") + ")"
 			}
 		}
-		b.WriteString("\n")
-	}
+		return fmt.Sprintf(" (%.1f%%): %s", g.Func.Percent, strings.Join(lines, ", "))
+	})
 	return b.String()
+}
+
+// perPackage writes one `### <pkg>` list per user-facing package, in userFacing order:
+// a line for each of items in that package, its function then detail(item).
+func perPackage[T any](b *strings.Builder, items []T, fn func(T) FuncCov, detail func(T) string) {
+	for _, pkg := range userFacing {
+		header := false
+		for _, it := range items {
+			f := fn(it)
+			if f.Pkg != pkg {
+				continue
+			}
+			if !header {
+				fmt.Fprintf(b, "\n### `%s`\n\n", pkg)
+				header = true
+			}
+			fmt.Fprintf(b, "- `%s:%d` `%s`%s\n", f.File, f.Line, f.Name, detail(it))
+		}
+	}
+}
+
+// readCites parses the behaviour.md at path; "" yields none.
+func readCites(path string) ([]Cite, error) {
+	if path == "" {
+		return nil, nil
+	}
+	md, err := os.ReadFile(path)
+	return ParseBehaviour(string(md)), err
 }
 
 // GoToolCovdata runs `go tool covdata <args>` and returns its stdout; it is
@@ -362,8 +375,8 @@ func GoToolCovdata(args ...string) (string, error) {
 
 // Generate writes report.md, percent.txt, func.txt and coverage.out into outDir from the
 // covdata directory covDir. behaviour is the path of docs/behaviour.md, whose Go source
-// citations name the B-items a gap belongs to ("" maps no gaps). run invokes `go tool covdata <args>` and
-// returns its stdout.
+// citations name the B-items a gap belongs to ("" maps no gaps). run invokes
+// `go tool covdata <args>` and returns its stdout.
 func Generate(covDir, outDir, behaviour string, run func(args ...string) (string, error)) error {
 	in := "-i=" + covDir
 	pctOut, err := run("percent", in)
@@ -401,13 +414,9 @@ func Generate(covDir, outDir, behaviour string, run func(args ...string) (string
 	if err != nil {
 		return err
 	}
-	var cites []Cite
-	if behaviour != "" {
-		md, err := os.ReadFile(behaviour)
-		if err != nil {
-			return err
-		}
-		cites = ParseBehaviour(string(md))
+	cites, err := readCites(behaviour)
+	if err != nil {
+		return err
 	}
 	for name, content := range map[string]string{
 		"percent.txt": pctOut,
