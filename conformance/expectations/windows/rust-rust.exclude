@@ -1,6 +1,7 @@
 # Tests in ../rust-rust.txt that are not expected on windows: reasons in docs/conformance-platforms.md
 TestAuthFileReloadRenameOver
 TestAuthFileReloadSymlinkSwap
+TestBackendHangupBeforeAnswerIsBadGatewayAndLogged
 TestBackendUnreachableIsBadGatewayAndLogged
 TestClientLogsConnectionErrorOnReset
 TestClientLogsStreamErrorWhenTheTargetRefuses

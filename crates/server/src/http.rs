@@ -2,7 +2,7 @@
 //! decides between a chisel WebSocket, the `--backend` reverse proxy, and chisel's own routes.
 
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -288,6 +288,7 @@ where
             return bad_gateway(&mut stream, &err, request, log).await;
         }
     };
+    let ends = (tcp.local_addr(), tcp.peer_addr());
     let upgrading = head.header("Upgrade").is_some();
     let mut req = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\n",
@@ -307,17 +308,30 @@ where
         req.push_str("Connection: close\r\n");
     }
     req.push_str("\r\n");
-    let (piped, answer) = match &backend.tls {
+    let (piped, answer, hangup) = match &backend.tls {
         Some((connector, name)) => match connector.connect(name.clone(), tcp).await {
             Ok(upstream) => relay(&mut stream, upstream, &req).await,
             Err(e) => return bad_gateway(&mut stream, &e.to_string(), request, log).await,
         },
         None => relay(&mut stream, tcp, &req).await,
     };
+    if let Some(e) = hangup {
+        return bad_gateway(&mut stream, &hangup_text(&e, ends), request, log).await;
+    }
     if let (Some(request), Some((code, size))) = (request, answer) {
         request.finish(code, size);
     }
     piped
+}
+
+/// Go's transport error for a backend that hung up on the connection between `ends`
+/// (local, peer) before answering: `EOF` for a clean close, else the read error.
+fn hangup_text(err: &io::Error, ends: (io::Result<SocketAddr>, io::Result<SocketAddr>)) -> String {
+    match (err.kind(), ends) {
+        (io::ErrorKind::UnexpectedEof, _) => "EOF".to_owned(),
+        (_, (Ok(local), Ok(peer))) => chisel_tunnel::tcp::read_error_text(local, peer, err),
+        _ => err.to_string(),
+    }
 }
 
 /// What Go's `httputil.ReverseProxy` does when the backend fails (`defaultErrorHandler`):
@@ -336,12 +350,14 @@ async fn bad_gateway<S: AsyncWrite + Unpin>(
 }
 
 /// Sends `req` upstream, then copies both ways until either side closes. Also returns the
-/// backend's status and body size for the request log, once its response head went by.
+/// backend's status and body size for the request log, once its response head went by, and
+/// how the backend hung up if it did so before sending a byte (the client is then still
+/// open for a 502).
 async fn relay<C, U>(
     client: &mut C,
     upstream: U,
     req: &str,
-) -> (Result<(), String>, Option<(u16, u64)>)
+) -> (Result<(), String>, Option<(u16, u64)>, Option<io::Error>)
 where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
@@ -354,7 +370,8 @@ where
             .map_err(|e| e.to_string()),
         Err(e) => Err(e.to_string()),
     };
-    (piped, upstream.answer())
+    let answer = upstream.answer();
+    (piped, answer, upstream.hangup)
 }
 
 /// One line of Go's request log: with `-v` the server wraps its handler in
@@ -469,6 +486,10 @@ struct Metered<U> {
     head: Vec<u8>,
     code: Option<u16>,
     body: u64,
+    /// Whether any byte came back yet.
+    received: bool,
+    /// The read error, or `UnexpectedEof`, that ended the backend before it sent a byte.
+    hangup: Option<io::Error>,
 }
 
 impl<U> Metered<U> {
@@ -478,6 +499,8 @@ impl<U> Metered<U> {
             head: Vec::new(),
             code: None,
             body: 0,
+            received: false,
+            hangup: None,
         }
     }
 
@@ -486,6 +509,14 @@ impl<U> Metered<U> {
     fn answer(&self) -> Option<(u16, u64)> {
         self.code
             .map(|code| (code, if code == 101 { 0 } else { self.body }))
+    }
+
+    /// Keeps `err`, the backend hanging up before its first byte, and hands the copy an
+    /// error of the same kind.
+    fn hang_up(&mut self, err: io::Error) -> io::Error {
+        let kind = err.kind();
+        self.hangup = Some(err);
+        kind.into()
     }
 
     fn observe(&mut self, bytes: &[u8]) {
@@ -517,12 +548,21 @@ impl<U: AsyncRead + Unpin> AsyncRead for Metered<U> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
-        let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if let Poll::Ready(Ok(())) = polled {
-            let fresh = buf.filled()[before..].to_vec();
-            self.observe(&fresh);
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) if buf.filled().len() > before => {
+                let fresh = buf.filled()[before..].to_vec();
+                self.received = true;
+                self.observe(&fresh);
+                Poll::Ready(Ok(()))
+            }
+            // A hang-up before the first byte is an error, not an EOF, so the copy stops
+            // without shutting the client's side: Go answers it with a 502.
+            Poll::Ready(Ok(())) if !self.received => {
+                Poll::Ready(Err(self.hang_up(io::ErrorKind::UnexpectedEof.into())))
+            }
+            Poll::Ready(Err(e)) if !self.received => Poll::Ready(Err(self.hang_up(e))),
+            polled => polled,
         }
-        polled
     }
 }
 

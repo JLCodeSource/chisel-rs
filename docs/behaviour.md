@@ -168,7 +168,7 @@ coverage through the real binaries.
 | B-124 | `GET /version` → `200` with the bare build version, no newline. | `server/server_handler.go:42-44` | `TestVersionEndpointMatchesCLIVersion` | ✅ per expectations |
 | B-125 | Everything else → `404` body `Not found`. | `server/server_handler.go:47-48` | `TestUnknownPathIsNotFound` | ✅ per expectations |
 | B-126 | WebSocket origin is not checked. | `server/server.go:49-52` | `TestWebSocketOriginIsNotChecked` | ✅ |
-| B-127 | With `--backend`, a backend that cannot be reached is answered `502 Bad Gateway` with `Content-Length: 0` and an empty body, and logged as `http: proxy error: <dial error>` (standard logger, no `server:` prefix), e.g. `dial tcp 127.0.0.1:1: connect: connection refused`. | `server/server.go:132-136` (`httputil.NewSingleHostReverseProxy`); Go `net/http/httputil` `defaultErrorHandler` | `TestBackendUnreachableIsBadGatewayAndLogged` | ✅ per expectations |
+| B-127 | With `--backend`, a backend that cannot be reached is answered `502 Bad Gateway` with `Content-Length: 0` and an empty body, and logged as `http: proxy error: <dial error>` (standard logger, no `server:` prefix), e.g. `dial tcp 127.0.0.1:1: connect: connection refused`. A backend that hangs up before its response head is answered the same way, logged as the read error: `read tcp <local>-><backend>: read: connection reset by peer` for a reset, `EOF` for a clean close. | `server/server.go:132-136` (`httputil.NewSingleHostReverseProxy`); Go `net/http/httputil` `defaultErrorHandler` | `TestBackendUnreachableIsBadGatewayAndLogged`, `TestBackendHangupBeforeAnswerIsBadGatewayAndLogged` | ✅ per expectations |
 
 ## 10. Process lifecycle, signals, retries
 

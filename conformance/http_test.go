@@ -1,7 +1,9 @@
 package conformance_test
 
 import (
+	"bufio"
 	"fmt"
+	"net"
 	"net/http"
 	"regexp"
 	"strings"
@@ -171,6 +173,42 @@ func TestBackendUnreachableIsBadGatewayAndLogged(t *testing.T) {
 	line := regexp.MustCompile(`(?m)^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d http: proxy error: ` +
 		regexp.QuoteMeta(refusedDial(t, port)) + `$`)
 	waitFor(t, 5*time.Second, "proxy error line", func() bool { return line.MatchString(srv.Logs()) })
+}
+
+// B-127: a backend that accepts and reads the request, then hangs up before
+// answering, is a transport error before the response head, which Go's
+// httputil.ReverseProxy handles like a failed dial: "http: proxy error: <err>"
+// on the standard logger and a 502 with an empty body. A reset (SO_LINGER 0)
+// is logged as the read error, naming both ends, in the platform's wording
+// (resetRead); a clean close as "EOF".
+//
+// conformance:tags parity
+func TestBackendHangupBeforeAnswerIsBadGatewayAndLogged(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		hangup func(net.Conn)
+		err    func(backend string) string // the logged error, as a regexp
+	}{
+		{"reset", harness.Reset, func(backend string) string {
+			return `read tcp 127\.0\.0\.1:\d+->` + regexp.QuoteMeta(backend) + `: ` + regexp.QuoteMeta(resetRead(t))
+		}},
+		{"close", func(c net.Conn) { c.Close() }, func(string) string { return `EOF` }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addr := harness.StartTCP(t, func(c net.Conn) {
+				http.ReadRequest(bufio.NewReader(c))
+				tc.hangup(c)
+			})
+			srv := harness.StartServer(t, "--backend", "http://"+addr)
+			r := harness.Get(t, httpURL(srv, "/x"))
+			if r.Status != http.StatusBadGateway || r.Body != "" || r.Header.Get("Content-Length") != "0" {
+				t.Fatalf("got %d %q (Content-Length %q), want 502 with an empty body",
+					r.Status, r.Body, r.Header.Get("Content-Length"))
+			}
+			line := regexp.MustCompile(`(?m)^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d http: proxy error: ` + tc.err(addr) + `$`)
+			waitFor(t, 5*time.Second, "proxy error line", func() bool { return line.MatchString(srv.Logs()) })
+		})
+	}
 }
 
 // B-025

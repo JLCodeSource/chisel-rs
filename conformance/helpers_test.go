@@ -1,6 +1,7 @@
 package conformance_test
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -103,4 +104,30 @@ func refusedDial(t *testing.T, port int) string {
 		t.Fatalf("127.0.0.1:%d accepted a connection; want it refused", port)
 	}
 	return err.Error()
+}
+
+// resetRead is Go's own text for a read that fails because the peer reset the
+// connection, after the "read tcp <local>-><remote>: " that names the ends:
+// "read: connection reset by peer" on POSIX, "wsarecv: An existing connection
+// was forcibly closed ..." on Windows.
+func resetRead(t *testing.T) string {
+	t.Helper()
+	addr := harness.StartTCP(t, func(c net.Conn) {
+		c.Read(make([]byte, 1))
+		harness.Reset(c)
+	})
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	_, err = conn.Read(make([]byte, 1))
+	var op *net.OpError
+	if !errors.As(err, &op) {
+		t.Fatalf("read after a reset: got %v, want a *net.OpError", err)
+	}
+	return op.Err.Error()
 }
