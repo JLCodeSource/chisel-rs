@@ -1078,6 +1078,25 @@ mod tests {
         );
     }
 
+    /// tokio rounds a timer's deadline up to its next millisecond tick, so a zero wait that still
+    /// goes through `sleep_until` sleeps until that tick, up to 1 ms, whenever the clock is
+    /// mid-tick, as a real one nearly always is. On hosted runners that was the whole of crs-byw4:
+    /// the `none` refusal took 1.10 ms against Go's 0.04 ms. The paused clock starts on a tick
+    /// boundary, so it is moved off it first.
+    #[tokio::test(start_paused = true)]
+    async fn none_refusal_mid_tick_does_not_wait_for_the_next_timer_tick() {
+        let (mut handle, _stop) = connect_in_memory(Options::default()).await;
+        tokio::time::advance(Duration::from_micros(500)).await;
+        let start = tokio::time::Instant::now();
+        let none = handle.authenticate_none("chisel").await.unwrap();
+        assert!(!none.success(), "the server took `none`");
+        assert_eq!(
+            start.elapsed(),
+            Duration::ZERO,
+            "the refusal waited for a timer tick"
+        );
+    }
+
     /// `server_handler.go:99-102`: the first request must be `config`.
     #[tokio::test]
     async fn first_request_other_than_config_is_refused() {
