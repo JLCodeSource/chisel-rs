@@ -24,7 +24,7 @@ jobs:
   bench:
     name: Rust vs Go benchmark
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
@@ -36,21 +36,36 @@ jobs:
           cache-dependency-path: upstream/chisel/go.sum
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build Go and Rust binaries
-        run: |
-          # crs-e0m A/B: the "go" binary is the Rust build of b3c3574, so go-go is old and rust-rust is new on one host.
-          git worktree add --detach "$RUNNER_TEMP/old" b3c3574
-          (cd "$RUNNER_TEMP/old" && cargo build --release && cp target/release/chisel "$RUNNER_TEMP/chisel-go")
-          cargo build --release
-      - name: Run benchmark (~10 min budget)
+      # crs-e0m bisect only, never to merge: `iterations` carries the commits to compare on this one host.
+      - name: Build each commit and bench it as client and server
         env:
-          ITERATIONS: ${{ inputs.iterations || '7' }}
-          THRESHOLD: ${{ inputs.threshold || '0.25' }}
+          COMMITS: ${{ inputs.iterations }}
         run: |
-          cd conformance
-          go run ./cmd/bench -n "$ITERATIONS" -budget 8m -threshold "$THRESHOLD" \
-            -go "$RUNNER_TEMP/chisel-go" -rust "$GITHUB_WORKSPACE/target/release/chisel" \
-            -json "$GITHUB_WORKSPACE/bench.json" -md "$GITHUB_WORKSPACE/bench.md"
+          git worktree add --detach "$RUNNER_TEMP/old" HEAD
+          mkdir -p "$RUNNER_TEMP/bins"
+          for c in $COMMITS; do
+            (cd "$RUNNER_TEMP/old" && git checkout -q "$c" && cargo build -q --release --target-dir "$RUNNER_TEMP/tgt" && cp "$RUNNER_TEMP/tgt/release/chisel" "$RUNNER_TEMP/bins/$c")
+            echo "built $c $(stat -c %s "$RUNNER_TEMP/bins/$c")"
+          done
+          cd conformance && go build -o "$RUNNER_TEMP/bench" ./cmd/bench
+          cat > "$RUNNER_TEMP/row.py" <<'PY'
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          g = {m["name"]: m["combos"]["go-go"] for m in d["metrics"]}
+          c, s = g["client_rss_mb"], g["server_rss_mb"]
+          print(f"| {sys.argv[2]} | {sys.argv[3]} | {c['median']:.2f} ({c['min']:.2f}-{c['max']:.2f}) | {s['median']:.2f} |")
+          PY
+          echo "| round | commit | client_rss_mb median (min-max) | server_rss_mb median |" > "$GITHUB_WORKSPACE/bench.md"
+          echo "|---|---|---|---|" >> "$GITHUB_WORKSPACE/bench.md"
+          for round in 1 2; do
+            for c in $COMMITS; do
+              "$RUNNER_TEMP/bench" -n 4 -budget 0 -combos go-go -go "$RUNNER_TEMP/bins/$c" -rust "$RUNNER_TEMP/bins/$c" \
+                -json "$RUNNER_TEMP/r-$round-$c.json" -md /dev/null >/dev/null
+              python3 "$RUNNER_TEMP/row.py" "$RUNNER_TEMP/r-$round-$c.json" "$round" "$c" >> "$GITHUB_WORKSPACE/bench.md"
+            done
+          done
+          cat "$GITHUB_WORKSPACE/bench.md"
+          echo '{}' > "$GITHUB_WORKSPACE/bench.json"
       - name: Profile go-go and go-rust (opt-in)
         if: ${{ inputs.profile }}
         run: |
