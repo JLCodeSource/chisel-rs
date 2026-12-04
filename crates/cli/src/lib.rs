@@ -79,7 +79,7 @@
 //!
 //! # Features
 //!
-//! `server` and `client` gate the two modules; `cli` builds the `chisel` binary and pulls in
+//! `server` and `client` gate the [`server`] and [`client`] modules; `cli` builds the `chisel` binary and pulls in
 //! clap. All three are on by default. To embed one side only:
 //!
 //! ```toml
@@ -99,13 +99,13 @@ pub mod log {
     pub use chisel_core::log::{Level, LogSink, Record};
 }
 
-/// A chisel server: Go's `server` package.
+/// A chisel server: Go's `server` package. Needs the `server` feature (on by default).
 #[cfg(feature = "server")]
 pub mod server {
     pub use chisel_server::{Config, Error, Server, TlsConfig, User};
 }
 
-/// A chisel client: Go's `client` package.
+/// A chisel client: Go's `client` package. Needs the `client` feature (on by default).
 #[cfg(feature = "client")]
 pub mod client {
     pub use chisel_client::{Client, Config, Error, TlsConfig};
