@@ -273,9 +273,14 @@ class CommitLintTest(unittest.TestCase):
         self.assertEqual(self.run_range().stdout, "")
 
     # --- red step: a failure summary in the body (warnings) ---
+    # The red step is the last test: commit before a feat:/fix: that touches code.
+
+    def green(self):
+        self.repo.commit("feat: green", {"crates/core/src/lib.rs": "g"})
 
     def test_red_test_without_a_failure_summary_warns(self):
         self.repo.commit("test: red", {"crates/core/tests/t.rs": "a"}, body="Adds a test.")
+        self.green()
         r = self.run_range()
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("::warning", r.stdout)
@@ -283,10 +288,12 @@ class CommitLintTest(unittest.TestCase):
 
     def test_red_test_with_no_body_warns(self):
         self.repo.commit("test: red", {"conformance/a_test.go": "a"})
+        self.green()
         self.assertIn("no failure summary", self.run_range().stdout)
 
     def test_red_script_test_without_a_failure_summary_warns(self):
         self.repo.commit("test: red", {"scripts/test_x.py": "a"})
+        self.green()
         self.assertIn("no failure summary", self.run_range().stdout)
 
     def test_red_test_with_a_failure_summary_is_clean(self):
@@ -294,17 +301,42 @@ class CommitLintTest(unittest.TestCase):
                      "--- FAIL: TestX (0.01s)", "error[E0425]: cannot find value"):
             with self.subTest(body=body):
                 self.repo.commit("test: red", {"crates/core/tests/t.rs": "a"}, body=body)
+                self.green()
                 self.assertNotIn("no failure summary", self.run_range().stdout)
                 self.base = self.repo.head()
 
     def test_test_commit_outside_test_paths_needs_no_summary(self):
         self.repo.commit("test: fixture", {"fixtures/a.json": "a"})
+        self.green()
         self.repo.commit("test: docs", {"crates/core/README.md": "a"})
+        self.green()
         self.assertNotIn("no failure summary", self.run_range().stdout)
 
     def test_strict_turns_a_missing_failure_summary_into_a_failure(self):
         self.repo.commit("test: red", {"crates/core/tests/t.rs": "a"})
+        self.green()
         self.assertEqual(self.run_range("--strict").returncode, 1)
+
+    def test_test_commit_with_no_green_after_it_needs_no_summary(self):
+        # New passing tests or harness work: nothing went red, so nothing to paste.
+        self.repo.commit("test: more cases", {"crates/core/tests/t.rs": "a"})
+        self.assertNotIn("no failure summary", self.run_range().stdout)
+
+    def test_a_test_fix_after_the_green_needs_no_summary(self):
+        # AGENTS.md: a wrong test is fixed in its own test: commit, with the reason.
+        self.repo.commit("test: red", {"crates/core/tests/t.rs": "a"}, body=RED_BODY)
+        self.green()
+        self.repo.commit("test: fix the port", {"crates/core/tests/t.rs": "b"}, body="Uses a free port.")
+        self.assertNotIn("no failure summary", self.run_range().stdout)
+
+    def test_only_the_last_test_before_the_green_is_the_red_step(self):
+        first = self.repo.commit("test: fuzz targets", {"crates/core/tests/f.rs": "a"}, body="Seeds.")
+        self.repo.commit("docs: fuzzing", {"docs/f.md": "a"})
+        last = self.repo.commit("test: red", {"crates/core/tests/t.rs": "a"}, body="Adds it.")
+        self.green()
+        out = self.run_range().stdout
+        self.assertIn(last[:8], out)
+        self.assertNotIn(first[:8], out)
 
     # --- range resolution ---
 
