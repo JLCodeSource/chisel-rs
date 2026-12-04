@@ -193,6 +193,17 @@ async fn proxy_errors_reach_the_sink_without_a_prefix() {
         std::net::TcpListener::bind(closed_addr).is_err(),
         "the closed backend's port {closed_addr} can be taken by another listener"
     );
+    // The proxy's dial must fail at once on every OS, or the 502 never comes (crs-izc on
+    // macOS, where a SYN to a bound socket that is not listening is dropped, not refused).
+    let dial = timeout(
+        Duration::from_secs(2),
+        tokio::net::TcpStream::connect(closed_addr),
+    )
+    .await;
+    assert!(
+        matches!(dial, Ok(Err(_))),
+        "a dial to the closed backend {closed_addr} did not fail within 2s: {dial:?}"
+    );
     let (sink, lines) = capture();
     let mut config = server::Config::default();
     config.key_seed = "logging-proxy-error".into();
