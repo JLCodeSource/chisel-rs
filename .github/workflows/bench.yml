@@ -123,9 +123,7 @@ jobs:
             git fetch --no-tags --depth=1 origin bench-results
             git worktree add --detach "$data" FETCH_HEAD
           else
-            git worktree add --detach "$data"
-            git -C "$data" checkout -q --orphan bench-results
-            git -C "$data" rm -rq .
+            git worktree add --orphan -b bench-results "$data"
           fi
           python3 "$GITHUB_WORKSPACE/scripts/bench-history" append --history "$data/history.jsonl" \
             --bench "$RUNNER_TEMP/results/bench.json" --id "$RUN_ID" --sha "$SHA" \
