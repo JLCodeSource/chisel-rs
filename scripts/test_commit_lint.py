@@ -34,10 +34,10 @@ class Repo:
 
     def commit(self, subject, files=None, author=None, body=None):
         self.n += 1
-        for name, body in (files or {f"f{self.n}.txt": str(self.n)}).items():
+        for name, content in (files or {f"f{self.n}.txt": str(self.n)}).items():
             p = Path(self.path, name)
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(body + str(self.n))
+            p.write_text(content + str(self.n))
         self.git("add", "-A")
         extra = ["--author", author] if author else []
         message = ["-m", body] if body else []
