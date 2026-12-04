@@ -131,14 +131,27 @@ func (p *Proc) Stop() {
 	if p.Exited() {
 		return
 	}
-	terminateGroup(p.cmd.Process)
-	select {
-	case <-p.done:
-		return
-	case <-time.After(2 * time.Second):
+	stopGroup(p.cmd.Process, p.done, nil)
+}
+
+// stopGrace is how long a stopping process gets between SIGTERM and SIGKILL.
+const stopGrace = 2 * time.Second
+
+// stopGroup terminates p's process group (SIGTERM), runs unblock (if not nil) for a process
+// that needs more than the signal to get out of a blocking read, and SIGKILLs the group if
+// it has not exited within stopGrace. It returns once done is closed. A clean exit matters
+// beyond tidiness: a SIGKILLed instrumented binary writes no coverage counters (crs-i0t).
+func stopGroup(p *os.Process, done <-chan struct{}, unblock func()) {
+	terminateGroup(p)
+	if unblock != nil {
+		unblock()
 	}
-	killGroup(p.cmd.Process)
-	<-p.done
+	select {
+	case <-done:
+	case <-time.After(stopGrace):
+		killGroup(p)
+		<-done
+	}
 }
 
 // WaitLog fails the test unless substr appears in the output within timeout.
