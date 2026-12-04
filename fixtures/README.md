@@ -100,6 +100,23 @@ octal and `\p{^Name}`, rejects letter escapes it does not know (`\u`), and
 reads a `{` that does not start a repeat exactly as Go parses one (`{n}`,
 `{n,}`, `{n,m}`, digits only, no leading zero) as a literal.
 
+Go's parser is also stricter than Rust's in places, and looser in others.
+The `invalid-regex-stacked-*` cases are repeat operators straight after
+another (`a**`, `a{1}*`), which Go refuses. `unicode-property-names-match-loosely`
+and `invalid-regex-*unicode-property*` cover `\p` names, which Go resolves by a
+canonical form (case and `_ - ` ignored) against its categories, scripts and
+their long names only. `flag-groups-as-go-reads-them`,
+`named-groups-as-go-reads-them` and their `invalid-regex-*` companions cover
+Go's flags (`i m s U` only; `(?)`, `(?ii)`, `(?i-i)` allowed; a repeat right
+after `(?i)` applies to the atom before it) and group names (ASCII letters,
+digits, `_`; leading digits and repeated names allowed).
+`surrogate-code-points-never-match` covers `\x{D800}`-`\x{DFFF}` and `\p{Cs}`,
+which Go accepts but never matches.
+
+These verdicts are Go 1.27's (the toolchain `upstream/chisel` pins and CI's
+`stable`). They can change with Go: Go 1.26, for one, rejects multi-word
+script names such as `\p{Old_Italic}`, which Go 1.27 accepts.
+
 Other Go RE2 vs Rust `regex` differences found while porting (the Rust side
 handles them in `crates/core/src/go_regex.rs`, covered by unit tests rather
 than fixtures): `\d \w \s \b` (and negations) are ASCII-only in Go but Unicode in

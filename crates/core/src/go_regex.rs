@@ -1,18 +1,30 @@
 //! Go (RE2) to Rust `regex` pattern translation.
 //!
-//! Differences handled: `\d \w \s \b` (and negations) are ASCII-only in Go but
-//! Unicode in Rust; `\Q..\E` is unsupported in Rust; Go rejects repeat counts
-//! above 1000. Bracket expressions are re-read item by item as Go's parser
-//! reads them and re-emitted with every literal escaped: Rust's class set
-//! operators (`&&`, `--`, `~~`) are plain characters in Go, and Go has its own
-//! escapes (octal, `\p{^Name}`) and rejections (unknown POSIX names, `\Q`,
-//! reversed ranges). The authfile cases in `fixtures/users.json` hold Go's
-//! verdicts.
+//! The pattern is re-read the way Go's regexp/syntax parser reads it and
+//! written back in Rust syntax, so that Rust accepts exactly the patterns Go
+//! accepts and they match the same text. Differences handled: `\d \w \s \b`
+//! (and negations) are ASCII-only in Go but Unicode in Rust; `\Q..\E` is
+//! unsupported in Rust; Go rejects repeat counts above 1000 and stacked
+//! repeats (`a**`). Bracket expressions are re-read item by item and written
+//! with every literal escaped: Rust's class set operators (`&&`, `--`, `~~`)
+//! are plain characters in Go, and Go has its own escapes (octal,
+//! `\p{^Name}`) and rejections (unknown POSIX names, `\Q`, reversed ranges).
+//! Groups take only Go's flags (`i`, `m`, `s`, `U`) and Go's group names;
+//! `\p` names resolve as Go resolves them (see `unicode`); surrogate code
+//! points, which Go accepts and never matches, become classes matching
+//! nothing. The authfile cases in `fixtures/users.json` hold Go's verdicts.
+
+mod unicode;
+mod unicode_names;
 
 const DIGIT: &str = "0-9";
 const WORD: &str = "0-9A-Za-z_";
 const SPACE: &str = r"\t\n\f\r ";
 const MAX_REPEAT: u64 = 1000;
+const MAX_CODE_POINT: u32 = 0x10FFFF;
+/// Rust classes matching no character and every character.
+pub(super) const NOTHING: &str = r"[^\x{0}-\x{10FFFF}]";
+pub(super) const ANYTHING: &str = r"[\x{0}-\x{10FFFF}]";
 
 /// Ranges of an ASCII Perl class, by its lowercase letter.
 fn perl_class(letter: char) -> Option<&'static str> {
@@ -29,8 +41,23 @@ fn perl_class(letter: char) -> Option<&'static str> {
 pub fn translate(pattern: &str) -> Option<String> {
     let mut out = String::with_capacity(pattern.len());
     let mut chars = pattern.chars().peekable();
+    // Go refuses a repeat operator straight after another one (`a**`).
+    let mut after_repeat = false;
+    // A flag-only group (`(?i)`) pushes nothing in Go, so a repeat straight
+    // after it applies to the atom before it: its flags are held back until
+    // something else is written, and go after such a repeat.
+    let mut pending_flags = String::new();
     while let Some(&c) = chars.peek() {
+        let mark = out.len();
+        let mut repeated = false;
         match c {
+            '(' => {
+                chars.next();
+                match group(&mut chars)? {
+                    Group::Open(open) => out.push_str(&open),
+                    Group::Flags(flags) => pending_flags.push_str(&flags),
+                }
+            }
             '\\' => translate_escape(&mut chars, &mut out)?,
             '[' => {
                 chars.next();
@@ -39,20 +66,105 @@ pub fn translate(pattern: &str) -> Option<String> {
             '{' => {
                 chars.next();
                 match repeat(&mut chars)? {
-                    Some(counts) => out.push_str(&counts),
+                    Some(counts) => {
+                        out.push_str(&counts);
+                        repeated = true;
+                    }
                     None => out.push_str(r"\{"),
                 }
+            }
+            '*' | '+' | '?' => {
+                chars.next();
+                out.push(c);
+                repeated = true;
             }
             _ => {
                 chars.next();
                 out.push(c);
             }
         }
+        if repeated {
+            if after_repeat {
+                return None;
+            }
+            // A `?` after a repeat makes it lazy; it is not a second repeat.
+            if chars.next_if_eq(&'?').is_some() {
+                out.push('?');
+            }
+            out.push_str(&pending_flags);
+            pending_flags.clear();
+        } else if out.len() > mark {
+            out.insert_str(mark, &pending_flags);
+            pending_flags.clear();
+        }
+        after_repeat = repeated;
     }
+    out.push_str(&pending_flags);
     Some(out)
 }
 
-type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
+/// What a `(` starts, as Go's `parsePerlFlags` reads it.
+enum Group {
+    /// A group to write as is: a capture or a `(?flags:` group.
+    Open(String),
+    /// A flag-only group such as `(?i)` (empty if it changes nothing).
+    Flags(String),
+}
+
+/// Read a group opening; `chars` follows the `(`. Go has only the flags
+/// `i`, `m`, `s` and `U`, and names groups with ASCII letters, digits and
+/// `_`. A named group becomes a plain capture: names never affect a match,
+/// and Go allows a leading digit and a repeated name, which Rust does not.
+fn group(chars: &mut Chars<'_>) -> Option<Group> {
+    if chars.next_if_eq(&'?').is_none() {
+        return Some(Group::Open("(".to_owned()));
+    }
+    if chars.next_if_eq(&'<').is_some() || starts_with(chars, "P<") && chars.nth(1).is_some() {
+        let name = closed_by(chars, '>')?;
+        let valid = !name.is_empty() && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric());
+        return valid.then(|| Group::Open("(".to_owned()));
+    }
+    let (mut on, mut off) = (String::new(), String::new());
+    let (mut negated, mut saw_flag) = (false, false);
+    loop {
+        match chars.next()? {
+            flag @ ('i' | 'm' | 's' | 'U') => {
+                let set = if negated { &mut off } else { &mut on };
+                if !set.contains(flag) {
+                    set.push(flag);
+                }
+                saw_flag = true;
+            }
+            '-' if !negated => (negated, saw_flag) = (true, false),
+            end @ (':' | ')') => {
+                if negated && !saw_flag {
+                    return None;
+                }
+                // Turning a flag off wins: `(?i-i)` leaves it off.
+                on.retain(|flag| !off.contains(flag));
+                let flags = if off.is_empty() {
+                    on
+                } else {
+                    format!("{on}-{off}")
+                };
+                return Some(match (end, flags.is_empty()) {
+                    (':', _) => Group::Open(format!("(?{flags}:")),
+                    (_, true) => Group::Flags(String::new()),
+                    (_, false) => Group::Flags(format!("(?{flags})")),
+                });
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Whether `chars` starts with `prefix` (nothing consumed).
+fn starts_with(chars: &Chars<'_>, prefix: &str) -> bool {
+    let mut ahead = chars.clone();
+    prefix.chars().all(|c| ahead.next() == Some(c))
+}
+
+pub(super) type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
 
 /// What a reader found at the current position, for constructs that may or
 /// may not start there: `Some(Some(t))` it read one (and consumed it),
@@ -90,21 +202,17 @@ fn translate_class(chars: &mut Chars<'_>, out: &mut String) -> Option<()> {
             out.push_str(&class);
             continue;
         }
-        let lo = class_char(chars)?;
+        let lo = class_code_point(chars)?;
         let mut hi = lo;
         let mut ahead = chars.clone();
         if ahead.next() == Some('-') && ahead.next().is_some_and(|c| c != ']') {
             chars.next();
-            hi = class_char(chars)?;
+            hi = class_code_point(chars)?;
             if hi < lo {
                 return None;
             }
         }
-        push_literal(lo, out);
-        if hi != lo {
-            out.push('-');
-            push_literal(hi, out);
-        }
+        push_range(lo, hi, out);
     }
     out.push(']');
     Some(())
@@ -149,39 +257,24 @@ fn class_escape(chars: &mut Chars<'_>) -> Read<String> {
     }
     if matches!(letter, 'p' | 'P') {
         chars.nth(1);
-        return unicode_class(letter == 'P', chars).map(Some);
+        return unicode::class(letter == 'P', chars).map(Some);
     }
     Some(None)
-}
-
-/// The rest of a `\p`/`\P` class after its letter: a one-letter name or one
-/// in braces, where Go allows a leading `^` to negate (`\p{^Greek}`).
-fn unicode_class(negated: bool, chars: &mut Chars<'_>) -> Option<String> {
-    let mut name = match chars.next()? {
-        '{' => braced(chars)?,
-        c => c.to_string(),
-    };
-    let mut negated = negated;
-    if let Some(rest) = name.strip_prefix('^') {
-        negated = !negated;
-        name = rest.to_owned();
-    }
-    Some(format!("\\{}{{{name}}}", if negated { 'P' } else { 'p' }))
 }
 
 /// One character in a bracket expression: a literal or an escape (Go's
 /// `parseClassChar`). `None` at the end of the pattern or on an escape Go
 /// rejects.
-fn class_char(chars: &mut Chars<'_>) -> Option<char> {
+fn class_code_point(chars: &mut Chars<'_>) -> Option<u32> {
     match chars.next()? {
-        '\\' => escaped_char(chars),
-        c => Some(c),
+        '\\' => escaped_code_point(chars),
+        c => Some(c.into()),
     }
 }
 
 /// The character a `\` escape stands for, as Go's `parseEscape` reads it;
 /// `chars` follows the backslash.
-fn escaped_char(chars: &mut Chars<'_>) -> Option<char> {
+fn escaped_code_point(chars: &mut Chars<'_>) -> Option<u32> {
     let c = chars.next()?;
     match c {
         // A lone \1-\7 would be a backreference, which Go rejects.
@@ -194,48 +287,73 @@ fn escaped_char(chars: &mut Chars<'_>) -> Option<char> {
                 };
                 code = code * 8 + d.to_digit(8)?;
             }
-            char::from_u32(code)
+            Some(code)
         }
-        'x' => hex_char(chars),
-        'a' => Some('\x07'),
-        'f' => Some('\x0c'),
-        'n' => Some('\n'),
-        'r' => Some('\r'),
-        't' => Some('\t'),
-        'v' => Some('\x0b'),
-        c if c.is_ascii() && !c.is_ascii_alphanumeric() => Some(c),
+        'x' => hex_code_point(chars),
+        'a' => Some(0x07),
+        'f' => Some(0x0c),
+        'n' => Some(0x0a),
+        'r' => Some(0x0d),
+        't' => Some(0x09),
+        'v' => Some(0x0b),
+        c if c.is_ascii() && !c.is_ascii_alphanumeric() => Some(c.into()),
         _ => None,
     }
 }
 
-/// The text up to a closing `}`, consumed with it; `None` if there is none.
-fn braced(chars: &mut Chars<'_>) -> Option<String> {
+/// The text up to `close`, consumed with it; `None` if there is no `close`.
+pub(super) fn closed_by(chars: &mut Chars<'_>, close: char) -> Option<String> {
     let mut text = String::new();
     loop {
         match chars.next()? {
-            '}' => return Some(text),
+            c if c == close => return Some(text),
             c => text.push(c),
         }
     }
 }
 
 /// `\xHH` or `\x{H...}` after the `x`.
-fn hex_char(chars: &mut Chars<'_>) -> Option<char> {
+fn hex_code_point(chars: &mut Chars<'_>) -> Option<u32> {
     if chars.next_if_eq(&'{').is_some() {
-        let digits = braced(chars)?;
+        let digits = closed_by(chars, '}')?;
         if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
             return None;
         }
-        return char::from_u32(u32::from_str_radix(&digits, 16).ok()?);
+        let code = u32::from_str_radix(&digits, 16).ok()?;
+        return (code <= MAX_CODE_POINT).then_some(code);
     }
     let hi = chars.next()?.to_digit(16)?;
     let lo = chars.next()?.to_digit(16)?;
-    char::from_u32(hi * 16 + lo)
+    Some(hi * 16 + lo)
 }
 
 /// Append `c` to a Rust class so that it stands only for itself.
 fn push_literal(c: char, out: &mut String) {
     out.push_str(&regex::escape(c.encode_utf8(&mut [0; 4])));
+}
+
+/// Append the code points `lo..=hi` to a Rust class (or, when `lo == hi`,
+/// as a single atom). Go accepts surrogate code points, which no valid text
+/// contains, so it never matches them; Rust has no `char` for them. They
+/// are left out, and a range of nothing but surrogates becomes a class that
+/// matches nothing.
+fn push_range(lo: u32, hi: u32, out: &mut String) {
+    let mut wrote = false;
+    for (lo, hi) in [(lo, hi.min(0xD7FF)), (lo.max(0xE000), hi)] {
+        if let (Some(lo), Some(hi)) = (char::from_u32(lo), char::from_u32(hi))
+            && lo <= hi
+        {
+            push_literal(lo, out);
+            if hi != lo {
+                out.push('-');
+                push_literal(hi, out);
+            }
+            wrote = true;
+        }
+    }
+    if !wrote {
+        out.push_str(NOTHING);
+    }
 }
 
 /// Translate an escape outside brackets, as Go's parser reads it; `chars`
@@ -259,7 +377,10 @@ fn translate_escape(chars: &mut Chars<'_>, out: &mut String) -> Option<()> {
             chars.next();
             out.push_str(&regex::escape(&quoted_literal(chars)));
         }
-        _ => push_literal(escaped_char(chars)?, out),
+        _ => {
+            let code = escaped_code_point(chars)?;
+            push_range(code, code, out);
+        }
     }
     Some(())
 }
