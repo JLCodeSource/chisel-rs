@@ -37,7 +37,7 @@ def one(server, d, i):
     srv = subprocess.Popen([server, "server", "--host", "127.0.0.1", "--port", str(sp)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     wait_port(sp)
     pcap = os.path.join(d, f"{i}.pcap")
-    td = subprocess.Popen(["tcpdump", "-i", "lo", "-n", "-U", "-s", "200", "-w", pcap, f"tcp port {sp}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    td = subprocess.Popen(["tcpdump", "-i", "lo", "-n", "-U", "-s", "200", "-Z", "root", "-w", pcap, f"tcp port {sp}"], stdout=subprocess.DEVNULL, stderr=open(pcap + ".err", "w"))
     time.sleep(0.5)
     t0 = time.monotonic()
     cli = subprocess.Popen([GO, "client", f"http://127.0.0.1:{sp}", f"127.0.0.1:{lp}:127.0.0.1:{BP}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -46,7 +46,10 @@ def one(server, d, i):
     ready = (time.monotonic() - t0) * 1000
     time.sleep(0.2)
     cli.terminate(); cli.wait(); time.sleep(0.2); td.terminate(); td.wait(); srv.terminate(); srv.wait()
-    out = subprocess.run(["tcpdump", "-r", pcap, "-n", "-tt"], capture_output=True, text=True).stdout
+    r = subprocess.run(["tcpdump", "-r", pcap, "-n", "-tt"], capture_output=True, text=True)
+    out = r.stdout
+    if i.endswith("-0"):
+        print("DEBUG", i, open(pcap + ".err").read()[:300], os.path.getsize(pcap), r.stderr[:300], out[:600], sep="\n", flush=True)
     bursts = []  # [dir, start, end, bytes]
     for line in out.splitlines():
         m = re.match(r"(\d+\.\d+) IP 127\.0\.0\.1\.(\d+) > 127\.0\.0\.1\.(\d+):.*length (\d+)", line)
