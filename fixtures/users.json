@@ -2171,6 +2171,16 @@
       "error": "Invalid address regex",
       "file": "{\"u:p\":[\"\\\\u0041\"]}",
       "name": "invalid-regex-unknown-letter-escape"
+    },
+    {
+      "error": "Invalid address regex",
+      "file": "{\"u:p\":[\"\\\\p{Greek\"]}",
+      "name": "invalid-regex-unclosed-unicode-class"
+    },
+    {
+      "error": "Invalid address regex",
+      "file": "{\"u:p\":[\"[\\\\p{Greek]\"]}",
+      "name": "invalid-regex-bracket-unclosed-unicode-class"
     }
   ],
   "parse_auth": [

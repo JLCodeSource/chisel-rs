@@ -221,10 +221,20 @@ mod tests {
                     assert_eq!(got, Ok(want), "case {}", c.name);
                 }
                 (None, Some(msg), None) => {
-                    assert_eq!(got.unwrap_err().to_string(), msg, "case {}", c.name)
+                    assert_eq!(
+                        got.err()
+                            .unwrap_or_else(|| panic!("case {}: accepted", c.name))
+                            .to_string(),
+                        msg,
+                        "case {}",
+                        c.name
+                    )
                 }
                 (None, None, Some(prefix)) => {
-                    let msg = got.unwrap_err().to_string();
+                    let msg = got
+                        .err()
+                        .unwrap_or_else(|| panic!("case {}: accepted", c.name))
+                        .to_string();
                     assert!(msg.starts_with(&prefix), "case {}: {msg}", c.name);
                 }
                 _ => panic!("case {}: malformed fixture", c.name),
