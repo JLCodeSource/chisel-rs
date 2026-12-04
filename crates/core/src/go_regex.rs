@@ -218,7 +218,7 @@ fn braced(chars: &mut Chars<'_>) -> Option<String> {
 /// `\xHH` or `\x{H...}` after the `x`.
 fn hex_char(chars: &mut Chars<'_>) -> Option<char> {
     if chars.next_if_eq(&'{').is_some() {
-        let digits: String = chars.by_ref().take_while(|&c| c != '}').collect();
+        let digits = braced(chars)?;
         if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
             return None;
         }
