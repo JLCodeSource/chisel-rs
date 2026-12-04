@@ -183,8 +183,15 @@ async fn request_log_lines_reach_the_sink_of_a_verbose_server_only() {
 #[tokio::test]
 async fn proxy_errors_reach_the_sink_without_a_prefix() {
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let backend = format!("http://{}", closed.local_addr().unwrap());
+    let closed_addr = closed.local_addr().unwrap();
+    let backend = format!("http://{closed_addr}");
     drop(closed);
+    // The backend must stay closed for the whole test: if another process could listen on
+    // its port, the answer would not be a 502 (crs-izc).
+    assert!(
+        std::net::TcpListener::bind(closed_addr).is_err(),
+        "the closed backend's port {closed_addr} can be taken by another listener"
+    );
     let (sink, lines) = capture();
     let mut config = server::Config::default();
     config.key_seed = "logging-proxy-error".into();
