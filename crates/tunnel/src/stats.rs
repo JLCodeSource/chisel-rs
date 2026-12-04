@@ -3,7 +3,9 @@
 //! `sizestr.ToString` (`28B`, `1.5KB`).
 
 use std::fmt;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::task::{Context, Poll};
 
 /// Go's `cnet.ConnCount`: connections ever seen and currently open.
 #[derive(Debug, Default)]
@@ -115,14 +117,61 @@ where
 }
 
 /// Copy both ways until either side finishes (Go's `cio.Pipe`), returning the bytes sent
-/// (`a` to `b`) and received (`b` to `a`). A failed copy reports `(0, 0)`: tokio's
-/// bidirectional copy does not say how much it moved before the error.
+/// (`a` to `b`) and received (`b` to `a`). The bytes are counted as they are written, so a
+/// failed copy still reports what it moved, as Go's `io.Copy` does.
 pub async fn pipe<A, B>(a: &mut A, b: &mut B) -> (u64, u64)
 where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
 {
-    copy_both(a, b).await.unwrap_or((0, 0))
+    let mut a = Counted {
+        inner: a,
+        written: 0,
+    };
+    let mut b = Counted {
+        inner: b,
+        written: 0,
+    };
+    let _ = copy_both(&mut a, &mut b).await;
+    (b.written, a.written)
+}
+
+/// A stream that counts the bytes written into it.
+struct Counted<'a, T: ?Sized> {
+    inner: &'a mut T,
+    written: u64,
+}
+
+impl<T: tokio::io::AsyncRead + Unpin + ?Sized> tokio::io::AsyncRead for Counted<'_, T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: tokio::io::AsyncWrite + Unpin + ?Sized> tokio::io::AsyncWrite for Counted<'_, T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let written = Pin::new(&mut *self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = written {
+            self.written += n as u64;
+        }
+        written
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
 }
 
 /// Why [`pipe_remote`] had no channel to pipe through.
@@ -362,7 +411,10 @@ mod tests {
     /// Go's `cio.Pipe` keeps each direction's `io.Copy` count when the copy fails.
     #[tokio::test]
     async fn pipe_counts_what_a_failed_copy_moved() {
-        assert_eq!(pipe(&mut resets_after(b"hello"), &mut quiet()).await, (5, 0));
+        assert_eq!(
+            pipe(&mut resets_after(b"hello"), &mut quiet()).await,
+            (5, 0)
+        );
         assert_eq!(pipe(&mut quiet(), &mut resets_after(b"abc")).await, (0, 3));
     }
 
