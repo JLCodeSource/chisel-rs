@@ -334,11 +334,12 @@ struct Sink<W> {
 }
 
 impl<W: AsyncWrite + Unpin> Sink<W> {
-    fn new(w: W) -> Self {
-        Sink {
+    /// A sink for `w`, shared between the tasks that write packets to one channel.
+    fn shared(w: W) -> Arc<tokio::sync::Mutex<Self>> {
+        Arc::new(tokio::sync::Mutex::new(Sink {
             w,
             enc: Encoder::new(),
-        }
+        }))
     }
 
     async fn send(&mut self, src: &str, payload: &[u8]) -> io::Result<()> {
@@ -370,7 +371,7 @@ where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
     let (mut r, w) = tokio::io::split(stream);
-    let sink: SharedSink<S> = Arc::new(tokio::sync::Mutex::new(Sink::new(w)));
+    let sink = Sink::shared(w);
     let flows: Flows = Arc::default();
     let result = handle_writes(&mut r, host_port, limits, &sink, &flows).await;
     for (_, flow) in flows.lock().unwrap().drain() {
@@ -420,12 +421,20 @@ fn existing_flow(flows: &Flows, src: &str) -> Option<Arc<UdpSocket>> {
     flows.lock().unwrap().get(src).map(|f| f.socket.clone())
 }
 
-/// Remove `src`'s flow, but only if it is still the one using `socket`.
-fn remove_flow(flows: &Flows, src: &str, socket: &Arc<UdpSocket>) {
+/// Take `src`'s flow out of the table, but only if it is still the one using `socket`: a
+/// newer flow for the same source stays.
+fn take_flow(flows: &Flows, src: &str, socket: &Arc<UdpSocket>) -> Option<Flow> {
     let mut map = flows.lock().unwrap();
-    if map.get(src).is_some_and(|f| Arc::ptr_eq(&f.socket, socket))
-        && let Some(reader) = map.remove(src).and_then(|f| f.reader)
-    {
+    if map.get(src).is_some_and(|f| Arc::ptr_eq(&f.socket, socket)) {
+        map.remove(src)
+    } else {
+        None
+    }
+}
+
+/// Remove `src`'s flow if it is still the one using `socket`, stopping its reply reader.
+fn remove_flow(flows: &Flows, src: &str, socket: &Arc<UdpSocket>) {
+    if let Some(reader) = take_flow(flows, src, socket).and_then(|f| f.reader) {
         reader.abort();
     }
 }
@@ -499,14 +508,8 @@ async fn read_replies<S>(
             break;
         }
     }
-    // Detach first: removing our own entry must not abort this very task mid-cleanup.
-    let mut map = flows.lock().unwrap();
-    if map
-        .get(&src)
-        .is_some_and(|f| Arc::ptr_eq(&f.socket, &socket))
-    {
-        map.remove(&src);
-    }
+    // Drop our own entry without aborting its reader: that would abort this very task.
+    take_flow(&flows, &src, &socket);
 }
 
 // -- entry side: the end that listens for local UDP clients --
@@ -556,6 +559,17 @@ struct Chan<S> {
     sink: SharedSink<S>,
 }
 
+/// The listener's slot for its live channel.
+type ChanSlot<S> = Arc<Mutex<Option<Chan<S>>>>;
+
+/// Empty the slot if it still holds channel `id`: a channel opened since then stays.
+fn forget_chan<S>(chan: &ChanSlot<S>, id: u64) {
+    let mut c = chan.lock().unwrap();
+    if c.as_ref().is_some_and(|c| c.id == id) {
+        *c = None;
+    }
+}
+
 /// Forward datagrams arriving on `socket` through a channel from `open` and write what comes
 /// back to the peer that sent the request (Go `udpListener.run`, `tunnel_in_proxy_udp.go:90-190`).
 /// The channel is opened on the first packet and reopened after it is lost. Runs until the
@@ -572,7 +586,7 @@ where
         max: limits.max_conns,
         deadline: limits.deadline,
     }));
-    let chan: Arc<Mutex<Option<Chan<S>>>> = Arc::default();
+    let chan: ChanSlot<S> = Arc::default();
     let mut next_id = 0;
     let mut buf = vec![0u8; limits.max_size];
     loop {
@@ -589,7 +603,7 @@ where
                 let Ok(stream) = open().await else { continue };
                 next_id += 1;
                 let (r, w) = tokio::io::split(stream);
-                let sink: SharedSink<S> = Arc::new(tokio::sync::Mutex::new(Sink::new(w)));
+                let sink = Sink::shared(w);
                 *chan.lock().unwrap() = Some(Chan {
                     id: next_id,
                     sink: sink.clone(),
@@ -612,10 +626,7 @@ where
             .is_err()
         {
             // Dropped packet; forget the channel so the next one opens a fresh one.
-            let mut c = chan.lock().unwrap();
-            if c.as_ref().is_some_and(|c| c.id == id) {
-                *c = None;
-            }
+            forget_chan(&chan, id);
         }
     }
 }
@@ -626,7 +637,7 @@ async fn return_packets<S>(
     id: u64,
     socket: Arc<UdpSocket>,
     peers: Arc<Mutex<Peers>>,
-    chan: Arc<Mutex<Option<Chan<S>>>>,
+    chan: ChanSlot<S>,
 ) where
     S: AsyncRead + AsyncWrite,
 {
@@ -639,10 +650,7 @@ async fn return_packets<S>(
             break;
         }
     }
-    let mut c = chan.lock().unwrap();
-    if c.as_ref().is_some_and(|c| c.id == id) {
-        *c = None;
-    }
+    forget_chan(&chan, id);
 }
 
 #[cfg(test)]
