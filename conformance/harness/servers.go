@@ -13,11 +13,7 @@ import (
 // its own goroutine for every connection it accepts, and returns the address.
 func StartTCP(t testing.TB, handle func(net.Conn)) string {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { l.Close() })
+	l := listenLocal(t)
 	go func() {
 		for {
 			c, err := l.Accept()
@@ -39,10 +35,7 @@ func StartEcho(t testing.TB) string {
 // StartHTTP starts an HTTP server with h and returns its address.
 func StartHTTP(t testing.TB, h http.Handler) string {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	l := listenLocal(t)
 	srv := &http.Server{Handler: h}
 	go srv.Serve(l)
 	t.Cleanup(func() { srv.Close() })

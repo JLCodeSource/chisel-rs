@@ -23,12 +23,8 @@ type FreezableProxy struct {
 // (host:port) until test cleanup.
 func StartFreezableProxy(t testing.TB, target string) *FreezableProxy {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	l := listenLocal(t)
 	p := &FreezableProxy{Port: l.Addr().(*net.TCPAddr).Port}
-	t.Cleanup(func() { l.Close() })
 	go func() {
 		for {
 			src, err := l.Accept()

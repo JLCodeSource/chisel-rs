@@ -37,17 +37,6 @@ func (h *held) closeAll() {
 	}
 }
 
-// listenLocal listens on a free 127.0.0.1 port, closed at test cleanup.
-func listenLocal(t testing.TB) net.Listener {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { l.Close() })
-	return l
-}
-
 // StartSilentListener starts a TCP listener that accepts connections and
 // never reads or writes (until test cleanup); it returns its port. It stands
 // in for a server that stalls the client's handshake.
