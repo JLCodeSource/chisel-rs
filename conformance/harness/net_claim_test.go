@@ -42,12 +42,14 @@ func freePair(t *testing.T) int {
 	return 0
 }
 
-func writeClaim(t *testing.T, dir string, port, pid int) {
+// writeClaim records pid's claim on port in dir and returns the claim's path.
+func writeClaim(t *testing.T, dir string, port, pid int) string {
 	t.Helper()
 	path := filepath.Join(dir, strconv.Itoa(port))
 	if err := os.WriteFile(path, []byte(strconv.Itoa(pid)), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	return path
 }
 
 // deadPid is the pid of a process that has exited.
@@ -63,8 +65,8 @@ func deadPid(t *testing.T) int {
 // conformance:tags mvp
 func TestFreePortSkipsPortsClaimedByAnotherLiveProcess(t *testing.T) {
 	assertSkipsHeldPort(t, func(t *testing.T, p int) func() {
-		writeClaim(t, os.Getenv("CHISEL_PORT_CLAIMS"), p, os.Getppid()) // the go tool: alive for the whole test
-		return func() {}
+		path := writeClaim(t, os.Getenv("CHISEL_PORT_CLAIMS"), p, os.Getppid()) // the go tool: alive for the whole test
+		return func() { os.Remove(path) }
 	})
 }
 
