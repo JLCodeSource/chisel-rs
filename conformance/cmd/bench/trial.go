@@ -33,8 +33,10 @@ func freePort() (int, error) {
 
 // proc is a chisel child process whose resource usage is read after exit.
 type proc struct {
-	cmd  *exec.Cmd
-	done chan struct{}
+	cmd      *exec.Cmd
+	done     chan struct{}
+	stopOnce sync.Once
+	cpu, rss float64
 }
 
 func start(bin string, args ...string) (*proc, error) {
@@ -49,15 +51,19 @@ func start(bin string, args ...string) (*proc, error) {
 }
 
 // stop terminates the process and returns its CPU seconds and peak RSS in MB.
+// Later calls return the same figures, so a deferred stop is always safe.
 func (p *proc) stop() (cpu, rss float64) {
-	_ = p.cmd.Process.Signal(syscall.SIGTERM)
-	select {
-	case <-p.done:
-	case <-time.After(3 * time.Second):
-		_ = p.cmd.Process.Kill()
-		<-p.done
-	}
-	return usage(p.cmd.ProcessState)
+	p.stopOnce.Do(func() {
+		_ = p.cmd.Process.Signal(syscall.SIGTERM)
+		select {
+		case <-p.done:
+		case <-time.After(3 * time.Second):
+			_ = p.cmd.Process.Kill()
+			<-p.done
+		}
+		p.cpu, p.rss = usage(p.cmd.ProcessState)
+	})
+	return p.cpu, p.rss
 }
 
 // pollInterval is how long waitUntil sleeps between tries. It bounds how late
@@ -215,31 +221,21 @@ func runTrial(cfg Config, clientBin, serverBin string) (map[string]float64, erro
 	if err != nil {
 		return nil, err
 	}
-	srvStopped := false
-	var cli *proc
-	defer func() {
-		if cli != nil {
-			cli.stop()
-		}
-		if !srvStopped {
-			srv.stop()
-		}
-	}()
+	defer srv.stop()
 	t0 := time.Now()
-	cli, err = startListening("127.0.0.1:"+strconv.Itoa(lport), clientBin, "client", serverURL,
+	cli, err := startListening("127.0.0.1:"+strconv.Itoa(lport), clientBin, "client", serverURL,
 		fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%d", lport, bport))
 	if err != nil {
 		return nil, err
 	}
+	defer cli.stop()
 	out := map[string]float64{"connect_ms": ms(time.Since(t0))}
 	if err := driveTunnel(cfg, lport, t0, cli.done, out); err != nil {
 		return out, err
 	}
 
 	out["client_cpu_s"], out["client_rss_mb"] = cli.stop()
-	cli = nil
 	out["server_cpu_s"], out["server_rss_mb"] = srv.stop()
-	srvStopped = true
 
 	if cfg.StdioBytes > 0 {
 		v, err := stdioThroughput(clientBin, serverBin, bport, cfg.StdioBytes)

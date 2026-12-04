@@ -100,7 +100,6 @@ func runChainTrial(cfg Config, bin string, hops int) (map[string]float64, error)
 		cpu, _ := p.stop()
 		total += cpu
 	}
-	procs = nil
 	out["total_cpu_s"] = total
 	return out, nil
 }
