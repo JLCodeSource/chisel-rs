@@ -25,3 +25,30 @@ mod tests {
         assert_eq!(os_message(&plain), "bad thing");
     }
 }
+
+/// Go's `syscall.Errno.Error` on Windows asks `FormatMessage` for US English, so its lines
+/// read the same on every install; these run on the Windows lanes.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    /// WSAECONNREFUSED in en-US, whatever the runner's display language.
+    #[test]
+    fn format_message_asks_for_us_english() {
+        assert_eq!(
+            format_message(10061, EN_US).as_deref(),
+            Some("No connection could be made because the target machine actively refused it.")
+        );
+    }
+
+    /// A code the system has no message for reads as Go's `winapi error #N`.
+    #[test]
+    fn unknown_codes_read_like_go() {
+        let code = 0x2000_0001; // customer bit set: never a system message
+        assert_eq!(format_message(code as u32, EN_US), None);
+        assert_eq!(
+            os_message(&io::Error::from_raw_os_error(code)),
+            format!("winapi error #{code}")
+        );
+    }
+}
