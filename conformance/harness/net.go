@@ -23,6 +23,26 @@ var (
 // be handed the same port.
 func FreePort(t testing.TB) int {
 	t.Helper()
+	l := reservePort(t)
+	l.Close()
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+// listenLocal listens on a port as FreePort describes, closed at test cleanup, for the harness's
+// own servers. A kernel-chosen port (127.0.0.1:0) could be one FreePort has handed out for a
+// chisel process to bind later (crs-iq73). The listener is FreePort's own probe, kept open, so
+// no other process can take the port first.
+func listenLocal(t testing.TB) net.Listener {
+	t.Helper()
+	l := reservePort(t)
+	t.Cleanup(func() { l.Close() })
+	return l
+}
+
+// reservePort finds a port as FreePort describes, marks it returned, and hands back the
+// listener that proved it free.
+func reservePort(t testing.TB) net.Listener {
+	t.Helper()
 	candidate, where := func() int { return kernelFreePort(t) }, "from the kernel"
 	var lo, hi int
 	if _, err := fmt.Sscanf(os.Getenv("CHISEL_PORT_RANGE"), "%d-%d", &lo, &hi); err == nil && hi >= lo {
@@ -36,31 +56,11 @@ func FreePort(t testing.TB) int {
 			continue
 		}
 		if l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p)); err == nil {
-			l.Close()
 			portUsed[p] = true
-			return p
-		}
-	}
-	t.Fatalf("no free port %s", where)
-	return 0
-}
-
-// listenLocal listens on 127.0.0.1 at a port from FreePort, closed at test cleanup, for the
-// harness's own servers. A
-// kernel-chosen port (127.0.0.1:0) could be one FreePort has handed out for a chisel process to
-// bind later (crs-iq73); a FreePort port is never handed out twice. Another process may still
-// take the port between FreePort's probe and this listen, so a refused port is replaced.
-func listenLocal(t testing.TB) net.Listener {
-	t.Helper()
-	var err error
-	for range 10 {
-		var l net.Listener
-		if l, err = net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", FreePort(t))); err == nil {
-			t.Cleanup(func() { l.Close() })
 			return l
 		}
 	}
-	t.Fatalf("listen on a free port: %v", err)
+	t.Fatalf("no free port %s", where)
 	return nil
 }
 

@@ -84,7 +84,6 @@ func (o *OneShotEcho) Conns() int { return int(o.count.Load()) }
 func StartOneShotEcho(t testing.TB) *OneShotEcho {
 	t.Helper()
 	l := listenLocal(t)
-	t.Cleanup(func() { l.Close() })
 	o := &OneShotEcho{Addr: l.Addr().String()}
 	go func() {
 		for {

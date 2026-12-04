@@ -25,7 +25,6 @@ func StartFreezableProxy(t testing.TB, target string) *FreezableProxy {
 	t.Helper()
 	l := listenLocal(t)
 	p := &FreezableProxy{Port: l.Addr().(*net.TCPAddr).Port}
-	t.Cleanup(func() { l.Close() })
 	go func() {
 		for {
 			src, err := l.Accept()

@@ -14,7 +14,6 @@ import (
 func StartTCP(t testing.TB, handle func(net.Conn)) string {
 	t.Helper()
 	l := listenLocal(t)
-	t.Cleanup(func() { l.Close() })
 	go func() {
 		for {
 			c, err := l.Accept()
