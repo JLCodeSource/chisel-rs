@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -146,9 +147,58 @@ func ParseProfile(out string) ([]Block, error) {
 	return res, nil
 }
 
-// LineRange is a run of never-executed source lines and how many statements it holds.
+// LineRange is a run of never-executed source lines, how many statements it holds, and
+// the B-items (docs/behaviour.md) whose Go source it overlaps.
 type LineRange struct {
 	Start, End, Stmts int
+	Items             []string
+}
+
+// Cite is one Go source citation of a docs/behaviour.md item: lines Start-End of File,
+// relative to upstream/chisel.
+type Cite struct {
+	ID, File   string
+	Start, End int
+}
+
+// citeRe matches a citation such as main.go:45-48,104-114.
+var citeRe = regexp.MustCompile(`([\w./-]+\.go):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)`)
+
+// ParseBehaviour reads the Go source column (the third) of every B-item row of
+// docs/behaviour.md.
+func ParseBehaviour(md string) []Cite {
+	var res []Cite
+	for _, line := range strings.Split(md, "\n") {
+		cells := strings.Split(line, "|")
+		if len(cells) < 4 || !strings.HasPrefix(strings.TrimSpace(cells[1]), "B-") {
+			continue
+		}
+		id := strings.TrimSpace(cells[1])
+		for _, m := range citeRe.FindAllStringSubmatch(cells[3], -1) {
+			for _, r := range strings.Split(m[2], ",") {
+				lo, hi, _ := strings.Cut(r, "-")
+				start, _ := strconv.Atoi(lo)
+				end := start
+				if hi != "" {
+					end, _ = strconv.Atoi(hi)
+				}
+				res = append(res, Cite{ID: id, File: m[1], Start: start, End: end})
+			}
+		}
+	}
+	return res
+}
+
+// items returns the IDs of the cites of file that overlap lines start-end, in order,
+// each once.
+func items(cites []Cite, file string, start, end int) []string {
+	var ids []string
+	for _, c := range cites {
+		if c.File == file && c.Start <= end && start <= c.End && !slices.Contains(ids, c.ID) {
+			ids = append(ids, c.ID)
+		}
+	}
+	return ids
 }
 
 // FuncGap is a partially covered function and its never-executed lines.
@@ -158,9 +208,9 @@ type FuncGap struct {
 }
 
 // Gaps returns the partially covered functions of the user-facing packages with their
-// never-executed line ranges, in fr's order. A block belongs to the last function of its
-// file that starts at or before it.
-func Gaps(fr FuncReport, blocks []Block) []FuncGap {
+// never-executed line ranges, in fr's order, each range with the B-items of cites it
+// overlaps. A block belongs to the last function of its file that starts at or before it.
+func Gaps(fr FuncReport, blocks []Block, cites []Cite) []FuncGap {
 	byFile := map[string][]Block{}
 	for _, b := range blocks {
 		if !b.Executed {
@@ -190,7 +240,12 @@ func Gaps(fr FuncReport, blocks []Block) []FuncGap {
 			}
 		}
 		if len(mine) > 0 {
-			res = append(res, FuncGap{Func: f, Ranges: mergeRanges(mine)})
+			ranges := mergeRanges(mine)
+			rel := path.Join(strings.TrimPrefix(strings.TrimPrefix(f.Pkg, modPath), "/"), f.File)
+			for i := range ranges {
+				ranges[i].Items = items(cites, rel, ranges[i].Start, ranges[i].End)
+			}
+			res = append(res, FuncGap{Func: f, Ranges: ranges})
 		}
 	}
 	return res
@@ -280,6 +335,9 @@ func Report(pkgs []PkgCov, fr FuncReport, gaps []FuncGap) string {
 				sep = ""
 			}
 			fmt.Fprintf(&b, "%s `%s:%d-%d`", sep, g.Func.File, r.Start, r.End)
+			if len(r.Items) > 0 {
+				fmt.Fprintf(&b, " (%s)", strings.Join(r.Items, ", "))
+			}
 		}
 		b.WriteString("\n")
 	}
@@ -295,7 +353,7 @@ func GoToolCovdata(args ...string) (string, error) {
 
 // Generate writes report.md, percent.txt, func.txt and coverage.out into outDir from the
 // covdata directory covDir. behaviour is the path of docs/behaviour.md, whose Go source
-// citations name the B-items a gap belongs to. run invokes `go tool covdata <args>` and
+// citations name the B-items a gap belongs to ("" maps no gaps). run invokes `go tool covdata <args>` and
 // returns its stdout.
 func Generate(covDir, outDir, behaviour string, run func(args ...string) (string, error)) error {
 	in := "-i=" + covDir
@@ -334,10 +392,18 @@ func Generate(covDir, outDir, behaviour string, run func(args ...string) (string
 	if err != nil {
 		return err
 	}
+	var cites []Cite
+	if behaviour != "" {
+		md, err := os.ReadFile(behaviour)
+		if err != nil {
+			return err
+		}
+		cites = ParseBehaviour(string(md))
+	}
 	for name, content := range map[string]string{
 		"percent.txt": pctOut,
 		"func.txt":    funcOut,
-		"report.md":   Report(pkgs, fr, Gaps(fr, blocks)),
+		"report.md":   Report(pkgs, fr, Gaps(fr, blocks, cites)),
 	} {
 		if err := os.WriteFile(filepath.Join(outDir, name), []byte(content), 0o644); err != nil {
 			return err
