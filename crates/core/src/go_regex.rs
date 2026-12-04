@@ -2,7 +2,12 @@
 //!
 //! Differences handled: `\d \w \s \b` (and negations) are ASCII-only in Go but
 //! Unicode in Rust; `\Q..\E` is unsupported in Rust; Go rejects repeat counts
-//! above 1000.
+//! above 1000. Bracket expressions are re-read item by item as Go's parser
+//! reads them and re-emitted with every literal escaped: Rust's class set
+//! operators (`&&`, `--`, `~~`) are plain characters in Go, and Go has its own
+//! escapes (octal, `\p{^Name}`) and rejections (unknown POSIX names, `\Q`,
+//! reversed ranges). The authfile cases in `fixtures/users.json` hold Go's
+//! verdicts.
 
 const DIGIT: &str = "0-9";
 const WORD: &str = "0-9A-Za-z_";
@@ -253,4 +258,45 @@ fn repeat_too_large(chars: std::iter::Peekable<std::str::Chars<'_>>) -> bool {
         && body
             .split(',')
             .any(|n| n.parse::<u64>().is_ok_and(|n| n > MAX_REPEAT))
+}
+
+#[cfg(test)]
+mod tests {
+    // Go RE2 semantics that differ from the Rust regex crate's defaults
+    // (expected values verified with Go's regexp package).
+    use super::translate;
+
+    fn matches(pattern: &str, addr: &str) -> bool {
+        let translated = translate(pattern).expect("Go accepts the pattern");
+        regex::Regex::new(&translated).unwrap().is_match(addr)
+    }
+
+    #[test]
+    fn perl_classes_are_ascii_only() {
+        assert!(!matches(r"\d", "\u{663}"));
+        assert!(matches(r"\D", "\u{663}"));
+        assert!(!matches(r"\w", "é"));
+        assert!(matches(r"\W", "é"));
+        assert!(!matches(r"[\d]", "\u{663}"));
+        assert!(!matches(r"\s", "\u{b}")); // \v is not whitespace in RE2
+        assert!(matches(r"\s", "\t"));
+        assert!(matches(r"^\w+:\d+$", "host_1:80"));
+    }
+
+    #[test]
+    fn word_boundary_is_ascii() {
+        assert!(matches(r"\bfoo", "éfoo"));
+    }
+
+    #[test]
+    fn quote_meta_sequences() {
+        assert!(matches(r"\Qa.b\E", "a.b"));
+        assert!(!matches(r"\Qa.b\E", "axb"));
+    }
+
+    #[test]
+    fn repeat_count_over_1000_is_rejected() {
+        assert_eq!(translate("a{1001}"), None);
+        assert!(matches("^a{1000}$", &"a".repeat(1000)));
+    }
 }
