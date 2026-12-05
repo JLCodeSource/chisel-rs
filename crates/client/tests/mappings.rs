@@ -459,8 +459,8 @@ async fn relayed(mappings: serde_json::Value, list: Duration) -> Relayed {
     config.identity = test_keys::openssh(&key);
     config.min_retry_interval = Duration::from_millis(50);
     config.max_retry_interval = Duration::from_millis(200);
+    config.mappings_list_interval = list;
     let client = Client::new(config).unwrap();
-    client.set_mapping_list_interval(list);
     client.start().await.unwrap();
     assert!(timeout(LONG, client.ready()).await.expect("connects"));
     Relayed {

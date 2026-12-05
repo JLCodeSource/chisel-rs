@@ -163,11 +163,11 @@ pub(crate) struct Mappings {
     ops: tokio::sync::Mutex<()>,
     state: Arc<Mutex<State>>,
     /// How often a connection lists the server's mappings (§5).
-    list_every: Mutex<Duration>,
+    list_every: Duration,
 }
 
 /// The periodic `mapping-list@D`'s interval (§5).
-pub(crate) const LIST_EVERY: Duration = Duration::from_secs(30);
+pub const LIST_EVERY: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct State {
@@ -243,19 +243,15 @@ impl std::fmt::Debug for Mappings {
 }
 
 impl Mappings {
-    pub fn new(log: Logger, slot: Slot, wait: Duration) -> Mappings {
+    pub fn new(log: Logger, slot: Slot, wait: Duration, list_every: Duration) -> Mappings {
         Mappings {
             log,
             slot,
             wait,
             ops: tokio::sync::Mutex::default(),
             state: Arc::default(),
-            list_every: Mutex::new(LIST_EVERY),
+            list_every,
         }
-    }
-
-    pub fn set_list_interval(&self, every: Duration) {
-        *lock(&self.list_every) = every;
     }
 
     /// Add every mapping again on a new connection, in order (§9). One the server refuses
@@ -304,8 +300,7 @@ impl Mappings {
     /// tear one down.
     pub async fn poll(&self, session: &Handle<Handler>) {
         loop {
-            let every = *lock(&self.list_every);
-            tokio::time::sleep(every).await;
+            tokio::time::sleep(self.list_every).await;
             let _op = self.ops.lock().await;
             let (Some(domain), false) = (self.domain(), self.state().desired.is_empty()) else {
                 continue;

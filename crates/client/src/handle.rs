@@ -72,6 +72,10 @@ pub struct Config {
     /// Needs `extended`. Not yet a stable API (crs-10g.2.4). `None`: no VPN.
     #[doc(hidden)]
     pub vpn: Option<crate::vpn::VpnConfig>,
+    /// How often, while dynamic mappings exist, the client lists the server's to find ones
+    /// the server removed, for instance after a policy change (decision 0011 §5); they then
+    /// show as [`MappingState::Failed`](crate::MappingState::Failed). Default 30 s.
+    pub mappings_list_interval: Duration,
 }
 
 /// A jump hop of a chain (decision 0012 §4): its server and the per-connection settings of
@@ -127,6 +131,7 @@ impl Default for Config {
             chain: Vec::new(),
             identity: String::new(),
             vpn: None,
+            mappings_list_interval: crate::mappings::LIST_EVERY,
         }
     }
 }
@@ -461,6 +466,7 @@ impl Client {
                     log.clone(),
                     live.subscribe(),
                     ssh_wait,
+                    config.mappings_list_interval,
                 )),
                 live,
                 ssh_wait,
@@ -625,12 +631,6 @@ impl Client {
             .remove(&link, id, drain)
             .await
             .map_err(Error::Mapping)
-    }
-
-    /// How often a connection lists the server's mappings to find ones it removed (30s).
-    #[doc(hidden)]
-    pub fn set_mapping_list_interval(&self, every: Duration) {
-        self.prepared.mappings.set_list_interval(every);
     }
 
     /// The current connection and its wire-name domain, when it agreed `mappings`.
