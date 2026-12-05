@@ -140,5 +140,56 @@ class CoreVisibility(unittest.TestCase):
                     self.assertEqual(hidden(attributes), name not in re_exported)
 
 
+PIN = ROOT / "crates" / "cli" / "tests" / "reexports.rs"
+
+
+def chisel_rs_modules():
+    """{module: {crate: names}} for each `pub use <crate>::…::{A, B};` (or a single name)
+    inside a `pub mod` block of chisel_rs's lib.rs."""
+    found = {}
+    for module, body in re.findall(r"(?ms)^pub mod (\w+) \{\n(.*?)^\}", CHISEL_RS_LIB.read_text()):
+        for crate, names in re.findall(r"pub use (\w+)(?:::\w+)*::(\{[^}]*\}|\w+);", body):
+            found.setdefault(module, {}).setdefault(crate, set()).update(
+                n.strip() for n in names.strip("{}").split(",") if n.strip()
+            )
+    return found
+
+
+def module_names(module):
+    return set().union(*chisel_rs_modules()[module].values())
+
+
+class ReExportVisibility(unittest.TestCase):
+    """Everything visible in the crates chisel_rs re-exports from is chisel_rs API, and
+    crates/cli/tests/reexports.rs pins every re-exported name (crs-t7mm, crs-o1lp)."""
+
+    def test_the_pin_names_every_re_export(self):
+        pinned = {
+            module: {n.strip() for n in names.split(",") if n.strip()}
+            for module, names in re.findall(r"chisel_rs::(\w+) => ([\w, ]+)", PIN.read_text())
+        }
+        self.assertEqual(set(pinned), set(chisel_rs_modules()))
+        for module, names in pinned.items():
+            with self.subTest(module=module):
+                self.assertEqual(names, module_names(module))
+
+    def test_server_and_client_show_only_what_chisel_rs_re_exports(self):
+        for crate, module in (("server", "server"), ("client", "client")):
+            text = (ROOT / "crates" / crate / "src" / "lib.rs").read_text()
+            visible = {name for name, attrs in top_level_items(text).items() if not hidden(attrs)}
+            for names in re.findall(r"(?m)^pub use [\w:]*?(\{[^}]*\}|\w+);", text):
+                visible.update(n.strip() for n in names.strip("{}").split(",") if n.strip())
+            with self.subTest(crate=crate):
+                self.assertEqual(visible, module_names(module))
+
+    def test_core_exports_only_the_macros_0_2_0_shipped(self):
+        # log_info! and log_debug! were visible in 0.2.0; hiding them within 0.2.x fails the
+        # check (macro_now_doc_hidden), so they go in 0.3. No new exported macro.
+        exported = set()
+        for path in (CORE_LIB.parent).rglob("*.rs"):
+            exported.update(re.findall(r"#\[macro_export\]\nmacro_rules! (\w+)", path.read_text()))
+        self.assertEqual(exported, {"log_info", "log_debug"})
+
+
 if __name__ == "__main__":
     unittest.main()
