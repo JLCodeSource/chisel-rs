@@ -36,3 +36,24 @@ async fn wait_or_interrupt<E, W: Future<Output = Result<(), E>>>(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Decision 0005 §1: an extension flag without `--extended` is a usage error naming both.
+    /// No extension defines a flag yet, so these stand in for the first one's.
+    #[test]
+    fn extension_flags_need_extended() {
+        assert_eq!(
+            require_extended(false, &["--key"]),
+            Err("flag --key requires --extended".to_string())
+        );
+        assert_eq!(
+            require_extended(false, &["--vpn", "--key"]),
+            Err("flag --vpn requires --extended".to_string())
+        );
+        assert_eq!(require_extended(true, &["--key"]), Ok(()));
+        assert_eq!(require_extended(false, &[]), Ok(()));
+    }
+}
