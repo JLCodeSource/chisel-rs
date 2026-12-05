@@ -106,7 +106,8 @@ impl Offer {
     }
 }
 
-/// The server's answer: at most one version per offered name, and the server's domain.
+/// The server's answer: at most one version per offered name, per-extension data, and the
+/// server's domain.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Answer {
@@ -114,6 +115,10 @@ pub struct Answer {
     pub v: u32,
     #[serde(rename = "Accept")]
     pub accept: BTreeMap<String, u32>,
+    /// Per-extension data, keyed by capability name; each extension defines its object
+    /// (decision 0006 §6). The server fills it after [`Answer::select`].
+    #[serde(rename = "Data", default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub data: BTreeMap<String, serde_json::Value>,
     #[serde(rename = "Domain", default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
 }
@@ -135,16 +140,14 @@ impl Answer {
         Answer {
             v: ENVELOPE,
             accept,
+            data: BTreeMap::new(),
             domain: domain.map(str::to_owned),
         }
     }
 
     /// What this answer agrees.
     pub fn agreed(&self) -> Extensions {
-        Extensions {
-            versions: self.accept.clone(),
-            domain: self.domain.clone(),
-        }
+        Extensions::of(self.clone(), |_| true)
     }
 
     /// The `config` success reply payload: `{"ChiselRsExtensions":{…}}`.
@@ -163,10 +166,34 @@ impl Answer {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Extensions {
     versions: BTreeMap<String, u32>,
+    data: BTreeMap<String, serde_json::Value>,
     domain: Option<String>,
 }
 
 impl Extensions {
+    /// The extensions `answer` agrees that `keep` keeps, with their data.
+    fn of(answer: Answer, keep: impl Fn(&str) -> bool) -> Extensions {
+        let versions: BTreeMap<String, u32> =
+            answer.accept.into_iter().filter(|(n, _)| keep(n)).collect();
+        let data = answer
+            .data
+            .into_iter()
+            .filter(|(n, _)| versions.contains_key(n))
+            .collect();
+        Extensions {
+            versions,
+            data,
+            domain: answer.domain,
+        }
+    }
+
+    /// The server's data for agreed extension `name` (decision 0006 §6), as its JSON object.
+    /// Internal: each extension shows its data through accessors of its own.
+    #[doc(hidden)]
+    pub fn data(&self, name: &str) -> Option<&serde_json::Value> {
+        self.data.get(name)
+    }
+
     /// The agreed version of extension `name`; `None` when it was not agreed.
     pub fn version(&self, name: &str) -> Option<u32> {
         self.versions.get(name).copied()
@@ -243,21 +270,18 @@ pub fn read_answer(
         }
     }
     match pinned {
-        Some(p) if answer.domain.as_deref() != Some(p) => Outcome::DomainMismatch {
-            extensions: Extensions {
-                versions: answer
-                    .accept
-                    .into_iter()
-                    .filter(|(n, _)| capability(n).is_some_and(|c| !c.wire_names))
-                    .collect(),
-                domain: None,
-            },
-            answered: answer.domain,
-        },
-        _ => Outcome::Agreed(Extensions {
-            versions: answer.accept,
-            domain: answer.domain,
-        }),
+        Some(p) if answer.domain.as_deref() != Some(p) => {
+            let answered = answer.domain.clone();
+            let mut extensions =
+                Extensions::of(answer, |n| capability(n).is_some_and(|c| !c.wire_names));
+            extensions.domain = None;
+            Outcome::DomainMismatch {
+                extensions,
+                answered,
+            }
+        }
+        // Every accepted name was offered, so this client implements it.
+        _ => Outcome::Agreed(Extensions::of(answer, |_| true)),
     }
 }
 
