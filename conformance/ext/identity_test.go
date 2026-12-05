@@ -40,6 +40,12 @@ func openedAs(name string, key harness.ClientKey) string {
 	return "Open (user=" + name + " key=" + key.Fingerprint + " addr="
 }
 
+// authenticatedAs is the client's line once the server bound its key to identity name
+// (decision 0006 §5).
+func authenticatedAs(name string, key harness.ClientKey) string {
+	return "Authenticated as identity " + name + " (key " + key.Fingerprint + ")"
+}
+
 // failsToConnect runs a client of s with remote until it gives up (--max-retry-count 0), and
 // returns its output.
 func failsToConnect(t *testing.T, s *harness.Server) string {
@@ -61,14 +67,15 @@ func TestExtIdentityKeyAccepted(t *testing.T) {
 		"alice": {Keys: []string{key.Public}, Remotes: []string{only(echo)}},
 	})
 	local := fmt.Sprintf("127.0.0.1:%d", harness.FreePort(t))
-	harness.StartClient(t, withKey(srv, key), local+":"+echo)
+	c := harness.StartClient(t, withKey(srv, key), local+":"+echo)
 	harness.AssertRoundTrip(t, local)
 	srv.WaitLog(t, openedAs("alice", key), identityWait)
+	c.WaitLog(t, authenticatedAs("alice", key), identityWait)
 
 	// Another target is outside alice's remotes.
 	other := harness.StartEcho(t)
-	c := harness.SpawnClient(t, withKey(srv, key, "--max-retry-count", "0"), fmt.Sprintf("127.0.0.1:%d:%s", harness.FreePort(t), other))
-	c.WaitLog(t, "access to '"+other+"' denied", identityWait)
+	denied := harness.SpawnClient(t, withKey(srv, key, "--max-retry-count", "0"), fmt.Sprintf("127.0.0.1:%d:%s", harness.FreePort(t), other))
+	denied.WaitLog(t, "access to '"+other+"' denied", identityWait)
 }
 
 // An unknown key is refused (and logged by the server); with --auth the client says so and
@@ -82,6 +89,9 @@ func TestExtIdentityUnknownKeyFallsBackToPassword(t *testing.T) {
 	c := harness.StartClient(t, withKey(srv, stranger, "--auth", "bob:pass-b"), remote)
 	harness.AssertRoundTrip(t, local)
 	c.WaitLog(t, keyFallback, identityWait)
+	if strings.Contains(c.Logs(), "Authenticated as identity") {
+		t.Fatalf("a password session claimed an identity:\n%s", c.Logs())
+	}
 	srv.WaitLog(t, "Login failed for key "+stranger.Fingerprint, identityWait)
 	srv.WaitLog(t, "Open (user=bob addr=", identityWait)
 }
@@ -208,8 +218,9 @@ func TestExtIdentityOnTheLastHopOfAChain(t *testing.T) {
 	a := harness.StartServer(t)
 	last, _ := identityServer(t, map[string]harness.Identity{"alice": {Keys: []string{key.Public}, Remotes: []string{"*"}}})
 	remote, local := echoRemote(t)
-	startChain(t, chainVia(last, hops(a), "--identity", key.Path), nil, remote)
+	c := startChain(t, chainVia(last, hops(a), "--identity", key.Path), nil, remote)
 	harness.AssertRoundTrip(t, local)
+	c.WaitLog(t, "client: "+authenticatedAs("alice", key), identityWait)
 	last.WaitLog(t, openedAs("alice", key), identityWait)
 	a.WaitLog(t, "Open (user=- addr=", identityWait)
 }
