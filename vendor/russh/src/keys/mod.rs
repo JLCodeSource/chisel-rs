@@ -843,25 +843,10 @@ Cog3JMeTrb3LiPHgN6gU2P30MRp6L1j1J/MtlOAr5rux
     #[cfg(unix)]
     async fn test_client_agent(key: PrivateKey) -> Result<(), Box<dyn std::error::Error>> {
         env_logger::try_init().unwrap_or(());
-        use std::process::Stdio;
-
-        let dir = tempfile::tempdir()?;
-        let agent_path = dir.path().join("agent");
-        let mut agent = tokio::process::Command::new("ssh-agent")
-            .arg("-a")
-            .arg(&agent_path)
-            .arg("-D")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-
-        // Wait for the socket to be created
-        while agent_path.canonicalize().is_err() {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        let (mut agent, agent_path, _dir) = crate::test_agent::spawn_agent().await?;
 
         let public = key.public_key();
-        let stream = tokio::net::UnixStream::connect(&agent_path).await?;
+        let stream = crate::test_agent::connect_agent(&agent_path).await?;
         let mut client = agent::client::AgentClient::connect(stream);
         client.add_identity(&key, &[]).await?;
         client.request_identities().await?;
@@ -1082,32 +1067,6 @@ Cog3JMeTrb3LiPHgN6gU2P30MRp6L1j1J/MtlOAr5rux
         }
     }
 
-    /// Helper to spawn an ssh-agent and return the agent process and socket path
-    #[cfg(unix)]
-    async fn spawn_agent() -> Result<
-        (tokio::process::Child, std::path::PathBuf, tempfile::TempDir),
-        Box<dyn std::error::Error>,
-    > {
-        use std::process::Stdio;
-
-        let dir = tempfile::tempdir()?;
-        let agent_path = dir.path().join("agent");
-        let agent = tokio::process::Command::new("ssh-agent")
-            .arg("-a")
-            .arg(&agent_path)
-            .arg("-D")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-
-        // Wait for the socket to be created
-        while agent_path.canonicalize().is_err() {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-
-        Ok((agent, agent_path, dir))
-    }
-
     /// Helper to create a test certificate
     #[cfg(unix)]
     fn create_test_cert(ca_key: &PrivateKey, user_key: &PrivateKey) -> ssh_key::Certificate {
@@ -1145,7 +1104,7 @@ Cog3JMeTrb3LiPHgN6gU2P30MRp6L1j1J/MtlOAr5rux
 
         env_logger::try_init().unwrap_or(());
 
-        let (mut agent, agent_path, dir) = spawn_agent().await.unwrap();
+        let (mut agent, agent_path, dir) = crate::test_agent::spawn_agent().await.unwrap();
 
         // Create a CA key and user key
         let ca_key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
@@ -1271,7 +1230,7 @@ Cog3JMeTrb3LiPHgN6gU2P30MRp6L1j1J/MtlOAr5rux
 
         env_logger::try_init().unwrap_or(());
 
-        let (mut agent, agent_path, dir) = spawn_agent().await.unwrap();
+        let (mut agent, agent_path, dir) = crate::test_agent::spawn_agent().await.unwrap();
 
         // Create a CA key and user key
         let ca_key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
@@ -1346,7 +1305,7 @@ Cog3JMeTrb3LiPHgN6gU2P30MRp6L1j1J/MtlOAr5rux
 
         env_logger::try_init().unwrap_or(());
 
-        let (mut agent, agent_path, _dir) = spawn_agent().await.unwrap();
+        let (mut agent, agent_path, _dir) = crate::test_agent::spawn_agent().await.unwrap();
 
         // Create a CA key and user key, but DON'T add them to the agent
         let ca_key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
@@ -1398,7 +1357,7 @@ Cog3JMeTrb3LiPHgN6gU2P30MRp6L1j1J/MtlOAr5rux
 
         env_logger::try_init().unwrap_or(());
 
-        let (mut agent, agent_path, _dir) = spawn_agent().await.unwrap();
+        let (mut agent, agent_path, _dir) = crate::test_agent::spawn_agent().await.unwrap();
 
         // Create a key but DON'T add it to the agent
         let key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
@@ -1478,7 +1437,7 @@ Cog3JMeTrb3LiPHgN6gU2P30MRp6L1j1J/MtlOAr5rux
 
         env_logger::try_init().unwrap_or(());
 
-        let (mut agent, agent_path, dir) = spawn_agent().await.unwrap();
+        let (mut agent, agent_path, dir) = crate::test_agent::spawn_agent().await.unwrap();
 
         // Create RSA CA key and user key
         let ca_key = PrivateKey::random(
@@ -1572,7 +1531,7 @@ Cog3JMeTrb3LiPHgN6gU2P30MRp6L1j1J/MtlOAr5rux
 
         env_logger::try_init().unwrap_or(());
 
-        let (mut agent, agent_path, dir) = spawn_agent().await.unwrap();
+        let (mut agent, agent_path, dir) = crate::test_agent::spawn_agent().await.unwrap();
 
         // Create RSA CA key and user key
         let ca_key = PrivateKey::random(

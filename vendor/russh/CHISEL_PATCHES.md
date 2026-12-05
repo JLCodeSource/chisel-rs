@@ -176,8 +176,12 @@ installed there. Nothing is skipped: the 8 ignored doctests in `src/server/mod.r
 `../files/id_ed25519.pub`, upstream's repository layout; that fixture is
 `vendor/files/id_ed25519.pub` (a throwaway public key, not part of the published crate).
 
-One upstream test differs from 0.65.4, test-only (not a `CHISEL PATCH`, russh is unchanged):
-`tests/test_contention.rs` binds its listeners before anything connects to them (the forwarded
-one before the server answers `tcpip_forward`, on a port the server picks), where upstream's could
-connect before the bind (crs-amf). Keep it when rebasing onto a newer russh, or drop it once the
-fix is upstream (crs-xaa).
+Two upstream tests differ from 0.65.4, test-only (not `CHISEL PATCH`es, russh is unchanged).
+Keep them when rebasing onto a newer russh, or drop each once its fix is upstream:
+- `tests/test_contention.rs` binds its listeners before anything connects to them (the forwarded
+  one before the server answers `tcpip_forward`, on a port the server picks), where upstream's could
+  connect before the bind (crs-amf, upstream report crs-xaa).
+- The ssh-agent tests (`test_client_agent*` and the agent certificate tests in `src/keys/mod.rs`
+  and `src/tests.rs`) spawn the agent through `src/test_agent.rs`, which retries the connect until
+  the agent accepts. Upstream's waited only for the socket file, which ssh-agent creates at `bind`,
+  before it `listen`s, so a connect could be refused (crs-kb92).
