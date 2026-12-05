@@ -379,6 +379,7 @@ dependencies = [
  "chisel-rs-client",
  "chisel-rs-core",
  "chisel-rs-server",
+ "chisel-test-keys",
  "clap",
  "rustls",
  "rustls-pki-types",
@@ -395,6 +396,7 @@ dependencies = [
  "chisel-rs-russh",
  "chisel-rs-server",
  "chisel-rs-tunnel",
+ "chisel-test-keys",
  "rustls",
  "tokio",
 ]
@@ -523,6 +525,13 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "chisel-test-keys"
+version = "0.0.0"
+dependencies = [
+ "chisel-rs-russh",
 ]
 
 [[package]]

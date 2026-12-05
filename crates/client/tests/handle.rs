@@ -91,7 +91,7 @@ fn an_invalid_auth_string_is_an_auth_error_with_gos_text() {
     );
 }
 
-use chisel_client::test_keys::{self, TempFile};
+use chisel_test_keys::{self as test_keys, TempFile};
 
 /// A fresh ed25519 key, given inline as `CHISEL_IDENTITY` may give it.
 fn inline_key() -> String {

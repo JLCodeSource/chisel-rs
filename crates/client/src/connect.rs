@@ -1753,12 +1753,12 @@ mod tests {
 
     /// The test-only ed25519 client key.
     fn test_identity() -> Arc<russh::keys::PrivateKey> {
-        Arc::new(crate::test_keys::ed25519())
+        Arc::new(chisel_test_keys::ed25519())
     }
 
     /// `alice:<a password made up for this test>`.
     fn alice() -> String {
-        format!("alice:{}", crate::test_keys::password())
+        format!("alice:{}", chisel_test_keys::password())
     }
 
     /// The SSH handshake and authentication with `opts`, against `server` over TCP.

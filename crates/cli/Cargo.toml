@@ -44,6 +44,8 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [dev-dependencies]
+# Unpublished, and with no version, so `cargo package` drops it (crs-3cx5).
+chisel-test-keys = { path = "../test-keys" }
 tokio.workspace = true
 rustls.workspace = true
 rustls-pki-types = "1"
