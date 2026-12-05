@@ -402,6 +402,12 @@ async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
     .unwrap_or_else(|_| panic!("{what}"));
 }
 
+/// Nothing listens on `addr`: it can be bound. Unlike a refused connect, which takes about
+/// 2 s on Windows, this answers at once on every platform.
+fn free(addr: &str) -> bool {
+    std::net::TcpListener::bind(addr).is_ok()
+}
+
 /// Whether `addr` echoes now.
 fn echoes(addr: &str) -> bool {
     let Ok(mut conn) = std::net::TcpStream::connect(addr) else {
@@ -475,6 +481,13 @@ async fn relayed(mappings: serde_json::Value, list: Duration) -> Relayed {
 impl Relayed {
     /// Cut the connection, wait until the client has seen it go, then let it back.
     async fn outage(&mut self) {
+        self.cut().await;
+        self.restore().await;
+    }
+
+    /// Cut the connection and wait until the client has seen it go. It cannot reconnect
+    /// until [`Relayed::restore`].
+    async fn cut(&mut self) {
         self.relay.task.abort();
         let _ = (&mut self.relay.task).await;
         let client = &self.client;
@@ -482,6 +495,10 @@ impl Relayed {
             client.extensions().is_none()
         })
         .await;
+    }
+
+    /// Let the client reach the server again.
+    async fn restore(&mut self) {
         let to = self.server.local_addr().unwrap();
         self.relay = Relay::start(&self.relay.addr.to_string(), to).await;
     }
@@ -517,15 +534,19 @@ async fn a_reconnect_re_adds_every_mapping() {
         .add_mapping(Mapping::new("db", format!("{local}:{target}")))
         .await
         .unwrap();
-    r.outage().await;
+    assert!(!free(&reverse), "the probe sees the live reverse listener");
+    // The client stays cut off while the bind is checked: once it reconnects, the re-add
+    // binds it again within milliseconds.
+    r.cut().await;
     eventually("the session's end closed its reverse bind", || {
-        std::net::TcpStream::connect(&reverse).is_err()
+        free(&reverse)
     })
     .await;
     assert!(
         std::net::TcpStream::connect(&local).is_ok(),
         "the forward listener stays bound"
     );
+    r.restore().await;
     assert!(timeout(LONG, r.client.ready()).await.unwrap());
     eventually("the reverse mapping came back", || echoes(&reverse)).await;
     eventually("the forward mapping works again", || echoes(&local)).await;
