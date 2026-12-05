@@ -1,0 +1,123 @@
+"""Guard: CI runs `cargo semver-checks` on the `chisel-rs` library API (decision 0004 section 6, crs-246).
+
+- `chisel-rs` is the one crate with a stable API, but nearly all of it is re-exported
+  (`chisel_rs::server::Server` is `chisel_server::Server`). cargo-semver-checks reads rustdoc
+  JSON, which describes only a crate's own items, so a method removed from a re-exported type
+  passes a check of `chisel-rs` alone. The crates whose types `chisel_rs` re-exports are
+  therefore checked too. They still have no stable API of their own; an item the check flags
+  that is not part of the `chisel_rs` API is made `#[doc(hidden)]` or `pub(crate)`;
+- `chisel-rs-tunnel` and the russh fork are not checked: nothing of theirs is re-exported;
+- the baseline is each crate's last release on crates.io (cargo-semver-checks' default), so
+  within 0.2.x a breaking change fails until the version says 0.3;
+- the tool version is pinned, so a new lint release cannot fail an unrelated pull request;
+- it runs on pull requests to `dev` and `main` and on pushes to them, when Rust code or
+  manifests change;
+- docs/publishing.md gives the same command and says why the internal crates are in it.
+"""
+
+import re
+import tomllib
+import unittest
+from pathlib import Path
+
+from workflow_jobs import WORKFLOWS, job, top
+
+ROOT = Path(__file__).resolve().parent.parent
+WORKFLOW = WORKFLOWS / "semver.yml"
+PATHS = '["crates/**", "vendor/**", "Cargo.toml", "Cargo.lock", ".github/workflows/semver.yml"]'
+CORE_LOG = ROOT / "crates" / "core" / "src" / "log.rs"
+CORE_LIB = ROOT / "crates" / "core" / "src" / "lib.rs"
+CHISEL_RS_LIB = ROOT / "crates" / "cli" / "src" / "lib.rs"
+# A top-level item with the attribute and doc lines just above it.
+ITEM = re.compile(r"(?m)((?:^(?:#\[.*\]|///.*)\n)*)^pub (?:mod|struct|enum|fn) (\w+)")
+
+
+def top_level_items(text):
+    """{name: its attribute and doc lines} for each top-level `pub` item in `text`."""
+    return {m.group(2): m.group(1) for m in ITEM.finditer(text)}
+
+
+def hidden(attributes):
+    return "#[doc(hidden)]" in attributes
+
+
+def re_exported_packages():
+    """The crates.io names of the crates whose items chisel_rs re-exports: each
+    `pub use chisel_x::` in crates/cli/src/lib.rs, through the workspace dependency that
+    renames the package (`chisel-server = { package = "chisel-rs-server", … }`)."""
+    with open(ROOT / "Cargo.toml", "rb") as f:
+        deps = tomllib.load(f)["workspace"]["dependencies"]
+    packages = {
+        key.replace("-", "_"): dep["package"]
+        for key, dep in deps.items()
+        if isinstance(dep, dict) and "package" in dep
+    }
+    return {packages[name] for name in re.findall(r"pub use (\w+)::", CHISEL_RS_LIB.read_text())}
+
+
+def workflow():
+    return WORKFLOW.read_text()
+
+
+def commands():
+    """The `cargo semver-checks` command lines the job runs."""
+    return re.findall(r"(?m)^\s+(?:- )?run: (cargo semver-checks.*)$", job(workflow(), "semver-checks"))
+
+
+class SemverChecks(unittest.TestCase):
+    def test_runs_on_pull_requests_and_pushes_to_dev_and_main(self):
+        triggers = top(workflow())
+        for event in ("pull_request", "push"):
+            with self.subTest(event=event):
+                self.assertIn(f"  {event}:\n    branches: [main, dev]\n    paths: {PATHS}\n", triggers)
+
+    def test_pins_the_cargo_semver_checks_version(self):
+        self.assertRegex(job(workflow(), "semver-checks"), r"tool: cargo-semver-checks@\d+\.\d+\.\d+\n")
+
+    def test_checks_chisel_rs_and_the_crates_it_re_exports(self):
+        self.assertEqual(len(commands()), 1, commands())
+        packages = re.findall(r"--package (\S+)", commands()[0])
+        self.assertEqual(packages[0], "chisel-rs")
+        self.assertEqual(sorted(packages[1:]), sorted(re_exported_packages()))
+
+    def test_checks_against_crates_io_only(self):
+        text = job(workflow(), "semver-checks")
+        for forbidden in ("--workspace", "--baseline-rev", "--baseline-root", "--baseline-version"):
+            with self.subTest(flag=forbidden):
+                self.assertNotIn(forbidden, text)
+
+    def test_publishing_docs_describe_the_check(self):
+        docs = (ROOT / "docs" / "publishing.md").read_text()
+        self.assertIn(commands()[0], docs)
+        self.assertIn(".github/workflows/semver.yml", docs)
+        for phrase in (
+            "re-exports",
+            "no stable API of their own",
+            "`#[doc(hidden)]`",
+            "`pub(crate)`",
+            "`chisel-rs-core` is checked for its `log` module only",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, docs)
+
+
+class CoreLogVisibility(unittest.TestCase):
+    """cargo-semver-checks skips `#[doc(hidden)]` items, and the rest of chisel_core is hidden.
+    So `chisel_core::log` must be visible, its items that `chisel_rs::log` re-exports must be
+    visible, and its other `pub` items hidden: the check then covers exactly the log API."""
+
+    def test_the_log_module_is_visible(self):
+        self.assertFalse(hidden(top_level_items(CORE_LIB.read_text())["log"]))
+
+    def test_only_the_re_exported_log_items_are_visible(self):
+        m = re.search(r"pub use chisel_core::log::\{([^}]*)\};", CHISEL_RS_LIB.read_text())
+        re_exported = {name.strip() for name in m.group(1).split(",")}
+        items = top_level_items(CORE_LOG.read_text())
+        self.assertLessEqual(re_exported, set(items))
+        for name, attributes in items.items():
+            with self.subTest(item=name):
+                self.assertEqual(hidden(attributes), name not in re_exported)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -11,6 +11,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from workflow_jobs import WORKFLOWS
+
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "commit-lint"
 ZEROS = "0" * 40
@@ -420,7 +422,7 @@ class WorkflowTest(unittest.TestCase):
     """The CI workflow lints pull requests too, over base..head (crs-8wt)."""
 
     def setUp(self):
-        self.workflow = (ROOT / ".github" / "workflows" / "commit-lint.yml").read_text()
+        self.workflow = (WORKFLOWS / "commit-lint.yml").read_text()
 
     def test_runs_on_pull_requests(self):
         on = self.workflow.split("\npermissions:", 1)[0]

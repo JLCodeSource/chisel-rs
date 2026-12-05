@@ -125,6 +125,38 @@ it.
   README, not in its version number. A rebase onto a newer russh takes that russh's version
   (for example 0.66.0) and starts its own patch count from there.
 
+## API compatibility
+
+The `chisel_rs` library API follows semver from 0.2: within 0.2.x, changes are additive
+(decision 0004, section 6). The `Semver` workflow
+([`.github/workflows/semver.yml`](../.github/workflows/semver.yml)) runs, on every pull
+request to and push to `dev` or `main` that touches Rust code or manifests:
+
+```sh
+cargo semver-checks --package chisel-rs --package chisel-rs-server --package chisel-rs-client --package chisel-rs-core
+```
+
+It compares each crate with its newest release on crates.io, so the baseline moves on with
+each release. A breaking change fails it until the workspace version says 0.3. The
+`cargo-semver-checks` version is pinned in the workflow; run the same version locally.
+
+`chisel-rs-server`, `chisel-rs-client` and `chisel-rs-core` are checked only because
+`chisel_rs` re-exports their types: `chisel_rs::server::Server` is `chisel_server::Server`.
+cargo-semver-checks reads rustdoc JSON, which describes a crate's own items only, so
+checking `chisel-rs` alone would miss a method removed from a re-exported type. It also
+skips `#[doc(hidden)]` items, and everything in `chisel-rs-core` is hidden except its `log`
+module, whose `Level`, `LogSink` and `Record` are `chisel_rs::log`'s. So
+`chisel-rs-core` is checked for its `log` module only. 0.2.0 still hid that module, so those
+three types are guarded from the first release after it. The internal crates still have
+no stable API of their own. If the check flags an item of theirs that is not part of the
+`chisel_rs` API, make it `#[doc(hidden)]` or `pub(crate)` in its own commit; never skip or
+narrow the check. `scripts/test_semver_checks.py` keeps `chisel_core::log` showing exactly
+the items `chisel_rs::log` re-exports. `chisel-rs-tunnel` and `chisel-rs-russh` are not
+checked, as `chisel_rs` re-exports nothing of theirs.
+
+One gap remains: the check cannot see a name dropped from the `pub use` lists in
+`crates/cli/src/lib.rs` (crs-t7mm).
+
 ## Dry run
 
 `python3 scripts/publish-crates --dry-run` runs the first two commands below; the

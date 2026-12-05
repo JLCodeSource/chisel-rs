@@ -1,4 +1,7 @@
 //! Go's `cio.Logger`: `<prefix>: <msg>` lines with an info level and a `-v` debug level.
+//!
+//! [`Level`], [`LogSink`] and [`Record`] are visible because `chisel_rs::log` re-exports them:
+//! use them from there. The rest is internal, like everything else in this crate.
 
 use std::fmt;
 use std::sync::Arc;
@@ -57,6 +60,7 @@ impl fmt::Debug for LogSink {
 
 /// A handle's logger (Go's `cio.Logger`): a prefix, a debug switch, and a destination. Cheap
 /// to clone; everything that logs for a handle carries one.
+#[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct Logger {
     prefix: &'static str,
@@ -147,11 +151,13 @@ macro_rules! log_debug {
 }
 
 /// Go's `log.Ldate|log.Ltime` stamp for local time `now`.
+#[doc(hidden)]
 pub fn timestamp(now: chrono::NaiveDateTime) -> String {
     now.format("%Y/%m/%d %H:%M:%S").to_string()
 }
 
 /// Print `line` to stderr with Go's timestamp, as `log.Print` does.
+#[doc(hidden)]
 pub fn print_stamped(line: &str) {
     eprintln!("{} {line}", timestamp(chrono::Local::now().naive_local()));
 }

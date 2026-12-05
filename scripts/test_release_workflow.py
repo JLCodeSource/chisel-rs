@@ -7,11 +7,9 @@ images, upstream credentials) and must only ever create a DRAFT release.
 
 import re
 import unittest
-from pathlib import Path
 
-from workflow_jobs import job
+from workflow_jobs import WORKFLOWS, job
 
-WORKFLOWS = Path(__file__).resolve().parent.parent / ".github" / "workflows"
 
 # (cargo target, archive os_arch label)
 TARGETS = {

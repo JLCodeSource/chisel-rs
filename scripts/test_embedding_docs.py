@@ -11,6 +11,8 @@ import re
 import unittest
 from pathlib import Path
 
+from workflow_jobs import WORKFLOWS
+
 ROOT = Path(__file__).resolve().parent.parent
 
 # Go's library API (server/server.go, client/client.go, share/settings/users.go) and the
@@ -53,7 +55,7 @@ class EmbeddingDocs(unittest.TestCase):
 
     def test_the_example_exists_and_ci_runs_it(self):
         self.assertTrue((ROOT / "crates" / "cli" / "examples" / "embed.rs").is_file())
-        ci = (ROOT / ".github" / "workflows" / "rust.yml").read_text()
+        ci = (WORKFLOWS / "rust.yml").read_text()
         self.assertIn("cargo run -p chisel-rs --example embed", ci)
 
     def test_readme_points_embedders_at_the_facade(self):

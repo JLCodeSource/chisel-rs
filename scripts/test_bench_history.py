@@ -15,11 +15,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from workflow_jobs import jobs, needs, top
+from workflow_jobs import WORKFLOWS, jobs, needs, top
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "bench-history"
-WORKFLOW = ROOT / ".github" / "workflows" / "bench.yml"
+WORKFLOW = WORKFLOWS / "bench.yml"
 
 
 def summary(median):

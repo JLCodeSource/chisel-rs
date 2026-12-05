@@ -19,10 +19,10 @@ import unittest
 from pathlib import Path
 
 from script_module import load_script
-from workflow_jobs import jobs, top
+from workflow_jobs import WORKFLOWS, jobs, top
 
 ROOT = Path(__file__).resolve().parent.parent
-WORKFLOW = ROOT / ".github" / "workflows" / "crates.yml"
+WORKFLOW = WORKFLOWS / "crates.yml"
 # The only events that may publish. Anything else (a push, a pull request) only dry-runs.
 PUBLISH_EVENTS = "github.event_name == 'release' || github.event_name == 'workflow_dispatch'"
 # Pull requests touching these get the packaging dry run (crs-rji). Globs, so a new crate's

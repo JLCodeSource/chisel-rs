@@ -9,11 +9,11 @@ import re
 import unittest
 from pathlib import Path
 
-from workflow_jobs import job
+from workflow_jobs import WORKFLOWS, job
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "govulncheck-conformance"
-CONFORMANCE_CI = ROOT / ".github" / "workflows" / "conformance.yml"
+CONFORMANCE_CI = WORKFLOWS / "conformance.yml"
 
 
 class Script(unittest.TestCase):
@@ -51,7 +51,7 @@ class Ci(unittest.TestCase):
     def test_every_setup_go_takes_the_latest_patch_release(self):
         """Without check-latest, setup-go may use the runner's cached Go, an older patch release
         without the latest stdlib security fixes."""
-        workflows = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+        workflows = sorted(WORKFLOWS.glob("*.yml"))
         missing = []
         for wf in workflows:
             for step in re.findall(r"uses: actions/setup-go@\S+\n((?:\s{8,}.*\n)*)", wf.read_text()):
