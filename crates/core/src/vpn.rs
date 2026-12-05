@@ -3,7 +3,7 @@
 //! `vpn-packets@D` channel. chisel-rs only: used only when `vpn` was agreed.
 
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 
@@ -77,10 +77,16 @@ pub fn grant(requested: &[Prefix], allow: &[Prefix]) -> Vec<Prefix> {
 
 /// An identity's `vpn` entry in the identities file (0007 §7, 0006 §8): the prefixes it may
 /// reach. Absent, or with an empty `allow`, the identity has no VPN.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VpnPolicy {
     pub allow: Vec<Prefix>,
+    #[serde(skip)]
+    pub address4: Option<Ipv4Addr>,
+    #[serde(skip)]
+    pub address6: Option<Ipv6Addr>,
+    #[serde(skip)]
+    pub dns: Vec<IpAddr>,
 }
 
 impl VpnPolicy {
@@ -298,11 +304,12 @@ mod tests {
     fn a_policy_allows_the_addresses_of_its_prefixes() {
         let policy = VpnPolicy {
             allow: ps(&["10.0.0.0/8", "fd00::/8"]),
+            ..VpnPolicy::default()
         };
         assert!(policy.allows("10.9.8.7".parse().unwrap()));
         assert!(policy.allows("fd00::5".parse().unwrap()));
         assert!(!policy.allows("8.8.8.8".parse().unwrap()));
-        assert!(!VpnPolicy { allow: vec![] }.allows("10.0.0.1".parse().unwrap()));
+        assert!(!VpnPolicy::default().allows("10.0.0.1".parse().unwrap()));
     }
 
     /// Loopback, link-local (cloud metadata at 169.254.169.254) and unspecified addresses
@@ -323,6 +330,7 @@ mod tests {
         ];
         let everything = VpnPolicy {
             allow: ps(&["0.0.0.0/0", "::/0"]),
+            ..VpnPolicy::default()
         };
         for ip in internal {
             assert!(!everything.allows(ip.parse().unwrap()), "{ip}");
@@ -338,6 +346,7 @@ mod tests {
         }
         let wide = VpnPolicy {
             allow: ps(&["0.0.0.0/1", "169.254.0.0/15", "fe80::/9"]),
+            ..VpnPolicy::default()
         };
         for ip in ["127.0.0.1", "169.254.169.254", "fe80::1"] {
             assert!(!wide.allows(ip.parse().unwrap()), "{ip}");
@@ -353,6 +362,7 @@ mod tests {
                 "::ffff:127.0.0.0/104",
                 "::ffff:169.254.0.0/112",
             ]),
+            ..VpnPolicy::default()
         };
         for ip in internal {
             assert!(named.allows(ip.parse().unwrap()), "{ip}");

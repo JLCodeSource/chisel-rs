@@ -175,6 +175,7 @@ pub(crate) mod tests {
     fn policy(allow: &[&str]) -> VpnPolicy {
         VpnPolicy {
             allow: allow.iter().map(|p| p.parse().unwrap()).collect(),
+            ..VpnPolicy::default()
         }
     }
 
