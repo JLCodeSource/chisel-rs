@@ -224,3 +224,91 @@ async fn jump_hops_log_under_their_hop_and_the_last_hop_as_a_client() {
         assert!(has(&want), "no line starting {want:?}: {lines:#?}");
     }
 }
+
+/// An embedded server in extension mode, with a wire-name domain.
+async fn extended_server(seed: &str, domain: &str) -> chisel_server::Server {
+    let mut config = chisel_server::Config::default();
+    config.key_seed = seed.into();
+    config.extended = true;
+    config.extension_domain = domain.into();
+    let server = chisel_server::Server::new(config).unwrap();
+    server.start("127.0.0.1", "0").await.unwrap();
+    server
+}
+
+/// Decision 0012 §3: an extended chain client offers extensions on every hop, each hop
+/// negotiates on its own, and `Client::extensions` reports the last hop's agreement. Here
+/// only one of the two servers is extended (with a domain, which the client adopts from its
+/// answer), in each order.
+#[tokio::test]
+async fn every_hop_negotiates_and_extensions_are_the_last_hops() {
+    const DOMAIN: &str = "jlcodesource.github.io";
+    const DECLINED: &str = "Server did not negotiate extensions (Go chisel, or chisel-rs without --extended): compatible mode";
+    const NONE_AGREED: &str = "Server accepted no extensions: compatible mode";
+    for jump_extended in [true, false] {
+        let (a, b) = if jump_extended {
+            (
+                extended_server("chain-a", DOMAIN).await,
+                server("chain-b").await,
+            )
+        } else {
+            (
+                server("chain-a").await,
+                extended_server("chain-b", DOMAIN).await,
+            )
+        };
+        let (mut config, _) = chained(&[&a], &b).await;
+        let (sink, lines) = capture();
+        config.log = Some(sink);
+        let client = Client::new(config).unwrap();
+        client.start().await.unwrap();
+        assert!(timeout(LONG, client.ready()).await.expect("connects"));
+        let agreed = client.extensions().expect("connected");
+        let (jump_says, last_says, last_domain) = if jump_extended {
+            (NONE_AGREED, DECLINED, None)
+        } else {
+            (DECLINED, NONE_AGREED, Some(DOMAIN))
+        };
+        assert_eq!(
+            agreed.domain(),
+            last_domain,
+            "jump extended: {jump_extended}"
+        );
+        let lines = lines.lock().unwrap();
+        for want in [
+            format!("client: hop#1({}): {jump_says}", url(&a)),
+            format!("client: {last_says}"),
+        ] {
+            assert!(lines.contains(&want), "no line {want:?}: {lines:#?}");
+        }
+    }
+}
+
+/// Decision 0005 §7 with a chain: `Client::extensions` is `None` until the last hop is
+/// connected, even when a jump hop has already negotiated.
+#[tokio::test]
+async fn extensions_stay_unset_while_only_a_jump_hop_is_up() {
+    let a = extended_server("chain-a", "jlcodesource.github.io").await;
+    let b = server("chain-b").await;
+    let (mut config, _) = chained(&[&a], &b).await;
+    b.close();
+    let _ = b.wait().await;
+    let (sink, lines) = capture();
+    config.log = Some(sink);
+    let client = Client::new(config).unwrap();
+    client.start().await.unwrap();
+    let jump_up = format!("client: hop#1({}): Connected", url(&a));
+    timeout(LONG, async {
+        while !lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.starts_with(&jump_up))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the jump hop connects");
+    assert_eq!(client.extensions(), None, "the last hop is not connected");
+}
