@@ -4,14 +4,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chisel_core::log::Logger;
 use chisel_core::mappings::wire::{
     self, AddReply, AddRequest, Code, ConnOpen, ListReply, ListRequest, Listed, Refusal,
-    RemoveReply, RemoveRequest,
+    RemoveReply, RemoveRequest, TokenBucket,
 };
-use chisel_core::mappings::{MappingPolicy, Proto};
+use chisel_core::mappings::{MappingPolicy, Proto, Rate};
 use chisel_core::remote::{Remote, decode_remote};
 use chisel_tunnel::ssh::prohibited;
 use chisel_tunnel::stats::{Unopened, pipe, pipe_remote};
@@ -28,7 +28,6 @@ use crate::log::{debug, info};
 #[derive(Debug)]
 pub struct Settings {
     /// `--mappings-max`: dynamic mappings across all sessions.
-    #[allow(dead_code)] // Enforced with the other limits (0011 §7).
     pub max: usize,
     /// `--mappings-allow-privileged`: rules' port ranges include ports below 1024.
     pub allow_privileged: bool,
@@ -44,11 +43,111 @@ pub const DEFAULT_MAX: usize = 1024;
 #[derive(Debug)]
 pub struct Hub {
     settings: Settings,
+    state: Mutex<HubState>,
 }
+
+#[derive(Debug, Default)]
+struct HubState {
+    /// Dynamic mappings held, in all.
+    total: usize,
+    /// Dynamic mappings held, by identity.
+    held: HashMap<String, usize>,
+    /// Rate buckets, by identity.
+    buckets: HashMap<String, Buckets>,
+}
+
+/// One identity's buckets: adds and removes at its rate, lists at [`LIST_RATE`].
+#[derive(Debug)]
+struct Buckets {
+    rate: Rate,
+    change: TokenBucket,
+    list: TokenBucket,
+}
+
+/// `mapping-list@D`'s own bucket (§7): 2/s, burst 4.
+pub const LIST_RATE: Rate = Rate {
+    count: 2,
+    per: Duration::from_secs(1),
+};
 
 impl Hub {
     pub fn new(settings: Settings) -> Hub {
-        Hub { settings }
+        Hub {
+            settings,
+            state: Mutex::default(),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, HubState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Take a token for `identity`'s `op`; adds and removes go at `rate`.
+    fn take(&self, identity: &str, op: Op, rate: Rate) -> Result<(), Refusal> {
+        let now = Instant::now();
+        let mut state = self.state();
+        let buckets = state
+            .buckets
+            .entry(identity.to_owned())
+            .or_insert_with(|| Buckets {
+                rate,
+                change: TokenBucket::new(rate, now),
+                list: TokenBucket::new(LIST_RATE, now),
+            });
+        if buckets.rate != rate {
+            // A reload changed the identity's rate.
+            buckets.rate = rate;
+            buckets.change = TokenBucket::new(rate, now);
+        }
+        let (bucket, rate) = match op {
+            Op::List => (&mut buckets.list, LIST_RATE),
+            _ => (&mut buckets.change, rate),
+        };
+        if bucket.take(now) {
+            Ok(())
+        } else {
+            Err(Refusal::new(
+                Code::Rate,
+                format!("{identity} is over its rate of {rate}"),
+            ))
+        }
+    }
+
+    /// Hold a place for one more of `identity`'s mappings, within its `max` and the
+    /// server's.
+    fn reserve(&self, identity: &str, max: u16) -> Result<(), Refusal> {
+        let mut state = self.state();
+        let held = state.held.get(identity).copied().unwrap_or(0);
+        if held >= usize::from(max) {
+            return Err(Refusal::new(
+                Code::Limit,
+                format!("{identity} holds {held} of its {max} mappings"),
+            ));
+        }
+        if state.total >= self.settings.max {
+            return Err(Refusal::new(
+                Code::Limit,
+                format!(
+                    "the server holds {} of its {} mappings",
+                    state.total, self.settings.max
+                ),
+            ));
+        }
+        state.total += 1;
+        *state.held.entry(identity.to_owned()).or_default() += 1;
+        Ok(())
+    }
+
+    /// Give back `n` of `identity`'s places.
+    fn release(&self, identity: &str, n: usize) {
+        let mut state = self.state();
+        state.total = state.total.saturating_sub(n);
+        if let Some(held) = state.held.get_mut(identity) {
+            *held = held.saturating_sub(n);
+            if *held == 0 {
+                state.held.remove(identity);
+            }
+        }
     }
 }
 
@@ -65,6 +164,14 @@ pub struct SessionMappings {
     principal: Principal,
     link: Link,
     table: Arc<Mutex<Table>>,
+    failures: Mutex<FailureLog>,
+}
+
+/// Failure lines are logged at most once a second per session (§7).
+#[derive(Default)]
+struct FailureLog {
+    last: Option<Instant>,
+    suppressed: u64,
 }
 
 /// How a session's mappings reach its client, and how they log.
@@ -94,17 +201,26 @@ struct Entry {
     listener: Option<JoinHandle<()>>,
     /// A forward mapping's registered destination, which its connections dial.
     forward: Option<(String, u16)>,
+    /// Its rules' `conns`: live connections allowed at once; `None` is unlimited.
+    conns_limit: Option<u32>,
     /// The live connections, by number.
     conns: HashMap<u64, JoinHandle<()>>,
 }
 
 impl Entry {
+    /// It holds as many live connections as its rules allow.
+    fn full(&self) -> bool {
+        self.conns_limit
+            .is_some_and(|limit| self.conns.len() >= limit as usize)
+    }
+
     fn new(text: &str) -> Entry {
         Entry {
             text: text.to_owned(),
             since: chrono::Utc::now(),
             listener: None,
             forward: None,
+            conns_limit: None,
             conns: HashMap::new(),
         }
     }
@@ -143,6 +259,7 @@ impl SessionMappings {
             principal,
             link,
             table: Arc::default(),
+            failures: Mutex::default(),
         }
     }
 
@@ -152,12 +269,24 @@ impl SessionMappings {
         let op = name
             .strip_suffix(self.link.domain.as_str())
             .and_then(|n| n.strip_suffix('@'))?;
-        let mut done = Done::default();
-        let (op, result) = match op {
-            wire::ADD => (Op::Add, self.add(payload, &mut done).await),
-            wire::REMOVE => (Op::Remove, self.remove(payload, &mut done).await),
-            wire::LIST => (Op::List, self.list(payload)),
+        let op = match op {
+            wire::ADD => Op::Add,
+            wire::REMOVE => Op::Remove,
+            wire::LIST => Op::List,
             _ => return None,
+        };
+        let mut done = Done::default();
+        let rate = policy(&self.ids, &self.principal.name)
+            .and_then(|p| p.rate)
+            .unwrap_or(wire::DEFAULT_RATE);
+        // An excess request is refused before any work (§7).
+        let result = match self.hub.take(&self.principal.name, op, rate) {
+            Err(refusal) => Err(refusal),
+            Ok(()) => match op {
+                Op::Add => self.add(payload, &mut done).await,
+                Op::Remove => self.remove(payload, &mut done).await,
+                _ => self.list(payload),
+            },
         };
         let outcome = match &result {
             Ok(success) => Outcome::Ok(success.detail.clone()),
@@ -188,7 +317,9 @@ impl SessionMappings {
 
     /// Log `event` at info and append it to the audit file.
     fn record(&self, event: Event) {
-        info!(self.link.log, "session#{}: {event}", self.link.session);
+        if self.should_log(&event) {
+            info!(self.link.log, "session#{}: {event}", self.link.session);
+        }
         if let Some(audit) = &self.hub.settings.audit
             && let Err(e) = audit.append(&event, chrono::Utc::now())
         {
@@ -197,6 +328,34 @@ impl SessionMappings {
                 "Failed to write the mappings audit file: {e}"
             );
         }
+    }
+
+    /// Successes are always logged; a failure only a second after the last one logged,
+    /// with a summary of those skipped in between.
+    fn should_log(&self, event: &Event) -> bool {
+        if matches!(event.outcome, Outcome::Ok(_)) {
+            return true;
+        }
+        let now = Instant::now();
+        let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        if failures
+            .last
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
+        {
+            failures.suppressed += 1;
+            return false;
+        }
+        if failures.suppressed > 0 {
+            info!(
+                self.link.log,
+                "session#{}: {} more mapping failures not logged",
+                self.link.session,
+                failures.suppressed
+            );
+            failures.suppressed = 0;
+        }
+        failures.last = Some(now);
+        true
     }
 
     fn table(&self) -> MutexGuard<'_, Table> {
@@ -228,8 +387,23 @@ impl SessionMappings {
                 format!("mapping {} exists", req.id),
             ));
         }
+        self.hub.reserve(&self.principal.name, policy.max)?;
+        let added = self.add_new(req, &remote, policy).await;
+        if added.is_err() {
+            self.hub.release(&self.principal.name, 1);
+        }
+        added
+    }
+
+    /// Check, bind (reverse) and register a new mapping whose place is reserved.
+    async fn add_new(
+        &self,
+        req: AddRequest,
+        remote: &Remote,
+        policy: MappingPolicy,
+    ) -> Result<Success, Refusal> {
         if !remote.reverse {
-            self.add_forward(&req, &remote, policy).await?;
+            self.add_forward(&req, remote, policy).await?;
             return Ok(Success {
                 reply: json!(AddReply {
                     id: req.id,
@@ -238,7 +412,7 @@ impl SessionMappings {
                 detail: None,
             });
         }
-        let bound = self.add_reverse(&req, &remote, &policy).await?;
+        let bound = self.add_reverse(&req, remote, &policy).await?;
         Ok(Success {
             reply: json!(AddReply {
                 id: req.id,
@@ -261,8 +435,10 @@ impl SessionMappings {
             .parse::<u16>()
             .map_err(|_| Refusal::new(Code::Invalid, "invalid destination port"))?;
         let host = remote.remote_host.clone();
-        self.check_forward(policy, &host, port).await?;
+        let allow_privileged = self.hub.settings.allow_privileged;
+        let addrs = self.check_forward(policy.clone(), &host, port).await?;
         let mut entry = Entry::new(&req.remote);
+        entry.conns_limit = policy.forward_conns(&host, &addrs, port, Proto::Tcp, allow_privileged);
         entry.forward = Some((host, port));
         self.table().entries.insert(req.id.clone(), entry);
         Ok(())
@@ -316,12 +492,17 @@ impl SessionMappings {
             .table()
             .entries
             .get(&id)
-            .and_then(|e| e.forward.clone());
-        let Some((host, port)) = forward else {
+            .and_then(|e| e.forward.clone().map(|f| (f, e.full())));
+        let Some(((host, port), full)) = forward else {
             return reply
                 .reject(refuse(format!("no forward mapping {id}")))
                 .await;
         };
+        if full {
+            return reply
+                .reject(refuse(format!("mapping {id} is at its connection limit")))
+                .await;
+        }
         let checked = match self.policy() {
             Ok(policy) => self.check_forward(policy, &host, port).await,
             Err(refusal) => Err(refusal),
@@ -419,6 +600,12 @@ impl SessionMappings {
             .unwrap_or_else(|_| remote.local());
         let mut table = self.table();
         let mut entry = Entry::new(&req.remote);
+        entry.conns_limit = policy.reverse_conns(
+            &remote.local_host,
+            port,
+            Proto::Tcp,
+            self.hub.settings.allow_privileged,
+        );
         entry.listener = Some(tokio::spawn(self.accept_loop(listener, req.id.clone())));
         table.entries.insert(req.id.clone(), entry);
         Ok(bound)
@@ -448,6 +635,10 @@ impl SessionMappings {
                 let Some(entry) = guard.entries.get_mut(&id) else {
                     return;
                 };
+                if entry.full() {
+                    debug!(log, "{prefix}: at its connection limit; closing conn#{n}");
+                    continue;
+                }
                 let serve = serve_reverse(
                     conn,
                     handle.clone(),
@@ -488,6 +679,7 @@ impl SessionMappings {
             .entries
             .remove(&req.id)
             .ok_or_else(|| Refusal::new(Code::NotFound, format!("no mapping {}", req.id)))?;
+        self.hub.release(&self.principal.name, 1);
         let closed = teardown(entry).await;
         Ok(Success {
             reply: json!(RemoveReply { id: req.id, closed }),
@@ -517,7 +709,9 @@ impl SessionMappings {
 
 impl Drop for SessionMappings {
     fn drop(&mut self) {
-        for entry in std::mem::take(&mut self.table().entries).into_values() {
+        let entries = std::mem::take(&mut self.table().entries);
+        self.hub.release(&self.principal.name, entries.len());
+        for entry in entries.into_values() {
             entry.listener.iter().for_each(JoinHandle::abort);
             entry.conns.values().for_each(JoinHandle::abort);
         }
