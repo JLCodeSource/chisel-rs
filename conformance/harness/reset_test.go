@@ -22,9 +22,14 @@ func assertCut(t *testing.T, what string, c net.Conn) {
 }
 
 // assertDialCut checks a connection dialled to a proxy that is down, given what
-// the dial returned: the proxy must still be listening and must cut it.
+// the dial returned: the proxy must still be listening and must cut it. The cut
+// can reach the dialler before its connect has completed, failing the dial with
+// a reset (crs-5g1q); a port nothing listens on refuses instead.
 func assertDialCut(t *testing.T, what string, c net.Conn, err error) {
 	t.Helper()
+	if errors.Is(err, errConnReset) {
+		return
+	}
 	if err != nil {
 		t.Fatalf("%s: the proxy stopped listening when down: %v", what, err)
 	}

@@ -23,6 +23,9 @@ func TestResetProxyDownCutsADialThatSeesTheReset(t *testing.T) {
 	assertDialCut(t, "dial that saw the reset", c, err)
 }
 
+// errConnReset is the error a connection reset by its peer fails with.
+var errConnReset = syscall.ECONNRESET
+
 // dialAfterReset connects to 127.0.0.1:port the way net.Dial does (a
 // non-blocking connect, then a check of SO_ERROR), but makes the check only once
 // the connection has an error pending or two seconds have passed. It returns the
