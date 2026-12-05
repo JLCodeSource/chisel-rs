@@ -1,12 +1,16 @@
 name: Semver
 # The chisel_rs library API follows semver from 0.2 (decision 0004 section 6, crs-246):
-# within 0.2.x, changes are additive. cargo-semver-checks compares this tree's `chisel-rs`
-# with its newest release on crates.io and fails on a breaking change the version number
-# does not allow (in 0.x, one that needs 0.3).
+# within 0.2.x, changes are additive. cargo-semver-checks compares each crate below with its
+# newest release on crates.io and fails on a breaking change the version number does not
+# allow (in 0.x, one that needs 0.3).
 #
-# Only `chisel-rs` is checked. The internal crates (chisel-rs-core, -tunnel, -client,
-# -server, and the russh fork) have no stable API and `chisel-rs` pins them exactly, so
-# their changes are not an embedder's concern.
+# chisel-rs-server and chisel-rs-client are checked only because chisel_rs re-exports their
+# types (chisel_rs::server::Server is chisel_server::Server). cargo-semver-checks reads
+# rustdoc JSON, which holds a crate's own items only, so a check of chisel-rs alone misses a
+# method removed from a re-exported type. They still have no stable API of their own. If the
+# check flags one of their items that is not part of the chisel_rs API, make that item
+# #[doc(hidden)] or pub(crate) in its own commit; never skip or narrow the check.
+# chisel-rs-tunnel and the russh fork are not checked: chisel_rs re-exports nothing of theirs.
 #
 # The tool is pinned: a new release brings new lints, which belong in a reviewed bump, not
 # in an unrelated pull request. Bump it with the Rust toolchain when it stops reading the
@@ -27,7 +31,7 @@ env:
   CARGO_TERM_COLOR: always
 jobs:
   semver-checks:
-    name: chisel-rs API against crates.io
+    name: chisel_rs API against crates.io
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -36,4 +40,4 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-semver-checks@0.52.0
-      - run: cargo semver-checks --package chisel-rs
+      - run: cargo semver-checks --package chisel-rs --package chisel-rs-server --package chisel-rs-client

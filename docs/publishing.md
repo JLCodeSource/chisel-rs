@@ -131,13 +131,25 @@ The `chisel_rs` library API follows semver from 0.2: within 0.2.x, changes are a
 request to and push to `dev` or `main` that touches Rust code or manifests:
 
 ```sh
-cargo semver-checks --package chisel-rs
+cargo semver-checks --package chisel-rs --package chisel-rs-server --package chisel-rs-client
 ```
 
-It compares the tree with the newest `chisel-rs` on crates.io, so the baseline moves on with
-each release. A breaking change fails it until the workspace version says 0.3. Only
-`chisel-rs` is checked: the internal crates promise nothing. The `cargo-semver-checks`
-version is pinned in the workflow; run the same version locally.
+It compares each crate with its newest release on crates.io, so the baseline moves on with
+each release. A breaking change fails it until the workspace version says 0.3. The
+`cargo-semver-checks` version is pinned in the workflow; run the same version locally.
+
+`chisel-rs-server` and `chisel-rs-client` are checked only because `chisel_rs` re-exports
+their types: `chisel_rs::server::Server` is `chisel_server::Server`. cargo-semver-checks
+reads rustdoc JSON, which describes a crate's own items only, so checking `chisel-rs` alone
+would miss a method removed from a re-exported type. The internal crates still have
+no stable API of their own. If the check flags an item of theirs that is not part of the
+`chisel_rs` API, make it `#[doc(hidden)]` or `pub(crate)` in its own commit; never skip or
+narrow the check. `chisel-rs-tunnel` and `chisel-rs-russh` are not checked, as `chisel_rs` re-exports
+nothing of theirs.
+
+Two gaps remain. The check skips `#[doc(hidden)]` items, and all of `chisel-rs-core` is
+hidden, including the `log` types behind `chisel_rs::log`. And it cannot see a name dropped
+from the `pub use` lists in `crates/cli/src/lib.rs`.
 
 ## Dry run
 
