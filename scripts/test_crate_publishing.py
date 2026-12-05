@@ -7,9 +7,13 @@
   ship) and `publish = true`.
 - Every dependency on one of our crates has a `version` next to its `path`, which
   `cargo publish` needs.
+- No published crate ships a test helper: what `cargo package` lists holds no `test_*`
+  source file (crs-3cx5).
 """
 
 import re
+import shutil
+import subprocess
 import tomllib
 import unittest
 from pathlib import Path
@@ -93,6 +97,22 @@ class CrateManifests(unittest.TestCase):
             for entry in package(crate).get("include", []):
                 with self.subTest(crate=name, entry=entry):
                     self.assertNotRegex(entry, r"^/?(tests|benches|fixtures|examples)\b")
+
+    @unittest.skipUnless(shutil.which("cargo"), "needs cargo")
+    def test_packages_ship_no_test_helpers(self):
+        """Test helpers (keys and passwords made at run time, temporary files) are for this
+        tree's tests only, never part of a published crate (crs-3cx5)."""
+        for crate, name, _ in crates():
+            if crate == RUSSH:
+                continue
+            out = subprocess.run(
+                ["cargo", "package", "--list", "--allow-dirty", "--offline", "-p", name],
+                cwd=ROOT, capture_output=True, text=True)
+            with self.subTest(crate=name):
+                self.assertEqual(out.returncode, 0, out.stderr)
+                helpers = [f for f in out.stdout.split()
+                           if re.search(r"(^|/)test_[^/]*\.rs$|(^|/)test_[^/]*/", f)]
+                self.assertEqual(helpers, [], f"{name} ships test helpers")
 
     def test_libraries_say_they_are_internal(self):
         for lib in LIBRARIES:
