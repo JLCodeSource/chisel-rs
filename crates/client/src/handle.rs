@@ -161,8 +161,6 @@ pub enum Error {
     NotStarted,
     /// An extension setting is invalid, or set without `extended` (decision 0005).
     Extension(String),
-    /// A chisel-rs extension setting was given without [`Config::extended`]; names it.
-    NeedsExtended(String),
     /// Jump hop `hop` (1-based) of [`Config::chain`] is invalid, for the reason in `source`.
     Chain {
         /// The hop's position in the chain, from 1.
@@ -181,8 +179,7 @@ impl std::fmt::Display for Error {
             | Error::Auth(m)
             | Error::Tls(m)
             | Error::Connection(m)
-            | Error::Extension(m)
-            | Error::NeedsExtended(m) => f.write_str(m),
+            | Error::Extension(m) => f.write_str(m),
             Error::Chain { hop, source } => write!(f, "chain hop {hop}: {source}"),
             Error::Listen(e) => e.fmt(f),
             Error::AlreadyStarted => f.write_str("already started"),
@@ -222,6 +219,9 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
     let mut set = Vec::new();
     if !config.extension_domain.is_empty() {
         set.push("extension_domain");
+    }
+    if !config.chain.is_empty() {
+        set.push("chain");
     }
     set
 }
@@ -338,9 +338,6 @@ impl Client {
             .map(Proxy::parse)
             .transpose()
             .map_err(Error::Proxy)?;
-        if !config.chain.is_empty() && !config.extended {
-            return Err(Error::NeedsExtended("chain requires extended".into()));
-        }
         require_extended(config.extended, &extension_settings(&config), "extended")
             .map_err(Error::Extension)?;
         let extensions =

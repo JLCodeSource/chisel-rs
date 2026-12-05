@@ -216,8 +216,8 @@ pub struct Config {
   `Error::Chain { hop: usize, source: Box<Error> }` (1-based hop, with the hop's own `Error` such as
   `Tls` or `Auth` inside), so the existing variants keep their meaning. Its text is
   `chain hop 2: invalid auth string, expected <user>:<pass>`. A non-empty `chain` with
-  `extended = false` is the new `Error::NeedsExtended("chain requires extended")`, a variant other
-  extension settings can share.
+  `extended = false` is dev's `Error::Extension("chain requires extended")`, from the same
+  `require_extended` check as every other extension setting (decision 0005 §7).
 - `Config.proxy` (`--proxy`) reaches the first server this machine connects to: hop 1 when there
   is a chain, the last hop otherwise.
 - `Client::ready()` keeps its meaning: the **last** hop is connected, so the remotes work.
