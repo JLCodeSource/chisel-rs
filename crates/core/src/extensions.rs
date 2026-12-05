@@ -101,8 +101,7 @@ impl Offer {
     /// The offer in a `config` request payload. `None` when there is none, or when it cannot
     /// be read: the server then answers as it would a plain client.
     pub fn from_config(payload: &[u8]) -> Option<Offer> {
-        let value: serde_json::Value = serde_json::from_slice(payload).ok()?;
-        serde_json::from_value(value.get(KEY)?.clone()).ok()
+        under_key(payload)
     }
 }
 
@@ -287,13 +286,18 @@ pub fn read_answer(
 
 /// The answer in `payload`, when it is one: the right envelope version and a valid domain.
 fn parse_answer(payload: &[u8]) -> Option<Answer> {
-    let value: serde_json::Value = serde_json::from_slice(payload).ok()?;
-    let answer: Answer = serde_json::from_value(value.get(KEY)?.clone()).ok()?;
+    let answer: Answer = under_key(payload)?;
     let domain_ok = answer
         .domain
         .as_deref()
         .is_none_or(|d| validate_domain(d).is_ok());
     (answer.v == ENVELOPE && domain_ok).then_some(answer)
+}
+
+/// The envelope under [`KEY`] in the JSON object `payload`, when there is one that reads as a `T`.
+fn under_key<T: serde::de::DeserializeOwned>(payload: &[u8]) -> Option<T> {
+    let mut value: serde_json::Value = serde_json::from_slice(payload).ok()?;
+    serde_json::from_value(value.get_mut(KEY)?.take()).ok()
 }
 
 /// A wire-name domain (§4): dot-separated labels of ASCII letters, digits and `-`, each 1 to
