@@ -48,7 +48,7 @@ Two long-lived branches: **`dev`** takes the work, **`main`** takes only release
 All sessions (orchestrator and workers) run as **local Claude Code sessions on the maintainer's laptop**, each started with Remote Control so it can be followed and steered from the Claude app. Cloud sessions can pull beads but are refused when pushing them (HTTP 403 on `refs/dolt/data`, bead crs-312), so they are not used for bead work.
 - The main clone is `~/code/JLCodeSource/chisel-rs`. It belongs to the orchestrator.
 - Each worker gets its own git worktree at `~/code/JLCodeSource/chisel-rs-wt/<bead-id>` on branch `bead/<bead-id>`. Workers never touch the main clone or another worker's worktree.
-- At most three workers run at once: the builds and `make ratchet` run on the laptop too.
+- At most five workers run at once: the builds and `make ratchet` run on the laptop too.
 
 ## Beads (issue tracking)
 Beads (`bd`) is the source of truth for work. The local database is `~/beads-chisel/.beads`. It syncs through its Dolt remote to **this repo's `refs/dolt/data` ref**. That ref is not a branch: it isn't checked out, isn't in a normal clone, and doesn't trigger CI. No branch or commit ever carries bead changes (`.beads/` is gitignored).
