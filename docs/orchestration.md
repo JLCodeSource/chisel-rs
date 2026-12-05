@@ -77,7 +77,7 @@ Only the orchestrator dispatches, merges PRs and closes beads. Changes the orche
 ## Releases
 A release is a merge of `dev` into `main`, then a tag on that merge commit.
 1. **On `dev`, through a bead PR as usual:** bump the crate versions and write the CHANGELOG section, then run the pre-release checks (`docs/publishing.md`).
-2. **Release PR:** open a PR from `dev` into `main` (`gh api repos/JLCodeSource/chisel-rs/pulls -f title='Release vX.Y.Z' -f head=dev -f base=main -f body=...`). Wait for its checks: the Rust, Conformance and CI workflows run on it as well as the required ones (see "Branch protection").
+2. **Release PR:** open a PR from `dev` into `main` (`gh api repos/JLCodeSource/chisel-rs/pulls -f title='Release vX.Y.Z' -f head=dev -f base=main -f body=...`). Wait for its checks: every required one, gates included (see "Branch protection").
 3. **Merge with a merge commit** (`merge_method=merge`). Never squash or rebase: `main`'s first-parent history is then one merge per release, and every commit on `dev` keeps its SHA. `main`'s tree after the merge is exactly `dev`'s.
 4. **Tag `main`:** `git fetch origin && git tag -a vX.Y.Z -m 'chisel-rs vX.Y.Z' origin/main && git push origin vX.Y.Z`. `release.yml` drafts the GitHub release; publishing it publishes the crates (`docs/publishing.md`).
 5. **Nothing flows back.** `dev` is an ancestor of `main` after the merge, so the next release merge is conflict-free and `dev` needs no back-merge. (The binary's version comes from `Cargo.toml`, not from `git describe`, so `dev` not seeing the tag changes nothing.)
@@ -101,7 +101,32 @@ All three checks print, the merge has no conflicts (`main` only ever moves by th
 Set by the maintainer (admin rights). One ruleset per branch, both **active** with no bypass actors:
 - **`dev`:** restrict deletions; block force pushes; require a pull request before merging, with merge commits as the only allowed merge method (0 approvals: the orchestrator reviews, and merges need the user); require status checks to pass, branch up to date before merging.
 - **`main`:** the same rules. Its pull requests come only from `dev`.
-- Required checks, for both: `Commit messages and red/green order`, `scripts/ unit tests` (Commit lint), `Spelling`, and `Analyze (actions)`, `Analyze (go)`, `Analyze (python)`, `Analyze (rust)` (CodeQL). Only these run on every pull request. Rust (`fmt, clippy, test`), Conformance (`Conformance ratchet`), CI (`Build & Test`), Fuzz and the crates dry run are path-filtered: a required check that never starts blocks the merge, so they cannot be required until each has an always-running gate job. Until then the orchestrator checks they are green before merging.
+- Required checks, for both: `Commit messages and red/green order`, `scripts/ unit tests` (Commit lint), `Spelling`, `Analyze (actions)`, `Analyze (go)`, `Analyze (python)`, `Analyze (rust)` (CodeQL), and the gates `CI gate`, `Conformance gate`, `Crates gate`, `Fuzz gate`, `Rust gate`, `Semver gate`. All of them start on every pull request: a required check that never starts blocks the merge.
+- The gates (crs-rgax): CI, Conformance, the crates dry run, Fuzz, Rust and Semver are path-filtered, so each filters pull requests in a `Path filter` job instead of on its trigger, and ends with an always-running gate job (`scripts/ci-gate`). The gate passes when its workflow's jobs passed or the filter skipped them, and fails when one failed or was cancelled. So require the gate, never a job behind a filter (`fmt, clippy, test`, `Conformance ratchet`, `Build & Test`, `Dry run`): on a docs-only pull request those are skipped. The Conformance gate does not wait for `Go coverage gap report` (advisory, pf-wrt). Fuzz's gate waits for the replay and for each target's instrumented seed replay (blocking by design); its 60 s of random fuzzing stays advisory.
+- The `required_status_checks` rule, for both rulesets:
+  ```json
+  {
+    "type": "required_status_checks",
+    "parameters": {
+      "strict_required_status_checks_policy": true,
+      "required_status_checks": [
+        {"context": "Commit messages and red/green order"},
+        {"context": "scripts/ unit tests"},
+        {"context": "Spelling"},
+        {"context": "Analyze (actions)"},
+        {"context": "Analyze (go)"},
+        {"context": "Analyze (python)"},
+        {"context": "Analyze (rust)"},
+        {"context": "CI gate"},
+        {"context": "Conformance gate"},
+        {"context": "Crates gate"},
+        {"context": "Fuzz gate"},
+        {"context": "Rust gate"},
+        {"context": "Semver gate"}
+      ]
+    }
+  }
+  ```
 - Repository settings: allow merge commits only (turn off rebase merging; squash is already off). Keep "automatically delete head branches" on: it never deletes `dev` or `main` (the rulesets block that), only the merged `bead/*` branches. **Set the `dev` ruleset before the first release PR:** without it, merging a `dev` → `main` PR auto-deletes `dev`.
 
 ## Worker contract

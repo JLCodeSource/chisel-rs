@@ -1,7 +1,6 @@
 name: CI
 on:
   pull_request:
-    paths-ignore: ["docs/**", "**/*.md"]
   push:
     branches: [master]
 permissions:
@@ -10,11 +9,30 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  # Pull requests are filtered here, not on the trigger, so the workflow always starts and
+  # the gate below always reports (crs-rgax). Pushes (to master) are not filtered.
+  changes:
+    name: Path filter
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          PATHS_IGNORE: '["docs/**", "**/*.md"]'
+        run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
+
   # ================
   # BUILD AND TEST JOB
   # ================
   test:
     name: Build & Test
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     strategy:
       matrix:
         go-version: ["stable"]
@@ -37,3 +55,17 @@ jobs:
       - name: Test
         working-directory: upstream/chisel
         run: go test -v ./...
+
+  # The required check (docs/orchestration.md, "Branch protection"): passes when every job
+  # passed or the path filter skipped it, fails when one failed or was cancelled. always(),
+  # because a skipped gate would count as passing.
+  gate:
+    name: CI gate
+    needs: [changes, test]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci-gate verdict

@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""The always-running gate of a path-filtered workflow (bead crs-rgax).
+
+A ruleset can require only checks that start on every pull request, and an `on: pull_request:
+paths:` filter stops the whole workflow. So a gated workflow filters in a job instead:
+
+  ci-gate changes   Prints `run=true` or `run=false` for $GITHUB_OUTPUT. Env: EVENT (the event
+                    name) and exactly one of PATHS / PATHS_IGNORE, a JSON list of GitHub filter
+                    globs (`*`, `**`, `?`). Any event but a pull request runs: a push keeps its
+                    workflow-level filter. A pull request runs if a changed file matches PATHS,
+                    or if one is not matched by PATHS_IGNORE. The changed files are the pull
+                    request's merge commit against its first parent, the base branch tip (the
+                    checkout needs fetch-depth: 2).
+  ci-gate verdict   Env: NEEDS, the gate's `toJSON(needs)`. Prints each job's result; exits 1
+                    if one failed or was cancelled. A skipped job passes: the filter said no.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+
+UNSUPPORTED = re.compile(r"[\[\]!+]")
+TOKEN = re.compile(r"\*\*/|\*\*|\*|\?|[^*?]+")
+
+
+def glob_regex(pattern):
+    """A GitHub filter glob as a regex: `*` and `?` stay inside one path segment, `**`
+    crosses them, and `**/` also matches no directory at all (`**/*.md` matches README.md)."""
+    if UNSUPPORTED.search(pattern):
+        raise ValueError(f"unsupported filter pattern: {pattern!r}")
+    parts = []
+    for token in TOKEN.findall(pattern):
+        parts.append({"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}.get(token)
+                     or re.escape(token))
+    return re.compile("".join(parts) + r"\Z")
+
+
+def matches(pattern, path):
+    return glob_regex(pattern).match(path) is not None
+
+
+def git_changed_files():
+    out = subprocess.run(
+        ["git", "diff", "--name-only", "--no-renames", "HEAD^1", "HEAD"],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    return [line for line in out.splitlines() if line]
+
+
+def should_run(env, changed_files):
+    if env.get("EVENT") != "pull_request":
+        return True
+    paths, ignore = env.get("PATHS"), env.get("PATHS_IGNORE")
+    if (paths is None) == (ignore is None):
+        sys.exit("ci-gate changes: set exactly one of PATHS and PATHS_IGNORE")
+    files = changed_files()
+    if paths is not None:
+        patterns = json.loads(paths)
+        return any(matches(p, f) for f in files for p in patterns)
+    patterns = json.loads(ignore)
+    return any(not any(matches(p, f) for p in patterns) for f in files)
+
+
+def verdict(env):
+    results = {job: v["result"] for job, v in json.loads(env["NEEDS"]).items()}
+    if not results:
+        print("::error::the gate needs no jobs")
+        return 1
+    bad = 0
+    for job, result in results.items():
+        if result in ("failure", "cancelled"):
+            print(f"::error::{job}: {result}")
+            bad += 1
+        else:
+            print(f"{job}: {result}")
+    return 1 if bad else 0
+
+
+def main(argv, env, changed_files=git_changed_files):
+    if argv == ["changes"]:
+        print(f"run={'true' if should_run(env, changed_files) else 'false'}")
+        return 0
+    if argv == ["verdict"]:
+        return verdict(env)
+    sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:], os.environ))
