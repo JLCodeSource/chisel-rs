@@ -242,6 +242,26 @@ class Versions(ScriptTest):
         plan = self.pc.plan(ROOT, "v" + workspace_version())
         self.assertEqual([c.name for c in plan], ORDER)
 
+    def test_plan_publishes_each_crate_after_the_workspace_crates_it_needs(self):
+        """cargo publish resolves every dependency that has a version, dev-dependencies
+        included, against crates.io, so each crate must follow the ones it names
+        (crs-yw9o: client dev-depends on server)."""
+        plan = [c.name for c in self.pc.plan(ROOT, "v" + workspace_version())]
+        with open(ROOT / "Cargo.toml", "rb") as f:
+            shared = tomllib.load(f)["workspace"]["dependencies"]
+        ours = {key: spec["package"] for key, spec in shared.items()
+                if isinstance(spec, dict) and spec.get("package") in plan}
+        for manifest in sorted((ROOT / "crates").glob("*/Cargo.toml")):
+            with open(manifest, "rb") as f:
+                crate = tomllib.load(f)
+            name = crate["package"]["name"]
+            for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                for key in crate.get(section, {}):
+                    if key in ours:
+                        self.assertLess(
+                            plan.index(ours[key]), plan.index(name),
+                            f"{name} [{section}] needs {ours[key]} published first")
+
     def test_plan_refuses_a_tag_that_is_not_the_workspace_version(self):
         with Fixture() as root, self.assertRaisesRegex(self.pc.VersionMismatch, "1.2.4"):
             self.pc.plan(root, "v1.2.4")
