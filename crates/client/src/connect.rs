@@ -1284,12 +1284,33 @@ mod tests {
         crate::server_url::parse_server_url(&addr.to_string()).unwrap()
     }
 
+    /// A TCP relay from `port` ("0": any) to `to`. Dropping the returned set drops the
+    /// listener and every relayed connection, as a network outage would; a server's `close`
+    /// would not, since it keeps its WebSocket sessions, like Go's `http.Server.Close`.
+    async fn relay(port: u16, to: std::net::SocketAddr) -> (u16, JoinSet<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut set = JoinSet::new();
+        set.spawn(async move {
+            let mut conns = JoinSet::new();
+            while let Ok((mut from, _)) = listener.accept().await {
+                conns.spawn(async move {
+                    if let Ok(mut to) = TcpStream::connect(to).await {
+                        let _ = tokio::io::copy_bidirectional(&mut from, &mut to).await;
+                    }
+                });
+            }
+        });
+        (port, set)
+    }
+
     /// Decision 0012 §5: while a jump hop is down, the hop behind it waits for it instead of
     /// spending attempts on it (here for far longer than `ssh_wait`), and follows it back up.
     #[tokio::test]
     async fn a_later_hop_waits_for_a_jump_hop_that_is_down() {
         let a = embedded("chain-wait-a", "0").await;
-        let a_port = a.local_addr().unwrap().port().to_string();
+        let a_addr = a.local_addr().unwrap();
+        let (a_port, link) = relay(0, a_addr).await;
         let b = embedded("chain-wait-b", "0").await;
         let lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let sink_lines = lines.clone();
@@ -1304,7 +1325,7 @@ mod tests {
             ..Options::default()
         };
         let jump = Jump {
-            server: url_of(&a),
+            server: crate::server_url::parse_server_url(&format!("127.0.0.1:{a_port}")).unwrap(),
             opts: Options {
                 log: &hop_log,
                 ..opts
@@ -1329,11 +1350,10 @@ mod tests {
         );
         let outage = async {
             timeout_ok("first up", up.wait_for(Option::is_some)).await;
-            a.close();
-            let _ = a.wait().await;
+            drop(link);
             timeout_ok("down", up.wait_for(Option::is_none)).await;
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let _back = embedded("chain-wait-a", &a_port).await;
+            let _back = relay(a_port, a_addr).await;
             timeout_ok("back up", up.wait_for(Option::is_some)).await;
         };
         tokio::select! {
