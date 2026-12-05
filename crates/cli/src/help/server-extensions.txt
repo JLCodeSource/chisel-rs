@@ -16,4 +16,12 @@
   --vpn          Offer VPN mode to clients (needs --extension-domain). Only key
                  identities with a "vpn" entry may use it, and only towards the prefixes
                  it allows.
+  --vpn-pool     The VPN address pool: an IPv4 prefix (/8 to /30) and/or an IPv6
+                 prefix (/16 to /126), repeatable. Each replaces that family's default,
+                 a /16 inside 100.64.0.0/10 and a ULA /48 drawn from the server's key, so
+                 they stay the same across restarts with --keyfile or --key. Each key
+                 identity gets the same addresses on every connection; "address4" and
+                 "address6" in its "vpn" entry fix them.
+  --vpn-dns      A resolver to offer VPN clients, repeatable. A client gets the ones its
+                 identity's "allow" reaches, unless its "vpn" entry lists its own "dns".
 

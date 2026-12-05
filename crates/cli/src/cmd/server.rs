@@ -122,12 +122,25 @@ impl ServerArgs {
         if self.vpn {
             used.push("--vpn");
         }
+        if !self.vpn_pool.is_empty() {
+            used.push("--vpn-pool");
+        }
+        if !self.vpn_dns.is_empty() {
+            used.push("--vpn-dns");
+        }
         used
     }
 
     /// `--vpn-pool` and `--vpn-dns` without `--vpn`: a usage error naming the first.
     pub fn vpn_flags_need_vpn(&self) -> Result<(), String> {
-        Ok(())
+        let given = [
+            (!self.vpn_pool.is_empty(), "--vpn-pool"),
+            (!self.vpn_dns.is_empty(), "--vpn-dns"),
+        ];
+        match given.iter().find(|(set, _)| *set) {
+            Some((_, flag)) if !self.vpn => Err(format!("flag {flag} requires --vpn")),
+            _ => Ok(()),
+        }
     }
 }
 
