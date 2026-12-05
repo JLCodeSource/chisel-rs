@@ -26,8 +26,14 @@ fn not_listening(port: u16) -> bool {
 }
 
 async fn server() -> chisel_server::Server {
+    server_with_auth("").await
+}
+
+/// An embedded server with `--auth` set to `auth` (empty: none).
+async fn server_with_auth(auth: &str) -> chisel_server::Server {
     let mut config = chisel_server::Config::default();
     config.key_seed = "client-handle-test".into();
+    config.auth = auth.into();
     let server = chisel_server::Server::new(config).unwrap();
     server.start("127.0.0.1", "0").await.unwrap();
     server
@@ -125,11 +131,7 @@ fn an_ed25519_identity_with_extended_is_accepted() {
 /// password and connects (decision 0006 §4).
 #[tokio::test]
 async fn an_identity_falls_back_to_the_password_on_a_plain_server() {
-    let mut server_config = chisel_server::Config::default();
-    server_config.key_seed = "client-handle-test".into();
-    server_config.auth = "alice:secret".into();
-    let server = chisel_server::Server::new(server_config).unwrap();
-    server.start("127.0.0.1", "0").await.unwrap();
+    let server = server_with_auth("alice:secret").await;
     let mut config = config(&server, free_port());
     config.extended = true;
     config.identity = key_path("ed25519");
