@@ -1,7 +1,8 @@
 # 0005: Opt-in extension mode and capability negotiation (v0.3)
 
-Status: proposed (bead crs-10g.1, epic crs-10g). Design only; the orchestrator reviews it
-before any implementation.
+Status: accepted (bead crs-10g.1, epic crs-10g). The maintainer chose `--extended` (open
+question 1) and the design's defaults for questions 3 and 4; question 2 (the wire-name domain)
+stays open until the first extension defines its own SSH request or channel type.
 
 Go source references are relative to `upstream/chisel/`; protocol sections (§) refer to
 [protocol.md](../protocol.md).
