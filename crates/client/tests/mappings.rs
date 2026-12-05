@@ -248,3 +248,145 @@ async fn refusals_are_mapping_errors() {
     assert!(matches!(mapping_error(missing), MappingError::NotFound));
     assert_eq!(s.client.mappings().len(), 1, "only web");
 }
+
+/// The connection is closed: it reads EOF or an error.
+async fn assert_closed(conn: std::net::TcpStream) {
+    blocking(move || {
+        let mut conn = conn;
+        let mut buf = [0u8; 1];
+        assert!(
+            matches!(conn.read(&mut buf), Ok(0) | Err(_)),
+            "the live connection is closed"
+        );
+    })
+    .await;
+}
+
+/// §8, §5: a forward mapping listens locally and its connections reach the destination the
+/// server dials; once `remove_mapping` returns, the local listener and its live connections
+/// are closed.
+#[tokio::test]
+async fn a_forward_mapping_listens_locally_and_is_removed() {
+    let s = setup(Some(policy())).await;
+    let target = echo();
+    let local = format!("127.0.0.1:{}", free_port());
+    let remote = format!("{local}:{target}");
+    let stats = s
+        .client
+        .add_mapping(Mapping::new("db", remote.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        (stats.remote.as_str(), &stats.state, &stats.bound),
+        (remote.as_str(), &MappingState::Active, &None)
+    );
+    let conn = {
+        let local = local.clone();
+        blocking(move || round_trip(&local)).await
+    };
+    let closed = s.client.remove_mapping("db", Duration::ZERO).await.unwrap();
+    assert_eq!(closed, 1);
+    assert!(
+        std::net::TcpStream::connect(&local).is_err(),
+        "the local listener is closed"
+    );
+    assert_closed(conn).await;
+    assert!(s.client.mappings().is_empty());
+}
+
+/// A forward mapping whose local port is taken fails before asking the server, and
+/// nothing is kept.
+#[tokio::test]
+async fn a_taken_local_port_is_bind_failed() {
+    let s = setup(Some(policy())).await;
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let remote = format!("{}:{}", taken.local_addr().unwrap(), echo());
+    let add = s.client.add_mapping(Mapping::new("db", remote)).await;
+    assert!(matches!(mapping_error(add), MappingError::BindFailed(_)));
+    assert!(s.client.mappings().is_empty());
+    let local = format!("127.0.0.1:{}", free_port());
+    s.client
+        .add_mapping(Mapping::new("db", format!("{local}:{}", echo())))
+        .await
+        .expect("the id is free on the server too");
+}
+
+/// §4: `replace_mapping` moves a mapping atomically: the new one works, the old bind is
+/// closed, and the list shows the new remote.
+#[tokio::test]
+async fn replace_moves_a_reverse_mapping() {
+    let s = setup(Some(policy())).await;
+    let target = echo();
+    let (old, new) = (free_port(), free_port());
+    let remote = |port: u16| format!("R:127.0.0.1:{port}:{target}");
+    s.client
+        .add_mapping(Mapping::new("web", remote(old)))
+        .await
+        .unwrap();
+    let stats = s
+        .client
+        .replace_mapping(Mapping::new("web", remote(new)))
+        .await
+        .unwrap();
+    let bound = format!("127.0.0.1:{new}");
+    assert_eq!(stats.bound.as_deref(), Some(bound.as_str()));
+    assert!(std::net::TcpStream::connect(("127.0.0.1", old)).is_err());
+    blocking(move || round_trip(&bound)).await;
+    let listed = s.client.mappings();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].remote, remote(new));
+}
+
+/// §4: a replacement the server refuses leaves the old mapping in place; replacing an
+/// unknown id is `NotFound`.
+#[tokio::test]
+async fn a_refused_replace_keeps_the_old_mapping() {
+    let s = setup(Some(policy())).await;
+    let target = echo();
+    let port = free_port();
+    let remote = format!("R:127.0.0.1:{port}:{target}");
+    s.client
+        .add_mapping(Mapping::new("web", remote.clone()))
+        .await
+        .unwrap();
+    let refused = s
+        .client
+        .replace_mapping(Mapping::new(
+            "web",
+            format!("R:0.0.0.0:{}:x:1", free_port()),
+        ))
+        .await;
+    assert!(matches!(mapping_error(refused), MappingError::Denied(_)));
+    assert_eq!(s.client.mappings()[0].remote, remote);
+    blocking(move || round_trip(&format!("127.0.0.1:{port}"))).await;
+    let unknown = s
+        .client
+        .replace_mapping(Mapping::new(
+            "nope",
+            format!("R:127.0.0.1:{}:x:1", free_port()),
+        ))
+        .await;
+    assert!(matches!(mapping_error(unknown), MappingError::NotFound));
+}
+
+/// §4: replacing a forward mapping on the same local port keeps the listener (it could not
+/// be bound twice); the old connections are closed and new ones work.
+#[tokio::test]
+async fn replace_on_the_same_local_port_keeps_the_listener() {
+    let s = setup(Some(policy())).await;
+    let local = format!("127.0.0.1:{}", free_port());
+    s.client
+        .add_mapping(Mapping::new("db", format!("{local}:{}", echo())))
+        .await
+        .unwrap();
+    let conn = {
+        let local = local.clone();
+        blocking(move || round_trip(&local)).await
+    };
+    s.client
+        .replace_mapping(Mapping::new("db", format!("{local}:{}", echo())))
+        .await
+        .unwrap();
+    assert_closed(conn).await;
+    blocking(move || round_trip(&local)).await;
+}
