@@ -31,6 +31,23 @@ pub fn parse_headers(args: &[String]) -> Result<Vec<(String, String)>, String> {
     Ok(headers)
 }
 
+/// Go's `--hostname` and `--sni` (main.go:341-347): a hostname becomes the `Host` header and
+/// the TLS name, and `sni` overrides only the TLS name. Returns the TLS name ("" for none).
+pub fn apply_hostname(
+    headers: &mut Vec<(String, String)>,
+    hostname: Option<&str>,
+    sni: Option<&str>,
+) -> String {
+    let hostname = hostname.filter(|h| !h.is_empty());
+    if let Some(host) = hostname {
+        set_header(headers, "Host", host);
+    }
+    sni.filter(|s| !s.is_empty())
+        .or(hostname)
+        .unwrap_or_default()
+        .to_owned()
+}
+
 /// Go's `Header.Set`: replaces any existing header of the same canonical name.
 pub fn set_header(headers: &mut Vec<(String, String)>, key: &str, value: &str) {
     let key = canonical_key(key);

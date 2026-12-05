@@ -141,16 +141,11 @@ fn file_hop(value: serde_json::Value, env: &dyn Fn(&str) -> Option<String>) -> R
     };
     hop.fingerprint = file.fingerprint.unwrap_or_default();
     hop.headers = headers::parse_headers(&file.headers)?;
-    // As --hostname and --sni do for the last hop (main.go:341-347).
-    if let Some(host) = file.hostname.as_deref().filter(|h| !h.is_empty()) {
-        headers::set_header(&mut hop.headers, "Host", host);
-    }
-    hop.tls.server_name = file
-        .tls
-        .sni
-        .filter(|s| !s.is_empty())
-        .or(file.hostname)
-        .unwrap_or_default();
+    hop.tls.server_name = headers::apply_hostname(
+        &mut hop.headers,
+        file.hostname.as_deref(),
+        file.tls.sni.as_deref(),
+    );
     hop.tls.skip_verify = file.tls.skip_verify;
     hop.tls.ca = file.tls.ca.unwrap_or_default();
     hop.tls.cert = file.tls.cert.unwrap_or_default();

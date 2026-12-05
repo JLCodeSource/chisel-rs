@@ -7,7 +7,7 @@ use chisel_core::duration::parse_duration;
 use chisel_rs::client::{Client, Config};
 use clap::Args;
 
-use super::{block_on, chain, headers, non_empty, wait_or_interrupt};
+use super::{block_on, chain, headers, wait_or_interrupt};
 
 /// Run chisel in client mode.
 #[derive(Args, Debug, Clone)]
@@ -101,12 +101,8 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
     let min_retry_interval = parse_interval(&args.min_retry_interval)?;
     let max_retry_interval = parse_interval(&args.max_retry_interval)?;
     let mut headers = headers::parse_headers(&args.header)?;
-    // Go moves --hostname onto the Host header and the TLS name; --sni overrides only the
-    // latter (main.go:341-347).
-    if let Some(h) = non_empty(args.hostname.as_deref()) {
-        headers::set_header(&mut headers, "Host", h);
-    }
-    let server_name = non_empty(args.sni.as_deref()).or(non_empty(args.hostname.as_deref()));
+    let server_name =
+        headers::apply_hostname(&mut headers, args.hostname.as_deref(), args.sni.as_deref());
     let mut config = Config::default();
     config.server = args.server;
     config.remotes = args.remotes;
@@ -123,7 +119,7 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
     config.tls.ca = args.tls_ca.unwrap_or_default();
     config.tls.cert = args.tls_cert.unwrap_or_default();
     config.tls.key = args.tls_key.unwrap_or_default();
-    config.tls.server_name = server_name.unwrap_or_default().to_owned();
+    config.tls.server_name = server_name;
     config.verbose = args.verbose;
     config.extended = args.extended;
     config.extension_domain = args.extension_domain.clone().unwrap_or_default();
