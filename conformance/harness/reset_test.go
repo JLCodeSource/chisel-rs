@@ -21,6 +21,17 @@ func assertCut(t *testing.T, what string, c net.Conn) {
 	}
 }
 
+// assertDialCut checks a connection dialled to a proxy that is down, given what
+// the dial returned: the proxy must still be listening and must cut it.
+func assertDialCut(t *testing.T, what string, c net.Conn, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("%s: the proxy stopped listening when down: %v", what, err)
+	}
+	defer c.Close()
+	assertCut(t, what, c)
+}
+
 // Down cuts the connections the proxy holds and every new one until Up, which
 // forwards again, all on the same port.
 func TestResetProxyDownCutsConnectionsUntilUp(t *testing.T) {
@@ -36,11 +47,7 @@ func TestResetProxyDownCutsConnectionsUntilUp(t *testing.T) {
 	p.Down()
 	assertCut(t, "connection held across Down", held)
 	fresh, err := net.Dial("tcp", addr)
-	if err != nil {
-		t.Fatalf("the proxy stopped listening when down: %v", err)
-	}
-	defer fresh.Close()
-	assertCut(t, "connection made while down", fresh)
+	assertDialCut(t, "connection made while down", fresh, err)
 
 	p.Up()
 	AssertRoundTrip(t, addr)
