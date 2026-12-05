@@ -89,6 +89,9 @@ impl ServerArgs {
         if self.identities.is_some() {
             used.push("--identities");
         }
+        if self.vpn {
+            used.push("--vpn");
+        }
         used
     }
 }
@@ -136,6 +139,7 @@ fn config(
     config.extended = args.extended;
     config.extension_domain = args.extension_domain.clone().unwrap_or_default();
     config.identities = args.identities.clone().unwrap_or_default();
+    config.vpn = args.vpn;
     config
 }
 

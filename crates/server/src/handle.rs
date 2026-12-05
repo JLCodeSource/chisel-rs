@@ -204,6 +204,10 @@ fn capabilities(config: &Config) -> Vec<Capability> {
     if !config.identities.is_empty() {
         capabilities.push(chisel_core::identities::CAPABILITY);
     }
+    // Decision 0007 §2.4: only a server started with VPN mode.
+    if config.vpn {
+        capabilities.push(chisel_core::vpn::CAPABILITY);
+    }
     capabilities
 }
 
@@ -216,6 +220,9 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
     }
     if !config.identities.is_empty() {
         set.push("identities");
+    }
+    if config.vpn {
+        set.push("vpn");
     }
     set
 }
@@ -352,6 +359,7 @@ impl Server {
             socks5: self.config.socks5,
             users: self.users.clone(),
             identities: self.identities.clone(),
+            vpn: self.config.vpn.then(crate::vpn::stub_egress),
             tls,
             backend: self.backend.clone(),
             extensions: self.extensions.clone(),
