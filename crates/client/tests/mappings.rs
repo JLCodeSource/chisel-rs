@@ -192,10 +192,7 @@ async fn a_reverse_mapping_is_added_reached_listed_and_removed() {
         .await
         .unwrap();
     assert_eq!(closed, 1);
-    assert!(
-        std::net::TcpStream::connect(&bound).is_err(),
-        "the bind is closed"
-    );
+    assert!(free(&bound), "the bind is closed");
     blocking(move || {
         let mut conn = conn;
         let mut buf = [0u8; 1];
@@ -286,10 +283,7 @@ async fn a_forward_mapping_listens_locally_and_is_removed() {
     };
     let closed = s.client.remove_mapping("db", Duration::ZERO).await.unwrap();
     assert_eq!(closed, 1);
-    assert!(
-        std::net::TcpStream::connect(&local).is_err(),
-        "the local listener is closed"
-    );
+    assert!(free(&local), "the local listener is closed");
     assert_closed(conn).await;
     assert!(s.client.mappings().is_empty());
 }
@@ -330,7 +324,7 @@ async fn replace_moves_a_reverse_mapping() {
         .unwrap();
     let bound = format!("127.0.0.1:{new}");
     assert_eq!(stats.bound.as_deref(), Some(bound.as_str()));
-    assert!(std::net::TcpStream::connect(("127.0.0.1", old)).is_err());
+    assert!(free(&format!("127.0.0.1:{old}")), "the old bind is closed");
     blocking(move || round_trip(&bound)).await;
     let listed = s.client.mappings();
     assert_eq!(listed.len(), 1);
@@ -574,10 +568,7 @@ async fn a_refused_re_add_is_failed() {
         "max": 8,
         "forward": [{"to": "127.0.0.0/8", "ports": "1024-65535"}]
     }));
-    eventually("the server applied the new policy", || {
-        std::net::TcpStream::connect(&reverse).is_err()
-    })
-    .await;
+    eventually("the server applied the new policy", || free(&reverse)).await;
     r.outage().await;
     assert!(timeout(LONG, r.client.ready()).await.unwrap());
     eventually("the forward mapping works again", || echoes(&local)).await;
