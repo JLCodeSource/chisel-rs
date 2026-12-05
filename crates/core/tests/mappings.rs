@@ -365,31 +365,27 @@ fn ipv6_cidrs_match_ipv6_addresses_only() {
     );
 }
 
-/// 0011 §3: a name under a CIDR rule is resolved once; every address must be allowed, and
-/// the checked addresses are what the server dials.
+/// 0011 §3: a name under a CIDR rule is resolved once and each address checked; the
+/// allowed ones, in the resolver's order, are what the server dials, so a dual-stack name
+/// keeps working without a disallowed address ever being reached. None allowed is denied.
 #[test]
-fn a_name_is_resolved_once_and_every_address_checked() {
+fn a_name_is_resolved_once_and_only_its_allowed_addresses_kept() {
     let p = alice();
+    let check =
+        |addrs: &[&str]| p.check_forward("app.corp", 443, Proto::Tcp, false, resolves(addrs));
     assert_eq!(
-        p.check_forward(
-            "app.corp",
-            443,
-            Proto::Tcp,
-            false,
-            resolves(&["10.1.1.1", "10.2.2.2"])
-        ),
+        check(&["10.1.1.1", "10.2.2.2"]),
         Ok(ips(&["10.1.1.1", "10.2.2.2"]))
     );
-    let denied = p.check_forward(
-        "app.corp",
-        443,
-        Proto::Tcp,
-        false,
-        resolves(&["10.1.1.1", "8.8.8.8"]),
+    assert_eq!(
+        check(&["8.8.8.8", "10.2.2.2", "::1", "10.1.1.1"]),
+        Ok(ips(&["10.2.2.2", "10.1.1.1"])),
+        "the disallowed addresses are dropped, the order kept"
     );
     assert_eq!(
-        denied.unwrap_err().to_string(),
-        "forward app.corp:443 (8.8.8.8) not allowed"
+        check(&["8.8.8.8", "1.1.1.1"]).unwrap_err().to_string(),
+        "forward app.corp:443 (8.8.8.8) not allowed",
+        "none allowed: the first address is named"
     );
 }
 
@@ -540,5 +536,47 @@ fn forward_privileged_ports_follow_the_same_rule() {
     assert!(
         p.check_forward("10.0.0.1", 22, Proto::Tcp, true, never)
             .is_ok()
+    );
+}
+
+// --- per-rule connection caps (0011 §7) -----------------------------------------------------
+
+/// A mapping's connection cap is the smallest `conns` among the rules that allow it;
+/// `None` (unlimited) when none of them sets one.
+#[test]
+fn a_mappings_connection_cap_comes_from_the_rules_that_allow_it() {
+    let p = policy(json!({"max": 1,
+        "reverse": [
+            {"bind": "127.0.0.1", "ports": "20000-20999", "conns": 5},
+            {"bind": "127.0.0.1", "ports": "20080", "conns": 2},
+            {"bind": "::1", "ports": "20000"}
+        ],
+        "forward": [
+            {"to": "10.0.0.0/8", "ports": "5432", "conns": 3},
+            {"to": "db.internal", "ports": "5432"}
+        ]
+    }));
+    assert_eq!(
+        p.reverse_conns("127.0.0.1", 20001, Proto::Tcp, false),
+        Some(5)
+    );
+    assert_eq!(
+        p.reverse_conns("127.0.0.1", 20080, Proto::Tcp, false),
+        Some(2)
+    );
+    assert_eq!(p.reverse_conns("::1", 20000, Proto::Tcp, false), None);
+    let ten = ips(&["10.1.1.1"]);
+    assert_eq!(
+        p.forward_conns("10.1.1.1", &ten, 5432, Proto::Tcp, false),
+        Some(3)
+    );
+    assert_eq!(
+        p.forward_conns("db.internal", &ten, 5432, Proto::Tcp, false),
+        Some(3)
+    );
+    let other = ips(&["192.0.2.1"]);
+    assert_eq!(
+        p.forward_conns("db.internal", &other, 5432, Proto::Tcp, false),
+        None
     );
 }

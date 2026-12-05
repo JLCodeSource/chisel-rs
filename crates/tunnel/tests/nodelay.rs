@@ -36,7 +36,12 @@ fn production_code_uses_the_tcp_helpers() {
         let mut files = Vec::new();
         rust_files(&crates.join(krate).join("src"), &mut files);
         for file in files {
-            if file.file_name().is_some_and(|n| n == "tcp.rs") {
+            // tcp.rs holds the helpers; a `tests.rs` is a test module of its own
+            // (`#[cfg(test)] mod tests;`), compiled only for tests.
+            if file
+                .file_name()
+                .is_some_and(|n| n == "tcp.rs" || n == "tests.rs")
+            {
                 continue;
             }
             let src = fs::read_to_string(&file).unwrap();

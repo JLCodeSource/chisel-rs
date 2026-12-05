@@ -116,9 +116,12 @@ How a requested mapping is checked:
 
 - **Forward** `local:host:port[/proto]`:
   - The `host:port/proto` must match a `forward` rule.
-  - For a CIDR rule given a host name, the server resolves it **once**. It checks every address, and
-    dials the checked address, not the name again. That way a DNS answer that changes between the
-    check and the dial (rebinding) cannot reach an unlisted address.
+  - For a CIDR rule given a host name, the server resolves it **once** and checks each address. It
+    keeps the allowed ones, in the resolver's order, and dials only those, never the name again;
+    it refuses the mapping only when none is allowed. A disallowed address is never reached, a
+    dual-stack name (`localhost` answering `::1` before `127.0.0.1`) still works under an IPv4
+    rule, and a DNS answer that changes between the check and the dial (rebinding) cannot reach
+    an unlisted address.
   - For a host-name rule, the server dials the name as resolved at connection time. That is what the
     operator allowed, and the doc says so.
   - The local side is the client's own business.

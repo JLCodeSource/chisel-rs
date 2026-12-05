@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 
 use chisel_core::BUILD_VERSION;
 use chisel_core::duration::{env_duration, format_duration};
-use chisel_core::extensions::{Answer, Capability, Negotiation, Offer};
+use chisel_core::extensions::{Answer, Capability, Extensions, Negotiation, Offer};
 use chisel_core::identities;
+use chisel_core::mappings::wire as mappings_wire;
 use chisel_core::remote::{Remote, l4_proto};
 use chisel_core::users::User;
 
@@ -124,6 +125,8 @@ pub struct Options {
     pub users: Arc<Users>,
     /// Key identities (decision 0006): `Some` only in extension mode with `--identities`.
     pub identities: Option<Arc<Identities>>,
+    /// Dynamic mappings (decision 0011): `Some` in extension mode unless `--no-mappings`.
+    pub mappings: Option<Arc<crate::mappings::Hub>>,
     /// `--tls-key`/`--tls-cert` or `--tls-domain`: terminate TLS before the WebSocket upgrade.
     pub tls: Option<Tls>,
     /// `--backend`/`--proxy`: where non-chisel HTTP requests go.
@@ -173,6 +176,7 @@ impl Default for Options {
             extensions: None,
             users: Arc::default(),
             identities: None,
+            mappings: None,
             tls: None,
             backend: None,
             log: crate::log::stderr(),
@@ -323,6 +327,7 @@ where
             opened: opened.clone(),
             conns: Arc::default(),
             tasks: JoinSet::new(),
+            mappings: None,
         },
     )
     .await
@@ -462,6 +467,8 @@ struct ChiselHandler {
     /// Everything this session spawned (reverse listeners, tunnelled
     /// connections). Dropping the handler drops the set, which aborts them all.
     tasks: JoinSet<()>,
+    /// Dynamic mappings, once agreed (decision 0011); dropped with the session.
+    mappings: Option<crate::mappings::SessionMappings>,
 }
 
 impl ChiselHandler {
@@ -532,32 +539,64 @@ impl ChiselHandler {
                 self.options.ping_timeout.unwrap_or(self.options.keepalive),
             ));
         }
-        GlobalRequestReply::Success(self.answer(payload))
+        let (reply, agreed) = self.answer(payload);
+        if agreed.version(mappings_wire::CAPABILITY.name).is_some() {
+            self.start_mappings(session);
+        }
+        GlobalRequestReply::Success(reply)
+    }
+
+    /// Decision 0011: `mappings` was agreed, so this session serves mapping requests.
+    fn start_mappings(&mut self, session: &Session) {
+        let (Some(hub), Some(ids), Some(principal), Some(domain)) = (
+            self.options.mappings.clone(),
+            self.options.identities.clone(),
+            self.identity.clone(),
+            self.options
+                .extensions
+                .as_ref()
+                .and_then(|e| e.domain.clone()),
+        ) else {
+            return;
+        };
+        self.mappings = Some(crate::mappings::SessionMappings::new(
+            hub,
+            ids,
+            principal,
+            crate::mappings::Link {
+                session: self.id,
+                log: self.options.log.clone(),
+                handle: session.handle(),
+                domain,
+                dial_timeout: self.options.dial_timeout,
+            },
+        ));
     }
 
     /// Decision 0005 §2-§3: an extended server answers an offer, and only an offer, so a Go
     /// client never sees a payload.
-    fn answer(&self, payload: &[u8]) -> Vec<u8> {
+    fn answer(&self, payload: &[u8]) -> (Vec<u8>, Extensions) {
         let (id, log) = (self.id, &self.options.log);
         let Some(ours) = &self.options.extensions else {
-            return Vec::new();
+            return (Vec::new(), Extensions::default());
         };
         let Some(offer) = Offer::from_config(payload) else {
             debug!(
                 log,
                 "session#{id}: compatible mode (client did not offer extensions)"
             );
-            return Vec::new();
+            return (Vec::new(), Extensions::default());
         };
         let mut answer = Answer::select(&offer, &self.capabilities(ours), ours.domain.as_deref());
         self.add_identity_data(&mut answer);
+        self.add_mappings_data(&mut answer);
         let agreed = answer.agreed();
         if agreed.is_empty() {
             debug!(log, "session#{id}: compatible mode (no extensions agreed)");
         } else {
             info!(log, "session#{id}: extensions {agreed}");
         }
-        answer.encode()
+        (answer.encode(), agreed)
     }
 }
 
@@ -568,8 +607,31 @@ impl ChiselHandler {
         ours.capabilities
             .iter()
             .filter(|c| c.name != identities::CAPABILITY.name || self.identity.is_some())
+            .filter(|c| c.name != mappings_wire::CAPABILITY.name || self.mapping_policy().is_some())
             .copied()
             .collect()
+    }
+
+    /// The session's mapping permission: a key identity's `mappings`, on a server with
+    /// mappings on (decision 0011 §2, §6).
+    fn mapping_policy(&self) -> Option<chisel_core::mappings::MappingPolicy> {
+        self.options.mappings.as_ref()?;
+        let principal = self.identity.as_ref()?;
+        crate::mappings::policy(self.options.identities.as_ref()?, &principal.name)
+    }
+
+    /// 0011 §2: when `mappings` was agreed, the answer carries the identity's limits.
+    fn add_mappings_data(&self, answer: &mut Answer) {
+        let name = mappings_wire::CAPABILITY.name;
+        if let Some(policy) = self.mapping_policy()
+            && answer.accept.contains_key(name)
+        {
+            let limits = mappings_wire::Limits::of(&policy);
+            answer.data.insert(
+                name.to_owned(),
+                serde_json::to_value(limits).expect("serialises"),
+            );
+        }
     }
 
     /// §6: when `identity` was agreed, the answer names the identity and key it bound.
@@ -858,6 +920,12 @@ impl Handler for ChiselHandler {
             };
             return Ok(reply);
         }
+        if self.phase == Phase::Configured
+            && let Some(mappings) = &self.mappings
+            && let Some(reply) = mappings.request(name, data).await
+        {
+            return Ok(reply);
+        }
         Ok(match (self.phase, name) {
             (Phase::Configured, "ping") => GlobalRequestReply::Success(b"pong".to_vec()),
             _ => GlobalRequestReply::Failure(Vec::new()),
@@ -880,6 +948,12 @@ impl Handler for ChiselHandler {
             reply
                 .reject(ChannelOpenFailure::AdministrativelyProhibited)
                 .await;
+            return Ok(());
+        }
+        if let Some(mappings) = &self.mappings
+            && mappings.is_conn(typ)
+        {
+            mappings.open_conn(channel, data, reply).await;
             return Ok(());
         }
         if typ != "chisel" {
@@ -959,7 +1033,7 @@ impl Handler for ChiselHandler {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use chisel_core::extensions::Capability;
     use chisel_core::remote::decode_remote;
@@ -1158,7 +1232,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1, "host key signer calls");
     }
 
-    struct Client;
+    pub(crate) struct Client;
 
     impl client::Handler for Client {
         type Error = russh::Error;
@@ -1198,9 +1272,17 @@ mod tests {
 
     /// Serve with `options` on a free port and return an SSH client that has finished the key
     /// exchange but not authenticated. The server stops when the returned sender is dropped.
-    async fn connect_ssh(
+    pub(crate) async fn connect_ssh(
         options: Options,
     ) -> (client::Handle<Client>, tokio::sync::oneshot::Sender<()>) {
+        connect_ssh_with(options, Client).await
+    }
+
+    /// [`connect_ssh`] with `handler` as the client's handler.
+    pub(crate) async fn connect_ssh_with<H: client::Handler + Send + 'static>(
+        options: Options,
+        handler: H,
+    ) -> (client::Handle<H>, tokio::sync::oneshot::Sender<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let key = chisel_core::keys::PrivateKey::from_seed(b"config-first").host_key();
@@ -1215,7 +1297,7 @@ mod tests {
         let ws = chisel_tunnel::ws_upgrade(tcp, &addr.to_string(), "/", &[], 0)
             .await
             .unwrap();
-        let handle = client::connect_stream(Arc::new(client::Config::default()), ws, Client)
+        let handle = client::connect_stream(Arc::new(client::Config::default()), ws, handler)
             .await
             .unwrap();
         (handle, stop)
@@ -1370,7 +1452,7 @@ mod tests {
     const OFFER: &[u8] = br#"{"Version":"v","Remotes":null,"ChiselRsExtensions":{"V":1,"Offer":{"auth":[1,2,3],"tun":[1]}}}"#;
 
     /// A verbose logger whose lines are collected.
-    fn captured() -> (Logger, Arc<Mutex<Vec<String>>>) {
+    pub(crate) fn captured() -> (Logger, Arc<Mutex<Vec<String>>>) {
         let lines = Arc::new(Mutex::new(Vec::new()));
         let sink = lines.clone();
         let log = Logger::new(

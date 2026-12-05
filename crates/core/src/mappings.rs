@@ -11,6 +11,8 @@ use serde::Deserialize;
 
 use crate::extensions::validate_domain;
 
+pub mod wire;
+
 /// One identity's `mappings` object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MappingPolicy {
@@ -35,6 +37,18 @@ pub struct Rate {
 impl Rate {
     pub fn burst(&self) -> u32 {
         self.count.saturating_mul(2)
+    }
+}
+
+/// As written in the identities file: `10/s`, `30/m`.
+impl fmt::Display for Rate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let unit = if self.per == Duration::from_secs(60) {
+            "m"
+        } else {
+            "s"
+        };
+        write!(f, "{}/{unit}", self.count)
     }
 }
 
@@ -235,8 +249,9 @@ impl MappingPolicy {
     }
 
     /// May the server dial `host:port` for a forward mapping? A name is resolved once with
-    /// `resolve`, and every address must be allowed; `Ok` holds the checked addresses, which
-    /// are what the server dials, so a changed DNS answer cannot reach an unchecked one.
+    /// `resolve` and each address checked; `Ok` holds the allowed ones, in the resolver's
+    /// order, which are all the server dials, so neither a disallowed address nor a changed
+    /// DNS answer is ever reached. A name with no allowed address is denied.
     pub fn check_forward(
         &self,
         host: &str,
@@ -273,13 +288,63 @@ impl MappingPolicy {
                 to => name.as_deref().is_some_and(|n| to.names(n)) && !internal(ip),
             })
         };
-        match addrs.iter().find(|ip| !allowed(**ip)) {
-            None => Ok(addrs),
-            Some(ip) if name.is_some() => {
-                Err(Denial(format!("forward {shown} ({ip}) not allowed")))
-            }
-            Some(_) => Err(Denial(format!("forward {shown} not allowed"))),
+        let kept: Vec<IpAddr> = addrs.iter().copied().filter(|ip| allowed(*ip)).collect();
+        match (kept.is_empty(), name) {
+            (false, _) => Ok(kept),
+            (true, Some(_)) => Err(Denial(format!(
+                "forward {shown} ({}) not allowed",
+                addrs[0]
+            ))),
+            (true, None) => Err(Denial(format!("forward {shown} not allowed"))),
         }
+    }
+}
+
+impl MappingPolicy {
+    /// The connection cap of a reverse mapping on `bind:port`: the smallest `conns` among
+    /// the rules that allow it; `None` is unlimited (§7).
+    pub fn reverse_conns(
+        &self,
+        bind: &str,
+        port: u16,
+        proto: Proto,
+        allow_privileged: bool,
+    ) -> Option<u32> {
+        let ip = bind.parse::<IpAddr>().ok();
+        self.reverse
+            .iter()
+            .filter(|r| {
+                Some(r.bind) == ip
+                    && r.ports.allows(port, allow_privileged)
+                    && proto_ok(r.proto, proto)
+            })
+            .filter_map(|r| r.conns)
+            .min()
+    }
+
+    /// The connection cap of a forward mapping to `host:port`, whose checked addresses are
+    /// `addrs`: the smallest `conns` among the rules that allow any of them.
+    pub fn forward_conns(
+        &self,
+        host: &str,
+        addrs: &[IpAddr],
+        port: u16,
+        proto: Proto,
+        allow_privileged: bool,
+    ) -> Option<u32> {
+        let name = host
+            .parse::<IpAddr>()
+            .is_err()
+            .then(|| host.to_ascii_lowercase());
+        self.forward
+            .iter()
+            .filter(|r| r.ports.allows(port, allow_privileged) && proto_ok(r.proto, proto))
+            .filter(|r| match &r.to {
+                Target::Cidr(c) => addrs.iter().any(|ip| c.contains(*ip)),
+                to => name.as_deref().is_some_and(|n| to.names(n)),
+            })
+            .filter_map(|r| r.conns)
+            .min()
     }
 }
 
