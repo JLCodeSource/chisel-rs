@@ -26,6 +26,8 @@ pub const SETUP: &str = "vpn-setup";
 pub const PACKETS: &str = "vpn-packets";
 /// A TCP flow's channel (0007 §2.3), before its `@<domain>`.
 pub const TCP: &str = "vpn-tcp";
+/// A UDP flow's channel (0007 §2.3), before its `@<domain>`.
+pub const UDP: &str = "vpn-udp";
 
 /// `<name>@<domain>`, the wire name of `name` in a session whose domain is `domain`.
 pub fn wire_name(name: &str, domain: &str) -> String {
@@ -229,6 +231,47 @@ impl FrameReader {
     }
 }
 
+/// One datagram as a frame of a `vpn-udp@D` channel (0007 §2.3): `uint16` big-endian
+/// length, then the payload.
+pub fn encode_datagram(payload: &[u8], out: &mut Vec<u8>) {
+    let len = u16::try_from(payload.len()).expect("a UDP datagram is at most 65535 bytes");
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(payload);
+}
+
+/// What a `vpn-udp@D` channel's byte stream holds next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Datagram {
+    /// A whole datagram of at most the reader's maximum size.
+    Data(Vec<u8>),
+    /// A datagram of this many bytes, over the maximum: dropped, its bytes skipped as they
+    /// arrive.
+    Oversized(usize),
+}
+
+/// Splits a `vpn-udp@D` channel's byte stream into datagrams: a frame may span reads, and
+/// one read may hold several.
+#[derive(Debug)]
+pub struct DatagramReader {
+    max: usize,
+}
+
+impl DatagramReader {
+    /// A reader that passes datagrams of up to `max` bytes (`CHISEL_UDP_MAX_SIZE`).
+    pub fn new(max: usize) -> DatagramReader {
+        DatagramReader { max }
+    }
+
+    /// Bytes read from the channel.
+    pub fn push(&mut self, _data: &[u8]) {}
+
+    /// The next datagram, or `None` until one has arrived.
+    pub fn next_datagram(&mut self) -> Option<Datagram> {
+        let _ = self.max;
+        None
+    }
+}
+
 /// What the server needs from an IP packet's header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PacketInfo {
@@ -394,6 +437,66 @@ mod tests {
             assert!(named.allows(ip.parse().unwrap()), "{ip}");
         }
         assert!(!named.allows("169.254.0.1".parse().unwrap()));
+    }
+
+    /// 0007 §2.3: a `vpn-udp@D` frame is a big-endian `uint16` length, then the payload.
+    #[test]
+    fn a_datagram_frame_is_a_u16_length_then_the_payload() {
+        let mut out = Vec::new();
+        encode_datagram(b"abc", &mut out);
+        encode_datagram(b"", &mut out);
+        assert_eq!(out, [0, 3, b'a', b'b', b'c', 0, 0]);
+    }
+
+    #[test]
+    fn datagrams_are_split_however_they_arrive() {
+        let mut stream = Vec::new();
+        for d in [&b"one"[..], b"", b"three"] {
+            encode_datagram(d, &mut stream);
+        }
+        for chunk in [1, 2, 3, stream.len()] {
+            let mut reader = DatagramReader::new(16);
+            let mut got = Vec::new();
+            for piece in stream.chunks(chunk) {
+                reader.push(piece);
+                while let Some(d) = reader.next_datagram() {
+                    got.push(d);
+                }
+            }
+            assert_eq!(
+                got,
+                [
+                    Datagram::Data(b"one".to_vec()),
+                    Datagram::Data(Vec::new()),
+                    Datagram::Data(b"three".to_vec()),
+                ],
+                "chunks of {chunk}"
+            );
+        }
+    }
+
+    /// A datagram over `CHISEL_UDP_MAX_SIZE` is reported once and its bytes skipped, however
+    /// they arrive; the stream goes on after it.
+    #[test]
+    fn an_oversized_datagram_is_skipped() {
+        let mut stream = Vec::new();
+        encode_datagram(&[7; 9], &mut stream);
+        encode_datagram(b"ok", &mut stream);
+        for chunk in [1, 4, stream.len()] {
+            let mut reader = DatagramReader::new(8);
+            let mut got = Vec::new();
+            for piece in stream.chunks(chunk) {
+                reader.push(piece);
+                while let Some(d) = reader.next_datagram() {
+                    got.push(d);
+                }
+            }
+            assert_eq!(
+                got,
+                [Datagram::Oversized(9), Datagram::Data(b"ok".to_vec())],
+                "chunks of {chunk}"
+            );
+        }
     }
 
     /// 0007 §2.3: a flow open's JSON; `Src` is optional, and `Dst` an address with a port.
