@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chisel_core::extensions::{Capability, Negotiation};
 use chisel_core::keys::HostKey;
 use chisel_core::lifecycle::Lifecycle;
 use chisel_core::log::{LogSink, Logger};
@@ -46,6 +47,9 @@ pub struct Config {
     /// chisel-rs extension mode (decision 0005): offer or accept extensions beyond Go chisel,
     /// negotiated with the peer. `false` (the default) is plain Go chisel, byte for byte.
     pub extended: bool,
+    /// The domain of extensions' wire names, `<name>@<domain>` (decision 0005 §4), sent to
+    /// clients in the answer. Needs `extended`. Empty: extensions with wire names are off.
+    pub extension_domain: String,
 }
 
 impl Default for Config {
@@ -63,6 +67,7 @@ impl Default for Config {
             verbose: false,
             log: None,
             extended: false,
+            extension_domain: String::new(),
         }
     }
 }
@@ -148,6 +153,8 @@ pub enum Error {
     AlreadyStarted,
     /// [`Server::wait`] was called before [`Server::start`].
     NotStarted,
+    /// An extension setting is invalid, or set without `extended` (decision 0005).
+    Extension(String),
 }
 
 impl std::fmt::Display for Error {
@@ -158,7 +165,8 @@ impl std::fmt::Display for Error {
             | Error::Key(m)
             | Error::Backend(m)
             | Error::Tls(m)
-            | Error::Serve(m) => f.write_str(m),
+            | Error::Serve(m)
+            | Error::Extension(m) => f.write_str(m),
             Error::UserPattern { pattern } => write!(f, "Invalid address regex: {pattern}"),
             Error::Listen(e) => e.fmt(f),
             Error::AlreadyStarted => f.write_str("already started"),
@@ -176,6 +184,12 @@ impl std::error::Error for Error {
     }
 }
 
+/// The extensions this server implements (decision 0005 §4). Each extension adds its
+/// [`Capability`] here, subject to its own settings and policy. None yet.
+fn capabilities() -> Vec<Capability> {
+    Vec::new()
+}
+
 /// A chisel server (Go `server.Server`). Needs a tokio runtime from [`Server::start`] on.
 /// Dropping it closes it.
 pub struct Server {
@@ -186,6 +200,7 @@ pub struct Server {
     log: Logger,
     backend: Option<http::Backend>,
     tls: Option<session::Tls>,
+    extensions: Option<Negotiation>,
     lifecycle: Lifecycle<String>,
     running: Mutex<Option<Running>>,
 }
@@ -202,6 +217,9 @@ impl Server {
     /// Load the users, the host key, the backend and the TLS files (Go `NewServer`). Does not
     /// touch the network.
     pub fn new(config: Config) -> Result<Server, Error> {
+        let extensions =
+            Negotiation::from_config(config.extended, &config.extension_domain, capabilities())
+                .map_err(Error::Extension)?;
         let log = Logger::new("server", config.verbose, config.log.clone());
         let pinned = pinned_users(non_empty(&config.auth)).map_err(Error::Auth)?;
         let users = Users::load(pinned, non_empty(&config.auth_file), log.clone())
@@ -234,6 +252,7 @@ impl Server {
             log,
             backend,
             tls,
+            extensions,
             config,
             lifecycle: Lifecycle::default(),
             running: Mutex::new(None),
@@ -288,6 +307,7 @@ impl Server {
             users: self.users.clone(),
             tls,
             backend: self.backend.clone(),
+            extensions: self.extensions.clone(),
             log: self.log.clone(),
             ..session::Options::from_env(&|k| std::env::var(k).ok())
         };

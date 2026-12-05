@@ -27,6 +27,40 @@ pub struct Capability {
     pub wire_names: bool,
 }
 
+/// One peer's side of the negotiation: what it implements and its wire-name domain. A peer
+/// without `--extended` has none, and negotiates nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Negotiation {
+    pub capabilities: Vec<Capability>,
+    /// `--extension-domain`; on a client, the domain it pins (§4).
+    pub domain: Option<String>,
+}
+
+impl Negotiation {
+    /// A handle's negotiation from its config: `None` without `extended`. An extension setting
+    /// without `extended`, or an invalid domain, is a config error (§4, §7).
+    pub fn from_config(
+        extended: bool,
+        domain: &str,
+        capabilities: Vec<Capability>,
+    ) -> Result<Option<Negotiation>, String> {
+        let domain = (!domain.is_empty()).then_some(domain);
+        if !extended {
+            return match domain {
+                Some(_) => Err("extension_domain requires extended".into()),
+                None => Ok(None),
+            };
+        }
+        if let Some(d) = domain {
+            validate_domain(d)?;
+        }
+        Ok(Some(Negotiation {
+            capabilities,
+            domain: domain.map(str::to_owned),
+        }))
+    }
+}
+
 /// The client's offer: for each extension name, every version it implements.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offer {
@@ -85,6 +119,14 @@ impl Answer {
             v: ENVELOPE,
             accept,
             domain: domain.map(str::to_owned),
+        }
+    }
+
+    /// What this answer agrees.
+    pub fn agreed(&self) -> Extensions {
+        Extensions {
+            versions: self.accept.clone(),
+            domain: self.domain.clone(),
         }
     }
 

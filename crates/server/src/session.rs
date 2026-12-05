@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use chisel_core::BUILD_VERSION;
 use chisel_core::duration::{env_duration, format_duration};
+use chisel_core::extensions::{Answer, Negotiation, Offer};
 use chisel_core::remote::{Remote, l4_proto};
 use chisel_core::users::User;
 
@@ -115,6 +116,8 @@ pub struct Options {
     pub reverse: bool,
     /// `--socks5`: serve the built-in SOCKS5 proxy on `socks` channels.
     pub socks5: bool,
+    /// `--extended`: what this server negotiates; `None` answers no offer (decision 0005).
+    pub extensions: Option<Negotiation>,
     /// Who may connect; empty means everybody.
     pub users: Arc<Users>,
     /// `--tls-key`/`--tls-cert` or `--tls-domain`: terminate TLS before the WebSocket upgrade.
@@ -163,6 +166,7 @@ impl Default for Options {
             ws_buff_size: 0,
             reverse: false,
             socks5: false,
+            extensions: None,
             users: Arc::default(),
             tls: None,
             backend: None,
@@ -511,7 +515,31 @@ impl ChiselHandler {
                 self.options.ping_timeout.unwrap_or(self.options.keepalive),
             ));
         }
-        GlobalRequestReply::Success(Vec::new())
+        GlobalRequestReply::Success(self.answer(payload))
+    }
+
+    /// Decision 0005 §2-§3: an extended server answers an offer, and only an offer, so a Go
+    /// client never sees a payload.
+    fn answer(&self, payload: &[u8]) -> Vec<u8> {
+        let (id, log) = (self.id, &self.options.log);
+        let Some(ours) = &self.options.extensions else {
+            return Vec::new();
+        };
+        let Some(offer) = Offer::from_config(payload) else {
+            debug!(
+                log,
+                "session#{id}: compatible mode (client did not offer extensions)"
+            );
+            return Vec::new();
+        };
+        let answer = Answer::select(&offer, &ours.capabilities, ours.domain.as_deref());
+        let agreed = answer.agreed();
+        if agreed.is_empty() {
+            debug!(log, "session#{id}: compatible mode (no extensions agreed)");
+        } else {
+            info!(log, "session#{id}: extensions {agreed}");
+        }
+        answer.encode()
     }
 }
 
@@ -722,7 +750,7 @@ impl Handler for ChiselHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chisel_core::extensions::{Capability, Negotiation};
+    use chisel_core::extensions::Capability;
     use chisel_core::remote::decode_remote;
     use russh::client;
     use russh::keys::PublicKeyOrCertificate;
