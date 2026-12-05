@@ -20,7 +20,7 @@ import tomllib
 import unittest
 from pathlib import Path
 
-from workflow_jobs import WORKFLOWS, job, top
+from workflow_jobs import WORKFLOWS, job, jobs, top
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = WORKFLOWS / "semver.yml"
@@ -67,9 +67,10 @@ def commands():
 class SemverChecks(unittest.TestCase):
     def test_runs_on_pull_requests_and_pushes_to_dev_and_main(self):
         triggers = top(workflow())
-        for event in ("pull_request", "push"):
-            with self.subTest(event=event):
-                self.assertIn(f"  {event}:\n    branches: [main, dev]\n    paths: {PATHS}\n", triggers)
+        self.assertIn(f"  push:\n    branches: [main, dev]\n    paths: {PATHS}\n", triggers)
+        # Pull requests filter the same paths in a job, so the gate always reports (crs-rgax).
+        self.assertIn("  pull_request:\n    branches: [main, dev]\n", triggers)
+        self.assertIn(f"          PATHS: '{PATHS}'\n", jobs(workflow())["changes"])
 
     def test_pins_the_cargo_semver_checks_version(self):
         self.assertRegex(job(workflow(), "semver-checks"), r"tool: cargo-semver-checks@\d+\.\d+\.\d+\n")

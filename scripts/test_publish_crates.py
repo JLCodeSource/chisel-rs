@@ -10,6 +10,7 @@
 Nothing here talks to crates.io or runs cargo: the API and cargo are faked.
 """
 
+import json
 import re
 import shutil
 import subprocess
@@ -90,18 +91,21 @@ class Workflow(unittest.TestCase):
         self.assertRegex(self.text, r"workflow_dispatch:\n\s+inputs:\n\s+tag:")
 
     def test_pull_requests_touching_packaging_get_a_dry_run(self):
-        m = re.search(r"\n  pull_request:\n    paths:\n((?:      - .*\n)+)", self.top)
-        self.assertIsNotNone(m, "pull_request needs a paths filter")
-        paths = re.findall(r'- "(.*)"', m.group(1))
-        self.assertEqual(sorted(paths), sorted(PACKAGING_PATHS))
+        # Filtered in the `changes` job, so the gate always reports (crs-rgax).
+        m = re.search(r"\n          PATHS: '(.*)'\n", jobs(self.text)["changes"])
+        self.assertIsNotNone(m, "pull requests need a paths filter")
+        self.assertEqual(sorted(json.loads(m.group(1))), sorted(PACKAGING_PATHS))
+        self.assertIn("needs: changes", self.dry_run)
         self.assertIn('publish-crates" --dry-run --root .', self.dry_run)
 
     def test_every_push_to_main_or_dev_gets_a_dry_run(self):
         # dev takes every merged bead, main only release merges (crs-1zz): both get it.
+        # On a push the `changes` job always says run.
         self.assertRegex(self.top, r"\n  push:\n    branches: \[main, dev\]\n")
         guard = self.guard(self.dry_run)
-        self.assertEqual(guard, "github.event_name == 'pull_request' || "
-                                "github.event_name == 'push'")
+        self.assertEqual(guard, "(github.event_name == 'pull_request' || "
+                                "github.event_name == 'push') && "
+                                "needs.changes.outputs.run == 'true'")
         self.assertIn("REF: ${{ github.event.pull_request.head.sha || github.sha }}",
                       self.dry_run)
 

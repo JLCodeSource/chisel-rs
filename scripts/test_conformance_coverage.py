@@ -2,8 +2,8 @@
 
 `make coverage` builds an instrumented Go chisel and runs the whole suite against it, which
 added a minute or more to the ratchet job, the check every PR waits on. It needs nothing that
-job produces, so it runs as its own job that starts with the others, and the gate never waits
-for it. The `go-coverage` artifact is still uploaded.
+job produces, so it runs as its own job that starts with the others (after the path filter), and
+neither the ratchet nor the workflow's gate job waits for it. The `go-coverage` artifact is still uploaded.
 """
 
 import unittest
@@ -40,7 +40,8 @@ class CoverageJob(unittest.TestCase):
 
     def test_coverage_waits_for_nothing_and_nothing_waits_for_it(self):
         all_jobs = jobs(self.text)
-        self.assertEqual(needs(all_jobs["coverage"]), [], "coverage should start at once")
+        # It waits only for the path filter, a few seconds (crs-rgax).
+        self.assertEqual(needs(all_jobs["coverage"]), ["changes"], "coverage should start at once")
         for name, text in all_jobs.items():
             self.assertNotIn("coverage", needs(text), f"{name} waits for coverage")
 
