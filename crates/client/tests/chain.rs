@@ -8,19 +8,10 @@ use std::time::Duration;
 
 use chisel_client::{Client, Config, Error, Hop};
 use chisel_core::log::{LogSink, Record};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
-const LONG: Duration = Duration::from_secs(10);
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+mod common;
+use common::{LONG, echo, free_port, round_trips};
 
 /// Every line a handle logs.
 fn capture() -> (LogSink, Arc<Mutex<Vec<String>>>) {
@@ -57,21 +48,6 @@ fn hop(server: &chisel_server::Server) -> Hop {
     hop
 }
 
-/// A TCP echo server; returns its port.
-async fn echo() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        while let Ok((mut conn, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let (mut r, mut w) = conn.split();
-                let _ = tokio::io::copy(&mut r, &mut w).await;
-            });
-        }
-    });
-    port
-}
-
 /// A client of `last` through `jumps`, forwarding a free local port to an echo server.
 async fn chained(jumps: &[&chisel_server::Server], last: &chisel_server::Server) -> (Config, u16) {
     let local = free_port();
@@ -82,17 +58,6 @@ async fn chained(jumps: &[&chisel_server::Server], last: &chisel_server::Server)
     config.remotes = vec![format!("127.0.0.1:{local}:127.0.0.1:{}", echo().await)];
     config.min_retry_interval = Duration::from_millis(100);
     (config, local)
-}
-
-async fn round_trip(local: u16) {
-    let mut conn = TcpStream::connect(("127.0.0.1", local)).await.unwrap();
-    conn.write_all(b"through the chain").await.unwrap();
-    let mut got = [0; 17];
-    timeout(LONG, conn.read_exact(&mut got))
-        .await
-        .expect("echo stalled")
-        .unwrap();
-    assert_eq!(&got, b"through the chain");
 }
 
 /// Decision 0012 §3: a chain is a chisel-rs extension, valid only with `extended`.
@@ -144,7 +109,7 @@ async fn two_hops_tunnel_through_both_servers() {
     let client = Client::new(config).unwrap();
     client.start().await.unwrap();
     assert!(timeout(LONG, client.ready()).await.expect("connects"));
-    round_trip(local).await;
+    assert!(round_trips(local).await, "no round trip through the chain");
 }
 
 #[tokio::test]
@@ -156,7 +121,7 @@ async fn three_hops_tunnel_through_every_server() {
     let client = Client::new(config).unwrap();
     client.start().await.unwrap();
     assert!(timeout(LONG, client.ready()).await.expect("connects"));
-    round_trip(local).await;
+    assert!(round_trips(local).await, "no round trip through the chain");
 }
 
 /// The jump hops really carry the last one: with hop 1's server gone, the last hop (reachable

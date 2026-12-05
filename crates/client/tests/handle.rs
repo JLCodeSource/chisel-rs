@@ -8,15 +8,8 @@ use chisel_client::{Client, Config, Error};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
-const LONG: Duration = Duration::from_secs(10);
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+mod common;
+use common::{LONG, echo, free_port, round_trips};
 
 /// Nothing accepts on the local `port`. A blocking connect never yields to the runtime, so a
 /// listener that a not-yet-polled task still owns is caught on every platform.
@@ -324,37 +317,6 @@ async fn an_unknown_key_without_a_password_is_refused() {
     let err = timeout(LONG, client.wait()).await.unwrap().unwrap_err();
     assert!(matches!(err, Error::Connection(_)), "{err:?}");
     assert!(!client.ready().await);
-}
-
-/// A TCP echo server; returns its port.
-async fn echo() -> u16 {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        while let Ok((mut conn, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let (mut r, mut w) = conn.split();
-                let _ = tokio::io::copy(&mut r, &mut w).await;
-            });
-        }
-    });
-    port
-}
-
-/// Bytes sent to `local` come back through the tunnel.
-async fn round_trips(local: u16) -> bool {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let Ok(mut conn) = TcpStream::connect(("127.0.0.1", local)).await else {
-        return false;
-    };
-    if conn.write_all(b"still here").await.is_err() {
-        return false;
-    }
-    let mut got = [0; 10];
-    matches!(
-        timeout(Duration::from_secs(2), conn.read_exact(&mut got)).await,
-        Ok(Ok(_))
-    ) && &got == b"still here"
 }
 
 /// Go's `Server.Close` is `http.Server.Close`, and cancelling `StartContext`'s context ends in
