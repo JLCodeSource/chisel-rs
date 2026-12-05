@@ -1,0 +1,230 @@
+//! chisel-rs extension negotiation (decision 0005 §2, §4): the client's offer inside the
+//! `config` JSON, the server's answer in the `config` success reply, and the agreed set.
+//!
+//! An extension takes part by adding a [`Capability`] to the lists the client and the server
+//! build from their configs; everything else here is shared.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// The top-level key of the offer in the `config` JSON, and of the answer in the reply.
+pub const KEY: &str = "ChiselRsExtensions";
+
+/// The version of the offer/answer envelope itself (`V`).
+pub const ENVELOPE: u32 = 1;
+
+/// One extension a peer implements, as negotiation sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capability {
+    /// Short lowercase name, such as `identity` (§4).
+    pub name: &'static str,
+    /// Every version this peer implements.
+    pub versions: &'static [u32],
+    /// It uses SSH requests or channel types of its own, named `<name>@<domain>`, so it is
+    /// agreed only with a domain (§4).
+    pub wire_names: bool,
+}
+
+/// The client's offer: for each extension name, every version it implements.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Offer {
+    #[serde(rename = "V")]
+    pub v: u32,
+    #[serde(rename = "Offer")]
+    pub offer: BTreeMap<String, Vec<u32>>,
+}
+
+impl Offer {
+    /// The offer of a client implementing `capabilities`.
+    pub fn of(capabilities: &[Capability]) -> Offer {
+        Offer {
+            v: ENVELOPE,
+            offer: capabilities
+                .iter()
+                .map(|c| (c.name.to_owned(), c.versions.to_vec()))
+                .collect(),
+        }
+    }
+
+    /// The offer in a `config` request payload. `None` when there is none, or when it cannot
+    /// be read: the server then answers as it would a plain client.
+    pub fn from_config(payload: &[u8]) -> Option<Offer> {
+        let value: serde_json::Value = serde_json::from_slice(payload).ok()?;
+        serde_json::from_value(value.get(KEY)?.clone()).ok()
+    }
+}
+
+/// The server's answer: at most one version per offered name, and the server's domain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answer {
+    #[serde(rename = "V")]
+    pub v: u32,
+    #[serde(rename = "Accept")]
+    pub accept: BTreeMap<String, u32>,
+    #[serde(rename = "Domain", default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+}
+
+impl Answer {
+    /// The server's choice for `offer`: for each of its `capabilities` that was offered, the
+    /// highest version both sides implement. Without a `domain`, extensions that need wire
+    /// names are left out (§4).
+    pub fn select(offer: &Offer, capabilities: &[Capability], domain: Option<&str>) -> Answer {
+        let accept = capabilities
+            .iter()
+            .filter(|c| domain.is_some() || !c.wire_names)
+            .filter_map(|c| {
+                let offered = offer.offer.get(c.name)?;
+                let best = c.versions.iter().filter(|v| offered.contains(v)).max()?;
+                Some((c.name.to_owned(), *best))
+            })
+            .collect();
+        Answer {
+            v: ENVELOPE,
+            accept,
+            domain: domain.map(str::to_owned),
+        }
+    }
+
+    /// The `config` success reply payload: `{"ChiselRsExtensions":{…}}`.
+    pub fn encode(&self) -> Vec<u8> {
+        #[derive(Serialize)]
+        struct Reply<'a> {
+            #[serde(rename = "ChiselRsExtensions")]
+            answer: &'a Answer,
+        }
+        serde_json::to_vec(&Reply { answer: self }).expect("serialises")
+    }
+}
+
+/// What was agreed for one connection: each extension at one version, and the session's
+/// wire-name domain. Empty is compatible mode, plain chisel.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Extensions {
+    versions: BTreeMap<String, u32>,
+    domain: Option<String>,
+}
+
+impl Extensions {
+    /// The agreed version of extension `name`; `None` when it was not agreed.
+    pub fn version(&self, name: &str) -> Option<u32> {
+        self.versions.get(name).copied()
+    }
+
+    /// Nothing was agreed: compatible mode.
+    pub fn is_empty(&self) -> bool {
+        self.versions.is_empty()
+    }
+
+    /// The agreed extensions and their versions, by name.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, u32)> {
+        self.versions.iter().map(|(n, v)| (n.as_str(), *v))
+    }
+
+    /// The domain for this session's wire names (`<name>@<domain>`), from the server.
+    pub fn domain(&self) -> Option<&str> {
+        self.domain.as_deref()
+    }
+}
+
+/// `name/version` pairs, as the logs show them: `identity/1, vpn/2`.
+impl fmt::Display for Extensions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, (name, v)) in self.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{name}/{v}")?;
+        }
+        Ok(())
+    }
+}
+
+/// How a client reads the answer to its offer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// No payload: Go chisel, or chisel-rs without `--extended`.
+    NotNegotiated,
+    /// A payload that is not a valid answer to this offer: use plain mode.
+    Malformed,
+    /// A valid answer (possibly accepting nothing).
+    Agreed(Extensions),
+    /// A valid answer whose domain is not the one the client pinned: the extensions that need
+    /// wire names are dropped, the others kept.
+    DomainMismatch {
+        extensions: Extensions,
+        answered: Option<String>,
+    },
+}
+
+/// Read the `config` success payload `payload` as the answer to `offer`, made from this
+/// client's `capabilities`. `pinned` is the client's own domain, if it set one.
+pub fn read_answer(
+    payload: &[u8],
+    offer: &Offer,
+    capabilities: &[Capability],
+    pinned: Option<&str>,
+) -> Outcome {
+    if payload.is_empty() {
+        return Outcome::NotNegotiated;
+    }
+    let Some(answer) = parse_answer(payload) else {
+        return Outcome::Malformed;
+    };
+    let capability = |name: &str| capabilities.iter().find(|c| c.name == name);
+    for (name, v) in &answer.accept {
+        let offered = offer.offer.get(name).is_some_and(|vs| vs.contains(v));
+        let needs_domain = capability(name).is_none_or(|c| c.wire_names);
+        if !offered || (needs_domain && answer.domain.is_none()) {
+            return Outcome::Malformed;
+        }
+    }
+    match pinned {
+        Some(p) if answer.domain.as_deref() != Some(p) => Outcome::DomainMismatch {
+            extensions: Extensions {
+                versions: answer
+                    .accept
+                    .into_iter()
+                    .filter(|(n, _)| capability(n).is_some_and(|c| !c.wire_names))
+                    .collect(),
+                domain: None,
+            },
+            answered: answer.domain,
+        },
+        _ => Outcome::Agreed(Extensions {
+            versions: answer.accept,
+            domain: answer.domain,
+        }),
+    }
+}
+
+/// The answer in `payload`, when it is one: the right envelope version and a valid domain.
+fn parse_answer(payload: &[u8]) -> Option<Answer> {
+    let value: serde_json::Value = serde_json::from_slice(payload).ok()?;
+    let answer: Answer = serde_json::from_value(value.get(KEY)?.clone()).ok()?;
+    let domain_ok = answer
+        .domain
+        .as_deref()
+        .is_none_or(|d| validate_domain(d).is_ok());
+    (answer.v == ENVELOPE && domain_ok).then_some(answer)
+}
+
+/// A wire-name domain (§4): dot-separated labels of ASCII letters, digits and `-`, each 1 to
+/// 63 bytes and not starting or ending with `-`, at most 253 bytes in all. So no `@`.
+pub fn validate_domain(domain: &str) -> Result<(), String> {
+    let label_ok = |l: &str| {
+        (1..=63).contains(&l.len())
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    if domain.len() <= 253 && domain.split('.').all(label_ok) {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid extension domain {domain:?}: expected a hostname such as example.org"
+        ))
+    }
+}

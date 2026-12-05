@@ -26,6 +26,8 @@ pub mod duration;
 #[doc(hidden)]
 pub mod errno;
 #[doc(hidden)]
+pub mod extensions;
+#[doc(hidden)]
 pub mod keepalive;
 #[doc(hidden)]
 pub mod keys;
