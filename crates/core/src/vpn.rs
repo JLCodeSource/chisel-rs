@@ -253,22 +253,48 @@ pub enum Datagram {
 /// one read may hold several.
 #[derive(Debug)]
 pub struct DatagramReader {
+    buf: Vec<u8>,
+    /// Where the unread bytes of `buf` start.
+    start: usize,
     max: usize,
+    /// Bytes of an oversized datagram still to come, dropped as they arrive.
+    skip: usize,
 }
 
 impl DatagramReader {
     /// A reader that passes datagrams of up to `max` bytes (`CHISEL_UDP_MAX_SIZE`).
     pub fn new(max: usize) -> DatagramReader {
-        DatagramReader { max }
+        DatagramReader {
+            buf: Vec::new(),
+            start: 0,
+            max,
+            skip: 0,
+        }
     }
 
     /// Bytes read from the channel.
-    pub fn push(&mut self, _data: &[u8]) {}
+    pub fn push(&mut self, data: &[u8]) {
+        let skipped = self.skip.min(data.len());
+        self.skip -= skipped;
+        self.buf.drain(..self.start);
+        self.start = 0;
+        self.buf.extend_from_slice(&data[skipped..]);
+    }
 
     /// The next datagram, or `None` until one has arrived.
     pub fn next_datagram(&mut self) -> Option<Datagram> {
-        let _ = self.max;
-        None
+        let unread = &self.buf[self.start..];
+        let n = usize::from(u16::from_be_bytes(*unread.first_chunk::<2>()?));
+        if n > self.max {
+            // Drop what has arrived of it, and the rest as it comes.
+            let here = (unread.len() - 2).min(n);
+            self.start += 2 + here;
+            self.skip = n - here;
+            return Some(Datagram::Oversized(n));
+        }
+        let payload = unread.get(2..2 + n)?.to_vec();
+        self.start += 2 + n;
+        Some(Datagram::Data(payload))
     }
 }
 

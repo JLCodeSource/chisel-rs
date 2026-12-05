@@ -1,6 +1,7 @@
 //! One client connection: WebSocket upgrade, SSH server, `config` handshake, `chisel` channels.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,7 +34,7 @@ use crate::identities::{Identities, Principal};
 use crate::log::{debug, info};
 use crate::reverse::bind_reverse;
 use crate::users::Users;
-use crate::vpn::{Egress, LivePolicy, serve_packets};
+use crate::vpn::{Egress, LivePolicy, serve_packets, serve_udp_flow};
 use chisel_tunnel::Prefixed;
 use chisel_tunnel::listen::can_listen;
 use chisel_tunnel::stats::{ConnCount, counted_pipe};
@@ -164,6 +165,7 @@ impl Options {
             dial_timeout: env_duration(get, "DIAL_TIMEOUT", defaults.dial_timeout),
             ws_buff_size: env::int(get, "WS_BUFF_SIZE", defaults.ws_buff_size),
             shutdown_grace: env_duration(get, "SHUTDOWN_GRACE", defaults.shutdown_grace),
+            udp: Limits::from_env(get),
             ping_timeout: get("CHISEL_PING_TIMEOUT")
                 .and_then(|v| chisel_core::duration::parse_duration(&v).ok()),
             ..defaults
@@ -338,6 +340,7 @@ where
             agreed: Extensions::default(),
             vpn_mtu: None,
             packets_open: false,
+            udp_flows: Arc::default(),
             first_request: first_request.clone(),
             authenticated: authenticated.clone(),
             opened: opened.clone(),
@@ -462,6 +465,8 @@ struct ChiselHandler {
     vpn_mtu: Option<usize>,
     /// Whether this session's one packet channel was opened (§2.2).
     packets_open: bool,
+    /// This session's open `vpn-udp@D` flows, capped by `CHISEL_UDP_MAX_CONNS` (§4).
+    udp_flows: Arc<AtomicUsize>,
     /// Set once the first request has arrived, to stop the config deadline.
     first_request: Arc<AtomicBool>,
     /// Notified once the client has authenticated: the config deadline starts then.
@@ -751,6 +756,30 @@ impl ChiselHandler {
 }
 
 impl ChiselHandler {
+    /// The destination of a `vpn-<kind>@D` open with extra data `data`, after setup and
+    /// within the identity's live policy (0007 §2.3, §7); otherwise the refusal, logged.
+    fn vpn_flow_dst(&self, kind: &str, data: &[u8]) -> Result<SocketAddr, ChannelOpenFailure> {
+        let (id, who) = (self.id, self.who());
+        if self.vpn_mtu.is_none() {
+            debug!(
+                self.options.log,
+                "session#{id}: vpn: Denied {kind} flow before setup"
+            );
+            return Err(prohibited("vpn not set up"));
+        }
+        let dst = serde_json::from_slice::<vpn::FlowOpen>(data)
+            .map_err(|e| prohibited(&format!("invalid vpn flow: {e}")))?
+            .dst;
+        if !self.vpn_policy().is_some_and(|p| p.allows(dst.ip())) {
+            info!(
+                self.options.log,
+                "session#{id}: vpn: Denied {kind} flow to {dst} for {who} (policy)"
+            );
+            return Err(prohibited(&format!("vpn flow to {dst} not allowed")));
+        }
+        Ok(dst)
+    }
+
     /// `vpn-tcp@D` (0007 §2.3, §4, §7): after setup, dial a destination the identity's live
     /// policy allows, and pipe the channel to it.
     async fn open_tcp_flow(
@@ -759,43 +788,85 @@ impl ChiselHandler {
         data: &[u8],
         reply: server::ChannelOpenHandle,
     ) {
-        let (id, who) = (self.id, self.who());
-        if self.vpn_mtu.is_none() {
-            debug!(
-                self.options.log,
-                "session#{id}: vpn: Denied tcp flow before setup"
-            );
-            reply.reject(prohibited("vpn not set up")).await;
-            return;
-        }
-        let dst = match serde_json::from_slice::<vpn::FlowOpen>(data) {
-            Ok(open) => open.dst,
-            Err(e) => {
-                reply
-                    .reject(prohibited(&format!("invalid vpn flow: {e}")))
-                    .await;
-                return;
-            }
+        let dst = match self.vpn_flow_dst("tcp", data) {
+            Ok(dst) => dst,
+            Err(refusal) => return reply.reject(refusal).await,
         };
-        if !self.vpn_policy().is_some_and(|p| p.allows(dst.ip())) {
-            info!(
-                self.options.log,
-                "session#{id}: vpn: Denied tcp flow to {dst} for {who} (policy)"
-            );
-            reply
-                .reject(prohibited(&format!("vpn flow to {dst} not allowed")))
-                .await;
-            return;
-        }
         if self
             .dial_and_pipe(channel, reply, &dst.to_string(), "vpn")
             .await
         {
             debug!(
                 self.options.log,
-                "session#{id}: vpn: tcp flow to {dst} for {who}"
+                "session#{}: vpn: tcp flow to {dst} for {}",
+                self.id,
+                self.who()
             );
         }
+    }
+
+    /// `vpn-udp@D` (0007 §2.3, §4, §5): after setup, a socket connected to a destination
+    /// the identity's live policy allows, carrying the channel's datagrams; at most
+    /// `CHISEL_UDP_MAX_CONNS` flows per session.
+    async fn open_udp_flow(
+        &mut self,
+        channel: Channel<Msg>,
+        data: &[u8],
+        reply: server::ChannelOpenHandle,
+    ) {
+        let dst = match self.vpn_flow_dst("udp", data) {
+            Ok(dst) => dst,
+            Err(refusal) => return reply.reject(refusal).await,
+        };
+        let limits = self.options.udp;
+        let flows = self.udp_flows.clone();
+        if flows.fetch_add(1, Ordering::SeqCst) >= limits.max_conns {
+            flows.fetch_sub(1, Ordering::SeqCst);
+            let reason = format!(
+                "vpn udp flow limit of {} reached (CHISEL_UDP_MAX_CONNS)",
+                limits.max_conns
+            );
+            return reply
+                .reject(ChannelOpenFailure::Other { code: 4, reason })
+                .await;
+        }
+        let local: SocketAddr = if dst.is_ipv4() {
+            ([0, 0, 0, 0], 0).into()
+        } else {
+            ([0u16; 8], 0).into()
+        };
+        let dest = dst.to_string();
+        let socket = match chisel_tunnel::udp::bind(local).await {
+            Ok(socket) => socket.connect(dst).await.map(|()| socket),
+            Err(e) => Err(e),
+        };
+        let socket = match socket {
+            Ok(socket) => socket,
+            Err(e) => {
+                flows.fetch_sub(1, Ordering::SeqCst);
+                return reply
+                    .reject(chisel_tunnel::tcp::connect_failed(&dest, &e))
+                    .await;
+            }
+        };
+        let (id, log) = (self.id, self.options.log.clone());
+        debug!(
+            log,
+            "session#{id}: vpn: udp flow to {dst} for {}",
+            self.who()
+        );
+        reply.accept().await;
+        self.spawn(async move {
+            let counts = serve_udp_flow(channel.into_stream(), socket, limits).await;
+            flows.fetch_sub(1, Ordering::SeqCst);
+            debug!(
+                log,
+                "session#{id}: vpn: udp flow to {dst} closed (sent {}, received {}, dropped {})",
+                counts.sent,
+                counts.received,
+                counts.dropped
+            );
+        });
     }
 
     /// Dial `dest` within the dial timeout and pipe `channel` to it, counted with the
@@ -1151,6 +1222,10 @@ impl Handler for ChiselHandler {
         }
         if self.vpn_wire_name(vpn::TCP).as_deref() == Some(typ) {
             self.open_tcp_flow(channel, data, reply).await;
+            return Ok(());
+        }
+        if self.vpn_wire_name(vpn::UDP).as_deref() == Some(typ) {
+            self.open_udp_flow(channel, data, reply).await;
             return Ok(());
         }
         if typ != "chisel" {
