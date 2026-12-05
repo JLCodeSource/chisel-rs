@@ -12,6 +12,7 @@ mod handshake;
 mod http;
 mod identities;
 mod log;
+mod mappings;
 mod reverse;
 mod session;
 mod users;

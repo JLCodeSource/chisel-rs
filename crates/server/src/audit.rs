@@ -2,9 +2,6 @@
 //! policy-driven teardown is logged at info, and with `--mappings-audit` also appended to a
 //! file as one JSON object per line.
 
-// The mapping requests that record events arrive with the wire (0011's step 2).
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
