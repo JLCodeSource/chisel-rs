@@ -10,6 +10,7 @@ use chisel_core::keys::{
 };
 use chisel_core::remote::Remote;
 use chisel_core::users::parse_auth;
+use chisel_tunnel::ssh::prohibited;
 use chisel_tunnel::stats::{
     ConnCount, Counted, Unopened, copy_one_way, pipe_remote, pipe_remote_with,
 };
@@ -17,7 +18,7 @@ use chisel_tunnel::tcp::OpErrors;
 use chisel_tunnel::{ws_upgrade, ws_upgrade_tls};
 use russh::client::{self, ChannelOpenHandle, Handle, Msg};
 use russh::keys::PublicKeyOrCertificate;
-use russh::{Channel, ChannelOpenFailure, GlobalRequestReply};
+use russh::{Channel, GlobalRequestReply};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -174,38 +175,29 @@ impl client::Handler for Handler {
     ) -> Result<(), Self::Error> {
         if !self.outbound {
             debug!(self.log, "tun: Denied outbound connection");
-            reply
-                .reject(chisel_tunnel::ssh::prohibited("Denied outbound connection"))
-                .await;
+            reply.reject(prohibited("Denied outbound connection")).await;
             return Ok(());
         }
         let target = String::from_utf8_lossy(data).into_owned();
-        if target == chisel_tunnel::SOCKS_DESTINATION {
-            if self.socks {
-                reply.accept().await;
-                tokio::spawn(async move {
-                    let _ = chisel_tunnel::serve_socks(channel.into_stream()).await;
-                });
-            } else {
+        // Go checks one capability for both socks forms (`tunnel_out_ssh.go:42-54`).
+        let udp = target == chisel_tunnel::SOCKS_UDP_DESTINATION;
+        if udp || target == chisel_tunnel::SOCKS_DESTINATION {
+            if !self.socks {
                 debug!(self.log, "tun: Denied socks request, please enable socks");
-                reply
-                    .reject(ChannelOpenFailure::AdministrativelyProhibited)
-                    .await;
+                reply.reject(prohibited("SOCKS5 is not enabled")).await;
+                return Ok(());
             }
-            return Ok(());
-        }
-        if target == chisel_tunnel::SOCKS_UDP_DESTINATION {
-            if self.socks {
-                reply.accept().await;
+            reply.accept().await;
+            let stream = channel.into_stream();
+            if udp {
                 let limits = chisel_tunnel::socks_udp_limits(&|k| std::env::var(k).ok());
                 tokio::spawn(async move {
-                    let _ = chisel_tunnel::serve_socks_udp(channel.into_stream(), limits).await;
+                    let _ = chisel_tunnel::serve_socks_udp(stream, limits).await;
                 });
             } else {
-                debug!(self.log, "tun: Denied socks request, please enable socks");
-                reply
-                    .reject(ChannelOpenFailure::AdministrativelyProhibited)
-                    .await;
+                tokio::spawn(async move {
+                    let _ = chisel_tunnel::serve_socks(stream).await;
+                });
             }
             return Ok(());
         }
