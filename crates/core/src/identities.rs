@@ -149,12 +149,58 @@ fn parse_key(line: &str) -> Result<IdentityKey, String> {
 mod tests {
     use super::*;
 
-    /// Throwaway test keys, generated with `ssh-keygen -t ed25519` for these tests only.
-    const ALICE: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIaLqrg61J/Pc+UZJBwyUWikv/ME1kk5lZV2ybPFhIuS test-alice";
-    const PHONE: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPN6WNj6u5fz7m/LoOfHIlhVBzboYRegIPMlSOavaUbo test-phone";
-    const CI: &str =
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIM4WgJQhdSozBGmCUQUYVUjSvJUSa1TzKKDLEU4+rGmA test-ci";
-    const ECDSA: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBLQAZGCddyC2T4/Zv0s1AG4uUMEW8Csw+c85OULC4G/GPedkY6mpRIMo85jRHQSARtzBwpBVwT9wvWSK/FdWjVo= test-ecdsa";
+    /// 32 random bytes, for a test key.
+    fn seed() -> [u8; 32] {
+        let mut seed = [0u8; 32];
+        getrandom::fill(&mut seed).expect("system randomness");
+        seed
+    }
+
+    /// The public line of an ed25519 key made up at run time, `ssh-ed25519 <base64> <comment>`
+    /// as `ssh-keygen -t ed25519` writes a `.pub` file: no key material in the source.
+    fn generated_key(comment: &str) -> String {
+        use russh::keys::PrivateKey;
+        use russh::keys::ssh_key::private::Ed25519Keypair;
+        let mut key = PrivateKey::from(Ed25519Keypair::from_seed(&seed()));
+        key.set_comment(comment);
+        key.public_key().to_openssh().unwrap()
+    }
+
+    /// A fresh `ecdsa-sha2-nistp256` public key line: a valid key of a type v1 refuses.
+    fn ecdsa(comment: &str) -> String {
+        let secret = p256::SecretKey::from_slice(&seed()).expect("a P-256 scalar");
+        let point =
+            p256::elliptic_curve::sec1::ToSec1Point::to_sec1_point(&secret.public_key(), false);
+        let mut blob = Vec::new();
+        for field in [
+            b"ecdsa-sha2-nistp256".as_slice(),
+            b"nistp256",
+            point.as_bytes(),
+        ] {
+            blob.extend_from_slice(&u32::try_from(field.len()).unwrap().to_be_bytes());
+            blob.extend_from_slice(field);
+        }
+        use base64::Engine;
+        format!(
+            "ecdsa-sha2-nistp256 {} {comment}",
+            base64::engine::general_purpose::STANDARD.encode(blob)
+        )
+    }
+
+    /// What `ssh-keygen -lf` prints for a key line: `SHA256:` and the unpadded base64 of the
+    /// SHA-256 of the key blob, computed here without the code under test.
+    fn ssh_keygen_fingerprint(line: &str) -> String {
+        use base64::Engine;
+        use sha2::Digest;
+        let blob = base64::engine::general_purpose::STANDARD
+            .decode(line.split(' ').nth(1).expect("a key field"))
+            .expect("base64");
+        let digest = sha2::Sha256::digest(blob);
+        format!(
+            "SHA256:{}",
+            base64::engine::general_purpose::STANDARD_NO_PAD.encode(digest)
+        )
+    }
 
     fn parse(json: serde_json::Value) -> Result<Vec<Identity>, IdentitiesError> {
         parse_identities(&json.to_string())
@@ -166,39 +212,40 @@ mod tests {
 
     #[test]
     fn identities_carry_their_keys_fingerprints_and_remotes() {
+        let (laptop, phone, runner) = (
+            generated_key("test-alice"),
+            generated_key("test-phone"),
+            generated_key("test-ci"),
+        );
         let ids = parse(serde_json::json!({
-            "alice": {"keys": [ALICE, PHONE], "remotes": ["^0.0.0.0:3000$"]},
-            "ci": {"keys": [CI], "remotes": ["*"]},
+            "alice": {"keys": [laptop, phone], "remotes": ["^0.0.0.0:3000$"]},
+            "ci": {"keys": [runner], "remotes": ["*"]},
         }))
         .unwrap();
         assert_eq!(ids.len(), 2);
         let alice = &ids[0];
         assert_eq!(alice.name, "alice");
-        // `ssh-keygen -lf` prints these for the two keys.
-        let fingerprints: Vec<_> = alice.keys.iter().map(|k| k.fingerprint.as_str()).collect();
+        let fingerprints: Vec<_> = alice.keys.iter().map(|k| k.fingerprint.clone()).collect();
         assert_eq!(
             fingerprints,
             [
-                "SHA256:dI+nx3aKOLMZ2YNAT7RpHcAJbdd+pQ+6+bTH3wZCkqg",
-                "SHA256:POgvLkkEfy0XJ6yWqoZg2O5ZllTvyRUpVA1K/o+Hhc0",
+                ssh_keygen_fingerprint(&laptop),
+                ssh_keygen_fingerprint(&phone)
             ]
         );
         assert_eq!(alice.keys[0].comment, "test-alice");
         assert!(alice.has_access("0.0.0.0:3000"));
         assert!(!alice.has_access("0.0.0.0:3001"));
         let ci = &ids[1];
-        assert_eq!(
-            ci.keys[0].fingerprint,
-            "SHA256:phPuN9hvYeCP82Kw53XVw00wIRdi4hpnYOgRYJH+AXk"
-        );
+        assert_eq!(ci.keys[0].fingerprint, ssh_keygen_fingerprint(&runner));
         assert!(ci.has_access("anything:1"), "\"*\" allows everything");
     }
 
     #[test]
     fn absent_or_empty_remotes_allow_nothing() {
         let ids = parse(serde_json::json!({
-            "a": {"keys": [ALICE]},
-            "b": {"keys": [PHONE], "remotes": []},
+            "a": {"keys": [generated_key("a")]},
+            "b": {"keys": [generated_key("b")], "remotes": []},
         }))
         .unwrap();
         assert!(ids.iter().all(|i| !i.has_access("0.0.0.0:3000")));
@@ -206,42 +253,44 @@ mod tests {
 
     #[test]
     fn empty_string_remote_allows_everything() {
-        let ids = parse(serde_json::json!({"a": {"keys": [ALICE], "remotes": [""]}})).unwrap();
+        let ids = parse(serde_json::json!({"a": {"keys": [generated_key("a")], "remotes": [""]}}))
+            .unwrap();
         assert!(ids[0].has_access("R:0.0.0.0:80"));
     }
 
     #[test]
     fn a_key_under_two_identities_fails_the_load() {
+        let (shared, other) = (generated_key("test-alice"), generated_key("test-phone"));
+        let fp = ssh_keygen_fingerprint(&shared);
         assert_eq!(
             error(serde_json::json!({
-                "alice": {"keys": [ALICE]},
-                "bob": {"keys": [PHONE, ALICE]},
+                "alice": {"keys": [shared]},
+                "bob": {"keys": [other, shared]},
             })),
-            "Invalid identities file: key SHA256:dI+nx3aKOLMZ2YNAT7RpHcAJbdd+pQ+6+bTH3wZCkqg \
-             appears under both \"alice\" and \"bob\""
+            format!("Invalid identities file: key {fp} appears under both \"alice\" and \"bob\"")
         );
         assert_eq!(
-            error(serde_json::json!({"alice": {"keys": [ALICE, ALICE]}})),
-            "Invalid identities file: key SHA256:dI+nx3aKOLMZ2YNAT7RpHcAJbdd+pQ+6+bTH3wZCkqg \
-             appears under both \"alice\" and \"alice\""
+            error(serde_json::json!({"alice": {"keys": [shared, shared]}})),
+            format!("Invalid identities file: key {fp} appears under both \"alice\" and \"alice\"")
         );
     }
 
     #[test]
     fn names_must_be_non_empty_and_free_of_colons() {
         assert_eq!(
-            error(serde_json::json!({"alice:pw": {"keys": [ALICE]}})),
+            error(serde_json::json!({"alice:pw": {"keys": [generated_key("a")]}})),
             "Invalid identities file: identity name \"alice:pw\" contains ':'"
         );
         assert_eq!(
-            error(serde_json::json!({"": {"keys": [ALICE]}})),
+            error(serde_json::json!({"": {"keys": [generated_key("a")]}})),
             "Invalid identities file: empty identity name"
         );
     }
 
     #[test]
     fn unknown_fields_fail_the_load() {
-        let err = error(serde_json::json!({"alice": {"keys": [ALICE], "remote": ["*"]}}));
+        let err =
+            error(serde_json::json!({"alice": {"keys": [generated_key("a")], "remote": ["*"]}}));
         assert!(
             err.starts_with("Invalid identities file: ") && err.contains("unknown field `remote`"),
             "{err}"
@@ -261,7 +310,7 @@ mod tests {
     #[test]
     fn only_ed25519_keys_are_supported() {
         assert_eq!(
-            error(serde_json::json!({"alice": {"keys": [ECDSA]}})),
+            error(serde_json::json!({"alice": {"keys": [ecdsa("test-ecdsa")]}})),
             "Invalid identities file: identity \"alice\": key type ecdsa-sha2-nistp256 \
              is not supported (ssh-ed25519 only)"
         );
@@ -279,7 +328,7 @@ mod tests {
     #[test]
     fn a_bad_remote_regex_fails_the_load() {
         assert_eq!(
-            error(serde_json::json!({"alice": {"keys": [ALICE], "remotes": ["("]}})),
+            error(serde_json::json!({"alice": {"keys": [generated_key("a")], "remotes": ["("]}})),
             "Invalid identities file: identity \"alice\": Invalid address regex"
         );
     }
@@ -305,21 +354,6 @@ mod tests {
             serde_json::json!({"Name": "alice", "Key": "SHA256:abc"})
         );
         assert_eq!(serde_json::from_value::<IdentityData>(value).unwrap(), data);
-    }
-
-    /// The public line of an ed25519 key made up at run time: no key material in the source.
-    fn generated_key(comment: &str) -> String {
-        use russh::keys::PrivateKey;
-        use russh::keys::ssh_key::private::Ed25519Keypair;
-        use std::hash::BuildHasher;
-        let state = std::collections::hash_map::RandomState::new();
-        let mut seed = [0u8; 32];
-        for (i, chunk) in seed.chunks_mut(8).enumerate() {
-            chunk.copy_from_slice(&state.hash_one(i).to_le_bytes());
-        }
-        let mut key = PrivateKey::from(Ed25519Keypair::from_seed(&seed));
-        key.set_comment(comment);
-        key.public_key().to_openssh().unwrap()
     }
 
     /// Decision 0011 §3: `mappings` is the identity's dynamic-mapping permission; absent
