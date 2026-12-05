@@ -1024,6 +1024,12 @@ fn read_reply(
     } else {
         info!(log, "Extensions: {agreed}");
     }
+    if let Some(identity) = agreed.identity() {
+        info!(
+            log,
+            "Authenticated as identity {} (key {})", identity.name, identity.key
+        );
+    }
     Ok(agreed)
 }
 

@@ -16,5 +16,5 @@ mod server_url;
 pub mod test_keys;
 mod tls;
 
-pub use chisel_core::extensions::Extensions;
+pub use chisel_core::extensions::{Extensions, IdentityData};
 pub use handle::{Client, Config, Error, Hop, TlsConfig};
