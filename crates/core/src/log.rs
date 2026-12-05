@@ -64,6 +64,8 @@ impl fmt::Debug for LogSink {
 #[derive(Debug, Clone)]
 pub struct Logger {
     prefix: &'static str,
+    /// A sub-scope written at the start of every message (Go's `Fork`), if forked.
+    scope: Option<std::sync::Arc<str>>,
     verbose: bool,
     sink: Option<LogSink>,
 }
@@ -73,8 +75,22 @@ impl Logger {
     pub fn new(prefix: &'static str, verbose: bool, sink: Option<LogSink>) -> Logger {
         Logger {
             prefix,
+            scope: None,
             verbose,
             sink,
+        }
+    }
+
+    /// Go's `Logger.Fork`: the same logger, with `scope` (for example `hop#1(a:8080)`) at the
+    /// start of every message it emits, after any scope it already has.
+    pub fn fork(&self, scope: impl fmt::Display) -> Logger {
+        let scope = match &self.scope {
+            Some(outer) => format!("{outer}: {scope}"),
+            None => scope.to_string(),
+        };
+        Logger {
+            scope: Some(scope.into()),
+            ..self.clone()
         }
     }
 
@@ -124,7 +140,10 @@ impl Logger {
         if level == Level::Debug && !self.verbose {
             return;
         }
-        let message = message.to_string();
+        let message = match &self.scope {
+            Some(scope) => format!("{scope}: {message}"),
+            None => message.to_string(),
+        };
         let record = Record {
             level,
             prefix: self.prefix,

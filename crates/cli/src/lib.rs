@@ -108,6 +108,6 @@ pub mod server {
 /// A chisel client: Go's `client` package. Needs the `client` feature (on by default).
 #[cfg(feature = "client")]
 pub mod client {
-    pub use chisel_client::{Client, Config, Error, TlsConfig};
+    pub use chisel_client::{Client, Config, Error, Hop, TlsConfig};
     pub use chisel_core::extensions::Extensions;
 }

@@ -1,7 +1,8 @@
 # 0012: One-command chains (`--chain`), like `ssh -J`
 
-Status: proposed (bead crs-383, phase 2 of crs-10g.9, epic crs-10g). Design only; the orchestrator
-reviews it before implementation, which waits for crs-10g.1's `--extended` flag.
+Status: accepted (bead crs-383, phase 2 of crs-10g.9, epic crs-10g). The maintainer answered the
+open questions on 2026-12-05; the answers are folded into the text below and listed under
+"Decisions on the open questions".
 
 Builds on [0004](0004-embedding-api.md) (embedding API), [0005](0005-extension-mode.md)
 (`--extended`, the ext test lane) and [0006](0006-client-key-identity.md) (client keys). The
@@ -66,10 +67,12 @@ chisel client --extended --chain @hops.json https://c.internal:7070 \
   therefore configured exactly like a single client today, and dropping `--chain` gives back a
   plain client to the same server.
 - **The list form**, `--chain url1,url2`: server URLs as the positional server takes them (scheme
-  optional, default ports as in `client/client.go:75-92`). List hops get **no** auth, fingerprint,
-  headers or TLS options, and inherit none from the last hop's flags: a fingerprint or password
-  meant for the last server would be wrong for the others, and silently sending a password to every
-  hop is worse than refusing. For anything beyond that, use a file.
+  optional, default ports as in `client/client.go:75-92`). List hops inherit the last hop's
+  **TLS verification options** (`--tls-ca`, `--tls-skip-verify`), which are usually the same across
+  one organisation's servers. They get **no** auth, fingerprint, headers, SNI or client certificate,
+  and inherit none of those: a fingerprint or password meant for the last server would be wrong for
+  the others, and silently sending a password to every hop is worse than refusing. For anything
+  beyond that, use a file.
 - **The file form**, `--chain @path`: a JSON file, strict like 0006's identities file (unknown
   fields fail the load, with the field and hop index in the message):
 
@@ -96,15 +99,16 @@ chisel client --extended --chain @hops.json https://c.internal:7070 \
   }
   ```
 
-  - Per hop: `server` (required), `auth`, `key` (0006, needs that hop's server to accept client
-    keys), `fingerprint`, `headers`, `hostname`, `tls.{skip_verify,ca,cert,key,sni}`, `proxy`,
+  - Per hop: `server` (required), `auth` or `auth_env` (the name of an environment variable
+    holding `user:pass`, as `$AUTH` does for `--auth`; at most one of the two), `key` (0006, needs
+    that hop's server to accept client keys), `fingerprint`, `headers`, `hostname`, `tls.{skip_verify,ca,cert,key,sni}`, `proxy`,
     `keepalive`. These are exactly the per-connection flags of `chisel client`, with the same
     validation and error text (`client.go:119-194`).
   - The file holds jump hops only, like the list.
   - JSON, not the TOML sketched earlier in chaining.md: every chisel file so far is JSON (the
     authfile, 0006's identities file), and the workspace already depends on `serde_json`
-    (`Cargo.toml:32`). See open question 1.
-  - The file can hold passwords. The client warns, once, when it is readable by group or others
+    (`Cargo.toml:32`). The maintainer chose JSON (open question 1).
+  - The file can hold passwords (or use `auth_env` to keep them out of it). The client warns, once, when it is readable by group or others
     (Unix), as OpenSSH does for keys. It does not refuse to run: Go's `--authfile` has no such
     check either.
 - **`--proxy`** keeps its meaning: how *this machine* reaches the first server. With `--chain` that
@@ -157,8 +161,8 @@ uses that session to open the channel for the next hop. Three reasons:
   the operator of a jump server can see the session is a jump to b.internal:9090;
 - it is something a Go client could send: no new key, no new meaning.
 
-The channel's own ACL check still applies on every open (`tunnel_out_ssh.go:55-63`). See open
-question 2.
+The channel's own ACL check still applies on every open (`tunnel_out_ssh.go:55-63`). The maintainer
+chose `stdio:<next>` (open question 2).
 
 ### 3. Gated by `--extended`, without negotiation
 
@@ -170,6 +174,8 @@ in the docs, under 0005 §1's rule that an extension feature is two explicit dec
   `--chain needs --extended (chisel-rs extension; Go chisel has no one-command chains)`. Same for
   `client::Config.chain` without `extended = true` at `Client::new` (§4).
 - The flag appears in the `chisel-rs extensions:` help block (0005 §1), after Go's text.
+- **The gate may be dropped later** (open question 5): chains send nothing new on the wire, so
+  making `--chain` work without `--extended` would break nobody.
 - **The gate is local only.** There is no capability for chains and nothing to negotiate: every hop
   is an ordinary client and every hop-to-hop link an ordinary `chisel` channel (§2). A jump server
   needs no `--extended`, no new version and no new configuration beyond its ACL.
@@ -185,17 +191,17 @@ Additive, under 0004 §2 and §6 (`#[non_exhaustive]` structs with `Default`):
 
 ```rust
 // crates/client/src/handle.rs, re-exported by chisel_rs::client
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]       // Default: keepalive 25 s, as Config
 #[non_exhaustive]
 pub struct Hop {
     pub server: String,
-    pub auth: String,
     pub fingerprint: String,
+    pub auth: String,
+    pub keepalive: Duration,
     pub headers: Vec<(String, String)>,
     pub tls: TlsConfig,          // the existing struct; server_name is the hop's SNI / Host
-    pub proxy: String,           // reached through the previous hop
-    pub keepalive: Duration,     // Default: 25 s, as Config
-    // `key` (0006) is added with the identity extension.
+    // Added later, additively: `proxy` (reached through the previous hop) with the chain
+    // file, and `key` (0006) with the identity extension.
 }
 
 pub struct Config {
@@ -208,12 +214,16 @@ pub struct Config {
 
 - `Client::new` validates every hop like the top-level fields, and returns the new
   `Error::Chain { hop: usize, source: Box<Error> }` (1-based hop, with the hop's own `Error` such as
-  `Tls` or `Auth` inside), so the existing variants keep their meaning. A non-empty `chain` with
-  `extended = false` is `Error::Chain` with hop 0 and a "needs extended" message.
+  `Tls` or `Auth` inside), so the existing variants keep their meaning. Its text is
+  `chain hop 2: invalid auth string, expected <user>:<pass>`. A non-empty `chain` with
+  `extended = false` is dev's `Error::Extension("chain requires extended")`, from the same
+  `require_extended` check as every other extension setting (decision 0005 §7).
+- `Config.proxy` (`--proxy`) reaches the first server this machine connects to: hop 1 when there
+  is a chain, the last hop otherwise.
 - `Client::ready()` keeps its meaning: the **last** hop is connected, so the remotes work.
 - For the GUI (crs-10g.8, 0010), a later, additive `Client::hops() -> Vec<HopState>` can report each
   hop's state (`Connecting`, `Connected { latency }`, `Waiting { for_hop }`, `Failed(reason)`). Not in
-  v1 (open question 6).
+  v1: it comes with crs-10g.8 (open question 6).
 - The CLI builds `Config.chain` from `--chain`; there is no chain code in the CLI crate beyond
   parsing (0004 §7: the CLI on the API).
 
@@ -230,6 +240,9 @@ What follows:
 - **Start-up** brings the hops up in order, each as soon as the previous one is connected.
 - **A middle hop drops.** When hop k's SSH session ends, the channels it carries close, so hops
   k+1..n see their transport end and their sessions end too (logged as `Disconnected` per hop).
+  As a backstop, hop k+1 also disconnects as soon as the session it runs through is no longer
+  hop k's live one, and a session or attempt that ended that way does not count as an attempt
+  (no `Connection error` line, no backoff); a backoff wait ends early when hop k changes.
   Hops 1..k−1 stay up. Hop k reconnects with its own backoff; the hops behind it wait for it, then
   reconnect at once. This fixes the manual chain's worst case (Context): a later hop never sits out
   a backoff that grew while an earlier hop was down.
@@ -255,13 +268,13 @@ specific to the chain:
 client: Chain: a.example:8080 -> b.internal:9090 -> c.internal:7070
 client: hop#2(b.internal:9090): Connecting to wss://b.internal:9090 via hop#1
 client: hop#2(b.internal:9090): Waiting for hop#1
-client: hop#1(a.example:8080): cannot reach hop#2 (b.internal:9090): access denied
+client: hop#2(b.internal:9090): Connection error: through hop#1: access denied
 client: Connecting to wss://c.internal:7070 via hop#2
 ```
 
 **Errors name the hop that failed and the cause, in Go's words:**
 - refused channel to the next hop: the server's rejection text (`access denied`, or the dial
-  error, `tunnel_out_ssh.go:55-77`), logged on the hop that carried the request;
+  error, `tunnel_out_ssh.go:55-77`), as `through hop#k: …` on the hop that asked for it;
 - `config` refused: Go's `access to '…' denied` (§2), on the jump hop;
 - authentication or fingerprint failure: the existing lines (`Authentication failed`,
   `Invalid fingerprint (…)`, `client.go:216-235`), under the hop's prefix;
@@ -326,31 +339,30 @@ instead of one client per hop):
 - Costs: one more file format (small, strict), per-hop logging, and an ext lane whose rust-go combo
   needs several Go servers per test (the harness already starts them).
 
-## Open questions for review
+## Decisions on the open questions
 
-1. **Chain file format**: JSON (recommended: matches the authfile and 0006, no new dependency) or
-   TOML (nicer to write by hand, as chaining.md's sketch had it)?
-2. **What a jump hop declares in `config`**: `stdio:<next>` (recommended, §2) or no remotes at all?
-   `stdio:` makes the server log and check the jump at `config`; an empty list hides it.
-3. **List-form hops**: inherit nothing (recommended), or inherit the last hop's TLS options
-   (`--tls-ca`, `--tls-skip-verify`) since those are often the same across one organisation's
-   servers?
-4. **Credentials**: should the file accept an environment reference (`"auth_env": "HOP1_AUTH"`) so
-   passwords stay out of it, as `$AUTH` does for `--auth`?
-5. **The gate**: `--chain` sends nothing new on the wire, so it could leave `--extended` later
-   without breaking anyone. Keep that door open, or treat the gate as permanent?
-6. **`Client::hops()`** per-hop state for the GUI: in v1, or with crs-10g.8?
+Answered by the maintainer on 2026-12-05 (bead crs-383 notes):
 
-## Implementation order (after acceptance; beads to file)
+1. **Chain file format**: JSON, as recommended.
+2. **What a jump hop declares in `config`**: `stdio:<next>`, as recommended (§2).
+3. **List-form hops**: they inherit the last hop's TLS verification options (`--tls-ca`,
+   `--tls-skip-verify`), and nothing else (§1).
+4. **Credentials**: the file accepts `auth_env`, the name of an environment variable holding a
+   hop's `user:pass` (§1).
+5. **The gate**: `--extended` stays for now, and the door stays open: since chains send nothing
+   new on the wire, the gate may be dropped later without breaking anyone.
+6. **`Client::hops()`**: later, with crs-10g.8, not in the first version of chains.
+
+## Implementation order
 
 1. **Generic transport** in `crates/client/src/connect.rs`: `connect_session` takes a dialler that
    yields any `AsyncRead + AsyncWrite` stream (today: TCP through the proxy). A refactor with no
-   behaviour change; the parity ratchet proves it. Can start before crs-10g.1 lands.
+   behaviour change; the parity ratchet proves it. Done (PR #213).
 2. **`Hop`, `Config.chain`, `Error::Chain`** and the per-hop supervisor (§5): in-process tests with
    embedded servers. Needs crs-10g.1's `Config.extended`.
 3. **CLI**: `--chain` list and `@file`, the "needs `--extended`" check, the help block, the
    permissions warning.
 4. **Ext conformance tests** (table above) in rust-go and rust-rust, `behaviour.md` extension rows,
    and chaining.md's one-command section turned from a pointer into a how-to.
-5. Later, with crs-10g.8: `Client::hops()` (open question 6), and per-hop `key` once 0006's
+5. Later, with crs-10g.8: `Client::hops()`, and per-hop `key` once 0006's
    identity extension lands.
