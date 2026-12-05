@@ -191,17 +191,17 @@ Additive, under 0004 §2 and §6 (`#[non_exhaustive]` structs with `Default`):
 
 ```rust
 // crates/client/src/handle.rs, re-exported by chisel_rs::client
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]       // Default: keepalive 25 s, as Config
 #[non_exhaustive]
 pub struct Hop {
     pub server: String,
-    pub auth: String,
     pub fingerprint: String,
+    pub auth: String,
+    pub keepalive: Duration,
     pub headers: Vec<(String, String)>,
     pub tls: TlsConfig,          // the existing struct; server_name is the hop's SNI / Host
-    pub proxy: String,           // reached through the previous hop
-    pub keepalive: Duration,     // Default: 25 s, as Config
-    // `key` (0006) is added with the identity extension.
+    // Added later, additively: `proxy` (reached through the previous hop) with the chain
+    // file, and `key` (0006) with the identity extension.
 }
 
 pub struct Config {
@@ -214,8 +214,12 @@ pub struct Config {
 
 - `Client::new` validates every hop like the top-level fields, and returns the new
   `Error::Chain { hop: usize, source: Box<Error> }` (1-based hop, with the hop's own `Error` such as
-  `Tls` or `Auth` inside), so the existing variants keep their meaning. A non-empty `chain` with
-  `extended = false` is `Error::Chain` with hop 0 and a "needs extended" message.
+  `Tls` or `Auth` inside), so the existing variants keep their meaning. Its text is
+  `chain hop 2: invalid auth string, expected <user>:<pass>`. A non-empty `chain` with
+  `extended = false` is the new `Error::NeedsExtended("chain requires extended")`, a variant other
+  extension settings can share.
+- `Config.proxy` (`--proxy`) reaches the first server this machine connects to: hop 1 when there
+  is a chain, the last hop otherwise.
 - `Client::ready()` keeps its meaning: the **last** hop is connected, so the remotes work.
 - For the GUI (crs-10g.8, 0010), a later, additive `Client::hops() -> Vec<HopState>` can report each
   hop's state (`Connecting`, `Connected { latency }`, `Waiting { for_hop }`, `Failed(reason)`). Not in
@@ -236,6 +240,9 @@ What follows:
 - **Start-up** brings the hops up in order, each as soon as the previous one is connected.
 - **A middle hop drops.** When hop k's SSH session ends, the channels it carries close, so hops
   k+1..n see their transport end and their sessions end too (logged as `Disconnected` per hop).
+  As a backstop, hop k+1 also disconnects as soon as the session it runs through is no longer
+  hop k's live one, and a session or attempt that ended that way does not count as an attempt
+  (no `Connection error` line, no backoff); a backoff wait ends early when hop k changes.
   Hops 1..k−1 stay up. Hop k reconnects with its own backoff; the hops behind it wait for it, then
   reconnect at once. This fixes the manual chain's worst case (Context): a later hop never sits out
   a backoff that grew while an earlier hop was down.
@@ -261,13 +268,13 @@ specific to the chain:
 client: Chain: a.example:8080 -> b.internal:9090 -> c.internal:7070
 client: hop#2(b.internal:9090): Connecting to wss://b.internal:9090 via hop#1
 client: hop#2(b.internal:9090): Waiting for hop#1
-client: hop#1(a.example:8080): cannot reach hop#2 (b.internal:9090): access denied
+client: hop#2(b.internal:9090): Connection error: through hop#1: access denied
 client: Connecting to wss://c.internal:7070 via hop#2
 ```
 
 **Errors name the hop that failed and the cause, in Go's words:**
 - refused channel to the next hop: the server's rejection text (`access denied`, or the dial
-  error, `tunnel_out_ssh.go:55-77`), logged on the hop that carried the request;
+  error, `tunnel_out_ssh.go:55-77`), as `through hop#k: …` on the hop that asked for it;
 - `config` refused: Go's `access to '…' denied` (§2), on the jump hop;
 - authentication or fingerprint failure: the existing lines (`Authentication failed`,
   `Invalid fingerprint (…)`, `client.go:216-235`), under the hop's prefix;
