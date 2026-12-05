@@ -49,6 +49,7 @@ pub(super) fn settings() -> Settings {
         max: 1024,
         allow_privileged: false,
         audit: None,
+        resolve: Resolve::system(),
     }
 }
 
@@ -725,16 +726,49 @@ async fn a_forward_mapping_dials_its_registered_destination() {
     assert_eq!(list["Mappings"][0]["Conns"], 1, "{list}");
 }
 
-/// A host name under a CIDR rule is resolved and its addresses checked.
+/// A host name under a CIDR rule is resolved once, through the hub's resolver, and only
+/// its allowed addresses are dialled, in the resolver's order. The resolver is a fake, so
+/// the test does not depend on how the machine resolves names: `::1` and `192.0.2.1` come
+/// first and are outside the policy's 127.0.0.0/8, as `localhost` resolving to `::1`
+/// first does on CI.
 #[tokio::test]
-async fn a_forward_name_is_resolved_and_checked() {
-    let f = fixture("forward-name").await;
+async fn a_forward_name_dials_only_its_allowed_addresses() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let resolve = Resolve::new(|host: &str, _port: u16| match host {
+        "db.test" => Ok(["::1", "192.0.2.1", "127.0.0.1"]
+            .iter()
+            .map(|a| a.parse().unwrap())
+            .collect()),
+        _ => Err(std::io::Error::other("no such host")),
+    });
+    let f = fixture_with(
+        "forward-name",
+        alice(),
+        Settings {
+            resolve,
+            ..settings()
+        },
+    )
+    .await;
     let port = echo().await.rsplit_once(':').unwrap().1.to_owned();
-    let remote = format!("{}:localhost:{port}", free_port());
+    let remote = format!("{}:db.test:{port}", free_port());
     f.request(wire::ADD, serde_json::json!({"Id": "db", "Remote": remote}))
         .await
         .unwrap();
-    assert!(f.open_conn("db").await.is_ok());
+    let mut stream = f.open_conn("db").await.unwrap();
+    stream.write_all(b"ping").await.unwrap();
+    let mut buf = [0u8; 4];
+    stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"ping");
+    let remote = format!("{}:nowhere.test:{port}", free_port());
+    let refusal = f
+        .request(
+            wire::ADD,
+            serde_json::json!({"Id": "gone", "Remote": remote}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal["Code"], "denied", "{refusal}");
 }
 
 #[tokio::test]

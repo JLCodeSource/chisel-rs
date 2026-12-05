@@ -365,31 +365,27 @@ fn ipv6_cidrs_match_ipv6_addresses_only() {
     );
 }
 
-/// 0011 §3: a name under a CIDR rule is resolved once; every address must be allowed, and
-/// the checked addresses are what the server dials.
+/// 0011 §3: a name under a CIDR rule is resolved once and each address checked; the
+/// allowed ones, in the resolver's order, are what the server dials, so a dual-stack name
+/// keeps working without a disallowed address ever being reached. None allowed is denied.
 #[test]
-fn a_name_is_resolved_once_and_every_address_checked() {
+fn a_name_is_resolved_once_and_only_its_allowed_addresses_kept() {
     let p = alice();
+    let check =
+        |addrs: &[&str]| p.check_forward("app.corp", 443, Proto::Tcp, false, resolves(addrs));
     assert_eq!(
-        p.check_forward(
-            "app.corp",
-            443,
-            Proto::Tcp,
-            false,
-            resolves(&["10.1.1.1", "10.2.2.2"])
-        ),
+        check(&["10.1.1.1", "10.2.2.2"]),
         Ok(ips(&["10.1.1.1", "10.2.2.2"]))
     );
-    let denied = p.check_forward(
-        "app.corp",
-        443,
-        Proto::Tcp,
-        false,
-        resolves(&["10.1.1.1", "8.8.8.8"]),
+    assert_eq!(
+        check(&["8.8.8.8", "10.2.2.2", "::1", "10.1.1.1"]),
+        Ok(ips(&["10.2.2.2", "10.1.1.1"])),
+        "the disallowed addresses are dropped, the order kept"
     );
     assert_eq!(
-        denied.unwrap_err().to_string(),
-        "forward app.corp:443 (8.8.8.8) not allowed"
+        check(&["8.8.8.8", "1.1.1.1"]).unwrap_err().to_string(),
+        "forward app.corp:443 (8.8.8.8) not allowed",
+        "none allowed: the first address is named"
     );
 }
 
