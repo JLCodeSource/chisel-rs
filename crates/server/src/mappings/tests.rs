@@ -704,7 +704,6 @@ pub(super) fn target() -> (String, std::thread::JoinHandle<std::net::TcpStream>)
 
 #[tokio::test]
 async fn a_forward_mapping_dials_its_registered_destination() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let f = fixture("forward-add").await;
     let dest = echo().await;
     let remote = format!("{}:{dest}", free_port());
@@ -718,12 +717,18 @@ async fn a_forward_mapping_dials_its_registered_destination() {
         alice().fingerprint
     ));
     let mut stream = f.open_conn("db").await.unwrap();
+    echoes(&mut stream).await;
+    let list = f.request(wire::LIST, serde_json::json!({})).await.unwrap();
+    assert_eq!(list["Mappings"][0]["Conns"], 1, "{list}");
+}
+
+/// `stream` is tunnelled to an echo server.
+async fn echoes(stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin)) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     stream.write_all(b"ping").await.unwrap();
     let mut buf = [0u8; 4];
     stream.read_exact(&mut buf).await.unwrap();
     assert_eq!(&buf, b"ping");
-    let list = f.request(wire::LIST, serde_json::json!({})).await.unwrap();
-    assert_eq!(list["Mappings"][0]["Conns"], 1, "{list}");
 }
 
 /// A host name under a CIDR rule is resolved once, through the hub's resolver, and only
@@ -733,7 +738,6 @@ async fn a_forward_mapping_dials_its_registered_destination() {
 /// first does on CI.
 #[tokio::test]
 async fn a_forward_name_dials_only_its_allowed_addresses() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let resolve = Resolve::new(|host: &str, _port: u16| match host {
         "db.test" => Ok(["::1", "192.0.2.1", "127.0.0.1"]
             .iter()
@@ -756,10 +760,7 @@ async fn a_forward_name_dials_only_its_allowed_addresses() {
         .await
         .unwrap();
     let mut stream = f.open_conn("db").await.unwrap();
-    stream.write_all(b"ping").await.unwrap();
-    let mut buf = [0u8; 4];
-    stream.read_exact(&mut buf).await.unwrap();
-    assert_eq!(&buf, b"ping");
+    echoes(&mut stream).await;
     let remote = format!("{}:nowhere.test:{port}", free_port());
     let refusal = f
         .request(

@@ -356,7 +356,7 @@ impl SessionMappings {
                 .parse::<u16>()
                 .map_err(|_| Refusal::new(Code::Invalid, "invalid destination port"))?;
             let host = remote.remote_host.clone();
-            let addrs = self.check_forward(policy.clone(), &host, port).await?;
+            let addrs = check_forward(policy.clone(), &host, port, &self.hub.settings).await?;
             entry.conns_limit = policy.forward_conns(
                 &host,
                 &addrs,
@@ -455,17 +455,6 @@ impl SessionMappings {
         })
     }
 
-    /// The addresses `host:port` may be dialled at under `policy`: resolved once, off the
-    /// runtime, and every one checked (§3).
-    async fn check_forward(
-        &self,
-        policy: MappingPolicy,
-        host: &str,
-        port: u16,
-    ) -> Result<Vec<IpAddr>, Refusal> {
-        check_forward(policy, host, port, &self.hub.settings).await
-    }
-
     /// Whether `typ` is this session's mapping channel type.
     pub fn is_conn(&self, typ: &str) -> bool {
         typ.strip_suffix(self.link.domain.as_str())
@@ -504,7 +493,7 @@ impl SessionMappings {
                 .await;
         }
         let checked = match self.policy() {
-            Ok(policy) => self.check_forward(policy, &host, port).await,
+            Ok(policy) => check_forward(policy, &host, port, &self.hub.settings).await,
             Err(refusal) => Err(refusal),
         };
         let addrs = match checked {
