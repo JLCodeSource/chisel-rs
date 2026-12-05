@@ -56,6 +56,11 @@ def re_exported_packages():
     return {packages[name] for name in re.findall(r"pub use (\w+)::", CHISEL_RS_LIB.read_text())}
 
 
+def names_in(group):
+    """The names in a `{A, B}` list (or `A, B`, or a single name)."""
+    return {n.strip() for n in group.strip("{}").split(",") if n.strip()}
+
+
 def workflow():
     return WORKFLOW.read_text()
 
@@ -110,9 +115,7 @@ def core_re_exports():
     for module, names in re.findall(
         r"pub use chisel_core::(\w+)::(\{[^}]*\}|\w+);", CHISEL_RS_LIB.read_text()
     ):
-        found.setdefault(module, set()).update(
-            n.strip() for n in names.strip("{}").split(",") if n.strip()
-        )
+        found.setdefault(module, set()).update(names_in(names))
     return found
 
 
@@ -149,9 +152,7 @@ def chisel_rs_modules():
     found = {}
     for module, body in re.findall(r"(?ms)^pub mod (\w+) \{\n(.*?)^\}", CHISEL_RS_LIB.read_text()):
         for crate, names in re.findall(r"pub use (\w+)(?:::\w+)*::(\{[^}]*\}|\w+);", body):
-            found.setdefault(module, {}).setdefault(crate, set()).update(
-                n.strip() for n in names.strip("{}").split(",") if n.strip()
-            )
+            found.setdefault(module, {}).setdefault(crate, set()).update(names_in(names))
     return found
 
 
@@ -165,7 +166,7 @@ class ReExportVisibility(unittest.TestCase):
 
     def test_the_pin_names_every_re_export(self):
         pinned = {
-            module: {n.strip() for n in names.split(",") if n.strip()}
+            module: names_in(names)
             for module, names in re.findall(r"chisel_rs::(\w+) => ([\w, ]+)", PIN.read_text())
         }
         self.assertEqual(set(pinned), set(chisel_rs_modules()))
@@ -178,7 +179,7 @@ class ReExportVisibility(unittest.TestCase):
             text = (ROOT / "crates" / crate / "src" / "lib.rs").read_text()
             visible = {name for name, attrs in top_level_items(text).items() if not hidden(attrs)}
             for names in re.findall(r"(?m)^pub use [\w:]*?(\{[^}]*\}|\w+);", text):
-                visible.update(n.strip() for n in names.strip("{}").split(",") if n.strip())
+                visible.update(names_in(names))
             with self.subTest(crate=crate):
                 self.assertEqual(visible, module_names(module))
 
