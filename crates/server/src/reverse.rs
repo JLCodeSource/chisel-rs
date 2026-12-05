@@ -15,11 +15,18 @@ use tokio::task::JoinSet;
 /// Listen for a reverse remote and tunnel each connection to the client over a
 /// server-opened `chisel` channel whose extra data is the destination
 /// (`tunnel_in_proxy.go:174`). Runs until the task is aborted; a bind failure
-/// closes the session, as in Go (`server_handler.go:160-175`). `prefix` is the line prefix of
-/// the session's tunnel (`session#N: tun`).
-pub async fn bind_reverse(log: Logger, handle: server::Handle, remote: Remote, prefix: String) {
+/// closes the session, as in Go (`server_handler.go:160-175`). `limits` are the server's
+/// `CHISEL_UDP_*` settings, for a UDP remote. `prefix` is the line prefix of the session's
+/// tunnel (`session#N: tun`).
+pub async fn bind_reverse(
+    log: Logger,
+    handle: server::Handle,
+    remote: Remote,
+    limits: Limits,
+    prefix: String,
+) {
     if remote.local_proto == "udp" {
-        bind_reverse_udp(log, handle, remote).await;
+        bind_reverse_udp(log, handle, remote, limits).await;
         return;
     }
     let listener = match chisel_tunnel::listen::tcp(&remote.local()).await {
@@ -98,7 +105,7 @@ async fn serve_udpsocks(log: Logger, handle: server::Handle, listener: TcpListen
 
 /// The UDP flavour: datagrams for the local socket go through one `chisel` channel to the client
 /// (`dest/udp`), which talks to the target. A bind failure closes the session like TCP.
-async fn bind_reverse_udp(log: Logger, handle: server::Handle, remote: Remote) {
+async fn bind_reverse_udp(log: Logger, handle: server::Handle, remote: Remote, limits: Limits) {
     let socket = match chisel_tunnel::listen::udp(&remote.local()).await {
         Ok(s) => s,
         Err(e) => {
@@ -114,7 +121,6 @@ async fn bind_reverse_udp(log: Logger, handle: server::Handle, remote: Remote) {
         }
     };
     let dest = format!("{}/udp", remote.remote());
-    let limits = Limits::from_env(&|k| std::env::var(k).ok());
     let _ = chisel_tunnel::udp::listen(socket, limits, || async {
         let chan = handle
             .channel_open_custom("chisel", dest.as_bytes())

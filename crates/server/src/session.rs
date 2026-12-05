@@ -135,7 +135,8 @@ pub struct Options {
     pub vpn: Option<Egress>,
     /// `--vpn-dns` (decision 0007 §3): resolvers for identities that name none.
     pub vpn_dns: Vec<std::net::IpAddr>,
-    /// `CHISEL_UDP_MAX_SIZE`, `_MAX_CONNS` and `_DEADLINE`: the limits of VPN UDP flows.
+    /// `CHISEL_UDP_MAX_SIZE`, `_MAX_CONNS` and `_DEADLINE`: the limits of UDP forwarding on
+    /// `chisel` channels, reverse UDP listeners and VPN UDP flows, read once at start.
     pub udp: Limits,
     /// `--tls-key`/`--tls-cert` or `--tls-domain`: terminate TLS before the WebSocket upgrade.
     pub tls: Option<Tls>,
@@ -157,7 +158,8 @@ pub enum Tls {
 
 impl Options {
     /// The environment-driven settings (`CHISEL_CONFIG_TIMEOUT`, `CHISEL_DIAL_TIMEOUT`,
-    /// `CHISEL_WS_BUFF_SIZE`, `CHISEL_SHUTDOWN_GRACE`) read through `get`; the rest keep their defaults.
+    /// `CHISEL_WS_BUFF_SIZE`, `CHISEL_SHUTDOWN_GRACE`, `CHISEL_UDP_*`) read through `get`; the
+    /// rest keep their defaults.
     pub fn from_env(get: &dyn Fn(&str) -> Option<String>) -> Self {
         let defaults = Options::default();
         Options {
@@ -534,6 +536,7 @@ impl ChiselHandler {
                 self.options.log.clone(),
                 session.handle(),
                 remote,
+                self.options.udp,
                 format!("session#{id}: tun"),
             ));
         }
@@ -1280,7 +1283,7 @@ impl Handler for ChiselHandler {
         if proto == "udp" {
             // No dial: the target is a datagram endpoint, reached per flow.
             reply.accept().await;
-            let limits = Limits::from_env(&|k| std::env::var(k).ok());
+            let limits = self.options.udp;
             self.spawn(async move {
                 let _ = chisel_tunnel::udp::handle(channel.into_stream(), &addr, limits).await;
             });
