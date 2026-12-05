@@ -13,6 +13,7 @@ use chisel_core::users::parse_auth;
 use chisel_tunnel::stats::{
     ConnCount, Counted, Unopened, copy_one_way, pipe_remote, pipe_remote_with,
 };
+use chisel_tunnel::tcp::OpErrors;
 use chisel_tunnel::{ws_upgrade, ws_upgrade_tls};
 use russh::client::{self, ChannelOpenHandle, Handle, Msg};
 use russh::keys::PublicKeyOrCertificate;
@@ -71,6 +72,10 @@ fn disconnect_cause(err: &russh::Error) -> Option<String> {
 fn io_cause(err: &(dyn std::error::Error + 'static)) -> Option<String> {
     let mut cur = Some(err);
     while let Some(e) = cur {
+        // A failed call on the server connection: Go's `*net.OpError`, with both ends.
+        if let Some(op) = e.downcast_ref::<chisel_tunnel::tcp::OpError>() {
+            return Some(op.to_string());
+        }
         let io = e.downcast_ref::<std::io::Error>();
         // An `io::Error::other(inner)` wrapper only names its cause through `get_ref`.
         if let Some(inner) = io.and_then(std::io::Error::get_ref) {
@@ -581,7 +586,8 @@ async fn connect_session(
     match opts.tls {
         Some(config) => {
             let ws = within(opts.ws_timeout, async {
-                let tcp = dial_server(server, opts).await?;
+                let tcp =
+                    OpErrors::over(dial_server(server, opts).await?).map_err(|e| e.to_string())?;
                 let name =
                     ServerName::try_from(opts.server_name.unwrap_or(server.host()).to_string())
                         .map_err(|e| e.to_string())?;
@@ -602,7 +608,8 @@ async fn connect_session(
         }
         None => {
             let ws = within(opts.ws_timeout, async {
-                let tcp = dial_server(server, opts).await?;
+                let tcp =
+                    OpErrors::over(dial_server(server, opts).await?).map_err(|e| e.to_string())?;
                 ws_upgrade(
                     tcp,
                     &server.host_port,

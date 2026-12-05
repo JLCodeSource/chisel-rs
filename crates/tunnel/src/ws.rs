@@ -5,7 +5,6 @@ use std::task::{Context, Poll};
 
 use futures_util::{Sink, Stream};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls::ClientConfig;
@@ -153,15 +152,18 @@ fn buffer_config(buff_size: usize) -> WebSocketConfig {
 
 /// [`ws_upgrade`] after a TLS handshake (`wss://`) over `tcp`, using `config` and verifying
 /// `server_name`.
-pub async fn ws_upgrade_tls(
-    tcp: TcpStream,
+pub async fn ws_upgrade_tls<S>(
+    tcp: S,
     host_port: &str,
     server_name: ServerName<'static>,
     config: Arc<ClientConfig>,
     path: &str,
     headers: &[(String, String)],
     buff_size: usize,
-) -> io::Result<WsStream<WebSocketStream<Prefixed<TlsStream<TcpStream>>>>> {
+) -> io::Result<WsStream<WebSocketStream<Prefixed<TlsStream<S>>>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let tls = TlsConnector::from(config).connect(server_name, tcp).await?;
     ws_upgrade(tls, host_port, path, headers, buff_size).await
 }

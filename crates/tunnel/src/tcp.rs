@@ -4,7 +4,10 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 
 /// Dial `addr`.
@@ -73,10 +76,118 @@ pub fn read_error_text(local: SocketAddr, peer: SocketAddr, err: &io::Error) -> 
 }
 
 /// The syscall a Go `*net.OpError` names before the OS error text.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Syscall {
     Connect,
     Read,
+    Write,
+}
+
+/// Go's `*net.OpError` for a read or write that failed with an OS error on the TCP connection
+/// from `local` to `peer`: `read tcp <local>-><peer>: read: connection reset by peer` (on
+/// Windows `wsarecv: ...`), or the same for `write`. [`OpErrors`] puts one inside the
+/// `io::Error` of the failed call, so a layer above (TLS, WebSocket, SSH) can word it as Go.
+#[derive(Debug)]
+pub struct OpError {
+    call: Syscall,
+    local: SocketAddr,
+    peer: SocketAddr,
+    source: io::Error,
+}
+
+impl std::fmt::Display for OpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let op = match self.call {
+            Syscall::Write => "write",
+            _ => "read",
+        };
+        let (local, peer) = (self.local, self.peer);
+        let text = os_error_text(self.call, &self.source);
+        write!(f, "{op} tcp {local}->{peer}: {text}")
+    }
+}
+
+impl std::error::Error for OpError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// A connection whose OS read and write errors carry an [`OpError`] naming the call and
+/// both ends, as Go's `net.Conn` errors do; its other errors pass through untouched.
+pub struct OpErrors<S> {
+    inner: S,
+    local: SocketAddr,
+    peer: SocketAddr,
+}
+
+impl<S> OpErrors<S> {
+    /// Wraps `inner`, the connection from `local` to `peer`.
+    pub fn new(inner: S, local: SocketAddr, peer: SocketAddr) -> Self {
+        OpErrors { inner, local, peer }
+    }
+
+    fn tag(&self, call: Syscall, err: io::Error) -> io::Error {
+        if err.raw_os_error().is_none() {
+            return err;
+        }
+        let kind = err.kind();
+        let (local, peer) = (self.local, self.peer);
+        io::Error::new(
+            kind,
+            OpError {
+                call,
+                local,
+                peer,
+                source: err,
+            },
+        )
+    }
+}
+
+impl OpErrors<TcpStream> {
+    /// Wraps a connected TCP stream, naming its own two ends.
+    pub fn over(tcp: TcpStream) -> io::Result<Self> {
+        let (local, peer) = (tcp.local_addr()?, tcp.peer_addr()?);
+        Ok(OpErrors::new(tcp, local, peer))
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for OpErrors<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(Err(e)) => Poll::Ready(Err(self.tag(Syscall::Read, e))),
+            other => other,
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for OpErrors<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match Pin::new(&mut self.inner).poll_write(cx, data) {
+            Poll::Ready(Err(e)) => Poll::Ready(Err(self.tag(Syscall::Write, e))),
+            other => other,
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Ready(Err(e)) => Poll::Ready(Err(self.tag(Syscall::Write, e))),
+            other => other,
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 /// `call` failing with `err`, as Go's `os.SyscallError` prints it on this platform.
@@ -99,8 +210,10 @@ impl Syscall {
         match (self, windows) {
             (Syscall::Connect, false) => "connect",
             (Syscall::Read, false) => "read",
+            (Syscall::Write, false) => "write",
             (Syscall::Connect, true) => "connectex",
             (Syscall::Read, true) => "wsarecv",
+            (Syscall::Write, true) => "wsasend",
         }
     }
 }
@@ -108,9 +221,7 @@ impl Syscall {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::pin::Pin;
-    use std::task::{Context, Poll};
-    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// A failed write names Go's write call: POSIX `write`, Windows `wsasend`.
     #[test]
