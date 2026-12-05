@@ -64,6 +64,15 @@ impl Prefix {
         self.len <= other.len && self.contains(other.addr)
     }
 
+    /// Whether an allowlist entry of this prefix reaches `ip`: it contains `ip`, and if `ip`
+    /// is a loopback, link-local or unspecified address, this prefix lies wholly within such
+    /// a block, so `0.0.0.0/0` does not reach cloud metadata. Shared by VPN flows and
+    /// mappings (decision 0011 §3, crs-t6dx).
+    pub fn reaches(&self, ip: IpAddr) -> bool {
+        self.contains(ip)
+            && (!INTERNAL.iter().any(|b| b.contains(ip)) || INTERNAL.iter().any(|b| b.covers(self)))
+    }
+
     fn width(addr: IpAddr) -> u8 {
         if addr.is_ipv4() { 32 } else { 128 }
     }
@@ -85,7 +94,14 @@ impl FromStr for Prefix {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Prefix, String> {
-        let invalid = |why: &str| format!("invalid prefix {s:?}: {why}");
+        Prefix::parse(s).map_err(|why| format!("invalid prefix {s:?}: {why}"))
+    }
+}
+
+impl Prefix {
+    /// Parses `s`; the error is the reason alone, without `s`.
+    pub fn parse(s: &str) -> Result<Prefix, String> {
+        let invalid = |why: &str| why.to_owned();
         let (addr, len) = match s.split_once('/') {
             Some((a, l)) => (a, Some(l)),
             None => (s, None),
@@ -176,10 +192,7 @@ impl VpnPolicy {
     /// unspecified address is reached only through a prefix that lies wholly within such a
     /// block: `0.0.0.0/0` does not reach cloud metadata (as for mappings, crs-10g.7).
     pub fn allows(&self, ip: IpAddr) -> bool {
-        let internal = INTERNAL.iter().any(|b| b.contains(ip));
-        self.allow
-            .iter()
-            .any(|p| p.contains(ip) && (!internal || INTERNAL.iter().any(|b| b.covers(p))))
+        self.allow.iter().any(|p| p.reaches(ip))
     }
 }
 

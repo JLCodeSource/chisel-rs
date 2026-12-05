@@ -10,6 +10,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::extensions::validate_domain;
+use crate::vpn::Prefix;
 
 pub mod wire;
 
@@ -80,69 +81,11 @@ pub struct ReverseRule {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     /// An address block; a bare address is a block of one.
-    Cidr(Cidr),
+    Cidr(Prefix),
     /// An exact host name, lowercase.
     Name(String),
     /// `*.<suffix>`: one label, then the suffix (lowercase, without the `*.`).
     Wildcard(String),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Cidr {
-    addr: IpAddr,
-    prefix: u8,
-}
-
-impl Cidr {
-    fn parse(s: &str) -> Result<Cidr, String> {
-        let (addr, prefix) = match s.split_once('/') {
-            Some((a, p)) => (a, Some(p)),
-            None => (s, None),
-        };
-        let addr: IpAddr = addr.parse().map_err(|_| "not an address".to_owned())?;
-        let max = if addr.is_ipv4() { 32 } else { 128 };
-        let prefix = match prefix {
-            None => max,
-            Some(p) => p
-                .parse::<u8>()
-                .ok()
-                .filter(|p| *p <= max)
-                .ok_or_else(|| format!("prefix length must be 0 to {max}"))?,
-        };
-        let cidr = Cidr { addr, prefix };
-        if cidr.network() != bits(addr) {
-            return Err("address has bits set beyond the prefix length".into());
-        }
-        Ok(cidr)
-    }
-
-    fn mask(&self) -> u128 {
-        let width = if self.addr.is_ipv4() { 32 } else { 128 };
-        let host = width - u32::from(self.prefix);
-        let all = if width == 32 {
-            u128::from(u32::MAX)
-        } else {
-            u128::MAX
-        };
-        all.checked_shr(host).map_or(0, |m| m << host)
-    }
-
-    fn network(&self) -> u128 {
-        bits(self.addr) & self.mask()
-    }
-
-    /// An IPv4 block holds IPv4 addresses only, and an IPv6 block IPv6 ones (a v4-mapped
-    /// address is IPv6 here).
-    fn contains(&self, ip: IpAddr) -> bool {
-        self.addr.is_ipv4() == ip.is_ipv4() && bits(ip) & self.mask() == self.network()
-    }
-}
-
-fn bits(ip: IpAddr) -> u128 {
-    match ip {
-        IpAddr::V4(a) => u128::from(u32::from(a)),
-        IpAddr::V6(a) => u128::from(a),
-    }
 }
 
 /// `ports`: ports and inclusive ranges, 1 to 65535.
@@ -284,7 +227,7 @@ impl MappingPolicy {
         };
         let allowed = |ip: IpAddr| {
             rules.iter().any(|r| match &r.to {
-                Target::Cidr(c) => c.contains(ip),
+                Target::Cidr(c) => c.reaches(ip),
                 to => name.as_deref().is_some_and(|n| to.names(n)) && !internal(ip),
             })
         };
@@ -351,7 +294,7 @@ impl MappingPolicy {
 impl Target {
     fn parse(s: &str) -> Result<Target, String> {
         if s.contains('/') || s.parse::<IpAddr>().is_ok() {
-            return Cidr::parse(s).map(Target::Cidr);
+            return Prefix::parse(s).map(Target::Cidr);
         }
         let hostname = |h: &str| {
             validate_domain(h).map_err(|_| "expected a CIDR, an address or a host name".to_owned())
