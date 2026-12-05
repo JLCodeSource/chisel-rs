@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 use chisel_core::log::Logger;
 use chisel_core::mappings::wire::{
     self, AddReply, AddRequest, Code, ConnOpen, ListReply, ListRequest, Listed, Refusal,
-    RemoveReply, RemoveRequest, TokenBucket,
+    RemoveReply, RemoveRequest,
 };
-use chisel_core::mappings::{MappingPolicy, Proto, Rate};
+use chisel_core::mappings::{MappingPolicy, Proto};
 use chisel_core::remote::{Remote, decode_remote};
 use chisel_tunnel::ssh::prohibited;
 use chisel_tunnel::stats::{Unopened, pipe, pipe_remote};
@@ -20,136 +20,12 @@ use russh::server::{self, ChannelOpenHandle, GlobalRequestReply, Msg};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
-use crate::audit::{AuditFile, Event, Op, Outcome};
+use crate::audit::{Event, Op, Outcome};
 use crate::identities::{Identities, Principal};
 use crate::log::{debug, info};
 
-/// The server's mapping settings (`--mappings-*`).
-#[derive(Debug)]
-pub struct Settings {
-    /// `--mappings-max`: dynamic mappings across all sessions.
-    pub max: usize,
-    /// `--mappings-allow-privileged`: rules' port ranges include ports below 1024.
-    pub allow_privileged: bool,
-    /// `--mappings-audit`.
-    pub audit: Option<AuditFile>,
-}
-
-/// `--mappings-max`'s default (§7).
-pub const DEFAULT_MAX: usize = 1024;
-
-/// What every session's mappings share: the settings, and the counts and rates that span
-/// sessions. `None` in the server's options when mappings are off.
-#[derive(Debug)]
-pub struct Hub {
-    settings: Settings,
-    state: Mutex<HubState>,
-}
-
-#[derive(Debug, Default)]
-struct HubState {
-    /// Dynamic mappings held, in all.
-    total: usize,
-    /// Dynamic mappings held, by identity.
-    held: HashMap<String, usize>,
-    /// Rate buckets, by identity.
-    buckets: HashMap<String, Buckets>,
-}
-
-/// One identity's buckets: adds and removes at its rate, lists at [`LIST_RATE`].
-#[derive(Debug)]
-struct Buckets {
-    rate: Rate,
-    change: TokenBucket,
-    list: TokenBucket,
-}
-
-/// `mapping-list@D`'s own bucket (§7): 2/s, burst 4.
-pub const LIST_RATE: Rate = Rate {
-    count: 2,
-    per: Duration::from_secs(1),
-};
-
-impl Hub {
-    pub fn new(settings: Settings) -> Hub {
-        Hub {
-            settings,
-            state: Mutex::default(),
-        }
-    }
-
-    fn state(&self) -> MutexGuard<'_, HubState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Take a token for `identity`'s `op`; adds and removes go at `rate`.
-    fn take(&self, identity: &str, op: Op, rate: Rate) -> Result<(), Refusal> {
-        let now = Instant::now();
-        let mut state = self.state();
-        let buckets = state
-            .buckets
-            .entry(identity.to_owned())
-            .or_insert_with(|| Buckets {
-                rate,
-                change: TokenBucket::new(rate, now),
-                list: TokenBucket::new(LIST_RATE, now),
-            });
-        if buckets.rate != rate {
-            // A reload changed the identity's rate.
-            buckets.rate = rate;
-            buckets.change = TokenBucket::new(rate, now);
-        }
-        let (bucket, rate) = match op {
-            Op::List => (&mut buckets.list, LIST_RATE),
-            _ => (&mut buckets.change, rate),
-        };
-        if bucket.take(now) {
-            Ok(())
-        } else {
-            Err(Refusal::new(
-                Code::Rate,
-                format!("{identity} is over its rate of {rate}"),
-            ))
-        }
-    }
-
-    /// Hold a place for one more of `identity`'s mappings, within its `max` and the
-    /// server's.
-    fn reserve(&self, identity: &str, max: u16) -> Result<(), Refusal> {
-        let mut state = self.state();
-        let held = state.held.get(identity).copied().unwrap_or(0);
-        if held >= usize::from(max) {
-            return Err(Refusal::new(
-                Code::Limit,
-                format!("{identity} holds {held} of its {max} mappings"),
-            ));
-        }
-        if state.total >= self.settings.max {
-            return Err(Refusal::new(
-                Code::Limit,
-                format!(
-                    "the server holds {} of its {} mappings",
-                    state.total, self.settings.max
-                ),
-            ));
-        }
-        state.total += 1;
-        *state.held.entry(identity.to_owned()).or_default() += 1;
-        Ok(())
-    }
-
-    /// Give back `n` of `identity`'s places.
-    fn release(&self, identity: &str, n: usize) {
-        let mut state = self.state();
-        state.total = state.total.saturating_sub(n);
-        if let Some(held) = state.held.get_mut(identity) {
-            *held = held.saturating_sub(n);
-            if *held == 0 {
-                state.held.remove(identity);
-            }
-        }
-    }
-}
+mod hub;
+pub use hub::{DEFAULT_MAX, Hub, Settings};
 
 /// The identity's mapping permission, read live from the identities index (0006 §8).
 pub fn policy(ids: &crate::identities::Identities, name: &str) -> Option<MappingPolicy> {
@@ -379,7 +255,7 @@ impl SessionMappings {
         if self.should_log(&event) {
             info!(self.link.log, "session#{}: {event}", self.link.session);
         }
-        audit(&self.hub, &self.link.log, &event);
+        self.hub.audit(&self.link.log, &event);
     }
 
     /// Successes are always logged; a failure only a second after the last one logged,
@@ -838,15 +714,6 @@ async fn check_forward(
     .map_err(|d| Refusal::new(Code::Denied, d.to_string()))
 }
 
-/// Append `event` to the audit file, if there is one.
-fn audit(hub: &Hub, log: &Logger, event: &Event) {
-    if let Some(audit) = &hub.settings.audit
-        && let Err(e) = audit.append(event, chrono::Utc::now())
-    {
-        info!(log, "Failed to write the mappings audit file: {e}");
-    }
-}
-
 /// After every reload of the identities, re-check the session's live mappings against
 /// the new policy and tear down, log and audit those it no longer allows (§5).
 async fn recheck_on_reload(
@@ -906,7 +773,7 @@ async fn recheck_on_reload(
                 outcome: Outcome::Ok(Some(format!("policy reload: {why}"))),
             };
             info!(log, "session#{session}: {event}");
-            audit(&hub, &log, &event);
+            hub.audit(&log, &event);
         }
     }
 }
