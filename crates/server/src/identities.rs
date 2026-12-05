@@ -193,7 +193,7 @@ pub(crate) mod test_keys {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::test_keys::*;
     use super::*;
     use std::sync::Mutex;
