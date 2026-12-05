@@ -580,3 +580,64 @@ fn client_pid_writes_chisel_pid_in_cwd_like_go() {
     assert_eq!(mode, 0o644);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// Decision 0012 §3: `--chain` is an extension flag (maintainer's decision), so without
+// `--extended` it is a usage error that names `--extended`.
+#[test]
+fn chain_without_extended_is_a_usage_error() {
+    let port = common::free_port().to_string();
+    let o = chisel_bounded(&[
+        "client",
+        "--chain",
+        "127.0.0.1:1",
+        "http://127.0.0.1:2",
+        &port,
+    ]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let e = err(&o);
+    assert!(
+        e.ends_with("  Error:\n    flag --chain requires --extended\n\n"),
+        "{e}"
+    );
+}
+
+// Decision 0012 §1: a chain file that cannot be read, parsed or used is fatal before
+// connecting, and the message names the file and the hop.
+#[test]
+fn a_bad_chain_file_is_fatal_naming_the_file_and_hop() {
+    let dir = std::env::temp_dir().join(format!("chisel-chain-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let unknown = dir.join("unknown.json");
+    std::fs::write(&unknown, r#"{"hops":[{"server":"a:1","proxy":"x"}]}"#).unwrap();
+    let bad_auth = dir.join("bad-auth.json");
+    std::fs::write(&bad_auth, r#"{"hops":[{"server":"a:1","auth":"nocolon"}]}"#).unwrap();
+    let missing = dir.join("missing.json");
+    let port = common::free_port().to_string();
+    for (file, want) in [
+        (
+            &unknown,
+            format!(
+                "chain file {}: hop 1: unknown field `proxy`",
+                unknown.display()
+            ),
+        ),
+        (
+            &bad_auth,
+            "chain hop 1: invalid auth string, expected <user>:<pass>".to_string(),
+        ),
+        (&missing, format!("chain file {}: ", missing.display())),
+    ] {
+        let chain = format!("@{}", file.display());
+        let o = chisel_bounded(&[
+            "client",
+            "--extended",
+            "--chain",
+            &chain,
+            "http://127.0.0.1:1",
+            &port,
+        ]);
+        assert_eq!(o.status.code(), Some(1), "{file:?}: {o:?}");
+        assert!(err(&o).contains(&want), "{file:?}: {}", err(&o));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
