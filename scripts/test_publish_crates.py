@@ -39,6 +39,8 @@ PACKAGING_PATHS = [
 ]
 SCRIPT = ROOT / "scripts" / "publish-crates"
 
+# The publish order: each crate after every workspace crate it depends on, dev-dependencies
+# included (crs-yw9o). The tests below spell other orders only where the command shape matters.
 ORDER = [
     "chisel-rs-russh",
     "chisel-rs-core",
@@ -503,14 +505,10 @@ class Main(ScriptTest):
         api = FakeApi()
         cargo = FakeCargo(api, self.versions)
         self.assertEqual(self.run_main(["--tag", "v" + self.version], api, cargo), 0)
-        self.assertEqual(cargo.commands, [
-            ["cargo", "publish", "--manifest-path", "vendor/russh/Cargo.toml"],
-            ["cargo", "publish", "-p", "chisel-rs-core"],
-            ["cargo", "publish", "-p", "chisel-rs-tunnel"],
-            ["cargo", "publish", "-p", "chisel-rs-server"],
-            ["cargo", "publish", "-p", "chisel-rs-client"],
-            ["cargo", "publish", "-p", "chisel-rs"],
-        ])
+        self.assertEqual(
+            cargo.commands,
+            [["cargo", "publish", "--manifest-path", "vendor/russh/Cargo.toml"]]
+            + [["cargo", "publish", "-p", name] for name in ORDER[1:]])
         self.assertEqual(api.published, set(self.versions.items()))
 
     def test_a_rerun_skips_what_is_already_on_crates_io(self):
@@ -518,9 +516,7 @@ class Main(ScriptTest):
                                  ("chisel-rs-core", self.version)})
         cargo = FakeCargo(api, self.versions)
         self.assertEqual(self.run_main(["--tag", "v" + self.version], api, cargo), 0)
-        self.assertEqual([c[-1] for c in cargo.commands],
-                         ["chisel-rs-tunnel", "chisel-rs-server", "chisel-rs-client",
-                          "chisel-rs"])
+        self.assertEqual([c[-1] for c in cargo.commands], ORDER[2:])
 
     def test_retries_a_rate_limited_publish(self):
         api = FakeApi()
