@@ -1,10 +1,29 @@
 //! Test support for the ssh-agent tests (crs-kb92, test-only, not a `CHISEL PATCH`).
 
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use tempfile::TempDir;
 use tokio::net::UnixStream;
+use tokio::process::Child;
+
+/// Spawn `ssh-agent -D` on a socket in a fresh temporary directory and wait until it accepts.
+/// Keep the returned `TempDir` alive as long as the agent is in use.
+pub(crate) async fn spawn_agent() -> std::io::Result<(Child, PathBuf, TempDir)> {
+    let dir = tempfile::tempdir()?;
+    let agent_path = dir.path().join("agent");
+    let agent = tokio::process::Command::new("ssh-agent")
+        .arg("-a")
+        .arg(&agent_path)
+        .arg("-D")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    connect_agent(&agent_path).await?;
+    Ok((agent, agent_path, dir))
+}
 
 /// How long a test waits for a freshly spawned ssh-agent to accept.
 const AGENT_READY: Duration = Duration::from_secs(10);
