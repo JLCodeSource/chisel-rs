@@ -189,4 +189,36 @@ mod tests {
         let config = config(&args, std::time::Duration::ZERO, &|_| None);
         assert_eq!(config.identities, "ids.json");
     }
+
+    /// Decision 0011: the mapping flags are extension flags and reach the config.
+    #[test]
+    fn mapping_flags_are_extension_flags_passed_to_the_config() {
+        let args = ServerArgs {
+            extended: true,
+            no_mappings: true,
+            mappings_max: Some(7),
+            mappings_allow_privileged: true,
+            mappings_audit: Some("audit.jsonl".into()),
+            ..ServerArgs::default()
+        };
+        assert_eq!(
+            args.extension_flags(),
+            [
+                "--no-mappings",
+                "--mappings-max",
+                "--mappings-allow-privileged",
+                "--mappings-audit"
+            ]
+        );
+        let config = config(&args, std::time::Duration::ZERO, &|_| None);
+        assert!(config.no_mappings && config.mappings_allow_privileged);
+        assert_eq!(config.mappings_max, 7);
+        assert_eq!(config.mappings_audit, "audit.jsonl");
+        let default = config_of(&ServerArgs::default());
+        assert_eq!(default.mappings_max, 1024);
+    }
+
+    fn config_of(args: &ServerArgs) -> Config {
+        config(args, std::time::Duration::ZERO, &|_| None)
+    }
 }

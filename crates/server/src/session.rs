@@ -959,7 +959,7 @@ impl Handler for ChiselHandler {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use chisel_core::extensions::Capability;
     use chisel_core::remote::decode_remote;
@@ -1158,7 +1158,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1, "host key signer calls");
     }
 
-    struct Client;
+    pub(crate) struct Client;
 
     impl client::Handler for Client {
         type Error = russh::Error;
@@ -1198,7 +1198,7 @@ mod tests {
 
     /// Serve with `options` on a free port and return an SSH client that has finished the key
     /// exchange but not authenticated. The server stops when the returned sender is dropped.
-    async fn connect_ssh(
+    pub(crate) async fn connect_ssh(
         options: Options,
     ) -> (client::Handle<Client>, tokio::sync::oneshot::Sender<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

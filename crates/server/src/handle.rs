@@ -547,6 +547,98 @@ mod tests {
         assert_eq!(capabilities(&keys), [chisel_core::identities::CAPABILITY]);
     }
 
+    /// Decision 0011 §2: a server with key identities implements `mappings` too, unless
+    /// `no_mappings`.
+    #[test]
+    fn mappings_is_a_capability_with_identities_unless_turned_off() {
+        let keys = Config {
+            extended: true,
+            identities: "ids.json".into(),
+            ..Config::default()
+        };
+        assert_eq!(
+            capabilities(&keys),
+            [
+                chisel_core::identities::CAPABILITY,
+                chisel_core::mappings::wire::CAPABILITY
+            ]
+        );
+        let off = Config {
+            no_mappings: true,
+            ..keys
+        };
+        assert_eq!(capabilities(&off), [chisel_core::identities::CAPABILITY]);
+    }
+
+    /// Decision 0011 §3, §4, §7: the mapping settings are extension settings.
+    #[test]
+    fn mapping_settings_need_extended() {
+        let base = || Config {
+            key_seed: "mappings".into(),
+            ..Config::default()
+        };
+        assert_eq!(base().mappings_max, 1024, "0011 §7's default");
+        let cases: [(Config, &str); 4] = [
+            (
+                Config {
+                    no_mappings: true,
+                    ..base()
+                },
+                "no_mappings",
+            ),
+            (
+                Config {
+                    mappings_max: 5,
+                    ..base()
+                },
+                "mappings_max",
+            ),
+            (
+                Config {
+                    mappings_allow_privileged: true,
+                    ..base()
+                },
+                "mappings_allow_privileged",
+            ),
+            (
+                Config {
+                    mappings_audit: "audit.jsonl".into(),
+                    ..base()
+                },
+                "mappings_audit",
+            ),
+        ];
+        for (config, setting) in cases {
+            match Server::new(config) {
+                Err(super::Error::Extension(e)) => {
+                    assert_eq!(e, format!("{setting} requires extended"))
+                }
+                Err(e) => panic!("{setting}: {e}"),
+                Ok(_) => panic!("{setting} accepted without extended"),
+            }
+        }
+    }
+
+    /// §4: an audit file that cannot be opened stops the server from starting.
+    #[test]
+    fn an_audit_file_that_cannot_be_opened_is_fatal() {
+        let dir = std::env::temp_dir();
+        let config = Config {
+            key_seed: "mappings".into(),
+            extended: true,
+            mappings_audit: dir.to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        match Server::new(config) {
+            Err(super::Error::Extension(e)) => assert!(
+                e.starts_with("Failed to open the mappings audit file "),
+                "{e}"
+            ),
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("a directory was opened as the audit file"),
+        }
+    }
+
     /// `Server.AddUser`/`DeleteUser`/`ResetUsers` (`server/server.go:220-246`) act on the
     /// index the SSH handshake authenticates against.
     #[test]
