@@ -10,7 +10,7 @@
       "Bash(git add *)",
       "Bash(git commit *)",
       "Bash(git fetch*)",
-      "Bash(git rebase origin/main)",
+      "Bash(git rebase origin/dev)",
       "Bash(git push -u origin bead/*)",
       "Bash(git push --force-with-lease origin bead/*)",
       "Bash(git push origin bead/*)",
@@ -33,6 +33,8 @@
     "deny": [
       "Bash(git push origin main*)",
       "Bash(git push * main*)",
+      "Bash(git push origin dev*)",
+      "Bash(git push * dev*)",
       "Bash(git push --force *)",
       "Bash(git push -f *)",
       "Bash(git push --delete *)",
