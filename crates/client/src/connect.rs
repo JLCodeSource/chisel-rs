@@ -1597,6 +1597,51 @@ mod tests {
         );
     }
 
+    /// Decision 0006 §5: after `config` the client logs the identity the server bound.
+    #[test]
+    fn the_bound_identity_is_logged() {
+        let ours = Negotiation {
+            capabilities: vec![chisel_core::identities::CAPABILITY],
+            domain: None,
+        };
+        let offer = Offer::of(&ours.capabilities);
+        let (log, lines) = captured();
+        read_reply(
+            ok(br#"{"ChiselRsExtensions":{"V":1,"Accept":{"identity":1},"Data":{"identity":{"Name":"alice","Key":"SHA256:abc"}}}}"#),
+            Some((&ours, &offer)),
+            &log,
+        )
+        .unwrap();
+        assert_eq!(
+            *lines.lock().unwrap(),
+            [
+                "client: Extensions: identity/1",
+                "client: Authenticated as identity alice (key SHA256:abc)",
+            ]
+        );
+    }
+
+    /// A password session (the server leaves `identity` out) logs no identity line.
+    #[test]
+    fn a_password_session_logs_no_identity() {
+        let ours = Negotiation {
+            capabilities: vec![chisel_core::identities::CAPABILITY],
+            domain: None,
+        };
+        let offer = Offer::of(&ours.capabilities);
+        let (log, lines) = captured();
+        read_reply(
+            ok(br#"{"ChiselRsExtensions":{"V":1,"Accept":{}}}"#),
+            Some((&ours, &offer)),
+            &log,
+        )
+        .unwrap();
+        assert_eq!(
+            *lines.lock().unwrap(),
+            ["client: Server accepted no extensions: compatible mode"]
+        );
+    }
+
     #[test]
     fn credentials_split_at_the_first_colon() {
         assert_eq!(credentials(Some("foo:bar")), ("foo".into(), "bar".into()));

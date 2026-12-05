@@ -6,6 +6,7 @@ use chisel_core::config::Config;
 use chisel_core::extensions::{
     Answer, Capability, Extensions, Offer, Outcome, read_answer, validate_domain,
 };
+use chisel_core::identities::{CAPABILITY as IDENTITY, IdentityData};
 use chisel_core::remote::decode_remote;
 
 const AUTH: Capability = Capability {
@@ -257,4 +258,38 @@ fn data_that_is_not_an_object_is_malformed() {
         ),
         Outcome::Malformed
     );
+}
+
+/// Decision 0006 §6: for a key session the agreed set holds the identity the server bound.
+#[test]
+fn the_client_reads_the_bound_identity() {
+    let offer = Offer::of(&[IDENTITY]);
+    let e = agreed(read_answer(
+        br#"{"ChiselRsExtensions":{"V":1,"Accept":{"identity":1},"Data":{"identity":{"Name":"alice","Key":"SHA256:abc"}}}}"#,
+        &offer,
+        &[IDENTITY],
+        None,
+    ));
+    assert_eq!(
+        e.identity(),
+        Some(IdentityData {
+            name: "alice".into(),
+            key: "SHA256:abc".into(),
+        })
+    );
+}
+
+/// No bound identity without its data (a password session), with data that is not one, or
+/// when `identity` was not agreed.
+#[test]
+fn without_identity_data_there_is_no_bound_identity() {
+    let offer = Offer::of(&[IDENTITY]);
+    for payload in [
+        &br#"{"ChiselRsExtensions":{"V":1,"Accept":{"identity":1}}}"#[..],
+        br#"{"ChiselRsExtensions":{"V":1,"Accept":{"identity":1},"Data":{"identity":{"Name":"alice"}}}}"#,
+        br#"{"ChiselRsExtensions":{"V":1,"Accept":{},"Data":{"identity":{"Name":"alice","Key":"SHA256:abc"}}}}"#,
+    ] {
+        let e = agreed(read_answer(payload, &offer, &[IDENTITY], None));
+        assert_eq!(e.identity(), None, "{}", String::from_utf8_lossy(payload));
+    }
 }
