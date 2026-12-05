@@ -27,6 +27,14 @@ func RequireCombo(t testing.TB, client, server string) {
 	}
 }
 
+// RequireClient skips the test unless the client is client ("go" or "rust"), whatever the
+// server: for a client feature any chisel server takes, such as a chain (decision 0012).
+// Outside the extension lane it always skips.
+func RequireClient(t testing.TB, client string) {
+	t.Helper()
+	RequireCombo(t, client, ServerImpl())
+}
+
 // Extended returns flags with --extended in front when impl is "rust", and flags alone for
 // Go chisel, which knows neither --extended nor any extension flag.
 func Extended(impl string, flags ...string) []string {
