@@ -1,0 +1,433 @@
+//! The `mappings` permission of a key identity (decision 0011 §3): how many dynamic mappings
+//! it may hold, how fast it may change them, and the allowlist they are checked against.
+//! Deny by default: a request matches a rule or is refused.
+
+use std::fmt;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use crate::extensions::validate_domain;
+
+/// One identity's `mappings` object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MappingPolicy {
+    /// Concurrent dynamic mappings across the identity's sessions, 1 to 256.
+    pub max: u16,
+    /// Its own add/remove rate, instead of the server's default.
+    pub rate: Option<Rate>,
+    /// What the server may dial for its forward mappings.
+    pub forward: Vec<ForwardRule>,
+    /// What the server may bind for its reverse mappings.
+    pub reverse: Vec<ReverseRule>,
+}
+
+/// `<count>/s` or `<count>/m`: a token bucket of `count` per `per`, with a burst of twice the
+/// count (0011 §7's default, 10/s burst 20).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rate {
+    pub count: u32,
+    pub per: Duration,
+}
+
+impl Rate {
+    pub fn burst(&self) -> u32 {
+        self.count.saturating_mul(2)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Proto {
+    Tcp,
+    Udp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardRule {
+    pub to: Target,
+    pub ports: Ports,
+    /// `None` allows both.
+    pub proto: Option<Proto>,
+    /// Live connections per mapping; `None` is unlimited.
+    pub conns: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReverseRule {
+    pub bind: IpAddr,
+    pub ports: Ports,
+    pub proto: Option<Proto>,
+    pub conns: Option<u32>,
+}
+
+/// A forward rule's `to`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// An address block; a bare address is a block of one.
+    Cidr(Cidr),
+    /// An exact host name, lowercase.
+    Name(String),
+    /// `*.<suffix>`: one label, then the suffix (lowercase, without the `*.`).
+    Wildcard(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cidr {
+    addr: IpAddr,
+    prefix: u8,
+}
+
+impl Cidr {
+    fn parse(s: &str) -> Result<Cidr, String> {
+        let (addr, prefix) = match s.split_once('/') {
+            Some((a, p)) => (a, Some(p)),
+            None => (s, None),
+        };
+        let addr: IpAddr = addr.parse().map_err(|_| "not an address".to_owned())?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix {
+            None => max,
+            Some(p) => p
+                .parse::<u8>()
+                .ok()
+                .filter(|p| *p <= max)
+                .ok_or_else(|| format!("prefix length must be 0 to {max}"))?,
+        };
+        let cidr = Cidr { addr, prefix };
+        if cidr.network() != bits(addr) {
+            return Err("address has bits set beyond the prefix length".into());
+        }
+        Ok(cidr)
+    }
+
+    fn mask(&self) -> u128 {
+        let width = if self.addr.is_ipv4() { 32 } else { 128 };
+        let host = width - u32::from(self.prefix);
+        let all = if width == 32 {
+            u128::from(u32::MAX)
+        } else {
+            u128::MAX
+        };
+        all.checked_shr(host).map_or(0, |m| m << host)
+    }
+
+    fn network(&self) -> u128 {
+        bits(self.addr) & self.mask()
+    }
+
+    /// An IPv4 block holds IPv4 addresses only, and an IPv6 block IPv6 ones (a v4-mapped
+    /// address is IPv6 here).
+    fn contains(&self, ip: IpAddr) -> bool {
+        self.addr.is_ipv4() == ip.is_ipv4() && bits(ip) & self.mask() == self.network()
+    }
+}
+
+fn bits(ip: IpAddr) -> u128 {
+    match ip {
+        IpAddr::V4(a) => u128::from(u32::from(a)),
+        IpAddr::V6(a) => u128::from(a),
+    }
+}
+
+/// `ports`: ports and inclusive ranges, 1 to 65535.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ports(Vec<(u16, u16)>);
+
+impl Ports {
+    fn parse(s: &str) -> Option<Ports> {
+        let port = |p: &str| {
+            Some(p)
+                .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))?
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p != 0)
+        };
+        s.split(',')
+            .map(|part| match part.split_once('-') {
+                Some((a, b)) => Some((port(a)?, port(b)?)).filter(|(a, b)| a <= b),
+                None => port(part).map(|p| (p, p)),
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(Ports)
+    }
+
+    /// `port` is listed. A privileged port (below 1024) counts only when its range lies
+    /// wholly below 1024, a single port included, unless `allow_privileged` (0011 §3).
+    pub fn allows(&self, port: u16, allow_privileged: bool) -> bool {
+        self.0.iter().any(|&(a, b)| {
+            (a..=b).contains(&port) && (port >= 1024 || b < 1024 || allow_privileged)
+        })
+    }
+}
+
+fn proto_ok(rule: Option<Proto>, proto: Proto) -> bool {
+    rule.is_none_or(|r| r == proto)
+}
+
+/// Why a requested mapping was refused; `Display` is the reply text and the audit reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Denial(String);
+
+impl fmt::Display for Denial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Denial {}
+
+/// `host:port`, with `[]` around an IPv6 address, then `/udp` for UDP.
+fn endpoint(host: &str, port: u16, proto: Proto) -> String {
+    let addr = match host.parse::<IpAddr>() {
+        Ok(ip) => SocketAddr::new(ip, port).to_string(),
+        Err(_) => format!("{host}:{port}"),
+    };
+    match proto {
+        Proto::Tcp => addr,
+        Proto::Udp => format!("{addr}/udp"),
+    }
+}
+
+/// Loopback, link-local and unspecified addresses, which a name rule never reaches (review
+/// answer 3 on 0011): cloud metadata (169.254.169.254) is link-local.
+fn internal(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => internal_v4(a),
+        IpAddr::V6(a) => match a.to_ipv4_mapped() {
+            Some(v4) => internal_v4(v4),
+            None => a.is_loopback() || a.is_unspecified() || is_link_local_v6(a),
+        },
+    }
+}
+
+fn internal_v4(a: Ipv4Addr) -> bool {
+    a.is_loopback() || a.is_link_local() || a.is_unspecified()
+}
+
+fn is_link_local_v6(a: Ipv6Addr) -> bool {
+    a.segments()[0] & 0xffc0 == 0xfe80
+}
+
+impl MappingPolicy {
+    /// May the server bind `bind:port` for a reverse mapping? `bind` must be an address a
+    /// rule lists exactly.
+    pub fn check_reverse(
+        &self,
+        bind: &str,
+        port: u16,
+        proto: Proto,
+        allow_privileged: bool,
+    ) -> Result<(), Denial> {
+        let ip = bind.parse::<IpAddr>().ok();
+        let allowed = self.reverse.iter().any(|r| {
+            Some(r.bind) == ip && r.ports.allows(port, allow_privileged) && proto_ok(r.proto, proto)
+        });
+        if allowed {
+            Ok(())
+        } else {
+            Err(Denial(format!(
+                "reverse bind {} not allowed",
+                endpoint(bind, port, proto)
+            )))
+        }
+    }
+
+    /// May the server dial `host:port` for a forward mapping? A name is resolved once with
+    /// `resolve`, and every address must be allowed; `Ok` holds the checked addresses, which
+    /// are what the server dials, so a changed DNS answer cannot reach an unchecked one.
+    pub fn check_forward(
+        &self,
+        host: &str,
+        port: u16,
+        proto: Proto,
+        allow_privileged: bool,
+        resolve: impl FnOnce(&str) -> io::Result<Vec<IpAddr>>,
+    ) -> Result<Vec<IpAddr>, Denial> {
+        let rules: Vec<&ForwardRule> = self
+            .forward
+            .iter()
+            .filter(|r| r.ports.allows(port, allow_privileged) && proto_ok(r.proto, proto))
+            .collect();
+        let shown = endpoint(host, port, proto);
+        let (addrs, name) = match host.parse::<IpAddr>() {
+            Ok(ip) => (vec![ip], None),
+            Err(_) => {
+                let name = host.to_ascii_lowercase();
+                if !rules.iter().any(|r| r.to.might_reach(&name)) {
+                    return Err(Denial(format!("forward {shown} not allowed")));
+                }
+                let addrs = match resolve(host) {
+                    Ok(a) if a.is_empty() => Err("no addresses".to_owned()),
+                    Ok(a) => Ok(a),
+                    Err(e) => Err(e.to_string()),
+                }
+                .map_err(|e| Denial(format!("forward {shown} not allowed: cannot resolve: {e}")))?;
+                (addrs, Some(name))
+            }
+        };
+        let allowed = |ip: IpAddr| {
+            rules.iter().any(|r| match &r.to {
+                Target::Cidr(c) => c.contains(ip),
+                to => name.as_deref().is_some_and(|n| to.names(n)) && !internal(ip),
+            })
+        };
+        match addrs.iter().find(|ip| !allowed(**ip)) {
+            None => Ok(addrs),
+            Some(ip) if name.is_some() => {
+                Err(Denial(format!("forward {shown} ({ip}) not allowed")))
+            }
+            Some(_) => Err(Denial(format!("forward {shown} not allowed"))),
+        }
+    }
+}
+
+impl Target {
+    fn parse(s: &str) -> Result<Target, String> {
+        if s.contains('/') || s.parse::<IpAddr>().is_ok() {
+            return Cidr::parse(s).map(Target::Cidr);
+        }
+        let hostname = |h: &str| {
+            validate_domain(h).map_err(|_| "expected a CIDR, an address or a host name".to_owned())
+        };
+        match s.strip_prefix("*.") {
+            Some(suffix) => {
+                hostname(suffix).map(|()| Target::Wildcard(suffix.to_ascii_lowercase()))
+            }
+            None => hostname(s).map(|()| Target::Name(s.to_ascii_lowercase())),
+        }
+    }
+
+    /// This name rule matches the lowercase host name `name`.
+    fn names(&self, name: &str) -> bool {
+        match self {
+            Target::Cidr(_) => false,
+            Target::Name(n) => n == name,
+            Target::Wildcard(suffix) => name
+                .strip_suffix(suffix.as_str())
+                .and_then(|label| label.strip_suffix('.'))
+                .is_some_and(|label| !label.is_empty() && !label.contains('.')),
+        }
+    }
+
+    /// A name may reach this rule: a CIDR rule (after resolving) or a rule naming it.
+    fn might_reach(&self, name: &str) -> bool {
+        matches!(self, Target::Cidr(_)) || self.names(name)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPolicy {
+    max: u64,
+    rate: Option<String>,
+    #[serde(default)]
+    forward: Vec<RawForward>,
+    #[serde(default)]
+    reverse: Vec<RawReverse>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawForward {
+    to: String,
+    ports: String,
+    proto: Option<String>,
+    conns: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawReverse {
+    bind: String,
+    ports: String,
+    proto: Option<String>,
+    conns: Option<u32>,
+}
+
+/// Parse an identity's `mappings` object. Strict: an unknown field, a bad value or an
+/// out-of-range number is an error, so an older server never ignores a newer permission.
+pub fn parse_policy(value: &serde_json::Value) -> Result<MappingPolicy, String> {
+    let raw = RawPolicy::deserialize(value).map_err(|e| e.to_string())?;
+    if !(1..=256).contains(&raw.max) {
+        return Err(format!("max {} is out of range (1 to 256)", raw.max));
+    }
+    let forward = raw
+        .forward
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let at = |e: String| format!("forward rule {}: {e}", i + 1);
+            Ok(ForwardRule {
+                to: Target::parse(&r.to).map_err(|e| at(format!("to {:?}: {e}", r.to)))?,
+                ports: ports(&r.ports).map_err(at)?,
+                proto: proto(r.proto.as_deref()).map_err(at)?,
+                conns: conns(r.conns).map_err(at)?,
+            })
+        })
+        .collect::<Result<_, String>>()?;
+    let reverse = raw
+        .reverse
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let at = |e: String| format!("reverse rule {}: {e}", i + 1);
+            Ok(ReverseRule {
+                bind: r.bind.parse().map_err(|_| {
+                    at(format!(
+                        "bind {:?}: expected an IP address such as 127.0.0.1",
+                        r.bind
+                    ))
+                })?,
+                ports: ports(&r.ports).map_err(at)?,
+                proto: proto(r.proto.as_deref()).map_err(at)?,
+                conns: conns(r.conns).map_err(at)?,
+            })
+        })
+        .collect::<Result<_, String>>()?;
+    Ok(MappingPolicy {
+        max: raw.max as u16,
+        rate: raw.rate.as_deref().map(rate).transpose()?,
+        forward,
+        reverse,
+    })
+}
+
+fn ports(s: &str) -> Result<Ports, String> {
+    Ports::parse(s).ok_or_else(|| {
+        format!("ports {s:?}: expected ports and ranges from 1 to 65535, such as 22,8000-8099")
+    })
+}
+
+fn proto(s: Option<&str>) -> Result<Option<Proto>, String> {
+    match s {
+        None => Ok(None),
+        Some("tcp") => Ok(Some(Proto::Tcp)),
+        Some("udp") => Ok(Some(Proto::Udp)),
+        Some(other) => Err(format!("proto {other:?}: expected tcp or udp")),
+    }
+}
+
+fn conns(n: Option<u32>) -> Result<Option<u32>, String> {
+    match n {
+        Some(0) => Err("conns 0: expected at least 1".into()),
+        n => Ok(n),
+    }
+}
+
+fn rate(s: &str) -> Result<Rate, String> {
+    let bad = || format!("rate {s:?} is not <count>/s or <count>/m");
+    let (count, unit) = s.split_once('/').ok_or_else(bad)?;
+    let count: u32 = count
+        .parse()
+        .ok()
+        .filter(|c| *c > 0 && count.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(bad)?;
+    let per = match unit {
+        "s" => Duration::from_secs(1),
+        "m" => Duration::from_secs(60),
+        _ => return Err(bad()),
+    };
+    Ok(Rate { count, per })
+}

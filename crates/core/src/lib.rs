@@ -36,6 +36,8 @@ pub mod keys;
 pub mod lifecycle;
 pub mod log;
 #[doc(hidden)]
+pub mod mappings;
+#[doc(hidden)]
 pub mod pid;
 #[doc(hidden)]
 pub mod remote;

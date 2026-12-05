@@ -7,6 +7,7 @@ use russh::keys::{Algorithm, HashAlg, PublicKey};
 use serde::{Deserialize, Serialize};
 
 use crate::extensions::Capability;
+use crate::mappings::{MappingPolicy, parse_policy};
 use crate::users::{AddrPattern, AuthfileError};
 
 /// The `identity` extension (decision 0006 §6): version 1. It uses SSH's own `publickey`
@@ -42,6 +43,8 @@ pub struct Identity {
     /// Address regexes, with the authfile's semantics (`""`/`"*"` allow all); empty allows
     /// nothing.
     pub remotes: Vec<AddrPattern>,
+    /// Dynamic mappings (decision 0011 §3); `None` grants none.
+    pub mappings: Option<MappingPolicy>,
 }
 
 impl Identity {
@@ -84,6 +87,7 @@ struct RawIdentity {
     keys: Vec<String>,
     #[serde(default)]
     remotes: Vec<String>,
+    mappings: Option<serde_json::Value>,
 }
 
 /// Parse the content of an `--identities` file. Identities are returned sorted by name.
@@ -122,10 +126,17 @@ pub fn parse_identities(content: &str) -> Result<Vec<Identity>, IdentitiesError>
             .map(AddrPattern::from_remote)
             .collect::<Result<_, AuthfileError>>()
             .map_err(|e| err(format!("identity {name:?}: {e}")))?;
+        let mappings = raw
+            .mappings
+            .as_ref()
+            .map(parse_policy)
+            .transpose()
+            .map_err(|e| err(format!("identity {name:?}: mappings: {e}")))?;
         identities.push(Identity {
             name,
             keys,
             remotes,
+            mappings,
         });
     }
     Ok(identities)
