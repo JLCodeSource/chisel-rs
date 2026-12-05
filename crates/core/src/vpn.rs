@@ -234,6 +234,9 @@ impl std::error::Error for FrameError {}
 #[derive(Debug)]
 pub struct FrameReader {
     buf: Vec<u8>,
+    /// Where the unread bytes of `buf` start: packets are taken by moving it, and the
+    /// consumed front is dropped only when more bytes arrive.
+    start: usize,
     mtu: usize,
 }
 
@@ -242,18 +245,22 @@ impl FrameReader {
     pub fn new(mtu: usize) -> FrameReader {
         FrameReader {
             buf: Vec::new(),
+            start: 0,
             mtu,
         }
     }
 
     /// Bytes read from the channel.
     pub fn push(&mut self, data: &[u8]) {
+        self.buf.drain(..self.start);
+        self.start = 0;
         self.buf.extend_from_slice(data);
     }
 
     /// The next whole packet, `None` until one has arrived, or the framing error.
     pub fn next_packet(&mut self) -> Result<Option<Vec<u8>>, FrameError> {
-        let Some(head) = self.buf.first_chunk::<4>() else {
+        let unread = &self.buf[self.start..];
+        let Some(head) = unread.first_chunk::<4>() else {
             return Ok(None);
         };
         let len = u32::from_be_bytes(*head);
@@ -264,11 +271,11 @@ impl FrameReader {
                 mtu: self.mtu,
             });
         }
-        if self.buf.len() < 4 + n {
+        let Some(packet) = unread.get(4..4 + n) else {
             return Ok(None);
-        }
-        let packet = self.buf[4..4 + n].to_vec();
-        self.buf.drain(..4 + n);
+        };
+        let packet = packet.to_vec();
+        self.start += 4 + n;
         Ok(Some(packet))
     }
 }
