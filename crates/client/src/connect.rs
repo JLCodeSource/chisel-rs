@@ -33,6 +33,7 @@ use crate::proxy::Proxy;
 use crate::retry::{Backoff, Retry, exhausted};
 use crate::reverse;
 use crate::server_url::ServerUrl;
+use crate::vpn::Vpn;
 use chisel_core::duration::format_duration;
 use chisel_core::log::Logger;
 
@@ -274,6 +275,8 @@ pub struct Options<'a> {
     pub extensions: Option<&'a Negotiation>,
     /// Where each connection's agreed extensions go, for [`crate::Client::extensions`].
     pub agreed: Option<&'a Agreed>,
+    /// VPN mode (decision 0007); `None` on a jump hop.
+    pub vpn: Option<&'a Arc<Vpn>>,
 }
 
 impl Default for Options<'_> {
@@ -295,6 +298,7 @@ impl Default for Options<'_> {
             ping_timeout: None,
             extensions: None,
             agreed: None,
+            vpn: None,
         }
     }
 }
@@ -556,6 +560,10 @@ async fn run_session(
             *slot.lock().unwrap() = e;
         }
     };
+    // Decision 0007 §2.4: the VPN is set up once `config` succeeded, beside the remotes.
+    let vpn = opts
+        .vpn
+        .map(|v| tokio::spawn(v.clone().run(session.clone(), agreed.clone())));
     set_agreed(Some(agreed));
     info!(log, "Connected (Latency {:?})", t0.elapsed());
     debug!(log, "tun: SSH connected");
@@ -591,8 +599,11 @@ async fn run_session(
     }
     live.send_replace(None);
     set_agreed(None);
-    if let Some(pinger) = pinger {
-        pinger.abort();
+    if let Some(v) = opts.vpn {
+        v.disconnected();
+    }
+    for task in [pinger, vpn].into_iter().flatten() {
+        task.abort();
     }
     debug!(log, "tun: SSH disconnected");
     info!(log, "Disconnected");

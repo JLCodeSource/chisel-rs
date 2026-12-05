@@ -398,6 +398,7 @@ dependencies = [
  "chisel-rs-tunnel",
  "chisel-test-keys",
  "rustls",
+ "serde_json",
  "tokio",
 ]
 

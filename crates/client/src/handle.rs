@@ -67,6 +67,10 @@ pub struct Config {
     /// unencrypted OpenSSH ed25519 private key, or the key itself when it starts with
     /// `-----BEGIN OPENSSH PRIVATE KEY-----`. Needs `extended`. Empty: password only.
     pub identity: String,
+    /// VPN mode (decision 0007): ask the server for routes and carry the device's packets.
+    /// Needs `extended`. Not yet a stable API (crs-10g.2.4). `None`: no VPN.
+    #[doc(hidden)]
+    pub vpn: Option<crate::vpn::VpnConfig>,
 }
 
 /// A jump hop of a chain (decision 0012 §4): its server and the per-connection settings of
@@ -121,6 +125,7 @@ impl Default for Config {
             extension_domain: String::new(),
             chain: Vec::new(),
             identity: String::new(),
+            vpn: None,
         }
     }
 }
@@ -223,6 +228,10 @@ fn capabilities(config: &Config) -> Vec<Capability> {
     if !config.identity.is_empty() {
         offered.push(chisel_core::identities::CAPABILITY);
     }
+    // Decision 0007 §2.4: the VPN is asked for, and set up only once agreed.
+    if config.vpn.is_some() {
+        offered.push(chisel_core::vpn::CAPABILITY);
+    }
     offered
 }
 
@@ -238,6 +247,9 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
     }
     if !config.identity.is_empty() {
         set.push("identity");
+    }
+    if config.vpn.is_some() {
+        set.push("vpn");
     }
     set
 }
@@ -334,6 +346,8 @@ struct Prepared {
     extensions: Option<Negotiation>,
     /// The current connection's agreed extensions, for [`Client::extensions`].
     agreed: Agreed,
+    /// VPN mode (decision 0007): `Some` with [`Config::vpn`].
+    vpn: Option<Arc<crate::vpn::Vpn>>,
 }
 
 /// A chisel client (Go `client.Client`). Needs a tokio runtime from [`Client::start`] on.
@@ -372,6 +386,12 @@ impl Client {
             .transpose()
             .map_err(Error::Identity)?;
         let log = Logger::new("client", config.verbose, config.log.clone());
+        let vpn = config
+            .vpn
+            .as_ref()
+            .map(|v| crate::vpn::Vpn::new(v, log.clone()).map(Arc::new))
+            .transpose()
+            .map_err(Error::Extension)?;
         let mut last = Endpoint::new(
             server,
             config.auth,
@@ -425,6 +445,7 @@ impl Client {
                 live: watch::Sender::new(None),
                 extensions,
                 agreed: Agreed::default(),
+                vpn,
             }),
             lifecycle: Lifecycle::default(),
             running: Mutex::new(None),
@@ -454,6 +475,7 @@ impl Client {
                 ws_timeout: Some(env_duration(&env, "WS_TIMEOUT", Duration::from_secs(45))),
                 extensions: p.extensions.as_ref(),
                 agreed: Some(&p.agreed),
+                vpn: p.vpn.as_ref(),
                 ..connect::Options::default()
             };
             // `--proxy` reaches the first server this machine connects to.
@@ -465,6 +487,7 @@ impl Client {
                     // Each hop offers extensions; `Client::extensions` reports the last hop's.
                     opts: connect::Options {
                         agreed: None,
+                        vpn: None,
                         ..hop.options(base)
                     },
                 })
@@ -516,6 +539,13 @@ impl Client {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// The VPN on the current connection (decision 0007 §2.1): what the server granted, or
+    /// why there is no VPN. `None` without [`Config::vpn`], and while (re)connecting.
+    #[doc(hidden)]
+    pub fn vpn(&self) -> Option<Result<crate::vpn::VpnSetup, String>> {
+        self.prepared.vpn.as_ref()?.state()
     }
 
     /// Wait until the client stops (Go `Wait`). [`Client::close`] is `Ok`; running out of
@@ -600,6 +630,18 @@ mod tests {
         assert!(capabilities(&config).is_empty());
         config.identity = "key".into();
         assert_eq!(capabilities(&config), [chisel_core::identities::CAPABILITY]);
+    }
+
+    /// Decision 0007 §2.4: a client with a VPN offers `vpn` v1.
+    #[test]
+    fn vpn_is_offered_only_with_a_vpn() {
+        let (device, _end) = crate::vpn::packet_device(1);
+        let config = Config {
+            extended: true,
+            vpn: Some(crate::vpn::VpnConfig::new(device)),
+            ..Config::default()
+        };
+        assert_eq!(capabilities(&config), [chisel_core::vpn::CAPABILITY]);
     }
 
     /// `udpsocks` is a real remote now (B-096/B-106), no longer "not implemented yet".
