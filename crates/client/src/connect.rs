@@ -1053,6 +1053,36 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// A session runs over any byte stream, not only a TCP socket to the server URL: here an
+    /// in-memory duplex whose far end is relayed to an embedded server, while the URL itself
+    /// refuses every dial. A chained hop's transport is an SSH channel (decision 0012 §2).
+    #[tokio::test]
+    async fn a_session_runs_over_a_non_tcp_stream() {
+        let mut config = chisel_server::Config::default();
+        config.key_seed = "client-duplex-test".into();
+        let embedded = chisel_server::Server::new(config).unwrap();
+        embedded.start("127.0.0.1", "0").await.unwrap();
+        let addr = embedded.local_addr().unwrap();
+        let (near, mut far) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let mut tcp = TcpStream::connect(addr).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut far, &mut tcp).await;
+        });
+        let server = crate::server_url::parse_server_url(REFUSED_ADDR).unwrap();
+        let (session, _ended) = tokio::time::timeout(
+            Duration::from_secs(5),
+            connect_session(&server, Options::default(), Serves::of(&[]), async {
+                Ok(near)
+            }),
+        )
+        .await
+        .expect("handshake over the duplex stream stalled")
+        .expect("handshake over the duplex stream failed");
+        send_config(&session, &[])
+            .await
+            .expect("config over the duplex stream refused");
+    }
+
     #[test]
     fn credentials_split_at_the_first_colon() {
         assert_eq!(credentials(Some("foo:bar")), ("foo".into(), "bar".into()));
