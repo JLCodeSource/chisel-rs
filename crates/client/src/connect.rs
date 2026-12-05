@@ -393,11 +393,11 @@ async fn run_session(
         stable: false,
         error: Some(error),
     };
-    let (session, (closed, cause)) = match connect_session(server, opts, Serves::of(remotes)).await
-    {
-        Ok(s) => s,
-        Err(e) => return fail(e),
-    };
+    let (session, (closed, cause)) =
+        match connect_session(server, opts, Serves::of(remotes), dial_tcp(server, opts)).await {
+            Ok(s) => s,
+            Err(e) => return fail(e),
+        };
     let session = Arc::new(session);
     let t0 = Instant::now();
     debug!(log, "Sending config");
@@ -562,29 +562,36 @@ fn listen_error(addr: &str, e: &std::io::Error) -> String {
     format!("listen tcp {addr}: bind: {reason}")
 }
 
-/// The TCP connection to the server, directly or through `--proxy`.
-async fn dial_server(server: &ServerUrl, opts: Options<'_>) -> Result<TcpStream, String> {
-    Proxy::dial(opts.proxy, &server.host_port)
+/// The TCP connection to the server, directly or through `--proxy`, its errors worded as Go's.
+async fn dial_tcp(server: &ServerUrl, opts: Options<'_>) -> Result<OpErrors<TcpStream>, String> {
+    let tcp = Proxy::dial(opts.proxy, &server.host_port)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    OpErrors::over(tcp).map_err(|e| e.to_string())
 }
 
-/// WebSocket upgrade, SSH handshake and password auth with the `--auth` credentials.
-async fn connect_session(
+/// WebSocket upgrade, SSH handshake and password auth with the `--auth` credentials, over the
+/// stream `dial` yields: a TCP connection to the server, or any other byte stream that reaches
+/// it. `$CHISEL_WS_TIMEOUT` bounds the dial and the upgrade together, as Go's
+/// `HandshakeTimeout` does.
+async fn connect_session<S>(
     server: &ServerUrl,
     opts: Options<'_>,
     serves: Serves,
-) -> Result<(Handle<Handler>, Ended), String> {
+    dial: impl Future<Output = Result<S, String>>,
+) -> Result<(Handle<Handler>, Ended), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     match opts.tls {
         Some(config) => {
             let ws = within(opts.ws_timeout, async {
-                let tcp =
-                    OpErrors::over(dial_server(server, opts).await?).map_err(|e| e.to_string())?;
+                let stream = dial.await?;
                 let name =
                     ServerName::try_from(opts.server_name.unwrap_or(server.host()).to_string())
                         .map_err(|e| e.to_string())?;
                 ws_upgrade_tls(
-                    tcp,
+                    stream,
                     &server.host_port,
                     name,
                     config.clone(),
@@ -600,10 +607,9 @@ async fn connect_session(
         }
         None => {
             let ws = within(opts.ws_timeout, async {
-                let tcp =
-                    OpErrors::over(dial_server(server, opts).await?).map_err(|e| e.to_string())?;
+                let stream = dial.await?;
                 ws_upgrade(
-                    tcp,
+                    stream,
                     &server.host_port,
                     &server.path,
                     opts.headers,
@@ -919,6 +925,20 @@ mod tests {
     /// macOS drops the SYN instead of refusing it (crs-bb55).
     const REFUSED_ADDR: &str = "127.0.0.1:0";
 
+    /// A server URL every dial to fails at once.
+    fn refused_server() -> ServerUrl {
+        crate::server_url::parse_server_url(REFUSED_ADDR).unwrap()
+    }
+
+    /// A server that accepts TCP connections but never answers the upgrade, and its URL. It
+    /// stops accepting when the listener is dropped.
+    async fn silent_server() -> (TcpListener, ServerUrl) {
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url =
+            crate::server_url::parse_server_url(&silent.local_addr().unwrap().to_string()).unwrap();
+        (silent, url)
+    }
+
     const UNLIMITED: Retry = Retry {
         max_count: -1,
         min_interval: Duration::from_millis(10),
@@ -967,7 +987,7 @@ mod tests {
     /// With the server gone every attempt fails; unlimited retries keep going until shutdown.
     #[tokio::test]
     async fn unlimited_retries_run_until_shutdown() {
-        let server = crate::server_url::parse_server_url(REFUSED_ADDR).unwrap();
+        let server = refused_server();
         let result = tokio::time::timeout(
             Duration::from_secs(5),
             run(
@@ -989,7 +1009,7 @@ mod tests {
     /// With N retries the client makes N+1 attempts, then gives up with an error.
     #[tokio::test]
     async fn gives_up_after_max_retry_count() {
-        let server = crate::server_url::parse_server_url(REFUSED_ADDR).unwrap();
+        let server = refused_server();
         let retry = Retry {
             max_count: 2,
             ..UNLIMITED
@@ -1010,12 +1030,10 @@ mod tests {
     /// a server that never answers the upgrade must not hold the client up.
     #[tokio::test]
     async fn shutdown_while_connecting_is_a_clean_exit() {
-        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let server =
-            crate::server_url::parse_server_url(&silent.local_addr().unwrap().to_string()).unwrap();
+        let (_silent, server) = silent_server().await;
         let opts = Options::default();
         let result = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            Duration::from_secs(5),
             run(
                 server,
                 Vec::new(),
@@ -1023,7 +1041,7 @@ mod tests {
                 UNLIMITED,
                 &watch::channel(None).0,
                 async {
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 },
             ),
         )
@@ -1036,9 +1054,7 @@ mod tests {
     /// the attempt once the timeout passes (B-157).
     #[tokio::test]
     async fn stalled_upgrade_fails_after_ws_timeout() {
-        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let server =
-            crate::server_url::parse_server_url(&silent.local_addr().unwrap().to_string()).unwrap();
+        let (_silent, server) = silent_server().await;
         let opts = Options {
             ws_timeout: Some(Duration::from_millis(200)),
             ..Options::default()
@@ -1046,11 +1062,41 @@ mod tests {
         let serves = Serves::of(&[]);
         let result = tokio::time::timeout(
             Duration::from_secs(3),
-            connect_session(&server, opts, serves),
+            connect_session(&server, opts, serves, dial_tcp(&server, opts)),
         )
         .await
         .expect("upgrade ignored the WebSocket timeout");
         assert!(result.is_err());
+    }
+
+    /// A session runs over any byte stream, not only a TCP socket to the server URL: here an
+    /// in-memory duplex whose far end is relayed to an embedded server, while the URL itself
+    /// refuses every dial. A chained hop's transport is an SSH channel (decision 0012 §2).
+    #[tokio::test]
+    async fn a_session_runs_over_a_non_tcp_stream() {
+        let mut config = chisel_server::Config::default();
+        config.key_seed = "client-duplex-test".into();
+        let embedded = chisel_server::Server::new(config).unwrap();
+        embedded.start("127.0.0.1", "0").await.unwrap();
+        let addr = embedded.local_addr().unwrap();
+        let (near, mut far) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let mut tcp = TcpStream::connect(addr).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut far, &mut tcp).await;
+        });
+        let server = refused_server();
+        let (session, _ended) = tokio::time::timeout(
+            Duration::from_secs(5),
+            connect_session(&server, Options::default(), Serves::of(&[]), async {
+                Ok(near)
+            }),
+        )
+        .await
+        .expect("handshake over the duplex stream stalled")
+        .expect("handshake over the duplex stream failed");
+        send_config(&session, &[])
+            .await
+            .expect("config over the duplex stream refused");
     }
 
     #[test]
