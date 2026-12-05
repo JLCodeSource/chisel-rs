@@ -69,6 +69,14 @@ pub struct ServerArgs {
     pub extended: bool,
 }
 
+impl ServerArgs {
+    /// The extension flags given, as `--name` (decision 0005 §1): each is valid only with
+    /// `--extended`. None yet; each extension adds its own.
+    pub fn extension_flags(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
+}
+
 /// Go's defaults: `--host`/`$HOST` else 0.0.0.0, `--port`/`$PORT` else 8080.
 fn listen_addr(args: &ServerArgs) -> (String, String) {
     let or_default =

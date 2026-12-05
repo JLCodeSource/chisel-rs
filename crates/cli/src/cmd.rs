@@ -10,6 +10,16 @@ fn non_empty(v: Option<&str>) -> Option<&str> {
     v.filter(|v| !v.is_empty())
 }
 
+/// Decision 0005 §1: extension flags are valid only together with `--extended`. `used` lists
+/// the extension flags given, as `--name`; the error names the first and `--extended`, and
+/// `main.rs` reports it as a usage error, like an unknown flag.
+pub fn require_extended(extended: bool, used: &[&str]) -> Result<(), String> {
+    match used.first() {
+        Some(flag) if !extended => Err(format!("flag {flag} requires --extended")),
+        _ => Ok(()),
+    }
+}
+
 /// Run `main` on a multi-threaded runtime, as both subcommands do; errors become the line
 /// `main.rs` prints.
 fn block_on<E: std::fmt::Display>(main: impl Future<Output = Result<(), E>>) -> Result<(), String> {

@@ -72,6 +72,14 @@ pub struct ClientArgs {
     pub extended: bool,
 }
 
+impl ClientArgs {
+    /// The extension flags given, as `--name` (decision 0005 §1): each is valid only with
+    /// `--extended`. None yet; each extension adds its own.
+    pub fn extension_flags(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
+}
+
 /// Run the client, reconnecting per `--max-retry-count`, until SIGINT/SIGTERM.
 pub fn run(args: ClientArgs) -> Result<(), String> {
     // Go parses the durations while parsing flags, so a bad value fails first.
