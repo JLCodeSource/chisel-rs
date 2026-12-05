@@ -54,6 +54,15 @@ pub struct Config {
     /// Path to the key identities file (decision 0006 §2), reloaded whenever it changes. An
     /// extension setting: valid only with `extended`. `""`: none.
     pub identities: String,
+    /// Turn dynamic mappings off (decision 0011 §2). An extension setting.
+    pub no_mappings: bool,
+    /// Dynamic mappings across all sessions (0011 §7); 1024 by default. An extension setting.
+    pub mappings_max: usize,
+    /// Let mapping rules' port ranges include ports below 1024 (0011 §3). An extension setting.
+    pub mappings_allow_privileged: bool,
+    /// Append every mapping event to this file as a JSON line (0011 §4). An extension
+    /// setting. `""`: none.
+    pub mappings_audit: String,
 }
 
 impl Default for Config {
@@ -73,6 +82,10 @@ impl Default for Config {
             extended: false,
             extension_domain: String::new(),
             identities: String::new(),
+            no_mappings: false,
+            mappings_max: crate::mappings::DEFAULT_MAX,
+            mappings_allow_privileged: false,
+            mappings_audit: String::new(),
         }
     }
 }
@@ -199,6 +212,10 @@ fn capabilities(config: &Config) -> Vec<Capability> {
     // Decision 0006 §6: only a server with key identities can bind one.
     if !config.identities.is_empty() {
         capabilities.push(chisel_core::identities::CAPABILITY);
+        // Decision 0011 §2: dynamic mappings are granted to key identities only.
+        if !config.no_mappings {
+            capabilities.push(chisel_core::mappings::wire::CAPABILITY);
+        }
     }
     capabilities
 }
@@ -212,6 +229,18 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
     }
     if !config.identities.is_empty() {
         set.push("identities");
+    }
+    if config.no_mappings {
+        set.push("no_mappings");
+    }
+    if config.mappings_max != crate::mappings::DEFAULT_MAX {
+        set.push("mappings_max");
+    }
+    if config.mappings_allow_privileged {
+        set.push("mappings_allow_privileged");
+    }
+    if !config.mappings_audit.is_empty() {
+        set.push("mappings_audit");
     }
     set
 }
@@ -229,6 +258,8 @@ pub struct Server {
     backend: Option<http::Backend>,
     tls: Option<session::Tls>,
     extensions: Option<Negotiation>,
+    /// Dynamic mappings: `Some` in extension mode unless `no_mappings`.
+    mappings: Option<Arc<crate::mappings::Hub>>,
     lifecycle: Lifecycle<String>,
     running: Mutex<Option<Running>>,
 }
@@ -259,6 +290,7 @@ impl Server {
             .map_err(Error::AuthFile)?;
         let users = Arc::new(users);
         let identities = load_identities(&config, &users, &log)?;
+        let mappings = mappings_hub(&config)?;
         let key = chisel_core::keys::server_key(
             non_empty(&config.key_file),
             non_empty(&config.key_seed),
@@ -288,6 +320,7 @@ impl Server {
             backend,
             tls,
             extensions,
+            mappings,
             config,
             lifecycle: Lifecycle::default(),
             running: Mutex::new(None),
@@ -351,6 +384,7 @@ impl Server {
             tls,
             backend: self.backend.clone(),
             extensions: self.extensions.clone(),
+            mappings: self.mappings.clone(),
             log: self.log.clone(),
             ..session::Options::from_env(&|k| std::env::var(k).ok())
         };
@@ -461,6 +495,25 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+/// The mappings hub for `config` (decision 0011): none outside extension mode or with
+/// `no_mappings`. The audit file is opened here, so a bad path stops the server.
+fn mappings_hub(config: &Config) -> Result<Option<Arc<crate::mappings::Hub>>, Error> {
+    if !config.extended || config.no_mappings {
+        return Ok(None);
+    }
+    let audit = non_empty(&config.mappings_audit)
+        .map(crate::audit::AuditFile::open)
+        .transpose()
+        .map_err(Error::Extension)?;
+    Ok(Some(Arc::new(crate::mappings::Hub::new(
+        crate::mappings::Settings {
+            max: config.mappings_max,
+            allow_privileged: config.mappings_allow_privileged,
+            audit,
+        },
+    ))))
 }
 
 /// The identities index for `config.identities` (decision 0006 §3). `Server::new` has already
