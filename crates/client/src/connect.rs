@@ -170,7 +170,10 @@ impl client::Handler for Handler {
         if !self.outbound {
             debug!(self.log, "tun: Denied outbound connection");
             reply
-                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .reject(ChannelOpenFailure::Other {
+                    code: 1,
+                    reason: "Denied outbound connection".into(),
+                })
                 .await;
             return Ok(());
         }
