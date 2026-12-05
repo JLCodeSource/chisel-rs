@@ -9,7 +9,8 @@ use chisel_core::duration::format_duration;
 use chisel_core::extensions::Extensions;
 use chisel_core::log::Logger;
 use chisel_core::mappings::wire::{
-    self, AddReply, AddRequest, Code, Limits, Refusal, RemoveReply, RemoveRequest,
+    self, AddReply, AddRequest, Code, Limits, ListReply, ListRequest, Refusal, RemoveReply,
+    RemoveRequest,
 };
 use chisel_core::remote::{Remote, decode_remote};
 use russh::GlobalRequestReply;
@@ -161,7 +162,12 @@ pub(crate) struct Mappings {
     /// One operation at a time, so the set follows the server's (§4).
     ops: tokio::sync::Mutex<()>,
     state: Arc<Mutex<State>>,
+    /// How often a connection lists the server's mappings (§5).
+    list_every: Mutex<Duration>,
 }
+
+/// The periodic `mapping-list@D`'s interval (§5).
+pub(crate) const LIST_EVERY: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct State {
@@ -244,6 +250,87 @@ impl Mappings {
             wait,
             ops: tokio::sync::Mutex::default(),
             state: Arc::default(),
+            list_every: Mutex::new(LIST_EVERY),
+        }
+    }
+
+    pub fn set_list_interval(&self, every: Duration) {
+        *lock(&self.list_every) = every;
+    }
+
+    /// Add every mapping again on a new connection, in order (§9). One the server refuses
+    /// is marked `Failed`, and the others still come up; without `mappings` on the
+    /// connection all are failed.
+    pub async fn re_add(&self, session: &Handle<Handler>) {
+        let _op = self.ops.lock().await;
+        let wanted: Vec<Mapping> = self
+            .state()
+            .desired
+            .iter()
+            .map(|d| Mapping::new(d.id.clone(), d.text.clone()))
+            .collect();
+        let domain = self.domain();
+        for m in wanted {
+            let result = match &domain {
+                Some(domain) => add_request(&Link { session, domain }, &m, false).await,
+                None => Err(MappingError::NotNegotiated(
+                    "the server did not agree to mappings".into(),
+                )),
+            };
+            match &result {
+                Ok(_) => info!(self.log, "Mapping {} re-added", m.id),
+                Err(e) => info!(self.log, "Mapping {} not re-added: {e}", m.id),
+            }
+            self.settle(&m.id, result.map(|reply| reply.bound));
+        }
+    }
+
+    /// Record what the server said of mapping `id`: active, bound where it says, or failed.
+    fn settle(&self, id: &str, result: Result<Option<String>, MappingError>) {
+        let mut state = self.state();
+        if let Some(d) = state.desired.iter_mut().find(|d| d.id == id) {
+            match result {
+                Ok(bound) => {
+                    d.state = MappingState::Active;
+                    d.bound = bound;
+                }
+                Err(e) => d.state = MappingState::Failed(e.to_string()),
+            }
+        }
+    }
+
+    /// While the connection lasts, list the server's mappings every interval when there are
+    /// any, and mark failed those it no longer holds (§5): v1 servers do not say when they
+    /// tear one down.
+    pub async fn poll(&self, session: &Handle<Handler>) {
+        loop {
+            let every = *lock(&self.list_every);
+            tokio::time::sleep(every).await;
+            let _op = self.ops.lock().await;
+            let (Some(domain), false) = (self.domain(), self.state().desired.is_empty()) else {
+                continue;
+            };
+            let link = Link {
+                session,
+                domain: &domain,
+            };
+            let listed = match request::<ListReply>(&link, wire::LIST, json!(ListRequest {})).await
+            {
+                Ok(listed) => listed,
+                Err(e) => {
+                    debug!(self.log, "Mappings not listed: {e}");
+                    continue;
+                }
+            };
+            let held: Vec<&str> = listed.mappings.iter().map(|l| l.id.as_str()).collect();
+            let mut state = self.state();
+            for d in &mut state.desired {
+                if d.state == MappingState::Active && !held.contains(&d.id.as_str()) {
+                    let why = "removed by the server (its policy may have changed)";
+                    info!(self.log, "Mapping {} {why}", d.id);
+                    d.state = MappingState::Failed(why.into());
+                }
+            }
         }
     }
 

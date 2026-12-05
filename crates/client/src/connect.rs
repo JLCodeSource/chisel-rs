@@ -594,6 +594,15 @@ async fn run_session(
     set_agreed(Some(agreed));
     info!(log, "Connected (Latency {:?})", t0.elapsed());
     debug!(log, "tun: SSH connected");
+    // Dynamic mappings come back before the connection is announced (decision 0011 §9).
+    let poller = match opts.mappings {
+        Some(m) => {
+            m.re_add(&session).await;
+            let (m, session) = (m.clone(), session.clone());
+            Some(tokio::spawn(async move { m.poll(&session).await }))
+        }
+        None => None,
+    };
     let pinger = (!opts.keepalive.is_zero()).then(|| {
         let timeout = opts.ping_timeout.unwrap_or(opts.keepalive);
         tokio::spawn(keep_alive(
@@ -632,7 +641,7 @@ async fn run_session(
     if let Some(m) = opts.mappings {
         m.disconnected();
     }
-    for task in [pinger, vpn].into_iter().flatten() {
+    for task in [pinger, vpn, poller].into_iter().flatten() {
         task.abort();
     }
     debug!(log, "tun: SSH disconnected");

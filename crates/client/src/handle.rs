@@ -630,6 +630,12 @@ impl Client {
             .map_err(Error::Mapping)
     }
 
+    /// How often a connection lists the server's mappings to find ones it removed (30s).
+    #[doc(hidden)]
+    pub fn set_mapping_list_interval(&self, every: Duration) {
+        self.prepared.mappings.set_list_interval(every);
+    }
+
     /// The current connection, for a mapping request.
     fn mapping_session(&self) -> Result<Arc<connect::Session>, Error> {
         self.prepared
