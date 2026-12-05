@@ -814,3 +814,204 @@ async fn removing_a_forward_mapping_closes_its_connections() {
     assert_closed(&mut dialed);
     assert!(f.open_conn("db").await.is_err(), "a removed mapping");
 }
+
+// --- limits (§7) ----------------------------------------------------------------------------
+
+/// A policy of `alice`'s with `extra` fields merged in.
+pub(super) fn policy_with(extra: serde_json::Value) -> serde_json::Value {
+    let mut p = policy();
+    for (k, v) in extra.as_object().unwrap() {
+        p[k] = v.clone();
+    }
+    p
+}
+
+pub(super) async fn session_of(
+    ids: &Arc<Identities>,
+    hub: &Arc<Hub>,
+) -> (
+    Handle,
+    Mapper,
+    tokio::sync::oneshot::Sender<()>,
+    Arc<Mutex<Vec<String>>>,
+) {
+    let (log, lines) = captured();
+    let options = Options {
+        log,
+        ..options(ids, Some(hub.clone()))
+    };
+    let (handle, mapper, stop) = login(options, alice()).await;
+    configure(&handle).await;
+    (handle, mapper, stop, lines)
+}
+
+fn reverse(id: &str) -> serde_json::Value {
+    serde_json::json!({"Id": id, "Remote": format!("R:127.0.0.1:{}:localhost:3000", free_port())})
+}
+
+/// `max` counts the identity's mappings across all its sessions; removing one, or a
+/// session ending, frees its places.
+#[tokio::test]
+async fn an_identitys_max_spans_its_sessions() {
+    let (_file, ids) = identities("max", policy_with(serde_json::json!({"max": 2})));
+    let hub = Arc::new(Hub::new(settings()));
+    let (a, _ma, _sa, _) = session_of(&ids, &hub).await;
+    let (b, _mb, _sb, _) = session_of(&ids, &hub).await;
+    request(&a, wire::ADD, reverse("one")).await.unwrap();
+    request(&b, wire::ADD, reverse("two")).await.unwrap();
+    let refusal = request(&a, wire::ADD, reverse("three")).await.unwrap_err();
+    assert_eq!(
+        refusal,
+        serde_json::json!({"Code": "limit", "Text": "alice holds 2 of its 2 mappings"})
+    );
+    request(&b, wire::REMOVE, serde_json::json!({"Id": "two"}))
+        .await
+        .unwrap();
+    request(&a, wire::ADD, reverse("three")).await.unwrap();
+    let _ = a
+        .disconnect(russh::Disconnect::ByApplication, "", "en")
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while request(&b, wire::ADD, reverse("four")).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the ended session's mappings still count");
+}
+
+/// `--mappings-max` caps every identity's mappings together.
+#[tokio::test]
+async fn the_server_max_caps_all_mappings() {
+    let f = fixture_with(
+        "server-max",
+        alice(),
+        Settings {
+            max: 1,
+            ..settings()
+        },
+    )
+    .await;
+    f.request(wire::ADD, reverse("one")).await.unwrap();
+    let refusal = f.request(wire::ADD, reverse("two")).await.unwrap_err();
+    assert_eq!(
+        refusal,
+        serde_json::json!({"Code": "limit", "Text": "the server holds 1 of its 1 mappings"})
+    );
+}
+
+/// The identity's `rate` (burst twice the count) limits adds and removes; an excess
+/// request is refused before any work, even an invalid one.
+#[tokio::test]
+async fn adds_and_removes_are_rate_limited() {
+    let (_file, ids) = identities("rate", policy_with(serde_json::json!({"rate": "1/m"})));
+    let hub = Arc::new(Hub::new(settings()));
+    let (h, _m, _s, _) = session_of(&ids, &hub).await;
+    request(&h, wire::ADD, reverse("one")).await.unwrap();
+    request(&h, wire::REMOVE, serde_json::json!({"Id": "one"}))
+        .await
+        .unwrap();
+    let refusal = request(&h, wire::ADD, serde_json::json!({"Id": "x"}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refusal,
+        serde_json::json!({"Code": "rate", "Text": "alice is over its rate of 1/m"})
+    );
+    assert!(
+        request(&h, wire::LIST, serde_json::json!({})).await.is_ok(),
+        "list has a bucket of its own"
+    );
+}
+
+#[tokio::test]
+async fn list_has_its_own_looser_bucket() {
+    let f = fixture("list-rate").await;
+    let mut refused = None;
+    for i in 0..10 {
+        if let Err(refusal) = f.request(wire::LIST, serde_json::json!({})).await {
+            refused = Some((i, refusal));
+            break;
+        }
+    }
+    let (i, refusal) = refused.expect("ten lists at once were all served");
+    assert!(i >= 4, "the list bucket holds 4, refused at {i}");
+    assert_eq!(refusal["Code"], "rate");
+}
+
+/// A rule's `conns` caps the live connections of each mapping it allows.
+#[tokio::test]
+async fn a_rules_conns_caps_a_mappings_live_connections() {
+    let (_file, ids) = identities(
+        "conns",
+        policy_with(serde_json::json!({
+            "reverse": [{"bind": "127.0.0.1", "ports": "1024-65535", "conns": 1}],
+            "forward": [{"to": "127.0.0.0/8", "ports": "1024-65535", "conns": 1}]
+        })),
+    );
+    let hub = Arc::new(Hub::new(settings()));
+    let (h, mapper, _s, _) = session_of(&ids, &hub).await;
+    *mapper.target.lock().unwrap() = Some(echo().await);
+    let port = free_port();
+    request(
+        &h,
+        wire::ADD,
+        serde_json::json!({"Id": "web", "Remote": format!("R:127.0.0.1:{port}:localhost:3000")}),
+    )
+    .await
+    .unwrap();
+    let addr = format!("127.0.0.1:{port}");
+    // Blocking reads run off the runtime, which serves the mapping meanwhile.
+    let _first = tokio::task::spawn_blocking(move || {
+        let first = round_trip(&addr);
+        let mut second = std::net::TcpStream::connect(&addr).unwrap();
+        second
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert_closed(&mut second);
+        first
+    })
+    .await
+    .unwrap();
+    let dest = echo().await;
+    request(
+        &h,
+        wire::ADD,
+        serde_json::json!({"Id": "db", "Remote": format!("{}:{dest}", free_port())}),
+    )
+    .await
+    .unwrap();
+    let data = br#"{"Id":"db"}"#;
+    let conn = wire::wire_name(wire::CONN, DOMAIN);
+    let _first = h.channel_open_custom(conn.clone(), data).await.unwrap();
+    assert!(h.channel_open_custom(conn, data).await.is_err());
+}
+
+/// §7: failures are logged at most once a second per session, then summarised; the
+/// audit file still gets every one.
+#[tokio::test]
+async fn failure_lines_are_rate_limited_per_session() {
+    let f = fixture("failure-log").await;
+    for _ in 0..5 {
+        f.request(wire::REMOVE, serde_json::json!({"Id": "nope"}))
+            .await
+            .unwrap_err();
+    }
+    let failures = f
+        .lines()
+        .iter()
+        .filter(|l| l.contains("mapping remove nope"))
+        .count();
+    assert_eq!(failures, 1, "{:#?}", f.lines());
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    f.request(wire::REMOVE, serde_json::json!({"Id": "nope"}))
+        .await
+        .unwrap_err();
+    f.line_ending("4 more mapping failures not logged");
+    let failures = f
+        .lines()
+        .iter()
+        .filter(|l| l.contains("mapping remove nope"))
+        .count();
+    assert_eq!(failures, 2);
+}
