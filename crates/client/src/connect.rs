@@ -16,7 +16,7 @@ use chisel_tunnel::stats::{
 use chisel_tunnel::{ws_upgrade, ws_upgrade_tls};
 use russh::client::{self, ChannelOpenHandle, Handle, Msg};
 use russh::keys::PublicKeyOrCertificate;
-use russh::{Channel, ChannelOpenFailure, GlobalRequestReply};
+use russh::{Channel, GlobalRequestReply};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -184,7 +184,7 @@ impl client::Handler for Handler {
             } else {
                 debug!(self.log, "tun: Denied socks request, please enable socks");
                 reply
-                    .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                    .reject(chisel_tunnel::ssh::prohibited("SOCKS5 is not enabled"))
                     .await;
             }
             return Ok(());
@@ -199,7 +199,7 @@ impl client::Handler for Handler {
             } else {
                 debug!(self.log, "tun: Denied socks request, please enable socks");
                 reply
-                    .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                    .reject(chisel_tunnel::ssh::prohibited("SOCKS5 is not enabled"))
                     .await;
             }
             return Ok(());
