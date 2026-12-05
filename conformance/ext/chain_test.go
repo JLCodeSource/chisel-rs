@@ -47,14 +47,6 @@ func hops(servers ...*harness.Server) string {
 	return strings.Join(addrs, ",")
 }
 
-// echoRemote is a forward remote from a free local port to a new echo server, and that port's
-// address.
-func echoRemote(t *testing.T) (remote, local string) {
-	t.Helper()
-	local = fmt.Sprintf("127.0.0.1:%d", harness.FreePort(t))
-	return local + ":" + harness.StartEcho(t), local
-}
-
 // chainFile writes a chain file (mode 0600) of hops and returns --chain's @path value.
 func chainFile(t *testing.T, hops ...map[string]any) string {
 	t.Helper()
