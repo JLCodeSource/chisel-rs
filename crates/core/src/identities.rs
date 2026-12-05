@@ -1,0 +1,148 @@
+//! The `--identities` file (decision 0006 §2): client ed25519 keys, each bound to one named
+//! identity with its own remote ACL. chisel-rs only, read only with `--extended`.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Throwaway test keys, generated with `ssh-keygen -t ed25519` for these tests only.
+    const ALICE: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIaLqrg61J/Pc+UZJBwyUWikv/ME1kk5lZV2ybPFhIuS test-alice";
+    const PHONE: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPN6WNj6u5fz7m/LoOfHIlhVBzboYRegIPMlSOavaUbo test-phone";
+    const CI: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIM4WgJQhdSozBGmCUQUYVUjSvJUSa1TzKKDLEU4+rGmA test-ci";
+    const ECDSA: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBLQAZGCddyC2T4/Zv0s1AG4uUMEW8Csw+c85OULC4G/GPedkY6mpRIMo85jRHQSARtzBwpBVwT9wvWSK/FdWjVo= test-ecdsa";
+
+    fn parse(json: serde_json::Value) -> Result<Vec<Identity>, IdentitiesError> {
+        parse_identities(&json.to_string())
+    }
+
+    fn error(json: serde_json::Value) -> String {
+        parse(json).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn identities_carry_their_keys_fingerprints_and_remotes() {
+        let ids = parse(serde_json::json!({
+            "alice": {"keys": [ALICE, PHONE], "remotes": ["^0.0.0.0:3000$"]},
+            "ci": {"keys": [CI], "remotes": ["*"]},
+        }))
+        .unwrap();
+        assert_eq!(ids.len(), 2);
+        let alice = &ids[0];
+        assert_eq!(alice.name, "alice");
+        // `ssh-keygen -lf` prints these for the two keys.
+        let fingerprints: Vec<_> = alice.keys.iter().map(|k| k.fingerprint.as_str()).collect();
+        assert_eq!(
+            fingerprints,
+            [
+                "SHA256:dI+nx3aKOLMZ2YNAT7RpHcAJbdd+pQ+6+bTH3wZCkqg",
+                "SHA256:POgvLkkEfy0XJ6yWqoZg2O5ZllTvyRUpVA1K/o+Hhc0",
+            ]
+        );
+        assert_eq!(alice.keys[0].comment, "test-alice");
+        assert!(alice.has_access("0.0.0.0:3000"));
+        assert!(!alice.has_access("0.0.0.0:3001"));
+        let ci = &ids[1];
+        assert_eq!(
+            ci.keys[0].fingerprint,
+            "SHA256:phPuN9hvYeCP82Kw53XVw00wIRdi4hpnYOgRYJH+AXk"
+        );
+        assert!(ci.has_access("anything:1"), "\"*\" allows everything");
+    }
+
+    #[test]
+    fn absent_or_empty_remotes_allow_nothing() {
+        let ids = parse(serde_json::json!({
+            "a": {"keys": [ALICE]},
+            "b": {"keys": [PHONE], "remotes": []},
+        }))
+        .unwrap();
+        assert!(ids.iter().all(|i| !i.has_access("0.0.0.0:3000")));
+    }
+
+    #[test]
+    fn empty_string_remote_allows_everything() {
+        let ids = parse(serde_json::json!({"a": {"keys": [ALICE], "remotes": [""]}})).unwrap();
+        assert!(ids[0].has_access("R:0.0.0.0:80"));
+    }
+
+    #[test]
+    fn a_key_under_two_identities_fails_the_load() {
+        assert_eq!(
+            error(serde_json::json!({
+                "alice": {"keys": [ALICE]},
+                "bob": {"keys": [PHONE, ALICE]},
+            })),
+            "Invalid identities file: key SHA256:dI+nx3aKOLMZ2YNAT7RpHcAJbdd+pQ+6+bTH3wZCkqg \
+             appears under both \"alice\" and \"bob\""
+        );
+        assert_eq!(
+            error(serde_json::json!({"alice": {"keys": [ALICE, ALICE]}})),
+            "Invalid identities file: key SHA256:dI+nx3aKOLMZ2YNAT7RpHcAJbdd+pQ+6+bTH3wZCkqg \
+             appears under both \"alice\" and \"alice\""
+        );
+    }
+
+    #[test]
+    fn names_must_be_non_empty_and_free_of_colons() {
+        assert_eq!(
+            error(serde_json::json!({"alice:pw": {"keys": [ALICE]}})),
+            "Invalid identities file: identity name \"alice:pw\" contains ':'"
+        );
+        assert_eq!(
+            error(serde_json::json!({"": {"keys": [ALICE]}})),
+            "Invalid identities file: empty identity name"
+        );
+    }
+
+    #[test]
+    fn unknown_fields_fail_the_load() {
+        let err = error(serde_json::json!({"alice": {"keys": [ALICE], "remote": ["*"]}}));
+        assert!(
+            err.starts_with("Invalid identities file: ") && err.contains("unknown field `remote`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn keys_are_required_and_non_empty() {
+        let err = error(serde_json::json!({"alice": {"remotes": ["*"]}}));
+        assert!(err.contains("missing field `keys`"), "{err}");
+        assert_eq!(
+            error(serde_json::json!({"alice": {"keys": []}})),
+            "Invalid identities file: identity \"alice\" has no keys"
+        );
+    }
+
+    #[test]
+    fn only_ed25519_keys_are_supported() {
+        assert_eq!(
+            error(serde_json::json!({"alice": {"keys": [ECDSA]}})),
+            "Invalid identities file: identity \"alice\": key type ecdsa-sha2-nistp256 \
+             is not supported (ssh-ed25519 only)"
+        );
+    }
+
+    #[test]
+    fn a_malformed_key_fails_the_load() {
+        let err = error(serde_json::json!({"alice": {"keys": ["ssh-ed25519 !!!"]}}));
+        assert!(
+            err.starts_with("Invalid identities file: identity \"alice\": invalid public key"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_bad_remote_regex_fails_the_load() {
+        assert_eq!(
+            error(serde_json::json!({"alice": {"keys": [ALICE], "remotes": ["("]}})),
+            "Invalid identities file: identity \"alice\": Invalid address regex"
+        );
+    }
+
+    #[test]
+    fn malformed_json_fails_the_load() {
+        let err = parse_identities("[").unwrap_err().to_string();
+        assert!(err.starts_with("Invalid identities file: "), "{err}");
+    }
+}
