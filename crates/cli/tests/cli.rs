@@ -346,8 +346,7 @@ fn keygen_ignores_chisel_key_env_like_go() {
 #[test]
 fn keygen_to_file_writes_key_with_mode_0600() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!("chisel-cli-keygen-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::TempDir::new("cli-keygen");
     let path = dir.join("out.key");
     let o = chisel_env(
         &[
@@ -450,8 +449,7 @@ fn single_dash_unknown_flag_reports_the_flag_as_typed() {
 // and log.Fatal prints it, exit 1.
 #[test]
 fn server_key_file_errors_are_fatal_with_server_prefix() {
-    let dir = std::env::temp_dir().join(format!("chisel-keyerr-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::TempDir::new("keyerr");
     let bad = dir.join("bad.pem");
     std::fs::write(&bad, "not a pem\n").unwrap();
     let missing = dir.join("missing.key");
@@ -515,8 +513,7 @@ fn wait_for_pid_file(path: &std::path::Path, pid: u32) -> Option<String> {
 #[cfg(unix)]
 #[test]
 fn server_pid_writes_chisel_pid_in_cwd_like_go() {
-    let dir = std::env::temp_dir().join(format!("chisel-pid-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::TempDir::new("pid");
     // Group-writable umask: Go still creates 0644 (mode &~umask); `exec` keeps the pid.
     let mut child = Command::new("sh")
         .args([
@@ -537,7 +534,6 @@ fn server_pid_writes_chisel_pid_in_cwd_like_go() {
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o644);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // Go logs the fingerprint, then `log.Fatal`s with net.Listen's error (exit 1).
@@ -557,8 +553,7 @@ fn server_invalid_port_fails_after_fingerprint_like_go() {
 #[cfg(unix)]
 #[test]
 fn client_pid_writes_chisel_pid_in_cwd_like_go() {
-    let dir = std::env::temp_dir().join(format!("chisel-client-pid-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::TempDir::new("client-pid");
     // Group-writable umask: Go still creates 0644 (mode &~umask); `exec` keeps the pid.
     let remote = format!("{}:127.0.0.1:9", common::free_port());
     let mut child = Command::new("sh")
@@ -581,7 +576,6 @@ fn client_pid_writes_chisel_pid_in_cwd_like_go() {
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o644);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // Decision 0012 §3: `--chain` is an extension flag (maintainer's decision), so without
@@ -608,8 +602,7 @@ fn chain_without_extended_is_a_usage_error() {
 // connecting, and the message names the file and the hop.
 #[test]
 fn a_bad_chain_file_is_fatal_naming_the_file_and_hop() {
-    let dir = std::env::temp_dir().join(format!("chisel-chain-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::TempDir::new("chain");
     let unknown = dir.join("unknown.json");
     std::fs::write(&unknown, r#"{"hops":[{"server":"a:1","proxy":"x"}]}"#).unwrap();
     let bad_auth = dir.join("bad-auth.json");
@@ -642,7 +635,6 @@ fn a_bad_chain_file_is_fatal_naming_the_file_and_hop() {
         assert_eq!(o.status.code(), Some(1), "{file:?}: {o:?}");
         assert!(err(&o).contains(&want), "{file:?}: {}", err(&o));
     }
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Decision 0012 §1: a chain file can hold passwords, so the client warns when group or others
@@ -651,8 +643,7 @@ fn a_bad_chain_file_is_fatal_naming_the_file_and_hop() {
 #[test]
 fn a_chain_file_readable_by_others_is_warned_about() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!("chisel-chain-mode-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::TempDir::new("chain-mode");
     let port = common::free_port().to_string();
     for (mode, warned) in [(0o600, false), (0o640, true), (0o604, true)] {
         let file = dir.join(format!("chain-{mode:o}.json"));
@@ -679,5 +670,4 @@ fn a_chain_file_readable_by_others_is_warned_about() {
             err(&o)
         );
     }
-    std::fs::remove_dir_all(&dir).unwrap();
 }
