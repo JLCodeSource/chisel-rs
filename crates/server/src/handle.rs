@@ -522,7 +522,22 @@ fn with_acme(
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, Server, User};
+    use super::{Config, Server, User, capabilities};
+
+    /// Decision 0006 §6: the server implements `identity` only when it has an identities file.
+    #[test]
+    fn identity_is_a_capability_only_with_an_identities_file() {
+        let plain = Config {
+            extended: true,
+            ..Config::default()
+        };
+        assert!(capabilities(&plain).is_empty());
+        let keys = Config {
+            identities: "ids.json".into(),
+            ..plain
+        };
+        assert_eq!(capabilities(&keys), [chisel_core::identities::CAPABILITY]);
+    }
 
     /// `Server.AddUser`/`DeleteUser`/`ResetUsers` (`server/server.go:220-246`) act on the
     /// index the SSH handshake authenticates against.

@@ -260,6 +260,29 @@ mod tests {
         );
     }
 
+    /// Decision 0006 §6: the `identity` capability, version 1, with no wire names of its own.
+    #[test]
+    fn the_identity_capability_is_version_1_without_wire_names() {
+        assert_eq!(CAPABILITY.name, "identity");
+        assert_eq!(CAPABILITY.versions, &[1]);
+        const { assert!(!CAPABILITY.wire_names) };
+    }
+
+    /// §6: the answer's `Data.identity` object is `{"Name":…,"Key":…}`, and reads back.
+    #[test]
+    fn identity_data_is_name_and_key() {
+        let data = IdentityData {
+            name: "alice".into(),
+            key: "SHA256:abc".into(),
+        };
+        let value = serde_json::to_value(&data).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"Name": "alice", "Key": "SHA256:abc"})
+        );
+        assert_eq!(serde_json::from_value::<IdentityData>(value).unwrap(), data);
+    }
+
     #[test]
     fn malformed_json_fails_the_load() {
         let err = parse_identities("[").unwrap_err().to_string();
