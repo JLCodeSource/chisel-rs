@@ -9,6 +9,7 @@ use serde::Deserialize;
 use crate::extensions::Capability;
 use crate::mappings::{MappingPolicy, parse_policy};
 use crate::users::{AddrPattern, AuthfileError};
+use crate::vpn::VpnPolicy;
 
 /// The `identity` extension (decision 0006 §6): version 1. It uses SSH's own `publickey`
 /// method and the `config` exchange, so it needs no wire names.
@@ -32,6 +33,8 @@ pub struct Identity {
     pub remotes: Vec<AddrPattern>,
     /// Dynamic mappings (decision 0011 §3); `None` grants none.
     pub mappings: Option<MappingPolicy>,
+    /// VPN access (decision 0007 §7); `None` grants none.
+    pub vpn: Option<VpnPolicy>,
 }
 
 impl Identity {
@@ -124,6 +127,7 @@ pub fn parse_identities(content: &str) -> Result<Vec<Identity>, IdentitiesError>
             keys,
             remotes,
             mappings,
+            vpn: None,
         });
     }
     Ok(identities)
@@ -392,6 +396,43 @@ mod tests {
                 && err.contains("unknown field `x`"),
             "{err}"
         );
+    }
+
+    /// Decision 0007 §7: an identity's `vpn` entry lists the prefixes it may reach; absent, it
+    /// has no VPN.
+    #[test]
+    fn an_identity_may_carry_a_vpn_policy() {
+        let ids = parse(serde_json::json!({
+            "alice": {"keys": [generated_key("test-alice")], "vpn": {"allow": ["10.0.0.0/8", "fd00::/8"]}},
+            "ci": {"keys": [generated_key("test-ci")]},
+        }))
+        .unwrap();
+        let allow: Vec<String> = ids[0]
+            .vpn
+            .as_ref()
+            .unwrap()
+            .allow
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
+        assert_eq!(allow, ["10.0.0.0/8", "fd00::/8"]);
+        assert_eq!(ids[1].vpn, None);
+    }
+
+    #[test]
+    fn a_bad_vpn_policy_fails_the_load() {
+        let err = error(
+            serde_json::json!({"alice": {"keys": [generated_key("test-alice")], "vpn": {"allow": ["10.0.0.1/8"]}}}),
+        );
+        assert!(
+            err.starts_with("Invalid identities file: ")
+                && err.contains("bits set beyond the prefix length"),
+            "{err}"
+        );
+        let err = error(
+            serde_json::json!({"alice": {"keys": [generated_key("test-alice")], "vpn": {"routes": []}}}),
+        );
+        assert!(err.contains("unknown field `routes`"), "{err}");
     }
 
     #[test]
