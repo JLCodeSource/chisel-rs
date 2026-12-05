@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use chisel_core::BUILD_VERSION;
 use chisel_core::duration::{env_duration, format_duration};
-use chisel_core::extensions::{Answer, Capability, Negotiation, Offer};
+use chisel_core::extensions::{Answer, Capability, Extensions, Negotiation, Offer};
 use chisel_core::identities;
 use chisel_core::mappings::wire as mappings_wire;
 use chisel_core::remote::{Remote, l4_proto};
@@ -327,6 +327,7 @@ where
             opened: opened.clone(),
             conns: Arc::default(),
             tasks: JoinSet::new(),
+            mappings: None,
         },
     )
     .await
@@ -466,6 +467,8 @@ struct ChiselHandler {
     /// Everything this session spawned (reverse listeners, tunnelled
     /// connections). Dropping the handler drops the set, which aborts them all.
     tasks: JoinSet<()>,
+    /// Dynamic mappings, once agreed (decision 0011); dropped with the session.
+    mappings: Option<crate::mappings::SessionMappings>,
 }
 
 impl ChiselHandler {
@@ -536,22 +539,50 @@ impl ChiselHandler {
                 self.options.ping_timeout.unwrap_or(self.options.keepalive),
             ));
         }
-        GlobalRequestReply::Success(self.answer(payload))
+        let (reply, agreed) = self.answer(payload);
+        if agreed.version(mappings_wire::CAPABILITY.name).is_some() {
+            self.start_mappings(session);
+        }
+        GlobalRequestReply::Success(reply)
+    }
+
+    /// Decision 0011: `mappings` was agreed, so this session serves mapping requests.
+    fn start_mappings(&mut self, session: &Session) {
+        let (Some(hub), Some(ids), Some(principal), Some(domain)) = (
+            self.options.mappings.clone(),
+            self.options.identities.clone(),
+            self.identity.clone(),
+            self.options
+                .extensions
+                .as_ref()
+                .and_then(|e| e.domain.clone()),
+        ) else {
+            return;
+        };
+        self.mappings = Some(crate::mappings::SessionMappings::new(
+            hub,
+            ids,
+            principal,
+            domain,
+            self.id,
+            self.options.log.clone(),
+            session.handle(),
+        ));
     }
 
     /// Decision 0005 §2-§3: an extended server answers an offer, and only an offer, so a Go
     /// client never sees a payload.
-    fn answer(&self, payload: &[u8]) -> Vec<u8> {
+    fn answer(&self, payload: &[u8]) -> (Vec<u8>, Extensions) {
         let (id, log) = (self.id, &self.options.log);
         let Some(ours) = &self.options.extensions else {
-            return Vec::new();
+            return (Vec::new(), Extensions::default());
         };
         let Some(offer) = Offer::from_config(payload) else {
             debug!(
                 log,
                 "session#{id}: compatible mode (client did not offer extensions)"
             );
-            return Vec::new();
+            return (Vec::new(), Extensions::default());
         };
         let mut answer = Answer::select(&offer, &self.capabilities(ours), ours.domain.as_deref());
         self.add_identity_data(&mut answer);
@@ -562,7 +593,7 @@ impl ChiselHandler {
         } else {
             info!(log, "session#{id}: extensions {agreed}");
         }
-        answer.encode()
+        (answer.encode(), agreed)
     }
 }
 
@@ -884,6 +915,12 @@ impl Handler for ChiselHandler {
             } else {
                 Phase::Refused
             };
+            return Ok(reply);
+        }
+        if self.phase == Phase::Configured
+            && let Some(mappings) = &self.mappings
+            && let Some(reply) = mappings.request(name, data).await
+        {
             return Ok(reply);
         }
         Ok(match (self.phase, name) {
