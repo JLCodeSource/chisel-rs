@@ -1,7 +1,8 @@
 //! VPN mode on the server (decision 0007 §2.1, §2.2, §7): the `vpn-setup@D` request and the
 //! `vpn-packets@D` channel, checked against the session identity's live `vpn` policy. What
-//! happens to a packet that passes the check is the egress forwarder's (crs-10g.2.3); until
-//! then a stub drops every packet.
+//! happens to a packet that passes the check is the egress's; until ICMP sockets arrive
+//! (crs-10g.2.3), a stub drops every packet. TCP flows (`vpn-tcp@D`) are dialled by the
+//! session itself (`ChiselHandler::open_tcp_flow`).
 
 use std::sync::Arc;
 
