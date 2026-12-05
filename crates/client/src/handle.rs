@@ -67,6 +67,10 @@ pub struct Config {
     /// unencrypted OpenSSH ed25519 private key, or the key itself when it starts with
     /// `-----BEGIN OPENSSH PRIVATE KEY-----`. Needs `extended`. Empty: password only.
     pub identity: String,
+    /// VPN mode (decision 0007): ask the server for routes and carry the device's packets.
+    /// Needs `extended`. Not yet a stable API (crs-10g.2.4). `None`: no VPN.
+    #[doc(hidden)]
+    pub vpn: Option<crate::vpn::VpnConfig>,
 }
 
 /// A jump hop of a chain (decision 0012 §4): its server and the per-connection settings of
@@ -121,6 +125,7 @@ impl Default for Config {
             extension_domain: String::new(),
             chain: Vec::new(),
             identity: String::new(),
+            vpn: None,
         }
     }
 }
@@ -518,6 +523,13 @@ impl Client {
             .clone()
     }
 
+    /// The VPN on the current connection (decision 0007 §2.1): what the server granted, or
+    /// why there is no VPN. `None` without [`Config::vpn`], and while (re)connecting.
+    #[doc(hidden)]
+    pub fn vpn(&self) -> Option<Result<crate::vpn::VpnSetup, String>> {
+        None
+    }
+
     /// Wait until the client stops (Go `Wait`). [`Client::close`] is `Ok`; running out of
     /// retries is [`Error::Connection`]. Several tasks may wait at once.
     pub async fn wait(&self) -> Result<(), Error> {
@@ -600,6 +612,18 @@ mod tests {
         assert!(capabilities(&config).is_empty());
         config.identity = "key".into();
         assert_eq!(capabilities(&config), [chisel_core::identities::CAPABILITY]);
+    }
+
+    /// Decision 0007 §2.4: a client with a VPN offers `vpn` v1.
+    #[test]
+    fn vpn_is_offered_only_with_a_vpn() {
+        let (device, _end) = crate::vpn::packet_device(1);
+        let config = Config {
+            extended: true,
+            vpn: Some(crate::vpn::VpnConfig::new(device)),
+            ..Config::default()
+        };
+        assert_eq!(capabilities(&config), [chisel_core::vpn::CAPABILITY]);
     }
 
     /// `udpsocks` is a real remote now (B-096/B-106), no longer "not implemented yet".

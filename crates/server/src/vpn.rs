@@ -450,3 +450,60 @@ pub(crate) mod tests {
         assert_eq!(reached, QUEUE);
     }
 }
+
+#[cfg(test)]
+mod stub_tests {
+    use super::tests::{ICMP, frames, ipv4};
+    use super::*;
+    use crate::identities::test_keys::*;
+    use crate::identities::tests::File;
+    use std::sync::Mutex;
+    use tokio::io::AsyncWriteExt;
+
+    /// 0007 §4: when the egress takes no packets (the stub until crs-10g.2.3, or a platform
+    /// without ICMP sockets), the session says so once, and drops them.
+    #[tokio::test]
+    async fn an_egress_that_takes_nothing_is_logged_once() {
+        let file = File::new(
+            "vpn-stub",
+            &serde_json::json!({"alice": {"keys": [alice().line], "vpn": {"allow": ["10.0.0.0/8"]}}}),
+        );
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let log = Logger::new(
+            "server",
+            false,
+            Some(chisel_core::log::LogSink::new(move |r| {
+                sink.lock().unwrap().push(r.line());
+            })),
+        );
+        let principal = Principal {
+            name: "alice".into(),
+            fingerprint: alice().fingerprint.clone(),
+        };
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let served = tokio::spawn(serve_packets(
+            server,
+            1400,
+            stub_egress()(&principal),
+            LivePolicy::new(file.load(), "alice"),
+            log,
+            "session#1: vpn".into(),
+        ));
+        let ping = ipv4(ICMP, [10, 0, 0, 5]);
+        client
+            .write_all(&frames(&[ping.clone(), ping]))
+            .await
+            .unwrap();
+        drop(client);
+        let counts = served.await.unwrap();
+        assert_eq!((counts.sent, counts.dropped), (0, 2));
+        let lines = lines.lock().unwrap().clone();
+        let want = "server: session#1: vpn: no egress takes packets; dropping them";
+        assert_eq!(
+            lines.iter().filter(|l| l.as_str() == want).count(),
+            1,
+            "{lines:#?}"
+        );
+    }
+}
