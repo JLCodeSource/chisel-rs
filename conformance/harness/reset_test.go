@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -19,6 +20,45 @@ func assertCut(t *testing.T, what string, c net.Conn) {
 	if err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("%s: read returned %v, want the connection cut", what, err)
 	}
+}
+
+// assertDialCut checks a connection dialled to a proxy that is down, given what
+// the dial returned: the proxy must still be listening and must cut it. The cut
+// can reach the dialler before its connect has completed, failing the dial with
+// a reset (crs-5g1q); a port nothing listens on refuses instead.
+func assertDialCut(t *testing.T, what string, c net.Conn, err error) {
+	t.Helper()
+	if err != nil && errors.Is(err, resetErrno(t)) {
+		return
+	}
+	if err != nil {
+		t.Fatalf("%s: the proxy stopped listening when down: %v", what, err)
+	}
+	defer c.Close()
+	assertCut(t, what, c)
+}
+
+// resetErrno is the errno this platform fails a read with when the peer has
+// reset the connection (ECONNRESET on unix, WSAECONNRESET on Windows), found by
+// making one reset happen rather than hard-coding it per platform.
+func resetErrno(t *testing.T) syscall.Errno {
+	t.Helper()
+	addr := StartTCP(t, func(c net.Conn) {
+		c.Read(make([]byte, 1))
+		Reset(c)
+	})
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.Write([]byte("x"))
+	_, err = c.Read(make([]byte, 1))
+	var errno syscall.Errno
+	if !errors.As(err, &errno) {
+		t.Fatalf("read after a reset: got %v, want a syscall.Errno", err)
+	}
+	return errno
 }
 
 // Down cuts the connections the proxy holds and every new one until Up, which
@@ -36,11 +76,7 @@ func TestResetProxyDownCutsConnectionsUntilUp(t *testing.T) {
 	p.Down()
 	assertCut(t, "connection held across Down", held)
 	fresh, err := net.Dial("tcp", addr)
-	if err != nil {
-		t.Fatalf("the proxy stopped listening when down: %v", err)
-	}
-	defer fresh.Close()
-	assertCut(t, "connection made while down", fresh)
+	assertDialCut(t, "connection made while down", fresh, err)
 
 	p.Up()
 	AssertRoundTrip(t, addr)
