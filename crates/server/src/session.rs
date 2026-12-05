@@ -427,22 +427,6 @@ impl Opened {
     }
 }
 
-/// Dial the target within `timeout`; on failure, the channel-open rejection Go sends
-/// (`ssh.ConnectionFailed` carrying the dial error, `tunnel_out_ssh.go:69-75`).
-async fn dial(
-    log: &Logger,
-    id: u32,
-    dest: &str,
-    timeout: Duration,
-) -> Result<TcpStream, ChannelOpenFailure> {
-    chisel_tunnel::tcp::connect_within(dest, timeout)
-        .await
-        .map_err(|e| {
-            debug!(log, "session#{id}: tun: Failed to dial {dest}: {e}");
-            chisel_tunnel::tcp::connect_failed(dest, &e)
-        })
-}
-
 /// Where a session is in Go's config-first handshake (`server_handler.go:96-148`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -750,6 +734,89 @@ impl ChiselHandler {
         self.spawn(async move {
             serve_packets(channel.into_stream(), mtu, pipe, policy, log, prefix).await;
         });
+    }
+}
+
+impl ChiselHandler {
+    /// `vpn-tcp@D` (0007 §2.3, §4, §7): after setup, dial a destination the identity's live
+    /// policy allows, and pipe the channel to it.
+    async fn open_tcp_flow(
+        &mut self,
+        channel: Channel<Msg>,
+        data: &[u8],
+        reply: server::ChannelOpenHandle,
+    ) {
+        let (id, who) = (self.id, self.who());
+        if self.vpn_mtu.is_none() {
+            debug!(
+                self.options.log,
+                "session#{id}: vpn: Denied tcp flow before setup"
+            );
+            reply.reject(prohibited("vpn not set up")).await;
+            return;
+        }
+        let dst = match serde_json::from_slice::<vpn::FlowOpen>(data) {
+            Ok(open) => open.dst,
+            Err(e) => {
+                reply
+                    .reject(prohibited(&format!("invalid vpn flow: {e}")))
+                    .await;
+                return;
+            }
+        };
+        if !self.vpn_policy().is_some_and(|p| p.allows(dst.ip())) {
+            info!(
+                self.options.log,
+                "session#{id}: vpn: Denied tcp flow to {dst} for {who} (policy)"
+            );
+            reply
+                .reject(prohibited(&format!("vpn flow to {dst} not allowed")))
+                .await;
+            return;
+        }
+        if self
+            .dial_and_pipe(channel, reply, &dst.to_string(), "vpn")
+            .await
+        {
+            debug!(
+                self.options.log,
+                "session#{id}: vpn: tcp flow to {dst} for {who}"
+            );
+        }
+    }
+
+    /// Dial `dest` within the dial timeout and pipe `channel` to it, counted with the
+    /// session's connections; whether it was dialled. A failed dial is the open failure Go
+    /// sends (`ssh.ConnectionFailed` carrying the dial error, `tunnel_out_ssh.go:69-75`).
+    /// `what` labels the log lines: `tun` for `chisel` channels, `vpn` for VPN flows.
+    async fn dial_and_pipe(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: server::ChannelOpenHandle,
+        dest: &str,
+        what: &'static str,
+    ) -> bool {
+        let (id, log) = (self.id, self.options.log.clone());
+        let conn = match chisel_tunnel::tcp::connect_within(dest, self.options.dial_timeout).await {
+            Ok(conn) => conn,
+            Err(e) => {
+                debug!(log, "session#{id}: {what}: Failed to dial {dest}: {e}");
+                reply
+                    .reject(chisel_tunnel::tcp::connect_failed(dest, &e))
+                    .await;
+                return false;
+            }
+        };
+        reply.accept().await;
+        let conns = self.conns.clone();
+        self.spawn(async move {
+            let (mut channel, mut conn) = (channel.into_stream(), conn);
+            counted_pipe(&conns, &mut channel, &mut conn, |l| {
+                debug!(log, "session#{id}: {what}: {l}");
+            })
+            .await;
+        });
+        true
     }
 }
 
@@ -1069,6 +1136,10 @@ impl Handler for ChiselHandler {
             self.open_packets(channel, reply).await;
             return Ok(());
         }
+        if self.vpn_wire_name(vpn::TCP).as_deref() == Some(typ) {
+            self.open_tcp_flow(channel, data, reply).await;
+            return Ok(());
+        }
         if typ != "chisel" {
             reply.reject(ChannelOpenFailure::UnknownChannelType).await;
             return Ok(());
@@ -1127,20 +1198,7 @@ impl Handler for ChiselHandler {
             });
             return Ok(());
         }
-        match dial(&self.options.log, self.id, &dest, self.options.dial_timeout).await {
-            Ok(dst) => {
-                reply.accept().await;
-                let (id, conns, log) = (self.id, self.conns.clone(), self.options.log.clone());
-                self.spawn(async move {
-                    let (mut channel, mut dst) = (channel.into_stream(), dst);
-                    counted_pipe(&conns, &mut channel, &mut dst, |l| {
-                        debug!(log, "session#{id}: tun: {l}");
-                    })
-                    .await;
-                });
-            }
-            Err(failure) => reply.reject(failure).await,
-        }
+        self.dial_and_pipe(channel, reply, &dest, "tun").await;
         Ok(())
     }
 }
@@ -2287,6 +2345,205 @@ pub(crate) mod tests {
                 open.is_err(),
                 "packet channel opened before setup: {open:?}"
             );
+        }
+
+        fn tcp_channel() -> String {
+            vpn::wire_name(vpn::TCP, DOMAIN)
+        }
+
+        fn flow(dst: &str) -> Vec<u8> {
+            serde_json::json!({"Dst": dst, "Src": "100.64.0.1:40000"})
+                .to_string()
+                .into_bytes()
+        }
+
+        /// Alice's VPN may reach `allow`.
+        fn alice_may_reach(tag: &str, allow: &[&str]) -> (File, Arc<Identities>) {
+            let file = File::new(
+                &format!("session-vpn-{tag}"),
+                &serde_json::json!({"alice": {"keys": [alice().line], "vpn": {"allow": allow}}}),
+            );
+            let ids = file.load();
+            (file, ids)
+        }
+
+        /// Alice's session after a successful `vpn-setup@D`.
+        async fn set_up(
+            options: Options,
+        ) -> (client::Handle<Client>, tokio::sync::oneshot::Sender<()>) {
+            let (handle, _, stop) = configured(options, alice(), BOTH).await;
+            let reply = handle
+                .global_request(&setup_request(), b"{}")
+                .await
+                .unwrap();
+            assert!(matches!(reply, GlobalRequestReply::Success(_)), "{reply:?}");
+            (handle, stop)
+        }
+
+        /// The code and description of a refused channel open.
+        fn refusal<T: std::fmt::Debug>(opened: Result<T, russh::Error>) -> (u32, String) {
+            match opened {
+                Err(russh::Error::ChannelOpenFailure(f)) => match f {
+                    russh::ChannelOpenFailure::Other { code, reason } => (code, reason),
+                    f => (f.code(), String::new()),
+                },
+                other => panic!("not refused: {other:?}"),
+            }
+        }
+
+        /// A listener that echoes what each connection sends.
+        async fn echo_server() -> std::net::SocketAddr {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                while let Ok((mut conn, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let (mut r, mut w) = conn.split();
+                        let _ = tokio::io::copy(&mut r, &mut w).await;
+                    });
+                }
+            });
+            addr
+        }
+
+        async fn round_trip<S: AsyncReadExt + AsyncWriteExt + Unpin>(stream: &mut S, text: &[u8]) {
+            stream.write_all(text).await.unwrap();
+            let mut got = vec![0u8; text.len()];
+            stream.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, text);
+        }
+
+        /// §2.3, §4: a TCP flow to a destination the policy allows is dialled, and the
+        /// channel is its byte stream.
+        #[tokio::test]
+        async fn a_tcp_flow_within_policy_is_dialled_and_piped() {
+            let target = echo_server().await;
+            let (_file, ids) = alice_may_reach("tcp", &["10.0.0.0/8", "127.0.0.1/32"]);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _stop) = set_up(options).await;
+            let channel = handle
+                .channel_open_custom(tcp_channel(), &flow(&target.to_string()))
+                .await
+                .unwrap();
+            let mut stream = channel.into_stream();
+            round_trip(&mut stream, b"through the vpn").await;
+            let want = format!(
+                "vpn: tcp flow to {target} for alice (key {})",
+                alice().fingerprint
+            );
+            let lines = lines.lock().unwrap().clone();
+            assert!(lines.iter().any(|l| l.contains(&want)), "{lines:#?}");
+        }
+
+        /// §7: a destination outside the policy is refused as prohibited, without a dial,
+        /// and the refusal is logged with the identity.
+        #[tokio::test]
+        async fn a_tcp_flow_outside_policy_is_refused() {
+            let (_file, ids) = alice_may_reach("tcp-deny", &["10.0.0.0/8"]);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _stop) = set_up(options).await;
+            let opened = handle
+                .channel_open_custom(tcp_channel(), &flow("192.0.2.1:80"))
+                .await;
+            assert_eq!(
+                refusal(opened),
+                (1, "vpn flow to 192.0.2.1:80 not allowed".into())
+            );
+            let want = format!(
+                "vpn: Denied tcp flow to 192.0.2.1:80 for alice (key {}) (policy)",
+                alice().fingerprint
+            );
+            let lines = lines.lock().unwrap().clone();
+            assert!(lines.iter().any(|l| l.contains(&want)), "{lines:#?}");
+        }
+
+        /// §7, crs-10g.7: loopback and link-local (cloud metadata) are refused under
+        /// `0.0.0.0/0` before any dial; a prefix within them must name them.
+        #[tokio::test]
+        async fn internal_destinations_need_a_prefix_that_names_them() {
+            let target = echo_server().await;
+            let (_file, ids) = alice_may_reach("tcp-internal", &["0.0.0.0/0", "::/0"]);
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let (handle, _stop) = set_up(options).await;
+            for dst in [
+                target.to_string(),
+                "169.254.169.254:80".into(),
+                "[::1]:22".into(),
+            ] {
+                let opened = handle.channel_open_custom(tcp_channel(), &flow(&dst)).await;
+                assert_eq!(
+                    refusal(opened),
+                    (1, format!("vpn flow to {dst} not allowed"))
+                );
+            }
+        }
+
+        /// §2.3, §4: a failed dial is the open failure the `chisel` channel sends, so the
+        /// client can answer the SYN with a RST.
+        #[tokio::test]
+        async fn a_tcp_flow_to_a_closed_port_fails_to_connect() {
+            let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dst = closed.local_addr().unwrap().to_string();
+            drop(closed);
+            let (_file, ids) = alice_may_reach("tcp-closed", &["127.0.0.1/32"]);
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let (handle, _stop) = set_up(options).await;
+            let opened = handle.channel_open_custom(tcp_channel(), &flow(&dst)).await;
+            // The OS's own refusal, in Go's wording for this platform (`connect:` on POSIX,
+            // `connectex:` on Windows).
+            let refused = std::net::TcpStream::connect(&dst).unwrap_err();
+            assert_eq!(
+                refusal(opened),
+                (2, chisel_tunnel::tcp::dial_error_text(&dst, &refused))
+            );
+        }
+
+        /// §2.4: flows open only after a successful setup, and with a well-formed open.
+        #[tokio::test]
+        async fn a_tcp_flow_needs_a_setup_and_a_well_formed_open() {
+            let (_file, ids) = alice_may_reach("tcp-order", &["10.0.0.0/8"]);
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let (handle, _, _stop) = configured(options, alice(), BOTH).await;
+            let opened = handle
+                .channel_open_custom(tcp_channel(), &flow("10.0.0.5:443"))
+                .await;
+            assert_eq!(refusal(opened), (1, "vpn not set up".into()));
+            let reply = handle
+                .global_request(&setup_request(), b"{}")
+                .await
+                .unwrap();
+            assert!(matches!(reply, GlobalRequestReply::Success(_)), "{reply:?}");
+            for bad in [&b"10.0.0.5:443"[..], br#"{"Dst":"example.com:443"}"#] {
+                let (code, reason) = refusal(handle.channel_open_custom(tcp_channel(), bad).await);
+                assert_eq!(code, 1);
+                assert!(reason.starts_with("invalid vpn flow: "), "{reason}");
+            }
+        }
+
+        /// §7: a reload applies to new flows, and does not interrupt established ones.
+        #[tokio::test]
+        async fn a_reload_applies_to_new_flows_only() {
+            let target = echo_server().await;
+            let (file, ids) = alice_may_reach("tcp-reload", &["127.0.0.1/32"]);
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let (handle, _stop) = set_up(options).await;
+            let channel = handle
+                .channel_open_custom(tcp_channel(), &flow(&target.to_string()))
+                .await
+                .unwrap();
+            let mut established = channel.into_stream();
+            file.rewrite(
+                &serde_json::json!({"alice": {"keys": [alice().line], "vpn": {"allow": ["10.0.0.0/8"]}}})
+                    .to_string(),
+            );
+            ids.reload().unwrap();
+            let opened = handle
+                .channel_open_custom(tcp_channel(), &flow(&target.to_string()))
+                .await;
+            assert_eq!(refusal(opened).0, 1);
+            round_trip(&mut established, b"still up").await;
         }
 
         /// §2.2, §7: after setup, packets within policy reach the egress, its packets reach
