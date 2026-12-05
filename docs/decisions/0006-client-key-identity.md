@@ -286,6 +286,9 @@ The identity object (§2) is the unit of authorisation for every extension:
     before, and a Go client never sees `publickey` used against it.
 - Fixtures: test ed25519 key pairs generated once into `fixtures/` (test-only keys, public in the
   repo, clearly named as such).
+- Implemented (crs-10g.6.4): every case above is in `conformance/ext/identity_test.go`. The keys
+  there are made fresh for each run (`harness.NewClientKey`), not kept in `fixtures/`, so the
+  repo holds no key material. The operator guide is [client-keys.md](../client-keys.md).
 
 ## Consequences
 

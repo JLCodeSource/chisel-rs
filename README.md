@@ -112,6 +112,13 @@ The binary is `target/release/chisel`. A plain source build reports `0.0.0-src` 
 
 The Go original builds from its own module: `cd upstream/chisel && go build`.
 
+### Extensions (chisel-rs only)
+
+With `--extended` on both sides, chisel-rs adds features that Go chisel does not have. Each is negotiated, so a Go peer, or a chisel-rs peer without `--extended`, still gets plain chisel:
+
+- **Client keys:** sign in with an ed25519 key from `ssh-keygen` instead of a password, with live revocation. See [docs/client-keys.md](docs/client-keys.md).
+- **One-command chains:** `chisel client --chain hop1,hop2 …` reaches a server through jump hops, like `ssh -J`. See [docs/chaining.md](docs/chaining.md#one-command-for-a-whole-chain).
+
 ## How it's tested
 
 The `conformance/` directory holds a black-box Go test suite that drives binaries through `CHISEL_SERVER_BIN` and `CHISEL_CLIENT_BIN`. It runs in four client-server combinations: Go-Go (the baseline), Rust-Go, Go-Rust and Rust-Rust. Each combination has an expectations file listing the tests that must pass, which only ever grows. Language-neutral golden data in `fixtures/` is generated from the Go implementation. See [docs/behaviour.md](docs/behaviour.md) for the behaviours covered.
