@@ -427,6 +427,26 @@ struct Via {
     slot: Slot,
 }
 
+impl Via {
+    /// The hop's live session, waiting for it, without a time limit, while it is down.
+    async fn wait_up(&self, log: &Logger) -> Arc<Handle<Handler>> {
+        let mut slot = self.slot.clone();
+        let down = slot.borrow().is_none();
+        if down {
+            info!(log, "Waiting for hop#{}", self.hop);
+        }
+        let up = slot
+            .wait_for(Option::is_some)
+            .await
+            .map(|live| live.clone());
+        match up {
+            Ok(Some(session)) => session,
+            // The chain is shutting down: its loops are about to be dropped.
+            _ => std::future::pending().await,
+        }
+    }
+}
+
 /// A hop's retry loop, boxed so that a chain of any length runs in one task.
 type HopLoop<'a> = Pin<Box<dyn Future<Output = Result<(), Failure>> + Send + 'a>>;
 
@@ -454,9 +474,22 @@ async fn retry_loop(
     let log = opts.log;
     let mut backoff = Backoff::new(retry.min_interval, retry.max_interval);
     loop {
-        let end = run_session(server, remotes, opts, live, via.as_ref()).await;
+        // Waiting for the hop this one runs through is not an attempt (decision 0012 §5).
+        let carrier = match &via {
+            Some(v) => Some(Carrier {
+                hop: v.hop,
+                session: v.wait_up(log).await,
+                slot: v.slot.clone(),
+            }),
+            None => None,
+        };
+        let end = run_session(server, remotes, opts, live, carrier.as_ref()).await;
         if end.stable {
             backoff.reset();
+        }
+        if carrier.as_ref().is_some_and(|c| !c.alive()) {
+            // The hop it ran through went away first: that hop retries, this one follows.
+            continue;
         }
         let attempt = backoff.attempt();
         if let Some(err) = &end.error {
@@ -476,19 +509,28 @@ async fn retry_loop(
         }
         let delay = backoff.next_delay();
         info!(log, "Retrying in {}...", format_duration(delay));
-        chisel_core::signal::sleep_or_hangup(delay).await;
+        match &carrier {
+            None => chisel_core::signal::sleep_or_hangup(delay).await,
+            // A change of the hop it runs through ends the wait early.
+            Some(c) => {
+                tokio::select! {
+                    () = chisel_core::signal::sleep_or_hangup(delay) => {}
+                    () = c.gone() => {}
+                }
+            }
+        }
     }
 }
 
 /// One session: connect (over TCP, or through the previous hop's session `via`), handshake,
-/// serve the listeners, and return when the SSH connection ends. The listeners die with the
-/// session.
+/// serve the listeners, and return when the SSH connection ends, or when the hop it runs
+/// through does. The listeners die with the session.
 async fn run_session(
     server: &ServerUrl,
     remotes: &[Remote],
     opts: Options<'_>,
     live: &Live,
-    via: Option<&Via>,
+    via: Option<&Carrier>,
 ) -> SessionEnd {
     let log = opts.log;
     match (via, opts.proxy) {
@@ -503,12 +545,9 @@ async fn run_session(
     let serves = Serves::of(remotes);
     let connected = match via {
         None => connect_session(server, opts, serves, dial_tcp(server, opts)).await,
-        Some(v) => {
-            let dial = dial_hop(v.slot.clone(), opts.ssh_wait, &server.host_port);
-            connect_session(server, opts, serves, dial).await
-        }
+        Some(c) => connect_session(server, opts, serves, c.dial(&server.host_port)).await,
     };
-    let (session, (closed, cause)) = match connected {
+    let (session, (mut closed, cause)) = match connected {
         Ok(s) => s,
         Err(e) => return fail(e),
     };
@@ -536,9 +575,27 @@ async fn run_session(
             timeout,
         ))
     });
-    live.send_replace(Some(session));
-    // Resolves (as an error) when russh drops the handler, however the session ended.
-    let _ = closed.await;
+    live.send_replace(Some(session.clone()));
+    // `closed` resolves (as an error) when russh drops the handler, however the session ended.
+    // A session inside a channel of a hop that went away never sees its transport end, so it
+    // is closed when that hop is gone.
+    match via {
+        None => {
+            let _ = closed.await;
+        }
+        Some(c) => {
+            tokio::select! {
+                _ = &mut closed => {}
+                () = c.gone() => {
+                    debug!(log, "hop#{} went away", c.hop);
+                    let _ = session
+                        .disconnect(russh::Disconnect::ByApplication, "", "en")
+                        .await;
+                    let _ = closed.await;
+                }
+            }
+        }
+    }
     live.send_replace(None);
     set_agreed(None);
     if let Some(pinger) = pinger {
@@ -695,17 +752,45 @@ async fn dial_tcp(server: &ServerUrl, opts: Options<'_>) -> Result<OpErrors<TcpS
     OpErrors::over(tcp).map_err(|e| e.to_string())
 }
 
-/// A `chisel` channel to `target` on the previous hop's session, as the next hop's transport
-/// (decision 0012 §2): the same request a forward remote makes for each connection.
-async fn dial_hop(
-    mut slot: Slot,
-    wait: Duration,
-    target: &str,
-) -> Result<ChannelStream<Msg>, String> {
-    match open_channel(&mut slot, wait, target).await {
-        Ok(channel) => Ok(channel.into_stream()),
-        Err(Unopened::NoTunnel) => Err("no connection to the previous hop".into()),
-        Err(Unopened::Refused(text)) => Err(text),
+/// The live session of the hop a later hop runs through, while that later hop uses it.
+struct Carrier {
+    /// The carrying hop's number in the chain.
+    hop: usize,
+    session: Arc<Handle<Handler>>,
+    slot: Slot,
+}
+
+impl Carrier {
+    /// A `chisel` channel to `target` on the carrying session, as the next hop's transport
+    /// (decision 0012 §2): the same request a forward remote makes for each connection.
+    async fn dial(&self, target: &str) -> Result<ChannelStream<Msg>, String> {
+        self.session
+            .channel_open_custom("chisel", target.as_bytes())
+            .await
+            .map(Channel::into_stream)
+            .map_err(|e| {
+                format!(
+                    "through hop#{}: {}",
+                    self.hop,
+                    chisel_tunnel::open_error_text(&e)
+                )
+            })
+    }
+
+    /// The carrying session is still the hop's live one.
+    fn alive(&self) -> bool {
+        let live = self.slot.borrow();
+        live.as_ref()
+            .is_some_and(|s| Arc::ptr_eq(s, &self.session) && !s.is_closed())
+    }
+
+    /// Resolves once the carrying session is no longer the hop's live one.
+    async fn gone(&self) {
+        let mut slot = self.slot.clone();
+        let session = self.session.clone();
+        let _ = slot
+            .wait_for(|s| !s.as_ref().is_some_and(|s| Arc::ptr_eq(s, &session)))
+            .await;
     }
 }
 
