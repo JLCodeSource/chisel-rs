@@ -7,16 +7,24 @@ import (
 )
 
 // socksTestPort reserves a 127.0.0.1 port for a udpsocks test proxy, taking
-// candidate TCP listeners from listen.
+// candidate TCP listeners from listen until one is also free for UDP.
 func socksTestPort(t *testing.T, listen func() (net.Listener, error)) string {
 	t.Helper()
-	listener, err := listen()
-	if err != nil {
-		t.Fatal(err)
+	for range 100 {
+		listener, err := listen()
+		if err != nil {
+			t.Fatal(err)
+		}
+		udp, err := net.ListenPacket("udp", listener.Addr().String())
+		listener.Close()
+		if err != nil {
+			continue
+		}
+		udp.Close()
+		return strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
 	}
-	port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
-	listener.Close()
-	return port
+	t.Fatal("no port free for both TCP and UDP")
+	return ""
 }
 
 func listenSocksTestPort() (net.Listener, error) { return net.Listen("tcp", "127.0.0.1:0") }
