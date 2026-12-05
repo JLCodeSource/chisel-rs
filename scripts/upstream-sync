@@ -6,8 +6,8 @@ usage: upstream-sync [--url URL] [--dry-run] TAG    merge upstream tag TAG (e.g.
 
 The merge is git's subtree merge (`-X subtree=upstream/chisel`) of the tag, made on the current
 branch as a merge commit "Merge upstream jpillora/chisel TAG", with UPSTREAM.md's
-"Current upstream" line moved to the tag. It refuses to run on main or dev or with
-uncommitted changes, and refuses a tag that does not contain the current upstream commit (an older or
+"Current upstream" line moved to the tag. It refuses to run on main or dev or with uncommitted
+changes, and refuses a tag that does not contain the current upstream commit (an older or
 unrelated release). On a conflict it stops with the merge in progress and lists the files.
 --dry-run does the merge in a throwaway worktree and reports the outcome without changing
 anything; it may run anywhere.
