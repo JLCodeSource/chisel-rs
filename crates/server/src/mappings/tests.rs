@@ -672,3 +672,145 @@ async fn the_session_ending_closes_its_listeners() {
     .await
     .expect("the listener outlived its session");
 }
+
+// --- forward mappings (§4, §5) -------------------------------------------------------------
+
+impl Fixture {
+    /// Open a `mapping-conn@D` channel for `id`, as the client does per local connection.
+    pub async fn open_conn(
+        &self,
+        id: &str,
+    ) -> Result<russh::ChannelStream<client::Msg>, russh::Error> {
+        let data = serde_json::json!({"Id": id}).to_string();
+        self.handle
+            .channel_open_custom(wire::wire_name(wire::CONN, DOMAIN), data.as_bytes())
+            .await
+            .map(|c| c.into_stream())
+    }
+}
+
+/// A target that accepts one connection; the accepted socket, read with a timeout.
+pub(super) fn target() -> (String, std::thread::JoinHandle<std::net::TcpStream>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let accepted = std::thread::spawn(move || {
+        let (conn, _) = listener.accept().unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        conn
+    });
+    (addr, accepted)
+}
+
+#[tokio::test]
+async fn a_forward_mapping_dials_its_registered_destination() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let f = fixture("forward-add").await;
+    let dest = echo().await;
+    let remote = format!("{}:{dest}", free_port());
+    let reply = f
+        .request(wire::ADD, serde_json::json!({"Id": "db", "Remote": remote}))
+        .await
+        .unwrap();
+    assert_eq!(reply, serde_json::json!({"Id": "db"}));
+    f.line_ending(&format!(
+        "mapping add db {remote} by alice ({}): ok",
+        alice().fingerprint
+    ));
+    let mut stream = f.open_conn("db").await.unwrap();
+    stream.write_all(b"ping").await.unwrap();
+    let mut buf = [0u8; 4];
+    stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"ping");
+    let list = f.request(wire::LIST, serde_json::json!({})).await.unwrap();
+    assert_eq!(list["Mappings"][0]["Conns"], 1, "{list}");
+}
+
+/// A host name under a CIDR rule is resolved and its addresses checked.
+#[tokio::test]
+async fn a_forward_name_is_resolved_and_checked() {
+    let f = fixture("forward-name").await;
+    let port = echo().await.rsplit_once(':').unwrap().1.to_owned();
+    let remote = format!("{}:localhost:{port}", free_port());
+    f.request(wire::ADD, serde_json::json!({"Id": "db", "Remote": remote}))
+        .await
+        .unwrap();
+    assert!(f.open_conn("db").await.is_ok());
+}
+
+#[tokio::test]
+async fn a_forward_destination_outside_the_policy_is_denied() {
+    let f = fixture("forward-denied").await;
+    let remote = format!("{}:10.9.9.9:5432", free_port());
+    let refusal = f
+        .request(wire::ADD, serde_json::json!({"Id": "db", "Remote": remote}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refusal,
+        serde_json::json!({
+            "Code": "denied",
+            "Text": "forward 10.9.9.9:5432 not allowed for alice"
+        })
+    );
+    f.line_ending(&format!(
+        "mapping add db {remote} by alice ({}): denied: forward 10.9.9.9:5432 not allowed",
+        alice().fingerprint
+    ));
+}
+
+/// The channel names a mapping, not a destination: an unknown id, a reverse mapping's id
+/// or bad extra data is refused, so the client cannot reach anything unregistered.
+#[tokio::test]
+async fn a_conn_for_anything_but_a_forward_mapping_is_refused() {
+    let f = fixture("forward-refused").await;
+    f.request(
+        wire::ADD,
+        serde_json::json!({"Id": "web", "Remote": format!("R:127.0.0.1:{}:localhost:3000", free_port())}),
+    )
+    .await
+    .unwrap();
+    assert!(f.open_conn("nope").await.is_err(), "unknown id");
+    assert!(f.open_conn("web").await.is_err(), "a reverse mapping");
+    let bad = f
+        .handle
+        .channel_open_custom(wire::wire_name(wire::CONN, DOMAIN), b"127.0.0.1:22")
+        .await;
+    assert!(bad.is_err(), "a destination instead of an id");
+}
+
+#[tokio::test]
+async fn a_session_without_mappings_cannot_open_mapping_conns() {
+    let (_file, ids) = identities("conn-not-agreed", policy());
+    let hub = Arc::new(Hub::new(settings()));
+    let (handle, _mapper, _stop) = login(options(&ids, Some(hub)), ci()).await;
+    configure(&handle).await;
+    let opened = handle
+        .channel_open_custom(wire::wire_name(wire::CONN, DOMAIN), br#"{"Id":"db"}"#)
+        .await;
+    assert!(opened.is_err());
+}
+
+/// §5: removing a forward mapping closes the server's side of its live connections
+/// before the reply.
+#[tokio::test]
+async fn removing_a_forward_mapping_closes_its_connections() {
+    let f = fixture("forward-remove").await;
+    let (dest, accepted) = target();
+    f.request(
+        wire::ADD,
+        serde_json::json!({"Id": "db", "Remote": format!("{}:{dest}", free_port())}),
+    )
+    .await
+    .unwrap();
+    let _stream = f.open_conn("db").await.unwrap();
+    let mut dialed = tokio::task::spawn_blocking(move || accepted.join().unwrap())
+        .await
+        .unwrap();
+    let reply = f
+        .request(wire::REMOVE, serde_json::json!({"Id": "db"}))
+        .await
+        .unwrap();
+    assert_eq!(reply, serde_json::json!({"Id": "db", "Closed": 1}));
+    assert_closed(&mut dialed);
+    assert!(f.open_conn("db").await.is_err(), "a removed mapping");
+}
