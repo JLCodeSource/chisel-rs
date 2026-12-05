@@ -118,10 +118,13 @@ class CrateManifests(unittest.TestCase):
                 self.assertLessEqual(len(pkg["keywords"]), 5, "crates.io allows 5 keywords")
 
     def test_packages_ship_no_tests_or_fixtures(self):
+        """Judged on the files the include list selects, not its text, so a broad glob
+        (`/**/*.rs`) that would pull in `tests/` is caught too."""
         for crate, name, _ in crates():
-            for entry in package(crate).get("include", []):
-                with self.subTest(crate=name, entry=entry):
-                    self.assertNotRegex(entry, r"^/?(tests|benches|fixtures|examples)\b")
+            shipped = [f for f in packaged(crate)
+                       if re.match(r"(tests|benches|fixtures|examples)/", f)]
+            with self.subTest(crate=name):
+                self.assertEqual(shipped, [], f"{name} ships tests or fixtures")
 
     def test_packages_ship_no_test_helpers(self):
         """Test helpers (keys and passwords made at run time, temporary files) are for this
