@@ -1,0 +1,5 @@
+  --chain        Reach the server through jump hops, in one command (like ssh -J): a list of
+                 servers (url1,url2), which inherit --tls-ca and --tls-skip-verify, or
+                 @file, a JSON chain file with each hop's own settings. Each hop is a plain
+                 chisel connection carried inside the previous one.
+

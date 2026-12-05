@@ -385,7 +385,9 @@ fn extensions_block() -> String {
 
 /// Root help is Go's byte for byte. `server` and `client` help is Go's byte for byte as a
 /// prefix, followed only by the `chisel-rs extensions:` block (decision 0005 §1) and, for
-/// `server`, its own extension flags (`--identities`, decision 0006 §3).
+/// each command, its own extension flags (`--identities`, decision 0006 §3; `--chain`, decision
+/// 0012), in the same block: the shared lines have no closing blank line, each command's own
+/// lines end the block.
 #[test]
 fn help_screens_match_go_byte_for_byte() {
     let cases: &[(&[&str], &str)] = &[
@@ -406,7 +408,8 @@ fn help_screens_match_go_byte_for_byte() {
         let want = match *name {
             "root" => golden(name),
             "server" => golden(name) + &extensions_block() + &golden("server-extensions"),
-            _ => golden(name) + &extensions_block(),
+            "client" => golden(name) + &extensions_block() + &golden("client-extensions"),
+            _ => unreachable!("{name}"),
         };
         assert_eq!(out(&o), want, "{args:?}");
     }
