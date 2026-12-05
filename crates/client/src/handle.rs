@@ -14,6 +14,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::connect::{self, Agreed, Failure, Live};
+use crate::mappings::{Mapping, MappingError, MappingLimits, MappingStats};
 use crate::proxy::Proxy;
 use crate::retry::Retry;
 use crate::server_url::{ServerUrl, parse_server_url};
@@ -71,6 +72,10 @@ pub struct Config {
     /// Needs `extended`. Not yet a stable API (crs-10g.2.4). `None`: no VPN.
     #[doc(hidden)]
     pub vpn: Option<crate::vpn::VpnConfig>,
+    /// How often, while dynamic mappings exist, the client lists the server's to find ones
+    /// the server removed, for instance after a policy change (decision 0011 §5); they then
+    /// show as [`MappingState::Failed`](crate::MappingState::Failed). Default 30 s.
+    pub mappings_list_interval: Duration,
 }
 
 /// A jump hop of a chain (decision 0012 §4): its server and the per-connection settings of
@@ -126,6 +131,7 @@ impl Default for Config {
             chain: Vec::new(),
             identity: String::new(),
             vpn: None,
+            mappings_list_interval: crate::mappings::LIST_EVERY,
         }
     }
 }
@@ -173,6 +179,8 @@ pub enum Error {
     NotStarted,
     /// An extension setting is invalid, or set without `extended` (decision 0005).
     Extension(String),
+    /// A dynamic mapping operation failed (decision 0011 §8).
+    Mapping(crate::MappingError),
     /// Jump hop `hop` (1-based) of [`Config::chain`] is invalid, for the reason in `source`.
     Chain {
         /// The hop's position in the chain, from 1.
@@ -194,6 +202,7 @@ impl std::fmt::Display for Error {
             | Error::Extension(m)
             | Error::Identity(m) => f.write_str(m),
             Error::Chain { hop, source } => write!(f, "chain hop {hop}: {source}"),
+            Error::Mapping(e) => e.fmt(f),
             Error::Listen(e) => e.fmt(f),
             Error::AlreadyStarted => f.write_str("already started"),
             Error::NotStarted => f.write_str("not started yet"),
@@ -222,11 +231,13 @@ impl From<Failure> for Error {
 
 /// The extensions this client implements (decision 0005 §4). Each extension adds its
 /// [`Capability`] here, subject to its own settings: `identity` with a key, which a server
-/// requires of a session it authenticated by key (decision 0006 §4, §6).
+/// requires of a session it authenticated by key (decision 0006 §4, §6), and `mappings`,
+/// which a server only grants an identity (decision 0011 §2).
 fn capabilities(config: &Config) -> Vec<Capability> {
     let mut offered = Vec::new();
     if !config.identity.is_empty() {
         offered.push(chisel_core::identities::CAPABILITY);
+        offered.push(chisel_core::mappings::wire::CAPABILITY);
     }
     // Decision 0007 §2.4: the VPN is asked for, and set up only once agreed.
     if config.vpn.is_some() {
@@ -348,6 +359,10 @@ struct Prepared {
     agreed: Agreed,
     /// VPN mode (decision 0007): `Some` with [`Config::vpn`].
     vpn: Option<Arc<crate::vpn::Vpn>>,
+    /// The dynamic mappings (decision 0011 §8, §9).
+    mappings: Arc<crate::mappings::Mappings>,
+    /// `$CHISEL_SSH_WAIT`: how long a local connection waits for the tunnel.
+    ssh_wait: Duration,
 }
 
 /// A chisel client (Go `client.Client`). Needs a tokio runtime from [`Client::start`] on.
@@ -427,6 +442,9 @@ impl Client {
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let live: Live = watch::Sender::new(None);
+        let env = |k: &str| std::env::var(k).ok();
+        let ssh_wait = env_duration(&env, "SSH_WAIT", Duration::from_secs(35));
         let max_count = config.max_retry_count.map_or(-1, i64::from);
         let retry = Retry::new(
             max_count,
@@ -441,11 +459,18 @@ impl Client {
                 remotes,
                 proxy,
                 retry,
-                log,
-                live: watch::Sender::new(None),
                 extensions,
                 agreed: Agreed::default(),
                 vpn,
+                mappings: Arc::new(crate::mappings::Mappings::new(
+                    log.clone(),
+                    live.subscribe(),
+                    ssh_wait,
+                    config.mappings_list_interval,
+                )),
+                live,
+                ssh_wait,
+                log,
             }),
             lifecycle: Lifecycle::default(),
             running: Mutex::new(None),
@@ -466,7 +491,7 @@ impl Client {
             let env = |k: &str| std::env::var(k).ok();
             let base = connect::Options {
                 log: &p.log,
-                ssh_wait: env_duration(&env, "SSH_WAIT", Duration::from_secs(35)),
+                ssh_wait: p.ssh_wait,
                 dial_timeout: env_duration(&env, "DIAL_TIMEOUT", Duration::from_secs(30)),
                 ping_timeout: env("CHISEL_PING_TIMEOUT").and_then(|v| parse_duration(&v).ok()),
                 ws_buff_size: env("CHISEL_WS_BUFF_SIZE")
@@ -476,6 +501,7 @@ impl Client {
                 extensions: p.extensions.as_ref(),
                 agreed: Some(&p.agreed),
                 vpn: p.vpn.as_ref(),
+                mappings: Some(&p.mappings),
                 ..connect::Options::default()
             };
             // `--proxy` reaches the first server this machine connects to.
@@ -488,6 +514,7 @@ impl Client {
                     opts: connect::Options {
                         agreed: None,
                         vpn: None,
+                        mappings: None,
                         ..hop.options(base)
                     },
                 })
@@ -546,6 +573,82 @@ impl Client {
     #[doc(hidden)]
     pub fn vpn(&self) -> Option<Result<crate::vpn::VpnSetup, String>> {
         self.prepared.vpn.as_ref()?.state()
+    }
+
+    /// The limits of dynamic mappings on the current connection (decision 0011 §8); `None`
+    /// when `mappings` is not agreed (not connected, a server without it, or an identity
+    /// without a mappings permission), when a mapping change needs a reconnect instead.
+    pub fn mappings_negotiated(&self) -> Option<MappingLimits> {
+        self.extensions().as_ref().and_then(crate::mappings::limits)
+    }
+
+    /// The dynamic mappings, in the order they were added.
+    pub fn mappings(&self) -> Vec<MappingStats> {
+        self.prepared.mappings.list()
+    }
+
+    /// Ask the server for a dynamic mapping (decision 0011 §4, §8). It is kept, and re-added
+    /// on every reconnect, until [`Client::remove_mapping`].
+    pub async fn add_mapping(&self, mapping: Mapping) -> Result<MappingStats, Error> {
+        let (session, domain) = self.mapping_link()?;
+        let link = crate::mappings::Link {
+            session: &session,
+            domain: &domain,
+        };
+        self.prepared
+            .mappings
+            .add(&link, mapping)
+            .await
+            .map_err(Error::Mapping)
+    }
+
+    /// Change dynamic mapping `mapping.id` to `mapping.remote` atomically (decision 0011
+    /// §4): the new one is checked and bound first, and if it fails the old one stays.
+    pub async fn replace_mapping(&self, mapping: Mapping) -> Result<MappingStats, Error> {
+        let (session, domain) = self.mapping_link()?;
+        let link = crate::mappings::Link {
+            session: &session,
+            domain: &domain,
+        };
+        self.prepared
+            .mappings
+            .replace(&link, mapping)
+            .await
+            .map_err(Error::Mapping)
+    }
+
+    /// Remove dynamic mapping `id`, letting its connections drain for up to `drain` (v1
+    /// servers only take zero). Returns once the mapping's listener and connections are
+    /// closed, with the number of connections closed.
+    pub async fn remove_mapping(&self, id: &str, drain: Duration) -> Result<usize, Error> {
+        let (session, domain) = self.mapping_link()?;
+        let link = crate::mappings::Link {
+            session: &session,
+            domain: &domain,
+        };
+        self.prepared
+            .mappings
+            .remove(&link, id, drain)
+            .await
+            .map_err(Error::Mapping)
+    }
+
+    /// The current connection and its wire-name domain, when it agreed `mappings`.
+    fn mapping_link(&self) -> Result<(Arc<connect::Session>, String), Error> {
+        let not = |why: &str| Error::Mapping(MappingError::NotNegotiated(why.into()));
+        let session = self
+            .prepared
+            .live
+            .borrow()
+            .clone()
+            .ok_or_else(|| not("not connected"))?;
+        let domain = self.prepared.mappings.domain().ok_or_else(|| {
+            not(
+                "the server did not agree to mappings (Go chisel, chisel-rs without \
+                 --extended, or an identity without a mappings permission)",
+            )
+        })?;
+        Ok((session, domain))
     }
 
     /// Wait until the client stops (Go `Wait`). [`Client::close`] is `Ok`; running out of
@@ -620,16 +723,23 @@ mod tests {
     use super::*;
 
     /// Decision 0006 §4, §6: a client with a key offers `identity`, which a server requires
-    /// of every session it authenticated by key; without a key it offers nothing.
+    /// of every session it authenticated by key; without a key it offers nothing. Decision
+    /// 0011 §2: `mappings` is only granted to an identity, so it comes with the key too.
     #[test]
-    fn identity_is_offered_only_with_a_key() {
+    fn identity_and_mappings_are_offered_only_with_a_key() {
         let mut config = Config {
             extended: true,
             ..Config::default()
         };
         assert!(capabilities(&config).is_empty());
         config.identity = "key".into();
-        assert_eq!(capabilities(&config), [chisel_core::identities::CAPABILITY]);
+        assert_eq!(
+            capabilities(&config),
+            [
+                chisel_core::identities::CAPABILITY,
+                chisel_core::mappings::wire::CAPABILITY
+            ]
+        );
     }
 
     /// Decision 0007 §2.4: a client with a VPN offers `vpn` v1.

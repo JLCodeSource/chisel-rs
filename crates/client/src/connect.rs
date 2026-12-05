@@ -29,6 +29,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::log::{debug, info};
+use crate::mappings::Mappings;
 use crate::proxy::Proxy;
 use crate::retry::{Backoff, Retry, exhausted};
 use crate::reverse;
@@ -113,6 +114,8 @@ pub(crate) struct Handler {
     _closed: oneshot::Sender<()>,
     /// `$CHISEL_DIAL_TIMEOUT`: how long dialling a reverse remote's target may take.
     dial_timeout: Duration,
+    /// The dynamic mappings, whose reverse connections the server opens (decision 0011).
+    mappings: Option<Arc<Mappings>>,
 }
 
 impl client::Handler for Handler {
@@ -172,11 +175,29 @@ impl client::Handler for Handler {
     async fn server_channel_open_custom(
         &mut self,
         channel: Channel<Msg>,
-        _typ: &str,
+        typ: &str,
         data: &[u8],
         reply: ChannelOpenHandle,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
+        // A reverse mapping's connection names its mapping, whose target this client chose
+        // (decision 0011 §4).
+        if let Some(mappings) = self.mappings.as_ref().filter(|m| m.is_conn(typ)) {
+            let Some(target) = mappings.reverse_target(typ, data) else {
+                debug!(self.log, "tun: Denied connection for no reverse mapping");
+                reply.reject(prohibited("no such reverse mapping")).await;
+                return Ok(());
+            };
+            tokio::spawn(reverse::serve(
+                self.log.clone(),
+                channel,
+                reply,
+                target,
+                &CONNS,
+                self.dial_timeout,
+            ));
+            return Ok(());
+        }
         if !self.outbound {
             debug!(self.log, "tun: Denied outbound connection");
             reply.reject(prohibited("Denied outbound connection")).await;
@@ -277,6 +298,8 @@ pub struct Options<'a> {
     pub agreed: Option<&'a Agreed>,
     /// VPN mode (decision 0007); `None` on a jump hop.
     pub vpn: Option<&'a Arc<Vpn>>,
+    /// The client's dynamic mappings (decision 0011); `None` on a jump hop.
+    pub mappings: Option<&'a Arc<Mappings>>,
 }
 
 impl Default for Options<'_> {
@@ -299,6 +322,7 @@ impl Default for Options<'_> {
             extensions: None,
             agreed: None,
             vpn: None,
+            mappings: None,
         }
     }
 }
@@ -564,9 +588,21 @@ async fn run_session(
     let vpn = opts
         .vpn
         .map(|v| tokio::spawn(v.clone().run(session.clone(), agreed.clone())));
+    if let Some(m) = opts.mappings {
+        m.connected(&agreed);
+    }
     set_agreed(Some(agreed));
     info!(log, "Connected (Latency {:?})", t0.elapsed());
     debug!(log, "tun: SSH connected");
+    // Dynamic mappings come back before the connection is announced (decision 0011 §9).
+    let poller = match opts.mappings {
+        Some(m) => {
+            m.re_add(&session).await;
+            let (m, session) = (m.clone(), session.clone());
+            Some(tokio::spawn(async move { m.poll(&session).await }))
+        }
+        None => None,
+    };
     let pinger = (!opts.keepalive.is_zero()).then(|| {
         let timeout = opts.ping_timeout.unwrap_or(opts.keepalive);
         tokio::spawn(keep_alive(
@@ -602,7 +638,10 @@ async fn run_session(
     if let Some(v) = opts.vpn {
         v.disconnected();
     }
-    for task in [pinger, vpn].into_iter().flatten() {
+    if let Some(m) = opts.mappings {
+        m.disconnected();
+    }
+    for task in [pinger, vpn, poller].into_iter().flatten() {
         task.abort();
     }
     debug!(log, "tun: SSH disconnected");
@@ -635,11 +674,14 @@ impl std::fmt::Display for Failure {
 pub(crate) type Agreed = Mutex<Option<Extensions>>;
 
 /// The current SSH connection: `None` while (re)connecting.
-pub(crate) type Live = watch::Sender<Option<Arc<Handle<Handler>>>>;
-type Slot = watch::Receiver<Option<Arc<Handle<Handler>>>>;
+pub(crate) type Live = watch::Sender<Option<Arc<Session>>>;
+
+/// One SSH connection to the server.
+pub(crate) type Session = Handle<Handler>;
+pub(crate) type Slot = watch::Receiver<Option<Arc<Handle<Handler>>>>;
 
 /// Go's `getSSH`: the SSH connection, waiting up to `wait` for one to come up.
-async fn session_for(slot: &mut Slot, wait: Duration) -> Option<Arc<Handle<Handler>>> {
+pub(crate) async fn session_for(slot: &mut Slot, wait: Duration) -> Option<Arc<Handle<Handler>>> {
     let up = tokio::time::timeout(wait, slot.wait_for(Option::is_some))
         .await
         .ok()?
@@ -739,7 +781,7 @@ async fn keep_alive(
 }
 
 /// Go's `net.Listen` error text, e.g. `listen tcp 0.0.0.0:80: bind: address already in use`.
-fn listen_error(addr: &str, e: &std::io::Error) -> String {
+pub(crate) fn listen_error(addr: &str, e: &std::io::Error) -> String {
     let reason = match e.kind() {
         std::io::ErrorKind::AddrInUse => "address already in use".to_string(),
         std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),
@@ -904,6 +946,7 @@ where
         outbound: serves.outbound,
         socks: serves.socks,
         dial_timeout: opts.dial_timeout,
+        mappings: opts.mappings.cloned(),
         _closed: closed_tx,
     };
     let mut session = client::connect_stream(Arc::new(ssh_config()), ws, handler)
