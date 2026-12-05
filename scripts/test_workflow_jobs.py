@@ -2,7 +2,7 @@
 
 import unittest
 
-from workflow_jobs import job, jobs, needs
+from workflow_jobs import condition, job, jobs, needs
 
 WORKFLOW = """name: x
 on: push
@@ -30,6 +30,11 @@ class Slicing(unittest.TestCase):
 
     def test_needs_ignores_a_needs_word_elsewhere(self):
         self.assertEqual(needs("  a:\n    # needs: build\n    run: echo needs: x\n"), [])
+
+    def test_condition_reads_the_job_if_not_a_step_if(self):
+        text = "  a:\n    if: always()\n    steps:\n      - if: failure()\n"
+        self.assertEqual(condition(text), "always()")
+        self.assertEqual(condition("  a:\n    steps:\n      - if: failure()\n"), "")
 
 
 if __name__ == "__main__":

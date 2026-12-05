@@ -21,7 +21,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 from script_module import load_script
-from workflow_jobs import WORKFLOWS, jobs, needs, top
+from workflow_jobs import WORKFLOWS, condition, jobs, needs, top
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "ci-gate"
@@ -56,11 +56,6 @@ def script():
     if not _script:
         _script.append(load_script(SCRIPT))
     return _script[0]
-
-
-def if_line(job_text):
-    m = re.search(r"(?m)^    if: (.+)$", job_text)
-    return m.group(1) if m else ""
 
 
 class Workflows(unittest.TestCase):
@@ -100,11 +95,11 @@ class Workflows(unittest.TestCase):
                     with self.subTest(job=job_id):
                         body = all_jobs[job_id]
                         if "changes" in needs(body):
-                            self.assertIn(FILTERED_IF, if_line(body))
+                            self.assertIn(FILTERED_IF, condition(body))
                         else:
                             self.assertTrue(reaches_changes(job_id), "not filtered")
                             # A status function would run it even when its filtered needs were skipped.
-                            self.assertNotRegex(if_line(body), STATUS_FUNCTIONS)
+                            self.assertNotRegex(condition(body), STATUS_FUNCTIONS)
 
     def test_the_gate_needs_every_real_job(self):
         for name, check, text in self.each():
@@ -115,7 +110,7 @@ class Workflows(unittest.TestCase):
                 self.assertIn(f"    name: {check}\n", g)
                 expected = set(all_jobs) - {"gate"} - NOT_GATED.get(name, set())
                 self.assertEqual(sorted(needs(g)), sorted(expected))
-                self.assertEqual(if_line(g), "always()")
+                self.assertEqual(condition(g), "always()")
                 self.assertIn("NEEDS: ${{ toJSON(needs) }}", g)
                 self.assertIn("run: python3 scripts/ci-gate verdict", g)
 

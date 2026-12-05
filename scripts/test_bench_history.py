@@ -15,7 +15,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from workflow_jobs import WORKFLOWS, jobs, needs, top
+from workflow_jobs import WORKFLOWS, condition, jobs, needs, top
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "bench-history"
@@ -187,7 +187,7 @@ class RecordJob(unittest.TestCase):
         self.assertRegex(self.record, r"\n    permissions:\n      contents: write\n")
 
     def test_records_only_this_repo_on_main_or_a_tag(self):
-        cond = re.search(r"\n    if: (.*)\n", self.record).group(1)
+        cond = condition(self.record)
         self.assertIn("github.repository == 'JLCodeSource/chisel-rs'", cond)
         self.assertIn("github.ref == 'refs/heads/main'", cond)
         self.assertIn("startsWith(github.ref, 'refs/tags/v')", cond)

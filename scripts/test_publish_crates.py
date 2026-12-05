@@ -20,7 +20,7 @@ import unittest
 from pathlib import Path
 
 from script_module import load_script
-from workflow_jobs import WORKFLOWS, jobs, top
+from workflow_jobs import WORKFLOWS, condition, jobs, top
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = WORKFLOWS / "crates.yml"
@@ -102,7 +102,7 @@ class Workflow(unittest.TestCase):
         # dev takes every merged bead, main only release merges (crs-1zz): both get it.
         # On a push the `changes` job always says run.
         self.assertRegex(self.top, r"\n  push:\n    branches: \[main, dev\]\n")
-        guard = self.guard(self.dry_run)
+        guard = condition(self.dry_run)
         self.assertEqual(guard, "(github.event_name == 'pull_request' || "
                                 "github.event_name == 'push') && "
                                 "needs.changes.outputs.run == 'true'")
@@ -126,17 +126,12 @@ class Workflow(unittest.TestCase):
 
     def test_publish_job_only_runs_in_this_repository_for_a_release_or_by_hand(self):
         # An allow-list: a push or a pull request must never reach the publish job.
-        guard = self.guard(self.publish)
+        guard = condition(self.publish)
         self.assertEqual(guard, f"github.repository == 'JLCodeSource/chisel-rs' && "
                                 f"({PUBLISH_EVENTS})")
 
     def test_publish_job_runs_in_the_crates_io_environment(self):
         self.assertRegex(self.publish, r"\n    environment: crates-io\n")
-
-    @staticmethod
-    def guard(job):
-        """A job's `if:` condition."""
-        return re.search(r"\n    if: (.+)\n", job).group(1)
 
     @staticmethod
     def layout(job):

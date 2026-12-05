@@ -41,3 +41,12 @@ def needs(job_text):
     if not m:
         return []
     return [n.strip() for n in m.group(1).strip("[]").split(",") if n.strip()]
+
+
+CONDITION = re.compile(r"(?m)^    if: (.+)$")
+
+
+def condition(job_text):
+    """A job's own `if:` condition (not a step's), or "" if it runs unconditionally."""
+    m = CONDITION.search(job_text)
+    return m.group(1) if m else ""
