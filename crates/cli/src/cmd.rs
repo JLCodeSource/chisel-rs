@@ -1,7 +1,10 @@
-//! The `chisel server` and `chisel client` subcommands, built on the public API.
+//! The `chisel server`, `chisel client` and `chisel mapping` subcommands, built on the public
+//! API.
 
 mod chain;
 pub mod client;
+#[cfg(unix)]
+pub mod control;
 mod headers;
 pub mod server;
 

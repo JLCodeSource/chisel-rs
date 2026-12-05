@@ -94,6 +94,10 @@ pub struct ClientArgs {
     /// Needs `--vpn-socks` or `--vpn-http`.
     #[arg(long)]
     pub vpn_route: Vec<String>,
+    /// Serve the mapping operations on this Unix socket (decision 0011 §8), for
+    /// `chisel mapping`; needs `--extended`.
+    #[arg(long)]
+    pub control: Option<String>,
 }
 
 impl ClientArgs {
@@ -118,6 +122,9 @@ impl ClientArgs {
         }
         if !self.vpn_route.is_empty() {
             used.push("--vpn-route");
+        }
+        if self.control.is_some() {
+            used.push("--control");
         }
         used
     }
@@ -203,16 +210,70 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
     }
     config.identity = args.identity.unwrap_or_default();
     config.vpn = vpn;
-    let client = Client::new(config).map_err(|e| e.to_string())?;
+    let client = std::sync::Arc::new(Client::new(config).map_err(|e| e.to_string())?);
     // Go writes it after building the client, before connecting (main.go:356).
     if args.pid {
         chisel_core::pid::write_pid_file()?;
     }
-    block_on(async {
-        let interrupt = chisel_core::signal::install();
-        client.start().await?;
-        wait_or_interrupt(interrupt, || client.wait(), || client.close()).await
-    })
+    block_on(serve(client, args.control))
+}
+
+/// Start `client` (and its `--control` socket), then run until it ends or is interrupted.
+async fn serve(client: std::sync::Arc<Client>, control_path: Option<String>) -> Result<(), Error> {
+    let interrupt = chisel_core::signal::install();
+    // Bound before connecting, so a bad path fails at start-up; removed at exit.
+    let _control = match &control_path {
+        Some(path) => Some(control(path, &client)?),
+        None => None,
+    };
+    client.start().await?;
+    Ok(wait_or_interrupt(interrupt, || client.wait(), || client.close()).await?)
+}
+
+/// Serve `--control` for `client`; the returned guard stops it and removes the socket.
+#[cfg(unix)]
+fn control(path: &str, client: &std::sync::Arc<Client>) -> Result<ControlTask, Error> {
+    let control = super::control::Control::bind(path).map_err(Error::Control)?;
+    Ok(ControlTask(tokio::spawn(
+        control.serve(std::sync::Arc::clone(client)),
+    )))
+}
+
+#[cfg(not(unix))]
+fn control(_: &str, _: &std::sync::Arc<Client>) -> Result<ControlTask, Error> {
+    Err(Error::Control(
+        "--control needs Unix sockets: not supported on this platform".into(),
+    ))
+}
+
+/// Aborts the control server when dropped, which drops its socket file.
+struct ControlTask(tokio::task::JoinHandle<()>);
+
+impl Drop for ControlTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Why the client command stopped: the client's error, or its control socket's.
+enum Error {
+    Client(chisel_rs::client::Error),
+    Control(String),
+}
+
+impl From<chisel_rs::client::Error> for Error {
+    fn from(e: chisel_rs::client::Error) -> Error {
+        Error::Client(e)
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Client(e) => e.fmt(f),
+            Error::Control(m) => f.write_str(m),
+        }
+    }
 }
 
 /// A `--min-retry-interval` / `--max-retry-interval` value; the error is Go's flag-parse text.
