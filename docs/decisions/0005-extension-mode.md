@@ -303,6 +303,11 @@ key, reply payload, auth method or log line. Enforced by:
     reached the Go peer.
   - **go-go**: no extension tests apply; its file stays empty. A test that skips because its
     combo does not apply is not listed, as with the slow lane.
+  - Implemented: `make ratchet-ext`; the package doc (`conformance/ext/doc.go`) and
+    `conformance/README.md` say how to add a test, with `harness.RequireCombo`,
+    `harness.Extended` and `ext.Domain` as its helpers. The extended-but-alone lane (§5) is
+    `make ratchet-extended`, through the `cmd/extshim` wrapper. CI runs both
+    (`conformance.yml`: `extended-combo`, `ext`).
 - **Rust unit tests** cover the offer and answer encoding, version selection and policy, in the
   crate that owns negotiation (`chisel-rs-core` for the JSON types, client and server for the
   behaviour).
