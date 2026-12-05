@@ -256,6 +256,8 @@ class Versions(ScriptTest):
         for manifest in sorted((ROOT / "crates").glob("*/Cargo.toml")):
             with open(manifest, "rb") as f:
                 crate = tomllib.load(f)
+            if crate["package"].get("publish") is False:
+                continue  # a dev-only crate: never published, so never in the plan
             name = crate["package"]["name"]
             for section in ("dependencies", "dev-dependencies", "build-dependencies"):
                 for key in crate.get(section, {}):

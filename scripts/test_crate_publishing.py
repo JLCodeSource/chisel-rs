@@ -34,6 +34,9 @@ REQUIRED = (
     "include",
 )
 LIBRARIES = ("core", "tunnel", "client", "server")
+# Workspace crates for this tree's tests only: `publish = false`, and named by the crates
+# that use them as a path-only dev-dependency, which `cargo package` drops (crs-3cx5).
+DEV_ONLY = ("test-keys",)
 RUSSH = ROOT / "vendor" / "russh"
 
 
@@ -70,10 +73,23 @@ def dependency_tables(manifest):
             yield f"target.{target}.{key}", table.get(key, {})
 
 
+def dev_only(crate, spec):
+    """Whether the path dependency `spec` of `crate` points at a dev-only crate."""
+    target = (crate / spec["path"]).resolve()
+    return any(target == (ROOT / "crates" / dev).resolve() for dev in DEV_ONLY)
+
+
 class CrateManifests(unittest.TestCase):
     def test_every_crate_dir_is_covered(self):
         dirs = sorted(p.name for p in (ROOT / "crates").iterdir() if (p / "Cargo.toml").is_file())
-        self.assertEqual(dirs, sorted(("cli",) + LIBRARIES))
+        self.assertEqual(sorted(set(dirs) - set(DEV_ONLY)), sorted(("cli",) + LIBRARIES))
+
+    def test_dev_only_crates_are_never_published(self):
+        for dev in DEV_ONLY:
+            crate = ROOT / "crates" / dev
+            if (crate / "Cargo.toml").is_file():
+                with self.subTest(crate=dev):
+                    self.assertIs(package(crate).get("publish"), False)
 
     def test_package_names(self):
         for crate, name, _ in crates():
@@ -158,6 +174,11 @@ class Dependencies(unittest.TestCase):
             for table, deps in dependency_tables(load(crate / "Cargo.toml")):
                 for dep, spec in deps.items():
                     if isinstance(spec, dict) and "path" in spec:
+                        if table.endswith("dev-dependencies") and dev_only(crate, spec):
+                            # No version, so `cargo package` drops it.
+                            with self.subTest(crate=name, table=table, dep=dep):
+                                self.assertNotIn("version", spec)
+                            continue
                         with self.subTest(crate=name, table=table, dep=dep):
                             self.assertIn("version", spec)
 
