@@ -14,6 +14,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from workflow_jobs import WORKFLOWS
+
 SCRIPT = Path(__file__).resolve().parent / "upstream-sync"
 ENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
@@ -194,7 +196,7 @@ class WatchWorkflow(unittest.TestCase):
     """.github/workflows/upstream-watch.yml: weekly, opens an issue for a new release, never more."""
 
     def setUp(self):
-        path = SCRIPT.parent.parent / ".github" / "workflows" / "upstream-watch.yml"
+        path = WORKFLOWS / "upstream-watch.yml"
         self.assertTrue(path.exists(), "no .github/workflows/upstream-watch.yml")
         self.text = path.read_text()
 

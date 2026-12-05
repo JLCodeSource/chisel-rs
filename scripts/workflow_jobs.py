@@ -5,6 +5,10 @@ included), which a parsed document would lose.
 """
 
 import re
+from pathlib import Path
+
+# The repository's workflow files, for the tests that read them.
+WORKFLOWS = Path(__file__).resolve().parent.parent / ".github" / "workflows"
 
 JOB_KEY = re.compile(r"(?m)^  ([\w-]+):\n")
 

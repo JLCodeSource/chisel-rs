@@ -7,12 +7,10 @@ for it. The `go-coverage` artifact is still uploaded.
 """
 
 import unittest
-from pathlib import Path
 
-from workflow_jobs import job, jobs, needs
+from workflow_jobs import WORKFLOWS, job, jobs, needs
 
-ROOT = Path(__file__).resolve().parent.parent
-CONFORMANCE_CI = ROOT / ".github" / "workflows" / "conformance.yml"
+CONFORMANCE_CI = WORKFLOWS / "conformance.yml"
 
 
 class CoverageJob(unittest.TestCase):

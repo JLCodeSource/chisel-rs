@@ -15,10 +15,10 @@ import re
 import unittest
 from pathlib import Path
 
-from workflow_jobs import job, top
+from workflow_jobs import WORKFLOWS, job, top
 
 ROOT = Path(__file__).resolve().parent.parent
-WORKFLOW = ROOT / ".github" / "workflows" / "semver.yml"
+WORKFLOW = WORKFLOWS / "semver.yml"
 PATHS = '["crates/**", "vendor/**", "Cargo.toml", "Cargo.lock", ".github/workflows/semver.yml"]'
 
 
