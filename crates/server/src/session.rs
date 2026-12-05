@@ -30,6 +30,7 @@ use crate::identities::{Identities, Principal};
 use crate::log::{debug, info};
 use crate::reverse::bind_reverse;
 use crate::users::Users;
+use crate::vpn::Egress;
 use chisel_tunnel::Prefixed;
 use chisel_tunnel::listen::can_listen;
 use chisel_tunnel::stats::{ConnCount, counted_pipe};
@@ -124,6 +125,8 @@ pub struct Options {
     pub users: Arc<Users>,
     /// Key identities (decision 0006): `Some` only in extension mode with `--identities`.
     pub identities: Option<Arc<Identities>>,
+    /// `--vpn` (decision 0007): where packets that pass policy go. `None`: no VPN.
+    pub vpn: Option<Egress>,
     /// `--tls-key`/`--tls-cert` or `--tls-domain`: terminate TLS before the WebSocket upgrade.
     pub tls: Option<Tls>,
     /// `--backend`/`--proxy`: where non-chisel HTTP requests go.
@@ -173,6 +176,7 @@ impl Default for Options {
             extensions: None,
             users: Arc::default(),
             identities: None,
+            vpn: None,
             tls: None,
             backend: None,
             log: crate::log::stderr(),
@@ -1588,7 +1592,7 @@ mod tests {
         }
 
         /// A Go `config` with no remotes, offering `offer` (`{"identity":[1]}` and so on).
-        fn offering(offer: &str) -> Vec<u8> {
+        pub(super) fn offering(offer: &str) -> Vec<u8> {
             format!(
                 r#"{{"Version":"v","Remotes":null,"ChiselRsExtensions":{{"V":1,"Offer":{offer}}}}}"#
             )
@@ -1596,7 +1600,7 @@ mod tests {
         }
 
         /// The `ChiselRsExtensions` object of a success reply.
-        fn answer(reply: GlobalRequestReply) -> serde_json::Value {
+        pub(super) fn answer(reply: GlobalRequestReply) -> serde_json::Value {
             match reply {
                 GlobalRequestReply::Success(payload) => {
                     let mut v: serde_json::Value = serde_json::from_slice(&payload).unwrap();
@@ -1677,7 +1681,7 @@ mod tests {
             }
         }
 
-        async fn with_key(
+        pub(super) async fn with_key(
             handle: &mut client::Handle<Client>,
             user: &str,
             key: &TestKey,
@@ -1895,6 +1899,238 @@ mod tests {
             ids.reload().unwrap();
             let reply = handle.global_request("config", &config(&[])).await;
             assert!(reply.is_err(), "a moved key got a config reply: {reply:?}");
+        }
+    }
+
+    mod vpn {
+        //! Decision 0007 §2.1, §2.2, §2.4, §7: `vpn-setup@D` and `vpn-packets@D`.
+
+        use super::identity::{answer, offering, with_key};
+        use super::*;
+        use crate::identities::test_keys::*;
+        use crate::identities::tests::File;
+        use crate::vpn::tests::{ICMP, TestEgress, frames, ipv4, test_egress};
+        use chisel_core::vpn;
+
+        const DOMAIN: &str = "jlcodesource.github.io";
+
+        fn setup_request() -> String {
+            vpn::wire_name(vpn::SETUP, DOMAIN)
+        }
+
+        fn packets_channel() -> String {
+            vpn::wire_name(vpn::PACKETS, DOMAIN)
+        }
+
+        /// Alice may reach 10.0.0.0/8; ci has no VPN.
+        fn identities(tag: &str) -> (File, Arc<Identities>) {
+            let file = File::new(
+                &format!("session-vpn-{tag}"),
+                &serde_json::json!({
+                    "alice": {"keys": [alice().line], "vpn": {"allow": ["10.0.0.0/8"]}},
+                    "ci": {"keys": [ci().line], "remotes": ["*"]},
+                }),
+            );
+            let ids = Identities::load(file.path(), Arc::default(), crate::log::stderr()).unwrap();
+            (file, Arc::new(ids))
+        }
+
+        /// An `--extended --vpn` server with `ids`, whose egress is the test's.
+        fn vpn_server(ids: &Arc<Identities>, log: Logger) -> (Options, TestEgress) {
+            let (egress, test) = test_egress();
+            let options = Options {
+                identities: Some(ids.clone()),
+                extensions: Some(Negotiation {
+                    capabilities: vec![chisel_core::identities::CAPABILITY, vpn::CAPABILITY],
+                    domain: Some(DOMAIN.into()),
+                }),
+                vpn: Some(egress),
+                log,
+                ..Options::default()
+            };
+            (options, test)
+        }
+
+        /// A session authenticated with `key` whose `config` offered `offer`; the answer.
+        async fn configured(
+            options: Options,
+            key: &TestKey,
+            offer: &str,
+        ) -> (
+            client::Handle<Client>,
+            serde_json::Value,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            let (mut handle, stop) = connect_ssh(options).await;
+            assert!(with_key(&mut handle, "", key).await.success());
+            let reply = handle
+                .global_request("config", &offering(offer))
+                .await
+                .unwrap();
+            (handle, answer(reply), stop)
+        }
+
+        const BOTH: &str = r#"{"identity":[1],"vpn":[1]}"#;
+
+        /// §2.4: `vpn` is agreed with the server's domain when offered.
+        #[tokio::test]
+        async fn vpn_is_agreed_when_offered() {
+            let (_file, ids) = identities("agree");
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let (_handle, answer, _stop) = configured(options, alice(), BOTH).await;
+            assert_eq!(
+                answer["Accept"],
+                serde_json::json!({"identity": 1, "vpn": 1})
+            );
+            assert_eq!(answer["Domain"], DOMAIN);
+        }
+
+        /// §2.1: the setup reply grants the routes within the identity's policy, and the grant
+        /// is logged with the identity and key (decision 0006 §8).
+        #[tokio::test]
+        async fn setup_grants_routes_within_the_identitys_policy() {
+            let (_file, ids) = identities("grant");
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _, _stop) = configured(options, alice(), BOTH).await;
+            let reply = handle
+                .global_request(
+                    &setup_request(),
+                    br#"{"Routes":["10.1.0.0/16","192.168.0.0/16"],"Mtu":1500}"#,
+                )
+                .await
+                .unwrap();
+            let GlobalRequestReply::Success(payload) = reply else {
+                panic!("setup refused: {reply:?}");
+            };
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&payload).unwrap(),
+                serde_json::json!({"Routes": ["10.1.0.0/16"], "Mtu": 1400})
+            );
+            let want = format!(
+                "vpn: granted routes 10.1.0.0/16 (mtu 1400) to alice (key {})",
+                alice().fingerprint
+            );
+            let lines = lines.lock().unwrap().clone();
+            assert!(lines.iter().any(|l| l.contains(&want)), "{lines:#?}");
+        }
+
+        /// §7: an identity without a `vpn` entry is refused, and the refusal logged.
+        #[tokio::test]
+        async fn setup_is_refused_to_an_identity_without_vpn() {
+            let (_file, ids) = identities("refuse");
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _, _stop) = configured(options, ci(), BOTH).await;
+            let reply = handle
+                .global_request(&setup_request(), b"{}")
+                .await
+                .unwrap();
+            assert_eq!(
+                reply,
+                GlobalRequestReply::Failure(b"vpn not allowed for this user".to_vec())
+            );
+            let want = format!(
+                "vpn: refused ci (key {}): vpn not allowed for this user",
+                ci().fingerprint
+            );
+            let lines = lines.lock().unwrap().clone();
+            assert!(lines.iter().any(|l| l.contains(&want)), "{lines:#?}");
+        }
+
+        /// Decision 0006 §8: extension features are for key identities only.
+        #[tokio::test]
+        async fn setup_is_refused_to_a_password_session() {
+            let (_file, ids) = identities("password");
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let users = Arc::new(Users::default());
+            let pass = password();
+            users.upsert(User::allow_all("bob", &pass));
+            let (mut handle, _stop) = connect_ssh(Options { users, ..options }).await;
+            assert!(
+                handle
+                    .authenticate_password("bob", pass)
+                    .await
+                    .unwrap()
+                    .success()
+            );
+            let reply = handle
+                .global_request("config", &offering(r#"{"vpn":[1]}"#))
+                .await
+                .unwrap();
+            assert_eq!(answer(reply)["Accept"], serde_json::json!({"vpn": 1}));
+            let reply = handle
+                .global_request(&setup_request(), b"{}")
+                .await
+                .unwrap();
+            assert_eq!(
+                reply,
+                GlobalRequestReply::Failure(b"vpn not allowed for this user".to_vec())
+            );
+        }
+
+        /// §2: without `vpn` agreed, its request and channel are unknown to the session.
+        #[tokio::test]
+        async fn without_vpn_agreed_its_request_and_channel_are_refused() {
+            let (_file, ids) = identities("unagreed");
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let (handle, answer, _stop) = configured(options, alice(), r#"{"identity":[1]}"#).await;
+            assert_eq!(answer["Accept"], serde_json::json!({"identity": 1}));
+            let reply = handle
+                .global_request(&setup_request(), b"{}")
+                .await
+                .unwrap();
+            assert_eq!(reply, GlobalRequestReply::Failure(Vec::new()));
+            let open = handle.channel_open_custom(packets_channel(), b"").await;
+            assert!(open.is_err(), "packet channel opened: {open:?}");
+        }
+
+        /// §2.2: the packet channel opens only after a successful setup.
+        #[tokio::test]
+        async fn the_packet_channel_needs_a_setup_first() {
+            let (_file, ids) = identities("order");
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let (handle, _, _stop) = configured(options, alice(), BOTH).await;
+            let open = handle.channel_open_custom(packets_channel(), b"").await;
+            assert!(
+                open.is_err(),
+                "packet channel opened before setup: {open:?}"
+            );
+        }
+
+        /// §2.2, §7: after setup, packets within policy reach the egress, its packets reach
+        /// the client, and there is one packet channel per session.
+        #[tokio::test]
+        async fn packets_flow_between_client_and_egress() {
+            let (_file, ids) = identities("flow");
+            let (options, mut egress) = vpn_server(&ids, crate::log::stderr());
+            let (handle, _, _stop) = configured(options, alice(), BOTH).await;
+            let reply = handle
+                .global_request(&setup_request(), b"{}")
+                .await
+                .unwrap();
+            assert!(matches!(reply, GlobalRequestReply::Success(_)), "{reply:?}");
+            let channel = handle
+                .channel_open_custom(packets_channel(), b"")
+                .await
+                .unwrap();
+            let mut stream = channel.into_stream();
+            let ping = ipv4(ICMP, [10, 0, 0, 5]);
+            stream
+                .write_all(&frames(&[ipv4(ICMP, [8, 8, 8, 8]), ping.clone()]))
+                .await
+                .unwrap();
+            assert_eq!(egress.next().await, Some(ping));
+            let pong = ipv4(ICMP, [100, 64, 0, 1]);
+            egress.answer.send(pong.clone()).await.unwrap();
+            let mut got = vec![0u8; 4 + pong.len()];
+            stream.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, frames(&[pong]));
+            let second = handle.channel_open_custom(packets_channel(), b"").await;
+            assert!(
+                second.is_err(),
+                "a second packet channel opened: {second:?}"
+            );
         }
     }
 }

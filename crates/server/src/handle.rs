@@ -54,6 +54,9 @@ pub struct Config {
     /// Path to the key identities file (decision 0006 §2), reloaded whenever it changes. An
     /// extension setting: valid only with `extended`. `""`: none.
     pub identities: String,
+    /// VPN mode (decision 0007): offer the `vpn` extension to clients. An extension setting:
+    /// valid only with `extended`, and agreed only with an `extension_domain`.
+    pub vpn: bool,
 }
 
 impl Default for Config {
@@ -73,6 +76,7 @@ impl Default for Config {
             extended: false,
             extension_domain: String::new(),
             identities: String::new(),
+            vpn: false,
         }
     }
 }
@@ -545,6 +549,17 @@ mod tests {
             ..plain
         };
         assert_eq!(capabilities(&keys), [chisel_core::identities::CAPABILITY]);
+    }
+
+    /// Decision 0007 §2.4: `vpn` is a capability only of a server started with it.
+    #[test]
+    fn vpn_is_a_capability_only_with_vpn_set() {
+        let vpn = Config {
+            extended: true,
+            vpn: true,
+            ..Config::default()
+        };
+        assert_eq!(capabilities(&vpn), [chisel_core::vpn::CAPABILITY]);
     }
 
     /// `Server.AddUser`/`DeleteUser`/`ResetUsers` (`server/server.go:220-246`) act on the

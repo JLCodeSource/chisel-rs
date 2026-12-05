@@ -128,6 +128,16 @@ fn identities_without_extension_mode_is_an_extension_error() {
     assert_eq!(err.to_string(), "identities requires extended");
 }
 
+/// Decision 0007 §2.4: VPN mode is an extension setting.
+#[test]
+fn vpn_without_extension_mode_is_an_extension_error() {
+    let mut config = config();
+    config.vpn = true;
+    let err = Server::new(config).unwrap_err();
+    assert!(matches!(err, Error::Extension(_)), "{err:?}");
+    assert_eq!(err.to_string(), "vpn requires extended");
+}
+
 #[test]
 fn a_missing_identities_file_is_an_identities_error() {
     let mut config = config();
