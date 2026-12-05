@@ -501,6 +501,7 @@ dependencies = [
  "chisel-rs-core",
  "chisel-rs-russh",
  "chisel-rs-tunnel",
+ "chisel-test-keys",
  "chrono",
  "instant-acme",
  "rcgen",

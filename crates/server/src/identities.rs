@@ -131,13 +131,14 @@ fn unanchored_remotes(identity: &Identity) -> impl Iterator<Item = &str> {
 
 #[cfg(test)]
 pub(crate) mod test_keys {
-    //! Throwaway ed25519 keys, generated afresh for each test run: no key material in the
-    //! source.
+    //! Throwaway ed25519 keys, generated afresh for each test run (chisel-test-keys): no key
+    //! material in the source.
 
     use std::sync::{Arc, OnceLock};
 
     use russh::keys::PrivateKey;
-    use russh::keys::ssh_key::private::Ed25519Keypair;
+
+    pub use chisel_test_keys::password;
 
     /// A generated key with its OpenSSH public line and fingerprint.
     pub struct TestKey {
@@ -149,7 +150,7 @@ pub(crate) mod test_keys {
 
     impl TestKey {
         fn generate(comment: &str) -> TestKey {
-            let mut private = PrivateKey::from(Ed25519Keypair::from_seed(&random_seed()));
+            let mut private = chisel_test_keys::ed25519();
             private.set_comment(comment);
             let public = private.public_key();
             TestKey {
@@ -162,24 +163,6 @@ pub(crate) mod test_keys {
         pub fn public(&self) -> &russh::keys::PublicKey {
             self.private.public_key()
         }
-    }
-
-    /// A password made up at run time, different on every call, so no credential is written
-    /// into the source.
-    pub fn password() -> String {
-        random_seed().iter().map(u8::to_string).collect()
-    }
-
-    /// 32 bytes from std's randomly keyed hasher: enough for a test key, with no extra
-    /// dependency.
-    fn random_seed() -> [u8; 32] {
-        use std::hash::BuildHasher;
-        let state = std::collections::hash_map::RandomState::new();
-        let mut seed = [0u8; 32];
-        for (i, chunk) in seed.chunks_mut(8).enumerate() {
-            chunk.copy_from_slice(&state.hash_one(i).to_le_bytes());
-        }
-        seed
     }
 
     pub fn alice() -> &'static TestKey {
