@@ -1015,3 +1015,274 @@ async fn failure_lines_are_rate_limited_per_session() {
         .count();
     assert_eq!(failures, 2);
 }
+
+// --- replace (§4) ---------------------------------------------------------------------------
+
+fn listening(addr: &str) -> bool {
+    std::net::TcpStream::connect(addr).is_ok()
+}
+
+/// `Replace` binds the new listener first, then tears the old one down; the mapping keeps
+/// its place, so it works at the identity's `max`.
+#[tokio::test]
+async fn replace_moves_a_reverse_mapping_to_a_new_bind() {
+    let (_file, ids) = identities("replace", policy_with(serde_json::json!({"max": 1})));
+    let hub = Arc::new(Hub::new(settings()));
+    let (h, _m, _s, _) = session_of(&ids, &hub).await;
+    let (old, new) = (free_port(), free_port());
+    let remote = |port: u16| format!("R:127.0.0.1:{port}:localhost:3000");
+    request(
+        &h,
+        wire::ADD,
+        serde_json::json!({"Id": "web", "Remote": remote(old)}),
+    )
+    .await
+    .unwrap();
+    let reply = request(
+        &h,
+        wire::ADD,
+        serde_json::json!({"Id": "web", "Remote": remote(new), "Replace": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        reply,
+        serde_json::json!({"Id": "web", "Bound": format!("127.0.0.1:{new}")})
+    );
+    assert!(!listening(&format!("127.0.0.1:{old}")), "the old bind");
+    assert!(listening(&format!("127.0.0.1:{new}")), "the new bind");
+    let list = request(&h, wire::LIST, serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(list["Mappings"].as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list["Mappings"][0]["Remote"], remote(new).as_str());
+}
+
+/// Replacing with the same bind keeps the listener (it could not be bound twice) and closes
+/// the old connections.
+#[tokio::test]
+async fn replace_on_the_same_bind_keeps_the_listener_and_closes_old_connections() {
+    let f = fixture("replace-same").await;
+    *f.mapper.target.lock().unwrap() = Some(echo().await);
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    f.request(
+        wire::ADD,
+        serde_json::json!({"Id": "web", "Remote": format!("R:{addr}:localhost:3000")}),
+    )
+    .await
+    .unwrap();
+    let mut conn = {
+        let addr = addr.clone();
+        tokio::task::spawn_blocking(move || round_trip(&addr))
+            .await
+            .unwrap()
+    };
+    let reply = f
+        .request(
+            wire::ADD,
+            serde_json::json!({"Id": "web", "Remote": format!("R:{addr}:localhost:4000"), "Replace": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply, serde_json::json!({"Id": "web", "Bound": addr}));
+    assert_closed(&mut conn);
+    let _again = tokio::task::spawn_blocking(move || round_trip(&addr))
+        .await
+        .unwrap();
+}
+
+/// A replacement that fails leaves the old mapping as it was.
+#[tokio::test]
+async fn a_failed_replace_keeps_the_old_mapping() {
+    let f = fixture("replace-rollback").await;
+    let port = free_port();
+    let remote = format!("R:127.0.0.1:{port}:localhost:3000");
+    f.request(
+        wire::ADD,
+        serde_json::json!({"Id": "web", "Remote": remote}),
+    )
+    .await
+    .unwrap();
+    let refusal = f
+        .request(
+            wire::ADD,
+            serde_json::json!({"Id": "web", "Remote": format!("R:0.0.0.0:{}:x:1", free_port()), "Replace": true}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal["Code"], "denied", "{refusal}");
+    assert!(listening(&format!("127.0.0.1:{port}")));
+    let list = f.request(wire::LIST, serde_json::json!({})).await.unwrap();
+    assert_eq!(list["Mappings"][0]["Remote"], remote.as_str());
+}
+
+#[tokio::test]
+async fn replacing_an_unknown_mapping_is_not_found() {
+    let f = fixture("replace-unknown").await;
+    let refusal = f
+        .request(
+            wire::ADD,
+            serde_json::json!({"Id": "web", "Remote": format!("R:127.0.0.1:{}:x:1", free_port()), "Replace": true}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal["Code"], "not-found", "{refusal}");
+}
+
+// --- policy reload (§5) ---------------------------------------------------------------------
+
+async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
+/// After a reload every live mapping is re-checked; one no longer allowed is torn down and
+/// logged, and its place freed.
+#[tokio::test]
+async fn a_reload_tears_down_mappings_the_new_policy_refuses() {
+    let (file, ids) = identities("reload", policy_with(serde_json::json!({"max": 1})));
+    let hub = Arc::new(Hub::new(settings()));
+    let (h, _m, _s, lines) = session_of(&ids, &hub).await;
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    request(
+        &h,
+        wire::ADD,
+        serde_json::json!({"Id": "web", "Remote": format!("R:{addr}:localhost:3000")}),
+    )
+    .await
+    .unwrap();
+    let narrowed = policy_with(serde_json::json!({
+        "max": 1,
+        "reverse": [{"bind": "127.0.0.1", "ports": "1-1023"}]
+    }));
+    file.rewrite(
+        &serde_json::json!({
+            "alice": {"keys": [alice().line], "mappings": narrowed},
+            "ci": {"keys": [ci().line], "remotes": ["*"]},
+        })
+        .to_string(),
+    );
+    ids.reload().unwrap();
+    eventually("the refused mapping kept listening", || !listening(&addr)).await;
+    let want = format!(
+        "mapping web of alice removed by policy reload: reverse bind {addr} no longer allowed"
+    );
+    eventually("no teardown line", || {
+        lines.lock().unwrap().iter().any(|l| l.ends_with(&want))
+    })
+    .await;
+    let list = request(&h, wire::LIST, serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(list, serde_json::json!({"Mappings": []}));
+    request(
+        &h,
+        wire::ADD,
+        serde_json::json!({"Id": "low", "Remote": "R:127.0.0.1:1000:localhost:3000"}),
+    )
+    .await
+    .map(|_| ())
+    .or_else(|e| {
+        // Binding below 1024 needs privileges the test may lack; the place was freed either way.
+        assert_eq!(e["Code"], "bind-failed", "{e}");
+        Ok::<(), ()>(())
+    })
+    .unwrap();
+}
+
+/// A reload that takes the permission away tears every mapping down.
+#[tokio::test]
+async fn a_reload_without_the_permission_tears_everything_down() {
+    let (file, ids) = identities("reload-revoke", policy());
+    let hub = Arc::new(Hub::new(settings()));
+    let (h, _m, _s, lines) = session_of(&ids, &hub).await;
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    request(
+        &h,
+        wire::ADD,
+        serde_json::json!({"Id": "web", "Remote": format!("R:{addr}:localhost:3000")}),
+    )
+    .await
+    .unwrap();
+    file.rewrite(
+        &serde_json::json!({
+            "alice": {"keys": [alice().line]},
+            "ci": {"keys": [ci().line], "remotes": ["*"]},
+        })
+        .to_string(),
+    );
+    ids.reload().unwrap();
+    eventually("the mapping outlived its permission", || !listening(&addr)).await;
+    let want = "mapping web of alice removed by policy reload: identity has no mappings permission";
+    eventually("no teardown line", || {
+        lines.lock().unwrap().iter().any(|l| l.ends_with(want))
+    })
+    .await;
+}
+
+// --- races (§5) ------------------------------------------------------------------------------
+
+/// A connection racing a remove is either closed by it or refused, never left open:
+/// clients connect in a loop while the mapping is removed, on a multi-threaded runtime.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connections_racing_a_remove_are_closed_or_refused() {
+    let f = fixture("race").await;
+    *f.mapper.target.lock().unwrap() = Some(echo().await);
+    for round in 0..10 {
+        let port = free_port();
+        let addr = format!("127.0.0.1:{port}");
+        f.request(
+            wire::ADD,
+            serde_json::json!({"Id": "web", "Remote": format!("R:{addr}:localhost:3000")}),
+        )
+        .await
+        .unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let racers: Vec<_> = (0..3)
+            .map(|_| {
+                let (addr, stop) = (addr.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let mut conns = Vec::new();
+                    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        if let Ok(conn) = std::net::TcpStream::connect(&addr) {
+                            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                            conns.push(conn);
+                        }
+                    }
+                    conns
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        f.request(wire::REMOVE, serde_json::json!({"Id": "web"}))
+            .await
+            .unwrap();
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let conns: Vec<std::net::TcpStream> = tokio::task::spawn_blocking(move || {
+            racers.into_iter().flat_map(|r| r.join().unwrap()).collect()
+        })
+        .await
+        .unwrap();
+        tokio::task::spawn_blocking(move || {
+            for mut conn in conns {
+                // A live mapping echoes; a closed or refused one reads EOF or a reset.
+                let _ = conn.write_all(b"x");
+                let mut buf = [0u8; 1];
+                match conn.read(&mut buf) {
+                    Ok(0) | Err(_) if !matches!(conn.read(&mut buf), Ok(1)) => {}
+                    other => panic!("round {round}: a connection outlived the remove: {other:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
