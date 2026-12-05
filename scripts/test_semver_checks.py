@@ -16,6 +16,7 @@
 """
 
 import re
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -24,8 +25,6 @@ from workflow_jobs import WORKFLOWS, job, top
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = WORKFLOWS / "semver.yml"
 PATHS = '["crates/**", "vendor/**", "Cargo.toml", "Cargo.lock", ".github/workflows/semver.yml"]'
-# chisel-rs and the crates whose types it re-exports (crates/cli/src/lib.rs).
-CHECKED = ["chisel-rs", "chisel-rs-server", "chisel-rs-client", "chisel-rs-core"]
 CORE_LOG = ROOT / "crates" / "core" / "src" / "log.rs"
 CORE_LIB = ROOT / "crates" / "core" / "src" / "lib.rs"
 CHISEL_RS_LIB = ROOT / "crates" / "cli" / "src" / "lib.rs"
@@ -40,6 +39,20 @@ def top_level_items(text):
 
 def hidden(attributes):
     return "#[doc(hidden)]" in attributes
+
+
+def re_exported_packages():
+    """The crates.io names of the crates whose items chisel_rs re-exports: each
+    `pub use chisel_x::` in crates/cli/src/lib.rs, through the workspace dependency that
+    renames the package (`chisel-server = { package = "chisel-rs-server", … }`)."""
+    with open(ROOT / "Cargo.toml", "rb") as f:
+        deps = tomllib.load(f)["workspace"]["dependencies"]
+    packages = {
+        key.replace("-", "_"): dep["package"]
+        for key, dep in deps.items()
+        if isinstance(dep, dict) and "package" in dep
+    }
+    return {packages[name] for name in re.findall(r"pub use (\w+)::", CHISEL_RS_LIB.read_text())}
 
 
 def workflow():
@@ -63,7 +76,9 @@ class SemverChecks(unittest.TestCase):
 
     def test_checks_chisel_rs_and_the_crates_it_re_exports(self):
         self.assertEqual(len(commands()), 1, commands())
-        self.assertEqual(re.findall(r"--package (\S+)", commands()[0]), CHECKED)
+        packages = re.findall(r"--package (\S+)", commands()[0])
+        self.assertEqual(packages[0], "chisel-rs")
+        self.assertEqual(sorted(packages[1:]), sorted(re_exported_packages()))
 
     def test_checks_against_crates_io_only(self):
         text = job(workflow(), "semver-checks")
