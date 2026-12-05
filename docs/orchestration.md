@@ -85,9 +85,9 @@ A release is a merge of `dev` into `main`, then a tag on that merge commit.
 The user approves each release; the orchestrator prepares the release PR and hands it over (merges need the user, see AGENTS.md).
 
 ### Release-merge dry run
-Check a release merge locally before opening the release PR, in a scratch clone so neither branch moves:
+Check a release merge locally before opening the release PR, in a scratch clone so neither branch moves. Clone from GitHub: a clone of the main clone would take its local `main` and `dev` branches, which may be behind `origin`.
 ```bash
-S=$(mktemp -d)/rel && git clone -q --no-local ~/code/JLCodeSource/chisel-rs "$S" && cd "$S"
+S=$(mktemp -d)/rel && git clone -q https://github.com/JLCodeSource/chisel-rs.git "$S" && cd "$S"
 git switch -q -c rel-main origin/main && before=$(git rev-parse HEAD)
 git merge --no-ff --no-edit -m "Merge dev for release vX.Y.Z (dry run)" origin/dev
 test "$(git rev-parse HEAD^{tree})" = "$(git rev-parse origin/dev^{tree})" && echo "tree == dev"
