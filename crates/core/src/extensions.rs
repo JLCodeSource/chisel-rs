@@ -3,6 +3,9 @@
 //!
 //! An extension takes part by adding a [`Capability`] to the lists the client and the server
 //! build from their configs; everything else here is shared.
+//!
+//! [`Extensions`] is visible because `chisel_rs::client` re-exports it: use it from there.
+//! The rest is internal, like everything else in this crate.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -10,12 +13,15 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// The top-level key of the offer in the `config` JSON, and of the answer in the reply.
+#[doc(hidden)]
 pub const KEY: &str = "ChiselRsExtensions";
 
 /// The version of the offer/answer envelope itself (`V`).
+#[doc(hidden)]
 pub const ENVELOPE: u32 = 1;
 
 /// One extension a peer implements, as negotiation sees it.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Capability {
     /// Short lowercase name, such as `identity` (§4).
@@ -29,6 +35,7 @@ pub struct Capability {
 
 /// One peer's side of the negotiation: what it implements and its wire-name domain. A peer
 /// without `--extended` has none, and negotiates nothing.
+#[doc(hidden)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Negotiation {
     pub capabilities: Vec<Capability>,
@@ -62,6 +69,7 @@ impl Negotiation {
 }
 
 /// The client's offer: for each extension name, every version it implements.
+#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offer {
     #[serde(rename = "V")]
@@ -91,6 +99,7 @@ impl Offer {
 }
 
 /// The server's answer: at most one version per offered name, and the server's domain.
+#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Answer {
     #[serde(rename = "V")]
@@ -185,6 +194,7 @@ impl fmt::Display for Extensions {
 }
 
 /// How a client reads the answer to its offer.
+#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// No payload: Go chisel, or chisel-rs without `--extended`.
@@ -203,6 +213,7 @@ pub enum Outcome {
 
 /// Read the `config` success payload `payload` as the answer to `offer`, made from this
 /// client's `capabilities`. `pinned` is the client's own domain, if it set one.
+#[doc(hidden)]
 pub fn read_answer(
     payload: &[u8],
     offer: &Offer,
@@ -255,6 +266,7 @@ fn parse_answer(payload: &[u8]) -> Option<Answer> {
 
 /// A wire-name domain (§4): dot-separated labels of ASCII letters, digits and `-`, each 1 to
 /// 63 bytes and not starting or ending with `-`, at most 253 bytes in all. So no `@`.
+#[doc(hidden)]
 pub fn validate_domain(domain: &str) -> Result<(), String> {
     let label_ok = |l: &str| {
         (1..=63).contains(&l.len())
