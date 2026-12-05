@@ -32,15 +32,6 @@ on:
   push:
     branches: [main, dev]
   pull_request:
-    paths:
-      - "**/Cargo.toml"
-      - "Cargo.lock"
-      - "**/build.rs"
-      - "**/README.md"
-      - "**/LICENSE"
-      - "vendor/russh/**"
-      - ".github/workflows/crates.yml"
-      - "scripts/publish-crates"
 permissions:
   contents: read
 concurrency:
@@ -50,9 +41,27 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 jobs:
+  # Pull requests are filtered here, not on the trigger, so the workflow always starts and
+  # the gate below always reports (crs-rgax). Pushes, releases and manual runs are not filtered.
+  changes:
+    name: Path filter
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          PATHS: '["**/Cargo.toml", "Cargo.lock", "**/build.rs", "**/README.md", "**/LICENSE", "vendor/russh/**", ".github/workflows/crates.yml", "scripts/publish-crates"]'
+        run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
+
   dry-run:
     name: Dry run
-    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    needs: changes
+    if: (github.event_name == 'pull_request' || github.event_name == 'push') && needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     env:
       REF: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -113,3 +122,17 @@ jobs:
             echo "Auth: crates.io Trusted Publishing"
           fi
           python3 "$RUNNER_TEMP/publish-crates" --tag "$TAG" --root .
+
+  # The required check (docs/orchestration.md, "Branch protection"): passes when every job
+  # passed or the path filter skipped it, fails when one failed or was cancelled. always(),
+  # because a skipped gate would count as passing.
+  gate:
+    name: Crates gate
+    needs: [changes, dry-run]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci-gate verdict

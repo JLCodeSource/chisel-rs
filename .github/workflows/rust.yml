@@ -1,7 +1,6 @@
 name: Rust
 on:
   pull_request:
-    paths: ["crates/**", "vendor/**", "fixtures/**", "Cargo.toml", "Cargo.lock", "Makefile", ".github/workflows/rust.yml"]
   push:
     branches: [main, dev, master]
     paths: ["crates/**", "vendor/**", "fixtures/**", "Cargo.toml", "Cargo.lock", "Makefile", ".github/workflows/rust.yml"]
@@ -11,8 +10,27 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  # Pull requests are filtered here, not on the trigger, so the workflow always starts and
+  # the gate below always reports (crs-rgax). Pushes keep the filter on the trigger.
+  changes:
+    name: Path filter
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          PATHS: '["crates/**", "vendor/**", "fixtures/**", "Cargo.toml", "Cargo.lock", "Makefile", ".github/workflows/rust.yml"]'
+        run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
+
   rust:
     name: fmt, clippy, test
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -47,6 +65,8 @@ jobs:
   # footnote or an unclosed HTML tag fails here instead of on docs.rs (crs-14d).
   doc:
     name: rustdoc (-D warnings)
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -59,6 +79,8 @@ jobs:
   # the workspace, with its own Cargo.lock and target dir. Nothing in it is skipped.
   russh:
     name: vendored russh tests
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -79,6 +101,8 @@ jobs:
   # non-unix ctrl_c fallback (crs-o7t), which Linux never builds.
   os:
     name: build, clippy, test (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -100,3 +124,17 @@ jobs:
       # --no-fail-fast: one platform quirk must not hide the others.
       - run: cargo test --workspace --no-fail-fast
       - run: cargo build --release
+
+  # The required check (docs/orchestration.md, "Branch protection"): passes when every job
+  # passed or the path filter skipped it, fails when one failed or was cancelled. always(),
+  # because a skipped gate would count as passing.
+  gate:
+    name: Rust gate
+    needs: [changes, rust, doc, russh, os]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci-gate verdict

@@ -8,7 +8,6 @@ name: Fuzz
 #   finding (the `seconds` input changes the length).
 on:
   pull_request:
-    paths: ["crates/core/**", "crates/tunnel/**", "crates/server/**", "vendor/**", "fixtures/**", "fuzz/**", "Cargo.toml", ".github/workflows/fuzz.yml"]
   schedule:
     - cron: "41 4 * * 3" # weekly, Wednesday 04:41 UTC
   workflow_dispatch:
@@ -22,8 +21,27 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  # Pull requests are filtered here, not on the trigger, so the workflow always starts and
+  # the gate below always reports (crs-rgax). The schedule and manual runs are not filtered.
+  changes:
+    name: Path filter
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          PATHS: '["crates/core/**", "crates/tunnel/**", "crates/server/**", "vendor/**", "fixtures/**", "fuzz/**", "Cargo.toml", ".github/workflows/fuzz.yml"]'
+        run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
+
   replay:
     name: replay seeds and regressions (stable)
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -91,3 +109,17 @@ jobs:
           name: fuzz-${{ matrix.target }}-crash
           path: fuzz/artifacts/
           if-no-files-found: ignore
+
+  # The required check (docs/orchestration.md, "Branch protection"): passes when every job
+  # passed or the path filter skipped it, fails when one failed or was cancelled. always(),
+  # because a skipped gate would count as passing.
+  gate:
+    name: Fuzz gate
+    needs: [changes, replay, fuzz]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci-gate verdict
