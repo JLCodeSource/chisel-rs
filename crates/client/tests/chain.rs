@@ -106,7 +106,7 @@ fn a_chain_needs_extended() {
         h
     }];
     let err = Client::new(config).unwrap_err();
-    assert!(matches!(err, Error::NeedsExtended(_)), "{err:?}");
+    assert!(matches!(err, Error::Extension(_)), "{err:?}");
     assert_eq!(err.to_string(), "chain requires extended");
 }
 
