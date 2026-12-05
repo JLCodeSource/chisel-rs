@@ -203,9 +203,8 @@ async fn a_password_session_does_not_agree_mappings() {
 /// A configured key session of `key` on an extended server with mappings on, with the
 /// server's captured log lines.
 pub(super) struct Fixture {
-    pub file: File,
-    pub ids: Arc<Identities>,
-    pub hub: Arc<Hub>,
+    /// Removed on drop.
+    _file: File,
     pub handle: Handle,
     pub mapper: Mapper,
     pub lines: Arc<Mutex<Vec<String>>>,
@@ -224,9 +223,7 @@ pub(super) async fn fixture_with(tag: &str, key: &TestKey, settings: Settings) -
     let answer = configure(&handle).await;
     assert_eq!(answer["Accept"]["mappings"], 1, "{answer}");
     Fixture {
-        file,
-        ids,
-        hub,
+        _file: file,
         handle,
         mapper,
         lines,
