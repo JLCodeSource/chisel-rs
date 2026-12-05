@@ -301,6 +301,14 @@ fn golden(name: &str) -> String {
         .replace("{version}", "0.0.0-src")
 }
 
+// The `chisel-rs extensions:` block (decision 0005 §1), printed after all of Go's text.
+fn extensions_block() -> String {
+    let path = format!("{}/src/help/extensions.txt", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read_to_string(path).expect("extensions help")
+}
+
+/// Root help is Go's byte for byte. `server` and `client` help is Go's byte for byte as a
+/// prefix, followed only by the `chisel-rs extensions:` block (decision 0005 §1).
 #[test]
 fn help_screens_match_go_byte_for_byte() {
     let cases: &[(&[&str], &str)] = &[
@@ -318,7 +326,11 @@ fn help_screens_match_go_byte_for_byte() {
         let o = chisel(args);
         assert_eq!(o.status.code(), Some(0), "{args:?}: {o:?}");
         assert_eq!(err(&o), "", "{args:?}");
-        assert_eq!(out(&o), golden(name), "{args:?}");
+        let want = match *name {
+            "root" => golden(name),
+            _ => golden(name) + &extensions_block(),
+        };
+        assert_eq!(out(&o), want, "{args:?}");
     }
 }
 
