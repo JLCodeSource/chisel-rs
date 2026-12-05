@@ -1,0 +1,39 @@
+name: Semver
+# The chisel_rs library API follows semver from 0.2 (decision 0004 section 6, crs-246):
+# within 0.2.x, changes are additive. cargo-semver-checks compares this tree's `chisel-rs`
+# with its newest release on crates.io and fails on a breaking change the version number
+# does not allow (in 0.x, one that needs 0.3).
+#
+# Only `chisel-rs` is checked. The internal crates (chisel-rs-core, -tunnel, -client,
+# -server, and the russh fork) have no stable API and `chisel-rs` pins them exactly, so
+# their changes are not an embedder's concern.
+#
+# The tool is pinned: a new release brings new lints, which belong in a reviewed bump, not
+# in an unrelated pull request. Bump it with the Rust toolchain when it stops reading the
+# stable rustdoc JSON.
+on:
+  pull_request:
+    branches: [main, dev]
+    paths: ["crates/**", "vendor/**", "Cargo.toml", "Cargo.lock", ".github/workflows/semver.yml"]
+  push:
+    branches: [main, dev]
+    paths: ["crates/**", "vendor/**", "Cargo.toml", "Cargo.lock", ".github/workflows/semver.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  semver-checks:
+    name: chisel-rs API against crates.io
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-semver-checks@0.52.0
+      - run: cargo semver-checks --package chisel-rs

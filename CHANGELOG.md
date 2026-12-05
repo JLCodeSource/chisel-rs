@@ -2,6 +2,12 @@
 
 This is the changelog of chisel-rs, the Rust port. The history of the upstream Go project it ports is in the README's upstream section.
 
+## [Unreleased]
+
+### Releases and testing
+
+- CI runs `cargo semver-checks` on the `chisel_rs` library API against its newest release on crates.io, so 0.2.x stays additive ([decision 0004](docs/decisions/0004-embedding-api.md), section 6).
+
 ## [0.2.0] - 2026-12-05
 
 chisel-rs becomes embeddable, keeps its performance lead, and closes more gaps with Go chisel. The wire protocol and the `chisel` command line are unchanged: a v0.2 binary is a drop-in replacement for v0.1, and still interoperates with Go chisel in both directions.

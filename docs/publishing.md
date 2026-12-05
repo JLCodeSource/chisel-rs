@@ -123,6 +123,22 @@ it.
   README, not in its version number. A rebase onto a newer russh takes that russh's version
   (for example 0.66.0) and starts its own patch count from there.
 
+## API compatibility
+
+The `chisel_rs` library API follows semver from 0.2: within 0.2.x, changes are additive
+(decision 0004, section 6). The `Semver` workflow
+([`.github/workflows/semver.yml`](../.github/workflows/semver.yml)) runs, on every pull
+request to and push to `dev` or `main` that touches Rust code or manifests:
+
+```sh
+cargo semver-checks --package chisel-rs
+```
+
+It compares the tree with the newest `chisel-rs` on crates.io, so the baseline moves on with
+each release. A breaking change fails it until the workspace version says 0.3. Only
+`chisel-rs` is checked: the internal crates promise nothing. The `cargo-semver-checks`
+version is pinned in the workflow; run the same version locally.
+
 ## Dry run
 
 `python3 scripts/publish-crates --dry-run` runs the first two commands below; the
