@@ -124,6 +124,15 @@ How a requested mapping is checked:
     an unlisted address.
   - For a host-name rule, the server dials the name as resolved at connection time. That is what the
     operator allowed, and the doc says so.
+  - **Internal addresses** (answer to open question 3, crs-t6dx): loopback (`127.0.0.0/8`,
+    `::1`), link-local (`169.254.0.0/16`, which holds cloud metadata at `169.254.169.254`, and
+    `fe80::/10`) and unspecified (`0.0.0.0`, `::`) addresses, IPv4-mapped ones included, are
+    refused unless a CIDR rule names them explicitly: only a rule whose prefix lies wholly
+    within one of those blocks reaches them (`127.0.0.1/32`, `127.0.0.0/8`,
+    `169.254.169.254`). A broad rule (`0.0.0.0/0`, `::/0`, `169.254.0.0/15`) never does, and a
+    host-name rule never does either, whatever the name resolves to. This is the same check
+    as a VPN identity's `vpn.allow` (0007), one implementation shared by both
+    (`chisel_core::prefix`).
   - The local side is the client's own business.
 - **Reverse** `R:bind:port:host:port[/proto]`: the server-side `bind:port/proto` must match a
   `reverse` rule. The client-side destination is the client's own business (it dials locally).
@@ -339,6 +348,8 @@ The parity suite is untouched, and passes in the 0005 `EXTENDED=1` lane with map
 3. Should host-name forward rules also resolve and check against a deny list (for example cloud
    metadata `169.254.169.254`, loopback)? This design leaves name rules dialled by name, and
    recommends CIDR rules wherever an address is known.
+   *Answered:* loopback, link-local and unspecified addresses are refused unless a CIDR rule
+   names them explicitly, for name rules and broad CIDR rules alike (§3, "Internal addresses").
 4. A server-to-client notification (`mapping-changed@D`) instead of the 30 s list poll: worth a
    capability version 2?
 5. Should `--control` accept a TCP address guarded by a token, for platforms without Unix sockets?
