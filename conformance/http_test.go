@@ -156,6 +156,22 @@ func TestBackendLogsReverseProxyEnabled(t *testing.T) {
 	assertContains(t, "server logs", srv.Logs(), "server: Reverse proxy enabled")
 }
 
+// assertBadGateway checks that a request through srv's --backend proxy is
+// answered as Go's httputil.ReverseProxy answers a failed backend
+// (defaultErrorHandler): "502 Bad Gateway" with an empty body, and
+// "http: proxy error: <err>" on the standard logger, with err given as a
+// regexp.
+func assertBadGateway(t *testing.T, srv *harness.Server, err string) {
+	t.Helper()
+	r := harness.Get(t, httpURL(srv, "/x"))
+	if r.Status != http.StatusBadGateway || r.Body != "" || r.Header.Get("Content-Length") != "0" {
+		t.Fatalf("got %d %q (Content-Length %q), want 502 with an empty body",
+			r.Status, r.Body, r.Header.Get("Content-Length"))
+	}
+	line := regexp.MustCompile(`(?m)^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d http: proxy error: ` + err)
+	waitFor(t, 5*time.Second, "proxy error line", func() bool { return line.MatchString(srv.Logs()) })
+}
+
 // B-127: an unreachable backend is answered "502 Bad Gateway" with an empty
 // body, and the dial error is logged as Go's httputil.ReverseProxy does
 // (defaultErrorHandler: log.Printf("http: proxy error: %v", err), then
@@ -165,14 +181,7 @@ func TestBackendLogsReverseProxyEnabled(t *testing.T) {
 func TestBackendUnreachableIsBadGatewayAndLogged(t *testing.T) {
 	port := harness.FreePort(t)
 	srv := harness.StartServer(t, "--backend", fmt.Sprintf("http://127.0.0.1:%d", port))
-	r := harness.Get(t, httpURL(srv, "/x"))
-	if r.Status != http.StatusBadGateway || r.Body != "" || r.Header.Get("Content-Length") != "0" {
-		t.Fatalf("got %d %q (Content-Length %q), want 502 with an empty body",
-			r.Status, r.Body, r.Header.Get("Content-Length"))
-	}
-	line := regexp.MustCompile(`(?m)^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d http: proxy error: ` +
-		regexp.QuoteMeta(refusedDial(t, port)) + `$`)
-	waitFor(t, 5*time.Second, "proxy error line", func() bool { return line.MatchString(srv.Logs()) })
+	assertBadGateway(t, srv, regexp.QuoteMeta(refusedDial(t, port)))
 }
 
 // B-127: a backend that accepts and reads the request, then hangs up before
@@ -200,13 +209,7 @@ func TestBackendHangupBeforeAnswerIsBadGatewayAndLogged(t *testing.T) {
 				tc.hangup(c)
 			})
 			srv := harness.StartServer(t, "--backend", "http://"+addr)
-			r := harness.Get(t, httpURL(srv, "/x"))
-			if r.Status != http.StatusBadGateway || r.Body != "" || r.Header.Get("Content-Length") != "0" {
-				t.Fatalf("got %d %q (Content-Length %q), want 502 with an empty body",
-					r.Status, r.Body, r.Header.Get("Content-Length"))
-			}
-			line := regexp.MustCompile(`(?m)^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d http: proxy error: ` + tc.err(addr) + `$`)
-			waitFor(t, 5*time.Second, "proxy error line", func() bool { return line.MatchString(srv.Logs()) })
+			assertBadGateway(t, srv, tc.err(addr))
 		})
 	}
 }
@@ -246,13 +249,7 @@ func TestBackendHangupMidHeadIsBadGatewayAndLogged(t *testing.T) {
 					hang.hangup(c)
 				})
 				srv := harness.StartServer(t, "--backend", "http://"+addr)
-				r := harness.Get(t, httpURL(srv, "/x"))
-				if r.Status != http.StatusBadGateway || r.Body != "" || r.Header.Get("Content-Length") != "0" {
-					t.Fatalf("got %d %q (Content-Length %q), want 502 with an empty body",
-						r.Status, r.Body, r.Header.Get("Content-Length"))
-				}
-				line := regexp.MustCompile(`(?m)^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d http: proxy error: ` + regexp.QuoteMeta(want) + `$`)
-				waitFor(t, 5*time.Second, "proxy error line", func() bool { return line.MatchString(srv.Logs()) })
+				assertBadGateway(t, srv, regexp.QuoteMeta(want))
 			})
 		}
 	}
