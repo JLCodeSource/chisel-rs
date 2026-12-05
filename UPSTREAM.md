@@ -63,7 +63,8 @@ These can conflict on a sync. Re-apply the change on conflict.
 - `test/e2e/setup_test.go`, `test/e2e/socks_udp_test.go`: a race-free SOCKS UDP disconnect test (pf-pln).
 - `share/tunnel/socks_test.go`: `newSocksTestProxy` takes its port from `socksTestPort` (pf-qh3k).
 - `client/client_test.go`: `TestCustomHeaders` takes its remote's port from `freeTestPort` instead of 9000,
-  and `TestCustomHeadersWithPort9000Held` runs it with port 9000 taken (pf-81n).
+  waits for the header with a timeout rather than an unbounded `WaitGroup`, and
+  `TestCustomHeadersWithPort9000Held` runs it with port 9000 taken (pf-81n).
 - `test/bench/perf.md`: a link to our benchmark workflow and results (crs-cl3.1).
 - `go.mod`, `go.sum`: `golang.org/x/net` 0.63.0, `x/crypto` 0.59.0, `x/sync` 0.25.0, `x/sys` 0.50.0,
   `x/text` 0.44.0 and `go 1.26.0`, from a Dependabot bump (0c90dcb, reviewed in pf-u21) merged

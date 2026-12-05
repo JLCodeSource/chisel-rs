@@ -5,7 +5,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"sync"
 	"testing"
 	"time"
 
@@ -14,14 +13,15 @@ import (
 )
 
 func TestCustomHeaders(t *testing.T) {
-	//fake server, records the header for the main goroutine to
-	//assert (t.Fatal must not be called from the handler goroutine)
-	wg := sync.WaitGroup{}
-	wg.Add(1)
-	var gotFoo string
+	//fake server, hands the header to the main goroutine to assert
+	//(t.Fatal must not be called from the handler goroutine); only the
+	//first request counts, as the client may retry
+	gotFoo := make(chan string, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
-		gotFoo = req.Header.Get("Foo")
-		wg.Done()
+		select {
+		case gotFoo <- req.Header.Get("Foo"):
+		default:
+		}
 	}))
 	defer server.Close()
 	//client
@@ -38,12 +38,19 @@ func TestCustomHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	go c.Run()
+	ran := make(chan error, 1)
+	go func() { ran <- c.Run() }()
+	defer c.Close()
 	//wait for the fake server to receive the request
-	wg.Wait()
-	c.Close()
-	if gotFoo != "Bar" {
-		t.Fatalf("expected header Foo to be 'Bar', got %q", gotFoo)
+	select {
+	case foo := <-gotFoo:
+		if foo != "Bar" {
+			t.Fatalf("expected header Foo to be 'Bar', got %q", foo)
+		}
+	case err := <-ran:
+		t.Fatalf("client stopped before reaching the server: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the server got no request from the client")
 	}
 }
 
