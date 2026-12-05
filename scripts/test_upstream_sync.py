@@ -132,6 +132,14 @@ class Refusals(Repos):
         self.assertEqual(r.returncode, 2)
         self.assertIn("never on main", r.stderr)
 
+    def test_refuses_dev(self):
+        # dev is the integration branch (crs-1zz): a sync lands there only through a bead PR.
+        self.upstream_release("v1.1.0", main_go="package main // v1.1\n")
+        git(self.fork, "switch", "-q", "-c", "dev")
+        r = self.sync("v1.1.0")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("never on dev", r.stderr)
+
     def test_refuses_an_older_or_unrelated_tag(self):
         self.upstream_release("v1.1.0", main_go="package main // v1.1\n")
         self.assertEqual(self.sync("v1.1.0").returncode, 0)
