@@ -297,6 +297,54 @@ impl MappingPolicy {
     }
 }
 
+impl MappingPolicy {
+    /// The connection cap of a reverse mapping on `bind:port`: the smallest `conns` among
+    /// the rules that allow it; `None` is unlimited (§7).
+    pub fn reverse_conns(
+        &self,
+        bind: &str,
+        port: u16,
+        proto: Proto,
+        allow_privileged: bool,
+    ) -> Option<u32> {
+        let ip = bind.parse::<IpAddr>().ok();
+        self.reverse
+            .iter()
+            .filter(|r| {
+                Some(r.bind) == ip
+                    && r.ports.allows(port, allow_privileged)
+                    && proto_ok(r.proto, proto)
+            })
+            .filter_map(|r| r.conns)
+            .min()
+    }
+
+    /// The connection cap of a forward mapping to `host:port`, whose checked addresses are
+    /// `addrs`: the smallest `conns` among the rules that allow any of them.
+    pub fn forward_conns(
+        &self,
+        host: &str,
+        addrs: &[IpAddr],
+        port: u16,
+        proto: Proto,
+        allow_privileged: bool,
+    ) -> Option<u32> {
+        let name = host
+            .parse::<IpAddr>()
+            .is_err()
+            .then(|| host.to_ascii_lowercase());
+        self.forward
+            .iter()
+            .filter(|r| r.ports.allows(port, allow_privileged) && proto_ok(r.proto, proto))
+            .filter(|r| match &r.to {
+                Target::Cidr(c) => addrs.iter().any(|ip| c.contains(*ip)),
+                to => name.as_deref().is_some_and(|n| to.names(n)),
+            })
+            .filter_map(|r| r.conns)
+            .min()
+    }
+}
+
 impl Target {
     fn parse(s: &str) -> Result<Target, String> {
         if s.contains('/') || s.parse::<IpAddr>().is_ok() {
