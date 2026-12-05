@@ -641,3 +641,40 @@ fn a_bad_chain_file_is_fatal_naming_the_file_and_hop() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Decision 0012 §1: a chain file can hold passwords, so the client warns when group or others
+/// can read it (as OpenSSH does for keys), and still runs.
+#[cfg(unix)]
+#[test]
+fn a_chain_file_readable_by_others_is_warned_about() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("chisel-chain-mode-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let port = common::free_port().to_string();
+    for (mode, warned) in [(0o600, false), (0o640, true), (0o604, true)] {
+        let file = dir.join(format!("chain-{mode:o}.json"));
+        // A bad hop makes the run fail fast, after the file was read.
+        std::fs::write(&file, r#"{"hops":[{"server":"a:1","auth":"nocolon"}]}"#).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        let chain = format!("@{}", file.display());
+        let o = chisel_bounded(&[
+            "client",
+            "--extended",
+            "--chain",
+            &chain,
+            "http://127.0.0.1:1",
+            &port,
+        ]);
+        let want = format!(
+            "client: chain file {} is readable by group or others (mode {mode:o}); it can hold passwords",
+            file.display()
+        );
+        assert_eq!(
+            err(&o).contains(&want),
+            warned,
+            "mode {mode:o}: {}",
+            err(&o)
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
