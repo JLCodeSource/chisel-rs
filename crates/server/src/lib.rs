@@ -16,6 +16,7 @@ mod mappings;
 mod reverse;
 mod session;
 mod users;
+mod vpn;
 
 pub use handle::{Config, Error, Server, TlsConfig, User};
 
