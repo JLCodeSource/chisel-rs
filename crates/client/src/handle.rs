@@ -581,6 +581,19 @@ fn validate_remotes(specs: &[String]) -> Result<Vec<Remote>, String> {
 mod tests {
     use super::*;
 
+    /// Decision 0006 §4, §6: a client with a key offers `identity`, which a server requires
+    /// of every session it authenticated by key; without a key it offers nothing.
+    #[test]
+    fn identity_is_offered_only_with_a_key() {
+        let mut config = Config {
+            extended: true,
+            ..Config::default()
+        };
+        assert!(capabilities(&config).is_empty());
+        config.identity = "key".into();
+        assert_eq!(capabilities(&config), [chisel_core::identities::CAPABILITY]);
+    }
+
     /// `udpsocks` is a real remote now (B-096/B-106), no longer "not implemented yet".
     #[test]
     fn udpsocks_remotes_are_accepted() {
