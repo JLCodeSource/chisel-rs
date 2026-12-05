@@ -855,13 +855,8 @@ Cog3JMeTrb3LiPHgN6gU2P30MRp6L1j1J/MtlOAr5rux
             .stderr(Stdio::null())
             .spawn()?;
 
-        // Wait for the socket to be created
-        while agent_path.canonicalize().is_err() {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-
         let public = key.public_key();
-        let stream = tokio::net::UnixStream::connect(&agent_path).await?;
+        let stream = crate::test_agent::connect_agent(&agent_path).await?;
         let mut client = agent::client::AgentClient::connect(stream);
         client.add_identity(&key, &[]).await?;
         client.request_identities().await?;
@@ -1100,10 +1095,8 @@ Cog3JMeTrb3LiPHgN6gU2P30MRp6L1j1J/MtlOAr5rux
             .stderr(Stdio::null())
             .spawn()?;
 
-        // Wait for the socket to be created
-        while agent_path.canonicalize().is_err() {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        // Wait until the agent accepts (crs-kb92).
+        crate::test_agent::connect_agent(&agent_path).await?;
 
         Ok((agent, agent_path, dir))
     }

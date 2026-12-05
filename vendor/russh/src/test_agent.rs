@@ -1,15 +1,30 @@
 //! Test support for the ssh-agent tests (crs-kb92, test-only, not a `CHISEL PATCH`).
 
+use std::io::ErrorKind;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use tokio::net::UnixStream;
 
-/// Connect to the ssh-agent listening on `path`, once its socket exists.
+/// How long a test waits for a freshly spawned ssh-agent to accept.
+const AGENT_READY: Duration = Duration::from_secs(10);
+
+/// Connect to the ssh-agent at `path`, retrying until it accepts. ssh-agent creates the socket
+/// file at `bind` and accepts only after `listen`, so until then a connect fails with
+/// `NotFound` (no file yet) or `ConnectionRefused` (file, no listener).
 pub(crate) async fn connect_agent(path: &Path) -> std::io::Result<UnixStream> {
-    while path.canonicalize().is_err() {
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let deadline = Instant::now() + AGENT_READY;
+    loop {
+        match UnixStream::connect(path).await {
+            Err(e)
+                if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused)
+                    && Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            result => return result,
+        }
     }
-    UnixStream::connect(path).await
 }
 
 #[cfg(test)]

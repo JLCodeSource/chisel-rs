@@ -1623,10 +1623,8 @@ mod future_certificate {
             .spawn()
             .unwrap();
 
-        // Wait for the socket to be created
-        while agent_path.canonicalize().is_err() {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        // Wait until the agent accepts (crs-kb92).
+        crate::test_agent::connect_agent(&agent_path).await.unwrap();
 
         (agent, agent_path, dir)
     }
