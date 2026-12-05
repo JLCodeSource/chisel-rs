@@ -38,19 +38,17 @@ func TestSocksTestPortIsFreeForUDP(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer held.Close()
-	heldAddr := held.LocalAddr().String()
-	first := true
+	// Offer the UDP-held port first, as a TCP listener already bound to it.
+	tcpOnly, err := net.Listen("tcp", held.LocalAddr().String())
+	if err != nil {
+		t.Skipf("held UDP port is not free for TCP: %v", err)
+	}
 	listen := func() (net.Listener, error) {
-		if first {
-			first = false
-			return net.Listen("tcp", heldAddr)
+		if l := tcpOnly; l != nil {
+			tcpOnly = nil
+			return l, nil
 		}
 		return listenSocksTestPort()
-	}
-	if l, err := net.Listen("tcp", heldAddr); err != nil {
-		t.Skipf("held UDP port is not free for TCP: %v", err)
-	} else {
-		l.Close()
 	}
 	port := socksTestPort(t, listen)
 	udp, err := net.ListenPacket("udp", net.JoinHostPort("127.0.0.1", port))
