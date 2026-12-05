@@ -3,7 +3,7 @@
 //! `vpn-packets@D` channel. chisel-rs only: used only when `vpn` was agreed.
 
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -22,6 +22,8 @@ pub const CAPABILITY: Capability = Capability {
 pub const SETUP: &str = "vpn-setup";
 /// The packet channel (0007 §2.2), before its `@<domain>`.
 pub const PACKETS: &str = "vpn-packets";
+/// A TCP flow's channel (0007 §2.3), before its `@<domain>`.
+pub const TCP: &str = "vpn-tcp";
 
 /// `<name>@<domain>`, the wire name of `name` in a session whose domain is `domain`.
 pub fn wire_name(name: &str, domain: &str) -> String {
@@ -174,6 +176,17 @@ impl VpnPolicy {
     pub fn allows(&self, ip: IpAddr) -> bool {
         self.allow.iter().any(|p| p.contains(ip))
     }
+}
+
+/// The extra data of a flow channel open, `vpn-tcp@D` or `vpn-udp@D` (0007 §2.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowOpen {
+    /// Where the flow goes: an address, never a name.
+    #[serde(rename = "Dst")]
+    pub dst: SocketAddr,
+    /// The client's end, for logs only: the server never routes by it.
+    #[serde(rename = "Src", default, skip_serializing_if = "Option::is_none")]
+    pub src: Option<String>,
 }
 
 /// The `vpn-setup@D` request payload (0007 §2.1).
@@ -433,6 +446,83 @@ mod tests {
         assert!(policy.allows("fd00::5".parse().unwrap()));
         assert!(!policy.allows("8.8.8.8".parse().unwrap()));
         assert!(!VpnPolicy { allow: vec![] }.allows("10.0.0.1".parse().unwrap()));
+    }
+
+    /// Loopback, link-local (cloud metadata at 169.254.169.254) and unspecified addresses
+    /// are reached only through a prefix that lies wholly within them: `0.0.0.0/0` or
+    /// `::/0` does not name them (as for mappings, crs-10g.7).
+    #[test]
+    fn internal_addresses_need_a_prefix_that_names_them() {
+        let internal = [
+            "127.0.0.1",
+            "127.9.9.9",
+            "169.254.169.254",
+            "0.0.0.0",
+            "::1",
+            "::",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+        ];
+        let everything = VpnPolicy {
+            allow: ps(&["0.0.0.0/0", "::/0"]),
+        };
+        for ip in internal {
+            assert!(!everything.allows(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "8.8.8.8",
+            "10.0.0.1",
+            "2001:db8::1",
+            "169.255.0.1",
+            "126.0.0.1",
+        ] {
+            assert!(everything.allows(ip.parse().unwrap()), "{ip}");
+        }
+        let wide = VpnPolicy {
+            allow: ps(&["0.0.0.0/1", "169.254.0.0/15", "fe80::/9"]),
+        };
+        for ip in ["127.0.0.1", "169.254.169.254", "fe80::1"] {
+            assert!(!wide.allows(ip.parse().unwrap()), "{ip}");
+        }
+        let named = VpnPolicy {
+            allow: ps(&[
+                "127.0.0.0/8",
+                "169.254.169.254/32",
+                "0.0.0.0/32",
+                "::1/128",
+                "::/128",
+                "fe80::/10",
+                "::ffff:127.0.0.0/104",
+                "::ffff:169.254.0.0/112",
+            ]),
+        };
+        for ip in internal {
+            assert!(named.allows(ip.parse().unwrap()), "{ip}");
+        }
+        assert!(!named.allows("169.254.0.1".parse().unwrap()));
+    }
+
+    /// 0007 §2.3: a flow open's JSON; `Src` is optional, and `Dst` an address with a port.
+    #[test]
+    fn flow_open_json() {
+        let open: FlowOpen =
+            serde_json::from_str(r#"{"Dst":"10.0.0.5:443","Src":"100.64.3.7:51123"}"#).unwrap();
+        assert_eq!(open.dst, "10.0.0.5:443".parse().unwrap());
+        assert_eq!(open.src.as_deref(), Some("100.64.3.7:51123"));
+        let v6: FlowOpen = serde_json::from_str(r#"{"Dst":"[fd00::5]:22"}"#).unwrap();
+        assert_eq!(v6.dst, "[fd00::5]:22".parse().unwrap());
+        assert_eq!(
+            serde_json::to_string(&v6).unwrap(),
+            r#"{"Dst":"[fd00::5]:22"}"#
+        );
+        for bad in [
+            r#"{"Dst":"example.com:443"}"#,
+            r#"{"Dst":"10.0.0.5"}"#,
+            "{}",
+        ] {
+            assert!(serde_json::from_str::<FlowOpen>(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

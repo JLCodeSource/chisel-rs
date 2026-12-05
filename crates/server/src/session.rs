@@ -2289,6 +2289,201 @@ pub(crate) mod tests {
             );
         }
 
+        fn tcp_channel() -> String {
+            vpn::wire_name(vpn::TCP, DOMAIN)
+        }
+
+        fn flow(dst: &str) -> Vec<u8> {
+            serde_json::json!({"Dst": dst, "Src": "100.64.0.1:40000"})
+                .to_string()
+                .into_bytes()
+        }
+
+        /// Alice's VPN may reach `allow`.
+        fn alice_may_reach(tag: &str, allow: &[&str]) -> (File, Arc<Identities>) {
+            let file = File::new(
+                &format!("session-vpn-{tag}"),
+                &serde_json::json!({"alice": {"keys": [alice().line], "vpn": {"allow": allow}}}),
+            );
+            let ids = file.load();
+            (file, ids)
+        }
+
+        /// Alice's session after a successful `vpn-setup@D`.
+        async fn set_up(
+            options: Options,
+        ) -> (client::Handle<Client>, tokio::sync::oneshot::Sender<()>) {
+            let (handle, _, stop) = configured(options, alice(), BOTH).await;
+            let reply = handle
+                .global_request(&setup_request(), b"{}")
+                .await
+                .unwrap();
+            assert!(matches!(reply, GlobalRequestReply::Success(_)), "{reply:?}");
+            (handle, stop)
+        }
+
+        /// The code and description of a refused channel open.
+        fn refusal<T: std::fmt::Debug>(opened: Result<T, russh::Error>) -> (u32, String) {
+            match opened {
+                Err(russh::Error::ChannelOpenFailure(f)) => match f {
+                    russh::ChannelOpenFailure::Other { code, reason } => (code, reason),
+                    f => (f.code(), String::new()),
+                },
+                other => panic!("not refused: {other:?}"),
+            }
+        }
+
+        /// A listener that echoes what each connection sends.
+        async fn echo_server() -> std::net::SocketAddr {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                while let Ok((mut conn, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let (mut r, mut w) = conn.split();
+                        let _ = tokio::io::copy(&mut r, &mut w).await;
+                    });
+                }
+            });
+            addr
+        }
+
+        async fn round_trip<S: AsyncReadExt + AsyncWriteExt + Unpin>(stream: &mut S, text: &[u8]) {
+            stream.write_all(text).await.unwrap();
+            let mut got = vec![0u8; text.len()];
+            stream.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, text);
+        }
+
+        /// §2.3, §4: a TCP flow to a destination the policy allows is dialled, and the
+        /// channel is its byte stream.
+        #[tokio::test]
+        async fn a_tcp_flow_within_policy_is_dialled_and_piped() {
+            let target = echo_server().await;
+            let (_file, ids) = alice_may_reach("tcp", &["10.0.0.0/8", "127.0.0.1/32"]);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _stop) = set_up(options).await;
+            let channel = handle
+                .channel_open_custom(tcp_channel(), &flow(&target.to_string()))
+                .await
+                .unwrap();
+            let mut stream = channel.into_stream();
+            round_trip(&mut stream, b"through the vpn").await;
+            let want = format!(
+                "vpn: tcp flow to {target} for alice (key {})",
+                alice().fingerprint
+            );
+            let lines = lines.lock().unwrap().clone();
+            assert!(lines.iter().any(|l| l.contains(&want)), "{lines:#?}");
+        }
+
+        /// §7: a destination outside the policy is refused as prohibited, without a dial,
+        /// and the refusal is logged with the identity.
+        #[tokio::test]
+        async fn a_tcp_flow_outside_policy_is_refused() {
+            let (_file, ids) = alice_may_reach("tcp-deny", &["10.0.0.0/8"]);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _stop) = set_up(options).await;
+            let opened = handle
+                .channel_open_custom(tcp_channel(), &flow("192.0.2.1:80"))
+                .await;
+            assert_eq!(
+                refusal(opened),
+                (1, "vpn flow to 192.0.2.1:80 not allowed".into())
+            );
+            let want = format!(
+                "vpn: Denied tcp flow to 192.0.2.1:80 for alice (key {}) (policy)",
+                alice().fingerprint
+            );
+            let lines = lines.lock().unwrap().clone();
+            assert!(lines.iter().any(|l| l.contains(&want)), "{lines:#?}");
+        }
+
+        /// §7, crs-10g.7: loopback and link-local (cloud metadata) are refused under
+        /// `0.0.0.0/0` before any dial; a prefix within them must name them.
+        #[tokio::test]
+        async fn internal_destinations_need_a_prefix_that_names_them() {
+            let target = echo_server().await;
+            let (_file, ids) = alice_may_reach("tcp-internal", &["0.0.0.0/0", "::/0"]);
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let (handle, _stop) = set_up(options).await;
+            for dst in [
+                target.to_string(),
+                "169.254.169.254:80".into(),
+                "[::1]:22".into(),
+            ] {
+                let opened = handle.channel_open_custom(tcp_channel(), &flow(&dst)).await;
+                assert_eq!(
+                    refusal(opened),
+                    (1, format!("vpn flow to {dst} not allowed"))
+                );
+            }
+        }
+
+        /// §2.3, §4: a failed dial is the open failure the `chisel` channel sends, so the
+        /// client can answer the SYN with a RST.
+        #[tokio::test]
+        async fn a_tcp_flow_to_a_closed_port_fails_to_connect() {
+            let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dst = closed.local_addr().unwrap().to_string();
+            drop(closed);
+            let (_file, ids) = alice_may_reach("tcp-closed", &["127.0.0.1/32"]);
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let (handle, _stop) = set_up(options).await;
+            let opened = handle.channel_open_custom(tcp_channel(), &flow(&dst)).await;
+            let (code, reason) = refusal(opened);
+            assert_eq!(code, 2);
+            assert!(reason.contains("connection refused"), "{reason}");
+        }
+
+        /// §2.4: flows open only after a successful setup, and with a well-formed open.
+        #[tokio::test]
+        async fn a_tcp_flow_needs_a_setup_and_a_well_formed_open() {
+            let (_file, ids) = alice_may_reach("tcp-order", &["10.0.0.0/8"]);
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let (handle, _, _stop) = configured(options, alice(), BOTH).await;
+            let opened = handle
+                .channel_open_custom(tcp_channel(), &flow("10.0.0.5:443"))
+                .await;
+            assert_eq!(refusal(opened), (1, "vpn not set up".into()));
+            let reply = handle
+                .global_request(&setup_request(), b"{}")
+                .await
+                .unwrap();
+            assert!(matches!(reply, GlobalRequestReply::Success(_)), "{reply:?}");
+            for bad in [&b"10.0.0.5:443"[..], br#"{"Dst":"example.com:443"}"#] {
+                let (code, reason) = refusal(handle.channel_open_custom(tcp_channel(), bad).await);
+                assert_eq!(code, 1);
+                assert!(reason.starts_with("invalid vpn flow: "), "{reason}");
+            }
+        }
+
+        /// §7: a reload applies to new flows, and does not interrupt established ones.
+        #[tokio::test]
+        async fn a_reload_applies_to_new_flows_only() {
+            let target = echo_server().await;
+            let (file, ids) = alice_may_reach("tcp-reload", &["127.0.0.1/32"]);
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let (handle, _stop) = set_up(options).await;
+            let channel = handle
+                .channel_open_custom(tcp_channel(), &flow(&target.to_string()))
+                .await
+                .unwrap();
+            let mut established = channel.into_stream();
+            file.rewrite(
+                &serde_json::json!({"alice": {"keys": [alice().line], "vpn": {"allow": ["10.0.0.0/8"]}}})
+                    .to_string(),
+            );
+            ids.reload().unwrap();
+            let opened = handle
+                .channel_open_custom(tcp_channel(), &flow(&target.to_string()))
+                .await;
+            assert_eq!(refusal(opened).0, 1);
+            round_trip(&mut established, b"still up").await;
+        }
+
         /// §2.2, §7: after setup, packets within policy reach the egress, its packets reach
         /// the client, and there is one packet channel per session.
         #[tokio::test]
