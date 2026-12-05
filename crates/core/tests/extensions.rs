@@ -212,3 +212,49 @@ fn domains_are_hostnames() {
         assert!(validate_domain(bad).is_err(), "{bad:?}");
     }
 }
+
+/// Decision 0005 §2 (amended for 0006 §6): an answer may carry per-extension `Data`. The
+/// server encodes it after `Accept`, and leaves it out when empty.
+#[test]
+fn the_answer_carries_per_extension_data() {
+    let offer = Offer::of(&[AUTH]);
+    let mut answer = Answer::select(&offer, &[AUTH], None);
+    answer.data.insert(
+        "auth".into(),
+        serde_json::json!({"Name": "alice", "Key": "SHA256:x"}),
+    );
+    assert_eq!(
+        answer.encode(),
+        br#"{"ChiselRsExtensions":{"V":1,"Accept":{"auth":2},"Data":{"auth":{"Key":"SHA256:x","Name":"alice"}}}}"#
+    );
+}
+
+/// The client keeps `Data` for the extensions it implements and agreed, and ignores the rest.
+#[test]
+fn the_client_keeps_data_only_for_agreed_extensions_it_knows() {
+    let offer = Offer::of(&[AUTH, TUN]);
+    let e = agreed(read_answer(
+        br#"{"ChiselRsExtensions":{"V":1,"Accept":{"auth":2},"Data":{"auth":{"Name":"alice"},"tun":{"x":1},"vpn":[1]}}}"#,
+        &offer,
+        &[AUTH, TUN],
+        None,
+    ));
+    assert_eq!(e.data("auth"), Some(&serde_json::json!({"Name": "alice"})));
+    assert_eq!(e.data("tun"), None, "not agreed");
+    assert_eq!(e.data("vpn"), None, "not implemented");
+}
+
+/// A `Data` that is not an object is a malformed answer.
+#[test]
+fn data_that_is_not_an_object_is_malformed() {
+    let offer = Offer::of(&[AUTH]);
+    assert_eq!(
+        read_answer(
+            br#"{"ChiselRsExtensions":{"V":1,"Accept":{"auth":2},"Data":[1]}}"#,
+            &offer,
+            &[AUTH],
+            None,
+        ),
+        Outcome::Malformed
+    );
+}
