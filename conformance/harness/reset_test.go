@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -27,7 +28,7 @@ func assertCut(t *testing.T, what string, c net.Conn) {
 // a reset (crs-5g1q); a port nothing listens on refuses instead.
 func assertDialCut(t *testing.T, what string, c net.Conn, err error) {
 	t.Helper()
-	if errors.Is(err, errConnReset) {
+	if err != nil && errors.Is(err, resetErrno(t)) {
 		return
 	}
 	if err != nil {
@@ -35,6 +36,29 @@ func assertDialCut(t *testing.T, what string, c net.Conn, err error) {
 	}
 	defer c.Close()
 	assertCut(t, what, c)
+}
+
+// resetErrno is the errno this platform fails a read with when the peer has
+// reset the connection (ECONNRESET on unix, WSAECONNRESET on Windows), found by
+// making one reset happen rather than hard-coding it per platform.
+func resetErrno(t *testing.T) syscall.Errno {
+	t.Helper()
+	addr := StartTCP(t, func(c net.Conn) {
+		c.Read(make([]byte, 1))
+		Reset(c)
+	})
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.Write([]byte("x"))
+	_, err = c.Read(make([]byte, 1))
+	var errno syscall.Errno
+	if !errors.As(err, &errno) {
+		t.Fatalf("read after a reset: got %v, want a syscall.Errno", err)
+	}
+	return errno
 }
 
 // Down cuts the connections the proxy holds and every new one until Up, which
