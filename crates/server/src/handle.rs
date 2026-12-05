@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chisel_core::extensions::{Capability, Negotiation};
+use chisel_core::extensions::{Capability, Negotiation, require_extended};
 use chisel_core::keys::HostKey;
 use chisel_core::lifecycle::Lifecycle;
 use chisel_core::log::{LogSink, Logger};
@@ -190,6 +190,16 @@ fn capabilities() -> Vec<Capability> {
     Vec::new()
 }
 
+/// The extension settings of `config` that are set, by field name: each needs `extended`
+/// (decision 0005 §7). Each extension adds its own, as the binary's `extension_flags` does.
+fn extension_settings(config: &Config) -> Vec<&'static str> {
+    let mut set = Vec::new();
+    if !config.extension_domain.is_empty() {
+        set.push("extension_domain");
+    }
+    set
+}
+
 /// A chisel server (Go `server.Server`). Needs a tokio runtime from [`Server::start`] on.
 /// Dropping it closes it.
 pub struct Server {
@@ -217,6 +227,8 @@ impl Server {
     /// Load the users, the host key, the backend and the TLS files (Go `NewServer`). Does not
     /// touch the network.
     pub fn new(config: Config) -> Result<Server, Error> {
+        require_extended(config.extended, &extension_settings(&config), "extended")
+            .map_err(Error::Extension)?;
         let extensions =
             Negotiation::from_config(config.extended, &config.extension_domain, capabilities())
                 .map_err(Error::Extension)?;

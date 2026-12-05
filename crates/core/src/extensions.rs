@@ -44,27 +44,35 @@ pub struct Negotiation {
 }
 
 impl Negotiation {
-    /// A handle's negotiation from its config: `None` without `extended`. An extension setting
-    /// without `extended`, or an invalid domain, is a config error (§4, §7).
+    /// A handle's negotiation from its config: `None` without `extended`. An invalid domain is
+    /// a config error (§4). [`require_extended`] has already checked the extension settings.
     pub fn from_config(
         extended: bool,
         domain: &str,
         capabilities: Vec<Capability>,
     ) -> Result<Option<Negotiation>, String> {
-        let domain = (!domain.is_empty()).then_some(domain);
         if !extended {
-            return match domain {
-                Some(_) => Err("extension_domain requires extended".into()),
-                None => Ok(None),
-            };
+            return Ok(None);
         }
-        if let Some(d) = domain {
+        let domain = (!domain.is_empty()).then(|| domain.to_owned());
+        if let Some(d) = &domain {
             validate_domain(d)?;
         }
         Ok(Some(Negotiation {
             capabilities,
-            domain: domain.map(str::to_owned),
+            domain,
         }))
+    }
+}
+
+/// Decision 0005 §1, §7: extension settings are valid only with extension mode on. `used`
+/// names the extension settings given; the error names the first and `extended`, the name of
+/// the switch (`extended` in a `Config`, `--extended` on the command line).
+#[doc(hidden)]
+pub fn require_extended(on: bool, used: &[&str], extended: &str) -> Result<(), String> {
+    match used.first() {
+        Some(setting) if !on => Err(format!("{setting} requires {extended}")),
+        _ => Ok(()),
     }
 }
 
