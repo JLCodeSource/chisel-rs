@@ -1,8 +1,8 @@
 # 0005: Opt-in extension mode and capability negotiation (v0.3)
 
 Status: accepted (bead crs-10g.1, epic crs-10g). The maintainer chose `--extended` (open
-question 1) and the design's defaults for questions 3 and 4; question 2 (the wire-name domain)
-stays open until the first extension defines its own SSH request or channel type.
+question 1), a runtime wire-name domain (question 2, §4), and the design's defaults for
+questions 3 and 4.
 
 Go source references are relative to `upstream/chisel/`; protocol sections (§) refer to
 [protocol.md](../protocol.md).
@@ -85,8 +85,10 @@ The server (`--extended`) answers in the `config` **success** reply payload, and
 request carried an offer**:
 
 ```json
-{"ChiselRsExtensions":{"V":1,"Accept":{"vpn":2}}}
+{"ChiselRsExtensions":{"V":1,"Accept":{"vpn":2},"Domain":"example.org"}}
 ```
+
+(`Domain` only when the server has one, §4.)
 
 All the cases:
 
@@ -213,13 +215,37 @@ Server with `--extended`, per session:
   only if the server was started with its VPN flags, and per user only if the authfile allows it
   (the per-user ACL is designed by each extension).
 - **Wire names** for an extension's own SSH global requests and channel types follow the SSH
-  local-name convention (RFC 4250 §4.6.1): `<name>@<domain>`, for example `tun@…` or
-  `mapping-add@…`.
+  local-name convention (RFC 4250 §4.6.1): `<name>@<domain>`, for example `tun@<domain>` or
+  `mapping-add@<domain>`.
   - Plain names are reserved to IANA and to Go chisel's own `config`/`ping`/`chisel`.
-  - The domain must be one the project controls. **Open question** for the maintainer: which
-    one (for example the GitHub Pages domain of the project's organisation).
   - Where OpenSSH already defines a type (`tun@openssh.com`, for crs-10g.2), the extension may
     reuse it unchanged.
+- **The domain is a runtime parameter, never built in** (open question 2, decided by the
+  maintainer). The project does not hardcode one: each deployment names a domain it controls.
+  - **Name.** `--extension-domain <domain>` on both commands, valid only with `--extended`
+    (like every extension flag, §1), and `extension_domain: String` in both embedding `Config`s
+    (empty: unset). Tests use `jlcodesource.github.io`.
+  - **The server's domain is the session's domain.** The server puts its domain in the answer
+    (`{"ChiselRsExtensions":{"V":1,"Accept":{…},"Domain":"example.org"}}`) and both peers use it
+    for every wire name in that session. So only the server has to be configured, and a fleet of
+    clients follows it. The alternative, each side configured and compared, needs every client
+    reconfigured when a server changes its domain, and turns a typo into a failed negotiation.
+    The answer is inside SSH, after the host-key check (§2), so it is as trustworthy as the
+    server itself.
+  - **A client may pin a domain.** A client that sets `--extension-domain` uses it as an
+    expectation: if the answer names another domain, or none, the client logs it and drops every
+    agreed extension that needs wire names, keeping the others. A client that does not set one
+    takes the server's.
+  - **Unset means no wire names.** A server without a domain accepts no extension that needs wire
+    names, and sends no `Domain`; such extensions are simply not agreed. There is no fallback to a
+    built-in domain. Extensions without wire names of their own (for example one that only adds
+    an auth method, or reuses `tun@openssh.com`) need no domain.
+  - **Validation.** A hostname-like string: dot-separated labels of ASCII letters, digits and
+    `-`, each 1 to 63 bytes, not starting or ending with `-`, at most 253 bytes in all; no `@`.
+    An invalid value is a config error at `Client::new` / `Server::new` (and so in the binary).
+    A client that receives an invalid `Domain` in an answer treats the answer as malformed.
+  - Each extension's capability says whether it needs wire names, so negotiation knows which
+    ones a missing or mismatched domain turns off.
 - **Extensions only add things.** An extension can add config keys inside its offer object, new
   global requests, new channel types and new auth methods. It never changes the meaning of an
   existing chisel message (`config`, `ping`, the `chisel` channel and its payload). That is what
@@ -309,7 +335,8 @@ key, reply payload, auth method or log line. Enforced by:
 ## Open questions for review
 
 1. Flag name: confirm `--extended` (recommended) over `--non-compatible`.
-2. The domain for `<name>@<domain>` wire names (§4).
+2. The domain for `<name>@<domain>` wire names (§4). Decided: a runtime parameter,
+   `--extension-domain`, carried in the server's answer; never a built-in domain.
 3. Should a missing required extension stop the client by default (as `--key` without a
    password fallback naturally does), or only fail the affected remotes? This design leaves it to
    each extension. A global `--extended=required` could be added later if operators want it.
