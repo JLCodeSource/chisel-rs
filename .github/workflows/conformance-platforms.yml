@@ -6,7 +6,10 @@ name: Conformance on macOS and Windows
 on:
   schedule:
     - cron: "23 2 * * *" # nightly, 02:23 UTC
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      run: {description: "go test -run filter (TEMPORARY, crs-7z5d repro)", default: ""}
+      count: {description: "runs per test", default: "2"}
   push:
     branches: [main]
     paths-ignore: ["docs/**", "**/*.md"]
@@ -63,12 +66,14 @@ jobs:
       # A failing go-go run is not fatal here: the platform's ratchet below is the gate.
       - name: Run the four combos
         env:
-          COUNT: 2
+          COUNT: ${{ inputs.count || 2 }}
+          RUN: ${{ inputs.run }}
         run: cd conformance && { go run ./cmd/matrix || echo "::notice::matrix reported failures; the ratchet decides"; }
       - name: Failing tests
         if: always()
         run: cd conformance && go run ./cmd/summary
       - name: Platform ratchet (conformance/expectations/${{ matrix.lane }})
+        if: inputs.run == ''
         run: cd conformance && go run ./cmd/ratchet
       - uses: actions/upload-artifact@v7
         if: always()
