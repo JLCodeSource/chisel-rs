@@ -1,7 +1,6 @@
 package ext_test
 
 import (
-	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -20,12 +19,10 @@ const (
 // and returns the client.
 func tunnelVia(t *testing.T, s *harness.Server) *harness.Proc {
 	t.Helper()
-	echo := harness.StartEcho(t)
-	local := harness.FreePort(t)
-	c := harness.StartClient(t, s, fmt.Sprintf("127.0.0.1:%d:%s", local, echo))
-	addr := fmt.Sprintf("127.0.0.1:%d", local)
-	harness.WaitPort(t, addr, harness.PortWait)
-	harness.AssertRoundTrip(t, addr)
+	remote, local := echoRemote(t)
+	c := harness.StartClient(t, s, remote)
+	harness.WaitPort(t, local, harness.PortWait)
+	harness.AssertRoundTrip(t, local)
 	return c
 }
 

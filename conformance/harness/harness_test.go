@@ -341,3 +341,20 @@ func TestRequireComboSkipsOutsideItsCombo(t *testing.T) {
 		t.Fatalf("ran = %v, want go-rust only", ran)
 	}
 }
+
+// A test of a chisel-rs client feature that any server takes (decision 0012: a chain's
+// servers are plain chisel) runs in every combo with that client, and skips elsewhere.
+func TestRequireClientSkipsOtherClients(t *testing.T) {
+	ran := map[string]bool{}
+	for _, c := range [][2]string{{"rust", "go"}, {"rust", "rust"}, {"go", "rust"}, {"", ""}} {
+		t.Run(c[0]+"-"+c[1], func(t *testing.T) {
+			t.Setenv("CHISEL_CLIENT_IMPL", c[0])
+			t.Setenv("CHISEL_SERVER_IMPL", c[1])
+			harness.RequireClient(t, "rust")
+			ran[c[0]+"-"+c[1]] = true
+		})
+	}
+	if !ran["rust-go"] || !ran["rust-rust"] || ran["go-rust"] || ran["-"] {
+		t.Fatalf("ran = %v, want rust-go and rust-rust only", ran)
+	}
+}
