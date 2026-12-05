@@ -1,1 +1,5 @@
 # The extension suite (EXT=1, conformance/ext, decision 0005 §6): tests expected to pass.
+TestExtNegotiationAgreesOnWhatBothImplement
+TestExtNegotiationPinnedDomainMismatch
+TestExtNegotiationServerAnswersOnlyAnOffer
+TestExtNegotiationWithAPlainChiselRsServer

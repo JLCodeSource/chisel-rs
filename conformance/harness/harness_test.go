@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -312,5 +313,31 @@ func TestLogTimesRecordsWhenEachLineArrived(t *testing.T) {
 	}
 	if gap := ts[1].Sub(ts[0]); gap < 300*time.Millisecond || gap > 3*time.Second {
 		t.Fatalf("gap between the two tick lines was %s, want about 400ms", gap)
+	}
+}
+
+// Decision 0005 §6: extension flags go only to a chisel-rs side; Go chisel rejects them.
+func TestExtendedAddsTheFlagOnlyForRust(t *testing.T) {
+	if got := harness.Extended("rust", "-v"); !slices.Equal(got, []string{"--extended", "-v"}) {
+		t.Errorf("rust: %q", got)
+	}
+	if got := harness.Extended("go", "-v"); !slices.Equal(got, []string{"-v"}) {
+		t.Errorf("go: %q", got)
+	}
+}
+
+// Outside the extension lane the implementations are unknown, so a combo-bound test skips.
+func TestRequireComboSkipsOutsideItsCombo(t *testing.T) {
+	t.Setenv("CHISEL_CLIENT_IMPL", "go")
+	t.Setenv("CHISEL_SERVER_IMPL", "rust")
+	ran := map[string]bool{}
+	for _, c := range [][2]string{{"go", "rust"}, {"rust", "rust"}} {
+		t.Run(c[0]+"-"+c[1], func(t *testing.T) {
+			harness.RequireCombo(t, c[0], c[1])
+			ran[c[0]+"-"+c[1]] = true
+		})
+	}
+	if !ran["go-rust"] || ran["rust-rust"] {
+		t.Fatalf("ran = %v, want go-rust only", ran)
 	}
 }

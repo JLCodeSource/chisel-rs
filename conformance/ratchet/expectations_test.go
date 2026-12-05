@@ -41,6 +41,34 @@ func TestEveryComboHasAnExtExpectationsFile(t *testing.T) {
 	}
 }
 
+// Every test of the extension suite is expected in at least one combo, so none can be
+// skipped everywhere unnoticed.
+func TestEveryExtTestIsExpectedSomewhere(t *testing.T) {
+	re := regexp.MustCompile(`(?m)^func (Test\w+)\(t \*testing\.T\)`)
+	files, _ := filepath.Glob(filepath.Join("..", "ext", "*_test.go"))
+	if len(files) == 0 {
+		t.Fatal("no tests in conformance/ext")
+	}
+	listed := map[string]bool{}
+	for _, c := range matrix.Combos() {
+		data, _ := os.ReadFile(expectationsPath(filepath.Join("ext", c.Name()+".txt")))
+		for _, n := range ratchet.ParseExpectations(data) {
+			listed[n] = true
+		}
+	}
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range re.FindAllSubmatch(b, -1) {
+			if !listed[string(m[1])] {
+				t.Errorf("%s is in no expectations/ext/<combo>.txt", m[1])
+			}
+		}
+	}
+}
+
 // A platform lane (crs-82p) expects the Linux list minus expectations/<os>/<combo>.exclude.
 // Each combo has one, and every excluded test is one the Linux list expects: an exclusion
 // that names nothing (a renamed or deleted test) is stale.
@@ -61,6 +89,23 @@ func TestPlatformExclusionsExistAndNameLinuxTests(t *testing.T) {
 				if !slices.Contains(want, n) {
 					t.Errorf("%s/%s.exclude: %s is not in %s.txt", lane, c.Name(), n, c.Name())
 				}
+			}
+		}
+	}
+}
+
+// The parity suite is implementation-blind (decision 0005 §6): only conformance/ext may ask
+// which side is chisel-rs.
+func TestParitySuiteNeverReadsTheImplementation(t *testing.T) {
+	files, _ := filepath.Glob(filepath.Join("..", "*_test.go"))
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, banned := range []string{"CHISEL_CLIENT_IMPL", "CHISEL_SERVER_IMPL", "ClientImpl(", "ServerImpl(", "RequireCombo(", "--extended", "Extended("} {
+			if bytes.Contains(b, []byte(banned)) {
+				t.Errorf("%s uses %s: extension tests belong in conformance/ext", f, banned)
 			}
 		}
 	}
