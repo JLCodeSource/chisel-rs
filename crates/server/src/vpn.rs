@@ -11,10 +11,11 @@ use chisel_core::vpn::{
     inspect,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
 
 use crate::identities::{Identities, Principal};
-use crate::log::debug;
+use crate::log::{debug, info};
 
 /// One session's link to the egress: packets that passed policy go into `to_egress`, and
 /// packets for the client come back on `from_egress`.
@@ -128,6 +129,8 @@ where
     let mut frames = FrameReader::new(mtu);
     let (mut buf, mut out) = (vec![0u8; 16 * 1024], Vec::new());
     let mut egress_open = true;
+    // 0007 §4: an egress that takes nothing is said once per session.
+    let mut said_no_egress = false;
     'serve: loop {
         tokio::select! {
             read = from_client.read(&mut buf) => {
@@ -140,10 +143,15 @@ where
                     match frames.next_packet() {
                         Ok(Some(packet)) => {
                             // Never wait for the egress: a full queue drops (§5).
-                            if policy.admits(&packet) && to_egress.try_send(packet).is_ok() {
-                                counts.sent += 1;
-                            } else {
-                                counts.dropped += 1;
+                            let sent = policy.admits(&packet).then(|| to_egress.try_send(packet));
+                            match sent {
+                                Some(Ok(())) => counts.sent += 1,
+                                Some(Err(TrySendError::Closed(_))) if !said_no_egress => {
+                                    info!(log, "{prefix}: no egress takes packets; dropping them");
+                                    said_no_egress = true;
+                                    counts.dropped += 1;
+                                }
+                                _ => counts.dropped += 1,
                             }
                         }
                         Ok(None) => break,

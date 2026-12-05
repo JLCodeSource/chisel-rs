@@ -228,6 +228,10 @@ fn capabilities(config: &Config) -> Vec<Capability> {
     if !config.identity.is_empty() {
         offered.push(chisel_core::identities::CAPABILITY);
     }
+    // Decision 0007 §2.4: the VPN is asked for, and set up only once agreed.
+    if config.vpn.is_some() {
+        offered.push(chisel_core::vpn::CAPABILITY);
+    }
     offered
 }
 
@@ -243,6 +247,9 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
     }
     if !config.identity.is_empty() {
         set.push("identity");
+    }
+    if config.vpn.is_some() {
+        set.push("vpn");
     }
     set
 }
@@ -339,6 +346,8 @@ struct Prepared {
     extensions: Option<Negotiation>,
     /// The current connection's agreed extensions, for [`Client::extensions`].
     agreed: Agreed,
+    /// VPN mode (decision 0007): `Some` with [`Config::vpn`].
+    vpn: Option<Arc<crate::vpn::Vpn>>,
 }
 
 /// A chisel client (Go `client.Client`). Needs a tokio runtime from [`Client::start`] on.
@@ -377,6 +386,12 @@ impl Client {
             .transpose()
             .map_err(Error::Identity)?;
         let log = Logger::new("client", config.verbose, config.log.clone());
+        let vpn = config
+            .vpn
+            .as_ref()
+            .map(|v| crate::vpn::Vpn::new(v, log.clone()).map(Arc::new))
+            .transpose()
+            .map_err(Error::Extension)?;
         let mut last = Endpoint::new(
             server,
             config.auth,
@@ -430,6 +445,7 @@ impl Client {
                 live: watch::Sender::new(None),
                 extensions,
                 agreed: Agreed::default(),
+                vpn,
             }),
             lifecycle: Lifecycle::default(),
             running: Mutex::new(None),
@@ -459,6 +475,7 @@ impl Client {
                 ws_timeout: Some(env_duration(&env, "WS_TIMEOUT", Duration::from_secs(45))),
                 extensions: p.extensions.as_ref(),
                 agreed: Some(&p.agreed),
+                vpn: p.vpn.as_ref(),
                 ..connect::Options::default()
             };
             // `--proxy` reaches the first server this machine connects to.
@@ -470,6 +487,7 @@ impl Client {
                     // Each hop offers extensions; `Client::extensions` reports the last hop's.
                     opts: connect::Options {
                         agreed: None,
+                        vpn: None,
                         ..hop.options(base)
                     },
                 })
@@ -527,7 +545,7 @@ impl Client {
     /// why there is no VPN. `None` without [`Config::vpn`], and while (re)connecting.
     #[doc(hidden)]
     pub fn vpn(&self) -> Option<Result<crate::vpn::VpnSetup, String>> {
-        None
+        self.prepared.vpn.as_ref()?.state()
     }
 
     /// Wait until the client stops (Go `Wait`). [`Client::close`] is `Ok`; running out of

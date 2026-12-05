@@ -9,9 +9,15 @@ use std::sync::{Arc, Mutex};
 
 use chisel_core::extensions::Extensions;
 use chisel_core::log::Logger;
-use chisel_core::vpn::Prefix;
-use tokio::io::{AsyncRead, AsyncWrite};
+use chisel_core::vpn::{
+    CAPABILITY, FrameReader, MIN_PACKET, PACKETS, Prefix, SETUP, SetupRequest, encode_frame,
+    wire_name,
+};
+use russh::GlobalRequestReply;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
+
+use crate::log::{debug, info};
 
 use crate::connect::Handler;
 
@@ -98,6 +104,7 @@ pub(crate) struct Counts {
 }
 
 /// The client's VPN across connections.
+#[derive(Debug)]
 pub(crate) struct Vpn {
     routes: Vec<Prefix>,
     mtu: usize,
@@ -110,8 +117,47 @@ pub(crate) struct Vpn {
 impl Vpn {
     /// The VPN of `config`; `Err` names an invalid route.
     pub(crate) fn new(config: &VpnConfig, log: Logger) -> Result<Vpn, String> {
-        let _ = (config, log);
-        Err(String::new())
+        let routes = config
+            .routes
+            .iter()
+            .map(|r| r.parse().map_err(|e| format!("vpn route: {e}")))
+            .collect::<Result<_, _>>()?;
+        Ok(Vpn {
+            routes,
+            mtu: config.mtu,
+            device: config.device.clone(),
+            state: Mutex::new(None),
+            log,
+        })
+    }
+
+    fn set(&self, state: Option<Result<VpnSetup, String>>) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = state;
+    }
+
+    /// `vpn-setup@D` (§2.1): what the server grants, or why there is no VPN.
+    async fn setup(&self, session: &Session, agreed: &Extensions) -> Result<VpnSetup, String> {
+        let domain = agreed
+            .version(CAPABILITY.name)
+            .and(agreed.domain())
+            .ok_or(NOT_NEGOTIATED)?;
+        let request = SetupRequest {
+            routes: self.routes.clone(),
+            mtu: self.mtu,
+        };
+        let request = serde_json::to_vec(&request).expect("serialises");
+        let reply = session
+            .global_request(wire_name(SETUP, domain), &request)
+            .await
+            .map_err(|e| format!("vpn-setup: {e}"))?;
+        match reply {
+            GlobalRequestReply::Success(payload) => serde_json::from_slice(&payload)
+                .map_err(|e| format!("vpn-setup: invalid reply: {e}")),
+            GlobalRequestReply::Failure(why) => Err(format!(
+                "vpn-setup refused: {}",
+                String::from_utf8_lossy(&why)
+            )),
+        }
     }
 
     /// The current connection's outcome, for [`crate::Client::vpn`].
@@ -122,14 +168,38 @@ impl Vpn {
     /// Set the VPN up on a connection that agreed `agreed`, then serve its packet channel
     /// until the connection ends.
     pub(crate) async fn run(self: Arc<Self>, session: Arc<Session>, agreed: Extensions) {
-        let _ = (
-            session,
-            agreed,
-            &self.routes,
-            self.mtu,
-            &self.device,
-            &self.log,
+        let fail = |e: String| {
+            info!(self.log, "VPN: {e}");
+            self.set(Some(Err(e)));
+        };
+        let setup = match self.setup(&session, &agreed).await {
+            Ok(setup) => setup,
+            Err(e) => return fail(e),
+        };
+        let routes: Vec<String> = setup.routes.iter().map(|r| r.to_string()).collect();
+        info!(
+            self.log,
+            "VPN: routes {} (mtu {})",
+            if routes.is_empty() {
+                "none".into()
+            } else {
+                routes.join(", ")
+            },
+            setup.mtu
         );
+        let mtu = setup.mtu;
+        self.set(Some(Ok(setup)));
+        // `setup` succeeded, so `vpn` was agreed with a domain.
+        let domain = agreed.domain().unwrap_or_default();
+        match session
+            .channel_open_custom(wire_name(PACKETS, domain), &[][..])
+            .await
+        {
+            Ok(channel) => {
+                pump(channel.into_stream(), mtu, &self.device, &self.log).await;
+            }
+            Err(e) => fail(format!("vpn-packets: {e}")),
+        }
     }
 
     /// The connection ended.
@@ -144,8 +214,57 @@ pub(crate) async fn pump<S>(stream: S, mtu: usize, device: &PacketDevice, log: &
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let _ = (stream, mtu, device, log);
-    Counts::default()
+    let (mut from_server, mut to_server) = tokio::io::split(stream);
+    let mut from_device = device.to_tunnel.lock().await;
+    let mut frames = FrameReader::new(mtu);
+    let (mut buf, mut out) = (vec![0u8; 16 * 1024], Vec::new());
+    let mut counts = Counts::default();
+    'serve: loop {
+        tokio::select! {
+            read = from_server.read(&mut buf) => {
+                let n = match read {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                frames.push(&buf[..n]);
+                loop {
+                    match frames.next_packet() {
+                        // Never wait for the device: a full queue drops (§5).
+                        Ok(Some(packet)) => match device.from_tunnel.try_send(packet) {
+                            Ok(()) => counts.received += 1,
+                            Err(_) => counts.dropped += 1,
+                        },
+                        Ok(None) => break,
+                        Err(e) => {
+                            debug!(log, "VPN: {e}; closing the packet channel");
+                            break 'serve;
+                        }
+                    }
+                }
+            }
+            packet = from_device.recv() => match packet {
+                None => break,
+                Some(p) if !(MIN_PACKET..=mtu).contains(&p.len()) => counts.dropped += 1,
+                Some(p) => {
+                    out.clear();
+                    encode_frame(&p, &mut out);
+                    if to_server.write_all(&out).await.is_err() {
+                        break;
+                    }
+                    counts.sent += 1;
+                }
+            },
+        }
+    }
+    let _ = to_server.shutdown().await;
+    debug!(
+        log,
+        "VPN: packet channel closed (sent {}, received {}, dropped {})",
+        counts.sent,
+        counts.received,
+        counts.dropped
+    );
+    counts
 }
 
 #[cfg(test)]
@@ -179,7 +298,7 @@ mod tests {
         let (client, server) = tokio::io::duplex(64 * 1024);
         let (device, end) = packet_device(capacity);
         let pumped =
-            tokio::spawn(async move { pump(client, mtu, &device, &crate::log::stderr()).await });
+            tokio::spawn(async move { pump(client, mtu, &device, crate::log::stderr()).await });
         Running {
             server,
             end,
@@ -267,7 +386,7 @@ mod tests {
             let (client, mut server) = tokio::io::duplex(64 * 1024);
             let d = device.clone();
             let pumped =
-                tokio::spawn(async move { pump(client, 1400, &d, &crate::log::stderr()).await });
+                tokio::spawn(async move { pump(client, 1400, &d, crate::log::stderr()).await });
             let p = packet(20, round);
             end.to_tunnel.send(p.clone()).await.unwrap();
             let want = frames(&[p]);
