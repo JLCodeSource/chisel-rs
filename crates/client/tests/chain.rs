@@ -198,3 +198,29 @@ async fn a_jump_hop_declares_the_next_hop_as_a_stdio_remote() {
         "no Open line with {want}: {lines:#?}"
     );
 }
+
+/// Decision 0012 §5: a jump hop logs under `hop#k(host:port)`, and the last hop logs exactly
+/// the lines a single client does.
+#[tokio::test]
+async fn jump_hops_log_under_their_hop_and_the_last_hop_as_a_client() {
+    let a = server("chain-a").await;
+    let b = server("chain-b").await;
+    let (mut config, _) = chained(&[&a], &b).await;
+    let (sink, lines) = capture();
+    config.log = Some(sink);
+    let client = Client::new(config).unwrap();
+    client.start().await.unwrap();
+    assert!(timeout(LONG, client.ready()).await.expect("connects"));
+    let (a, b) = (url(&a), url(&b));
+    let lines = lines.lock().unwrap();
+    let has = |want: &str| lines.iter().any(|l| l.starts_with(want));
+    for want in [
+        format!("client: Chain: {a} -> {b}"),
+        format!("client: hop#1({a}): Connecting to ws://{a}"),
+        format!("client: hop#1({a}): Connected (Latency"),
+        format!("client: Connecting to ws://{b} via hop#1"),
+        "client: Connected (Latency".to_string(),
+    ] {
+        assert!(has(&want), "no line starting {want:?}: {lines:#?}");
+    }
+}
