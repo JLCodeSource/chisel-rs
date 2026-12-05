@@ -2,7 +2,7 @@
 //! [`Hub`] and the per-session mapping table.
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,7 @@ use crate::identities::{Identities, Principal};
 use crate::log::{debug, info};
 
 mod hub;
-pub use hub::{DEFAULT_MAX, Hub, Settings};
+pub use hub::{DEFAULT_MAX, Hub, Resolve, Settings};
 
 /// The identity's mapping permission, read live from the identities index (0006 §8).
 pub fn policy(ids: &crate::identities::Identities, name: &str) -> Option<MappingPolicy> {
@@ -463,7 +463,7 @@ impl SessionMappings {
         host: &str,
         port: u16,
     ) -> Result<Vec<IpAddr>, Refusal> {
-        check_forward(policy, host, port, self.hub.settings.allow_privileged).await
+        check_forward(policy, host, port, &self.hub.settings).await
     }
 
     /// Whether `typ` is this session's mapping channel type.
@@ -693,20 +693,19 @@ async fn teardown(entry: Entry) -> usize {
     closed
 }
 
-/// The addresses `host:port` may be dialled at under `policy`: resolved once, off the
-/// runtime, and every one checked (§3).
+/// The addresses `host:port` may be dialled at under `policy`: resolved once with the
+/// settings' resolver, off the runtime, and only the allowed ones kept (§3).
 async fn check_forward(
     policy: MappingPolicy,
     host: &str,
     port: u16,
-    allow_privileged: bool,
+    settings: &Settings,
 ) -> Result<Vec<IpAddr>, Refusal> {
     let host = host.to_owned();
+    let (resolve, allow_privileged) = (settings.resolve.clone(), settings.allow_privileged);
     tokio::task::spawn_blocking(move || {
         policy.check_forward(&host, port, Proto::Tcp, allow_privileged, |h| {
-            (h, port)
-                .to_socket_addrs()
-                .map(|addrs| addrs.map(|a| a.ip()).collect())
+            resolve.resolve(h, port)
         })
     })
     .await
@@ -738,9 +737,7 @@ async fn recheck_on_reload(
         {
             let why = match &policy {
                 None => Some("identity has no mappings permission".to_owned()),
-                Some(policy) => recheck(policy, bind, forward, hub.settings.allow_privileged)
-                    .await
-                    .err(),
+                Some(policy) => recheck(policy, bind, forward, &hub.settings).await.err(),
             };
             if let Some(why) = why {
                 refused.push((id, text, why));
@@ -783,14 +780,14 @@ async fn recheck(
     policy: &MappingPolicy,
     bind: Option<(String, u16)>,
     forward: Option<(String, u16)>,
-    allow_privileged: bool,
+    settings: &Settings,
 ) -> Result<(), String> {
     let refused = if let Some((host, port)) = bind {
         policy
-            .check_reverse(&host, port, Proto::Tcp, allow_privileged)
+            .check_reverse(&host, port, Proto::Tcp, settings.allow_privileged)
             .map_err(|d| d.to_string())
     } else if let Some((host, port)) = forward {
-        check_forward(policy.clone(), &host, port, allow_privileged)
+        check_forward(policy.clone(), &host, port, settings)
             .await
             .map(|_| ())
             .map_err(|r| r.text)

@@ -512,6 +512,7 @@ fn mappings_hub(config: &Config) -> Result<Option<Arc<crate::mappings::Hub>>, Er
             max: config.mappings_max,
             allow_privileged: config.mappings_allow_privileged,
             audit,
+            resolve: crate::mappings::Resolve::system(),
         },
     ))))
 }

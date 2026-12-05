@@ -249,8 +249,9 @@ impl MappingPolicy {
     }
 
     /// May the server dial `host:port` for a forward mapping? A name is resolved once with
-    /// `resolve`, and every address must be allowed; `Ok` holds the checked addresses, which
-    /// are what the server dials, so a changed DNS answer cannot reach an unchecked one.
+    /// `resolve` and each address checked; `Ok` holds the allowed ones, in the resolver's
+    /// order, which are all the server dials, so neither a disallowed address nor a changed
+    /// DNS answer is ever reached. A name with no allowed address is denied.
     pub fn check_forward(
         &self,
         host: &str,
@@ -287,12 +288,14 @@ impl MappingPolicy {
                 to => name.as_deref().is_some_and(|n| to.names(n)) && !internal(ip),
             })
         };
-        match addrs.iter().find(|ip| !allowed(**ip)) {
-            None => Ok(addrs),
-            Some(ip) if name.is_some() => {
-                Err(Denial(format!("forward {shown} ({ip}) not allowed")))
-            }
-            Some(_) => Err(Denial(format!("forward {shown} not allowed"))),
+        let kept: Vec<IpAddr> = addrs.iter().copied().filter(|ip| allowed(*ip)).collect();
+        match (kept.is_empty(), name) {
+            (false, _) => Ok(kept),
+            (true, Some(_)) => Err(Denial(format!(
+                "forward {shown} ({}) not allowed",
+                addrs[0]
+            ))),
+            (true, None) => Err(Denial(format!("forward {shown} not allowed"))),
         }
     }
 }

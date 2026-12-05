@@ -2,7 +2,10 @@
 //! the counts and rate buckets that span sessions.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard};
+use std::fmt;
+use std::io;
+use std::net::{IpAddr, ToSocketAddrs};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use chisel_core::log::Logger;
@@ -21,6 +24,41 @@ pub struct Settings {
     pub allow_privileged: bool,
     /// `--mappings-audit`.
     pub audit: Option<AuditFile>,
+    /// How forward mappings resolve a host name.
+    pub resolve: Resolve,
+}
+
+/// A host-name resolver for forward mappings (§3): the system's, or a test's.
+#[derive(Clone)]
+pub struct Resolve(Arc<ResolveFn>);
+
+type ResolveFn = dyn Fn(&str, u16) -> io::Result<Vec<IpAddr>> + Send + Sync;
+
+impl Resolve {
+    pub fn new(
+        f: impl Fn(&str, u16) -> io::Result<Vec<IpAddr>> + Send + Sync + 'static,
+    ) -> Resolve {
+        Resolve(Arc::new(f))
+    }
+
+    /// The system resolver, in its order. It blocks.
+    pub fn system() -> Resolve {
+        Resolve::new(|host, port| {
+            (host, port)
+                .to_socket_addrs()
+                .map(|addrs| addrs.map(|a| a.ip()).collect())
+        })
+    }
+
+    pub fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<IpAddr>> {
+        (self.0)(host, port)
+    }
+}
+
+impl fmt::Debug for Resolve {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Resolve")
+    }
 }
 
 /// `--mappings-max`'s default (§7).
