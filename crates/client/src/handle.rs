@@ -70,7 +70,6 @@ pub struct Config {
     pub identity: String,
     /// VPN mode (decision 0007): reach the networks behind the server through a packet
     /// device; see [`vpn`](crate::vpn). Needs `extended`. `None`: no VPN.
-    #[doc(hidden)]
     pub vpn: Option<crate::vpn::VpnConfig>,
     /// How often, while dynamic mappings exist, the client lists the server's to find ones
     /// the server removed, for instance after a policy change (decision 0011 §5); they then
@@ -575,8 +574,7 @@ impl Client {
     /// The VPN's outcome on each connection, as it comes: what a device adapter applies after
     /// every (re)connect. `None` without [`Config::vpn`].
     pub fn vpn_updates(&self) -> Option<crate::vpn::VpnUpdates> {
-        let _ = self.prepared.vpn.as_ref()?.updates();
-        None
+        Some(self.prepared.vpn.as_ref()?.updates())
     }
 
     /// The limits of dynamic mappings on the current connection (decision 0011 §8); `None`

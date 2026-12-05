@@ -115,7 +115,7 @@ impl FromStr for Route {
     type Err = RouteError;
 
     fn from_str(s: &str) -> Result<Route, RouteError> {
-        Err(RouteError(format!("not implemented: {s}")))
+        s.parse().map(Route).map_err(RouteError)
     }
 }
 
@@ -157,12 +157,6 @@ pub struct VpnSetup {
 
 impl VpnSetup {
     fn from_reply(reply: SetupReply) -> VpnSetup {
-        let _ = reply;
-        unimplemented!()
-    }
-
-    #[allow(dead_code)]
-    fn from_reply_unused(reply: SetupReply) -> VpnSetup {
         VpnSetup {
             address4: reply.address4.and_then(|a| match a.addr() {
                 IpAddr::V4(a) => Some(a),
@@ -218,8 +212,12 @@ impl VpnUpdates {
     /// The next outcome: the current one at the first call if there is one, then one per
     /// connection, after each (re)connect. `None` once the client is dropped.
     pub async fn next(&mut self) -> Option<Result<VpnSetup, VpnError>> {
-        let _ = &self.rx;
-        None
+        loop {
+            self.rx.changed().await.ok()?;
+            if let Some(outcome) = self.rx.borrow_and_update().clone() {
+                return Some(outcome);
+            }
+        }
     }
 }
 

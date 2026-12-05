@@ -18,6 +18,18 @@ macro_rules! pins {
     };
 }
 
+/// Like `pins!`, for functions, which have no type name to assert on.
+macro_rules! pin_fns {
+    ($(#[$attr:meta])* $test:ident: $($module:ident)::+ => $($name:ident),+) => {
+        $(#[$attr])*
+        #[test]
+        fn $test() {
+            use $($module)::+::{$($name),+};
+            $(let _ = $name;)+
+        }
+    };
+}
+
 #[test]
 fn the_crate_root_keeps_its_names() {
     use chisel_rs::VERSION;
@@ -35,4 +47,14 @@ pins!(
 pins!(
     #[cfg(feature = "client")]
     chisel_rs_client_keeps_its_names: chisel_rs::client => Client, Config, Error, Extensions, Hop, IdentityData, Mapping, MappingError, MappingLimits, MappingState, MappingStats, TlsConfig
+);
+
+pins!(
+    #[cfg(feature = "client")]
+    chisel_rs_client_vpn_keeps_its_names: chisel_rs::client::vpn => DeviceEnd, PacketDevice, Route, RouteError, VpnConfig, VpnError, VpnSetup, VpnUpdates
+);
+
+pin_fns!(
+    #[cfg(feature = "client")]
+    chisel_rs_client_vpn_keeps_its_functions: chisel_rs::client::vpn => packet_device
 );
