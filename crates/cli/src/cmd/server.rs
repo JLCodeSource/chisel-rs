@@ -64,6 +64,9 @@ pub struct ServerArgs {
     /// Enable verbose logging.
     #[arg(long, short)]
     pub verbose: bool,
+    /// chisel-rs extension mode: negotiate extensions beyond Go chisel with the peer.
+    #[arg(long)]
+    pub extended: bool,
 }
 
 /// Go's defaults: `--host`/`$HOST` else 0.0.0.0, `--port`/`$PORT` else 8080.
@@ -106,6 +109,7 @@ fn config(
     config.tls.domains = args.tls_domain.clone();
     config.tls.ca = args.tls_ca.clone().unwrap_or_default();
     config.verbose = args.verbose;
+    config.extended = args.extended;
     config
 }
 

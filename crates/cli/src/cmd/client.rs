@@ -67,6 +67,9 @@ pub struct ClientArgs {
     /// Generate pid file in the current working directory.
     #[arg(long)]
     pub pid: bool,
+    /// chisel-rs extension mode: negotiate extensions beyond Go chisel with the peer.
+    #[arg(long)]
+    pub extended: bool,
 }
 
 /// Run the client, reconnecting per `--max-retry-count`, until SIGINT/SIGTERM.
@@ -101,6 +104,7 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
     config.tls.key = args.tls_key.unwrap_or_default();
     config.tls.server_name = server_name.unwrap_or_default().to_owned();
     config.verbose = args.verbose;
+    config.extended = args.extended;
     let client = Client::new(config).map_err(|e| e.to_string())?;
     // Go writes it after building the client, before connecting (main.go:356).
     if args.pid {

@@ -52,6 +52,9 @@ pub struct Config {
     pub verbose: bool,
     /// Where this client's log lines go. `None`: Go's stamped `client: …` lines on stderr.
     pub log: Option<LogSink>,
+    /// chisel-rs extension mode (decision 0005): offer or accept extensions beyond Go chisel,
+    /// negotiated with the peer. `false` (the default) is plain Go chisel, byte for byte.
+    pub extended: bool,
 }
 
 impl Default for Config {
@@ -70,6 +73,7 @@ impl Default for Config {
             tls: TlsConfig::default(),
             verbose: false,
             log: None,
+            extended: false,
         }
     }
 }
