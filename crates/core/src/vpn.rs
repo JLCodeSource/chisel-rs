@@ -4,11 +4,11 @@
 
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
-use std::str::FromStr;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
 use crate::extensions::Capability;
+pub use crate::prefix::Prefix;
 
 /// The `vpn` extension (0007 §2): version 1. Its request and channel are named
 /// `<name>@<domain>`, so it is agreed only with a domain.
@@ -42,112 +42,6 @@ pub fn granted_mtu(requested: usize) -> usize {
     match requested {
         0 => DEFAULT_MTU,
         n => n.clamp(MIN_MTU, DEFAULT_MTU),
-    }
-}
-
-/// An IPv4 or IPv6 prefix, `10.0.0.0/8`; a bare address is a prefix of one address. The
-/// address has no bits set beyond the prefix length.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Prefix {
-    addr: IpAddr,
-    len: u8,
-}
-
-impl Prefix {
-    /// Whether `ip` is in this prefix. An IPv4 prefix holds IPv4 addresses only.
-    pub fn contains(&self, ip: IpAddr) -> bool {
-        self.addr.is_ipv4() == ip.is_ipv4() && bits(ip) & self.mask() == bits(self.addr)
-    }
-
-    /// Whether every address of `other` is in this prefix.
-    pub fn covers(&self, other: &Prefix) -> bool {
-        self.len <= other.len && self.contains(other.addr)
-    }
-
-    /// Whether an allowlist entry of this prefix reaches `ip`: it contains `ip`, and if `ip`
-    /// is a loopback, link-local or unspecified address, this prefix lies wholly within such
-    /// a block, so `0.0.0.0/0` does not reach cloud metadata. Shared by VPN flows and
-    /// mappings (decision 0011 §3, crs-t6dx).
-    pub fn reaches(&self, ip: IpAddr) -> bool {
-        self.contains(ip)
-            && (!INTERNAL.iter().any(|b| b.contains(ip)) || INTERNAL.iter().any(|b| b.covers(self)))
-    }
-
-    fn width(addr: IpAddr) -> u8 {
-        if addr.is_ipv4() { 32 } else { 128 }
-    }
-
-    /// The prefix's netmask, in the low bits for IPv4.
-    fn mask(&self) -> u128 {
-        let width = Prefix::width(self.addr);
-        let all = if width == 32 {
-            u128::from(u32::MAX)
-        } else {
-            u128::MAX
-        };
-        let host = u32::from(width - self.len);
-        all.checked_shr(host).map_or(0, |m| m << host)
-    }
-}
-
-impl FromStr for Prefix {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Prefix, String> {
-        Prefix::parse(s).map_err(|why| format!("invalid prefix {s:?}: {why}"))
-    }
-}
-
-impl Prefix {
-    /// Parses `s`; the error is the reason alone, without `s`.
-    pub fn parse(s: &str) -> Result<Prefix, String> {
-        let invalid = |why: &str| why.to_owned();
-        let (addr, len) = match s.split_once('/') {
-            Some((a, l)) => (a, Some(l)),
-            None => (s, None),
-        };
-        let addr: IpAddr = addr.parse().map_err(|_| invalid("not an address"))?;
-        let width = Prefix::width(addr);
-        let len = match len {
-            None => width,
-            Some(l) => l
-                .parse::<u8>()
-                .ok()
-                .filter(|l| *l <= width)
-                .ok_or_else(|| invalid(&format!("prefix length must be 0 to {width}")))?,
-        };
-        let prefix = Prefix { addr, len };
-        if bits(addr) & !prefix.mask() != 0 {
-            return Err(invalid("address has bits set beyond the prefix length"));
-        }
-        Ok(prefix)
-    }
-}
-
-/// `ip` as a number, IPv4 in the low 32 bits.
-fn bits(ip: IpAddr) -> u128 {
-    match ip {
-        IpAddr::V4(a) => u128::from(u32::from(a)),
-        IpAddr::V6(a) => u128::from(a),
-    }
-}
-
-impl fmt::Display for Prefix {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.addr, self.len)
-    }
-}
-
-impl Serialize for Prefix {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_str(self)
-    }
-}
-
-impl<'de> Deserialize<'de> for Prefix {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Prefix, D::Error> {
-        let s = String::deserialize(d)?;
-        s.parse().map_err(serde::de::Error::custom)
     }
 }
 
@@ -195,24 +89,6 @@ impl VpnPolicy {
         self.allow.iter().any(|p| p.reaches(ip))
     }
 }
-
-/// Loopback, link-local and unspecified addresses, IPv4-mapped ones included.
-static INTERNAL: std::sync::LazyLock<Vec<Prefix>> = std::sync::LazyLock::new(|| {
-    [
-        "127.0.0.0/8",
-        "169.254.0.0/16",
-        "0.0.0.0/32",
-        "::1/128",
-        "::/128",
-        "fe80::/10",
-        "::ffff:127.0.0.0/104",
-        "::ffff:169.254.0.0/112",
-        "::ffff:0.0.0.0/128",
-    ]
-    .iter()
-    .map(|b| b.parse().expect("a valid prefix"))
-    .collect()
-});
 
 /// The extra data of a flow channel open, `vpn-tcp@D` or `vpn-udp@D` (0007 §2.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -363,7 +239,7 @@ pub fn inspect(packet: &[u8]) -> Option<PacketInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::net::Ipv6Addr;
 
     fn p(s: &str) -> Prefix {
         s.parse().unwrap()
@@ -384,63 +260,6 @@ mod tests {
             "vpn-setup@jlcodesource.github.io"
         );
         assert_eq!(wire_name(PACKETS, "example.org"), "vpn-packets@example.org");
-    }
-
-    #[test]
-    fn prefixes_parse_and_print() {
-        assert_eq!(p("10.0.0.0/8").to_string(), "10.0.0.0/8");
-        assert_eq!(p("10.1.2.3").to_string(), "10.1.2.3/32");
-        assert_eq!(p("fd00::/8").to_string(), "fd00::/8");
-        assert_eq!(p("::1").to_string(), "::1/128");
-        assert_eq!(p("0.0.0.0/0").to_string(), "0.0.0.0/0");
-    }
-
-    #[test]
-    fn bad_prefixes_are_refused() {
-        let err = |s: &str| s.parse::<Prefix>().unwrap_err();
-        assert_eq!(
-            err("10.0.0.1/8"),
-            "invalid prefix \"10.0.0.1/8\": address has bits set beyond the prefix length"
-        );
-        assert_eq!(
-            err("10.0.0.0/33"),
-            "invalid prefix \"10.0.0.0/33\": prefix length must be 0 to 32"
-        );
-        assert_eq!(
-            err("fd00::/129"),
-            "invalid prefix \"fd00::/129\": prefix length must be 0 to 128"
-        );
-        assert_eq!(err("host/8"), "invalid prefix \"host/8\": not an address");
-        assert_eq!(
-            err("10.0.0.0/x"),
-            "invalid prefix \"10.0.0.0/x\": prefix length must be 0 to 32"
-        );
-    }
-
-    #[test]
-    fn a_prefix_contains_its_own_family_only() {
-        let ten = p("10.0.0.0/8");
-        assert!(ten.contains(IpAddr::V4(Ipv4Addr::new(10, 255, 0, 1))));
-        assert!(!ten.contains(IpAddr::V4(Ipv4Addr::new(11, 0, 0, 1))));
-        assert!(
-            !ten.contains("::ffff:10.0.0.1".parse().unwrap()),
-            "v4-mapped is IPv6"
-        );
-        assert!(p("0.0.0.0/0").contains(IpAddr::V4(Ipv4Addr::BROADCAST)));
-        assert!(!p("0.0.0.0/0").contains(IpAddr::V6(Ipv6Addr::LOCALHOST)));
-        assert!(p("::/0").contains(IpAddr::V6(Ipv6Addr::LOCALHOST)));
-        assert!(p("fd00::/8").contains("fd12::1".parse().unwrap()));
-        assert!(p("10.1.2.3").contains("10.1.2.3".parse().unwrap()));
-        assert!(!p("10.1.2.3").contains("10.1.2.4".parse().unwrap()));
-    }
-
-    #[test]
-    fn covers_is_containment_of_prefixes() {
-        assert!(p("10.0.0.0/8").covers(&p("10.1.0.0/16")));
-        assert!(p("10.0.0.0/8").covers(&p("10.0.0.0/8")));
-        assert!(!p("10.1.0.0/16").covers(&p("10.0.0.0/8")));
-        assert!(!p("10.0.0.0/8").covers(&p("fd00::/8")));
-        assert!(p("::/0").covers(&p("fd00::/8")));
     }
 
     /// 0007 §3: routes are the requested ones intersected with policy, or the policy's when

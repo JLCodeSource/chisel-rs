@@ -4,13 +4,13 @@
 
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use serde::Deserialize;
 
 use crate::extensions::validate_domain;
-use crate::vpn::Prefix;
+use crate::prefix::{Prefix, internal};
 
 pub mod wire;
 
@@ -145,26 +145,6 @@ fn endpoint(host: &str, port: u16, proto: Proto) -> String {
         Proto::Tcp => addr,
         Proto::Udp => format!("{addr}/udp"),
     }
-}
-
-/// Loopback, link-local and unspecified addresses, which a name rule never reaches (review
-/// answer 3 on 0011): cloud metadata (169.254.169.254) is link-local.
-fn internal(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(a) => internal_v4(a),
-        IpAddr::V6(a) => match a.to_ipv4_mapped() {
-            Some(v4) => internal_v4(v4),
-            None => a.is_loopback() || a.is_unspecified() || is_link_local_v6(a),
-        },
-    }
-}
-
-fn internal_v4(a: Ipv4Addr) -> bool {
-    a.is_loopback() || a.is_link_local() || a.is_unspecified()
-}
-
-fn is_link_local_v6(a: Ipv6Addr) -> bool {
-    a.segments()[0] & 0xffc0 == 0xfe80
 }
 
 impl MappingPolicy {
