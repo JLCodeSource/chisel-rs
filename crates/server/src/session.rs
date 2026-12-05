@@ -2491,9 +2491,13 @@ pub(crate) mod tests {
             let (options, _egress) = vpn_server(&ids, crate::log::stderr());
             let (handle, _stop) = set_up(options).await;
             let opened = handle.channel_open_custom(tcp_channel(), &flow(&dst)).await;
-            let (code, reason) = refusal(opened);
-            assert_eq!(code, 2);
-            assert!(reason.contains("connection refused"), "{reason}");
+            // The OS's own refusal, in Go's wording for this platform (`connect:` on POSIX,
+            // `connectex:` on Windows).
+            let refused = std::net::TcpStream::connect(&dst).unwrap_err();
+            assert_eq!(
+                refusal(opened),
+                (2, chisel_tunnel::tcp::dial_error_text(&dst, &refused))
+            );
         }
 
         /// §2.4: flows open only after a successful setup, and with a well-formed open.
