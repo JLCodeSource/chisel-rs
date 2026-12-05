@@ -1,7 +1,11 @@
 //! `--chain` (decision 0012 §1): the jump hops of a one-command chain, as a comma-separated
 //! list of servers or as `@file`, turned into the library's [`Hop`]s.
 
+use chisel_core::duration::parse_duration;
 use chisel_rs::client::Hop;
+use serde::Deserialize;
+
+use super::headers;
 
 /// Decision 0012 §1: more would almost certainly be a mistake, and each hop nests one more
 /// SSH session.
@@ -35,6 +39,92 @@ fn list(spec: &str, inherited: Inherited<'_>) -> Result<Vec<Hop>, String> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     at_most_max(hops)
+}
+
+/// The chain file: `{"hops": [...]}`. Each hop is read on its own, so errors can name it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChainFile {
+    hops: Vec<serde_json::Value>,
+}
+
+/// One hop of the chain file: `chisel client`'s per-connection flags.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileHop {
+    server: String,
+    auth: Option<String>,
+    /// The environment variable that holds the hop's `user:pass` (maintainer's answer 4).
+    auth_env: Option<String>,
+    fingerprint: Option<String>,
+    #[serde(default)]
+    headers: Vec<String>,
+    hostname: Option<String>,
+    #[serde(default)]
+    tls: FileTls,
+    keepalive: Option<String>,
+}
+
+/// A hop's `--tls-*` and `--sni` settings.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct FileTls {
+    #[serde(default)]
+    skip_verify: bool,
+    ca: Option<String>,
+    cert: Option<String>,
+    key: Option<String>,
+    sni: Option<String>,
+}
+
+/// The hops of a chain file's text; `env` reads `auth_env` variables.
+fn file_hops(json: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Vec<Hop>, String> {
+    let file: ChainFile = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    if file.hops.is_empty() {
+        return Err("no hops".into());
+    }
+    let hops = file
+        .hops
+        .into_iter()
+        .enumerate()
+        .map(|(i, value)| file_hop(value, env).map_err(|e| format!("hop {}: {e}", i + 1)))
+        .collect::<Result<Vec<_>, _>>()?;
+    at_most_max(hops)
+}
+
+fn file_hop(value: serde_json::Value, env: &dyn Fn(&str) -> Option<String>) -> Result<Hop, String> {
+    let file: FileHop = serde_json::from_value(value).map_err(|e| e.to_string())?;
+    let mut hop = Hop::default();
+    hop.server = file.server;
+    hop.auth = match (file.auth, file.auth_env) {
+        (Some(_), Some(_)) => return Err("set auth or auth_env, not both".into()),
+        (Some(auth), None) => auth,
+        (None, Some(name)) => env(&name)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| format!("auth_env {name} is not set"))?,
+        (None, None) => String::new(),
+    };
+    hop.fingerprint = file.fingerprint.unwrap_or_default();
+    hop.headers = headers::parse_headers(&file.headers)?;
+    // As --hostname and --sni do for the last hop (main.go:341-347).
+    if let Some(host) = file.hostname.as_deref().filter(|h| !h.is_empty()) {
+        headers::set_header(&mut hop.headers, "Host", host);
+    }
+    hop.tls.server_name = file
+        .tls
+        .sni
+        .filter(|s| !s.is_empty())
+        .or(file.hostname)
+        .unwrap_or_default();
+    hop.tls.skip_verify = file.tls.skip_verify;
+    hop.tls.ca = file.tls.ca.unwrap_or_default();
+    hop.tls.cert = file.tls.cert.unwrap_or_default();
+    hop.tls.key = file.tls.key.unwrap_or_default();
+    if let Some(keepalive) = file.keepalive {
+        hop.keepalive =
+            parse_duration(&keepalive).map_err(|e| format!("invalid keepalive: {e}"))?;
+    }
+    Ok(hop)
 }
 
 fn at_most_max(hops: Vec<Hop>) -> Result<Vec<Hop>, String> {
