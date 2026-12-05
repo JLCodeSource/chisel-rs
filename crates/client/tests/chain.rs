@@ -3,9 +3,11 @@
 //! Every server here is an embedded, plain chisel server: nothing about a chain needs a
 //! chisel-rs server.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chisel_client::{Client, Config, Error, Hop};
+use chisel_core::log::{LogSink, Record};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
@@ -20,10 +22,26 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// Every line a handle logs.
+fn capture() -> (LogSink, Arc<Mutex<Vec<String>>>) {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink_lines = lines.clone();
+    let sink = LogSink::new(move |record: &Record<'_>| {
+        sink_lines.lock().unwrap().push(record.line());
+    });
+    (sink, lines)
+}
+
 /// A plain embedded server on a free port.
 async fn server(seed: &str) -> chisel_server::Server {
+    logged_server(seed, None).await
+}
+
+/// A plain embedded server on a free port, logging to `sink`.
+async fn logged_server(seed: &str, sink: Option<LogSink>) -> chisel_server::Server {
     let mut config = chisel_server::Config::default();
     config.key_seed = seed.into();
+    config.log = sink;
     let server = chisel_server::Server::new(config).unwrap();
     server.start("127.0.0.1", "0").await.unwrap();
     server
@@ -157,5 +175,24 @@ async fn the_last_hop_is_reached_only_through_the_jump_hop() {
             .await
             .is_err(),
         "connected to the last hop without its jump hop"
+    );
+}
+
+/// Decision 0012 §2: a jump hop declares `stdio:<next hop>` in `config`, so its server checks
+/// the jump against the user's ACL at once and shows it in its `Open` line.
+#[tokio::test]
+async fn a_jump_hop_declares_the_next_hop_as_a_stdio_remote() {
+    let (sink, lines) = capture();
+    let a = logged_server("chain-a", Some(sink)).await;
+    let b = server("chain-b").await;
+    let (config, _) = chained(&[&a], &b).await;
+    let client = Client::new(config).unwrap();
+    client.start().await.unwrap();
+    assert!(timeout(LONG, client.ready()).await.expect("connects"));
+    let want = format!("remotes=stdio:{})", url(&b));
+    let lines = lines.lock().unwrap();
+    assert!(
+        lines.iter().any(|l| l.contains("Open (") && l.contains(&want)),
+        "no Open line with {want}: {lines:#?}"
     );
 }
