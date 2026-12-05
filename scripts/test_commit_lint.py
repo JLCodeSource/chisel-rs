@@ -211,7 +211,7 @@ class CommitLintTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_empty_commit_fails_on_a_first_push(self):
-        # BEFORE all zeros: the range falls back to commits since main.
+        # BEFORE all zeros: the range falls back to commits since the base branch.
         self.repo.git("checkout", "-q", "-b", "topic")
         self.repo.empty_commit("docs: placeholder")
         r = self.repo.lint(ZEROS, self.repo.head())
@@ -356,28 +356,46 @@ class CommitLintTest(unittest.TestCase):
 
     # --- range resolution ---
 
-    def test_first_push_uses_commits_since_default_branch(self):
+    def test_first_push_uses_commits_since_base_branch(self):
         self.repo.git("checkout", "-q", "-b", "topic")
         self.repo.commit("bad subject")
         after = self.repo.head()
-        r = self.repo.lint(ZEROS, after, "--default-branch", "main")
+        r = self.repo.lint(ZEROS, after, "--base-branch", "main")
         self.assertEqual(r.returncode, 1)
         self.assertIn("bad subject", r.stdout)
 
     def test_first_push_ignores_older_history(self):
-        # An old bad commit before the default branch tip must not be flagged.
+        # An old bad commit before the base branch tip must not be flagged.
         self.repo.commit("old junk")
         self.repo.git("checkout", "-q", "-b", "topic")
         self.repo.commit("docs: ok", {"docs/a.md": "a"})
         after = self.repo.head()
-        r = self.repo.lint(ZEROS, after, "--default-branch", "main")
+        r = self.repo.lint(ZEROS, after, "--base-branch", "main")
         self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_first_push_defaults_to_commits_since_dev(self):
+        # Work branches from dev (crs-1zz): dev's commits not yet released to main are not
+        # the new branch's, so with no --base-branch they must not be flagged.
+        self.repo.git("checkout", "-q", "-b", "dev")
+        self.repo.commit("unreleased junk on dev")
+        self.repo.git("checkout", "-q", "-b", "topic")
+        self.repo.commit("docs: ok", {"docs/a.md": "a"})
+        after = self.repo.head()
+        r = self.repo.lint(ZEROS, after)
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_default_branch_is_an_alias_of_base_branch(self):
+        self.repo.git("checkout", "-q", "-b", "topic")
+        self.repo.commit("bad subject")
+        r = self.repo.lint(ZEROS, self.repo.head(), "--default-branch", "main")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("bad subject", r.stdout)
 
     def test_force_push_with_unknown_before_falls_back(self):
         self.repo.git("checkout", "-q", "-b", "topic")
         self.repo.commit("bad subject")
         after = self.repo.head()
-        r = self.repo.lint("1" * 40, after, "--default-branch", "main")
+        r = self.repo.lint("1" * 40, after, "--base-branch", "main")
         self.assertEqual(r.returncode, 1)
         self.assertIn("bad subject", r.stdout)
 

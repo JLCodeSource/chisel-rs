@@ -9,7 +9,7 @@ Paste this into a session (orchestrator or worker) that must keep running while 
 Nobody will answer questions. Keep making progress and leave as much finished work as possible.
 
 ## Ground rules
-- AGENTS.md is binding, including red -> green -> refactor as separate commits (the refactor is never skipped), one bead per branch `bead/<id>` and PR, and no pushes to `main`.
+- AGENTS.md is binding, including red -> green -> refactor as separate commits (the refactor is never skipped), one bead per branch `bead/<id>` and PR, and no pushes to `dev` or `main` (bead PRs target `dev`).
 - Do not ask questions. When something is ambiguous, pick the most conservative reasonable option, record the decision and its reasoning as a bead note, and carry on.
 - Never do anything destructive or irreversible: no force-pushes except `--force-with-lease` to your own `bead/<id>` branch, no deleting branches or data you didn't create, no merging your own PR, nothing on production or paid services. If a task needs one of these, set its bead `blocked`, say what you need, and move to the next task.
 - **Never run on credit.** Check usage each tick. Pause dispatch above about 80% of the 5-hour window or the weekly cap, and resume after the reset. Being unattended does not override this.

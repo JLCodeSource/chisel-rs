@@ -3,7 +3,7 @@ on:
   pull_request:
     paths: ["crates/**", "vendor/**", "fixtures/**", "Cargo.toml", "Cargo.lock", "Makefile", ".github/workflows/rust.yml"]
   push:
-    branches: [main, master]
+    branches: [main, dev, master]
     paths: ["crates/**", "vendor/**", "fixtures/**", "Cargo.toml", "Cargo.lock", "Makefile", ".github/workflows/rust.yml"]
 permissions:
   contents: read

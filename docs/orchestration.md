@@ -16,14 +16,14 @@ Each worker runs in its own tmux window, in its own worktree, so the orchestrato
 ```bash
 id=<bead-id>
 git -C ~/code/JLCodeSource/chisel-rs fetch origin
-git -C ~/code/JLCodeSource/chisel-rs worktree add ~/code/JLCodeSource/chisel-rs-wt/$id -b bead/$id origin/main
+git -C ~/code/JLCodeSource/chisel-rs worktree add ~/code/JLCodeSource/chisel-rs-wt/$id -b bead/$id origin/dev
 sed -e "s/{BEAD_ID}/$id/g" -e "s/{BEAD_TITLE}/<title>/" docs/worker-prompt.md > ~/code/JLCodeSource/chisel-rs-wt/$id.prompt
 win=${id//./_}   # tmux reads "crs-05d.7" as window "crs-05d", pane 7, so the window name has no dots
 tmux new-window -d -n "$win" -c ~/code/JLCodeSource/chisel-rs-wt/$id \
   "claude --model sonnet --permission-mode default \"\$(cat ~/code/JLCodeSource/chisel-rs-wt/$id.prompt)\""
 ```
 - Run it inside the tmux session `chisel` (`tmux new-session -d -s chisel` if it doesn't exist).
-- Workers run in default permission mode, set explicitly: the user's own config may default to auto mode. The project's `.claude/settings.json` allowlist covers the routine commands; a worktree gets it from `origin/main`.
+- Workers run in default permission mode, set explicitly: the user's own config may default to auto mode. The project's `.claude/settings.json` allowlist covers the routine commands; a worktree gets it from `origin/dev`.
 - Do not pass `--remote-control`. It takes an optional session name and swallows the prompt argument (session creation then fails with a 400). Follow workers through tmux, their bead notes and their PRs. Retest before adding it back.
 - To send a worker a message: `tmux send-keys -t chisel:$win '<message>' Enter`. For a long or multi-line message, `tmux load-buffer <file>`, then `tmux paste-buffer -t chisel:$win`, then `tmux send-keys -t chisel:$win Enter`.
 - To read where it is: `tmux capture-pane -p -t chisel:$win | tail -40`, its bead notes, and its PR.
@@ -45,7 +45,7 @@ tmux new-window -d -n "$win" -c ~/code/JLCodeSource/chisel-rs-wt/$id \
      - test quality, naming and structure.
    - **Assess integration.** Does it fit the surrounding code? Does it duplicate something? Does landing it call for a wider refactoring? Do small refactors as a commit on the branch before merging. Larger ones become a bead.
    - **Refactors handed up.** If the PR has a "Refactor handed up" section, review that code in depth and do the refactor on the branch before merging; if it is too large for this PR, raise a bead and send the cycle back for a smaller real refactor.
-   - **Test before merging.** In the main clone, check out the branch, rebase it on the latest `main`, and run the full checks:
+   - **Test before merging.** In the main clone, check out the branch, rebase it on the latest `dev`, and run the full checks:
      - at the repo root: `cargo fmt --check`, clippy `--all-targets -D warnings`, and test (`CARGO_BUILD_JOBS=4`: the machine is shared);
      - in `conformance/`: `go test ./...` in a clean env;
      - `go test ./...` in `upstream/chisel/`, if the Go original was touched;
@@ -54,10 +54,10 @@ tmux new-window -d -n "$win" -c ~/code/JLCodeSource/chisel-rs-wt/$id \
      - commit-lint.
    - **Decide.**
      - If it's not ready, comment on the PR with specific feedback, add a note to the bead, and send the worker back with `tmux send-keys` (see "Launching a worker").
-     - If it is ready, merge it with a merge commit (`merge_method=merge`; never rebase-merge or squash), so the red/green/refactor commits stay visible with their original SHAs. Delete the branch, close the bead, triage the follow-ons, and `bd sync`.
-   - Only after a PR has merged does the next one get rebased onto the new `main` and tested.
+     - If it is ready, merge it into `dev` with a merge commit (`merge_method=merge`; never rebase-merge or squash), so the red/green/refactor commits stay visible with their original SHAs. Delete the branch, close the bead, triage the follow-ons, and `bd sync`.
+   - Only after a PR has merged does the next one get rebased onto the new `dev` and tested.
 4. **Ask the user before ending workers.** List the integrated workers that are ready for archival and wait for approval. Never end a worker session without it.
-5. **Dispatch.** Fill free slots (at most two workers) from `bd ready`: no epics, highest priority first, skipping `needs-human` beads. Set the bead to in_progress with assignee `worker:<bead-id>`, `bd sync`, and launch the worker as above, adding context that names the parallel workers.
+5. **Dispatch.** Fill free slots (at most three workers) from `bd ready`: no epics, highest priority first, skipping `needs-human` beads. Set the bead to in_progress with assignee `worker:<bead-id>`, `bd sync`, and launch the worker as above, adding context that names the parallel workers.
 6. **Wrap-up.**
    - Delete leftover merged branches, and remove worktrees of ended workers (`git worktree prune`).
    - Close epics whose children are all closed.
@@ -68,10 +68,46 @@ tmux new-window -d -n "$win" -c ~/code/JLCodeSource/chisel-rs-wt/$id \
 
 Only the orchestrator dispatches, merges PRs and closes beads. Changes the orchestrator makes itself, to docs or tooling, also go through a branch and PR, tested before merge.
 
+## Branches
+- **`dev`** is where work lands: every worker branch is cut from `origin/dev`, rebased on it, and merged into it by a PR with a merge commit.
+- **`main`** takes only release merges (below). Each release tag is cut from `main`. Nothing else is pushed or merged to it.
+- Both branches are permanent: never delete them, never force-push them.
+- The repository's default branch stays `main`, so the README, release links and scheduled workflows (nightly platform lanes, weekly Bench, fuzz, CodeQL) keep running on released code. A PR opened in the web UI therefore defaults to `main`: retarget it to `dev`. Workers use `gh api ... -f base=dev`.
+
+## Releases
+A release is a merge of `dev` into `main`, then a tag on that merge commit.
+1. **On `dev`, through a bead PR as usual:** bump the crate versions and write the CHANGELOG section, then run the pre-release checks (`docs/publishing.md`).
+2. **Release PR:** open a PR from `dev` into `main` (`gh api repos/JLCodeSource/chisel-rs/pulls -f title='Release vX.Y.Z' -f head=dev -f base=main -f body=...`). Wait for its checks: the Rust, Conformance and CI workflows run on it as well as the required ones (see "Branch protection").
+3. **Merge with a merge commit** (`merge_method=merge`). Never squash or rebase: `main`'s first-parent history is then one merge per release, and every commit on `dev` keeps its SHA. `main`'s tree after the merge is exactly `dev`'s.
+4. **Tag `main`:** `git fetch origin && git tag -a vX.Y.Z -m 'chisel-rs vX.Y.Z' origin/main && git push origin vX.Y.Z`. `release.yml` drafts the GitHub release; publishing it publishes the crates (`docs/publishing.md`).
+5. **Nothing flows back.** `dev` is an ancestor of `main` after the merge, so the next release merge is conflict-free and `dev` needs no back-merge. (The binary's version comes from `Cargo.toml`, not from `git describe`, so `dev` not seeing the tag changes nothing.)
+
+The user approves each release; the orchestrator prepares the release PR and hands it over (merges need the user, see AGENTS.md).
+
+### Release-merge dry run
+Check a release merge locally before opening the release PR, in a scratch clone so neither branch moves. Clone from GitHub: a clone of the main clone would take its local `main` and `dev` branches, which may be behind `origin`.
+```bash
+S=$(mktemp -d)/rel && git clone -q https://github.com/JLCodeSource/chisel-rs.git "$S" && cd "$S"
+git switch -q -c rel-main origin/main && before=$(git rev-parse HEAD)
+git merge --no-ff --no-edit -m "Merge dev for release vX.Y.Z (dry run)" origin/dev
+test "$(git rev-parse HEAD^{tree})" = "$(git rev-parse origin/dev^{tree})" && echo "tree == dev"
+test "$(git rev-parse HEAD^1)" = "$before" && echo "first parent == old main"
+git merge-base --is-ancestor origin/dev HEAD && echo "dev fully on main"
+python3 scripts/commit-lint "$before" HEAD   # the range the push to main will lint
+```
+All three checks print, the merge has no conflicts (`main` only ever moves by these merges, so it can't conflict), and commit-lint exits 0. Nothing is pushed or tagged; delete the scratch clone afterwards.
+
+## Branch protection
+Set by the maintainer (admin rights). One ruleset per branch, both **active** with no bypass actors:
+- **`dev`:** restrict deletions; block force pushes; require a pull request before merging, with merge commits as the only allowed merge method (0 approvals: the orchestrator reviews, and merges need the user); require status checks to pass, branch up to date before merging.
+- **`main`:** the same rules. Its pull requests come only from `dev`.
+- Required checks, for both: `Commit messages and red/green order`, `scripts/ unit tests` (Commit lint), `Spelling`, and `Analyze (actions)`, `Analyze (go)`, `Analyze (python)`, `Analyze (rust)` (CodeQL). Only these run on every pull request. Rust (`fmt, clippy, test`), Conformance (`Conformance ratchet`), CI (`Build & Test`), Fuzz and the crates dry run are path-filtered: a required check that never starts blocks the merge, so they cannot be required until each has an always-running gate job. Until then the orchestrator checks they are green before merging.
+- Repository settings: allow merge commits only (turn off rebase merging; squash is already off). Keep "automatically delete head branches" on: it never deletes `dev` or `main` (the rulesets block that), only the merged `bead/*` branches. **Set the `dev` ruleset before the first release PR:** without it, merging a `dev` → `main` PR auto-deletes `dev`.
+
 ## Worker contract
 See docs/worker-prompt.md. In short:
 - Work only in its own worktree, on `bead/<id>`, with strict red/green/refactor.
-- Push the branch (a local branch named `bead/<id>`, pushed by name: `git branch -f bead/<id> HEAD && git push -u origin bead/<id>`, later `git push --force-with-lease origin bead/<id>`; never `HEAD:refs/heads/...`, which the allowlist doesn't match) and open a PR. Never push to `main`, and never merge its own PR.
+- Push the branch (a local branch named `bead/<id>`, pushed by name: `git branch -f bead/<id> HEAD && git push -u origin bead/<id>`, later `git push --force-with-lease origin bead/<id>`; never `HEAD:refs/heads/...`, which the allowlist doesn't match) and open a PR against `dev`. Never push to `dev` or `main`, and never merge its own PR.
 - Wrap up: close loose ends, raise follow-on beads, and run `bd sync` as the last action.
 - Report in the PR body and as a bead note ending `READY FOR ARCHIVAL`.
 - Never end its own session.

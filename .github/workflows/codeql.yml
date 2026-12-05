@@ -3,9 +3,9 @@ name: CodeQL
 # .github/codeql/codeql-config.yml (which skips test-only paths).
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
-    branches: [main]
+    branches: [main, dev]
   schedule:
     - cron: "27 4 * * 1"
 permissions:
