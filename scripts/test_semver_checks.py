@@ -25,11 +25,12 @@ from workflow_jobs import WORKFLOWS, job, jobs, top
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = WORKFLOWS / "semver.yml"
 PATHS = '["crates/**", "vendor/**", "Cargo.toml", "Cargo.lock", ".github/workflows/semver.yml"]'
-CORE_LOG = ROOT / "crates" / "core" / "src" / "log.rs"
 CORE_LIB = ROOT / "crates" / "core" / "src" / "lib.rs"
 CHISEL_RS_LIB = ROOT / "crates" / "cli" / "src" / "lib.rs"
 # A top-level item with the attribute and doc lines just above it.
-ITEM = re.compile(r"(?m)((?:^(?:#\[.*\]|///.*)\n)*)^pub (?:mod|struct|enum|fn) (\w+)")
+ITEM = re.compile(
+    r"(?m)((?:^(?:#\[.*\]|///.*)\n)*)^pub (?:mod|struct|enum|fn|const|static|trait|type) (\w+)"
+)
 
 
 def top_level_items(text):
@@ -102,22 +103,41 @@ class SemverChecks(unittest.TestCase):
                 self.assertIn(phrase, docs)
 
 
-class CoreLogVisibility(unittest.TestCase):
+def core_re_exports():
+    """{module: names} for each `pub use chisel_core::<module>::…` in chisel_rs's lib.rs,
+    with a `{A, B}` list or a single name."""
+    found = {}
+    for module, names in re.findall(
+        r"pub use chisel_core::(\w+)::(\{[^}]*\}|\w+);", CHISEL_RS_LIB.read_text()
+    ):
+        found.setdefault(module, set()).update(
+            n.strip() for n in names.strip("{}").split(",") if n.strip()
+        )
+    return found
+
+
+class CoreVisibility(unittest.TestCase):
     """cargo-semver-checks skips `#[doc(hidden)]` items, and the rest of chisel_core is hidden.
-    So `chisel_core::log` must be visible, its items that `chisel_rs::log` re-exports must be
-    visible, and its other `pub` items hidden: the check then covers exactly the log API."""
+    So each chisel_core module that chisel_rs re-exports from must be visible, its re-exported
+    items visible, and its other `pub` items hidden: the check then covers exactly the API
+    chisel_rs shows (`log`; `extensions`, decision 0005 §7)."""
 
-    def test_the_log_module_is_visible(self):
-        self.assertFalse(hidden(top_level_items(CORE_LIB.read_text())["log"]))
+    def test_re_exports_include_log_and_extensions(self):
+        self.assertLessEqual({"log", "extensions"}, set(core_re_exports()))
 
-    def test_only_the_re_exported_log_items_are_visible(self):
-        m = re.search(r"pub use chisel_core::log::\{([^}]*)\};", CHISEL_RS_LIB.read_text())
-        re_exported = {name.strip() for name in m.group(1).split(",")}
-        items = top_level_items(CORE_LOG.read_text())
-        self.assertLessEqual(re_exported, set(items))
-        for name, attributes in items.items():
-            with self.subTest(item=name):
-                self.assertEqual(hidden(attributes), name not in re_exported)
+    def test_re_exported_modules_are_visible(self):
+        modules = top_level_items(CORE_LIB.read_text())
+        for module in core_re_exports():
+            with self.subTest(module=module):
+                self.assertFalse(hidden(modules[module]))
+
+    def test_only_the_re_exported_items_are_visible(self):
+        for module, re_exported in core_re_exports().items():
+            items = top_level_items((CORE_LIB.parent / f"{module}.rs").read_text())
+            self.assertLessEqual(re_exported, set(items), module)
+            for name, attributes in items.items():
+                with self.subTest(module=module, item=name):
+                    self.assertEqual(hidden(attributes), name not in re_exported)
 
 
 if __name__ == "__main__":

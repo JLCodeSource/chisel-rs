@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use chisel_core::BUILD_VERSION;
 use chisel_core::config::Config;
+use chisel_core::extensions::{Extensions, Negotiation, Offer, Outcome, read_answer};
 use chisel_core::keys::{
     FingerprintMatch, fingerprint_sha256, legacy_md5_notice, verify_fingerprint,
 };
@@ -265,6 +266,10 @@ pub struct Options<'a> {
     pub keepalive: Duration,
     /// `$CHISEL_PING_TIMEOUT`: how long a ping may stay unanswered; the keepalive interval when unset.
     pub ping_timeout: Option<Duration>,
+    /// `--extended`: what this client offers (decision 0005); `None` offers nothing.
+    pub extensions: Option<&'a Negotiation>,
+    /// Where each connection's agreed extensions go, for [`crate::Client::extensions`].
+    pub agreed: Option<&'a Agreed>,
 }
 
 impl Default for Options<'_> {
@@ -283,6 +288,8 @@ impl Default for Options<'_> {
             dial_timeout: Duration::from_secs(30),
             keepalive: Duration::ZERO,
             ping_timeout: None,
+            extensions: None,
+            agreed: None,
         }
     }
 }
@@ -401,9 +408,16 @@ async fn run_session(
     let session = Arc::new(session);
     let t0 = Instant::now();
     debug!(log, "Sending config");
-    if let Err(e) = send_config(&session, remotes).await {
-        return fail(e);
-    }
+    let agreed = match send_config(&session, remotes, opts.extensions, log).await {
+        Ok(agreed) => agreed,
+        Err(e) => return fail(e),
+    };
+    let set_agreed = |e: Option<Extensions>| {
+        if let Some(slot) = opts.agreed {
+            *slot.lock().unwrap() = e;
+        }
+    };
+    set_agreed(Some(agreed));
     info!(log, "Connected (Latency {:?})", t0.elapsed());
     debug!(log, "tun: SSH connected");
     let pinger = (!opts.keepalive.is_zero()).then(|| {
@@ -419,6 +433,7 @@ async fn run_session(
     // Resolves (as an error) when russh drops the handler, however the session ended.
     let _ = closed.await;
     live.send_replace(None);
+    set_agreed(None);
     if let Some(pinger) = pinger {
         pinger.abort();
     }
@@ -447,6 +462,9 @@ impl std::fmt::Display for Failure {
         }
     }
 }
+
+/// The current connection's agreed extensions: `None` while (re)connecting.
+pub(crate) type Agreed = Mutex<Option<Extensions>>;
 
 /// The current SSH connection: `None` while (re)connecting.
 pub(crate) type Live = watch::Sender<Option<Arc<Handle<Handler>>>>;
@@ -706,21 +724,79 @@ where
     Ok((session, (closed, cause)))
 }
 
-/// The chisel `config` handshake; the server's refusal text becomes the error.
-async fn send_config(session: &Handle<Handler>, remotes: &[Remote]) -> Result<(), String> {
+/// The chisel `config` handshake, with the extension offer when `extensions` is set; the
+/// server's refusal text becomes the error. Returns what was agreed (empty: plain chisel).
+async fn send_config(
+    session: &Handle<Handler>,
+    remotes: &[Remote],
+    extensions: Option<&Negotiation>,
+    log: &Logger,
+) -> Result<Extensions, String> {
+    let offer = extensions.map(|n| Offer::of(&n.capabilities));
     let cfg = Config {
         version: BUILD_VERSION.into(),
         remotes: remotes.to_vec(),
     }
-    .encode();
-    match session
+    .encode_with(offer.as_ref());
+    let reply = session
         .global_request("config", cfg.as_bytes())
         .await
-        .map_err(|e| e.to_string())?
-    {
-        GlobalRequestReply::Success(_) => Ok(()),
-        GlobalRequestReply::Failure(msg) => Err(String::from_utf8_lossy(&msg).into_owned()),
+        .map_err(|e| e.to_string())?;
+    read_reply(reply, extensions.zip(offer.as_ref()), log)
+}
+
+/// The `config` reply (decision 0005 §2-§3). Without an offer it is Go's: any payload is an
+/// error (`client/client_connect.go:135-137`). With one, the payload is the server's answer,
+/// logged once per connection; an answer that cannot be trusted leaves plain mode on.
+fn read_reply(
+    reply: GlobalRequestReply,
+    offered: Option<(&Negotiation, &Offer)>,
+    log: &Logger,
+) -> Result<Extensions, String> {
+    let payload = match reply {
+        GlobalRequestReply::Failure(msg) => return Err(String::from_utf8_lossy(&msg).into_owned()),
+        GlobalRequestReply::Success(payload) => payload,
+    };
+    let Some((ours, offer)) = offered else {
+        return if payload.is_empty() {
+            Ok(Extensions::default())
+        } else {
+            Err(String::from_utf8_lossy(&payload).into_owned())
+        };
+    };
+    let pinned = ours.domain.as_deref();
+    let agreed = match read_answer(&payload, offer, &ours.capabilities, pinned) {
+        Outcome::NotNegotiated => {
+            info!(
+                log,
+                "Server did not negotiate extensions (Go chisel, or chisel-rs without --extended): compatible mode"
+            );
+            return Ok(Extensions::default());
+        }
+        Outcome::Malformed => {
+            info!(log, "Ignoring malformed extension reply: compatible mode");
+            return Ok(Extensions::default());
+        }
+        Outcome::Agreed(agreed) => agreed,
+        Outcome::DomainMismatch {
+            extensions,
+            answered,
+        } => {
+            info!(
+                log,
+                "Server's extension domain ({}) is not --extension-domain ({}): extensions with wire names are off",
+                answered.as_deref().unwrap_or("none"),
+                pinned.unwrap_or_default()
+            );
+            extensions
+        }
+    };
+    if agreed.is_empty() {
+        info!(log, "Server accepted no extensions: compatible mode");
+    } else {
+        info!(log, "Extensions: {agreed}");
     }
+    Ok(agreed)
 }
 
 /// A `stdio:` remote: this process's stdin/stdout are the one local connection (Go `runStdio`).
@@ -910,6 +986,7 @@ fn ssh_config() -> client::Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chisel_core::extensions::Capability;
 
     /// The negotiated cipher follows the client's order, so the client must lead with GCM.
     #[test]
@@ -1094,9 +1171,96 @@ mod tests {
         .await
         .expect("handshake over the duplex stream stalled")
         .expect("handshake over the duplex stream failed");
-        send_config(&session, &[])
+        send_config(&session, &[], None, crate::log::stderr())
             .await
             .expect("config over the duplex stream refused");
+    }
+
+    /// A logger whose lines are collected.
+    fn captured() -> (Logger, Arc<Mutex<Vec<String>>>) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let log = Logger::new(
+            "client",
+            false,
+            Some(chisel_core::log::LogSink::new(move |r| {
+                sink.lock().unwrap().push(r.line());
+            })),
+        );
+        (log, lines)
+    }
+
+    /// Stand-in capability until extensions exist.
+    const AUTH: Capability = Capability {
+        name: "auth",
+        versions: &[1, 2],
+        wire_names: false,
+    };
+
+    fn ok(payload: &[u8]) -> GlobalRequestReply {
+        GlobalRequestReply::Success(payload.to_vec())
+    }
+
+    /// Go's client reads any payload of a `config` success as an error
+    /// (`client/client_connect.go:135-137`), so a client that sent no offer does too
+    /// (decision 0005 §2).
+    #[test]
+    fn without_an_offer_a_reply_payload_is_an_error_like_go() {
+        let (log, lines) = captured();
+        assert_eq!(read_reply(ok(b""), None, &log), Ok(Extensions::default()));
+        assert_eq!(
+            read_reply(ok(b"surprise"), None, &log),
+            Err("surprise".to_string())
+        );
+        assert!(lines.lock().unwrap().is_empty());
+    }
+
+    /// A refusal is the same with or without an offer.
+    #[test]
+    fn a_refusal_is_an_error_with_or_without_an_offer() {
+        let (log, _) = captured();
+        let ours = Negotiation {
+            capabilities: vec![AUTH],
+            domain: None,
+        };
+        let offer = Offer::of(&ours.capabilities);
+        let denied = || GlobalRequestReply::Failure(b"access denied".to_vec());
+        assert_eq!(
+            read_reply(denied(), None, &log),
+            Err("access denied".to_string())
+        );
+        assert_eq!(
+            read_reply(denied(), Some((&ours, &offer)), &log),
+            Err("access denied".to_string())
+        );
+    }
+
+    /// Decision 0005 §2-§3: with an offer, the payload is the answer; a malformed one leaves
+    /// plain mode on, with a warning.
+    #[test]
+    fn with_an_offer_the_payload_is_the_answer() {
+        let ours = Negotiation {
+            capabilities: vec![AUTH],
+            domain: None,
+        };
+        let offer = Offer::of(&ours.capabilities);
+        let (log, lines) = captured();
+        let agreed = read_reply(
+            ok(br#"{"ChiselRsExtensions":{"V":1,"Accept":{"auth":2}}}"#),
+            Some((&ours, &offer)),
+            &log,
+        )
+        .unwrap();
+        assert_eq!(agreed.version("auth"), Some(2));
+        let malformed = read_reply(ok(b"{oops"), Some((&ours, &offer)), &log).unwrap();
+        assert!(malformed.is_empty());
+        assert_eq!(
+            *lines.lock().unwrap(),
+            [
+                "client: Extensions: auth/2",
+                "client: Ignoring malformed extension reply: compatible mode",
+            ]
+        );
     }
 
     #[test]

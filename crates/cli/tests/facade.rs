@@ -7,6 +7,17 @@ use chisel_rs::{client, server};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 
+/// Decision 0005 §7: an embedder sees what its client agreed; nothing before connecting.
+#[test]
+fn the_client_reports_its_extensions() {
+    let mut config = client::Config::default();
+    config.server = "127.0.0.1:1".into();
+    config.extended = true;
+    let client = client::Client::new(config).unwrap();
+    let agreed: Option<client::Extensions> = client.extensions();
+    assert_eq!(agreed, None);
+}
+
 #[test]
 fn the_version_is_the_binarys() {
     assert!(!chisel_rs::VERSION.is_empty());

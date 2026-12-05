@@ -1,5 +1,6 @@
 //! The `config` request payload (port of `share/settings/config.go`).
 
+use crate::extensions::Offer;
 use crate::json::{null_as_default, to_go_json};
 use crate::remote::Remote;
 use serde::Serialize;
@@ -25,9 +26,16 @@ impl Config {
     /// Go's `EncodeConfig`: compact JSON, keys in Go struct order, `"Remotes":null` when there
     /// are none, escaped like `json.Marshal`.
     pub fn encode(&self) -> String {
+        self.encode_with(None)
+    }
+
+    /// [`Config::encode`], plus the chisel-rs extension offer as one more key after Go's
+    /// (decision 0005 §2). Without an offer the bytes are exactly Go's.
+    pub fn encode_with(&self, offer: Option<&Offer>) -> String {
         to_go_json(&WireConfig {
             version: &self.version,
             remotes: (!self.remotes.is_empty()).then_some(self.remotes.as_slice()),
+            extensions: offer,
         })
     }
 
@@ -51,6 +59,8 @@ impl Config {
 struct WireConfig<'a> {
     version: &'a str,
     remotes: Option<&'a [Remote]>,
+    #[serde(rename = "ChiselRsExtensions", skip_serializing_if = "Option::is_none")]
+    extensions: Option<&'a Offer>,
 }
 
 #[cfg(test)]

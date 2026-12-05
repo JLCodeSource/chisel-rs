@@ -67,13 +67,20 @@ pub struct ServerArgs {
     /// chisel-rs extension mode: negotiate extensions beyond Go chisel with the peer.
     #[arg(long)]
     pub extended: bool,
+    /// The domain of extensions' wire names (decision 0005 §4); needs `--extended`.
+    #[arg(long)]
+    pub extension_domain: Option<String>,
 }
 
 impl ServerArgs {
     /// The extension flags given, as `--name` (decision 0005 §1): each is valid only with
-    /// `--extended`. None yet; each extension adds its own.
+    /// `--extended`. Each extension adds its own.
     pub fn extension_flags(&self) -> Vec<&'static str> {
-        Vec::new()
+        let mut used = Vec::new();
+        if self.extension_domain.is_some() {
+            used.push("--extension-domain");
+        }
+        used
     }
 }
 
@@ -118,6 +125,7 @@ fn config(
     config.tls.ca = args.tls_ca.clone().unwrap_or_default();
     config.verbose = args.verbose;
     config.extended = args.extended;
+    config.extension_domain = args.extension_domain.clone().unwrap_or_default();
     config
 }
 

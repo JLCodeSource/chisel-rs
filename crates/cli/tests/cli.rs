@@ -198,6 +198,49 @@ fn extended_flag_is_accepted_by_server_and_client() {
     );
 }
 
+// Decision 0005 §1, §4: `--extension-domain` is an extension flag, so without `--extended`
+// it is a usage error that names `--extended`, on both commands.
+#[test]
+fn extension_domain_without_extended_is_a_usage_error() {
+    let port = common::free_port().to_string();
+    for args in [
+        &["server", "--extension-domain", "jlcodesource.github.io"][..],
+        &[
+            "client",
+            "--extension-domain",
+            "jlcodesource.github.io",
+            "http://127.0.0.1:1",
+            &port,
+        ],
+    ] {
+        let o = chisel_bounded(args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}: {o:?}");
+        assert_eq!(out(&o), "", "{args:?}");
+        let e = err(&o);
+        assert!(
+            e.contains(&format!("Usage: chisel {}", args[0])),
+            "{args:?}: {e}"
+        );
+        assert!(
+            e.ends_with("  Error:\n    flag --extension-domain requires --extended\n\n"),
+            "{args:?}: {e}"
+        );
+    }
+}
+
+// Decision 0005 §4: an invalid domain is fatal, with the library's message.
+#[test]
+fn an_invalid_extension_domain_is_fatal() {
+    let o = chisel_bounded(&[
+        "server",
+        "--extended",
+        "--extension-domain",
+        "me@jlcodesource.github.io",
+    ]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(err(&o).contains("invalid extension domain"), "{}", err(&o));
+}
+
 // Go: client/client.go:170-173 checks every non-reverse local listener before connecting.
 #[test]
 fn unbindable_local_listener_is_fatal_before_connecting() {

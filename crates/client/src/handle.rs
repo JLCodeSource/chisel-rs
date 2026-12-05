@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chisel_core::duration::{env_duration, parse_duration};
+use chisel_core::extensions::{Capability, Extensions, Negotiation, require_extended};
 use chisel_core::lifecycle::Lifecycle;
 use chisel_core::log::{LogSink, Logger};
 use chisel_core::remote::{Remote, decode_remote};
@@ -12,7 +13,7 @@ use chisel_core::users::parse_auth;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
-use crate::connect::{self, Failure, Live};
+use crate::connect::{self, Agreed, Failure, Live};
 use crate::proxy::Proxy;
 use crate::retry::Retry;
 use crate::server_url::{ServerUrl, parse_server_url};
@@ -55,6 +56,9 @@ pub struct Config {
     /// chisel-rs extension mode (decision 0005): offer or accept extensions beyond Go chisel,
     /// negotiated with the peer. `false` (the default) is plain Go chisel, byte for byte.
     pub extended: bool,
+    /// A pinned domain for extensions' wire names, `<name>@<domain>` (decision 0005 §4).
+    /// Needs `extended`. Empty: use the server's.
+    pub extension_domain: String,
 }
 
 impl Default for Config {
@@ -74,6 +78,7 @@ impl Default for Config {
             verbose: false,
             log: None,
             extended: false,
+            extension_domain: String::new(),
         }
     }
 }
@@ -117,6 +122,8 @@ pub enum Error {
     AlreadyStarted,
     /// [`Client::wait`] was called before [`Client::start`].
     NotStarted,
+    /// An extension setting is invalid, or set without `extended` (decision 0005).
+    Extension(String),
 }
 
 impl std::fmt::Display for Error {
@@ -127,7 +134,8 @@ impl std::fmt::Display for Error {
             | Error::Proxy(m)
             | Error::Auth(m)
             | Error::Tls(m)
-            | Error::Connection(m) => f.write_str(m),
+            | Error::Connection(m)
+            | Error::Extension(m) => f.write_str(m),
             Error::Listen(e) => e.fmt(f),
             Error::AlreadyStarted => f.write_str("already started"),
             Error::NotStarted => f.write_str("not started yet"),
@@ -153,6 +161,22 @@ impl From<Failure> for Error {
     }
 }
 
+/// The extensions this client implements (decision 0005 §4). Each extension adds its
+/// [`Capability`] here, subject to its own settings. None yet.
+fn capabilities() -> Vec<Capability> {
+    Vec::new()
+}
+
+/// The extension settings of `config` that are set, by field name: each needs `extended`
+/// (decision 0005 §7). Each extension adds its own, as the binary's `extension_flags` does.
+fn extension_settings(config: &Config) -> Vec<&'static str> {
+    let mut set = Vec::new();
+    if !config.extension_domain.is_empty() {
+        set.push("extension_domain");
+    }
+    set
+}
+
 /// What `new` resolves and every session reuses.
 struct Prepared {
     server: ServerUrl,
@@ -168,6 +192,10 @@ struct Prepared {
     log: Logger,
     /// The live SSH connection, watched by [`Client::ready`].
     live: Live,
+    /// What this client offers; `None` without `extended`.
+    extensions: Option<Negotiation>,
+    /// The current connection's agreed extensions, for [`Client::extensions`].
+    agreed: Agreed,
 }
 
 /// A chisel client (Go `client.Client`). Needs a tokio runtime from [`Client::start`] on.
@@ -198,6 +226,11 @@ impl Client {
                 "invalid auth string, expected <user>:<pass>".into(),
             ));
         }
+        require_extended(config.extended, &extension_settings(&config), "extended")
+            .map_err(Error::Extension)?;
+        let extensions =
+            Negotiation::from_config(config.extended, &config.extension_domain, capabilities())
+                .map_err(Error::Extension)?;
         let log = Logger::new("client", config.verbose, config.log.clone());
         let tls = server
             .tls
@@ -235,6 +268,8 @@ impl Client {
                 retry,
                 log,
                 live: watch::Sender::new(None),
+                extensions,
+                agreed: Agreed::default(),
             }),
             lifecycle: Lifecycle::default(),
             running: Mutex::new(None),
@@ -269,6 +304,8 @@ impl Client {
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(0),
                 ws_timeout: Some(env_duration(&env, "WS_TIMEOUT", Duration::from_secs(45))),
+                extensions: p.extensions.as_ref(),
+                agreed: Some(&p.agreed),
             };
             let shutdown = async {
                 let _ = stopped.await;
@@ -300,6 +337,17 @@ impl Client {
             () = self.lifecycle.ended() => false,
             up = live.wait_for(Option::is_some) => up.is_ok(),
         }
+    }
+
+    /// The extensions agreed with the server for the current connection (decision 0005 §7):
+    /// `None` while not connected; empty in compatible mode, which is always the case
+    /// without [`Config::extended`].
+    pub fn extensions(&self) -> Option<Extensions> {
+        self.prepared
+            .agreed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Wait until the client stops (Go `Wait`). [`Client::close`] is `Ok`; running out of
