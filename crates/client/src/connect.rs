@@ -669,10 +669,10 @@ pub(crate) type Live = watch::Sender<Option<Arc<Session>>>;
 
 /// One SSH connection to the server.
 pub(crate) type Session = Handle<Handler>;
-type Slot = watch::Receiver<Option<Arc<Handle<Handler>>>>;
+pub(crate) type Slot = watch::Receiver<Option<Arc<Handle<Handler>>>>;
 
 /// Go's `getSSH`: the SSH connection, waiting up to `wait` for one to come up.
-async fn session_for(slot: &mut Slot, wait: Duration) -> Option<Arc<Handle<Handler>>> {
+pub(crate) async fn session_for(slot: &mut Slot, wait: Duration) -> Option<Arc<Handle<Handler>>> {
     let up = tokio::time::timeout(wait, slot.wait_for(Option::is_some))
         .await
         .ok()?
@@ -772,7 +772,7 @@ async fn keep_alive(
 }
 
 /// Go's `net.Listen` error text, e.g. `listen tcp 0.0.0.0:80: bind: address already in use`.
-fn listen_error(addr: &str, e: &std::io::Error) -> String {
+pub(crate) fn listen_error(addr: &str, e: &std::io::Error) -> String {
     let reason = match e.kind() {
         std::io::ErrorKind::AddrInUse => "address already in use".to_string(),
         std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),

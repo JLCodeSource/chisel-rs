@@ -356,6 +356,8 @@ struct Prepared {
     vpn: Option<Arc<crate::vpn::Vpn>>,
     /// The dynamic mappings (decision 0011 §8, §9).
     mappings: Arc<crate::mappings::Mappings>,
+    /// `$CHISEL_SSH_WAIT`: how long a local connection waits for the tunnel.
+    ssh_wait: Duration,
 }
 
 /// A chisel client (Go `client.Client`). Needs a tokio runtime from [`Client::start`] on.
@@ -435,6 +437,9 @@ impl Client {
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let live: Live = watch::Sender::new(None);
+        let env = |k: &str| std::env::var(k).ok();
+        let ssh_wait = env_duration(&env, "SSH_WAIT", Duration::from_secs(35));
         let max_count = config.max_retry_count.map_or(-1, i64::from);
         let retry = Retry::new(
             max_count,
@@ -449,11 +454,16 @@ impl Client {
                 remotes,
                 proxy,
                 retry,
-                live: watch::Sender::new(None),
                 extensions,
                 agreed: Agreed::default(),
                 vpn,
-                mappings: Arc::new(crate::mappings::Mappings::new(log.clone())),
+                mappings: Arc::new(crate::mappings::Mappings::new(
+                    log.clone(),
+                    live.subscribe(),
+                    ssh_wait,
+                )),
+                live,
+                ssh_wait,
                 log,
             }),
             lifecycle: Lifecycle::default(),
@@ -475,7 +485,7 @@ impl Client {
             let env = |k: &str| std::env::var(k).ok();
             let base = connect::Options {
                 log: &p.log,
-                ssh_wait: env_duration(&env, "SSH_WAIT", Duration::from_secs(35)),
+                ssh_wait: p.ssh_wait,
                 dial_timeout: env_duration(&env, "DIAL_TIMEOUT", Duration::from_secs(30)),
                 ping_timeout: env("CHISEL_PING_TIMEOUT").and_then(|v| parse_duration(&v).ok()),
                 ws_buff_size: env("CHISEL_WS_BUFF_SIZE")
@@ -583,6 +593,22 @@ impl Client {
         self.prepared
             .mappings
             .add(&link, mapping)
+            .await
+            .map_err(Error::Mapping)
+    }
+
+    /// Change dynamic mapping `mapping.id` to `mapping.remote` atomically (decision 0011
+    /// §4): the new one is checked and bound first, and if it fails the old one stays.
+    pub async fn replace_mapping(&self, mapping: Mapping) -> Result<MappingStats, Error> {
+        let session = self.mapping_session()?;
+        let domain = self.mapping_domain()?;
+        let link = crate::mappings::Link {
+            session: &session,
+            domain: &domain,
+        };
+        self.prepared
+            .mappings
+            .replace(&link, mapping)
             .await
             .map_err(Error::Mapping)
     }

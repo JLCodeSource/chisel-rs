@@ -1,7 +1,8 @@
 //! Dynamic port mappings, client side (decision 0011 §8, §9): the embedding API's types and
 //! the client's set of mappings, which it asks the server for over `mapping-*@D` requests.
 
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use chisel_core::duration::format_duration;
@@ -14,7 +15,12 @@ use chisel_core::remote::{Remote, decode_remote};
 use russh::GlobalRequestReply;
 use russh::client::Handle;
 
-use crate::connect::Handler;
+use chisel_tunnel::stats::{Unopened, pipe_remote};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+
+use crate::connect::{Handler, Slot};
+use crate::log::{debug, info};
 
 /// A wire message as JSON bytes.
 macro_rules! json {
@@ -149,9 +155,12 @@ pub(crate) fn limits(agreed: &Extensions) -> Option<MappingLimits> {
 /// connection's extension domain while `mappings` is agreed on it.
 pub(crate) struct Mappings {
     log: Logger,
+    /// The live connection, which a forward mapping's connections wait for, up to `wait`.
+    slot: Slot,
+    wait: Duration,
     /// One operation at a time, so the set follows the server's (§4).
     ops: tokio::sync::Mutex<()>,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
 }
 
 #[derive(Default)]
@@ -167,6 +176,8 @@ struct Desired {
     remote: Remote,
     state: MappingState,
     bound: Option<String>,
+    /// A forward mapping's local listener, which outlives connections (§9).
+    local: Option<Local>,
 }
 
 impl Desired {
@@ -178,6 +189,39 @@ impl Desired {
             bound: self.bound.clone(),
         }
     }
+}
+
+/// A forward mapping's local listener and its live connections.
+struct Local {
+    /// The address it listens on, as the remote gives it.
+    addr: String,
+    accept: JoinHandle<()>,
+    conns: Arc<Mutex<Conns>>,
+}
+
+#[derive(Default)]
+struct Conns {
+    next: u64,
+    live: HashMap<u64, JoinHandle<()>>,
+}
+
+impl Local {
+    /// Close the listener, then every live connection, and wait until they are gone.
+    async fn close(self) {
+        self.accept.abort();
+        let _ = self.accept.await;
+        let live = std::mem::take(&mut lock(&self.conns).live);
+        for task in live.values() {
+            task.abort();
+        }
+        for task in live.into_values() {
+            let _ = task.await;
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// What a request needs: the connection, and its domain.
@@ -193,16 +237,18 @@ impl std::fmt::Debug for Mappings {
 }
 
 impl Mappings {
-    pub fn new(log: Logger) -> Mappings {
+    pub fn new(log: Logger, slot: Slot, wait: Duration) -> Mappings {
         Mappings {
             log,
+            slot,
+            wait,
             ops: tokio::sync::Mutex::default(),
-            state: Mutex::default(),
+            state: Arc::default(),
         }
     }
 
-    fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    fn state(&self) -> MutexGuard<'_, State> {
+        lock(&self.state)
     }
 
     /// A connection came up with `agreed`; its domain names the requests and channels.
@@ -253,32 +299,90 @@ impl Mappings {
 
     pub async fn add(&self, link: &Link<'_>, m: Mapping) -> Result<MappingStats, MappingError> {
         let _op = self.ops.lock().await;
-        wire::validate_id(&m.id)?;
-        let remote = decode_remote(&m.remote)
-            .map_err(|e| MappingError::Invalid(format!("invalid remote {:?}: {e}", m.remote)))?;
+        let remote = checked(&m)?;
         if self.state().desired.iter().any(|d| d.id == m.id) {
             return Err(MappingError::Duplicate);
         }
-        let reply: AddReply = request(
-            link,
-            wire::ADD,
-            json!(AddRequest {
-                id: m.id.clone(),
-                remote: m.remote.clone(),
-                replace: false,
-            }),
-        )
-        .await?;
+        // A forward mapping's local port is bound first, so a taken one asks nothing.
+        let local = match remote.reverse {
+            true => None,
+            false => Some(self.listen(&m.id, &remote).await?),
+        };
+        let reply = match add_request(link, &m, false).await {
+            Ok(reply) => reply,
+            Err(e) => {
+                if let Some(local) = local {
+                    local.close().await;
+                }
+                return Err(e);
+            }
+        };
         let desired = Desired {
             id: m.id,
             text: m.remote,
             remote,
             state: MappingState::Active,
             bound: reply.bound,
+            local,
         };
         let stats = desired.stats();
-        crate::log::info!(self.log, "Mapping {} added: {}", desired.id, desired.text);
+        info!(self.log, "Mapping {} added: {}", desired.id, desired.text);
         self.state().desired.push(desired);
+        Ok(stats)
+    }
+
+    /// Change mapping `m.id` to `m.remote` (§4): the new one is set up first, and a failure
+    /// leaves the old one as it was.
+    pub async fn replace(&self, link: &Link<'_>, m: Mapping) -> Result<MappingStats, MappingError> {
+        let _op = self.ops.lock().await;
+        let remote = checked(&m)?;
+        let (active, kept) = {
+            let state = self.state();
+            let old = state
+                .desired
+                .iter()
+                .find(|d| d.id == m.id)
+                .ok_or(MappingError::NotFound)?;
+            // The same local port cannot be bound twice: the listener carries over.
+            let kept =
+                !remote.reverse && old.local.as_ref().is_some_and(|l| l.addr == remote.local());
+            (old.state == MappingState::Active, kept)
+        };
+        let local = match remote.reverse || kept {
+            true => None,
+            false => Some(self.listen(&m.id, &remote).await?),
+        };
+        // A failed mapping is not on the server: it is added afresh.
+        let reply = match add_request(link, &m, active).await {
+            Ok(reply) => reply,
+            Err(e) => {
+                if let Some(local) = local {
+                    local.close().await;
+                }
+                return Err(e);
+            }
+        };
+        let (stats, old_local) = {
+            let mut state = self.state();
+            let d = state
+                .desired
+                .iter_mut()
+                .find(|d| d.id == m.id)
+                .expect("operations run one at a time");
+            d.text = m.remote;
+            d.remote = remote;
+            d.state = MappingState::Active;
+            d.bound = reply.bound;
+            let old_local = match kept {
+                true => None,
+                false => std::mem::replace(&mut d.local, local),
+            };
+            (d.stats(), old_local)
+        };
+        if let Some(old) = old_local {
+            old.close().await;
+        }
+        info!(self.log, "Mapping {} replaced: {}", m.id, stats.remote);
         Ok(stats)
     }
 
@@ -310,9 +414,141 @@ impl Mappings {
         } else {
             0
         };
-        self.state().desired.retain(|d| d.id != id);
-        crate::log::info!(self.log, "Mapping {id} removed");
+        let gone = {
+            let mut state = self.state();
+            let at = state.desired.iter().position(|d| d.id == id);
+            at.map(|at| state.desired.remove(at))
+        };
+        if let Some(local) = gone.and_then(|d| d.local) {
+            local.close().await;
+        }
+        info!(self.log, "Mapping {id} removed");
         Ok(closed)
+    }
+
+    /// Bind a forward mapping's local port and serve it: each connection waits for the
+    /// tunnel, then rides a `mapping-conn@D` channel named for mapping `id`.
+    async fn listen(&self, id: &str, remote: &Remote) -> Result<Local, MappingError> {
+        let addr = remote.local();
+        let listener = chisel_tunnel::listen::tcp(&addr)
+            .await
+            .map_err(|e| MappingError::BindFailed(crate::connect::listen_error(&addr, &e)))?;
+        let conns: Arc<Mutex<Conns>> = Arc::default();
+        let accept = tokio::spawn(serve_forward(
+            listener,
+            Forward {
+                id: id.to_owned(),
+                log: self.log.clone(),
+                slot: self.slot.clone(),
+                wait: self.wait,
+                state: self.state.clone(),
+                conns: conns.clone(),
+            },
+        ));
+        Ok(Local {
+            addr,
+            accept,
+            conns,
+        })
+    }
+}
+
+impl Drop for Mappings {
+    fn drop(&mut self) {
+        for d in &self.state().desired {
+            if let Some(local) = &d.local {
+                local.accept.abort();
+                lock(&local.conns).live.values().for_each(JoinHandle::abort);
+            }
+        }
+    }
+}
+
+/// A mapping's id and remote, checked before anything is asked of the server.
+fn checked(m: &Mapping) -> Result<Remote, MappingError> {
+    wire::validate_id(&m.id)?;
+    let remote = decode_remote(&m.remote)
+        .map_err(|e| MappingError::Invalid(format!("invalid remote {:?}: {e}", m.remote)))?;
+    if remote.socks || remote.udpsocks || remote.stdio {
+        return Err(MappingError::Unsupported(
+            "socks, udpsocks and stdio remotes are not port mappings".into(),
+        ));
+    }
+    if remote.local_proto == "udp" || remote.remote_proto == "udp" {
+        return Err(MappingError::Unsupported(
+            "UDP mappings are not supported yet".into(),
+        ));
+    }
+    Ok(remote)
+}
+
+async fn add_request(
+    link: &Link<'_>,
+    m: &Mapping,
+    replace: bool,
+) -> Result<AddReply, MappingError> {
+    request(
+        link,
+        wire::ADD,
+        json!(AddRequest {
+            id: m.id.clone(),
+            remote: m.remote.clone(),
+            replace,
+        }),
+    )
+    .await
+}
+
+/// What a forward mapping's accept loop needs.
+struct Forward {
+    id: String,
+    log: Logger,
+    slot: Slot,
+    wait: Duration,
+    state: Arc<Mutex<State>>,
+    conns: Arc<Mutex<Conns>>,
+}
+
+/// Accept on a forward mapping's listener. Each connection is registered before it is
+/// served, so closing the mapping closes it.
+async fn serve_forward(listener: TcpListener, f: Forward) {
+    let open = json!(wire::ConnOpen { id: f.id.clone() });
+    loop {
+        let conn = match chisel_tunnel::tcp::accept(&listener).await {
+            Ok(conn) => conn,
+            Err(e) => {
+                info!(f.log, "Mapping {}: Accept error: {e}", f.id);
+                return;
+            }
+        };
+        let mut conns = lock(&f.conns);
+        conns.next += 1;
+        let n = conns.next;
+        let name = format!("Mapping {}: conn#{n}", f.id);
+        let (log, mut slot, wait) = (f.log.clone(), f.slot.clone(), f.wait);
+        let (state, open, registry) = (f.state.clone(), open.clone(), f.conns.clone());
+        let task = tokio::spawn(async move {
+            let opening = async {
+                let session = crate::connect::session_for(&mut slot, wait)
+                    .await
+                    .ok_or(Unopened::NoTunnel)?;
+                let domain = lock(&state).domain.clone().ok_or(Unopened::NoTunnel)?;
+                session
+                    .channel_open_custom(wire::wire_name(wire::CONN, &domain), &open)
+                    .await
+                    .map(|c| c.into_stream())
+                    .map_err(|e| Unopened::Refused(chisel_tunnel::open_error_text(&e)))
+            };
+            pipe_remote(
+                conn,
+                opening,
+                |line| debug!(log, "{name}: {line}"),
+                |line| info!(log, "{name}: {line}"),
+            )
+            .await;
+            lock(&registry).live.remove(&n);
+        });
+        conns.live.insert(n, task);
     }
 }
 
