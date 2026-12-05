@@ -369,46 +369,35 @@ async fn chain_loops(
     retry: Retry,
     live: &Live,
 ) -> Result<(), Failure> {
+    // Every hop in order, the last one being `server`; hop k+1 runs through hop k.
+    let servers: Vec<&ServerUrl> = chain.iter().map(|j| &j.server).chain([server]).collect();
     if !chain.is_empty() {
-        let hops: Vec<&str> = chain
-            .iter()
-            .map(|j| j.server.host_port.as_str())
-            .chain([server.host_port.as_str()])
-            .collect();
-        info!(opts.log, "Chain: {}", hops.join(" -> "));
+        let names: Vec<&str> = servers.iter().map(|s| s.host_port.as_str()).collect();
+        info!(opts.log, "Chain: {}", names.join(" -> "));
     }
-    let lives: Vec<Live> = chain.iter().map(|_| watch::Sender::new(None)).collect();
+    let jump_lives: Vec<Live> = chain.iter().map(|_| watch::Sender::new(None)).collect();
+    let lives: Vec<&Live> = jump_lives.iter().chain([live]).collect();
     // Each jump hop declares the hop after it (decision 0012 §2).
-    let declared: Vec<Vec<Remote>> = chain
-        .iter()
-        .enumerate()
-        .map(|(i, _)| {
-            let next = chain.get(i + 1).map_or(server, |j| &j.server);
-            jump_remotes(next)
-        })
-        .collect();
-    let mut loops: Vec<HopLoop<'_>> = Vec::with_capacity(chain.len() + 1);
-    for (i, jump) in chain.iter().enumerate() {
+    let declared: Vec<Vec<Remote>> = servers[1..].iter().map(|next| jump_remotes(next)).collect();
+    let mut loops: Vec<HopLoop<'_>> = Vec::with_capacity(servers.len());
+    for (i, hop_server) in servers.iter().enumerate() {
+        let (hop_remotes, hop_opts) = match chain.get(i) {
+            Some(jump) => (declared[i].as_slice(), jump.opts),
+            None => (remotes, opts),
+        };
         let via = i.checked_sub(1).map(|prev| Via {
-            hop: prev + 1,
+            hop: i,
             slot: lives[prev].subscribe(),
         });
         loops.push(Box::pin(retry_loop(
-            &jump.server,
-            &declared[i],
-            jump.opts,
+            hop_server,
+            hop_remotes,
+            hop_opts,
             retry,
-            &lives[i],
+            lives[i],
             via,
         )));
     }
-    let via = lives.last().map(|l| Via {
-        hop: lives.len(),
-        slot: l.subscribe(),
-    });
-    loops.push(Box::pin(retry_loop(
-        server, remotes, opts, retry, live, via,
-    )));
     first_failure(loops).await
 }
 
@@ -428,8 +417,9 @@ struct Via {
 }
 
 impl Via {
-    /// The hop's live session, waiting for it, without a time limit, while it is down.
-    async fn wait_up(&self, log: &Logger) -> Arc<Handle<Handler>> {
+    /// The hop's live session as the carrier of one attempt, waiting for it, without a time
+    /// limit, while it is down.
+    async fn carrier(&self, log: &Logger) -> Carrier {
         let mut slot = self.slot.clone();
         let down = slot.borrow().is_none();
         if down {
@@ -440,7 +430,11 @@ impl Via {
             .await
             .map(|live| live.clone());
         match up {
-            Ok(Some(session)) => session,
+            Ok(Some(session)) => Carrier {
+                hop: self.hop,
+                session,
+                slot: self.slot.clone(),
+            },
             // The chain is shutting down: its loops are about to be dropped.
             _ => std::future::pending().await,
         }
@@ -476,11 +470,7 @@ async fn retry_loop(
     loop {
         // Waiting for the hop this one runs through is not an attempt (decision 0012 §5).
         let carrier = match &via {
-            Some(v) => Some(Carrier {
-                hop: v.hop,
-                session: v.wait_up(log).await,
-                slot: v.slot.clone(),
-            }),
+            Some(v) => Some(v.carrier(log).await),
             None => None,
         };
         let end = run_session(server, remotes, opts, live, carrier.as_ref()).await;
