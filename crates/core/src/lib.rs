@@ -43,6 +43,8 @@ pub mod remote;
 pub mod signal;
 #[doc(hidden)]
 pub mod tls;
+#[doc(hidden)]
+pub mod vpn;
 
 /// Entry points for the `fuzz/` crate only (feature `fuzzing`); not an API.
 #[cfg(feature = "fuzzing")]
