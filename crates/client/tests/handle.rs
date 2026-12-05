@@ -52,6 +52,12 @@ fn default_config_matches_the_cli_defaults() {
     assert!(config.headers.is_empty() && !config.tls.skip_verify && !config.verbose);
 }
 
+/// Decision 0005 §7: extension mode is opt-in; the default config is plain Go chisel.
+#[test]
+fn extension_mode_is_off_by_default() {
+    assert!(!Config::default().extended);
+}
+
 #[test]
 fn a_bad_remote_is_a_remote_error_with_gos_text() {
     let mut config = Config::default();

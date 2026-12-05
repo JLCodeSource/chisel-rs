@@ -36,6 +36,12 @@ fn default_config_matches_the_cli_defaults() {
     assert!(config.auth.is_empty() && config.key_file.is_empty());
 }
 
+/// Decision 0005 §7: extension mode is opt-in; the default config is plain Go chisel.
+#[test]
+fn extension_mode_is_off_by_default() {
+    assert!(!Config::default().extended);
+}
+
 #[test]
 fn the_fingerprint_is_fixed_by_the_seed() {
     let a = Server::new(config()).unwrap();
