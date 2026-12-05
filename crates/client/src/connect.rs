@@ -11,7 +11,7 @@ use chisel_core::extensions::{Extensions, Negotiation, Offer, Outcome, read_answ
 use chisel_core::keys::{
     FingerprintMatch, fingerprint_sha256, legacy_md5_notice, verify_fingerprint,
 };
-use chisel_core::remote::Remote;
+use chisel_core::remote::{Remote, decode_remote};
 use chisel_core::users::parse_auth;
 use chisel_tunnel::ssh::prohibited;
 use chisel_tunnel::stats::{
@@ -370,12 +370,21 @@ async fn chain_loops(
     live: &Live,
 ) -> Result<(), Failure> {
     let lives: Vec<Live> = chain.iter().map(|_| watch::Sender::new(None)).collect();
+    // Each jump hop declares the hop after it (decision 0012 §2).
+    let declared: Vec<Vec<Remote>> = chain
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            let next = chain.get(i + 1).map_or(server, |j| &j.server);
+            jump_remotes(next)
+        })
+        .collect();
     let mut loops: Vec<HopLoop<'_>> = Vec::with_capacity(chain.len() + 1);
     for (i, jump) in chain.iter().enumerate() {
         let via = i.checked_sub(1).map(|prev| lives[prev].subscribe());
         loops.push(Box::pin(retry_loop(
             &jump.server,
-            &[],
+            &declared[i],
             jump.opts,
             retry,
             &lives[i],
@@ -387,6 +396,15 @@ async fn chain_loops(
         server, remotes, opts, retry, live, via,
     )));
     first_failure(loops).await
+}
+
+/// What a jump hop sends in `config`: `stdio:<next hop>`, the existing syntax for "one
+/// connection to that destination, nothing listening". Its server then checks the jump against
+/// the user's ACL at `config` time and logs it in its `Open` line; the client never serves it.
+fn jump_remotes(next: &ServerUrl) -> Vec<Remote> {
+    decode_remote(&format!("stdio:{}", next.host_port))
+        .into_iter()
+        .collect()
 }
 
 /// A hop's retry loop, boxed so that a chain of any length runs in one task.

@@ -192,7 +192,9 @@ async fn a_jump_hop_declares_the_next_hop_as_a_stdio_remote() {
     let want = format!("remotes=stdio:{})", url(&b));
     let lines = lines.lock().unwrap();
     assert!(
-        lines.iter().any(|l| l.contains("Open (") && l.contains(&want)),
+        lines
+            .iter()
+            .any(|l| l.contains("Open (") && l.contains(&want)),
         "no Open line with {want}: {lines:#?}"
     );
 }
