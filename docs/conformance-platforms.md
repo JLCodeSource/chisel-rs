@@ -73,6 +73,12 @@ either skipped there with a specific reason in the test, or behaves differently 
 
 ### Windows
 
+OS error text on Windows is the system's own message, which the tests take from Go on the
+running platform (`refusedDial`, `resetRead`). Go asks `FormatMessage` for it in US English
+whatever the display language, falling back to the default language and then
+`winapi error #N`; the Rust port does the same (`chisel_core::errno`, crs-h8fz), so the lines
+match on a non-English Windows too.
+
 | Test(s) | Combos | Why |
 |---|---|---|
 | `TestClientSIGHUPCutsBackoffShort`, `TestClientSIGINTExitsZero`, `TestClientSIGTERMExitsZero`, `TestClientStatsSignalLogsStats`, `TestServerSIGINTExitsZero`, `TestServerSIGTERMClosesClientTunnels`, `TestServerSIGTERMExitsZero`, `TestServerSecondSignalForcesExit`, `TestServerStatsSignalLogsStats`, and the tests that stop a process with SIGTERM to read its shutdown logs (`TestQuietOmitsTunnelDebugLines`, `TestServerLogsSessionClose`, `TestServerVerboseLogsTunnelLines`, `TestShutdownGraceBoundsInFlightRequests`, `TestVerboseLogsReverseTunnelLines`) | all | **Skipped** by `harness.Proc.Signal`. POSIX signals cannot be sent to another process on Windows (Go's `os.Process.Signal` supports only Kill there), and chisel's Windows shutdown path is a console Ctrl-C, which a separate test process cannot deliver. |

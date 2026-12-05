@@ -5,11 +5,67 @@ use std::io;
 /// `err`'s message without the ` (os error N)` Rust appends to an OS error: the OS's own
 /// text, which Go prints with its own casing and syscall prefix.
 pub fn os_message(err: &io::Error) -> String {
+    #[cfg(windows)]
+    if let Some(code) = err.raw_os_error() {
+        return windows::message(code as u32);
+    }
     let mut text = err.to_string();
     if let Some(at) = text.find(" (os error ") {
         text.truncate(at);
     }
     text
+}
+
+/// Go's `syscall.Errno.Error` on Windows (`syscall_windows.go`, `Errno.error`): the
+/// system's message in US English, else in the default language, else `winapi error #N`,
+/// with only the trailing CR/LF trimmed. Rust's own text uses the default language.
+#[cfg(windows)]
+mod windows {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        FORMAT_MESSAGE_ARGUMENT_ARRAY, FORMAT_MESSAGE_FROM_SYSTEM, FORMAT_MESSAGE_IGNORE_INSERTS,
+        FormatMessageW,
+    };
+
+    /// `langid(LANG_ENGLISH, SUBLANG_ENGLISH_US)`.
+    pub(super) const EN_US: u32 = 0x01 << 10 | 0x09;
+
+    pub(super) fn message(code: u32) -> String {
+        format_message(code, EN_US)
+            .or_else(|| format_message(code, 0))
+            .unwrap_or_else(|| format!("winapi error #{code}"))
+    }
+
+    /// The system's text for `code` in language `lang`, as Go asks for it: a 300-unit
+    /// buffer, no inserts. `None` when there is none (or it does not fit).
+    pub(super) fn format_message(code: u32, lang: u32) -> Option<String> {
+        let flags = FORMAT_MESSAGE_FROM_SYSTEM
+            | FORMAT_MESSAGE_ARGUMENT_ARRAY
+            | FORMAT_MESSAGE_IGNORE_INSERTS;
+        let mut buf = [0u16; 300];
+        // SAFETY: `buf` is writable for `buf.len()` UTF-16 units; no source or arguments.
+        let n = unsafe {
+            FormatMessageW(
+                flags,
+                std::ptr::null(),
+                code,
+                lang,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                std::ptr::null(),
+            )
+        } as usize;
+        if n == 0 {
+            return None;
+        }
+        let mut text = &buf[..n];
+        while let Some((&last, rest)) = text.split_last() {
+            if last != u16::from(b'\r') && last != u16::from(b'\n') {
+                break;
+            }
+            text = rest;
+        }
+        Some(String::from_utf16_lossy(text))
+    }
 }
 
 #[cfg(test)]
@@ -23,5 +79,33 @@ mod tests {
         assert!(os.to_string().starts_with(&os_message(&os)));
         let plain = io::Error::other("bad thing");
         assert_eq!(os_message(&plain), "bad thing");
+    }
+}
+
+/// Go's `syscall.Errno.Error` on Windows asks `FormatMessage` for US English, so its lines
+/// read the same on every install; these run on the Windows lanes.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::windows::{EN_US, format_message};
+    use super::*;
+
+    /// WSAECONNREFUSED in en-US, whatever the runner's display language.
+    #[test]
+    fn format_message_asks_for_us_english() {
+        assert_eq!(
+            format_message(10061, EN_US).as_deref(),
+            Some("No connection could be made because the target machine actively refused it.")
+        );
+    }
+
+    /// A code the system has no message for reads as Go's `winapi error #N`.
+    #[test]
+    fn unknown_codes_read_like_go() {
+        let code = 0x2000_0001; // customer bit set: never a system message
+        assert_eq!(format_message(code as u32, EN_US), None);
+        assert_eq!(
+            os_message(&io::Error::from_raw_os_error(code)),
+            format!("winapi error #{code}")
+        );
     }
 }
