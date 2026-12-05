@@ -141,7 +141,7 @@ pub enum Error {
     Auth(String),
     /// The authfile cannot be read or parsed.
     AuthFile(String),
-    /// The identities file cannot be read or parsed, or is set without extension mode.
+    /// The identities file cannot be read or parsed.
     Identities(String),
     /// The host key cannot be read or parsed.
     Key(String),
@@ -204,6 +204,9 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
     let mut set = Vec::new();
     if !config.extension_domain.is_empty() {
         set.push("extension_domain");
+    }
+    if !config.identities.is_empty() {
+        set.push("identities");
     }
     set
 }
@@ -452,7 +455,8 @@ impl Drop for Server {
     }
 }
 
-/// The identities index for `config.identities` (decision 0006 §3): only in extension mode.
+/// The identities index for `config.identities` (decision 0006 §3). `Server::new` has already
+/// refused it without extension mode.
 fn load_identities(
     config: &Config,
     users: &Arc<Users>,
@@ -461,11 +465,6 @@ fn load_identities(
     let Some(path) = non_empty(&config.identities) else {
         return Ok(None);
     };
-    if !config.extended {
-        return Err(Error::Identities(
-            "server: an identities file requires extension mode (--extended)".into(),
-        ));
-    }
     Identities::load(path, users.clone(), log.clone())
         .map(|i| Some(Arc::new(i)))
         .map_err(Error::Identities)
