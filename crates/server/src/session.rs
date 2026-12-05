@@ -427,22 +427,6 @@ impl Opened {
     }
 }
 
-/// Dial the target within `timeout`; on failure, the channel-open rejection Go sends
-/// (`ssh.ConnectionFailed` carrying the dial error, `tunnel_out_ssh.go:69-75`).
-async fn dial(
-    log: &Logger,
-    id: u32,
-    dest: &str,
-    timeout: Duration,
-) -> Result<TcpStream, ChannelOpenFailure> {
-    chisel_tunnel::tcp::connect_within(dest, timeout)
-        .await
-        .map_err(|e| {
-            debug!(log, "session#{id}: tun: Failed to dial {dest}: {e}");
-            chisel_tunnel::tcp::connect_failed(dest, &e)
-        })
-}
-
 /// Where a session is in Go's config-first handshake (`server_handler.go:96-148`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -790,33 +774,49 @@ impl ChiselHandler {
                 .await;
             return;
         }
-        let dest = dst.to_string();
-        let conn = match chisel_tunnel::tcp::connect_within(dst, self.options.dial_timeout).await {
+        if self
+            .dial_and_pipe(channel, reply, &dst.to_string(), "vpn")
+            .await
+        {
+            debug!(
+                self.options.log,
+                "session#{id}: vpn: tcp flow to {dst} for {who}"
+            );
+        }
+    }
+
+    /// Dial `dest` within the dial timeout and pipe `channel` to it, counted with the
+    /// session's connections; whether it was dialled. A failed dial is the open failure Go
+    /// sends (`ssh.ConnectionFailed` carrying the dial error, `tunnel_out_ssh.go:69-75`).
+    /// `what` labels the log lines: `tun` for `chisel` channels, `vpn` for VPN flows.
+    async fn dial_and_pipe(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: server::ChannelOpenHandle,
+        dest: &str,
+        what: &'static str,
+    ) -> bool {
+        let (id, log) = (self.id, self.options.log.clone());
+        let conn = match chisel_tunnel::tcp::connect_within(dest, self.options.dial_timeout).await {
             Ok(conn) => conn,
             Err(e) => {
-                debug!(
-                    self.options.log,
-                    "session#{id}: vpn: Failed to dial {dest}: {e}"
-                );
+                debug!(log, "session#{id}: {what}: Failed to dial {dest}: {e}");
                 reply
-                    .reject(chisel_tunnel::tcp::connect_failed(&dest, &e))
+                    .reject(chisel_tunnel::tcp::connect_failed(dest, &e))
                     .await;
-                return;
+                return false;
             }
         };
-        debug!(
-            self.options.log,
-            "session#{id}: vpn: tcp flow to {dst} for {who}"
-        );
         reply.accept().await;
-        let (conns, log) = (self.conns.clone(), self.options.log.clone());
+        let conns = self.conns.clone();
         self.spawn(async move {
             let (mut channel, mut conn) = (channel.into_stream(), conn);
             counted_pipe(&conns, &mut channel, &mut conn, |l| {
-                debug!(log, "session#{id}: vpn: {l}");
+                debug!(log, "session#{id}: {what}: {l}");
             })
             .await;
         });
+        true
     }
 }
 
@@ -1198,20 +1198,7 @@ impl Handler for ChiselHandler {
             });
             return Ok(());
         }
-        match dial(&self.options.log, self.id, &dest, self.options.dial_timeout).await {
-            Ok(dst) => {
-                reply.accept().await;
-                let (id, conns, log) = (self.id, self.conns.clone(), self.options.log.clone());
-                self.spawn(async move {
-                    let (mut channel, mut dst) = (channel.into_stream(), dst);
-                    counted_pipe(&conns, &mut channel, &mut dst, |l| {
-                        debug!(log, "session#{id}: tun: {l}");
-                    })
-                    .await;
-                });
-            }
-            Err(failure) => reply.reject(failure).await,
-        }
+        self.dial_and_pipe(channel, reply, &dest, "tun").await;
         Ok(())
     }
 }
