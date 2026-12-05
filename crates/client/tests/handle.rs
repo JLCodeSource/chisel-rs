@@ -98,6 +98,19 @@ fn inline_key() -> String {
     test_keys::openssh(&test_keys::ed25519())
 }
 
+/// A started extended client of `server` with the OpenSSH key `key` and `auth` (empty:
+/// none), which gives up after one failed attempt.
+async fn keyed_client(server: &chisel_server::Server, key: String, auth: String) -> Client {
+    let mut config = config(server, free_port());
+    config.extended = true;
+    config.identity = key;
+    config.auth = auth;
+    config.max_retry_count = Some(0);
+    let client = Client::new(config).unwrap();
+    client.start().await.unwrap();
+    client
+}
+
 /// Decision 0006 §7: `identity` is an extension field, so it needs `extended`.
 #[test]
 fn an_identity_without_extended_is_an_extension_error() {
@@ -136,12 +149,7 @@ fn an_ed25519_identity_with_extended_is_accepted() {
 async fn an_identity_falls_back_to_the_password_on_a_plain_server() {
     let auth = format!("alice:{}", test_keys::password());
     let server = server_with_auth(&auth).await;
-    let mut config = config(&server, free_port());
-    config.extended = true;
-    config.identity = inline_key();
-    config.auth = auth;
-    let client = Client::new(config).unwrap();
-    client.start().await.unwrap();
+    let client = keyed_client(&server, inline_key(), auth).await;
     assert!(timeout(LONG, client.ready()).await.expect("connects"));
     client.close();
 }
@@ -275,12 +283,7 @@ fn identities_file(key: &test_keys::PrivateKey) -> TempFile {
 async fn a_server_with_the_key_accepts_it_without_a_password() {
     let key = test_keys::ed25519();
     let (server, _file) = identities_server(&key, "").await;
-    let mut config = config(&server, free_port());
-    config.extended = true;
-    config.identity = test_keys::openssh(&key);
-    config.max_retry_count = Some(0);
-    let client = Client::new(config).unwrap();
-    client.start().await.unwrap();
+    let client = keyed_client(&server, test_keys::openssh(&key), String::new()).await;
     assert!(
         timeout(LONG, client.ready())
             .await
@@ -294,13 +297,7 @@ async fn a_server_with_the_key_accepts_it_without_a_password() {
 async fn an_unknown_key_falls_back_to_the_password_on_an_identities_server() {
     let auth = format!("alice:{}", test_keys::password());
     let (server, _file) = identities_server(&test_keys::ed25519(), &auth).await;
-    let mut config = config(&server, free_port());
-    config.extended = true;
-    config.identity = inline_key();
-    config.auth = auth;
-    config.max_retry_count = Some(0);
-    let client = Client::new(config).unwrap();
-    client.start().await.unwrap();
+    let client = keyed_client(&server, inline_key(), auth).await;
     assert!(
         timeout(LONG, client.ready())
             .await
@@ -313,12 +310,7 @@ async fn an_unknown_key_falls_back_to_the_password_on_an_identities_server() {
 #[tokio::test]
 async fn an_unknown_key_without_a_password_is_refused() {
     let (server, _file) = identities_server(&test_keys::ed25519(), "").await;
-    let mut config = config(&server, free_port());
-    config.extended = true;
-    config.identity = inline_key();
-    config.max_retry_count = Some(0);
-    let client = Client::new(config).unwrap();
-    client.start().await.unwrap();
+    let client = keyed_client(&server, inline_key(), String::new()).await;
     let err = timeout(LONG, client.wait()).await.unwrap().unwrap_err();
     assert!(matches!(err, Error::Connection(_)), "{err:?}");
     assert!(!client.ready().await);
