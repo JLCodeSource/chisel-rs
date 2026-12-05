@@ -8,6 +8,7 @@ use chisel_core::BUILD_VERSION;
 use chisel_core::duration::{env_duration, format_duration};
 use chisel_core::extensions::{Answer, Capability, Negotiation, Offer};
 use chisel_core::identities;
+use chisel_core::mappings::wire as mappings_wire;
 use chisel_core::remote::{Remote, l4_proto};
 use chisel_core::users::User;
 
@@ -124,6 +125,8 @@ pub struct Options {
     pub users: Arc<Users>,
     /// Key identities (decision 0006): `Some` only in extension mode with `--identities`.
     pub identities: Option<Arc<Identities>>,
+    /// Dynamic mappings (decision 0011): `Some` in extension mode unless `--no-mappings`.
+    pub mappings: Option<Arc<crate::mappings::Hub>>,
     /// `--tls-key`/`--tls-cert` or `--tls-domain`: terminate TLS before the WebSocket upgrade.
     pub tls: Option<Tls>,
     /// `--backend`/`--proxy`: where non-chisel HTTP requests go.
@@ -173,6 +176,7 @@ impl Default for Options {
             extensions: None,
             users: Arc::default(),
             identities: None,
+            mappings: None,
             tls: None,
             backend: None,
             log: crate::log::stderr(),
@@ -551,6 +555,7 @@ impl ChiselHandler {
         };
         let mut answer = Answer::select(&offer, &self.capabilities(ours), ours.domain.as_deref());
         self.add_identity_data(&mut answer);
+        self.add_mappings_data(&mut answer);
         let agreed = answer.agreed();
         if agreed.is_empty() {
             debug!(log, "session#{id}: compatible mode (no extensions agreed)");
@@ -568,8 +573,31 @@ impl ChiselHandler {
         ours.capabilities
             .iter()
             .filter(|c| c.name != identities::CAPABILITY.name || self.identity.is_some())
+            .filter(|c| c.name != mappings_wire::CAPABILITY.name || self.mapping_policy().is_some())
             .copied()
             .collect()
+    }
+
+    /// The session's mapping permission: a key identity's `mappings`, on a server with
+    /// mappings on (decision 0011 §2, §6).
+    fn mapping_policy(&self) -> Option<chisel_core::mappings::MappingPolicy> {
+        self.options.mappings.as_ref()?;
+        let principal = self.identity.as_ref()?;
+        crate::mappings::policy(self.options.identities.as_ref()?, &principal.name)
+    }
+
+    /// 0011 §2: when `mappings` was agreed, the answer carries the identity's limits.
+    fn add_mappings_data(&self, answer: &mut Answer) {
+        let name = mappings_wire::CAPABILITY.name;
+        if let Some(policy) = self.mapping_policy()
+            && answer.accept.contains_key(name)
+        {
+            let limits = mappings_wire::Limits::of(&policy);
+            answer.data.insert(
+                name.to_owned(),
+                serde_json::to_value(limits).expect("serialises"),
+            );
+        }
     }
 
     /// §6: when `identity` was agreed, the answer names the identity and key it bound.

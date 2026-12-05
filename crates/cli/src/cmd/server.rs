@@ -73,6 +73,18 @@ pub struct ServerArgs {
     /// Path to a key identities file (decision 0006); requires --extended.
     #[arg(long)]
     pub identities: Option<String>,
+    /// Turn off dynamic port mappings (decision 0011); requires --extended.
+    #[arg(long)]
+    pub no_mappings: bool,
+    /// Dynamic mappings across all sessions (default 1024); requires --extended.
+    #[arg(long)]
+    pub mappings_max: Option<usize>,
+    /// Let mapping rules' port ranges include ports below 1024; requires --extended.
+    #[arg(long)]
+    pub mappings_allow_privileged: bool,
+    /// Append every mapping event to this file as a JSON line; requires --extended.
+    #[arg(long)]
+    pub mappings_audit: Option<String>,
 }
 
 impl ServerArgs {
@@ -85,6 +97,18 @@ impl ServerArgs {
         }
         if self.identities.is_some() {
             used.push("--identities");
+        }
+        if self.no_mappings {
+            used.push("--no-mappings");
+        }
+        if self.mappings_max.is_some() {
+            used.push("--mappings-max");
+        }
+        if self.mappings_allow_privileged {
+            used.push("--mappings-allow-privileged");
+        }
+        if self.mappings_audit.is_some() {
+            used.push("--mappings-audit");
         }
         used
     }
@@ -133,6 +157,12 @@ fn config(
     config.extended = args.extended;
     config.extension_domain = args.extension_domain.clone().unwrap_or_default();
     config.identities = args.identities.clone().unwrap_or_default();
+    config.no_mappings = args.no_mappings;
+    if let Some(max) = args.mappings_max {
+        config.mappings_max = max;
+    }
+    config.mappings_allow_privileged = args.mappings_allow_privileged;
+    config.mappings_audit = args.mappings_audit.clone().unwrap_or_default();
     config
 }
 
