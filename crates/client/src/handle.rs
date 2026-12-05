@@ -59,6 +59,42 @@ pub struct Config {
     /// A pinned domain for extensions' wire names, `<name>@<domain>` (decision 0005 §4).
     /// Needs `extended`. Empty: use the server's.
     pub extension_domain: String,
+    /// One-command chain (decision 0012): the jump hops, from this machine outwards, each
+    /// reached through the one before it; `server` is the last hop. Empty: no chain. A
+    /// chisel-rs extension, so it needs `extended`; on the wire every hop is a plain client.
+    pub chain: Vec<Hop>,
+}
+
+/// A jump hop of a chain (decision 0012 §4): its server and the per-connection settings of
+/// [`Config`] for it. `proxy` stays [`Config`]'s, and reaches the first hop.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Hop {
+    /// The hop's chisel server: a URL, or `host:port` (http is assumed).
+    pub server: String,
+    /// The hop server's expected SHA256 fingerprint. Empty: accept any host key.
+    pub fingerprint: String,
+    /// `<user>:<pass>` credentials for the hop's server.
+    pub auth: String,
+    /// SSH keepalive interval for the hop; zero disables it.
+    pub keepalive: Duration,
+    /// Headers sent with the hop's WebSocket upgrade, in order.
+    pub headers: Vec<(String, String)>,
+    /// TLS settings for an `https://` hop.
+    pub tls: TlsConfig,
+}
+
+impl Default for Hop {
+    fn default() -> Self {
+        Hop {
+            server: String::new(),
+            fingerprint: String::new(),
+            auth: String::new(),
+            keepalive: Duration::from_secs(25),
+            headers: Vec::new(),
+            tls: TlsConfig::default(),
+        }
+    }
 }
 
 impl Default for Config {
@@ -79,6 +115,7 @@ impl Default for Config {
             log: None,
             extended: false,
             extension_domain: String::new(),
+            chain: Vec::new(),
         }
     }
 }
@@ -124,6 +161,15 @@ pub enum Error {
     NotStarted,
     /// An extension setting is invalid, or set without `extended` (decision 0005).
     Extension(String),
+    /// A chisel-rs extension setting was given without [`Config::extended`]; names it.
+    NeedsExtended(String),
+    /// Jump hop `hop` (1-based) of [`Config::chain`] is invalid, for the reason in `source`.
+    Chain {
+        /// The hop's position in the chain, from 1.
+        hop: usize,
+        /// What is wrong with it, as it would be for the top-level settings.
+        source: Box<Error>,
+    },
 }
 
 impl std::fmt::Display for Error {
@@ -135,7 +181,9 @@ impl std::fmt::Display for Error {
             | Error::Auth(m)
             | Error::Tls(m)
             | Error::Connection(m)
-            | Error::Extension(m) => f.write_str(m),
+            | Error::Extension(m)
+            | Error::NeedsExtended(m) => f.write_str(m),
+            Error::Chain { hop, source } => write!(f, "chain hop {hop}: {source}"),
             Error::Listen(e) => e.fmt(f),
             Error::AlreadyStarted => f.write_str("already started"),
             Error::NotStarted => f.write_str("not started yet"),
@@ -147,6 +195,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Listen(e) => Some(e),
+            Error::Chain { source, .. } => Some(source.as_ref()),
             _ => None,
         }
     }
@@ -177,17 +226,81 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
     set
 }
 
-/// What `new` resolves and every session reuses.
-struct Prepared {
+/// One server the client connects to (a jump hop or the last hop), as `new` resolved it.
+struct Endpoint {
     server: ServerUrl,
-    remotes: Vec<Remote>,
     auth: String,
     fingerprint: String,
     tls: Option<Arc<rustls::ClientConfig>>,
     headers: Vec<(String, String)>,
     server_name: String,
-    proxy: Option<Proxy>,
     keepalive: Duration,
+}
+
+impl Endpoint {
+    /// Checks the credentials, then loads the TLS files for an `https` server (Go's order).
+    fn new(
+        server: ServerUrl,
+        auth: String,
+        fingerprint: String,
+        headers: Vec<(String, String)>,
+        tls: &TlsConfig,
+        keepalive: Duration,
+        log: &Logger,
+    ) -> Result<Endpoint, Error> {
+        if non_empty(&auth).is_some_and(|a| parse_auth(a).0.is_empty()) {
+            return Err(Error::Auth(
+                "invalid auth string, expected <user>:<pass>".into(),
+            ));
+        }
+        let client_tls = server
+            .tls
+            .then(|| {
+                tls::client_config(
+                    tls::TlsOptions {
+                        skip_verify: tls.skip_verify,
+                        ca: non_empty(&tls.ca),
+                        cert: non_empty(&tls.cert),
+                        key: non_empty(&tls.key),
+                    },
+                    log,
+                )
+            })
+            .transpose()
+            .map_err(Error::Tls)?;
+        Ok(Endpoint {
+            server,
+            auth,
+            fingerprint,
+            tls: client_tls,
+            headers,
+            server_name: tls.server_name.clone(),
+            keepalive,
+        })
+    }
+
+    /// The per-connection part of `base` for this endpoint.
+    fn options<'a>(&'a self, base: connect::Options<'a>) -> connect::Options<'a> {
+        connect::Options {
+            auth: non_empty(&self.auth),
+            fingerprint: &self.fingerprint,
+            tls: self.tls.as_ref(),
+            headers: &self.headers,
+            server_name: non_empty(&self.server_name),
+            keepalive: self.keepalive,
+            ..base
+        }
+    }
+}
+
+/// What `new` resolves and every session reuses.
+struct Prepared {
+    /// The last hop: `Config.server` and its settings.
+    last: Endpoint,
+    /// The jump hops of `Config.chain`, in order.
+    chain: Vec<Endpoint>,
+    remotes: Vec<Remote>,
+    proxy: Option<Proxy>,
     retry: Retry,
     log: Logger,
     /// The live SSH connection, watched by [`Client::ready`].
@@ -221,10 +334,8 @@ impl Client {
             .map(Proxy::parse)
             .transpose()
             .map_err(Error::Proxy)?;
-        if non_empty(&config.auth).is_some_and(|a| parse_auth(a).0.is_empty()) {
-            return Err(Error::Auth(
-                "invalid auth string, expected <user>:<pass>".into(),
-            ));
+        if !config.chain.is_empty() && !config.extended {
+            return Err(Error::NeedsExtended("chain requires extended".into()));
         }
         require_extended(config.extended, &extension_settings(&config), "extended")
             .map_err(Error::Extension)?;
@@ -232,21 +343,39 @@ impl Client {
             Negotiation::from_config(config.extended, &config.extension_domain, capabilities())
                 .map_err(Error::Extension)?;
         let log = Logger::new("client", config.verbose, config.log.clone());
-        let tls = server
-            .tls
-            .then(|| {
-                tls::client_config(
-                    tls::TlsOptions {
-                        skip_verify: config.tls.skip_verify,
-                        ca: non_empty(&config.tls.ca),
-                        cert: non_empty(&config.tls.cert),
-                        key: non_empty(&config.tls.key),
-                    },
-                    &log,
-                )
+        let last = Endpoint::new(
+            server,
+            config.auth,
+            config.fingerprint,
+            config.headers,
+            &config.tls,
+            config.keepalive,
+            &log,
+        )?;
+        let chain = config
+            .chain
+            .into_iter()
+            .enumerate()
+            .map(|(i, hop)| {
+                let server = parse_server_url(&hop.server).map_err(Error::ServerUrl);
+                server
+                    .and_then(|server| {
+                        Endpoint::new(
+                            server,
+                            hop.auth,
+                            hop.fingerprint,
+                            hop.headers,
+                            &hop.tls,
+                            hop.keepalive,
+                            &log,
+                        )
+                    })
+                    .map_err(|e| Error::Chain {
+                        hop: i + 1,
+                        source: Box::new(e),
+                    })
             })
-            .transpose()
-            .map_err(Error::Tls)?;
+            .collect::<Result<Vec<_>, _>>()?;
         let max_count = config.max_retry_count.map_or(-1, i64::from);
         let retry = Retry::new(
             max_count,
@@ -256,15 +385,10 @@ impl Client {
         );
         Ok(Client {
             prepared: Arc::new(Prepared {
-                server,
+                last,
+                chain,
                 remotes,
-                auth: config.auth,
-                fingerprint: config.fingerprint,
-                tls,
-                headers: config.headers,
-                server_name: config.tls.server_name,
                 proxy,
-                keepalive: config.keepalive,
                 retry,
                 log,
                 live: watch::Sender::new(None),
@@ -288,17 +412,10 @@ impl Client {
         let task = tokio::spawn(async move {
             let p = &*prepared;
             let env = |k: &str| std::env::var(k).ok();
-            let opts = connect::Options {
+            let base = connect::Options {
                 log: &p.log,
-                auth: non_empty(&p.auth),
-                fingerprint: &p.fingerprint,
-                tls: p.tls.as_ref(),
-                headers: &p.headers,
-                server_name: non_empty(&p.server_name),
-                proxy: p.proxy.as_ref(),
                 ssh_wait: env_duration(&env, "SSH_WAIT", Duration::from_secs(35)),
                 dial_timeout: env_duration(&env, "DIAL_TIMEOUT", Duration::from_secs(30)),
-                keepalive: p.keepalive,
                 ping_timeout: env("CHISEL_PING_TIMEOUT").and_then(|v| parse_duration(&v).ok()),
                 ws_buff_size: env("CHISEL_WS_BUFF_SIZE")
                     .and_then(|v| v.parse().ok())
@@ -306,12 +423,32 @@ impl Client {
                 ws_timeout: Some(env_duration(&env, "WS_TIMEOUT", Duration::from_secs(45))),
                 extensions: p.extensions.as_ref(),
                 agreed: Some(&p.agreed),
+                ..connect::Options::default()
             };
+            // `--proxy` reaches the first server this machine connects to.
+            let mut chain: Vec<connect::Jump<'_>> = p
+                .chain
+                .iter()
+                .map(|hop| connect::Jump {
+                    server: hop.server.clone(),
+                    // Each hop offers extensions; `Client::extensions` reports the last hop's.
+                    opts: connect::Options {
+                        agreed: None,
+                        ..hop.options(base)
+                    },
+                })
+                .collect();
+            let mut opts = p.last.options(base);
+            match chain.first_mut() {
+                Some(first) => first.opts.proxy = p.proxy.as_ref(),
+                None => opts.proxy = p.proxy.as_ref(),
+            }
             let shutdown = async {
                 let _ = stopped.await;
             };
             let result = connect::run(
-                p.server.clone(),
+                &chain,
+                p.last.server.clone(),
                 p.remotes.clone(),
                 opts,
                 p.retry,
@@ -381,7 +518,7 @@ impl Client {
 impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Client")
-            .field("server", &self.prepared.server.to_url())
+            .field("server", &self.prepared.last.server.to_url())
             .finish_non_exhaustive()
     }
 }

@@ -1,6 +1,8 @@
 //! One client session: WebSocket, SSH, `config` handshake, then local listeners.
 
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use chisel_core::BUILD_VERSION;
@@ -19,7 +21,7 @@ use chisel_tunnel::tcp::OpErrors;
 use chisel_tunnel::{ws_upgrade, ws_upgrade_tls};
 use russh::client::{self, ChannelOpenHandle, Handle, Msg};
 use russh::keys::PublicKeyOrCertificate;
-use russh::{Channel, GlobalRequestReply};
+use russh::{Channel, ChannelStream, GlobalRequestReply};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -305,10 +307,20 @@ struct SessionEnd {
     error: Option<String>,
 }
 
+/// A jump hop of a chain (decision 0012): its server and how to connect to it.
+pub struct Jump<'a> {
+    /// The hop's server.
+    pub server: ServerUrl,
+    /// How to authenticate to it and check it.
+    pub opts: Options<'a>,
+}
+
 /// Go's `connectionLoop`: runs sessions, retrying with backoff until the retries run out. A
 /// shutdown, even mid-connect or mid-backoff, ends the client cleanly, and dropping the loop
-/// drops the session's listeners and SSH connection.
+/// drops the session's listeners and SSH connection. With a `chain`, each jump hop runs its own
+/// loop, and each next hop connects through the hop before it (decision 0012 §2).
 pub async fn run(
+    chain: &[Jump<'_>],
     server: ServerUrl,
     remotes: Vec<Remote>,
     opts: Options<'_>,
@@ -332,7 +344,7 @@ pub async fn run(
         debug!(log, "tun: Bound proxies");
     }
     tokio::select! {
-        result = retry_loop(&server, &remotes, opts, retry, live) => {
+        result = chain_loops(chain, &server, &remotes, opts, retry, live) => {
             listeners.shutdown().await;
             result
         }
@@ -347,17 +359,64 @@ pub async fn run(
     }
 }
 
-async fn retry_loop(
+/// One loop per hop, jump hops first, each dialling through the one before it; the last hop
+/// carries `remotes` and publishes its session on `live`. Ends when any hop gives up.
+async fn chain_loops(
+    chain: &[Jump<'_>],
     server: &ServerUrl,
     remotes: &[Remote],
     opts: Options<'_>,
     retry: Retry,
     live: &Live,
 ) -> Result<(), Failure> {
+    let lives: Vec<Live> = chain.iter().map(|_| watch::Sender::new(None)).collect();
+    let mut loops: Vec<HopLoop<'_>> = Vec::with_capacity(chain.len() + 1);
+    for (i, jump) in chain.iter().enumerate() {
+        let via = i.checked_sub(1).map(|prev| lives[prev].subscribe());
+        loops.push(Box::pin(retry_loop(
+            &jump.server,
+            &[],
+            jump.opts,
+            retry,
+            &lives[i],
+            via,
+        )));
+    }
+    let via = lives.last().map(watch::Sender::subscribe);
+    loops.push(Box::pin(retry_loop(
+        server, remotes, opts, retry, live, via,
+    )));
+    first_failure(loops).await
+}
+
+/// A hop's retry loop, boxed so that a chain of any length runs in one task.
+type HopLoop<'a> = Pin<Box<dyn Future<Output = Result<(), Failure>> + Send + 'a>>;
+
+/// Polls every loop and returns the first one to end: retry loops only end by giving up.
+async fn first_failure(mut loops: Vec<HopLoop<'_>>) -> Result<(), Failure> {
+    std::future::poll_fn(|cx| {
+        for l in &mut loops {
+            if let Poll::Ready(result) = l.as_mut().poll(cx) {
+                return Poll::Ready(result);
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+async fn retry_loop(
+    server: &ServerUrl,
+    remotes: &[Remote],
+    opts: Options<'_>,
+    retry: Retry,
+    live: &Live,
+    via: Option<Slot>,
+) -> Result<(), Failure> {
     let log = opts.log;
     let mut backoff = Backoff::new(retry.min_interval, retry.max_interval);
     loop {
-        let end = run_session(server, remotes, opts, live).await;
+        let end = run_session(server, remotes, opts, live, via.as_ref()).await;
         if end.stable {
             backoff.reset();
         }
@@ -383,13 +442,15 @@ async fn retry_loop(
     }
 }
 
-/// One session: connect, handshake, serve the listeners, and return when the SSH connection
-/// ends. The listeners die with the session.
+/// One session: connect (over TCP, or through the previous hop's session `via`), handshake,
+/// serve the listeners, and return when the SSH connection ends. The listeners die with the
+/// session.
 async fn run_session(
     server: &ServerUrl,
     remotes: &[Remote],
     opts: Options<'_>,
     live: &Live,
+    via: Option<&Slot>,
 ) -> SessionEnd {
     let log = opts.log;
     match opts.proxy {
@@ -400,11 +461,18 @@ async fn run_session(
         stable: false,
         error: Some(error),
     };
-    let (session, (closed, cause)) =
-        match connect_session(server, opts, Serves::of(remotes), dial_tcp(server, opts)).await {
-            Ok(s) => s,
-            Err(e) => return fail(e),
-        };
+    let serves = Serves::of(remotes);
+    let connected = match via {
+        None => connect_session(server, opts, serves, dial_tcp(server, opts)).await,
+        Some(slot) => {
+            let dial = dial_hop(slot.clone(), opts.ssh_wait, &server.host_port);
+            connect_session(server, opts, serves, dial).await
+        }
+    };
+    let (session, (closed, cause)) = match connected {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
     let session = Arc::new(session);
     let t0 = Instant::now();
     debug!(log, "Sending config");
@@ -586,6 +654,20 @@ async fn dial_tcp(server: &ServerUrl, opts: Options<'_>) -> Result<OpErrors<TcpS
         .await
         .map_err(|e| e.to_string())?;
     OpErrors::over(tcp).map_err(|e| e.to_string())
+}
+
+/// A `chisel` channel to `target` on the previous hop's session, as the next hop's transport
+/// (decision 0012 §2): the same request a forward remote makes for each connection.
+async fn dial_hop(
+    mut slot: Slot,
+    wait: Duration,
+    target: &str,
+) -> Result<ChannelStream<Msg>, String> {
+    match open_channel(&mut slot, wait, target).await {
+        Ok(channel) => Ok(channel.into_stream()),
+        Err(Unopened::NoTunnel) => Err("no connection to the previous hop".into()),
+        Err(Unopened::Refused(text)) => Err(text),
+    }
 }
 
 /// WebSocket upgrade, SSH handshake and password auth with the `--auth` credentials, over the
@@ -1068,6 +1150,7 @@ mod tests {
         let result = tokio::time::timeout(
             Duration::from_secs(5),
             run(
+                &[],
                 server,
                 Vec::new(),
                 Options::default(),
@@ -1092,6 +1175,7 @@ mod tests {
             ..UNLIMITED
         };
         let result = run(
+            &[],
             server,
             Vec::new(),
             Options::default(),
@@ -1112,6 +1196,7 @@ mod tests {
         let result = tokio::time::timeout(
             Duration::from_secs(5),
             run(
+                &[],
                 server,
                 Vec::new(),
                 opts,
