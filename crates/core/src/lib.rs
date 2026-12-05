@@ -31,7 +31,6 @@ pub mod keepalive;
 pub mod keys;
 #[doc(hidden)]
 pub mod lifecycle;
-#[doc(hidden)]
 pub mod log;
 #[doc(hidden)]
 pub mod pid;
