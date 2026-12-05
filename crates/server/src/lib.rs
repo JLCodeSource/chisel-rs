@@ -5,6 +5,7 @@
 //! through `chisel_rs::server` and `chisel_rs::client` instead.
 
 mod acme;
+mod audit;
 mod env;
 mod handle;
 mod handshake;
