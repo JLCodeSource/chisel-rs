@@ -91,8 +91,11 @@ fn an_invalid_auth_string_is_an_auth_error_with_gos_text() {
     );
 }
 
-fn key_path(name: &str) -> String {
-    format!("{}/tests/keys/{name}", env!("CARGO_MANIFEST_DIR"))
+use chisel_client::test_keys;
+
+/// A fresh ed25519 key, given inline as `CHISEL_IDENTITY` may give it.
+fn inline_key() -> String {
+    test_keys::openssh(&test_keys::ed25519())
 }
 
 /// Decision 0006 §7: `identity` is an extension field, so it needs `extended`.
@@ -100,7 +103,7 @@ fn key_path(name: &str) -> String {
 fn an_identity_without_extended_is_an_extension_error() {
     let mut config = Config::default();
     config.server = "127.0.0.1:1".into();
-    config.identity = key_path("ed25519");
+    config.identity = inline_key();
     let err = Client::new(config).unwrap_err();
     assert!(matches!(err, Error::Extension(_)), "{err:?}");
     assert_eq!(err.to_string(), "identity requires extended");
@@ -112,7 +115,7 @@ fn an_encrypted_identity_is_refused_by_new() {
     let mut config = Config::default();
     config.server = "127.0.0.1:1".into();
     config.extended = true;
-    config.identity = key_path("ed25519-encrypted");
+    config.identity = test_keys::openssh(&test_keys::encrypted_ed25519());
     let err = Client::new(config).unwrap_err();
     assert!(matches!(err, Error::Identity(_)), "{err:?}");
     assert_eq!(err.to_string(), "client key is encrypted: not supported");
@@ -123,7 +126,7 @@ fn an_ed25519_identity_with_extended_is_accepted() {
     let mut config = Config::default();
     config.server = "127.0.0.1:1".into();
     config.extended = true;
-    config.identity = key_path("ed25519");
+    config.identity = inline_key();
     Client::new(config).unwrap();
 }
 
@@ -131,11 +134,12 @@ fn an_ed25519_identity_with_extended_is_accepted() {
 /// password and connects (decision 0006 §4).
 #[tokio::test]
 async fn an_identity_falls_back_to_the_password_on_a_plain_server() {
-    let server = server_with_auth("alice:secret").await;
+    let auth = format!("alice:{}", test_keys::password());
+    let server = server_with_auth(&auth).await;
     let mut config = config(&server, free_port());
     config.extended = true;
-    config.identity = key_path("ed25519");
-    config.auth = "alice:secret".into();
+    config.identity = inline_key();
+    config.auth = auth;
     let client = Client::new(config).unwrap();
     client.start().await.unwrap();
     assert!(timeout(LONG, client.ready()).await.expect("connects"));

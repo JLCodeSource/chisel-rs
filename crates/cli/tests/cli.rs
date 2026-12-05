@@ -247,15 +247,22 @@ fn an_invalid_extension_domain_is_fatal() {
     assert!(err(&o).contains("invalid extension domain"), "{}", err(&o));
 }
 
-fn client_key(name: &str) -> String {
-    format!("{}/../client/tests/keys/{name}", env!("CARGO_MANIFEST_DIR"))
+use chisel_client::test_keys;
+
+/// `key` in a file of its own under the temporary directory, and the file's path. Each
+/// test that writes one names it after itself.
+fn key_file(name: &str, key: &test_keys::PrivateKey) -> String {
+    let path = std::env::temp_dir().join(format!("chisel-rs-cli-{name}-{}", std::process::id()));
+    std::fs::write(&path, test_keys::openssh(key)).unwrap();
+    path.to_str().unwrap().to_owned()
 }
 
 // Decision 0006 §3: `--identity` is an extension flag, so it needs `--extended`.
 #[test]
 fn identity_flag_requires_extended() {
-    let key = client_key("ed25519");
-    let o = chisel_bounded(&["client", "--identity", &key, "http://127.0.0.1:1", "3000"]);
+    // The flag check comes before the key is read, so no file is needed.
+    let key = "client.key";
+    let o = chisel_bounded(&["client", "--identity", key, "http://127.0.0.1:1", "3000"]);
     assert_eq!(o.status.code(), Some(1), "{o:?}");
     let e = err(&o);
     assert!(e.contains("flag --identity requires --extended"), "{e}");
@@ -265,7 +272,7 @@ fn identity_flag_requires_extended() {
 // `CHISEL_IDENTITY` is the same setting as `--identity`, with the same rule.
 #[test]
 fn identity_env_requires_extended() {
-    let key = client_key("ed25519");
+    let key = test_keys::openssh(&test_keys::ed25519());
     let o = chisel_bounded_env(
         &["client", "http://127.0.0.1:1", "3000"],
         &[("CHISEL_IDENTITY", &key)],
@@ -278,7 +285,7 @@ fn identity_env_requires_extended() {
 // Decision 0006 §1: an encrypted client key fails at start-up, before connecting.
 #[test]
 fn encrypted_identity_fails_at_start_up() {
-    let key = client_key("ed25519-encrypted");
+    let key = key_file("encrypted", &test_keys::encrypted_ed25519());
     let port = common::free_port();
     let remote = format!("127.0.0.1:{port}:127.0.0.1:1");
     let o = chisel_bounded(&[
@@ -293,12 +300,13 @@ fn encrypted_identity_fails_at_start_up() {
     let e = err(&o);
     assert!(e.contains("client key is encrypted: not supported"), "{e}");
     assert!(!e.contains("Connecting"), "{e}");
+    let _ = std::fs::remove_file(key);
 }
 
-// `CHISEL_IDENTITY` may carry the key itself; an ecdsa key is refused by type.
+// `CHISEL_IDENTITY` may carry the key itself; a security key is refused by type.
 #[test]
 fn inline_identity_env_names_an_unsupported_key_type() {
-    let key = std::fs::read_to_string(client_key("ecdsa")).unwrap();
+    let key = test_keys::openssh(&test_keys::security_key());
     let port = common::free_port();
     let remote = format!("127.0.0.1:{port}:127.0.0.1:1");
     let o = chisel_bounded_env(
@@ -308,7 +316,9 @@ fn inline_identity_env_names_an_unsupported_key_type() {
     assert_eq!(o.status.code(), Some(1), "{o:?}");
     let e = err(&o);
     assert!(
-        e.contains("client key type ecdsa-sha2-nistp256 is not supported: use an ed25519 key"),
+        e.contains(
+            "client key type sk-ssh-ed25519@openssh.com is not supported: use an ed25519 key"
+        ),
         "{e}"
     );
 }

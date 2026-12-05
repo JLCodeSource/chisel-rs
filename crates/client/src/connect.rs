@@ -1708,7 +1708,12 @@ mod tests {
 
     /// The test-only ed25519 client key.
     fn test_identity() -> Arc<russh::keys::PrivateKey> {
-        crate::identity::load(include_str!("../tests/keys/ed25519")).unwrap()
+        Arc::new(crate::test_keys::ed25519())
+    }
+
+    /// `alice:<a password made up for this test>`.
+    fn alice() -> String {
+        format!("alice:{}", crate::test_keys::password())
     }
 
     /// The SSH handshake and authentication with `opts`, against `server` over TCP.
@@ -1733,12 +1738,13 @@ chisel-rs without --extended/--identities, or key not authorised): using passwor
     /// `--identities`) gets the `--auth` password next, and the fallback is logged.
     #[tokio::test]
     async fn a_refused_key_falls_back_to_the_auth_password() {
-        let server = embedded_server("alice:secret").await;
+        let auth = alice();
+        let server = embedded_server(&auth).await;
         let (log, lines) = recording_log();
         let identity = test_identity();
         let opts = Options {
             log: &log,
-            auth: Some("alice:secret"),
+            auth: Some(&auth),
             identity: Some(&identity),
             ..Options::default()
         };
@@ -1774,12 +1780,13 @@ chisel-rs without --extended/--identities, or key not authorised): using passwor
     /// A wrong `--auth` password after the fallback fails as a plain password failure does.
     #[tokio::test]
     async fn a_wrong_password_after_the_fallback_fails_as_before() {
-        let server = embedded_server("alice:secret").await;
+        let server = embedded_server(&alice()).await;
         let (log, _lines) = recording_log();
         let identity = test_identity();
+        let wrong = alice();
         let opts = Options {
             log: &log,
-            auth: Some("alice:wrong"),
+            auth: Some(&wrong),
             identity: Some(&identity),
             ..Options::default()
         };
@@ -1793,11 +1800,12 @@ chisel-rs without --extended/--identities, or key not authorised): using passwor
     /// Without an identity nothing changes: password only, and no fallback line.
     #[tokio::test]
     async fn without_an_identity_the_password_is_used_alone() {
-        let server = embedded_server("alice:secret").await;
+        let auth = alice();
+        let server = embedded_server(&auth).await;
         let (log, lines) = recording_log();
         let opts = Options {
             log: &log,
-            auth: Some("alice:secret"),
+            auth: Some(&auth),
             ..Options::default()
         };
         let (session, _ended) = authenticate(&server, opts).await.expect("password failed");

@@ -34,68 +34,72 @@ pub(crate) fn load(value: &str) -> Result<Arc<PrivateKey>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_keys;
 
-    const ED25519: &str = include_str!("../tests/keys/ed25519");
-    const ED25519_PUB: &str = include_str!("../tests/keys/ed25519.pub");
-    const ENCRYPTED: &str = include_str!("../tests/keys/ed25519-encrypted");
-    const ECDSA: &str = include_str!("../tests/keys/ecdsa");
+    /// `text` in a fresh temporary file, removed when the guard drops.
+    struct KeyFile(std::path::PathBuf);
 
-    fn key_path(name: &str) -> String {
-        format!("{}/tests/keys/{name}", env!("CARGO_MANIFEST_DIR"))
+    impl KeyFile {
+        fn new(text: &str) -> KeyFile {
+            static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "chisel-rs-identity-test-{}-{n}",
+                std::process::id()
+            ));
+            std::fs::write(&path, text).unwrap();
+            KeyFile(path)
+        }
+
+        fn path(&self) -> &str {
+            self.0.to_str().unwrap()
+        }
     }
 
-    /// An OpenSSH public key line without its comment.
-    fn without_comment(line: &str) -> String {
-        line.split_whitespace()
-            .take(2)
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
-
-    fn public_line(key: &russh::keys::PrivateKey) -> String {
-        without_comment(&key.public_key().to_openssh().unwrap())
-    }
-
-    fn expected_public() -> String {
-        without_comment(ED25519_PUB)
+    impl Drop for KeyFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
     }
 
     #[test]
     fn an_ed25519_key_file_loads() {
-        let key = load(&key_path("ed25519")).unwrap();
-        assert_eq!(public_line(&key), expected_public());
+        let key = test_keys::ed25519();
+        let file = KeyFile::new(&test_keys::openssh(&key));
+        assert_eq!(load(file.path()).unwrap().public_key(), key.public_key());
     }
 
     /// `CHISEL_IDENTITY` may hold the key itself (decision 0006 §3).
     #[test]
     fn an_inline_ed25519_key_loads() {
-        let key = load(ED25519).unwrap();
-        assert_eq!(public_line(&key), expected_public());
+        let key = test_keys::ed25519();
+        let loaded = load(&test_keys::openssh(&key)).unwrap();
+        assert_eq!(loaded.public_key(), key.public_key());
     }
 
     #[test]
     fn an_encrypted_key_is_not_supported() {
-        assert_eq!(
-            load(&key_path("ed25519-encrypted")).unwrap_err(),
-            "client key is encrypted: not supported"
-        );
-        assert_eq!(
-            load(ENCRYPTED).unwrap_err(),
-            "client key is encrypted: not supported"
-        );
+        let text = test_keys::openssh(&test_keys::encrypted_ed25519());
+        let file = KeyFile::new(&text);
+        for value in [file.path(), &text] {
+            assert_eq!(
+                load(value).unwrap_err(),
+                "client key is encrypted: not supported"
+            );
+        }
     }
 
     #[test]
     fn another_key_type_is_named_in_the_error() {
         assert_eq!(
-            load(ECDSA).unwrap_err(),
-            "client key type ecdsa-sha2-nistp256 is not supported: use an ed25519 key"
+            load(&test_keys::openssh(&test_keys::security_key())).unwrap_err(),
+            "client key type sk-ssh-ed25519@openssh.com is not supported: use an ed25519 key"
         );
     }
 
     #[test]
     fn a_missing_file_names_the_path() {
-        let path = key_path("missing");
+        let path = KeyFile::new("").path().to_owned();
         let err = load(&path).unwrap_err();
         assert!(
             err.starts_with(&format!("failed to read client key {path}: ")),
@@ -105,7 +109,9 @@ mod tests {
 
     #[test]
     fn text_that_is_not_a_key_is_refused() {
-        let err = load(&key_path("ed25519.pub")).unwrap_err();
+        let public = test_keys::ed25519().public_key().to_openssh().unwrap();
+        let file = KeyFile::new(&public);
+        let err = load(file.path()).unwrap_err();
         assert!(
             err.starts_with("client key is not an OpenSSH private key: "),
             "{err}"
