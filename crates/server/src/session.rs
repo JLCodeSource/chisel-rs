@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use chisel_core::BUILD_VERSION;
 use chisel_core::duration::{env_duration, format_duration};
-use chisel_core::extensions::{Answer, Negotiation, Offer};
+use chisel_core::extensions::{Answer, Capability, Negotiation, Offer};
+use chisel_core::identities;
 use chisel_core::remote::{Remote, l4_proto};
 use chisel_core::users::User;
 
@@ -480,6 +481,12 @@ impl ChiselHandler {
     /// The `config` request: validate it, start the reverse listeners, reply.
     fn handle_config(&mut self, payload: &[u8], session: &Session) -> GlobalRequestReply {
         let id = self.id;
+        if self.identity.is_some() && !negotiates_identity(payload) {
+            // Decision 0006 §4: a key session must agree on `identity`; close it.
+            let handle = session.handle();
+            self.spawn(async move { hang_up(&handle).await });
+            return self.refuse_config("identity extension not negotiated".into());
+        }
         let acl = self.acl();
         let cfg = match check_config(payload, acl.as_ref(), self.options.reverse, &can_listen) {
             Ok(cfg) => cfg,
@@ -542,7 +549,8 @@ impl ChiselHandler {
             );
             return Vec::new();
         };
-        let answer = Answer::select(&offer, &ours.capabilities, ours.domain.as_deref());
+        let mut answer = Answer::select(&offer, &self.capabilities(ours), ours.domain.as_deref());
+        self.add_identity_data(&mut answer);
         let agreed = answer.agreed();
         if agreed.is_empty() {
             debug!(log, "session#{id}: compatible mode (no extensions agreed)");
@@ -551,6 +559,42 @@ impl ChiselHandler {
         }
         answer.encode()
     }
+}
+
+impl ChiselHandler {
+    /// The server's capabilities as this session may agree them: `identity` only for a key
+    /// session (decision 0006 §6).
+    fn capabilities(&self, ours: &Negotiation) -> Vec<Capability> {
+        ours.capabilities
+            .iter()
+            .filter(|c| c.name != identities::CAPABILITY.name || self.identity.is_some())
+            .copied()
+            .collect()
+    }
+
+    /// §6: when `identity` was agreed, the answer names the identity and key it bound.
+    fn add_identity_data(&self, answer: &mut Answer) {
+        let name = identities::CAPABILITY.name;
+        if let Some(principal) = &self.identity
+            && answer.accept.contains_key(name)
+        {
+            let data = identities::IdentityData {
+                name: principal.name.clone(),
+                key: principal.fingerprint.clone(),
+            };
+            answer.data.insert(name.to_owned(), data.to_value());
+        }
+    }
+}
+
+/// Whether `payload`, a `config` request, agrees on `identity`: by the same selection as the
+/// answer, so the two cannot disagree.
+fn negotiates_identity(payload: &[u8]) -> bool {
+    Offer::from_config(payload).is_some_and(|offer| {
+        Answer::select(&offer, &[identities::CAPABILITY], None)
+            .accept
+            .contains_key(identities::CAPABILITY.name)
+    })
 }
 
 /// Go's `keepAliveLoop`: ping the client, and close the connection on the first failed ping.
@@ -1499,7 +1543,7 @@ mod tests {
         //! Decision 0006 §4/§5: key identities in extension mode.
 
         use super::*;
-        use crate::handshake::tests::payload as config;
+        use crate::handshake::tests::payload;
         use crate::identities::Identities;
         use crate::identities::test_keys::*;
         use crate::identities::tests::File;
@@ -1524,10 +1568,112 @@ mod tests {
             file.rewrite(&json.to_string());
         }
 
+        /// A Go `config` for `remotes` that also offers `identity`, as a key client's does
+        /// (decision 0006 §4).
+        fn config(remotes: &[&str]) -> Vec<u8> {
+            let mut config: serde_json::Value = serde_json::from_slice(&payload(remotes)).unwrap();
+            config["ChiselRsExtensions"] = serde_json::json!({"V": 1, "Offer": {"identity": [1]}});
+            serde_json::to_vec(&config).unwrap()
+        }
+
         fn extended(ids: &Arc<Identities>) -> Options {
             Options {
                 identities: Some(ids.clone()),
+                extensions: Some(Negotiation {
+                    capabilities: vec![chisel_core::identities::CAPABILITY],
+                    domain: None,
+                }),
                 ..Options::default()
+            }
+        }
+
+        /// A Go `config` with no remotes, offering `offer` (`{"identity":[1]}` and so on).
+        fn offering(offer: &str) -> Vec<u8> {
+            format!(
+                r#"{{"Version":"v","Remotes":null,"ChiselRsExtensions":{{"V":1,"Offer":{offer}}}}}"#
+            )
+            .into_bytes()
+        }
+
+        /// The `ChiselRsExtensions` object of a success reply.
+        fn answer(reply: GlobalRequestReply) -> serde_json::Value {
+            match reply {
+                GlobalRequestReply::Success(payload) => {
+                    let mut v: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                    v["ChiselRsExtensions"].take()
+                }
+                other => panic!("config refused: {other:?}"),
+            }
+        }
+
+        /// §6: a key session that offers `identity` gets it, with the bound name and key.
+        #[tokio::test]
+        async fn a_key_session_is_told_its_identity() {
+            let (_file, ids) = identities("answer");
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            assert!(with_key(&mut handle, "", alice()).await.success());
+            let reply = handle
+                .global_request("config", &offering(r#"{"identity":[1]}"#))
+                .await
+                .unwrap();
+            assert_eq!(
+                answer(reply),
+                serde_json::json!({
+                    "V": 1,
+                    "Accept": {"identity": 1},
+                    "Data": {"identity": {"Name": "alice", "Key": alice().fingerprint}},
+                })
+            );
+        }
+
+        /// §6: a password session may offer `identity` (a client that fell back); the answer
+        /// leaves it out.
+        #[tokio::test]
+        async fn a_password_session_offering_identity_is_not_given_it() {
+            let (_file, ids) = identities("password-offer");
+            let users = Arc::new(Users::default());
+            let pass = password();
+            users.upsert(User::allow_all("bob", &pass));
+            let options = Options {
+                users,
+                ..extended(&ids)
+            };
+            let (mut handle, _stop) = connect_ssh(options).await;
+            assert!(
+                handle
+                    .authenticate_password("bob", pass)
+                    .await
+                    .unwrap()
+                    .success()
+            );
+            let reply = handle
+                .global_request("config", &offering(r#"{"identity":[1]}"#))
+                .await
+                .unwrap();
+            assert_eq!(answer(reply), serde_json::json!({"V": 1, "Accept": {}}));
+        }
+
+        /// §4: a session authenticated by key must negotiate `identity` in its `config`;
+        /// otherwise the config is refused and the session closed.
+        #[tokio::test]
+        async fn a_key_session_that_does_not_negotiate_identity_is_refused_and_closed() {
+            let (_file, ids) = identities("consistency");
+            let go = br#"{"Version":"v","Remotes":null}"#.to_vec();
+            for payload in [
+                go,
+                offering(r#"{"vpn":[1]}"#),
+                offering(r#"{"identity":[9]}"#),
+            ] {
+                let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+                assert!(with_key(&mut handle, "", alice()).await.success());
+                let reply = handle.global_request("config", &payload).await.unwrap();
+                assert_eq!(
+                    reply,
+                    GlobalRequestReply::Failure(b"identity extension not negotiated".to_vec()),
+                    "{}",
+                    String::from_utf8_lossy(&payload)
+                );
+                wait_closed(&handle).await;
             }
         }
 
@@ -1687,7 +1833,7 @@ mod tests {
                 .global_request("config", &config(&["3000:localhost:3000"]))
                 .await
                 .unwrap();
-            assert_eq!(reply, GlobalRequestReply::Success(Vec::new()));
+            assert!(matches!(reply, GlobalRequestReply::Success(_)), "{reply:?}");
         }
 
         /// §5: `remotes` is re-resolved by name on every channel, so an ACL change reaches a
@@ -1700,7 +1846,7 @@ mod tests {
             let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
             assert!(with_key(&mut handle, "", ci()).await.success());
             let reply = handle.global_request("config", &config(&[])).await.unwrap();
-            assert_eq!(reply, GlobalRequestReply::Success(Vec::new()));
+            assert!(matches!(reply, GlobalRequestReply::Success(_)), "{reply:?}");
             assert!(
                 handle
                     .channel_open_custom("chisel", dest.as_bytes())
@@ -1724,7 +1870,7 @@ mod tests {
             let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
             assert!(with_key(&mut handle, "", alice()).await.success());
             let reply = handle.global_request("config", &config(&[])).await.unwrap();
-            assert_eq!(reply, GlobalRequestReply::Success(Vec::new()));
+            assert!(matches!(reply, GlobalRequestReply::Success(_)), "{reply:?}");
             write_identities(&file, &serde_json::json!({"ci": {"keys": [ci().line]}}));
             ids.reload().unwrap();
             tokio::time::timeout(Duration::from_secs(5), async {

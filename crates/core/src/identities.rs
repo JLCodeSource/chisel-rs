@@ -4,9 +4,35 @@
 use std::collections::BTreeMap;
 
 use russh::keys::{Algorithm, HashAlg, PublicKey};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
+use crate::extensions::Capability;
 use crate::users::{AddrPattern, AuthfileError};
+
+/// The `identity` extension (decision 0006 §6): version 1. It uses SSH's own `publickey`
+/// method and the `config` exchange, so it needs no wire names.
+pub const CAPABILITY: Capability = Capability {
+    name: "identity",
+    versions: &[1],
+    wire_names: false,
+};
+
+/// What the server bound a key session to, sent as the answer's `Data.identity` (§6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityData {
+    #[serde(rename = "Name")]
+    pub name: String,
+    /// The key's fingerprint, `SHA256:…`.
+    #[serde(rename = "Key")]
+    pub key: String,
+}
+
+impl IdentityData {
+    /// The value for the answer's `Data` map, under [`CAPABILITY`]'s name.
+    pub fn to_value(&self) -> serde_json::Value {
+        serde_json::to_value(self).expect("two strings serialise")
+    }
+}
 
 /// One identity: a name, the keys that authenticate as it and the addresses it may reach.
 #[derive(Debug, Clone)]
@@ -258,6 +284,29 @@ mod tests {
             error(serde_json::json!({"alice": {"keys": [ALICE], "remotes": ["("]}})),
             "Invalid identities file: identity \"alice\": Invalid address regex"
         );
+    }
+
+    /// Decision 0006 §6: the `identity` capability, version 1, with no wire names of its own.
+    #[test]
+    fn the_identity_capability_is_version_1_without_wire_names() {
+        assert_eq!(CAPABILITY.name, "identity");
+        assert_eq!(CAPABILITY.versions, &[1]);
+        const { assert!(!CAPABILITY.wire_names) };
+    }
+
+    /// §6: the answer's `Data.identity` object is `{"Name":…,"Key":…}`, and reads back.
+    #[test]
+    fn identity_data_is_name_and_key() {
+        let data = IdentityData {
+            name: "alice".into(),
+            key: "SHA256:abc".into(),
+        };
+        let value = serde_json::to_value(&data).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"Name": "alice", "Key": "SHA256:abc"})
+        );
+        assert_eq!(serde_json::from_value::<IdentityData>(value).unwrap(), data);
     }
 
     #[test]
