@@ -176,7 +176,7 @@ def main(argv=None):
     ap.add_argument("before")
     ap.add_argument("after")
     ap.add_argument("--strict", action="store_true", help="treat warnings as failures")
-    ap.add_argument("--default-branch", default="main")
+    ap.add_argument("--default-branch", default="dev")
     a = ap.parse_args(argv)
     errors, warnings = lint(commits(a.before, a.after, a.default_branch))
     for e in errors:

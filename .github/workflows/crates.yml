@@ -5,7 +5,7 @@ name: Publish crates
 #    publish the crates for its tag.
 #  * Manual run (workflow_dispatch) with a tag: the same, for an existing release tag, e.g.
 #    to publish v0.1.0 or to resume after a failure. Crates already on crates.io are skipped.
-#  * Every push to main, and a pull request that touches packaging (any Cargo.toml,
+#  * Every push to main or dev, and a pull request that touches packaging (any Cargo.toml,
 #    Cargo.lock, build.rs, README.md or LICENSE, vendor/russh, this file or the script): a
 #    dry run that packages and verifies every crate and uploads nothing (crs-rji). It checks
 #    out exactly as the publish job does (with the PR head or the pushed commit as the
@@ -30,7 +30,7 @@ on:
         description: "Release tag to publish to crates.io, e.g. v0.1.0"
         required: true
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
     paths:
       - "**/Cargo.toml"
