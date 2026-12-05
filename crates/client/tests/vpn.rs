@@ -11,6 +11,10 @@ use chisel_test_keys as test_keys;
 use chisel_test_keys::TempFile;
 use tokio::time::timeout;
 
+#[path = "common/relay.rs"]
+mod relay;
+use relay::Relay;
+
 const LONG: Duration = Duration::from_secs(10);
 const DOMAIN: &str = "jlcodesource.github.io";
 
@@ -235,44 +239,13 @@ fn a_vpn_without_extended_is_an_extension_error() {
     assert_eq!(err.to_string(), "vpn requires extended");
 }
 
-/// A TCP relay to `to` whose connections [`Relay::cut`] drops, to make a client reconnect.
-struct Relay {
-    addr: std::net::SocketAddr,
-    conns: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
-}
-
-impl Relay {
-    async fn to(to: std::net::SocketAddr) -> Relay {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let conns: Arc<Mutex<Vec<tokio::task::AbortHandle>>> = Arc::default();
-        let tracked = conns.clone();
-        tokio::spawn(async move {
-            while let Ok((mut inbound, _)) = listener.accept().await {
-                let task = tokio::spawn(async move {
-                    let mut outbound = tokio::net::TcpStream::connect(to).await.unwrap();
-                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
-                });
-                tracked.lock().unwrap().push(task.abort_handle());
-            }
-        });
-        Relay { addr, conns }
-    }
-
-    fn cut(&self) {
-        for conn in self.conns.lock().unwrap().drain(..) {
-            conn.abort();
-        }
-    }
-}
-
 /// 0007 §8, §9: an adapter learns each connection's setup from `vpn_updates`, the first at
 /// once and another after every reconnect, so it can re-apply addresses and routes.
 #[tokio::test]
 async fn vpn_updates_deliver_a_setup_on_each_connection() {
     let key = test_keys::ed25519();
     let (server, _, _file) = server(&key, serde_json::json!({"allow": ["10.0.0.0/8"]}), true).await;
-    let relay = Relay::to(server.local_addr().unwrap()).await;
+    let relay = Relay::start("127.0.0.1:0", server.local_addr().unwrap()).await;
     let (device, _end) = packet_device(16);
     let mut config = Config::default();
     config.server = format!("http://{}", relay.addr);
