@@ -353,45 +353,45 @@ pub fn parse_policy(value: &serde_json::Value) -> Result<MappingPolicy, String> 
     if !(1..=256).contains(&raw.max) {
         return Err(format!("max {} is out of range (1 to 256)", raw.max));
     }
-    let forward = raw
-        .forward
-        .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let at = |e: String| format!("forward rule {}: {e}", i + 1);
-            Ok(ForwardRule {
-                to: Target::parse(&r.to).map_err(|e| at(format!("to {:?}: {e}", r.to)))?,
-                ports: ports(&r.ports).map_err(at)?,
-                proto: proto(r.proto.as_deref()).map_err(at)?,
-                conns: conns(r.conns).map_err(at)?,
-            })
+    let forward = numbered("forward", &raw.forward, |r| {
+        Ok(ForwardRule {
+            to: Target::parse(&r.to).map_err(|e| format!("to {:?}: {e}", r.to))?,
+            ports: ports(&r.ports)?,
+            proto: proto(r.proto.as_deref())?,
+            conns: conns(r.conns)?,
         })
-        .collect::<Result<_, String>>()?;
-    let reverse = raw
-        .reverse
-        .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let at = |e: String| format!("reverse rule {}: {e}", i + 1);
-            Ok(ReverseRule {
-                bind: r.bind.parse().map_err(|_| {
-                    at(format!(
-                        "bind {:?}: expected an IP address such as 127.0.0.1",
-                        r.bind
-                    ))
-                })?,
-                ports: ports(&r.ports).map_err(at)?,
-                proto: proto(r.proto.as_deref()).map_err(at)?,
-                conns: conns(r.conns).map_err(at)?,
-            })
+    })?;
+    let reverse = numbered("reverse", &raw.reverse, |r| {
+        Ok(ReverseRule {
+            bind: r.bind.parse().map_err(|_| {
+                format!(
+                    "bind {:?}: expected an IP address such as 127.0.0.1",
+                    r.bind
+                )
+            })?,
+            ports: ports(&r.ports)?,
+            proto: proto(r.proto.as_deref())?,
+            conns: conns(r.conns)?,
         })
-        .collect::<Result<_, String>>()?;
+    })?;
     Ok(MappingPolicy {
         max: raw.max as u16,
         rate: raw.rate.as_deref().map(rate).transpose()?,
         forward,
         reverse,
     })
+}
+
+/// Parse each of a policy's `kind` rules; an error names the rule by its place, from 1.
+fn numbered<R, T>(
+    kind: &str,
+    raws: &[R],
+    parse: impl Fn(&R) -> Result<T, String>,
+) -> Result<Vec<T>, String> {
+    raws.iter()
+        .enumerate()
+        .map(|(i, r)| parse(r).map_err(|e| format!("{kind} rule {}: {e}", i + 1)))
+        .collect()
 }
 
 fn ports(s: &str) -> Result<Ports, String> {
