@@ -13,4 +13,5 @@ mod reverse;
 mod server_url;
 mod tls;
 
+pub use chisel_core::extensions::Extensions;
 pub use handle::{Client, Config, Error, TlsConfig};
