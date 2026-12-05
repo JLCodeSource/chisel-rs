@@ -243,3 +243,108 @@ async fn dropping_a_running_client_closes_its_listeners() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(TcpStream::connect(("127.0.0.1", local)).await.is_err());
 }
+
+/// An extended server whose identities file binds `key` to `alice`, allowed every remote,
+/// with `auth` as its password user (empty: none), and the file, removed when dropped.
+async fn identities_server(
+    key: &test_keys::PrivateKey,
+    auth: &str,
+) -> (chisel_server::Server, IdentitiesFile) {
+    let file = IdentitiesFile::new(key);
+    let mut config = chisel_server::Config::default();
+    config.key_seed = "client-handle-test".into();
+    config.extended = true;
+    config.identities = file.path().to_owned();
+    config.auth = auth.into();
+    let server = chisel_server::Server::new(config).unwrap();
+    server.start("127.0.0.1", "0").await.unwrap();
+    (server, file)
+}
+
+/// An identities file (decision 0006 §2) in the temporary directory.
+struct IdentitiesFile(std::path::PathBuf);
+
+impl IdentitiesFile {
+    fn new(key: &test_keys::PrivateKey) -> IdentitiesFile {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "chisel-rs-client-identities-{}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("identities.json");
+        let line = key.public_key().to_openssh().unwrap();
+        let json = format!(r#"{{"alice": {{"keys": ["{line}"], "remotes": ["*"]}}}}"#);
+        std::fs::write(&path, json).unwrap();
+        IdentitiesFile(path)
+    }
+
+    fn path(&self) -> &str {
+        self.0.to_str().unwrap()
+    }
+}
+
+impl Drop for IdentitiesFile {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Decision 0006 §4, both sides: an extended chisel-rs server with the client's key in its
+/// identities file accepts the key. The client has no password, and the server's password
+/// door is closed (identities only), so only the key can have let it in.
+#[tokio::test]
+async fn a_server_with_the_key_accepts_it_without_a_password() {
+    let key = test_keys::ed25519();
+    let (server, _file) = identities_server(&key, "").await;
+    let mut config = config(&server, free_port());
+    config.extended = true;
+    config.identity = test_keys::openssh(&key);
+    config.max_retry_count = Some(0);
+    let client = Client::new(config).unwrap();
+    client.start().await.unwrap();
+    assert!(
+        timeout(LONG, client.ready())
+            .await
+            .expect("connects by key")
+    );
+    client.close();
+}
+
+/// A key the server does not know falls back to the password, against the same server.
+#[tokio::test]
+async fn an_unknown_key_falls_back_to_the_password_on_an_identities_server() {
+    let auth = format!("alice:{}", test_keys::password());
+    let (server, _file) = identities_server(&test_keys::ed25519(), &auth).await;
+    let mut config = config(&server, free_port());
+    config.extended = true;
+    config.identity = inline_key();
+    config.auth = auth;
+    config.max_retry_count = Some(0);
+    let client = Client::new(config).unwrap();
+    client.start().await.unwrap();
+    assert!(
+        timeout(LONG, client.ready())
+            .await
+            .expect("connects by password")
+    );
+    client.close();
+}
+
+/// The same server refuses a client whose key it does not know and that has no password.
+#[tokio::test]
+async fn an_unknown_key_without_a_password_is_refused() {
+    let (server, _file) = identities_server(&test_keys::ed25519(), "").await;
+    let mut config = config(&server, free_port());
+    config.extended = true;
+    config.identity = inline_key();
+    config.max_retry_count = Some(0);
+    let client = Client::new(config).unwrap();
+    client.start().await.unwrap();
+    let err = timeout(LONG, client.wait()).await.unwrap().unwrap_err();
+    assert!(matches!(err, Error::Connection(_)), "{err:?}");
+    assert!(!client.ready().await);
+}
