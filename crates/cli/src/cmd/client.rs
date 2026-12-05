@@ -70,13 +70,20 @@ pub struct ClientArgs {
     /// chisel-rs extension mode: negotiate extensions beyond Go chisel with the peer.
     #[arg(long)]
     pub extended: bool,
+    /// The domain of extensions' wire names (decision 0005 §4); needs `--extended`.
+    #[arg(long)]
+    pub extension_domain: Option<String>,
 }
 
 impl ClientArgs {
     /// The extension flags given, as `--name` (decision 0005 §1): each is valid only with
-    /// `--extended`. None yet; each extension adds its own.
+    /// `--extended`. Each extension adds its own.
     pub fn extension_flags(&self) -> Vec<&'static str> {
-        Vec::new()
+        let mut used = Vec::new();
+        if self.extension_domain.is_some() {
+            used.push("--extension-domain");
+        }
+        used
     }
 }
 
@@ -113,6 +120,7 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
     config.tls.server_name = server_name.unwrap_or_default().to_owned();
     config.verbose = args.verbose;
     config.extended = args.extended;
+    config.extension_domain = args.extension_domain.clone().unwrap_or_default();
     let client = Client::new(config).map_err(|e| e.to_string())?;
     // Go writes it after building the client, before connecting (main.go:356).
     if args.pid {
