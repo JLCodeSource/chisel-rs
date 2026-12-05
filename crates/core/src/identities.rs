@@ -7,6 +7,7 @@ use russh::keys::{Algorithm, HashAlg, PublicKey};
 use serde::{Deserialize, Serialize};
 
 use crate::extensions::Capability;
+use crate::mappings::{MappingPolicy, parse_policy};
 use crate::users::{AddrPattern, AuthfileError};
 
 /// The `identity` extension (decision 0006 §6): version 1. It uses SSH's own `publickey`
@@ -42,6 +43,8 @@ pub struct Identity {
     /// Address regexes, with the authfile's semantics (`""`/`"*"` allow all); empty allows
     /// nothing.
     pub remotes: Vec<AddrPattern>,
+    /// Dynamic mappings (decision 0011 §3); `None` grants none.
+    pub mappings: Option<MappingPolicy>,
 }
 
 impl Identity {
@@ -84,6 +87,7 @@ struct RawIdentity {
     keys: Vec<String>,
     #[serde(default)]
     remotes: Vec<String>,
+    mappings: Option<serde_json::Value>,
 }
 
 /// Parse the content of an `--identities` file. Identities are returned sorted by name.
@@ -122,10 +126,17 @@ pub fn parse_identities(content: &str) -> Result<Vec<Identity>, IdentitiesError>
             .map(AddrPattern::from_remote)
             .collect::<Result<_, AuthfileError>>()
             .map_err(|e| err(format!("identity {name:?}: {e}")))?;
+        let mappings = raw
+            .mappings
+            .as_ref()
+            .map(parse_policy)
+            .transpose()
+            .map_err(|e| err(format!("identity {name:?}: mappings: {e}")))?;
         identities.push(Identity {
             name,
             keys,
             remotes,
+            mappings,
         });
     }
     Ok(identities)
@@ -307,6 +318,59 @@ mod tests {
             serde_json::json!({"Name": "alice", "Key": "SHA256:abc"})
         );
         assert_eq!(serde_json::from_value::<IdentityData>(value).unwrap(), data);
+    }
+
+    /// The public line of an ed25519 key made up at run time: no key material in the source.
+    fn generated_key(comment: &str) -> String {
+        use russh::keys::PrivateKey;
+        use russh::keys::ssh_key::private::Ed25519Keypair;
+        use std::hash::BuildHasher;
+        let state = std::collections::hash_map::RandomState::new();
+        let mut seed = [0u8; 32];
+        for (i, chunk) in seed.chunks_mut(8).enumerate() {
+            chunk.copy_from_slice(&state.hash_one(i).to_le_bytes());
+        }
+        let mut key = PrivateKey::from(Ed25519Keypair::from_seed(&seed));
+        key.set_comment(comment);
+        key.public_key().to_openssh().unwrap()
+    }
+
+    /// Decision 0011 §3: `mappings` is the identity's dynamic-mapping permission; absent
+    /// grants nothing.
+    #[test]
+    fn mappings_are_an_identitys_permission() {
+        let ids = parse(serde_json::json!({
+            "alice": {"keys": [generated_key("test-alice")], "mappings": {
+                "max": 2,
+                "reverse": [{"bind": "127.0.0.1", "ports": "20000-20999"}]
+            }},
+            "ci": {"keys": [generated_key("test-ci")]},
+        }))
+        .unwrap();
+        let alice = ids[0].mappings.as_ref().expect("alice has mappings");
+        assert_eq!(alice.max, 2);
+        assert!(
+            alice
+                .check_reverse("127.0.0.1", 20080, crate::mappings::Proto::Tcp, false)
+                .is_ok()
+        );
+        assert!(ids[1].mappings.is_none(), "absent grants nothing");
+    }
+
+    #[test]
+    fn a_bad_mappings_permission_fails_the_load_naming_the_identity() {
+        let key = generated_key("test-alice");
+        assert_eq!(
+            error(serde_json::json!({"alice": {"keys": [key], "mappings": {"max": 0}}})),
+            "Invalid identities file: identity \"alice\": mappings: max 0 is out of range (1 to 256)"
+        );
+        let err =
+            error(serde_json::json!({"alice": {"keys": [key], "mappings": {"max": 1, "x": 1}}}));
+        assert!(
+            err.starts_with("Invalid identities file: identity \"alice\": mappings: ")
+                && err.contains("unknown field `x`"),
+            "{err}"
+        );
     }
 
     #[test]
