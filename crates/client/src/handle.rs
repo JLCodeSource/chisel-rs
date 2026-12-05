@@ -216,9 +216,14 @@ impl From<Failure> for Error {
 }
 
 /// The extensions this client implements (decision 0005 §4). Each extension adds its
-/// [`Capability`] here, subject to its own settings. None yet.
-fn capabilities() -> Vec<Capability> {
-    Vec::new()
+/// [`Capability`] here, subject to its own settings: `identity` with a key, which a server
+/// requires of a session it authenticated by key (decision 0006 §4, §6).
+fn capabilities(config: &Config) -> Vec<Capability> {
+    let mut offered = Vec::new();
+    if !config.identity.is_empty() {
+        offered.push(chisel_core::identities::CAPABILITY);
+    }
+    offered
 }
 
 /// The extension settings of `config` that are set, by field name: each needs `extended`
@@ -356,9 +361,12 @@ impl Client {
             .map_err(Error::Proxy)?;
         require_extended(config.extended, &extension_settings(&config), "extended")
             .map_err(Error::Extension)?;
-        let extensions =
-            Negotiation::from_config(config.extended, &config.extension_domain, capabilities())
-                .map_err(Error::Extension)?;
+        let extensions = Negotiation::from_config(
+            config.extended,
+            &config.extension_domain,
+            capabilities(&config),
+        )
+        .map_err(Error::Extension)?;
         let identity = non_empty(&config.identity)
             .map(crate::identity::load)
             .transpose()
