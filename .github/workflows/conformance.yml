@@ -3,7 +3,7 @@ on:
   pull_request:
     paths-ignore: ["docs/**", "**/*.md"]
   push:
-    branches: [main, master]
+    branches: [main, dev, master]
     paths-ignore: ["docs/**", "**/*.md"]
 permissions:
   contents: read

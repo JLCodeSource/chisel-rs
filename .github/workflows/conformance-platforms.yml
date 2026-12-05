@@ -1,14 +1,15 @@
 name: Conformance on macOS and Windows
 # The four-combo conformance matrix on macos-latest and windows-latest (crs-82p), each with its
 # own ratchet (CONFORMANCE_OS: conformance/expectations/<os>/). Linux (conformance.yml) stays
-# the gate for pull requests; these lanes run nightly, on main, by hand, and on pull requests that
-# change this workflow or a platform's expectations. See docs/conformance-platforms.md.
+# the gate for pull requests; these lanes run nightly, on pushes to main and dev, by hand, and on
+# pull requests that change this workflow or a platform's expectations. See
+# docs/conformance-platforms.md.
 on:
   schedule:
     - cron: "23 2 * * *" # nightly, 02:23 UTC
   workflow_dispatch: {}
   push:
-    branches: [main]
+    branches: [main, dev]
     paths-ignore: ["docs/**", "**/*.md"]
   pull_request:
     paths:
