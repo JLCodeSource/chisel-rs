@@ -26,7 +26,9 @@ run `cargo publish` or `cargo login`, and never handle a crates.io token.
 
 ### Normal flow
 
-1. Push the `vX.Y.Z` tag. `release.yml` builds the archives and drafts the GitHub release.
+1. Merge `dev` into `main` (the release merge, `docs/orchestration.md` "Releases") and push
+   the `vX.Y.Z` tag on that merge commit. `release.yml` builds the archives and drafts the
+   GitHub release.
 2. Review the draft and publish it.
 3. The `release: published` event starts `Publish crates`. If the `crates-io` environment
    requires approval, approve the run. The crates follow.
@@ -127,8 +129,8 @@ it.
 
 `python3 scripts/publish-crates --dry-run` runs the first two commands below; the
 `Publish crates` workflow runs it, in the publish job's checkout layout, on every push to
-`main` and on every pull request that touches packaging: any `Cargo.toml`, `Cargo.lock`,
-`build.rs`, `README.md` or `LICENSE`, `vendor/russh`, the workflow or the script. A file
+`dev` or `main` and on every pull request that touches packaging: any `Cargo.toml`,
+`Cargo.lock`, `build.rs`, `README.md` or `LICENSE`, `vendor/russh`, the workflow or the script. A file
 missing from an `include` list, or a packaged build that no longer compiles, fails there
 rather than at publish time. These never upload:
 

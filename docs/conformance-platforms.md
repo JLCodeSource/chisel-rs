@@ -25,7 +25,7 @@ its own ratchet, in `.github/workflows/conformance-platforms.yml`.
 
 ## When they run, and why they don't gate every pull request
 
-**Nightly, on every push to `main`, by hand, and on pull requests that change the workflow or a
+**Nightly, on every push to `dev` or `main`, by hand, and on pull requests that change the workflow or a
 platform's expectations.** Not on every pull request:
 
 - **Linux defines parity.** Go chisel's behaviour, and our port of it, is pinned by the Linux
@@ -35,7 +35,7 @@ platform's expectations.** Not on every pull request:
   (4 combos, twice) on runners that are slower than Linux's. Windows in particular is sensitive
   to timing and to background services. Blocking every pull request on them would slow every
   bead and turn rare flakes into blocked merges for work they cannot affect.
-- **Fast enough feedback.** A push to `main` runs both lanes straight after a merge, and the
+- **Fast enough feedback.** A push to `dev` runs both lanes straight after a merge, and the
   nightly run catches drift (new runner images, new Go or Rust releases). A red platform lane
   gets a bead, like any regression.
 
