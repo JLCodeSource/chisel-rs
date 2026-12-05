@@ -39,12 +39,14 @@ PACKAGING_PATHS = [
 ]
 SCRIPT = ROOT / "scripts" / "publish-crates"
 
+# The publish order: each crate after every workspace crate it depends on, dev-dependencies
+# included (crs-yw9o). The tests below spell other orders only where the command shape matters.
 ORDER = [
     "chisel-rs-russh",
     "chisel-rs-core",
     "chisel-rs-tunnel",
-    "chisel-rs-client",
     "chisel-rs-server",
+    "chisel-rs-client",
     "chisel-rs",
 ]
 
@@ -241,6 +243,26 @@ class Versions(ScriptTest):
     def test_plan_matches_this_repository(self):
         plan = self.pc.plan(ROOT, "v" + workspace_version())
         self.assertEqual([c.name for c in plan], ORDER)
+
+    def test_plan_publishes_each_crate_after_the_workspace_crates_it_needs(self):
+        """cargo publish resolves every dependency that has a version, dev-dependencies
+        included, against crates.io, so each crate must follow the ones it names
+        (crs-yw9o: client dev-depends on server)."""
+        plan = [c.name for c in self.pc.plan(ROOT, "v" + workspace_version())]
+        with open(ROOT / "Cargo.toml", "rb") as f:
+            shared = tomllib.load(f)["workspace"]["dependencies"]
+        ours = {key: spec["package"] for key, spec in shared.items()
+                if isinstance(spec, dict) and spec.get("package") in plan}
+        for manifest in sorted((ROOT / "crates").glob("*/Cargo.toml")):
+            with open(manifest, "rb") as f:
+                crate = tomllib.load(f)
+            name = crate["package"]["name"]
+            for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                for key in crate.get(section, {}):
+                    if key in ours:
+                        self.assertLess(
+                            plan.index(ours[key]), plan.index(name),
+                            f"{name} [{section}] needs {ours[key]} published first")
 
     def test_plan_refuses_a_tag_that_is_not_the_workspace_version(self):
         with Fixture() as root, self.assertRaisesRegex(self.pc.VersionMismatch, "1.2.4"):
@@ -483,14 +505,10 @@ class Main(ScriptTest):
         api = FakeApi()
         cargo = FakeCargo(api, self.versions)
         self.assertEqual(self.run_main(["--tag", "v" + self.version], api, cargo), 0)
-        self.assertEqual(cargo.commands, [
-            ["cargo", "publish", "--manifest-path", "vendor/russh/Cargo.toml"],
-            ["cargo", "publish", "-p", "chisel-rs-core"],
-            ["cargo", "publish", "-p", "chisel-rs-tunnel"],
-            ["cargo", "publish", "-p", "chisel-rs-client"],
-            ["cargo", "publish", "-p", "chisel-rs-server"],
-            ["cargo", "publish", "-p", "chisel-rs"],
-        ])
+        self.assertEqual(
+            cargo.commands,
+            [["cargo", "publish", "--manifest-path", "vendor/russh/Cargo.toml"]]
+            + [["cargo", "publish", "-p", name] for name in ORDER[1:]])
         self.assertEqual(api.published, set(self.versions.items()))
 
     def test_a_rerun_skips_what_is_already_on_crates_io(self):
@@ -498,9 +516,7 @@ class Main(ScriptTest):
                                  ("chisel-rs-core", self.version)})
         cargo = FakeCargo(api, self.versions)
         self.assertEqual(self.run_main(["--tag", "v" + self.version], api, cargo), 0)
-        self.assertEqual([c[-1] for c in cargo.commands],
-                         ["chisel-rs-tunnel", "chisel-rs-client", "chisel-rs-server",
-                          "chisel-rs"])
+        self.assertEqual([c[-1] for c in cargo.commands], ORDER[2:])
 
     def test_retries_a_rate_limited_publish(self):
         api = FakeApi()
@@ -566,10 +582,10 @@ class Main(ScriptTest):
              "--config", 'patch.crates-io.chisel-rs-russh.path="vendor/russh"',
              "--config", 'patch.crates-io.chisel-rs-core.path="crates/core"',
              "--config", 'patch.crates-io.chisel-rs-tunnel.path="crates/tunnel"',
-             "--config", 'patch.crates-io.chisel-rs-client.path="crates/client"',
              "--config", 'patch.crates-io.chisel-rs-server.path="crates/server"',
-             "-p", "chisel-rs-core", "-p", "chisel-rs-tunnel", "-p", "chisel-rs-client",
-             "-p", "chisel-rs-server", "-p", "chisel-rs"],
+             "--config", 'patch.crates-io.chisel-rs-client.path="crates/client"',
+             "-p", "chisel-rs-core", "-p", "chisel-rs-tunnel", "-p", "chisel-rs-server",
+             "-p", "chisel-rs-client", "-p", "chisel-rs"],
         ])
         self.assertEqual(api.published, set())
 
