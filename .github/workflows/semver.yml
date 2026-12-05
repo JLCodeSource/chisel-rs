@@ -4,12 +4,14 @@ name: Semver
 # newest release on crates.io and fails on a breaking change the version number does not
 # allow (in 0.x, one that needs 0.3).
 #
-# chisel-rs-server and chisel-rs-client are checked only because chisel_rs re-exports their
-# types (chisel_rs::server::Server is chisel_server::Server). cargo-semver-checks reads
-# rustdoc JSON, which holds a crate's own items only, so a check of chisel-rs alone misses a
-# method removed from a re-exported type. They still have no stable API of their own. If the
-# check flags one of their items that is not part of the chisel_rs API, make that item
-# #[doc(hidden)] or pub(crate) in its own commit; never skip or narrow the check.
+# chisel-rs-server, chisel-rs-client and chisel-rs-core are checked only because chisel_rs
+# re-exports their types (chisel_rs::server::Server is chisel_server::Server). cargo-semver-checks
+# reads rustdoc JSON, which holds a crate's own items only, so a check of chisel-rs alone misses
+# a method removed from a re-exported type. It also skips #[doc(hidden)] items, and all of
+# chisel-rs-core is hidden but its log module (re-exported as chisel_rs::log), so core is in
+# effect checked for that module only. The internal crates still have no stable API of their
+# own. If the check flags one of their items that is not part of the chisel_rs API, make that
+# item #[doc(hidden)] or pub(crate) in its own commit; never skip or narrow the check.
 # chisel-rs-tunnel and the russh fork are not checked: chisel_rs re-exports nothing of theirs.
 #
 # The tool is pinned: a new release brings new lints, which belong in a reviewed bump, not
@@ -40,4 +42,4 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-semver-checks@0.52.0
-      - run: cargo semver-checks --package chisel-rs --package chisel-rs-server --package chisel-rs-client
+      - run: cargo semver-checks --package chisel-rs --package chisel-rs-server --package chisel-rs-client --package chisel-rs-core
