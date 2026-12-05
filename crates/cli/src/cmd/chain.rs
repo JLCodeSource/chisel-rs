@@ -21,6 +21,21 @@ pub struct Inherited<'a> {
     pub tls_skip_verify: bool,
 }
 
+/// `--chain`: `@path` reads a chain file, anything else is a list of servers. `env` reads
+/// the file's `auth_env` variables.
+pub fn hops(
+    spec: &str,
+    inherited: Inherited<'_>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Vec<Hop>, String> {
+    let Some(path) = spec.strip_prefix('@') else {
+        return list(spec, inherited);
+    };
+    let in_file = |e: String| format!("chain file {path}: {e}");
+    let json = std::fs::read_to_string(path).map_err(|e| in_file(e.to_string()))?;
+    file_hops(&json, env).map_err(in_file)
+}
+
 /// `--chain url1,url2`: one hop per server, with only the inherited TLS options.
 fn list(spec: &str, inherited: Inherited<'_>) -> Result<Vec<Hop>, String> {
     let hops = spec

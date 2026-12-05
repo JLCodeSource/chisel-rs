@@ -7,7 +7,7 @@ use chisel_core::duration::parse_duration;
 use chisel_rs::client::{Client, Config};
 use clap::Args;
 
-use super::{block_on, headers, non_empty, wait_or_interrupt};
+use super::{block_on, chain, headers, non_empty, wait_or_interrupt};
 
 /// Run chisel in client mode.
 #[derive(Args, Debug, Clone)]
@@ -73,6 +73,9 @@ pub struct ClientArgs {
     /// The domain of extensions' wire names (decision 0005 §4); needs `--extended`.
     #[arg(long)]
     pub extension_domain: Option<String>,
+    /// One-command chain (decision 0012): jump hops `url1,url2`, or `@file`; needs `--extended`.
+    #[arg(long)]
+    pub chain: Option<String>,
 }
 
 impl ClientArgs {
@@ -82,6 +85,9 @@ impl ClientArgs {
         let mut used = Vec::new();
         if self.extension_domain.is_some() {
             used.push("--extension-domain");
+        }
+        if self.chain.is_some() {
+            used.push("--chain");
         }
         used
     }
@@ -121,6 +127,13 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
     config.verbose = args.verbose;
     config.extended = args.extended;
     config.extension_domain = args.extension_domain.clone().unwrap_or_default();
+    if let Some(spec) = &args.chain {
+        let inherited = chain::Inherited {
+            tls_ca: &config.tls.ca,
+            tls_skip_verify: config.tls.skip_verify,
+        };
+        config.chain = chain::hops(spec, inherited, &|name| std::env::var(name).ok())?;
+    }
     let client = Client::new(config).map_err(|e| e.to_string())?;
     // Go writes it after building the client, before connecting (main.go:356).
     if args.pid {
