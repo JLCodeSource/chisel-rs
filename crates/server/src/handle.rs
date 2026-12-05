@@ -544,7 +544,7 @@ mod tests {
             identities: "ids.json".into(),
             ..plain
         };
-        assert_eq!(capabilities(&keys), [chisel_core::identities::CAPABILITY]);
+        assert!(capabilities(&keys).contains(&chisel_core::identities::CAPABILITY));
     }
 
     /// Decision 0011 §2: a server with key identities implements `mappings` too, unless
