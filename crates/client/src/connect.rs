@@ -1270,6 +1270,92 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// An embedded plain server on `port` ("0": any).
+    async fn embedded(seed: &str, port: &str) -> chisel_server::Server {
+        let mut config = chisel_server::Config::default();
+        config.key_seed = seed.into();
+        let server = chisel_server::Server::new(config).unwrap();
+        server.start("127.0.0.1", port).await.unwrap();
+        server
+    }
+
+    fn url_of(server: &chisel_server::Server) -> ServerUrl {
+        let addr = server.local_addr().unwrap();
+        crate::server_url::parse_server_url(&addr.to_string()).unwrap()
+    }
+
+    /// Decision 0012 §5: while a jump hop is down, the hop behind it waits for it instead of
+    /// spending attempts on it (here for far longer than `ssh_wait`), and follows it back up.
+    #[tokio::test]
+    async fn a_later_hop_waits_for_a_jump_hop_that_is_down() {
+        let a = embedded("chain-wait-a", "0").await;
+        let a_port = a.local_addr().unwrap().port().to_string();
+        let b = embedded("chain-wait-b", "0").await;
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink_lines = lines.clone();
+        let sink = chisel_core::log::LogSink::new(move |r: &chisel_core::log::Record<'_>| {
+            sink_lines.lock().unwrap().push(r.line());
+        });
+        let log = Logger::new("client", false, Some(sink));
+        let hop_log = log.fork("hop#1");
+        let opts = Options {
+            log: &log,
+            ssh_wait: Duration::from_millis(100),
+            ..Options::default()
+        };
+        let jump = Jump {
+            server: url_of(&a),
+            opts: Options {
+                log: &hop_log,
+                ..opts
+            },
+        };
+        let live: Live = watch::Sender::new(None);
+        let mut up = live.subscribe();
+        let retry = Retry {
+            max_count: -1,
+            min_interval: Duration::from_millis(50),
+            max_interval: Duration::from_millis(100),
+        };
+        let chain = [jump];
+        let running = run(
+            &chain,
+            url_of(&b),
+            Vec::new(),
+            opts,
+            retry,
+            &live,
+            std::future::pending(),
+        );
+        let outage = async {
+            timeout_ok("first up", up.wait_for(Option::is_some)).await;
+            a.close();
+            let _ = a.wait().await;
+            timeout_ok("down", up.wait_for(Option::is_none)).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let _back = embedded("chain-wait-a", &a_port).await;
+            timeout_ok("back up", up.wait_for(Option::is_some)).await;
+        };
+        tokio::select! {
+            result = running => panic!("the chain stopped: {result:?}"),
+            () = outage => {}
+        }
+        let lines = lines.lock().unwrap();
+        let spent: Vec<_> = lines
+            .iter()
+            .filter(|l| !l.starts_with("client: hop#1") && l.contains("Connection error"))
+            .collect();
+        assert!(spent.is_empty(), "the last hop spent attempts: {spent:#?}");
+    }
+
+    /// Awaits a watch condition, failing the test after 5 s with `what` was awaited.
+    async fn timeout_ok<T, E: std::fmt::Debug>(what: &str, f: impl Future<Output = Result<T, E>>) {
+        tokio::time::timeout(Duration::from_secs(5), f)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for the last hop: {what}"))
+            .unwrap();
+    }
+
     /// A session runs over any byte stream, not only a TCP socket to the server URL: here an
     /// in-memory duplex whose far end is relayed to an embedded server, while the URL itself
     /// refuses every dial. A chained hop's transport is an SSH channel (decision 0012 §2).
