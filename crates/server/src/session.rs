@@ -1337,7 +1337,7 @@ mod tests {
         use russh::MethodKind;
         use russh::keys::PrivateKeyWithHashAlg;
 
-        /// An identities file with `alice` (allowed `0.0.0.0:3000` only) and `ci` (allowed
+        /// An identities file with `alice` (allowed `localhost:3000` only) and `ci` (allowed
         /// everything); its path is unique to `tag`.
         fn identities(tag: &str) -> (std::path::PathBuf, Arc<Identities>) {
             let path =
@@ -1345,7 +1345,7 @@ mod tests {
             write_identities(
                 &path,
                 &serde_json::json!({
-                    "alice": {"keys": [ALICE], "remotes": ["^0.0.0.0:3000$"]},
+                    "alice": {"keys": [ALICE], "remotes": ["^localhost:3000$"]},
                     "ci": {"keys": [CI], "remotes": ["*"]},
                 }),
             );
@@ -1543,7 +1543,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 reply,
-                GlobalRequestReply::Failure(b"server: access to '0.0.0.0:3001' denied".to_vec())
+                GlobalRequestReply::Failure(b"server: access to 'localhost:3001' denied".to_vec())
             );
             let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
             assert!(with_key(&mut handle, "", ALICE_PRIVATE).await.success());
