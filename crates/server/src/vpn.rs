@@ -308,8 +308,8 @@ pub(crate) mod tests {
                 "alice": {"keys": [alice().line], "vpn": {"allow": ["10.0.0.0/8", "fd00::/8"]}},
             }),
         );
-        let ids = Identities::load(file.path(), Arc::default(), crate::log::stderr()).unwrap();
-        (file, Arc::new(ids))
+        let ids = file.load();
+        (file, ids)
     }
 
     struct Running {
