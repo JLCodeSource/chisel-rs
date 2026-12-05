@@ -325,3 +325,78 @@ async fn an_unknown_key_without_a_password_is_refused() {
     assert!(matches!(err, Error::Connection(_)), "{err:?}");
     assert!(!client.ready().await);
 }
+
+/// A TCP echo server; returns its port.
+async fn echo() -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut conn, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut r, mut w) = conn.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    port
+}
+
+/// Bytes sent to `local` come back through the tunnel.
+async fn round_trips(local: u16) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Ok(mut conn) = TcpStream::connect(("127.0.0.1", local)).await else {
+        return false;
+    };
+    if conn.write_all(b"still here").await.is_err() {
+        return false;
+    }
+    let mut got = [0; 10];
+    matches!(
+        timeout(Duration::from_secs(2), conn.read_exact(&mut got)).await,
+        Ok(Ok(_))
+    ) && &got == b"still here"
+}
+
+/// Go's `Server.Close` is `http.Server.Close`, and cancelling `StartContext`'s context ends in
+/// `Shutdown` then `Close` (`share/cnet/http_server.go:46-83`). Neither touches hijacked
+/// connections, which every WebSocket tunnel is, and chisel tracks no sessions of its own
+/// (`server/server_handler.go:175-196`): `Wait` returns and the port closes, but a connected
+/// client keeps its session and its tunnels. `stop` is `close` or `shutdown`.
+async fn a_stopped_server_keeps_the_live_session(stop: fn(&chisel_server::Server)) {
+    let server = server().await;
+    let port = server.local_addr().unwrap().port();
+    let local = free_port();
+    let mut config = config(&server, local);
+    config.remotes = vec![format!("127.0.0.1:{local}:127.0.0.1:{}", echo().await)];
+    let client = Client::new(config).unwrap();
+    client.start().await.unwrap();
+    assert!(timeout(LONG, client.ready()).await.expect("connects"));
+    assert!(
+        round_trips(local).await,
+        "no tunnel before the server stopped"
+    );
+
+    stop(&server);
+    timeout(Duration::from_secs(1), server.wait())
+        .await
+        .expect("wait returns at once")
+        .unwrap();
+    assert!(not_listening(port), "the server still listens after wait");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        round_trips(local).await,
+        "the live session ended with the server, unlike Go"
+    );
+    assert!(client.ready().await, "the client lost its session");
+    client.close();
+}
+
+#[tokio::test]
+async fn close_keeps_live_sessions_as_go_does() {
+    a_stopped_server_keeps_the_live_session(chisel_server::Server::close).await;
+}
+
+#[tokio::test]
+async fn shutdown_keeps_live_sessions_as_go_does() {
+    a_stopped_server_keeps_the_live_session(chisel_server::Server::shutdown).await;
+}
