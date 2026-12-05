@@ -87,6 +87,7 @@ struct RawIdentity {
     keys: Vec<String>,
     #[serde(default)]
     remotes: Vec<String>,
+    vpn: Option<VpnPolicy>,
 }
 
 /// Parse the content of an `--identities` file. Identities are returned sorted by name.
@@ -129,7 +130,7 @@ pub fn parse_identities(content: &str) -> Result<Vec<Identity>, IdentitiesError>
             name,
             keys,
             remotes,
-            vpn: None,
+            vpn: raw.vpn,
         });
     }
     Ok(identities)

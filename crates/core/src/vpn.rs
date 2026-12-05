@@ -25,7 +25,7 @@ pub const PACKETS: &str = "vpn-packets";
 
 /// `<name>@<domain>`, the wire name of `name` in a session whose domain is `domain`.
 pub fn wire_name(name: &str, domain: &str) -> String {
-    todo!("{name}@{domain}")
+    format!("{name}@{domain}")
 }
 
 /// The packet channel's MTU when the client asks for none (0007 §6).
@@ -37,7 +37,10 @@ pub const MIN_PACKET: usize = 20;
 
 /// The packet-channel MTU granted for a request of `requested` (`0`: none asked for).
 pub fn granted_mtu(requested: usize) -> usize {
-    todo!("{requested}")
+    match requested {
+        0 => DEFAULT_MTU,
+        n => n.clamp(MIN_MTU, DEFAULT_MTU),
+    }
 }
 
 /// An IPv4 or IPv6 prefix, `10.0.0.0/8`; a bare address is a prefix of one address. The
@@ -51,12 +54,28 @@ pub struct Prefix {
 impl Prefix {
     /// Whether `ip` is in this prefix. An IPv4 prefix holds IPv4 addresses only.
     pub fn contains(&self, ip: IpAddr) -> bool {
-        todo!("{ip}")
+        self.addr.is_ipv4() == ip.is_ipv4() && bits(ip) & self.mask() == bits(self.addr)
     }
 
     /// Whether every address of `other` is in this prefix.
     pub fn covers(&self, other: &Prefix) -> bool {
-        todo!("{other}")
+        self.len <= other.len && self.contains(other.addr)
+    }
+
+    fn width(addr: IpAddr) -> u8 {
+        if addr.is_ipv4() { 32 } else { 128 }
+    }
+
+    /// The prefix's netmask, in the low bits for IPv4.
+    fn mask(&self) -> u128 {
+        let width = Prefix::width(self.addr);
+        let all = if width == 32 {
+            u128::from(u32::MAX)
+        } else {
+            u128::MAX
+        };
+        let host = u32::from(width - self.len);
+        all.checked_shr(host).map_or(0, |m| m << host)
     }
 }
 
@@ -64,7 +83,34 @@ impl FromStr for Prefix {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Prefix, String> {
-        Err(format!("todo {s}"))
+        let invalid = |why: &str| format!("invalid prefix {s:?}: {why}");
+        let (addr, len) = match s.split_once('/') {
+            Some((a, l)) => (a, Some(l)),
+            None => (s, None),
+        };
+        let addr: IpAddr = addr.parse().map_err(|_| invalid("not an address"))?;
+        let width = Prefix::width(addr);
+        let len = match len {
+            None => width,
+            Some(l) => l
+                .parse::<u8>()
+                .ok()
+                .filter(|l| *l <= width)
+                .ok_or_else(|| invalid(&format!("prefix length must be 0 to {width}")))?,
+        };
+        let prefix = Prefix { addr, len };
+        if bits(addr) & !prefix.mask() != 0 {
+            return Err(invalid("address has bits set beyond the prefix length"));
+        }
+        Ok(prefix)
+    }
+}
+
+/// `ip` as a number, IPv4 in the low 32 bits.
+fn bits(ip: IpAddr) -> u128 {
+    match ip {
+        IpAddr::V4(a) => u128::from(u32::from(a)),
+        IpAddr::V6(a) => u128::from(a),
     }
 }
 
@@ -91,7 +137,28 @@ impl<'de> Deserialize<'de> for Prefix {
 /// narrowed to what `allow` covers, or all of `allow` when nothing was requested. Sorted,
 /// without duplicates.
 pub fn grant(requested: &[Prefix], allow: &[Prefix]) -> Vec<Prefix> {
-    todo!("{requested:?} {allow:?}")
+    let mut routes: Vec<Prefix> = if requested.is_empty() {
+        allow.to_vec()
+    } else {
+        // Two prefixes overlap only when one covers the other; the narrower is what both allow.
+        requested
+            .iter()
+            .flat_map(|r| {
+                allow.iter().filter_map(move |a| {
+                    if a.covers(r) {
+                        Some(*r)
+                    } else if r.covers(a) {
+                        Some(*a)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .collect()
+    };
+    routes.sort();
+    routes.dedup();
+    routes
 }
 
 /// An identity's `vpn` entry in the identities file (0007 §7, 0006 §8): the prefixes it may
@@ -105,7 +172,7 @@ pub struct VpnPolicy {
 impl VpnPolicy {
     /// Whether this policy lets a packet or flow reach `ip`.
     pub fn allows(&self, ip: IpAddr) -> bool {
-        todo!("{ip}")
+        self.allow.iter().any(|p| p.contains(ip))
     }
 }
 
@@ -138,7 +205,9 @@ pub struct SetupReply {
 
 /// One packet as a frame of the packet channel: `uint32` big-endian length, then the packet.
 pub fn encode_frame(packet: &[u8], out: &mut Vec<u8>) {
-    todo!("{packet:?} {out:?}")
+    let len = u32::try_from(packet.len()).expect("a packet is at most an MTU");
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(packet);
 }
 
 /// A frame length outside `20..=MTU` (0007 §2.2): a bug in the peer, so the channel closes.
@@ -184,7 +253,23 @@ impl FrameReader {
 
     /// The next whole packet, `None` until one has arrived, or the framing error.
     pub fn next_packet(&mut self) -> Result<Option<Vec<u8>>, FrameError> {
-        todo!("{}", self.mtu)
+        let Some(head) = self.buf.first_chunk::<4>() else {
+            return Ok(None);
+        };
+        let len = u32::from_be_bytes(*head);
+        let n = usize::try_from(len).unwrap_or(usize::MAX);
+        if !(MIN_PACKET..=self.mtu).contains(&n) {
+            return Err(FrameError {
+                len: len.into(),
+                mtu: self.mtu,
+            });
+        }
+        if self.buf.len() < 4 + n {
+            return Ok(None);
+        }
+        let packet = self.buf[4..4 + n].to_vec();
+        self.buf.drain(..4 + n);
+        Ok(Some(packet))
     }
 }
 
@@ -198,7 +283,25 @@ pub struct PacketInfo {
 
 /// The header of `packet`, an IPv4 or IPv6 packet; `None` when it is neither, or too short.
 pub fn inspect(packet: &[u8]) -> Option<PacketInfo> {
-    todo!("{packet:?}")
+    const ICMP: u8 = 1;
+    const ICMPV6: u8 = 58;
+    match packet.first()? >> 4 {
+        4 if packet.len() >= 20 => {
+            let dst: [u8; 4] = packet[16..20].try_into().ok()?;
+            Some(PacketInfo {
+                dst: IpAddr::from(dst),
+                icmp: packet[9] == ICMP,
+            })
+        }
+        6 if packet.len() >= 40 => {
+            let dst: [u8; 16] = packet[24..40].try_into().ok()?;
+            Some(PacketInfo {
+                dst: IpAddr::from(dst),
+                icmp: packet[6] == ICMPV6,
+            })
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
