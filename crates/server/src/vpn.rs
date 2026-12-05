@@ -2,7 +2,8 @@
 //! `vpn-packets@D` channel, checked against the session identity's live `vpn` policy. What
 //! happens to a packet that passes the check is the egress's; until ICMP sockets arrive
 //! (crs-10g.2.3), a stub drops every packet. TCP flows (`vpn-tcp@D`) are dialled by the
-//! session itself (`ChiselHandler::open_tcp_flow`).
+//! session itself (`ChiselHandler::open_tcp_flow`); UDP flows (`vpn-udp@D`) are served here,
+//! through a connected socket ([`serve_udp_flow`]).
 
 use std::io::ErrorKind;
 use std::sync::Arc;
