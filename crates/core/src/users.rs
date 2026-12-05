@@ -28,6 +28,16 @@ impl AddrPattern {
         Ok(Self { source, regex })
     }
 
+    /// An authfile value: `*` is the match-anything wildcard, like `""`; anything else is a
+    /// Go regex source.
+    pub fn from_remote(remote: String) -> Result<Self, AuthfileError> {
+        if remote == "*" {
+            Self::new(String::new())
+        } else {
+            Self::new(remote)
+        }
+    }
+
     /// The regex source (`""` for the match-anything wildcards).
     pub fn source(&self) -> &str {
         &self.source
@@ -113,10 +123,7 @@ pub fn parse_authfile(content: &str) -> Result<Vec<User>, AuthfileError> {
             let addrs = remotes
                 .unwrap_or_default()
                 .into_iter()
-                .map(|r| match r.unwrap_or_default() {
-                    r if r == "*" => AddrPattern::new(String::new()),
-                    r => AddrPattern::new(r),
-                })
+                .map(|r| AddrPattern::from_remote(r.unwrap_or_default()))
                 .collect::<Result<_, _>>()?;
             Ok(User { name, pass, addrs })
         })

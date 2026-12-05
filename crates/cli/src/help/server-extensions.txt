@@ -1,0 +1,5 @@
+  --identities   Path to a JSON file of client key identities: {"<name>": {"keys":
+                 ["ssh-ed25519 ..."], "remotes": ["<addr-regex>", ...]}}. Clients that
+                 authenticate with one of these ed25519 keys act as that identity. Reloaded
+                 when it changes; a removed key closes its sessions at once.
+

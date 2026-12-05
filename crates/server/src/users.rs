@@ -131,31 +131,45 @@ impl Users {
 
     /// Reload the authfile whenever it changes, until the task is dropped. Returns at once
     /// without `--authfile`.
-    ///
-    /// Go watches the parent directory with fsnotify and reconciles the resolved symlink
-    /// every second (`users.go:111-198`). Polling the resolved path's identity every
-    /// [`DEBOUNCE`] sees the same changes (in-place writes, rename-over, symlink swaps)
-    /// with no platform watcher, and a reload follows once the file has stopped changing.
-    ///
-    /// The baseline is read here, when the watcher is made, not on the task's first poll: the
-    /// server makes it before logging `Listening`, so a change made after that is never taken
-    /// for the baseline (crs-ocy4).
     pub fn watch(self: std::sync::Arc<Self>) -> impl Future<Output = ()> + Send + 'static {
-        let baseline = self
-            .authfile
-            .clone()
-            .map(|path| (file_identity(Path::new(&path)), path));
+        let watcher = self.authfile.clone().map(|path| {
+            let users = self.clone();
+            watch_file(path.clone(), move || match users.reload() {
+                Ok(()) => debug!(
+                    users.log,
+                    "users: Users configuration successfully reloaded from: {path}"
+                ),
+                Err(e) => info!(
+                    users.log,
+                    "users: Failed to reload the users configuration: {e}"
+                ),
+            })
+        });
         async move {
-            let Some((seen, path)) = baseline else {
-                return;
-            };
-            self.poll_authfile(path, seen).await
+            if let Some(watcher) = watcher {
+                watcher.await
+            }
         }
     }
+}
 
-    /// [`Users::watch`]'s loop: reload once the file at `path` has changed from `seen` and then
-    /// stopped changing.
-    async fn poll_authfile(&self, path: String, mut seen: Option<Identity>) {
+/// Call `reload` whenever the file at `path` changes, until the task is dropped: the watcher of
+/// the authfile and of the identities file.
+///
+/// Go watches the parent directory with fsnotify and reconciles the resolved symlink
+/// every second (`users.go:111-198`). Polling the resolved path's identity every
+/// [`DEBOUNCE`] sees the same changes (in-place writes, rename-over, symlink swaps)
+/// with no platform watcher, and a reload follows once the file has stopped changing.
+///
+/// The baseline is read here, when the watcher is made, not on the task's first poll: the
+/// server makes it before logging `Listening`, so a change made after that is never taken
+/// for the baseline (crs-ocy4).
+pub(crate) fn watch_file(
+    path: String,
+    reload: impl Fn() + Send + 'static,
+) -> impl Future<Output = ()> + Send + 'static {
+    let mut seen = file_identity(Path::new(&path));
+    async move {
         let mut pending = false;
         let mut tick = tokio::time::interval(DEBOUNCE);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -166,21 +180,15 @@ impl Users {
                 seen = now;
                 pending = true;
             } else if std::mem::take(&mut pending) {
-                match self.reload() {
-                    Ok(()) => {
-                        debug!(
-                            self.log,
-                            "users: Users configuration successfully reloaded from: {path}"
-                        )
-                    }
-                    Err(e) => info!(
-                        self.log,
-                        "users: Failed to reload the users configuration: {e}"
-                    ),
-                }
+                reload();
             }
         }
     }
+}
+
+/// A non-empty pattern not anchored with `^…$`, which the loaders warn about.
+pub(crate) fn unanchored(pattern: &str) -> bool {
+    !pattern.is_empty() && !(pattern.starts_with('^') && pattern.ends_with('$'))
 }
 
 /// The `--auth` user, if set: allowed everywhere and pinned across reloads (`server.go:62-70`).
@@ -218,7 +226,7 @@ fn read_authfile(path: &str, log: &Logger) -> Result<Vec<User>, String> {
     let users = parse_authfile(&content).map_err(|e| e.to_string())?;
     for user in &users {
         for pattern in user.addrs.iter().map(|a| a.source()) {
-            if !pattern.is_empty() && !(pattern.starts_with('^') && pattern.ends_with('$')) {
+            if unanchored(pattern) {
                 info!(
                     log,
                     "users: authfile: pattern {pattern:?} (user {}) is unanchored and \

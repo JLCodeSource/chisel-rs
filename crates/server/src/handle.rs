@@ -11,6 +11,7 @@ use chisel_core::lifecycle::Lifecycle;
 use chisel_core::log::{LogSink, Logger};
 use tokio::sync::{oneshot, watch};
 
+use crate::identities::Identities;
 use crate::log::info;
 use crate::users::{Users, pinned_users};
 use crate::{acme, http, session};
@@ -50,6 +51,9 @@ pub struct Config {
     /// The domain of extensions' wire names, `<name>@<domain>` (decision 0005 §4), sent to
     /// clients in the answer. Needs `extended`. Empty: extensions with wire names are off.
     pub extension_domain: String,
+    /// Path to the key identities file (decision 0006 §2), reloaded whenever it changes. An
+    /// extension setting: valid only with `extended`. `""`: none.
+    pub identities: String,
 }
 
 impl Default for Config {
@@ -68,6 +72,7 @@ impl Default for Config {
             log: None,
             extended: false,
             extension_domain: String::new(),
+            identities: String::new(),
         }
     }
 }
@@ -136,6 +141,8 @@ pub enum Error {
     Auth(String),
     /// The authfile cannot be read or parsed.
     AuthFile(String),
+    /// The identities file cannot be read or parsed.
+    Identities(String),
     /// The host key cannot be read or parsed.
     Key(String),
     /// The backend URL is invalid.
@@ -162,6 +169,7 @@ impl std::fmt::Display for Error {
         match self {
             Error::Auth(m)
             | Error::AuthFile(m)
+            | Error::Identities(m)
             | Error::Key(m)
             | Error::Backend(m)
             | Error::Tls(m)
@@ -197,6 +205,9 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
     if !config.extension_domain.is_empty() {
         set.push("extension_domain");
     }
+    if !config.identities.is_empty() {
+        set.push("identities");
+    }
     set
 }
 
@@ -207,6 +218,8 @@ pub struct Server {
     key: Arc<HostKey>,
     fingerprint: String,
     pub(crate) users: Arc<Users>,
+    /// Key identities: `Some` in extension mode with an identities file.
+    identities: Option<Arc<Identities>>,
     log: Logger,
     backend: Option<http::Backend>,
     tls: Option<session::Tls>,
@@ -237,6 +250,7 @@ impl Server {
         let users = Users::load(pinned, non_empty(&config.auth_file), log.clone())
             .map_err(Error::AuthFile)?;
         let users = Arc::new(users);
+        let identities = load_identities(&config, &users, &log)?;
         let key = chisel_core::keys::server_key(
             non_empty(&config.key_file),
             non_empty(&config.key_seed),
@@ -261,6 +275,7 @@ impl Server {
             fingerprint: key.fingerprint(),
             key: Arc::new(key),
             users,
+            identities,
             log,
             backend,
             tls,
@@ -291,6 +306,13 @@ impl Server {
 
     async fn serve(&self, host: &str, port: &str) -> Result<(), Error> {
         let watcher = tokio::spawn(self.users.clone().watch());
+        let identities_watcher = self.identities.clone().map(|i| tokio::spawn(i.watch()));
+        let stop_watchers = move || {
+            watcher.abort();
+            if let Some(w) = &identities_watcher {
+                w.abort();
+            }
+        };
         if self.config.reverse {
             info!(self.log, "Reverse tunnelling enabled");
         }
@@ -305,7 +327,7 @@ impl Server {
         let listener = match bind(host, port).await {
             Ok(listener) => listener,
             Err(e) => {
-                watcher.abort();
+                stop_watchers();
                 return Err(Error::Listen(e));
             }
         };
@@ -317,6 +339,7 @@ impl Server {
             reverse: self.config.reverse,
             socks5: self.config.socks5,
             users: self.users.clone(),
+            identities: self.identities.clone(),
             tls,
             backend: self.backend.clone(),
             extensions: self.extensions.clone(),
@@ -337,7 +360,7 @@ impl Server {
             };
             // The serve future, with the listener and every session, is dropped by now, so
             // nothing listens once `wait` returns.
-            watcher.abort();
+            stop_watchers();
             finisher.finish(result);
         });
         *self.lock() = Some(Running {
@@ -430,6 +453,21 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+/// The identities index for `config.identities` (decision 0006 §3). `Server::new` has already
+/// refused it without extension mode.
+fn load_identities(
+    config: &Config,
+    users: &Arc<Users>,
+    log: &Logger,
+) -> Result<Option<Arc<Identities>>, Error> {
+    let Some(path) = non_empty(&config.identities) else {
+        return Ok(None);
+    };
+    Identities::load(path, users.clone(), log.clone())
+        .map(|i| Some(Arc::new(i)))
+        .map_err(Error::Identities)
 }
 
 /// A setting that is not empty (Go treats an empty flag or env value as unset).

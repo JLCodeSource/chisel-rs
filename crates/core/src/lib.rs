@@ -8,6 +8,8 @@
 #[cfg(test)]
 mod build_version;
 mod go_regex;
+#[doc(hidden)]
+pub mod identities;
 mod json;
 #[doc(hidden)]
 pub mod users;

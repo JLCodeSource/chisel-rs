@@ -117,6 +117,31 @@ fn an_unreadable_key_file_is_a_key_error() {
     );
 }
 
+/// Decision 0006 §7: an identities file is an extension setting, refused without `extended`
+/// by the same check as every extension setting (decision 0005 §7).
+#[test]
+fn identities_without_extension_mode_is_an_extension_error() {
+    let mut config = config();
+    config.identities = "/nonexistent/ids.json".into();
+    let err = Server::new(config).unwrap_err();
+    assert!(matches!(err, Error::Extension(_)), "{err:?}");
+    assert_eq!(err.to_string(), "identities requires extended");
+}
+
+#[test]
+fn a_missing_identities_file_is_an_identities_error() {
+    let mut config = config();
+    config.extended = true;
+    config.identities = "/nonexistent/ids.json".into();
+    let err = Server::new(config).unwrap_err();
+    assert!(matches!(err, Error::Identities(_)), "{err:?}");
+    assert!(
+        err.to_string()
+            .starts_with("Failed to read identities file: /nonexistent/ids.json"),
+        "{err}"
+    );
+}
+
 #[test]
 fn a_backend_without_a_scheme_is_a_backend_error() {
     let mut config = config();

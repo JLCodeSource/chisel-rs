@@ -25,6 +25,7 @@ use crate::acme::Manager;
 use crate::env;
 use crate::handshake::{channel_allowed, check_config, version_mismatch};
 use crate::http::{Backend, Head, RequestLog, Route, reject, serve_plain};
+use crate::identities::{Identities, Principal};
 use crate::log::{debug, info};
 use crate::reverse::bind_reverse;
 use crate::users::Users;
@@ -120,6 +121,8 @@ pub struct Options {
     pub extensions: Option<Negotiation>,
     /// Who may connect; empty means everybody.
     pub users: Arc<Users>,
+    /// Key identities (decision 0006): `Some` only in extension mode with `--identities`.
+    pub identities: Option<Arc<Identities>>,
     /// `--tls-key`/`--tls-cert` or `--tls-domain`: terminate TLS before the WebSocket upgrade.
     pub tls: Option<Tls>,
     /// `--backend`/`--proxy`: where non-chisel HTTP requests go.
@@ -168,6 +171,7 @@ impl Default for Options {
             socks5: false,
             extensions: None,
             users: Arc::default(),
+            identities: None,
             tls: None,
             backend: None,
             log: crate::log::stderr(),
@@ -311,6 +315,7 @@ where
             id,
             peer,
             user: None,
+            identity: None,
             phase: Phase::AwaitingConfig,
             first_request: first_request.clone(),
             authenticated: authenticated.clone(),
@@ -361,12 +366,14 @@ async fn config_deadline(
     }
 }
 
-/// Go's `Open (user=... addr=... remotes=...)` line, logged once a config is accepted.
-fn open_line(user: Option<&User>, addr: &str, remotes: &[Remote]) -> String {
+/// Go's `Open (user=... addr=... remotes=...)` line, logged once a config is accepted. A key
+/// session adds `key=<fingerprint>` after the user (decision 0006 §5).
+fn open_line(user: Option<&User>, key: Option<&str>, addr: &str, remotes: &[Remote]) -> String {
     let user = user.map_or("-", |u| u.name.as_str());
+    let key = key.map_or(String::new(), |k| format!(" key={k}"));
     let remotes: Vec<_> = remotes.iter().map(Remote::encode).collect();
     format!(
-        "Open (user={user} addr={addr} remotes={})",
+        "Open (user={user}{key} addr={addr} remotes={})",
         remotes.join(",")
     )
 }
@@ -438,8 +445,10 @@ struct ChiselHandler {
     id: u32,
     /// The client's address, for log lines.
     peer: String,
-    /// The authenticated user; `None` when authentication is off.
+    /// The authenticated password user; `None` when authentication is off or by key.
     user: Option<User>,
+    /// The key identity, for a session authenticated by key (decision 0006 §4).
+    identity: Option<Principal>,
     phase: Phase,
     /// Set once the first request has arrived, to stop the config deadline.
     first_request: Arc<AtomicBool>,
@@ -471,12 +480,8 @@ impl ChiselHandler {
     /// The `config` request: validate it, start the reverse listeners, reply.
     fn handle_config(&mut self, payload: &[u8], session: &Session) -> GlobalRequestReply {
         let id = self.id;
-        let cfg = match check_config(
-            payload,
-            self.user.as_ref(),
-            self.options.reverse,
-            &can_listen,
-        ) {
+        let acl = self.acl();
+        let cfg = match check_config(payload, acl.as_ref(), self.options.reverse, &can_listen) {
             Ok(cfg) => cfg,
             Err(msg) => return self.refuse_config(msg),
         };
@@ -489,10 +494,15 @@ impl ChiselHandler {
         info!(
             self.options.log,
             "session#{id}: {}",
-            open_line(self.user.as_ref(), &self.peer, &cfg.remotes)
+            open_line(
+                acl.as_ref(),
+                self.identity.as_ref().map(|p| p.fingerprint.as_str()),
+                &self.peer,
+                &cfg.remotes
+            )
         );
         let bound = cfg.remotes.iter().any(|r| r.reverse);
-        *self.opened.lock().unwrap() = Some(Opened::new(self.user.as_ref(), &self.peer, bound));
+        *self.opened.lock().unwrap() = Some(Opened::new(acl.as_ref(), &self.peer, bound));
         debug!(self.options.log, "session#{id}: tun: Created");
         for remote in cfg.remotes.into_iter().filter(|r| r.reverse) {
             self.spawn(bind_reverse(
@@ -575,6 +585,19 @@ impl ChiselHandler {
     /// An authfile reload may remove the user after it authenticated. Go closes such a session
     /// (`server_handler.go:72-80`); returns whether this one was closed.
     fn close_if_user_removed(&self, session: &mut Session) -> Result<bool, russh::Error> {
+        if let Some(principal) = &self.identity {
+            if self.still_owns(principal) {
+                return Ok(false);
+            }
+            info!(
+                self.options.log,
+                "session#{}: {}",
+                self.id,
+                revoked(principal)
+            );
+            session.disconnect(russh::Disconnect::ByApplication, "", "en")?;
+            return Ok(true);
+        }
         let Some(user) = &self.user else {
             return Ok(false);
         };
@@ -590,6 +613,85 @@ impl ChiselHandler {
     }
 }
 
+impl ChiselHandler {
+    /// Key identities are configured: extension mode with a non-empty identities index.
+    fn keys_configured(&self) -> bool {
+        self.options
+            .identities
+            .as_ref()
+            .is_some_and(|ids| !ids.is_empty())
+    }
+
+    /// Whether the key of `principal` still belongs to its identity (decision 0006 §5).
+    fn still_owns(&self, principal: &Principal) -> bool {
+        self.options.identities.as_ref().is_some_and(|ids| {
+            ids.owner(&principal.fingerprint).as_deref() == Some(principal.name.as_str())
+        })
+    }
+
+    /// The live ACL this session is checked against: the password user's, or the identity's
+    /// `remotes` looked up by name (decision 0006 §5); `None` when authentication is off.
+    /// A vanished identity allows nothing.
+    fn acl(&self) -> Option<User> {
+        let Some(principal) = &self.identity else {
+            return self.user.clone();
+        };
+        let remotes = self
+            .options
+            .identities
+            .as_ref()
+            .and_then(|ids| ids.get(&principal.name))
+            .map(|i| i.remotes)
+            .unwrap_or_default();
+        Some(User {
+            name: principal.name.clone(),
+            pass: String::new(),
+            addrs: remotes,
+        })
+    }
+
+    /// The methods a refused attempt lists: `None` keeps russh's (and so Go's) `password`;
+    /// with a non-empty identities index, `publickey` too (decision 0006 §4).
+    fn refusal(&self) -> Auth {
+        Auth::Reject {
+            proceed_with_methods: self.keys_configured().then(|| {
+                russh::MethodSet::from(
+                    &[russh::MethodKind::Password, russh::MethodKind::PublicKey][..],
+                )
+            }),
+            partial_success: false,
+        }
+    }
+
+    /// Close the session as soon as a reload takes its key away (decision 0006 §5).
+    fn watch_revocation(&mut self, session: &Session) {
+        let (Some(principal), Some(ids)) = (self.identity.clone(), self.options.identities.clone())
+        else {
+            return;
+        };
+        let mut changed = ids.subscribe();
+        changed.mark_unchanged();
+        let (handle, log, id) = (session.handle(), self.options.log.clone(), self.id);
+        self.spawn(async move {
+            while changed.changed().await.is_ok() {
+                if ids.owner(&principal.fingerprint).as_deref() != Some(principal.name.as_str()) {
+                    info!(log, "session#{id}: {}", revoked(&principal));
+                    hang_up(&handle).await;
+                    return;
+                }
+            }
+        });
+    }
+}
+
+/// The log line for a session whose key was revoked.
+fn revoked(principal: &Principal) -> String {
+    format!(
+        "key {} for identity {} was revoked; closing",
+        principal.fingerprint, principal.name
+    )
+}
+
 impl Handler for ChiselHandler {
     type Error = russh::Error;
 
@@ -598,6 +700,7 @@ impl Handler for ChiselHandler {
     async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
         // A stored permit if the deadline is not waiting yet.
         self.authenticated.notify_one();
+        self.watch_revocation(session);
         if !self.close_if_user_removed(session)? {
             debug!(
                 self.options.log,
@@ -607,9 +710,15 @@ impl Handler for ChiselHandler {
         Ok(())
     }
 
+    async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
+        Ok(self.refusal())
+    }
+
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
         let users = &self.options.users;
-        if users.is_empty() {
+        // Go takes any password when there are no users; with key identities configured the
+        // door is closed instead (decision 0006 §4).
+        if users.is_empty() && !self.keys_configured() {
             return Ok(Auth::Accept);
         }
         match users.authenticate(user, password) {
@@ -622,9 +731,63 @@ impl Handler for ChiselHandler {
                     self.options.log,
                     "Login failed for user {user:?} ({})", self.peer
                 );
-                Ok(Auth::reject())
+                Ok(self.refusal())
             }
         }
+    }
+
+    /// Only a key in the identities index gets the go-ahead, so unknown keys cost no signature
+    /// check; outside extension mode every key is refused, as by Go's password-only server.
+    async fn auth_publickey_offered(
+        &mut self,
+        _user: &str,
+        offer: russh::server::PublicKeyOffer<'_>,
+    ) -> Result<Auth, Self::Error> {
+        let Some(ids) = &self.options.identities else {
+            return Ok(Auth::reject());
+        };
+        if ids.find(offer.public_key).is_some() {
+            return Ok(Auth::Accept);
+        }
+        info!(
+            self.options.log,
+            "Login failed for key {} ({})",
+            chisel_core::identities::fingerprint(offer.public_key),
+            self.peer
+        );
+        Ok(self.refusal())
+    }
+
+    /// The signature is verified: bind the identity, if the key is still known, is ed25519
+    /// and the username is empty or the identity's name (decision 0006 §4).
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: russh::server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        let found = self
+            .options
+            .identities
+            .as_ref()
+            .and_then(|ids| ids.find(key.public_key));
+        let Some(principal) = found else {
+            return Ok(self.refusal());
+        };
+        if key.public_key.algorithm() != russh::keys::Algorithm::Ed25519 {
+            return Ok(self.refusal());
+        }
+        if !user.is_empty() && user != principal.name {
+            info!(
+                self.options.log,
+                "Login failed for key {} as {user:?}: key belongs to {:?} ({})",
+                principal.fingerprint,
+                principal.name,
+                self.peer
+            );
+            return Ok(self.refusal());
+        }
+        self.identity = Some(principal);
+        Ok(Auth::Accept)
     }
 
     async fn global_request_unknown(
@@ -698,10 +861,14 @@ impl Handler for ChiselHandler {
         }
         // Re-resolve the user per channel, so authfile reloads reach connected clients
         // (`server_handler.go:167-176`).
-        let allowed = self.user.as_ref().is_none_or(|u| {
-            let live = self.options.users.get(&u.name);
-            live.is_some_and(|live| channel_allowed(Some(&live), &dest))
-        });
+        let allowed = if self.identity.is_some() {
+            channel_allowed(self.acl().as_ref(), &dest)
+        } else {
+            self.user.as_ref().is_none_or(|u| {
+                let live = self.options.users.get(&u.name);
+                live.is_some_and(|live| channel_allowed(Some(&live), &dest))
+            })
+        };
         if !allowed {
             info!(self.options.log, "Denied connection to {addr} (ACL)");
             reply.reject(prohibited("access denied")).await;
@@ -786,7 +953,7 @@ mod tests {
             decode_remote("R:4000:5000").unwrap(),
         ];
         assert_eq!(
-            open_line(None, "10.0.0.1:5555", &remotes),
+            open_line(None, None, "10.0.0.1:5555", &remotes),
             "Open (user=- addr=10.0.0.1:5555 remotes=127.0.0.1:2000:127.0.0.1:3000,R:0.0.0.0:4000:127.0.0.1:5000)"
         );
     }
@@ -974,6 +1141,22 @@ mod tests {
         user: &str,
         pass: &str,
     ) -> (client::Handle<Client>, tokio::sync::oneshot::Sender<()>) {
+        let (mut handle, stop) = connect_ssh(options).await;
+        assert!(
+            handle
+                .authenticate_password(user, pass)
+                .await
+                .unwrap()
+                .success()
+        );
+        (handle, stop)
+    }
+
+    /// Serve with `options` on a free port and return an SSH client that has finished the key
+    /// exchange but not authenticated. The server stops when the returned sender is dropped.
+    async fn connect_ssh(
+        options: Options,
+    ) -> (client::Handle<Client>, tokio::sync::oneshot::Sender<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let key = chisel_core::keys::PrivateKey::from_seed(b"config-first").host_key();
@@ -988,16 +1171,9 @@ mod tests {
         let ws = chisel_tunnel::ws_upgrade(tcp, &addr.to_string(), "/", &[], 0)
             .await
             .unwrap();
-        let mut handle = client::connect_stream(Arc::new(client::Config::default()), ws, Client)
+        let handle = client::connect_stream(Arc::new(client::Config::default()), ws, Client)
             .await
             .unwrap();
-        assert!(
-            handle
-                .authenticate_password(user, pass)
-                .await
-                .unwrap()
-                .success()
-        );
         (handle, stop)
     }
 
@@ -1317,5 +1493,262 @@ mod tests {
         })
         .await
         .expect("removed user kept its connection until the config timeout");
+    }
+
+    mod identity {
+        //! Decision 0006 §4/§5: key identities in extension mode.
+
+        use super::*;
+        use crate::handshake::tests::payload as config;
+        use crate::identities::Identities;
+        use crate::identities::test_keys::*;
+        use crate::identities::tests::File;
+        use russh::MethodKind;
+        use russh::keys::PrivateKeyWithHashAlg;
+
+        /// An identities file with `alice` (allowed `localhost:3000` only) and `ci` (allowed
+        /// everything), loaded; the file is unique to `tag` and removed on drop.
+        fn identities(tag: &str) -> (File, Arc<Identities>) {
+            let file = File::new(
+                &format!("session-{tag}"),
+                &serde_json::json!({
+                    "alice": {"keys": [alice().line], "remotes": ["^localhost:3000$"]},
+                    "ci": {"keys": [ci().line], "remotes": ["*"]},
+                }),
+            );
+            let ids = Identities::load(file.path(), Arc::default(), crate::log::stderr()).unwrap();
+            (file, Arc::new(ids))
+        }
+
+        fn write_identities(file: &File, json: &serde_json::Value) {
+            file.rewrite(&json.to_string());
+        }
+
+        fn extended(ids: &Arc<Identities>) -> Options {
+            Options {
+                identities: Some(ids.clone()),
+                ..Options::default()
+            }
+        }
+
+        async fn with_key(
+            handle: &mut client::Handle<Client>,
+            user: &str,
+            key: &TestKey,
+        ) -> russh::client::AuthResult {
+            handle
+                .authenticate_publickey(user, PrivateKeyWithHashAlg::new(key.private.clone(), None))
+                .await
+                .unwrap()
+        }
+
+        fn methods(result: &russh::client::AuthResult) -> Vec<MethodKind> {
+            match result {
+                russh::client::AuthResult::Success => panic!("authenticated"),
+                russh::client::AuthResult::Failure {
+                    remaining_methods, ..
+                } => remaining_methods.iter().copied().collect(),
+            }
+        }
+
+        /// Golden: without `--extended`/`--identities` the server lists `password` alone after
+        /// `none` and refuses any key, as Go's PasswordCallback-only server does.
+        #[tokio::test]
+        async fn plain_mode_advertises_password_only_and_refuses_keys() {
+            let users = Arc::new(Users::default());
+            users.upsert(User::allow_all("alice", &password()));
+            let options = Options {
+                users,
+                ..Options::default()
+            };
+            let (mut handle, _stop) = connect_ssh(options).await;
+            let none = handle.authenticate_none("alice").await.unwrap();
+            assert_eq!(methods(&none), [MethodKind::Password]);
+            let key = with_key(&mut handle, "alice", alice()).await;
+            assert_eq!(methods(&key), [MethodKind::Password]);
+            let wrong = handle
+                .authenticate_password("alice", password())
+                .await
+                .unwrap();
+            assert_eq!(methods(&wrong), Vec::<MethodKind>::new());
+        }
+
+        /// Golden: extension mode with an empty identities index still lists `password` alone.
+        #[tokio::test]
+        async fn an_empty_index_advertises_password_only() {
+            let (file, ids) = identities("empty");
+            write_identities(&file, &serde_json::json!({}));
+            ids.reload().unwrap();
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            let none = handle.authenticate_none("").await.unwrap();
+            assert_eq!(methods(&none), [MethodKind::Password]);
+            let key = with_key(&mut handle, "", alice()).await;
+            assert_eq!(methods(&key), [MethodKind::Password]);
+        }
+
+        #[tokio::test]
+        async fn a_non_empty_index_advertises_publickey_too() {
+            let (_file, ids) = identities("advertise");
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            let none = handle.authenticate_none("").await.unwrap();
+            let mut got = methods(&none);
+            got.sort_by_key(|m| format!("{m:?}"));
+            assert_eq!(got, [MethodKind::Password, MethodKind::PublicKey]);
+        }
+
+        #[tokio::test]
+        async fn a_known_key_authenticates_with_an_empty_or_matching_username() {
+            let (_file, ids) = identities("known");
+            for user in ["", "alice"] {
+                let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+                assert!(
+                    with_key(&mut handle, user, alice()).await.success(),
+                    "{user:?}"
+                );
+            }
+        }
+
+        /// §4: the key selects the identity; a different username is refused.
+        #[tokio::test]
+        async fn a_key_presented_under_another_name_is_refused() {
+            let (_file, ids) = identities("mismatch");
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            assert!(!with_key(&mut handle, "ci", alice()).await.success());
+        }
+
+        #[tokio::test]
+        async fn an_unknown_key_is_refused() {
+            let (file, ids) = identities("unknown");
+            write_identities(&file, &serde_json::json!({"ci": {"keys": [ci().line]}}));
+            ids.reload().unwrap();
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            assert!(!with_key(&mut handle, "", alice()).await.success());
+        }
+
+        /// §4: with identities but no password users, password auth is closed, not open.
+        #[tokio::test]
+        async fn a_key_only_server_refuses_every_password() {
+            let (_file, ids) = identities("closed");
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            assert!(
+                !authenticate_to_open_server(&mut handle).await,
+                "an empty password index opened the door"
+            );
+        }
+
+        /// Go's open door stays open when the identities index is empty.
+        #[tokio::test]
+        async fn an_empty_index_keeps_gos_open_password_door() {
+            let (file, ids) = identities("open");
+            write_identities(&file, &serde_json::json!({}));
+            ids.reload().unwrap();
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            assert!(authenticate_to_open_server(&mut handle).await);
+        }
+
+        /// Password users keep working next to key identities.
+        #[tokio::test]
+        async fn password_users_still_authenticate_beside_identities() {
+            let (_file, ids) = identities("mixed");
+            let users = Arc::new(Users::default());
+            let pass = password();
+            users.upsert(User::allow_all("bob", &pass));
+            let options = Options {
+                users,
+                ..extended(&ids)
+            };
+            let (mut handle, _stop) = connect_ssh(options).await;
+            assert!(
+                handle
+                    .authenticate_password("bob", pass)
+                    .await
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        /// §2: an identity's `remotes` is its ACL, checked on `config` like a password user's.
+        #[tokio::test]
+        async fn the_identitys_remotes_gate_the_config() {
+            let (_file, ids) = identities("acl");
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            assert!(with_key(&mut handle, "", alice()).await.success());
+            let reply = handle
+                .global_request("config", &config(&["3001:localhost:3001"]))
+                .await
+                .unwrap();
+            assert_eq!(
+                reply,
+                GlobalRequestReply::Failure(b"server: access to 'localhost:3001' denied".to_vec())
+            );
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            assert!(with_key(&mut handle, "", alice()).await.success());
+            let reply = handle
+                .global_request("config", &config(&["3000:localhost:3000"]))
+                .await
+                .unwrap();
+            assert_eq!(reply, GlobalRequestReply::Success(Vec::new()));
+        }
+
+        /// §5: `remotes` is re-resolved by name on every channel, so an ACL change reaches a
+        /// connected key session.
+        #[tokio::test]
+        async fn an_acl_change_applies_to_new_channels() {
+            let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dest = target.local_addr().unwrap().to_string();
+            let (file, ids) = identities("channel-acl");
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            assert!(with_key(&mut handle, "", ci()).await.success());
+            let reply = handle.global_request("config", &config(&[])).await.unwrap();
+            assert_eq!(reply, GlobalRequestReply::Success(Vec::new()));
+            assert!(
+                handle
+                    .channel_open_custom("chisel", dest.as_bytes())
+                    .await
+                    .is_ok()
+            );
+            write_identities(
+                &file,
+                &serde_json::json!({"ci": {"keys": [ci().line], "remotes": ["^nowhere$"]}}),
+            );
+            ids.reload().unwrap();
+            let opened = handle.channel_open_custom("chisel", dest.as_bytes()).await;
+            assert!(opened.is_err(), "the narrowed ACL let a channel through");
+            assert!(!handle.is_closed(), "an ACL change is not a revocation");
+        }
+
+        /// §5: a reload that removes a key closes its live sessions at once.
+        #[tokio::test]
+        async fn revoking_a_key_closes_its_session() {
+            let (file, ids) = identities("revoke");
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            assert!(with_key(&mut handle, "", alice()).await.success());
+            let reply = handle.global_request("config", &config(&[])).await.unwrap();
+            assert_eq!(reply, GlobalRequestReply::Success(Vec::new()));
+            write_identities(&file, &serde_json::json!({"ci": {"keys": [ci().line]}}));
+            ids.reload().unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !handle.is_closed() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("a revoked key kept its session");
+        }
+
+        /// §5: a key moved to another identity is a revocation too.
+        #[tokio::test]
+        async fn moving_a_key_to_another_identity_closes_its_session() {
+            let (file, ids) = identities("move");
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            assert!(with_key(&mut handle, "", alice()).await.success());
+            write_identities(
+                &file,
+                &serde_json::json!({"mallory": {"keys": [alice().line]}}),
+            );
+            ids.reload().unwrap();
+            let reply = handle.global_request("config", &config(&[])).await;
+            assert!(reply.is_err(), "a moved key got a config reply: {reply:?}");
+        }
     }
 }

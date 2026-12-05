@@ -9,6 +9,7 @@ mod env;
 mod handle;
 mod handshake;
 mod http;
+mod identities;
 mod log;
 mod reverse;
 mod session;
