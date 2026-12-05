@@ -53,6 +53,7 @@ Upstream has no file at these paths. Merges stay clean because upstream never to
 - `share/ccrypto/testdata/*.pem`: key files for those tests.
 - `share/settings/fixtures_test.go`: asserts `share/settings` against `fixtures/remotes.json`, `users.json` and `config.json`.
 - `share/tunnel/udp_fixtures_test.go`: UDP framing golden bytes (`fixtures/udp.json`).
+- `share/tunnel/socks_port_test.go`: reserves a port free for both TCP and UDP for the udpsocks unit tests (pf-qh3k).
 
 ### Edited upstream files
 
