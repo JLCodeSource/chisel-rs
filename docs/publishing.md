@@ -42,7 +42,7 @@ The job, which only runs in `JLCodeSource/chisel-rs` (never from a fork):
 - checks the workspace crates' versions equal the tag minus `v`, and that the
   `[workspace.dependencies]` versions agree (`chisel-rs-russh` keeps its own version);
 - publishes in dependency order: `vendor/russh` (`chisel-rs-russh`), `chisel-rs-core`,
-  `chisel-rs-tunnel`, `chisel-rs-client`, `chisel-rs-server`, `chisel-rs`.
+  `chisel-rs-tunnel`, `chisel-rs-server`, `chisel-rs-client`, `chisel-rs`.
 
 Before each crate it asks the crates.io API whether that name and version already exist,
 and skips it if so. A rerun after a failure therefore continues where it stopped, and
@@ -145,7 +145,7 @@ cargo package --allow-dirty \
   --config 'patch.crates-io.chisel-rs-tunnel.path="crates/tunnel"' \
   --config 'patch.crates-io.chisel-rs-client.path="crates/client"' \
   --config 'patch.crates-io.chisel-rs-server.path="crates/server"' \
-  -p chisel-rs-core -p chisel-rs-tunnel -p chisel-rs-client -p chisel-rs-server -p chisel-rs
+  -p chisel-rs-core -p chisel-rs-tunnel -p chisel-rs-server -p chisel-rs-client -p chisel-rs
 
 # What goes into each package.
 cargo package --list -p chisel-rs

@@ -46,8 +46,8 @@ FROM_REGISTRY_RE = re.compile(
 WORKSPACE_CRATES = (
     ("chisel-rs-core", "core"),
     ("chisel-rs-tunnel", "tunnel"),
-    ("chisel-rs-client", "client"),
     ("chisel-rs-server", "server"),
+    ("chisel-rs-client", "client"),
     ("chisel-rs", "cli"),
 )
 TAG_RE = re.compile(r"v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)")

@@ -43,8 +43,8 @@ ORDER = [
     "chisel-rs-russh",
     "chisel-rs-core",
     "chisel-rs-tunnel",
-    "chisel-rs-client",
     "chisel-rs-server",
+    "chisel-rs-client",
     "chisel-rs",
 ]
 
@@ -507,8 +507,8 @@ class Main(ScriptTest):
             ["cargo", "publish", "--manifest-path", "vendor/russh/Cargo.toml"],
             ["cargo", "publish", "-p", "chisel-rs-core"],
             ["cargo", "publish", "-p", "chisel-rs-tunnel"],
-            ["cargo", "publish", "-p", "chisel-rs-client"],
             ["cargo", "publish", "-p", "chisel-rs-server"],
+            ["cargo", "publish", "-p", "chisel-rs-client"],
             ["cargo", "publish", "-p", "chisel-rs"],
         ])
         self.assertEqual(api.published, set(self.versions.items()))
@@ -519,7 +519,7 @@ class Main(ScriptTest):
         cargo = FakeCargo(api, self.versions)
         self.assertEqual(self.run_main(["--tag", "v" + self.version], api, cargo), 0)
         self.assertEqual([c[-1] for c in cargo.commands],
-                         ["chisel-rs-tunnel", "chisel-rs-client", "chisel-rs-server",
+                         ["chisel-rs-tunnel", "chisel-rs-server", "chisel-rs-client",
                           "chisel-rs"])
 
     def test_retries_a_rate_limited_publish(self):
@@ -586,10 +586,10 @@ class Main(ScriptTest):
              "--config", 'patch.crates-io.chisel-rs-russh.path="vendor/russh"',
              "--config", 'patch.crates-io.chisel-rs-core.path="crates/core"',
              "--config", 'patch.crates-io.chisel-rs-tunnel.path="crates/tunnel"',
-             "--config", 'patch.crates-io.chisel-rs-client.path="crates/client"',
              "--config", 'patch.crates-io.chisel-rs-server.path="crates/server"',
-             "-p", "chisel-rs-core", "-p", "chisel-rs-tunnel", "-p", "chisel-rs-client",
-             "-p", "chisel-rs-server", "-p", "chisel-rs"],
+             "--config", 'patch.crates-io.chisel-rs-client.path="crates/client"',
+             "-p", "chisel-rs-core", "-p", "chisel-rs-tunnel", "-p", "chisel-rs-server",
+             "-p", "chisel-rs-client", "-p", "chisel-rs"],
         ])
         self.assertEqual(api.published, set())
 
