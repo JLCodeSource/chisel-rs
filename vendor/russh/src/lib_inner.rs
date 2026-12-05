@@ -14,6 +14,9 @@ use tokio::io::AsyncWrite;
 #[cfg(test)]
 mod tests;
 
+#[cfg(all(test, unix))]
+mod test_agent;
+
 mod auth;
 
 mod cert;
