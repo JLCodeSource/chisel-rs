@@ -10,6 +10,8 @@
 
 #[doc(hidden)]
 pub mod listen;
+#[doc(hidden)]
+pub mod packets;
 mod prefixed;
 mod socks;
 mod socks_relay;

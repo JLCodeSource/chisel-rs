@@ -6,11 +6,9 @@
 use std::sync::Arc;
 
 use chisel_core::log::Logger;
-use chisel_core::vpn::{
-    FrameReader, MIN_PACKET, SetupReply, SetupRequest, VpnPolicy, encode_frame, grant, granted_mtu,
-    inspect,
-};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use chisel_core::vpn::{SetupReply, SetupRequest, VpnPolicy, grant, granted_mtu, inspect};
+use chisel_tunnel::packets;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
 
@@ -120,63 +118,36 @@ pub async fn serve_packets<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let (mut from_client, mut to_client) = tokio::io::split(stream);
     let PacketPipe {
         to_egress,
         mut from_egress,
     } = pipe;
-    let (mut policy, mut counts) = (policy, Counts::default());
-    let mut frames = FrameReader::new(mtu);
-    let (mut buf, mut out) = (vec![0u8; 16 * 1024], Vec::new());
-    let mut egress_open = true;
+    let mut policy = policy;
     // 0007 §4: an egress that takes nothing is said once per session.
     let mut said_no_egress = false;
-    'serve: loop {
-        tokio::select! {
-            read = from_client.read(&mut buf) => {
-                let n = match read {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => n,
-                };
-                frames.push(&buf[..n]);
-                loop {
-                    match frames.next_packet() {
-                        Ok(Some(packet)) => {
-                            // Never wait for the egress: a full queue drops (§5).
-                            let sent = policy.admits(&packet).then(|| to_egress.try_send(packet));
-                            match sent {
-                                Some(Ok(())) => counts.sent += 1,
-                                Some(Err(TrySendError::Closed(_))) if !said_no_egress => {
-                                    info!(log, "{prefix}: no egress takes packets; dropping them");
-                                    said_no_egress = true;
-                                    counts.dropped += 1;
-                                }
-                                _ => counts.dropped += 1,
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(e) => {
-                            debug!(log, "{prefix}: {e}; closing the packet channel");
-                            break 'serve;
-                        }
-                    }
-                }
-            }
-            packet = from_egress.recv(), if egress_open => match packet {
-                None => egress_open = false,
-                Some(p) if !(MIN_PACKET..=mtu).contains(&p.len()) => counts.dropped += 1,
-                Some(p) => {
-                    out.clear();
-                    encode_frame(&p, &mut out);
-                    if to_client.write_all(&out).await.is_err() {
-                        break;
-                    }
-                    counts.received += 1;
-                }
-            },
+    let deliver = |packet: Vec<u8>| {
+        if !policy.admits(&packet) {
+            return false;
         }
+        match to_egress.try_send(packet) {
+            Ok(()) => true,
+            Err(TrySendError::Closed(_)) if !said_no_egress => {
+                info!(log, "{prefix}: no egress takes packets; dropping them");
+                said_no_egress = true;
+                false
+            }
+            Err(_) => false,
+        }
+    };
+    let (pumped, error) = packets::pump(stream, mtu, &mut from_egress, deliver).await;
+    if let Some(e) = error {
+        debug!(log, "{prefix}: {e}; closing the packet channel");
     }
-    let _ = to_client.shutdown().await;
+    let counts = Counts {
+        sent: pumped.from_peer,
+        received: pumped.to_peer,
+        dropped: pumped.dropped,
+    };
     debug!(
         log,
         "{prefix}: packet channel closed (sent {}, received {}, dropped {})",

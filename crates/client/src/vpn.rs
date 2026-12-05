@@ -9,12 +9,10 @@ use std::sync::{Arc, Mutex};
 
 use chisel_core::extensions::Extensions;
 use chisel_core::log::Logger;
-use chisel_core::vpn::{
-    CAPABILITY, FrameReader, MIN_PACKET, PACKETS, Prefix, SETUP, SetupRequest, encode_frame,
-    wire_name,
-};
+use chisel_core::vpn::{CAPABILITY, PACKETS, Prefix, SETUP, SetupRequest, wire_name};
+use chisel_tunnel::packets;
 use russh::GlobalRequestReply;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 
 use crate::log::{debug, info};
@@ -214,49 +212,18 @@ pub(crate) async fn pump<S>(stream: S, mtu: usize, device: &PacketDevice, log: &
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let (mut from_server, mut to_server) = tokio::io::split(stream);
     let mut from_device = device.to_tunnel.lock().await;
-    let mut frames = FrameReader::new(mtu);
-    let (mut buf, mut out) = (vec![0u8; 16 * 1024], Vec::new());
-    let mut counts = Counts::default();
-    'serve: loop {
-        tokio::select! {
-            read = from_server.read(&mut buf) => {
-                let n = match read {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => n,
-                };
-                frames.push(&buf[..n]);
-                loop {
-                    match frames.next_packet() {
-                        // Never wait for the device: a full queue drops (§5).
-                        Ok(Some(packet)) => match device.from_tunnel.try_send(packet) {
-                            Ok(()) => counts.received += 1,
-                            Err(_) => counts.dropped += 1,
-                        },
-                        Ok(None) => break,
-                        Err(e) => {
-                            debug!(log, "VPN: {e}; closing the packet channel");
-                            break 'serve;
-                        }
-                    }
-                }
-            }
-            packet = from_device.recv() => match packet {
-                None => break,
-                Some(p) if !(MIN_PACKET..=mtu).contains(&p.len()) => counts.dropped += 1,
-                Some(p) => {
-                    out.clear();
-                    encode_frame(&p, &mut out);
-                    if to_server.write_all(&out).await.is_err() {
-                        break;
-                    }
-                    counts.sent += 1;
-                }
-            },
-        }
+    // Never wait for the device: a full queue drops (§5).
+    let deliver = |packet| device.from_tunnel.try_send(packet).is_ok();
+    let (pumped, error) = packets::pump(stream, mtu, &mut from_device, deliver).await;
+    if let Some(e) = error {
+        debug!(log, "VPN: {e}; closing the packet channel");
     }
-    let _ = to_server.shutdown().await;
+    let counts = Counts {
+        sent: pumped.to_peer,
+        received: pumped.from_peer,
+        dropped: pumped.dropped,
+    };
     debug!(
         log,
         "VPN: packet channel closed (sent {}, received {}, dropped {})",
