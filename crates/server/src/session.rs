@@ -1093,6 +1093,19 @@ mod tests {
         );
     }
 
+    /// The off path of decision 0005 §5: a Go client's `config` (Go's exact bytes, from
+    /// `fixtures/config.json`) gets a success reply with no payload. A payload would break a Go
+    /// client, which reads any as an error (`client/client_connect.go:135-137`).
+    #[tokio::test]
+    async fn go_config_gets_a_success_reply_without_payload() {
+        let (handle, _stop) = connect_raw(Options::default()).await;
+        let reply = handle
+            .global_request("config", br#"{"Version":"v","Remotes":null}"#)
+            .await
+            .unwrap();
+        assert_eq!(reply, GlobalRequestReply::Success(Vec::new()));
+    }
+
     /// Go only serves channels once the config request was accepted (`server_handler.go:150+`).
     #[tokio::test]
     async fn channel_before_config_is_rejected() {

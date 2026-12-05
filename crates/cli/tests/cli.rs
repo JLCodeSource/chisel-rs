@@ -170,6 +170,34 @@ fn auth_without_colon_is_fatal_before_connecting() {
     assert!(!e.contains("Connecting"), "{e}");
 }
 
+// Decision 0005 §1: both commands take `--extended`. A run that gets past flag parsing
+// shows it was accepted: the server's keygen, and the client's auth check.
+#[test]
+fn extended_flag_is_accepted_by_server_and_client() {
+    let o = chisel_env(
+        &["server", "--extended", "--keygen", "-", "--key", "chisel"],
+        &[],
+    );
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(out(&o), CHISEL_KEY);
+    let port = common::free_port();
+    let remote = format!("127.0.0.1:{port}:127.0.0.1:1");
+    let o = chisel_bounded(&[
+        "client",
+        "--extended",
+        "--auth",
+        "nocolon",
+        "http://127.0.0.1:1",
+        &remote,
+    ]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let e = err(&o);
+    assert!(
+        e.contains("invalid auth string, expected <user>:<pass>"),
+        "{e}"
+    );
+}
+
 // Go: client/client.go:170-173 checks every non-reverse local listener before connecting.
 #[test]
 fn unbindable_local_listener_is_fatal_before_connecting() {
@@ -301,6 +329,14 @@ fn golden(name: &str) -> String {
         .replace("{version}", "0.0.0-src")
 }
 
+// The `chisel-rs extensions:` block (decision 0005 §1), printed after all of Go's text.
+fn extensions_block() -> String {
+    let path = format!("{}/src/help/extensions.txt", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read_to_string(path).expect("extensions help")
+}
+
+/// Root help is Go's byte for byte. `server` and `client` help is Go's byte for byte as a
+/// prefix, followed only by the `chisel-rs extensions:` block (decision 0005 §1).
 #[test]
 fn help_screens_match_go_byte_for_byte() {
     let cases: &[(&[&str], &str)] = &[
@@ -318,7 +354,11 @@ fn help_screens_match_go_byte_for_byte() {
         let o = chisel(args);
         assert_eq!(o.status.code(), Some(0), "{args:?}: {o:?}");
         assert_eq!(err(&o), "", "{args:?}");
-        assert_eq!(out(&o), golden(name), "{args:?}");
+        let want = match *name {
+            "root" => golden(name),
+            _ => golden(name) + &extensions_block(),
+        };
+        assert_eq!(out(&o), want, "{args:?}");
     }
 }
 

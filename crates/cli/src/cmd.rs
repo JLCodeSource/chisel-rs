@@ -10,6 +10,16 @@ fn non_empty(v: Option<&str>) -> Option<&str> {
     v.filter(|v| !v.is_empty())
 }
 
+/// Decision 0005 §1: extension flags are valid only together with `--extended`. `used` lists
+/// the extension flags given, as `--name`; the error names the first and `--extended`, and
+/// `main.rs` reports it as a usage error, like an unknown flag.
+pub fn require_extended(extended: bool, used: &[&str]) -> Result<(), String> {
+    match used.first() {
+        Some(flag) if !extended => Err(format!("flag {flag} requires --extended")),
+        _ => Ok(()),
+    }
+}
+
 /// Run `main` on a multi-threaded runtime, as both subcommands do; errors become the line
 /// `main.rs` prints.
 fn block_on<E: std::fmt::Display>(main: impl Future<Output = Result<(), E>>) -> Result<(), String> {
@@ -34,5 +44,26 @@ async fn wait_or_interrupt<E, W: Future<Output = Result<(), E>>>(
             stop();
             wait().await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Decision 0005 §1: an extension flag without `--extended` is a usage error naming both.
+    /// No extension defines a flag yet, so these stand in for the first one's.
+    #[test]
+    fn extension_flags_need_extended() {
+        assert_eq!(
+            require_extended(false, &["--key"]),
+            Err("flag --key requires --extended".to_string())
+        );
+        assert_eq!(
+            require_extended(false, &["--vpn", "--key"]),
+            Err("flag --vpn requires --extended".to_string())
+        );
+        assert_eq!(require_extended(true, &["--key"]), Ok(()));
+        assert_eq!(require_extended(false, &[]), Ok(()));
     }
 }

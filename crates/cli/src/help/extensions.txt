@@ -1,0 +1,5 @@
+  chisel-rs extensions:
+  --extended     Turn on chisel-rs extensions beyond Go chisel. Each extension is negotiated
+                 with the peer, so a Go chisel peer, or a chisel-rs peer without --extended,
+                 still gets plain chisel. Extension flags are only valid with --extended.
+

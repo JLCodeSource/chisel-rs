@@ -50,12 +50,30 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if let Err(m) = cli
+        .command
+        .as_ref()
+        .map_or(Ok(()), Command::check_extension_flags)
+    {
+        eprint!("{}", help::usage_error(&args, BUILD_VERSION, Some(&m)));
+        return ExitCode::from(1);
+    }
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             // Go: `log.Fatal(err)`.
             chisel_core::log::print_stamped(&msg);
             ExitCode::from(1)
+        }
+    }
+}
+
+impl Command {
+    /// An extension flag without `--extended` is a usage error (decision 0005 §1).
+    fn check_extension_flags(&self) -> Result<(), String> {
+        match self {
+            Command::Server(a) => cmd::require_extended(a.extended, &a.extension_flags()),
+            Command::Client(a) => cmd::require_extended(a.extended, &a.extension_flags()),
         }
     }
 }

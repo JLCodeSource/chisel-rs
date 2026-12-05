@@ -64,6 +64,17 @@ pub struct ServerArgs {
     /// Enable verbose logging.
     #[arg(long, short)]
     pub verbose: bool,
+    /// chisel-rs extension mode: negotiate extensions beyond Go chisel with the peer.
+    #[arg(long)]
+    pub extended: bool,
+}
+
+impl ServerArgs {
+    /// The extension flags given, as `--name` (decision 0005 §1): each is valid only with
+    /// `--extended`. None yet; each extension adds its own.
+    pub fn extension_flags(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
 }
 
 /// Go's defaults: `--host`/`$HOST` else 0.0.0.0, `--port`/`$PORT` else 8080.
@@ -106,6 +117,7 @@ fn config(
     config.tls.domains = args.tls_domain.clone();
     config.tls.ca = args.tls_ca.clone().unwrap_or_default();
     config.verbose = args.verbose;
+    config.extended = args.extended;
     config
 }
 
