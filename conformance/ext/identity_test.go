@@ -6,6 +6,9 @@ package ext_test
 
 import (
 	"fmt"
+	"io"
+	"net"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -143,6 +146,58 @@ func TestExtIdentityRevokedByReloadClosesTheSession(t *testing.T) {
 	f.Write(t, map[string]harness.Identity{"carol": {Keys: []string{other.Public}, Remotes: []string{"*"}}})
 	srv.WaitLog(t, fmt.Sprintf("key %s for identity alice was revoked; closing", key.Fingerprint), identityWait)
 	srv.WaitLog(t, "Login failed for key "+key.Fingerprint, identityWait)
+}
+
+// A change to an identity's remotes, its key unchanged, applies to new tunnels and leaves the
+// session up (decision 0006 §5), as the authfile does for password users.
+func TestExtIdentityRemotesChangeAppliesToNewTunnels(t *testing.T) {
+	harness.RequireCombo(t, "rust", "rust")
+	key := harness.NewClientKey(t)
+	echo := harness.StartEcho(t)
+	allowed := map[string]harness.Identity{"alice": {Keys: []string{key.Public}, Remotes: []string{only(echo)}}}
+	srv, f := identityServer(t, allowed)
+	local := fmt.Sprintf("127.0.0.1:%d", harness.FreePort(t))
+	harness.StartClient(t, withKey(srv, key), local+":"+echo)
+	harness.AssertRoundTrip(t, local)
+	f.Write(t, map[string]harness.Identity{"alice": {Keys: []string{key.Public}, Remotes: []string{only("127.0.0.1:1")}}})
+	srv.WaitLogCount(t, "1 identities, 1 keys", 2, identityWait)
+	if err := tryRoundTrip(local); err == nil {
+		t.Fatal("a new tunnel reached a target alice may no longer use")
+	}
+	if strings.Contains(srv.Logs(), "was revoked") {
+		t.Fatalf("an ACL change closed the session:\n%s", srv.Logs())
+	}
+}
+
+// A reload that does not parse is logged, and the server keeps the identities it had.
+func TestExtIdentityInvalidReloadKeepsTheOldIdentities(t *testing.T) {
+	harness.RequireCombo(t, "rust", "rust")
+	key := harness.NewClientKey(t)
+	srv, f := identityServer(t, map[string]harness.Identity{"alice": {Keys: []string{key.Public}, Remotes: []string{"*"}}})
+	if err := os.WriteFile(f.Path, []byte(`{"alice": {"keys": [], "remotes": ["*"], "typo": 1}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv.WaitLog(t, "Failed to reload the identities file", identityWait)
+	remote, local := echoRemote(t)
+	harness.StartClient(t, withKey(srv, key), remote)
+	harness.AssertRoundTrip(t, local)
+	srv.WaitLog(t, openedAs("alice", key), identityWait)
+}
+
+// tryRoundTrip is harness.AssertRoundTrip as an error, for a tunnel expected to fail.
+func tryRoundTrip(addr string) error {
+	c, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(5 * time.Second))
+	msg := []byte("after the change")
+	if _, err := c.Write(msg); err != nil {
+		return err
+	}
+	_, err = io.ReadFull(c, make([]byte, len(msg)))
+	return err
 }
 
 // Identity on the last hop of a chain (decision 0012): the jump hop is a plain server, and the
