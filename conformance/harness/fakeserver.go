@@ -128,3 +128,32 @@ func (f *FakeServer) serve(c net.Conn, cfg *ssh.ServerConfig) {
 		}
 	}
 }
+
+// OpenChannel opens a "chisel" channel to dst on the most recently configured
+// client, as a server does for a reverse remote
+// (share/tunnel/tunnel_in_proxy.go), and returns the open error: nil if the
+// client accepted (the channel is then closed), an *ssh.OpenChannelError if
+// it refused.
+func (f *FakeServer) OpenChannel(t testing.TB, dst string) error {
+	t.Helper()
+	sc := f.last.Load()
+	if sc == nil {
+		t.Fatal("no client has completed the config handshake")
+	}
+	done := make(chan error, 1)
+	go func() {
+		ch, reqs, err := sc.OpenChannel("chisel", []byte(dst))
+		if err == nil {
+			go ssh.DiscardRequests(reqs)
+			ch.Close()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal("the client did not answer the channel open")
+		return nil
+	}
+}
