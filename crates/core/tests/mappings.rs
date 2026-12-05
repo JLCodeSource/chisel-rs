@@ -542,3 +542,45 @@ fn forward_privileged_ports_follow_the_same_rule() {
             .is_ok()
     );
 }
+
+// --- per-rule connection caps (0011 §7) -----------------------------------------------------
+
+/// A mapping's connection cap is the smallest `conns` among the rules that allow it;
+/// `None` (unlimited) when none of them sets one.
+#[test]
+fn a_mappings_connection_cap_comes_from_the_rules_that_allow_it() {
+    let p = policy(json!({"max": 1,
+        "reverse": [
+            {"bind": "127.0.0.1", "ports": "20000-20999", "conns": 5},
+            {"bind": "127.0.0.1", "ports": "20080", "conns": 2},
+            {"bind": "::1", "ports": "20000"}
+        ],
+        "forward": [
+            {"to": "10.0.0.0/8", "ports": "5432", "conns": 3},
+            {"to": "db.internal", "ports": "5432"}
+        ]
+    }));
+    assert_eq!(
+        p.reverse_conns("127.0.0.1", 20001, Proto::Tcp, false),
+        Some(5)
+    );
+    assert_eq!(
+        p.reverse_conns("127.0.0.1", 20080, Proto::Tcp, false),
+        Some(2)
+    );
+    assert_eq!(p.reverse_conns("::1", 20000, Proto::Tcp, false), None);
+    let ten = ips(&["10.1.1.1"]);
+    assert_eq!(
+        p.forward_conns("10.1.1.1", &ten, 5432, Proto::Tcp, false),
+        Some(3)
+    );
+    assert_eq!(
+        p.forward_conns("db.internal", &ten, 5432, Proto::Tcp, false),
+        Some(3)
+    );
+    let other = ips(&["192.0.2.1"]);
+    assert_eq!(
+        p.forward_conns("db.internal", &other, 5432, Proto::Tcp, false),
+        None
+    );
+}
