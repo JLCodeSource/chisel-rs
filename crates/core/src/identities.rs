@@ -4,9 +4,35 @@
 use std::collections::BTreeMap;
 
 use russh::keys::{Algorithm, HashAlg, PublicKey};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
+use crate::extensions::Capability;
 use crate::users::{AddrPattern, AuthfileError};
+
+/// The `identity` extension (decision 0006 §6): version 1. It uses SSH's own `publickey`
+/// method and the `config` exchange, so it needs no wire names.
+pub const CAPABILITY: Capability = Capability {
+    name: "identity",
+    versions: &[1],
+    wire_names: false,
+};
+
+/// What the server bound a key session to, sent as the answer's `Data.identity` (§6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityData {
+    #[serde(rename = "Name")]
+    pub name: String,
+    /// The key's fingerprint, `SHA256:…`.
+    #[serde(rename = "Key")]
+    pub key: String,
+}
+
+impl IdentityData {
+    /// The value for the answer's `Data` map, under [`CAPABILITY`]'s name.
+    pub fn to_value(&self) -> serde_json::Value {
+        serde_json::to_value(self).expect("two strings serialise")
+    }
+}
 
 /// One identity: a name, the keys that authenticate as it and the addresses it may reach.
 #[derive(Debug, Clone)]

@@ -193,9 +193,14 @@ impl std::error::Error for Error {
 }
 
 /// The extensions this server implements (decision 0005 §4). Each extension adds its
-/// [`Capability`] here, subject to its own settings and policy. None yet.
-fn capabilities() -> Vec<Capability> {
-    Vec::new()
+/// [`Capability`] here, subject to its own settings and policy.
+fn capabilities(config: &Config) -> Vec<Capability> {
+    let mut capabilities = Vec::new();
+    // Decision 0006 §6: only a server with key identities can bind one.
+    if !config.identities.is_empty() {
+        capabilities.push(chisel_core::identities::CAPABILITY);
+    }
+    capabilities
 }
 
 /// The extension settings of `config` that are set, by field name: each needs `extended`
@@ -242,9 +247,12 @@ impl Server {
     pub fn new(config: Config) -> Result<Server, Error> {
         require_extended(config.extended, &extension_settings(&config), "extended")
             .map_err(Error::Extension)?;
-        let extensions =
-            Negotiation::from_config(config.extended, &config.extension_domain, capabilities())
-                .map_err(Error::Extension)?;
+        let extensions = Negotiation::from_config(
+            config.extended,
+            &config.extension_domain,
+            capabilities(&config),
+        )
+        .map_err(Error::Extension)?;
         let log = Logger::new("server", config.verbose, config.log.clone());
         let pinned = pinned_users(non_empty(&config.auth)).map_err(Error::Auth)?;
         let users = Users::load(pinned, non_empty(&config.auth_file), log.clone())
