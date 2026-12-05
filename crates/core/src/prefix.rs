@@ -17,6 +17,17 @@ pub struct Prefix {
 }
 
 impl Prefix {
+    /// The prefix's first address.
+    pub fn addr(&self) -> IpAddr {
+        unimplemented!()
+    }
+
+    /// The prefix length.
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> u8 {
+        unimplemented!()
+    }
+
     /// Whether `ip` is in this prefix. An IPv4 prefix holds IPv4 addresses only.
     pub fn contains(&self, ip: IpAddr) -> bool {
         self.addr.is_ipv4() == ip.is_ipv4() && bits(ip) & self.mask() == bits(self.addr)
