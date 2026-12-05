@@ -54,6 +54,7 @@ Upstream has no file at these paths. Merges stay clean because upstream never to
 - `share/settings/fixtures_test.go`: asserts `share/settings` against `fixtures/remotes.json`, `users.json` and `config.json`.
 - `share/tunnel/udp_fixtures_test.go`: UDP framing golden bytes (`fixtures/udp.json`).
 - `share/tunnel/socks_port_test.go`: reserves a port free for both TCP and UDP for the udpsocks unit tests (pf-qh3k).
+- `client/free_port_test.go`: `freeTestPort`, a free port for `TestCustomHeaders`' remote (pf-81n).
 
 ### Edited upstream files
 
@@ -61,6 +62,9 @@ These can conflict on a sync. Re-apply the change on conflict.
 
 - `test/e2e/setup_test.go`, `test/e2e/socks_udp_test.go`: a race-free SOCKS UDP disconnect test (pf-pln).
 - `share/tunnel/socks_test.go`: `newSocksTestProxy` takes its port from `socksTestPort` (pf-qh3k).
+- `client/client_test.go`: `TestCustomHeaders` takes its remote's port from `freeTestPort` instead of 9000,
+  waits for the header with a timeout rather than an unbounded `WaitGroup`, and
+  `TestCustomHeadersWithPort9000Held` runs it with port 9000 taken (pf-81n).
 - `test/bench/perf.md`: a link to our benchmark workflow and results (crs-cl3.1).
 - `go.mod`, `go.sum`: `golang.org/x/net` 0.63.0, `x/crypto` 0.59.0, `x/sync` 0.25.0, `x/sys` 0.50.0,
   `x/text` 0.44.0 and `go 1.26.0`, from a Dependabot bump (0c90dcb, reviewed in pf-u21) merged
