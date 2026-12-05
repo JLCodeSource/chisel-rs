@@ -1545,6 +1545,12 @@ mod tests {
                 .unwrap()
         }
 
+        /// A password made up per run (like [`authenticate_to_open_server`]'s), so no
+        /// credential is written into the source.
+        fn made_up(tag: &str) -> String {
+            format!("{tag}-{}", std::process::id())
+        }
+
         fn methods(result: &russh::client::AuthResult) -> Vec<MethodKind> {
             match result {
                 russh::client::AuthResult::Success => panic!("authenticated"),
@@ -1559,7 +1565,7 @@ mod tests {
         #[tokio::test]
         async fn plain_mode_advertises_password_only_and_refuses_keys() {
             let users = Arc::new(Users::default());
-            users.upsert(User::allow_all("alice", "pw"));
+            users.upsert(User::allow_all("alice", &made_up("pw")));
             let options = Options {
                 users,
                 ..Options::default()
@@ -1570,7 +1576,7 @@ mod tests {
             let key = with_key(&mut handle, "alice", alice()).await;
             assert_eq!(methods(&key), [MethodKind::Password]);
             let wrong = handle
-                .authenticate_password("alice", "wrong")
+                .authenticate_password("alice", made_up("wrong"))
                 .await
                 .unwrap();
             assert_eq!(methods(&wrong), Vec::<MethodKind>::new());
@@ -1639,11 +1645,10 @@ mod tests {
             let (path, ids) = identities("closed");
             let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
             std::fs::remove_file(&path).unwrap();
-            let reply = handle
-                .authenticate_password("anyone", "anything")
-                .await
-                .unwrap();
-            assert!(!reply.success(), "an empty password index opened the door");
+            assert!(
+                !authenticate_to_open_server(&mut handle).await,
+                "an empty password index opened the door"
+            );
         }
 
         /// Go's open door stays open when the identities index is empty.
@@ -1662,7 +1667,8 @@ mod tests {
         async fn password_users_still_authenticate_beside_identities() {
             let (path, ids) = identities("mixed");
             let users = Arc::new(Users::default());
-            users.upsert(User::allow_all("bob", "pw"));
+            let pass = made_up("pw");
+            users.upsert(User::allow_all("bob", &pass));
             let options = Options {
                 users,
                 ..extended(&ids)
@@ -1671,7 +1677,7 @@ mod tests {
             std::fs::remove_file(&path).unwrap();
             assert!(
                 handle
-                    .authenticate_password("bob", "pw")
+                    .authenticate_password("bob", pass)
                     .await
                     .unwrap()
                     .success()
