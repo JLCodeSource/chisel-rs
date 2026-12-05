@@ -620,16 +620,23 @@ mod tests {
     use super::*;
 
     /// Decision 0006 §4, §6: a client with a key offers `identity`, which a server requires
-    /// of every session it authenticated by key; without a key it offers nothing.
+    /// of every session it authenticated by key; without a key it offers nothing. Decision
+    /// 0011 §2: `mappings` is only granted to an identity, so it comes with the key too.
     #[test]
-    fn identity_is_offered_only_with_a_key() {
+    fn identity_and_mappings_are_offered_only_with_a_key() {
         let mut config = Config {
             extended: true,
             ..Config::default()
         };
         assert!(capabilities(&config).is_empty());
         config.identity = "key".into();
-        assert_eq!(capabilities(&config), [chisel_core::identities::CAPABILITY]);
+        assert_eq!(
+            capabilities(&config),
+            [
+                chisel_core::identities::CAPABILITY,
+                chisel_core::mappings::wire::CAPABILITY
+            ]
+        );
     }
 
     /// Decision 0007 §2.4: a client with a VPN offers `vpn` v1.
