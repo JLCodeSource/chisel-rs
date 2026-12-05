@@ -1,6 +1,126 @@
 //! The `--identities` file (decision 0006 §2): client ed25519 keys, each bound to one named
 //! identity with its own remote ACL. chisel-rs only, read only with `--extended`.
 
+use std::collections::BTreeMap;
+
+use russh::keys::{Algorithm, HashAlg, PublicKey};
+use serde::Deserialize;
+
+use crate::users::{AddrPattern, AuthfileError};
+
+/// One identity: a name, the keys that authenticate as it and the addresses it may reach.
+#[derive(Debug, Clone)]
+pub struct Identity {
+    pub name: String,
+    pub keys: Vec<IdentityKey>,
+    /// Address regexes, with the authfile's semantics (`""`/`"*"` allow all); empty allows
+    /// nothing.
+    pub remotes: Vec<AddrPattern>,
+}
+
+impl Identity {
+    /// Like an authfile user's `HasAccess`: any pattern matches anywhere in `addr`.
+    pub fn has_access(&self, addr: &str) -> bool {
+        self.remotes.iter().any(|p| p.is_match(addr))
+    }
+}
+
+/// A public key of an identity.
+#[derive(Debug, Clone)]
+pub struct IdentityKey {
+    pub key: PublicKey,
+    /// OpenSSH's `SHA256:<base64>`, as `ssh-keygen -lf` prints it.
+    pub fingerprint: String,
+    /// The key line's comment, for logs only.
+    pub comment: String,
+}
+
+/// OpenSSH's `SHA256:<base64, no padding>` fingerprint of `key`.
+pub fn fingerprint(key: &PublicKey) -> String {
+    key.fingerprint(HashAlg::Sha256).to_string()
+}
+
+/// Why the identities file was refused; `Display` is the log and startup line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentitiesError(String);
+
+impl std::fmt::Display for IdentitiesError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Invalid identities file: {}", self.0)
+    }
+}
+
+impl std::error::Error for IdentitiesError {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawIdentity {
+    keys: Vec<String>,
+    #[serde(default)]
+    remotes: Vec<String>,
+}
+
+/// Parse the content of an `--identities` file. Identities are returned sorted by name.
+pub fn parse_identities(content: &str) -> Result<Vec<Identity>, IdentitiesError> {
+    let err = |m: String| IdentitiesError(m);
+    let raw: BTreeMap<String, RawIdentity> =
+        serde_json::from_str(content).map_err(|e| err(e.to_string()))?;
+    let mut owners: BTreeMap<String, String> = BTreeMap::new();
+    let mut identities = Vec::with_capacity(raw.len());
+    for (name, raw) in raw {
+        if name.is_empty() {
+            return Err(err("empty identity name".into()));
+        }
+        if name.contains(':') {
+            return Err(err(format!("identity name {name:?} contains ':'")));
+        }
+        if raw.keys.is_empty() {
+            return Err(err(format!("identity {name:?} has no keys")));
+        }
+        let keys = raw
+            .keys
+            .iter()
+            .map(|line| parse_key(line).map_err(|e| err(format!("identity {name:?}: {e}"))))
+            .collect::<Result<Vec<_>, _>>()?;
+        for key in &keys {
+            if let Some(owner) = owners.insert(key.fingerprint.clone(), name.clone()) {
+                return Err(err(format!(
+                    "key {} appears under both {owner:?} and {name:?}",
+                    key.fingerprint
+                )));
+            }
+        }
+        let remotes = raw
+            .remotes
+            .into_iter()
+            .map(AddrPattern::from_remote)
+            .collect::<Result<_, AuthfileError>>()
+            .map_err(|e| err(format!("identity {name:?}: {e}")))?;
+        identities.push(Identity {
+            name,
+            keys,
+            remotes,
+        });
+    }
+    Ok(identities)
+}
+
+/// An OpenSSH public key line, ed25519 only (decision 0006 §1).
+fn parse_key(line: &str) -> Result<IdentityKey, String> {
+    let key = PublicKey::from_openssh(line).map_err(|e| format!("invalid public key: {e}"))?;
+    if key.algorithm() != Algorithm::Ed25519 {
+        return Err(format!(
+            "key type {} is not supported (ssh-ed25519 only)",
+            key.algorithm()
+        ));
+    }
+    Ok(IdentityKey {
+        fingerprint: fingerprint(&key),
+        comment: key.comment().to_string(),
+        key,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
