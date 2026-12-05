@@ -91,7 +91,7 @@ fn an_invalid_auth_string_is_an_auth_error_with_gos_text() {
     );
 }
 
-use chisel_client::test_keys;
+use chisel_client::test_keys::{self, TempFile};
 
 /// A fresh ed25519 key, given inline as `CHISEL_IDENTITY` may give it.
 fn inline_key() -> String {
@@ -249,8 +249,8 @@ async fn dropping_a_running_client_closes_its_listeners() {
 async fn identities_server(
     key: &test_keys::PrivateKey,
     auth: &str,
-) -> (chisel_server::Server, IdentitiesFile) {
-    let file = IdentitiesFile::new(key);
+) -> (chisel_server::Server, TempFile) {
+    let file = identities_file(key);
     let mut config = chisel_server::Config::default();
     config.key_seed = "client-handle-test".into();
     config.extended = true;
@@ -261,36 +261,11 @@ async fn identities_server(
     (server, file)
 }
 
-/// An identities file (decision 0006 §2) in the temporary directory.
-struct IdentitiesFile(std::path::PathBuf);
-
-impl IdentitiesFile {
-    fn new(key: &test_keys::PrivateKey) -> IdentitiesFile {
-        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "chisel-rs-client-identities-{}-{n}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("identities.json");
-        let line = key.public_key().to_openssh().unwrap();
-        let json = format!(r#"{{"alice": {{"keys": ["{line}"], "remotes": ["*"]}}}}"#);
-        std::fs::write(&path, json).unwrap();
-        IdentitiesFile(path)
-    }
-
-    fn path(&self) -> &str {
-        self.0.to_str().unwrap()
-    }
-}
-
-impl Drop for IdentitiesFile {
-    fn drop(&mut self) {
-        if let Some(dir) = self.0.parent() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
+/// An identities file (decision 0006 §2) binding `key` to `alice`, allowed every remote.
+fn identities_file(key: &test_keys::PrivateKey) -> TempFile {
+    let line = key.public_key().to_openssh().unwrap();
+    let json = format!(r#"{{"alice": {{"keys": ["{line}"], "remotes": ["*"]}}}}"#);
+    TempFile::new("identities.json", &json)
 }
 
 /// Decision 0006 §4, both sides: an extended chisel-rs server with the client's key in its

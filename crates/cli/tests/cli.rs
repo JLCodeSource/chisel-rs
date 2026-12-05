@@ -249,14 +249,6 @@ fn an_invalid_extension_domain_is_fatal() {
 
 use chisel_client::test_keys;
 
-/// `key` in a file of its own under the temporary directory, and the file's path. Each
-/// test that writes one names it after itself.
-fn key_file(name: &str, key: &test_keys::PrivateKey) -> String {
-    let path = std::env::temp_dir().join(format!("chisel-rs-cli-{name}-{}", std::process::id()));
-    std::fs::write(&path, test_keys::openssh(key)).unwrap();
-    path.to_str().unwrap().to_owned()
-}
-
 // Decision 0006 §3: `--identity` is an extension flag, so it needs `--extended`.
 #[test]
 fn identity_flag_requires_extended() {
@@ -285,14 +277,18 @@ fn identity_env_requires_extended() {
 // Decision 0006 §1: an encrypted client key fails at start-up, before connecting.
 #[test]
 fn encrypted_identity_fails_at_start_up() {
-    let key = key_file("encrypted", &test_keys::encrypted_ed25519());
+    let file = test_keys::TempFile::new(
+        "id_ed25519",
+        &test_keys::openssh(&test_keys::encrypted_ed25519()),
+    );
+    let key = file.path();
     let port = common::free_port();
     let remote = format!("127.0.0.1:{port}:127.0.0.1:1");
     let o = chisel_bounded(&[
         "client",
         "--extended",
         "--identity",
-        &key,
+        key,
         "http://127.0.0.1:1",
         &remote,
     ]);
@@ -300,7 +296,6 @@ fn encrypted_identity_fails_at_start_up() {
     let e = err(&o);
     assert!(e.contains("client key is encrypted: not supported"), "{e}");
     assert!(!e.contains("Connecting"), "{e}");
-    let _ = std::fs::remove_file(key);
 }
 
 // `CHISEL_IDENTITY` may carry the key itself; a security key is refused by type.

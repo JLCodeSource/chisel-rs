@@ -41,6 +41,40 @@ pub fn security_key() -> PrivateKey {
     PrivateKey::new(KeypairData::SkEd25519(sk), "chisel-rs test key").expect("a key")
 }
 
+/// A file in a fresh directory under the temporary directory, removed with its directory
+/// when dropped.
+pub struct TempFile(std::path::PathBuf);
+
+impl TempFile {
+    /// `contents` in a file called `name`.
+    pub fn new(name: &str, contents: &str) -> TempFile {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "chisel-rs-test-{}-{}",
+            std::process::id(),
+            COUNT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("temporary directory");
+        let path = dir.join(name);
+        std::fs::write(&path, contents).expect("temporary file");
+        TempFile(path)
+    }
+
+    /// The file's path.
+    pub fn path(&self) -> &str {
+        self.0.to_str().expect("a UTF-8 temporary path")
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 /// A password made up at run time, different on every call.
 pub fn password() -> String {
     random_bytes().iter().map(u8::to_string).collect()
