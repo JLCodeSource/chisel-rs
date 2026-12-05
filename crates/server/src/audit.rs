@@ -2,6 +2,132 @@
 //! policy-driven teardown is logged at info, and with `--mappings-audit` also appended to a
 //! file as one JSON object per line.
 
+// The mapping requests that record events arrive with the wire (0011's step 2).
+#![cfg_attr(not(test), allow(dead_code))]
+
+use std::fmt;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::sync::Mutex;
+
+use chrono::{DateTime, SecondsFormat, Utc};
+
+/// What a mapping event was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Op {
+    Add,
+    Remove,
+    List,
+    /// The server removed a mapping itself, after a policy reload.
+    Teardown,
+}
+
+impl Op {
+    fn name(self) -> &'static str {
+        match self {
+            Op::Add => "add",
+            Op::Remove => "remove",
+            Op::List => "list",
+            Op::Teardown => "teardown",
+        }
+    }
+}
+
+/// How it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// Done, with what happened (`bound 127.0.0.1:20080`, `3 connections closed`) or, for a
+    /// teardown, why.
+    Ok(Option<String>),
+    /// Refused with a reply code (`denied`, `limit`, …) and its text.
+    Refused { code: &'static str, text: String },
+}
+
+/// One audited mapping event. `Display` is its log line, after the session's prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Event {
+    pub session: u64,
+    pub identity: String,
+    pub fingerprint: String,
+    pub op: Op,
+    pub id: Option<String>,
+    pub remote: Option<String>,
+    pub outcome: Outcome,
+}
+
+impl Event {
+    fn result(&self) -> (&str, Option<&str>) {
+        match &self.outcome {
+            Outcome::Ok(detail) => ("ok", detail.as_deref()),
+            Outcome::Refused { code, text } => (code, Some(text)),
+        }
+    }
+}
+
+impl fmt::Display for Event {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (result, reason) = self.result();
+        if self.op == Op::Teardown {
+            let id = self.id.as_deref().unwrap_or("?");
+            write!(f, "mapping {id} of {} removed", self.identity)?;
+            if let Some(reason) = reason {
+                write!(f, " by {reason}")?;
+            }
+            return Ok(());
+        }
+        write!(f, "mapping {}", self.op.name())?;
+        for part in [&self.id, &self.remote].into_iter().flatten() {
+            write!(f, " {part}")?;
+        }
+        write!(f, " by {} ({}): {result}", self.identity, self.fingerprint)?;
+        match (&self.outcome, reason) {
+            (Outcome::Ok(_), Some(detail)) => write!(f, ", {detail}"),
+            (Outcome::Refused { .. }, Some(text)) => write!(f, ": {text}"),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The `--mappings-audit` file, opened for appending; rotation is the operator's.
+#[derive(Debug)]
+pub(crate) struct AuditFile {
+    file: Mutex<File>,
+}
+
+impl AuditFile {
+    /// Open (or create) `path` for appending; `Err` is the startup message.
+    pub fn open(path: &str) -> Result<AuditFile, String> {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|e| format!("Failed to open the mappings audit file {path}: {e}"))?;
+        Ok(AuditFile {
+            file: Mutex::new(file),
+        })
+    }
+
+    /// Append `event`, stamped `now`, as one line written whole.
+    pub fn append(&self, event: &Event, now: DateTime<Utc>) -> std::io::Result<()> {
+        let (result, reason) = event.result();
+        let mut line = serde_json::to_vec(&serde_json::json!({
+            "time": now.to_rfc3339_opts(SecondsFormat::Millis, true),
+            "session": event.session,
+            "identity": event.identity,
+            "fingerprint": event.fingerprint,
+            "op": event.op.name(),
+            "id": event.id,
+            "remote": event.remote,
+            "result": result,
+            "reason": reason,
+        }))?;
+        line.push(b'\n');
+        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        file.write_all(&line)?;
+        file.flush()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
