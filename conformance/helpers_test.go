@@ -44,6 +44,15 @@ func assertContains(t *testing.T, what, s string, subs ...string) {
 	}
 }
 
+// assertExitCode waits for p to exit and fails unless its exit code is want,
+// dumping its logs.
+func assertExitCode(t *testing.T, p *harness.Proc, want int) {
+	t.Helper()
+	if code := p.WaitExit(t, 10*time.Second); code != want {
+		t.Fatalf("exit %d, want %d:\n%s", code, want, p.Logs())
+	}
+}
+
 // serverProc spawns `chisel server args...` with env and returns it without waiting.
 func serverProc(t *testing.T, env []string, args ...string) *harness.Proc {
 	t.Helper()

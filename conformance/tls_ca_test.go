@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -117,4 +118,29 @@ func TestTLSClientRejectsUntrustedSystemRoots(t *testing.T) {
 	c := harness.NewTLSCerts(t)
 	srv := harness.StartServer(t, "--tls-key", c.LeafKey, "--tls-cert", c.LeafCert).At("https://localhost")
 	assertTLSRejectedEnv(t, srv, []string{"SSL_CERT_FILE=" + c.OtherCert})
+}
+
+// B-083: a --tls-ca that is not PEM, whether the file itself or a file in a
+// CA directory, fails start (server/server_listen.go:140-146): log.Fatal
+// prints "Fail to load certificates from : <path>" and exits 1.
+// conformance:tags viable
+func TestMTLSServerNonPEMCAIsFatal(t *testing.T) {
+	c := harness.NewTLSCerts(t)
+	dir := t.TempDir()
+	bad := filepath.Join(dir, "bad.pem")
+	if err := os.WriteFile(bad, []byte("not a pem"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, ca := range map[string]string{"file": bad, "dir": dir} {
+		p := spawnBadServer(t, "--tls-key", c.ServerKey, "--tls-cert", c.ServerCert, "--tls-ca", ca)
+		assertExitCode(t, p, 1)
+		line := regexp.MustCompile(`(?m)^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d Fail to load certificates from : ` +
+			regexp.QuoteMeta(bad) + `$`)
+		if !line.MatchString(p.Logs()) {
+			t.Fatalf("%s: no fatal line for %s in logs:\n%s", name, bad, p.Logs())
+		}
+		if strings.Contains(p.Logs(), "Listening on") {
+			t.Fatalf("%s: server listened despite a bad CA:\n%s", name, p.Logs())
+		}
+	}
 }
