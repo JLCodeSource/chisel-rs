@@ -90,6 +90,13 @@ request carried an offer**:
 
 (`Domain` only when the server has one, §4.)
 
+The answer may also carry `Data`: per-extension data, keyed by capability name, for an
+extension that needs to tell the client what the server decided (decision 0006 §6, for example
+`"Data":{"identity":{"Name":"alice","Key":"SHA256:…"}}`). Each extension defines its own object.
+A client keeps `Data` only for the extensions it implements and that were agreed, and ignores it
+for any other name; a `Data` that is not an object makes the answer malformed. The server leaves
+`Data` out when it is empty.
+
 All the cases:
 
 | Client | Server | On the wire | Result |
