@@ -42,6 +42,33 @@ fn extension_mode_is_off_by_default() {
     assert!(!Config::default().extended);
 }
 
+/// Decision 0005 §4: the wire-name domain must be a hostname.
+#[test]
+fn an_invalid_extension_domain_is_an_extension_error() {
+    let mut config = config();
+    config.extended = true;
+    config.extension_domain = "me@jlcodesource.github.io".into();
+    match Server::new(config) {
+        Err(Error::Extension(m)) => assert!(m.contains("invalid extension domain"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    let mut config = self::config();
+    config.extended = true;
+    config.extension_domain = "jlcodesource.github.io".into();
+    assert!(Server::new(config).is_ok());
+}
+
+/// Decision 0005 §7: an extension setting without `extended` is a config error.
+#[test]
+fn an_extension_domain_needs_extended() {
+    let mut config = config();
+    config.extension_domain = "jlcodesource.github.io".into();
+    match Server::new(config) {
+        Err(Error::Extension(m)) => assert_eq!(m, "extension_domain requires extended"),
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
 fn the_fingerprint_is_fixed_by_the_seed() {
     let a = Server::new(config()).unwrap();

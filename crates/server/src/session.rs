@@ -722,10 +722,12 @@ impl Handler for ChiselHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chisel_core::extensions::{Capability, Negotiation};
     use chisel_core::remote::decode_remote;
     use russh::client;
     use russh::keys::PublicKeyOrCertificate;
     use russh::server::GlobalRequestReply;
+    use std::sync::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// Go's `x/crypto/ssh` prefers AES-GCM (hardware-accelerated) over ChaCha20-Poly1305
@@ -1104,6 +1106,128 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reply, GlobalRequestReply::Success(Vec::new()));
+    }
+
+    /// Stand-in capabilities until extensions exist: `auth` needs no wire names, `tun` does.
+    const AUTH: Capability = Capability {
+        name: "auth",
+        versions: &[1, 2],
+        wire_names: false,
+    };
+    const TUN: Capability = Capability {
+        name: "tun",
+        versions: &[1],
+        wire_names: true,
+    };
+    const OFFER: &[u8] = br#"{"Version":"v","Remotes":null,"ChiselRsExtensions":{"V":1,"Offer":{"auth":[1,2,3],"tun":[1]}}}"#;
+
+    /// A verbose logger whose lines are collected.
+    fn captured() -> (Logger, Arc<Mutex<Vec<String>>>) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let log = Logger::new(
+            "server",
+            true,
+            Some(chisel_core::log::LogSink::new(move |r| {
+                sink.lock().unwrap().push(r.line());
+            })),
+        );
+        (log, lines)
+    }
+
+    /// Send `payload` as `config` to a server with `extensions`; the reply and the log lines.
+    async fn config_reply(
+        extensions: Option<Negotiation>,
+        payload: &[u8],
+    ) -> (GlobalRequestReply, Vec<String>) {
+        let (log, lines) = captured();
+        let (handle, _stop) = connect_raw(Options {
+            extensions,
+            log,
+            ..Options::default()
+        })
+        .await;
+        let reply = handle.global_request("config", payload).await.unwrap();
+        let lines = lines.lock().unwrap().clone();
+        (reply, lines)
+    }
+
+    fn extended(domain: Option<&str>) -> Option<Negotiation> {
+        Some(Negotiation {
+            capabilities: vec![AUTH, TUN],
+            domain: domain.map(str::to_owned),
+        })
+    }
+
+    /// Decision 0005 §2: a chisel-rs server without `--extended` ignores an offer, like Go.
+    #[tokio::test]
+    async fn a_plain_server_ignores_an_offer() {
+        let (reply, lines) = config_reply(None, OFFER).await;
+        assert_eq!(reply, GlobalRequestReply::Success(Vec::new()));
+        assert!(!lines.iter().any(|l| l.contains("xtensions")), "{lines:?}");
+    }
+
+    /// §2: an extended server answers only an offer, so a plain (Go) client gets no payload.
+    #[tokio::test]
+    async fn an_extended_server_answers_a_plain_client_with_no_payload() {
+        let go = br#"{"Version":"v","Remotes":null}"#;
+        let (reply, lines) = config_reply(extended(Some("jlcodesource.github.io")), go).await;
+        assert_eq!(reply, GlobalRequestReply::Success(Vec::new()));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.ends_with(": compatible mode (client did not offer extensions)")),
+            "{lines:?}"
+        );
+    }
+
+    /// §2, §4: an extended server answers an offer with its selection and its domain.
+    #[tokio::test]
+    async fn an_extended_server_answers_an_offer() {
+        let (reply, lines) = config_reply(extended(Some("jlcodesource.github.io")), OFFER).await;
+        assert_eq!(
+            reply,
+            GlobalRequestReply::Success(
+                br#"{"ChiselRsExtensions":{"V":1,"Accept":{"auth":2,"tun":1},"Domain":"jlcodesource.github.io"}}"#.to_vec()
+            )
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.ends_with(": extensions auth/2, tun/1")),
+            "{lines:?}"
+        );
+    }
+
+    /// §4: without a domain the server accepts no extension with wire names, and sends none.
+    #[tokio::test]
+    async fn an_extended_server_without_a_domain_accepts_no_wire_names() {
+        let (reply, _) = config_reply(extended(None), OFFER).await;
+        assert_eq!(
+            reply,
+            GlobalRequestReply::Success(
+                br#"{"ChiselRsExtensions":{"V":1,"Accept":{"auth":2}}}"#.to_vec()
+            )
+        );
+    }
+
+    /// §3: an offer with nothing in common is answered (so the client knows the server is
+    /// extended) and logged at debug only.
+    #[tokio::test]
+    async fn an_offer_with_nothing_in_common_gets_an_empty_accept() {
+        let offer =
+            br#"{"Version":"v","Remotes":null,"ChiselRsExtensions":{"V":1,"Offer":{"vpn":[1]}}}"#;
+        let (reply, lines) = config_reply(extended(None), offer).await;
+        assert_eq!(
+            reply,
+            GlobalRequestReply::Success(br#"{"ChiselRsExtensions":{"V":1,"Accept":{}}}"#.to_vec())
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.ends_with(": compatible mode (no extensions agreed)")),
+            "{lines:?}"
+        );
     }
 
     /// Go only serves channels once the config request was accepted (`server_handler.go:150+`).
