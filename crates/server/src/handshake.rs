@@ -48,13 +48,13 @@ pub fn channel_allowed(user: Option<&User>, remote: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use chisel_core::remote::decode_remote;
     use chisel_core::users::parse_authfile;
 
     /// The JSON a Go client would send for these remote strings.
-    fn payload(remotes: &[&str]) -> Vec<u8> {
+    pub(crate) fn payload(remotes: &[&str]) -> Vec<u8> {
         let remotes: Vec<_> = remotes
             .iter()
             .map(|r| {

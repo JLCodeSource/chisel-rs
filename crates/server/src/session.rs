@@ -614,6 +614,14 @@ impl ChiselHandler {
 }
 
 impl ChiselHandler {
+    /// Key identities are configured: extension mode with a non-empty identities index.
+    fn keys_configured(&self) -> bool {
+        self.options
+            .identities
+            .as_ref()
+            .is_some_and(|ids| !ids.is_empty())
+    }
+
     /// Whether the key of `principal` still belongs to its identity (decision 0006 §5).
     fn still_owns(&self, principal: &Principal) -> bool {
         self.options.identities.as_ref().is_some_and(|ids| {
@@ -645,13 +653,8 @@ impl ChiselHandler {
     /// The methods a refused attempt lists: `None` keeps russh's (and so Go's) `password`;
     /// with a non-empty identities index, `publickey` too (decision 0006 §4).
     fn refusal(&self) -> Auth {
-        let keys = self
-            .options
-            .identities
-            .as_ref()
-            .is_some_and(|ids| !ids.is_empty());
         Auth::Reject {
-            proceed_with_methods: keys.then(|| {
+            proceed_with_methods: self.keys_configured().then(|| {
                 russh::MethodSet::from(
                     &[russh::MethodKind::Password, russh::MethodKind::PublicKey][..],
                 )
@@ -715,12 +718,7 @@ impl Handler for ChiselHandler {
         let users = &self.options.users;
         // Go takes any password when there are no users; with key identities configured the
         // door is closed instead (decision 0006 §4).
-        let keys_only = self
-            .options
-            .identities
-            .as_ref()
-            .is_some_and(|ids| !ids.is_empty());
-        if users.is_empty() && !keys_only {
+        if users.is_empty() && !self.keys_configured() {
             return Ok(Auth::Accept);
         }
         match users.authenticate(user, password) {
@@ -1501,6 +1499,7 @@ mod tests {
         //! Decision 0006 §4/§5: key identities in extension mode.
 
         use super::*;
+        use crate::handshake::tests::payload as config;
         use crate::identities::Identities;
         use crate::identities::test_keys::*;
         use russh::MethodKind;
@@ -1678,25 +1677,6 @@ mod tests {
                     .unwrap()
                     .success()
             );
-        }
-
-        /// The JSON `config` of a client asking for `remotes`.
-        fn config(remotes: &[&str]) -> Vec<u8> {
-            let remotes: Vec<_> = remotes
-                .iter()
-                .map(|r| {
-                    let r = decode_remote(r).unwrap();
-                    serde_json::json!({
-                        "LocalHost": r.local_host, "LocalPort": r.local_port,
-                        "LocalProto": r.local_proto, "RemoteHost": r.remote_host,
-                        "RemotePort": r.remote_port, "RemoteProto": r.remote_proto,
-                        "Socks": r.socks, "UDPSocks": r.udpsocks, "Reverse": r.reverse,
-                        "Stdio": r.stdio,
-                    })
-                })
-                .collect();
-            serde_json::to_vec(&serde_json::json!({"Version": "0.0.0-src", "Remotes": remotes}))
-                .unwrap()
         }
 
         /// §2: an identity's `remotes` is its ACL, checked on `config` like a password user's.
