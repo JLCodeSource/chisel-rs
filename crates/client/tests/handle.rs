@@ -85,6 +85,61 @@ fn an_invalid_auth_string_is_an_auth_error_with_gos_text() {
     );
 }
 
+fn key_path(name: &str) -> String {
+    format!("{}/tests/keys/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Decision 0006 §7: `identity` is an extension field, so it needs `extended`.
+#[test]
+fn an_identity_without_extended_is_an_extension_error() {
+    let mut config = Config::default();
+    config.server = "127.0.0.1:1".into();
+    config.identity = key_path("ed25519");
+    let err = Client::new(config).unwrap_err();
+    assert!(matches!(err, Error::Extension(_)), "{err:?}");
+    assert_eq!(err.to_string(), "identity requires extended");
+}
+
+/// Decision 0006 §1: an encrypted key fails at start-up, before any connection.
+#[test]
+fn an_encrypted_identity_is_refused_by_new() {
+    let mut config = Config::default();
+    config.server = "127.0.0.1:1".into();
+    config.extended = true;
+    config.identity = key_path("ed25519-encrypted");
+    let err = Client::new(config).unwrap_err();
+    assert!(matches!(err, Error::Identity(_)), "{err:?}");
+    assert_eq!(err.to_string(), "client key is encrypted: not supported");
+}
+
+#[test]
+fn an_ed25519_identity_with_extended_is_accepted() {
+    let mut config = Config::default();
+    config.server = "127.0.0.1:1".into();
+    config.extended = true;
+    config.identity = key_path("ed25519");
+    Client::new(config).unwrap();
+}
+
+/// A plain chisel-rs server does not accept client keys: the client falls back to its
+/// password and connects (decision 0006 §4).
+#[tokio::test]
+async fn an_identity_falls_back_to_the_password_on_a_plain_server() {
+    let mut server_config = chisel_server::Config::default();
+    server_config.key_seed = "client-handle-test".into();
+    server_config.auth = "alice:secret".into();
+    let server = chisel_server::Server::new(server_config).unwrap();
+    server.start("127.0.0.1", "0").await.unwrap();
+    let mut config = config(&server, free_port());
+    config.extended = true;
+    config.identity = key_path("ed25519");
+    config.auth = "alice:secret".into();
+    let client = Client::new(config).unwrap();
+    client.start().await.unwrap();
+    assert!(timeout(LONG, client.ready()).await.expect("connects"));
+    client.close();
+}
+
 #[test]
 fn an_unreadable_ca_is_a_tls_error() {
     let mut config = Config::default();

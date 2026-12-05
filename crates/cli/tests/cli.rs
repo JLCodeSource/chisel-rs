@@ -10,8 +10,14 @@ fn chisel(args: &[&str]) -> Output {
 /// Like `chisel`, but kills a client that is still running after 60s (an upper bound for a hang, not an expected wait: a healthy run returns as soon as the process exits), so a missing
 /// fail-fast check shows up as a failed assertion instead of a hang.
 fn chisel_bounded(args: &[&str]) -> Output {
+    chisel_bounded_env(args, &[])
+}
+
+/// [`chisel_bounded`] with `env` added to the environment.
+fn chisel_bounded_env(args: &[&str], env: &[(&str, &str)]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_chisel"))
         .args(args)
+        .envs(env.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -241,6 +247,83 @@ fn an_invalid_extension_domain_is_fatal() {
     assert!(err(&o).contains("invalid extension domain"), "{}", err(&o));
 }
 
+fn client_key(name: &str) -> String {
+    format!("{}/../client/tests/keys/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+// Decision 0006 §3: `--identity` is an extension flag, so it needs `--extended`.
+#[test]
+fn identity_flag_requires_extended() {
+    let key = client_key("ed25519");
+    let o = chisel_bounded(&["client", "--identity", &key, "http://127.0.0.1:1", "3000"]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let e = err(&o);
+    assert!(e.contains("flag --identity requires --extended"), "{e}");
+    assert!(!e.contains("Connecting"), "{e}");
+}
+
+// `CHISEL_IDENTITY` is the same setting as `--identity`, with the same rule.
+#[test]
+fn identity_env_requires_extended() {
+    let key = client_key("ed25519");
+    let o = chisel_bounded_env(
+        &["client", "http://127.0.0.1:1", "3000"],
+        &[("CHISEL_IDENTITY", &key)],
+    );
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let e = err(&o);
+    assert!(e.contains("flag --identity requires --extended"), "{e}");
+}
+
+// Decision 0006 §1: an encrypted client key fails at start-up, before connecting.
+#[test]
+fn encrypted_identity_fails_at_start_up() {
+    let key = client_key("ed25519-encrypted");
+    let port = common::free_port();
+    let remote = format!("127.0.0.1:{port}:127.0.0.1:1");
+    let o = chisel_bounded(&[
+        "client",
+        "--extended",
+        "--identity",
+        &key,
+        "http://127.0.0.1:1",
+        &remote,
+    ]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let e = err(&o);
+    assert!(e.contains("client key is encrypted: not supported"), "{e}");
+    assert!(!e.contains("Connecting"), "{e}");
+}
+
+// `CHISEL_IDENTITY` may carry the key itself; an ecdsa key is refused by type.
+#[test]
+fn inline_identity_env_names_an_unsupported_key_type() {
+    let key = std::fs::read_to_string(client_key("ecdsa")).unwrap();
+    let port = common::free_port();
+    let remote = format!("127.0.0.1:{port}:127.0.0.1:1");
+    let o = chisel_bounded_env(
+        &["client", "--extended", "http://127.0.0.1:1", &remote],
+        &[("CHISEL_IDENTITY", &key)],
+    );
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let e = err(&o);
+    assert!(
+        e.contains("client key type ecdsa-sha2-nistp256 is not supported: use an ed25519 key"),
+        "{e}"
+    );
+}
+
+// The client help lists `--identity` in its extensions block; the server help does not.
+#[test]
+fn identity_is_in_the_client_extensions_help_only() {
+    let client = out(&chisel(&["client", "--help"]));
+    let server = out(&chisel(&["server", "--help"]));
+    let block = client.split("chisel-rs extensions:").nth(1).expect("block");
+    assert!(block.contains("--identity"), "{client}");
+    assert!(block.contains("CHISEL_IDENTITY"), "{client}");
+    assert!(!server.contains("--identity"), "{server}");
+}
+
 // Go: client/client.go:170-173 checks every non-reverse local listener before connecting.
 #[test]
 fn unbindable_local_listener_is_fatal_before_connecting() {
@@ -384,8 +467,8 @@ fn extensions_block() -> String {
 
 /// Root help is Go's byte for byte. `server` and `client` help is Go's byte for byte as a
 /// prefix, followed only by the `chisel-rs extensions:` block (decision 0005 §1) and, for
-/// each command, its own extension flags (`--identities`, decision 0006 §3; `--chain`, decision
-/// 0012), in the same block: the shared lines have no closing blank line, each command's own
+/// each command, its own extension flags (`--identities` and `--identity`, decision 0006 §3;
+/// `--chain`, decision 0012), in the same block: the shared lines have no closing blank line, each command's own
 /// lines end the block.
 #[test]
 fn help_screens_match_go_byte_for_byte() {

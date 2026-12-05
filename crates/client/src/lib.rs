@@ -6,6 +6,7 @@
 
 mod connect;
 mod handle;
+mod identity;
 mod log;
 mod proxy;
 mod retry;

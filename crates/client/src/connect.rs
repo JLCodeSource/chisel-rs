@@ -1651,4 +1651,137 @@ mod tests {
         assert_eq!(credentials(None), (String::new(), String::new()));
         assert_eq!(credentials(Some("nocolon")), (String::new(), String::new()));
     }
+
+    /// An embedded plain chisel-rs server, which, like Go, does not accept client keys.
+    async fn plain_server(auth: &str) -> chisel_server::Server {
+        let mut config = chisel_server::Config::default();
+        config.key_seed = "client-identity-test".into();
+        config.auth = auth.into();
+        let server = chisel_server::Server::new(config).unwrap();
+        server.start("127.0.0.1", "0").await.unwrap();
+        server
+    }
+
+    /// A logger whose lines are collected, and the collected lines.
+    fn recording_log() -> (Logger, Arc<Mutex<Vec<String>>>) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let log = Logger::new(
+            "client",
+            true,
+            Some(chisel_core::log::LogSink::new(move |r| {
+                sink.lock().unwrap().push(r.line());
+            })),
+        );
+        (log, lines)
+    }
+
+    /// The test-only ed25519 client key.
+    fn test_identity() -> Arc<russh::keys::PrivateKey> {
+        crate::identity::load(include_str!("../tests/keys/ed25519")).unwrap()
+    }
+
+    /// The SSH handshake and authentication with `opts`, against `server` over TCP.
+    async fn authenticate(
+        server: &chisel_server::Server,
+        opts: Options<'_>,
+    ) -> Result<(Handle<Handler>, Ended), String> {
+        let addr = server.local_addr().unwrap();
+        let url = crate::server_url::parse_server_url(&addr.to_string()).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            connect_session(&url, opts, Serves::of(&[]), dial_tcp(&url, opts)),
+        )
+        .await
+        .expect("authentication stalled")
+    }
+
+    const FALLBACK_LINE: &str = "client: Server did not accept the client key (Go chisel, \
+chisel-rs without --extended/--identities, or key not authorised): using password";
+
+    /// Decision 0006 §4: a server that refuses the key (Go, or chisel-rs without
+    /// `--identities`) gets the `--auth` password next, and the fallback is logged.
+    #[tokio::test]
+    async fn a_refused_key_falls_back_to_the_auth_password() {
+        let server = plain_server("alice:secret").await;
+        let (log, lines) = recording_log();
+        let identity = test_identity();
+        let opts = Options {
+            log: &log,
+            auth: Some("alice:secret"),
+            identity: Some(&identity),
+            ..Options::default()
+        };
+        let (session, _ended) = authenticate(&server, opts).await.expect("fallback failed");
+        send_config(&session, &[], None, &log)
+            .await
+            .expect("config refused");
+        assert!(
+            lines.lock().unwrap().iter().any(|l| l == FALLBACK_LINE),
+            "{:?}",
+            lines.lock().unwrap()
+        );
+    }
+
+    /// Decision 0006 §4: with no `--auth` to fall back on, a refused key fails with the reason.
+    #[tokio::test]
+    async fn a_refused_key_without_auth_fails_with_the_reason() {
+        let server = plain_server("").await;
+        let (log, _lines) = recording_log();
+        let identity = test_identity();
+        let opts = Options {
+            log: &log,
+            identity: Some(&identity),
+            ..Options::default()
+        };
+        let err = authenticate(&server, opts).await.err().expect("connected");
+        assert!(
+            err.contains("server does not accept client keys, and no --auth password is set"),
+            "{err}"
+        );
+    }
+
+    /// A wrong `--auth` password after the fallback fails as a plain password failure does.
+    #[tokio::test]
+    async fn a_wrong_password_after_the_fallback_fails_as_before() {
+        let server = plain_server("alice:secret").await;
+        let (log, _lines) = recording_log();
+        let identity = test_identity();
+        let opts = Options {
+            log: &log,
+            auth: Some("alice:wrong"),
+            identity: Some(&identity),
+            ..Options::default()
+        };
+        let err = authenticate(&server, opts).await.err().expect("connected");
+        assert!(
+            err.starts_with("ssh: handshake failed: ssh: unable to authenticate"),
+            "{err}"
+        );
+    }
+
+    /// Without an identity nothing changes: password only, and no fallback line.
+    #[tokio::test]
+    async fn without_an_identity_the_password_is_used_alone() {
+        let server = plain_server("alice:secret").await;
+        let (log, lines) = recording_log();
+        let opts = Options {
+            log: &log,
+            auth: Some("alice:secret"),
+            ..Options::default()
+        };
+        let (session, _ended) = authenticate(&server, opts).await.expect("password failed");
+        send_config(&session, &[], None, &log)
+            .await
+            .expect("config refused");
+        assert!(
+            !lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("client key")),
+            "{:?}",
+            lines.lock().unwrap()
+        );
+    }
 }
