@@ -270,8 +270,9 @@ where
             .await;
         }
     };
-    // Tunnels are hijacked connections in Go: shutdown closes them at once, only plain
-    // requests are drained.
+    // Tunnels are hijacked connections in Go: shutdown stops waiting for them at once, and
+    // only plain requests are drained. The SSH session runs in a task of its own, so it lives
+    // on, as Go's does, until its client or the network ends it.
     let ended = tokio::select! {
         ended = tunnel_session(config, stream, &key, options, id, peer) => ended,
         () = stopped(&mut stop) => Ok(()),

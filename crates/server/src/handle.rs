@@ -400,8 +400,9 @@ impl Server {
                 result = session::serve(listener, &key, options, shutdown) => result,
                 _ = killed.wait_for(|k| *k) => Ok(()),
             };
-            // The serve future, with the listener and every session, is dropped by now, so
-            // nothing listens once `wait` returns.
+            // The serve future, with the listener, is dropped by now, so nothing listens once
+            // `wait` returns. Established SSH sessions run in tasks of their own and live on,
+            // like Go's hijacked connections.
             stop_watchers();
             finisher.finish(result);
         });
@@ -433,16 +434,26 @@ impl Server {
         self.wait().await
     }
 
-    /// Stop gracefully, like cancelling Go's `StartContext` context: stop accepting, close
-    /// the tunnels and give plain HTTP requests `CHISEL_SHUTDOWN_GRACE` (5s) to finish.
+    /// Stop gracefully, like cancelling Go's `StartContext` context: stop accepting and give
+    /// plain HTTP requests `CHISEL_SHUTDOWN_GRACE` (5s) to finish.
+    ///
+    /// Connected clients keep their sessions, as in Go: a WebSocket tunnel is a hijacked
+    /// connection, which Go's `http.Server.Shutdown` leaves to its handler
+    /// (`share/cnet/http_server.go:46-74`). A session ends when its client or the network ends
+    /// it, or when the process exits.
     pub fn shutdown(&self) {
         if let Some(stop) = self.lock().as_mut().and_then(|r| r.stop.take()) {
             let _ = stop.send(());
         }
     }
 
-    /// Stop now, dropping every connection (Go `Close`). Once [`Server::wait`] returns,
-    /// nothing listens.
+    /// Stop now, with no grace period (Go `Close`): drop the listener and every connection
+    /// that has not become a tunnel yet. Once [`Server::wait`] returns, nothing listens.
+    ///
+    /// Connected clients keep their sessions, as in Go: `Close` is `http.Server.Close`, which
+    /// leaves hijacked connections, every WebSocket tunnel among them, to their handlers
+    /// (`server/server.go:189-191`, `share/cnet/http_server.go:76-83`). A session ends when
+    /// its client or the network ends it, or when the process exits.
     pub fn close(&self) {
         if let Some(running) = self.lock().as_ref() {
             running.kill.send_replace(true);
