@@ -8,8 +8,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 var buildOnce sync.Once
@@ -48,8 +50,20 @@ func BuildGoStamped(t testing.TB, version string) string {
 	if err := goBuild(modDir, out, "-ldflags", "-X github.com/jpillora/chisel/share.BuildVersion="+version); err != nil {
 		t.Fatalf("stamped build: %v", err)
 	}
+	// The first launch of a freshly built executable belongs to the build, not
+	// to the test: on Windows the antivirus scans a new .exe when it first runs,
+	// and on a hosted runner that has taken over the 10s a test gives a
+	// `--version` run (crs-7z5d). The workflow does the same for the binaries it
+	// builds. Checking the output also proves the stamp took.
+	if got := strings.TrimSpace(Run(t, Cmd{Bin: out, Args: []string{"--version"}}, firstRunTimeout).Stdout); got != version {
+		t.Fatalf("stamped build reports version %q, want %q", got, version)
+	}
 	return out
 }
+
+// firstRunTimeout bounds a new binary's first launch, scan included: a
+// build-sized budget, not a run-sized one.
+const firstRunTimeout = 2 * time.Minute
 
 // goModuleDir finds the Go chisel module (upstream/chisel in the repo modDir) by
 // walking up from the working directory.
