@@ -121,7 +121,14 @@ func (c *SSHConn) TrySendConfigVersion(t testing.TB, version string, remotes ...
 	if err != nil {
 		t.Fatal(err)
 	}
-	ok, reply, err := c.SendRequest("config", true, cfg)
+	return c.TrySendConfigRaw(t, cfg)
+}
+
+// TrySendConfigRaw sends payload, as it is, as the "config" request: whether the server
+// accepted it, and its reply payload.
+func (c *SSHConn) TrySendConfigRaw(t testing.TB, payload []byte) (bool, string) {
+	t.Helper()
+	ok, reply, err := c.SendRequest("config", true, payload)
 	if err != nil {
 		t.Fatalf("config request: %v", err)
 	}

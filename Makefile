@@ -80,6 +80,17 @@ ratchet-update:
 	COUNT=2 $(MAKE) conformance
 	cd conformance && go run ./cmd/ratchet -update
 
+# Decision 0005 §5: the whole parity suite again, with every Rust binary started with
+# --extended, against the same expectations (results in conformance/results/extended).
+.PHONY: ratchet-extended
+ratchet-extended:
+	EXTENDED=1 $(MAKE) ratchet
+
+# Decision 0005 §6: the extension suite, conformance/ext, against conformance/expectations/ext.
+.PHONY: ratchet-ext
+ratchet-ext:
+	EXT=1 $(MAKE) ratchet
+
 # Go-chisel coverage gap report: conformance/coverage/report.md (see conformance/coverage/README.md).
 .PHONY: coverage
 coverage:

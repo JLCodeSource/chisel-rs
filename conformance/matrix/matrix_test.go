@@ -228,6 +228,7 @@ func TestLaneArgs(t *testing.T) {
 		{matrix.Lane{Run: "TestTLS"}, []string{"test", "-json", "-count=1", "-run", "TestTLS", "."}},
 		{matrix.Lane{Count: 2}, []string{"test", "-json", "-count=2", "."}},
 		{matrix.Lane{Slow: true, Run: "^TestSlow", Count: 2}, []string{"test", "-timeout", "30m", "-json", "-count=2", "-run", "^TestSlow", "."}},
+		{matrix.Lane{Pkg: "./ext"}, []string{"test", "-json", "-count=1", "./ext"}},
 	} {
 		if got := c.lane.Args(); !slices.Equal(got, c.want) {
 			t.Errorf("%+v: Args = %v, want %v", c.lane, got, c.want)
@@ -401,5 +402,79 @@ func TestFromEnvRejectsAnUnknownOS(t *testing.T) {
 	_, err := matrix.FromEnv(func(k string) string { return map[string]string{"CONFORMANCE_OS": "linux"}[k] })
 	if err == nil || !strings.Contains(err.Error(), "CONFORMANCE_OS") {
 		t.Fatalf("err = %v, want one naming CONFORMANCE_OS (linux is the default lane, not a value)", err)
+	}
+}
+
+// laneEnv is a getenv over vars.
+func laneEnv(vars map[string]string) func(string) string {
+	return func(k string) string { return vars[k] }
+}
+
+// EXTENDED=1 (decision 0005 §5) reruns the whole parity suite with every Rust binary in
+// extension mode, against the same expectations, so its results go to their own directory.
+func TestLaneExtendedRerunsTheParitySuiteWithOwnResults(t *testing.T) {
+	l := matrix.LaneFor(laneEnv(map[string]string{"EXTENDED": "1"}))
+	if !l.Extended || l.Ext || l.ExportImpls || l.ExpectDir != "expectations" || l.ResultsDir != "results/extended" || l.Run != "" {
+		t.Fatalf("extended lane = %+v", l)
+	}
+	if args := l.Args(); args[len(args)-1] != "." {
+		t.Fatalf("extended Args = %v, want the parity package", args)
+	}
+}
+
+// EXT=1 (decision 0005 §6) runs the extension suite, conformance/ext, against
+// expectations/ext, and is the only lane that tells the tests which side is Rust.
+func TestLaneExtRunsTheExtPackageWithImpls(t *testing.T) {
+	l := matrix.LaneFor(laneEnv(map[string]string{"EXT": "1", "COUNT": "2"}))
+	if !l.Ext || l.Extended || !l.ExportImpls || l.ExpectDir != "expectations/ext" || l.ResultsDir != "results/ext" {
+		t.Fatalf("ext lane = %+v", l)
+	}
+	want := []string{"test", "-json", "-count=2", "./ext"}
+	if args := l.Args(); !slices.Equal(args, want) {
+		t.Fatalf("ext Args = %v, want %v", args, want)
+	}
+}
+
+// The extension lanes stand alone: each has one set of expectations and results.
+func TestFromEnvRejectsMixedExtensionLanes(t *testing.T) {
+	for _, vars := range []map[string]string{
+		{"EXT": "1", "EXTENDED": "1"},
+		{"EXT": "1", "SLOW": "1"},
+		{"EXTENDED": "1", "SLOW": "1"},
+		{"EXT": "1", "CONFORMANCE_OS": "macos"},
+		{"EXTENDED": "1", "CONFORMANCE_OS": "windows"},
+	} {
+		if _, err := matrix.FromEnv(laneEnv(vars)); err == nil {
+			t.Errorf("%v: want an error", vars)
+		}
+	}
+	for _, vars := range []map[string]string{{"EXT": "1"}, {"EXTENDED": "1", "COMBO": "rust-go"}} {
+		if _, err := matrix.FromEnv(laneEnv(vars)); err != nil {
+			t.Errorf("%v: %v", vars, err)
+		}
+	}
+}
+
+// With ExportImpls (the ext lane only) each combo's process learns which implementation
+// each side is; otherwise the parity suite stays implementation-blind, even if the
+// variables are set in the ambient environment.
+func TestRunExportsImplsOnlyWhenAsked(t *testing.T) {
+	t.Setenv("CHISEL_CLIENT_IMPL", "ambient")
+	t.Setenv("CHISEL_SERVER_IMPL", "ambient")
+	for _, export := range []bool{false, true} {
+		fr := &fakeRunner{}
+		_, err := matrix.Run(matrix.Config{OutDir: t.TempDir(), Runner: fr.run, ExportImpls: export})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, c := range matrix.Combos() {
+			client, server := envOf(fr.envs[i], "CHISEL_CLIENT_IMPL"), envOf(fr.envs[i], "CHISEL_SERVER_IMPL")
+			if export && (client != c.Client || server != c.Server) {
+				t.Errorf("%s: impls = %q, %q", c.Name(), client, server)
+			}
+			if !export && (client != "" || server != "") {
+				t.Errorf("%s: impls leaked into the parity suite: %q, %q", c.Name(), client, server)
+			}
+		}
 	}
 }

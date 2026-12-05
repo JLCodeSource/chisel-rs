@@ -12,7 +12,10 @@ concurrency:
 # Lanes: "unit", "build" and "coverage" start together; each of the four
 # "combo" jobs needs the binaries from "build"; "ratchet" is the gate over their
 # results. "coverage" builds its own instrumented Go binary, and the gate never
-# waits for it (pf-wrt).
+# waits for it (pf-wrt). Decision 0005's extension lanes also need "build":
+# "extended-combo" reruns the parity suite per combo with every Rust binary in
+# extension mode (EXTENDED=1, gated by "ratchet" against the same expectations),
+# and "ext" runs and gates the extension suite, conformance/ext (EXT=1).
 jobs:
   # Pull requests are filtered here, not on the trigger, so the workflow always starts and
   # the gate below always reports (crs-rgax). Pushes keep the filter on the trigger.
@@ -113,9 +116,89 @@ jobs:
           path: conformance/results/${{ matrix.combo }}.json
           retention-days: 7
 
+  extended-combo:
+    name: Extended ${{ matrix.combo }}
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        combo: [go-go, rust-go, go-rust, rust-rust]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+          cache-dependency-path: conformance/go.sum
+      - uses: actions/download-artifact@v8
+        with:
+          name: chisel-bins
+          path: bins
+      - name: Run the parity suite with --extended Rust binaries
+        env:
+          EXTENDED: 1
+          COMBO: ${{ matrix.combo }}
+          COUNT: 2
+        run: |
+          chmod +x bins/*
+          export CHISEL_GO_BIN="$PWD/bins/chisel-go" CHISEL_RUST_BIN="$PWD/bins/chisel-rust"
+          cd conformance && go run ./cmd/matrix
+      - name: Failing tests
+        if: always()
+        env:
+          EXTENDED: 1
+          COMBO: ${{ matrix.combo }}
+        run: cd conformance && go run ./cmd/summary
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: conformance-extended-results-${{ matrix.combo }}
+          path: conformance/results/extended/${{ matrix.combo }}.json
+          retention-days: 7
+
+  ext:
+    name: Extension suite
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+          cache-dependency-path: conformance/go.sum
+      - uses: actions/download-artifact@v8
+        with:
+          name: chisel-bins
+          path: bins
+      - name: Run the extension suite
+        env:
+          EXT: 1
+          COUNT: 2
+        run: |
+          chmod +x bins/*
+          export CHISEL_GO_BIN="$PWD/bins/chisel-go" CHISEL_RUST_BIN="$PWD/bins/chisel-rust"
+          cd conformance && go run ./cmd/matrix
+      - name: Summary (failing tests)
+        if: always()
+        env:
+          EXT: 1
+        run: cd conformance && go run ./cmd/summary
+      - name: Extension ratchet gate
+        env:
+          EXT: 1
+        run: cd conformance && go run ./cmd/ratchet
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: conformance-ext-results
+          path: conformance/results/ext/
+          retention-days: 7
+
   ratchet:
     name: Conformance ratchet
-    needs: [changes, combo]
+    needs: [changes, combo, extended-combo]
     if: ${{ !cancelled() && needs.changes.outputs.run == 'true' }}
     runs-on: ubuntu-latest
     steps:
@@ -134,6 +217,15 @@ jobs:
         run: cd conformance && go run ./cmd/summary
       - name: Ratchet gate
         run: cd conformance && go run ./cmd/ratchet
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: conformance-extended-results-*
+          path: conformance/results/extended
+          merge-multiple: true
+      - name: Extended ratchet gate (the parity expectations, --extended Rust binaries)
+        env:
+          EXTENDED: 1
+        run: cd conformance && go run ./cmd/summary && go run ./cmd/ratchet
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -168,7 +260,7 @@ jobs:
   # because a skipped gate would count as passing.
   gate:
     name: Conformance gate
-    needs: [changes, unit, build, combo, ratchet]
+    needs: [changes, unit, build, combo, extended-combo, ext, ratchet]
     if: always()
     runs-on: ubuntu-latest
     steps:
