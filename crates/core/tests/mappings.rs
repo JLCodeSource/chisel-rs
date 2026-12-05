@@ -516,6 +516,80 @@ fn a_name_rule_refuses_internal_addresses() {
     );
 }
 
+/// Review answer 3 on 0011 (crs-t6dx): loopback, link-local (cloud metadata at
+/// 169.254.169.254) and unspecified addresses are reached only through a CIDR rule that
+/// lies wholly within those blocks, so `0.0.0.0/0` or `::/0` does not reach them, whether
+/// asked for by address or by a name resolving to one.
+#[test]
+fn a_broad_cidr_rule_does_not_reach_internal_addresses() {
+    let everything = policy(json!({"max": 1, "forward": [
+        {"to": "0.0.0.0/0", "ports": "1024-65535"},
+        {"to": "::/0", "ports": "1024-65535"},
+        {"to": "0.0.0.0/1", "ports": "8080"},
+        {"to": "169.254.0.0/15", "ports": "8080"},
+        {"to": "fe80::/9", "ports": "8080"}
+    ]}));
+    for internal in [
+        "127.0.0.1",
+        "127.9.9.9",
+        "169.254.169.254",
+        "0.0.0.0",
+        "::1",
+        "::",
+        "fe80::1",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+    ] {
+        for port in [1024, 8080] {
+            let literal = everything.check_forward(internal, port, Proto::Tcp, false, never);
+            assert!(literal.is_err(), "{internal}:{port}: {literal:?}");
+        }
+        let named = everything.check_forward(
+            "metadata.example",
+            8080,
+            Proto::Tcp,
+            false,
+            resolves(&[internal]),
+        );
+        assert!(named.is_err(), "metadata.example -> {internal}: {named:?}");
+    }
+    for public in [
+        "8.8.8.8",
+        "10.0.0.1",
+        "169.255.0.1",
+        "126.0.0.1",
+        "2001:db8::1",
+    ] {
+        assert_eq!(
+            everything.check_forward(public, 1024, Proto::Tcp, false, never),
+            Ok(ips(&[public]))
+        );
+    }
+    let exact = policy(json!({"max": 1, "forward": [
+        {"to": "127.0.0.1/32", "ports": "8080"},
+        {"to": "::1", "ports": "8080"},
+        {"to": "169.254.169.254", "ports": "80"}
+    ]}));
+    assert_eq!(
+        exact.check_forward("127.0.0.1", 8080, Proto::Tcp, false, never),
+        Ok(ips(&["127.0.0.1"]))
+    );
+    assert_eq!(
+        exact.check_forward("::1", 8080, Proto::Tcp, false, never),
+        Ok(ips(&["::1"]))
+    );
+    assert!(
+        exact
+            .check_forward("169.254.169.254", 80, Proto::Tcp, false, never)
+            .is_ok()
+    );
+    assert!(
+        exact
+            .check_forward("127.0.0.2", 8080, Proto::Tcp, false, never)
+            .is_err()
+    );
+}
+
 /// An address literal is never matched against a name rule.
 #[test]
 fn an_address_literal_is_checked_against_cidr_rules_only() {
