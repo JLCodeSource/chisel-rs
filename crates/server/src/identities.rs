@@ -131,37 +131,64 @@ fn unanchored_remotes(identity: &Identity) -> impl Iterator<Item = &str> {
 
 #[cfg(test)]
 pub(crate) mod test_keys {
-    //! Throwaway ed25519 keys, generated with `ssh-keygen -t ed25519` for these tests only.
+    //! Throwaway ed25519 keys, generated afresh for each test run: no key material in the
+    //! source.
 
-    pub const ALICE: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIaLqrg61J/Pc+UZJBwyUWikv/ME1kk5lZV2ybPFhIuS test-alice";
-    pub const ALICE_FINGERPRINT: &str = "SHA256:dI+nx3aKOLMZ2YNAT7RpHcAJbdd+pQ+6+bTH3wZCkqg";
-    pub const ALICE_PRIVATE: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
-b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
-QyNTUxOQAAACCGi6q4OtSfz3PlGSQcMlFopL/zBNZJOZWVdsmzxYSLkgAAAJC0tc1ktLXN
-ZAAAAAtzc2gtZWQyNTUxOQAAACCGi6q4OtSfz3PlGSQcMlFopL/zBNZJOZWVdsmzxYSLkg
-AAAEA0c4HLaDCCZhOqBiWaUpjPtm71ZFQfixpx8fLYHp0xSYaLqrg61J/Pc+UZJBwyUWik
-v/ME1kk5lZV2ybPFhIuSAAAACnRlc3QtYWxpY2UBAgM=
------END OPENSSH PRIVATE KEY-----
-";
-    pub const CI: &str =
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIM4WgJQhdSozBGmCUQUYVUjSvJUSa1TzKKDLEU4+rGmA test-ci";
-    pub const CI_FINGERPRINT: &str = "SHA256:phPuN9hvYeCP82Kw53XVw00wIRdi4hpnYOgRYJH+AXk";
-    pub const CI_PRIVATE: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
-b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
-QyNTUxOQAAACDOFoCUIXUqMwRpglEFGFVI0ryVEmtU8yigyxFOPqxpgAAAAJDpTFSW6UxU
-lgAAAAtzc2gtZWQyNTUxOQAAACDOFoCUIXUqMwRpglEFGFVI0ryVEmtU8yigyxFOPqxpgA
-AAAEB+XGM4ikhUxknVp42AiNcNVWRS65cozhnRrGOqFxYw1c4WgJQhdSozBGmCUQUYVUjS
-vJUSa1TzKKDLEU4+rGmAAAAAB3Rlc3QtY2kBAgMEBQY=
------END OPENSSH PRIVATE KEY-----
-";
-    pub const PHONE: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPN6WNj6u5fz7m/LoOfHIlhVBzboYRegIPMlSOavaUbo test-phone";
+    use std::sync::{Arc, OnceLock};
 
-    /// The public half of one of the private keys above.
-    pub fn public(private: &str) -> russh::keys::PublicKey {
-        russh::keys::PrivateKey::from_openssh(private)
-            .unwrap()
-            .public_key()
-            .clone()
+    use russh::keys::PrivateKey;
+    use russh::keys::ssh_key::private::Ed25519Keypair;
+
+    /// A generated key with its OpenSSH public line and fingerprint.
+    pub struct TestKey {
+        pub private: Arc<PrivateKey>,
+        /// `ssh-ed25519 AAAA… <comment>`, as an identities file lists it.
+        pub line: String,
+        pub fingerprint: String,
+    }
+
+    impl TestKey {
+        fn generate(comment: &str) -> TestKey {
+            let mut private = PrivateKey::from(Ed25519Keypair::from_seed(&random_seed()));
+            private.set_comment(comment);
+            let public = private.public_key();
+            TestKey {
+                line: public.to_openssh().unwrap(),
+                fingerprint: chisel_core::identities::fingerprint(public),
+                private: Arc::new(private),
+            }
+        }
+
+        pub fn public(&self) -> &russh::keys::PublicKey {
+            self.private.public_key()
+        }
+    }
+
+    /// 32 bytes from std's randomly keyed hasher: enough for a test key, with no extra
+    /// dependency.
+    fn random_seed() -> [u8; 32] {
+        use std::hash::BuildHasher;
+        let state = std::collections::hash_map::RandomState::new();
+        let mut seed = [0u8; 32];
+        for (i, chunk) in seed.chunks_mut(8).enumerate() {
+            chunk.copy_from_slice(&state.hash_one(i).to_le_bytes());
+        }
+        seed
+    }
+
+    pub fn alice() -> &'static TestKey {
+        static KEY: OnceLock<TestKey> = OnceLock::new();
+        KEY.get_or_init(|| TestKey::generate("test-alice"))
+    }
+
+    pub fn ci() -> &'static TestKey {
+        static KEY: OnceLock<TestKey> = OnceLock::new();
+        KEY.get_or_init(|| TestKey::generate("test-ci"))
+    }
+
+    pub fn phone() -> &'static TestKey {
+        static KEY: OnceLock<TestKey> = OnceLock::new();
+        KEY.get_or_init(|| TestKey::generate("test-phone"))
     }
 }
 
@@ -215,8 +242,8 @@ mod tests {
 
     fn two_identities() -> serde_json::Value {
         serde_json::json!({
-            "alice": {"keys": [ALICE, PHONE], "remotes": ["^0.0.0.0:3000$"]},
-            "ci": {"keys": [CI], "remotes": ["*"]},
+            "alice": {"keys": [alice().line, phone().line], "remotes": ["^0.0.0.0:3000$"]},
+            "ci": {"keys": [ci().line], "remotes": ["*"]},
         })
     }
 
@@ -240,13 +267,13 @@ mod tests {
         let file = File::new("find", &two_identities());
         let ids = Identities::load(file.path(), Arc::default(), crate::log::stderr()).unwrap();
         assert_eq!(
-            ids.find(&public(ALICE_PRIVATE)),
+            ids.find(alice().public()),
             Some(Principal {
                 name: "alice".into(),
-                fingerprint: ALICE_FINGERPRINT.into(),
+                fingerprint: alice().fingerprint.clone(),
             })
         );
-        assert_eq!(ids.owner(CI_FINGERPRINT).as_deref(), Some("ci"));
+        assert_eq!(ids.owner(&ci().fingerprint).as_deref(), Some("ci"));
         assert!(ids.get("alice").unwrap().has_access("0.0.0.0:3000"));
         assert!(ids.get("bob").is_none());
     }
@@ -256,7 +283,7 @@ mod tests {
         let file = File::new("empty", &serde_json::json!({}));
         let ids = Identities::load(file.path(), Arc::default(), crate::log::stderr()).unwrap();
         assert!(ids.is_empty());
-        assert_eq!(ids.find(&public(ALICE_PRIVATE)), None);
+        assert_eq!(ids.find(alice().public()), None);
     }
 
     #[test]
@@ -271,7 +298,10 @@ mod tests {
             err.starts_with("Failed to read identities file: /nonexistent/ids.json, error: "),
             "{err}"
         );
-        let file = File::new("invalid", &serde_json::json!({"a:b": {"keys": [ALICE]}}));
+        let file = File::new(
+            "invalid",
+            &serde_json::json!({"a:b": {"keys": [alice().line]}}),
+        );
         let err = Identities::load(file.path(), Arc::default(), crate::log::stderr()).unwrap_err();
         assert_eq!(
             err,
@@ -283,7 +313,7 @@ mod tests {
     fn unanchored_remotes_and_names_shared_with_password_users_are_warned_about() {
         let file = File::new(
             "warn",
-            &serde_json::json!({"alice": {"keys": [ALICE], "remotes": ["0.0.0.0:3000", "^ok$", "*"]}}),
+            &serde_json::json!({"alice": {"keys": [alice().line], "remotes": ["0.0.0.0:3000", "^ok$", "*"]}}),
         );
         let users = crate::users::Users::default();
         users.upsert(chisel_core::users::User::allow_all("alice", "pw"));
@@ -316,13 +346,13 @@ mod tests {
         let mut changed = ids.subscribe();
         file.rewrite("{");
         assert!(ids.reload().is_err());
-        assert_eq!(ids.owner(ALICE_FINGERPRINT).as_deref(), Some("alice"));
+        assert_eq!(ids.owner(&alice().fingerprint).as_deref(), Some("alice"));
         assert!(!changed.has_changed().unwrap(), "a failed reload notified");
-        file.rewrite(&serde_json::json!({"ci": {"keys": [CI]}}).to_string());
+        file.rewrite(&serde_json::json!({"ci": {"keys": [ci().line]}}).to_string());
         ids.reload().unwrap();
         assert!(changed.has_changed().unwrap(), "a reload did not notify");
         changed.mark_unchanged();
-        assert_eq!(ids.owner(ALICE_FINGERPRINT), None);
+        assert_eq!(ids.owner(&alice().fingerprint), None);
         assert!(
             !ids.get("ci").unwrap().has_access("x:1"),
             "remotes now absent"
@@ -337,9 +367,9 @@ mod tests {
         let ids =
             Arc::new(Identities::load(file.path(), Arc::default(), crate::log::stderr()).unwrap());
         let watcher = tokio::spawn(ids.clone().watch());
-        file.rewrite(&serde_json::json!({"bob": {"keys": [ALICE]}}).to_string());
+        file.rewrite(&serde_json::json!({"bob": {"keys": [alice().line]}}).to_string());
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         watcher.abort();
-        assert_eq!(ids.owner(ALICE_FINGERPRINT).as_deref(), Some("bob"));
+        assert_eq!(ids.owner(&alice().fingerprint).as_deref(), Some("bob"));
     }
 }

@@ -1513,8 +1513,8 @@ mod tests {
             write_identities(
                 &path,
                 &serde_json::json!({
-                    "alice": {"keys": [ALICE], "remotes": ["^localhost:3000$"]},
-                    "ci": {"keys": [CI], "remotes": ["*"]},
+                    "alice": {"keys": [alice().line], "remotes": ["^localhost:3000$"]},
+                    "ci": {"keys": [ci().line], "remotes": ["*"]},
                 }),
             );
             let ids =
@@ -1537,11 +1537,10 @@ mod tests {
         async fn with_key(
             handle: &mut client::Handle<Client>,
             user: &str,
-            private: &str,
+            key: &TestKey,
         ) -> russh::client::AuthResult {
-            let key = russh::keys::PrivateKey::from_openssh(private).unwrap();
             handle
-                .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), None))
+                .authenticate_publickey(user, PrivateKeyWithHashAlg::new(key.private.clone(), None))
                 .await
                 .unwrap()
         }
@@ -1568,7 +1567,7 @@ mod tests {
             let (mut handle, _stop) = connect_ssh(options).await;
             let none = handle.authenticate_none("alice").await.unwrap();
             assert_eq!(methods(&none), [MethodKind::Password]);
-            let key = with_key(&mut handle, "alice", ALICE_PRIVATE).await;
+            let key = with_key(&mut handle, "alice", alice()).await;
             assert_eq!(methods(&key), [MethodKind::Password]);
             let wrong = handle
                 .authenticate_password("alice", "wrong")
@@ -1587,7 +1586,7 @@ mod tests {
             std::fs::remove_file(&path).unwrap();
             let none = handle.authenticate_none("").await.unwrap();
             assert_eq!(methods(&none), [MethodKind::Password]);
-            let key = with_key(&mut handle, "", ALICE_PRIVATE).await;
+            let key = with_key(&mut handle, "", alice()).await;
             assert_eq!(methods(&key), [MethodKind::Password]);
         }
 
@@ -1608,7 +1607,7 @@ mod tests {
             for user in ["", "alice"] {
                 let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
                 assert!(
-                    with_key(&mut handle, user, ALICE_PRIVATE).await.success(),
+                    with_key(&mut handle, user, alice()).await.success(),
                     "{user:?}"
                 );
             }
@@ -1621,17 +1620,17 @@ mod tests {
             let (path, ids) = identities("mismatch");
             let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
             std::fs::remove_file(&path).unwrap();
-            assert!(!with_key(&mut handle, "ci", ALICE_PRIVATE).await.success());
+            assert!(!with_key(&mut handle, "ci", alice()).await.success());
         }
 
         #[tokio::test]
         async fn an_unknown_key_is_refused() {
             let (path, ids) = identities("unknown");
-            write_identities(&path, &serde_json::json!({"ci": {"keys": [CI]}}));
+            write_identities(&path, &serde_json::json!({"ci": {"keys": [ci().line]}}));
             ids.reload().unwrap();
             let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
             std::fs::remove_file(&path).unwrap();
-            assert!(!with_key(&mut handle, "", ALICE_PRIVATE).await.success());
+            assert!(!with_key(&mut handle, "", alice()).await.success());
         }
 
         /// §4: with identities but no password users, password auth is closed, not open.
@@ -1684,7 +1683,7 @@ mod tests {
         async fn the_identitys_remotes_gate_the_config() {
             let (path, ids) = identities("acl");
             let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
-            assert!(with_key(&mut handle, "", ALICE_PRIVATE).await.success());
+            assert!(with_key(&mut handle, "", alice()).await.success());
             std::fs::remove_file(&path).unwrap();
             let reply = handle
                 .global_request("config", &config(&["3001:localhost:3001"]))
@@ -1695,7 +1694,7 @@ mod tests {
                 GlobalRequestReply::Failure(b"server: access to 'localhost:3001' denied".to_vec())
             );
             let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
-            assert!(with_key(&mut handle, "", ALICE_PRIVATE).await.success());
+            assert!(with_key(&mut handle, "", alice()).await.success());
             let reply = handle
                 .global_request("config", &config(&["3000:localhost:3000"]))
                 .await
@@ -1711,7 +1710,7 @@ mod tests {
             let dest = target.local_addr().unwrap().to_string();
             let (path, ids) = identities("channel-acl");
             let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
-            assert!(with_key(&mut handle, "", CI_PRIVATE).await.success());
+            assert!(with_key(&mut handle, "", ci()).await.success());
             let reply = handle.global_request("config", &config(&[])).await.unwrap();
             assert_eq!(reply, GlobalRequestReply::Success(Vec::new()));
             assert!(
@@ -1722,7 +1721,7 @@ mod tests {
             );
             write_identities(
                 &path,
-                &serde_json::json!({"ci": {"keys": [CI], "remotes": ["^nowhere$"]}}),
+                &serde_json::json!({"ci": {"keys": [ci().line], "remotes": ["^nowhere$"]}}),
             );
             ids.reload().unwrap();
             std::fs::remove_file(&path).unwrap();
@@ -1736,10 +1735,10 @@ mod tests {
         async fn revoking_a_key_closes_its_session() {
             let (path, ids) = identities("revoke");
             let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
-            assert!(with_key(&mut handle, "", ALICE_PRIVATE).await.success());
+            assert!(with_key(&mut handle, "", alice()).await.success());
             let reply = handle.global_request("config", &config(&[])).await.unwrap();
             assert_eq!(reply, GlobalRequestReply::Success(Vec::new()));
-            write_identities(&path, &serde_json::json!({"ci": {"keys": [CI]}}));
+            write_identities(&path, &serde_json::json!({"ci": {"keys": [ci().line]}}));
             ids.reload().unwrap();
             std::fs::remove_file(&path).unwrap();
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -1756,8 +1755,11 @@ mod tests {
         async fn moving_a_key_to_another_identity_closes_its_session() {
             let (path, ids) = identities("move");
             let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
-            assert!(with_key(&mut handle, "", ALICE_PRIVATE).await.success());
-            write_identities(&path, &serde_json::json!({"mallory": {"keys": [ALICE]}}));
+            assert!(with_key(&mut handle, "", alice()).await.success());
+            write_identities(
+                &path,
+                &serde_json::json!({"mallory": {"keys": [alice().line]}}),
+            );
             ids.reload().unwrap();
             std::fs::remove_file(&path).unwrap();
             let reply = handle.global_request("config", &config(&[])).await;
