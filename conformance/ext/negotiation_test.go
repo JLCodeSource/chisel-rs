@@ -81,11 +81,7 @@ func sendConfig(t *testing.T, s *harness.Server, payload string) (bool, string) 
 	t.Helper()
 	sc := harness.DialSSH(t, s.Port, "", "")
 	defer sc.Close()
-	ok, reply, err := sc.SendRequest("config", true, []byte(payload))
-	if err != nil {
-		t.Fatalf("config request: %v", err)
-	}
-	return ok, string(reply)
+	return sc.TrySendConfigRaw(t, []byte(payload))
 }
 
 // An extended chisel-rs client against Go chisel (§2 row 2): Go ignores the offer, the client

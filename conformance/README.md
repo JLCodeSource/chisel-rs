@@ -44,7 +44,7 @@ and names what it skipped. Review the diff before committing it.
 `AssertRoundTrip`, `AssertTunnel`, `ServerBin`/`ClientBin`, `ParseTags`,
 `StartServerEnv`/`StartClientEnv` (extra env), `SpawnServer`/`SpawnClient` (no
 wait, for processes expected to fail), `Proc.WaitExit`, `Run` (run to completion; split stdout/stderr and exit code), `Server.Fingerprint`,
-`KeyGen`, `LegacyFingerprint`, `DialSSH` + `SendConfig`/`TrySendConfig` (raw websocket+SSH peer),
+`KeyGen`, `LegacyFingerprint`, `DialSSH` + `SendConfig`/`TrySendConfig`/`TrySendConfigRaw` (raw websocket+SSH peer), `RequireCombo`/`Extended`/`ClientImpl`/`ServerImpl` (extension suite only),
 `SocksConnect`/`SocksDialContext` (minimal SOCKS5 client), `WriteAuthFile`.
 
 ## Tags
