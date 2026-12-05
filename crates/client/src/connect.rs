@@ -910,6 +910,7 @@ fn ssh_config() -> client::Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chisel_core::extensions::Capability;
 
     /// The negotiated cipher follows the client's order, so the client must lead with GCM.
     #[test]
@@ -1097,6 +1098,93 @@ mod tests {
         send_config(&session, &[])
             .await
             .expect("config over the duplex stream refused");
+    }
+
+    /// A logger whose lines are collected.
+    fn captured() -> (Logger, Arc<Mutex<Vec<String>>>) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let log = Logger::new(
+            "client",
+            false,
+            Some(chisel_core::log::LogSink::new(move |r| {
+                sink.lock().unwrap().push(r.line());
+            })),
+        );
+        (log, lines)
+    }
+
+    /// Stand-in capability until extensions exist.
+    const AUTH: Capability = Capability {
+        name: "auth",
+        versions: &[1, 2],
+        wire_names: false,
+    };
+
+    fn ok(payload: &[u8]) -> GlobalRequestReply {
+        GlobalRequestReply::Success(payload.to_vec())
+    }
+
+    /// Go's client reads any payload of a `config` success as an error
+    /// (`client/client_connect.go:135-137`), so a client that sent no offer does too
+    /// (decision 0005 §2).
+    #[test]
+    fn without_an_offer_a_reply_payload_is_an_error_like_go() {
+        let (log, lines) = captured();
+        assert_eq!(read_reply(ok(b""), None, &log), Ok(Extensions::default()));
+        assert_eq!(
+            read_reply(ok(b"surprise"), None, &log),
+            Err("surprise".to_string())
+        );
+        assert!(lines.lock().unwrap().is_empty());
+    }
+
+    /// A refusal is the same with or without an offer.
+    #[test]
+    fn a_refusal_is_an_error_with_or_without_an_offer() {
+        let (log, _) = captured();
+        let ours = Negotiation {
+            capabilities: vec![AUTH],
+            domain: None,
+        };
+        let offer = Offer::of(&ours.capabilities);
+        let denied = || GlobalRequestReply::Failure(b"access denied".to_vec());
+        assert_eq!(
+            read_reply(denied(), None, &log),
+            Err("access denied".to_string())
+        );
+        assert_eq!(
+            read_reply(denied(), Some((&ours, &offer)), &log),
+            Err("access denied".to_string())
+        );
+    }
+
+    /// Decision 0005 §2-§3: with an offer, the payload is the answer; a malformed one leaves
+    /// plain mode on, with a warning.
+    #[test]
+    fn with_an_offer_the_payload_is_the_answer() {
+        let ours = Negotiation {
+            capabilities: vec![AUTH],
+            domain: None,
+        };
+        let offer = Offer::of(&ours.capabilities);
+        let (log, lines) = captured();
+        let agreed = read_reply(
+            ok(br#"{"ChiselRsExtensions":{"V":1,"Accept":{"auth":2}}}"#),
+            Some((&ours, &offer)),
+            &log,
+        )
+        .unwrap();
+        assert_eq!(agreed.version("auth"), Some(2));
+        let malformed = read_reply(ok(b"{oops"), Some((&ours, &offer)), &log).unwrap();
+        assert!(malformed.is_empty());
+        assert_eq!(
+            *lines.lock().unwrap(),
+            [
+                "client: Extensions: auth/2",
+                "client: Ignoring malformed extension reply: compatible mode",
+            ]
+        );
     }
 
     #[test]
