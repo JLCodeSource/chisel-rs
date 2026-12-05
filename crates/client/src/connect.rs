@@ -393,11 +393,11 @@ async fn run_session(
         stable: false,
         error: Some(error),
     };
-    let (session, (closed, cause)) = match connect_session(server, opts, Serves::of(remotes)).await
-    {
-        Ok(s) => s,
-        Err(e) => return fail(e),
-    };
+    let (session, (closed, cause)) =
+        match connect_session(server, opts, Serves::of(remotes), dial_tcp(server, opts)).await {
+            Ok(s) => s,
+            Err(e) => return fail(e),
+        };
     let session = Arc::new(session);
     let t0 = Instant::now();
     debug!(log, "Sending config");
@@ -562,29 +562,36 @@ fn listen_error(addr: &str, e: &std::io::Error) -> String {
     format!("listen tcp {addr}: bind: {reason}")
 }
 
-/// The TCP connection to the server, directly or through `--proxy`.
-async fn dial_server(server: &ServerUrl, opts: Options<'_>) -> Result<TcpStream, String> {
-    Proxy::dial(opts.proxy, &server.host_port)
+/// The TCP connection to the server, directly or through `--proxy`, its errors worded as Go's.
+async fn dial_tcp(server: &ServerUrl, opts: Options<'_>) -> Result<OpErrors<TcpStream>, String> {
+    let tcp = Proxy::dial(opts.proxy, &server.host_port)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    OpErrors::over(tcp).map_err(|e| e.to_string())
 }
 
-/// WebSocket upgrade, SSH handshake and password auth with the `--auth` credentials.
-async fn connect_session(
+/// WebSocket upgrade, SSH handshake and password auth with the `--auth` credentials, over the
+/// stream `dial` yields: a TCP connection to the server, or any other byte stream that reaches
+/// it. `$CHISEL_WS_TIMEOUT` bounds the dial and the upgrade together, as Go's
+/// `HandshakeTimeout` does.
+async fn connect_session<S>(
     server: &ServerUrl,
     opts: Options<'_>,
     serves: Serves,
-) -> Result<(Handle<Handler>, Ended), String> {
+    dial: impl Future<Output = Result<S, String>>,
+) -> Result<(Handle<Handler>, Ended), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     match opts.tls {
         Some(config) => {
             let ws = within(opts.ws_timeout, async {
-                let tcp =
-                    OpErrors::over(dial_server(server, opts).await?).map_err(|e| e.to_string())?;
+                let stream = dial.await?;
                 let name =
                     ServerName::try_from(opts.server_name.unwrap_or(server.host()).to_string())
                         .map_err(|e| e.to_string())?;
                 ws_upgrade_tls(
-                    tcp,
+                    stream,
                     &server.host_port,
                     name,
                     config.clone(),
@@ -600,10 +607,9 @@ async fn connect_session(
         }
         None => {
             let ws = within(opts.ws_timeout, async {
-                let tcp =
-                    OpErrors::over(dial_server(server, opts).await?).map_err(|e| e.to_string())?;
+                let stream = dial.await?;
                 ws_upgrade(
-                    tcp,
+                    stream,
                     &server.host_port,
                     &server.path,
                     opts.headers,
@@ -1046,7 +1052,7 @@ mod tests {
         let serves = Serves::of(&[]);
         let result = tokio::time::timeout(
             Duration::from_secs(3),
-            connect_session(&server, opts, serves),
+            connect_session(&server, opts, serves, dial_tcp(&server, opts)),
         )
         .await
         .expect("upgrade ignored the WebSocket timeout");
