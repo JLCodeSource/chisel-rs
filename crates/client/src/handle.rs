@@ -584,8 +584,7 @@ impl Client {
     /// Ask the server for a dynamic mapping (decision 0011 §4, §8). It is kept, and re-added
     /// on every reconnect, until [`Client::remove_mapping`].
     pub async fn add_mapping(&self, mapping: Mapping) -> Result<MappingStats, Error> {
-        let session = self.mapping_session()?;
-        let domain = self.mapping_domain()?;
+        let (session, domain) = self.mapping_link()?;
         let link = crate::mappings::Link {
             session: &session,
             domain: &domain,
@@ -600,8 +599,7 @@ impl Client {
     /// Change dynamic mapping `mapping.id` to `mapping.remote` atomically (decision 0011
     /// §4): the new one is checked and bound first, and if it fails the old one stays.
     pub async fn replace_mapping(&self, mapping: Mapping) -> Result<MappingStats, Error> {
-        let session = self.mapping_session()?;
-        let domain = self.mapping_domain()?;
+        let (session, domain) = self.mapping_link()?;
         let link = crate::mappings::Link {
             session: &session,
             domain: &domain,
@@ -617,8 +615,7 @@ impl Client {
     /// servers only take zero). Returns once the mapping's listener and connections are
     /// closed, with the number of connections closed.
     pub async fn remove_mapping(&self, id: &str, drain: Duration) -> Result<usize, Error> {
-        let session = self.mapping_session()?;
-        let domain = self.mapping_domain()?;
+        let (session, domain) = self.mapping_link()?;
         let link = crate::mappings::Link {
             session: &session,
             domain: &domain,
@@ -636,24 +633,22 @@ impl Client {
         self.prepared.mappings.set_list_interval(every);
     }
 
-    /// The current connection, for a mapping request.
-    fn mapping_session(&self) -> Result<Arc<connect::Session>, Error> {
-        self.prepared
+    /// The current connection and its wire-name domain, when it agreed `mappings`.
+    fn mapping_link(&self) -> Result<(Arc<connect::Session>, String), Error> {
+        let not = |why: &str| Error::Mapping(MappingError::NotNegotiated(why.into()));
+        let session = self
+            .prepared
             .live
             .borrow()
             .clone()
-            .ok_or_else(|| Error::Mapping(MappingError::NotNegotiated("not connected".into())))
-    }
-
-    /// The current connection's wire-name domain, when it agreed `mappings`.
-    fn mapping_domain(&self) -> Result<String, Error> {
-        self.prepared.mappings.domain().ok_or_else(|| {
-            Error::Mapping(MappingError::NotNegotiated(
+            .ok_or_else(|| not("not connected"))?;
+        let domain = self.prepared.mappings.domain().ok_or_else(|| {
+            not(
                 "the server did not agree to mappings (Go chisel, chisel-rs without \
-                 --extended, or an identity without a mappings permission)"
-                    .into(),
-            ))
-        })
+                 --extended, or an identity without a mappings permission)",
+            )
+        })?;
+        Ok((session, domain))
     }
 
     /// Wait until the client stops (Go `Wait`). [`Client::close`] is `Ok`; running out of

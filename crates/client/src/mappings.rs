@@ -391,19 +391,11 @@ impl Mappings {
             return Err(MappingError::Duplicate);
         }
         // A forward mapping's local port is bound first, so a taken one asks nothing.
-        let local = match remote.reverse {
+        let mut local = match remote.reverse {
             true => None,
             false => Some(self.listen(&m.id, &remote).await?),
         };
-        let reply = match add_request(link, &m, false).await {
-            Ok(reply) => reply,
-            Err(e) => {
-                if let Some(local) = local {
-                    local.close().await;
-                }
-                return Err(e);
-            }
-        };
+        let reply = closing_on_error(add_request(link, &m, false).await, &mut local).await?;
         let desired = Desired {
             id: m.id,
             text: m.remote,
@@ -435,20 +427,12 @@ impl Mappings {
                 !remote.reverse && old.local.as_ref().is_some_and(|l| l.addr == remote.local());
             (old.state == MappingState::Active, kept)
         };
-        let local = match remote.reverse || kept {
+        let mut local = match remote.reverse || kept {
             true => None,
             false => Some(self.listen(&m.id, &remote).await?),
         };
         // A failed mapping is not on the server: it is added afresh.
-        let reply = match add_request(link, &m, active).await {
-            Ok(reply) => reply,
-            Err(e) => {
-                if let Some(local) = local {
-                    local.close().await;
-                }
-                return Err(e);
-            }
-        };
+        let reply = closing_on_error(add_request(link, &m, active).await, &mut local).await?;
         let (stats, old_local) = {
             let mut state = self.state();
             let d = state
@@ -567,6 +551,19 @@ fn checked(m: &Mapping) -> Result<Remote, MappingError> {
         ));
     }
     Ok(remote)
+}
+
+/// `result`, after closing the listener a failed request set up for nothing.
+async fn closing_on_error<T>(
+    result: Result<T, MappingError>,
+    local: &mut Option<Local>,
+) -> Result<T, MappingError> {
+    if result.is_err()
+        && let Some(local) = local.take()
+    {
+        local.close().await;
+    }
+    result
 }
 
 async fn add_request(
