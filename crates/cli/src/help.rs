@@ -9,6 +9,7 @@ const SERVER: &str = include_str!("help/server.txt");
 const CLIENT: &str = include_str!("help/client.txt");
 const EXTENSIONS: &str = include_str!("help/extensions.txt");
 const SERVER_EXTENSIONS: &str = include_str!("help/server-extensions.txt");
+const CLIENT_EXTENSIONS: &str = include_str!("help/client-extensions.txt");
 
 fn is_help_flag(arg: &str) -> bool {
     matches!(arg, "--help" | "-help" | "--h" | "-h")
@@ -33,12 +34,13 @@ impl Screen {
     }
 
     /// Go's text with the build version substituted; `server` and `client` add the
-    /// extensions block after it, then their own extension flags.
+    /// extensions block after it: the shared lines, then the command's own extension flags,
+    /// which close the block with its blank line.
     fn render(self, version: &str) -> String {
         let (go, extensions, own) = match self {
             Screen::Root => (ROOT, "", ""),
             Screen::Server => (SERVER, EXTENSIONS, SERVER_EXTENSIONS),
-            Screen::Client => (CLIENT, EXTENSIONS, ""),
+            Screen::Client => (CLIENT, EXTENSIONS, CLIENT_EXTENSIONS),
         };
         go.replace("{version}", version) + extensions + own
     }
