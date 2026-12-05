@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use russh::keys::{Algorithm, HashAlg, PublicKey};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::extensions::Capability;
 use crate::mappings::{MappingPolicy, parse_policy};
@@ -18,22 +18,9 @@ pub const CAPABILITY: Capability = Capability {
     wire_names: false,
 };
 
-/// What the server bound a key session to, sent as the answer's `Data.identity` (§6).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IdentityData {
-    #[serde(rename = "Name")]
-    pub name: String,
-    /// The key's fingerprint, `SHA256:…`.
-    #[serde(rename = "Key")]
-    pub key: String,
-}
-
-impl IdentityData {
-    /// The value for the answer's `Data` map, under [`CAPABILITY`]'s name.
-    pub fn to_value(&self) -> serde_json::Value {
-        serde_json::to_value(self).expect("two strings serialise")
-    }
-}
+/// What the server bound a key session to (§6); defined with the agreed set, which carries
+/// it to the client.
+pub use crate::extensions::IdentityData;
 
 /// One identity: a name, the keys that authenticate as it and the addresses it may reach.
 #[derive(Debug, Clone)]

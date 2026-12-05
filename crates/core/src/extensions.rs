@@ -193,6 +193,13 @@ impl Extensions {
         self.data.get(name)
     }
 
+    /// The identity the server bound to this session's client key (decision 0006 §6); `None`
+    /// for a session authenticated by password, or without `identity` agreed.
+    pub fn identity(&self) -> Option<IdentityData> {
+        let data = self.data(crate::identities::CAPABILITY.name)?;
+        serde_json::from_value(data.clone()).ok()
+    }
+
     /// The agreed version of extension `name`; `None` when it was not agreed.
     pub fn version(&self, name: &str) -> Option<u32> {
         self.versions.get(name).copied()
@@ -211,6 +218,26 @@ impl Extensions {
     /// The domain for this session's wire names (`<name>@<domain>`), from the server.
     pub fn domain(&self) -> Option<&str> {
         self.domain.as_deref()
+    }
+}
+
+/// The identity a server bound to a session authenticated by key (decision 0006 §6): sent as
+/// the answer's `Data.identity`, and read by [`Extensions::identity`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityData {
+    /// The identity's name, from the server's identities file.
+    #[serde(rename = "Name")]
+    pub name: String,
+    /// The key's fingerprint, `SHA256:…` as `ssh-keygen -lf` prints it.
+    #[serde(rename = "Key")]
+    pub key: String,
+}
+
+impl IdentityData {
+    /// The value for the answer's `Data` map, under the `identity` capability's name.
+    #[doc(hidden)]
+    pub fn to_value(&self) -> serde_json::Value {
+        serde_json::to_value(self).expect("two strings serialise")
     }
 }
 

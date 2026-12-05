@@ -109,5 +109,5 @@ pub mod server {
 #[cfg(feature = "client")]
 pub mod client {
     pub use chisel_client::{Client, Config, Error, Hop, TlsConfig};
-    pub use chisel_core::extensions::Extensions;
+    pub use chisel_core::extensions::{Extensions, IdentityData};
 }

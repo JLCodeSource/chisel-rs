@@ -1024,6 +1024,12 @@ fn read_reply(
     } else {
         info!(log, "Extensions: {agreed}");
     }
+    if let Some(identity) = agreed.identity() {
+        info!(
+            log,
+            "Authenticated as identity {} (key {})", identity.name, identity.key
+        );
+    }
     Ok(agreed)
 }
 
@@ -1531,6 +1537,16 @@ mod tests {
         wire_names: false,
     };
 
+    /// A client implementing `capability`, with no pinned domain, and its offer.
+    fn offering(capability: Capability) -> (Negotiation, Offer) {
+        let ours = Negotiation {
+            capabilities: vec![capability],
+            domain: None,
+        };
+        let offer = Offer::of(&ours.capabilities);
+        (ours, offer)
+    }
+
     fn ok(payload: &[u8]) -> GlobalRequestReply {
         GlobalRequestReply::Success(payload.to_vec())
     }
@@ -1553,11 +1569,7 @@ mod tests {
     #[test]
     fn a_refusal_is_an_error_with_or_without_an_offer() {
         let (log, _) = captured();
-        let ours = Negotiation {
-            capabilities: vec![AUTH],
-            domain: None,
-        };
-        let offer = Offer::of(&ours.capabilities);
+        let (ours, offer) = offering(AUTH);
         let denied = || GlobalRequestReply::Failure(b"access denied".to_vec());
         assert_eq!(
             read_reply(denied(), None, &log),
@@ -1573,11 +1585,7 @@ mod tests {
     /// plain mode on, with a warning.
     #[test]
     fn with_an_offer_the_payload_is_the_answer() {
-        let ours = Negotiation {
-            capabilities: vec![AUTH],
-            domain: None,
-        };
-        let offer = Offer::of(&ours.capabilities);
+        let (ours, offer) = offering(AUTH);
         let (log, lines) = captured();
         let agreed = read_reply(
             ok(br#"{"ChiselRsExtensions":{"V":1,"Accept":{"auth":2}}}"#),
@@ -1594,6 +1602,43 @@ mod tests {
                 "client: Extensions: auth/2",
                 "client: Ignoring malformed extension reply: compatible mode",
             ]
+        );
+    }
+
+    /// Decision 0006 §5: after `config` the client logs the identity the server bound.
+    #[test]
+    fn the_bound_identity_is_logged() {
+        let (ours, offer) = offering(chisel_core::identities::CAPABILITY);
+        let (log, lines) = captured();
+        read_reply(
+            ok(br#"{"ChiselRsExtensions":{"V":1,"Accept":{"identity":1},"Data":{"identity":{"Name":"alice","Key":"SHA256:abc"}}}}"#),
+            Some((&ours, &offer)),
+            &log,
+        )
+        .unwrap();
+        assert_eq!(
+            *lines.lock().unwrap(),
+            [
+                "client: Extensions: identity/1",
+                "client: Authenticated as identity alice (key SHA256:abc)",
+            ]
+        );
+    }
+
+    /// A password session (the server leaves `identity` out) logs no identity line.
+    #[test]
+    fn a_password_session_logs_no_identity() {
+        let (ours, offer) = offering(chisel_core::identities::CAPABILITY);
+        let (log, lines) = captured();
+        read_reply(
+            ok(br#"{"ChiselRsExtensions":{"V":1,"Accept":{}}}"#),
+            Some((&ours, &offer)),
+            &log,
+        )
+        .unwrap();
+        assert_eq!(
+            *lines.lock().unwrap(),
+            ["client: Server accepted no extensions: compatible mode"]
         );
     }
 

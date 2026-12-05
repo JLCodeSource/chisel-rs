@@ -289,6 +289,16 @@ async fn a_server_with_the_key_accepts_it_without_a_password() {
             .await
             .expect("connects by key")
     );
+    // Decision 0006 §6-§7: the server's answer names the bound identity and key.
+    let identity = client
+        .extensions()
+        .and_then(|e| e.identity())
+        .expect("a bound identity");
+    assert_eq!(identity.name, "alice");
+    assert_eq!(
+        identity.key,
+        chisel_core::identities::fingerprint(key.public_key())
+    );
     client.close();
 }
 
