@@ -176,3 +176,28 @@ func TestClientWithoutReverseRemotesDeniesServerChannels(t *testing.T) {
 	line := regexp.MustCompile(`(?m)^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d client: tun: Denied outbound connection$`)
 	waitFor(t, 5*time.Second, "Denied outbound connection debug line", func() bool { return line.MatchString(client.Logs()) })
 }
+
+// B-185: a client with an R: remote but no socks remote has Outbound on and
+// SOCKS off (client/client.go, Socks: hasReverse && hasSocks), so it refuses a
+// socks or socks-UDP channel the server opens (share/tunnel/tunnel_out_ssh.go:
+// 50-54): reason Prohibited, message "SOCKS5 is not enabled", and the debug
+// line "client: tun: Denied socks request, please enable socks".
+//
+// conformance:tags parity
+func TestClientWithoutSocksDeniesServerSocksChannels(t *testing.T) {
+	fake := harness.StartFakeServer(t)
+	remote := fmt.Sprintf("R:127.0.0.1:%d:%s", harness.FreePort(t), harness.StartEcho(t))
+	client := harness.StartClient(t, fake.Server().Via("-v", "--keepalive", "0s"), remote)
+	waitFor(t, 5*time.Second, "the client config", func() bool { return fake.Conns() >= 1 })
+	line := regexp.MustCompile(`(?m)^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d client: tun: Denied socks request, please enable socks$`)
+	for _, dst := range []string{"socks", "socks-udp-v1"} {
+		err := fake.OpenChannel(t, dst)
+		var openErr *ssh.OpenChannelError
+		if !errors.As(err, &openErr) || openErr.Reason != ssh.Prohibited || openErr.Message != "SOCKS5 is not enabled" {
+			t.Fatalf("%s channel open: %v, want prohibited \"SOCKS5 is not enabled\"", dst, err)
+		}
+	}
+	waitFor(t, 5*time.Second, "two Denied socks request debug lines", func() bool {
+		return len(line.FindAllString(client.Logs(), -1)) == 2
+	})
+}
