@@ -3,6 +3,50 @@
 
 use chisel_rs::client::Hop;
 
+/// Decision 0012 §1: more would almost certainly be a mistake, and each hop nests one more
+/// SSH session.
+const MAX_HOPS: usize = 16;
+
+/// What list-form hops take from the last hop's flags (maintainer's answer 3): its TLS
+/// verification options, which are usually the same across one organisation's servers.
+#[derive(Debug, Clone, Copy)]
+pub struct Inherited<'a> {
+    /// `--tls-ca`.
+    pub tls_ca: &'a str,
+    /// `--tls-skip-verify`.
+    pub tls_skip_verify: bool,
+}
+
+/// `--chain url1,url2`: one hop per server, with only the inherited TLS options.
+fn list(spec: &str, inherited: Inherited<'_>) -> Result<Vec<Hop>, String> {
+    let hops = spec
+        .split(',')
+        .map(str::trim)
+        .enumerate()
+        .map(|(i, server)| {
+            if server.is_empty() {
+                return Err(format!("--chain: hop {} has no server", i + 1));
+            }
+            let mut hop = Hop::default();
+            hop.server = server.to_string();
+            hop.tls.ca = inherited.tls_ca.to_string();
+            hop.tls.skip_verify = inherited.tls_skip_verify;
+            Ok(hop)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    at_most_max(hops)
+}
+
+fn at_most_max(hops: Vec<Hop>) -> Result<Vec<Hop>, String> {
+    if hops.len() > MAX_HOPS {
+        return Err(format!(
+            "--chain: at most {MAX_HOPS} jump hops, got {}",
+            hops.len()
+        ));
+    }
+    Ok(hops)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
