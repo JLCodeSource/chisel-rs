@@ -13,6 +13,7 @@ use chisel_core::users::parse_auth;
 use chisel_tunnel::stats::{
     ConnCount, Counted, Unopened, copy_one_way, pipe_remote, pipe_remote_with,
 };
+use chisel_tunnel::tcp::OpErrors;
 use chisel_tunnel::{ws_upgrade, ws_upgrade_tls};
 use russh::client::{self, ChannelOpenHandle, Handle, Msg};
 use russh::keys::PublicKeyOrCertificate;
@@ -71,6 +72,10 @@ fn disconnect_cause(err: &russh::Error) -> Option<String> {
 fn io_cause(err: &(dyn std::error::Error + 'static)) -> Option<String> {
     let mut cur = Some(err);
     while let Some(e) = cur {
+        // A failed call on the server connection: Go's `*net.OpError`, with both ends.
+        if let Some(op) = e.downcast_ref::<chisel_tunnel::tcp::OpError>() {
+            return Some(op.to_string());
+        }
         let io = e.downcast_ref::<std::io::Error>();
         // An `io::Error::other(inner)` wrapper only names its cause through `get_ref`.
         if let Some(inner) = io.and_then(std::io::Error::get_ref) {
@@ -581,7 +586,8 @@ async fn connect_session(
     match opts.tls {
         Some(config) => {
             let ws = within(opts.ws_timeout, async {
-                let tcp = dial_server(server, opts).await?;
+                let tcp =
+                    OpErrors::over(dial_server(server, opts).await?).map_err(|e| e.to_string())?;
                 let name =
                     ServerName::try_from(opts.server_name.unwrap_or(server.host()).to_string())
                         .map_err(|e| e.to_string())?;
@@ -602,7 +608,8 @@ async fn connect_session(
         }
         None => {
             let ws = within(opts.ws_timeout, async {
-                let tcp = dial_server(server, opts).await?;
+                let tcp =
+                    OpErrors::over(dial_server(server, opts).await?).map_err(|e| e.to_string())?;
                 ws_upgrade(
                     tcp,
                     &server.host_port,
@@ -1070,6 +1077,59 @@ mod tests {
             disconnect_cause(&wrapped).as_deref(),
             Some("connection reset by peer")
         );
+    }
+
+    /// A failed call on the server connection is worded as Go's `*net.OpError` for it, with
+    /// both ends (`read tcp <local>-><server>: read: connection reset by peer`).
+    #[tokio::test]
+    async fn connection_errors_name_the_call_and_both_ends() {
+        use tokio::io::AsyncReadExt;
+        let local: std::net::SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let peer: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let mut failing = chisel_tunnel::tcp::OpErrors::new(Resetting, local, peer);
+        let err = failing.read(&mut [0; 8]).await.unwrap_err();
+        let want = err.get_ref().unwrap().to_string();
+        assert!(
+            want.starts_with(&format!("read tcp {local}->{peer}: ")),
+            "{want}"
+        );
+        let wrapped = russh::Error::IO(std::io::Error::other(err));
+        assert_eq!(disconnect_cause(&wrapped).as_deref(), Some(want.as_str()));
+    }
+
+    /// Every read fails with an OS-level connection reset.
+    struct Resetting;
+
+    impl tokio::io::AsyncRead for Resetting {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::from_raw_os_error(104)))
+        }
+    }
+
+    impl tokio::io::AsyncWrite for Resetting {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(0))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
     }
 
     #[test]

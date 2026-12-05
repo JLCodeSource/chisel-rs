@@ -2,6 +2,7 @@ package conformance_test
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -102,15 +103,16 @@ func TestClientLogsConnectionErrorOnReset(t *testing.T) {
 	proxy.ResetExisting()
 
 	client.WaitLog(t, "Connection error: ", 5*time.Second)
-	// The idle client's read fails with the platform's reset text, which Go
-	// gives (resetRead without its syscall: "connection reset by peer" on
-	// POSIX, "An existing connection was forcibly closed ..." on Windows);
-	// POSIX "broken pipe" (a failed write) is accepted too, as either names a
-	// reset, not a clean EOF. Windows reports a write after a reset with the
-	// same reset text.
-	_, reset, _ := strings.Cut(resetRead(t), ": ")
-	time.Sleep(200 * time.Millisecond)
-	if logs := client.Logs(); !strings.Contains(logs, reset) && !strings.Contains(logs, "broken pipe") {
-		t.Fatalf("Connection error does not name the reset (%q):\n%s", reset, logs)
-	}
+	// Go logs the *net.OpError of the failed call on the connection to the
+	// server (here the proxy), naming both ends: the idle client's read fails
+	// with "read tcp <local>-><proxy>: " and the platform's reset text, which
+	// Go gives (resetRead: "read: connection reset by peer" on POSIX,
+	// "wsarecv: An existing connection was forcibly closed ..." on Windows).
+	// Should a write take the reset first, Go names that call instead
+	// ("write tcp <local>-><proxy>: write: broken pipe", or wsasend), so that
+	// shape is accepted too: either names a reset, not a clean EOF.
+	ends := `tcp 127\.0\.0\.1:\d+->` + regexp.QuoteMeta(fmt.Sprintf("127.0.0.1:%d", proxy.Port)) + `: `
+	line := regexp.MustCompile(`(?m)client: Connection error: (read ` + ends + regexp.QuoteMeta(resetRead(t)) +
+		`|write ` + ends + `(write|wsasend): .+)$`)
+	waitFor(t, 5*time.Second, "Go's full reset line", func() bool { return line.MatchString(client.Logs()) })
 }
