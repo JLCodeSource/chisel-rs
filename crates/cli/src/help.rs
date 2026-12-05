@@ -13,21 +13,33 @@ fn is_help_flag(arg: &str) -> bool {
     matches!(arg, "--help" | "-help" | "--h" | "-h")
 }
 
-fn render(template: &str, version: &str) -> String {
-    let text = template.replace("{version}", version);
-    if template == ROOT {
-        text
-    } else {
-        text + EXTENSIONS
-    }
+/// One of the three help screens.
+#[derive(Clone, Copy)]
+enum Screen {
+    Root,
+    Server,
+    Client,
 }
 
-/// The help screen for the command `args` selects (`server`, `client`, else root).
-fn screen(args: &[String]) -> &'static str {
-    match args.first().map(String::as_str) {
-        Some("server") => SERVER,
-        Some("client") => CLIENT,
-        _ => ROOT,
+impl Screen {
+    /// The screen for the command `args` selects (`server`, `client`, else root).
+    fn of(args: &[String]) -> Screen {
+        match args.first().map(String::as_str) {
+            Some("server") => Screen::Server,
+            Some("client") => Screen::Client,
+            _ => Screen::Root,
+        }
+    }
+
+    /// Go's text with the build version substituted; `server` and `client` add the
+    /// extensions block after it.
+    fn render(self, version: &str) -> String {
+        let (go, extensions) = match self {
+            Screen::Root => (ROOT, ""),
+            Screen::Server => (SERVER, EXTENSIONS),
+            Screen::Client => (CLIENT, EXTENSIONS),
+        };
+        go.replace("{version}", version) + extensions
     }
 }
 
@@ -51,7 +63,7 @@ fn as_typed(message: String, original: &[String]) -> String {
 /// What Go prints on stderr (exit 1) for a usage error: the selected
 /// command's help, then an `Error:` block when `message` is given.
 pub fn usage_error(args: &[String], version: &str, message: Option<&str>) -> String {
-    let mut text = render(screen(args), version);
+    let mut text = Screen::of(args).render(version);
     if let Some(m) = message {
         text.push_str(&format!("  Error:\n    {m}\n\n"));
     }
@@ -96,17 +108,16 @@ pub fn usage_message(e: &clap::Error, original: &[String]) -> Option<String> {
 /// (without `argv[0]`), or `None` if the arguments are not a help request and
 /// should be parsed normally. No arguments at all prints root help, like Go.
 pub fn for_args(args: &[String], version: &str) -> Option<String> {
-    let template = match args.first().map(String::as_str) {
-        None => ROOT,
+    match args.first().map(String::as_str) {
+        None => {}
         Some(_) if !args.iter().any(|a| is_help_flag(a)) => return None,
-        Some("server") => SERVER,
-        Some("client") => CLIENT,
+        Some("server" | "client") => {}
         // A leading flag (`--help`, `-v -h`, ...) stays at the root.
-        Some(first) if first.starts_with('-') => ROOT,
+        Some(first) if first.starts_with('-') => {}
         // Unknown command: not help; let the parser report it.
         Some(_) => return None,
-    };
-    Some(render(template, version))
+    }
+    Some(Screen::of(args).render(version))
 }
 
 #[cfg(test)]
