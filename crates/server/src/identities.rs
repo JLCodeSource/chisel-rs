@@ -164,6 +164,12 @@ pub(crate) mod test_keys {
         }
     }
 
+    /// A password made up at run time, different on every call, so no credential is written
+    /// into the source.
+    pub fn password() -> String {
+        random_seed().iter().map(u8::to_string).collect()
+    }
+
     /// 32 bytes from std's randomly keyed hasher: enough for a test key, with no extra
     /// dependency.
     fn random_seed() -> [u8; 32] {
@@ -316,7 +322,7 @@ pub(crate) mod tests {
             &serde_json::json!({"alice": {"keys": [alice().line], "remotes": ["0.0.0.0:3000", "^ok$", "*"]}}),
         );
         let users = crate::users::Users::default();
-        users.upsert(chisel_core::users::User::allow_all("alice", "pw"));
+        users.upsert(chisel_core::users::User::allow_all("alice", &password()));
         let (log, lines) = captured();
         Identities::load(file.path(), Arc::new(users), log).unwrap();
         let lines = lines.lock().unwrap();

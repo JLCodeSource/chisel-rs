@@ -1542,12 +1542,6 @@ mod tests {
                 .unwrap()
         }
 
-        /// A password made up per run (like [`authenticate_to_open_server`]'s), so no
-        /// credential is written into the source.
-        fn made_up(tag: &str) -> String {
-            format!("{tag}-{}", std::process::id())
-        }
-
         fn methods(result: &russh::client::AuthResult) -> Vec<MethodKind> {
             match result {
                 russh::client::AuthResult::Success => panic!("authenticated"),
@@ -1562,7 +1556,7 @@ mod tests {
         #[tokio::test]
         async fn plain_mode_advertises_password_only_and_refuses_keys() {
             let users = Arc::new(Users::default());
-            users.upsert(User::allow_all("alice", &made_up("pw")));
+            users.upsert(User::allow_all("alice", &password()));
             let options = Options {
                 users,
                 ..Options::default()
@@ -1573,7 +1567,7 @@ mod tests {
             let key = with_key(&mut handle, "alice", alice()).await;
             assert_eq!(methods(&key), [MethodKind::Password]);
             let wrong = handle
-                .authenticate_password("alice", made_up("wrong"))
+                .authenticate_password("alice", password())
                 .await
                 .unwrap();
             assert_eq!(methods(&wrong), Vec::<MethodKind>::new());
@@ -1657,7 +1651,7 @@ mod tests {
         async fn password_users_still_authenticate_beside_identities() {
             let (_file, ids) = identities("mixed");
             let users = Arc::new(Users::default());
-            let pass = made_up("pw");
+            let pass = password();
             users.upsert(User::allow_all("bob", &pass));
             let options = Options {
                 users,
