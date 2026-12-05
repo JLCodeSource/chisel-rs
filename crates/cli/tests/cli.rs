@@ -280,6 +280,11 @@ fn usage_errors_exit_one_with_help_and_error_on_stderr() {
             None,
         ),
         (
+            &["server", "--identities", "ids.json"],
+            "Usage: chisel server [options]",
+            Some("flag --identities requires --extended"),
+        ),
+        (
             &["nope"],
             "Usage: chisel [options] <command>",
             Some("unexpected arguments: nope"),
@@ -379,7 +384,8 @@ fn extensions_block() -> String {
 }
 
 /// Root help is Go's byte for byte. `server` and `client` help is Go's byte for byte as a
-/// prefix, followed only by the `chisel-rs extensions:` block (decision 0005 §1).
+/// prefix, followed only by the `chisel-rs extensions:` block (decision 0005 §1) and, for
+/// `server`, its own extension flags (`--identities`, decision 0006 §3).
 #[test]
 fn help_screens_match_go_byte_for_byte() {
     let cases: &[(&[&str], &str)] = &[
@@ -399,6 +405,7 @@ fn help_screens_match_go_byte_for_byte() {
         assert_eq!(err(&o), "", "{args:?}");
         let want = match *name {
             "root" => golden(name),
+            "server" => golden(name) + &extensions_block() + &golden("server-extensions"),
             _ => golden(name) + &extensions_block(),
         };
         assert_eq!(out(&o), want, "{args:?}");

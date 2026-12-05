@@ -974,6 +974,22 @@ mod tests {
         user: &str,
         pass: &str,
     ) -> (client::Handle<Client>, tokio::sync::oneshot::Sender<()>) {
+        let (mut handle, stop) = connect_ssh(options).await;
+        assert!(
+            handle
+                .authenticate_password(user, pass)
+                .await
+                .unwrap()
+                .success()
+        );
+        (handle, stop)
+    }
+
+    /// Serve with `options` on a free port and return an SSH client that has finished the key
+    /// exchange but not authenticated. The server stops when the returned sender is dropped.
+    async fn connect_ssh(
+        options: Options,
+    ) -> (client::Handle<Client>, tokio::sync::oneshot::Sender<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let key = chisel_core::keys::PrivateKey::from_seed(b"config-first").host_key();
@@ -988,16 +1004,9 @@ mod tests {
         let ws = chisel_tunnel::ws_upgrade(tcp, &addr.to_string(), "/", &[], 0)
             .await
             .unwrap();
-        let mut handle = client::connect_stream(Arc::new(client::Config::default()), ws, Client)
+        let handle = client::connect_stream(Arc::new(client::Config::default()), ws, Client)
             .await
             .unwrap();
-        assert!(
-            handle
-                .authenticate_password(user, pass)
-                .await
-                .unwrap()
-                .success()
-        );
         (handle, stop)
     }
 
@@ -1317,5 +1326,293 @@ mod tests {
         })
         .await
         .expect("removed user kept its connection until the config timeout");
+    }
+
+    mod identity {
+        //! Decision 0006 §4/§5: key identities in extension mode.
+
+        use super::*;
+        use crate::identities::Identities;
+        use crate::identities::test_keys::*;
+        use russh::MethodKind;
+        use russh::keys::PrivateKeyWithHashAlg;
+
+        /// An identities file with `alice` (allowed `0.0.0.0:3000` only) and `ci` (allowed
+        /// everything); its path is unique to `tag`.
+        fn identities(tag: &str) -> (std::path::PathBuf, Arc<Identities>) {
+            let path =
+                std::env::temp_dir().join(format!("chisel-ids-{tag}-{}.json", std::process::id()));
+            write_identities(
+                &path,
+                &serde_json::json!({
+                    "alice": {"keys": [ALICE], "remotes": ["^0.0.0.0:3000$"]},
+                    "ci": {"keys": [CI], "remotes": ["*"]},
+                }),
+            );
+            let ids =
+                Identities::load(path.to_str().unwrap(), Arc::default(), crate::log::stderr())
+                    .unwrap();
+            (path, Arc::new(ids))
+        }
+
+        fn write_identities(path: &std::path::Path, json: &serde_json::Value) {
+            std::fs::write(path, json.to_string()).unwrap();
+        }
+
+        fn extended(ids: &Arc<Identities>) -> Options {
+            Options {
+                identities: Some(ids.clone()),
+                ..Options::default()
+            }
+        }
+
+        async fn with_key(
+            handle: &mut client::Handle<Client>,
+            user: &str,
+            private: &str,
+        ) -> russh::client::AuthResult {
+            let key = russh::keys::PrivateKey::from_openssh(private).unwrap();
+            handle
+                .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), None))
+                .await
+                .unwrap()
+        }
+
+        fn methods(result: &russh::client::AuthResult) -> Vec<MethodKind> {
+            match result {
+                russh::client::AuthResult::Success => panic!("authenticated"),
+                russh::client::AuthResult::Failure {
+                    remaining_methods, ..
+                } => remaining_methods.iter().copied().collect(),
+            }
+        }
+
+        /// Golden: without `--extended`/`--identities` the server lists `password` alone after
+        /// `none` and refuses any key, as Go's PasswordCallback-only server does.
+        #[tokio::test]
+        async fn plain_mode_advertises_password_only_and_refuses_keys() {
+            let users = Arc::new(Users::default());
+            users.upsert(User::allow_all("alice", "pw"));
+            let options = Options {
+                users,
+                ..Options::default()
+            };
+            let (mut handle, _stop) = connect_ssh(options).await;
+            let none = handle.authenticate_none("alice").await.unwrap();
+            assert_eq!(methods(&none), [MethodKind::Password]);
+            let key = with_key(&mut handle, "alice", ALICE_PRIVATE).await;
+            assert_eq!(methods(&key), [MethodKind::Password]);
+            let wrong = handle
+                .authenticate_password("alice", "wrong")
+                .await
+                .unwrap();
+            assert_eq!(methods(&wrong), Vec::<MethodKind>::new());
+        }
+
+        /// Golden: extension mode with an empty identities index still lists `password` alone.
+        #[tokio::test]
+        async fn an_empty_index_advertises_password_only() {
+            let (path, ids) = identities("empty");
+            write_identities(&path, &serde_json::json!({}));
+            ids.reload().unwrap();
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            std::fs::remove_file(&path).unwrap();
+            let none = handle.authenticate_none("").await.unwrap();
+            assert_eq!(methods(&none), [MethodKind::Password]);
+            let key = with_key(&mut handle, "", ALICE_PRIVATE).await;
+            assert_eq!(methods(&key), [MethodKind::Password]);
+        }
+
+        #[tokio::test]
+        async fn a_non_empty_index_advertises_publickey_too() {
+            let (path, ids) = identities("advertise");
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            std::fs::remove_file(&path).unwrap();
+            let none = handle.authenticate_none("").await.unwrap();
+            let mut got = methods(&none);
+            got.sort_by_key(|m| format!("{m:?}"));
+            assert_eq!(got, [MethodKind::Password, MethodKind::PublicKey]);
+        }
+
+        #[tokio::test]
+        async fn a_known_key_authenticates_with_an_empty_or_matching_username() {
+            let (path, ids) = identities("known");
+            for user in ["", "alice"] {
+                let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+                assert!(
+                    with_key(&mut handle, user, ALICE_PRIVATE).await.success(),
+                    "{user:?}"
+                );
+            }
+            std::fs::remove_file(&path).unwrap();
+        }
+
+        /// §4: the key selects the identity; a different username is refused.
+        #[tokio::test]
+        async fn a_key_presented_under_another_name_is_refused() {
+            let (path, ids) = identities("mismatch");
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            std::fs::remove_file(&path).unwrap();
+            assert!(!with_key(&mut handle, "ci", ALICE_PRIVATE).await.success());
+        }
+
+        #[tokio::test]
+        async fn an_unknown_key_is_refused() {
+            let (path, ids) = identities("unknown");
+            write_identities(&path, &serde_json::json!({"ci": {"keys": [CI]}}));
+            ids.reload().unwrap();
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            std::fs::remove_file(&path).unwrap();
+            assert!(!with_key(&mut handle, "", ALICE_PRIVATE).await.success());
+        }
+
+        /// §4: with identities but no password users, password auth is closed, not open.
+        #[tokio::test]
+        async fn a_key_only_server_refuses_every_password() {
+            let (path, ids) = identities("closed");
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            std::fs::remove_file(&path).unwrap();
+            let reply = handle
+                .authenticate_password("anyone", "anything")
+                .await
+                .unwrap();
+            assert!(!reply.success(), "an empty password index opened the door");
+        }
+
+        /// Go's open door stays open when the identities index is empty.
+        #[tokio::test]
+        async fn an_empty_index_keeps_gos_open_password_door() {
+            let (path, ids) = identities("open");
+            write_identities(&path, &serde_json::json!({}));
+            ids.reload().unwrap();
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            std::fs::remove_file(&path).unwrap();
+            assert!(authenticate_to_open_server(&mut handle).await);
+        }
+
+        /// Password users keep working next to key identities.
+        #[tokio::test]
+        async fn password_users_still_authenticate_beside_identities() {
+            let (path, ids) = identities("mixed");
+            let users = Arc::new(Users::default());
+            users.upsert(User::allow_all("bob", "pw"));
+            let options = Options {
+                users,
+                ..extended(&ids)
+            };
+            let (mut handle, _stop) = connect_ssh(options).await;
+            std::fs::remove_file(&path).unwrap();
+            assert!(
+                handle
+                    .authenticate_password("bob", "pw")
+                    .await
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        /// The JSON `config` of a client asking for `remotes`.
+        fn config(remotes: &[&str]) -> Vec<u8> {
+            let remotes: Vec<_> = remotes
+                .iter()
+                .map(|r| {
+                    let r = decode_remote(r).unwrap();
+                    serde_json::json!({
+                        "LocalHost": r.local_host, "LocalPort": r.local_port,
+                        "LocalProto": r.local_proto, "RemoteHost": r.remote_host,
+                        "RemotePort": r.remote_port, "RemoteProto": r.remote_proto,
+                        "Socks": r.socks, "UDPSocks": r.udpsocks, "Reverse": r.reverse,
+                        "Stdio": r.stdio,
+                    })
+                })
+                .collect();
+            serde_json::to_vec(&serde_json::json!({"Version": "0.0.0-src", "Remotes": remotes}))
+                .unwrap()
+        }
+
+        /// §2: an identity's `remotes` is its ACL, checked on `config` like a password user's.
+        #[tokio::test]
+        async fn the_identitys_remotes_gate_the_config() {
+            let (path, ids) = identities("acl");
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            assert!(with_key(&mut handle, "", ALICE_PRIVATE).await.success());
+            std::fs::remove_file(&path).unwrap();
+            let reply = handle
+                .global_request("config", &config(&["3001:localhost:3001"]))
+                .await
+                .unwrap();
+            assert_eq!(
+                reply,
+                GlobalRequestReply::Failure(b"server: access to '0.0.0.0:3001' denied".to_vec())
+            );
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            assert!(with_key(&mut handle, "", ALICE_PRIVATE).await.success());
+            let reply = handle
+                .global_request("config", &config(&["3000:localhost:3000"]))
+                .await
+                .unwrap();
+            assert_eq!(reply, GlobalRequestReply::Success(Vec::new()));
+        }
+
+        /// §5: `remotes` is re-resolved by name on every channel, so an ACL change reaches a
+        /// connected key session.
+        #[tokio::test]
+        async fn an_acl_change_applies_to_new_channels() {
+            let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dest = target.local_addr().unwrap().to_string();
+            let (path, ids) = identities("channel-acl");
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            assert!(with_key(&mut handle, "", CI_PRIVATE).await.success());
+            let reply = handle.global_request("config", &config(&[])).await.unwrap();
+            assert_eq!(reply, GlobalRequestReply::Success(Vec::new()));
+            assert!(
+                handle
+                    .channel_open_custom("chisel", dest.as_bytes())
+                    .await
+                    .is_ok()
+            );
+            write_identities(
+                &path,
+                &serde_json::json!({"ci": {"keys": [CI], "remotes": ["^nowhere$"]}}),
+            );
+            ids.reload().unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let opened = handle.channel_open_custom("chisel", dest.as_bytes()).await;
+            assert!(opened.is_err(), "the narrowed ACL let a channel through");
+            assert!(!handle.is_closed(), "an ACL change is not a revocation");
+        }
+
+        /// §5: a reload that removes a key closes its live sessions at once.
+        #[tokio::test]
+        async fn revoking_a_key_closes_its_session() {
+            let (path, ids) = identities("revoke");
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            assert!(with_key(&mut handle, "", ALICE_PRIVATE).await.success());
+            let reply = handle.global_request("config", &config(&[])).await.unwrap();
+            assert_eq!(reply, GlobalRequestReply::Success(Vec::new()));
+            write_identities(&path, &serde_json::json!({"ci": {"keys": [CI]}}));
+            ids.reload().unwrap();
+            std::fs::remove_file(&path).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !handle.is_closed() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("a revoked key kept its session");
+        }
+
+        /// §5: a key moved to another identity is a revocation too.
+        #[tokio::test]
+        async fn moving_a_key_to_another_identity_closes_its_session() {
+            let (path, ids) = identities("move");
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            assert!(with_key(&mut handle, "", ALICE_PRIVATE).await.success());
+            write_identities(&path, &serde_json::json!({"mallory": {"keys": [ALICE]}}));
+            ids.reload().unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let reply = handle.global_request("config", &config(&[])).await;
+            assert!(reply.is_err(), "a moved key got a config reply: {reply:?}");
+        }
     }
 }
