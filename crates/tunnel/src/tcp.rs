@@ -69,10 +69,14 @@ pub fn dial_error_text(dest: &str, err: &io::Error) -> String {
 
 /// Go's `*net.OpError` text for a failed read on the connection from `local` to `peer`.
 pub fn read_error_text(local: SocketAddr, peer: SocketAddr, err: &io::Error) -> String {
-    format!(
-        "read tcp {local}->{peer}: {}",
-        os_error_text(Syscall::Read, err)
-    )
+    op_error_text(Syscall::Read, local, peer, err)
+}
+
+/// Go's `*net.OpError` text for a `call` that failed with `err` on the connection from
+/// `local` to `peer`: `<op> tcp <local>-><peer>: <syscall>: <errno>`.
+fn op_error_text(call: Syscall, local: SocketAddr, peer: SocketAddr, err: &io::Error) -> String {
+    let op = call.op();
+    format!("{op} tcp {local}->{peer}: {}", os_error_text(call, err))
 }
 
 /// The syscall a Go `*net.OpError` names before the OS error text.
@@ -97,13 +101,8 @@ pub struct OpError {
 
 impl std::fmt::Display for OpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let op = match self.call {
-            Syscall::Write => "write",
-            _ => "read",
-        };
-        let (local, peer) = (self.local, self.peer);
-        let text = os_error_text(self.call, &self.source);
-        write!(f, "{op} tcp {local}->{peer}: {text}")
+        let text = op_error_text(self.call, self.local, self.peer, &self.source);
+        f.write_str(&text)
     }
 }
 
@@ -205,6 +204,15 @@ fn syscall_error_text(call: Syscall, message: &str, windows: bool) -> String {
 }
 
 impl Syscall {
+    /// The `Op` of Go's `*net.OpError` for the call: the `net.Conn` method that made it.
+    fn op(self) -> &'static str {
+        match self {
+            Syscall::Connect => "dial",
+            Syscall::Read => "read",
+            Syscall::Write => "write",
+        }
+    }
+
     /// The call's name in Go's error text on POSIX or on Windows.
     fn name(self, windows: bool) -> &'static str {
         match (self, windows) {
