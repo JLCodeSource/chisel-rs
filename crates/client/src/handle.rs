@@ -229,6 +229,8 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
 /// One server the client connects to (a jump hop or the last hop), as `new` resolved it.
 struct Endpoint {
     server: ServerUrl,
+    /// The client's logger; a jump hop's is forked to `hop#k(host:port)`.
+    log: Logger,
     auth: String,
     fingerprint: String,
     tls: Option<Arc<rustls::ClientConfig>>,
@@ -246,7 +248,7 @@ impl Endpoint {
         headers: Vec<(String, String)>,
         tls: &TlsConfig,
         keepalive: Duration,
-        log: &Logger,
+        log: Logger,
     ) -> Result<Endpoint, Error> {
         if non_empty(&auth).is_some_and(|a| parse_auth(a).0.is_empty()) {
             return Err(Error::Auth(
@@ -263,13 +265,14 @@ impl Endpoint {
                         cert: non_empty(&tls.cert),
                         key: non_empty(&tls.key),
                     },
-                    log,
+                    &log,
                 )
             })
             .transpose()
             .map_err(Error::Tls)?;
         Ok(Endpoint {
             server,
+            log,
             auth,
             fingerprint,
             tls: client_tls,
@@ -282,6 +285,7 @@ impl Endpoint {
     /// The per-connection part of `base` for this endpoint.
     fn options<'a>(&'a self, base: connect::Options<'a>) -> connect::Options<'a> {
         connect::Options {
+            log: &self.log,
             auth: non_empty(&self.auth),
             fingerprint: &self.fingerprint,
             tls: self.tls.as_ref(),
@@ -350,7 +354,7 @@ impl Client {
             config.headers,
             &config.tls,
             config.keepalive,
-            &log,
+            log.clone(),
         )?;
         let chain = config
             .chain
@@ -360,6 +364,7 @@ impl Client {
                 let server = parse_server_url(&hop.server).map_err(Error::ServerUrl);
                 server
                     .and_then(|server| {
+                        let hop_log = log.fork(format_args!("hop#{}({})", i + 1, server.host_port));
                         Endpoint::new(
                             server,
                             hop.auth,
@@ -367,7 +372,7 @@ impl Client {
                             hop.headers,
                             &hop.tls,
                             hop.keepalive,
-                            &log,
+                            hop_log,
                         )
                     })
                     .map_err(|e| Error::Chain {

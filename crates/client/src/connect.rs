@@ -369,6 +369,14 @@ async fn chain_loops(
     retry: Retry,
     live: &Live,
 ) -> Result<(), Failure> {
+    if !chain.is_empty() {
+        let hops: Vec<&str> = chain
+            .iter()
+            .map(|j| j.server.host_port.as_str())
+            .chain([server.host_port.as_str()])
+            .collect();
+        info!(opts.log, "Chain: {}", hops.join(" -> "));
+    }
     let lives: Vec<Live> = chain.iter().map(|_| watch::Sender::new(None)).collect();
     // Each jump hop declares the hop after it (decision 0012 §2).
     let declared: Vec<Vec<Remote>> = chain
@@ -381,7 +389,10 @@ async fn chain_loops(
         .collect();
     let mut loops: Vec<HopLoop<'_>> = Vec::with_capacity(chain.len() + 1);
     for (i, jump) in chain.iter().enumerate() {
-        let via = i.checked_sub(1).map(|prev| lives[prev].subscribe());
+        let via = i.checked_sub(1).map(|prev| Via {
+            hop: prev + 1,
+            slot: lives[prev].subscribe(),
+        });
         loops.push(Box::pin(retry_loop(
             &jump.server,
             &declared[i],
@@ -391,7 +402,10 @@ async fn chain_loops(
             via,
         )));
     }
-    let via = lives.last().map(watch::Sender::subscribe);
+    let via = lives.last().map(|l| Via {
+        hop: lives.len(),
+        slot: l.subscribe(),
+    });
     loops.push(Box::pin(retry_loop(
         server, remotes, opts, retry, live, via,
     )));
@@ -405,6 +419,12 @@ fn jump_remotes(next: &ServerUrl) -> Vec<Remote> {
     decode_remote(&format!("stdio:{}", next.host_port))
         .into_iter()
         .collect()
+}
+
+/// The hop a later hop connects through: its number in the chain and its live session.
+struct Via {
+    hop: usize,
+    slot: Slot,
 }
 
 /// A hop's retry loop, boxed so that a chain of any length runs in one task.
@@ -429,7 +449,7 @@ async fn retry_loop(
     opts: Options<'_>,
     retry: Retry,
     live: &Live,
-    via: Option<Slot>,
+    via: Option<Via>,
 ) -> Result<(), Failure> {
     let log = opts.log;
     let mut backoff = Backoff::new(retry.min_interval, retry.max_interval);
@@ -468,12 +488,13 @@ async fn run_session(
     remotes: &[Remote],
     opts: Options<'_>,
     live: &Live,
-    via: Option<&Slot>,
+    via: Option<&Via>,
 ) -> SessionEnd {
     let log = opts.log;
-    match opts.proxy {
-        Some(p) => info!(log, "Connecting to {} via {}", server.to_url(), p.raw),
-        None => info!(log, "Connecting to {}", server.to_url()),
+    match (via, opts.proxy) {
+        (Some(v), _) => info!(log, "Connecting to {} via hop#{}", server.to_url(), v.hop),
+        (None, Some(p)) => info!(log, "Connecting to {} via {}", server.to_url(), p.raw),
+        (None, None) => info!(log, "Connecting to {}", server.to_url()),
     }
     let fail = |error: String| SessionEnd {
         stable: false,
@@ -482,8 +503,8 @@ async fn run_session(
     let serves = Serves::of(remotes);
     let connected = match via {
         None => connect_session(server, opts, serves, dial_tcp(server, opts)).await,
-        Some(slot) => {
-            let dial = dial_hop(slot.clone(), opts.ssh_wait, &server.host_port);
+        Some(v) => {
+            let dial = dial_hop(v.slot.clone(), opts.ssh_wait, &server.host_port);
             connect_session(server, opts, serves, dial).await
         }
     };
