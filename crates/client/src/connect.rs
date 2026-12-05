@@ -244,6 +244,8 @@ pub struct Options<'a> {
     pub log: &'a Logger,
     /// `--auth` / `$AUTH` as `user:pass`.
     pub auth: Option<&'a str>,
+    /// `--identity`: the client key, tried before the password (decision 0006 §4).
+    pub identity: Option<&'a Arc<russh::keys::PrivateKey>>,
     /// `--fingerprint`; empty accepts any host key.
     pub fingerprint: &'a str,
     /// The handshake settings for `wss://` servers.
@@ -279,6 +281,7 @@ impl Default for Options<'_> {
         Options {
             log: crate::log::stderr(),
             auth: None,
+            identity: None,
             fingerprint: "",
             tls: None,
             headers: &[],
@@ -784,7 +787,7 @@ impl Carrier {
     }
 }
 
-/// WebSocket upgrade, SSH handshake and password auth with the `--auth` credentials, over the
+/// WebSocket upgrade, SSH handshake and [`authenticate`], over the
 /// stream `dial` yields: a TCP connection to the server, or any other byte stream that reaches
 /// it. `$CHISEL_WS_TIMEOUT` bounds the dial and the upgrade together, as Go's
 /// `HandshakeTimeout` does.
@@ -868,7 +871,7 @@ impl Serves {
     }
 }
 
-/// SSH handshake and password auth, with the `--auth` credentials, over an upgraded WebSocket.
+/// SSH handshake and [`authenticate`], over an upgraded WebSocket.
 async fn ssh_session<S>(
     ws: S,
     opts: Options<'_>,
@@ -904,7 +907,36 @@ where
                     .unwrap_or_else(|| e.to_string()),
             )
         })?;
+    authenticate(&mut session, opts).await?;
+    Ok((session, (closed, cause)))
+}
+
+/// Authenticates `session`: by the client key first when there is one (decision 0006 §4),
+/// then by the `--auth` password, as Go does.
+async fn authenticate(session: &mut Handle<Handler>, opts: Options<'_>) -> Result<(), String> {
+    let log = opts.log;
     let (user, pass) = credentials(opts.auth);
+    if let Some(key) = opts.identity {
+        let key = russh::keys::PrivateKeyWithHashAlg::new(key.clone(), None);
+        let result = session
+            .authenticate_publickey(user.clone(), key)
+            .await
+            .map_err(|e| log_handshake_failed(log, e))?;
+        if result.success() {
+            return Ok(());
+        }
+        if opts.auth.is_none() {
+            return Err(log_handshake_failed(
+                log,
+                "server does not accept client keys, and no --auth password is set",
+            ));
+        }
+        info!(
+            log,
+            "Server did not accept the client key (Go chisel, chisel-rs without \
+             --extended/--identities, or key not authorised): using password"
+        );
+    }
     let result = session
         .authenticate_password(user, pass)
         .await
@@ -917,7 +949,7 @@ where
         debug!(log, "{text}");
         return Err(text);
     }
-    Ok((session, (closed, cause)))
+    Ok(())
 }
 
 /// The chisel `config` handshake, with the extension offer when `extensions` is set; the
@@ -1456,10 +1488,7 @@ mod tests {
     /// refuses every dial. A chained hop's transport is an SSH channel (decision 0012 §2).
     #[tokio::test]
     async fn a_session_runs_over_a_non_tcp_stream() {
-        let mut config = chisel_server::Config::default();
-        config.key_seed = "client-duplex-test".into();
-        let embedded = chisel_server::Server::new(config).unwrap();
-        embedded.start("127.0.0.1", "0").await.unwrap();
+        let embedded = embedded_server("").await;
         let addr = embedded.local_addr().unwrap();
         let (near, mut far) = tokio::io::duplex(64 * 1024);
         tokio::spawn(async move {
@@ -1650,5 +1679,147 @@ mod tests {
     fn credentials_are_empty_without_auth_or_colon() {
         assert_eq!(credentials(None), (String::new(), String::new()));
         assert_eq!(credentials(Some("nocolon")), (String::new(), String::new()));
+    }
+
+    /// An embedded plain chisel-rs server with `--auth` set to `auth` (empty: none). Like Go,
+    /// it does not accept client keys.
+    async fn embedded_server(auth: &str) -> chisel_server::Server {
+        let mut config = chisel_server::Config::default();
+        config.key_seed = "client-connect-test".into();
+        config.auth = auth.into();
+        let server = chisel_server::Server::new(config).unwrap();
+        server.start("127.0.0.1", "0").await.unwrap();
+        server
+    }
+
+    /// A logger whose lines are collected, and the collected lines.
+    fn recording_log() -> (Logger, Arc<Mutex<Vec<String>>>) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let log = Logger::new(
+            "client",
+            true,
+            Some(chisel_core::log::LogSink::new(move |r| {
+                sink.lock().unwrap().push(r.line());
+            })),
+        );
+        (log, lines)
+    }
+
+    /// The test-only ed25519 client key.
+    fn test_identity() -> Arc<russh::keys::PrivateKey> {
+        Arc::new(crate::test_keys::ed25519())
+    }
+
+    /// `alice:<a password made up for this test>`.
+    fn alice() -> String {
+        format!("alice:{}", crate::test_keys::password())
+    }
+
+    /// The SSH handshake and authentication with `opts`, against `server` over TCP.
+    async fn authenticate(
+        server: &chisel_server::Server,
+        opts: Options<'_>,
+    ) -> Result<(Handle<Handler>, Ended), String> {
+        let addr = server.local_addr().unwrap();
+        let url = crate::server_url::parse_server_url(&addr.to_string()).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            connect_session(&url, opts, Serves::of(&[]), dial_tcp(&url, opts)),
+        )
+        .await
+        .expect("authentication stalled")
+    }
+
+    const FALLBACK_LINE: &str = "client: Server did not accept the client key (Go chisel, \
+chisel-rs without --extended/--identities, or key not authorised): using password";
+
+    /// Decision 0006 §4: a server that refuses the key (Go, or chisel-rs without
+    /// `--identities`) gets the `--auth` password next, and the fallback is logged.
+    #[tokio::test]
+    async fn a_refused_key_falls_back_to_the_auth_password() {
+        let auth = alice();
+        let server = embedded_server(&auth).await;
+        let (log, lines) = recording_log();
+        let identity = test_identity();
+        let opts = Options {
+            log: &log,
+            auth: Some(&auth),
+            identity: Some(&identity),
+            ..Options::default()
+        };
+        let (session, _ended) = authenticate(&server, opts).await.expect("fallback failed");
+        send_config(&session, &[], None, &log)
+            .await
+            .expect("config refused");
+        assert!(
+            lines.lock().unwrap().iter().any(|l| l == FALLBACK_LINE),
+            "{:?}",
+            lines.lock().unwrap()
+        );
+    }
+
+    /// Decision 0006 §4: with no `--auth` to fall back on, a refused key fails with the reason.
+    #[tokio::test]
+    async fn a_refused_key_without_auth_fails_with_the_reason() {
+        let server = embedded_server("").await;
+        let (log, _lines) = recording_log();
+        let identity = test_identity();
+        let opts = Options {
+            log: &log,
+            identity: Some(&identity),
+            ..Options::default()
+        };
+        let err = authenticate(&server, opts).await.err().expect("connected");
+        assert!(
+            err.contains("server does not accept client keys, and no --auth password is set"),
+            "{err}"
+        );
+    }
+
+    /// A wrong `--auth` password after the fallback fails as a plain password failure does.
+    #[tokio::test]
+    async fn a_wrong_password_after_the_fallback_fails_as_before() {
+        let server = embedded_server(&alice()).await;
+        let (log, _lines) = recording_log();
+        let identity = test_identity();
+        let wrong = alice();
+        let opts = Options {
+            log: &log,
+            auth: Some(&wrong),
+            identity: Some(&identity),
+            ..Options::default()
+        };
+        let err = authenticate(&server, opts).await.err().expect("connected");
+        assert!(
+            err.starts_with("ssh: handshake failed: ssh: unable to authenticate"),
+            "{err}"
+        );
+    }
+
+    /// Without an identity nothing changes: password only, and no fallback line.
+    #[tokio::test]
+    async fn without_an_identity_the_password_is_used_alone() {
+        let auth = alice();
+        let server = embedded_server(&auth).await;
+        let (log, lines) = recording_log();
+        let opts = Options {
+            log: &log,
+            auth: Some(&auth),
+            ..Options::default()
+        };
+        let (session, _ended) = authenticate(&server, opts).await.expect("password failed");
+        send_config(&session, &[], None, &log)
+            .await
+            .expect("config refused");
+        assert!(
+            !lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("client key")),
+            "{:?}",
+            lines.lock().unwrap()
+        );
     }
 }

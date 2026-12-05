@@ -6,11 +6,14 @@
 
 mod connect;
 mod handle;
+mod identity;
 mod log;
 mod proxy;
 mod retry;
 mod reverse;
 mod server_url;
+#[doc(hidden)]
+pub mod test_keys;
 mod tls;
 
 pub use chisel_core::extensions::Extensions;

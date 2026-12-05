@@ -76,6 +76,10 @@ pub struct ClientArgs {
     /// One-command chain (decision 0012): jump hops `url1,url2`, or `@file`; needs `--extended`.
     #[arg(long)]
     pub chain: Option<String>,
+    /// The client key for public-key authentication: a path, or the key itself
+    /// (`$CHISEL_IDENTITY`). Needs `--extended` (decision 0006 §3).
+    #[arg(long, env = "CHISEL_IDENTITY")]
+    pub identity: Option<String>,
 }
 
 impl ClientArgs {
@@ -88,6 +92,9 @@ impl ClientArgs {
         }
         if self.chain.is_some() {
             used.push("--chain");
+        }
+        if self.identity.is_some() {
+            used.push("--identity");
         }
         used
     }
@@ -130,6 +137,7 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
         };
         config.chain = chain::hops(spec, inherited, &|name| std::env::var(name).ok())?;
     }
+    config.identity = args.identity.unwrap_or_default();
     let client = Client::new(config).map_err(|e| e.to_string())?;
     // Go writes it after building the client, before connecting (main.go:356).
     if args.pid {

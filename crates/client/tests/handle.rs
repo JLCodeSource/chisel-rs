@@ -26,8 +26,14 @@ fn not_listening(port: u16) -> bool {
 }
 
 async fn server() -> chisel_server::Server {
+    server_with_auth("").await
+}
+
+/// An embedded server with `--auth` set to `auth` (empty: none).
+async fn server_with_auth(auth: &str) -> chisel_server::Server {
     let mut config = chisel_server::Config::default();
     config.key_seed = "client-handle-test".into();
+    config.auth = auth.into();
     let server = chisel_server::Server::new(config).unwrap();
     server.start("127.0.0.1", "0").await.unwrap();
     server
@@ -83,6 +89,69 @@ fn an_invalid_auth_string_is_an_auth_error_with_gos_text() {
         err.to_string(),
         "invalid auth string, expected <user>:<pass>"
     );
+}
+
+use chisel_client::test_keys::{self, TempFile};
+
+/// A fresh ed25519 key, given inline as `CHISEL_IDENTITY` may give it.
+fn inline_key() -> String {
+    test_keys::openssh(&test_keys::ed25519())
+}
+
+/// A started extended client of `server` with the OpenSSH key `key` and `auth` (empty:
+/// none), which gives up after one failed attempt.
+async fn keyed_client(server: &chisel_server::Server, key: String, auth: String) -> Client {
+    let mut config = config(server, free_port());
+    config.extended = true;
+    config.identity = key;
+    config.auth = auth;
+    config.max_retry_count = Some(0);
+    let client = Client::new(config).unwrap();
+    client.start().await.unwrap();
+    client
+}
+
+/// Decision 0006 §7: `identity` is an extension field, so it needs `extended`.
+#[test]
+fn an_identity_without_extended_is_an_extension_error() {
+    let mut config = Config::default();
+    config.server = "127.0.0.1:1".into();
+    config.identity = inline_key();
+    let err = Client::new(config).unwrap_err();
+    assert!(matches!(err, Error::Extension(_)), "{err:?}");
+    assert_eq!(err.to_string(), "identity requires extended");
+}
+
+/// Decision 0006 §1: an encrypted key fails at start-up, before any connection.
+#[test]
+fn an_encrypted_identity_is_refused_by_new() {
+    let mut config = Config::default();
+    config.server = "127.0.0.1:1".into();
+    config.extended = true;
+    config.identity = test_keys::openssh(&test_keys::encrypted_ed25519());
+    let err = Client::new(config).unwrap_err();
+    assert!(matches!(err, Error::Identity(_)), "{err:?}");
+    assert_eq!(err.to_string(), "client key is encrypted: not supported");
+}
+
+#[test]
+fn an_ed25519_identity_with_extended_is_accepted() {
+    let mut config = Config::default();
+    config.server = "127.0.0.1:1".into();
+    config.extended = true;
+    config.identity = inline_key();
+    Client::new(config).unwrap();
+}
+
+/// A plain chisel-rs server does not accept client keys: the client falls back to its
+/// password and connects (decision 0006 §4).
+#[tokio::test]
+async fn an_identity_falls_back_to_the_password_on_a_plain_server() {
+    let auth = format!("alice:{}", test_keys::password());
+    let server = server_with_auth(&auth).await;
+    let client = keyed_client(&server, inline_key(), auth).await;
+    assert!(timeout(LONG, client.ready()).await.expect("connects"));
+    client.close();
 }
 
 #[test]
@@ -181,4 +250,68 @@ async fn dropping_a_running_client_closes_its_listeners() {
     drop(client);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(TcpStream::connect(("127.0.0.1", local)).await.is_err());
+}
+
+/// An extended server whose identities file binds `key` to `alice`, allowed every remote,
+/// with `auth` as its password user (empty: none), and the file, removed when dropped.
+async fn identities_server(
+    key: &test_keys::PrivateKey,
+    auth: &str,
+) -> (chisel_server::Server, TempFile) {
+    let file = identities_file(key);
+    let mut config = chisel_server::Config::default();
+    config.key_seed = "client-handle-test".into();
+    config.extended = true;
+    config.identities = file.path().to_owned();
+    config.auth = auth.into();
+    let server = chisel_server::Server::new(config).unwrap();
+    server.start("127.0.0.1", "0").await.unwrap();
+    (server, file)
+}
+
+/// An identities file (decision 0006 §2) binding `key` to `alice`, allowed every remote.
+fn identities_file(key: &test_keys::PrivateKey) -> TempFile {
+    let line = key.public_key().to_openssh().unwrap();
+    let json = format!(r#"{{"alice": {{"keys": ["{line}"], "remotes": ["*"]}}}}"#);
+    TempFile::new("identities.json", &json)
+}
+
+/// Decision 0006 §4, both sides: an extended chisel-rs server with the client's key in its
+/// identities file accepts the key. The client has no password, and the server's password
+/// door is closed (identities only), so only the key can have let it in.
+#[tokio::test]
+async fn a_server_with_the_key_accepts_it_without_a_password() {
+    let key = test_keys::ed25519();
+    let (server, _file) = identities_server(&key, "").await;
+    let client = keyed_client(&server, test_keys::openssh(&key), String::new()).await;
+    assert!(
+        timeout(LONG, client.ready())
+            .await
+            .expect("connects by key")
+    );
+    client.close();
+}
+
+/// A key the server does not know falls back to the password, against the same server.
+#[tokio::test]
+async fn an_unknown_key_falls_back_to_the_password_on_an_identities_server() {
+    let auth = format!("alice:{}", test_keys::password());
+    let (server, _file) = identities_server(&test_keys::ed25519(), &auth).await;
+    let client = keyed_client(&server, inline_key(), auth).await;
+    assert!(
+        timeout(LONG, client.ready())
+            .await
+            .expect("connects by password")
+    );
+    client.close();
+}
+
+/// The same server refuses a client whose key it does not know and that has no password.
+#[tokio::test]
+async fn an_unknown_key_without_a_password_is_refused() {
+    let (server, _file) = identities_server(&test_keys::ed25519(), "").await;
+    let client = keyed_client(&server, inline_key(), String::new()).await;
+    let err = timeout(LONG, client.wait()).await.unwrap().unwrap_err();
+    assert!(matches!(err, Error::Connection(_)), "{err:?}");
+    assert!(!client.ready().await);
 }

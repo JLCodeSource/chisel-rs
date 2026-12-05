@@ -63,6 +63,10 @@ pub struct Config {
     /// reached through the one before it; `server` is the last hop. Empty: no chain. A
     /// chisel-rs extension, so it needs `extended`; on the wire every hop is a plain client.
     pub chain: Vec<Hop>,
+    /// The client key for public-key authentication (decision 0006): the path of an
+    /// unencrypted OpenSSH ed25519 private key, or the key itself when it starts with
+    /// `-----BEGIN OPENSSH PRIVATE KEY-----`. Needs `extended`. Empty: password only.
+    pub identity: String,
 }
 
 /// A jump hop of a chain (decision 0012 §4): its server and the per-connection settings of
@@ -116,6 +120,7 @@ impl Default for Config {
             extended: false,
             extension_domain: String::new(),
             chain: Vec::new(),
+            identity: String::new(),
         }
     }
 }
@@ -151,6 +156,8 @@ pub enum Error {
     Auth(String),
     /// The TLS settings are invalid or their files unreadable.
     Tls(String),
+    /// The `identity` key cannot be read or used.
+    Identity(String),
     /// A local listener could not be bound when starting.
     Listen(std::io::Error),
     /// The connection attempts ran out.
@@ -179,7 +186,8 @@ impl std::fmt::Display for Error {
             | Error::Auth(m)
             | Error::Tls(m)
             | Error::Connection(m)
-            | Error::Extension(m) => f.write_str(m),
+            | Error::Extension(m)
+            | Error::Identity(m) => f.write_str(m),
             Error::Chain { hop, source } => write!(f, "chain hop {hop}: {source}"),
             Error::Listen(e) => e.fmt(f),
             Error::AlreadyStarted => f.write_str("already started"),
@@ -208,9 +216,14 @@ impl From<Failure> for Error {
 }
 
 /// The extensions this client implements (decision 0005 §4). Each extension adds its
-/// [`Capability`] here, subject to its own settings. None yet.
-fn capabilities() -> Vec<Capability> {
-    Vec::new()
+/// [`Capability`] here, subject to its own settings: `identity` with a key, which a server
+/// requires of a session it authenticated by key (decision 0006 §4, §6).
+fn capabilities(config: &Config) -> Vec<Capability> {
+    let mut offered = Vec::new();
+    if !config.identity.is_empty() {
+        offered.push(chisel_core::identities::CAPABILITY);
+    }
+    offered
 }
 
 /// The extension settings of `config` that are set, by field name: each needs `extended`
@@ -223,6 +236,9 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
     if !config.chain.is_empty() {
         set.push("chain");
     }
+    if !config.identity.is_empty() {
+        set.push("identity");
+    }
     set
 }
 
@@ -232,6 +248,9 @@ struct Endpoint {
     /// The client's logger; a jump hop's is forked to `hop#k(host:port)`.
     log: Logger,
     auth: String,
+    /// The client key (decision 0006), for the last hop only: `Config.identity` names the
+    /// key for `Config.server`.
+    identity: Option<Arc<russh::keys::PrivateKey>>,
     fingerprint: String,
     tls: Option<Arc<rustls::ClientConfig>>,
     headers: Vec<(String, String)>,
@@ -274,6 +293,7 @@ impl Endpoint {
             server,
             log,
             auth,
+            identity: None,
             fingerprint,
             tls: client_tls,
             headers,
@@ -287,6 +307,7 @@ impl Endpoint {
         connect::Options {
             log: &self.log,
             auth: non_empty(&self.auth),
+            identity: self.identity.as_ref(),
             fingerprint: &self.fingerprint,
             tls: self.tls.as_ref(),
             headers: &self.headers,
@@ -340,11 +361,18 @@ impl Client {
             .map_err(Error::Proxy)?;
         require_extended(config.extended, &extension_settings(&config), "extended")
             .map_err(Error::Extension)?;
-        let extensions =
-            Negotiation::from_config(config.extended, &config.extension_domain, capabilities())
-                .map_err(Error::Extension)?;
+        let extensions = Negotiation::from_config(
+            config.extended,
+            &config.extension_domain,
+            capabilities(&config),
+        )
+        .map_err(Error::Extension)?;
+        let identity = non_empty(&config.identity)
+            .map(crate::identity::load)
+            .transpose()
+            .map_err(Error::Identity)?;
         let log = Logger::new("client", config.verbose, config.log.clone());
-        let last = Endpoint::new(
+        let mut last = Endpoint::new(
             server,
             config.auth,
             config.fingerprint,
@@ -353,6 +381,7 @@ impl Client {
             config.keepalive,
             log.clone(),
         )?;
+        last.identity = identity;
         let chain = config
             .chain
             .into_iter()
@@ -559,6 +588,19 @@ fn validate_remotes(specs: &[String]) -> Result<Vec<Remote>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Decision 0006 §4, §6: a client with a key offers `identity`, which a server requires
+    /// of every session it authenticated by key; without a key it offers nothing.
+    #[test]
+    fn identity_is_offered_only_with_a_key() {
+        let mut config = Config {
+            extended: true,
+            ..Config::default()
+        };
+        assert!(capabilities(&config).is_empty());
+        config.identity = "key".into();
+        assert_eq!(capabilities(&config), [chisel_core::identities::CAPABILITY]);
+    }
 
     /// `udpsocks` is a real remote now (B-096/B-106), no longer "not implemented yet".
     #[test]
