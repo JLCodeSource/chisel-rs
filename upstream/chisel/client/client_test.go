@@ -2,6 +2,7 @@ package chclient
 
 import (
 	"crypto/elliptic"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -44,6 +45,16 @@ func TestCustomHeaders(t *testing.T) {
 	if gotFoo != "Bar" {
 		t.Fatalf("expected header Foo to be 'Bar', got %q", gotFoo)
 	}
+}
+
+// TestCustomHeadersWithPort9000Held runs TestCustomHeaders while something
+// else holds port 9000, as another process can on a CI runner (pf-81n): the
+// test must not depend on any fixed port being free.
+func TestCustomHeadersWithPort9000Held(t *testing.T) {
+	if held, err := net.Listen("tcp", ":9000"); err == nil {
+		defer held.Close()
+	}
+	TestCustomHeaders(t)
 }
 
 func TestFallbackLegacyFingerprint(t *testing.T) {
