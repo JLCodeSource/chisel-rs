@@ -6,8 +6,8 @@ this page works between any mix of Go chisel and chisel-rs, and each pattern is 
 client/server combinations by `conformance/chain_test.go` (test names are given with each
 example).
 
-The section at the end points to the planned one-command `--chain` option
-([decision 0012](decisions/0012-one-command-chains.md)).
+A chisel-rs client can also build a whole chain from one command, `--chain`, like `ssh -J`; see
+[the last section](#one-command-for-a-whole-chain) ([decision 0012](decisions/0012-one-command-chains.md)).
 
 ## The two building blocks
 
@@ -229,17 +229,86 @@ trip per hop. On real links each hop adds its own RTT to set-up and to every req
 usually outweigh the per-hop processing measured here, and each machine carries only its own
 hop's CPU.
 
-## One command for a whole chain (planned)
+## One command for a whole chain
 
-A later chisel-rs release builds the whole chain from one client invocation, like OpenSSH's
-`ProxyJump` (`ssh -J`), as a chisel-rs extension behind `--extended`:
+A chisel-rs client builds the whole chain from one invocation, like OpenSSH's `ProxyJump`
+(`ssh -J`). It is a chisel-rs extension, so it needs `--extended`
+([decision 0012](decisions/0012-one-command-chains.md)):
 
 ```sh
 chisel client --extended --chain https://a.example:8080,https://b.internal:9090 \
   https://c.internal:7070 127.0.0.1:5432:target.internal:5432
 ```
 
-Each next hop's WebSocket and SSH session runs inside an ordinary `chisel` channel of the hop
-before it, so every server still sees a plain Go-compatible client, and per-hop settings come from
-a chain file (`--chain @file`). The design, including reconnects and its tests, is
-[decision 0012](decisions/0012-one-command-chains.md) (bead crs-383).
+`--chain` lists the **jump hops** in order. The usual `<server>` argument is the last hop, and the
+remotes are the last hop's, as for a single client. Each next hop's WebSocket and SSH session
+runs inside an ordinary `chisel` channel of the hop before it. **Every server is plain chisel**: Go
+chisel and chisel-rs without `--extended` both work at every hop. One process holds the whole
+chain, and it opens no local ports for it.
+
+- **What each server sees.** A jump hop declares where it goes as a `stdio` remote,
+  `stdio:<next host:port>`. So the server checks the jump against the user's `--authfile` when the
+  session opens, and shows it in its `Open (… remotes=stdio:b.internal:9090)` line. To allow it,
+  grant that user the next server's `host:port`, as for pattern 1
+  (`^b\.internal:9090$`).
+- **Settings in the list form.** The list hops inherit only `--tls-ca` and `--tls-skip-verify`.
+  The client's `--auth`, `--fingerprint`, `--header`, `--hostname`, `--sni` and `--tls-cert`/`--tls-key`
+  apply to the last hop only. `--proxy` is how this machine reaches the **first** hop.
+- **Logs.** A jump hop's lines carry its hop, e.g. `client: hop#1(a.example:8080): Connected …`.
+  The last hop logs exactly what a single client logs.
+- **Reconnects.** If a hop drops, every hop after it drops too, and waits for it to come back
+  instead of backing off on its own. That wait does not count against `--max-retry-count`. As
+  soon as the earlier hop is up, the later ones reconnect.
+- **Up to 16** jump hops.
+
+### Per-hop settings: a chain file
+
+`--chain @path` reads the jump hops from a JSON file. Each hop takes the same settings, with the
+same checks and error texts, as `chisel client`'s flags:
+
+```json
+{
+  "hops": [
+    {
+      "server": "https://a.example:8080",
+      "auth_env": "CHAIN_A_AUTH",
+      "fingerprint": "rHb55mcxf6vSckL2AezFV09rLs7pfPpavVu++MF7AhQ=",
+      "headers": ["X-Team: ops"],
+      "keepalive": "25s",
+      "tls": { "ca": "/etc/chisel/ca.pem" }
+    },
+    {
+      "server": "https://b.internal:9090",
+      "auth": "bob:secret",
+      "hostname": "b.example",
+      "tls": { "skip_verify": false, "cert": "b.crt", "key": "b.key", "sni": "b.example" }
+    }
+  ]
+}
+```
+
+- Fields: `server` (required), `auth` or `auth_env` (the name of an environment variable holding
+  `user:pass`; not both), `fingerprint`, `headers`, `hostname` (the `Host` header and TLS name, like
+  `--hostname`), `keepalive`, and `tls` with `skip_verify`, `ca`, `cert`, `key` and `sni`.
+- The file is strict: an unknown field is an error, so a typo fails rather than being ignored.
+  Errors name the file and the hop: `chain file chain.json: hop 2: unknown field \`proxy\``.
+- The file can hold passwords. Use `auth_env` to keep them out of it, and keep it private
+  (`chmod 600`). The client warns once, on Unix, when group or others can read it, but it still
+  runs.
+- Not yet in the file: a per-hop `proxy` (reached through the previous hop), and per-hop client
+  keys, which will come with the identity extension ([decision 0006](decisions/0006-client-key-identity.md)).
+
+### Tests
+
+`conformance/ext/chain_test.go` covers each pattern above in one command:
+
+- two and three hops, over TCP and UDP;
+- an HTTP proxy before hop 1;
+- a reverse SOCKS remote at the last hop;
+- per-hop auth and fingerprints from a chain file;
+- a wrong fingerprint, and a denied next hop, both reported under their hop;
+- a middle hop restarting;
+- the `--extended` gate.
+
+They run with Go servers (rust-go) and chisel-rs servers (rust-rust), in the extension lane
+(`make ratchet-ext`).

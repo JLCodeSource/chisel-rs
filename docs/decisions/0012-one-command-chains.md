@@ -361,8 +361,10 @@ Answered by the maintainer on 2026-12-05 (bead crs-383 notes):
 2. **`Hop`, `Config.chain`, `Error::Chain`** and the per-hop supervisor (§5): in-process tests with
    embedded servers. Needs crs-10g.1's `Config.extended`.
 3. **CLI**: `--chain` list and `@file`, the "needs `--extended`" check, the help block, the
-   permissions warning.
+   permissions warning. Done (PR #225); the file has no per-hop `proxy` yet (`Hop` has none).
 4. **Ext conformance tests** (table above) in rust-go and rust-rust, `behaviour.md` extension rows,
-   and chaining.md's one-command section turned from a pointer into a how-to.
+   and chaining.md's one-command section turned from a pointer into a how-to. Done
+   (`conformance/ext/chain_test.go`, behaviour.md B-187 and B-188); `TestExtChainNeedsExtended`
+   runs in both combos, since it needs only the chisel-rs client.
 5. Later, with crs-10g.8: `Client::hops()`, and per-hop `key` once 0006's
    identity extension lands.
