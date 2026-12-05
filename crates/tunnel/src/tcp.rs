@@ -108,6 +108,96 @@ impl Syscall {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+
+    /// A failed write names Go's write call: POSIX `write`, Windows `wsasend`.
+    #[test]
+    fn write_errors_name_gos_call_on_each_platform() {
+        let reset = "An existing connection was forcibly closed by the remote host.";
+        assert_eq!(
+            syscall_error_text(Syscall::Write, "Broken pipe", false),
+            "write: broken pipe"
+        );
+        assert_eq!(
+            syscall_error_text(Syscall::Write, reset, true),
+            format!("wsasend: {reset}")
+        );
+    }
+
+    /// A stream whose every read and write fails with `code` (an OS error), or with a
+    /// non-OS error when `code` is `None`.
+    struct Failing(Option<i32>);
+
+    impl Failing {
+        fn err(&self) -> io::Error {
+            match self.0 {
+                Some(code) => io::Error::from_raw_os_error(code),
+                None => io::Error::other("not from the OS"),
+            }
+        }
+    }
+
+    impl AsyncRead for Failing {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(self.err()))
+        }
+    }
+
+    impl AsyncWrite for Failing {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(self.err()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// An OS error from a read or a write on the wrapped stream reads like Go's
+    /// `*net.OpError` for that call, naming both ends; its kind is kept, and errors that
+    /// did not come from the OS pass through untouched.
+    #[tokio::test]
+    async fn stream_errors_carry_the_call_and_both_ends() {
+        let local: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let peer: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let os = io::Error::from_raw_os_error(104);
+        let mut stream = OpErrors::new(Failing(Some(104)), local, peer);
+
+        let read = stream.read(&mut [0; 8]).await.unwrap_err();
+        assert_eq!(read.kind(), os.kind());
+        assert_eq!(
+            read.get_ref().unwrap().to_string(),
+            format!(
+                "read tcp {local}->{peer}: {}",
+                os_error_text(Syscall::Read, &os)
+            )
+        );
+        let write = stream.write(b"x").await.unwrap_err();
+        assert_eq!(
+            write.get_ref().unwrap().to_string(),
+            format!(
+                "write tcp {local}->{peer}: {}",
+                os_error_text(Syscall::Write, &os)
+            )
+        );
+
+        let mut plain = OpErrors::new(Failing(None), local, peer);
+        let err = plain.read(&mut [0; 8]).await.unwrap_err();
+        assert_eq!(err.to_string(), "not from the OS");
+        assert!(err.get_ref().unwrap().downcast_ref::<OpError>().is_none());
+    }
 
     /// Go's `*net.OpError` names the syscall before the OS text, and the names and wording
     /// are the platform's: POSIX `connect`/`read` with the errno's lower-case text, Windows
