@@ -2,7 +2,9 @@
 //! [`Hub`] and the per-session mapping table.
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use chisel_core::log::Logger;
 use chisel_core::mappings::wire::{
@@ -11,8 +13,10 @@ use chisel_core::mappings::wire::{
 };
 use chisel_core::mappings::{MappingPolicy, Proto};
 use chisel_core::remote::{Remote, decode_remote};
-use chisel_tunnel::stats::{Unopened, pipe_remote};
-use russh::server::{self, GlobalRequestReply};
+use chisel_tunnel::ssh::prohibited;
+use chisel_tunnel::stats::{Unopened, pipe, pipe_remote};
+use russh::Channel;
+use russh::server::{self, ChannelOpenHandle, GlobalRequestReply, Msg};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
@@ -59,11 +63,20 @@ pub struct SessionMappings {
     hub: Arc<Hub>,
     ids: Arc<Identities>,
     principal: Principal,
-    domain: String,
-    session: u32,
-    log: Logger,
-    handle: server::Handle,
+    link: Link,
     table: Arc<Mutex<Table>>,
+}
+
+/// How a session's mappings reach its client, and how they log.
+pub struct Link {
+    /// The session's number, for log lines.
+    pub session: u32,
+    pub log: Logger,
+    pub handle: server::Handle,
+    /// The session's extension domain, which names the requests and the channel.
+    pub domain: String,
+    /// `CHISEL_DIAL_TIMEOUT`, for forward mappings' dials.
+    pub dial_timeout: Duration,
 }
 
 #[derive(Default)]
@@ -79,6 +92,8 @@ struct Entry {
     since: chrono::DateTime<chrono::Utc>,
     /// A reverse mapping's accept loop.
     listener: Option<JoinHandle<()>>,
+    /// A forward mapping's registered destination, which its connections dial.
+    forward: Option<(String, u16)>,
     /// The live connections, by number.
     conns: HashMap<u64, JoinHandle<()>>,
 }
@@ -89,6 +104,7 @@ impl Entry {
             text: text.to_owned(),
             since: chrono::Utc::now(),
             listener: None,
+            forward: None,
             conns: HashMap::new(),
         }
     }
@@ -119,19 +135,13 @@ impl SessionMappings {
         hub: Arc<Hub>,
         ids: Arc<Identities>,
         principal: Principal,
-        domain: String,
-        session: u32,
-        log: Logger,
-        handle: server::Handle,
+        link: Link,
     ) -> SessionMappings {
         SessionMappings {
             hub,
             ids,
             principal,
-            domain,
-            session,
-            log,
-            handle,
+            link,
             table: Arc::default(),
         }
     }
@@ -140,7 +150,7 @@ impl SessionMappings {
     /// `None` otherwise. Requests are served one at a time, in order (§4).
     pub async fn request(&self, name: &str, payload: &[u8]) -> Option<GlobalRequestReply> {
         let op = name
-            .strip_suffix(self.domain.as_str())
+            .strip_suffix(self.link.domain.as_str())
             .and_then(|n| n.strip_suffix('@'))?;
         let mut done = Done::default();
         let (op, result) = match op {
@@ -157,7 +167,7 @@ impl SessionMappings {
             },
         };
         self.record(Event {
-            session: u64::from(self.session),
+            session: u64::from(self.link.session),
             identity: self.principal.name.clone(),
             fingerprint: self.principal.fingerprint.clone(),
             op,
@@ -178,11 +188,14 @@ impl SessionMappings {
 
     /// Log `event` at info and append it to the audit file.
     fn record(&self, event: Event) {
-        info!(self.log, "session#{}: {event}", self.session);
+        info!(self.link.log, "session#{}: {event}", self.link.session);
         if let Some(audit) = &self.hub.settings.audit
             && let Err(e) = audit.append(&event, chrono::Utc::now())
         {
-            info!(self.log, "Failed to write the mappings audit file: {e}");
+            info!(
+                self.link.log,
+                "Failed to write the mappings audit file: {e}"
+            );
         }
     }
 
@@ -216,10 +229,14 @@ impl SessionMappings {
             ));
         }
         if !remote.reverse {
-            return Err(Refusal::new(
-                Code::Unsupported,
-                "forward mappings are not supported yet",
-            ));
+            self.add_forward(&req, &remote, policy).await?;
+            return Ok(Success {
+                reply: json!(AddReply {
+                    id: req.id,
+                    bound: None,
+                }),
+                detail: None,
+            });
         }
         let bound = self.add_reverse(&req, &remote, &policy).await?;
         Ok(Success {
@@ -229,6 +246,144 @@ impl SessionMappings {
             }),
             detail: Some(format!("bound {bound}")),
         })
+    }
+
+    /// Check a forward mapping's destination and register it. The client listens; the
+    /// server dials the registered destination per `mapping-conn@D` channel.
+    async fn add_forward(
+        &self,
+        req: &AddRequest,
+        remote: &Remote,
+        policy: MappingPolicy,
+    ) -> Result<(), Refusal> {
+        let port = remote
+            .remote_port
+            .parse::<u16>()
+            .map_err(|_| Refusal::new(Code::Invalid, "invalid destination port"))?;
+        let host = remote.remote_host.clone();
+        self.check_forward(policy, &host, port).await?;
+        let mut entry = Entry::new(&req.remote);
+        entry.forward = Some((host, port));
+        self.table().entries.insert(req.id.clone(), entry);
+        Ok(())
+    }
+
+    /// The addresses `host:port` may be dialled at under `policy`: resolved once, off the
+    /// runtime, and every one checked (§3).
+    async fn check_forward(
+        &self,
+        policy: MappingPolicy,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<IpAddr>, Refusal> {
+        let allow_privileged = self.hub.settings.allow_privileged;
+        let host = host.to_owned();
+        tokio::task::spawn_blocking(move || {
+            policy.check_forward(&host, port, Proto::Tcp, allow_privileged, |h| {
+                (h, port)
+                    .to_socket_addrs()
+                    .map(|addrs| addrs.map(|a| a.ip()).collect())
+            })
+        })
+        .await
+        .map_err(|e| Refusal::new(Code::Denied, e.to_string()))?
+        .map_err(|d| Refusal::new(Code::Denied, d.to_string()))
+    }
+
+    /// Whether `typ` is this session's mapping channel type.
+    pub fn is_conn(&self, typ: &str) -> bool {
+        typ.strip_suffix(self.link.domain.as_str())
+            .and_then(|t| t.strip_suffix('@'))
+            == Some(wire::CONN)
+    }
+
+    /// A client's `mapping-conn@D` channel for one connection of a forward mapping: check
+    /// the registered destination against the live policy, dial a checked address, and
+    /// serve the connection registered in the mapping's table.
+    pub async fn open_conn(&self, channel: Channel<Msg>, data: &[u8], reply: ChannelOpenHandle) {
+        let refuse = |why: String| {
+            debug!(
+                self.link.log,
+                "session#{}: mapping-conn refused: {why}", self.link.session
+            );
+            prohibited(&why)
+        };
+        let id = match wire::parse_request::<ConnOpen>(data) {
+            Ok(open) => open.id,
+            Err(refusal) => return reply.reject(refuse(refusal.text)).await,
+        };
+        let forward = self
+            .table()
+            .entries
+            .get(&id)
+            .and_then(|e| e.forward.clone());
+        let Some((host, port)) = forward else {
+            return reply
+                .reject(refuse(format!("no forward mapping {id}")))
+                .await;
+        };
+        let checked = match self.policy() {
+            Ok(policy) => self.check_forward(policy, &host, port).await,
+            Err(refusal) => Err(refusal),
+        };
+        let addrs = match checked {
+            Ok(addrs) => addrs,
+            Err(refusal) => return reply.reject(refuse(refusal.text)).await,
+        };
+        let dest = format!("{host}:{port}");
+        let dst = match self.dial(&addrs, port).await {
+            Ok(dst) => dst,
+            Err(e) => {
+                debug!(
+                    self.link.log,
+                    "session#{}: mapping {id}: Failed to dial {dest}: {e}", self.link.session
+                );
+                return reply
+                    .reject(chisel_tunnel::tcp::connect_failed(&dest, &e))
+                    .await;
+            }
+        };
+        let reply = {
+            let mut table = self.table();
+            table.next_conn += 1;
+            let n = table.next_conn;
+            match table.entries.get_mut(&id) {
+                Some(entry) => {
+                    let table = self.table.clone();
+                    entry.conns.insert(
+                        n,
+                        tokio::spawn(async move {
+                            reply.accept().await;
+                            let (mut channel, mut dst) = (channel.into_stream(), dst);
+                            pipe(&mut channel, &mut dst).await;
+                            forget(&table, &id, n);
+                        }),
+                    );
+                    return;
+                }
+                None => reply,
+            }
+        };
+        reply
+            .reject(refuse(format!("mapping {id} was removed")))
+            .await;
+    }
+
+    /// Dial the first of `addrs` that answers.
+    async fn dial(&self, addrs: &[IpAddr], port: u16) -> std::io::Result<TcpStream> {
+        let mut last = std::io::Error::other("no addresses");
+        for ip in addrs {
+            match chisel_tunnel::tcp::connect_within(
+                SocketAddr::new(*ip, port),
+                self.link.dial_timeout,
+            )
+            .await
+            {
+                Ok(conn) => return Ok(conn),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
     }
 
     /// Check and bind a reverse mapping, then serve it; the bound address.
@@ -277,10 +432,10 @@ impl SessionMappings {
         id: String,
     ) -> impl Future<Output = ()> + Send + 'static {
         let table = self.table.clone();
-        let handle = self.handle.clone();
-        let typ = wire::wire_name(wire::CONN, &self.domain);
-        let log = self.log.clone();
-        let prefix = format!("session#{}: mapping {id}", self.session);
+        let handle = self.link.handle.clone();
+        let typ = wire::wire_name(wire::CONN, &self.link.domain);
+        let log = self.link.log.clone();
+        let prefix = format!("session#{}: mapping {id}", self.link.session);
         async move {
             let open = json!(ConnOpen { id: id.clone() });
             loop {

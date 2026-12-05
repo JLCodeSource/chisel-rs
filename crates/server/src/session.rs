@@ -563,10 +563,13 @@ impl ChiselHandler {
             hub,
             ids,
             principal,
-            domain,
-            self.id,
-            self.options.log.clone(),
-            session.handle(),
+            crate::mappings::Link {
+                session: self.id,
+                log: self.options.log.clone(),
+                handle: session.handle(),
+                domain,
+                dial_timeout: self.options.dial_timeout,
+            },
         ));
     }
 
@@ -945,6 +948,12 @@ impl Handler for ChiselHandler {
             reply
                 .reject(ChannelOpenFailure::AdministrativelyProhibited)
                 .await;
+            return Ok(());
+        }
+        if let Some(mappings) = &self.mappings
+            && mappings.is_conn(typ)
+        {
+            mappings.open_conn(channel, data, reply).await;
             return Ok(());
         }
         if typ != "chisel" {
