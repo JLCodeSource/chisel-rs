@@ -1,30 +1,34 @@
 //! Decision 0011 step 2, in process: an extended server with key identities, driven by a raw
 //! SSH client that speaks the mapping requests and channels directly.
 
-use std::sync::Arc;
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use chisel_core::extensions::Negotiation;
 use chisel_core::mappings::wire;
 use russh::client;
-use russh::keys::PrivateKeyWithHashAlg;
+use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::server::GlobalRequestReply;
+use russh::{Channel, ChannelOpenFailure};
+use tokio::net::{TcpListener, TcpStream};
 
 use super::*;
 use crate::identities::Identities;
 use crate::identities::test_keys::*;
 use crate::identities::tests::File;
 use crate::session::Options;
-use crate::session::tests::{Client, connect_ssh};
+use crate::session::tests::{captured, connect_ssh, connect_ssh_with};
 
 pub(super) const DOMAIN: &str = "jlcodesource.github.io";
 
-/// `alice` may hold 8 mappings: reverse binds on 127.0.0.1:20000-60999 and forwards to
-/// 127.0.0.0/8 ports 1024-65535. `ci` has no `mappings` permission.
+/// `alice` may hold 8 mappings: reverse binds on 127.0.0.1 and forwards to 127.0.0.0/8,
+/// ports 1024-65535. `ci` has no `mappings` permission.
 pub(super) fn policy() -> serde_json::Value {
     serde_json::json!({
         "max": 8,
         "forward": [{"to": "127.0.0.0/8", "ports": "1024-65535"}],
-        "reverse": [{"bind": "127.0.0.1", "ports": "20000-60999"}]
+        "reverse": [{"bind": "127.0.0.1", "ports": "1024-65535"}]
     })
 }
 
@@ -61,17 +65,60 @@ pub(super) fn options(ids: &Arc<Identities>, hub: Option<Arc<Hub>>) -> Options {
     }
 }
 
+/// The test client: it records every channel the server opens, and serves each by
+/// connecting to `target` (the client's local dial), or refuses it without one.
+#[derive(Clone, Default)]
+pub(super) struct Mapper {
+    pub target: Arc<Mutex<Option<String>>>,
+    pub opened: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+}
+
+impl client::Handler for Mapper {
+    type Error = russh::Error;
+
+    async fn check_server_key(&mut self, _: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+
+    async fn server_channel_open_custom(
+        &mut self,
+        channel: Channel<client::Msg>,
+        typ: &str,
+        data: &[u8],
+        reply: russh::client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let data = serde_json::from_slice(data).unwrap_or(serde_json::Value::Null);
+        self.opened.lock().unwrap().push((typ.to_owned(), data));
+        let Some(target) = self.target.lock().unwrap().clone() else {
+            reply.reject(ChannelOpenFailure::ConnectFailed).await;
+            return Ok(());
+        };
+        reply.accept().await;
+        tokio::spawn(async move {
+            let mut stream = channel.into_stream();
+            if let Ok(mut dst) = TcpStream::connect(target).await {
+                let _ = tokio::io::copy_bidirectional(&mut stream, &mut dst).await;
+            }
+        });
+        Ok(())
+    }
+}
+
+pub(super) type Handle = client::Handle<Mapper>;
+
 pub(super) async fn login(
     options: Options,
     key: &TestKey,
-) -> (client::Handle<Client>, tokio::sync::oneshot::Sender<()>) {
-    let (mut handle, stop) = connect_ssh(options).await;
+) -> (Handle, Mapper, tokio::sync::oneshot::Sender<()>) {
+    let mapper = Mapper::default();
+    let (mut handle, stop) = connect_ssh_with(options, mapper.clone()).await;
     let auth = handle
         .authenticate_publickey("", PrivateKeyWithHashAlg::new(key.private.clone(), None))
         .await
         .unwrap();
     assert!(auth.success());
-    (handle, stop)
+    (handle, mapper, stop)
 }
 
 /// A `config` with no remotes offering `identity` and `mappings`.
@@ -80,7 +127,7 @@ pub(super) fn offer() -> Vec<u8> {
 }
 
 /// The `ChiselRsExtensions` object of the config reply.
-pub(super) async fn configure(handle: &client::Handle<Client>) -> serde_json::Value {
+pub(super) async fn configure<H: client::Handler>(handle: &client::Handle<H>) -> serde_json::Value {
     match handle.global_request("config", &offer()).await.unwrap() {
         GlobalRequestReply::Success(payload) => {
             let mut v: serde_json::Value = serde_json::from_slice(&payload).unwrap();
@@ -96,7 +143,7 @@ pub(super) async fn configure(handle: &client::Handle<Client>) -> serde_json::Va
 async fn a_key_identity_with_the_permission_agrees_mappings_and_gets_its_limits() {
     let (_file, ids) = identities("agree", policy());
     let hub = Arc::new(Hub::new(settings()));
-    let (handle, _stop) = login(options(&ids, Some(hub)), alice()).await;
+    let (handle, _mapper, _stop) = login(options(&ids, Some(hub)), alice()).await;
     let answer = configure(&handle).await;
     assert_eq!(
         answer["Accept"],
@@ -113,7 +160,7 @@ async fn a_key_identity_with_the_permission_agrees_mappings_and_gets_its_limits(
 async fn an_identity_without_the_permission_does_not_agree_mappings() {
     let (_file, ids) = identities("no-permission", policy());
     let hub = Arc::new(Hub::new(settings()));
-    let (handle, _stop) = login(options(&ids, Some(hub)), ci()).await;
+    let (handle, _mapper, _stop) = login(options(&ids, Some(hub)), ci()).await;
     let answer = configure(&handle).await;
     assert_eq!(answer["Accept"], serde_json::json!({"identity": 1}));
     assert!(answer["Data"].get("mappings").is_none(), "{answer}");
@@ -123,7 +170,7 @@ async fn an_identity_without_the_permission_does_not_agree_mappings() {
 #[tokio::test]
 async fn a_server_without_mappings_does_not_agree_them() {
     let (_file, ids) = identities("off", policy());
-    let (handle, _stop) = login(options(&ids, None), alice()).await;
+    let (handle, _mapper, _stop) = login(options(&ids, None), alice()).await;
     let answer = configure(&handle).await;
     assert_eq!(answer["Accept"], serde_json::json!({"identity": 1}));
 }
@@ -149,4 +196,482 @@ async fn a_password_session_does_not_agree_mappings() {
     );
     let answer = configure(&handle).await;
     assert_eq!(answer["Accept"], serde_json::json!({}));
+}
+
+// --- fixtures for the requests -------------------------------------------------------------
+
+/// A configured key session of `key` on an extended server with mappings on, with the
+/// server's captured log lines.
+pub(super) struct Fixture {
+    pub file: File,
+    pub ids: Arc<Identities>,
+    pub hub: Arc<Hub>,
+    pub handle: Handle,
+    pub mapper: Mapper,
+    pub lines: Arc<Mutex<Vec<String>>>,
+    _stop: tokio::sync::oneshot::Sender<()>,
+}
+
+pub(super) async fn fixture_with(tag: &str, key: &TestKey, settings: Settings) -> Fixture {
+    let (file, ids) = identities(tag, policy());
+    let hub = Arc::new(Hub::new(settings));
+    let (log, lines) = captured();
+    let options = Options {
+        log,
+        ..options(&ids, Some(hub.clone()))
+    };
+    let (handle, mapper, stop) = login(options, key).await;
+    let answer = configure(&handle).await;
+    assert_eq!(answer["Accept"]["mappings"], 1, "{answer}");
+    Fixture {
+        file,
+        ids,
+        hub,
+        handle,
+        mapper,
+        lines,
+        _stop: stop,
+    }
+}
+
+pub(super) async fn fixture(tag: &str) -> Fixture {
+    fixture_with(tag, alice(), settings()).await
+}
+
+impl Fixture {
+    /// Send `op@D` with `body`: `Ok` with the success payload, `Err` with the failure's.
+    pub async fn request(
+        &self,
+        op: &str,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, serde_json::Value> {
+        request(&self.handle, op, body).await
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        self.lines.lock().unwrap().clone()
+    }
+
+    /// The log line that ends with `suffix`, panicking with every line if there is none.
+    pub fn line_ending(&self, suffix: &str) -> String {
+        let lines = self.lines();
+        lines
+            .iter()
+            .find(|l| l.ends_with(suffix))
+            .cloned()
+            .unwrap_or_else(|| panic!("no line ending {suffix:?} in {lines:#?}"))
+    }
+}
+
+pub(super) async fn request<H: client::Handler>(
+    handle: &client::Handle<H>,
+    op: &str,
+    body: serde_json::Value,
+) -> Result<serde_json::Value, serde_json::Value> {
+    let json = |p: Vec<u8>| {
+        if p.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&p).unwrap()
+        }
+    };
+    match handle
+        .global_request(&wire::wire_name(op, DOMAIN), body.to_string().as_bytes())
+        .await
+        .unwrap()
+    {
+        GlobalRequestReply::Success(p) => Ok(json(p)),
+        GlobalRequestReply::Failure(p) => Err(json(p)),
+    }
+}
+
+/// A port nothing listens on, from the kernel's ephemeral range.
+pub(super) fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// An echo server on 127.0.0.1; its address.
+pub(super) async fn echo() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        while let Ok((mut conn, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut r, mut w) = conn.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    addr
+}
+
+/// A blocking client connection that has made one round trip through the mapping.
+pub(super) fn round_trip(addr: &str) -> std::net::TcpStream {
+    let mut conn = std::net::TcpStream::connect(addr).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    conn.write_all(b"ping").unwrap();
+    let mut buf = [0u8; 4];
+    conn.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"ping");
+    conn
+}
+
+/// `conn` was closed: EOF or a reset, not a timeout.
+pub(super) fn assert_closed(conn: &mut std::net::TcpStream) {
+    let mut buf = [0u8; 1];
+    match conn.read(&mut buf) {
+        Ok(0) => {}
+        Ok(n) => panic!("read {n} bytes from a closed mapping"),
+        Err(e) => assert!(
+            !matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+            "the connection is still open: {e}"
+        ),
+    }
+}
+
+// --- reverse mappings (§4, §5) -------------------------------------------------------------
+
+#[tokio::test]
+async fn a_reverse_mapping_is_bound_and_reaches_the_clients_target() {
+    let f = fixture("reverse-add").await;
+    *f.mapper.target.lock().unwrap() = Some(echo().await);
+    let port = free_port();
+    let remote = format!("R:127.0.0.1:{port}:localhost:3000");
+    let reply = f
+        .request(
+            wire::ADD,
+            serde_json::json!({"Id": "web", "Remote": remote}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reply,
+        serde_json::json!({"Id": "web", "Bound": format!("127.0.0.1:{port}")})
+    );
+    let addr = format!("127.0.0.1:{port}");
+    let _conn = tokio::task::spawn_blocking(move || round_trip(&addr))
+        .await
+        .unwrap();
+    let opened = f.mapper.opened.lock().unwrap().clone();
+    assert_eq!(
+        opened,
+        [(
+            wire::wire_name(wire::CONN, DOMAIN),
+            serde_json::json!({"Id": "web"})
+        )]
+    );
+    f.line_ending(&format!(
+        "mapping add web {remote} by alice ({}): ok, bound 127.0.0.1:{port}",
+        alice().fingerprint
+    ));
+}
+
+#[tokio::test]
+async fn list_shows_each_mapping_with_its_live_connections() {
+    let f = fixture("reverse-list").await;
+    *f.mapper.target.lock().unwrap() = Some(echo().await);
+    let empty = f.request(wire::LIST, serde_json::json!({})).await.unwrap();
+    assert_eq!(empty, serde_json::json!({"Mappings": []}));
+    let port = free_port();
+    let remote = format!("R:127.0.0.1:{port}:localhost:3000");
+    f.request(
+        wire::ADD,
+        serde_json::json!({"Id": "web", "Remote": remote}),
+    )
+    .await
+    .unwrap();
+    let addr = format!("127.0.0.1:{port}");
+    let _conn = tokio::task::spawn_blocking(move || round_trip(&addr))
+        .await
+        .unwrap();
+    let list = f.request(wire::LIST, serde_json::json!({})).await.unwrap();
+    let mappings = list["Mappings"].as_array().unwrap();
+    assert_eq!(mappings.len(), 1, "{list}");
+    assert_eq!(mappings[0]["Id"], "web");
+    assert_eq!(mappings[0]["Remote"], remote.as_str());
+    assert_eq!(mappings[0]["Conns"], 1);
+    let since = mappings[0]["Since"].as_str().unwrap();
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(since).is_ok(),
+        "{since}"
+    );
+}
+
+/// §5, the crs-lxw lesson: once the reply arrives nothing listens on the old bind, and
+/// every live connection is closed. Checked with blocking sockets, without yielding.
+#[tokio::test]
+async fn remove_tears_the_mapping_down_before_it_replies() {
+    let f = fixture("reverse-remove").await;
+    *f.mapper.target.lock().unwrap() = Some(echo().await);
+    let port = free_port();
+    let remote = format!("R:127.0.0.1:{port}:localhost:3000");
+    f.request(
+        wire::ADD,
+        serde_json::json!({"Id": "web", "Remote": remote}),
+    )
+    .await
+    .unwrap();
+    let addr = format!("127.0.0.1:{port}");
+    let mut conns = {
+        let addr = addr.clone();
+        tokio::task::spawn_blocking(move || [round_trip(&addr), round_trip(&addr)])
+            .await
+            .unwrap()
+    };
+    let reply = f
+        .request(
+            wire::REMOVE,
+            serde_json::json!({"Id": "web", "Drain": "0s"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply, serde_json::json!({"Id": "web", "Closed": 2}));
+    assert!(
+        std::net::TcpStream::connect(&addr).is_err(),
+        "something still listens on the removed bind"
+    );
+    for conn in &mut conns {
+        assert_closed(conn);
+    }
+    let list = f.request(wire::LIST, serde_json::json!({})).await.unwrap();
+    assert_eq!(list, serde_json::json!({"Mappings": []}));
+    f.line_ending(&format!(
+        "mapping remove web by alice ({}): ok, 2 connections closed",
+        alice().fingerprint
+    ));
+}
+
+#[tokio::test]
+async fn a_reverse_bind_outside_the_policy_is_denied() {
+    let f = fixture("reverse-denied").await;
+    let port = free_port();
+    let remote = format!("R:0.0.0.0:{port}:localhost:3000");
+    let refusal = f
+        .request(
+            wire::ADD,
+            serde_json::json!({"Id": "web", "Remote": remote}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refusal,
+        serde_json::json!({
+            "Code": "denied",
+            "Text": format!("reverse bind 0.0.0.0:{port} not allowed for alice")
+        })
+    );
+    f.line_ending(&format!(
+        "mapping add web {remote} by alice ({}): denied: reverse bind 0.0.0.0:{port} not allowed",
+        alice().fingerprint
+    ));
+    let list = f.request(wire::LIST, serde_json::json!({})).await.unwrap();
+    assert_eq!(list, serde_json::json!({"Mappings": []}));
+}
+
+#[tokio::test]
+async fn a_bind_that_is_taken_fails_and_registers_nothing() {
+    let f = fixture("reverse-taken").await;
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let refusal = f
+        .request(
+            wire::ADD,
+            serde_json::json!({"Id": "web", "Remote": format!("R:127.0.0.1:{port}:localhost:3000")}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal["Code"], "bind-failed", "{refusal}");
+    let list = f.request(wire::LIST, serde_json::json!({})).await.unwrap();
+    assert_eq!(list, serde_json::json!({"Mappings": []}));
+}
+
+#[tokio::test]
+async fn ids_are_unique_and_removing_an_unknown_one_is_not_found() {
+    let f = fixture("reverse-ids").await;
+    let add = |port: u16| serde_json::json!({"Id": "web", "Remote": format!("R:127.0.0.1:{port}:localhost:3000")});
+    f.request(wire::ADD, add(free_port())).await.unwrap();
+    let refusal = f.request(wire::ADD, add(free_port())).await.unwrap_err();
+    assert_eq!(refusal["Code"], "duplicate", "{refusal}");
+    let refusal = f
+        .request(wire::REMOVE, serde_json::json!({"Id": "nope"}))
+        .await
+        .unwrap_err();
+    assert_eq!(refusal["Code"], "not-found", "{refusal}");
+}
+
+#[tokio::test]
+async fn bad_requests_are_invalid_and_unmappable_remotes_unsupported() {
+    let f = fixture("reverse-invalid").await;
+    let port = free_port();
+    for (body, code) in [
+        (
+            serde_json::json!({"Id": "a b", "Remote": format!("R:127.0.0.1:{port}:x:1")}),
+            "invalid",
+        ),
+        (
+            serde_json::json!({"Id": "web", "Remote": "R:not a remote"}),
+            "invalid",
+        ),
+        (serde_json::json!({"Id": "web"}), "invalid"),
+        (
+            serde_json::json!({"Id": "web", "Remote": "socks"}),
+            "unsupported",
+        ),
+        (
+            serde_json::json!({"Id": "web", "Remote": "R:socks"}),
+            "unsupported",
+        ),
+        (
+            serde_json::json!({"Id": "web", "Remote": "stdio:localhost:22"}),
+            "unsupported",
+        ),
+    ] {
+        let refusal = f.request(wire::ADD, body.clone()).await.unwrap_err();
+        assert_eq!(refusal["Code"], code, "{body}: {refusal}");
+    }
+    let refusal = f
+        .request(wire::LIST, serde_json::json!({"Extra": 1}))
+        .await
+        .unwrap_err();
+    assert_eq!(refusal["Code"], "invalid", "{refusal}");
+}
+
+/// Departure from 0011 for step 2: UDP mappings and a non-zero drain are refused as
+/// `unsupported` (see the PR body).
+#[tokio::test]
+async fn udp_mappings_and_draining_are_unsupported_for_now() {
+    let f = fixture("reverse-later").await;
+    let port = free_port();
+    let refusal = f
+        .request(
+            wire::ADD,
+            serde_json::json!({"Id": "dns", "Remote": format!("R:127.0.0.1:{port}:localhost:53/udp")}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal["Code"], "unsupported", "{refusal}");
+    f.request(
+        wire::ADD,
+        serde_json::json!({"Id": "web", "Remote": format!("R:127.0.0.1:{port}:localhost:3000")}),
+    )
+    .await
+    .unwrap();
+    let refusal = f
+        .request(
+            wire::REMOVE,
+            serde_json::json!({"Id": "web", "Drain": "5s"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal["Code"], "unsupported", "{refusal}");
+    f.request(wire::REMOVE, serde_json::json!({"Id": "web"}))
+        .await
+        .unwrap();
+}
+
+/// Without `mappings` agreed, or under another domain, mapping requests are unknown
+/// requests: a bare failure, as for any request the server does not serve.
+#[tokio::test]
+async fn mapping_requests_need_mappings_agreed() {
+    let (_file, ids) = identities("not-agreed", policy());
+    let hub = Arc::new(Hub::new(settings()));
+    let (handle, _mapper, _stop) = login(options(&ids, Some(hub)), ci()).await;
+    configure(&handle).await;
+    let refusal = request(&handle, wire::LIST, serde_json::json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(refusal, serde_json::Value::Null);
+    let f = fixture("other-domain").await;
+    let reply = f
+        .handle
+        .global_request("mapping-list@example.org", b"{}")
+        .await
+        .unwrap();
+    assert_eq!(reply, GlobalRequestReply::Failure(Vec::new()));
+}
+
+/// §4: `--mappings-audit` gets one JSON object per event.
+#[tokio::test]
+async fn every_request_is_appended_to_the_audit_file() {
+    let path = std::env::temp_dir().join(format!(
+        "chisel-mappings-audit-{}.jsonl",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let audit = crate::audit::AuditFile::open(path.to_str().unwrap()).unwrap();
+    let f = fixture_with(
+        "audit",
+        alice(),
+        Settings {
+            audit: Some(audit),
+            ..settings()
+        },
+    )
+    .await;
+    let port = free_port();
+    let remote = format!("R:127.0.0.1:{port}:localhost:3000");
+    f.request(
+        wire::ADD,
+        serde_json::json!({"Id": "web", "Remote": remote}),
+    )
+    .await
+    .unwrap();
+    f.request(
+        wire::ADD,
+        serde_json::json!({"Id": "web", "Remote": remote}),
+    )
+    .await
+    .unwrap_err();
+    f.request(wire::REMOVE, serde_json::json!({"Id": "web"}))
+        .await
+        .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let events: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let summary: Vec<(&str, &str)> = events
+        .iter()
+        .map(|e| (e["op"].as_str().unwrap(), e["result"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        summary,
+        [("add", "ok"), ("add", "duplicate"), ("remove", "ok")]
+    );
+    assert_eq!(events[0]["identity"], "alice");
+    assert_eq!(events[0]["fingerprint"], alice().fingerprint.as_str());
+    assert_eq!(events[0]["remote"], remote.as_str());
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Session end tears every mapping down.
+#[tokio::test]
+async fn the_session_ending_closes_its_listeners() {
+    let f = fixture("session-end").await;
+    let port = free_port();
+    f.request(
+        wire::ADD,
+        serde_json::json!({"Id": "web", "Remote": format!("R:127.0.0.1:{port}:localhost:3000")}),
+    )
+    .await
+    .unwrap();
+    let _ = f
+        .handle
+        .disconnect(russh::Disconnect::ByApplication, "", "en")
+        .await;
+    let addr = format!("127.0.0.1:{port}");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while std::net::TcpStream::connect(&addr).is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the listener outlived its session");
 }

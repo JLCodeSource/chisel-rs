@@ -1229,6 +1229,14 @@ pub(crate) mod tests {
     pub(crate) async fn connect_ssh(
         options: Options,
     ) -> (client::Handle<Client>, tokio::sync::oneshot::Sender<()>) {
+        connect_ssh_with(options, Client).await
+    }
+
+    /// [`connect_ssh`] with `handler` as the client's handler.
+    pub(crate) async fn connect_ssh_with<H: client::Handler + Send + 'static>(
+        options: Options,
+        handler: H,
+    ) -> (client::Handle<H>, tokio::sync::oneshot::Sender<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let key = chisel_core::keys::PrivateKey::from_seed(b"config-first").host_key();
@@ -1243,7 +1251,7 @@ pub(crate) mod tests {
         let ws = chisel_tunnel::ws_upgrade(tcp, &addr.to_string(), "/", &[], 0)
             .await
             .unwrap();
-        let handle = client::connect_stream(Arc::new(client::Config::default()), ws, Client)
+        let handle = client::connect_stream(Arc::new(client::Config::default()), ws, handler)
             .await
             .unwrap();
         (handle, stop)
@@ -1398,7 +1406,7 @@ pub(crate) mod tests {
     const OFFER: &[u8] = br#"{"Version":"v","Remotes":null,"ChiselRsExtensions":{"V":1,"Offer":{"auth":[1,2,3],"tun":[1]}}}"#;
 
     /// A verbose logger whose lines are collected.
-    fn captured() -> (Logger, Arc<Mutex<Vec<String>>>) {
+    pub(crate) fn captured() -> (Logger, Arc<Mutex<Vec<String>>>) {
         let lines = Arc::new(Mutex::new(Vec::new()));
         let sink = lines.clone();
         let log = Logger::new(
