@@ -244,6 +244,8 @@ pub struct Options<'a> {
     pub log: &'a Logger,
     /// `--auth` / `$AUTH` as `user:pass`.
     pub auth: Option<&'a str>,
+    /// `--identity`: the client key, tried before the password (decision 0006 §4).
+    pub identity: Option<&'a Arc<russh::keys::PrivateKey>>,
     /// `--fingerprint`; empty accepts any host key.
     pub fingerprint: &'a str,
     /// The handshake settings for `wss://` servers.
@@ -279,6 +281,7 @@ impl Default for Options<'_> {
         Options {
             log: crate::log::stderr(),
             auth: None,
+            identity: None,
             fingerprint: "",
             tls: None,
             headers: &[],
@@ -905,6 +908,27 @@ where
             )
         })?;
     let (user, pass) = credentials(opts.auth);
+    if let Some(key) = opts.identity {
+        let key = russh::keys::PrivateKeyWithHashAlg::new(key.clone(), None);
+        let result = session
+            .authenticate_publickey(user.clone(), key)
+            .await
+            .map_err(|e| log_handshake_failed(log, e))?;
+        if result.success() {
+            return Ok((session, (closed, cause)));
+        }
+        if opts.auth.is_none() {
+            return Err(log_handshake_failed(
+                log,
+                "server does not accept client keys, and no --auth password is set",
+            ));
+        }
+        info!(
+            log,
+            "Server did not accept the client key (Go chisel, chisel-rs without \
+             --extended/--identities, or key not authorised): using password"
+        );
+    }
     let result = session
         .authenticate_password(user, pass)
         .await

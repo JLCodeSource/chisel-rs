@@ -2,4 +2,8 @@
                  servers (url1,url2), which inherit --tls-ca and --tls-skip-verify, or
                  @file, a JSON chain file with each hop's own settings. Each hop is a plain
                  chisel connection carried inside the previous one.
+  --identity     Path to an unencrypted OpenSSH ed25519 private key (or the key itself), for
+                 public-key authentication; defaults to the CHISEL_IDENTITY environment
+                 variable. A server that does not accept client keys (Go chisel, or
+                 chisel-rs without --extended) gets the --auth password instead.
 

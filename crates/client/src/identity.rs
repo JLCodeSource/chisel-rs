@@ -1,6 +1,36 @@
 //! The client's key identity (decision 0006 §1, §3): an unencrypted OpenSSH ed25519 private
 //! key, from a file or given inline.
 
+use std::sync::Arc;
+
+use russh::keys::ssh_key::{Algorithm, PrivateKey};
+
+/// How an inline key starts; anything else is a path (decision 0006 §3).
+const INLINE_HEADER: &str = "-----BEGIN OPENSSH PRIVATE KEY-----";
+
+/// The client key in `value`: the key itself when it starts with the OpenSSH header,
+/// otherwise the path of a file holding it. Only unencrypted ed25519 keys are supported.
+pub(crate) fn load(value: &str) -> Result<Arc<PrivateKey>, String> {
+    let text = if value.starts_with(INLINE_HEADER) {
+        value.to_owned()
+    } else {
+        std::fs::read_to_string(value)
+            .map_err(|e| format!("failed to read client key {value}: {e}"))?
+    };
+    let key = PrivateKey::from_openssh(text.trim())
+        .map_err(|e| format!("client key is not an OpenSSH private key: {e}"))?;
+    if key.is_encrypted() {
+        return Err("client key is encrypted: not supported".into());
+    }
+    if key.algorithm() != Algorithm::Ed25519 {
+        return Err(format!(
+            "client key type {} is not supported: use an ed25519 key",
+            key.algorithm()
+        ));
+    }
+    Ok(Arc::new(key))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
