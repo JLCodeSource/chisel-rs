@@ -325,8 +325,16 @@ where
 }
 
 /// Go's transport error for a backend that hung up on the connection between `ends`
-/// (local, peer) before answering: `EOF` for a clean close, else the read error.
-fn hangup_text(err: &io::Error, ends: (io::Result<SocketAddr>, io::Result<SocketAddr>)) -> String {
+/// (local, peer) before its response head was complete. Before any byte: `EOF` for a
+/// clean close, else the read error. Part way through the head, Go's line reader takes
+/// a reset with the partial line and then sees EOF, so either way the head was cut short.
+fn hangup_text(hangup: &Hangup, ends: (io::Result<SocketAddr>, io::Result<SocketAddr>)) -> String {
+    let err = match hangup {
+        Hangup::MidHead => {
+            return "net/http: HTTP/1.x transport connection broken: unexpected EOF".to_owned();
+        }
+        Hangup::BeforeAnswer(err) => err,
+    };
     match (err.kind(), ends) {
         (io::ErrorKind::UnexpectedEof, _) => "EOF".to_owned(),
         (_, (Ok(local), Ok(peer))) => chisel_tunnel::tcp::read_error_text(local, peer, err),
@@ -351,13 +359,13 @@ async fn bad_gateway<S: AsyncWrite + Unpin>(
 
 /// Sends `req` upstream, then copies both ways until either side closes. Also returns the
 /// backend's status and body size for the request log, once its response head went by, and
-/// how the backend hung up if it did so before sending a byte (the client is then still
-/// open for a 502).
+/// how the backend hung up if it did so before its head was complete (nothing has then
+/// reached the client, which is still open for a 502).
 async fn relay<C, U>(
     client: &mut C,
     upstream: U,
     req: &str,
-) -> (Result<(), String>, Option<(u16, u64)>, Option<io::Error>)
+) -> (Result<(), String>, Option<(u16, u64)>, Option<Hangup>)
 where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
@@ -479,27 +487,41 @@ fn is_private(ip: IpAddr) -> bool {
     }
 }
 
-/// The backend's side of a proxied request, read as it passes: the status code from its
-/// response head, then the body bytes after it (what Go's `ResponseWriter` counts).
+/// The backend's side of a proxied request, read as it passes: the response head is held
+/// back until it is complete, as Go's transport reads it whole before the proxy answers,
+/// then the status code is taken from it and the body bytes after it are counted (what
+/// Go's `ResponseWriter` counts).
 struct Metered<U> {
     inner: U,
-    head: Vec<u8>,
+    /// The response head so far, until it is released; then the bytes of it, and any after
+    /// it, not yet read out.
+    held: Vec<u8>,
+    /// Whether the head is complete (or past `MAX_HEAD`, relayed unparsed) and goes out.
+    released: bool,
     code: Option<u16>,
     body: u64,
-    /// Whether any byte came back yet.
-    received: bool,
-    /// The read error, or `UnexpectedEof`, that ended the backend before it sent a byte.
-    hangup: Option<io::Error>,
+    /// How the backend hung up before its response head was complete.
+    hangup: Option<Hangup>,
+}
+
+/// A backend that hung up before its response head was complete, which Go's
+/// `httputil.ReverseProxy` answers with a 502.
+#[derive(Debug)]
+enum Hangup {
+    /// Before sending a byte: the read error, or `UnexpectedEof` for a clean close.
+    BeforeAnswer(io::Error),
+    /// Part way through the head.
+    MidHead,
 }
 
 impl<U> Metered<U> {
     fn new(inner: U) -> Self {
         Metered {
             inner,
-            head: Vec::new(),
+            held: Vec::new(),
+            released: false,
             code: None,
             body: 0,
-            received: false,
             hangup: None,
         }
     }
@@ -511,33 +533,40 @@ impl<U> Metered<U> {
             .map(|code| (code, if code == 101 { 0 } else { self.body }))
     }
 
-    /// Keeps `err`, the backend hanging up before its first byte, and hands the copy an
-    /// error of the same kind.
+    /// Keeps how the backend hung up, `err`, before its head was complete, and hands the
+    /// copy an error of the same kind.
     fn hang_up(&mut self, err: io::Error) -> io::Error {
         let kind = err.kind();
-        self.hangup = Some(err);
+        self.hangup = Some(if self.held.is_empty() {
+            Hangup::BeforeAnswer(err)
+        } else {
+            Hangup::MidHead
+        });
         kind.into()
     }
 
+    /// Takes `bytes` from the backend: into the held head until it is complete, then into
+    /// the body count.
     fn observe(&mut self, bytes: &[u8]) {
-        if self.code.is_some() {
+        if self.released {
             self.body += bytes.len() as u64;
             return;
         }
-        if self.head.len() >= chisel_tunnel::MAX_HEAD {
-            return;
+        // Only the tail can complete the "\r\n\r\n" the earlier bytes did not.
+        let from = self.held.len().saturating_sub(3);
+        self.held.extend_from_slice(bytes);
+        if let Some(at) = self.held[from..].windows(4).position(|w| w == b"\r\n\r\n") {
+            let end = from + at;
+            let status = String::from_utf8_lossy(&self.held[..end]);
+            self.code = status
+                .split_whitespace()
+                .nth(1)
+                .and_then(|c| c.parse().ok());
+            self.body = (self.held.len() - end - 4) as u64;
+            self.released = true;
+        } else if self.held.len() >= chisel_tunnel::MAX_HEAD {
+            self.released = true;
         }
-        self.head.extend_from_slice(bytes);
-        let Some(end) = self.head.windows(4).position(|w| w == b"\r\n\r\n") else {
-            return;
-        };
-        let status = String::from_utf8_lossy(&self.head[..end]);
-        self.code = status
-            .split_whitespace()
-            .nth(1)
-            .and_then(|c| c.parse().ok());
-        self.body = (self.head.len() - end - 4) as u64;
-        self.head = Vec::new();
     }
 }
 
@@ -547,22 +576,30 @@ impl<U: AsyncRead + Unpin> AsyncRead for Metered<U> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let before = buf.filled().len();
-        match Pin::new(&mut self.inner).poll_read(cx, buf) {
-            Poll::Ready(Ok(())) if buf.filled().len() > before => {
-                let fresh = buf.filled()[before..].to_vec();
-                self.received = true;
-                self.observe(&fresh);
-                Poll::Ready(Ok(()))
+        while !self.released {
+            let mut chunk = [0u8; 8192];
+            let mut fresh = ReadBuf::new(&mut chunk);
+            match Pin::new(&mut self.inner).poll_read(cx, &mut fresh) {
+                Poll::Ready(Ok(())) if !fresh.filled().is_empty() => self.observe(fresh.filled()),
+                // A hang-up before the head is complete is an error, not an EOF, so the
+                // copy stops without shutting the client's side: Go answers it with a 502.
+                Poll::Ready(Ok(())) => {
+                    return Poll::Ready(Err(self.hang_up(io::ErrorKind::UnexpectedEof.into())));
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(self.hang_up(e))),
+                Poll::Pending => return Poll::Pending,
             }
-            // A hang-up before the first byte is an error, not an EOF, so the copy stops
-            // without shutting the client's side: Go answers it with a 502.
-            Poll::Ready(Ok(())) if !self.received => {
-                Poll::Ready(Err(self.hang_up(io::ErrorKind::UnexpectedEof.into())))
-            }
-            Poll::Ready(Err(e)) if !self.received => Poll::Ready(Err(self.hang_up(e))),
-            polled => polled,
         }
+        if !self.held.is_empty() {
+            let n = self.held.len().min(buf.remaining());
+            buf.put_slice(&self.held[..n]);
+            self.held.drain(..n);
+            return Poll::Ready(Ok(()));
+        }
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
+        self.body += (buf.filled().len() - before) as u64;
+        polled
     }
 }
 
@@ -785,6 +822,82 @@ mod tests {
         assert_eq!(m.answer(), None, "no response head yet");
         m.observe(b"HTTP/1.1 101 Switching Protocols\r\n\r\n\x82\x05hello");
         assert_eq!(m.answer(), Some((101, 0)), "an upgrade has no body");
+    }
+
+    /// Reads `metered` to its end, or to the error that stops it.
+    async fn read_all<U: AsyncRead + Unpin>(metered: &mut Metered<U>) -> (Vec<u8>, io::Result<()>) {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            match metered.read(&mut buf).await {
+                Ok(0) => return (out, Ok(())),
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(e) => return (out, Err(e)),
+            }
+        }
+    }
+
+    /// A head that trickles in is held back only until it is complete: it goes out then,
+    /// whole, without waiting for a body that has not come yet.
+    #[tokio::test]
+    async fn metered_backend_releases_a_slow_head_once_complete() {
+        let head = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
+        let (mut backend, proxy) = tokio::io::duplex(1024);
+        let mut m = Metered::new(proxy);
+        for piece in head.chunks(3) {
+            backend.write_all(piece).await.unwrap();
+            tokio::task::yield_now().await;
+        }
+        let mut got = vec![0u8; 1024];
+        let n = tokio::time::timeout(Duration::from_secs(5), m.read(&mut got))
+            .await
+            .expect("the complete head is released before any body")
+            .unwrap();
+        assert_eq!(&got[..n], head);
+        backend.write_all(b"hello").await.unwrap();
+        drop(backend);
+        let (body, end) = read_all(&mut m).await;
+        assert_eq!((body.as_slice(), end.ok()), (&b"hello"[..], Some(())));
+        assert_eq!(m.answer(), Some((200, 5)));
+    }
+
+    /// A head close to `MAX_HEAD`, arriving in small pieces, is relayed byte for byte, and
+    /// so is one over it (unparsed, as before heads were held back).
+    #[tokio::test]
+    async fn metered_backend_relays_large_heads_whole() {
+        for (filler, code) in [
+            (chisel_tunnel::MAX_HEAD - 100, Some(200)),
+            (chisel_tunnel::MAX_HEAD, None),
+        ] {
+            let stream = [
+                b"HTTP/1.1 200 OK\r\nX-Big: ".as_slice(),
+                &vec![b'a'; filler],
+                b"\r\n\r\nbody",
+            ]
+            .concat();
+            let (mut backend, proxy) = tokio::io::duplex(64);
+            let mut m = Metered::new(proxy);
+            let sent = stream.clone();
+            let writer = tokio::spawn(async move { backend.write_all(&sent).await });
+            let (got, end) = read_all(&mut m).await;
+            writer.await.unwrap().unwrap();
+            assert!(end.is_ok() && got == stream, "{filler}-byte header");
+            assert_eq!(m.answer().map(|(c, _)| c), code, "{filler}-byte header");
+            assert!(m.hangup.is_none());
+        }
+    }
+
+    /// A backend that hangs up part way through its head is a hang-up, and none of the
+    /// partial head is read out.
+    #[tokio::test]
+    async fn metered_backend_holds_a_cut_head_back() {
+        let (mut backend, proxy) = tokio::io::duplex(1024);
+        let mut m = Metered::new(proxy);
+        backend.write_all(b"HTTP/1.1 200").await.unwrap();
+        drop(backend);
+        let (got, end) = read_all(&mut m).await;
+        assert!(got.is_empty() && end.is_err());
+        assert!(matches!(m.hangup, Some(Hangup::MidHead)));
     }
 
     #[test]
