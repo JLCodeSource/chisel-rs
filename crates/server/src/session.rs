@@ -1754,8 +1754,8 @@ pub(crate) mod tests {
                     "ci": {"keys": [ci().line], "remotes": ["*"]},
                 }),
             );
-            let ids = Identities::load(file.path(), Arc::default(), crate::log::stderr()).unwrap();
-            (file, Arc::new(ids))
+            let ids = file.load();
+            (file, ids)
         }
 
         fn write_identities(file: &File, json: &serde_json::Value) {
@@ -2121,8 +2121,8 @@ pub(crate) mod tests {
                     "ci": {"keys": [ci().line], "remotes": ["*"]},
                 }),
             );
-            let ids = Identities::load(file.path(), Arc::default(), crate::log::stderr()).unwrap();
-            (file, Arc::new(ids))
+            let ids = file.load();
+            (file, ids)
         }
 
         /// An `--extended --vpn` server with `ids`, whose egress is the test's.

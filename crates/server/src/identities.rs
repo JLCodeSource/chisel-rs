@@ -207,6 +207,11 @@ pub(crate) mod tests {
         pub fn path(&self) -> &str {
             self.0.to_str().unwrap()
         }
+
+        /// The identities index of this file, loaded without password users or log capture.
+        pub fn load(&self) -> Arc<Identities> {
+            Arc::new(Identities::load(self.path(), Arc::default(), crate::log::stderr()).unwrap())
+        }
     }
 
     impl Drop for File {
@@ -254,7 +259,7 @@ pub(crate) mod tests {
     #[test]
     fn keys_resolve_to_their_identity() {
         let file = File::new("find", &two_identities());
-        let ids = Identities::load(file.path(), Arc::default(), crate::log::stderr()).unwrap();
+        let ids = file.load();
         assert_eq!(
             ids.find(alice().public()),
             Some(Principal {
@@ -270,7 +275,7 @@ pub(crate) mod tests {
     #[test]
     fn an_empty_file_is_an_empty_index() {
         let file = File::new("empty", &serde_json::json!({}));
-        let ids = Identities::load(file.path(), Arc::default(), crate::log::stderr()).unwrap();
+        let ids = file.load();
         assert!(ids.is_empty());
         assert_eq!(ids.find(alice().public()), None);
     }
@@ -331,7 +336,7 @@ pub(crate) mod tests {
     #[test]
     fn a_failed_reload_keeps_the_old_index_and_a_good_one_notifies() {
         let file = File::new("reload", &two_identities());
-        let ids = Identities::load(file.path(), Arc::default(), crate::log::stderr()).unwrap();
+        let ids = file.load();
         let mut changed = ids.subscribe();
         file.rewrite("{");
         assert!(ids.reload().is_err());
@@ -353,8 +358,7 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_watcher_reloads_a_changed_file() {
         let file = File::new("watch", &two_identities());
-        let ids =
-            Arc::new(Identities::load(file.path(), Arc::default(), crate::log::stderr()).unwrap());
+        let ids = file.load();
         let watcher = tokio::spawn(ids.clone().watch());
         file.rewrite(&serde_json::json!({"bob": {"keys": [alice().line]}}).to_string());
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
