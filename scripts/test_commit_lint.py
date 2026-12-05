@@ -373,6 +373,17 @@ class CommitLintTest(unittest.TestCase):
         r = self.repo.lint(ZEROS, after, "--default-branch", "main")
         self.assertEqual(r.returncode, 0, r.stdout)
 
+    def test_first_push_defaults_to_commits_since_dev(self):
+        # Work branches from dev (crs-1zz): dev's commits not yet released to main are not
+        # the new branch's, so with no --default-branch they must not be flagged.
+        self.repo.git("checkout", "-q", "-b", "dev")
+        self.repo.commit("unreleased junk on dev")
+        self.repo.git("checkout", "-q", "-b", "topic")
+        self.repo.commit("docs: ok", {"docs/a.md": "a"})
+        after = self.repo.head()
+        r = self.repo.lint(ZEROS, after)
+        self.assertEqual(r.returncode, 0, r.stdout)
+
     def test_force_push_with_unknown_before_falls_back(self):
         self.repo.git("checkout", "-q", "-b", "topic")
         self.repo.commit("bad subject")

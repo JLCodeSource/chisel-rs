@@ -94,8 +94,9 @@ class Workflow(unittest.TestCase):
         self.assertEqual(sorted(paths), sorted(PACKAGING_PATHS))
         self.assertIn('publish-crates" --dry-run --root .', self.dry_run)
 
-    def test_every_push_to_main_gets_a_dry_run(self):
-        self.assertRegex(self.top, r"\n  push:\n    branches: \[main\]\n")
+    def test_every_push_to_main_or_dev_gets_a_dry_run(self):
+        # dev takes every merged bead, main only release merges (crs-1zz): both get it.
+        self.assertRegex(self.top, r"\n  push:\n    branches: \[main, dev\]\n")
         guard = self.guard(self.dry_run)
         self.assertEqual(guard, "github.event_name == 'pull_request' || "
                                 "github.event_name == 'push'")
