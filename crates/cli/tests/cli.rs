@@ -247,7 +247,7 @@ fn an_invalid_extension_domain_is_fatal() {
     assert!(err(&o).contains("invalid extension domain"), "{}", err(&o));
 }
 
-use chisel_client::test_keys;
+use chisel_test_keys as test_keys;
 
 // Decision 0006 §3: `--identity` is an extension flag, so it needs `--extended`.
 #[test]

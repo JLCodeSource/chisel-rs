@@ -1,5 +1,5 @@
-//! Client keys and passwords made up at run time, for tests only: no key material or
-//! credential is written into the source. Not part of any API.
+//! Keys and passwords made up at run time, for chisel-rs's own tests: no key material or
+//! credential is written into the source. Never published (`publish = false`).
 
 pub use russh::keys::ssh_key::PrivateKey;
 use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData, SkEd25519};

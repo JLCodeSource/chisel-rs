@@ -34,9 +34,9 @@ pub(crate) fn load(value: &str) -> Result<Arc<PrivateKey>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_keys;
+    use chisel_test_keys as test_keys;
 
-    use crate::test_keys::TempFile;
+    use chisel_test_keys::TempFile;
 
     fn key_file(text: &str) -> TempFile {
         TempFile::new("id_ed25519", text)

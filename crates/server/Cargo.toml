@@ -34,6 +34,8 @@ tokio-rustls.workspace = true
 x509-parser = "0.18.1"
 
 [dev-dependencies]
+# Unpublished, and with no version, so `cargo package` drops it (crs-3cx5).
+chisel-test-keys = { path = "../test-keys" }
 serde_json.workspace = true
 time = "0.3"
 tokio = { workspace = true, features = ["test-util"] }
