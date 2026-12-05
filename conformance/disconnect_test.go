@@ -102,10 +102,15 @@ func TestClientLogsConnectionErrorOnReset(t *testing.T) {
 	proxy.ResetExisting()
 
 	client.WaitLog(t, "Connection error: ", 5*time.Second)
-	// The idle client's read fails with "connection reset by peer"; "broken pipe"
-	// (a failed write) is accepted too, as either names a reset, not a clean EOF.
+	// The idle client's read fails with the platform's reset text, which Go
+	// gives (resetRead without its syscall: "connection reset by peer" on
+	// POSIX, "An existing connection was forcibly closed ..." on Windows);
+	// POSIX "broken pipe" (a failed write) is accepted too, as either names a
+	// reset, not a clean EOF. Windows reports a write after a reset with the
+	// same reset text.
+	_, reset, _ := strings.Cut(resetRead(t), ": ")
 	time.Sleep(200 * time.Millisecond)
-	if logs := client.Logs(); !strings.Contains(logs, "connection reset by peer") && !strings.Contains(logs, "broken pipe") {
-		t.Fatalf("Connection error does not name the reset:\n%s", logs)
+	if logs := client.Logs(); !strings.Contains(logs, reset) && !strings.Contains(logs, "broken pipe") {
+		t.Fatalf("Connection error does not name the reset (%q):\n%s", reset, logs)
 	}
 }

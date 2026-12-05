@@ -178,17 +178,31 @@ func TestTLSClientInvalidCAPEMIsFatal(t *testing.T) {
 // conformance:tags viable
 func TestTLSServerMissingCertFileIsFatal(t *testing.T) {
 	c := harness.NewTLSCerts(t)
-	p := spawnBadServer(t,
-		"--tls-key", c.ServerKey, "--tls-cert", filepath.Join(t.TempDir(), "nope.crt"))
-	assertFatal(t, p, "no such file")
+	missing := filepath.Join(t.TempDir(), "nope.crt")
+	p := spawnBadServer(t, "--tls-key", c.ServerKey, "--tls-cert", missing)
+	assertFatal(t, p, goFileError(t, os.ReadFile, missing))
 }
 
 // conformance:tags viable
 func TestTLSServerMissingCAIsFatal(t *testing.T) {
 	c := harness.NewTLSCerts(t)
-	p := spawnBadServer(t,
-		"--tls-key", c.ServerKey, "--tls-cert", c.ServerCert, "--tls-ca", filepath.Join(t.TempDir(), "nope"))
-	assertFatal(t, p, "no such file")
+	missing := filepath.Join(t.TempDir(), "nope")
+	p := spawnBadServer(t, "--tls-key", c.ServerKey, "--tls-cert", c.ServerCert, "--tls-ca", missing)
+	assertFatal(t, p, goFileError(t, os.Stat, missing))
+}
+
+// goFileError is Go's own error for reading (os.ReadFile, as tls.LoadX509KeyPair
+// does) or stat-ing (os.Stat, as addCA does) the missing path. The wording is the
+// platform's: "open <path>: no such file or directory" and "stat <path>: ..." on
+// POSIX, "open <path>: The system cannot find the file specified." and
+// "GetFileAttributesEx <path>: ..." on Windows.
+func goFileError[T any](t *testing.T, op func(string) (T, error), missing string) string {
+	t.Helper()
+	if _, err := op(missing); err != nil {
+		return err.Error()
+	}
+	t.Fatalf("%s exists; want it missing", missing)
+	return ""
 }
 
 // spawnBadServer spawns a server on a free port, for flag-validation cases

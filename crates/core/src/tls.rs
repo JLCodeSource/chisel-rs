@@ -10,14 +10,7 @@ use rustls::{RootCertStore, ServerConfig};
 
 /// Go's text for a failed file operation: `open <path>: no such file or directory`.
 pub fn go_io_error(op: &str, path: &str, err: &io::Error) -> String {
-    // Rust capitalises the OS text; Go prints the bare lowercase strerror.
-    let text = crate::errno::os_message(err);
-    let mut chars = text.chars();
-    let text = match chars.next() {
-        Some(c) if err.raw_os_error().is_some() => c.to_lowercase().chain(chars).collect(),
-        _ => text.to_string(),
-    };
-    format!("{op} {path}: {text}")
+    format!("{op} {path}: {}", crate::errno::go_errno_text(err))
 }
 
 /// Go's `tls.LoadX509KeyPair(cert, key)` plus `addCA`, as a rustls server config
@@ -78,7 +71,8 @@ pub fn add_pem_certs(pool: &mut RootCertStore, pem: &[u8]) -> usize {
 
 /// Go's `addCA`: one PEM bundle file, or every file in a directory.
 fn load_ca_pool(ca: &str) -> Result<RootCertStore, String> {
-    let meta = std::fs::metadata(ca).map_err(|e| go_io_error("stat", ca, &e))?;
+    let meta =
+        std::fs::metadata(ca).map_err(|e| go_io_error(crate::errno::go_stat_op(&e), ca, &e))?;
     let mut files = Vec::new();
     if meta.is_dir() {
         let entries = std::fs::read_dir(ca).map_err(|e| go_io_error("open", ca, &e))?;

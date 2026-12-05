@@ -65,8 +65,9 @@ fn disconnect_cause(err: &russh::Error) -> Option<String> {
     }
 }
 
-/// Go's wording for an I/O failure found anywhere in `err`'s source chain: lower case, without
-/// Rust's ` (os error N)` suffix (`connection reset by peer`).
+/// Go's wording for an I/O failure found anywhere in `err`'s source chain: the OS text as
+/// Go's errno prints it on this platform (`connection reset by peer`; on Windows
+/// `An existing connection was forcibly closed by the remote host.`).
 fn io_cause(err: &(dyn std::error::Error + 'static)) -> Option<String> {
     let mut cur = Some(err);
     while let Some(e) = cur {
@@ -80,14 +81,7 @@ fn io_cause(err: &(dyn std::error::Error + 'static)) -> Option<String> {
             if io.kind() == std::io::ErrorKind::UnexpectedEof {
                 return None;
             }
-            let text = chisel_core::errno::os_message(io);
-            let mut chars = text.chars();
-            return Some(
-                chars
-                    .next()
-                    .map(|c| c.to_lowercase().chain(chars).collect())
-                    .unwrap_or_default(),
-            );
+            return Some(chisel_core::errno::go_errno_text(io));
         }
         cur = e.source();
     }
