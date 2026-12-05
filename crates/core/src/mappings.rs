@@ -11,6 +11,8 @@ use serde::Deserialize;
 
 use crate::extensions::validate_domain;
 
+pub mod wire;
+
 /// One identity's `mappings` object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MappingPolicy {
@@ -35,6 +37,18 @@ pub struct Rate {
 impl Rate {
     pub fn burst(&self) -> u32 {
         self.count.saturating_mul(2)
+    }
+}
+
+/// As written in the identities file: `10/s`, `30/m`.
+impl fmt::Display for Rate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let unit = if self.per == Duration::from_secs(60) {
+            "m"
+        } else {
+            "s"
+        };
+        write!(f, "{}/{unit}", self.count)
     }
 }
 
