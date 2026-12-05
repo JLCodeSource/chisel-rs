@@ -175,7 +175,7 @@ impl client::Handler for Handler {
         if !self.outbound {
             debug!(self.log, "tun: Denied outbound connection");
             reply
-                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .reject(chisel_tunnel::ssh::prohibited("Denied outbound connection"))
                 .await;
             return Ok(());
         }

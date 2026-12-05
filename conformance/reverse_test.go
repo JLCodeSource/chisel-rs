@@ -1,13 +1,16 @@
 package conformance_test
 
 import (
+	"errors"
 	"fmt"
 	"net"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jpillora/chisel/conformance/harness"
+	"golang.org/x/crypto/ssh"
 )
 
 // Reverse-tunnel (R:) end-to-end tests that complement base_test.go
@@ -151,4 +154,25 @@ func TestReverseClientDialFailureLogged(t *testing.T) {
 	if c.Exited() {
 		t.Fatalf("client must survive a failed dial:\n%s", c.Logs())
 	}
+}
+
+// B-185: a client with no reverse remotes runs its tunnel with Outbound off,
+// so it refuses every channel the server opens to it
+// (share/tunnel/tunnel_out_ssh.go:35-40): the open fails with reason
+// Prohibited and message "Denied outbound connection", and the client logs
+// "client: tun: Denied outbound connection" at debug. A fake server peer
+// opens the channel, as a real server only does for an R: remote.
+//
+// conformance:tags parity
+func TestClientWithoutReverseRemotesDeniesServerChannels(t *testing.T) {
+	fake := harness.StartFakeServer(t)
+	client := harness.StartClient(t, fake.Server().Via("-v", "--keepalive", "0s"), idleRemote(t))
+	waitFor(t, 5*time.Second, "the client config", func() bool { return fake.Conns() >= 1 })
+	err := fake.OpenChannel(t, harness.StartEcho(t))
+	var openErr *ssh.OpenChannelError
+	if !errors.As(err, &openErr) || openErr.Reason != ssh.Prohibited || openErr.Message != "Denied outbound connection" {
+		t.Fatalf("channel open: %v, want prohibited \"Denied outbound connection\"", err)
+	}
+	line := regexp.MustCompile(`(?m)^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d client: tun: Denied outbound connection$`)
+	waitFor(t, 5*time.Second, "Denied outbound connection debug line", func() bool { return line.MatchString(client.Logs()) })
 }
