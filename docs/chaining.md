@@ -6,7 +6,8 @@ this page works between any mix of Go chisel and chisel-rs, and each pattern is 
 client/server combinations by `conformance/chain_test.go` (test names are given with each
 example).
 
-The section at the end sketches a one-command `--chain` option for a later chisel-rs release.
+The section at the end points to the planned one-command `--chain` option
+([decision 0012](decisions/0012-one-command-chains.md)).
 
 ## The two building blocks
 
@@ -182,8 +183,12 @@ Each server enforces its own `--authfile` on the destinations its clients ask fo
   poor for real-time UDP. The QUIC data path ([decision 0008](decisions/0008-quic-data-path.md))
   is the planned improvement for a single hop.
 - **Restarts**: if a hop's client or server restarts, every session behind it drops. The clients
-  further along reconnect by themselves (their normal retry loop), in order, once the earlier hop is
-  back.
+  further along reconnect by themselves, but each on its own backoff (1 s doubling to
+  `--max-retry-interval`, 5 min by default). While the earlier hop is down, a later client still
+  reaches the earlier client's local port, waits up to `SSH_WAIT` (35 s) for its tunnel, fails and
+  backs off again. So once the earlier hop is back, a later one may first sit out the backoff it
+  built up meanwhile. Lower `--max-retry-interval` on the later clients if that matters. The
+  one-command chain below waits for the earlier hop instead.
 
 ### Measured overhead
 
@@ -224,48 +229,17 @@ trip per hop. On real links each hop adds its own RTT to set-up and to every req
 usually outweigh the per-hop processing measured here, and each machine carries only its own
 hop's CPU.
 
-## Phase 2 (sketch): one command for a whole chain
+## One command for a whole chain (planned)
 
-Today a chain is one process per hop, started in order, each with its own flags. A later chisel-rs
-release could build the whole chain from one client invocation, like OpenSSH's `ProxyJump`
-(`ssh -J`):
+A later chisel-rs release builds the whole chain from one client invocation, like OpenSSH's
+`ProxyJump` (`ssh -J`), as a chisel-rs extension behind `--extended`:
 
 ```sh
-chisel client --chain https://a.example:8080,https://b.internal:9090 \
+chisel client --extended --chain https://a.example:8080,https://b.internal:9090 \
   https://c.internal:7070 127.0.0.1:5432:target.internal:5432
 ```
 
-- **How it would work.** The client connects to A as usual. For each next hop it opens an ordinary
-  `chisel` channel to that hop's `host:port` through the previous session (exactly what a forward
-  remote does), and runs the next WebSocket and SSH session *inside that channel*, in the same
-  process. No local ports, no SOCKS, no extra processes.
-- **What each server sees**: a normal chisel client, and on the earlier hops a normal channel to the
-  next server's address (which their authfile must allow, as in pattern 1). Nothing changes on the
-  wire. So against decision [0005](decisions/0005-extension-mode.md), a `--chain` client is
-  **compatible with Go chisel servers on every hop** and needs no capability negotiation. Whether
-  the flag should still be gated behind `--extended` is a policy question for the maintainer: 0005
-  §1 gates extension *features*, and this is a client-only convenience with no new wire behaviour.
-- **Per-hop settings.** Authentication, `--fingerprint`, headers, TLS options and keepalive
-  differ per hop. A list in one flag cannot carry them all readably, so the real interface is
-  probably a chain file:
-
-  ```toml
-  [[hop]]
-  server = "https://a.example:8080"
-  auth = "alice:…"            # or an identity key (decision 0006)
-  fingerprint = "…"
-
-  [[hop]]
-  server = "https://b.internal:9090"
-  fingerprint = "…"
-  ```
-
-  `--chain` would then take either a comma-separated list of servers (no per-hop options) or
-  `@file`.
-- **Reconnects**: one process owns the whole chain, so it can rebuild only the hops that broke, and
-  log the chain as one thing (`hop 2/3 (b.internal:9090): Connected`).
-- **Embedding**: the chain would belong in `client::Config` (decision 0004), so the GUI
-  (crs-10g.8) can configure it as one list.
-
-Filed as its own bead for design and implementation. The Bench case for chain overhead (one hop
-against two and three hops, rust-rust, on GitHub-hosted runners) is filed separately.
+Each next hop's WebSocket and SSH session runs inside an ordinary `chisel` channel of the hop
+before it, so every server still sees a plain Go-compatible client, and per-hop settings come from
+a chain file (`--chain @file`). The design, including reconnects and its tests, is
+[decision 0012](decisions/0012-one-command-chains.md) (bead crs-383).
