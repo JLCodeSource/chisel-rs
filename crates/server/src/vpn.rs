@@ -1,0 +1,372 @@
+//! VPN mode on the server (decision 0007 §2.1, §2.2, §7): the `vpn-setup@D` request and the
+//! `vpn-packets@D` channel, checked against the session identity's live `vpn` policy. What
+//! happens to a packet that passes the check is the egress forwarder's (crs-10g.2.3); until
+//! then a stub drops every packet.
+
+use std::sync::Arc;
+
+use chisel_core::log::Logger;
+use chisel_core::vpn::{SetupReply, VpnPolicy};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{mpsc, watch};
+
+use crate::identities::{Identities, Principal};
+
+/// Packets waiting for the egress, or for the client, per session: beyond this they are
+/// dropped (0007 §5, the packet channel never blocks).
+pub const QUEUE: usize = 256;
+
+/// One session's link to the egress: packets that passed policy go into `to_egress`, and
+/// packets for the client come back on `from_egress`.
+pub struct PacketPipe {
+    pub to_egress: mpsc::Sender<Vec<u8>>,
+    pub from_egress: mpsc::Receiver<Vec<u8>>,
+}
+
+/// What the server does with VPN packets: called once per packet channel, for the session's
+/// identity.
+pub type Egress = Arc<dyn Fn(&Principal) -> PacketPipe + Send + Sync>;
+
+/// The egress until crs-10g.2.3: it takes nothing, so every packet is counted as dropped, and
+/// sends nothing back.
+pub fn stub_egress() -> Egress {
+    Arc::new(|_| {
+        let (to_egress, _) = mpsc::channel(1);
+        let (_, from_egress) = mpsc::channel(1);
+        PacketPipe {
+            to_egress,
+            from_egress,
+        }
+    })
+}
+
+/// The reply to `vpn-setup@D` with `payload` from a session whose policy is `policy`, or the
+/// refusal text (0007 §2.1).
+pub fn setup(policy: Option<&VpnPolicy>, payload: &[u8]) -> Result<SetupReply, String> {
+    let _ = (policy, payload);
+    Err(String::new())
+}
+
+/// An identity's `vpn` policy as the identities file has it now: re-read after every reload,
+/// so a reload applies to the next packet (0007 §7).
+pub struct LivePolicy {
+    ids: Arc<Identities>,
+    name: String,
+    changed: watch::Receiver<u64>,
+    current: Option<VpnPolicy>,
+}
+
+impl LivePolicy {
+    pub fn new(ids: Arc<Identities>, name: &str) -> LivePolicy {
+        let mut changed = ids.subscribe();
+        changed.mark_unchanged();
+        let current = ids.get(name).and_then(|i| i.vpn);
+        LivePolicy {
+            ids,
+            name: name.to_owned(),
+            changed,
+            current,
+        }
+    }
+
+    /// The policy now.
+    pub fn get(&mut self) -> Option<&VpnPolicy> {
+        self.current.as_ref()
+    }
+}
+
+/// What a packet channel carried, for its closing log line.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Counts {
+    /// Packets from the client handed to the egress.
+    pub sent: u64,
+    /// Packets from the egress written to the client.
+    pub received: u64,
+    /// Packets dropped: refused by policy, not ICMP, not IP, or a full queue.
+    pub dropped: u64,
+}
+
+/// Serve one `vpn-packets@D` channel until either side ends it or a frame is malformed.
+pub async fn serve_packets<S>(
+    stream: S,
+    mtu: usize,
+    pipe: PacketPipe,
+    policy: LivePolicy,
+    log: Logger,
+    prefix: String,
+) -> Counts
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let _ = (stream, mtu, pipe, policy, log, prefix);
+    Counts::default()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::identities::test_keys::*;
+    use crate::identities::tests::File;
+    use chisel_core::vpn::{Prefix, encode_frame};
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn policy(allow: &[&str]) -> VpnPolicy {
+        VpnPolicy {
+            allow: allow.iter().map(|p| p.parse().unwrap()).collect(),
+        }
+    }
+
+    fn prefixes(list: &[&str]) -> Vec<Prefix> {
+        list.iter().map(|p| p.parse().unwrap()).collect()
+    }
+
+    /// 0007 §2.1, §3, §6: the routes are the request narrowed to policy, and the MTU the
+    /// packet channel's.
+    #[test]
+    fn setup_grants_the_requested_routes_within_policy() {
+        let allow = policy(&["10.0.0.0/8", "fd00::/8"]);
+        let reply = setup(
+            Some(&allow),
+            br#"{"Routes":["10.1.0.0/16","172.16.0.0/12"],"Mtu":1500}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            reply,
+            SetupReply {
+                routes: prefixes(&["10.1.0.0/16"]),
+                mtu: 1400,
+                ..SetupReply::default()
+            }
+        );
+        let all = setup(Some(&allow), b"{}").unwrap();
+        assert_eq!(all.routes, prefixes(&["10.0.0.0/8", "fd00::/8"]));
+        assert_eq!(all.mtu, 1400);
+    }
+
+    /// 0007 §7: no `vpn` entry, or an empty `allow`, is no VPN.
+    #[test]
+    fn setup_is_refused_without_a_policy() {
+        for p in [None, Some(&policy(&[]))] {
+            assert_eq!(setup(p, b"{}"), Err("vpn not allowed for this user".into()));
+        }
+    }
+
+    #[test]
+    fn a_malformed_setup_request_is_refused() {
+        let allow = policy(&["10.0.0.0/8"]);
+        for payload in [&b"nope"[..], br#"{"Routes":["10.0.0.1/8"]}"#, b""] {
+            let err = setup(Some(&allow), payload).unwrap_err();
+            assert!(err.starts_with("invalid vpn-setup request: "), "{err}");
+        }
+    }
+
+    pub(crate) fn ipv4(proto: u8, dst: [u8; 4]) -> Vec<u8> {
+        let mut p = vec![0u8; 28];
+        p[0] = 0x45;
+        p[9] = proto;
+        p[12..16].copy_from_slice(&[100, 64, 0, 1]);
+        p[16..20].copy_from_slice(&dst);
+        p
+    }
+
+    pub(crate) fn ipv6(next: u8, dst: &str) -> Vec<u8> {
+        let dst: std::net::Ipv6Addr = dst.parse().unwrap();
+        let mut p = vec![0u8; 48];
+        p[0] = 0x60;
+        p[6] = next;
+        p[24..40].copy_from_slice(&dst.octets());
+        p
+    }
+
+    pub(crate) const ICMP: u8 = 1;
+    pub(crate) const TCP: u8 = 6;
+    pub(crate) const ICMPV6: u8 = 58;
+
+    pub(crate) fn frames(packets: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for p in packets {
+            encode_frame(p, &mut out);
+        }
+        out
+    }
+
+    /// The test's end of an [`Egress`]: what reached it, and a way to answer.
+    pub(crate) struct TestEgress {
+        pub reached: mpsc::Receiver<Vec<u8>>,
+        pub answer: mpsc::Sender<Vec<u8>>,
+    }
+
+    impl TestEgress {
+        /// The next packet that reached the egress, or `None` if none comes soon.
+        pub async fn next(&mut self) -> Option<Vec<u8>> {
+            tokio::time::timeout(Duration::from_millis(300), self.reached.recv())
+                .await
+                .ok()
+                .flatten()
+        }
+    }
+
+    /// An egress for one packet channel, and its test end.
+    pub(crate) fn test_egress() -> (Egress, TestEgress) {
+        let (to_egress, reached) = mpsc::channel(QUEUE);
+        let (answer, from_egress) = mpsc::channel(QUEUE);
+        let pipe = Mutex::new(Some(PacketPipe {
+            to_egress,
+            from_egress,
+        }));
+        let egress: Egress = Arc::new(move |_| pipe.lock().unwrap().take().expect("one channel"));
+        (egress, TestEgress { reached, answer })
+    }
+
+    /// Alice may reach 10.0.0.0/8 and fd00::/8; the file is removed on drop.
+    fn alice_with_vpn(tag: &str) -> (File, Arc<Identities>) {
+        let file = File::new(
+            &format!("vpn-{tag}"),
+            &serde_json::json!({
+                "alice": {"keys": [alice().line], "vpn": {"allow": ["10.0.0.0/8", "fd00::/8"]}},
+            }),
+        );
+        let ids = Identities::load(file.path(), Arc::default(), crate::log::stderr()).unwrap();
+        (file, Arc::new(ids))
+    }
+
+    struct Running {
+        client: tokio::io::DuplexStream,
+        egress: TestEgress,
+        served: tokio::task::JoinHandle<Counts>,
+    }
+
+    fn run(ids: &Arc<Identities>, mtu: usize) -> Running {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (egress, test) = test_egress();
+        let principal = Principal {
+            name: "alice".into(),
+            fingerprint: alice().fingerprint.clone(),
+        };
+        let served = tokio::spawn(serve_packets(
+            server,
+            mtu,
+            egress(&principal),
+            LivePolicy::new(ids.clone(), "alice"),
+            crate::log::stderr(),
+            "session#1: vpn".into(),
+        ));
+        Running {
+            client,
+            egress: test,
+            served,
+        }
+    }
+
+    /// 0007 §2.2, §7: ICMP to an allowed address reaches the egress; anything else is dropped
+    /// and counted.
+    #[tokio::test]
+    async fn only_icmp_within_policy_reaches_the_egress() {
+        let (_file, ids) = alice_with_vpn("filter");
+        let mut r = run(&ids, 1400);
+        let allowed4 = ipv4(ICMP, [10, 0, 0, 5]);
+        let allowed6 = ipv6(ICMPV6, "fd00::5");
+        r.client
+            .write_all(&frames(&[
+                ipv4(ICMP, [8, 8, 8, 8]),
+                allowed4.clone(),
+                ipv4(TCP, [10, 0, 0, 5]),
+                vec![0; 20],
+                ipv6(ICMPV6, "2001:db8::1"),
+                allowed6.clone(),
+            ]))
+            .await
+            .unwrap();
+        assert_eq!(r.egress.next().await, Some(allowed4));
+        assert_eq!(r.egress.next().await, Some(allowed6));
+        assert_eq!(r.egress.next().await, None);
+        drop(r.client);
+        assert_eq!(
+            r.served.await.unwrap(),
+            Counts {
+                sent: 2,
+                received: 0,
+                dropped: 4
+            }
+        );
+    }
+
+    /// §2.2: what the egress sends back reaches the client as frames.
+    #[tokio::test]
+    async fn egress_packets_reach_the_client_framed() {
+        let (_file, ids) = alice_with_vpn("reply");
+        let mut r = run(&ids, 1400);
+        let reply = ipv4(ICMP, [100, 64, 0, 1]);
+        r.egress.answer.send(reply.clone()).await.unwrap();
+        r.egress.answer.send(reply.clone()).await.unwrap();
+        let mut got = vec![0u8; 2 * (4 + reply.len())];
+        r.client.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, frames(&[reply.clone(), reply]));
+    }
+
+    /// §2.2: a frame length outside 20..=MTU ends the channel.
+    #[tokio::test]
+    async fn a_framing_error_ends_the_channel() {
+        let (_file, ids) = alice_with_vpn("framing");
+        for len in [19u32, 1301] {
+            let mut r = run(&ids, 1300);
+            r.client.write_all(&len.to_be_bytes()).await.unwrap();
+            let served = tokio::time::timeout(Duration::from_secs(5), r.served).await;
+            assert!(served.is_ok(), "length {len}: the channel stayed open");
+            let mut rest = Vec::new();
+            r.client.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty());
+        }
+    }
+
+    /// §7: a reload applies to the next packet.
+    #[tokio::test]
+    async fn a_reload_applies_to_the_next_packet() {
+        let (file, ids) = alice_with_vpn("reload");
+        let mut r = run(&ids, 1400);
+        let packet = ipv4(ICMP, [10, 0, 0, 5]);
+        r.client
+            .write_all(&frames(&[packet.clone()]))
+            .await
+            .unwrap();
+        assert_eq!(r.egress.next().await, Some(packet.clone()));
+        file.rewrite(&serde_json::json!({"alice": {"keys": [alice().line]}}).to_string());
+        ids.reload().unwrap();
+        r.client
+            .write_all(&frames(&[packet.clone()]))
+            .await
+            .unwrap();
+        assert_eq!(r.egress.next().await, None, "vpn was taken away");
+        file.rewrite(
+            &serde_json::json!({"alice": {"keys": [alice().line], "vpn": {"allow": ["10.0.0.5"]}}})
+                .to_string(),
+        );
+        ids.reload().unwrap();
+        r.client
+            .write_all(&frames(&[packet.clone()]))
+            .await
+            .unwrap();
+        assert_eq!(r.egress.next().await, Some(packet), "and given back");
+    }
+
+    /// §5: the packet channel never blocks: when the egress queue is full, packets are dropped.
+    #[tokio::test]
+    async fn a_full_egress_queue_drops_packets() {
+        let (_file, ids) = alice_with_vpn("full");
+        let mut r = run(&ids, 1400);
+        let packet = ipv4(ICMP, [10, 0, 0, 5]);
+        let burst = vec![packet; QUEUE + 10];
+        r.client.write_all(&frames(&burst)).await.unwrap();
+        // Nothing is taken from the egress until the channel has ended.
+        drop(r.client);
+        let counts = r.served.await.unwrap();
+        assert_eq!((counts.sent, counts.dropped), (QUEUE as u64, 10));
+        let mut reached = 0;
+        while r.egress.reached.try_recv().is_ok() {
+            reached += 1;
+        }
+        assert_eq!(reached, QUEUE);
+    }
+}

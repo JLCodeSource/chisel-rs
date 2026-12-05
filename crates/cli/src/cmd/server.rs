@@ -85,6 +85,9 @@ pub struct ServerArgs {
     /// Append every mapping event to this file as a JSON line; requires --extended.
     #[arg(long)]
     pub mappings_audit: Option<String>,
+    /// VPN mode (decision 0007); requires --extended.
+    #[arg(long)]
+    pub vpn: bool,
 }
 
 impl ServerArgs {
@@ -218,6 +221,18 @@ mod tests {
         assert_eq!(args.extension_flags(), ["--identities"]);
         let config = config(&args, std::time::Duration::ZERO, &|_| None);
         assert_eq!(config.identities, "ids.json");
+    }
+
+    /// Decision 0007 §2.4: `--vpn` is an extension flag and reaches `Config.vpn`.
+    #[test]
+    fn vpn_is_an_extension_flag_passed_to_the_config() {
+        let args = ServerArgs {
+            extended: true,
+            vpn: true,
+            ..ServerArgs::default()
+        };
+        assert_eq!(args.extension_flags(), ["--vpn"]);
+        assert!(config(&args, std::time::Duration::ZERO, &|_| None).vpn);
     }
 
     /// Decision 0011: the mapping flags are extension flags and reach the config.

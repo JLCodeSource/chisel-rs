@@ -63,6 +63,9 @@ pub struct Config {
     /// Append every mapping event to this file as a JSON line (0011 §4). An extension
     /// setting. `""`: none.
     pub mappings_audit: String,
+    /// VPN mode (decision 0007): offer the `vpn` extension to clients. An extension setting:
+    /// valid only with `extended`, and agreed only with an `extension_domain`.
+    pub vpn: bool,
 }
 
 impl Default for Config {
@@ -86,6 +89,7 @@ impl Default for Config {
             mappings_max: crate::mappings::DEFAULT_MAX,
             mappings_allow_privileged: false,
             mappings_audit: String::new(),
+            vpn: false,
         }
     }
 }
@@ -691,6 +695,17 @@ mod tests {
             Err(e) => panic!("{e}"),
             Ok(_) => panic!("a directory was opened as the audit file"),
         }
+    }
+
+    /// Decision 0007 §2.4: `vpn` is a capability only of a server started with it.
+    #[test]
+    fn vpn_is_a_capability_only_with_vpn_set() {
+        let vpn = Config {
+            extended: true,
+            vpn: true,
+            ..Config::default()
+        };
+        assert_eq!(capabilities(&vpn), [chisel_core::vpn::CAPABILITY]);
     }
 
     /// `Server.AddUser`/`DeleteUser`/`ResetUsers` (`server/server.go:220-246`) act on the
