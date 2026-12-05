@@ -390,3 +390,209 @@ async fn replace_on_the_same_local_port_keeps_the_listener() {
     assert_closed(conn).await;
     blocking(move || round_trip(&local)).await;
 }
+
+/// Poll `done` until it holds, for up to `LONG`.
+async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    timeout(LONG, async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
+/// Whether `addr` echoes now.
+fn echoes(addr: &str) -> bool {
+    let Ok(mut conn) = std::net::TcpStream::connect(addr) else {
+        return false;
+    };
+    let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut buf = [0u8; 4];
+    conn.write_all(b"ping").is_ok() && conn.read_exact(&mut buf).is_ok() && &buf == b"ping"
+}
+
+/// A TCP relay from a local port to the server, which a test cuts to make an outage.
+struct Relay {
+    addr: std::net::SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Relay {
+    async fn start(at: &str, to: std::net::SocketAddr) -> Relay {
+        let listener = tokio::net::TcpListener::bind(at).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut conns = tokio::task::JoinSet::new();
+            while let Ok((mut down, _)) = listener.accept().await {
+                conns.spawn(async move {
+                    if let Ok(mut up) = tokio::net::TcpStream::connect(to).await {
+                        let _ = tokio::io::copy_bidirectional(&mut down, &mut up).await;
+                    }
+                });
+            }
+        });
+        Relay { addr, task }
+    }
+}
+
+/// A client connected to its server through a relay.
+struct Relayed {
+    client: Client,
+    server: chisel_server::Server,
+    relay: Relay,
+    file: TempFile,
+    key: test_keys::PrivateKey,
+}
+
+/// A client of a server with `mappings` for alice, through a relay; it lists the server's
+/// mappings every `list`.
+async fn relayed(mappings: serde_json::Value, list: Duration) -> Relayed {
+    let key = test_keys::ed25519();
+    let file = identities(&key, Some(mappings));
+    let server = server(&file, "0").await;
+    let relay = Relay::start("127.0.0.1:0", server.local_addr().unwrap()).await;
+    let mut config = Config::default();
+    config.server = relay.addr.to_string();
+    config.extended = true;
+    config.extension_domain = DOMAIN.into();
+    config.identity = test_keys::openssh(&key);
+    config.min_retry_interval = Duration::from_millis(50);
+    config.max_retry_interval = Duration::from_millis(200);
+    let client = Client::new(config).unwrap();
+    client.set_mapping_list_interval(list);
+    client.start().await.unwrap();
+    assert!(timeout(LONG, client.ready()).await.expect("connects"));
+    Relayed {
+        client,
+        server,
+        relay,
+        file,
+        key,
+    }
+}
+
+impl Relayed {
+    /// Cut the connection, wait until the client has seen it go, then let it back.
+    async fn outage(&mut self) {
+        self.relay.task.abort();
+        let _ = (&mut self.relay.task).await;
+        let client = &self.client;
+        eventually("the client saw the outage", || {
+            client.extensions().is_none()
+        })
+        .await;
+        let to = self.server.local_addr().unwrap();
+        self.relay = Relay::start(&self.relay.addr.to_string(), to).await;
+    }
+
+    /// Give alice `mappings` in the server's identities file.
+    fn set_policy(&self, mappings: serde_json::Value) {
+        let alice = serde_json::json!({
+            "keys": [self.key.public_key().to_openssh().unwrap()],
+            "remotes": ["*"],
+            "mappings": mappings,
+        });
+        std::fs::write(
+            self.file.path(),
+            serde_json::json!({ "alice": alice }).to_string(),
+        )
+        .unwrap();
+    }
+}
+
+/// §9: mappings belong to the client, not the session. After a reconnect each one is added
+/// again; the forward listener stays bound throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reconnect_re_adds_every_mapping() {
+    let mut r = relayed(policy(), Duration::from_secs(3600)).await;
+    let target = echo();
+    let reverse = format!("127.0.0.1:{}", free_port());
+    let local = format!("127.0.0.1:{}", free_port());
+    r.client
+        .add_mapping(Mapping::new("web", format!("R:{reverse}:{target}")))
+        .await
+        .unwrap();
+    r.client
+        .add_mapping(Mapping::new("db", format!("{local}:{target}")))
+        .await
+        .unwrap();
+    r.outage().await;
+    eventually("the session's end closed its reverse bind", || {
+        std::net::TcpStream::connect(&reverse).is_err()
+    })
+    .await;
+    assert!(
+        std::net::TcpStream::connect(&local).is_ok(),
+        "the forward listener stays bound"
+    );
+    assert!(timeout(LONG, r.client.ready()).await.unwrap());
+    eventually("the reverse mapping came back", || echoes(&reverse)).await;
+    eventually("the forward mapping works again", || echoes(&local)).await;
+    let states: Vec<MappingState> = r.client.mappings().into_iter().map(|m| m.state).collect();
+    assert_eq!(states, [MappingState::Active, MappingState::Active]);
+}
+
+/// §9: a re-add the new policy refuses marks that mapping `Failed`; the others come up,
+/// and a failed one can still be removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_re_add_is_failed() {
+    let mut r = relayed(policy(), Duration::from_secs(3600)).await;
+    let target = echo();
+    let reverse = format!("127.0.0.1:{}", free_port());
+    let local = format!("127.0.0.1:{}", free_port());
+    r.client
+        .add_mapping(Mapping::new("web", format!("R:{reverse}:{target}")))
+        .await
+        .unwrap();
+    r.client
+        .add_mapping(Mapping::new("db", format!("{local}:{target}")))
+        .await
+        .unwrap();
+    r.set_policy(serde_json::json!({
+        "max": 8,
+        "forward": [{"to": "127.0.0.0/8", "ports": "1024-65535"}]
+    }));
+    eventually("the server applied the new policy", || {
+        std::net::TcpStream::connect(&reverse).is_err()
+    })
+    .await;
+    r.outage().await;
+    assert!(timeout(LONG, r.client.ready()).await.unwrap());
+    eventually("the forward mapping works again", || echoes(&local)).await;
+    let listed = r.client.mappings();
+    match &listed[0].state {
+        MappingState::Failed(why) => assert!(why.contains("not allowed"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(listed[1].state, MappingState::Active);
+    assert_eq!(
+        r.client
+            .remove_mapping("web", Duration::ZERO)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(r.client.mappings().len(), 1);
+}
+
+/// §5: v1 has no server-to-client notifications. A mapping the server tears down after a
+/// policy reload shows as `Failed` after the client's next periodic list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_periodic_list_finds_a_mapping_the_server_removed() {
+    let r = relayed(policy(), Duration::from_millis(100)).await;
+    let reverse = format!("127.0.0.1:{}", free_port());
+    r.client
+        .add_mapping(Mapping::new("web", format!("R:{reverse}:{}", echo())))
+        .await
+        .unwrap();
+    r.set_policy(serde_json::json!({
+        "max": 8,
+        "reverse": [{"bind": "127.0.0.1", "ports": "1-1023"}]
+    }));
+    let client = &r.client;
+    eventually("the client never saw the teardown", || {
+        matches!(client.mappings()[0].state, MappingState::Failed(_))
+    })
+    .await;
+}
