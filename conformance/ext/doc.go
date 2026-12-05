@@ -12,10 +12,10 @@
 //   - Start with harness.RequireCombo(t, client, server) to name the one combo a test
 //     applies to (for example "rust", "go" for a chisel-rs client against Go chisel). It
 //     skips everywhere else, and a skipped test is not listed.
-//   - Build each side's flags with harness.Extended(impl, flags...), which adds --extended
-//     (and keeps the extension flags) only when impl is "rust": harness.StartServer(t,
-//     harness.Extended(harness.ServerImpl(), "--extension-domain", Domain)...) for the
-//     server, and srv.Via(harness.Extended(harness.ClientImpl(), "-v")...) for its clients.
+//   - Give a Rust side harness.Extended("rust", flags...), which puts --extended in front
+//     of its flags: harness.StartServer(t, harness.Extended("rust", "--extension-domain",
+//     Domain)...) for the server, srv.Via(harness.Extended("rust", "-v")...) for its
+//     clients. A Go side gets only flags Go chisel knows (Extended("go", …) adds nothing).
 //   - Use Domain for --extension-domain: the tests' wire-name domain (0005 §4).
 //   - Name tests by what they cover: TestExt<Name>… for an extension (rust-rust), and
 //     TestExtFallback<Name>… for a Rust side with the extension against a plain Go peer
