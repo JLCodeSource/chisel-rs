@@ -11,6 +11,7 @@ use chisel_core::identities;
 use chisel_core::mappings::wire as mappings_wire;
 use chisel_core::remote::{Remote, l4_proto};
 use chisel_core::users::User;
+use chisel_core::vpn::{self, VpnPolicy};
 
 use chisel_core::keys::HostKey;
 use chisel_core::log::Logger;
@@ -31,7 +32,7 @@ use crate::identities::{Identities, Principal};
 use crate::log::{debug, info};
 use crate::reverse::bind_reverse;
 use crate::users::Users;
-use crate::vpn::Egress;
+use crate::vpn::{Egress, LivePolicy, serve_packets};
 use chisel_tunnel::Prefixed;
 use chisel_tunnel::listen::can_listen;
 use chisel_tunnel::stats::{ConnCount, counted_pipe};
@@ -326,6 +327,9 @@ where
             user: None,
             identity: None,
             phase: Phase::AwaitingConfig,
+            agreed: Extensions::default(),
+            vpn_mtu: None,
+            packets_open: false,
             first_request: first_request.clone(),
             authenticated: authenticated.clone(),
             opened: opened.clone(),
@@ -460,6 +464,12 @@ struct ChiselHandler {
     /// The key identity, for a session authenticated by key (decision 0006 §4).
     identity: Option<Principal>,
     phase: Phase,
+    /// The extensions agreed in `config` (decision 0005); empty in compatible mode.
+    agreed: Extensions,
+    /// The packet-channel MTU once `vpn-setup@D` has succeeded (decision 0007 §2.1).
+    vpn_mtu: Option<usize>,
+    /// Whether this session's one packet channel was opened (§2.2).
+    packets_open: bool,
     /// Set once the first request has arrived, to stop the config deadline.
     first_request: Arc<AtomicBool>,
     /// Notified once the client has authenticated: the config deadline starts then.
@@ -544,6 +554,7 @@ impl ChiselHandler {
             ));
         }
         let (reply, agreed) = self.answer(payload);
+        self.agreed = agreed.clone();
         if agreed.version(mappings_wire::CAPABILITY.name).is_some() {
             self.start_mappings(session);
         }
@@ -650,6 +661,94 @@ impl ChiselHandler {
             };
             answer.data.insert(name.to_owned(), data.to_value());
         }
+    }
+}
+
+impl ChiselHandler {
+    /// `<name>@<domain>` for this session, when it agreed `vpn` with a VPN server (decision
+    /// 0007 §2): otherwise the VPN's requests and channels are unknown to it.
+    fn vpn_wire_name(&self, name: &str) -> Option<String> {
+        self.options.vpn.as_ref()?;
+        self.agreed.version(vpn::CAPABILITY.name)?;
+        Some(vpn::wire_name(name, self.agreed.domain()?))
+    }
+
+    /// Who this session is, for audit lines (decision 0006 §8).
+    fn who(&self) -> String {
+        match (&self.identity, &self.user) {
+            (Some(p), _) => format!("{} (key {})", p.name, p.fingerprint),
+            (None, Some(u)) => format!("user {}", u.name),
+            (None, None) => "anonymous".into(),
+        }
+    }
+
+    /// The live `vpn` policy of this session's identity; password sessions have none
+    /// (decision 0006 §8).
+    fn vpn_policy(&self) -> Option<VpnPolicy> {
+        let name = &self.identity.as_ref()?.name;
+        self.options.identities.as_ref()?.get(name)?.vpn
+    }
+
+    /// `vpn-setup@D` (0007 §2.1): grant routes within the identity's policy, or refuse.
+    fn vpn_setup(&mut self, payload: &[u8]) -> GlobalRequestReply {
+        let (id, who) = (self.id, self.who());
+        match crate::vpn::setup(self.vpn_policy().as_ref(), payload) {
+            Ok(reply) => {
+                let routes: Vec<String> = reply.routes.iter().map(|r| r.to_string()).collect();
+                info!(
+                    self.options.log,
+                    "session#{id}: vpn: granted routes {} (mtu {}) to {who}",
+                    if routes.is_empty() {
+                        "none".into()
+                    } else {
+                        routes.join(", ")
+                    },
+                    reply.mtu
+                );
+                self.vpn_mtu = Some(reply.mtu);
+                GlobalRequestReply::Success(serde_json::to_vec(&reply).expect("serialises"))
+            }
+            Err(e) => {
+                info!(self.options.log, "session#{id}: vpn: refused {who}: {e}");
+                self.vpn_mtu = None;
+                GlobalRequestReply::Failure(e.into_bytes())
+            }
+        }
+    }
+
+    /// `vpn-packets@D` (0007 §2.2): one per session, after a successful setup.
+    async fn open_packets(&mut self, channel: Channel<Msg>, reply: server::ChannelOpenHandle) {
+        let ready = (
+            self.vpn_mtu,
+            self.identity.clone(),
+            self.options.identities.clone(),
+            self.options.vpn.clone(),
+        );
+        let (Some(mtu), Some(principal), Some(ids), Some(egress)) = ready else {
+            debug!(
+                self.options.log,
+                "session#{}: vpn: Denied packet channel before setup", self.id
+            );
+            reply.reject(prohibited("vpn not set up")).await;
+            return;
+        };
+        if self.packets_open {
+            reply
+                .reject(prohibited("vpn packet channel already open"))
+                .await;
+            return;
+        }
+        self.packets_open = true;
+        reply.accept().await;
+        let pipe = egress(&principal);
+        let policy = LivePolicy::new(ids, &principal.name);
+        let (log, prefix) = (
+            self.options.log.clone(),
+            format!("session#{}: vpn", self.id),
+        );
+        self.spawn(async move {
+            serve_packets(channel.into_stream(), mtu, pipe, policy, log, prefix).await;
+        });
     }
 }
 
@@ -930,6 +1029,11 @@ impl Handler for ChiselHandler {
         {
             return Ok(reply);
         }
+        if self.phase == Phase::Configured
+            && self.vpn_wire_name(vpn::SETUP).as_deref() == Some(name)
+        {
+            return Ok(self.vpn_setup(data));
+        }
         Ok(match (self.phase, name) {
             (Phase::Configured, "ping") => GlobalRequestReply::Success(b"pong".to_vec()),
             _ => GlobalRequestReply::Failure(Vec::new()),
@@ -958,6 +1062,10 @@ impl Handler for ChiselHandler {
             && mappings.is_conn(typ)
         {
             mappings.open_conn(channel, data, reply).await;
+            return Ok(());
+        }
+        if self.vpn_wire_name(vpn::PACKETS).as_deref() == Some(typ) {
+            self.open_packets(channel, reply).await;
             return Ok(());
         }
         if typ != "chisel" {

@@ -1,7 +1,8 @@
   --identities   Path to a JSON file of client key identities: {"<name>": {"keys":
-                 ["ssh-ed25519 ..."], "remotes": ["<addr-regex>", ...]}}. Clients that
-                 authenticate with one of these ed25519 keys act as that identity. Reloaded
-                 when it changes; a removed key closes its sessions at once.
+                 ["ssh-ed25519 ..."], "remotes": ["<addr-regex>", ...], "vpn": {"allow":
+                 ["<cidr>", ...]}}}. Clients that authenticate with one of these ed25519
+                 keys act as that identity. Reloaded when it changes; a removed key closes
+                 its sessions at once.
   --no-mappings  Turn off dynamic port mappings: key identities with a "mappings"
                  permission in the identities file may otherwise add and remove forward
                  and reverse mappings on a live session.
@@ -12,4 +13,7 @@
   --mappings-audit
                  Append every mapping request and teardown to this file, one JSON object
                  per line.
+  --vpn          Offer VPN mode to clients (needs --extension-domain). Only key
+                 identities with a "vpn" entry may use it, and only towards the prefixes
+                 it allows.
 

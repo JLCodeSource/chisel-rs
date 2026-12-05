@@ -113,6 +113,9 @@ impl ServerArgs {
         if self.mappings_audit.is_some() {
             used.push("--mappings-audit");
         }
+        if self.vpn {
+            used.push("--vpn");
+        }
         used
     }
 }
@@ -166,6 +169,7 @@ fn config(
     }
     config.mappings_allow_privileged = args.mappings_allow_privileged;
     config.mappings_audit = args.mappings_audit.clone().unwrap_or_default();
+    config.vpn = args.vpn;
     config
 }
 

@@ -6,15 +6,15 @@
 use std::sync::Arc;
 
 use chisel_core::log::Logger;
-use chisel_core::vpn::{SetupReply, VpnPolicy};
-use tokio::io::{AsyncRead, AsyncWrite};
+use chisel_core::vpn::{
+    FrameReader, MIN_PACKET, SetupReply, SetupRequest, VpnPolicy, encode_frame, grant, granted_mtu,
+    inspect,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 
 use crate::identities::{Identities, Principal};
-
-/// Packets waiting for the egress, or for the client, per session: beyond this they are
-/// dropped (0007 §5, the packet channel never blocks).
-pub const QUEUE: usize = 256;
+use crate::log::debug;
 
 /// One session's link to the egress: packets that passed policy go into `to_egress`, and
 /// packets for the client come back on `from_egress`.
@@ -43,8 +43,16 @@ pub fn stub_egress() -> Egress {
 /// The reply to `vpn-setup@D` with `payload` from a session whose policy is `policy`, or the
 /// refusal text (0007 §2.1).
 pub fn setup(policy: Option<&VpnPolicy>, payload: &[u8]) -> Result<SetupReply, String> {
-    let _ = (policy, payload);
-    Err(String::new())
+    let policy = policy
+        .filter(|p| !p.allow.is_empty())
+        .ok_or("vpn not allowed for this user")?;
+    let request: SetupRequest =
+        serde_json::from_slice(payload).map_err(|e| format!("invalid vpn-setup request: {e}"))?;
+    Ok(SetupReply {
+        routes: grant(&request.routes, &policy.allow),
+        mtu: granted_mtu(request.mtu),
+        ..SetupReply::default()
+    })
 }
 
 /// An identity's `vpn` policy as the identities file has it now: re-read after every reload,
@@ -71,7 +79,20 @@ impl LivePolicy {
 
     /// The policy now.
     pub fn get(&mut self) -> Option<&VpnPolicy> {
+        if self.changed.has_changed().unwrap_or(false) {
+            self.changed.mark_unchanged();
+            self.current = self.ids.get(&self.name).and_then(|i| i.vpn);
+        }
         self.current.as_ref()
+    }
+
+    /// Whether `packet` may go to the egress: ICMP (the packet channel's only protocol in
+    /// v1, §2.2) to an address the policy allows (§7).
+    fn admits(&mut self, packet: &[u8]) -> bool {
+        let Some(info) = inspect(packet) else {
+            return false;
+        };
+        info.icmp && self.get().is_some_and(|p| p.allows(info.dst))
     }
 }
 
@@ -98,8 +119,64 @@ pub async fn serve_packets<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let _ = (stream, mtu, pipe, policy, log, prefix);
-    Counts::default()
+    let (mut from_client, mut to_client) = tokio::io::split(stream);
+    let PacketPipe {
+        to_egress,
+        mut from_egress,
+    } = pipe;
+    let (mut policy, mut counts) = (policy, Counts::default());
+    let mut frames = FrameReader::new(mtu);
+    let (mut buf, mut out) = (vec![0u8; 16 * 1024], Vec::new());
+    let mut egress_open = true;
+    'serve: loop {
+        tokio::select! {
+            read = from_client.read(&mut buf) => {
+                let n = match read {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                frames.push(&buf[..n]);
+                loop {
+                    match frames.next_packet() {
+                        Ok(Some(packet)) => {
+                            // Never wait for the egress: a full queue drops (§5).
+                            if policy.admits(&packet) && to_egress.try_send(packet).is_ok() {
+                                counts.sent += 1;
+                            } else {
+                                counts.dropped += 1;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            debug!(log, "{prefix}: {e}; closing the packet channel");
+                            break 'serve;
+                        }
+                    }
+                }
+            }
+            packet = from_egress.recv(), if egress_open => match packet {
+                None => egress_open = false,
+                Some(p) if !(MIN_PACKET..=mtu).contains(&p.len()) => counts.dropped += 1,
+                Some(p) => {
+                    out.clear();
+                    encode_frame(&p, &mut out);
+                    if to_client.write_all(&out).await.is_err() {
+                        break;
+                    }
+                    counts.received += 1;
+                }
+            },
+        }
+    }
+    let _ = to_client.shutdown().await;
+    debug!(
+        log,
+        "{prefix}: packet channel closed (sent {}, received {}, dropped {})",
+        counts.sent,
+        counts.received,
+        counts.dropped
+    );
+    counts
 }
 
 #[cfg(test)]
@@ -111,6 +188,9 @@ pub(crate) mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// The test egress's queue: beyond it, packets are dropped (0007 §5).
+    pub(crate) const QUEUE: usize = 256;
 
     fn policy(allow: &[&str]) -> VpnPolicy {
         VpnPolicy {
@@ -328,14 +408,14 @@ pub(crate) mod tests {
         let mut r = run(&ids, 1400);
         let packet = ipv4(ICMP, [10, 0, 0, 5]);
         r.client
-            .write_all(&frames(&[packet.clone()]))
+            .write_all(&frames(std::slice::from_ref(&packet)))
             .await
             .unwrap();
         assert_eq!(r.egress.next().await, Some(packet.clone()));
         file.rewrite(&serde_json::json!({"alice": {"keys": [alice().line]}}).to_string());
         ids.reload().unwrap();
         r.client
-            .write_all(&frames(&[packet.clone()]))
+            .write_all(&frames(std::slice::from_ref(&packet)))
             .await
             .unwrap();
         assert_eq!(r.egress.next().await, None, "vpn was taken away");
@@ -345,7 +425,7 @@ pub(crate) mod tests {
         );
         ids.reload().unwrap();
         r.client
-            .write_all(&frames(&[packet.clone()]))
+            .write_all(&frames(std::slice::from_ref(&packet)))
             .await
             .unwrap();
         assert_eq!(r.egress.next().await, Some(packet), "and given back");
