@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -236,12 +235,7 @@ func (s socksTestChannel) Stderr() io.ReadWriter                          { retu
 func newSocksTestProxy(t *testing.T, conn ssh.Conn) *Proxy {
 	t.Helper()
 	// Reserve a port in the test; udpsocks itself must never bind port zero.
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
-	listener.Close()
+	port := socksTestPort(t, listenSocksTestPort)
 	p, err := NewProxy(cio.NewLogger("test"), socksTestTunnel{conn}, 0, &settings.Remote{LocalHost: "127.0.0.1", LocalPort: port, LocalProto: "tcp", Socks: true, UDPSocks: true})
 	if err != nil {
 		t.Fatal(err)
