@@ -81,11 +81,15 @@ pub fn grant(requested: &[Prefix], allow: &[Prefix]) -> Vec<Prefix> {
 #[serde(deny_unknown_fields)]
 pub struct VpnPolicy {
     pub allow: Vec<Prefix>,
-    #[serde(skip)]
+    /// A static IPv4 address from the server's pool (§3); `None`: derived from the name.
+    #[serde(default)]
     pub address4: Option<Ipv4Addr>,
-    #[serde(skip)]
+    /// A static IPv6 address from the server's pool (§3); `None`: derived from the name.
+    #[serde(default)]
     pub address6: Option<Ipv6Addr>,
-    #[serde(skip)]
+    /// Resolvers granted to the client, in place of the server's `--vpn-dns`; each must be
+    /// inside `allow`.
+    #[serde(default)]
     pub dns: Vec<IpAddr>,
 }
 

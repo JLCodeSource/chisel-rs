@@ -123,6 +123,16 @@ pub fn parse_identities(content: &str) -> Result<Vec<Identity>, IdentitiesError>
             .map(parse_policy)
             .transpose()
             .map_err(|e| err(format!("identity {name:?}: mappings: {e}")))?;
+        let unreachable = raw
+            .vpn
+            .as_ref()
+            .and_then(|vpn| vpn.dns.iter().find(|r| !vpn.allows(**r)));
+        if let Some(resolver) = unreachable {
+            return Err(err(format!(
+                "identity {name:?}: vpn resolver {resolver} is outside its allow list, \
+                 so the client could not reach it"
+            )));
+        }
         identities.push(Identity {
             name,
             keys,
