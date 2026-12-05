@@ -172,11 +172,34 @@ pub struct VpnPolicy {
 }
 
 impl VpnPolicy {
-    /// Whether this policy lets a packet or flow reach `ip`.
+    /// Whether this policy lets a packet or flow reach `ip`. A loopback, link-local or
+    /// unspecified address is reached only through a prefix that lies wholly within such a
+    /// block: `0.0.0.0/0` does not reach cloud metadata (as for mappings, crs-10g.7).
     pub fn allows(&self, ip: IpAddr) -> bool {
-        self.allow.iter().any(|p| p.contains(ip))
+        let internal = INTERNAL.iter().any(|b| b.contains(ip));
+        self.allow
+            .iter()
+            .any(|p| p.contains(ip) && (!internal || INTERNAL.iter().any(|b| b.covers(p))))
     }
 }
+
+/// Loopback, link-local and unspecified addresses, IPv4-mapped ones included.
+static INTERNAL: std::sync::LazyLock<Vec<Prefix>> = std::sync::LazyLock::new(|| {
+    [
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "0.0.0.0/32",
+        "::1/128",
+        "::/128",
+        "fe80::/10",
+        "::ffff:127.0.0.0/104",
+        "::ffff:169.254.0.0/112",
+        "::ffff:0.0.0.0/128",
+    ]
+    .iter()
+    .map(|b| b.parse().expect("a valid prefix"))
+    .collect()
+});
 
 /// The extra data of a flow channel open, `vpn-tcp@D` or `vpn-udp@D` (0007 §2.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

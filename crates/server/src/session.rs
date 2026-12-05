@@ -753,6 +753,73 @@ impl ChiselHandler {
     }
 }
 
+impl ChiselHandler {
+    /// `vpn-tcp@D` (0007 §2.3, §4, §7): after setup, dial a destination the identity's live
+    /// policy allows, and pipe the channel to it.
+    async fn open_tcp_flow(
+        &mut self,
+        channel: Channel<Msg>,
+        data: &[u8],
+        reply: server::ChannelOpenHandle,
+    ) {
+        let (id, who) = (self.id, self.who());
+        if self.vpn_mtu.is_none() {
+            debug!(
+                self.options.log,
+                "session#{id}: vpn: Denied tcp flow before setup"
+            );
+            reply.reject(prohibited("vpn not set up")).await;
+            return;
+        }
+        let dst = match serde_json::from_slice::<vpn::FlowOpen>(data) {
+            Ok(open) => open.dst,
+            Err(e) => {
+                reply
+                    .reject(prohibited(&format!("invalid vpn flow: {e}")))
+                    .await;
+                return;
+            }
+        };
+        if !self.vpn_policy().is_some_and(|p| p.allows(dst.ip())) {
+            info!(
+                self.options.log,
+                "session#{id}: vpn: Denied tcp flow to {dst} for {who} (policy)"
+            );
+            reply
+                .reject(prohibited(&format!("vpn flow to {dst} not allowed")))
+                .await;
+            return;
+        }
+        let dest = dst.to_string();
+        let conn = match chisel_tunnel::tcp::connect_within(dst, self.options.dial_timeout).await {
+            Ok(conn) => conn,
+            Err(e) => {
+                debug!(
+                    self.options.log,
+                    "session#{id}: vpn: Failed to dial {dest}: {e}"
+                );
+                reply
+                    .reject(chisel_tunnel::tcp::connect_failed(&dest, &e))
+                    .await;
+                return;
+            }
+        };
+        debug!(
+            self.options.log,
+            "session#{id}: vpn: tcp flow to {dst} for {who}"
+        );
+        reply.accept().await;
+        let (conns, log) = (self.conns.clone(), self.options.log.clone());
+        self.spawn(async move {
+            let (mut channel, mut conn) = (channel.into_stream(), conn);
+            counted_pipe(&conns, &mut channel, &mut conn, |l| {
+                debug!(log, "session#{id}: vpn: {l}");
+            })
+            .await;
+        });
+    }
+}
+
 /// Whether `payload`, a `config` request, agrees on `identity`: by the same selection as the
 /// answer, so the two cannot disagree.
 fn negotiates_identity(payload: &[u8]) -> bool {
@@ -1067,6 +1134,10 @@ impl Handler for ChiselHandler {
         }
         if self.vpn_wire_name(vpn::PACKETS).as_deref() == Some(typ) {
             self.open_packets(channel, reply).await;
+            return Ok(());
+        }
+        if self.vpn_wire_name(vpn::TCP).as_deref() == Some(typ) {
+            self.open_tcp_flow(channel, data, reply).await;
             return Ok(());
         }
         if typ != "chisel" {
