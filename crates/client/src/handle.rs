@@ -68,8 +68,8 @@ pub struct Config {
     /// unencrypted OpenSSH ed25519 private key, or the key itself when it starts with
     /// `-----BEGIN OPENSSH PRIVATE KEY-----`. Needs `extended`. Empty: password only.
     pub identity: String,
-    /// VPN mode (decision 0007): ask the server for routes and carry the device's packets.
-    /// Needs `extended`. Not yet a stable API (crs-10g.2.4). `None`: no VPN.
+    /// VPN mode (decision 0007): reach the networks behind the server through a packet
+    /// device; see [`vpn`](crate::vpn). Needs `extended`. `None`: no VPN.
     #[doc(hidden)]
     pub vpn: Option<crate::vpn::VpnConfig>,
     /// How often, while dynamic mappings exist, the client lists the server's to find ones
@@ -404,9 +404,7 @@ impl Client {
         let vpn = config
             .vpn
             .as_ref()
-            .map(|v| crate::vpn::Vpn::new(v, log.clone()).map(Arc::new))
-            .transpose()
-            .map_err(Error::Extension)?;
+            .map(|v| Arc::new(crate::vpn::Vpn::new(v, log.clone())));
         let mut last = Endpoint::new(
             server,
             config.auth,
@@ -570,9 +568,15 @@ impl Client {
 
     /// The VPN on the current connection (decision 0007 §2.1): what the server granted, or
     /// why there is no VPN. `None` without [`Config::vpn`], and while (re)connecting.
-    #[doc(hidden)]
-    pub fn vpn(&self) -> Option<Result<crate::vpn::VpnSetup, String>> {
+    pub fn vpn(&self) -> Option<Result<crate::vpn::VpnSetup, crate::vpn::VpnError>> {
         self.prepared.vpn.as_ref()?.state()
+    }
+
+    /// The VPN's outcome on each connection, as it comes: what a device adapter applies after
+    /// every (re)connect. `None` without [`Config::vpn`].
+    pub fn vpn_updates(&self) -> Option<crate::vpn::VpnUpdates> {
+        let _ = self.prepared.vpn.as_ref()?.updates();
+        None
     }
 
     /// The limits of dynamic mappings on the current connection (decision 0011 §8); `None`

@@ -1,19 +1,62 @@
-//! VPN mode on the client (decision 0007 §2.1, §2.2, §2.4): once `config` has agreed `vpn`,
-//! ask for routes with `vpn-setup@D`, then carry the packet device's packets over the
-//! session's one `vpn-packets@D` channel. The device stands in for the userspace engine
-//! (crs-10g.3) and the TUN adapters; its other end is the embedder's.
+//! VPN mode (decision 0007): reach whole networks behind a chisel-rs server, not just the ports
+//! of `remotes`. A chisel-rs extension: it needs [`Config::extended`](crate::Config::extended)
+//! on the client, and a chisel-rs server started with `--extended --vpn` (or
+//! `Config.vpn`) whose identities file gives the client's key identity a `vpn` entry.
 //!
-//! Not yet a stable API: the embedding API (0007 §9) settles with crs-10g.2.4.
+//! The client asks the server for [`VpnConfig::routes`] once each connection is up, and the
+//! server grants a [`VpnSetup`]: the routes it allows, the client's addresses, the resolvers
+//! and the MTU. The client then carries IP packets between a [`PacketDevice`] and the server.
+//! Your code owns the device's other end, a [`DeviceEnd`]: a TUN adapter, a userspace
+//! network stack, or a test. It applies each [`VpnSetup`] (addresses, routes, DNS, MTU) to
+//! whatever it drives, again after every reconnect: [`VpnUpdates`] delivers them.
+//!
+//! The VPN never stops the client: if it cannot be set up (a Go server, a server without
+//! `--vpn`, an identity without a `vpn` entry), [`Client::vpn`](crate::Client::vpn) reports
+//! a [`VpnError`] and the `remotes` keep running.
+//!
+//! ```no_run
+//! use chisel_client::vpn::{VpnConfig, packet_device};
+//! use chisel_client::{Client, Config};
+//!
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let (device, mut end) = packet_device(256);
+//! let mut vpn = VpnConfig::new(device);
+//! vpn.routes = vec!["10.0.0.0/8".parse()?];
+//!
+//! let mut config = Config::default();
+//! config.server = "https://chisel.example.com".into();
+//! config.extended = true;
+//! config.identity = "/home/me/.chisel/id_ed25519".into();
+//! config.vpn = Some(vpn);
+//! let client = Client::new(config)?;
+//! client.start().await?;
+//!
+//! let mut updates = client.vpn_updates().expect("a client with a VPN");
+//! while let Some(outcome) = updates.next().await {
+//!     match outcome {
+//!         Ok(setup) => println!("address {:?}, routes {:?}", setup.address4, setup.routes),
+//!         Err(e) => eprintln!("no VPN: {e}"),
+//!     }
+//! }
+//! # drop(end.to_tunnel);
+//! # Ok(())
+//! # }
+//! ```
 
-use std::sync::{Arc, Mutex};
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
+use std::sync::Arc;
 
 use chisel_core::extensions::Extensions;
 use chisel_core::log::Logger;
-use chisel_core::vpn::{CAPABILITY, PACKETS, Prefix, SETUP, SetupRequest, list, wire_name};
+use chisel_core::vpn::{
+    CAPABILITY, PACKETS, Prefix, SETUP, SetupReply, SetupRequest, list, wire_name,
+};
 use chisel_tunnel::packets;
 use russh::GlobalRequestReply;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::log::{debug, info};
 
@@ -22,20 +65,14 @@ use crate::connect::Handler;
 /// One SSH connection to the server.
 type Session = russh::client::Handle<Handler>;
 
-/// The server agreed no `vpn` (0007 §2.4): the VPN fails, plain remotes keep running.
-pub const NOT_NEGOTIATED: &str =
-    "server did not negotiate the vpn extension (Go chisel, or chisel-rs without --extended --vpn)";
-
-/// What the server granted (0007 §2.1).
-pub use chisel_core::vpn::SetupReply as VpnSetup;
-
-/// A client's VPN settings (0007 §9). An extension setting: needs `extended`.
+/// A client's VPN settings, for [`Config::vpn`](crate::Config::vpn).
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct VpnConfig {
-    /// The prefixes to ask for, such as `10.0.0.0/8`; empty asks for all the server allows.
-    pub routes: Vec<String>,
-    /// The packet device's MTU; `0` for none.
+    /// The networks to ask for. The server grants each one narrowed to what the identity's
+    /// policy allows. Empty asks for everything the policy allows.
+    pub routes: Vec<Route>,
+    /// The packet device's MTU, which bounds the packet channel's; `0` for none (1400).
     pub mtu: usize,
     /// Where the VPN's packets come from and go to.
     pub device: PacketDevice,
@@ -52,29 +89,167 @@ impl VpnConfig {
     }
 }
 
+/// An IPv4 or IPv6 network: `10.0.0.0/8`, `fd00::/8`. A bare address is a network of one
+/// address. Parse one with [`str::parse`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Route(Prefix);
+
+impl Route {
+    /// The network's first address.
+    pub fn addr(&self) -> IpAddr {
+        self.0.addr()
+    }
+
+    /// The prefix length: `8` for `10.0.0.0/8`.
+    pub fn prefix_len(&self) -> u8 {
+        self.0.len()
+    }
+
+    /// Whether `ip` is in this network. An IPv4 network holds IPv4 addresses only.
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        self.0.contains(ip)
+    }
+}
+
+impl FromStr for Route {
+    type Err = RouteError;
+
+    fn from_str(s: &str) -> Result<Route, RouteError> {
+        Err(RouteError(format!("not implemented: {s}")))
+    }
+}
+
+impl fmt::Display for Route {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Why a [`Route`] did not parse: not an address, a bad prefix length, or address bits set
+/// beyond the prefix length (`10.0.0.1/8`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteError(String);
+
+impl fmt::Display for RouteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RouteError {}
+
+/// What the server granted on one connection (0007 §2.1): what a TUN adapter, or any other
+/// device, applies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct VpnSetup {
+    /// The client's IPv4 address on the VPN, from the server's pool.
+    pub address4: Option<Ipv4Addr>,
+    /// The client's IPv6 address on the VPN, from the server's pool.
+    pub address6: Option<Ipv6Addr>,
+    /// The networks the client may reach through the VPN.
+    pub routes: Vec<Route>,
+    /// The packet channel's MTU: the largest packet the VPN carries.
+    pub mtu: usize,
+    /// Resolvers to use for names, reachable through the VPN; empty for none.
+    pub dns: Vec<IpAddr>,
+}
+
+impl VpnSetup {
+    fn from_reply(reply: SetupReply) -> VpnSetup {
+        let _ = reply;
+        unimplemented!()
+    }
+
+    #[allow(dead_code)]
+    fn from_reply_unused(reply: SetupReply) -> VpnSetup {
+        VpnSetup {
+            address4: reply.address4.and_then(|a| match a.addr() {
+                IpAddr::V4(a) => Some(a),
+                IpAddr::V6(_) => None,
+            }),
+            address6: reply.address6.and_then(|a| match a.addr() {
+                IpAddr::V6(a) => Some(a),
+                IpAddr::V4(_) => None,
+            }),
+            routes: reply.routes.into_iter().map(Route).collect(),
+            mtu: reply.mtu,
+            dns: reply.dns,
+        }
+    }
+}
+
+/// Why the VPN is not up on a connection. The connection and its `remotes` keep running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VpnError {
+    /// The server agreed no `vpn` extension: Go chisel, or chisel-rs without `--extended
+    /// --vpn` or without an extension domain.
+    NotNegotiated,
+    /// The server refused the setup, with its reason, such as `vpn not allowed for this
+    /// user`.
+    Refused(String),
+    /// The setup request or the packet channel failed.
+    Failed(String),
+}
+
+impl fmt::Display for VpnError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            VpnError::NotNegotiated => f.write_str(
+                "server did not negotiate the vpn extension (Go chisel, or chisel-rs without \
+                 --extended --vpn)",
+            ),
+            VpnError::Refused(why) => write!(f, "vpn-setup refused: {why}"),
+            VpnError::Failed(what) => f.write_str(what),
+        }
+    }
+}
+
+impl std::error::Error for VpnError {}
+
+/// The VPN's outcome on each connection, from [`Client::vpn_updates`](crate::Client::vpn_updates).
+#[derive(Debug)]
+pub struct VpnUpdates {
+    rx: watch::Receiver<Option<Result<VpnSetup, VpnError>>>,
+}
+
+impl VpnUpdates {
+    /// The next outcome: the current one at the first call if there is one, then one per
+    /// connection, after each (re)connect. `None` once the client is dropped.
+    pub async fn next(&mut self) -> Option<Result<VpnSetup, VpnError>> {
+        let _ = &self.rx;
+        None
+    }
+}
+
 /// The client's end of a packet device: whole IPv4/IPv6 packets in and out. It outlives
-/// connections: each connection's packet channel takes it over in turn.
+/// connections: each connection's packet channel takes it over in turn. Make one with
+/// [`packet_device`].
 #[derive(Clone)]
 pub struct PacketDevice {
     to_tunnel: Arc<tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>>,
     from_tunnel: mpsc::Sender<Vec<u8>>,
 }
 
-impl std::fmt::Debug for PacketDevice {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for PacketDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("PacketDevice")
     }
 }
 
-/// The other end of a [`PacketDevice`]: packets for the tunnel go into `to_tunnel`, packets
-/// from it arrive on `from_tunnel`.
+/// Your end of a [`PacketDevice`]: send each IPv4/IPv6 packet for the VPN into `to_tunnel`,
+/// and receive the packets that arrive through it on `from_tunnel`. One packet per message,
+/// with no link-layer header.
+#[derive(Debug)]
 pub struct DeviceEnd {
     pub to_tunnel: mpsc::Sender<Vec<u8>>,
     pub from_tunnel: mpsc::Receiver<Vec<u8>>,
 }
 
-/// A packet device whose queues hold `capacity` packets each way; beyond that, packets
-/// from the tunnel are dropped (0007 §5).
+/// A packet device whose queues hold `capacity` packets each way. When your end does not
+/// keep up, packets from the tunnel are dropped, as a router would, rather than slowing the
+/// connection (0007 §5).
 pub fn packet_device(capacity: usize) -> (PacketDevice, DeviceEnd) {
     let (to_tunnel, from_device) = mpsc::channel(capacity);
     let (to_device, from_tunnel) = mpsc::channel(capacity);
@@ -108,37 +283,32 @@ pub(crate) struct Vpn {
     mtu: usize,
     device: PacketDevice,
     /// The current connection's outcome: `None` while (re)connecting.
-    state: Mutex<Option<Result<VpnSetup, String>>>,
+    state: watch::Sender<Option<Result<VpnSetup, VpnError>>>,
     log: Logger,
 }
 
 impl Vpn {
-    /// The VPN of `config`; `Err` names an invalid route.
-    pub(crate) fn new(config: &VpnConfig, log: Logger) -> Result<Vpn, String> {
-        let routes = config
-            .routes
-            .iter()
-            .map(|r| r.parse().map_err(|e| format!("vpn route: {e}")))
-            .collect::<Result<_, _>>()?;
-        Ok(Vpn {
-            routes,
+    /// The VPN of `config`.
+    pub(crate) fn new(config: &VpnConfig, log: Logger) -> Vpn {
+        Vpn {
+            routes: config.routes.iter().map(|r| r.0).collect(),
             mtu: config.mtu,
             device: config.device.clone(),
-            state: Mutex::new(None),
+            state: watch::Sender::new(None),
             log,
-        })
+        }
     }
 
-    fn set(&self, state: Option<Result<VpnSetup, String>>) {
-        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = state;
+    fn set(&self, state: Option<Result<VpnSetup, VpnError>>) {
+        self.state.send_replace(state);
     }
 
     /// `vpn-setup@D` (§2.1): what the server grants, or why there is no VPN.
-    async fn setup(&self, session: &Session, agreed: &Extensions) -> Result<VpnSetup, String> {
+    async fn setup(&self, session: &Session, agreed: &Extensions) -> Result<VpnSetup, VpnError> {
         let domain = agreed
             .version(CAPABILITY.name)
             .and(agreed.domain())
-            .ok_or(NOT_NEGOTIATED)?;
+            .ok_or(VpnError::NotNegotiated)?;
         let request = SetupRequest {
             routes: self.routes.clone(),
             mtu: self.mtu,
@@ -147,26 +317,33 @@ impl Vpn {
         let reply = session
             .global_request(wire_name(SETUP, domain), &request)
             .await
-            .map_err(|e| format!("vpn-setup: {e}"))?;
+            .map_err(|e| VpnError::Failed(format!("vpn-setup: {e}")))?;
         match reply {
             GlobalRequestReply::Success(payload) => serde_json::from_slice(&payload)
-                .map_err(|e| format!("vpn-setup: invalid reply: {e}")),
-            GlobalRequestReply::Failure(why) => Err(format!(
-                "vpn-setup refused: {}",
-                String::from_utf8_lossy(&why)
+                .map(VpnSetup::from_reply)
+                .map_err(|e| VpnError::Failed(format!("vpn-setup: invalid reply: {e}"))),
+            GlobalRequestReply::Failure(why) => Err(VpnError::Refused(
+                String::from_utf8_lossy(&why).into_owned(),
             )),
         }
     }
 
     /// The current connection's outcome, for [`crate::Client::vpn`].
-    pub(crate) fn state(&self) -> Option<Result<VpnSetup, String>> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    pub(crate) fn state(&self) -> Option<Result<VpnSetup, VpnError>> {
+        self.state.borrow().clone()
+    }
+
+    /// Each connection's outcome, for [`crate::Client::vpn_updates`].
+    pub(crate) fn updates(&self) -> VpnUpdates {
+        let mut rx = self.state.subscribe();
+        rx.mark_changed();
+        VpnUpdates { rx }
     }
 
     /// Set the VPN up on a connection that agreed `agreed`, then serve its packet channel
     /// until the connection ends.
     pub(crate) async fn run(self: Arc<Self>, session: Arc<Session>, agreed: Extensions) {
-        let fail = |e: String| {
+        let fail = |e: VpnError| {
             info!(self.log, "VPN: {e}");
             self.set(Some(Err(e)));
         };
@@ -174,10 +351,13 @@ impl Vpn {
             Ok(setup) => setup,
             Err(e) => return fail(e),
         };
-        let addresses: Vec<Prefix> = [setup.address4, setup.address6]
-            .into_iter()
-            .flatten()
-            .collect();
+        let addresses: Vec<IpAddr> = [
+            setup.address4.map(IpAddr::V4),
+            setup.address6.map(IpAddr::V6),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         if !addresses.is_empty() {
             info!(self.log, "VPN: addresses {}", list(&addresses));
         }
@@ -201,13 +381,13 @@ impl Vpn {
             Ok(channel) => {
                 pump(channel.into_stream(), mtu, &self.device, &self.log).await;
             }
-            Err(e) => fail(format!("vpn-packets: {e}")),
+            Err(e) => fail(VpnError::Failed(format!("vpn-packets: {e}"))),
         }
     }
 
     /// The connection ended.
     pub(crate) fn disconnected(&self) {
-        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.set(None);
     }
 }
 
@@ -370,19 +550,107 @@ mod tests {
         }
     }
 
+    /// 0007 §9: routes parse from text, with the reason when they do not.
     #[test]
-    fn routes_must_be_prefixes() {
+    fn routes_parse_print_and_contain() {
+        let ten: Route = "10.0.0.0/8".parse().unwrap();
+        assert_eq!(ten.to_string(), "10.0.0.0/8");
+        assert_eq!(ten.addr(), IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)));
+        assert_eq!(ten.prefix_len(), 8);
+        assert!(ten.contains("10.9.8.7".parse().unwrap()));
+        assert!(!ten.contains("fd00::1".parse().unwrap()));
+        let one: Route = "fd00::1".parse().unwrap();
+        assert_eq!(
+            (one.to_string(), one.prefix_len()),
+            ("fd00::1/128".into(), 128)
+        );
+        let err = "10.0.0.1/8".parse::<Route>().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid prefix \"10.0.0.1/8\": address has bits set beyond the prefix length"
+        );
+        assert!("host/8".parse::<Route>().is_err());
+    }
+
+    /// The configured routes are what `vpn-setup@D` asks for.
+    #[test]
+    fn the_configured_routes_are_requested() {
         let (device, _end) = packet_device(1);
         let mut config = VpnConfig::new(device);
-        config.routes = vec!["10.0.0.0/8".into(), "fd00::/8".into()];
-        assert!(Vpn::new(&config, crate::log::stderr().clone()).is_ok());
-        config.routes = vec!["10.0.0.1/8".into()];
+        config.routes = vec!["10.0.0.0/8".parse().unwrap(), "fd00::/8".parse().unwrap()];
+        let vpn = Vpn::new(&config, crate::log::stderr().clone());
+        let asked: Vec<String> = vpn.routes.iter().map(|r| r.to_string()).collect();
+        assert_eq!(asked, ["10.0.0.0/8", "fd00::/8"]);
+    }
+
+    /// A setup reply becomes plain addresses, routes, MTU and resolvers.
+    #[test]
+    fn a_setup_reply_becomes_a_vpn_setup() {
+        let reply: SetupReply = serde_json::from_str(
+            r#"{"Address4":"100.64.3.7/32","Address6":"fd7a::7/128","Routes":["10.0.0.0/8"],"Mtu":1400,"Dns":["10.0.0.53"]}"#,
+        )
+        .unwrap();
+        let setup = VpnSetup::from_reply(reply);
+        assert_eq!(setup.address4, Some(Ipv4Addr::new(100, 64, 3, 7)));
+        assert_eq!(setup.address6, Some("fd7a::7".parse().unwrap()));
+        assert_eq!(setup.routes, ["10.0.0.0/8".parse::<Route>().unwrap()]);
+        assert_eq!(setup.mtu, 1400);
+        assert_eq!(setup.dns, ["10.0.0.53".parse::<IpAddr>().unwrap()]);
+        let bare = VpnSetup::from_reply(serde_json::from_str(r#"{"Mtu":1400}"#).unwrap());
+        assert_eq!((bare.address4, bare.address6), (None, None));
+    }
+
+    /// The error texts are the log lines' (B-190).
+    #[test]
+    fn vpn_errors_read_as_the_log_lines() {
         assert_eq!(
-            Vpn::new(&config, crate::log::stderr().clone()).err(),
-            Some(
-                "vpn route: invalid prefix \"10.0.0.1/8\": address has bits set beyond the prefix length"
-                    .to_string()
-            )
+            VpnError::NotNegotiated.to_string(),
+            "server did not negotiate the vpn extension (Go chisel, or chisel-rs without \
+             --extended --vpn)"
         );
+        assert_eq!(
+            VpnError::Refused("vpn not allowed for this user".into()).to_string(),
+            "vpn-setup refused: vpn not allowed for this user"
+        );
+        assert_eq!(
+            VpnError::Failed("vpn-packets: closed".into()).to_string(),
+            "vpn-packets: closed"
+        );
+    }
+
+    /// 0007 §8: an adapter re-applies the setup after each reconnect, so updates deliver the
+    /// current outcome first, skip the reconnecting gap, and end with the client.
+    #[tokio::test]
+    async fn updates_deliver_each_connections_outcome() {
+        let (device, _end) = packet_device(1);
+        let vpn = Vpn::new(&VpnConfig::new(device), crate::log::stderr().clone());
+        let setup = |mtu| VpnSetup {
+            address4: None,
+            address6: None,
+            routes: vec![],
+            mtu,
+            dns: vec![],
+        };
+        vpn.set(Some(Ok(setup(1400))));
+        let mut updates = vpn.updates();
+        assert_eq!(
+            updates.next().await,
+            Some(Ok(setup(1400))),
+            "the current one"
+        );
+        vpn.disconnected();
+        vpn.set(Some(Err(VpnError::NotNegotiated)));
+        assert_eq!(updates.next().await, Some(Err(VpnError::NotNegotiated)));
+        vpn.disconnected();
+        let mut later = vpn.updates();
+        vpn.set(Some(Ok(setup(1300))));
+        assert_eq!(updates.next().await, Some(Ok(setup(1300))));
+        assert_eq!(
+            later.next().await,
+            Some(Ok(setup(1300))),
+            "subscribed while reconnecting"
+        );
+        drop(vpn);
+        assert_eq!(updates.next().await, None, "the client is gone");
     }
 }

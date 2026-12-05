@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chisel_client::vpn::{DeviceEnd, NOT_NEGOTIATED, VpnConfig, VpnSetup, packet_device};
+use chisel_client::vpn::{DeviceEnd, VpnConfig, VpnError, VpnSetup, packet_device};
 use chisel_client::{Client, Config, Error};
 use chisel_core::log::LogSink;
 use chisel_test_keys as test_keys;
@@ -92,7 +92,7 @@ async fn client(
 ) -> (Client, DeviceEnd, Lines) {
     let (device, end) = packet_device(16);
     let mut vpn = VpnConfig::new(device);
-    vpn.routes = routes.iter().map(|r| r.to_string()).collect();
+    vpn.routes = routes.iter().map(|r| r.parse().unwrap()).collect();
     let (log, lines) = sink();
     let mut config = Config::default();
     config.server = format!("http://{}", server.local_addr().unwrap());
@@ -109,7 +109,7 @@ async fn client(
 }
 
 /// The VPN's outcome on the current connection, once it is known.
-async fn vpn_outcome(client: &Client) -> Result<VpnSetup, String> {
+async fn vpn_outcome(client: &Client) -> Result<VpnSetup, VpnError> {
     timeout(LONG, async {
         loop {
             if let Some(outcome) = client.vpn() {
@@ -159,26 +159,17 @@ async fn the_client_gets_its_addresses_and_resolvers() {
     .await;
     let (client, _end, lines) = client(&server, &key, &[]).await;
     let setup = vpn_outcome(&client).await.expect("granted");
-    assert_eq!(
-        setup.address4.map(|a| a.to_string()).as_deref(),
-        Some("100.99.0.7/32")
-    );
+    assert_eq!(setup.address4, Some(std::net::Ipv4Addr::new(100, 99, 0, 7)));
     let address6 = setup.address6.expect("an IPv6 address");
-    assert_eq!(address6.len(), 128);
-    assert!(
-        "fd00:99::/48"
-            .parse::<chisel_core::vpn::Prefix>()
-            .unwrap()
-            .covers(&address6),
-        "{address6}"
-    );
+    let pool: chisel_client::vpn::Route = "fd00:99::/48".parse().unwrap();
+    assert!(pool.contains(address6.into()), "{address6}");
     assert_eq!(
         setup.dns,
         ["10.0.0.53".parse::<std::net::IpAddr>().unwrap()]
     );
     logged(
         &lines,
-        &format!("client: VPN: addresses 100.99.0.7/32, {address6}"),
+        &format!("client: VPN: addresses 100.99.0.7, {address6}"),
     )
     .await;
     logged(&lines, "client: VPN: resolvers 10.0.0.53").await;
@@ -207,7 +198,7 @@ async fn a_refused_setup_is_the_clients_vpn_error() {
     let (client, _end, lines) = client(&server, &key, &[]).await;
     assert_eq!(
         vpn_outcome(&client).await,
-        Err("vpn-setup refused: vpn not allowed for this user".to_string())
+        Err(VpnError::Refused("vpn not allowed for this user".into()))
     );
     logged(
         &lines,
@@ -226,8 +217,8 @@ async fn a_server_without_vpn_mode_is_the_named_error() {
     let (server, _, _file) =
         server(&key, serde_json::json!({"allow": ["10.0.0.0/8"]}), false).await;
     let (client, _end, lines) = client(&server, &key, &[]).await;
-    assert_eq!(vpn_outcome(&client).await, Err(NOT_NEGOTIATED.to_string()));
-    logged(&lines, &format!("client: VPN: {NOT_NEGOTIATED}")).await;
+    assert_eq!(vpn_outcome(&client).await, Err(VpnError::NotNegotiated));
+    logged(&lines, &format!("client: VPN: {}", VpnError::NotNegotiated)).await;
     assert!(client.ready().await, "the connection stays up");
     client.close();
 }
@@ -242,4 +233,84 @@ fn a_vpn_without_extended_is_an_extension_error() {
     let err = Client::new(config).unwrap_err();
     assert!(matches!(err, Error::Extension(_)), "{err:?}");
     assert_eq!(err.to_string(), "vpn requires extended");
+}
+
+/// A TCP relay to `to` whose connections [`Relay::cut`] drops, to make a client reconnect.
+struct Relay {
+    addr: std::net::SocketAddr,
+    conns: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
+}
+
+impl Relay {
+    async fn to(to: std::net::SocketAddr) -> Relay {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let conns: Arc<Mutex<Vec<tokio::task::AbortHandle>>> = Arc::default();
+        let tracked = conns.clone();
+        tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = listener.accept().await {
+                let task = tokio::spawn(async move {
+                    let mut outbound = tokio::net::TcpStream::connect(to).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                });
+                tracked.lock().unwrap().push(task.abort_handle());
+            }
+        });
+        Relay { addr, conns }
+    }
+
+    fn cut(&self) {
+        for conn in self.conns.lock().unwrap().drain(..) {
+            conn.abort();
+        }
+    }
+}
+
+/// 0007 §8, §9: an adapter learns each connection's setup from `vpn_updates`, the first at
+/// once and another after every reconnect, so it can re-apply addresses and routes.
+#[tokio::test]
+async fn vpn_updates_deliver_a_setup_on_each_connection() {
+    let key = test_keys::ed25519();
+    let (server, _, _file) = server(&key, serde_json::json!({"allow": ["10.0.0.0/8"]}), true).await;
+    let relay = Relay::to(server.local_addr().unwrap()).await;
+    let (device, _end) = packet_device(16);
+    let mut config = Config::default();
+    config.server = format!("http://{}", relay.addr);
+    config.fingerprint = server.fingerprint().into();
+    config.extended = true;
+    config.identity = test_keys::openssh(&key);
+    config.vpn = Some(VpnConfig::new(device));
+    config.min_retry_interval = Duration::from_millis(50);
+    let client = Client::new(config).unwrap();
+    let mut updates = client
+        .vpn_updates()
+        .expect("a client with a VPN has updates");
+    client.start().await.unwrap();
+    let first = timeout(LONG, updates.next())
+        .await
+        .expect("the first setup");
+    let routes: Vec<String> = first
+        .unwrap()
+        .unwrap()
+        .routes
+        .iter()
+        .map(|r| r.to_string())
+        .collect();
+    assert_eq!(routes, ["10.0.0.0/8"]);
+    relay.cut();
+    let again = timeout(LONG, updates.next())
+        .await
+        .expect("a setup after the reconnect");
+    assert!(again.unwrap().is_ok());
+    client.close();
+}
+
+/// Without a VPN there is nothing to update.
+#[test]
+fn a_client_without_a_vpn_has_no_vpn_updates() {
+    let mut config = Config::default();
+    config.server = "127.0.0.1:1".into();
+    let client = Client::new(config).unwrap();
+    assert!(client.vpn_updates().is_none());
+    assert!(client.vpn().is_none());
 }
