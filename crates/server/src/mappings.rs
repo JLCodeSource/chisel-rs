@@ -165,6 +165,8 @@ pub struct SessionMappings {
     link: Link,
     table: Arc<Mutex<Table>>,
     failures: Mutex<FailureLog>,
+    /// Re-checks the mappings after each reload of the identities.
+    rechecks: JoinHandle<()>,
 }
 
 /// Failure lines are logged at most once a second per session (§7).
@@ -197,6 +199,9 @@ struct Entry {
     /// The remote as the client wrote it.
     text: String,
     since: chrono::DateTime<chrono::Utc>,
+    /// A reverse mapping's bind, as asked, and the address its listener is bound to.
+    bind: Option<(String, u16)>,
+    bound: Option<String>,
     /// A reverse mapping's accept loop.
     listener: Option<JoinHandle<()>>,
     /// A forward mapping's registered destination, which its connections dial.
@@ -205,6 +210,29 @@ struct Entry {
     conns_limit: Option<u32>,
     /// The live connections, by number.
     conns: HashMap<u64, JoinHandle<()>>,
+}
+
+impl Table {
+    /// What a reload re-checks of each live mapping.
+    fn live(&self) -> Vec<Live> {
+        self.entries
+            .iter()
+            .map(|(id, e)| Live {
+                id: id.clone(),
+                text: e.text.clone(),
+                bind: e.bind.clone(),
+                forward: e.forward.clone(),
+            })
+            .collect()
+    }
+}
+
+/// A live mapping as a reload sees it.
+struct Live {
+    id: String,
+    text: String,
+    bind: Option<(String, u16)>,
+    forward: Option<(String, u16)>,
 }
 
 impl Entry {
@@ -218,12 +246,33 @@ impl Entry {
         Entry {
             text: text.to_owned(),
             since: chrono::Utc::now(),
+            bind: None,
+            bound: None,
             listener: None,
             forward: None,
             conns_limit: None,
             conns: HashMap::new(),
         }
     }
+}
+
+/// A mapping checked (and bound) but not yet registered.
+struct Prepared {
+    entry: Entry,
+    listen: Listen,
+}
+
+/// A prepared reverse mapping's listener.
+enum Listen {
+    /// A forward mapping has none.
+    None,
+    New(TcpListener),
+    /// It replaces a mapping on the same bind, whose listener it takes over.
+    Keep,
+}
+
+fn not_found(id: &str) -> Refusal {
+    Refusal::new(Code::NotFound, format!("no mapping {id}"))
 }
 
 /// What a request did, for its reply, log line and audit record.
@@ -253,13 +302,23 @@ impl SessionMappings {
         principal: Principal,
         link: Link,
     ) -> SessionMappings {
+        let table: Arc<Mutex<Table>> = Arc::default();
+        let rechecks = tokio::spawn(recheck_on_reload(
+            hub.clone(),
+            ids.clone(),
+            principal.clone(),
+            table.clone(),
+            link.log.clone(),
+            link.session,
+        ));
         SessionMappings {
             hub,
             ids,
             principal,
             link,
-            table: Arc::default(),
+            table,
             failures: Mutex::default(),
+            rechecks,
         }
     }
 
@@ -320,14 +379,7 @@ impl SessionMappings {
         if self.should_log(&event) {
             info!(self.link.log, "session#{}: {event}", self.link.session);
         }
-        if let Some(audit) = &self.hub.settings.audit
-            && let Err(e) = audit.append(&event, chrono::Utc::now())
-        {
-            info!(
-                self.link.log,
-                "Failed to write the mappings audit file: {e}"
-            );
-        }
+        audit(&self.hub, &self.link.log, &event);
     }
 
     /// Successes are always logged; a failure only a second after the last one logged,
@@ -381,67 +433,150 @@ impl SessionMappings {
         })?;
         mappable(&remote)?;
         let policy = self.policy()?;
-        if self.table().entries.contains_key(&req.id) {
-            return Err(Refusal::new(
+        let old_bind = self.table().entries.get(&req.id).map(|e| e.bind.clone());
+        match (req.replace, old_bind) {
+            (false, Some(_)) => Err(Refusal::new(
                 Code::Duplicate,
                 format!("mapping {} exists", req.id),
-            ));
+            )),
+            (true, None) => Err(not_found(&req.id)),
+            (false, None) => {
+                self.hub.reserve(&self.principal.name, policy.max)?;
+                let added = match self.prepare(&req, &remote, &policy, None).await {
+                    Ok(prepared) => self.commit(&req.id, prepared, false).await,
+                    Err(refusal) => Err(refusal),
+                };
+                if added.is_err() {
+                    self.hub.release(&self.principal.name, 1);
+                }
+                added
+            }
+            // A replacement keeps the mapping's place: the new one is checked and bound
+            // before the old one goes, and a failure leaves the old one as it was (§4).
+            (true, Some(old_bind)) => {
+                let prepared = self
+                    .prepare(&req, &remote, &policy, old_bind.as_ref())
+                    .await?;
+                self.commit(&req.id, prepared, true).await
+            }
         }
-        self.hub.reserve(&self.principal.name, policy.max)?;
-        let added = self.add_new(req, &remote, policy).await;
-        if added.is_err() {
-            self.hub.release(&self.principal.name, 1);
-        }
-        added
     }
 
-    /// Check, bind (reverse) and register a new mapping whose place is reserved.
-    async fn add_new(
-        &self,
-        req: AddRequest,
-        remote: &Remote,
-        policy: MappingPolicy,
-    ) -> Result<Success, Refusal> {
-        if !remote.reverse {
-            self.add_forward(&req, remote, policy).await?;
-            return Ok(Success {
-                reply: json!(AddReply {
-                    id: req.id,
-                    bound: None,
-                }),
-                detail: None,
-            });
-        }
-        let bound = self.add_reverse(&req, remote, &policy).await?;
-        Ok(Success {
-            reply: json!(AddReply {
-                id: req.id,
-                bound: Some(bound.clone()),
-            }),
-            detail: Some(format!("bound {bound}")),
-        })
-    }
-
-    /// Check a forward mapping's destination and register it. The client listens; the
-    /// server dials the registered destination per `mapping-conn@D` channel.
-    async fn add_forward(
+    /// Check a new mapping against `policy` and, for a reverse one, bind its listener,
+    /// unless it keeps `reuse`, the bind of the mapping it replaces.
+    async fn prepare(
         &self,
         req: &AddRequest,
         remote: &Remote,
-        policy: MappingPolicy,
-    ) -> Result<(), Refusal> {
-        let port = remote
-            .remote_port
-            .parse::<u16>()
-            .map_err(|_| Refusal::new(Code::Invalid, "invalid destination port"))?;
-        let host = remote.remote_host.clone();
-        let allow_privileged = self.hub.settings.allow_privileged;
-        let addrs = self.check_forward(policy.clone(), &host, port).await?;
+        policy: &MappingPolicy,
+        reuse: Option<&(String, u16)>,
+    ) -> Result<Prepared, Refusal> {
         let mut entry = Entry::new(&req.remote);
-        entry.conns_limit = policy.forward_conns(&host, &addrs, port, Proto::Tcp, allow_privileged);
-        entry.forward = Some((host, port));
-        self.table().entries.insert(req.id.clone(), entry);
-        Ok(())
+        if !remote.reverse {
+            // The client listens; the server dials the registered destination per
+            // `mapping-conn@D` channel.
+            let port = remote
+                .remote_port
+                .parse::<u16>()
+                .map_err(|_| Refusal::new(Code::Invalid, "invalid destination port"))?;
+            let host = remote.remote_host.clone();
+            let addrs = self.check_forward(policy.clone(), &host, port).await?;
+            entry.conns_limit = policy.forward_conns(
+                &host,
+                &addrs,
+                port,
+                Proto::Tcp,
+                self.hub.settings.allow_privileged,
+            );
+            entry.forward = Some((host, port));
+            return Ok(Prepared {
+                entry,
+                listen: Listen::None,
+            });
+        }
+        let port = remote
+            .local_port
+            .parse::<u16>()
+            .map_err(|_| Refusal::new(Code::Invalid, "invalid listen port"))?;
+        let bind = (remote.local_host.clone(), port);
+        policy
+            .check_reverse(
+                &bind.0,
+                port,
+                Proto::Tcp,
+                self.hub.settings.allow_privileged,
+            )
+            .map_err(|d| Refusal::new(Code::Denied, d.to_string()))?;
+        entry.conns_limit = policy.reverse_conns(
+            &bind.0,
+            port,
+            Proto::Tcp,
+            self.hub.settings.allow_privileged,
+        );
+        let listen = if reuse == Some(&bind) {
+            Listen::Keep
+        } else {
+            let listener = chisel_tunnel::listen::tcp(&remote.local())
+                .await
+                .map_err(|e| {
+                    Refusal::new(
+                        Code::BindFailed,
+                        format!("reverse listen on {} failed: {e}", remote.local()),
+                    )
+                })?;
+            entry.bound = Some(
+                listener
+                    .local_addr()
+                    .map(|a| a.to_string())
+                    .unwrap_or_else(|_| remote.local()),
+            );
+            Listen::New(listener)
+        };
+        entry.bind = Some(bind);
+        Ok(Prepared { entry, listen })
+    }
+
+    /// Register a prepared mapping as `id`, in place of the mapping it replaces, which is
+    /// then torn down.
+    async fn commit(
+        &self,
+        id: &str,
+        prepared: Prepared,
+        replace: bool,
+    ) -> Result<Success, Refusal> {
+        let Prepared { mut entry, listen } = prepared;
+        let (old, bound) = {
+            let mut table = self.table();
+            let mut old = match replace {
+                // A reload may have torn it down meanwhile.
+                true => Some(table.entries.remove(id).ok_or_else(|| not_found(id))?),
+                false => None,
+            };
+            match listen {
+                Listen::None => {}
+                Listen::New(listener) => {
+                    entry.listener = Some(tokio::spawn(self.accept_loop(listener, id.to_owned())));
+                }
+                Listen::Keep => {
+                    let old = old.as_mut().expect("only a replacement keeps a listener");
+                    entry.listener = old.listener.take();
+                    entry.bound = old.bound.take();
+                }
+            }
+            let bound = entry.bound.clone();
+            table.entries.insert(id.to_owned(), entry);
+            (old, bound)
+        };
+        if let Some(old) = old {
+            teardown(old).await;
+        }
+        Ok(Success {
+            detail: bound.as_ref().map(|b| format!("bound {b}")),
+            reply: json!(AddReply {
+                id: id.to_owned(),
+                bound,
+            }),
+        })
     }
 
     /// The addresses `host:port` may be dialled at under `policy`: resolved once, off the
@@ -452,18 +587,7 @@ impl SessionMappings {
         host: &str,
         port: u16,
     ) -> Result<Vec<IpAddr>, Refusal> {
-        let allow_privileged = self.hub.settings.allow_privileged;
-        let host = host.to_owned();
-        tokio::task::spawn_blocking(move || {
-            policy.check_forward(&host, port, Proto::Tcp, allow_privileged, |h| {
-                (h, port)
-                    .to_socket_addrs()
-                    .map(|addrs| addrs.map(|a| a.ip()).collect())
-            })
-        })
-        .await
-        .map_err(|e| Refusal::new(Code::Denied, e.to_string()))?
-        .map_err(|d| Refusal::new(Code::Denied, d.to_string()))
+        check_forward(policy, host, port, self.hub.settings.allow_privileged).await
     }
 
     /// Whether `typ` is this session's mapping channel type.
@@ -567,50 +691,6 @@ impl SessionMappings {
         Err(last)
     }
 
-    /// Check and bind a reverse mapping, then serve it; the bound address.
-    async fn add_reverse(
-        &self,
-        req: &AddRequest,
-        remote: &Remote,
-        policy: &MappingPolicy,
-    ) -> Result<String, Refusal> {
-        let port = remote
-            .local_port
-            .parse::<u16>()
-            .map_err(|_| Refusal::new(Code::Invalid, "invalid listen port"))?;
-        policy
-            .check_reverse(
-                &remote.local_host,
-                port,
-                Proto::Tcp,
-                self.hub.settings.allow_privileged,
-            )
-            .map_err(|d| Refusal::new(Code::Denied, d.to_string()))?;
-        let listener = chisel_tunnel::listen::tcp(&remote.local())
-            .await
-            .map_err(|e| {
-                Refusal::new(
-                    Code::BindFailed,
-                    format!("reverse listen on {} failed: {e}", remote.local()),
-                )
-            })?;
-        let bound = listener
-            .local_addr()
-            .map(|a| a.to_string())
-            .unwrap_or_else(|_| remote.local());
-        let mut table = self.table();
-        let mut entry = Entry::new(&req.remote);
-        entry.conns_limit = policy.reverse_conns(
-            &remote.local_host,
-            port,
-            Proto::Tcp,
-            self.hub.settings.allow_privileged,
-        );
-        entry.listener = Some(tokio::spawn(self.accept_loop(listener, req.id.clone())));
-        table.entries.insert(req.id.clone(), entry);
-        Ok(bound)
-    }
-
     /// Accept on a reverse mapping's listener: each connection is registered in the table
     /// before it is served, so a removal either closes it or never sees it accepted.
     fn accept_loop(
@@ -678,7 +758,7 @@ impl SessionMappings {
             .table()
             .entries
             .remove(&req.id)
-            .ok_or_else(|| Refusal::new(Code::NotFound, format!("no mapping {}", req.id)))?;
+            .ok_or_else(|| not_found(&req.id))?;
         self.hub.release(&self.principal.name, 1);
         let closed = teardown(entry).await;
         Ok(Success {
@@ -709,6 +789,7 @@ impl SessionMappings {
 
 impl Drop for SessionMappings {
     fn drop(&mut self) {
+        self.rechecks.abort();
         let entries = std::mem::take(&mut self.table().entries);
         self.hub.release(&self.principal.name, entries.len());
         for entry in entries.into_values() {
@@ -734,6 +815,122 @@ async fn teardown(entry: Entry) -> usize {
         let _ = task.await;
     }
     closed
+}
+
+/// The addresses `host:port` may be dialled at under `policy`: resolved once, off the
+/// runtime, and every one checked (§3).
+async fn check_forward(
+    policy: MappingPolicy,
+    host: &str,
+    port: u16,
+    allow_privileged: bool,
+) -> Result<Vec<IpAddr>, Refusal> {
+    let host = host.to_owned();
+    tokio::task::spawn_blocking(move || {
+        policy.check_forward(&host, port, Proto::Tcp, allow_privileged, |h| {
+            (h, port)
+                .to_socket_addrs()
+                .map(|addrs| addrs.map(|a| a.ip()).collect())
+        })
+    })
+    .await
+    .map_err(|e| Refusal::new(Code::Denied, e.to_string()))?
+    .map_err(|d| Refusal::new(Code::Denied, d.to_string()))
+}
+
+/// Append `event` to the audit file, if there is one.
+fn audit(hub: &Hub, log: &Logger, event: &Event) {
+    if let Some(audit) = &hub.settings.audit
+        && let Err(e) = audit.append(event, chrono::Utc::now())
+    {
+        info!(log, "Failed to write the mappings audit file: {e}");
+    }
+}
+
+/// After every reload of the identities, re-check the session's live mappings against
+/// the new policy and tear down, log and audit those it no longer allows (§5).
+async fn recheck_on_reload(
+    hub: Arc<Hub>,
+    ids: Arc<Identities>,
+    principal: Principal,
+    table: Arc<Mutex<Table>>,
+    log: Logger,
+    session: u32,
+) {
+    let mut reloads = ids.subscribe();
+    while reloads.changed().await.is_ok() {
+        let policy = policy(&ids, &principal.name);
+        let mut refused = Vec::new();
+        let live = table.lock().unwrap_or_else(|e| e.into_inner()).live();
+        for Live {
+            id,
+            text,
+            bind,
+            forward,
+        } in live
+        {
+            let why = match &policy {
+                None => Some("identity has no mappings permission".to_owned()),
+                Some(policy) => recheck(policy, bind, forward, hub.settings.allow_privileged)
+                    .await
+                    .err(),
+            };
+            if let Some(why) = why {
+                refused.push((id, text, why));
+            }
+        }
+        // A mapping replaced while it was re-checked is not the one that was refused.
+        let gone: Vec<(String, Entry, String)> = {
+            let mut table = table.lock().unwrap_or_else(|e| e.into_inner());
+            let mut gone = Vec::new();
+            for (id, text, why) in refused {
+                if table.entries.get(&id).is_some_and(|e| e.text == text)
+                    && let Some(entry) = table.entries.remove(&id)
+                {
+                    gone.push((id, entry, why));
+                }
+            }
+            gone
+        };
+        hub.release(&principal.name, gone.len());
+        for (id, entry, why) in gone {
+            let remote = entry.text.clone();
+            teardown(entry).await;
+            let event = Event {
+                session: u64::from(session),
+                identity: principal.name.clone(),
+                fingerprint: principal.fingerprint.clone(),
+                op: Op::Teardown,
+                id: Some(id),
+                remote: Some(remote),
+                outcome: Outcome::Ok(Some(format!("policy reload: {why}"))),
+            };
+            info!(log, "session#{session}: {event}");
+            audit(&hub, &log, &event);
+        }
+    }
+}
+
+/// Whether `policy` still allows a live mapping; why not if it doesn't.
+async fn recheck(
+    policy: &MappingPolicy,
+    bind: Option<(String, u16)>,
+    forward: Option<(String, u16)>,
+    allow_privileged: bool,
+) -> Result<(), String> {
+    let refused = if let Some((host, port)) = bind {
+        policy
+            .check_reverse(&host, port, Proto::Tcp, allow_privileged)
+            .map_err(|d| d.to_string())
+    } else if let Some((host, port)) = forward {
+        check_forward(policy.clone(), &host, port, allow_privileged)
+            .await
+            .map(|_| ())
+            .map_err(|r| r.text)
+    } else {
+        Ok(())
+    };
+    refused.map_err(|why| why.replacen(" not allowed", " no longer allowed", 1))
 }
 
 /// A finished connection leaves its mapping's table.
