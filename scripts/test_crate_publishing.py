@@ -7,13 +7,11 @@
   ship) and `publish = true`.
 - Every dependency on one of our crates has a `version` next to its `path`, which
   `cargo publish` needs.
-- No published crate ships a test helper: what `cargo package` lists holds no `test_*`
-  source file (crs-3cx5).
+- No published crate ships a test helper: the files its `include` list packages hold no
+  `test_*` source (crs-3cx5).
 """
 
 import re
-import shutil
-import subprocess
 import tomllib
 import unittest
 from pathlib import Path
@@ -73,6 +71,17 @@ def dependency_tables(manifest):
             yield f"target.{target}.{key}", table.get(key, {})
 
 
+def packaged(crate):
+    """The files `cargo package` takes from `crate`: those its `include` globs match (every
+    published manifest has one), as paths relative to the crate. Read from the tree, so no
+    cargo, registry or network is needed."""
+    files = set()
+    for pattern in package(crate)["include"]:
+        files |= {p.relative_to(crate).as_posix()
+                  for p in crate.glob(pattern.lstrip("/")) if p.is_file()}
+    return sorted(files)
+
+
 def dev_only(crate, spec):
     """Whether the path dependency `spec` of `crate` points at a dev-only crate."""
     target = (crate / spec["path"]).resolve()
@@ -114,20 +123,15 @@ class CrateManifests(unittest.TestCase):
                 with self.subTest(crate=name, entry=entry):
                     self.assertNotRegex(entry, r"^/?(tests|benches|fixtures|examples)\b")
 
-    @unittest.skipUnless(shutil.which("cargo"), "needs cargo")
     def test_packages_ship_no_test_helpers(self):
         """Test helpers (keys and passwords made at run time, temporary files) are for this
         tree's tests only, never part of a published crate (crs-3cx5)."""
         for crate, name, _ in crates():
             if crate == RUSSH:
-                continue
-            out = subprocess.run(
-                ["cargo", "package", "--list", "--allow-dirty", "--offline", "-p", name],
-                cwd=ROOT, capture_output=True, text=True)
+                continue  # the fork ships upstream russh's own src/test_agent.rs as is
+            helpers = [f for f in packaged(crate)
+                       if re.search(r"(^|/)test_[^/]*\.rs$|(^|/)test_[^/]*/", f)]
             with self.subTest(crate=name):
-                self.assertEqual(out.returncode, 0, out.stderr)
-                helpers = [f for f in out.stdout.split()
-                           if re.search(r"(^|/)test_[^/]*\.rs$|(^|/)test_[^/]*/", f)]
                 self.assertEqual(helpers, [], f"{name} ships test helpers")
 
     def test_libraries_say_they_are_internal(self):
