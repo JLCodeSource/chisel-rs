@@ -11,6 +11,7 @@ use chisel_core::users::User;
 
 use chisel_core::keys::HostKey;
 use chisel_core::log::Logger;
+use chisel_tunnel::ssh::prohibited;
 use russh::server::{self, Auth, GlobalRequestReply, Handler, Msg, Session};
 use russh::{Channel, ChannelOpenFailure};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -414,14 +415,6 @@ async fn dial(
             debug!(log, "session#{id}: tun: Failed to dial {dest}: {e}");
             chisel_tunnel::tcp::connect_failed(dest, &e)
         })
-}
-
-/// `ssh.Prohibited` with Go's reject message (`tunnel_out_ssh.go:38-62`).
-fn prohibited(reason: &str) -> ChannelOpenFailure {
-    ChannelOpenFailure::Other {
-        code: 1,
-        reason: reason.into(),
-    }
 }
 
 /// Where a session is in Go's config-first handshake (`server_handler.go:96-148`).
