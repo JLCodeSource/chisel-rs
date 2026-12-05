@@ -70,6 +70,9 @@ pub struct ServerArgs {
     /// The domain of extensions' wire names (decision 0005 §4); needs `--extended`.
     #[arg(long)]
     pub extension_domain: Option<String>,
+    /// Path to a key identities file (decision 0006); requires --extended.
+    #[arg(long)]
+    pub identities: Option<String>,
 }
 
 impl ServerArgs {
@@ -79,6 +82,9 @@ impl ServerArgs {
         let mut used = Vec::new();
         if self.extension_domain.is_some() {
             used.push("--extension-domain");
+        }
+        if self.identities.is_some() {
+            used.push("--identities");
         }
         used
     }
@@ -126,6 +132,7 @@ fn config(
     config.verbose = args.verbose;
     config.extended = args.extended;
     config.extension_domain = args.extension_domain.clone().unwrap_or_default();
+    config.identities = args.identities.clone().unwrap_or_default();
     config
 }
 

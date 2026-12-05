@@ -1,5 +1,134 @@
 //! The server's key identity index: `--identities` (decision 0006 §2, §5), extension mode only.
 
+use std::sync::{Arc, RwLock};
+
+use chisel_core::identities::{Identity, fingerprint, parse_identities};
+use chisel_core::log::Logger;
+use russh::keys::PublicKey;
+use tokio::sync::watch;
+
+use crate::log::{debug, info};
+use crate::users::{Users, unanchored, watch_file};
+
+/// Who a key session authenticated as: the identity's name and the key's fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Principal {
+    pub name: String,
+    pub fingerprint: String,
+}
+
+/// The live identities index, swapped whole by [`Identities::reload`].
+#[derive(Debug)]
+pub struct Identities {
+    current: RwLock<Vec<Identity>>,
+    path: String,
+    /// The password users, for the shared-name warning.
+    users: Arc<Users>,
+    log: Logger,
+    /// Bumped after every successful reload, so live sessions re-check their key (§5).
+    generation: watch::Sender<u64>,
+}
+
+impl Identities {
+    /// Read the file at `path`; `Err` is the fatal startup message.
+    pub fn load(path: &str, users: Arc<Users>, log: Logger) -> Result<Identities, String> {
+        info!(log, "Loading identities file {path}");
+        let identities = Identities {
+            current: RwLock::default(),
+            path: path.to_owned(),
+            users,
+            log,
+            generation: watch::Sender::new(0),
+        };
+        identities.reload()?;
+        Ok(identities)
+    }
+
+    /// Re-read the file. On error the previous index stays (as for the authfile); on success
+    /// subscribers are notified.
+    pub fn reload(&self) -> Result<(), String> {
+        let content = std::fs::read_to_string(&self.path)
+            .map_err(|e| format!("Failed to read identities file: {}, error: {e}", self.path))?;
+        let identities = parse_identities(&content).map_err(|e| e.to_string())?;
+        let keys: usize = identities.iter().map(|i| i.keys.len()).sum();
+        info!(self.log, "{} identities, {keys} keys", identities.len());
+        for identity in &identities {
+            for pattern in unanchored_remotes(identity) {
+                info!(
+                    self.log,
+                    "identities: pattern {pattern:?} (identity {}) is unanchored and may \
+                     match unintended addresses; anchor it with ^ and $",
+                    identity.name
+                );
+            }
+            if self.users.get(&identity.name).is_some() {
+                info!(
+                    self.log,
+                    "name {:?} is both a password user and a key identity; they are separate",
+                    identity.name
+                );
+            }
+        }
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = identities;
+        self.generation.send_modify(|g| *g += 1);
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.read().is_empty()
+    }
+
+    /// The identity `key` authenticates as, if any.
+    pub fn find(&self, key: &PublicKey) -> Option<Principal> {
+        let fingerprint = fingerprint(key);
+        self.owner(&fingerprint)
+            .map(|name| Principal { name, fingerprint })
+    }
+
+    /// The name of the identity the key with `fingerprint` belongs to now.
+    pub fn owner(&self, fingerprint: &str) -> Option<String> {
+        self.read()
+            .iter()
+            .find(|i| i.keys.iter().any(|k| k.fingerprint == fingerprint))
+            .map(|i| i.name.clone())
+    }
+
+    /// A copy of the identity named `name`, if any.
+    pub fn get(&self, name: &str) -> Option<Identity> {
+        self.read().iter().find(|i| i.name == name).cloned()
+    }
+
+    /// Changes whenever a reload succeeds.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.generation.subscribe()
+    }
+
+    /// Reload the file whenever it changes, until the task is dropped; the authfile's watcher.
+    pub fn watch(self: Arc<Self>) -> impl Future<Output = ()> + Send + 'static {
+        let path = self.path.clone();
+        watch_file(path.clone(), move || match self.reload() {
+            Ok(()) => debug!(
+                self.log,
+                "Identities file successfully reloaded from: {path}"
+            ),
+            Err(e) => info!(self.log, "Failed to reload the identities file: {e}"),
+        })
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Vec<Identity>> {
+        self.current.read().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The identity's remote patterns that are not anchored with `^…$`.
+fn unanchored_remotes(identity: &Identity) -> impl Iterator<Item = &str> {
+    identity
+        .remotes
+        .iter()
+        .map(|p| p.source())
+        .filter(|p| unanchored(p))
+}
+
 #[cfg(test)]
 pub(crate) mod test_keys {
     //! Throwaway ed25519 keys, generated with `ssh-keygen -t ed25519` for these tests only.
