@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use chisel_core::BUILD_VERSION;
 use chisel_core::duration::{env_duration, format_duration};
-use chisel_core::extensions::{Answer, Negotiation, Offer};
+use chisel_core::extensions::{Answer, Capability, Negotiation, Offer};
 use chisel_core::identities;
 use chisel_core::remote::{Remote, l4_proto};
 use chisel_core::users::User;
@@ -549,25 +549,8 @@ impl ChiselHandler {
             );
             return Vec::new();
         };
-        // Decision 0006 §6: only a key session is given `identity`.
-        let capabilities: Vec<_> = ours
-            .capabilities
-            .iter()
-            .filter(|c| c.name != identities::CAPABILITY.name || self.identity.is_some())
-            .copied()
-            .collect();
-        let mut answer = Answer::select(&offer, &capabilities, ours.domain.as_deref());
-        if let Some(principal) = &self.identity
-            && answer.accept.contains_key(identities::CAPABILITY.name)
-        {
-            let data = identities::IdentityData {
-                name: principal.name.clone(),
-                key: principal.fingerprint.clone(),
-            };
-            answer
-                .data
-                .insert(identities::CAPABILITY.name.to_owned(), data.to_value());
-        }
+        let mut answer = Answer::select(&offer, &self.capabilities(ours), ours.domain.as_deref());
+        self.add_identity_data(&mut answer);
         let agreed = answer.agreed();
         if agreed.is_empty() {
             debug!(log, "session#{id}: compatible mode (no extensions agreed)");
@@ -578,16 +561,40 @@ impl ChiselHandler {
     }
 }
 
-/// Whether `payload`, a `config` request, offers a version of `identity` this server implements.
+impl ChiselHandler {
+    /// The server's capabilities as this session may agree them: `identity` only for a key
+    /// session (decision 0006 §6).
+    fn capabilities(&self, ours: &Negotiation) -> Vec<Capability> {
+        ours.capabilities
+            .iter()
+            .filter(|c| c.name != identities::CAPABILITY.name || self.identity.is_some())
+            .copied()
+            .collect()
+    }
+
+    /// §6: when `identity` was agreed, the answer names the identity and key it bound.
+    fn add_identity_data(&self, answer: &mut Answer) {
+        let name = identities::CAPABILITY.name;
+        if let Some(principal) = &self.identity
+            && answer.accept.contains_key(name)
+        {
+            let data = identities::IdentityData {
+                name: principal.name.clone(),
+                key: principal.fingerprint.clone(),
+            };
+            answer.data.insert(name.to_owned(), data.to_value());
+        }
+    }
+}
+
+/// Whether `payload`, a `config` request, agrees on `identity`: by the same selection as the
+/// answer, so the two cannot disagree.
 fn negotiates_identity(payload: &[u8]) -> bool {
-    Offer::from_config(payload)
-        .and_then(|offer| offer.offer.get(identities::CAPABILITY.name).cloned())
-        .is_some_and(|offered| {
-            identities::CAPABILITY
-                .versions
-                .iter()
-                .any(|v| offered.contains(v))
-        })
+    Offer::from_config(payload).is_some_and(|offer| {
+        Answer::select(&offer, &[identities::CAPABILITY], None)
+            .accept
+            .contains_key(identities::CAPABILITY.name)
+    })
 }
 
 /// Go's `keepAliveLoop`: ping the client, and close the connection on the first failed ping.
