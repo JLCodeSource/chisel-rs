@@ -2,7 +2,7 @@
 
 This is the changelog of chisel-rs, the Rust port. The history of the upstream Go project it ports is in the README's upstream section.
 
-## [0.2.0] - 2026-12-03
+## [0.2.0] - 2026-12-05
 
 chisel-rs becomes embeddable, keeps its performance lead, and closes more gaps with Go chisel. The wire protocol and the `chisel` command line are unchanged: a v0.2 binary is a drop-in replacement for v0.1, and still interoperates with Go chisel in both directions.
 
@@ -17,7 +17,7 @@ chisel-rs becomes embeddable, keeps its performance lead, and closes more gaps w
 ### Go parity
 
 - With `-v`, the server logs every HTTP request like Go's request log.
-- An unreachable `--backend` is answered `502 Bad Gateway` and logged as `http: proxy error: …`, as Go does.
+- An unreachable `--backend`, or one that hangs up before it answers, is answered `502 Bad Gateway` and logged as `http: proxy error: …`, as Go does.
 - The server advertises only password authentication, as Go's does.
 - The config timeout starts after authentication, as in Go.
 - The client answers the server's keepalive ping.
@@ -28,16 +28,22 @@ chisel-rs becomes embeddable, keeps its performance lead, and closes more gaps w
 - Wildcard listeners (`0.0.0.0`, an empty host, or `::`) are dual-stack for TCP and UDP, as Go's are: they accept IPv6 and IPv4 clients, and a UDP reply goes back in the client's own family. A port already held by an IPv4-only listener counts as taken on macOS and Windows too.
 - On Windows, UDP remotes and SOCKS UDP survive the ICMP-unreachable errors Windows reports on a later receive, and SOCKS UDP drops an oversize datagram that Windows refuses to send, as Go does on each.
 - A bracketed host in a remote must be an IPv6 address, as in Go 1.27: `[1.2.3.4]` and `[abc]` are refused with Go's `Invalid host`. Found by fuzzing.
+- Users-file patterns follow Go 1.27's regexp: `\p` classes and `(?i)` case folding use Go's own Unicode 17 tables (generated from Go's toolchain by `scripts/go-unicode-tables`), syntax Go rejects (stacked repeats, unknown `\p` names, unknown flags) is rejected, and surrogate code points are accepted as classes that never match.
+- The client's connection errors read like Go's: `read tcp <local>-><server>: read: …` or `write tcp …: write: …`.
+- A client without `R:socks` refuses a server-opened SOCKS channel with Go's `SOCKS5 is not enabled`.
+- A stdio remote no longer logs a `Listening` line, which Go does not print.
+- An authfile change made right after the server starts is reloaded: the watcher takes its baseline before `Listening`.
+- On Windows, OS errors are worded as Go words them: `connectex:`, `wsarecv:` and `wsasend:`, with the system's text asked for in US English whatever the display language, so error lines match Go's on any Windows.
 
 ### Performance
 
-- The server reads the HTTP request head without a system call per byte, which closed most of the connect-time gap for Go clients against a Rust server; the SSH key exchange is signed with a key pair prepared once; stdio remotes copy in larger chunks.
+- The server reads the HTTP request head without a system call per byte, which closed most of the connect-time gap for Go clients against a Rust server; the server refuses a client's opening `none` authentication attempt at once, as Go's does, where it had waited about 11 ms, so a Go client's tunnel comes up as fast against a Rust server as against a Go one (`tunnel_ready_ms` 0.99 to 1.03 times Go-Go); the SSH key exchange is signed with a key pair prepared once; stdio remotes copy in larger chunks.
 - Repeated Bench runs on GitHub-hosted runners, on this release's code ([docs/perf.md](docs/perf.md)): with a chisel-rs client (rust-go and rust-rust), every metric is ahead of Go-Go: 1.6 to 2.2 times the TCP throughput, up to 1.5 times over stdio, about 0.4 times the connect time, and less CPU on both sides. A Go client against the Rust server is at throughput parity (0.94 to 1.09) and uses less server CPU (0.79 to 0.86 times).
 
 ### Releases and testing
 
-- Releases publish all six crates to crates.io from the release tag, and every push to `main` dry-runs the packaging against this tree's code only. `chisel-rs-russh` is 0.65.5, adding four russh patches (`vendor/russh/CHISEL_PATCHES.md`).
-- The conformance suite grew from 258 to 283 tests, all passing in all four client-server combinations, with a slow lane for the 30 s and 35 s defaults. CI runs every test twice to catch flaky ones, and conformance runs no longer collide over ports.
+- Releases publish all six crates to crates.io from the release tag, and every push to `main` dry-runs the packaging against this tree's code only. `chisel-rs-russh` is 0.65.5, adding four russh patches (`vendor/russh/CHISEL_PATCHES.md`), one of which removes the last millisecond of the Go client's connect wait.
+- The conformance suite grew from 258 to 296 tests, all passing in all four client-server combinations, with a slow lane for the 30 s and 35 s defaults. CI runs every test twice to catch flaky ones, and conformance runs no longer collide over ports.
 - The conformance suite also runs on macOS and Windows ([docs/conformance-platforms.md](docs/conformance-platforms.md)), nightly and on every push to `main`, each platform with its own ratchet: it expects the Linux list minus a short list of exclusions, each with its reason. The Linux run still gates every pull request.
 - cargo-fuzz targets cover the parsers that take untrusted input (remotes, the config JSON, UDP frames, the HTTP request head, the users file and Go-regex translation) ([docs/fuzzing.md](docs/fuzzing.md)). Pull requests replay the seeds and saved findings; random fuzzing runs weekly and on demand.
 - Multi-hop chaining is tested in all four combinations and documented in [docs/chaining.md](docs/chaining.md).
@@ -45,8 +51,8 @@ chisel-rs becomes embeddable, keeps its performance lead, and closes more gaps w
 
 ### Known limits
 
-- **go-rust connect time**: a Go client connects to a Rust server at 0.87 to 1.10 times Go-Go's connect time, within the run-to-run spread; the metric measures only client start-up (crs-q9y). Throughput and CPU are at parity or better.
-- **Windows and macOS conformance**: a few tests are excluded on those platforms ([docs/conformance-platforms.md](docs/conformance-platforms.md)), because the platform itself differs, for Go and Rust alike: on Windows, POSIX signals cannot be sent to another process, there are no POSIX file modes, an authfile cannot be renamed over while open, and error messages carry the platform's own wording; macOS has no `127.0.0.2`. A Go client on either ignores `SSL_CERT_FILE`, which the Rust client honours.
+- **go-rust**: a Go client against a Rust server is at parity with Go-Go, not ahead of it: throughput 0.94 to 1.09 times, tunnel ready 0.99 to 1.03 times; it uses less server CPU. A failed password login still waits 10 ms before it is refused, which Go's server does not; a successful login never waits.
+- **Windows and macOS conformance**: a few tests are excluded on those platforms ([docs/conformance-platforms.md](docs/conformance-platforms.md)), because the platform itself differs, for Go and Rust alike: on Windows, POSIX signals cannot be sent to another process, there are no POSIX file modes, an authfile cannot be renamed over while open, and a SOCKS control connection closes with a reset; macOS has no `127.0.0.2`. A Go client on either ignores `SSL_CERT_FILE`, which the Rust client honours. On Windows a Go client also words its bind errors differently; the Rust client matches the tests there.
 - The other limits of 0.1.0 still apply (TLS policy and other behaviours that are not observable, the version string of an unstamped build, the SIGUSR2 stats).
 
 ## [0.1.0] - 2026-12-02
