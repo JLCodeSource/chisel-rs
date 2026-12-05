@@ -1,17 +1,25 @@
 //! Go-compatible help screens. The text is embedded verbatim from the Go
 //! binary's output (see `src/help/*.txt`), with the build version substituted,
 //! so help is byte-identical to jpillora/opts as configured in Go's `main.go`.
+//! `server` and `client` help then add the `chisel-rs extensions:` block (decision 0005 §1),
+//! after all of Go's text, so Go's help stays a byte-identical prefix.
 
 const ROOT: &str = include_str!("help/root.txt");
 const SERVER: &str = include_str!("help/server.txt");
 const CLIENT: &str = include_str!("help/client.txt");
+const EXTENSIONS: &str = include_str!("help/extensions.txt");
 
 fn is_help_flag(arg: &str) -> bool {
     matches!(arg, "--help" | "-help" | "--h" | "-h")
 }
 
 fn render(template: &str, version: &str) -> String {
-    template.replace("{version}", version)
+    let text = template.replace("{version}", version);
+    if template == ROOT {
+        text
+    } else {
+        text + EXTENSIONS
+    }
 }
 
 /// The help screen for the command `args` selects (`server`, `client`, else root).
