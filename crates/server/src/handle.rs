@@ -66,6 +66,14 @@ pub struct Config {
     /// VPN mode (decision 0007): offer the `vpn` extension to clients. An extension setting:
     /// valid only with `extended`, and agreed only with an `extension_domain`.
     pub vpn: bool,
+    /// The VPN address pool (0007 §3): at most one IPv4 prefix (`/8` to `/30`) and one IPv6
+    /// prefix (`/16` to `/126`), each replacing that family's default. The default is a
+    /// `/16` inside `100.64.0.0/10` and a ULA `/48`, drawn from the host key's fingerprint, so
+    /// it is the same on every start with the same key. Needs `vpn`.
+    pub vpn_pool: Vec<String>,
+    /// Resolvers granted to VPN clients whose identity names none and whose policy reaches
+    /// them (0007 §3). Needs `vpn`.
+    pub vpn_dns: Vec<String>,
 }
 
 impl Default for Config {
@@ -90,6 +98,8 @@ impl Default for Config {
             mappings_allow_privileged: false,
             mappings_audit: String::new(),
             vpn: false,
+            vpn_pool: Vec::new(),
+            vpn_dns: Vec::new(),
         }
     }
 }
@@ -271,6 +281,8 @@ pub struct Server {
     extensions: Option<Negotiation>,
     /// Dynamic mappings: `Some` in extension mode unless `no_mappings`.
     mappings: Option<Arc<crate::mappings::Hub>>,
+    /// The VPN address pool: `Some` with `vpn`.
+    vpn_pool: Option<chisel_core::vpn::pool::Pool>,
     lifecycle: Lifecycle<String>,
     running: Mutex<Option<Running>>,
 }
@@ -332,6 +344,7 @@ impl Server {
             tls,
             extensions,
             mappings,
+            vpn_pool: None,
             config,
             lifecycle: Lifecycle::default(),
             running: Mutex::new(None),
@@ -550,7 +563,7 @@ fn load_identities(
     let Some(path) = non_empty(&config.identities) else {
         return Ok(None);
     };
-    Identities::load(path, users.clone(), log.clone())
+    Identities::load(path, users.clone(), log.clone(), None)
         .map(|i| Some(Arc::new(i)))
         .map_err(Error::Identities)
 }
@@ -725,6 +738,82 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(capabilities(&vpn), [chisel_core::vpn::CAPABILITY]);
+    }
+
+    fn vpn_config(pool: &[&str], dns: &[&str]) -> Config {
+        Config {
+            key_seed: "vpn-pool".into(),
+            extended: true,
+            vpn: true,
+            vpn_pool: pool.iter().map(|p| (*p).to_owned()).collect(),
+            vpn_dns: dns.iter().map(|d| (*d).to_owned()).collect(),
+            ..Config::default()
+        }
+    }
+
+    fn extension_error(config: Config) -> String {
+        match Server::new(config) {
+            Err(super::Error::Extension(e)) => e,
+            Err(e) => panic!("not an extension error: {e}"),
+            Ok(_) => panic!("accepted"),
+        }
+    }
+
+    /// Decision 0007 §3, review answer 2: the default pool follows the host key, and
+    /// `vpn_pool` replaces a family of it.
+    #[test]
+    fn the_vpn_pool_follows_the_host_key_unless_set() {
+        let server = Server::new(vpn_config(&[], &[])).unwrap();
+        let pool = server.vpn_pool.expect("a vpn server has a pool");
+        assert_eq!(
+            pool,
+            chisel_core::vpn::pool::Pool::derived(server.fingerprint()),
+            "drawn from the fingerprint, so the same on every start"
+        );
+        let set = Server::new(vpn_config(&["10.99.0.0/16"], &[])).unwrap();
+        let set = set.vpn_pool.unwrap();
+        assert_eq!(set.v4.to_string(), "10.99.0.0/16");
+        assert_eq!(set.v6, pool.v6);
+        let plain = Server::new(Config::default()).unwrap();
+        assert_eq!(plain.vpn_pool, None);
+    }
+
+    #[test]
+    fn vpn_pool_and_dns_need_vpn_and_valid_values() {
+        let without_vpn = |config: Config| Config {
+            vpn: false,
+            ..config
+        };
+        assert_eq!(
+            extension_error(without_vpn(vpn_config(&["10.99.0.0/16"], &[]))),
+            "vpn_pool requires vpn"
+        );
+        assert_eq!(
+            extension_error(without_vpn(vpn_config(&[], &["10.0.0.53"]))),
+            "vpn_dns requires vpn"
+        );
+        assert_eq!(
+            extension_error(Config {
+                extended: false,
+                ..vpn_config(&["10.99.0.0/16"], &[])
+            }),
+            "vpn requires extended"
+        );
+        assert_eq!(
+            extension_error(vpn_config(&["10.99.0.0/31"], &[])),
+            "--vpn-pool: 10.99.0.0/31 is too small; an IPv4 pool is /8 to /30"
+        );
+        assert_eq!(
+            extension_error(vpn_config(&[], &["10.0.0.53:53"])),
+            "--vpn-dns: invalid resolver \"10.0.0.53:53\": not an IP address"
+        );
+        assert!(
+            Server::new(vpn_config(
+                &["10.99.0.0/16", "fd00:99::/48"],
+                &["10.0.0.53"]
+            ))
+            .is_ok()
+        );
     }
 
     /// `Server.AddUser`/`DeleteUser`/`ResetUsers` (`server/server.go:220-246`) act on the

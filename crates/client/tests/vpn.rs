@@ -51,6 +51,15 @@ async fn server(
     vpn: serde_json::Value,
     vpn_mode: bool,
 ) -> (chisel_server::Server, Lines, TempFile) {
+    configured_server(key, vpn, |config| config.vpn = vpn_mode).await
+}
+
+/// [`server`], with `configure` applied to its config last.
+async fn configured_server(
+    key: &test_keys::PrivateKey,
+    vpn: serde_json::Value,
+    configure: impl FnOnce(&mut chisel_server::Config),
+) -> (chisel_server::Server, Lines, TempFile) {
     let line = key.public_key().to_openssh().unwrap();
     let mut alice = serde_json::json!({"keys": [line], "remotes": ["*"]});
     if !vpn.is_null() {
@@ -66,9 +75,9 @@ async fn server(
     config.extended = true;
     config.extension_domain = DOMAIN.into();
     config.identities = file.path().to_owned();
-    config.vpn = vpn_mode;
     config.verbose = true;
     config.log = Some(log);
+    configure(&mut config);
     let server = chisel_server::Server::new(config).unwrap();
     server.start("127.0.0.1", "0").await.unwrap();
     (server, lines, file)
@@ -133,6 +142,46 @@ async fn the_client_is_granted_routes_within_policy() {
     assert_eq!(routes, ["10.1.0.0/16"]);
     assert_eq!(setup.mtu, 1400);
     logged(&lines, "client: VPN: routes 10.1.0.0/16 (mtu 1400)").await;
+    client.close();
+}
+
+/// §3: the client gets its identity's addresses from the server's pool, and the resolvers
+/// its policy reaches, and logs them.
+#[tokio::test]
+async fn the_client_gets_its_addresses_and_resolvers() {
+    let key = test_keys::ed25519();
+    let vpn = serde_json::json!({"allow": ["10.0.0.0/8"], "address4": "100.99.0.7"});
+    let (server, _, _file) = configured_server(&key, vpn, |config| {
+        config.vpn = true;
+        config.vpn_pool = vec!["100.99.0.0/16".into(), "fd00:99::/48".into()];
+        config.vpn_dns = vec!["10.0.0.53".into(), "8.8.8.8".into()];
+    })
+    .await;
+    let (client, _end, lines) = client(&server, &key, &[]).await;
+    let setup = vpn_outcome(&client).await.expect("granted");
+    assert_eq!(
+        setup.address4.map(|a| a.to_string()).as_deref(),
+        Some("100.99.0.7/32")
+    );
+    let address6 = setup.address6.expect("an IPv6 address");
+    assert_eq!(address6.len(), 128);
+    assert!(
+        "fd00:99::/48"
+            .parse::<chisel_core::vpn::Prefix>()
+            .unwrap()
+            .covers(&address6),
+        "{address6}"
+    );
+    assert_eq!(
+        setup.dns,
+        ["10.0.0.53".parse::<std::net::IpAddr>().unwrap()]
+    );
+    logged(
+        &lines,
+        &format!("client: VPN: addresses 100.99.0.7/32, {address6}"),
+    )
+    .await;
+    logged(&lines, "client: VPN: resolvers 10.0.0.53").await;
     client.close();
 }
 

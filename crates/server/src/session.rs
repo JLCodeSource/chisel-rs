@@ -677,7 +677,7 @@ impl ChiselHandler {
     /// `vpn-setup@D` (0007 §2.1): grant routes within the identity's policy, or refuse.
     fn vpn_setup(&mut self, payload: &[u8]) -> GlobalRequestReply {
         let (id, who) = (self.id, self.who());
-        match crate::vpn::setup(self.vpn_policy().as_ref(), payload) {
+        match crate::vpn::setup(self.vpn_policy().as_ref(), None, &[], payload) {
             Ok(reply) => {
                 let routes: Vec<String> = reply.routes.iter().map(|r| r.to_string()).collect();
                 info!(
