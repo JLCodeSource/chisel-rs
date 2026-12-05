@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use chisel_core::extensions::Extensions;
 use chisel_core::log::Logger;
-use chisel_core::vpn::{CAPABILITY, PACKETS, Prefix, SETUP, SetupRequest, wire_name};
+use chisel_core::vpn::{CAPABILITY, PACKETS, Prefix, SETUP, SetupRequest, list, wire_name};
 use chisel_tunnel::packets;
 use russh::GlobalRequestReply;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -174,27 +174,20 @@ impl Vpn {
             Ok(setup) => setup,
             Err(e) => return fail(e),
         };
-        let addresses: Vec<String> = [setup.address4, setup.address6]
-            .iter()
+        let addresses: Vec<Prefix> = [setup.address4, setup.address6]
+            .into_iter()
             .flatten()
-            .map(|a| a.to_string())
             .collect();
         if !addresses.is_empty() {
-            info!(self.log, "VPN: addresses {}", addresses.join(", "));
+            info!(self.log, "VPN: addresses {}", list(&addresses));
         }
         if !setup.dns.is_empty() {
-            let dns: Vec<String> = setup.dns.iter().map(|r| r.to_string()).collect();
-            info!(self.log, "VPN: resolvers {}", dns.join(", "));
+            info!(self.log, "VPN: resolvers {}", list(&setup.dns));
         }
-        let routes: Vec<String> = setup.routes.iter().map(|r| r.to_string()).collect();
         info!(
             self.log,
             "VPN: routes {} (mtu {})",
-            if routes.is_empty() {
-                "none".into()
-            } else {
-                routes.join(", ")
-            },
+            list(&setup.routes),
             setup.mtu
         );
         let mtu = setup.mtu;

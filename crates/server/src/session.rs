@@ -694,15 +694,10 @@ impl ChiselHandler {
             payload,
         ) {
             Ok(reply) => {
-                let routes: Vec<String> = reply.routes.iter().map(|r| r.to_string()).collect();
                 info!(
                     self.options.log,
                     "session#{id}: vpn: granted routes {} (mtu {}) to {who}",
-                    if routes.is_empty() {
-                        "none".into()
-                    } else {
-                        routes.join(", ")
-                    },
+                    vpn::list(&reply.routes),
                     reply.mtu
                 );
                 self.vpn_mtu = Some(reply.mtu);

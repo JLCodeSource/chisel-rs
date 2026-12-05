@@ -32,6 +32,18 @@ pub fn wire_name(name: &str, domain: &str) -> String {
     format!("{name}@{domain}")
 }
 
+/// `items` for a log line, comma-separated; `none` when there are none.
+pub fn list<T: fmt::Display>(items: &[T]) -> String {
+    if items.is_empty() {
+        return "none".into();
+    }
+    items
+        .iter()
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The packet channel's MTU when the client asks for none (0007 §6).
 pub const DEFAULT_MTU: usize = 1400;
 /// The smallest packet-channel MTU: IPv6's minimum link MTU.
@@ -272,6 +284,16 @@ mod tests {
             "vpn-setup@jlcodesource.github.io"
         );
         assert_eq!(wire_name(PACKETS, "example.org"), "vpn-packets@example.org");
+    }
+
+    #[test]
+    fn lists_for_log_lines() {
+        assert_eq!(list::<Prefix>(&[]), "none");
+        assert_eq!(list(&[p("10.0.0.0/8")]), "10.0.0.0/8");
+        assert_eq!(
+            list(&[p("10.0.0.0/8"), p("fd00::/8")]),
+            "10.0.0.0/8, fd00::/8"
+        );
     }
 
     /// 0007 §3: routes are the requested ones intersected with policy, or the policy's when
