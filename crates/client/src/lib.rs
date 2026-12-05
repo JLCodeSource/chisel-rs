@@ -8,6 +8,7 @@ mod connect;
 mod handle;
 mod identity;
 mod log;
+mod mappings;
 mod proxy;
 mod retry;
 mod reverse;
@@ -18,3 +19,4 @@ pub mod vpn;
 
 pub use chisel_core::extensions::{Extensions, IdentityData};
 pub use handle::{Client, Config, Error, Hop, TlsConfig};
+pub use mappings::{Mapping, MappingError, MappingLimits, MappingState, MappingStats};
