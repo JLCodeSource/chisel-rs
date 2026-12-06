@@ -22,6 +22,8 @@ name: Publish crates
 # first publish of each crate, before Trusted Publishing can be configured). Otherwise the
 # job gets a short-lived token from crates.io Trusted Publishing (OIDC).
 on:
+  # GitHub's merge queue tests queued PRs combined with dev (crs-mergequeue).
+  merge_group:
   release:
     types: [published]
   workflow_dispatch:
@@ -61,7 +63,7 @@ jobs:
   dry-run:
     name: Dry run
     needs: changes
-    if: (github.event_name == 'pull_request' || github.event_name == 'push') && needs.changes.outputs.run == 'true'
+    if: (github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'merge_group') && needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     env:
       REF: ${{ github.event.pull_request.head.sha || github.sha }}

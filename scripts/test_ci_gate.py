@@ -21,7 +21,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 from script_module import load_script
-from workflow_jobs import WORKFLOWS, condition, jobs, needs, top
+from workflow_jobs import condition, jobs, needs, top, workflow
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "ci-gate"
@@ -61,7 +61,7 @@ def script():
 class Workflows(unittest.TestCase):
     def each(self):
         """(workflow, gate name, text) for each gated workflow; callers open the subTest."""
-        return [(name, check, (WORKFLOWS / name).read_text()) for name, check in GATES.items()]
+        return [(name, check, workflow(name)) for name, check in GATES.items()]
 
     def test_pull_requests_always_start_the_workflow(self):
         for name, _, text in self.each():

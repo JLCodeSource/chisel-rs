@@ -16,7 +16,7 @@ import tomllib
 import unittest
 from pathlib import Path
 
-from workflow_jobs import WORKFLOWS
+from workflow_jobs import workflow
 
 ROOT = Path(__file__).resolve().parent.parent
 REPOSITORY = "https://github.com/JLCodeSource/chisel-rs"
@@ -164,7 +164,7 @@ class Binary(unittest.TestCase):
         self.assertIn("cargo install chisel-rs", (ROOT / "README.md").read_text())
 
     def test_release_builds_the_renamed_package(self):
-        text = (WORKFLOWS / "release.yml").read_text()
+        text = workflow("release.yml")
         self.assertRegex(text, r"cargo build [^\n]*-p chisel-rs ")
 
 

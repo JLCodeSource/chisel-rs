@@ -1,9 +1,12 @@
 name: Commit lint
-# Lints the pushed commit range (before..after), or a pull request's base..head, and runs
+# Lints the pushed commit range (before..after), a pull request's base..head, or a merge
+# group's base..head (the merge queue), and runs
 # the scripts/ tests.
 # Bad subjects fail the job; TDD-order findings are ::warning:: annotations
 # until the orchestrator decides to pass --strict.
 on:
+  # GitHub's merge queue tests queued PRs combined with dev (crs-mergequeue).
+  merge_group:
   push:
     branches: ["**"]
   # A PR's whole range, so a branch pushed before its PR opened, or rebased since, is linted
@@ -24,8 +27,8 @@ jobs:
           fetch-depth: 0
       - name: Lint the pushed or pull request commits
         env:
-          BEFORE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
-          AFTER: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          BEFORE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.before }}
+          AFTER: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.sha }}
         run: python3 scripts/commit-lint "$BEFORE" "$AFTER" --base-branch dev
   scripts-tests:
     name: scripts/ unit tests

@@ -8,7 +8,7 @@ images, upstream credentials) and must only ever create a DRAFT release.
 import re
 import unittest
 
-from workflow_jobs import WORKFLOWS, job
+from workflow_jobs import WORKFLOWS, job, workflow
 
 
 # (cargo target, archive os_arch label)
@@ -23,13 +23,9 @@ TARGETS = {
 }
 
 
-def read(name):
-    return (WORKFLOWS / name).read_text()
-
-
 class ReleaseWorkflow(unittest.TestCase):
     def setUp(self):
-        self.text = read("release.yml")
+        self.text = workflow("release.yml")
 
     def test_builds_exactly_the_promised_targets(self):
         targets = re.findall(r"^\s+- target: (\S+)", self.text, re.M)
@@ -83,7 +79,7 @@ class NoUpstreamPublishing(unittest.TestCase):
 
 class RustCiPerOs(unittest.TestCase):
     def test_builds_and_tests_on_windows_and_macos(self):
-        text = read("rust.yml")
+        text = workflow("rust.yml")
         self.assertIn("windows-latest", text)
         self.assertIn("macos-latest", text)
 
@@ -95,7 +91,7 @@ class RusshSuite(unittest.TestCase):
     (openssh-server), so the job installs both."""
 
     def setUp(self):
-        self.job = job(read("rust.yml"), "russh")
+        self.job = job(workflow("rust.yml"), "russh")
         self.assertIsNotNone(self.job, "rust.yml has no `russh` job")
 
     def test_installs_openssh_client(self):

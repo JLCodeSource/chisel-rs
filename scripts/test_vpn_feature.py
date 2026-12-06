@@ -15,7 +15,7 @@ import tomllib
 import unittest
 from pathlib import Path
 
-from workflow_jobs import WORKFLOWS, job
+from workflow_jobs import job, workflow
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -38,7 +38,7 @@ class VpnFeature(unittest.TestCase):
         self.assertNotIn("vpn", features["default"])
 
     def test_ci_builds_lints_and_tests_it_on(self):
-        text = (WORKFLOWS / "rust.yml").read_text()
+        text = workflow("rust.yml")
         for name in ("rust", "os"):
             for command in (
                 "cargo clippy -p chisel-rs-client --all-targets --features vpn -- -D warnings",

@@ -10,6 +10,11 @@ from pathlib import Path
 # The repository's workflow files, for the tests that read them.
 WORKFLOWS = Path(__file__).resolve().parent.parent / ".github" / "workflows"
 
+def workflow(name):
+    """The text of the workflow file `name` (for example `rust.yml`)."""
+    return (WORKFLOWS / name).read_text()
+
+
 JOB_KEY = re.compile(r"(?m)^  ([\w-]+):\n")
 
 

@@ -1,6 +1,8 @@
 name: Spelling
 # Runs on every PR (docs-only included), unlike the heavy workflows.
 on:
+  # GitHub's merge queue tests queued PRs combined with dev (crs-mergequeue).
+  merge_group:
   pull_request: {}
   push:
     branches: [master, main, dev]

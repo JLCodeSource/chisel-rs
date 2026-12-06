@@ -1,5 +1,7 @@
 name: CI
 on:
+  # GitHub's merge queue tests queued PRs combined with dev (crs-mergequeue).
+  merge_group:
   pull_request:
   push:
     branches: [master]

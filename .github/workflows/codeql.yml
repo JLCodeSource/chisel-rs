@@ -2,6 +2,8 @@ name: CodeQL
 # Advanced setup, replacing GitHub's default setup so the scan can use
 # .github/codeql/codeql-config.yml (which skips test-only paths).
 on:
+  # GitHub's merge queue tests queued PRs combined with dev (crs-mergequeue).
+  merge_group:
   push:
     branches: [main, dev]
   pull_request:
