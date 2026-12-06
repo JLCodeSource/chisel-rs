@@ -76,8 +76,13 @@ impl Prefix {
     /// is a loopback, link-local or unspecified address, this prefix lies wholly within such
     /// a block, so `0.0.0.0/0` does not reach cloud metadata. Shared by VPN flows and
     /// mappings (decision 0011 §3, crs-t6dx).
+    ///
+    /// An IPv4-mapped address is dialled as its IPv4 host, so only a prefix inside
+    /// `::ffff:0:0/96` reaches one: `::/0` stays IPv6 only (review crs-wwxa.8).
     pub fn reaches(&self, ip: IpAddr) -> bool {
-        self.contains(ip) && (!internal(ip) || INTERNAL.iter().any(|b| b.covers(self)))
+        self.contains(ip)
+            && (!internal(ip) || INTERNAL.iter().any(|b| b.covers(self)))
+            && (ip.to_canonical() == ip || V4_MAPPED.covers(self))
     }
 
     fn width(addr: IpAddr) -> u8 {
@@ -158,7 +163,11 @@ impl<'de> Deserialize<'de> for Prefix {
     }
 }
 
-/// Loopback, link-local and unspecified addresses, IPv4-mapped ones included.
+/// The IPv4-mapped addresses, `::ffff:0:0/96`.
+static V4_MAPPED: LazyLock<Prefix> =
+    LazyLock::new(|| "::ffff:0:0/96".parse().expect("a valid prefix"));
+
+/// Loopback, link-local and unspecified addresses, IPv4-mapped, NAT64 and 6to4 forms included.
 static INTERNAL: LazyLock<Vec<Prefix>> = LazyLock::new(|| {
     [
         "127.0.0.0/8",
@@ -170,6 +179,13 @@ static INTERNAL: LazyLock<Vec<Prefix>> = LazyLock::new(|| {
         "::ffff:127.0.0.0/104",
         "::ffff:169.254.0.0/112",
         "::ffff:0.0.0.0/128",
+        // NAT64 (RFC 6052) and 6to4 (RFC 3056) carry an IPv4 address that a gateway delivers.
+        "64:ff9b::7f00:0/104",
+        "64:ff9b::a9fe:0/112",
+        "64:ff9b::/128",
+        "2002:7f00::/24",
+        "2002:a9fe::/32",
+        "2002::/48",
     ]
     .iter()
     .map(|b| b.parse().expect("a valid prefix"))
