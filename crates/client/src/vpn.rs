@@ -86,7 +86,9 @@ mod http;
 mod offer;
 mod socks;
 #[cfg(all(feature = "vpn", target_os = "linux"))]
-pub mod tun;
+mod tun;
+#[cfg(all(feature = "vpn", target_os = "linux"))]
+pub use tun::{Tun, TunError, TunTasks};
 
 pub use offer::{Offer, OfferError, OfferStatus, RefusedOffer};
 
