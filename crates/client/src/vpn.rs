@@ -62,6 +62,7 @@ use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use chisel_core::extensions::Extensions;
 use chisel_core::log::Logger;
@@ -106,6 +107,9 @@ pub struct VpnConfig {
     /// Userspace mode: serve an HTTP proxy into the VPN on this local address, for `CONNECT`
     /// requests. `None`: no proxy.
     pub http: Option<SocketAddr>,
+    /// How long a packet device's UDP flow lives without a datagram either way; `None` for
+    /// `CHISEL_UDP_DEADLINE` (15 s by default).
+    pub udp_deadline: Option<Duration>,
 }
 
 impl VpnConfig {
@@ -129,6 +133,7 @@ impl Default for VpnConfig {
             device: None,
             socks: None,
             http: None,
+            udp_deadline: None,
         }
     }
 }

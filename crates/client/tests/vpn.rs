@@ -1191,6 +1191,32 @@ mod engine {
         client.close();
     }
 
+    /// §5, §10: a UDP flow with no datagram either way for the deadline expires, which the
+    /// server sees as its flow closing; the app's next datagram opens a new one.
+    #[tokio::test]
+    async fn an_idle_udp_flow_expires_and_the_next_datagram_opens_a_new_one() {
+        let key = test_keys::ed25519();
+        let (server, server_lines, _file, _) = loopback_server(&key).await;
+        let (device, mut end) = packet_device(16);
+        let mut vpn = VpnConfig::new(device);
+        vpn.udp_deadline = Some(Duration::from_millis(300));
+        let client = started(&server, &key, vpn, &[], sink().0).await;
+        let setup = vpn_outcome(&client).await.expect("granted");
+        let me = IpAddr::from(setup.address4.expect("an IPv4 address"));
+        let echo = udp_echo().await;
+        udp_scenario(&mut end, me, echo).await;
+        logged(&server_lines, &format!("udp flow to {echo} closed")).await;
+        udp_scenario(&mut end, me, echo).await;
+        let opened = server_lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains(&format!("udp flow to {echo} for")))
+            .count();
+        assert_eq!(opened, 2, "one flow before the expiry and one after");
+        client.close();
+    }
+
     /// §6: an ICMP packet larger than the packet channel's MTU is answered "fragmentation
     /// needed", naming that MTU, instead of being dropped silently.
     #[tokio::test]
