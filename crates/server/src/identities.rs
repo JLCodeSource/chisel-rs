@@ -61,6 +61,18 @@ impl Identities {
         vpn_pool: Option<Pool>,
     ) -> Result<Identities, String> {
         info!(log, "Loading identities file {path}");
+        let file = "identities file";
+        let warnings = [
+            chisel_core::fsperm::secret_file_warning(
+                path,
+                file,
+                "it names who may connect and how",
+            ),
+            chisel_core::fsperm::world_writable_warning(path, file),
+        ];
+        for warning in warnings.into_iter().flatten() {
+            info!(log, "{warning}");
+        }
         let identities = Identities {
             current: RwLock::default(),
             path: path.to_owned(),
@@ -275,7 +287,15 @@ pub(crate) mod tests {
                 "chisel-identities-{tag}-{}.json",
                 std::process::id()
             ));
-            std::fs::write(&path, json.to_string()).unwrap();
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            std::io::Write::write_all(
+                &mut options.open(&path).unwrap(),
+                json.to_string().as_bytes(),
+            )
+            .unwrap();
             File(path)
         }
 
@@ -333,6 +353,44 @@ pub(crate) mod tests {
             [
                 format!("server: Loading identities file {}", file.path()),
                 "server: 2 identities, 3 keys".to_string(),
+            ]
+        );
+    }
+
+    /// T-ID-4, T-MAP-5: a file anyone can write, or group or others can read, is warned
+    /// about, once, and still loads.
+    #[cfg(unix)]
+    #[test]
+    fn a_loosely_permissioned_identities_file_is_warned_about() {
+        use std::os::unix::fs::PermissionsExt;
+        let file = File::new("perms", &two_identities());
+        let path = file.path().to_owned();
+        let load = |mode: u32| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let (log, lines) = captured();
+            Identities::load(&path, Arc::default(), log, None).unwrap();
+            let lines = lines.lock().unwrap().clone();
+            lines
+                .into_iter()
+                .filter(|l| l.contains("readable by") || l.contains("writable by"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(load(0o600), Vec::<String>::new());
+        assert_eq!(
+            load(0o644),
+            [format!(
+                "server: identities file {path} is readable by group or others (mode 644); it names who may connect and how"
+            )]
+        );
+        assert_eq!(
+            load(0o666),
+            [
+                format!(
+                    "server: identities file {path} is readable by group or others (mode 666); it names who may connect and how"
+                ),
+                format!(
+                    "server: identities file {path} is writable by everyone (mode 666); anyone could change who may connect: chmod o-w {path}"
+                ),
             ]
         );
     }

@@ -375,6 +375,12 @@ impl Server {
         let users = Users::load(pinned, non_empty(&config.auth_file), log.clone())
             .map_err(Error::AuthFile)?;
         let users = Arc::new(users);
+        // A key file is read as in Go, but one that others can read gets a warning (T-ID-4).
+        if let Some(path) = non_empty(&config.key_file).filter(|k| !k.starts_with("ck-"))
+            && let Some(warning) = chisel_core::fsperm::key_file_warning(path)
+        {
+            info!(log, "{warning}");
+        }
         let key = chisel_core::keys::server_key(
             non_empty(&config.key_file),
             non_empty(&config.key_seed),
@@ -782,6 +788,45 @@ mod tests {
                 Ok(_) => panic!("{setting} accepted without extended"),
             }
         }
+    }
+
+    /// T-ID-4: a key file open to group or others is warned about, as ssh does, but still
+    /// used (Go has no check); an inline key and a private file are quiet.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_key_file_open_to_others_is_warned_about_but_used() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("chisel-keyperm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("key");
+        std::fs::write(
+            &path,
+            chisel_core::keys::PrivateKey::from_seed(b"x").chisel_key(),
+        )
+        .unwrap();
+        let path = path.to_str().unwrap().to_owned();
+        let lines = |key_file: &str, mode: u32| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let sink = seen.clone();
+            let config = Config {
+                key_file: key_file.into(),
+                log: Some(chisel_core::log::LogSink::new(move |r| {
+                    sink.lock().unwrap().push(r.line())
+                })),
+                ..Config::default()
+            };
+            Server::new(config).expect("the key is used");
+            seen.lock().unwrap().clone()
+        };
+        let warning = format!(
+            "server: key file {path} is accessible by group or others (mode 644); anyone who can read it can impersonate this server: chmod 600 {path}"
+        );
+        assert!(lines(&path, 0o644).contains(&warning));
+        assert!(!lines(&path, 0o600).iter().any(|l| l.contains("key file")));
+        let inline = chisel_core::keys::PrivateKey::from_seed(b"y").chisel_key();
+        assert!(!lines(&inline, 0o644).iter().any(|l| l.contains("key file")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// §4: an audit file that cannot be opened stops the server from starting.

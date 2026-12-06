@@ -8,6 +8,8 @@
 
 #[cfg(test)]
 mod build_version;
+#[doc(hidden)]
+pub mod fsperm;
 mod go_regex;
 #[doc(hidden)]
 pub mod identities;

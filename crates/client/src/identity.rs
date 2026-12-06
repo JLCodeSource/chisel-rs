@@ -14,6 +14,7 @@ pub(crate) fn load(value: &str) -> Result<Arc<PrivateKey>, String> {
     let text = if value.starts_with(INLINE_HEADER) {
         value.to_owned()
     } else {
+        chisel_core::fsperm::require_private_key(value)?;
         std::fs::read_to_string(value)
             .map_err(|e| format!("failed to read client key {value}: {e}"))?
     };
@@ -40,6 +41,29 @@ mod tests {
 
     fn key_file(text: &str) -> TempFile {
         TempFile::new("id_ed25519", text)
+    }
+
+    /// An extension, so stricter than Go: a key file others can read is an error (T-ID-4).
+    #[cfg(unix)]
+    #[test]
+    fn a_key_file_open_to_group_or_others_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let key = test_keys::ed25519();
+        let file = key_file(&test_keys::openssh(&key));
+        std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = load(file.path()).unwrap_err();
+        assert!(
+            err.starts_with(&format!(
+                "client key {} is accessible by group or others",
+                file.path()
+            )),
+            "{err}"
+        );
+        assert!(err.contains("chmod 600"), "{err}");
+        std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(load(file.path()).unwrap().public_key(), key.public_key());
+        // An inline key has no file to check.
+        assert!(load(&test_keys::openssh(&key)).is_ok());
     }
 
     #[test]
