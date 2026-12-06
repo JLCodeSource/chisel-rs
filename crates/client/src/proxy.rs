@@ -19,22 +19,6 @@ pub struct Proxy {
     credentials: Option<(String, String)>,
 }
 
-/// `raw` with the password of its userinfo replaced by `xxxxx`, as Go's `URL.Redacted` does.
-fn redact(raw: &str) -> String {
-    let Some((scheme, rest)) = raw.split_once("://") else {
-        return raw.to_owned();
-    };
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(end);
-    match authority.rsplit_once('@') {
-        Some((userinfo, host)) => match userinfo.split_once(':') {
-            Some((user, _)) => format!("{scheme}://{user}:xxxxx@{host}{tail}"),
-            None => raw.to_owned(),
-        },
-        None => raw.to_owned(),
-    }
-}
-
 impl std::fmt::Debug for Proxy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Proxy")
@@ -52,7 +36,12 @@ impl Proxy {
     /// Mirrors Go's `url.Parse` failure for the proxy flag: `Invalid proxy URL (<reason>)`.
     /// The URL in it is redacted: this text is logged.
     pub fn parse(raw: &str) -> Result<Self, String> {
-        let invalid = |why: String| format!("Invalid proxy URL (parse {:?}: {why})", redact(raw));
+        let invalid = |why: String| {
+            format!(
+                "Invalid proxy URL (parse {:?}: {why})",
+                chisel_core::redact::url(raw)
+            )
+        };
         let (scheme, rest) = raw
             .split_once("://")
             .ok_or_else(|| invalid("missing protocol scheme".into()))?;
@@ -71,7 +60,7 @@ impl Proxy {
             .map_err(invalid)?;
         percent_decode(host_port).map_err(invalid)?;
         Ok(Proxy {
-            redacted: redact(raw),
+            redacted: chisel_core::redact::url(raw),
             scheme: scheme.to_ascii_lowercase(),
             host_port: host_port.to_string(),
             credentials,

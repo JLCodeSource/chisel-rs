@@ -58,12 +58,22 @@ impl PartialEq for AddrPattern {
 impl Eq for AddrPattern {}
 
 /// A user from an authfile.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct User {
     pub name: String,
     pub pass: String,
     /// Address regex sources in file order; `*` and `` become `` (match anything).
     pub addrs: Vec<AddrPattern>,
+}
+
+impl std::fmt::Debug for User {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("User")
+            .field("name", &self.name)
+            .field("pass", &crate::redact::Secret(&self.pass))
+            .field("addrs", &self.addrs)
+            .finish()
+    }
 }
 
 impl User {
