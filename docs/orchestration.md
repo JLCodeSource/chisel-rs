@@ -101,8 +101,8 @@ All three checks print, the merge has no conflicts (`main` only ever moves by th
 Set by the maintainer (admin rights). One ruleset per branch, both **active** with no bypass actors:
 - **`dev`:** restrict deletions; block force pushes; require a pull request before merging, with merge commits as the only allowed merge method (0 approvals: the orchestrator reviews, and merges need the user); require status checks to pass, branch up to date before merging.
 - **`main`:** the same rules. Its pull requests come only from `dev`.
-- Required checks, for both: `Commit messages and red/green order`, `scripts/ unit tests` (Commit lint), `Spelling`, `Analyze (actions)`, `Analyze (go)`, `Analyze (python)`, `Analyze (rust)` (CodeQL), and the gates `CI gate`, `Conformance gate`, `Crates gate`, `Fuzz gate`, `Rust gate`, `Semver gate`. All of them start on every pull request: a required check that never starts blocks the merge.
-- The gates (crs-rgax): CI, Conformance, the crates dry run, Fuzz, Rust and Semver are path-filtered, so each filters pull requests in a `Path filter` job instead of on its trigger, and ends with an always-running gate job (`scripts/ci-gate`). The gate passes when its workflow's jobs passed or the filter skipped them, and fails when one failed or was cancelled. So require the gate, never a job behind a filter (`fmt, clippy, test`, `Conformance ratchet`, `Build & Test`, `Dry run`): on a docs-only pull request those are skipped. The Conformance gate does not wait for `Go coverage gap report` (advisory, pf-wrt). Fuzz's gate waits for the replay and for each target's instrumented seed replay (blocking by design); its 60 s of random fuzzing stays advisory.
+- Required checks, for both: `Commit messages and red/green order`, `scripts/ unit tests` (Commit lint), `Spelling`, `Analyze (actions)`, `Analyze (go)`, `Analyze (python)`, `Analyze (rust)` (CodeQL), and the gates `CI gate`, `Conformance gate`, `Crates gate`, `Deny gate`, `Fuzz gate`, `Rust gate`, `Semver gate`. All of them start on every pull request: a required check that never starts blocks the merge.
+- The gates (crs-rgax): CI, Conformance, the crates dry run, Deny (cargo-deny, `deny.toml`), Fuzz, Rust and Semver are path-filtered, so each filters pull requests in a `Path filter` job instead of on its trigger, and ends with an always-running gate job (`scripts/ci-gate`). The gate passes when its workflow's jobs passed or the filter skipped them, and fails when one failed or was cancelled. So require the gate, never a job behind a filter (`fmt, clippy, test`, `Conformance ratchet`, `Build & Test`, `Dry run`): on a docs-only pull request those are skipped. The Conformance gate does not wait for `Go coverage gap report` (advisory, pf-wrt). Fuzz's gate waits for the replay and for each target's instrumented seed replay (blocking by design); its 60 s of random fuzzing stays advisory.
 - The `required_status_checks` rule, for both rulesets:
   ```json
   {
@@ -120,6 +120,7 @@ Set by the maintainer (admin rights). One ruleset per branch, both **active** wi
         {"context": "CI gate"},
         {"context": "Conformance gate"},
         {"context": "Crates gate"},
+        {"context": "Deny gate"},
         {"context": "Fuzz gate"},
         {"context": "Rust gate"},
         {"context": "Semver gate"}

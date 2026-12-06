@@ -6,6 +6,7 @@ This is the changelog of chisel-rs, the Rust port. The history of the upstream G
 
 ### Releases and testing
 
+- CI runs `cargo deny` (`deny.toml`) on pull requests and daily, over the workspace and `fuzz/`: RustSec advisories, bans, licences (permissive only) and sources (crates.io only). It found `curve25519-dalek` 5.0.0 (upgraded to 5.1.0) and the unmaintained `chrono` (ignored until crs-96ql replaces it).
 - CI runs `cargo semver-checks` on the `chisel_rs` library API against its newest release on crates.io, so 0.2.x stays additive ([decision 0004](docs/decisions/0004-embedding-api.md), section 6).
 
 ## [0.2.0] - 2026-12-05

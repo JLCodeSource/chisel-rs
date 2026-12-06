@@ -14,11 +14,9 @@
 import re
 import tomllib
 import unittest
-from pathlib import Path
 
-from workflow_jobs import WORKFLOWS
+from workflow_jobs import ROOT, WORKFLOWS
 
-ROOT = Path(__file__).resolve().parent.parent
 REPOSITORY = "https://github.com/JLCodeSource/chisel-rs"
 REQUIRED = (
     "description",

@@ -18,11 +18,9 @@
 import re
 import tomllib
 import unittest
-from pathlib import Path
 
-from workflow_jobs import WORKFLOWS, job, jobs, top
+from workflow_jobs import ROOT, WORKFLOWS, job, jobs, top
 
-ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = WORKFLOWS / "semver.yml"
 PATHS = '["crates/**", "vendor/**", "Cargo.toml", "Cargo.lock", ".github/workflows/semver.yml"]'
 CORE_LIB = ROOT / "crates" / "core" / "src" / "lib.rs"
