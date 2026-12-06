@@ -46,6 +46,22 @@ pub fn stub_egress() -> Egress {
     })
 }
 
+/// ` addresses <v4>, <v6>` for the grant log line, so that a VPN address maps back to the
+/// identity and key that held it (0006 §8); empty when none were granted.
+pub fn addresses_note(reply: &SetupReply) -> String {
+    let held: Vec<_> = reply
+        .address4
+        .iter()
+        .chain(&reply.address6)
+        .map(|p| p.addr())
+        .collect();
+    if held.is_empty() {
+        String::new()
+    } else {
+        format!(" addresses {}", chisel_core::vpn::list(&held))
+    }
+}
+
 /// The reply to `vpn-setup@D` with `payload` from a session whose policy is `policy` and
 /// whose identity has `addresses`, with the server's resolvers `dns`; or the refusal text
 /// (0007 §2.1, §3).
