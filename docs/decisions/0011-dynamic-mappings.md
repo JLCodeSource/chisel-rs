@@ -149,7 +149,7 @@ requests one at a time, so each reply reflects all earlier requests on that sess
 | Request | Payload | Success reply |
 |---|---|---|
 | `mapping-add@D` | `{"Id":"web","Remote":"R:127.0.0.1:20080:localhost:3000","Replace":false}` | `{"Id":"web","Bound":"127.0.0.1:20080"}` (reverse) or `{"Id":"web"}` (forward) |
-| `mapping-remove@D` | `{"Id":"web","Drain":"0s"}` | `{"Id":"web","Closed":3}`, the number of live connections closed |
+| `mapping-remove@D` | `{"Id":"web","Drain":"0s"}` | `{"Id":"web","Closed":3}`, the number of live connections closed; with a non-zero `Drain`, `{"Id":"web","Closed":0,"Draining":3}` (`Draining` is left out when zero) |
 | `mapping-list@D` | `{}` | `{"Mappings":[{"Id":"web","Remote":"…","Conns":2,"Since":"…"}]}` |
 
 - **Failure replies** carry a reason code and text: `{"Code":"denied","Text":"reverse bind 0.0.0.0:8080 not allowed for alice"}`.
@@ -193,13 +193,20 @@ real.
 - **Remove (and `Replace`):** under the session's mapping lock, the server marks the id gone, so new
   `mapping-conn@D` opens for it fail `prohibited`. Then it:
   1. closes a reverse listener (dropped, not just asked to stop);
-  2. closes the mapping's live channels (both sockets closed), or lets them drain up to `Drain`
-     (≤ 60s) and then closes the rest;
+  2. closes the mapping's live channels (both sockets closed), or, with a non-zero `Drain`
+     (≤ 60s), hands them to a drain that ends the moment they have all ended and closes the rest
+     at the deadline;
   3. replies.
 
-  When the client sees success, nothing listens on the old bind and no old connection remains. The
-  client does the same for forward mappings: close the local listener, close the live connections,
-  then report.
+  With a zero `Drain`, when the client sees success, nothing listens on the old bind and no old
+  connection remains. With a non-zero one the reply comes after step 1 and does not wait: the
+  server replies from the session loop, which also carries the draining connections, so a reply
+  held back until the drain ended would stop them (crs-5xdo). The reply says how many connections
+  are `Draining`; they close by the deadline, and the session ending closes them at once. The id
+  and the bind are free from the reply on, so the mapping can be added again while its old
+  connections drain. The
+  client does the same for forward mappings: close the local listener, let the live connections
+  drain up to `Drain`, close the rest, then report.
 - **A new connection racing a remove:** the id check and the connection registration happen under
   the same lock as the removal, so a connection either is registered before the removal (and gets
   closed by it), or is refused.
