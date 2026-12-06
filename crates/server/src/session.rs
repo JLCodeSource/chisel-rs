@@ -139,6 +139,8 @@ pub struct Options {
     pub vpn: Option<Egress>,
     /// `--vpn-dns` (decision 0007 §3): resolvers for identities that name none.
     pub vpn_dns: Vec<std::net::IpAddr>,
+    /// `--vpn-offer` (decision 0013): the networks clients offer. `None`: no offers.
+    pub vpn_offers: Option<Arc<crate::vpn::Offers>>,
     /// `CHISEL_UDP_MAX_SIZE`, `_MAX_CONNS` and `_DEADLINE`: the limits of UDP forwarding on
     /// `chisel` channels, reverse UDP listeners and VPN UDP flows, read once at start.
     pub udp: Limits,
@@ -198,6 +200,7 @@ impl Default for Options {
             mappings: None,
             vpn: None,
             vpn_dns: Vec::new(),
+            vpn_offers: None,
             udp: Limits::default(),
             tls: None,
             backend: None,
@@ -2460,6 +2463,238 @@ pub(crate) mod tests {
         }
 
         const BOTH: &str = r#"{"identity":[1],"vpn":[1]}"#;
+
+        const OFFERING: &str = r#"{"identity":[1],"vpn":[1],"vpn-offer":[1]}"#;
+
+        fn offer_request() -> String {
+            vpn::wire_name(vpn::OFFER, DOMAIN)
+        }
+
+        /// Alice may offer `alice_offers` and phone `phone_offers` (rule objects); ci may not.
+        fn offerers(
+            tag: &str,
+            alice_offers: serde_json::Value,
+            phone_offers: serde_json::Value,
+        ) -> (File, Arc<Identities>) {
+            let file = File::new(
+                &format!("session-vpn-{tag}"),
+                &serde_json::json!({
+                    "alice": {"keys": [alice().line], "vpn": {"offer": alice_offers}},
+                    "phone": {"keys": [phone().line], "vpn": {"offer": phone_offers}},
+                    "ci": {"keys": [ci().line], "vpn": {"allow": ["10.0.0.0/8"]}},
+                }),
+            );
+            let ids = file.load();
+            (file, ids)
+        }
+
+        /// A VPN server that accepts offers.
+        fn offer_server(ids: &Arc<Identities>, log: Logger) -> Options {
+            let (mut options, _egress) = vpn_server(ids, log);
+            options
+                .extensions
+                .as_mut()
+                .unwrap()
+                .capabilities
+                .push(vpn::OFFER_CAPABILITY);
+            options.vpn_offers = Some(Arc::new(crate::vpn::Offers::new(
+                Duration::from_secs(600),
+                chisel_core::offers::Limits::default(),
+            )));
+            options
+        }
+
+        /// Send `body` as a `vpn-offer@D` request; the reply as JSON, or the failure text.
+        async fn declare(
+            handle: &client::Handle<Client>,
+            offers: serde_json::Value,
+        ) -> Result<serde_json::Value, String> {
+            let body = serde_json::json!({ "Offers": offers }).to_string();
+            match handle
+                .global_request(&offer_request(), body.as_bytes())
+                .await
+                .unwrap()
+            {
+                GlobalRequestReply::Success(p) => Ok(serde_json::from_slice(&p).unwrap()),
+                GlobalRequestReply::Failure(p) => Err(String::from_utf8_lossy(&p).into_owned()),
+            }
+        }
+
+        /// 0013 §2: `vpn-offer` is agreed alongside `vpn` on a server that accepts offers.
+        #[tokio::test]
+        async fn vpn_offer_is_agreed_with_vpn() {
+            let (_file, ids) =
+                offerers("offer-agree", serde_json::json!([]), serde_json::json!([]));
+            let options = offer_server(&ids, crate::log::stderr());
+            let (_handle, answer, _stop) = configured(options, alice(), OFFERING).await;
+            assert_eq!(
+                answer["Accept"],
+                serde_json::json!({"identity": 1, "vpn": 1, "vpn-offer": 1})
+            );
+        }
+
+        /// 0013 §2: a server not started with `--vpn-offer` does not agree it.
+        #[tokio::test]
+        async fn vpn_offer_is_not_agreed_without_the_server_setting() {
+            let (_file, ids) = offerers("offer-off", serde_json::json!([]), serde_json::json!([]));
+            let mut options = offer_server(&ids, crate::log::stderr());
+            options.vpn_offers = None;
+            let (handle, answer, _stop) = configured(options, alice(), OFFERING).await;
+            assert_eq!(
+                answer["Accept"],
+                serde_json::json!({"identity": 1, "vpn": 1})
+            );
+            let reply = declare(&handle, serde_json::json!([{"Net": "10.9.0.0/16"}])).await;
+            assert!(reply.is_err(), "{reply:?}");
+        }
+
+        /// 0013 §2, §3: every offer is judged on its own: the ones inside an `offer` rule are
+        /// accepted, the others refused with a code, and the server logs both.
+        #[tokio::test]
+        async fn each_offer_is_judged_on_its_own() {
+            let (_file, ids) = offerers(
+                "offer-each",
+                serde_json::json!([
+                    {"to": "192.168.1.0/24", "ports": "22,443,3389", "proto": "tcp"},
+                    {"to": "10.9.0.0/16"}
+                ]),
+                serde_json::json!([]),
+            );
+            let (log, lines) = captured();
+            let (handle, _, _stop) = configured(offer_server(&ids, log), alice(), OFFERING).await;
+            let reply = declare(
+                &handle,
+                serde_json::json!([
+                    {"Net": "192.168.1.0/24", "Ports": "22", "Proto": "tcp"},
+                    {"Net": "10.9.0.0/16"},
+                    {"Net": "172.16.0.0/12"},
+                    {"Net": "0.0.0.0/0"}
+                ]),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                reply,
+                serde_json::json!({
+                    "Accepted": [
+                        {"Net": "192.168.1.0/24", "Ports": "22", "Proto": "tcp"},
+                        {"Net": "10.9.0.0/16"}
+                    ],
+                    "Refused": [
+                        {"Net": "172.16.0.0/12", "Code": "not-authorised",
+                         "Reason": "not authorised to offer this network"},
+                        {"Net": "0.0.0.0/0", "Code": "invalid",
+                         "Reason": "default routes are not offered"}
+                    ]
+                })
+            );
+            let who = format!("alice (key {})", alice().fingerprint);
+            for want in [
+                format!("vpn: accepted offer 192.168.1.0/24:22/tcp from {who}"),
+                format!("vpn: accepted offer 10.9.0.0/16 from {who}"),
+                format!("vpn: refused offer 172.16.0.0/12 from {who}: not-authorised"),
+                format!("vpn: refused offer 0.0.0.0/0 from {who}: invalid"),
+            ] {
+                let lines = lines.lock().unwrap().clone();
+                assert!(
+                    lines.iter().any(|l| l.contains(&want)),
+                    "{want}\n{lines:#?}"
+                );
+            }
+        }
+
+        /// 0013 §7: the first claimant keeps an overlapping range; the other is refused
+        /// without learning who owns it, and the server's log names both.
+        #[tokio::test]
+        async fn an_overlapping_offer_is_refused_without_naming_the_owner() {
+            let both = serde_json::json!([{"to": "10.0.0.0/8"}]);
+            let (_file, ids) = offerers("offer-overlap", both.clone(), both);
+            let (log, lines) = captured();
+            let options = offer_server(&ids, log);
+            let (a, _, _stop_a) = configured(options.clone(), alice(), OFFERING).await;
+            let (b, _, _stop_b) = configured(options, phone(), OFFERING).await;
+            assert!(
+                declare(&a, serde_json::json!([{"Net": "10.9.0.0/16"}]))
+                    .await
+                    .is_ok()
+            );
+            let reply = declare(&b, serde_json::json!([{"Net": "10.9.1.0/24"}]))
+                .await
+                .unwrap();
+            assert_eq!(
+                reply,
+                serde_json::json!({
+                    "Accepted": [],
+                    "Refused": [{"Net": "10.9.1.0/24", "Code": "overlap",
+                                 "Reason": "overlaps an offer by another identity"}]
+                })
+            );
+            assert!(!reply.to_string().contains("alice"));
+            let lines = lines.lock().unwrap().clone();
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains("refused offer 10.9.1.0/24 from phone")
+                        && l.contains("overlap")
+                        && l.contains("alice")),
+                "{lines:#?}"
+            );
+        }
+
+        /// 0013 §2: a later request replaces the earlier one, releasing what it no longer offers.
+        #[tokio::test]
+        async fn a_later_request_replaces_the_earlier_offers() {
+            let both = serde_json::json!([{"to": "10.0.0.0/8"}]);
+            let (_file, ids) = offerers("offer-replace", both.clone(), both);
+            let options = offer_server(&ids, crate::log::stderr());
+            let (a, _, _stop_a) = configured(options.clone(), alice(), OFFERING).await;
+            let (b, _, _stop_b) = configured(options, phone(), OFFERING).await;
+            declare(&a, serde_json::json!([{"Net": "10.9.0.0/16"}]))
+                .await
+                .unwrap();
+            declare(&a, serde_json::json!([{"Net": "10.8.0.0/16"}]))
+                .await
+                .unwrap();
+            let reply = declare(&b, serde_json::json!([{"Net": "10.9.0.0/16"}]))
+                .await
+                .unwrap();
+            assert_eq!(reply["Accepted"].as_array().unwrap().len(), 1, "{reply}");
+        }
+
+        /// 0013 §2: an identity with no `offer` rights, and a malformed request, fail as
+        /// requests, with the reason.
+        #[tokio::test]
+        async fn a_request_without_offer_rights_or_well_formed_fails() {
+            let (_file, ids) = offerers(
+                "offer-rights",
+                serde_json::json!([{"to": "10.0.0.0/8"}]),
+                serde_json::json!([]),
+            );
+            let options = offer_server(&ids, crate::log::stderr());
+            let (no_rights, _, _stop) = configured(options.clone(), ci(), OFFERING).await;
+            assert_eq!(
+                declare(&no_rights, serde_json::json!([{"Net": "10.9.0.0/16"}]))
+                    .await
+                    .unwrap_err(),
+                "vpn-offer not allowed for this identity"
+            );
+            let (handle, _, _stop) = configured(options, alice(), OFFERING).await;
+            let reply = handle
+                .global_request(
+                    &offer_request(),
+                    b"{\"Offers\":[{\"Net\":\"10.0.0.0/8\",\"Ports\":\"0\"}]}",
+                )
+                .await
+                .unwrap();
+            let GlobalRequestReply::Failure(why) = reply else {
+                panic!("accepted a bad port: {reply:?}");
+            };
+            assert!(
+                String::from_utf8_lossy(&why).starts_with("invalid vpn-offer request: "),
+                "{}",
+                String::from_utf8_lossy(&why)
+            );
+        }
 
         /// §2.4: `vpn` is agreed with the server's domain when offered.
         #[tokio::test]

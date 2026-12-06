@@ -150,6 +150,23 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Killable<S> {
     }
 }
 
+/// The owned offers of every session of the server (0013 §2, §3), and what an offer must not
+/// collide with.
+pub struct Offers {
+    registry: std::sync::Mutex<chisel_core::offers::Registry>,
+    limits: chisel_core::offers::Limits,
+}
+
+impl Offers {
+    /// Offers whose claims outlive their owner's last session by `hold`.
+    pub fn new(hold: std::time::Duration, limits: chisel_core::offers::Limits) -> Offers {
+        Offers {
+            registry: std::sync::Mutex::new(chisel_core::offers::Registry::new(hold)),
+            limits,
+        }
+    }
+}
+
 /// One session's link to the egress: packets that passed policy go into `to_egress`, and
 /// packets for the client come back on `from_egress`.
 pub struct PacketPipe {
