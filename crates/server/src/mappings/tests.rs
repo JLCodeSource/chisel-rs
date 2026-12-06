@@ -396,10 +396,18 @@ async fn list_shows_each_mapping_with_its_live_connections() {
     assert_eq!(mappings[0]["Remote"], remote.as_str());
     assert_eq!(mappings[0]["Conns"], 1);
     let since = mappings[0]["Since"].as_str().unwrap();
-    assert!(
-        chrono::DateTime::parse_from_rfc3339(since).is_ok(),
-        "{since}"
-    );
+    // Second precision, UTC, `Z`: the shape clients parse (crs-96ql keeps it byte for byte).
+    let bytes = since.as_bytes();
+    assert_eq!(bytes.len(), "2026-12-05T10:00:00Z".len(), "{since}");
+    for (i, b) in bytes.iter().enumerate() {
+        match i {
+            4 | 7 => assert_eq!(*b, b'-', "{since}"),
+            10 => assert_eq!(*b, b'T', "{since}"),
+            13 | 16 => assert_eq!(*b, b':', "{since}"),
+            19 => assert_eq!(*b, b'Z', "{since}"),
+            _ => assert!(b.is_ascii_digit(), "{since}"),
+        }
+    }
 }
 
 /// §5, the crs-lxw lesson: once the reply arrives nothing listens on the old bind, and
