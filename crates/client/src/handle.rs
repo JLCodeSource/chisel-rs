@@ -904,7 +904,10 @@ mod debug_tests {
             "MARK-identity",
             "MARK-tls-key",
         ] {
-            assert!(!text.contains(secret), "{secret} in {text}");
+            assert!(
+                !text.contains(secret),
+                "{secret} leaked into a Debug output"
+            );
         }
         for shown in [
             "server.example:2",

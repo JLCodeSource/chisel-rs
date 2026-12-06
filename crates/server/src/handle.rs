@@ -1003,14 +1003,17 @@ mod debug_tests {
             "MARK-auth-pw",
             "MARK-tls-key",
         ] {
-            assert!(!text.contains(secret), "{secret} in {text}");
+            assert!(
+                !text.contains(secret),
+                "{secret} leaked into a Debug output"
+            );
         }
         assert!(text.contains("/etc/chisel/users.json"), "{text}");
         let user = User::new("alice", "MARK-user-pw", ["^10\\."]);
         let text = format!("{user:?}");
         assert!(
             !text.contains("MARK-user-pw") && text.contains("alice"),
-            "{text}"
+            "a user's Debug output leaked its password or lost its name"
         );
     }
 }
