@@ -18,12 +18,10 @@ import json
 import re
 import unittest
 from contextlib import redirect_stdout
-from pathlib import Path
 
 from script_module import load_script
-from workflow_jobs import condition, jobs, needs, top, workflow
+from workflow_jobs import ROOT, condition, jobs, needs, top, workflow
 
-ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "ci-gate"
 ORCHESTRATION = ROOT / "docs" / "orchestration.md"
 
@@ -32,6 +30,7 @@ GATES = {
     "ci.yml": "CI gate",
     "conformance.yml": "Conformance gate",
     "crates.yml": "Crates gate",
+    "deny.yml": "Deny gate",
     "fuzz.yml": "Fuzz gate",
     "rust.yml": "Rust gate",
     "semver.yml": "Semver gate",
