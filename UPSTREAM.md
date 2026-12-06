@@ -97,6 +97,9 @@ When you add or remove a change inside `upstream/chisel/`, update these lists in
 `upstream/chisel/go.mod` only moves with an upstream merge, so we don't bump its dependencies to
 silence govulncheck. Instead they're listed here until upstream fixes them or a sync takes them in
 (bead crs-9ax). Our own `conformance/` module is gated in CI by `scripts/govulncheck-conformance`.
+The `Govulncheck` workflow (pull requests that touch Go, and weekly) also scans upstream with
+`scripts/govulncheck-upstream`: report-only, in the job summary, so a new finding shows up here
+without failing anyone's change.
 
 As of govulncheck v1.10.0 (binary mode on `upstream/chisel` built with its `toolchain go1.27.0`),
 the findings its code reaches are:
