@@ -9,6 +9,7 @@ import re
 import unittest
 
 from workflow_jobs import ROOT, WORKFLOWS, job
+from workflow_steps import steps
 
 SCRIPT = ROOT / "scripts" / "govulncheck-conformance"
 CONFORMANCE_CI = WORKFLOWS / "conformance.yml"
@@ -49,12 +50,15 @@ class Ci(unittest.TestCase):
     def test_every_setup_go_takes_the_latest_patch_release(self):
         """Without check-latest, setup-go may use the runner's cached Go, an older patch release
         without the latest stdlib security fixes."""
-        workflows = sorted(WORKFLOWS.glob("*.yml"))
-        missing = []
-        for wf in workflows:
-            for step in re.findall(r"uses: actions/setup-go@\S+\n((?:\s{8,}.*\n)*)", wf.read_text()):
+        missing, seen = [], 0
+        for wf in sorted(WORKFLOWS.glob("*.yml")):
+            for step in steps(wf.read_text()):
+                if "uses: actions/setup-go@" not in step:
+                    continue
+                seen += 1
                 if "check-latest: true" not in step:
                     missing.append(wf.name)
+        self.assertGreater(seen, 0, "no setup-go step found: the guard would pass vacuously")
         self.assertEqual(missing, [])
 
 
