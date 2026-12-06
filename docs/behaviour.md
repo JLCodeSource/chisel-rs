@@ -6,6 +6,10 @@ says whether the Rust port (the workspace at the repo root) implements it today.
 [protocol.md](protocol.md); this file covers what an operator or script can observe: flags,
 environment, help/version/exit codes, endpoints, log lines and process behaviour.
 
+Traffic that crosses isolated networks (proxies and chains through hops the client cannot reach
+directly) is covered by the container suite, [e2e-containers.md](e2e-containers.md), which runs
+beside the conformance tests and has no rows here.
+
 How the columns were filled:
 
 * **Go source**: `file:line` in the reference. Help text and flag tags live in `main.go`,
