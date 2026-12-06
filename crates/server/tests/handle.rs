@@ -200,8 +200,8 @@ fn load_lines(mut config: Config) -> Vec<String> {
         sink.lock().unwrap().push(r.line())
     }));
     Server::new(config).unwrap();
-    let lines = lines.lock().unwrap().clone();
-    lines
+    // The server (and its copy of the sink) is dropped, so `lines` is the only owner.
+    Arc::try_unwrap(lines).unwrap().into_inner().unwrap()
 }
 
 const NO_DOMAIN_WARNING: &str = "server: identities grant mappings, but dynamic mappings are not \

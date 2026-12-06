@@ -294,6 +294,16 @@ fn capabilities(config: &Config) -> Vec<Capability> {
 /// their extension has wire names (decision 0005 §4), by field name. Each extension with wire
 /// names adds its own.
 fn domain_settings(config: &Config) -> Vec<&'static str> {
+    let mut set = mappings_settings(config);
+    if config.vpn {
+        set.push("vpn");
+    }
+    set
+}
+
+/// The explicit mappings settings of `config` that are set, by field name (not `no_mappings`,
+/// which turns the feature off): they need `extended`, and a domain for the wire names.
+fn mappings_settings(config: &Config) -> Vec<&'static str> {
     let mut set = Vec::new();
     if config.mappings_max != crate::mappings::DEFAULT_MAX {
         set.push("mappings_max");
@@ -303,9 +313,6 @@ fn domain_settings(config: &Config) -> Vec<&'static str> {
     }
     if !config.mappings_audit.is_empty() {
         set.push("mappings_audit");
-    }
-    if config.vpn {
-        set.push("vpn");
     }
     set
 }
@@ -323,15 +330,7 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
     if config.no_mappings {
         set.push("no_mappings");
     }
-    if config.mappings_max != crate::mappings::DEFAULT_MAX {
-        set.push("mappings_max");
-    }
-    if config.mappings_allow_privileged {
-        set.push("mappings_allow_privileged");
-    }
-    if !config.mappings_audit.is_empty() {
-        set.push("mappings_audit");
-    }
+    set.extend(mappings_settings(config));
     if config.vpn {
         set.push("vpn");
     }
