@@ -2,17 +2,25 @@
 //! `vpn-packets@D` channel, checked against the session identity's live `vpn` policy. What
 //! happens to a packet that passes the check is the egress's; until ICMP sockets arrive
 //! (crs-10g.2.3), a stub drops every packet. TCP flows (`vpn-tcp@D`) are dialled by the
-//! session itself (`ChiselHandler::open_tcp_flow`).
+//! session itself (`ChiselHandler::open_tcp_flow`); UDP flows (`vpn-udp@D`) are served here,
+//! through a connected socket ([`serve_udp_flow`]).
 
+use std::io::ErrorKind;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chisel_core::log::Logger;
 use chisel_core::vpn::pool::Addresses;
-use chisel_core::vpn::{Prefix, SetupReply, SetupRequest, VpnPolicy, grant, granted_mtu, inspect};
+use chisel_core::vpn::{
+    Datagram, DatagramReader, Prefix, SetupReply, SetupRequest, VpnPolicy, encode_datagram, grant,
+    granted_mtu, inspect,
+};
 use chisel_tunnel::packets;
-use tokio::io::{AsyncRead, AsyncWrite};
+use chisel_tunnel::udp::Limits;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::UdpSocket;
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 
 use crate::identities::{Identities, Principal};
 use crate::log::{debug, info};
@@ -110,14 +118,15 @@ impl LivePolicy {
     }
 }
 
-/// What a packet channel carried, for its closing log line.
+/// What a packet channel or UDP flow carried, for its closing log line.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Counts {
-    /// Packets from the client handed to the egress.
+    /// Packets or datagrams from the client handed on.
     pub sent: u64,
-    /// Packets from the egress written to the client.
+    /// Packets or datagrams written to the client.
     pub received: u64,
-    /// Packets dropped: refused by policy, not ICMP, not IP, or a full queue.
+    /// Packets or datagrams dropped: refused by policy, not ICMP, not IP, oversized, or a
+    /// full queue.
     pub dropped: u64,
 }
 
@@ -171,6 +180,87 @@ where
         counts.dropped
     );
     counts
+}
+
+/// Datagrams from a UDP flow's destination waiting for the channel; beyond this they are
+/// dropped, never waited for (0007 §5).
+const UDP_QUEUE: usize = 64;
+
+/// Serve one `vpn-udp@D` channel (0007 §2.3, §4, §5) through `socket`, already connected to
+/// the flow's destination, until either end stops or no datagram has passed for
+/// `limits.deadline`; what it carried. A datagram over `limits.max_size` is dropped, as is a
+/// reply when the channel's queue is full, or one the destination refuses.
+pub async fn serve_udp_flow<S>(stream: S, socket: UdpSocket, limits: Limits) -> Counts
+where
+    S: AsyncRead + AsyncWrite,
+{
+    let (mut r, mut w) = tokio::io::split(stream);
+    let (sent, received, dropped) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    let count = |n: &AtomicU64| n.fetch_add(1, Ordering::Relaxed);
+    let activity = Notify::new();
+    let (queue, mut queued) = mpsc::channel::<Vec<u8>>(UDP_QUEUE);
+    let from_client = async {
+        let mut reader = DatagramReader::new(limits.max_size);
+        let mut buf = vec![0u8; 16 * 1024];
+        while let Ok(n @ 1..) = r.read(&mut buf).await {
+            reader.push(&buf[..n]);
+            while let Some(datagram) = reader.next_datagram() {
+                activity.notify_one();
+                match datagram {
+                    Datagram::Data(payload) if socket.send(&payload).await.is_ok() => count(&sent),
+                    _ => count(&dropped),
+                };
+            }
+        }
+    };
+    let from_destination = async {
+        let mut buf = vec![0u8; limits.max_size.min(usize::from(u16::MAX))];
+        loop {
+            match socket.recv(&mut buf).await {
+                Ok(n) => {
+                    activity.notify_one();
+                    let mut frame = Vec::with_capacity(2 + n);
+                    encode_datagram(&buf[..n], &mut frame);
+                    match queue.try_send(frame) {
+                        Ok(()) => count(&received),
+                        Err(_) => count(&dropped),
+                    };
+                }
+                // The destination's ICMP errors, reported on a connected socket.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+                    ) => {}
+                Err(_) => break,
+            }
+        }
+    };
+    let to_client = async {
+        while let Some(frame) = queued.recv().await {
+            if w.write_all(&frame).await.is_err() {
+                break;
+            }
+        }
+    };
+    let idle = async {
+        while tokio::time::timeout(limits.deadline, activity.notified())
+            .await
+            .is_ok()
+        {}
+    };
+    tokio::select! {
+        _ = from_client => {}
+        _ = from_destination => {}
+        _ = to_client => {}
+        _ = idle => {}
+    }
+    let _ = w.shutdown().await;
+    Counts {
+        sent: sent.into_inner(),
+        received: received.into_inner(),
+        dropped: dropped.into_inner(),
+    }
 }
 
 #[cfg(test)]

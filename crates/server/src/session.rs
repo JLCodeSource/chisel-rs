@@ -1,6 +1,7 @@
 //! One client connection: WebSocket upgrade, SSH server, `config` handshake, `chisel` channels.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,7 +34,7 @@ use crate::identities::{Identities, Principal};
 use crate::log::{debug, info};
 use crate::reverse::bind_reverse;
 use crate::users::Users;
-use crate::vpn::{Egress, LivePolicy, serve_packets};
+use crate::vpn::{Egress, LivePolicy, serve_packets, serve_udp_flow};
 use chisel_tunnel::Prefixed;
 use chisel_tunnel::listen::can_listen;
 use chisel_tunnel::stats::{ConnCount, counted_pipe};
@@ -134,6 +135,9 @@ pub struct Options {
     pub vpn: Option<Egress>,
     /// `--vpn-dns` (decision 0007 §3): resolvers for identities that name none.
     pub vpn_dns: Vec<std::net::IpAddr>,
+    /// `CHISEL_UDP_MAX_SIZE`, `_MAX_CONNS` and `_DEADLINE`: the limits of UDP forwarding on
+    /// `chisel` channels, reverse UDP listeners and VPN UDP flows, read once at start.
+    pub udp: Limits,
     /// `--tls-key`/`--tls-cert` or `--tls-domain`: terminate TLS before the WebSocket upgrade.
     pub tls: Option<Tls>,
     /// `--backend`/`--proxy`: where non-chisel HTTP requests go.
@@ -154,7 +158,8 @@ pub enum Tls {
 
 impl Options {
     /// The environment-driven settings (`CHISEL_CONFIG_TIMEOUT`, `CHISEL_DIAL_TIMEOUT`,
-    /// `CHISEL_WS_BUFF_SIZE`, `CHISEL_SHUTDOWN_GRACE`) read through `get`; the rest keep their defaults.
+    /// `CHISEL_WS_BUFF_SIZE`, `CHISEL_SHUTDOWN_GRACE`, `CHISEL_UDP_*`) read through `get`; the
+    /// rest keep their defaults.
     pub fn from_env(get: &dyn Fn(&str) -> Option<String>) -> Self {
         let defaults = Options::default();
         Options {
@@ -162,6 +167,7 @@ impl Options {
             dial_timeout: env_duration(get, "DIAL_TIMEOUT", defaults.dial_timeout),
             ws_buff_size: env::int(get, "WS_BUFF_SIZE", defaults.ws_buff_size),
             shutdown_grace: env_duration(get, "SHUTDOWN_GRACE", defaults.shutdown_grace),
+            udp: Limits::from_env(get),
             ping_timeout: get("CHISEL_PING_TIMEOUT")
                 .and_then(|v| chisel_core::duration::parse_duration(&v).ok()),
             ..defaults
@@ -186,6 +192,7 @@ impl Default for Options {
             mappings: None,
             vpn: None,
             vpn_dns: Vec::new(),
+            udp: Limits::default(),
             tls: None,
             backend: None,
             log: crate::log::stderr(),
@@ -335,6 +342,7 @@ where
             agreed: Extensions::default(),
             vpn_mtu: None,
             packets_open: false,
+            udp_flows: Arc::default(),
             first_request: first_request.clone(),
             authenticated: authenticated.clone(),
             opened: opened.clone(),
@@ -459,6 +467,8 @@ struct ChiselHandler {
     vpn_mtu: Option<usize>,
     /// Whether this session's one packet channel was opened (§2.2).
     packets_open: bool,
+    /// This session's open `vpn-udp@D` flows, capped by `CHISEL_UDP_MAX_CONNS` (§4).
+    udp_flows: Arc<AtomicUsize>,
     /// Set once the first request has arrived, to stop the config deadline.
     first_request: Arc<AtomicBool>,
     /// Notified once the client has authenticated: the config deadline starts then.
@@ -526,6 +536,7 @@ impl ChiselHandler {
                 self.options.log.clone(),
                 session.handle(),
                 remote,
+                self.options.udp,
                 format!("session#{id}: tun"),
             ));
         }
@@ -748,6 +759,30 @@ impl ChiselHandler {
 }
 
 impl ChiselHandler {
+    /// The destination of a `vpn-<kind>@D` open with extra data `data`, after setup and
+    /// within the identity's live policy (0007 §2.3, §7); otherwise the refusal, logged.
+    fn vpn_flow_dst(&self, kind: &str, data: &[u8]) -> Result<SocketAddr, ChannelOpenFailure> {
+        let (id, who) = (self.id, self.who());
+        if self.vpn_mtu.is_none() {
+            debug!(
+                self.options.log,
+                "session#{id}: vpn: Denied {kind} flow before setup"
+            );
+            return Err(prohibited("vpn not set up"));
+        }
+        let dst = serde_json::from_slice::<vpn::FlowOpen>(data)
+            .map_err(|e| prohibited(&format!("invalid vpn flow: {e}")))?
+            .dst;
+        if !self.vpn_policy().is_some_and(|p| p.allows(dst.ip())) {
+            info!(
+                self.options.log,
+                "session#{id}: vpn: Denied {kind} flow to {dst} for {who} (policy)"
+            );
+            return Err(prohibited(&format!("vpn flow to {dst} not allowed")));
+        }
+        Ok(dst)
+    }
+
     /// `vpn-tcp@D` (0007 §2.3, §4, §7): after setup, dial a destination the identity's live
     /// policy allows, and pipe the channel to it.
     async fn open_tcp_flow(
@@ -756,43 +791,85 @@ impl ChiselHandler {
         data: &[u8],
         reply: server::ChannelOpenHandle,
     ) {
-        let (id, who) = (self.id, self.who());
-        if self.vpn_mtu.is_none() {
-            debug!(
-                self.options.log,
-                "session#{id}: vpn: Denied tcp flow before setup"
-            );
-            reply.reject(prohibited("vpn not set up")).await;
-            return;
-        }
-        let dst = match serde_json::from_slice::<vpn::FlowOpen>(data) {
-            Ok(open) => open.dst,
-            Err(e) => {
-                reply
-                    .reject(prohibited(&format!("invalid vpn flow: {e}")))
-                    .await;
-                return;
-            }
+        let dst = match self.vpn_flow_dst("tcp", data) {
+            Ok(dst) => dst,
+            Err(refusal) => return reply.reject(refusal).await,
         };
-        if !self.vpn_policy().is_some_and(|p| p.allows(dst.ip())) {
-            info!(
-                self.options.log,
-                "session#{id}: vpn: Denied tcp flow to {dst} for {who} (policy)"
-            );
-            reply
-                .reject(prohibited(&format!("vpn flow to {dst} not allowed")))
-                .await;
-            return;
-        }
         if self
             .dial_and_pipe(channel, reply, &dst.to_string(), "vpn")
             .await
         {
             debug!(
                 self.options.log,
-                "session#{id}: vpn: tcp flow to {dst} for {who}"
+                "session#{}: vpn: tcp flow to {dst} for {}",
+                self.id,
+                self.who()
             );
         }
+    }
+
+    /// `vpn-udp@D` (0007 §2.3, §4, §5): after setup, a socket connected to a destination
+    /// the identity's live policy allows, carrying the channel's datagrams; at most
+    /// `CHISEL_UDP_MAX_CONNS` flows per session.
+    async fn open_udp_flow(
+        &mut self,
+        channel: Channel<Msg>,
+        data: &[u8],
+        reply: server::ChannelOpenHandle,
+    ) {
+        let dst = match self.vpn_flow_dst("udp", data) {
+            Ok(dst) => dst,
+            Err(refusal) => return reply.reject(refusal).await,
+        };
+        let limits = self.options.udp;
+        let flows = self.udp_flows.clone();
+        if flows.fetch_add(1, Ordering::SeqCst) >= limits.max_conns {
+            flows.fetch_sub(1, Ordering::SeqCst);
+            let reason = format!(
+                "vpn udp flow limit of {} reached (CHISEL_UDP_MAX_CONNS)",
+                limits.max_conns
+            );
+            return reply
+                .reject(ChannelOpenFailure::Other { code: 4, reason })
+                .await;
+        }
+        let local: SocketAddr = if dst.is_ipv4() {
+            ([0, 0, 0, 0], 0).into()
+        } else {
+            ([0u16; 8], 0).into()
+        };
+        let dest = dst.to_string();
+        let socket = match chisel_tunnel::udp::bind(local).await {
+            Ok(socket) => socket.connect(dst).await.map(|()| socket),
+            Err(e) => Err(e),
+        };
+        let socket = match socket {
+            Ok(socket) => socket,
+            Err(e) => {
+                flows.fetch_sub(1, Ordering::SeqCst);
+                return reply
+                    .reject(chisel_tunnel::tcp::connect_failed(&dest, &e))
+                    .await;
+            }
+        };
+        let (id, log) = (self.id, self.options.log.clone());
+        debug!(
+            log,
+            "session#{id}: vpn: udp flow to {dst} for {}",
+            self.who()
+        );
+        reply.accept().await;
+        self.spawn(async move {
+            let counts = serve_udp_flow(channel.into_stream(), socket, limits).await;
+            flows.fetch_sub(1, Ordering::SeqCst);
+            debug!(
+                log,
+                "session#{id}: vpn: udp flow to {dst} closed (sent {}, received {}, dropped {})",
+                counts.sent,
+                counts.received,
+                counts.dropped
+            );
+        });
     }
 
     /// Dial `dest` within the dial timeout and pipe `channel` to it, counted with the
@@ -1150,6 +1227,10 @@ impl Handler for ChiselHandler {
             self.open_tcp_flow(channel, data, reply).await;
             return Ok(());
         }
+        if self.vpn_wire_name(vpn::UDP).as_deref() == Some(typ) {
+            self.open_udp_flow(channel, data, reply).await;
+            return Ok(());
+        }
         if typ != "chisel" {
             reply.reject(ChannelOpenFailure::UnknownChannelType).await;
             return Ok(());
@@ -1202,7 +1283,7 @@ impl Handler for ChiselHandler {
         if proto == "udp" {
             // No dial: the target is a datagram endpoint, reached per flow.
             reply.accept().await;
-            let limits = Limits::from_env(&|k| std::env::var(k).ok());
+            let limits = self.options.udp;
             self.spawn(async move {
                 let _ = chisel_tunnel::udp::handle(channel.into_stream(), &addr, limits).await;
             });
@@ -1223,6 +1304,26 @@ pub(crate) mod tests {
     use russh::server::GlobalRequestReply;
     use std::sync::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// `CHISEL_UDP_MAX_SIZE`, `_MAX_CONNS` and `_DEADLINE` reach the VPN's UDP flows.
+    #[test]
+    fn options_read_the_udp_limits_from_the_environment() {
+        let env = |k: &str| match k {
+            "CHISEL_UDP_MAX_SIZE" => Some("1200".to_owned()),
+            "CHISEL_UDP_MAX_CONNS" => Some("7".to_owned()),
+            "CHISEL_UDP_DEADLINE" => Some("2s".to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            Options::from_env(&env).udp,
+            Limits {
+                max_size: 1200,
+                max_conns: 7,
+                deadline: Duration::from_secs(2),
+            }
+        );
+        assert_eq!(Options::from_env(&|_| None).udp, Limits::default());
+    }
 
     /// Go's `x/crypto/ssh` prefers AES-GCM (hardware-accelerated) over ChaCha20-Poly1305
     /// (`ssh/common.go:116-123`, x/crypto v0.59.0); russh defaults to ChaCha20 first, which
@@ -2554,6 +2655,175 @@ pub(crate) mod tests {
                 .await;
             assert_eq!(refusal(opened).0, 1);
             round_trip(&mut established, b"still up").await;
+        }
+
+        fn udp_channel() -> String {
+            vpn::wire_name(vpn::UDP, DOMAIN)
+        }
+
+        /// A UDP socket that echoes every datagram to its sender.
+        async fn udp_echo_server() -> std::net::SocketAddr {
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = socket.local_addr().unwrap();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+                    let _ = socket.send_to(&buf[..n], from).await;
+                }
+            });
+            addr
+        }
+
+        fn datagrams(list: &[&[u8]]) -> Vec<u8> {
+            let mut out = Vec::new();
+            for d in list {
+                vpn::encode_datagram(d, &mut out);
+            }
+            out
+        }
+
+        /// The next datagram on a `vpn-udp@D` channel, within five seconds.
+        async fn next_datagram<S: AsyncReadExt + Unpin>(stream: &mut S) -> Vec<u8> {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut len = [0u8; 2];
+                stream.read_exact(&mut len).await.unwrap();
+                let mut payload = vec![0u8; usize::from(u16::from_be_bytes(len))];
+                stream.read_exact(&mut payload).await.unwrap();
+                payload
+            })
+            .await
+            .expect("a datagram within 5s")
+        }
+
+        /// A VPN server whose UDP flows have `udp` limits.
+        fn with_udp(options: Options, udp: Limits) -> Options {
+            Options { udp, ..options }
+        }
+
+        /// §2.3, §4: a UDP flow within policy carries length-framed datagrams both ways
+        /// through a connected socket, and is logged with the identity.
+        #[tokio::test]
+        async fn a_udp_flow_within_policy_carries_datagrams() {
+            let target = udp_echo_server().await;
+            let (_file, ids) = alice_may_reach("udp", &["127.0.0.1/32"]);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _stop) = set_up(options).await;
+            let channel = handle
+                .channel_open_custom(udp_channel(), &flow(&target.to_string()))
+                .await
+                .unwrap();
+            let mut stream = channel.into_stream();
+            stream
+                .write_all(&datagrams(&[b"first", b"second"]))
+                .await
+                .unwrap();
+            assert_eq!(next_datagram(&mut stream).await, b"first");
+            assert_eq!(next_datagram(&mut stream).await, b"second");
+            let want = format!(
+                "vpn: udp flow to {target} for alice (key {})",
+                alice().fingerprint
+            );
+            let lines = lines.lock().unwrap().clone();
+            assert!(lines.iter().any(|l| l.contains(&want)), "{lines:#?}");
+        }
+
+        /// §7: the same policy check as TCP flows, logged as a UDP flow.
+        #[tokio::test]
+        async fn a_udp_flow_outside_policy_is_refused() {
+            let (_file, ids) = alice_may_reach("udp-deny", &["10.0.0.0/8", "0.0.0.0/0"]);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _stop) = set_up(options).await;
+            for dst in ["169.254.169.254:53", "127.0.0.1:53"] {
+                let opened = handle.channel_open_custom(udp_channel(), &flow(dst)).await;
+                assert_eq!(
+                    refusal(opened),
+                    (1, format!("vpn flow to {dst} not allowed"))
+                );
+            }
+            let want = format!(
+                "vpn: Denied udp flow to 169.254.169.254:53 for alice (key {}) (policy)",
+                alice().fingerprint
+            );
+            let lines = lines.lock().unwrap().clone();
+            assert!(lines.iter().any(|l| l.contains(&want)), "{lines:#?}");
+        }
+
+        /// §2.3: a datagram over `CHISEL_UDP_MAX_SIZE` is dropped, and the flow goes on.
+        #[tokio::test]
+        async fn an_oversized_datagram_is_dropped_and_the_flow_goes_on() {
+            let target = udp_echo_server().await;
+            let (_file, ids) = alice_may_reach("udp-size", &["127.0.0.1/32"]);
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let udp = Limits {
+                max_size: 8,
+                ..Limits::default()
+            };
+            let (handle, _stop) = set_up(with_udp(options, udp)).await;
+            let channel = handle
+                .channel_open_custom(udp_channel(), &flow(&target.to_string()))
+                .await
+                .unwrap();
+            let mut stream = channel.into_stream();
+            stream
+                .write_all(&datagrams(&[b"too long!", b"fits"]))
+                .await
+                .unwrap();
+            assert_eq!(next_datagram(&mut stream).await, b"fits");
+        }
+
+        /// §1, B-163: a flow with no traffic for `CHISEL_UDP_DEADLINE` closes, and its counts
+        /// are logged.
+        #[tokio::test]
+        async fn an_idle_udp_flow_closes_after_the_deadline() {
+            let target = udp_echo_server().await;
+            let (_file, ids) = alice_may_reach("udp-idle", &["127.0.0.1/32"]);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let udp = Limits {
+                deadline: Duration::from_millis(300),
+                ..Limits::default()
+            };
+            let (handle, _stop) = set_up(with_udp(options, udp)).await;
+            let channel = handle
+                .channel_open_custom(udp_channel(), &flow(&target.to_string()))
+                .await
+                .unwrap();
+            let mut stream = channel.into_stream();
+            stream.write_all(&datagrams(&[b"ping"])).await.unwrap();
+            assert_eq!(next_datagram(&mut stream).await, b"ping");
+            let mut rest = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut rest))
+                .await
+                .expect("the idle flow closes")
+                .unwrap();
+            assert!(rest.is_empty(), "{rest:?}");
+            let want = format!("vpn: udp flow to {target} closed (sent 1, received 1, dropped 0)");
+            let lines = lines.lock().unwrap().clone();
+            assert!(lines.iter().any(|l| l.contains(&want)), "{lines:#?}");
+        }
+
+        /// §4: at most `CHISEL_UDP_MAX_CONNS` UDP flows per session; one more is refused as
+        /// a resource shortage.
+        #[tokio::test]
+        async fn udp_flows_are_capped_per_session() {
+            let target = udp_echo_server().await;
+            let (_file, ids) = alice_may_reach("udp-cap", &["127.0.0.1/32"]);
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let udp = Limits {
+                max_conns: 1,
+                ..Limits::default()
+            };
+            let (handle, _stop) = set_up(with_udp(options, udp)).await;
+            let open = flow(&target.to_string());
+            let _first = handle
+                .channel_open_custom(udp_channel(), &open)
+                .await
+                .unwrap();
+            let (code, reason) = refusal(handle.channel_open_custom(udp_channel(), &open).await);
+            assert_eq!(code, 4);
+            assert!(reason.contains("CHISEL_UDP_MAX_CONNS"), "{reason}");
         }
 
         /// §2.2, §7: after setup, packets within policy reach the egress, its packets reach
