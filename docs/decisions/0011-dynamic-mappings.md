@@ -345,6 +345,9 @@ The parity suite is untouched, and passes in the 0005 `EXTENDED=1` lane with map
 2. Should port `0` (server picks a free port within an allowed range) be allowed for reverse
    mappings? It's convenient for ad hoc sharing, but the bound port then comes from the server, and
    policy only checks the range.
+   *Answered:* no. A mapping's ports run from 1 to 65535 (`crates/core/src/mappings.rs` rejects
+   anything else), so the port a policy checked is the port that gets bound, not one the server
+   chose afterwards. A client that wants a free port picks one itself.
 3. Should host-name forward rules also resolve and check against a deny list (for example cloud
    metadata `169.254.169.254`, loopback)? This design leaves name rules dialled by name, and
    recommends CIDR rules wherever an address is known.
@@ -354,6 +357,15 @@ The parity suite is untouched, and passes in the 0005 `EXTENDED=1` lane with map
    capability version 2?
 5. Should `--control` accept a TCP address guarded by a token, for platforms without Unix sockets?
    This design says no.
+   *Answered:* no. The control socket is Unix only, `0600` and checked against the peer's user
+   (§8). A local TCP port would let any local user reconfigure the tunnel, and the socket's own
+   permissions are the guard. On Windows the named pipe of §8 is the plan.
+   Neither is merged yet: the CLI has no `--control`, and the embedding API is the surface for
+   now.
+6. How do host-name forward rules dial, and in what order? *Answered:* a name under a CIDR rule
+   is resolved once, through the server's resolver, only its allowed addresses are kept, in the
+   resolver's order, and only those are dialled, never the name again (§3). Merged in
+   `crates/server/src/mappings.rs`; the loopback and link-local rule is answer 3 (crs-t6dx).
 
 ## Implementation order (after acceptance)
 

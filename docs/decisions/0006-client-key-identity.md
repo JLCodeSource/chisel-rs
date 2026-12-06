@@ -305,6 +305,11 @@ The identity object (§2) is the unit of authorisation for every extension:
 
 1. The client flag name: `--identity` / `CHISEL_IDENTITY` (recommended) or the bead's `--key` /
    `CHISEL_CLIENT_KEY`.
+   *Answered:* `--identity` / `CHISEL_IDENTITY`. The client already has two other "keys" (the
+   server's deprecated `--key` host-key seed and the client's `--tls-key`), and a third, unrelated
+   `--key` would invite mistakes in scripts and docs. `--identity` reads like `ssh -i`. The merged
+   client takes it (`crates/cli/src/cmd/client.rs`, `crates/client/src/identity.rs`); see B-189 in
+   `docs/behaviour.md` and [client-keys.md](../client-keys.md).
 2. Accept the `Data` addition to the 0005 answer envelope (§6)?
 3. Should extension permissions ever be grantable to password users (§8)? This design says no.
 4. Wire names: identity uses only standard SSH methods and the `config` capability, so it needs
