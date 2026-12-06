@@ -10,6 +10,7 @@ to be is pinned here:
   through a gate job, as the others do (crs-rgax).
 """
 
+import re
 import unittest
 from pathlib import Path
 
@@ -94,6 +95,37 @@ class Workflow(unittest.TestCase):
     def test_it_runs_when_the_helper_changes(self):
         self.assertIn("crates/tun-helper/**", top(self.text))
         self.assertIn("ci-gate changes", job(self.text, "changes"))
+
+    def test_it_runs_in_the_merge_queue(self):
+        self.assertRegex(top(self.text), r"(?m)^  merge_group:")
+
+    def test_every_action_is_pinned_by_commit_sha(self):
+        for action in re.findall(r"uses: (\S+)", self.text):
+            self.assertRegex(action, r"@[0-9a-f]{40}$", action)
+
+
+class Crate(unittest.TestCase):
+    """The helper is Linux-only (a TUN, SCM_RIGHTS, SO_PEERCRED): the other platforms of the
+    workspace build must still compile the crate, so its library is empty there."""
+
+    SRC = ROOT / "crates" / "tun-helper" / "src"
+
+    def test_the_library_is_compiled_on_linux_only(self):
+        self.assertIn('#![cfg(target_os = "linux")]', (self.SRC / "lib.rs").read_text())
+
+    def test_the_other_platforms_get_a_binary_that_says_so(self):
+        main = (self.SRC / "main.rs").read_text()
+        self.assertIn('#[cfg(not(target_os = "linux"))]\nfn main()', main)
+
+    def test_the_real_tun_test_is_linux_only(self):
+        test = (ROOT / "crates" / "tun-helper" / "tests" / "real_tun.rs").read_text()
+        self.assertIn('#![cfg(target_os = "linux")]', test)
+
+    def test_the_startup_line_does_not_list_the_allowed_uids(self):
+        """CodeQL's rust/cleartext-logging flags it; the count says what an operator needs."""
+        main = (self.SRC / "main.rs").read_text()
+        self.assertNotIn("policy.allowed_uids\n", main)
+        self.assertNotRegex(main, r"uids \{:\?\}")
 
 
 if __name__ == "__main__":
