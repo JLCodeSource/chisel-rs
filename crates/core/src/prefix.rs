@@ -241,6 +241,44 @@ mod tests {
         assert!(!p("10.1.2.3").contains("10.1.2.4".parse().unwrap()));
     }
 
+    /// Review crs-wwxa.8: NAT64 (`64:ff9b::/96`) and 6to4 (`2002::/16`) carry an IPv4 address
+    /// that a gateway delivers, so they are loopback, link-local and unspecified addresses
+    /// in disguise, like the IPv4-mapped forms.
+    #[test]
+    fn nat64_and_6to4_forms_of_internal_addresses_are_internal() {
+        for ip in [
+            "64:ff9b::7f00:1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::",
+            "2002:7f00:1::",
+            "2002:a9fe:a9fe::1",
+            "2002::",
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(internal(ip), "{ip}");
+            assert!(!p("::/0").reaches(ip), "{ip}");
+        }
+        for ip in ["64:ff9b::808:808", "2002:808:808::1"] {
+            assert!(!internal(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    /// Review crs-wwxa.8: a v4-mapped address is dialled as its IPv4 host, so a prefix that
+    /// is not itself in `::ffff:0:0/96` never reaches it: `::/0` is IPv6 only, as the IPv4
+    /// prefixes already are.
+    #[test]
+    fn only_a_v4_mapped_prefix_reaches_a_v4_mapped_address() {
+        let mapped = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(!p("::/0").reaches(mapped("::ffff:8.8.8.8")));
+        assert!(!p("::/1").reaches(mapped("::ffff:8.8.8.8")));
+        assert!(!p("10.0.0.0/8").reaches(mapped("::ffff:10.1.2.3")));
+        assert!(p("::ffff:0:0/96").reaches(mapped("::ffff:8.8.8.8")));
+        assert!(p("::ffff:10.0.0.0/104").reaches(mapped("::ffff:10.1.2.3")));
+        assert!(p("::ffff:127.0.0.0/104").reaches(mapped("::ffff:127.0.0.1")));
+        assert!(!p("::ffff:0:0/96").reaches(mapped("::ffff:127.0.0.1")));
+        assert!(p("::/0").reaches(mapped("fd00::1")));
+    }
+
     #[test]
     fn covers_is_containment_of_prefixes() {
         assert!(p("10.0.0.0/8").covers(&p("10.1.0.0/16")));

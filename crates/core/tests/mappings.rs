@@ -654,3 +654,35 @@ fn a_mappings_connection_cap_comes_from_the_rules_that_allow_it() {
         None
     );
 }
+
+/// Review crs-wwxa.8: a v4-mapped destination is the IPv4 host, so a rule for IPv6 as a
+/// whole (`::/0`) does not allow it; only a rule inside `::ffff:0:0/96` does.
+#[test]
+fn an_ipv6_rule_does_not_allow_ipv4_through_the_mapped_form() {
+    let p = policy(json!({
+        "max": 4,
+        "forward": [
+            {"to": "::ffff:10.0.0.0/104", "ports": "5432", "conns": 3},
+            {"to": "::/0", "ports": "6000"}
+        ],
+        "reverse": []
+    }));
+    let allowed = p
+        .check_forward("::ffff:10.1.1.1", 5432, Proto::Tcp, false, never)
+        .unwrap();
+    assert_eq!(
+        p.forward_conns("::ffff:10.1.1.1", &allowed, 5432, Proto::Tcp, false),
+        Some(3)
+    );
+    for host in ["::ffff:8.8.8.8", "::ffff:127.0.0.1", "64:ff9b::a9fe:a9fe"] {
+        assert!(
+            p.check_forward(host, 6000, Proto::Tcp, false, never)
+                .is_err(),
+            "{host}"
+        );
+    }
+    assert!(
+        p.check_forward("2001:db8::1", 6000, Proto::Tcp, false, never)
+            .is_ok()
+    );
+}

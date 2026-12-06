@@ -621,6 +621,26 @@ mod tests {
         assert!(!flow_ok(&policy, "[fd00::5]:53", Proto::Tcp));
     }
 
+    /// Review crs-wwxa.8: an IPv4 host written as a v4-mapped IPv6 address is still that IPv4
+    /// host, so an IPv6 entry must not open IPv4 to a flow that spells it that way.
+    #[test]
+    fn an_ipv6_entry_does_not_open_ipv4_through_the_mapped_form() {
+        let policy = policy_of(&["10.0.0.0/8", "::/0"]);
+        assert!(flow_ok(&policy, "10.1.2.3:443", Proto::Tcp));
+        assert!(flow_ok(&policy, "[2001:db8::1]:443", Proto::Tcp));
+        for dst in [
+            "[::ffff:8.8.8.8]:443",
+            "[::ffff:10.1.2.3]:443",
+            "[::ffff:127.0.0.1]:80",
+            "[64:ff9b::a9fe:a9fe]:80",
+        ] {
+            assert!(!flow_ok(&policy, dst, Proto::Tcp), "{dst}");
+            assert!(!flow_ok(&policy, dst, Proto::Udp), "{dst}");
+        }
+        let mapped = policy_of(&["::ffff:10.0.0.0/104"]);
+        assert!(flow_ok(&mapped, "[::ffff:10.1.2.3]:443", Proto::Tcp));
+    }
+
     /// The packet channel, ICMP and resolvers have no port: only an entry without a limit
     /// lets them through, so a port-limited entry never opens a whole host.
     #[test]
