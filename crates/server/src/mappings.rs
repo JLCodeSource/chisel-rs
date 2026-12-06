@@ -760,10 +760,7 @@ impl SessionMappings {
     /// them for up to `drain`, then closes the rest; how many it holds. The task belongs to
     /// the session and ends with it.
     async fn drain(&self, entry: Entry, drain: Duration) -> usize {
-        if let Some(listener) = entry.listener {
-            listener.abort();
-            let _ = listener.await;
-        }
+        abort_and_wait(entry.listener).await;
         let draining = entry.conns.len();
         if draining > 0 {
             let live = AbortOnDrop(entry.conns.into_values().collect());
@@ -833,18 +830,17 @@ async fn drain_then_close(mut live: AbortOnDrop, drain: Duration) {
 /// are gone (dropped, sockets closed) before returning the number of connections closed.
 async fn teardown(entry: Entry) -> usize {
     let closed = entry.conns.len();
-    let tasks: Vec<JoinHandle<()>> = entry
-        .listener
-        .into_iter()
-        .chain(entry.conns.into_values())
-        .collect();
-    for task in &tasks {
-        task.abort();
-    }
+    abort_and_wait(entry.listener.into_iter().chain(entry.conns.into_values())).await;
+    closed
+}
+
+/// Abort `tasks` and wait until each is gone, so what they held (sockets) is closed.
+async fn abort_and_wait(tasks: impl IntoIterator<Item = JoinHandle<()>>) {
+    let tasks: Vec<_> = tasks.into_iter().collect();
+    tasks.iter().for_each(JoinHandle::abort);
     for task in tasks {
         let _ = task.await;
     }
-    closed
 }
 
 /// The addresses `host:port` may be dialled at under `policy`: resolved once with the
