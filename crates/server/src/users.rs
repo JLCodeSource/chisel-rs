@@ -294,6 +294,47 @@ mod tests {
         }
     }
 
+    /// T-ID-4: an authfile anyone can write is warned about, and still loads (as in Go,
+    /// which has no check).
+    #[cfg(unix)]
+    #[test]
+    fn a_world_writable_authfile_is_warned_about() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir::Guard::new();
+        let path = dir.path().join("users.json");
+        std::fs::write(&path, r#"{"alice:pw": [""]}"#).unwrap();
+        let path = path.to_str().unwrap().to_owned();
+        let load = |mode: u32| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let sink = lines.clone();
+            let log = Logger::new(
+                "server",
+                false,
+                Some(chisel_core::log::LogSink::new(move |r| {
+                    sink.lock().unwrap().push(r.line())
+                })),
+            );
+            Users::load(vec![], Some(&path), log).unwrap();
+            let lines = lines.lock().unwrap().clone();
+            lines
+        };
+        assert!(
+            !load(0o600).iter().any(|l| l.contains("authfile")),
+            "quiet when private"
+        );
+        assert!(
+            !load(0o644)
+                .iter()
+                .any(|l| l.contains("writable by everyone"))
+        );
+        let lines = load(0o666);
+        let want = format!(
+            "server: users: auth file {path} is writable by everyone (mode 666); anyone could change who may connect: chmod o-w {path}"
+        );
+        assert!(lines.contains(&want), "{lines:#?}");
+    }
+
     #[test]
     fn no_auth_means_everybody_may_connect() {
         let users = load(None, None).unwrap();

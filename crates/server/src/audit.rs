@@ -204,6 +204,18 @@ mod tests {
         s.parse().unwrap()
     }
 
+    /// The audit file names identities and addresses: only its owner may read it.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_audit_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_path("mode");
+        AuditFile::open(path.to_str().unwrap()).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn the_audit_file_gets_one_json_object_per_event() {
         let path = temp_path("json");
