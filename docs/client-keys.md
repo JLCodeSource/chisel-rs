@@ -74,7 +74,8 @@ chisel client --extended --identity ~/.chisel/id_ed25519 https://chisel.example.
   starting `-----BEGIN OPENSSH PRIVATE KEY-----`), which suits container and CI secrets.
 - `--identity` without `--extended` is a usage error, `flag --identity requires --extended`.
 - With `--auth user:pass` as well, the key is tried first, under that user name, and the
-  password is the fallback (below). Without `--auth`, the client signs in with an empty user name,
+  password is the fallback (below), **only if you pin the server with `--fingerprint`**: a server
+  that refuses the key might be an impostor, and it would collect the password. Without `--auth`, the client signs in with an empty user name,
   and the server finds the identity from the key alone.
 - Once signed in, the client logs `Authenticated as identity ci (key SHA256:…)`, and the server
   logs `Open (user=ci key=SHA256:… addr=… remotes=…)`.
@@ -97,8 +98,10 @@ the last good one.
 
 - **Unknown key:** the server logs `Login failed for key SHA256:… (<addr>)`. With `--auth`, the
   client logs `Server did not accept the client key (Go chisel, chisel-rs without
-  --extended/--identities, or key not authorised): using password` and signs in by password.
-  Without it, the client fails with `server does not accept client keys, and no --auth password
+  --extended/--identities, or key not authorised): using password` and signs in by password,
+  provided `--fingerprint` is set. Without a pinned fingerprint the client sends no password and
+  fails with `… not sending the --auth password to a server that is not pinned: set --fingerprint
+  to allow the fallback`. Without `--auth`, the client fails with `server does not accept client keys, and no --auth password
   is set`.
 - **Right key, wrong name:** a key presented as user `bob` that belongs to `alice` is refused,
   `Login failed for key SHA256:… as "bob": key belongs to "alice"`.
@@ -109,8 +112,9 @@ the last good one.
 - **A Go client** never uses a key. Against a chisel-rs server with identities it signs in by
   password as always, and its session's `Open` line is Go's.
 - **A Go server** advertises passwords only. A chisel-rs client with `--identity` tries its key
-  once, which Go refuses without logging anything; then it uses `--auth`, or fails with the
-  message above when there is none.
+  once, which Go refuses without logging anything; then it uses `--auth` (pin the Go server with
+  `--fingerprint`, or the client refuses to send it), or fails with the message above when there
+  is none.
 - A chisel-rs server without `--extended` or `--identities` behaves exactly like Go.
 
 ## With a chain
