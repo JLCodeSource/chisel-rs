@@ -113,16 +113,19 @@ impl ClientArgs {
         if self.vpn_socks.is_some() {
             used.push("--vpn-socks");
         }
+        if self.vpn_http.is_some() {
+            used.push("--vpn-http");
+        }
         if !self.vpn_route.is_empty() {
             used.push("--vpn-route");
         }
         used
     }
 
-    /// `--vpn-route` without `--vpn-socks`: a usage error.
+    /// `--vpn-route` without a proxy (`--vpn-socks` or `--vpn-http`): a usage error.
     pub fn vpn_flags_need_vpn_socks(&self) -> Result<(), String> {
-        if !self.vpn_route.is_empty() && self.vpn_socks.is_none() {
-            return Err("flag --vpn-route requires --vpn-socks".into());
+        if !self.vpn_route.is_empty() && self.vpn_socks.is_none() && self.vpn_http.is_none() {
+            return Err("flag --vpn-route requires --vpn-socks or --vpn-http".into());
         }
         Ok(())
     }
@@ -130,21 +133,25 @@ impl ClientArgs {
 
 /// The VPN of `--vpn-socks` and `--vpn-route`, or `None` without them.
 fn vpn_config(args: &ClientArgs) -> Result<Option<VpnConfig>, String> {
-    let Some(socks) = &args.vpn_socks else {
+    if args.vpn_socks.is_none() && args.vpn_http.is_none() {
         return Ok(None);
-    };
+    }
     let invalid = |flag: &str, why: String| format!("invalid value for flag {flag}: {why}");
-    let addr = match socks.parse::<u16>() {
-        Ok(port) => SocketAddr::from(([127, 0, 0, 1], port)),
-        Err(_) => socks.parse().map_err(|_| {
-            invalid(
-                "--vpn-socks",
-                format!("{socks:?}: not a port or an address:port"),
-            )
-        })?,
+    let listen = |flag: &str, value: &Option<String>| -> Result<Option<SocketAddr>, String> {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        match value.parse::<u16>() {
+            Ok(port) => Ok(Some(SocketAddr::from(([127, 0, 0, 1], port)))),
+            Err(_) => value
+                .parse()
+                .map(Some)
+                .map_err(|_| invalid(flag, format!("{value:?}: not a port or an address:port"))),
+        }
     };
     let mut vpn = VpnConfig::default();
-    vpn.socks = Some(addr);
+    vpn.socks = listen("--vpn-socks", &args.vpn_socks)?;
+    vpn.http = listen("--vpn-http", &args.vpn_http)?;
     vpn.routes = args
         .vpn_route
         .iter()

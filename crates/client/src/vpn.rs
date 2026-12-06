@@ -74,10 +74,8 @@ use crate::log::{debug, info};
 use crate::connect::Handler;
 
 mod dns;
-#[allow(dead_code)] // Served once the proxy is (the green step).
 mod http;
 mod socks;
-pub(crate) use socks::serve as serve_socks;
 
 /// One SSH connection to the server.
 type Session = russh::client::Handle<Handler>;
@@ -361,6 +359,7 @@ pub(crate) struct Vpn {
     mtu: usize,
     device: Option<PacketDevice>,
     socks: Option<SocketAddr>,
+    http: Option<SocketAddr>,
     /// The current connection's outcome: `None` while (re)connecting.
     state: watch::Sender<Option<Result<VpnSetup, VpnError>>>,
     /// Where flows open while the VPN is up: `None` otherwise.
@@ -393,6 +392,7 @@ impl Vpn {
             mtu: config.mtu,
             device: config.device.clone(),
             socks: config.socks,
+            http: config.http,
             state: watch::Sender::new(None),
             flows: watch::Sender::new(None),
             log,
@@ -495,9 +495,38 @@ impl Vpn {
     }
 
     /// A TCP connection to `dst` through the current connection's VPN.
-    /// The local address of the SOCKS5 proxy into the VPN, if there is one.
-    pub(crate) fn socks(&self) -> Option<SocketAddr> {
-        self.socks
+    /// Bind userspace mode's proxies, SOCKS5 and HTTP, and give what serves them until it is
+    /// dropped; `None` without either.
+    pub(crate) async fn bind_proxies(
+        self: &Arc<Self>,
+    ) -> io::Result<Option<impl std::future::Future<Output = ()> + Send + 'static>> {
+        if self.socks.is_none() && self.http.is_none() {
+            return Ok(None);
+        }
+        let bind = |addr: Option<SocketAddr>| async move {
+            match addr {
+                Some(addr) => tokio::net::TcpListener::bind(addr).await.map(Some),
+                None => Ok(None),
+            }
+        };
+        let socks = bind(self.socks).await?;
+        let http = bind(self.http).await?;
+        let (for_socks, for_http) = (self.clone(), self.clone());
+        Ok(Some(async move {
+            let socks = async {
+                match socks {
+                    Some(l) => socks::serve(l, for_socks).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let http = async {
+                match http {
+                    Some(l) => http::serve(l, for_http).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::join!(socks, http);
+        }))
     }
 
     /// A TCP connection to `dst` through the current connection's VPN: a `vpn-tcp@D` flow
