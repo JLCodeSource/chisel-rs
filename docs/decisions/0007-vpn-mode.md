@@ -256,8 +256,8 @@ The server checks every flow open and every packet against the session's identit
 list, and refuses with `prohibited` otherwise. The authfile's existing address regexes keep
 governing plain `chisel` channels only. CIDRs, not regexes, because the destination is an IP and
 port: prefix matching is exact, whereas unanchored regexes over addresses are the trap documented
-in Go's `--authfile` help. Reloading the authfile applies to new flows, and does not interrupt
-established ones, like Go's remotes.
+in Go's `--authfile` help. Reloading the authfile applies to new flows, and closes the established
+flows the new policy no longer allows (unlike Go's remotes, which a reload leaves running).
 
 ### 8. The platform adapter interface
 
@@ -387,7 +387,7 @@ extended-but-alone lane (0005 §5) must stay green with `vpn` compiled in.
 - **Extension suite (`conformance/ext/`, 0005 §6):**
   - rust-rust `TestExtVpn…` in userspace mode: `curl` through the VPN's SOCKS5 port to a test
     server behind the chisel server, UDP via a DNS-style echo, policy refusal, address stability
-    per key, and a reload changing policy for new flows only;
+    per key, and a reload changing policy for new flows and closing the disallowed established ones;
   - go-rust / rust-go `TestExtVpnFallback…`: the VPN fails with the named error, and plain remotes
     in the same session work.
 - **Linux TUN lane (CI, GitHub-hosted, `sudo` only to create a user-owned TUN once):** the same

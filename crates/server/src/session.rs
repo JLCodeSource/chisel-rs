@@ -343,6 +343,7 @@ where
             vpn_mtu: None,
             packets_open: false,
             udp_flows: Arc::default(),
+            live_flows: Default::default(),
             first_request: first_request.clone(),
             authenticated: authenticated.clone(),
             opened: opened.clone(),
@@ -469,6 +470,8 @@ struct ChiselHandler {
     packets_open: bool,
     /// This session's open `vpn-udp@D` flows, capped by `CHISEL_UDP_MAX_CONNS` (§4).
     udp_flows: Arc<AtomicUsize>,
+    /// The established VPN flows, closed when a reload stops allowing them.
+    live_flows: crate::vpn::LiveFlows,
     /// Set once the first request has arrived, to stop the config deadline.
     first_request: Arc<AtomicBool>,
     /// Notified once the client has authenticated: the config deadline starts then.
@@ -797,7 +800,13 @@ impl ChiselHandler {
             Err(refusal) => return reply.reject(refusal).await,
         };
         if self
-            .dial_and_pipe(channel, reply, &dst.to_string(), "vpn")
+            .dial_and_pipe(
+                channel,
+                reply,
+                &dst.to_string(),
+                "vpn",
+                Some((Proto::Tcp, dst)),
+            )
             .await
         {
             debug!(
@@ -860,8 +869,11 @@ impl ChiselHandler {
             self.who()
         );
         reply.accept().await;
+        let stream = self
+            .live_flows
+            .admit(Proto::Udp, dst, channel.into_stream());
         self.spawn(async move {
-            let counts = serve_udp_flow(channel.into_stream(), socket, limits).await;
+            let counts = serve_udp_flow(stream, socket, limits).await;
             flows.fetch_sub(1, Ordering::SeqCst);
             debug!(
                 log,
@@ -883,8 +895,10 @@ impl ChiselHandler {
         reply: server::ChannelOpenHandle,
         dest: &str,
         what: &'static str,
+        flow: Option<(Proto, SocketAddr)>,
     ) -> bool {
         let (id, log) = (self.id, self.options.log.clone());
+        let live = self.live_flows.clone();
         let conn = match chisel_tunnel::tcp::connect_within(dest, self.options.dial_timeout).await {
             Ok(conn) => conn,
             Err(e) => {
@@ -898,11 +912,18 @@ impl ChiselHandler {
         reply.accept().await;
         let conns = self.conns.clone();
         self.spawn(async move {
-            let (mut channel, mut conn) = (channel.into_stream(), conn);
-            counted_pipe(&conns, &mut channel, &mut conn, |l| {
-                debug!(log, "session#{id}: {what}: {l}");
-            })
-            .await;
+            let mut conn = conn;
+            let report = |l: String| debug!(log, "session#{id}: {what}: {l}");
+            match flow {
+                Some((proto, dst)) => {
+                    let mut channel = live.admit(proto, dst, channel.into_stream());
+                    counted_pipe(&conns, &mut channel, &mut conn, report).await;
+                }
+                None => {
+                    let mut channel = channel.into_stream();
+                    counted_pipe(&conns, &mut channel, &mut conn, report).await;
+                }
+            }
         });
         true
     }
@@ -1049,6 +1070,36 @@ impl ChiselHandler {
     }
 }
 
+impl ChiselHandler {
+    /// On every identities reload, close the VPN flows the identity's new policy no longer
+    /// allows (crs-wwxa.21); a removed identity has none, and is hung up by `watch_revocation`.
+    fn watch_flows(&mut self) {
+        let (Some(principal), Some(ids)) = (self.identity.clone(), self.options.identities.clone())
+        else {
+            return;
+        };
+        let mut changed = ids.subscribe();
+        changed.mark_unchanged();
+        let (flows, log, id, who) = (
+            self.live_flows.clone(),
+            self.options.log.clone(),
+            self.id,
+            self.who(),
+        );
+        self.spawn(async move {
+            while changed.changed().await.is_ok() {
+                let policy = ids.get(&principal.name).and_then(|identity| identity.vpn);
+                for (proto, dst) in flows.close_disallowed(policy.as_ref()) {
+                    info!(
+                        log,
+                        "session#{id}: vpn: closed {proto} flow to {dst} for {who}: no longer allowed by its policy (identities reload)"
+                    );
+                }
+            }
+        });
+    }
+}
+
 /// The log line for a session whose key was revoked.
 fn revoked(principal: &Principal) -> String {
     format!(
@@ -1066,6 +1117,7 @@ impl Handler for ChiselHandler {
         // A stored permit if the deadline is not waiting yet.
         self.authenticated.notify_one();
         self.watch_revocation(session);
+        self.watch_flows();
         if !self.close_if_user_removed(session)? {
             debug!(
                 self.options.log,
@@ -1290,7 +1342,7 @@ impl Handler for ChiselHandler {
             });
             return Ok(());
         }
-        self.dial_and_pipe(channel, reply, &dest, "tun").await;
+        self.dial_and_pipe(channel, reply, &dest, "tun", None).await;
         Ok(())
     }
 }
