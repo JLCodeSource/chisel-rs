@@ -280,33 +280,20 @@ impl Tun {
             let fd = fd.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 65536];
-                loop {
-                    let Ok(mut ready) = fd.readable().await else {
+                while let Ok(n) = ready(&fd, Interest::READABLE, |raw| read(raw, &mut buf)).await {
+                    if to_tunnel.send(buf[..n].to_vec()).await.is_err() {
                         return;
-                    };
-                    match ready.try_io(|inner| read(inner.as_raw_fd(), &mut buf)) {
-                        Ok(Ok(n)) => {
-                            if to_tunnel.send(buf[..n].to_vec()).await.is_err() {
-                                return;
-                            }
-                        }
-                        Ok(Err(_)) => return,
-                        Err(_would_block) => {}
                     }
                 }
             })
         };
         let writer = tokio::spawn(async move {
             while let Some(packet) = from_tunnel.recv().await {
-                loop {
-                    let Ok(mut ready) = fd.writable().await else {
-                        return;
-                    };
-                    match ready.try_io(|inner| write(inner.as_raw_fd(), &packet)) {
-                        Ok(Ok(_)) => break,
-                        Ok(Err(_)) => return,
-                        Err(_would_block) => {}
-                    }
+                if ready(&fd, Interest::WRITABLE, |raw| write(raw, &packet))
+                    .await
+                    .is_err()
+                {
+                    return;
                 }
             }
         });
@@ -325,6 +312,21 @@ impl Drop for TunTasks {
     fn drop(&mut self) {
         self.reader.abort();
         self.writer.abort();
+    }
+}
+
+/// Run `op` on the descriptor once it is ready for `interest`, again after each spurious
+/// wake-up.
+async fn ready<T>(
+    fd: &AsyncFd<OwnedFd>,
+    interest: Interest,
+    mut op: impl FnMut(RawFd) -> io::Result<T>,
+) -> io::Result<T> {
+    loop {
+        let mut guard = fd.ready(interest).await?;
+        if let Ok(result) = guard.try_io(|inner| op(inner.as_raw_fd())) {
+            return result;
+        }
     }
 }
 
