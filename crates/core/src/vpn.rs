@@ -333,6 +333,7 @@ pub fn inspect(packet: &[u8]) -> Option<PacketInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mappings::Proto;
     use std::net::Ipv6Addr;
 
     fn p(s: &str) -> Prefix {
@@ -464,6 +465,120 @@ mod tests {
             assert!(named.allows(ip.parse().unwrap()), "{ip}");
         }
         assert!(!named.allows("169.254.0.1".parse().unwrap()));
+    }
+
+    fn policy_of(allow: &[&str]) -> VpnPolicy {
+        serde_json::from_value(serde_json::json!({ "allow": allow })).unwrap()
+    }
+
+    fn flow_ok(policy: &VpnPolicy, dst: &str, proto: Proto) -> bool {
+        policy.allows_flow(dst.parse().unwrap(), proto)
+    }
+
+    /// 0007 §7: an entry may name ports and a protocol after its prefix; without them it
+    /// allows every port of both.
+    #[test]
+    fn an_entry_may_limit_ports_and_protocol() {
+        let policy = policy_of(&[
+            "10.1.2.3/32:443/tcp",
+            "10.2.0.0/16:22,8000-8099",
+            "fd00::5/128:53/udp",
+            "10.3.0.0/16",
+        ]);
+        assert!(flow_ok(&policy, "10.1.2.3:443", Proto::Tcp));
+        assert!(!flow_ok(&policy, "10.1.2.3:443", Proto::Udp), "protocol");
+        assert!(!flow_ok(&policy, "10.1.2.3:80", Proto::Tcp), "port");
+        assert!(!flow_ok(&policy, "10.1.2.4:443", Proto::Tcp), "address");
+        for proto in [Proto::Tcp, Proto::Udp] {
+            assert!(flow_ok(&policy, "10.2.9.9:22", proto));
+            assert!(flow_ok(&policy, "10.2.9.9:8050", proto));
+            assert!(!flow_ok(&policy, "10.2.9.9:8100", proto));
+            assert!(flow_ok(&policy, "10.3.0.1:1", proto), "no limit");
+            assert!(flow_ok(&policy, "10.3.0.1:65535", proto), "no limit");
+        }
+        assert!(flow_ok(&policy, "[fd00::5]:53", Proto::Udp));
+        assert!(!flow_ok(&policy, "[fd00::5]:53", Proto::Tcp));
+    }
+
+    /// The packet channel, ICMP and resolvers have no port: only an entry without a limit
+    /// lets them through, so a port-limited entry never opens a whole host.
+    #[test]
+    fn a_limited_entry_does_not_allow_portless_traffic() {
+        let policy = policy_of(&["10.1.2.3/32:443/tcp", "10.3.0.0/16"]);
+        assert!(!policy.allows("10.1.2.3".parse().unwrap()));
+        assert!(policy.allows("10.3.0.9".parse().unwrap()));
+    }
+
+    /// Route grants stay prefix-only: a limited entry still routes its prefix, and the
+    /// limit is enforced where flows open.
+    #[test]
+    fn route_grants_ignore_ports_and_protocols() {
+        let policy = policy_of(&["10.1.2.3/32:443/tcp", "10.3.0.0/16", "10.2.0.0/16:22"]);
+        assert_eq!(
+            policy.prefixes(),
+            ps(&["10.1.2.3/32", "10.3.0.0/16", "10.2.0.0/16"])
+        );
+        assert_eq!(
+            grant(&ps(&["10.0.0.0/8"]), &policy.prefixes()),
+            ps(&["10.1.2.3/32", "10.2.0.0/16", "10.3.0.0/16"])
+        );
+    }
+
+    /// The internal-address rule of `allows` holds for flows, with ports as well.
+    #[test]
+    fn internal_destinations_stay_named_when_ports_are_listed() {
+        let wide = policy_of(&["0.0.0.0/0:443", "::/0:443/tcp"]);
+        for dst in ["127.0.0.1:443", "169.254.169.254:443", "[::1]:443"] {
+            assert!(!flow_ok(&wide, dst, Proto::Tcp), "{dst}");
+        }
+        assert!(flow_ok(&wide, "8.8.8.8:443", Proto::Tcp));
+        let named = policy_of(&["127.0.0.0/8:8080", "169.254.169.254/32:80/tcp"]);
+        assert!(flow_ok(&named, "127.0.0.1:8080", Proto::Udp));
+        assert!(!flow_ok(&named, "127.0.0.1:8081", Proto::Tcp));
+        assert!(flow_ok(&named, "169.254.169.254:80", Proto::Tcp));
+        assert!(!flow_ok(&named, "169.254.169.254:80", Proto::Udp));
+    }
+
+    /// Entries read back as written, whatever the spacing of their port lists.
+    #[test]
+    fn entries_display_in_the_form_they_are_read() {
+        let allow = [
+            "10.1.2.3/32:443/tcp",
+            "10.2.0.0/16:22,8000-8099",
+            "fd00::/8",
+        ];
+        let policy = policy_of(&allow);
+        let shown: Vec<String> = policy.allow.iter().map(|e| e.to_string()).collect();
+        assert_eq!(shown, allow);
+        assert_eq!(
+            policy_of(&["10.1.2.3:443"]).allow[0].to_string(),
+            "10.1.2.3/32:443",
+            "a bare address is a prefix of one"
+        );
+    }
+
+    #[test]
+    fn a_bad_entry_fails_the_load() {
+        for bad in [
+            "10.0.0.0/8:",
+            "10.0.0.0/8:0",
+            "10.0.0.0/8:70000",
+            "10.0.0.0/8:9-1",
+            "10.0.0.0/8:443/",
+            "10.0.0.0/8:443/icmp",
+            "10.0.0.0/8:443/tcp/udp",
+            "10.0.0.1/8:443/tcp",
+            "10.0.0.0/33:443",
+            ":443",
+        ] {
+            let allow = serde_json::json!({ "allow": [bad] });
+            let err = serde_json::from_value::<VpnPolicy>(allow).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("invalid allow entry {bad:?}")),
+                "{bad}: {err}"
+            );
+        }
     }
 
     /// 0007 §2.3: a `vpn-udp@D` frame is a big-endian `uint16` length, then the payload.

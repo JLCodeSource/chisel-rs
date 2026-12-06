@@ -2591,6 +2591,41 @@ pub(crate) mod tests {
             }
         }
 
+        /// §7: an `allow` entry that names ports and a protocol limits `vpn-tcp@D` to them:
+        /// the right port is dialled, any other port or the other protocol is refused.
+        #[tokio::test]
+        async fn a_tcp_flow_is_limited_to_the_ports_and_protocol_of_its_entry() {
+            let target = echo_server().await;
+            let port = target.port();
+            let other = if port == 1025 { 1026 } else { port + 1 };
+            let (_file, ids) = alice_may_reach(
+                "tcp-ports",
+                &[
+                    &format!("127.0.0.1/32:{port}/tcp"),
+                    "10.0.0.0/8:443/udp",
+                    "192.0.2.0/24:80",
+                ],
+            );
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let (handle, _stop) = set_up(options).await;
+            let channel = handle
+                .channel_open_custom(tcp_channel(), &flow(&target.to_string()))
+                .await
+                .unwrap();
+            round_trip(&mut channel.into_stream(), b"on the listed port").await;
+            for dst in [
+                format!("127.0.0.1:{other}"),
+                "10.0.0.5:443".to_owned(),
+                "192.0.2.1:8080".to_owned(),
+            ] {
+                let opened = handle.channel_open_custom(tcp_channel(), &flow(&dst)).await;
+                assert_eq!(
+                    refusal(opened),
+                    (1, format!("vpn flow to {dst} not allowed"))
+                );
+            }
+        }
+
         /// §2.3, §4: a failed dial is the open failure the `chisel` channel sends, so the
         /// client can answer the SYN with a RST.
         #[tokio::test]
@@ -2726,6 +2761,38 @@ pub(crate) mod tests {
             );
             let lines = lines.lock().unwrap().clone();
             assert!(lines.iter().any(|l| l.contains(&want)), "{lines:#?}");
+        }
+
+        /// §7: a UDP flow is limited by the entry's ports and protocol as a TCP flow is: a
+        /// `/tcp` entry never opens a UDP flow, and another port is refused.
+        #[tokio::test]
+        async fn a_udp_flow_is_limited_to_the_ports_and_protocol_of_its_entry() {
+            let target = udp_echo_server().await;
+            let port = target.port();
+            let other = if port == 1025 { 1026 } else { port + 1 };
+            let (_file, ids) = alice_may_reach(
+                "udp-ports",
+                &[
+                    &format!("127.0.0.1/32:{port}/udp"),
+                    &format!("127.0.0.2/32:{port}/tcp"),
+                ],
+            );
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let (handle, _stop) = set_up(options).await;
+            let channel = handle
+                .channel_open_custom(udp_channel(), &flow(&target.to_string()))
+                .await
+                .unwrap();
+            let mut stream = channel.into_stream();
+            stream.write_all(&datagrams(&[b"listed"])).await.unwrap();
+            assert_eq!(next_datagram(&mut stream).await, b"listed");
+            for dst in [format!("127.0.0.1:{other}"), format!("127.0.0.2:{port}")] {
+                let opened = handle.channel_open_custom(udp_channel(), &flow(&dst)).await;
+                assert_eq!(
+                    refusal(opened),
+                    (1, format!("vpn flow to {dst} not allowed"))
+                );
+            }
         }
 
         /// §7: the same policy check as TCP flows, logged as a UDP flow.
