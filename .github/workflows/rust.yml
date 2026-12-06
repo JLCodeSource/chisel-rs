@@ -132,12 +132,33 @@ jobs:
       - run: cargo test -p chisel-rs-client --features vpn
       - run: cargo build --release
 
+  # A real TUN, made as an admin would (crs-10g.4, decision 0007 §8): the unprivileged test
+  # process opens it by name. The test skips, with its reason, where no device is named.
+  tun:
+    name: real TUN (Linux)
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Create the TUN once, as the admin step
+        run: |
+          sudo ip tuntap add dev chisel-ci0 mode tun user "$(id -un)"
+          sudo ip addr add 10.77.0.1/24 dev chisel-ci0
+          sudo ip link set dev chisel-ci0 up
+      - name: Carry packets through it, unprivileged
+        env:
+          CHISEL_TEST_TUN: chisel-ci0
+        run: cargo test -p chisel-rs-client --features vpn --lib vpn::tun -- --nocapture
+
   # The required check (docs/orchestration.md, "Branch protection"): passes when every job
   # passed or the path filter skipped it, fails when one failed or was cancelled. always(),
   # because a skipped gate would count as passing.
   gate:
     name: Rust gate
-    needs: [changes, rust, doc, russh, os]
+    needs: [changes, rust, doc, russh, os, tun]
     if: always()
     runs-on: ubuntu-latest
     steps:

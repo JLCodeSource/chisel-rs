@@ -570,12 +570,18 @@ mod tests {
         // The kernel sends a datagram to an address on the device's subnet: it arrives.
         let sock = std::net::UdpSocket::bind("10.77.0.1:0").unwrap();
         sock.send_to(b"ping", "10.77.0.2:9").unwrap();
-        let got =
-            tokio::time::timeout(Duration::from_secs(5), device.to_tunnel.lock().await.recv())
-                .await
-                .expect("a packet from the kernel")
-                .unwrap();
-        assert_eq!(got[0] >> 4, 4, "an IPv4 packet with no packet-info header");
+        // The kernel also sends IPv6 router solicitations and the like on a new interface:
+        // skip to the datagram's packet.
+        let got = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let packet = device.to_tunnel.lock().await.recv().await.unwrap();
+                if packet.len() >= 20 && packet[0] >> 4 == 4 && packet[16..20] == [10, 77, 0, 2] {
+                    break packet;
+                }
+            }
+        })
+        .await
+        .expect("an IPv4 packet to the peer address, with no packet-info header");
         assert_eq!(&got[16..20], &[10, 77, 0, 2], "to the peer address");
         // A packet we write is delivered to the socket that is bound for it.
         let port = sock.local_addr().unwrap().port();
