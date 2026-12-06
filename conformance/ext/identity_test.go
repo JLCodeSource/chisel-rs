@@ -20,6 +20,7 @@ import (
 const (
 	keyFallback  = "Server did not accept the client key (Go chisel, chisel-rs without --extended/--identities, or key not authorised): using password"
 	keyNoPasswd  = "server does not accept client keys, and no --auth password is set"
+	keyUnpinned  = "not sending the --auth password to a server that is not pinned"
 	identityWait = 10 * time.Second
 )
 
@@ -86,7 +87,7 @@ func TestExtIdentityUnknownKeyFallsBackToPassword(t *testing.T) {
 	srv, _ := identityServer(t, map[string]harness.Identity{"alice": {Keys: []string{known.Public}, Remotes: []string{"*"}}},
 		"--authfile", harness.WriteAuthFile(t, "bob", "pass-b", ""))
 	remote, local := echoRemote(t)
-	c := harness.StartClient(t, withKey(srv, stranger, "--auth", "bob:pass-b"), remote)
+	c := harness.StartClient(t, withKey(srv, stranger, "--auth", "bob:pass-b", "--fingerprint", srv.Fingerprint(t)), remote)
 	harness.AssertRoundTrip(t, local)
 	c.WaitLog(t, keyFallback, identityWait)
 	if strings.Contains(c.Logs(), "Authenticated as identity") {
@@ -94,6 +95,22 @@ func TestExtIdentityUnknownKeyFallsBackToPassword(t *testing.T) {
 	}
 	srv.WaitLog(t, "Login failed for key "+stranger.Fingerprint, identityWait)
 	srv.WaitLog(t, "Open (user=bob addr=", identityWait)
+}
+
+// Without --fingerprint a refused key is a login failure: the server is unproven, so the
+// password is not sent, and the error says how to allow the fallback (crs-wwxa.16).
+func TestExtIdentityUnpinnedClientDoesNotSendItsPassword(t *testing.T) {
+	harness.RequireCombo(t, "rust", "rust")
+	known, stranger := harness.NewClientKey(t), harness.NewClientKey(t)
+	srv, _ := identityServer(t, map[string]harness.Identity{"alice": {Keys: []string{known.Public}, Remotes: []string{"*"}}},
+		"--authfile", harness.WriteAuthFile(t, "bob", "pass-b", ""))
+	logs := failsToConnect(t, withKey(srv, stranger, "--auth", "bob:pass-b"))
+	if !strings.Contains(logs, keyUnpinned) || !strings.Contains(logs, "--fingerprint") {
+		t.Fatalf("no %q in:\n%s", keyUnpinned, logs)
+	}
+	if strings.Contains(srv.Logs(), "Open (user=bob") {
+		t.Fatalf("the password was sent:\n%s", srv.Logs())
+	}
 }
 
 // An unknown key without --auth fails, with the reason.
@@ -232,7 +249,7 @@ func TestExtFallbackIdentityGoServerUsesPassword(t *testing.T) {
 	key := harness.NewClientKey(t)
 	srv := harness.StartServer(t, "--authfile", harness.WriteAuthFile(t, "bob", "pass-b", ""))
 	remote, local := echoRemote(t)
-	c := harness.StartClient(t, withKey(srv, key, "--auth", "bob:pass-b"), remote)
+	c := harness.StartClient(t, withKey(srv, key, "--auth", "bob:pass-b", "--fingerprint", srv.Fingerprint(t)), remote)
 	harness.AssertRoundTrip(t, local)
 	c.WaitLog(t, keyFallback, identityWait)
 	srv.WaitLog(t, "Open (user=bob addr=", identityWait)

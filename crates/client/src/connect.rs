@@ -965,6 +965,22 @@ where
     Ok((session, (closed, cause)))
 }
 
+/// Whether a refused client key may fall back to the `--auth` password, or why not. Only a
+/// pinned `--fingerprint` proves the server is not an impostor that refused the key to collect
+/// the password (threat T-ID-2, crs-wwxa.16).
+fn password_fallback(opts: &Options<'_>) -> Result<(), &'static str> {
+    if opts.auth.is_none() {
+        return Err("server does not accept client keys, and no --auth password is set");
+    }
+    if opts.fingerprint.is_empty() {
+        return Err(
+            "server does not accept the client key, and not sending the --auth password to a \
+             server that is not pinned: set --fingerprint to allow the fallback",
+        );
+    }
+    Ok(())
+}
+
 /// Authenticates `session`: by the client key first when there is one (decision 0006 §4),
 /// then by the `--auth` password, as Go does.
 async fn authenticate(session: &mut Handle<Handler>, opts: Options<'_>) -> Result<(), String> {
@@ -979,11 +995,8 @@ async fn authenticate(session: &mut Handle<Handler>, opts: Options<'_>) -> Resul
         if result.success() {
             return Ok(());
         }
-        if opts.auth.is_none() {
-            return Err(log_handshake_failed(
-                log,
-                "server does not accept client keys, and no --auth password is set",
-            ));
+        if let Err(why) = password_fallback(&opts) {
+            return Err(log_handshake_failed(log, why));
         }
         info!(
             log,
@@ -1845,6 +1858,7 @@ chisel-rs without --extended/--identities, or key not authorised): using passwor
             log: &log,
             auth: Some(&auth),
             identity: Some(&identity),
+            fingerprint: server.fingerprint(),
             ..Options::default()
         };
         let (session, _ended) = authenticate(&server, opts).await.expect("fallback failed");
@@ -1853,6 +1867,33 @@ chisel-rs without --extended/--identities, or key not authorised): using passwor
             .expect("config refused");
         assert!(
             lines.lock().unwrap().iter().any(|l| l == FALLBACK_LINE),
+            "{:?}",
+            lines.lock().unwrap()
+        );
+    }
+
+    /// crs-wwxa.16: the fallback needs a pinned `--fingerprint`. Unpinned, the server is
+    /// unproven, so the password is not sent (it is right, so connecting would prove it was)
+    /// and the error says how to allow the fallback.
+    #[tokio::test]
+    async fn a_refused_key_without_a_pinned_fingerprint_does_not_send_the_password() {
+        let auth = alice();
+        let server = embedded_server(&auth).await;
+        let (log, lines) = recording_log();
+        let identity = test_identity();
+        let opts = Options {
+            log: &log,
+            auth: Some(&auth),
+            identity: Some(&identity),
+            ..Options::default()
+        };
+        let err = authenticate(&server, opts).await.err().expect("connected");
+        assert!(
+            err.contains("not sending the --auth password") && err.contains("--fingerprint"),
+            "{err}"
+        );
+        assert!(
+            !lines.lock().unwrap().iter().any(|l| l == FALLBACK_LINE),
             "{:?}",
             lines.lock().unwrap()
         );
@@ -1887,6 +1928,7 @@ chisel-rs without --extended/--identities, or key not authorised): using passwor
             log: &log,
             auth: Some(&wrong),
             identity: Some(&identity),
+            fingerprint: server.fingerprint(),
             ..Options::default()
         };
         let err = authenticate(&server, opts).await.err().expect("connected");
