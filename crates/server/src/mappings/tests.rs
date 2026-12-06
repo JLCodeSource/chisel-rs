@@ -595,8 +595,11 @@ async fn a_drain_lets_connections_finish_and_closes_the_rest_at_the_deadline() {
         started.elapsed() < Duration::from_millis(1000),
         "the reply waited"
     );
+    // Windows retries a connect to a closed port for about two seconds, longer than this
+    // drain, so the probe gives up early: a live listener would accept at once.
+    let probe = addr.parse().unwrap();
     assert!(
-        std::net::TcpStream::connect(&addr).is_err(),
+        std::net::TcpStream::connect_timeout(&probe, Duration::from_millis(200)).is_err(),
         "something still listens on the removed bind"
     );
     let list = f.request(wire::LIST, serde_json::json!({})).await.unwrap();
