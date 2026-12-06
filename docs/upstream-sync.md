@@ -75,9 +75,9 @@ Work through it on the same branch, and record what you did in the PR body.
    - run the matrix. Where a Rust combo fails, **do not** add it to the Rust expectations: file a
      bead per gap (`bd create … --deps discovered-from:<sync bead>`), and the Rust port catches up
      red-green-refactor as usual.
-5. **Re-run govulncheck.** `scripts/govulncheck-conformance` for our module, and a binary scan of
-   upstream:
-   `cd upstream/chisel && go build -o /tmp/chisel-up . && govulncheck -mode binary /tmp/chisel-up`.
+5. **Re-run govulncheck.** `scripts/govulncheck-conformance` for our module, and
+   `scripts/govulncheck-upstream` for upstream (a binary scan; it reports and never fails, and the
+   weekly `Govulncheck` workflow runs both).
    Update "Known vulnerability findings" in UPSTREAM.md, and close the parts of crs-9ax that the
    release fixed.
 6. **Docs.** Port wanted changes from upstream's `README.md` into the root `README.md` (below its
