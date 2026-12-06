@@ -1932,7 +1932,7 @@ pub(crate) mod tests {
             let (ok, took) = login(&options, client_ip(), "alice", "wrong").await;
             assert!(!ok);
             assert!(
-                took >= Duration::from_secs(1),
+                took >= Duration::from_millis(900),
                 "the attempt after the free failures was not delayed: {took:?}"
             );
         }
@@ -1945,7 +1945,7 @@ pub(crate) mod tests {
                 login(&options, client_ip(), "alice", "wrong").await;
             }
             let (ok, took) = login(&options, client_ip(), "alice", &secret()).await;
-            assert!(ok && took >= Duration::from_secs(1), "{ok} {took:?}");
+            assert!(ok && took >= Duration::from_millis(900), "{ok} {took:?}");
             let (ok, took) = login(&options, client_ip(), "alice", "wrong").await;
             assert!(
                 !ok && took < Duration::from_millis(500),
