@@ -235,6 +235,9 @@ async fn tls_handshake_errors_reach_the_sink_without_a_prefix() {
     config.tls.domains = vec!["example.com".into()];
     config.log = Some(sink);
     // No ACME cache at all (`-` disables it), so nothing is written under the user's home.
+    // SAFETY: the one environment write in this test binary, made before the server it is for
+    // starts any thread of its own; no other test here reads or writes CHISEL_LE_CACHE, and the
+    // harness's own threads only read variables they read on start-up.
     unsafe { std::env::set_var("CHISEL_LE_CACHE", "-") };
     let server = server::Server::new(config).unwrap();
     server.start("127.0.0.1", "0").await.unwrap();
