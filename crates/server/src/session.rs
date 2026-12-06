@@ -1964,6 +1964,42 @@ pub(crate) mod tests {
             }
         }
 
+        /// B-204: an address holding its cap of unauthenticated connections is refused the next,
+        /// and a freed slot is usable again. Over real sockets: the slot is taken at accept.
+        #[tokio::test]
+        async fn the_per_address_cap_refuses_the_next_connection() {
+            use tokio::io::AsyncReadExt;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let key = chisel_core::keys::PrivateKey::from_seed(b"cap").host_key();
+            let options = options(Some(Throttle::new(5, 1)), crate::log::stderr());
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                let _ = serve(listener, &key, options, async {
+                    let _ = stopped.await;
+                })
+                .await;
+            });
+            let settle = || tokio::time::sleep(Duration::from_millis(150));
+            let mut first = TcpStream::connect(addr).await.unwrap();
+            settle().await;
+            let mut second = TcpStream::connect(addr).await.unwrap();
+            let mut buf = [0u8; 16];
+            let refused = tokio::time::timeout(Duration::from_secs(5), second.read(&mut buf)).await;
+            assert!(
+                matches!(refused, Ok(Ok(0))),
+                "the second connection was not closed: {refused:?}"
+            );
+            let held = tokio::time::timeout(Duration::from_millis(300), first.read(&mut buf)).await;
+            assert!(held.is_err(), "the first connection was closed: {held:?}");
+            drop(first);
+            settle().await;
+            let mut third = TcpStream::connect(addr).await.unwrap();
+            let open = tokio::time::timeout(Duration::from_millis(300), third.read(&mut buf)).await;
+            assert!(open.is_err(), "a freed slot was not usable: {open:?}");
+            drop(stop);
+        }
+
         /// A source that is throttled is logged.
         #[tokio::test(start_paused = true)]
         async fn a_throttled_source_is_logged() {
