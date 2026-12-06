@@ -447,6 +447,14 @@ extended-but-alone lane (0005 §5) must stay green with `vpn-offer` compiled in.
 2. **Wire and client acceptor:** the `vpn-offer` capability, `vpn-offer@D`, the shared egress
    forwarder moved out of the server, the client accepting server-opened flows with §4's checks;
    in-process tests with a raw server.
+   *Done (crs-10g.22), with these choices:* the client's offers are `VpnConfig::offers` (the
+   VPN's own settings), not a field of `Config`; they are sent after `vpn-setup@D` whether or
+   not it succeeded, so an identity that only offers needs no `allow`; the exit forwarder was
+   already in `chisel_tunnel` (`tcp::connect_within`, `stats::counted_pipe`,
+   `udp_flows::serve_connected`), and the last piece, the connected UDP socket, is now
+   `udp::connected`, shared by the server, the client's `R:` `/udp` mappings and the reverse
+   VPN; the client logs a refused flow at info (it has no warn level); the server's
+   `vpn_offer` setting is in the library `Config` only, its flag arrives with the proxies (step 3).
 3. **Server proxies (first consumer):** SOCKS5 and HTTP routing by destination, offline
    behaviour, limits.
 4. **Client CLI and embedding API:** `--vpn-offer`, refusal reporting, exit rule; the ext suite
