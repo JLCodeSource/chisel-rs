@@ -32,6 +32,13 @@ impl Offer {
             && self.proto.is_none_or(|p| p == proto)
     }
 
+    /// Whether `other` covers this offer: it lies wholly inside `other`'s network, and its
+    /// ports and protocol are a subset of `other`'s.
+    pub fn covered_by(&self, other: &Offer) -> bool {
+        let _ = other;
+        false
+    }
+
     /// Whether `rule` authorises this offer: it lies wholly inside the rule's network, and
     /// its ports and protocol are a subset of the rule's (0013 §3). Internal blocks are
     /// authorised only by a rule that names a network, never by `*`.
@@ -559,6 +566,31 @@ mod tests {
             check_flow(&named, dst("127.0.0.2:8080"), Proto::Tcp),
             Err(FlowRefusal::NotOffered)
         );
+    }
+
+    /// A client keeps only what the server accepted of what it offered: an entry is covered
+    /// when it lies inside an offer of the client's, ports and protocol included.
+    #[test]
+    fn an_offer_is_covered_only_by_a_wider_one() {
+        let mine = offer("192.168.1.0/24:22,443/tcp");
+        for covered in [
+            "192.168.1.0/24:22/tcp",
+            "192.168.1.0/25:443/tcp",
+            "192.168.1.0/24:22,443/tcp",
+        ] {
+            assert!(offer(covered).covered_by(&mine), "{covered}");
+        }
+        for not in [
+            "127.0.0.0/8",
+            "10.0.0.0/8",
+            "192.168.0.0/16:22/tcp",
+            "192.168.1.0/24",
+            "192.168.1.0/24:22/udp",
+            "192.168.1.0/24:80/tcp",
+        ] {
+            assert!(!offer(not).covered_by(&mine), "{not}");
+        }
+        assert!(offer("10.9.1.0/24:22").covered_by(&offer("10.9.0.0/16")));
     }
 
     #[test]

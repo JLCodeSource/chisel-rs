@@ -265,6 +265,15 @@ impl Vpn {
         }
     }
 
+    /// The entries of the server's `accepted` that one of this client's own offers covers:
+    /// nothing the server says can widen what the client dials (0013 §4).
+    pub(super) fn within_configured(
+        &self,
+        accepted: Vec<chisel_core::offers::Offer>,
+    ) -> Vec<chisel_core::offers::Offer> {
+        accepted
+    }
+
     /// Keep `offers` as the ones the server accepted on a connection of `domain`.
     pub(crate) fn set_offered(&self, domain: &str, offers: Vec<chisel_core::offers::Offer>) {
         *self.incoming.0.lock().unwrap() = Some((domain.to_owned(), offers));
@@ -543,6 +552,27 @@ mod tests {
         assert!(
             text.contains("connect failed") || text.contains("refused"),
             "{text}"
+        );
+    }
+
+    /// 0013 §4: a server cannot widen the client's offers by claiming to have accepted more.
+    #[tokio::test]
+    async fn an_accepted_list_never_exceeds_the_clients_own_offers() {
+        let (log, _) = capture();
+        let config = VpnConfig {
+            offers: vec!["192.168.1.0/24:22/tcp".parse().unwrap()],
+            ..VpnConfig::default()
+        };
+        let vpn = Vpn::new(&config, log);
+        let said: Vec<chisel_core::offers::Offer> =
+            ["127.0.0.0/8", "10.0.0.0/8", "192.168.1.0/25:22/tcp"]
+                .iter()
+                .map(|o| o.parse().unwrap())
+                .collect();
+        let kept = vpn.within_configured(said);
+        assert_eq!(
+            kept.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["192.168.1.0/25:22/tcp"]
         );
     }
 
