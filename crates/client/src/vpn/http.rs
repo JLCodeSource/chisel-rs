@@ -59,11 +59,7 @@ async fn proxy(conn: TcpStream, vpn: &Vpn) -> io::Result<()> {
         Ok(target) => target,
         Err(status) => return respond(&mut conn, status).await,
     };
-    let opened = match vpn.resolve(&host, port).await {
-        Ok(dst) => vpn.connect(dst).await,
-        Err(e) => Err(e),
-    };
-    let mut flow = match opened {
+    let mut flow = match vpn.connect_to(&host, port).await {
         Ok(flow) => flow,
         Err(e) => {
             debug!(vpn.log, "VPN: HTTP proxy CONNECT {host}:{port}: {e}");

@@ -547,6 +547,13 @@ impl Vpn {
         self.open_flow(UDP, dst).await
     }
 
+    /// A `vpn-tcp@D` flow to `host` (an address or a name, [`Vpn::resolve`]d) and `port`: what
+    /// a proxy's `CONNECT` asks for.
+    pub(crate) async fn connect_to(&self, host: &str, port: u16) -> io::Result<VpnStream> {
+        let dst = self.resolve(host, port).await?;
+        self.connect(dst).await
+    }
+
     /// `host:port` as an address to reach through the VPN (0007 §3): asked of the granted
     /// resolvers over `vpn-udp@D` flows, or of the OS resolver when none was granted. Of its
     /// addresses, the first inside the granted routes, else the first.

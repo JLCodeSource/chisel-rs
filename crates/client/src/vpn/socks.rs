@@ -73,17 +73,11 @@ async fn proxy<S>(conn: &mut S, vpn: &Vpn) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let dst = match socks::accept(conn).await? {
-        Target::Ip(dst) => dst,
-        Target::Domain(name, port) => match vpn.resolve(&name, port).await {
-            Ok(dst) => dst,
-            Err(e) => {
-                socks::reply(conn, reply_code(&e), None).await?;
-                return Err(e);
-            }
-        },
+    let opened = match socks::accept(conn).await? {
+        Target::Ip(dst) => vpn.connect(dst).await,
+        Target::Domain(name, port) => vpn.connect_to(&name, port).await,
     };
-    let mut flow = match vpn.connect(dst).await {
+    let mut flow = match opened {
         Ok(flow) => flow,
         Err(e) => {
             socks::reply(conn, reply_code(&e), None).await?;
