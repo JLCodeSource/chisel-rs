@@ -933,6 +933,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 0013 §10: `vpn_policy` (`--vpn-policy`) is an extension setting, and its lists live
+    /// with the key identities, so it needs an identities file.
+    #[test]
+    fn the_global_policy_needs_extended_and_an_identities_file() {
+        let base = || Config {
+            key_seed: "policy".into(),
+            vpn_policy: "policy.json".into(),
+            ..Config::default()
+        };
+        match Server::new(base()) {
+            Err(super::Error::Extension(e)) => assert_eq!(e, "vpn_policy requires extended"),
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("accepted without extended"),
+        }
+        let extended = Config {
+            extended: true,
+            ..base()
+        };
+        match Server::new(extended) {
+            Err(super::Error::Extension(e)) => assert_eq!(e, "vpn_policy requires identities"),
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("accepted without identities"),
+        }
+    }
+
     /// §4: an audit file that cannot be opened stops the server from starting.
     #[test]
     fn an_audit_file_that_cannot_be_opened_is_fatal() {

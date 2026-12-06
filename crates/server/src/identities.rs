@@ -312,6 +312,27 @@ pub(crate) mod tests {
             self.0.to_str().unwrap()
         }
 
+        /// A throwaway file holding `json` (the global policy of 0013 §10), `.json` too.
+        pub fn policy(tag: &str, json: &str) -> File {
+            let file = File::new(tag, &serde_json::Value::Null);
+            file.rewrite(json);
+            file
+        }
+
+        /// The identities index of this file with the global policy file `policy`.
+        pub fn load_with_policy(&self, policy: &File) -> Arc<Identities> {
+            Arc::new(
+                Identities::load_with(
+                    self.path(),
+                    Arc::default(),
+                    crate::log::stderr(),
+                    None,
+                    Some(policy.path()),
+                )
+                .unwrap(),
+            )
+        }
+
         /// The identities index of this file, loaded without password users or log capture.
         pub fn load(&self) -> Arc<Identities> {
             Arc::new(
@@ -398,6 +419,73 @@ pub(crate) mod tests {
                 ),
             ]
         );
+    }
+
+    /// 0013 §10: `--vpn-policy FILE` is read with the identities file and reloaded the same
+    /// way: a good reload applies and wakes subscribers, a bad one keeps the lists.
+    #[test]
+    fn the_global_policy_is_read_and_reloaded_with_the_identities() {
+        let file = File::new("policy-ids", &two_identities());
+        let policy = File::policy("policy-file", r#"{"deny": ["10.66.0.0/16"]}"#);
+        let ids = file.load_with_policy(&policy);
+        assert_eq!(ids.global().deny.len(), 1);
+        assert_eq!(ids.global().allow, None);
+        let mut changed = ids.subscribe();
+        changed.mark_unchanged();
+        policy.rewrite(r#"{"allow": ["10.0.0.0/8"], "deny": []}"#);
+        ids.reload().unwrap();
+        assert!(
+            changed.has_changed().unwrap(),
+            "a reload wakes the sessions"
+        );
+        assert_eq!(ids.global().allow.as_ref().map(Vec::len), Some(1));
+        assert!(ids.global().deny.is_empty());
+        policy.rewrite(r#"{"deny": ["10.0.0.0/33"]}"#);
+        let err = ids.reload().unwrap_err();
+        assert!(err.starts_with("Invalid policy file: "), "{err}");
+        assert_eq!(
+            ids.global().allow.as_ref().map(Vec::len),
+            Some(1),
+            "the previous lists stay"
+        );
+    }
+
+    /// Without the flag there are no lists, and a bad file stops the server at startup.
+    #[test]
+    fn a_missing_global_policy_is_empty_and_a_bad_one_is_a_startup_error() {
+        let file = File::new("policy-none", &two_identities());
+        assert_eq!(*file.load().global(), chisel_core::policy::Lists::default());
+        for (tag, body, why) in [
+            (
+                "policy-unknown",
+                r#"{"permit": []}"#,
+                "unknown field `permit`",
+            ),
+            ("policy-yaml", "allow: []", "expected value"),
+        ] {
+            let bad = File::policy(tag, body);
+            let err = Identities::load_with(
+                file.path(),
+                Arc::default(),
+                crate::log::stderr(),
+                None,
+                Some(bad.path()),
+            )
+            .unwrap_err();
+            assert!(
+                err.starts_with("Invalid policy file: ") && err.contains(why),
+                "{err}"
+            );
+        }
+        let err = Identities::load_with(
+            file.path(),
+            Arc::default(),
+            crate::log::stderr(),
+            None,
+            Some("/nonexistent/policy.json"),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("Failed to read policy file: "), "{err}");
     }
 
     fn vpn_pool() -> Pool {

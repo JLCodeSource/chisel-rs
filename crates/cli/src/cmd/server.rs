@@ -323,6 +323,20 @@ mod tests {
         );
     }
 
+    /// 0013 §10: `--vpn-policy FILE` is an extension flag and reaches the config.
+    #[test]
+    fn vpn_policy_is_an_extension_flag_passed_to_the_config() {
+        let args = ServerArgs {
+            extended: true,
+            identities: Some("ids.json".into()),
+            vpn_policy: Some("policy.json".into()),
+            ..ServerArgs::default()
+        };
+        assert_eq!(args.extension_flags(), ["--identities", "--vpn-policy"]);
+        assert_eq!(config_of(&args).vpn_policy, "policy.json");
+        assert_eq!(config_of(&ServerArgs::default()).vpn_policy, "");
+    }
+
     /// Decision 0005 §4: `--vpn` has wire names, so it needs `--extension-domain`; a usage
     /// error otherwise, like `--extended`.
     #[test]

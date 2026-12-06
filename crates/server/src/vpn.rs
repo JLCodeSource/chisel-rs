@@ -692,6 +692,42 @@ pub(crate) mod tests {
         );
     }
 
+    /// 0013 §10: a deny on the identity's entry, or in the global policy file, stops an echo
+    /// request to the address; a reload of either applies to the next packet.
+    #[tokio::test]
+    async fn a_deny_stops_a_packet_and_a_reload_of_it_applies() {
+        let file = File::new(
+            "vpn-deny",
+            &serde_json::json!({
+                "alice": {"keys": [alice().line], "vpn": {
+                    "allow": ["10.0.0.0/8"], "deny": ["10.9.0.0/16"]
+                }},
+            }),
+        );
+        let policy = File::policy("vpn-deny-global", r#"{"deny": ["10.8.0.0/16"]}"#);
+        let ids = file.load_with_policy(&policy);
+        let mut r = run(&ids, 1400);
+        let [fine, own, global] =
+            [[10, 0, 0, 5], [10, 9, 0, 5], [10, 8, 0, 5]].map(|a| ipv4(ICMP, a));
+        r.client
+            .write_all(&frames(&[own.clone(), global.clone(), fine.clone()]))
+            .await
+            .unwrap();
+        assert_eq!(r.egress.next().await, Some(fine.clone()));
+        assert_eq!(r.egress.next().await, None, "both denied");
+        policy.rewrite("{}");
+        ids.reload().unwrap();
+        r.client
+            .write_all(&frames(&[global.clone()]))
+            .await
+            .unwrap();
+        assert_eq!(
+            r.egress.next().await,
+            Some(global),
+            "the global deny is gone"
+        );
+    }
+
     /// §2.2: what the egress sends back reaches the client as frames.
     #[tokio::test]
     async fn egress_packets_reach_the_client_framed() {

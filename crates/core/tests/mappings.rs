@@ -6,6 +6,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use chisel_core::mappings::{MappingPolicy, Proto, parse_policy};
+use chisel_core::policy::{Consumer, Lists};
 use serde_json::json;
 
 fn policy(v: serde_json::Value) -> MappingPolicy {
@@ -684,5 +685,132 @@ fn an_ipv6_rule_does_not_allow_ipv4_through_the_mapped_form() {
     assert!(
         p.check_forward("2001:db8::1", 6000, Proto::Tcp, false, never)
             .is_ok()
+    );
+}
+
+// --- deny lists and the global lists (0013 §10) ----------------------------------------------
+
+fn ci() -> Consumer<'static> {
+    Consumer::Identity {
+        name: "ci",
+        address: None,
+    }
+}
+
+fn lists(json: &str) -> Lists {
+    serde_json::from_str(json).unwrap()
+}
+
+/// 0013 §10: `deny` sits beside `forward` and `reverse`, in the shared rule forms, and the
+/// rest of the object is as it was.
+#[test]
+fn deny_is_an_optional_sibling_of_the_rules() {
+    assert!(alice().deny.is_empty(), "the 0011 example has none");
+    let p = policy(json!({
+        "max": 1,
+        "forward": [{"to": "10.0.0.0/8", "ports": "22"}],
+        "deny": ["10.9.0.0/16", {"to": "10.2.0.0/16", "ports": "22", "proto": "tcp"}]
+    }));
+    assert_eq!(p.deny.len(), 2);
+    assert_eq!(p.deny[0].to_string(), "10.9.0.0/16");
+    assert_eq!(p.deny[1].to_string(), "10.2.0.0/16:22/tcp");
+    let e = error(json!({"max": 1, "deny": ["10.0.0.0/33"]}));
+    assert!(e.starts_with("deny rule 1: "), "{e}");
+}
+
+/// A deny wins over the forward rule that allows the destination, on each address the name
+/// resolved to; what is left is all the server dials.
+#[test]
+fn a_deny_removes_the_addresses_it_covers_from_a_forward() {
+    let p = policy(json!({
+        "max": 1,
+        "forward": [
+            {"to": "10.0.0.0/8", "ports": "22,443"},
+            {"to": "db.internal", "ports": "22"}
+        ],
+        "deny": ["10.9.0.0/16", "10.2.0.0/16:22"]
+    }));
+    let none = Lists::default();
+    let screened = |addrs: &[&str], port, global: &Lists| {
+        p.screen_forward(&ci(), global, &ips(addrs), port, Proto::Tcp)
+            .map_err(|d| d.to_string())
+    };
+    assert_eq!(screened(&["10.1.0.1"], 22, &none), Ok(ips(&["10.1.0.1"])));
+    assert_eq!(
+        screened(&["10.9.0.1", "10.1.0.1"], 22, &none),
+        Ok(ips(&["10.1.0.1"]))
+    );
+    assert_eq!(
+        screened(&["10.9.0.1"], 22, &none),
+        Err("forward 10.9.0.1:22 not allowed: deny[0]".into())
+    );
+    assert_eq!(
+        screened(&["10.2.0.1"], 22, &none),
+        Err("forward 10.2.0.1:22 not allowed: deny[1]".into())
+    );
+    assert_eq!(screened(&["10.2.0.1"], 443, &none), Ok(ips(&["10.2.0.1"])));
+    assert_eq!(
+        screened(&["10.1.0.1"], 22, &lists(r#"{"deny": ["10.1.0.0/16"]}"#)),
+        Err("forward 10.1.0.1:22 not allowed: global deny[0]".into())
+    );
+}
+
+/// The global allow list must also permit a forward's address; a reverse bind is checked
+/// the same way, as an address and port.
+#[test]
+fn the_global_lists_screen_forwards_and_binds() {
+    let p = alice();
+    let global =
+        lists(r#"{"allow": ["10.0.0.0/8:22", "127.0.0.1:20000-20099"], "deny": ["10.6.0.0/16"]}"#);
+    assert_eq!(
+        p.screen_forward(&ci(), &global, &ips(&["10.1.0.1"]), 22, Proto::Tcp),
+        Ok(ips(&["10.1.0.1"]))
+    );
+    assert_eq!(
+        p.screen_forward(&ci(), &global, &ips(&["10.1.0.1"]), 443, Proto::Tcp)
+            .map_err(|d| d.to_string()),
+        Err("forward 10.1.0.1:443 not allowed: global allow list".into())
+    );
+    assert_eq!(
+        p.screen_reverse(&ci(), &global, "127.0.0.1", 20080, Proto::Tcp),
+        Ok(())
+    );
+    assert_eq!(
+        p.screen_reverse(&ci(), &global, "127.0.0.1", 20500, Proto::Tcp)
+            .map_err(|d| d.to_string()),
+        Err("reverse bind 127.0.0.1:20500 not allowed: global allow list".into())
+    );
+    assert_eq!(
+        p.screen_reverse(
+            &ci(),
+            &lists(r#"{"deny": ["ci -> 127.0.0.1:20000-20999/udp"]}"#),
+            "127.0.0.1",
+            20080,
+            Proto::Udp
+        )
+        .map_err(|d| d.to_string()),
+        Err("reverse bind 127.0.0.1:20080/udp not allowed: global deny[0]".into())
+    );
+}
+
+/// No deny and no global list: a screen changes nothing, so every identities file written
+/// before `deny` decides as it did.
+#[test]
+fn without_lists_a_screen_is_a_pass() {
+    let p = alice();
+    let none = Lists::default();
+    assert_eq!(
+        p.screen_forward(
+            &ci(),
+            &none,
+            &ips(&["10.1.0.1", "127.0.0.1"]),
+            22,
+            Proto::Tcp
+        ),
+        Ok(ips(&["10.1.0.1", "127.0.0.1"]))
+    );
+    assert_eq!(
+        p.screen_reverse(&ci(), &none, "127.0.0.1", 20080, Proto::Tcp),
+        Ok(())
     );
 }
