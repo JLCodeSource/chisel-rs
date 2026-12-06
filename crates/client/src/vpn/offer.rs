@@ -164,6 +164,7 @@ impl Vpn {
                 })
             })
             .collect::<Result<Vec<_>, OfferError>>()?;
+        let accepted = self.within_configured(accepted);
         self.set_offered(domain, accepted.clone());
         Ok(OfferStatus {
             accepted: accepted.into_iter().map(Offer).collect(),
@@ -272,6 +273,18 @@ impl Vpn {
         accepted: Vec<chisel_core::offers::Offer>,
     ) -> Vec<chisel_core::offers::Offer> {
         accepted
+            .into_iter()
+            .filter(|a| {
+                let own = self.offers.iter().any(|o| a.covered_by(o));
+                if !own {
+                    info!(
+                        self.log,
+                        "VPN: ignoring offer {a} the server accepted: not one of ours"
+                    );
+                }
+                own
+            })
+            .collect()
     }
 
     /// Keep `offers` as the ones the server accepted on a connection of `domain`.

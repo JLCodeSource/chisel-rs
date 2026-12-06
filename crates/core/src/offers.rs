@@ -35,8 +35,20 @@ impl Offer {
     /// Whether `other` covers this offer: it lies wholly inside `other`'s network, and its
     /// ports and protocol are a subset of `other`'s.
     pub fn covered_by(&self, other: &Offer) -> bool {
-        let _ = other;
-        false
+        let ports = match (&self.ports, &other.ports) {
+            (_, None) => true,
+            (None, Some(_)) => false,
+            (Some(mine), Some(theirs)) => mine
+                .ranges()
+                .iter()
+                .all(|&(a, b)| (a..=b).all(|port| theirs.allows(port, true))),
+        };
+        let proto = match (self.proto, other.proto) {
+            (_, None) => true,
+            (None, Some(_)) => false,
+            (Some(mine), Some(theirs)) => mine == theirs,
+        };
+        other.net.covers(&self.net) && ports && proto
     }
 
     /// Whether `rule` authorises this offer: it lies wholly inside the rule's network, and
