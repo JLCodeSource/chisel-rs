@@ -11,6 +11,7 @@ import unittest
 from workflow_jobs import ROOT, WORKFLOWS, condition, job, needs
 
 SCRIPT = ROOT / "scripts" / "govulncheck-conformance"
+LIB = ROOT / "scripts" / "govulncheck-lib"
 CONFORMANCE_CI = WORKFLOWS / "conformance.yml"
 
 
@@ -21,9 +22,11 @@ class Script(unittest.TestCase):
     def test_is_executable(self):
         self.assertTrue(SCRIPT.stat().st_mode & 0o111)
 
-    def test_pins_the_govulncheck_version(self):
-        self.assertRegex(self.text, r"GOVULNCHECK_VERSION=v\d+\.\d+\.\d+\n")
-        self.assertIn("govulncheck@$GOVULNCHECK_VERSION", self.text)
+    def test_pins_the_govulncheck_version_in_the_shared_lib(self):
+        self.assertIn('source "$(dirname "${BASH_SOURCE[0]}")/govulncheck-lib"', self.text)
+        self.assertIn("install_govulncheck", self.text)
+        self.assertRegex(LIB.read_text(), r"GOVULNCHECK_VERSION=v\d+\.\d+\.\d+\n")
+        self.assertIn("govulncheck@$GOVULNCHECK_VERSION", LIB.read_text())
 
     def test_scans_commands_and_test_binaries_of_conformance(self):
         self.assertIn('cd "$root/conformance"', self.text)
@@ -82,7 +85,8 @@ class UpstreamScript(unittest.TestCase):
         self.assertTrue(UPSTREAM_SCRIPT.stat().st_mode & 0o111)
 
     def test_scans_the_built_binary_with_the_pinned_version(self):
-        self.assertRegex(self.text, r"GOVULNCHECK_VERSION=v\d+\.\d+\.\d+\n")
+        self.assertIn("govulncheck-lib", self.text)
+        self.assertIn("install_govulncheck", self.text)
         self.assertIn('cd "$root/upstream/chisel"', self.text)
         self.assertIn("go build -o", self.text)
         self.assertIn("-mode binary", self.text)
