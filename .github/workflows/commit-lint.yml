@@ -53,3 +53,11 @@ jobs:
         run: python3 scripts/readme-perf --check
       - name: No lockfile pins a yanked crates.io version
         run: python3 scripts/yanked-check
+      - name: Workflows pass the zizmor security audit
+        # Pinned to an exact version so a new audit never fails an unrelated change; bump it
+        # deliberately. Deliberate exceptions carry an inline `zizmor: ignore[...]` reason.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -m pip install --quiet 'zizmor==1.33.1'
+          zizmor --no-progress .github/workflows
