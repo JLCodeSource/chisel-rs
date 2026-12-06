@@ -9,7 +9,7 @@ import re
 import unittest
 from pathlib import Path
 
-from workflow_jobs import WORKFLOWS, job
+from workflow_jobs import WORKFLOWS, condition, job, needs
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "govulncheck-conformance"
@@ -67,6 +67,63 @@ class ConformanceToolchain(unittest.TestCase):
         toolchain = re.search(r"^toolchain go(\d+)\.(\d+)\.(\d+)$", gomod, re.M)
         self.assertIsNotNone(toolchain, "conformance/go.mod has no toolchain line")
         self.assertGreaterEqual(tuple(map(int, toolchain.groups())), (1, 27, 4))
+
+
+UPSTREAM_SCRIPT = ROOT / "scripts" / "govulncheck-upstream"
+WORKFLOW = WORKFLOWS / "govulncheck.yml"
+
+
+class UpstreamScript(unittest.TestCase):
+    """upstream/chisel is the reference binary we build: it is scanned, and only reported (bead
+    crs-wwxa.2): its findings go to crs-9ax (raised upstream, or taken at the next sync)."""
+
+    def setUp(self):
+        self.text = UPSTREAM_SCRIPT.read_text()
+
+    def test_is_executable(self):
+        self.assertTrue(UPSTREAM_SCRIPT.stat().st_mode & 0o111)
+
+    def test_scans_the_built_binary_with_the_pinned_version(self):
+        self.assertRegex(self.text, r"GOVULNCHECK_VERSION=v\d+\.\d+\.\d+\n")
+        self.assertIn('cd "$root/upstream/chisel"', self.text)
+        self.assertIn("go build -o", self.text)
+        self.assertIn("-mode binary", self.text)
+
+    def test_a_finding_is_reported_not_failed(self):
+        self.assertIn("|| true", self.text)
+        self.assertIn("GITHUB_STEP_SUMMARY", self.text)
+        self.assertIn("crs-9ax", self.text)
+
+
+class Workflow(unittest.TestCase):
+    """The govulncheck workflow: on pull requests that touch Go, weekly and by hand, with an
+    always-running gate over the path filter and conformance only (crs-rgax)."""
+
+    def setUp(self):
+        self.text = WORKFLOW.read_text()
+
+    def test_it_runs_on_pull_requests_pushes_weekly_and_by_hand(self):
+        head = self.text.split("jobs:")[0]
+        for trigger in ("pull_request:", "push:", "schedule:", "workflow_dispatch:"):
+            self.assertIn(trigger, head)
+        self.assertIn("**/*.go", head)
+        self.assertIn("go.sum", head)
+
+    def test_conformance_is_gated_and_upstream_is_report_only(self):
+        self.assertIn("run: scripts/govulncheck-conformance", job(self.text, "conformance"))
+        upstream = job(self.text, "upstream")
+        self.assertIn("run: scripts/govulncheck-upstream", upstream)
+        self.assertIn("continue-on-error: true", upstream)
+
+    def test_the_gate_always_runs_and_waits_for_conformance_not_upstream(self):
+        gate = job(self.text, "gate")
+        self.assertEqual(sorted(needs(gate)), ["changes", "conformance"])
+        self.assertEqual(condition(gate), "always()")
+        self.assertIn("ci-gate verdict", gate)
+        self.assertIn("ci-gate changes", job(self.text, "changes"))
+
+    def test_go_is_the_latest_patch_release(self):
+        self.assertIn("check-latest: true", self.text)
 
 
 if __name__ == "__main__":
