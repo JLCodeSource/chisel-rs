@@ -74,7 +74,7 @@ struct Table {
 struct Entry {
     /// The remote as the client wrote it.
     text: String,
-    since: chrono::DateTime<chrono::Utc>,
+    since: jiff::Timestamp,
     /// A reverse mapping's bind, as asked, and the address its listener is bound to.
     bind: Option<(String, u16)>,
     bound: Option<String>,
@@ -121,7 +121,7 @@ impl Entry {
     fn new(text: &str) -> Entry {
         Entry {
             text: text.to_owned(),
-            since: chrono::Utc::now(),
+            since: jiff::Timestamp::now(),
             bind: None,
             bound: None,
             listener: None,
@@ -642,7 +642,7 @@ impl SessionMappings {
                 id: id.clone(),
                 remote: e.text.clone(),
                 conns: e.conns.len(),
-                since: e.since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                since: crate::stamp::utc_seconds(e.since),
             })
             .collect();
         Ok(Success {

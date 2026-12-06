@@ -16,6 +16,7 @@ mod log;
 mod mappings;
 mod reverse;
 mod session;
+mod stamp;
 mod users;
 mod vpn;
 

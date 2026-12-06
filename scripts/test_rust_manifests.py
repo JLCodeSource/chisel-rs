@@ -30,6 +30,12 @@ def source_text(crate):
 
 
 class ManifestDependencies(unittest.TestCase):
+    def test_no_crate_depends_on_chrono(self):
+        # RUSTSEC-2026-0543: chrono is unmaintained, with no fixed version (crs-96ql).
+        for crate in crate_dirs():
+            with self.subTest(crate=crate.name):
+                self.assertNotIn("chrono", normal_dependencies(crate / "Cargo.toml"))
+
     def test_every_dependency_is_used_by_src(self):
         crates = crate_dirs()
         self.assertTrue(crates)

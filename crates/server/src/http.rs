@@ -401,9 +401,7 @@ impl RequestLog {
         RequestLog {
             log,
             start: Instant::now(),
-            stamp: chrono::Local::now()
-                .format("%Y/%m/%d %H:%M:%S%.3f")
-                .to_string(),
+            stamp: crate::stamp::request(&jiff::ZonedDateTime::now()),
             method: head.method.clone(),
             path: head.path().to_owned(),
             ip: client_ip(head, peer),
@@ -791,7 +789,17 @@ mod tests {
         );
         let line = log.line(404, 1_500, Duration::from_micros(42));
         let (stamp, rest) = line.split_at(23);
+        // `2006/01/02 15:04:05.000`, as requestlog prints it (crs-96ql keeps it byte for byte).
         assert_eq!(stamp.len(), "2006/01/02 15:04:05.000".len());
+        for (i, b) in stamp.bytes().enumerate() {
+            match i {
+                4 | 7 => assert_eq!(b, b'/', "{stamp}"),
+                10 => assert_eq!(b, b' ', "{stamp}"),
+                13 | 16 => assert_eq!(b, b':', "{stamp}"),
+                19 => assert_eq!(b, b'.', "{stamp}"),
+                _ => assert!(b.is_ascii_digit(), "{stamp}"),
+            }
+        }
         assert_eq!(rest, " POST /x 404 42µs 1.5KB");
         let log = RequestLog::start(
             &head("GET / HTTP/1.1\r\nX-Real-Ip: 198.51.100.9\r\n\r\n"),
