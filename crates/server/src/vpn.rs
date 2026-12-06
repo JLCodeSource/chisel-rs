@@ -138,19 +138,19 @@ struct ClosingCounts {
     prefix: String,
 }
 
-impl ClosingCounts {
-    fn counts(&self) -> Counts {
+impl From<packets::Counts> for Counts {
+    fn from(pumped: packets::Counts) -> Counts {
         Counts {
-            sent: self.pumped.from_peer,
-            received: self.pumped.to_peer,
-            dropped: self.pumped.dropped,
+            sent: pumped.from_peer,
+            received: pumped.to_peer,
+            dropped: pumped.dropped,
         }
     }
 }
 
 impl Drop for ClosingCounts {
     fn drop(&mut self) {
-        let counts = self.counts();
+        let counts = Counts::from(self.pumped);
         debug!(
             self.log,
             "{}: packet channel closed (sent {}, received {}, dropped {})",
@@ -207,7 +207,7 @@ where
     if let Some(e) = error {
         debug!(log, "{prefix}: {e}; closing the packet channel");
     }
-    let counts = closing.counts();
+    let counts = Counts::from(closing.pumped);
     counts
 }
 
