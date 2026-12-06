@@ -1,8 +1,10 @@
 # 0007: VPN mode over the SSH session (option A)
 
-Status: proposed (bead crs-10g.2.1, parent crs-10g.2, epic crs-10g). Design only; the
-orchestrator reviews it before any implementation. Numbered 0007: 0006 is reserved for the client
-identity design (crs-10g.6.1).
+Status: accepted (bead crs-10g.2.1, parent crs-10g.2, epic crs-10g); implemented in part. Built:
+the capability and wire (crs-10g.2.2), the server's egress forwarder (crs-10g.2.3), addresses and
+policy (crs-10g.2.4), userspace mode and the packet-device engine (crs-10g.3). Open: UDP, ICMP and
+MTU end to end (crs-10g.2.5), benchmarks (crs-10g.2.6) and the platform adapters (crs-10g.4, .5,
+.14 to .16).
 
 Amended by [0013](0013-reverse-vpn.md) (the reverse VPN supersedes the one-way rule, see
 Consequences).

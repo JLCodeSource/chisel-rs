@@ -1,7 +1,6 @@
 # 0011: Dynamic port mappings at run time, with a server-side allowlist
 
-Status: proposed (bead crs-10g.7, epic crs-10g). Design only; the orchestrator reviews it before
-implementation.
+Status: accepted (bead crs-10g.7, epic crs-10g); implementation in progress.
 
 Builds on [0004](0004-embedding-api.md) (embedding API), [0005](0005-extension-mode.md)
 (`--extended`, the capability offer, `name@domain` wire names, extensions only add),

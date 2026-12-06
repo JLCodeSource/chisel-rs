@@ -1,6 +1,6 @@
 # 0012: One-command chains (`--chain`), like `ssh -J`
 
-Status: accepted (bead crs-383, phase 2 of crs-10g.9, epic crs-10g). The maintainer answered the
+Status: accepted and implemented (bead crs-383, phase 2 of crs-10g.9, epic crs-10g). The maintainer answered the
 open questions on 2026-12-05; the answers are folded into the text below and listed under
 "Decisions on the open questions".
 

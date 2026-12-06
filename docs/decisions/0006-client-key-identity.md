@@ -1,7 +1,8 @@
 # 0006: Client key identity (ed25519) as an extension (v0.3)
 
-Status: proposed (bead crs-10g.6.1, parent crs-10g.6). Design only; the orchestrator reviews
-it before implementation (crs-10g.6.2 server, crs-10g.6.3 client, crs-10g.6.4 tests).
+Status: accepted and implemented (design bead crs-10g.6.1, parent crs-10g.6; built in
+crs-10g.6.2 server, crs-10g.6.3 client and crs-10g.6.4 tests and docs; see
+[client-keys.md](../client-keys.md)).
 
 Builds on [0005](0005-extension-mode.md) (extension mode), §2 "Authentication-time
 extensions". Go source references are relative to `upstream/chisel/`. The extension flag is
