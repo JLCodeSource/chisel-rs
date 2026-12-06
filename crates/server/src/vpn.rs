@@ -76,11 +76,24 @@ impl LiveFlows {
         }
     }
 
-    /// Close every flow `policy` (`None`: no policy at all) does not allow, and say which.
-    pub fn close_disallowed(&self, policy: Option<&VpnPolicy>) -> Vec<(Proto, SocketAddr)> {
+    /// Close every flow that `grant` (`None`: no VPN access at all) of the identity `name`
+    /// does not allow, its own entry and the global lists together, and say which.
+    pub fn close_disallowed(
+        &self,
+        name: &str,
+        grant: Option<&VpnGrant>,
+    ) -> Vec<(Proto, SocketAddr)> {
         let mut closed = Vec::new();
         for flow in self.0.lock().unwrap().open.values_mut() {
-            let allowed = policy.is_some_and(|p| p.allows_flow(flow.dst, flow.proto));
+            let allowed = grant.is_some_and(|g| {
+                let consumer = Consumer::Identity {
+                    name,
+                    address: g.addresses.map(|a| IpAddr::V4(a.v4)),
+                };
+                g.policy
+                    .decide(&consumer, &g.global, flow.dst, flow.proto)
+                    .is_ok()
+            });
             if let (false, Some(kill)) = (allowed, flow.kill.take()) {
                 let _ = kill.send(());
                 closed.push((flow.proto, flow.dst));

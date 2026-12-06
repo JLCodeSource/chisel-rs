@@ -1235,8 +1235,8 @@ impl ChiselHandler {
         );
         self.spawn(async move {
             while changed.changed().await.is_ok() {
-                let policy = ids.get(&principal.name).and_then(|identity| identity.vpn);
-                for (proto, dst) in flows.close_disallowed(policy.as_ref()) {
+                let grant = ids.vpn_grant(&principal.name);
+                for (proto, dst) in flows.close_disallowed(&principal.name, grant.as_ref()) {
                     info!(
                         log,
                         "session#{id}: vpn: closed {proto} flow to {dst} for {who}: no longer allowed by its policy (identities reload)"
