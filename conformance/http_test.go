@@ -228,8 +228,9 @@ func TestBackendHangupBeforeAnswerIsBadGatewayAndLogged(t *testing.T) {
 // so a reset after some bytes is consumed with the partial line and the next
 // read sees EOF: a reset and a clean close are both "unexpected EOF", wrapped
 // as a broken connection, whether the head is cut inside the status line or
-// after a whole header line. (Windows alone words a reset as the failed read,
-// "read tcp <local>-><remote>: wsarecv: ...", as resetRead gives it.) (A cut that leaves a line Go cannot parse is
+// after a whole header line. (Windows also words a reset as the failed read,
+// "read tcp <local>-><remote>: wsarecv: ...", as resetRead gives it, and
+// accepts either there.) (A cut that leaves a line Go cannot parse is
 // logged as that parse error instead, which this test does not pin.)
 //
 // conformance:tags parity
@@ -249,11 +250,13 @@ func TestBackendHangupMidHeadIsBadGatewayAndLogged(t *testing.T) {
 			t.Run(cut.name+"/"+hang.name, func(t *testing.T) {
 				wantErr := regexp.QuoteMeta(want)
 				if hang.name == "reset" && runtime.GOOS == "windows" {
-					// Windows reports a reset as a failed read (resetRead's
-					// "wsarecv: An existing connection was forcibly closed ..."),
-					// not the EOF POSIX sees.
-					wantErr = regexp.QuoteMeta(`net/http: HTTP/1.x transport connection broken: `) +
-						`read tcp 127\.0\.0\.1:\d+->127\.0\.0\.1:\d+: ` + regexp.QuoteMeta(resetRead(t))
+					// Windows words a reset either way, depending on how much of
+					// the head the proxy had read: the EOF POSIX sees, or the failed
+					// read (resetRead's "wsarecv: An existing connection was
+					// forcibly closed ...").
+					wantErr = `(?:` + wantErr + `|` +
+						regexp.QuoteMeta(`net/http: HTTP/1.x transport connection broken: `) +
+						`read tcp 127\.0\.0\.1:\d+->127\.0\.0\.1:\d+: ` + regexp.QuoteMeta(resetRead(t)) + `)`
 				}
 				addr := harness.StartTCP(t, func(c net.Conn) {
 					http.ReadRequest(bufio.NewReader(c))
