@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [authfile, config, go_regex, http_head, remote, udp_frames]
+        target: [authfile, chain, config, extensions, go_regex, http_head, identities, mappings_wire, remote, udp_frames, vpn_allow, vpn_flow, vpn_packets, vpn_setup]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
