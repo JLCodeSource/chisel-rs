@@ -1,5 +1,5 @@
 //! crs-wwxa.18: with `--extended`, a start-up warning for each way the defaults leave a peer
-//! exposed (T-AUTH-2, T-AUTH-3, T-NET-1, T-PLAIN-5); without it none, as in Go (B-203).
+//! exposed (T-AUTH-2, T-AUTH-3, T-NET-1, T-PLAIN-5); without it none, as in Go (B-209).
 #![cfg(unix)]
 
 mod common;

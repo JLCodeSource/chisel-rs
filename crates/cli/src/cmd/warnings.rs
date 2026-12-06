@@ -1,4 +1,4 @@
-//! `--extended` start-up warnings (crs-wwxa.18, B-203): one line for each default of Go chisel
+//! `--extended` start-up warnings (crs-wwxa.18, B-209): one line for each default of Go chisel
 //! that leaves a peer exposed. Without `--extended` nothing is logged, as in Go.
 
 use super::client::ClientArgs;
