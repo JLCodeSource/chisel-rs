@@ -7,6 +7,8 @@ name: Fuzz
 # - Weekly and on demand: 10 minutes of random fuzzing per target, which fails the run on a
 #   finding (the `seconds` input changes the length).
 on:
+  # GitHub's merge queue tests queued PRs combined with dev (crs-mergequeue).
+  merge_group:
   pull_request:
   schedule:
     - cron: "41 4 * * 3" # weekly, Wednesday 04:41 UTC
@@ -19,7 +21,7 @@ permissions:
   contents: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
 jobs:
   # Pull requests are filtered here, not on the trigger, so the workflow always starts and
   # the gate below always reports (crs-rgax). The schedule and manual runs are not filtered.
@@ -67,7 +69,7 @@ jobs:
       matrix:
         target: [remote, config, udp_frames, http_head, authfile, go_regex]
     env:
-      FUZZ_SECONDS: ${{ github.event_name == 'pull_request' && '60' || inputs.seconds || '600' }}
+      FUZZ_SECONDS: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && '60' || inputs.seconds || '600' }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
@@ -86,10 +88,10 @@ jobs:
         run: |
           mkdir -p fuzz/regressions/${{ matrix.target }}
           cargo fuzz run ${{ matrix.target }} fuzz/corpus/${{ matrix.target }} fuzz/regressions/${{ matrix.target }} -- -runs=0
-      - name: Fuzz for ${{ env.FUZZ_SECONDS }} s${{ github.event_name == 'pull_request' && ' (advisory)' || '' }}
+      - name: Fuzz for ${{ env.FUZZ_SECONDS }} s${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && ' (advisory)' || '' }}
         id: random
         # On pull requests a new random finding must not fail an unrelated change.
-        continue-on-error: ${{ github.event_name == 'pull_request' }}
+        continue-on-error: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
         run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=$FUZZ_SECONDS
       - name: Report a random finding
         if: always() && steps.random.outcome == 'failure'

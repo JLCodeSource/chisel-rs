@@ -1,5 +1,7 @@
 name: Conformance
 on:
+  # GitHub's merge queue tests queued PRs combined with dev (crs-mergequeue).
+  merge_group:
   pull_request:
   push:
     branches: [main, dev, master]
