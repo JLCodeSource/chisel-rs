@@ -13,11 +13,9 @@
 import re
 import tomllib
 import unittest
-from pathlib import Path
 
-from workflow_jobs import WORKFLOWS, job, jobs, top
+from workflow_jobs import ROOT, WORKFLOWS, job, jobs, top
 
-ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = WORKFLOWS / "deny.yml"
 COPYLEFT = re.compile(r"GPL|MPL|EPL|CDDL|OSL|EUPL|SSPL")
 

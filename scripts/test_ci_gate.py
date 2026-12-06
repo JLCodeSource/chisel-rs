@@ -18,12 +18,10 @@ import json
 import re
 import unittest
 from contextlib import redirect_stdout
-from pathlib import Path
 
 from script_module import load_script
-from workflow_jobs import condition, jobs, needs, top, workflow
+from workflow_jobs import ROOT, condition, jobs, needs, top, workflow
 
-ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "ci-gate"
 ORCHESTRATION = ROOT / "docs" / "orchestration.md"
 
