@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use chisel_core::log::Logger;
 use chisel_core::mappings::Proto;
-use chisel_core::offers::{Limits as OfferLimits, Offer, OfferReply, OfferRequest, Registry};
+use chisel_core::offers::{
+    Limits as OfferLimits, Offer, OfferReply, OfferRequest, Registry as OfferRegistry,
+};
 use chisel_core::vpn::pool::Addresses;
 use chisel_core::vpn::{Prefix, SetupReply, SetupRequest, VpnPolicy, grant, granted_mtu, inspect};
 use chisel_tunnel::packets;
@@ -155,7 +157,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Killable<S> {
 /// The owned offers of every session of the server (0013 §2, §3), and what an offer must not
 /// collide with.
 pub struct Offers {
-    registry: std::sync::Mutex<Registry>,
+    registry: std::sync::Mutex<OfferRegistry>,
     limits: OfferLimits,
 }
 
@@ -174,7 +176,7 @@ impl Offers {
     /// Offers whose claims outlive their owner's last session by `hold`.
     pub fn new(hold: Duration, limits: OfferLimits) -> Offers {
         Offers {
-            registry: std::sync::Mutex::new(Registry::new(hold)),
+            registry: std::sync::Mutex::new(OfferRegistry::new(hold)),
             limits,
         }
     }
