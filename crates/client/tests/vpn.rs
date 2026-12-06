@@ -716,8 +716,8 @@ mod engine {
     use super::*;
     use smoltcp::phy::ChecksumCapabilities;
     use smoltcp::wire::{
-        Icmpv4Packet, Icmpv6Packet, IpAddress, IpProtocol, Ipv4Packet, Ipv4Repr, Ipv6Packet,
-        Ipv6Repr, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber, UdpPacket, UdpRepr,
+        Icmpv4Packet, Icmpv6Packet, IpAddress, IpCidr, IpProtocol, Ipv4Packet, Ipv4Repr,
+        Ipv6Packet, Ipv6Repr, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber, UdpPacket, UdpRepr,
     };
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -1191,6 +1191,32 @@ mod engine {
         client.close();
     }
 
+    /// §5, §10: a UDP flow with no datagram either way for the deadline expires, which the
+    /// server sees as its flow closing; the app's next datagram opens a new one.
+    #[tokio::test]
+    async fn an_idle_udp_flow_expires_and_the_next_datagram_opens_a_new_one() {
+        let key = test_keys::ed25519();
+        let (server, server_lines, _file, _) = loopback_server(&key).await;
+        let (device, mut end) = packet_device(16);
+        let mut vpn = VpnConfig::new(device);
+        vpn.udp_deadline = Some(Duration::from_millis(300));
+        let client = started(&server, &key, vpn, &[], sink().0).await;
+        let setup = vpn_outcome(&client).await.expect("granted");
+        let me = IpAddr::from(setup.address4.expect("an IPv4 address"));
+        let echo = udp_echo().await;
+        udp_scenario(&mut end, me, echo).await;
+        logged(&server_lines, &format!("udp flow to {echo} closed")).await;
+        udp_scenario(&mut end, me, echo).await;
+        let opened = server_lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains(&format!("udp flow to {echo} for")))
+            .count();
+        assert_eq!(opened, 2, "one flow before the expiry and one after");
+        client.close();
+    }
+
     /// §6: an ICMP packet larger than the packet channel's MTU is answered "fragmentation
     /// needed", naming that MTU, instead of being dropped silently.
     #[tokio::test]
@@ -1209,6 +1235,357 @@ mod engine {
         let (server, _, _file, _) = loopback_server6(&key).await;
         let (client, mut end, me) = device_client6(&server, &key).await;
         too_big_scenario(&mut end, me, Ipv6Addr::LOCALHOST.into(), (2, 0)).await;
+        client.close();
+    }
+
+    // ---- A TCP of the test's own (smoltcp), for transfers a hand-built packet cannot make. ----
+
+    use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
+    use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
+    use smoltcp::socket::tcp;
+    use smoltcp::time::Instant as StackInstant;
+    use smoltcp::wire::HardwareAddress;
+
+    /// The packet channel's MTU (granted 1400): the stack sends no packet over it.
+    const STACK_MTU: usize = 1400;
+
+    /// The test stack's side of the device: packets in, packets out.
+    struct Loop {
+        rx: std::collections::VecDeque<Vec<u8>>,
+        tx: std::collections::VecDeque<Vec<u8>>,
+    }
+
+    struct LoopRx(Vec<u8>);
+    struct LoopTx<'t>(&'t mut std::collections::VecDeque<Vec<u8>>);
+
+    impl Device for Loop {
+        type RxToken<'t> = LoopRx;
+        type TxToken<'t> = LoopTx<'t>;
+
+        fn receive(&mut self, _: StackInstant) -> Option<(LoopRx, LoopTx<'_>)> {
+            let packet = self.rx.pop_front()?;
+            Some((LoopRx(packet), LoopTx(&mut self.tx)))
+        }
+
+        fn transmit(&mut self, _: StackInstant) -> Option<LoopTx<'_>> {
+            Some(LoopTx(&mut self.tx))
+        }
+
+        fn capabilities(&self) -> DeviceCapabilities {
+            let mut caps = DeviceCapabilities::default();
+            caps.medium = Medium::Ip;
+            caps.max_transmission_unit = STACK_MTU;
+            caps
+        }
+    }
+
+    impl phy::RxToken for LoopRx {
+        fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+            f(&self.0)
+        }
+    }
+
+    impl phy::TxToken for LoopTx<'_> {
+        fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+            let mut packet = vec![0; len];
+            let result = f(&mut packet);
+            self.0.push_back(packet);
+            result
+        }
+    }
+
+    /// An app's TCP stack on the device's other end, driven by the test: its sockets connect
+    /// through the VPN, and the test decides when each one sends and reads.
+    struct TestStack {
+        iface: Interface,
+        phy: Loop,
+        sockets: SocketSet<'static>,
+        end: DeviceEnd,
+        start: std::time::Instant,
+        me: IpAddr,
+    }
+
+    impl TestStack {
+        fn new(mut end: DeviceEnd, me: Ipv4Addr) -> TestStack {
+            let mut phy = Loop {
+                rx: Default::default(),
+                tx: Default::default(),
+            };
+            let mut config = IfaceConfig::new(HardwareAddress::Ip);
+            config.random_seed = 7;
+            let mut iface = Interface::new(config, &mut phy, StackInstant::from_millis(0));
+            iface.update_ip_addrs(|addrs| {
+                addrs.push(IpCidr::new(IpAddress::Ipv4(me), 32)).unwrap();
+            });
+            // Nothing is on link: every destination goes through a gateway that is never
+            // asked for (the medium has no link layer).
+            iface
+                .routes_mut()
+                .add_default_ipv4_route(Ipv4Addr::new(192, 0, 2, 1))
+                .unwrap();
+            // Packets the engine sent before the stack existed are not for it.
+            while end.from_tunnel.try_recv().is_ok() {}
+            TestStack {
+                iface,
+                phy,
+                sockets: SocketSet::new(Vec::new()),
+                end,
+                start: std::time::Instant::now(),
+                me: me.into(),
+            }
+        }
+
+        /// A TCP socket, with a receive window of `window` bytes, connecting from the stack's
+        /// address at `port` to `remote`.
+        fn connect(&mut self, port: u16, remote: SocketAddr, window: usize) -> SocketHandle {
+            let mut socket = tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0; window]),
+                tcp::SocketBuffer::new(vec![0; 64 * 1024]),
+            );
+            let local = SocketAddr::new(self.me, port);
+            socket
+                .connect(self.iface.context(), remote, local)
+                .expect("a connection to start");
+            self.sockets.add(socket)
+        }
+
+        fn socket(&mut self, handle: SocketHandle) -> &mut tcp::Socket<'static> {
+            self.sockets.get_mut::<tcp::Socket>(handle)
+        }
+
+        /// Everything `handle`'s socket has received so far, appended to `into`.
+        fn read_into(&mut self, handle: SocketHandle, into: &mut Vec<u8>) {
+            let socket = self.socket(handle);
+            if socket.can_recv() {
+                socket
+                    .recv(|bytes| {
+                        into.extend_from_slice(bytes);
+                        (bytes.len(), ())
+                    })
+                    .unwrap();
+            }
+        }
+
+        /// Move packets between the device and the stack, once.
+        fn poll(&mut self) {
+            while let Ok(packet) = self.end.from_tunnel.try_recv() {
+                self.phy.rx.push_back(packet);
+            }
+            let now = StackInstant::from_millis(self.start.elapsed().as_millis() as i64);
+            self.iface.poll(now, &mut self.phy, &mut self.sockets);
+            // A full device queue holds the packet back, as a busy link would.
+            while let Some(packet) = self.phy.tx.front() {
+                if self.end.to_tunnel.try_send(packet.clone()).is_err() {
+                    break;
+                }
+                self.phy.tx.pop_front();
+            }
+        }
+
+        /// Poll until `done` holds, or fail after [`LONG`] saying `what` did not happen.
+        async fn until(&mut self, what: &str, mut done: impl FnMut(&mut TestStack) -> bool) {
+            let reached = timeout(LONG, async {
+                loop {
+                    self.poll();
+                    if done(self) {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await;
+            assert!(reached.is_ok(), "timed out: {what}");
+        }
+
+        /// Poll `step` until it reports done, giving up when its progress count has not moved
+        /// for `stall`. Returns whether it finished. The bound is on a stall, not on the whole
+        /// transfer, so a slow machine that keeps moving is not failed.
+        async fn try_until_progress(
+            &mut self,
+            stall: Duration,
+            mut step: impl FnMut(&mut TestStack) -> (usize, bool),
+        ) -> bool {
+            let (mut best, mut moved) = (usize::MAX, std::time::Instant::now());
+            loop {
+                self.poll();
+                let (progress, done) = step(self);
+                if done {
+                    return true;
+                }
+                if progress != best {
+                    (best, moved) = (progress, std::time::Instant::now());
+                } else if moved.elapsed() > stall {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        /// [`try_until_progress`](Self::try_until_progress), failing with "timed out: `what`".
+        async fn until_progress(
+            &mut self,
+            stall: Duration,
+            what: &str,
+            step: impl FnMut(&mut TestStack) -> (usize, bool),
+        ) {
+            assert!(
+                self.try_until_progress(stall, step).await,
+                "timed out: {what}"
+            );
+        }
+    }
+
+    /// A client of `server` whose device holds `capacity` packets each way, with a test stack
+    /// on it.
+    async fn stack_client(
+        server: &chisel_server::Server,
+        key: &test_keys::PrivateKey,
+        capacity: usize,
+    ) -> (Client, TestStack) {
+        let (device, end) = packet_device(capacity);
+        let client = started(server, key, VpnConfig::new(device), &[], sink().0).await;
+        let setup = vpn_outcome(&client).await.expect("granted");
+        let me = setup.address4.expect("an IPv4 address");
+        (client, TestStack::new(end, me))
+    }
+
+    /// Byte `i` of the test's stream pattern.
+    fn pattern(i: usize) -> u8 {
+        (i * 31 % 251) as u8
+    }
+
+    /// §10: a bulk transfer through the engine: 1 MiB out to an echo server and back, from a
+    /// TCP that is not the engine's own, arrives whole and in order.
+    #[tokio::test]
+    async fn a_bulk_transfer_through_the_device_arrives_whole_and_in_order() {
+        const TOTAL: usize = 1 << 20;
+        let key = test_keys::ed25519();
+        let (server, _, _file, echo) = loopback_server(&key).await;
+        let (client, mut stack) = stack_client(&server, &key, 512).await;
+        let (got, _) = echo_round(&mut stack, 40100, echo, TOTAL).await;
+        assert!(
+            got.iter().enumerate().all(|(i, b)| *b == pattern(i)),
+            "the echoed bytes differ from the sent ones"
+        );
+        client.close();
+    }
+
+    /// The wait for a transfer is a bound on a stall, not on the whole transfer: a transfer
+    /// that keeps moving is never failed for taking long (a slow CI runner), one that stops
+    /// is. Checked with a short stall bound on a counter that moves every 50 ms.
+    #[tokio::test]
+    async fn a_wait_for_progress_fails_on_a_stall_not_on_slowness() {
+        let key = test_keys::ed25519();
+        let (server, _, _file, _echo) = loopback_server(&key).await;
+        let (client, mut stack) = stack_client(&server, &key, 8).await;
+        let stall = Duration::from_millis(300);
+        let (mut count, mut last) = (0, std::time::Instant::now());
+        let started = std::time::Instant::now();
+        stack
+            .until_progress(stall, "a slow but moving count", |_| {
+                if last.elapsed() >= Duration::from_millis(50) {
+                    count += 1;
+                    last = std::time::Instant::now();
+                }
+                (count, count == 20)
+            })
+            .await;
+        assert!(
+            started.elapsed() > stall * 2,
+            "the wait outlasted the stall bound"
+        );
+        let stalled = tokio::time::timeout(
+            Duration::from_secs(5),
+            stack.try_until_progress(stall, |_| (7, false)),
+        )
+        .await
+        .expect("a stalled wait gives up");
+        assert!(!stalled, "a count that never moves is a stall");
+        client.close();
+    }
+
+    /// A TCP server that sends `total` bytes of the pattern to each connection, then closes.
+    async fn firehose(total: usize) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let data: Vec<u8> = (0..total).map(pattern).collect();
+                    let _ = conn.write_all(&data).await;
+                });
+            }
+        });
+        addr
+    }
+
+    /// Connects from `port` to the echo server, sends `total` bytes of the pattern, waits for
+    /// all of them to come back, and returns them with how long that took.
+    async fn echo_round(
+        stack: &mut TestStack,
+        port: u16,
+        echo: SocketAddr,
+        total: usize,
+    ) -> (Vec<u8>, Duration) {
+        let flow = stack.connect(port, echo, 64 * 1024);
+        let data: Vec<u8> = (0..total).map(pattern).collect();
+        let (mut sent, mut got) = (0, Vec::with_capacity(total));
+        let started = std::time::Instant::now();
+        stack
+            .until_progress(LONG, "the echo round to finish", |s| {
+                let socket = s.socket(flow);
+                if socket.can_send() && sent < total {
+                    sent += socket.send_slice(&data[sent..]).unwrap();
+                }
+                s.read_into(flow, &mut got);
+                (sent + got.len(), got.len() == total)
+            })
+            .await;
+        (got, started.elapsed())
+    }
+
+    /// §5, §10: a flow whose app reads nothing backs up only itself. While one connection's
+    /// receive window is full and its server still has megabytes to send, another connection
+    /// to an echo server completes a transfer; reading the stalled one afterwards still
+    /// delivers all of its bytes, in order.
+    #[tokio::test]
+    async fn a_slow_reader_on_one_flow_does_not_delay_another() {
+        const SLOW_TOTAL: usize = 2 << 20;
+        const FAST_TOTAL: usize = 512 << 10;
+        let key = test_keys::ed25519();
+        let (server, _, _file, echo) = loopback_server(&key).await;
+        let slow_server = firehose(SLOW_TOTAL).await;
+        let (client, mut stack) = stack_client(&server, &key, 512).await;
+        let (_, baseline) = echo_round(&mut stack, 40100, echo, FAST_TOTAL).await;
+        let slow = stack.connect(40101, slow_server, 8 * 1024);
+        stack
+            .until("the slow flow to connect and fill its window", |s| {
+                s.socket(slow).recv_queue() >= 8 * 1024 - 1400
+            })
+            .await;
+        let (_, stalled) = echo_round(&mut stack, 40102, echo, FAST_TOTAL).await;
+        // A bound that does not depend on the machine: the same transfer, timed before the
+        // stalled flow existed, on the same stack and server (a slow CI runner slows both).
+        assert!(
+            stalled < baseline * 3 + Duration::from_secs(1),
+            "the fast flow took {stalled:?} beside a stalled flow, against {baseline:?} alone"
+        );
+        assert!(
+            stack.socket(slow).recv_queue() <= 8 * 1024,
+            "the stalled flow holds no more than its window"
+        );
+        // Reading the stalled flow now delivers everything its server sent.
+        let mut read = Vec::with_capacity(SLOW_TOTAL);
+        stack
+            .until_progress(LONG, "the stalled flow's bytes", |s| {
+                s.read_into(slow, &mut read);
+                (read.len(), read.len() == SLOW_TOTAL)
+            })
+            .await;
+        assert!(
+            read.iter().enumerate().all(|(i, b)| *b == pattern(i)),
+            "the stalled flow's bytes arrive in order"
+        );
         client.close();
     }
 }
