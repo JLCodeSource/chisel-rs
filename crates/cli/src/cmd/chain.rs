@@ -113,7 +113,7 @@ struct FileTls {
 }
 
 /// The hops of a chain file's text; `env` reads `auth_env` variables.
-fn file_hops(json: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Vec<Hop>, String> {
+pub fn file_hops(json: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Vec<Hop>, String> {
     let file: ChainFile = serde_json::from_str(json).map_err(|e| e.to_string())?;
     if file.hops.is_empty() {
         return Err("no hops".into());

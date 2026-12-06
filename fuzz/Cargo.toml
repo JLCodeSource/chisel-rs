@@ -19,6 +19,9 @@ serde_json = "1"
 chisel-core = { package = "chisel-rs-core", path = "../crates/core", features = ["fuzzing"] }
 chisel-tunnel = { package = "chisel-rs-tunnel", path = "../crates/tunnel" }
 chisel-server = { package = "chisel-rs-server", path = "../crates/server", features = ["fuzzing"] }
+# The chain-file reader is compiled in from the binary's source (fuzz/src/lib.rs, `chain_file`).
+chisel-rs = { path = "../crates/cli", default-features = false, features = ["client"] }
+serde = { version = "1", features = ["derive"] }
 
 [[bin]]
 name = "remote"
@@ -58,6 +61,62 @@ bench = false
 [[bin]]
 name = "go_regex"
 path = "fuzz_targets/go_regex.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "extensions"
+path = "fuzz_targets/extensions.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vpn_setup"
+path = "fuzz_targets/vpn_setup.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vpn_flow"
+path = "fuzz_targets/vpn_flow.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vpn_packets"
+path = "fuzz_targets/vpn_packets.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vpn_allow"
+path = "fuzz_targets/vpn_allow.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "identities"
+path = "fuzz_targets/identities.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mappings_wire"
+path = "fuzz_targets/mappings_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chain"
+path = "fuzz_targets/chain.rs"
 test = false
 doc = false
 bench = false
