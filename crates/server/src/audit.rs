@@ -7,8 +7,6 @@ use std::fs::File;
 use std::io::Write;
 use std::sync::Mutex;
 
-use chrono::{DateTime, SecondsFormat, Utc};
-
 /// What a mapping event was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Op {
@@ -105,10 +103,10 @@ impl AuditFile {
     }
 
     /// Append `event`, stamped `now`, as one line written whole.
-    pub fn append(&self, event: &Event, now: DateTime<Utc>) -> std::io::Result<()> {
+    pub fn append(&self, event: &Event, now: jiff::Timestamp) -> std::io::Result<()> {
         let (result, reason) = event.result();
         let mut line = serde_json::to_vec(&serde_json::json!({
-            "time": now.to_rfc3339_opts(SecondsFormat::Millis, true),
+            "time": crate::stamp::utc_millis(now),
             "session": event.session,
             "identity": event.identity,
             "fingerprint": event.fingerprint,
@@ -200,7 +198,7 @@ mod tests {
         path
     }
 
-    fn at(s: &str) -> chrono::DateTime<chrono::Utc> {
+    fn at(s: &str) -> jiff::Timestamp {
         s.parse().unwrap()
     }
 

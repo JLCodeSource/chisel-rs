@@ -177,14 +177,17 @@ macro_rules! log_debug {
 
 /// Go's `log.Ldate|log.Ltime` stamp for local time `now`.
 #[doc(hidden)]
-pub fn timestamp(now: chrono::NaiveDateTime) -> String {
-    now.format("%Y/%m/%d %H:%M:%S").to_string()
+pub fn timestamp(now: jiff::civil::DateTime) -> String {
+    now.strftime("%Y/%m/%d %H:%M:%S").to_string()
 }
 
 /// Print `line` to stderr with Go's timestamp, as `log.Print` does.
 #[doc(hidden)]
 pub fn print_stamped(line: &str) {
-    eprintln!("{} {line}", timestamp(chrono::Local::now().naive_local()));
+    eprintln!(
+        "{} {line}",
+        timestamp(jiff::ZonedDateTime::now().datetime())
+    );
 }
 
 #[cfg(test)]
@@ -193,10 +196,7 @@ mod tests {
 
     #[test]
     fn timestamp_matches_gos_date_and_time_flags() {
-        let now = chrono::NaiveDate::from_ymd_opt(2026, 1, 2)
-            .unwrap()
-            .and_hms_opt(3, 4, 5)
-            .unwrap();
+        let now = jiff::civil::date(2026, 1, 2).at(3, 4, 5, 0);
         assert_eq!(timestamp(now), "2026/01/02 03:04:05");
     }
 
