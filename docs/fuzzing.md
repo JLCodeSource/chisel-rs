@@ -58,6 +58,10 @@ or `fuzz/` get:
 target for **10 minutes**, and a finding **fails the run**. That's where new findings are meant to
 surface, to be triaged as below.
 
+**Nightly** (`sanitizers.yml`), the same seeds and saved findings are replayed once per target
+under AddressSanitizer, and Miri runs the parsing modules' unit tests; see
+[sanitizers](security/sanitizers.md).
+
 ## When a target finds something
 
 A crash is a bug, either in chisel-rs or in the target's property:
