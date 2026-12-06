@@ -17,7 +17,8 @@ use russh::GlobalRequestReply;
 use russh::client::Handle;
 
 use chisel_tunnel::stats::{Unopened, pipe_remote};
-use tokio::net::TcpListener;
+use chisel_tunnel::udp_flows::serve_peers;
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::task::JoinHandle;
 
 use crate::connect::{Handler, Slot};
@@ -102,7 +103,7 @@ pub enum MappingError {
     Invalid(String),
     /// A listener could not be bound.
     BindFailed(String),
-    /// Not supported (yet): UDP, a non-zero drain, or a remote that is no port mapping.
+    /// Not supported (yet): a non-zero drain, or a remote that is no port mapping.
     Unsupported(String),
     /// The connection failed during the request.
     Connection(String),
@@ -150,6 +151,13 @@ pub(crate) fn limits(agreed: &Extensions) -> Option<MappingLimits> {
         max: limits.max,
         rate: limits.rate,
     })
+}
+
+/// Where a reverse mapping's channel goes: the target's address, and whether it carries a UDP
+/// peer's datagrams (§4) rather than a connection.
+pub(crate) struct ReverseTarget {
+    pub addr: String,
+    pub udp: bool,
 }
 
 /// The client's mappings: the set it wants, in the order they were added, and the
@@ -357,7 +365,7 @@ impl Mappings {
 
     /// The local target of reverse mapping `id`, for a `mapping-conn@D` channel of type `typ`
     /// the server opened.
-    pub fn reverse_target(&self, typ: &str, data: &[u8]) -> Option<String> {
+    pub fn reverse_target(&self, typ: &str, data: &[u8]) -> Option<ReverseTarget> {
         let state = self.state();
         let domain = state.domain.as_deref()?;
         if typ != wire::wire_name(wire::CONN, domain) {
@@ -368,7 +376,10 @@ impl Mappings {
             .desired
             .iter()
             .find(|d| d.id == open.id && d.remote.reverse && d.state == MappingState::Active)
-            .map(|d| d.remote.remote())
+            .map(|d| ReverseTarget {
+                addr: d.remote.remote(),
+                udp: d.remote.remote_proto == "udp",
+            })
     }
 
     /// Whether `typ` is a `mapping-conn@D` channel of the current connection.
@@ -492,25 +503,33 @@ impl Mappings {
         Ok(closed)
     }
 
-    /// Bind a forward mapping's local port and serve it: each connection waits for the
-    /// tunnel, then rides a `mapping-conn@D` channel named for mapping `id`.
+    /// Bind a forward mapping's local port and serve it: each connection (or, for `/udp`,
+    /// each peer) waits for the tunnel, then rides a `mapping-conn@D` channel named for
+    /// mapping `id`.
     async fn listen(&self, id: &str, remote: &Remote) -> Result<Local, MappingError> {
         let addr = remote.local();
-        let listener = chisel_tunnel::listen::tcp(&addr)
-            .await
-            .map_err(|e| MappingError::BindFailed(crate::connect::listen_error(&addr, &e)))?;
         let conns: Arc<Mutex<Conns>> = Arc::default();
-        let accept = tokio::spawn(serve_forward(
-            listener,
-            Forward {
-                id: id.to_owned(),
-                log: self.log.clone(),
-                slot: self.slot.clone(),
-                wait: self.wait,
-                state: self.state.clone(),
-                conns: conns.clone(),
-            },
-        ));
+        let forward = Forward {
+            id: id.to_owned(),
+            log: self.log.clone(),
+            slot: self.slot.clone(),
+            wait: self.wait,
+            state: self.state.clone(),
+            conns: conns.clone(),
+        };
+        let bind_failed =
+            |e: std::io::Error| MappingError::BindFailed(crate::connect::listen_error(&addr, &e));
+        let accept = if remote.remote_proto == "udp" {
+            let socket = chisel_tunnel::listen::udp(&addr)
+                .await
+                .map_err(bind_failed)?;
+            tokio::spawn(serve_forward_udp(socket, forward))
+        } else {
+            let listener = chisel_tunnel::listen::tcp(&addr)
+                .await
+                .map_err(bind_failed)?;
+            tokio::spawn(serve_forward(listener, forward))
+        };
         Ok(Local {
             addr,
             accept,
@@ -538,11 +557,6 @@ fn checked(m: &Mapping) -> Result<Remote, MappingError> {
     if remote.socks || remote.udpsocks || remote.stdio {
         return Err(MappingError::Unsupported(
             "socks, udpsocks and stdio remotes are not port mappings".into(),
-        ));
-    }
-    if remote.local_proto == "udp" || remote.remote_proto == "udp" {
-        return Err(MappingError::Unsupported(
-            "UDP mappings are not supported yet".into(),
         ));
     }
     Ok(remote)
@@ -628,6 +642,36 @@ async fn serve_forward(listener: TcpListener, f: Forward) {
             lock(&registry).live.remove(&n);
         });
         conns.live.insert(n, task);
+    }
+}
+
+/// Serve a forward `/udp` mapping's socket: each peer that sends to it gets a
+/// `mapping-conn@D` channel to the server, carrying its datagrams in the `vpn-udp@D` framing
+/// (§4), and gets the replies back.
+async fn serve_forward_udp(socket: UdpSocket, f: Forward) {
+    let open = json!(wire::ConnOpen { id: f.id.clone() });
+    let limits = chisel_tunnel::udp::Limits::from_env(&|k| std::env::var(k).ok());
+    let (log, id) = (f.log.clone(), f.id.clone());
+    let opened = || {
+        let (mut slot, wait, state, open) = (f.slot.clone(), f.wait, f.state.clone(), open.clone());
+        async move {
+            let refused = |why: String| std::io::Error::other(why);
+            let session = crate::connect::session_for(&mut slot, wait)
+                .await
+                .ok_or_else(|| refused("no tunnel".into()))?;
+            let domain = lock(&state)
+                .domain
+                .clone()
+                .ok_or_else(|| refused("no tunnel".into()))?;
+            session
+                .channel_open_custom(wire::wire_name(wire::CONN, &domain), &open)
+                .await
+                .map(|c| c.into_stream())
+                .map_err(|e| refused(chisel_tunnel::open_error_text(&e)))
+        }
+    };
+    if let Err(e) = serve_peers(socket, limits, opened).await {
+        info!(log, "Mapping {id}: Socket error: {e}");
     }
 }
 

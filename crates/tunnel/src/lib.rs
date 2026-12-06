@@ -29,6 +29,8 @@ pub mod stats;
 pub mod tcp;
 #[doc(hidden)]
 pub mod udp;
+#[doc(hidden)]
+pub mod udp_flows;
 mod ws;
 
 #[doc(hidden)]
