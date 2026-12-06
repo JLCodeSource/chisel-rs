@@ -6,6 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use chisel_core::duration::format_duration;
 use chisel_core::log::Logger;
 use chisel_core::mappings::wire::{
     self, AddReply, AddRequest, Code, ConnOpen, ListReply, ListRequest, Listed, Refusal,
@@ -45,6 +46,8 @@ pub struct SessionMappings {
     failures: Mutex<FailureLog>,
     /// Re-checks the mappings after each reload of the identities.
     rechecks: JoinHandle<()>,
+    /// The drains of removed mappings, still waiting for their connections or their deadline.
+    drains: Mutex<Vec<JoinHandle<()>>>,
 }
 
 /// Failure lines are logged at most once a second per session (§7).
@@ -220,6 +223,7 @@ impl SessionMappings {
             table,
             failures: Mutex::default(),
             rechecks,
+            drains: Mutex::default(),
         }
     }
 
@@ -707,28 +711,68 @@ impl SessionMappings {
     async fn remove(&self, payload: &[u8], done: &mut Done) -> Result<Success, Refusal> {
         let req: RemoveRequest = wire::parse_request(payload)?;
         done.id = Some(req.id.clone());
-        if let Some(drain) = &req.drain {
-            let d = chisel_core::duration::parse_duration(drain).map_err(|e| {
-                Refusal::new(Code::Invalid, format!("invalid drain {drain:?}: {e}"))
-            })?;
-            if !d.is_zero() {
-                return Err(Refusal::new(
-                    Code::Unsupported,
-                    "draining is not supported yet: use a Drain of 0s",
-                ));
-            }
-        }
+        let drain = match &req.drain {
+            None => Duration::ZERO,
+            Some(drain) => chisel_core::duration::parse_duration(drain)
+                .map_err(|e| Refusal::new(Code::Invalid, format!("invalid drain {drain:?}: {e}")))
+                .and_then(|d| match d <= wire::MAX_DRAIN {
+                    true => Ok(d),
+                    false => Err(Refusal::new(
+                        Code::Invalid,
+                        format!("invalid drain {drain:?}: at most 60s"),
+                    )),
+                })?,
+        };
         let entry = self
             .table()
             .entries
             .remove(&req.id)
             .ok_or_else(|| not_found(&req.id))?;
         self.hub.release(&self.principal.name, 1);
-        let closed = teardown(entry).await;
+        if drain.is_zero() {
+            let closed = teardown(entry).await;
+            return Ok(Success {
+                reply: json!(RemoveReply {
+                    id: req.id,
+                    closed,
+                    draining: 0
+                }),
+                detail: Some(format!("{closed} connections closed")),
+            });
+        }
+        // The reply must not wait: the session loop that carries these connections also
+        // answers it. The listener closes now; the connections get until the deadline.
+        let draining = self.drain(entry, drain).await;
         Ok(Success {
-            reply: json!(RemoveReply { id: req.id, closed }),
-            detail: Some(format!("{closed} connections closed")),
+            reply: json!(RemoveReply {
+                id: req.id,
+                closed: 0,
+                draining
+            }),
+            detail: Some(format!(
+                "0 connections closed, {draining} draining for {}",
+                format_duration(drain)
+            )),
         })
+    }
+
+    /// Close `entry`'s listener now and hand its live connections to a task that waits for
+    /// them for up to `drain`, then closes the rest; how many it holds. The task belongs to
+    /// the session and ends with it.
+    async fn drain(&self, entry: Entry, drain: Duration) -> usize {
+        if let Some(listener) = entry.listener {
+            listener.abort();
+            let _ = listener.await;
+        }
+        let draining = entry.conns.len();
+        if draining > 0 {
+            let live = AbortOnDrop(entry.conns.into_values().collect());
+            let task = tokio::spawn(drain_then_close(live, drain));
+            let mut drains = self.drains.lock().unwrap_or_else(|e| e.into_inner());
+            drains.retain(|t| !t.is_finished());
+            drains.push(task);
+        }
+        draining
     }
 
     fn list(&self, payload: &[u8]) -> Result<Success, Refusal> {
@@ -754,6 +798,8 @@ impl SessionMappings {
 impl Drop for SessionMappings {
     fn drop(&mut self) {
         self.rechecks.abort();
+        let drains = std::mem::take(&mut *self.drains.lock().unwrap_or_else(|e| e.into_inner()));
+        drains.iter().for_each(JoinHandle::abort);
         let entries = std::mem::take(&mut self.table().entries);
         self.hub.release(&self.principal.name, entries.len());
         for entry in entries.into_values() {
@@ -761,6 +807,26 @@ impl Drop for SessionMappings {
             entry.conns.values().for_each(JoinHandle::abort);
         }
     }
+}
+
+/// Connection tasks that are aborted when it is dropped, as when a drain's task is.
+struct AbortOnDrop(Vec<JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.iter().for_each(JoinHandle::abort);
+    }
+}
+
+/// Wait until every connection in `live` has ended or `drain` has passed; the rest are
+/// then aborted as `live` drops.
+async fn drain_then_close(mut live: AbortOnDrop, drain: Duration) {
+    let _ = tokio::time::timeout(drain, async {
+        for task in &mut live.0 {
+            let _ = task.await;
+        }
+    })
+    .await;
 }
 
 /// Close a removed mapping: its listener and every live connection, and wait until they

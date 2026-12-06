@@ -398,6 +398,88 @@ async fn a_forward_mapping_listens_locally_and_is_removed() {
     assert!(s.client.mappings().is_empty());
 }
 
+/// The open connection `conn` echoes once more.
+async fn ping_again(conn: std::net::TcpStream) -> std::net::TcpStream {
+    blocking(move || {
+        let mut conn = conn;
+        conn.write_all(b"ping").unwrap();
+        let mut buf = [0u8; 4];
+        conn.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ping");
+        conn
+    })
+    .await
+}
+
+/// 0011 §5 with a Drain (crs-5xdo): a forward mapping stops listening at once, its live
+/// connection keeps working while it drains, and `remove_mapping` returns once the deadline
+/// has closed it.
+#[tokio::test]
+async fn a_forward_mapping_drains_before_it_closes_its_connections() {
+    let s = setup(Some(policy())).await;
+    let local = format!("127.0.0.1:{}", free_port());
+    s.client
+        .add_mapping(Mapping::new("db", format!("{local}:{}", echo())))
+        .await
+        .unwrap();
+    let conn = {
+        let local = local.clone();
+        blocking(move || round_trip(&local)).await
+    };
+    let started = std::time::Instant::now();
+    let removal = async {
+        let closed = s
+            .client
+            .remove_mapping("db", Duration::from_millis(1500))
+            .await
+            .unwrap();
+        (closed, started.elapsed())
+    };
+    let meanwhile = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(free(&local), "the local listener is closed at once");
+        ping_again(conn).await
+    };
+    let ((closed, took), conn) = tokio::join!(removal, meanwhile);
+    assert_eq!(closed, 1, "the connection that was live");
+    assert!(
+        took >= Duration::from_millis(1200),
+        "returned after {took:?}"
+    );
+    assert_closed(conn).await;
+    assert!(s.client.mappings().is_empty());
+}
+
+/// The same for a reverse mapping: the call returns once the server has stopped listening,
+/// and the connection is closed at the deadline.
+#[tokio::test]
+async fn a_reverse_mapping_drains_its_connections_on_the_server() {
+    let s = setup(Some(policy())).await;
+    let port = free_port();
+    s.client
+        .add_mapping(Mapping::new(
+            "web",
+            format!("R:127.0.0.1:{port}:{}", echo()),
+        ))
+        .await
+        .unwrap();
+    let bound = format!("127.0.0.1:{port}");
+    let conn = {
+        let bound = bound.clone();
+        blocking(move || round_trip(&bound)).await
+    };
+    let closed = s
+        .client
+        .remove_mapping("web", Duration::from_millis(800))
+        .await
+        .unwrap();
+    assert_eq!(closed, 1, "the connection that was live");
+    assert!(free(&bound), "the bind is closed");
+    let conn = ping_again(conn).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_closed(conn).await;
+}
+
 /// A forward mapping whose local port is taken fails before asking the server, and
 /// nothing is kept.
 #[tokio::test]
