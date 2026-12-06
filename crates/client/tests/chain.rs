@@ -48,16 +48,56 @@ fn hop(server: &chisel_server::Server) -> Hop {
     hop
 }
 
-/// A client of `last` through `jumps`, forwarding a free local port to an echo server.
-async fn chained(jumps: &[&chisel_server::Server], last: &chisel_server::Server) -> (Config, u16) {
-    let local = free_port();
+/// The config of a client of `last` through `jumps`, forwarding `local` to an echo server.
+async fn chain_config(
+    jumps: &[&chisel_server::Server],
+    last: &chisel_server::Server,
+    local: u16,
+) -> Config {
     let mut config = Config::default();
     config.extended = true;
     config.server = url(last);
     config.chain = jumps.iter().map(|s| hop(s)).collect();
     config.remotes = vec![format!("127.0.0.1:{local}:127.0.0.1:{}", echo().await)];
     config.min_retry_interval = Duration::from_millis(100);
-    (config, local)
+    config
+}
+
+/// A client of `last` through `jumps` (not started), and the local port it forwards to an
+/// echo server. The port comes from `pick`.
+async fn chain_client_on(
+    jumps: &[&chisel_server::Server],
+    last: &chisel_server::Server,
+    pick: &mut impl FnMut() -> u16,
+) -> (Client, u16) {
+    let local = pick();
+    (
+        Client::new(chain_config(jumps, last, local).await).unwrap(),
+        local,
+    )
+}
+
+/// A client of `last` through `jumps`, forwarding a free local port to an echo server.
+async fn chained(jumps: &[&chisel_server::Server], last: &chisel_server::Server) -> (Config, u16) {
+    let local = free_port();
+    (chain_config(jumps, last, local).await, local)
+}
+
+/// A port that is free when it is picked can be taken before the client binds it (another
+/// test's connection draws it as its ephemeral port; on Windows that is common), and the
+/// client then cannot listen (crs-vj13). Such a port must not fail the test: another is picked.
+#[tokio::test]
+async fn a_port_taken_between_the_probe_and_the_client_is_picked_again() {
+    let a = server("chain-a").await;
+    let b = server("chain-b").await;
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut ports = vec![taken.local_addr().unwrap().port()].into_iter();
+    let (client, local) =
+        chain_client_on(&[&a], &b, &mut || ports.next().unwrap_or_else(free_port)).await;
+    assert_ne!(local, taken.local_addr().unwrap().port());
+    client.start().await.unwrap();
+    assert!(timeout(LONG, client.ready()).await.expect("connects"));
+    assert!(round_trips(local).await, "no round trip through the chain");
 }
 
 /// Decision 0012 §3: a chain is a chisel-rs extension, valid only with `extended`.
