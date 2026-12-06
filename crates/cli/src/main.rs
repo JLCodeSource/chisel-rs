@@ -74,7 +74,8 @@ impl Command {
         match self {
             Command::Server(a) => cmd::require_extended(a.extended, &a.extension_flags())
                 .and_then(|()| a.vpn_flags_need_vpn()),
-            Command::Client(a) => cmd::require_extended(a.extended, &a.extension_flags()),
+            Command::Client(a) => cmd::require_extended(a.extended, &a.extension_flags())
+                .and_then(|()| a.vpn_flags_need_vpn_socks()),
         }
     }
 }

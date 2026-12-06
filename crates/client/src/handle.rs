@@ -480,6 +480,22 @@ impl Client {
         if !self.lifecycle.begin() {
             return Err(Error::AlreadyStarted);
         }
+        // Userspace mode's proxy is bound before connecting, like the remotes' listeners.
+        let socks = match self
+            .prepared
+            .vpn
+            .as_ref()
+            .and_then(|v| Some((v, v.socks()?)))
+        {
+            Some((vpn, addr)) => match tokio::net::TcpListener::bind(addr).await {
+                Ok(listener) => Some(crate::vpn::serve_socks(listener, vpn.clone())),
+                Err(e) => {
+                    self.lifecycle.abandon();
+                    return Err(Error::Listen(e));
+                }
+            },
+            None => None,
+        };
         let (stop, stopped) = oneshot::channel();
         let prepared = self.prepared.clone();
         let finisher = self.lifecycle.finisher();
@@ -524,7 +540,7 @@ impl Client {
             let shutdown = async {
                 let _ = stopped.await;
             };
-            let result = connect::run(
+            let run = connect::run(
                 &chain,
                 p.last.server.clone(),
                 p.remotes.clone(),
@@ -532,8 +548,15 @@ impl Client {
                 p.retry,
                 &p.live,
                 shutdown,
-            )
-            .await;
+            );
+            // The proxy serves for as long as the client runs.
+            let result = match socks {
+                Some(socks) => tokio::select! {
+                    result = run => result,
+                    () = socks => unreachable!("the proxy serves until dropped"),
+                },
+                None => run.await,
+            };
             finisher.finish(result);
         });
         *self.lock() = Some(Running {
@@ -569,6 +592,26 @@ impl Client {
     /// why there is no VPN. `None` without [`Config::vpn`], and while (re)connecting.
     pub fn vpn(&self) -> Option<Result<crate::vpn::VpnSetup, crate::vpn::VpnError>> {
         self.prepared.vpn.as_ref()?.state()
+    }
+
+    /// A TCP connection to `dst` through the VPN, as [`std::net::TcpStream::connect`] would
+    /// make one on the server's network. Fails with
+    /// [`NotConnected`](std::io::ErrorKind::NotConnected) without a VPN on the current
+    /// connection, [`NetworkUnreachable`](std::io::ErrorKind::NetworkUnreachable) outside the
+    /// granted routes, [`PermissionDenied`](std::io::ErrorKind::PermissionDenied) when the
+    /// server's policy refuses `dst`, and with the server's dial error otherwise
+    /// ([`ConnectionRefused`](std::io::ErrorKind::ConnectionRefused) for a closed port).
+    pub async fn vpn_connect(
+        &self,
+        dst: std::net::SocketAddr,
+    ) -> std::io::Result<crate::vpn::VpnStream> {
+        match &self.prepared.vpn {
+            Some(vpn) => vpn.connect(dst).await,
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "no VPN configured",
+            )),
+        }
     }
 
     /// The VPN's outcome on each connection, as it comes: what a device adapter applies after
