@@ -2,7 +2,7 @@
 
 import unittest
 
-from workflow_jobs import condition, job, jobs, needs
+from workflow_jobs import condition, gate_problems, job, jobs, needs
 
 WORKFLOW = """name: x
 on: push
@@ -35,6 +35,18 @@ class Slicing(unittest.TestCase):
         text = "  a:\n    if: always()\n    steps:\n      - if: failure()\n"
         self.assertEqual(condition(text), "always()")
         self.assertEqual(condition("  a:\n    steps:\n      - if: failure()\n"), "")
+
+
+class Gate(unittest.TestCase):
+    GATE = WORKFLOW + "    if: always()\n    steps:\n      - run: python3 scripts/ci-gate verdict\n"
+
+    def test_a_right_gate_has_no_problems(self):
+        self.assertEqual(gate_problems(self.GATE, ["build", "test"]), [])
+
+    def test_each_wrong_part_is_named(self):
+        self.assertEqual(gate_problems(WORKFLOW, ["build"], name="missing"), ["no `missing` job"])
+        problems = gate_problems(WORKFLOW, ["build"])
+        self.assertEqual(len(problems), 3, problems)
 
 
 if __name__ == "__main__":

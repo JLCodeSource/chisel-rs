@@ -56,3 +56,22 @@ def condition(job_text):
     """A job's own `if:` condition (not a step's), or "" if it runs unconditionally."""
     m = CONDITION.search(job_text)
     return m.group(1) if m else ""
+
+
+def gate_problems(text, gate_needs, name="gate"):
+    """What is wrong with a workflow's always-reporting gate job (crs-rgax); [] when it is right.
+
+    The gate must need exactly `gate_needs`, run under `always()` (a skipped gate would count as
+    passing) and call `ci-gate verdict`.
+    """
+    gate = job(text, name)
+    if gate is None:
+        return [f"no `{name}` job"]
+    problems = []
+    if needs(gate) != gate_needs:
+        problems.append(f"needs {needs(gate)}, expected {gate_needs}")
+    if condition(gate) != "always()":
+        problems.append(f"if is {condition(gate)!r}, expected 'always()'")
+    if "ci-gate verdict" not in gate:
+        problems.append("does not run `ci-gate verdict`")
+    return problems
