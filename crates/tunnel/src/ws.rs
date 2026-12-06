@@ -29,6 +29,8 @@ type WsError = tokio_tungstenite::tungstenite::Error;
 /// allocation. Messages holding many packets are costly for the Go peer too. Well below Go's
 /// read limit (`conn_ws.go:20-21`).
 const MAX_MESSAGE: usize = 64 * 1024;
+/// The largest frame or message read from a peer: four times what is written.
+const MAX_INCOMING: usize = 4 * MAX_MESSAGE;
 
 /// The first message of an SSH packet: Go's transport writes through a 4096-byte `bufio.Writer`,
 /// which sends the first 4096 bytes of a packet as one message and the rest as another, and
@@ -141,7 +143,11 @@ fn bad_data(msg: impl Into<String>) -> io::Error {
 
 /// The websocket config for `CHISEL_WS_BUFF_SIZE`: both buffer sizes, where 0 keeps the default.
 fn buffer_config(buff_size: usize) -> WebSocketConfig {
-    let config = WebSocketConfig::default();
+    // A peer's frame is read whole before the SSH layer sees a byte, and SSH packets are 32 KiB
+    // at most: a frame or message several times what the writer sends is refused, not buffered.
+    let config = WebSocketConfig::default()
+        .max_frame_size(Some(MAX_INCOMING))
+        .max_message_size(Some(MAX_INCOMING));
     if buff_size == 0 {
         return config;
     }
