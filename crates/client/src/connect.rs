@@ -188,11 +188,20 @@ impl client::Handler for Handler {
                 reply.reject(prohibited("no such reverse mapping")).await;
                 return Ok(());
             };
+            if target.udp {
+                tokio::spawn(reverse::serve_udp_flow(
+                    self.log.clone(),
+                    channel,
+                    reply,
+                    target.addr,
+                ));
+                return Ok(());
+            }
             tokio::spawn(reverse::serve(
                 self.log.clone(),
                 channel,
                 reply,
-                target,
+                target.addr,
                 &CONNS,
                 self.dial_timeout,
             ));

@@ -541,20 +541,12 @@ async fn bad_requests_are_invalid_and_unmappable_remotes_unsupported() {
     assert_eq!(refusal["Code"], "invalid", "{refusal}");
 }
 
-/// Departure from 0011 for step 2: UDP mappings and a non-zero drain are refused as
-/// `unsupported` (see the PR body).
+/// Departure from 0011 for step 2: a non-zero drain is refused as `unsupported` (see the
+/// PR body). UDP mappings are served since crs-mpln.
 #[tokio::test]
-async fn udp_mappings_and_draining_are_unsupported_for_now() {
+async fn draining_is_unsupported_for_now() {
     let f = fixture("reverse-later").await;
     let port = free_port();
-    let refusal = f
-        .request(
-            wire::ADD,
-            serde_json::json!({"Id": "dns", "Remote": format!("R:127.0.0.1:{port}:localhost:53/udp")}),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(refusal["Code"], "unsupported", "{refusal}");
     f.request(
         wire::ADD,
         serde_json::json!({"Id": "web", "Remote": format!("R:127.0.0.1:{port}:localhost:3000")}),
