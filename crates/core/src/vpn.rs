@@ -141,12 +141,13 @@ impl FromStr for AllowEntry {
         let invalid = |why: &str| format!("invalid allow entry {s:?}: {why}");
         // A whole IPv6 address or prefix has colons of its own: it is a prefix before it is
         // an entry with ports.
-        if let Ok(prefix) = Prefix::parse(s) {
+        let whole = Prefix::parse(s);
+        if let Ok(prefix) = whole {
             return Ok(prefix.into());
         }
-        let (prefix, limit) = s.rsplit_once(':').ok_or_else(|| {
-            Prefix::parse(s).map_or_else(|why| invalid(&why), |_| invalid("unreachable"))
-        })?;
+        let Some((prefix, limit)) = s.rsplit_once(':') else {
+            return Err(invalid(&whole.expect_err("it did not parse")));
+        };
         let prefix = Prefix::parse(prefix).map_err(|why| invalid(&why))?;
         let (ports, proto) = match limit.split_once('/') {
             Some((ports, proto)) => (ports, Some(proto)),
