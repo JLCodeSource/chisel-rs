@@ -556,7 +556,14 @@ async fn the_socks_proxy_resolves_names_with_the_os_when_no_resolver_is_granted(
 
 /// A UDP echo server on loopback; its address.
 async fn udp_echo() -> SocketAddr {
-    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    udp_echo_at("127.0.0.1").await
+}
+
+/// A UDP echo server on `host` (`127.0.0.1`, `[::1]`); its address.
+async fn udp_echo_at(host: &str) -> SocketAddr {
+    let socket = tokio::net::UdpSocket::bind(format!("{host}:0"))
+        .await
+        .unwrap();
     let addr = socket.local_addr().unwrap();
     tokio::spawn(async move {
         let mut buf = [0u8; 2048];
@@ -960,39 +967,140 @@ mod engine {
     ) -> (chisel_server::Server, Lines, TempFile, SocketAddr) {
         let (server, lines, file) =
             server(key, serde_json::json!({"allow": ["::1/128"]}), true).await;
-        let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
-        let echo = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut conn, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let (mut r, mut w) = conn.split();
-                    let _ = tokio::io::copy(&mut r, &mut w).await;
-                });
-            }
-        });
-        (server, lines, file, echo)
+        (server, lines, file, common::echo_at("[::1]").await)
     }
 
-    /// A UDP echo server on IPv6 loopback; its address.
-    async fn udp_echo6() -> SocketAddr {
-        let socket = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
-        let addr = socket.local_addr().unwrap();
-        tokio::spawn(async move {
-            let mut buf = [0u8; 2048];
-            while let Ok((n, from)) = socket.recv_from(&mut buf).await {
-                let _ = socket.send_to(&buf[..n], from).await;
-            }
-        });
-        addr
+    /// The app on `me` connects to `echo` through the device and its bytes come back.
+    async fn tcp_echo_scenario(end: &mut DeviceEnd, me: IpAddr, echo: SocketAddr) {
+        let app = SocketAddr::new(me, 40000);
+        let send = |end: &DeviceEnd, packet| end.to_tunnel.try_send(packet).unwrap();
+        send(end, tcp(app, echo, TcpControl::Syn, 1000, None, b""));
+        let isn = next(end, |s| match s {
+            Seen::Tcp {
+                src,
+                dst,
+                control: TcpControl::Syn,
+                seq,
+                ack: Some(1001),
+                ..
+            } if src == echo && dst == app => Some(seq),
+            _ => None,
+        })
+        .await;
+        send(
+            end,
+            tcp(
+                app,
+                echo,
+                TcpControl::Psh,
+                1001,
+                Some(isn + 1),
+                b"through the vpn",
+            ),
+        );
+        let echoed = next(end, |s| match s {
+            Seen::Tcp {
+                src, dst, payload, ..
+            } if src == echo && dst == app && !payload.is_empty() => Some(payload),
+            _ => None,
+        })
+        .await;
+        assert_eq!(echoed, b"through the vpn");
     }
 
-    /// A port nothing listens on at IPv6 loopback.
-    fn free_port6() -> u16 {
-        std::net::TcpListener::bind("[::1]:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
+    /// A SYN from the app on `me` to `closed`, where nothing listens, is reset.
+    async fn closed_port_scenario(end: &mut DeviceEnd, me: IpAddr, closed: SocketAddr) {
+        let app = SocketAddr::new(me, 40001);
+        end.to_tunnel
+            .try_send(tcp(app, closed, TcpControl::Syn, 7, None, b""))
+            .unwrap();
+        let reset = next(end, |s| match s {
+            Seen::Tcp {
+                src,
+                dst,
+                control: TcpControl::Rst,
+                ack,
+                ..
+            } if src == closed && dst == app => Some(ack),
+            _ => None,
+        })
+        .await;
+        assert_eq!(reset, Some(8));
+    }
+
+    /// A SYN from the app on `me` to `away`, outside the routes, is answered by `away` with
+    /// ICMP `unreachable` (kind, code), and the server logs no flow.
+    async fn outside_routes_scenario(
+        end: &mut DeviceEnd,
+        server_lines: &Lines,
+        me: IpAddr,
+        away: SocketAddr,
+        unreachable: (u8, u8),
+    ) {
+        let app = SocketAddr::new(me, 40002);
+        end.to_tunnel
+            .try_send(tcp(app, away, TcpControl::Syn, 7, None, b""))
+            .unwrap();
+        let got = next(end, |s| match s {
+            Seen::Icmp {
+                src,
+                dst,
+                kind,
+                code,
+                ..
+            } if src == away.ip() && dst == me => Some((kind, code)),
+            _ => None,
+        })
+        .await;
+        assert_eq!(got, unreachable, "destination unreachable");
+        assert!(
+            !server_lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("tcp flow")),
+            "no flow was opened"
+        );
+    }
+
+    /// Datagrams from the app on `me` to the UDP echo server `echo` are answered.
+    async fn udp_scenario(end: &mut DeviceEnd, me: IpAddr, echo: SocketAddr) {
+        let app = SocketAddr::new(me, 40003);
+        for payload in [&b"first"[..], b"second"] {
+            end.to_tunnel.try_send(udp(app, echo, payload)).unwrap();
+            let reply = next(end, |s| match s {
+                Seen::Udp { src, dst, payload } if src == echo && dst == app => Some(payload),
+                _ => None,
+            })
+            .await;
+            assert_eq!(reply, payload);
+        }
+    }
+
+    /// An ICMP echo request from `me` to `host`, over the MTU, is answered by `host` with
+    /// the error (kind, code) `too_big`, naming the MTU, 1400.
+    async fn too_big_scenario(end: &mut DeviceEnd, me: IpAddr, host: IpAddr, too_big: (u8, u8)) {
+        let big = request_packet(&Echo {
+            src: me,
+            dst: host,
+            id: 0x0bee,
+            seq: 1,
+            data: vec![7; 1450],
+        });
+        end.to_tunnel.try_send(big).unwrap();
+        let (kind, code, rest) = next(end, |s| match s {
+            Seen::Icmp {
+                src,
+                dst,
+                kind,
+                code,
+                rest,
+            } if src == host && dst == me => Some((kind, code, rest)),
+            _ => None,
+        })
+        .await;
+        assert_eq!((kind, code), too_big);
+        assert_eq!(u32::from_be_bytes(rest), 1400, "the next-hop MTU");
     }
 
     /// §1, §5: a SYN from the device to a server behind the VPN is answered once the flow
@@ -1002,38 +1110,7 @@ mod engine {
         let key = test_keys::ed25519();
         let (server, _, _file, echo) = loopback_server(&key).await;
         let (client, mut end, me) = device_client4(&server, &key).await;
-        let app = SocketAddr::new(me, 40000);
-        let send = |packet| end.to_tunnel.try_send(packet).unwrap();
-        send(tcp(app, echo, TcpControl::Syn, 1000, None, b""));
-        let isn = next(&mut end, |s| match s {
-            Seen::Tcp {
-                src,
-                dst,
-                control: TcpControl::Syn,
-                seq,
-                ack: Some(1001),
-                ..
-            } if src == echo && dst == app => Some(seq),
-            _ => None,
-        })
-        .await;
-        let send = |packet| end.to_tunnel.try_send(packet).unwrap();
-        send(tcp(
-            app,
-            echo,
-            TcpControl::Psh,
-            1001,
-            Some(isn + 1),
-            b"through the vpn",
-        ));
-        let echoed = next(&mut end, |s| match s {
-            Seen::Tcp {
-                src, dst, payload, ..
-            } if src == echo && dst == app && !payload.is_empty() => Some(payload),
-            _ => None,
-        })
-        .await;
-        assert_eq!(echoed, b"through the vpn");
+        tcp_echo_scenario(&mut end, me, echo).await;
         client.close();
     }
 
@@ -1043,40 +1120,7 @@ mod engine {
         let key = test_keys::ed25519();
         let (server, _, _file, echo) = loopback_server6(&key).await;
         let (client, mut end, me) = device_client6(&server, &key).await;
-        let app = SocketAddr::new(me, 40010);
-        end.to_tunnel
-            .try_send(tcp(app, echo, TcpControl::Syn, 1000, None, b""))
-            .unwrap();
-        let isn = next(&mut end, |s| match s {
-            Seen::Tcp {
-                src,
-                dst,
-                control: TcpControl::Syn,
-                seq,
-                ack: Some(1001),
-                ..
-            } if src == echo && dst == app => Some(seq),
-            _ => None,
-        })
-        .await;
-        end.to_tunnel
-            .try_send(tcp(
-                app,
-                echo,
-                TcpControl::Psh,
-                1001,
-                Some(isn + 1),
-                b"through the vpn",
-            ))
-            .unwrap();
-        let echoed = next(&mut end, |s| match s {
-            Seen::Tcp {
-                src, dst, payload, ..
-            } if src == echo && dst == app && !payload.is_empty() => Some(payload),
-            _ => None,
-        })
-        .await;
-        assert_eq!(echoed, b"through the vpn");
+        tcp_echo_scenario(&mut end, me, echo).await;
         client.close();
     }
 
@@ -1086,23 +1130,8 @@ mod engine {
         let key = test_keys::ed25519();
         let (server, _, _file, _) = loopback_server(&key).await;
         let (client, mut end, me) = device_client4(&server, &key).await;
-        let app = SocketAddr::new(me, 40001);
         let closed = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), common::free_port());
-        end.to_tunnel
-            .try_send(tcp(app, closed, TcpControl::Syn, 7, None, b""))
-            .unwrap();
-        let reset = next(&mut end, |s| match s {
-            Seen::Tcp {
-                src,
-                dst,
-                control: TcpControl::Rst,
-                ack,
-                ..
-            } if src == closed && dst == app => Some(ack),
-            _ => None,
-        })
-        .await;
-        assert_eq!(reset, Some(8));
+        closed_port_scenario(&mut end, me, closed).await;
         client.close();
     }
 
@@ -1112,23 +1141,8 @@ mod engine {
         let key = test_keys::ed25519();
         let (server, _, _file, _) = loopback_server6(&key).await;
         let (client, mut end, me) = device_client6(&server, &key).await;
-        let app = SocketAddr::new(me, 40011);
-        let closed = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), free_port6());
-        end.to_tunnel
-            .try_send(tcp(app, closed, TcpControl::Syn, 7, None, b""))
-            .unwrap();
-        let reset = next(&mut end, |s| match s {
-            Seen::Tcp {
-                src,
-                dst,
-                control: TcpControl::Rst,
-                ack,
-                ..
-            } if src == closed && dst == app => Some(ack),
-            _ => None,
-        })
-        .await;
-        assert_eq!(reset, Some(8));
+        let closed = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), common::free_port_at("[::1]"));
+        closed_port_scenario(&mut end, me, closed).await;
         client.close();
     }
 
@@ -1139,31 +1153,8 @@ mod engine {
         let key = test_keys::ed25519();
         let (server, server_lines, _file, _) = loopback_server(&key).await;
         let (client, mut end, me) = device_client4(&server, &key).await;
-        let app = SocketAddr::new(me, 40002);
         let away = SocketAddr::new(Ipv4Addr::new(10, 1, 2, 3).into(), 80);
-        end.to_tunnel
-            .try_send(tcp(app, away, TcpControl::Syn, 7, None, b""))
-            .unwrap();
-        let (kind, code) = next(&mut end, |s| match s {
-            Seen::Icmp {
-                src,
-                dst,
-                kind,
-                code,
-                ..
-            } if src == away.ip() && dst == me => Some((kind, code)),
-            _ => None,
-        })
-        .await;
-        assert_eq!((kind, code), (3, 0), "destination unreachable: network");
-        assert!(
-            !server_lines
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|l| l.contains("tcp flow")),
-            "no flow was opened"
-        );
+        outside_routes_scenario(&mut end, &server_lines, me, away, (3, 0)).await;
         client.close();
     }
 
@@ -1174,31 +1165,8 @@ mod engine {
         let key = test_keys::ed25519();
         let (server, server_lines, _file, _) = loopback_server6(&key).await;
         let (client, mut end, me) = device_client6(&server, &key).await;
-        let app = SocketAddr::new(me, 40012);
         let away = SocketAddr::new("2001:db8::1".parse::<Ipv6Addr>().unwrap().into(), 80);
-        end.to_tunnel
-            .try_send(tcp(app, away, TcpControl::Syn, 7, None, b""))
-            .unwrap();
-        let (kind, code) = next(&mut end, |s| match s {
-            Seen::Icmp {
-                src,
-                dst,
-                kind,
-                code,
-                ..
-            } if src == away.ip() && dst == me => Some((kind, code)),
-            _ => None,
-        })
-        .await;
-        assert_eq!((kind, code), (1, 0), "destination unreachable: no route");
-        assert!(
-            !server_lines
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|l| l.contains("tcp flow")),
-            "no flow was opened"
-        );
+        outside_routes_scenario(&mut end, &server_lines, me, away, (1, 0)).await;
         client.close();
     }
 
@@ -1209,16 +1177,7 @@ mod engine {
         let key = test_keys::ed25519();
         let (server, _, _file, _) = loopback_server(&key).await;
         let (client, mut end, me) = device_client4(&server, &key).await;
-        let (app, echo) = (SocketAddr::new(me, 40003), udp_echo().await);
-        for payload in [&b"first"[..], b"second"] {
-            end.to_tunnel.try_send(udp(app, echo, payload)).unwrap();
-            let reply = next(&mut end, |s| match s {
-                Seen::Udp { src, dst, payload } if src == echo && dst == app => Some(payload),
-                _ => None,
-            })
-            .await;
-            assert_eq!(reply, payload);
-        }
+        udp_scenario(&mut end, me, udp_echo().await).await;
         client.close();
     }
 
@@ -1228,16 +1187,7 @@ mod engine {
         let key = test_keys::ed25519();
         let (server, _, _file, _) = loopback_server6(&key).await;
         let (client, mut end, me) = device_client6(&server, &key).await;
-        let (app, echo) = (SocketAddr::new(me, 40013), udp_echo6().await);
-        for payload in [&b"first"[..], b"second"] {
-            end.to_tunnel.try_send(udp(app, echo, payload)).unwrap();
-            let reply = next(&mut end, |s| match s {
-                Seen::Udp { src, dst, payload } if src == echo && dst == app => Some(payload),
-                _ => None,
-            })
-            .await;
-            assert_eq!(reply, payload);
-        }
+        udp_scenario(&mut end, me, udp_echo_at("[::1]").await).await;
         client.close();
     }
 
@@ -1248,67 +1198,17 @@ mod engine {
         let key = test_keys::ed25519();
         let (server, _, _file, _) = loopback_server(&key).await;
         let (client, mut end, me) = device_client4(&server, &key).await;
-        let host = IpAddr::from(Ipv4Addr::LOCALHOST);
-        let big = request_packet(&Echo {
-            src: me,
-            dst: host,
-            id: 0x0bee,
-            seq: 1,
-            data: vec![7; 1450],
-        });
-        end.to_tunnel.try_send(big).unwrap();
-        let (kind, code, rest) = next(&mut end, |s| match s {
-            Seen::Icmp {
-                src,
-                dst,
-                kind,
-                code,
-                rest,
-            } if src == host && dst == me => Some((kind, code, rest)),
-            _ => None,
-        })
-        .await;
-        assert_eq!(
-            (kind, code),
-            (3, 4),
-            "destination unreachable: fragmentation needed"
-        );
-        assert_eq!(
-            u16::from_be_bytes([rest[2], rest[3]]),
-            1400,
-            "the next-hop MTU"
-        );
+        too_big_scenario(&mut end, me, Ipv4Addr::LOCALHOST.into(), (3, 4)).await;
         client.close();
     }
 
-    /// §6, crs-71o1: the same over IPv6: ICMPv6 "packet too big", naming the MTU.
+    /// §6, crs-71o1: the same over IPv6: ICMPv6 "packet too big".
     #[tokio::test]
     async fn an_icmpv6_packet_over_the_mtu_is_answered_packet_too_big() {
         let key = test_keys::ed25519();
         let (server, _, _file, _) = loopback_server6(&key).await;
         let (client, mut end, me) = device_client6(&server, &key).await;
-        let host = IpAddr::from(Ipv6Addr::LOCALHOST);
-        let big = request_packet(&Echo {
-            src: me,
-            dst: host,
-            id: 0x0bee,
-            seq: 1,
-            data: vec![7; 1450],
-        });
-        end.to_tunnel.try_send(big).unwrap();
-        let (kind, code, rest) = next(&mut end, |s| match s {
-            Seen::Icmp {
-                src,
-                dst,
-                kind,
-                code,
-                rest,
-            } if src == host && dst == me => Some((kind, code, rest)),
-            _ => None,
-        })
-        .await;
-        assert_eq!((kind, code), (2, 0), "packet too big");
-        assert_eq!(u32::from_be_bytes(rest), 1400, "the next-hop MTU");
+        too_big_scenario(&mut end, me, Ipv6Addr::LOCALHOST.into(), (2, 0)).await;
         client.close();
     }
 }
