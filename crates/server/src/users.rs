@@ -319,8 +319,7 @@ mod tests {
                 })),
             );
             Users::load(vec![], Some(&path), log).unwrap();
-            let lines = lines.lock().unwrap().clone();
-            lines
+            lines.lock().unwrap().clone()
         };
         assert!(
             !load(0o600).iter().any(|l| l.contains("authfile")),
