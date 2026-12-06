@@ -245,9 +245,11 @@ Go peers are never affected:
 
 The identity object (§2) is the unit of authorisation for every extension:
 
-- **One field per feature**, defined by that feature's design. `remotes` exists now. `vpn`
-  (crs-10g.2.4: assigned addresses, allowed routes) and `mappings` (crs-10g.7: which bind
-  addresses, port ranges and destinations the identity may add at run time) come later.
+- **One field per feature**, defined by that feature's design. `remotes` is Go's. The
+  others are defined where their features are: `vpn` (assigned addresses, allowed routes) in
+  [0007](0007-vpn-mode.md) §7, with `offer`, `reach` and `deny` added by
+  [0013](0013-reverse-vpn.md) §3; `mappings` (which bind addresses, port ranges and destinations
+  the identity may add at run time) in [0011](0011-dynamic-mappings.md) §3.
 - **Deny by default.** An absent or empty field grants nothing. A field's grammar is strict, and
   an unknown field fails the load (§2), so an older server never ignores a newer permission.
 - **Live.** Permissions are looked up by identity name in the current index each time they are
