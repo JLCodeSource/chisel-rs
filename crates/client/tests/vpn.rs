@@ -699,3 +699,363 @@ async fn the_http_proxy_answers_a_failed_connect_with_its_status() {
     assert_eq!(http_connect(http, "no-such-host.invalid:80").await.1, 502);
     client.close();
 }
+
+/// 0007 §1, §5, §6, crs-10g.3: with the `vpn` feature, the client's stack (smoltcp)
+/// terminates the TCP and UDP a packet device carries and opens a flow for each; other
+/// packets still cross the packet channel. These tests are the app's side of the device,
+/// with packets built by hand.
+#[cfg(feature = "vpn")]
+mod engine {
+    use super::*;
+    use smoltcp::phy::ChecksumCapabilities;
+    use smoltcp::wire::{
+        Icmpv4Packet, IpAddress, IpProtocol, Ipv4Packet, Ipv4Repr, TcpControl, TcpPacket, TcpRepr,
+        TcpSeqNumber, UdpPacket, UdpRepr,
+    };
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    /// What the device gave back, as far as the tests look.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Seen {
+        Tcp {
+            src: SocketAddrV4,
+            dst: SocketAddrV4,
+            control: TcpControl,
+            seq: u32,
+            ack: Option<u32>,
+            payload: Vec<u8>,
+        },
+        Udp {
+            src: SocketAddrV4,
+            dst: SocketAddrV4,
+            payload: Vec<u8>,
+        },
+        Icmp {
+            src: Ipv4Addr,
+            dst: Ipv4Addr,
+            kind: u8,
+            code: u8,
+            /// Bytes 4..8 of the message: a "fragmentation needed" message's next-hop MTU.
+            rest: [u8; 4],
+        },
+        Other(Vec<u8>),
+    }
+
+    fn ipv4(src: Ipv4Addr, dst: Ipv4Addr, protocol: IpProtocol, body: &[u8]) -> Vec<u8> {
+        let repr = Ipv4Repr {
+            src_addr: src,
+            dst_addr: dst,
+            next_header: protocol,
+            payload_len: body.len(),
+            hop_limit: 64,
+        };
+        let mut packet = vec![0; repr.buffer_len() + body.len()];
+        let mut ip = Ipv4Packet::new_unchecked(&mut packet);
+        repr.emit(&mut ip, &ChecksumCapabilities::default());
+        ip.payload_mut().copy_from_slice(body);
+        packet
+    }
+
+    /// A TCP segment from `src` to `dst`; a SYN offers an MSS of 1360.
+    fn tcp(
+        src: SocketAddrV4,
+        dst: SocketAddrV4,
+        control: TcpControl,
+        seq: u32,
+        ack: Option<u32>,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let repr = TcpRepr {
+            src_port: src.port(),
+            dst_port: dst.port(),
+            control,
+            seq_number: TcpSeqNumber(seq as i32),
+            ack_number: ack.map(|a| TcpSeqNumber(a as i32)),
+            window_len: 65535,
+            window_scale: None,
+            max_seg_size: (control == TcpControl::Syn).then_some(1360),
+            sack_permitted: false,
+            sack_ranges: [None; 3],
+            timestamp: None,
+            payload,
+        };
+        let mut body = vec![0; repr.buffer_len()];
+        repr.emit(
+            &mut TcpPacket::new_unchecked(&mut body),
+            &IpAddress::Ipv4(*src.ip()),
+            &IpAddress::Ipv4(*dst.ip()),
+            &ChecksumCapabilities::default(),
+        );
+        ipv4(*src.ip(), *dst.ip(), IpProtocol::Tcp, &body)
+    }
+
+    fn udp(src: SocketAddrV4, dst: SocketAddrV4, payload: &[u8]) -> Vec<u8> {
+        let repr = UdpRepr {
+            src_port: src.port(),
+            dst_port: dst.port(),
+        };
+        let mut body = vec![0; 8 + payload.len()];
+        repr.emit(
+            &mut UdpPacket::new_unchecked(&mut body),
+            &IpAddress::Ipv4(*src.ip()),
+            &IpAddress::Ipv4(*dst.ip()),
+            payload.len(),
+            |b| b.copy_from_slice(payload),
+            &ChecksumCapabilities::default(),
+        );
+        ipv4(*src.ip(), *dst.ip(), IpProtocol::Udp, &body)
+    }
+
+    /// `packet`, read; its checksums must be right.
+    fn seen(packet: Vec<u8>) -> Seen {
+        let Ok(ip) = Ipv4Packet::new_checked(&packet[..]) else {
+            return Seen::Other(packet);
+        };
+        assert!(ip.verify_checksum(), "the IPv4 header checksum");
+        let (src, dst) = (ip.src_addr(), ip.dst_addr());
+        let (src_ip, dst_ip) = (
+            IpAddress::Ipv4(ip.src_addr()),
+            IpAddress::Ipv4(ip.dst_addr()),
+        );
+        match ip.next_header() {
+            IpProtocol::Tcp => {
+                let segment = TcpPacket::new_checked(ip.payload()).unwrap();
+                assert!(
+                    segment.verify_checksum(&src_ip, &dst_ip),
+                    "the TCP checksum"
+                );
+                let repr =
+                    TcpRepr::parse(&segment, &src_ip, &dst_ip, &ChecksumCapabilities::default())
+                        .unwrap();
+                Seen::Tcp {
+                    src: SocketAddrV4::new(src, repr.src_port),
+                    dst: SocketAddrV4::new(dst, repr.dst_port),
+                    control: repr.control,
+                    seq: repr.seq_number.0 as u32,
+                    ack: repr.ack_number.map(|a| a.0 as u32),
+                    payload: repr.payload.to_vec(),
+                }
+            }
+            IpProtocol::Udp => {
+                let datagram = UdpPacket::new_checked(ip.payload()).unwrap();
+                assert!(
+                    datagram.verify_checksum(&src_ip, &dst_ip),
+                    "the UDP checksum"
+                );
+                Seen::Udp {
+                    src: SocketAddrV4::new(src, datagram.src_port()),
+                    dst: SocketAddrV4::new(dst, datagram.dst_port()),
+                    payload: datagram.payload().to_vec(),
+                }
+            }
+            IpProtocol::Icmp => {
+                let message = Icmpv4Packet::new_checked(ip.payload()).unwrap();
+                assert!(message.verify_checksum(), "the ICMP checksum");
+                let body = ip.payload();
+                Seen::Icmp {
+                    src,
+                    dst,
+                    kind: body[0],
+                    code: body[1],
+                    rest: body[4..8].try_into().unwrap(),
+                }
+            }
+            _ => Seen::Other(packet),
+        }
+    }
+
+    /// The next packet from the device that `pick` keeps, read; anything else is skipped.
+    async fn next<T>(end: &mut DeviceEnd, mut pick: impl FnMut(Seen) -> Option<T>) -> T {
+        timeout(LONG, async {
+            loop {
+                let packet = end.from_tunnel.recv().await.expect("the device is open");
+                if let Some(kept) = pick(seen(packet)) {
+                    return kept;
+                }
+            }
+        })
+        .await
+        .expect("the packet comes back")
+    }
+
+    /// A client of a server that lets it reach loopback, with a device; its address and the
+    /// device's other end.
+    async fn device_client(
+        server: &chisel_server::Server,
+        key: &test_keys::PrivateKey,
+    ) -> (Client, DeviceEnd, Ipv4Addr) {
+        let (client, end, _) = client(server, key, &[]).await;
+        let setup = vpn_outcome(&client).await.expect("granted");
+        (client, end, setup.address4.expect("an IPv4 address"))
+    }
+
+    fn v4(addr: SocketAddr) -> SocketAddrV4 {
+        match addr {
+            SocketAddr::V4(a) => a,
+            SocketAddr::V6(_) => panic!("{addr} is not IPv4"),
+        }
+    }
+
+    /// §1, §5: a SYN from the device to a server behind the VPN is answered once the flow
+    /// is open, and the connection's bytes cross it.
+    #[tokio::test]
+    async fn a_tcp_connection_from_the_device_reaches_a_server_behind_the_vpn() {
+        let key = test_keys::ed25519();
+        let (server, _, _file, echo) = loopback_server(&key).await;
+        let (client, mut end, me) = device_client(&server, &key).await;
+        let (app, echo) = (SocketAddrV4::new(me, 40000), v4(echo));
+        let send = |packet| end.to_tunnel.try_send(packet).unwrap();
+        send(tcp(app, echo, TcpControl::Syn, 1000, None, b""));
+        let isn = next(&mut end, |s| match s {
+            Seen::Tcp {
+                src,
+                dst,
+                control: TcpControl::Syn,
+                seq,
+                ack: Some(1001),
+                ..
+            } if src == echo && dst == app => Some(seq),
+            _ => None,
+        })
+        .await;
+        let send = |packet| end.to_tunnel.try_send(packet).unwrap();
+        send(tcp(
+            app,
+            echo,
+            TcpControl::Psh,
+            1001,
+            Some(isn + 1),
+            b"through the vpn",
+        ));
+        let echoed = next(&mut end, |s| match s {
+            Seen::Tcp {
+                src, dst, payload, ..
+            } if src == echo && dst == app && !payload.is_empty() => Some(payload),
+            _ => None,
+        })
+        .await;
+        assert_eq!(echoed, b"through the vpn");
+        client.close();
+    }
+
+    /// §5: a SYN to a closed port is reset, as on a real network.
+    #[tokio::test]
+    async fn a_syn_to_a_closed_port_is_reset() {
+        let key = test_keys::ed25519();
+        let (server, _, _file, _) = loopback_server(&key).await;
+        let (client, mut end, me) = device_client(&server, &key).await;
+        let app = SocketAddrV4::new(me, 40001);
+        let closed = SocketAddrV4::new(Ipv4Addr::LOCALHOST, common::free_port());
+        end.to_tunnel
+            .try_send(tcp(app, closed, TcpControl::Syn, 7, None, b""))
+            .unwrap();
+        let reset = next(&mut end, |s| match s {
+            Seen::Tcp {
+                src,
+                dst,
+                control: TcpControl::Rst,
+                ack,
+                ..
+            } if src == closed && dst == app => Some(ack),
+            _ => None,
+        })
+        .await;
+        assert_eq!(reset, Some(8));
+        client.close();
+    }
+
+    /// §3, §5: a SYN outside the granted routes never reaches the server; the device hears
+    /// "network unreachable" from where it was going.
+    #[tokio::test]
+    async fn a_syn_outside_the_routes_is_network_unreachable() {
+        let key = test_keys::ed25519();
+        let (server, server_lines, _file, _) = loopback_server(&key).await;
+        let (client, mut end, me) = device_client(&server, &key).await;
+        let app = SocketAddrV4::new(me, 40002);
+        let away = SocketAddrV4::new(Ipv4Addr::new(10, 1, 2, 3), 80);
+        end.to_tunnel
+            .try_send(tcp(app, away, TcpControl::Syn, 7, None, b""))
+            .unwrap();
+        let (kind, code) = next(&mut end, |s| match s {
+            Seen::Icmp {
+                src,
+                dst,
+                kind,
+                code,
+                ..
+            } if src == *away.ip() && dst == me => Some((kind, code)),
+            _ => None,
+        })
+        .await;
+        assert_eq!((kind, code), (3, 0), "destination unreachable: network");
+        assert!(
+            !server_lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("tcp flow")),
+            "no flow was opened"
+        );
+        client.close();
+    }
+
+    /// §1: a UDP datagram from the device is a `vpn-udp@D` flow; the reply comes back to
+    /// the device from where it was sent.
+    #[tokio::test]
+    async fn a_udp_datagram_from_the_device_is_answered() {
+        let key = test_keys::ed25519();
+        let (server, _, _file, _) = loopback_server(&key).await;
+        let (client, mut end, me) = device_client(&server, &key).await;
+        let (app, echo) = (SocketAddrV4::new(me, 40003), v4(udp_echo().await));
+        for payload in [&b"first"[..], b"second"] {
+            end.to_tunnel.try_send(udp(app, echo, payload)).unwrap();
+            let reply = next(&mut end, |s| match s {
+                Seen::Udp { src, dst, payload } if src == echo && dst == app => Some(payload),
+                _ => None,
+            })
+            .await;
+            assert_eq!(reply, payload);
+        }
+        client.close();
+    }
+
+    /// §6: an ICMP packet larger than the packet channel's MTU is answered "fragmentation
+    /// needed", naming that MTU, instead of being dropped silently.
+    #[tokio::test]
+    async fn an_icmp_packet_over_the_mtu_is_answered_fragmentation_needed() {
+        let key = test_keys::ed25519();
+        let (server, _, _file, _) = loopback_server(&key).await;
+        let (client, mut end, me) = device_client(&server, &key).await;
+        let host = Ipv4Addr::LOCALHOST;
+        let big = request_packet(&Echo {
+            src: me.into(),
+            dst: host.into(),
+            id: 0x0bee,
+            seq: 1,
+            data: vec![7; 1450],
+        });
+        end.to_tunnel.try_send(big).unwrap();
+        let (kind, code, rest) = next(&mut end, |s| match s {
+            Seen::Icmp {
+                src,
+                dst,
+                kind,
+                code,
+                rest,
+            } if src == host && dst == me => Some((kind, code, rest)),
+            _ => None,
+        })
+        .await;
+        assert_eq!(
+            (kind, code),
+            (3, 4),
+            "destination unreachable: fragmentation needed"
+        );
+        assert_eq!(
+            u16::from_be_bytes([rest[2], rest[3]]),
+            1400,
+            "the next-hop MTU"
+        );
+        client.close();
+    }
+}

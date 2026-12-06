@@ -17,6 +17,11 @@ include = ["/src/**/*.rs", "/Cargo.toml", "/README.md", "/LICENSE"]
 [lib]
 name = "chisel_client"
 
+[features]
+# The packet-device engine (decision 0007 §1, §8): smoltcp terminates the TCP and UDP a
+# packet device carries, as flows. Userspace mode (no device) needs none of it.
+vpn = ["dep:smoltcp"]
+
 [dependencies]
 chisel-core.workspace = true
 chisel-tunnel.workspace = true
@@ -25,6 +30,7 @@ serde_json.workspace = true
 rustls.workspace = true
 serde = "1.0.229"
 tokio.workspace = true
+smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"], optional = true }
 
 [dev-dependencies]
 chisel-server.workspace = true
