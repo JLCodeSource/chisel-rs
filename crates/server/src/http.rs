@@ -401,9 +401,7 @@ impl RequestLog {
         RequestLog {
             log,
             start: Instant::now(),
-            stamp: jiff::ZonedDateTime::now()
-                .strftime("%Y/%m/%d %H:%M:%S%.3f")
-                .to_string(),
+            stamp: crate::stamp::request(&jiff::ZonedDateTime::now()),
             method: head.method.clone(),
             path: head.path().to_owned(),
             ip: client_ip(head, peer),

@@ -106,7 +106,7 @@ impl AuditFile {
     pub fn append(&self, event: &Event, now: jiff::Timestamp) -> std::io::Result<()> {
         let (result, reason) = event.result();
         let mut line = serde_json::to_vec(&serde_json::json!({
-            "time": now.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+            "time": crate::stamp::utc_millis(now),
             "session": event.session,
             "identity": event.identity,
             "fingerprint": event.fingerprint,

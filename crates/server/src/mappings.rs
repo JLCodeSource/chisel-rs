@@ -741,7 +741,7 @@ impl SessionMappings {
                 id: id.clone(),
                 remote: e.text.clone(),
                 conns: e.conns.len(),
-                since: e.since.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                since: crate::stamp::utc_seconds(e.since),
             })
             .collect();
         Ok(Success {
