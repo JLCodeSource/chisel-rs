@@ -907,6 +907,7 @@ mod tests {
         let config = Config {
             key_seed: "mappings".into(),
             extended: true,
+            extension_domain: "example.org".into(),
             mappings_audit: dir.to_string_lossy().into_owned(),
             ..Config::default()
         };
