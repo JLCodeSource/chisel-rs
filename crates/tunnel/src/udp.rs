@@ -29,7 +29,9 @@ pub async fn bind(addr: impl tokio::net::ToSocketAddrs) -> io::Result<UdpSocket>
 /// exit end of one flow (decisions 0007 §4, 0013 §4), which then reaches that destination
 /// alone.
 pub async fn connected(dst: SocketAddr) -> io::Result<UdpSocket> {
-    Err(io::Error::other(format!("not implemented: {dst}")))
+    let socket = bind_any(dst.is_ipv4()).await?;
+    socket.connect(dst).await?;
+    Ok(socket)
 }
 
 /// Windows' ICMP-unreachable errors off on `socket`, as [`bind`] does; nothing elsewhere. For
