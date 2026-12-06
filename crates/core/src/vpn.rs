@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::extensions::Capability;
 pub use crate::prefix::Prefix;
 
+pub mod icmp;
 pub mod pool;
 
 /// The `vpn` extension (0007 §2): version 1. Its request and channel are named

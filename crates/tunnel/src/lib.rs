@@ -9,6 +9,8 @@
 //! through `chisel_rs::server` and `chisel_rs::client` instead.
 
 #[doc(hidden)]
+pub mod icmp;
+#[doc(hidden)]
 pub mod listen;
 #[doc(hidden)]
 pub mod packets;

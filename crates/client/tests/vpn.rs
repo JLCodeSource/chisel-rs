@@ -1,4 +1,4 @@
-//! Decision 0007 §2.1, §2.2, §2.4, both sides: a chisel-rs client's VPN against an embedded
+//! Decision 0007 §2.1, §2.2, §2.4, §4, both sides: a chisel-rs client's VPN against an embedded
 //! chisel-rs server, in process. Keys and passwords are made up at run time.
 
 use std::sync::{Arc, Mutex};
@@ -126,15 +126,6 @@ async fn vpn_outcome(client: &Client) -> Result<VpnSetup, VpnError> {
     .expect("the VPN is set up or refused")
 }
 
-/// An IPv4 ICMP packet to `dst`.
-fn ping(dst: [u8; 4]) -> Vec<u8> {
-    let mut p = vec![0u8; 28];
-    p[0] = 0x45;
-    p[9] = 1;
-    p[16..20].copy_from_slice(&dst);
-    p
-}
-
 /// §2.1: the client asks for its routes and gets them narrowed to the identity's policy.
 #[tokio::test]
 async fn the_client_is_granted_routes_within_policy() {
@@ -180,17 +171,73 @@ async fn the_client_gets_its_addresses_and_resolvers() {
     client.close();
 }
 
-/// §2.2: after setup the device's packets reach the server over the packet channel. Until
-/// the egress (crs-10g.2.3) the server takes none, and says so at the first (0007 §4).
+/// An IPv4 echo request from `src` to `dst` (0007 §4); the kernel fills the checksum in.
+fn echo_request(src: std::net::Ipv4Addr, dst: std::net::Ipv4Addr, data: &[u8]) -> Vec<u8> {
+    let mut p = vec![0u8; 28];
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&u16::try_from(28 + data.len()).unwrap().to_be_bytes());
+    p[8] = 64;
+    p[9] = 1;
+    p[12..16].copy_from_slice(&src.octets());
+    p[16..20].copy_from_slice(&dst.octets());
+    p[20] = 8;
+    p[24..26].copy_from_slice(&0x0bee_u16.to_be_bytes());
+    p[26..28].copy_from_slice(&3_u16.to_be_bytes());
+    p.extend_from_slice(data);
+    p
+}
+
+/// §2.2, §4: a ping from the device to a host the policy names crosses the packet channel,
+/// and the server answers it from an unprivileged ICMP socket: the reply reaches the device
+/// from that host, to the client's address, with its identifier. A server without ICMP
+/// sockets (Windows, Linux without ping sockets for its group) says so instead.
 #[tokio::test]
-async fn device_packets_reach_the_server() {
+async fn a_ping_through_the_vpn_is_answered() {
     let key = test_keys::ed25519();
     let (server, server_lines, _file) =
-        server(&key, serde_json::json!({"allow": ["10.0.0.0/8"]}), true).await;
-    let (client, end, _) = client(&server, &key, &[]).await;
-    vpn_outcome(&client).await.expect("granted");
-    end.to_tunnel.send(ping([10, 0, 0, 5])).await.unwrap();
-    logged(&server_lines, "vpn: no egress takes packets; dropping them").await;
+        server(&key, serde_json::json!({"allow": ["127.0.0.1/32"]}), true).await;
+    let (client, mut end, _) = client(&server, &key, &[]).await;
+    let setup = vpn_outcome(&client).await.expect("granted");
+    let me = setup.address4.expect("an IPv4 address");
+    let host = std::net::Ipv4Addr::LOCALHOST;
+    end.to_tunnel
+        .send(echo_request(me, host, b"through the vpn"))
+        .await
+        .unwrap();
+    let unsupported = "vpn: ICMP echo is unsupported on this server: ";
+    let outcome = timeout(LONG, async {
+        loop {
+            tokio::select! {
+                reply = end.from_tunnel.recv() => return reply.map(Ok),
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {
+                    if server_lines.lock().unwrap().iter().any(|l| l.contains(unsupported)) {
+                        return Some(Err(()));
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("a reply, or the server's refusal")
+    .expect("the device is open");
+    match outcome {
+        Ok(reply) => assert_eq!(
+            reply,
+            chisel_core::vpn::icmp::reply_packet(&chisel_core::vpn::icmp::Echo {
+                src: host.into(),
+                dst: me.into(),
+                id: 0x0bee,
+                seq: 3,
+                data: b"through the vpn".to_vec(),
+            })
+        ),
+        Err(()) => {
+            if cfg!(target_os = "macos") {
+                panic!("macOS has ICMP sockets, yet the server refused ICMP echo");
+            }
+            logged(&server_lines, "vpn: no egress takes packets; dropping them").await;
+        }
+    }
     client.close();
 }
 
