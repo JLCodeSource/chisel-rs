@@ -123,7 +123,7 @@ With `--extended` on both sides, chisel-rs adds features that Go chisel does not
 
 ## How it's tested
 
-The `conformance/` directory holds a black-box Go test suite that drives binaries through `CHISEL_SERVER_BIN` and `CHISEL_CLIENT_BIN`. It runs in four client-server combinations: Go-Go (the baseline), Rust-Go, Go-Rust and Rust-Rust. Each combination has an expectations file listing the tests that must pass, which only ever grows. Language-neutral golden data in `fixtures/` is generated from the Go implementation. See [docs/behaviour.md](docs/behaviour.md) for the behaviours covered.
+The `conformance/` directory holds a black-box Go test suite that drives binaries through `CHISEL_SERVER_BIN` and `CHISEL_CLIENT_BIN`. It runs in four client-server combinations: Go-Go (the baseline), Rust-Go, Go-Rust and Rust-Rust. Each combination has an expectations file listing the tests that must pass, which only ever grows. Language-neutral golden data in `fixtures/` is generated from the Go implementation. See [docs/behaviour.md](docs/behaviour.md) for the behaviours covered. Beyond loopback, `e2e/` runs the binaries in containers on isolated Docker networks with chisel hops between them, to prove that proxies and chains really cross network boundaries: see [docs/e2e-containers.md](docs/e2e-containers.md).
 
 ---
 
