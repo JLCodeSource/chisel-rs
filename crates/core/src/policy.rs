@@ -1,0 +1,822 @@
+//! The shared allow/deny rule grammar and its evaluator (decision 0013 §10): one compact
+//! form, `[FROM ->] TO[:PORTS][/PROTO]`, and one JSON object form, and one function that
+//! decides a flow. chisel-rs only: used by the reverse VPN first (0013 §14 step 1).
+
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::str::FromStr;
+
+use serde::{Deserialize, Deserializer};
+
+use crate::mappings::{Ports, Proto};
+use crate::prefix::Prefix;
+
+/// Who a rule speaks for (0013 §10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// An identity name or glob; `*` is every identity, the default. Never `@local`.
+    Identity(String),
+    /// `@local`: the server's own proxies, which have no SSH identity.
+    Local,
+    /// `@any`: every identity and `@local`.
+    Any,
+    /// A source CIDR, matched against the consumer's pool address.
+    Cidr(Prefix),
+}
+
+impl Source {
+    fn default_source() -> Source {
+        Source::Identity("*".into())
+    }
+
+    fn matches(&self, consumer: &Consumer<'_>) -> bool {
+        match (self, consumer) {
+            (Source::Any, _) => true,
+            (Source::Local, Consumer::Local) => true,
+            (Source::Identity(glob), Consumer::Identity { name, .. }) => glob_match(glob, name),
+            (
+                Source::Cidr(net),
+                Consumer::Identity {
+                    address: Some(ip), ..
+                },
+            ) => net.contains(*ip),
+            _ => false,
+        }
+    }
+
+    fn parse(s: &str) -> Result<Source, String> {
+        match s {
+            "" => Err("no source".into()),
+            "@local" => Ok(Source::Local),
+            "@any" => Ok(Source::Any),
+            _ if s.starts_with('@') => Err(format!("unknown source {s:?}")),
+            _ => match Prefix::parse(s) {
+                Ok(net) => Ok(Source::Cidr(net)),
+                Err(_) if s.chars().any(char::is_whitespace) => {
+                    Err(format!("source {s:?} has whitespace"))
+                }
+                Err(_) => Ok(Source::Identity(s.into())),
+            },
+        }
+    }
+}
+
+impl fmt::Display for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Source::Identity(glob) => f.write_str(glob),
+            Source::Local => f.write_str("@local"),
+            Source::Any => f.write_str("@any"),
+            Source::Cidr(net) => write!(f, "{net}"),
+        }
+    }
+}
+
+/// What a rule covers, by address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dest {
+    /// `*`: any address (internal ones never, see [`evaluate`]).
+    Any,
+    Net(Prefix),
+}
+
+impl Dest {
+    /// Whether the rule's address covers `ip`, internal addresses included: how a deny matches.
+    fn contains(&self, ip: IpAddr) -> bool {
+        match self {
+            Dest::Any => true,
+            Dest::Net(net) => net.contains(ip),
+        }
+    }
+
+    /// Whether an allow reaches `ip`: as [`Prefix::reaches`], and `*` never reaches an
+    /// internal address.
+    fn reaches(&self, ip: IpAddr) -> bool {
+        match self {
+            Dest::Any => !crate::prefix::internal(ip),
+            Dest::Net(net) => net.reaches(ip),
+        }
+    }
+
+    /// `1.2.3.4`, `10.*` or `10.1.*.*`: a CIDR, or whole trailing octets as one.
+    fn parse(s: &str) -> Result<Dest, String> {
+        if s.is_empty() {
+            return Err("no destination".into());
+        }
+        if s == "*" {
+            return Ok(Dest::Any);
+        }
+        if !s.contains('*') {
+            return Prefix::parse(s).map(Dest::Net);
+        }
+        if s.contains(':') || s.contains('/') {
+            return Err("wildcards are whole IPv4 octets, as in 10.*".into());
+        }
+        let octets: Vec<&str> = s.split('.').collect();
+        if octets.len() > 4 {
+            return Err("an IPv4 address has four octets".into());
+        }
+        let fixed = octets.iter().take_while(|o| **o != "*").count();
+        if fixed == 0 || octets[fixed..].iter().any(|o| *o != "*") {
+            return Err("wildcards must be whole octets at the end, as in 10.1.*.*".into());
+        }
+        let mut addr = [0u8; 4];
+        for (slot, octet) in addr.iter_mut().zip(&octets[..fixed]) {
+            *slot = octet
+                .parse()
+                .map_err(|_| format!("octet {octet:?} is not 0 to 255"))?;
+        }
+        let len = u8::try_from(fixed * 8).expect("at most 32");
+        Prefix::parse(&format!("{}/{len}", Ipv4Addr::from(addr))).map(Dest::Net)
+    }
+}
+
+impl fmt::Display for Dest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Dest::Any => f.write_str("*"),
+            Dest::Net(net) => write!(f, "{net}"),
+        }
+    }
+}
+
+/// One allow or deny rule: who, where, and the ports and protocol it covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rule {
+    pub from: Source,
+    pub to: Dest,
+    /// `None`: every port.
+    pub ports: Option<Ports>,
+    /// `None`: both protocols.
+    pub proto: Option<Proto>,
+}
+
+fn parse_proto(s: &str) -> Result<Proto, String> {
+    match s {
+        "tcp" => Ok(Proto::Tcp),
+        "udp" => Ok(Proto::Udp),
+        _ => Err(format!("the protocol {s:?} must be tcp or udp")),
+    }
+}
+
+fn parse_ports(s: &str) -> Result<Ports, String> {
+    Ports::parse(s).ok_or_else(|| {
+        format!("ports {s:?}: expected ports and ranges from 1 to 65535, such as 22,8000-8099")
+    })
+}
+
+impl Rule {
+    /// The destination part of the compact form: `TO[:PORTS][/PROTO]`.
+    pub(crate) fn parse_target(s: &str) -> Result<(Dest, Option<Ports>, Option<Proto>), String> {
+        let whole = Dest::parse(s);
+        if let Ok(to) = whole {
+            return Ok((to, None, None));
+        }
+        // A trailing `/tcp` or `/udp` after a destination without ports.
+        for suffix in ["/tcp", "/udp"] {
+            if let Some(head) = s.strip_suffix(suffix)
+                && let Ok(to) = Dest::parse(head)
+            {
+                return Ok((to, None, Some(parse_proto(&suffix[1..])?)));
+            }
+        }
+        // An IPv6 prefix has colons of its own, so the ports follow the last one.
+        let Some((to, limit)) = s.rsplit_once(':') else {
+            return Err(whole.expect_err("it did not parse"));
+        };
+        let to = Dest::parse(to)?;
+        let (ports, proto) = match limit.split_once('/') {
+            Some((ports, proto)) => (ports, Some(parse_proto(proto)?)),
+            None => (limit, None),
+        };
+        Ok((to, Some(parse_ports(ports)?), proto))
+    }
+
+    /// A rule from the pieces of its JSON form.
+    fn from_parts(
+        from: Option<&str>,
+        to: &str,
+        ports: Option<&str>,
+        proto: Option<&str>,
+    ) -> Result<Rule, String> {
+        let from = from.map_or_else(|| Ok(Source::default_source()), Source::parse)?;
+        Ok(Rule {
+            from,
+            to: Dest::parse(to)?,
+            ports: ports.map(parse_ports).transpose()?,
+            proto: proto.map(parse_proto).transpose()?,
+        })
+    }
+
+    /// Whether the rule's address, ports and protocol cover the flow; `reach` says whether
+    /// an allow (internal addresses only when named) or a deny (any address) is matching.
+    fn covers(&self, flow: &Flow<'_>, reach: bool) -> bool {
+        let ip = flow.dst.ip();
+        let net = if reach {
+            self.to.reaches(ip)
+        } else {
+            self.to.contains(ip)
+        };
+        net && self.port_proto(flow)
+    }
+
+    fn port_proto(&self, flow: &Flow<'_>) -> bool {
+        self.ports
+            .as_ref()
+            .is_none_or(|p| p.allows(flow.dst.port(), true))
+            && self.proto.is_none_or(|p| p == flow.proto)
+    }
+}
+
+impl FromStr for Rule {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Rule, String> {
+        let invalid = |why: &str| format!("invalid rule {s:?}: {why}");
+        let (from, target) = match s.split_once("->") {
+            Some((from, target)) => (Source::parse(from.trim()), target.trim()),
+            None => (Ok(Source::default_source()), s.trim()),
+        };
+        let from = from.map_err(|why| invalid(&why))?;
+        let (to, ports, proto) = Rule::parse_target(target).map_err(|why| invalid(&why))?;
+        Ok(Rule {
+            from,
+            to,
+            ports,
+            proto,
+        })
+    }
+}
+
+impl fmt::Display for Rule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.from != Source::default_source() {
+            write!(f, "{} -> ", self.from)?;
+        }
+        write!(f, "{}", self.to)?;
+        if let Some(ports) = &self.ports {
+            write!(f, ":{ports}")?;
+        }
+        if let Some(proto) = self.proto {
+            write!(f, "/{proto}")?;
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for Rule {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Rule, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            from: Option<String>,
+            to: String,
+            ports: Option<String>,
+            proto: Option<String>,
+        }
+        let raw = Raw::deserialize(d)?;
+        Rule::from_parts(
+            raw.from.as_deref(),
+            &raw.to,
+            raw.ports.as_deref(),
+            raw.proto.as_deref(),
+        )
+        .map_err(|why| serde::de::Error::custom(format!("invalid rule {:?}: {why}", raw.to)))
+    }
+}
+
+/// The global lists (0013 §10): `allow` is absent when there is no global allow list, and
+/// then only the grant applies.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lists {
+    #[serde(default)]
+    pub allow: Option<Vec<Rule>>,
+    #[serde(default)]
+    pub deny: Vec<Rule>,
+}
+
+/// Who opens a flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Consumer<'a> {
+    /// A server-side proxy: `@local`.
+    Local,
+    /// A VPN client, by identity name and pool address.
+    Identity {
+        name: &'a str,
+        address: Option<IpAddr>,
+    },
+}
+
+/// A flow to decide: who, to where, over what.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Flow<'a> {
+    pub consumer: Consumer<'a>,
+    pub dst: SocketAddr,
+    pub proto: Proto,
+}
+
+/// Why a flow was refused; `Display` is the reason of the audit line (0013 §10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Denial {
+    /// Loopback, link-local or unspecified, and no grant rule names it.
+    InternalAddress,
+    /// A deny rule matched: the global list's, or the identity's, by position.
+    Deny { global: bool, index: usize },
+    /// No grant rule covers the consumer and address.
+    NoAllowRule,
+    /// A grant rule covers them, but not this port or protocol.
+    PortProto,
+    /// The grant permits it, the global allow list does not.
+    GlobalAllow,
+}
+
+impl fmt::Display for Denial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Denial::InternalAddress => f.write_str("internal address"),
+            Denial::Deny {
+                global: true,
+                index,
+            } => write!(f, "global deny[{index}]"),
+            Denial::Deny {
+                global: false,
+                index,
+            } => write!(f, "deny[{index}]"),
+            Denial::NoAllowRule => f.write_str("no allow rule"),
+            Denial::PortProto => f.write_str("port/proto"),
+            Denial::GlobalAllow => f.write_str("global allow list"),
+        }
+    }
+}
+
+impl std::error::Error for Denial {}
+
+/// Decide `flow` against the identity's `grant` (its `allow`, `reach` or `offer` rules), its
+/// own `deny` rules and the `global` lists, in 0013 §10's order: the internal-address rule,
+/// then deny (global, then the identity's), then the grant AND the global allow list when
+/// there is one, with ports and protocol inside each rule's match.
+pub fn evaluate(
+    grant: &[Rule],
+    deny: &[Rule],
+    global: &Lists,
+    flow: &Flow<'_>,
+) -> Result<(), Denial> {
+    let ip = flow.dst.ip();
+    if crate::prefix::internal(ip) {
+        let names = |rules: &[Rule]| rules.iter().any(|r| r.to.reaches(ip));
+        if !names(grant) || global.allow.as_deref().is_some_and(|a| !names(a)) {
+            return Err(Denial::InternalAddress);
+        }
+    }
+    let denied = |rules: &[Rule], global: bool| {
+        rules
+            .iter()
+            .position(|r| r.from.matches(&flow.consumer) && r.covers(flow, false))
+            .map(|index| Denial::Deny { global, index })
+    };
+    if let Some(denial) = denied(&global.deny, true).or_else(|| denied(deny, false)) {
+        return Err(denial);
+    }
+    let permits = |rules: &[Rule]| -> Result<(), Denial> {
+        let mut seen = false;
+        for r in rules {
+            if r.from.matches(&flow.consumer) && r.to.reaches(ip) {
+                if r.port_proto(flow) {
+                    return Ok(());
+                }
+                seen = true;
+            }
+        }
+        Err(if seen {
+            Denial::PortProto
+        } else {
+            Denial::NoAllowRule
+        })
+    };
+    permits(grant)?;
+    match &global.allow {
+        Some(allow) => permits(allow).map_err(|_| Denial::GlobalAllow),
+        None => Ok(()),
+    }
+}
+
+/// Whether `pattern` matches `text`: `*` is any run of characters, `?` one, and everything
+/// else itself. No regexes: the trap documented in Go's `--authfile` help.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
+    let (mut pi, mut ti) = (0, 0);
+    // Where the last `*` was, and the text position it has consumed up to.
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        match p.get(pi) {
+            Some('*') => {
+                star = Some((pi, ti));
+                pi += 1;
+            }
+            Some(&c) if c == '?' || c == t[ti] => {
+                pi += 1;
+                ti += 1;
+            }
+            _ => match star {
+                Some((sp, st)) => {
+                    pi = sp + 1;
+                    ti = st + 1;
+                    star = Some((sp, st + 1));
+                }
+                None => return false,
+            },
+        }
+    }
+    p[pi..].iter().all(|c| *c == '*')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mappings::Proto;
+    use crate::prefix::Prefix;
+    use std::net::{IpAddr, SocketAddr};
+
+    fn rule(s: &str) -> Rule {
+        s.parse().unwrap_or_else(|e| panic!("{s}: {e}"))
+    }
+
+    fn rules(list: &[&str]) -> Vec<Rule> {
+        list.iter().map(|s| rule(s)).collect()
+    }
+
+    fn net(s: &str) -> Prefix {
+        s.parse().unwrap()
+    }
+
+    fn flow<'a>(consumer: Consumer<'a>, dst: &str, proto: Proto) -> Flow<'a> {
+        Flow {
+            consumer,
+            dst: dst.parse::<SocketAddr>().unwrap(),
+            proto,
+        }
+    }
+
+    fn alice() -> Consumer<'static> {
+        Consumer::Identity {
+            name: "alice",
+            address: Some("100.64.0.9".parse::<IpAddr>().unwrap()),
+        }
+    }
+
+    fn ok(grant: &[&str], deny: &[&str], global: &Lists, f: &Flow) -> bool {
+        evaluate(&rules(grant), &rules(deny), global, f).is_ok()
+    }
+
+    fn denial(grant: &[&str], deny: &[&str], global: &Lists, f: &Flow) -> String {
+        evaluate(&rules(grant), &rules(deny), global, f)
+            .unwrap_err()
+            .to_string()
+    }
+
+    /// 0013 §10: `TO[:PORTS][/PROTO]`, with an optional `FROM ->`; a host is `/32`.
+    #[test]
+    fn the_compact_form_reads_and_prints() {
+        for (text, shown) in [
+            ("192.168.1.0/24", "192.168.1.0/24"),
+            ("192.168.1.0/24:22,443/tcp", "192.168.1.0/24:22,443/tcp"),
+            ("10.0.0.0/8/udp", "10.0.0.0/8/udp"),
+            ("10.1.2.3:8000-8099", "10.1.2.3/32:8000-8099"),
+            ("fd00::/8", "fd00::/8"),
+            ("fd00::5/128:53/udp", "fd00::5/128:53/udp"),
+            ("ops-* -> 10.0.0.0/8:22", "ops-* -> 10.0.0.0/8:22"),
+            ("@local->10.0.0.0/8", "@local -> 10.0.0.0/8"),
+            ("@any -> *", "@any -> *"),
+            ("100.64.0.0/16 -> *:443/tcp", "100.64.0.0/16 -> *:443/tcp"),
+        ] {
+            assert_eq!(rule(text).to_string(), shown, "{text}");
+            assert_eq!(rule(shown), rule(text), "{text}");
+        }
+    }
+
+    /// Whole-octet wildcards are sugar for a CIDR; anything else fails the load.
+    #[test]
+    fn octet_wildcards_are_cidr_sugar() {
+        for (text, cidr) in [
+            ("10.*", "10.0.0.0/8"),
+            ("10.*.*.*", "10.0.0.0/8"),
+            ("10.1.*.*", "10.1.0.0/16"),
+            ("192.168.1.*", "192.168.1.0/24"),
+            ("192.168.*:22/tcp", "192.168.0.0/16:22/tcp"),
+        ] {
+            assert_eq!(rule(text), rule(cidr), "{text}");
+            assert_eq!(rule(text).to_string(), rule(cidr).to_string(), "{text}");
+        }
+        for bad in [
+            "10.*.1.*",
+            "1*.2.3.4",
+            "10.1.2.3.*",
+            "300.*",
+            "*.1",
+            "fd00::*",
+        ] {
+            let err = bad.parse::<Rule>().unwrap_err();
+            assert!(
+                err.contains(&format!("invalid rule {bad:?}")),
+                "{bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bad_rule_names_itself_and_why() {
+        for (bad, why) in [
+            ("", "no destination"),
+            ("ops-* ->", "no destination"),
+            ("10.0.0.0/8:", "ports"),
+            ("10.0.0.0/8:0", "ports"),
+            ("10.0.0.0/8:9-1", "ports"),
+            ("10.0.0.0/8:22/icmp", "protocol"),
+            ("10.0.0.1/8", "bits set beyond"),
+            ("@nobody -> 10.0.0.0/8", "unknown source"),
+            ("-> 10.0.0.0/8", "no source"),
+            ("example.com", "not an address"),
+        ] {
+            let err = bad.parse::<Rule>().unwrap_err();
+            assert!(
+                err.contains(&format!("invalid rule {bad:?}")),
+                "{bad}: {err}"
+            );
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+    }
+
+    /// The JSON object form is the compact one's twin; unknown fields fail.
+    #[test]
+    fn the_json_form_matches_the_compact_form() {
+        let json: Rule = serde_json::from_str(
+            r#"{"from":"ops-*","to":"192.168.1.0/24","ports":"22,443","proto":"tcp"}"#,
+        )
+        .unwrap();
+        assert_eq!(json, rule("ops-* -> 192.168.1.0/24:22,443/tcp"));
+        let bare: Rule = serde_json::from_str(r#"{"to":"10.*"}"#).unwrap();
+        assert_eq!(bare, rule("10.0.0.0/8"));
+        for bad in [
+            r#"{"to":"10.0.0.0/8","bogus":1}"#,
+            r#"{"from":"a"}"#,
+            r#"{"to":"10.*.1.*"}"#,
+            r#"{"to":"10.0.0.0/8","ports":"x"}"#,
+            r#"{"to":"10.0.0.0/8","proto":"icmp"}"#,
+        ] {
+            assert!(serde_json::from_str::<Rule>(bad).is_err(), "{bad}");
+        }
+        let lists: Lists =
+            serde_json::from_str(r#"{"allow":[{"to":"10.*"}],"deny":[{"to":"10.1.*"}]}"#).unwrap();
+        assert_eq!(
+            (lists.allow.as_ref().map(Vec::len), lists.deny.len()),
+            (Some(1), 1)
+        );
+        assert_eq!(
+            serde_json::from_str::<Lists>("{}").unwrap(),
+            Lists::default()
+        );
+        assert!(serde_json::from_str::<Lists>(r#"{"permit":[]}"#).is_err());
+    }
+
+    /// `*` any run of characters, `?` one, nothing else: no regexes.
+    #[test]
+    fn identity_globs_match_names_only() {
+        for (pat, name, want) in [
+            ("*", "alice", true),
+            ("*", "", true),
+            ("ops-*", "ops-1", true),
+            ("ops-*", "ops-", true),
+            ("ops-*", "dev-ops-1", false),
+            ("a?ice", "alice", true),
+            ("a?ice", "aice", false),
+            ("*-gw", "office-gw", true),
+            ("a*c*e", "abcde", true),
+            ("a*c*e", "abde", false),
+            ("a.c", "abc", false),
+            ("[ab]", "a", false),
+            ("alice", "alice", true),
+            ("alice", "Alice", false),
+        ] {
+            assert_eq!(glob_match(pat, name), want, "{pat} vs {name:?}");
+        }
+    }
+
+    /// Who a rule speaks for: `*` and globs are identities, `@local` the server's own
+    /// proxies, `@any` all of them, a CIDR the consumer's pool address.
+    #[test]
+    fn a_source_selects_the_consumer() {
+        fn tcp(c: Consumer<'_>) -> Flow<'_> {
+            flow(c, "10.1.2.3:22", Proto::Tcp)
+        }
+        let global = Lists::default();
+        let bob = Consumer::Identity {
+            name: "bob",
+            address: None,
+        };
+        for (grant, who, want) in [
+            ("alice -> 10.0.0.0/8", alice(), true),
+            ("alice -> 10.0.0.0/8", bob, false),
+            ("10.0.0.0/8", bob, true),
+            ("* -> 10.0.0.0/8", bob, true),
+            ("* -> 10.0.0.0/8", Consumer::Local, false),
+            ("@local -> 10.0.0.0/8", Consumer::Local, true),
+            ("@local -> 10.0.0.0/8", alice(), false),
+            ("@any -> 10.0.0.0/8", Consumer::Local, true),
+            ("@any -> 10.0.0.0/8", bob, true),
+            ("100.64.0.0/16 -> 10.0.0.0/8", alice(), true),
+            ("100.65.0.0/16 -> 10.0.0.0/8", alice(), false),
+            ("100.64.0.0/16 -> 10.0.0.0/8", bob, false),
+            ("100.64.0.0/16 -> 10.0.0.0/8", Consumer::Local, false),
+        ] {
+            assert_eq!(
+                ok(&[grant], &[], &global, &tcp(who)),
+                want,
+                "{grant} for {who:?}"
+            );
+        }
+    }
+
+    /// 0013 §10 step 2: internal addresses first. A wildcard, in a grant or a list, never
+    /// reopens them; only a rule wholly inside the block names them, and the global allow
+    /// list must name them too.
+    #[test]
+    fn internal_addresses_are_refused_before_any_list() {
+        let global = Lists::default();
+        let metadata = flow(alice(), "169.254.169.254:80", Proto::Tcp);
+        let local = flow(alice(), "127.0.0.1:8080", Proto::Tcp);
+        for broad in ["*", "0.0.0.0/0", "@any -> *", "169.254.0.0/15", "127.*"] {
+            assert_eq!(
+                denial(&[broad], &[], &global, &metadata),
+                "internal address",
+                "{broad}"
+            );
+        }
+        assert!(ok(&["169.254.169.254/32"], &[], &global, &metadata));
+        assert!(ok(&["127.0.0.0/8:8080"], &[], &global, &local));
+        assert!(!ok(&["127.0.0.0/8:8081"], &[], &global, &local));
+        let wide = Lists {
+            allow: Some(rules(&["*"])),
+            deny: vec![],
+        };
+        assert_eq!(
+            denial(&["127.0.0.1/32"], &[], &wide, &local),
+            "internal address",
+            "a global `*` does not name 127.0.0.1"
+        );
+        let named = Lists {
+            allow: Some(rules(&["127.0.0.1/32"])),
+            deny: vec![],
+        };
+        assert!(ok(&["127.0.0.1/32"], &[], &named, &local));
+        let v6 = flow(alice(), "[::1]:22", Proto::Tcp);
+        let mapped = flow(alice(), "[::ffff:127.0.0.1]:22", Proto::Tcp);
+        assert!(!ok(&["::/0"], &[], &global, &v6));
+        assert!(ok(&["::1/128"], &[], &global, &v6));
+        assert!(!ok(&["0.0.0.0/0"], &[], &global, &mapped));
+    }
+
+    /// Deny wins over every allow, the global deny first, then the identity's.
+    #[test]
+    fn deny_wins() {
+        let to = flow(alice(), "192.168.1.1:22", Proto::Tcp);
+        let global = Lists {
+            allow: None,
+            deny: rules(&["ops-* -> 192.168.9.0/24"]),
+        };
+        assert!(ok(&["192.168.0.0/16"], &[], &global, &to));
+        assert_eq!(
+            denial(&["192.168.0.0/16"], &["192.168.1.1/32"], &global, &to),
+            "deny[0]"
+        );
+        assert_eq!(
+            denial(
+                &["192.168.0.0/16"],
+                &["10.*", "192.168.1.*:22"],
+                &global,
+                &to
+            ),
+            "deny[1]"
+        );
+        assert!(ok(
+            &["192.168.0.0/16"],
+            &["192.168.1.1/32:443"],
+            &global,
+            &to
+        ));
+        assert!(ok(
+            &["192.168.0.0/16"],
+            &["192.168.1.1/32/udp"],
+            &global,
+            &to
+        ));
+        let global = Lists {
+            allow: None,
+            deny: rules(&["alice -> 192.168.1.*"]),
+        };
+        assert_eq!(
+            denial(&["192.168.0.0/16"], &["10.*"], &global, &to),
+            "global deny[0]"
+        );
+        let other = flow(
+            Consumer::Identity {
+                name: "carol",
+                address: None,
+            },
+            "192.168.1.1:22",
+            Proto::Tcp,
+        );
+        assert!(
+            ok(&["192.168.0.0/16"], &[], &global, &other),
+            "the deny names alice"
+        );
+    }
+
+    /// Grant AND the global allow list when one exists; without one, only the grant.
+    #[test]
+    fn the_grant_and_the_global_allow_must_both_permit() {
+        let to = |dst| flow(alice(), dst, Proto::Tcp);
+        let none = Lists::default();
+        assert!(ok(&["10.0.0.0/8"], &[], &none, &to("10.1.1.1:22")));
+        assert_eq!(
+            denial(&["10.0.0.0/8"], &[], &none, &to("11.1.1.1:22")),
+            "no allow rule"
+        );
+        let global = Lists {
+            allow: Some(rules(&["10.1.0.0/16"])),
+            deny: vec![],
+        };
+        assert!(ok(&["10.0.0.0/8"], &[], &global, &to("10.1.1.1:22")));
+        assert_eq!(
+            denial(&["10.0.0.0/8"], &[], &global, &to("10.2.1.1:22")),
+            "global allow list"
+        );
+        assert_eq!(
+            denial(&["11.0.0.0/8"], &[], &global, &to("10.1.1.1:22")),
+            "no allow rule"
+        );
+        let empty = Lists {
+            allow: Some(vec![]),
+            deny: vec![],
+        };
+        assert_eq!(
+            denial(&["10.0.0.0/8"], &[], &empty, &to("10.1.1.1:22")),
+            "global allow list"
+        );
+        assert_eq!(denial(&[], &[], &none, &to("10.1.1.1:22")), "no allow rule");
+    }
+
+    /// Ports and protocol are part of each rule's match: `:443/tcp` never admits UDP.
+    #[test]
+    fn ports_and_protocol_are_inside_each_rule() {
+        let none = Lists::default();
+        let grant = ["10.0.0.0/8:22,8000-8099/tcp", "10.9.0.0/16/udp"];
+        for (dst, proto, want) in [
+            ("10.1.1.1:22", Proto::Tcp, true),
+            ("10.1.1.1:8050", Proto::Tcp, true),
+            ("10.1.1.1:22", Proto::Udp, false),
+            ("10.1.1.1:23", Proto::Tcp, false),
+            ("10.9.1.1:1", Proto::Udp, true),
+            ("10.9.1.1:1", Proto::Tcp, false),
+            ("10.1.1.1:443", Proto::Tcp, false),
+            ("10.1.1.1:1000", Proto::Tcp, false),
+        ] {
+            assert_eq!(
+                ok(&grant, &[], &none, &flow(alice(), dst, proto)),
+                want,
+                "{dst} {proto}"
+            );
+        }
+        assert_eq!(
+            denial(
+                &grant,
+                &[],
+                &none,
+                &flow(alice(), "10.1.1.1:23", Proto::Tcp)
+            ),
+            "port/proto"
+        );
+        // A range covers privileged ports: a flow only dials out (crs-0q7l).
+        assert!(ok(
+            &["10.0.0.0/8:1-65535"],
+            &[],
+            &none,
+            &flow(alice(), "10.1.1.1:443", Proto::Tcp)
+        ));
+        // Each rule is its own match: the port of one rule does not widen another.
+        let mixed = ["10.0.0.0/8:22", "10.1.0.0/16:443"];
+        assert!(!ok(
+            &mixed,
+            &[],
+            &none,
+            &flow(alice(), "10.2.0.1:443", Proto::Tcp)
+        ));
+        assert!(ok(
+            &mixed,
+            &[],
+            &none,
+            &flow(alice(), "10.1.0.1:443", Proto::Tcp)
+        ));
+        let _ = net("10.0.0.0/8");
+    }
+}
