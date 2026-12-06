@@ -20,6 +20,7 @@ pub fn os_message(err: &io::Error) -> String {
 /// system's message in US English, else in the default language, else `winapi error #N`,
 /// with only the trailing CR/LF trimmed. Rust's own text uses the default language.
 #[cfg(windows)]
+#[allow(unsafe_code)] // FormatMessageW; docs/security/unsafe.md
 mod windows {
     use windows_sys::Win32::System::Diagnostics::Debug::{
         FORMAT_MESSAGE_ARGUMENT_ARRAY, FORMAT_MESSAGE_FROM_SYSTEM, FORMAT_MESSAGE_IGNORE_INSERTS,

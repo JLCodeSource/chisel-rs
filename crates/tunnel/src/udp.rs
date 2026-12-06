@@ -47,6 +47,7 @@ pub(crate) async fn bind_any(ipv4: bool) -> io::Result<UdpSocket> {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code)] // WSAIoctl; docs/security/unsafe.md
 mod windows {
     use std::io;
     use std::os::windows::io::AsRawSocket;

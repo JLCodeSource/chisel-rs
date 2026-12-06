@@ -1,5 +1,7 @@
 //! The `chisel` binary: `chisel server` and `chisel client`.
 
+#![forbid(unsafe_code)]
+
 mod argv;
 mod cmd;
 mod help;
