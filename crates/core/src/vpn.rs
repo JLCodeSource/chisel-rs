@@ -121,19 +121,6 @@ impl AllowEntry {
     fn is_limited(&self) -> bool {
         self.ports.is_some()
     }
-
-    /// Whether the entry lets a `proto` flow reach `dst`: its prefix reaches the address
-    /// (the internal-address rule of `Prefix::reaches` included), and port and protocol are
-    /// listed. A range covers every port in it, privileged ones included: a flow only dials out,
-    /// where a mapping may bind on the server (0011 §3).
-    fn allows_flow(&self, dst: SocketAddr, proto: Proto) -> bool {
-        self.prefix.reaches(dst.ip())
-            && self
-                .ports
-                .as_ref()
-                .is_none_or(|p| p.allows(dst.port(), true))
-            && self.proto.is_none_or(|p| p == proto)
-    }
 }
 
 impl AllowEntry {
@@ -280,11 +267,20 @@ impl VpnPolicy {
         self.allow.iter().map(|e| e.prefix).collect()
     }
 
-    /// Whether this policy lets a `proto` flow reach `dst`, port included, whoever asks and
-    /// without the global lists: the entries' own reach (0007 §7). [`decide`](Self::decide)
-    /// is the whole answer.
+    /// Whether this policy lets a `proto` flow reach `dst`, port included: [`decide`](Self::decide)
+    /// for an identity that no rule's `from` names and without the global lists, so what the
+    /// entries and the deny rules for everyone say (0007 §7).
     pub fn allows_flow(&self, dst: SocketAddr, proto: Proto) -> bool {
-        self.allow.iter().any(|e| e.allows_flow(dst, proto))
+        let anyone = Consumer::Identity {
+            name: "",
+            address: None,
+        };
+        self.decide(&anyone, &Lists::default(), dst, proto).is_ok()
+    }
+
+    /// The `allow` entries as rules of the shared grammar, which grant what they list.
+    fn grant(&self) -> Vec<Rule> {
+        self.allow.iter().map(AllowEntry::rule).collect()
     }
 
     /// The shared evaluator's answer for a `proto` flow of `consumer` to `dst` (0013 §10):
@@ -297,13 +293,12 @@ impl VpnPolicy {
         dst: SocketAddr,
         proto: Proto,
     ) -> Result<(), Denial> {
-        let grant: Vec<Rule> = self.allow.iter().map(AllowEntry::rule).collect();
         let flow = Flow {
             consumer: *consumer,
             dst,
             proto,
         };
-        policy::evaluate(&grant, &self.deny, global, &flow)
+        policy::evaluate(&self.grant(), &self.deny, global, &flow)
     }
 
     /// [`decide`](Self::decide) for traffic with no port, a packet, an echo or a resolver,
@@ -314,8 +309,7 @@ impl VpnPolicy {
         global: &Lists,
         ip: IpAddr,
     ) -> Result<(), Denial> {
-        let grant: Vec<Rule> = self.allow.iter().map(AllowEntry::rule).collect();
-        policy::evaluate_host(&grant, &self.deny, global, *consumer, ip)
+        policy::evaluate_host(&self.grant(), &self.deny, global, *consumer, ip)
     }
 
     /// Whether this policy lets traffic that has no port, a packet, an ICMP echo or a

@@ -209,18 +209,11 @@ impl Rule {
         })
     }
 
-    /// Whether the rule's address, ports and protocol cover the flow; `reach` says whether
-    /// an allow (internal addresses only when named) or a deny (any address) is matching.
+    /// Whether a deny rule covers the flow: any address it lists, internal ones included.
     /// A `portless` flow (a packet, an echo, a resolver) is covered only by a rule that
     /// limits neither ports nor protocol.
-    fn covers(&self, flow: &Flow<'_>, reach: bool, portless: bool) -> bool {
-        let ip = flow.dst.ip();
-        let net = if reach {
-            self.to.reaches(ip)
-        } else {
-            self.to.contains(ip)
-        };
-        net && self.port_proto(flow, portless)
+    fn denies(&self, flow: &Flow<'_>, portless: bool) -> bool {
+        self.to.contains(flow.dst.ip()) && self.port_proto(flow, portless)
     }
 
     fn port_proto(&self, flow: &Flow<'_>, portless: bool) -> bool {
@@ -444,7 +437,7 @@ fn denied(deny: &[Rule], global: &Lists, flow: &Flow<'_>, portless: bool) -> Res
     let first = |rules: &[Rule], global: bool| {
         rules
             .iter()
-            .position(|r| r.from.matches(&flow.consumer) && r.covers(flow, false, portless))
+            .position(|r| r.from.matches(&flow.consumer) && r.denies(flow, portless))
             .map(|index| Denial::Deny { global, index })
     };
     match first(&global.deny, true).or_else(|| first(deny, false)) {
