@@ -167,40 +167,43 @@ impl<'de> Deserialize<'de> for Prefix {
 static V4_MAPPED: LazyLock<Prefix> =
     LazyLock::new(|| "::ffff:0:0/96".parse().expect("a valid prefix"));
 
-/// Loopback, link-local and unspecified addresses, IPv4-mapped, NAT64 and 6to4 forms included.
+/// The addresses a broad prefix or a host-name rule never reaches, by kind.
 static INTERNAL: LazyLock<Vec<Prefix>> = LazyLock::new(|| {
     [
+        // Loopback, link-local (cloud metadata at 169.254.169.254) and unspecified.
         "127.0.0.0/8",
         "169.254.0.0/16",
         "0.0.0.0/32",
         "::1/128",
         "::/128",
         "fe80::/10",
+        // The same IPv4 blocks as IPv4-mapped IPv6 addresses.
         "::ffff:127.0.0.0/104",
         "::ffff:169.254.0.0/112",
         "::ffff:0.0.0.0/128",
-        // Metadata services that are not link-local: Alibaba Cloud, Oracle Cloud (old),
-        // Azure's wire server, and AWS's IPv6 endpoint.
-        "100.100.100.200/32",
-        "192.0.0.192/32",
-        "168.63.129.16/32",
-        "fd00:ec2::254/128",
-        // NAT64 (RFC 6052) and 6to4 (RFC 3056) carry an IPv4 address that a gateway delivers.
+        // The same IPv4 blocks behind NAT64 (RFC 6052) and 6to4 (RFC 3056), whose gateways
+        // deliver the embedded IPv4 address.
         "64:ff9b::7f00:0/104",
         "64:ff9b::a9fe:0/112",
         "64:ff9b::/128",
         "2002:7f00::/24",
         "2002:a9fe::/32",
         "2002::/48",
+        // Metadata services that are not link-local: Alibaba Cloud, Oracle Cloud (old),
+        // Azure's wire server, and AWS's IPv6 endpoint.
+        "100.100.100.200/32",
+        "192.0.0.192/32",
+        "168.63.129.16/32",
+        "fd00:ec2::254/128",
     ]
     .iter()
     .map(|b| b.parse().expect("a valid prefix"))
     .collect()
 });
 
-/// Whether `ip` is a loopback, link-local (cloud metadata at 169.254.169.254) or unspecified
-/// address, IPv4-mapped ones included: what a broad prefix or a host-name rule never
-/// reaches (decision 0011 §3).
+/// Whether `ip` is an address that only a prefix naming it reaches: loopback, link-local,
+/// unspecified (IPv4-mapped, NAT64 and 6to4 forms included) or a cloud metadata endpoint.
+/// A broad prefix or a host-name rule never reaches one (decision 0011 §3).
 pub fn internal(ip: IpAddr) -> bool {
     INTERNAL.iter().any(|b| b.contains(ip))
 }
