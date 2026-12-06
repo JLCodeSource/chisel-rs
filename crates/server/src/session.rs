@@ -1471,7 +1471,7 @@ pub(crate) mod tests {
         let options = Options::from_env(&|k| (k == "CHISEL_HEAD_TIMEOUT").then(|| "200ms".into()));
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let client = async {
-            let mut silent = TcpStream::connect(addr).await.unwrap();
+            let silent = TcpStream::connect(addr).await.unwrap();
             let mut dripping = TcpStream::connect(addr).await.unwrap();
             dripping.write_all(b"GET / HTT").await.unwrap();
             let mut buf = [0u8; 1];
