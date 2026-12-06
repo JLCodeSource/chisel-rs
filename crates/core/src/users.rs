@@ -58,12 +58,22 @@ impl PartialEq for AddrPattern {
 impl Eq for AddrPattern {}
 
 /// A user from an authfile.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct User {
     pub name: String,
     pub pass: String,
     /// Address regex sources in file order; `*` and `` become `` (match anything).
     pub addrs: Vec<AddrPattern>,
+}
+
+impl std::fmt::Debug for User {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("User")
+            .field("name", &self.name)
+            .field("pass", &crate::redact::Secret(&self.pass))
+            .field("addrs", &self.addrs)
+            .finish()
+    }
 }
 
 impl User {
@@ -273,5 +283,19 @@ mod tests {
     #[test]
     fn duplicate_keys_last_wins() {
         assert_eq!(addr_sources(r#"{"u:p": ["a"], "u:p": ["b"]}"#), [["b"]]);
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    /// A `{:?}` in somebody's log must not print a password (crs-wwxa.12).
+    #[test]
+    fn a_users_debug_text_holds_no_password() {
+        let user = User::allow_all("alice", "MARK-user-pw");
+        let text = format!("{user:?}");
+        assert!(!text.contains("MARK-user-pw"), "{text}");
+        assert!(text.contains("alice"), "{text}");
     }
 }

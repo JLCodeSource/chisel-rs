@@ -9,6 +9,7 @@ use chisel_core::extensions::{Capability, Negotiation, require_domain, require_e
 use chisel_core::keys::HostKey;
 use chisel_core::lifecycle::Lifecycle;
 use chisel_core::log::{LogSink, Logger};
+use chisel_core::redact::{self, Secret};
 use chisel_core::vpn::pool::Pool;
 use tokio::sync::{oneshot, watch};
 
@@ -21,7 +22,7 @@ use crate::{acme, http, session};
 ///
 /// Unlike the `chisel` binary, the library reads none of `$AUTH`, `$CHISEL_KEY` or
 /// `$CHISEL_KEY_FILE`; it does read the `CHISEL_*` tuning variables, as Go's library does.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct Config {
     /// Seed for the ECDSA host key (Go `KeySeed`, the deprecated `--key`). Empty: random.
@@ -77,6 +78,35 @@ pub struct Config {
     pub vpn_dns: Vec<String>,
 }
 
+impl std::fmt::Debug for Config {
+    /// Everything but the credentials: the key seed, an inline key, `auth` and the TLS key.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("key_seed", &Secret(&self.key_seed))
+            .field("key_file", &Secret(&self.key_file))
+            .field("auth_file", &self.auth_file)
+            .field("auth", &Secret(&self.auth))
+            .field("backend", &redact::url(&self.backend))
+            .field("socks5", &self.socks5)
+            .field("reverse", &self.reverse)
+            .field("keepalive", &self.keepalive)
+            .field("tls", &self.tls)
+            .field("verbose", &self.verbose)
+            .field("log", &self.log)
+            .field("extended", &self.extended)
+            .field("extension_domain", &self.extension_domain)
+            .field("identities", &self.identities)
+            .field("no_mappings", &self.no_mappings)
+            .field("mappings_max", &self.mappings_max)
+            .field("mappings_allow_privileged", &self.mappings_allow_privileged)
+            .field("mappings_audit", &self.mappings_audit)
+            .field("vpn", &self.vpn)
+            .field("vpn_pool", &self.vpn_pool)
+            .field("vpn_dns", &self.vpn_dns)
+            .finish()
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Config {
@@ -106,7 +136,7 @@ impl Default for Config {
 }
 
 /// A server's TLS settings (Go `server.TLSConfig`).
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 #[non_exhaustive]
 pub struct TlsConfig {
     /// PEM private key; TLS is on when both `key` and `cert` are set.
@@ -119,14 +149,35 @@ pub struct TlsConfig {
     pub ca: String,
 }
 
+impl std::fmt::Debug for TlsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsConfig")
+            .field("key", &Secret(&self.key))
+            .field("cert", &self.cert)
+            .field("domains", &self.domains)
+            .field("ca", &self.ca)
+            .finish()
+    }
+}
+
 /// A user for [`Server::reset_users`]: a name, a password and the address patterns
 /// (Go regex sources, unanchored; `""` matches anything) the user may reach.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct User {
     pub name: String,
     pub pass: String,
     pub addrs: Vec<String>,
+}
+
+impl std::fmt::Debug for User {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("User")
+            .field("name", &self.name)
+            .field("pass", &Secret(&self.pass))
+            .field("addrs", &self.addrs)
+            .finish()
+    }
 }
 
 impl User {
@@ -601,7 +652,7 @@ impl std::fmt::Debug for Server {
         f.debug_struct("Server")
             .field("fingerprint", &self.fingerprint)
             .field("local_addr", &self.local_addr())
-            .finish_non_exhaustive()
+            .finish()
     }
 }
 
@@ -969,5 +1020,48 @@ mod tests {
         );
         server.reset_users(Vec::new()).unwrap();
         assert!(server.users.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    /// A `{:?}` of a config in an embedder's log must not print a credential (crs-wwxa.12).
+    #[test]
+    fn a_configs_debug_text_holds_no_secret() {
+        let config = Config {
+            key_seed: "MARK-seed".into(),
+            key_file: "ck-MARK-inline-key".into(),
+            auth: "user:MARK-auth-pw".into(),
+            auth_file: "/etc/chisel/users.json".into(),
+            tls: TlsConfig {
+                key: "MARK-tls-key".into(),
+                ..TlsConfig::default()
+            },
+            ..Config::default()
+        };
+        let text = format!("{config:?}");
+        for (n, marker) in [
+            "MARK-seed",
+            "MARK-inline-key",
+            "MARK-auth-pw",
+            "MARK-tls-key",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                !text.contains(marker),
+                "marker number {n} leaked into a Debug output"
+            );
+        }
+        assert!(text.contains("/etc/chisel/users.json"), "{text}");
+        let user = User::new("alice", "MARK-user-pw", ["^10\\."]);
+        let text = format!("{user:?}");
+        assert!(
+            !text.contains("MARK-user-pw") && text.contains("alice"),
+            "a user's Debug output leaked its password or lost its name"
+        );
     }
 }
