@@ -1265,6 +1265,24 @@ async fn a_reload_without_the_permission_tears_everything_down() {
 
 // --- races (§5) ------------------------------------------------------------------------------
 
+/// Connects to `addr` in a loop until `stop` is set and returns the connections it keeps.
+/// A connection reset before its read timeout is set (macOS answers EINVAL) is closed, a
+/// valid outcome of racing a remove, so it is dropped.
+fn connect_until_stopped(
+    addr: &str,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Vec<std::net::TcpStream> {
+    let mut conns = Vec::new();
+    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+        if let Ok(conn) = std::net::TcpStream::connect(addr)
+            && conn.set_read_timeout(Some(Duration::from_secs(5))).is_ok()
+        {
+            conns.push(conn);
+        }
+    }
+    conns
+}
+
 /// A connection racing a remove is either closed by it or refused, never left open:
 /// clients connect in a loop while the mapping is removed, on a multi-threaded runtime.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1284,16 +1302,7 @@ async fn connections_racing_a_remove_are_closed_or_refused() {
         let racers: Vec<_> = (0..3)
             .map(|_| {
                 let (addr, stop) = (addr.clone(), stop.clone());
-                std::thread::spawn(move || {
-                    let mut conns = Vec::new();
-                    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                        if let Ok(conn) = std::net::TcpStream::connect(&addr) {
-                            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-                            conns.push(conn);
-                        }
-                    }
-                    conns
-                })
+                std::thread::spawn(move || connect_until_stopped(&addr, &stop))
             })
             .collect();
         tokio::time::sleep(Duration::from_millis(20)).await;
