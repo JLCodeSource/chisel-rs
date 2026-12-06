@@ -146,7 +146,7 @@ class Workflow(unittest.TestCase):
         # release tree (which may predate the script, as v0.1.0 does) then replaces the
         # checkout at the workspace root, so no other Cargo.toml sits above it.
         layout = self.layout(self.publish)
-        checkouts = re.findall(r"uses: actions/checkout@\S+\n((?:        .*\n)*)", layout)
+        checkouts = re.findall(r"uses: actions/checkout@\S+(?: # \S+)?\n((?:        .*\n)*)", layout)
         self.assertEqual(len(checkouts), 2, checkouts)
         self.assertNotIn("ref:", checkouts[0])
         self.assertIn("ref: ${{ env.REF }}", checkouts[1])
@@ -167,7 +167,7 @@ class Workflow(unittest.TestCase):
                         self.publish.index("actions/checkout"))
 
     def test_trusted_publishing_with_a_pinned_release_and_a_token_fallback(self):
-        self.assertRegex(self.publish, r"uses: rust-lang/crates-io-auth-action@v\d+\.\d+\.\d+\n")
+        self.assertRegex(self.publish, r"uses: rust-lang/crates-io-auth-action@[0-9a-f]{40} # v\d+\.\d+\.\d+\n")
         self.assertIn("secrets.CARGO_REGISTRY_TOKEN", self.publish)
         self.assertIn("steps.auth.outputs.token", self.publish)
 
