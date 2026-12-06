@@ -99,6 +99,11 @@ impl Identities {
         self.read().is_empty()
     }
 
+    /// Whether any identity grants dynamic mappings (decision 0011 §3).
+    pub fn grants_mappings(&self) -> bool {
+        self.read().iter().any(|i| i.mappings.is_some())
+    }
+
     /// The identity `key` authenticates as, if any.
     pub fn find(&self, key: &PublicKey) -> Option<Principal> {
         let fingerprint = fingerprint(key);

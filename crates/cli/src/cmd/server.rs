@@ -135,6 +135,15 @@ impl ServerArgs {
     /// `--extension-domain` (decision 0005 §4). Each such extension adds its own.
     fn domain_flags(&self) -> Vec<&'static str> {
         let mut used = Vec::new();
+        if self.mappings_max.is_some() {
+            used.push("--mappings-max");
+        }
+        if self.mappings_allow_privileged {
+            used.push("--mappings-allow-privileged");
+        }
+        if self.mappings_audit.is_some() {
+            used.push("--mappings-audit");
+        }
         if self.vpn {
             used.push("--vpn");
         }
