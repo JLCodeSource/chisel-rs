@@ -73,6 +73,8 @@ use crate::log::{debug, info};
 
 use crate::connect::Handler;
 
+#[allow(dead_code)] // Used once names resolve (the green step).
+mod dns;
 mod socks;
 pub(crate) use socks::serve as serve_socks;
 

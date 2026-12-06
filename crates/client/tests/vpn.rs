@@ -511,8 +511,8 @@ async fn the_socks_proxy_connects_through_the_vpn() {
 }
 
 /// crs-10g.3: the proxy answers a failed flow with the SOCKS5 reply that names it: refused
-/// (5) for a closed port, network unreachable (3) outside the routes, and address type not
-/// supported (8) for a name, which the VPN does not resolve yet.
+/// (5) for a closed port, network unreachable (3) outside the routes, and host unreachable
+/// (4) for a name that does not resolve.
 #[tokio::test]
 async fn the_socks_proxy_replies_with_why_a_flow_failed() {
     let key = test_keys::ed25519();
@@ -523,10 +523,34 @@ async fn the_socks_proxy_replies_with_why_a_flow_failed() {
     assert_eq!(socks_connect(socks, &socks_v4(closed)).await.1, 5);
     let outside: SocketAddr = "10.1.2.3:80".parse().unwrap();
     assert_eq!(socks_connect(socks, &socks_v4(outside)).await.1, 3);
-    let mut name = vec![3, 9];
-    name.extend_from_slice(b"localhost");
-    name.extend_from_slice(&80u16.to_be_bytes());
-    assert_eq!(socks_connect(socks, &name).await.1, 8);
+    assert_eq!(
+        socks_connect(socks, &socks_name("no-such-host.invalid", 80))
+            .await
+            .1,
+        4
+    );
+    client.close();
+}
+
+/// SOCKS5's name form of `host:port`.
+fn socks_name(host: &str, port: u16) -> Vec<u8> {
+    let mut out = vec![3, u8::try_from(host.len()).unwrap()];
+    out.extend_from_slice(host.as_bytes());
+    out.extend_from_slice(&port.to_be_bytes());
+    out
+}
+
+/// 0007 §3: with no resolvers granted the client keeps the OS resolver, so a name reaches the
+/// VPN at its address within the granted routes.
+#[tokio::test]
+async fn the_socks_proxy_resolves_names_with_the_os_when_no_resolver_is_granted() {
+    let key = test_keys::ed25519();
+    let (server, _, _file, echo) = loopback_server(&key).await;
+    let socks = SocketAddr::from(([127, 0, 0, 1], common::free_port()));
+    let client = userspace_client(&server, &key, &[], Some(socks)).await;
+    let (mut conn, code) = socks_connect(socks, &socks_name("localhost", echo.port())).await;
+    assert_eq!(code, 0, "succeeded");
+    echoes(&mut conn).await;
     client.close();
 }
 
