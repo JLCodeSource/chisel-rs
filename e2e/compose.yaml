@@ -1,0 +1,58 @@
+# The e2e topology (docs/e2e-containers.md). Four bridge networks; the client is on the edge
+# only, each hop on two neighbouring networks, each target on one:
+#
+#   client --edge-- hop1 --transit-a-- hop2 --transit-b-- hop3 --internal-- target-c
+#                    |                  |                   |
+#                 target-a           target-b            (target-c)
+#
+# Nothing but the hops can cross a network, so only a tunnel gets the client to a target.
+# E2E_DOMAIN (the extension domain) comes from the test run, never from this file.
+name: chisel-e2e
+
+x-node: &node
+  image: chisel-e2e:local
+  build:
+    context: .
+    args:
+      BASE_IMAGE: ${E2E_BASE_IMAGE:-ubuntu:24.04}
+  init: true
+
+services:
+  client:
+    <<: *node
+    networks: [flat]
+
+  # Hop servers: chisel-rs with the extensions on (reverse remotes, SOCKS5, chains).
+  hop1:
+    <<: *node
+    command: chisel-rs server --port 8080 --reverse --socks5 --extended --extension-domain ${E2E_DOMAIN:?set by the test run}
+    networks: [flat]
+  hop2:
+    <<: *node
+    command: chisel-rs server --port 8080 --reverse --socks5 --extended --extension-domain ${E2E_DOMAIN:?set by the test run}
+    networks: [flat]
+  hop3:
+    <<: *node
+    command: chisel-rs server --port 8080 --reverse --socks5 --extended --extension-domain ${E2E_DOMAIN:?set by the test run}
+    networks: [flat]
+  # The same hop as hop2, but the Go reference server: the plain protocol only.
+  hop2-go:
+    <<: *node
+    command: chisel-go server --port 8080 --reverse --socks5
+    networks: [flat]
+
+  target-a:
+    <<: *node
+    command: probe serve target-a
+    networks: [flat]
+  target-b:
+    <<: *node
+    command: probe serve target-b
+    networks: [flat]
+  target-c:
+    <<: *node
+    command: probe serve target-c
+    networks: [flat]
+
+networks:
+  flat: {}
