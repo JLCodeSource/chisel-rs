@@ -124,6 +124,13 @@ class Workflow(unittest.TestCase):
         self.assertIn("ci-gate verdict", gate)
         self.assertIn("ci-gate changes", job(self.text, "changes"))
 
+    def test_it_runs_in_the_merge_queue(self):
+        self.assertRegex(self.text, r"(?m)^  merge_group:")
+
+    def test_every_action_is_pinned_by_commit_sha(self):
+        for line in re.findall(r"uses: (\S+)", self.text):
+            self.assertRegex(line, r"@[0-9a-f]{40}$", line)
+
     def test_go_is_the_latest_patch_release(self):
         self.assertIn("check-latest: true", self.text)
 
