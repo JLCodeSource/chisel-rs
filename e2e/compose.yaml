@@ -41,6 +41,13 @@ services:
     command: chisel-go server --port 8080 --reverse --socks5
     networks: [transit-a, transit-b]
 
+  # The VPN gateway (docs/e2e-containers.md): on the edge and the internal network, so the
+  # client reaches it and it reaches target-c. Its server is started by each VPN test, with
+  # that test's policy.
+  gw:
+    <<: *node
+    networks: [edge, internal]
+
   target-a:
     <<: *node
     command: probe serve target-a

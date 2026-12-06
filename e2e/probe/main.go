@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"errors"
@@ -19,7 +20,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fail("usage: probe serve|ips|tcp|udp|http|socks-tcp|socks-udp ...")
+		fail("usage: probe serve|ips|dial|tcp|udp|http|socks-tcp|socks-udp|socks-http|http-connect|http-connect-get ...")
 	}
 	cmd, args := os.Args[1], os.Args[2:]
 	var err error
@@ -40,6 +41,12 @@ func main() {
 		err = check(args, socksTCPOnce)
 	case "socks-udp":
 		err = check(args, socksUDPOnce)
+	case "socks-http":
+		err = check(args, socksHTTPOnce)
+	case "http-connect":
+		err = check(args, httpConnectOnce(false))
+	case "http-connect-get":
+		err = check(args, httpConnectOnce(true))
 	default:
 		err = fmt.Errorf("unknown command %q", cmd)
 	}
@@ -212,6 +219,15 @@ func httpOnce(args []string, expect string) error {
 	return nil
 }
 
+// address is host as a SOCKS5 address: an IPv4 literal as itself (type 1), anything else as a
+// name for the proxy to resolve (type 3).
+func address(host string) []byte {
+	if ip := net.ParseIP(host).To4(); ip != nil {
+		return append([]byte{1}, ip...)
+	}
+	return append([]byte{3, byte(len(host))}, host...)
+}
+
 // socksConnect opens a SOCKS5 session to proxy and sends cmd for host:port, the name left to
 // the proxy to resolve: it returns the control connection and the reply's bound address.
 func socksConnect(proxy string, cmd byte, host string, port uint16) (net.Conn, *net.UDPAddr, error) {
@@ -228,8 +244,7 @@ func socksConnect(proxy string, cmd byte, host string, port uint16) (net.Conn, *
 	if _, err := io.ReadFull(c, sel[:]); err != nil || sel != [2]byte{5, 0} {
 		return fail(fmt.Errorf("socks method reply %v: %v", sel, err))
 	}
-	req := []byte{5, cmd, 0, 3, byte(len(host))}
-	req = append(req, host...)
+	req := append([]byte{5, cmd, 0}, address(host)...)
 	req = binary.BigEndian.AppendUint16(req, port)
 	if _, err := c.Write(req); err != nil {
 		return fail(err)
@@ -287,6 +302,80 @@ func socksTCPOnce(args []string, expect string) error {
 	return echoed(c, expect)
 }
 
+// get asks c for the HTTP server behind it, which must answer as target `expect`.
+func get(c net.Conn, host, expect string) error {
+	c.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := fmt.Fprintf(c, "GET / HTTP/1.0\r\nHost: %s\r\n\r\n", host); err != nil {
+		return err
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != expect {
+		return fmt.Errorf("got %q, want %q", body, expect)
+	}
+	return nil
+}
+
+func socksHTTPOnce(args []string, expect string) error {
+	if len(args) != 2 {
+		return errors.New("usage: probe socks-http [-expect NAME] PROXY HOST:PORT")
+	}
+	host, port, err := hostPort(args[1])
+	if err != nil {
+		return err
+	}
+	c, _, err := socksConnect(args[0], 1, host, port)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	return get(c, args[1], expect)
+}
+
+// httpConnectOnce is the check for an HTTP proxy's CONNECT: the tunnel to HOST:PORT must open
+// (a refusal is an error naming the proxy's status), and then the target answers an echo, or
+// with `getPage` an HTTP request.
+func httpConnectOnce(getPage bool) func(args []string, expect string) error {
+	return func(args []string, expect string) error {
+		if len(args) != 2 {
+			return errors.New("usage: probe http-connect[-get] [-expect NAME] PROXY HOST:PORT")
+		}
+		c, err := net.DialTimeout("tcp", args[0], 2*time.Second)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(4 * time.Second))
+		if _, err := fmt.Fprintf(c, "CONNECT %[1]s HTTP/1.1\r\nHost: %[1]s\r\n\r\n", args[1]); err != nil {
+			return err
+		}
+		r := bufio.NewReader(c)
+		resp, err := http.ReadResponse(r, &http.Request{Method: "CONNECT"})
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode != 200 {
+			return fmt.Errorf("proxy answered %s", resp.Status)
+		}
+		if getPage {
+			return get(bufferedConn{c, r}, args[1], expect)
+		}
+		return echoed(bufferedConn{c, r}, expect)
+	}
+}
+
+// bufferedConn reads through r, which may already hold bytes of the stream.
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (b bufferedConn) Read(p []byte) (int, error) { return b.r.Read(p) }
+
 func socksUDPOnce(args []string, expect string) error {
 	if len(args) != 2 {
 		return errors.New("usage: probe socks-udp [-expect NAME] PROXY HOST:PORT")
@@ -310,8 +399,7 @@ func socksUDPOnce(args []string, expect string) error {
 	}
 	defer u.Close()
 	u.SetDeadline(time.Now().Add(3 * time.Second))
-	pkt := []byte{0, 0, 0, 3, byte(len(host))}
-	pkt = append(pkt, host...)
+	pkt := append([]byte{0, 0, 0}, address(host)...)
 	pkt = binary.BigEndian.AppendUint16(pkt, port)
 	pkt = append(pkt, ping...)
 	if _, err := u.Write(pkt); err != nil {
