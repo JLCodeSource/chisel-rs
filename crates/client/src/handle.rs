@@ -657,9 +657,11 @@ impl Client {
             .map_err(Error::Mapping)
     }
 
-    /// Remove dynamic mapping `id`, letting its connections drain for up to `drain` (v1
-    /// servers only take zero). Returns once the mapping's listener and connections are
-    /// closed, with the number of connections closed.
+    /// Remove dynamic mapping `id`, letting its live connections drain for up to `drain`
+    /// (at most 60 s) before closing the rest. The listener closes and the id is free at
+    /// once. A forward mapping's call returns when its connections are closed; a reverse
+    /// mapping's returns once the server has stopped listening, and the server closes the
+    /// connections by the deadline. The number is the connections that were live.
     pub async fn remove_mapping(&self, id: &str, drain: Duration) -> Result<usize, Error> {
         let (session, domain) = self.mapping_link()?;
         let link = crate::mappings::Link {
