@@ -9,8 +9,10 @@
 //!
 //! - **Userspace mode** ([`VpnConfig::default`]), with no device and no privileges: each TCP
 //!   connection is a flow the server makes for the client, opened with
-//!   [`Client::vpn_connect`](crate::Client::vpn_connect) or through a local SOCKS5 proxy at
-//!   [`VpnConfig::socks`]. Only the bytes cross the tunnel, so there is no TCP over TCP.
+//!   [`Client::vpn_connect`](crate::Client::vpn_connect) or through a local proxy: SOCKS5
+//!   at [`VpnConfig::socks`] (UDP too) or HTTP `CONNECT` at [`VpnConfig::http`]. Only the bytes
+//!   cross the tunnel, so there is no TCP over TCP. The proxies resolve names through the
+//!   granted resolvers, else the OS's.
 //! - **A packet device** ([`VpnConfig::new`]): the client carries IP packets between a
 //!   [`PacketDevice`] and the server. Your code owns the device's other end, a
 //!   [`DeviceEnd`]: a TUN adapter or a test. It applies each [`VpnSetup`] (addresses,
