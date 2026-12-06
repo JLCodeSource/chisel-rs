@@ -24,6 +24,9 @@ imports no chisel package.
   transit-a; `hop2` and its Go twin `hop2-go`: transit-a and transit-b; `hop3`: transit-b and
   internal). A target is on one network each: `target-a` (transit-a), `target-b` (transit-b),
   `target-c` (internal).
+- `gw` is the VPN gateway, on `edge` and `internal`: a client on the edge reaches `target-c`
+  only through a server the VPN tests start on it with their own policy (port 8081). The
+  chain test starts the same server on `hop3`.
 - The hops are chisel-rs servers with `--extended`, `--reverse` and `--socks5`. `hop2-go` is the
   Go reference server on the plain protocol, for the mixed chains.
 - The extension domain is random for each run and passed in
@@ -44,6 +47,30 @@ imports no chisel package.
 | `TestChainAcrossTwoHops`, `TestChainAcrossThreeHops` | `--chain` (decision 0012) carries TCP and UDP remotes across two and three hops to `target-b` and `target-c`. |
 | `TestChainThroughAGoHop` | A Go server in the middle of a `--chain`, on the plain protocol. |
 | `TestPlainChainThroughAGoHop` | Go clients chained by SOCKS through `hop1` to the Go hop ([chaining.md](chaining.md), pattern 2). |
+
+The VPN scenarios (`e2e/vpn_test.go`, [decision 0007](decisions/0007-vpn-mode.md)) run a
+userspace VPN client (`--vpn-socks` and `--vpn-http`) with a key identity against a server with
+`--vpn`. Every test asserts the refusals as well as the successes, and names which refusal: a
+SOCKS5 reply of 2 or an HTTP 403 is the server's policy, 5 or 502 is an allowed destination that
+does not answer, and 3 is a host outside the granted routes.
+
+| Test | What it proves |
+|---|---|
+| `TestVpnReachesTheInternalNetworkOverTCPUDPAndHTTP` | TCP, UDP and HTTP (through SOCKS5, and CONNECT) reach `target-c`; a closed port is refused by the target, a host outside the routes is unreachable, and the client has no direct way to `target-c`. |
+| `TestVpnAllowLimitsPortsAndProtocol` | `allow` entries with ports and protocol (crs-0q7l): the listed port and protocol work, the same port on the other protocol and the other ports are refused by the policy. |
+| `TestVpnAllowRefusesUDPWhenOnlyTCPIsAllowed` | A datagram to a port allowed only over TCP gets no answer. |
+| `TestVpnInternalAddressRuleHoldsAcrossContainers` | `0.0.0.0/0` reaches `target-c` but not the gateway's loopback or `169.254.169.254`, over SOCKS5 and HTTP. |
+| `TestVpnAnExplicitLoopbackAllowOpensTheServersLoopback` | Naming `127.0.0.1/32:7000/tcp` opens that one port of the loopback, and nothing else of it. |
+| `TestVpnThroughAChainOfHops` | The VPN of a `--chain`'s last hop, `hop3`, two hops from the client, under that hop's policy. |
+
+Not covered here, and why:
+
+- **Ping through the packet channel.** The client binary opens no packet device yet (a TUN fd is
+  crs-10g.4's), and a userspace-mode client has no ICMP, so only a hand-written peer can drive
+  the channel; `conformance/ext/vpn_test.go` does, on loopback.
+- **Dynamic mappings** (decision 0011). They are added and removed through the embedding API
+  only: the CLI has no control socket (`chisel client --control`, 0011 §8) to drive them from
+  outside a process. They are tested in process (`crates/client/tests/mappings.rs`).
 
 The negative control is also checked itself: `make e2e-flat` runs it with `compose.flat.yaml`,
 which puts every container on one network, and requires it to fail.
