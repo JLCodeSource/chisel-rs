@@ -91,10 +91,21 @@ pub struct RemoveRequest {
 pub struct RemoveReply {
     #[serde(rename = "Id")]
     pub id: String,
-    /// Live connections closed.
+    /// Live connections closed by the reply.
     #[serde(rename = "Closed")]
     pub closed: usize,
+    /// Live connections left to drain, closed at the `Drain` deadline if still open; the
+    /// listener is already closed and the id already free (0011 §5). Absent when none.
+    #[serde(rename = "Draining", default, skip_serializing_if = "is_zero")]
+    pub draining: usize,
 }
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// The longest `Drain` of a `mapping-remove@D` (0011 §4).
+pub const MAX_DRAIN: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
