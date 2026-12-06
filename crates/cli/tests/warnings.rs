@@ -59,7 +59,7 @@ fn an_open_extended_server_warns() {
 fn a_server_with_any_login_is_not_open() {
     let ids = common::TempDir::new("warn-ids");
     let file = ids.join("ids.json");
-    std::fs::write(&file, "[]").unwrap();
+    std::fs::write(&file, "{}").unwrap();
     let by_env = server(&["--extended"], &[("AUTH", "u:p")]);
     assert_warned(&by_env, &[]);
     let by_flag = server(&["--extended", "--auth", "u:p"], &[]);
