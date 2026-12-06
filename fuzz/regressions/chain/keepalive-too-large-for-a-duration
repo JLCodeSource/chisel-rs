@@ -1,0 +1,1 @@
+{"hops":[{"server":"https://a.example:443","fingerprint":"SHA256:x","auth_env":"HOP_AUTH","headers":["X-A: 1"],"tls":{"skip_verify":true,"sni":"a"},"keepalive":"31111111111111111111111111111111111111111111111110s"},{"server":"b.example:8080","auth":"u:p","hostname":"b"}]}
