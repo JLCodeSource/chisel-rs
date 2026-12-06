@@ -4,7 +4,11 @@
 - `crates/cli/examples/embed.rs` exists and CI runs it, so it cannot rot;
 - the README points embedders at `chisel_rs`;
 - docs/behaviour.md has a row for each method of Go's library API (crs-mkj), naming the
-  Rust method that stands for it.
+  Rust method that stands for it;
+- no public item of the client or server crates is `#[doc(hidden)]`, so nothing ships
+  undocumented and unchecked by semver-checks (crs-10g.2.4); the fuzzing entry point,
+  behind its own feature, is the one exception;
+- `chisel_rs::client::vpn` re-exports the VPN API (decision 0007 §9).
 """
 
 import re
@@ -62,6 +66,24 @@ class EmbeddingDocs(unittest.TestCase):
         readme = (ROOT / "README.md").read_text()
         self.assertIn("chisel_rs::server", readme)
         self.assertIn("chisel_rs::client", readme)
+
+    def test_no_public_item_of_the_handles_is_hidden(self):
+        for crate in ("client", "server"):
+            for path in sorted((ROOT / "crates" / crate / "src").rglob("*.rs")):
+                lines = path.read_text().splitlines()
+                for i, line in enumerate(lines):
+                    if line.strip() != "#[doc(hidden)]":
+                        continue
+                    fuzzing = i > 0 and lines[i - 1].strip() == '#[cfg(feature = "fuzzing")]'
+                    with self.subTest(file=str(path.relative_to(ROOT)), line=i + 1):
+                        self.assertTrue(fuzzing, f"hidden: {lines[i + 1].strip()}")
+
+    def test_the_facade_reexports_the_vpn_api(self):
+        lib = (ROOT / "crates" / "cli" / "src" / "lib.rs").read_text()
+        client = lib[lib.index("pub mod client {") :]
+        self.assertIn("pub mod vpn {", client)
+        for name in ("VpnConfig", "VpnSetup", "VpnError", "VpnUpdates", "packet_device", "Route"):
+            self.assertIn(name, client)
 
     def test_behaviour_rows_cover_gos_library_api(self):
         catalogue = rows()

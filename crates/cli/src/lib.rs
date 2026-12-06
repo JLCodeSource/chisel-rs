@@ -113,4 +113,13 @@ pub mod client {
         MappingStats, TlsConfig,
     };
     pub use chisel_core::extensions::{Extensions, IdentityData};
+
+    /// VPN mode (decision 0007), a chisel-rs extension: a client's packet device, the
+    /// routes it asks for and what the server grants.
+    pub mod vpn {
+        pub use chisel_client::vpn::{
+            DeviceEnd, PacketDevice, Route, RouteError, VpnConfig, VpnError, VpnSetup, VpnUpdates,
+            packet_device,
+        };
+    }
 }

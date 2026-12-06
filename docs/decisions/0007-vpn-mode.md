@@ -281,23 +281,36 @@ for the adapter to re-apply.
 
 ### 9. Embedding API (0004)
 
-Additive, extension-gated (0005 §7):
+Additive, extension-gated (0005 §7). As built in crs-10g.2.4, in `chisel_rs::client::vpn`
+(documented there, with an example):
 
 ```rust
-// chisel_rs::vpn (feature "vpn")
-pub struct VpnConfig { pub routes: Vec<IpNet>, pub device: Device, /* non_exhaustive */ }
-pub enum Device { Packets(Box<dyn DynPacketDevice>), Userspace { socks5: Option<SocketAddr>, http: Option<SocketAddr> } }
-pub struct VpnSetup { pub address4: Option<IpNet>, pub address6: Option<IpNet>, pub routes: Vec<IpNet>, pub mtu: usize, pub dns: Vec<IpAddr> }
+pub struct VpnConfig { pub routes: Vec<Route>, pub mtu: usize, pub device: PacketDevice }  // non_exhaustive
+pub struct Route;            // "10.0.0.0/8".parse()?; addr(), prefix_len(), contains(ip)
+pub fn packet_device(capacity: usize) -> (PacketDevice, DeviceEnd);  // DeviceEnd: the embedder's mpsc pair
+pub struct VpnSetup { pub address4: Option<Ipv4Addr>, pub address6: Option<Ipv6Addr>,
+                      pub routes: Vec<Route>, pub mtu: usize, pub dns: Vec<IpAddr> }  // non_exhaustive
+pub enum VpnError { NotNegotiated, Refused(String), Failed(String) }                 // non_exhaustive
 
-client::Config.vpn: Option<VpnConfig>        // requires extended = true, else Client::new fails
-client::Client::vpn_setup(&self) -> impl Stream<Item = VpnSetup>   // what to apply, on each (re)connect
-server::Config.vpn: Option<ServerVpnConfig>  // pool prefixes; requires extended = true
+client::Config.vpn: Option<VpnConfig>   // requires extended = true, else Client::new fails
+client::Client::vpn(&self) -> Option<Result<VpnSetup, VpnError>>   // the current connection's
+client::Client::vpn_updates(&self) -> Option<VpnUpdates>   // next().await: each (re)connect's outcome
+server::Config.vpn: bool, .vpn_pool: Vec<String>, .vpn_dns: Vec<String>   // need extended (§3)
 ```
 
-Errors gain variants (`Error::Vpn(...)`), additive under `#[non_exhaustive]`. The CLI maps flags
-onto this: `chisel client --extended --vpn-route 10.0.0.0/8 --vpn-socks 127.0.0.1:1080 …` for
-userspace mode, `--vpn-tun-fd N` for an fd handed over by a launcher, and `chisel server --extended
---vpn`. Flag details are crs-10g.2.4's.
+Differences from the first sketch:
+- **The packet device is a pair of `mpsc` queues** (`packet_device`), not a trait object. A TUN
+  adapter or the userspace engine owns the `DeviceEnd`. `Device::Userspace` arrives with
+  crs-10g.3, which also adds the `vpn` cargo feature to keep smoltcp out of plain builds. Until
+  then there is nothing to gate.
+- **Addresses are plain `Ipv4Addr`/`Ipv6Addr`:** a client's address is always one host.
+- **Errors:** the VPN never fails the client, so they are a `VpnError` from `vpn()`, not an
+  `Error` variant.
+- **Server settings** are flat fields, like the rest of `server::Config`, not a nested struct.
+
+**CLI.** `chisel server --extended --vpn [--vpn-pool P]… [--vpn-dns R]…` (§3). The client flags
+(`--vpn-route`, `--vpn-socks` for userspace mode, `--vpn-tun-fd N` for an fd from a launcher)
+need a packet device the CLI can offer, so they come with crs-10g.3 and crs-10g.4.
 
 ### 10. Test plan
 

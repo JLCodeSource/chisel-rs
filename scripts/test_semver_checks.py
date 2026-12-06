@@ -146,13 +146,23 @@ class CoreVisibility(unittest.TestCase):
 PIN = ROOT / "crates" / "cli" / "tests" / "reexports.rs"
 
 
+NESTED = r"(?ms)^    pub mod (\w+) \{\n(.*?)^    \}"
+
+
 def chisel_rs_modules():
     """{module: {crate: names}} for each `pub use <crate>::…::{A, B};` (or a single name)
-    inside a `pub mod` block of chisel_rs's lib.rs."""
+    inside a `pub mod` block of chisel_rs's lib.rs. A `pub mod` nested in one, such as
+    `client::vpn`, is a module of its own, keyed `<module>::<nested>`."""
     found = {}
-    for module, body in re.findall(r"(?ms)^pub mod (\w+) \{\n(.*?)^\}", CHISEL_RS_LIB.read_text()):
+
+    def collect(module, body):
         for crate, names in re.findall(r"pub use (\w+)(?:::\w+)*::(\{[^}]*\}|\w+);", body):
             found.setdefault(module, {}).setdefault(crate, set()).update(names_in(names))
+
+    for module, body in re.findall(r"(?ms)^pub mod (\w+) \{\n(.*?)^\}", CHISEL_RS_LIB.read_text()):
+        for nested, inner in re.findall(NESTED, body):
+            collect(f"{module}::{nested}", inner)
+        collect(module, re.sub(NESTED, "", body))
     return found
 
 
@@ -160,15 +170,22 @@ def module_names(module):
     return set().union(*chisel_rs_modules()[module].values())
 
 
+def nested_modules(module):
+    """The modules nested in chisel_rs's `module`, by their own name."""
+    prefix = f"{module}::"
+    return {m[len(prefix) :] for m in chisel_rs_modules() if m.startswith(prefix)}
+
+
 class ReExportVisibility(unittest.TestCase):
     """Everything visible in the crates chisel_rs re-exports from is chisel_rs API, and
     crates/cli/tests/reexports.rs pins every re-exported name (crs-t7mm, crs-o1lp)."""
 
     def test_the_pin_names_every_re_export(self):
-        pinned = {
-            module: names_in(names)
-            for module, names in re.findall(r"chisel_rs::(\w+) => ([\w, ]+)", PIN.read_text())
-        }
+        # A module may have a `pins!` line for its types and a `pin_fns!` line for its
+        # functions.
+        pinned = {}
+        for module, names in re.findall(r"chisel_rs::([\w:]+) => ([\w, ]+)", PIN.read_text()):
+            pinned.setdefault(module, set()).update(names_in(names))
         self.assertEqual(set(pinned), set(chisel_rs_modules()))
         for module, names in pinned.items():
             with self.subTest(module=module):
@@ -181,7 +198,13 @@ class ReExportVisibility(unittest.TestCase):
             for names in re.findall(r"(?m)^pub use [\w:]*?(\{[^}]*\}|\w+);", text):
                 visible.update(names_in(names))
             with self.subTest(crate=crate):
-                self.assertEqual(visible, module_names(module))
+                self.assertEqual(visible, module_names(module) | nested_modules(module))
+            # A nested module is the crate's module of that name, shown whole.
+            for nested in nested_modules(module):
+                items = top_level_items((ROOT / "crates" / crate / "src" / f"{nested}.rs").read_text())
+                shown = {name for name, attrs in items.items() if not hidden(attrs)}
+                with self.subTest(crate=crate, module=nested):
+                    self.assertEqual(shown, module_names(f"{module}::{nested}"))
 
     def test_core_exports_only_the_macros_0_2_0_shipped(self):
         # log_info! and log_debug! were visible in 0.2.0; hiding them within 0.2.x fails the

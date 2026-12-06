@@ -14,7 +14,6 @@ mod retry;
 mod reverse;
 mod server_url;
 mod tls;
-#[doc(hidden)]
 pub mod vpn;
 
 pub use chisel_core::extensions::{Extensions, IdentityData};

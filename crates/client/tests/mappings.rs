@@ -8,6 +8,10 @@ use chisel_client::{Client, Config, Error, Mapping, MappingError, MappingLimits,
 use chisel_test_keys::{self as test_keys, TempFile};
 use tokio::time::timeout;
 
+#[path = "common/relay.rs"]
+mod relay;
+use relay::Relay;
+
 const LONG: Duration = Duration::from_secs(10);
 const DOMAIN: &str = "jlcodesource.github.io";
 
@@ -412,30 +416,6 @@ fn echoes(addr: &str) -> bool {
     conn.write_all(b"ping").is_ok() && conn.read_exact(&mut buf).is_ok() && &buf == b"ping"
 }
 
-/// A TCP relay from a local port to the server, which a test cuts to make an outage.
-struct Relay {
-    addr: std::net::SocketAddr,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Relay {
-    async fn start(at: &str, to: std::net::SocketAddr) -> Relay {
-        let listener = tokio::net::TcpListener::bind(at).await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let task = tokio::spawn(async move {
-            let mut conns = tokio::task::JoinSet::new();
-            while let Ok((mut down, _)) = listener.accept().await {
-                conns.spawn(async move {
-                    if let Ok(mut up) = tokio::net::TcpStream::connect(to).await {
-                        let _ = tokio::io::copy_bidirectional(&mut down, &mut up).await;
-                    }
-                });
-            }
-        });
-        Relay { addr, task }
-    }
-}
-
 /// A client connected to its server through a relay.
 struct Relayed {
     client: Client,
@@ -482,8 +462,7 @@ impl Relayed {
     /// Cut the connection and wait until the client has seen it go. It cannot reconnect
     /// until [`Relayed::restore`].
     async fn cut(&mut self) {
-        self.relay.task.abort();
-        let _ = (&mut self.relay.task).await;
+        self.relay.stop().await;
         let client = &self.client;
         eventually("the client saw the outage", || {
             client.extensions().is_none()
