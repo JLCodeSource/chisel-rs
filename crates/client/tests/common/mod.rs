@@ -10,7 +10,12 @@ use tokio::time::timeout;
 pub const LONG: Duration = Duration::from_secs(10);
 
 pub fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
+    free_port_at("127.0.0.1")
+}
+
+/// A port nothing listens on at `host` (`127.0.0.1`, `[::1]`).
+pub fn free_port_at(host: &str) -> u16 {
+    std::net::TcpListener::bind((host.trim_matches(['[', ']']), 0))
         .unwrap()
         .local_addr()
         .unwrap()
@@ -19,8 +24,13 @@ pub fn free_port() -> u16 {
 
 /// A TCP echo server; returns its port.
 pub async fn echo() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    echo_at("127.0.0.1").await.port()
+}
+
+/// A TCP echo server on `host` (`127.0.0.1`, `[::1]`); its address.
+pub async fn echo_at(host: &str) -> std::net::SocketAddr {
+    let listener = TcpListener::bind(format!("{host}:0")).await.unwrap();
+    let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((mut conn, _)) = listener.accept().await {
             tokio::spawn(async move {
@@ -29,7 +39,7 @@ pub async fn echo() -> u16 {
             });
         }
     });
-    port
+    addr
 }
 
 /// Bytes sent to the local `port` come back, within [`LONG`], through a tunnel to [`echo`].
