@@ -121,6 +121,10 @@ With `--extended` on both sides, chisel-rs adds features that Go chisel does not
 - **Client keys:** sign in with an ed25519 key from `ssh-keygen` instead of a password, with live revocation. See [docs/client-keys.md](docs/client-keys.md).
 - **One-command chains:** `chisel client --chain hop1,hop2 …` reaches a server through jump hops, like `ssh -J`. See [docs/chaining.md](docs/chaining.md#one-command-for-a-whole-chain).
 
+## Security
+
+Report a vulnerability privately; see [SECURITY.md](SECURITY.md) for how and for the supported versions.
+
 ## How it's tested
 
 The `conformance/` directory holds a black-box Go test suite that drives binaries through `CHISEL_SERVER_BIN` and `CHISEL_CLIENT_BIN`. It runs in four client-server combinations: Go-Go (the baseline), Rust-Go, Go-Rust and Rust-Rust. Each combination has an expectations file listing the tests that must pass, which only ever grows. Language-neutral golden data in `fixtures/` is generated from the Go implementation. See [docs/behaviour.md](docs/behaviour.md) for the behaviours covered.

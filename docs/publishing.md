@@ -110,6 +110,38 @@ all of this, skipping what is already published.)
 `chisel-rs-russh` is not a workspace member, so `cargo publish --workspace` does not cover
 it.
 
+## Security advisories and patch releases
+
+A vulnerability report arrives privately, through GitHub private vulnerability reporting
+([SECURITY.md](../SECURITY.md)). Nothing about it goes into a public issue, a public branch, a
+commit message on `dev` or `main`, or a bead, until the fix is released.
+
+1. **Triage the report.** Reproduce it, decide the affected versions and the severity, and answer
+   the reporter. If it is also in the Go original, tell jpillora/chisel privately.
+2. **Draft the advisory.** On the report, choose **Start a temporary private fork** (GitHub's
+   draft security advisory, "Security" tab, "Advisories"). Fill in the package (`chisel-rs` on
+   crates.io, and the library crates if they are affected), the affected and patched versions, the
+   severity and a CWE. Request a CVE from GitHub on the draft: GitHub is the CNA, so no other
+   form is needed.
+3. **Fix it on the private fork.** Work on a branch in the advisory's temporary private fork,
+   with the usual red, green and refactor commits and the full checks (`AGENTS.md`). Public CI
+   does not run there, so run the checks by hand. The fix is cut from the supported release
+   (`main`, at the latest release tag), not from `dev`, so the patch release carries only the fix.
+4. **Release the patch from `main`.** Merge the fork's branch into `main` from the advisory page,
+   bump the version (`docs/publishing.md` "Bumping versions"), update the changelog, push
+   `vX.Y.Z` on the merge commit and publish the GitHub release. Publishing it publishes the
+   crates ([Normal flow](#normal-flow)). Then merge `main` back into `dev`.
+5. **Publish the advisory.** Once the crates are on crates.io, publish the GitHub advisory, which
+   makes the CVE public. Credit the reporter, link the release and give the upgrade command.
+6. **RustSec.** For a vulnerability in a published crate, open a pull request to
+   [rustsec/advisory-db](https://github.com/rustsec/advisory-db) with an `RUSTSEC` entry under
+   `crates/<crate>`, naming the CVE and the patched versions. Do it after the release, so the
+   advisory points at a version that exists. If an old version was already yanked or should not
+   be used, yank it (`cargo yank`), by hand, never from an agent.
+
+A vulnerability in a dependency that the workspace takes is a normal change: bump it on `dev`,
+and cut a patch release if chisel-rs is affected.
+
 ## Bumping versions
 
 - Our crates share `version` in `[workspace.package]` of the root `Cargo.toml`. Bump it and
