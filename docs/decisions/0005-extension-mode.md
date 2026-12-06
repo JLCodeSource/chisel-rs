@@ -1,6 +1,6 @@
 # 0005: Opt-in extension mode and capability negotiation (v0.3)
 
-Status: accepted (bead crs-10g.1, epic crs-10g). The maintainer chose `--extended` (open
+Status: accepted and implemented (bead crs-10g.1, epic crs-10g). The maintainer chose `--extended` (open
 question 1), a runtime wire-name domain (question 2, §4), and the design's defaults for
 questions 3 and 4.
 
