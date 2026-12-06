@@ -105,3 +105,23 @@ ratchet-slow:
 .PHONY: doc
 doc:
 	RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --workspace --all-features
+
+# The container topology suite (e2e/, docs/e2e-containers.md): chisel across isolated Docker
+# networks. E2E_BASE_IMAGE picks the containers' base (default ubuntu:24.04, as CI's runner);
+# use the release of your own host if its glibc is newer.
+.PHONY: e2e-build
+e2e-build:
+	mkdir -p e2e/bin
+	cargo build --release
+	cp target/release/chisel e2e/bin/chisel-rs
+	cd upstream/chisel && CGO_ENABLED=0 go build -o ../../e2e/bin/chisel-go .
+	cd e2e && CGO_ENABLED=0 go build -o bin/probe ./probe
+
+.PHONY: e2e
+e2e: e2e-build
+	cd e2e && E2E=1 go test -count=1 -v ./...
+
+# The negative control must fail when every container shares one network.
+.PHONY: e2e-flat
+e2e-flat: e2e-build
+	@cd e2e && E2E=1 E2E_COMPOSE_OVERRIDE=compose.flat.yaml go test -count=1 -run NegativeControl ./... 2>&1 | tee /dev/stderr | grep -q 'directly' && echo 'e2e-flat: the control failed on the flat topology, as it must'
