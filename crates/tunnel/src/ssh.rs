@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use russh::{ChannelOpenFailure, Preferred, cipher};
+use russh::{ChannelOpenFailure, Preferred, cipher, compression};
 
 /// Go's cipher preference (`x/crypto/ssh/common.go:116-123`, v0.59.0). AES-GCM comes first:
 /// it is hardware-accelerated, where russh's own default leads with ChaCha20-Poly1305, which
@@ -18,10 +18,12 @@ const CIPHERS: &[cipher::Name] = &[
     cipher::AES_256_CTR,
 ];
 
-/// russh's defaults with Go's cipher order.
+/// russh's defaults with Go's cipher order, and no compression: Go's `x/crypto/ssh` offers
+/// none, and a compressor before authentication hands an unauthenticated peer a decompressor.
 pub fn preferred() -> Preferred {
     Preferred {
         cipher: Cow::Borrowed(CIPHERS),
+        compression: Cow::Borrowed(&[compression::NONE]),
         ..Preferred::DEFAULT
     }
 }
