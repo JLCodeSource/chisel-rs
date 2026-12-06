@@ -1,42 +1,78 @@
-//! Userspace mode's SOCKS5 proxy (0007 §8, crs-10g.3): each `CONNECT` becomes a `vpn-tcp@D`
-//! flow through [`Vpn::connect`], so apps reach the VPN with no device and no privileges.
+//! Userspace mode's SOCKS5 proxy (0007 §8, crs-10g.3). The SOCKS5 front is the one of
+//! `udpsocks` remotes ([`socks_relay::serve`]): its `CONNECT`s and `UDP ASSOCIATE`s open their
+//! channels here instead of on the server. A `CONNECT` becomes a `vpn-tcp@D` flow through
+//! [`Vpn::connect`], and each destination of an association a `vpn-udp@D` flow, so apps reach
+//! the VPN with no device and no privileges.
 
+use std::collections::HashMap;
 use std::io;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
+use chisel_core::vpn::{Datagram, DatagramReader, encode_datagram};
 use chisel_tunnel::socks::{self, Target};
-use tokio::net::{TcpListener, TcpStream};
+use chisel_tunnel::socks_relay::{self, OpenFailure};
+use chisel_tunnel::socks_udp::{self, READY, UDP_DESTINATION, ip_port, parse_datagram};
+use chisel_tunnel::udp::Limits;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, WriteHalf};
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 
 use super::Vpn;
-use crate::log::debug;
+use crate::log::{debug, info};
 
-/// Serve the proxy on `listener` until it fails; dropping the future ends every connection.
+/// How much a channel to the in-process exit buffers each way.
+const PIPE: usize = 64 * 1024;
+
+/// Serve the proxy on `listener`, with `UDP ASSOCIATE` relays on a UDP socket beside it,
+/// until the listener fails; dropping the future ends every connection.
 pub(crate) async fn serve(listener: TcpListener, vpn: Arc<Vpn>) {
-    let mut conns = tokio::task::JoinSet::new();
-    loop {
-        tokio::select! {
-            accepted = chisel_tunnel::tcp::accept(&listener) => match accepted {
-                Ok(conn) => {
-                    conns.spawn(handle(conn, vpn.clone()));
-                }
-                Err(e) => {
-                    debug!(vpn.log, "VPN: SOCKS5 accept: {e}");
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            },
-            Some(_) = conns.join_next() => {}
+    let udp = match listener.local_addr() {
+        Ok(addr) => match chisel_tunnel::listen::udp(&addr.to_string()).await {
+            Ok(udp) => Some(udp),
+            Err(e) => {
+                info!(vpn.log, "VPN: SOCKS5 UDP unavailable on {addr}: {e}");
+                None
+            }
+        },
+        Err(_) => None,
+    };
+    let limits = socks_udp::limits_from_env(&|k| std::env::var(k).ok());
+    let log_to = vpn.clone();
+    let log: socks_relay::Log = Arc::new(move |line: &str| debug!(log_to.log, "VPN: {line}"));
+    let open = move |destination: &'static str| {
+        let vpn = vpn.clone();
+        async move { Ok::<_, OpenFailure>(exit(destination, vpn, limits)) }
+    };
+    if let Err(e) = socks_relay::serve(listener, udp, limits, log.clone(), open).await {
+        log(&format!("SOCKS5 proxy: {e}"));
+    }
+}
+
+/// The channel a SOCKS5 request opens: a pipe whose far end this proxy serves itself, as
+/// the server's exit would serve a `socks` or `socks-udp-v1` channel.
+fn exit(destination: &str, vpn: Arc<Vpn>, limits: Limits) -> DuplexStream {
+    let (ours, theirs) = tokio::io::duplex(PIPE);
+    let udp = destination == UDP_DESTINATION;
+    tokio::spawn(async move {
+        let mut theirs = theirs;
+        let served = if udp {
+            associate(theirs, &vpn, limits).await
+        } else {
+            proxy(&mut theirs, &vpn).await
+        };
+        if let Err(e) = served {
+            debug!(vpn.log, "VPN: SOCKS5: {e}");
         }
-    }
+    });
+    ours
 }
 
-/// One SOCKS5 connection: its `CONNECT` as a flow, then the bytes both ways.
-async fn handle(mut conn: TcpStream, vpn: Arc<Vpn>) {
-    if let Err(e) = proxy(&mut conn, &vpn).await {
-        debug!(vpn.log, "VPN: SOCKS5: {e}");
-    }
-}
-
-async fn proxy(conn: &mut TcpStream, vpn: &Vpn) -> io::Result<()> {
+async fn proxy<S>(conn: &mut S, vpn: &Vpn) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let dst = match socks::accept(conn).await? {
         Target::Ip(dst) => dst,
         Target::Domain(name, port) => {
@@ -56,6 +92,97 @@ async fn proxy(conn: &mut TcpStream, vpn: &Vpn) -> io::Result<()> {
     socks::reply(conn, socks::SUCCESS, None).await?;
     chisel_tunnel::stats::copy_both(conn, &mut flow).await?;
     Ok(())
+}
+
+/// One `UDP ASSOCIATE` (the exit side of `socks-udp-v1`): each framed SOCKS5 datagram goes
+/// to its destination over a `vpn-udp@D` flow, opened at the first and kept while it lives;
+/// each reply comes back framed, with a header naming the destination. Destinations must
+/// be addresses; datagrams to names, outside the routes, or over the flow limit are
+/// dropped, as a router would.
+async fn associate(stream: DuplexStream, vpn: &Vpn, limits: Limits) -> io::Result<()> {
+    let mut stream = stream;
+    stream.write_all(READY).await?;
+    let (mut from_entry, to_entry) = tokio::io::split(stream);
+    let to_entry = Arc::new(Mutex::new(to_entry));
+    let mut flows: HashMap<SocketAddr, WriteHalf<FlowStream>> = HashMap::new();
+    // Dropping the set on return ends every flow's reply reader.
+    let mut readers = JoinSet::new();
+    loop {
+        let frame = socks_udp::read_frame(&mut from_entry, limits.max_size).await?;
+        let Ok((addr, payload)) = parse_datagram(&frame) else {
+            continue;
+        };
+        let Ok(ip) = addr.host.parse() else {
+            debug!(
+                vpn.log,
+                "VPN: SOCKS5 UDP: {}: names are not resolved through the VPN",
+                addr.destination()
+            );
+            continue;
+        };
+        let dst = SocketAddr::new(ip, addr.port);
+        let mut framed = Vec::with_capacity(2 + payload.len());
+        encode_datagram(payload, &mut framed);
+        if let Some(flow) = flows.get_mut(&dst) {
+            if flow.write_all(&framed).await.is_ok() {
+                continue;
+            }
+            // The server closed the flow (idle past CHISEL_UDP_DEADLINE): open another.
+            flows.remove(&dst);
+        }
+        if flows.len() >= limits.max_conns {
+            continue;
+        }
+        let flow = match vpn.udp(dst).await {
+            Ok(flow) => flow,
+            Err(e) => {
+                debug!(vpn.log, "VPN: SOCKS5 UDP to {dst}: {e}");
+                continue;
+            }
+        };
+        let (from_flow, mut to_flow) = tokio::io::split(flow);
+        if to_flow.write_all(&framed).await.is_err() {
+            continue;
+        }
+        flows.insert(dst, to_flow);
+        readers.spawn(replies(from_flow, dst, to_entry.clone(), limits.max_size));
+    }
+}
+
+type FlowStream = russh::ChannelStream<russh::client::Msg>;
+
+/// Each datagram of a flow to `dst`, back to the entry with a SOCKS5 UDP header naming `dst`.
+async fn replies<R>(
+    mut from_flow: R,
+    dst: SocketAddr,
+    to_entry: Arc<Mutex<WriteHalf<DuplexStream>>>,
+    max: usize,
+) where
+    R: AsyncRead + Unpin,
+{
+    let mut reader = DatagramReader::new(max);
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        while let Some(datagram) = reader.next_datagram() {
+            let Datagram::Data(payload) = datagram else {
+                continue;
+            };
+            let mut packet = vec![0, 0, 0];
+            packet.extend(ip_port(dst.ip(), dst.port()));
+            packet.extend_from_slice(&payload);
+            let mut sink = to_entry.lock().await;
+            if socks_udp::write_frame(&mut *sink, &packet, max)
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        match from_flow.read(&mut buf).await {
+            Ok(n @ 1..) => reader.push(&buf[..n]),
+            _ => return,
+        }
+    }
 }
 
 /// The SOCKS5 reply that names why a flow did not open.

@@ -61,7 +61,8 @@ use std::task::{Context, Poll};
 use chisel_core::extensions::Extensions;
 use chisel_core::log::Logger;
 use chisel_core::vpn::{
-    CAPABILITY, FlowOpen, PACKETS, Prefix, SETUP, SetupReply, SetupRequest, TCP, list, wire_name,
+    CAPABILITY, FlowOpen, PACKETS, Prefix, SETUP, SetupReply, SetupRequest, TCP, UDP, list,
+    wire_name,
 };
 use chisel_tunnel::packets;
 use russh::GlobalRequestReply;
@@ -495,6 +496,25 @@ impl Vpn {
     /// A TCP connection to `dst` through the current connection's VPN: a `vpn-tcp@D` flow
     /// (0007 §2.3), opened only to a granted route (§3).
     pub(crate) async fn connect(&self, dst: SocketAddr) -> io::Result<VpnStream> {
+        let inner = self.open_flow(TCP, dst).await?;
+        Ok(VpnStream { inner })
+    }
+
+    /// A UDP flow to `dst`: a `vpn-udp@D` channel, whose stream carries datagrams framed by
+    /// [`encode_datagram`](chisel_core::vpn::encode_datagram) both ways.
+    pub(crate) async fn udp(
+        &self,
+        dst: SocketAddr,
+    ) -> io::Result<russh::ChannelStream<russh::client::Msg>> {
+        self.open_flow(UDP, dst).await
+    }
+
+    /// A `kind` flow channel to `dst` on the current connection, to a granted route only.
+    async fn open_flow(
+        &self,
+        kind: &str,
+        dst: SocketAddr,
+    ) -> io::Result<russh::ChannelStream<russh::client::Msg>> {
         let Some(flows) = self.flows.borrow().clone() else {
             let why = match self.state() {
                 Some(Err(e)) => format!("no VPN: {e}"),
@@ -511,12 +531,10 @@ impl Vpn {
         let open = serde_json::to_vec(&FlowOpen { dst, src: None }).expect("serialises");
         let channel = flows
             .session
-            .channel_open_custom(wire_name(TCP, &flows.domain), &open[..])
+            .channel_open_custom(wire_name(kind, &flows.domain), &open[..])
             .await
             .map_err(|e| open_error(&e))?;
-        Ok(VpnStream {
-            inner: channel.into_stream(),
-        })
+        Ok(channel.into_stream())
     }
 
     /// The connection ended.
