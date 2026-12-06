@@ -72,7 +72,7 @@ pub fn setup(
     Ok(SetupReply {
         address4: addresses.map(|a| Prefix::host(a.v4.into())),
         address6: addresses.map(|a| Prefix::host(a.v6.into())),
-        routes: grant(&request.routes, &policy.allow),
+        routes: grant(&request.routes, &policy.prefixes()),
         mtu: granted_mtu(request.mtu),
         dns,
     })
@@ -279,7 +279,7 @@ pub(crate) mod tests {
 
     fn policy(allow: &[&str]) -> VpnPolicy {
         VpnPolicy {
-            allow: allow.iter().map(|p| p.parse().unwrap()).collect(),
+            allow: allow.iter().map(|e| e.parse().unwrap()).collect(),
             ..VpnPolicy::default()
         }
     }

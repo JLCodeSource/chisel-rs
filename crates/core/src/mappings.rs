@@ -93,7 +93,8 @@ pub enum Target {
 pub struct Ports(Vec<(u16, u16)>);
 
 impl Ports {
-    fn parse(s: &str) -> Option<Ports> {
+    /// Reads `22,8000-8099`; `None` when a port is not 1 to 65535 or a range is backwards.
+    pub(crate) fn parse(s: &str) -> Option<Ports> {
         let port = |p: &str| {
             Some(p)
                 .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))?
@@ -115,6 +116,31 @@ impl Ports {
     pub fn allows(&self, port: u16, allow_privileged: bool) -> bool {
         self.0.iter().any(|&(a, b)| {
             (a..=b).contains(&port) && (port >= 1024 || b < 1024 || allow_privileged)
+        })
+    }
+}
+
+/// As written in a rule: `22,8000-8099`.
+impl fmt::Display for Ports {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, &(a, b)) in self.0.iter().enumerate() {
+            let sep = if i == 0 { "" } else { "," };
+            if a == b {
+                write!(f, "{sep}{a}")?;
+            } else {
+                write!(f, "{sep}{a}-{b}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// As written in a rule: `tcp`, `udp`.
+impl fmt::Display for Proto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Proto::Tcp => "tcp",
+            Proto::Udp => "udp",
         })
     }
 }

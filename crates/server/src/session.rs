@@ -9,6 +9,7 @@ use chisel_core::BUILD_VERSION;
 use chisel_core::duration::{env_duration, format_duration};
 use chisel_core::extensions::{Answer, Capability, Extensions, Negotiation, Offer};
 use chisel_core::identities;
+use chisel_core::mappings::Proto;
 use chisel_core::mappings::wire as mappings_wire;
 use chisel_core::remote::{Remote, l4_proto};
 use chisel_core::users::User;
@@ -761,22 +762,22 @@ impl ChiselHandler {
 impl ChiselHandler {
     /// The destination of a `vpn-<kind>@D` open with extra data `data`, after setup and
     /// within the identity's live policy (0007 §2.3, §7); otherwise the refusal, logged.
-    fn vpn_flow_dst(&self, kind: &str, data: &[u8]) -> Result<SocketAddr, ChannelOpenFailure> {
+    fn vpn_flow_dst(&self, proto: Proto, data: &[u8]) -> Result<SocketAddr, ChannelOpenFailure> {
         let (id, who) = (self.id, self.who());
         if self.vpn_mtu.is_none() {
             debug!(
                 self.options.log,
-                "session#{id}: vpn: Denied {kind} flow before setup"
+                "session#{id}: vpn: Denied {proto} flow before setup"
             );
             return Err(prohibited("vpn not set up"));
         }
         let dst = serde_json::from_slice::<vpn::FlowOpen>(data)
             .map_err(|e| prohibited(&format!("invalid vpn flow: {e}")))?
             .dst;
-        if !self.vpn_policy().is_some_and(|p| p.allows(dst.ip())) {
+        if !self.vpn_policy().is_some_and(|p| p.allows_flow(dst, proto)) {
             info!(
                 self.options.log,
-                "session#{id}: vpn: Denied {kind} flow to {dst} for {who} (policy)"
+                "session#{id}: vpn: Denied {proto} flow to {dst} for {who} (policy)"
             );
             return Err(prohibited(&format!("vpn flow to {dst} not allowed")));
         }
@@ -791,7 +792,7 @@ impl ChiselHandler {
         data: &[u8],
         reply: server::ChannelOpenHandle,
     ) {
-        let dst = match self.vpn_flow_dst("tcp", data) {
+        let dst = match self.vpn_flow_dst(Proto::Tcp, data) {
             Ok(dst) => dst,
             Err(refusal) => return reply.reject(refusal).await,
         };
@@ -817,7 +818,7 @@ impl ChiselHandler {
         data: &[u8],
         reply: server::ChannelOpenHandle,
     ) {
-        let dst = match self.vpn_flow_dst("udp", data) {
+        let dst = match self.vpn_flow_dst(Proto::Udp, data) {
             Ok(dst) => dst,
             Err(refusal) => return reply.reject(refusal).await,
         };
