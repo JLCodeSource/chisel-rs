@@ -1,0 +1,198 @@
+# Threat model
+
+Status: v0.3, written for crs-wwxa.7 (security epic crs-wwxa). It covers the Go-compatible core and the
+`--extended` features of [0005](../decisions/0005-extension-mode.md) to
+[0013](../decisions/0013-reverse-vpn.md). The reverse VPN is **as designed**, not built; its rows say
+"design" where the control is not in code yet. How the pieces fit is in [architecture.md](../architecture.md);
+behaviour rows (B-nnn) are in [behaviour.md](../behaviour.md).
+
+Method: assets, trust boundaries and attackers first, then STRIDE (**S**poofing, **T**ampering,
+**R**epudiation, **I**nformation disclosure, **D**enial of service, **E**levation of privilege) per feature.
+Each threat has an id. A threat is **mitigated** (control, with where it lives and what tests it), an
+**accepted risk** (a decision, with the reason), or a **gap**, which is a bead under crs-wwxa, labelled
+`security` and `v0.3`. Beads that already existed are linked rather than duplicated.
+
+## 1. Assets
+
+| Asset | Why it matters |
+|---|---|
+| Tunnelled traffic and the destinations behind a server | confidentiality and integrity of what users send; the server's network position |
+| Server host key | its fingerprint is what clients pin; a stolen key lets an impostor pass |
+| Credentials: `--auth` and authfile passwords, client ed25519 keys, TLS keys, chain-file credentials | account takeover |
+| Identities and policy files (authfile, identities file, policy files of 0013) | decide who may do what; tampering is privilege escalation |
+| Networks reachable from a server, and networks a client offers (reverse VPN) | the real prize: an internal LAN behind either end |
+| Server and client availability | a tunnel is often the only way in |
+| Logs and the audit trail | evidence; must hold no secrets |
+| The binary and its supply chain | covered by crs-wwxa.1 to .5 and .14, not here |
+
+## 2. Trust boundaries
+
+```mermaid
+flowchart LR
+  subgraph clienthost [client host]
+    app[local apps] --> cproxy["client listeners<br/>L remotes, vpn-socks, vpn-http"]
+    ctl["control socket (0011, not built)"]
+    cfiles["--identity key, chain file"]
+  end
+  subgraph net [untrusted network]
+    hp["HTTP proxy / TLS / WebSocket path"]
+  end
+  subgraph serverhost [server host]
+    srv[chisel server]
+    sfiles["authfile, identities file,<br/>policy files, host key"]
+    sproxy["server proxies (0013)<br/>@local consumers"]
+    log[logs]
+  end
+  cproxy -- "SSH inside WebSocket" --> hp -- "SSH inside WebSocket" --> srv
+  srv --> dest[destinations]
+  srv -. "reverse flows (0013)" .-> offered["client's offered networks"]
+  sfiles --> srv
+  sproxy --> srv
+```
+
+| Boundary | What crosses it | Who is trusted on each side |
+|---|---|---|
+| Client to server (the SSH session) | `config`, channels, extension requests | the server trusts a client only as far as its user or identity; the client trusts the server **only if it pinned the fingerprint** (B-065) |
+| WebSocket and HTTP proxy path | bytes: TLS if used, then WebSocket, then SSH | none: everything on it is the network attacker's. Integrity and secrecy come from SSH (and TLS); the HTTP proxy only relays |
+| Server to its destinations | dials from the server's network position | destinations trust the server host |
+| Server-side proxy consumers (0013 §5) | SOCKS5 or HTTP `CONNECT` on the server host | **all** local processes are one consumer, `@local` |
+| Client to its offered networks (0013) | reverse flows dialled by the client's forwarder | the client trusts the server only for what it **offered** (0013 §4) |
+| The control socket (0011 §8, not built) | add, remove and list mappings | the client's own OS user only |
+| The identities and policy files | permissions on a running server | whoever can write them is an administrator |
+| Chain hops (0012) | session inside a channel of the previous hop | each hop is trusted independently, authenticated and pinned on its own |
+
+## 3. Attackers
+
+| Attacker | Can | Cannot (by assumption) |
+|---|---|---|
+| **Malicious client** | connect, try credentials, send any SSH message and any extension payload, open channels and flows, offer prefixes or request mappings, flood | read the server's files, bypass its policy by lying (the server re-checks everything) |
+| **Compromised server** | see every tunnel it terminates, answer `config` and extension requests as it likes, open channels to its clients, assert any `Via` | break a client's own checks: the client's offer set and its lists are enforced locally (0013 §4) |
+| **Local user** on either host | connect to loopback listeners and sockets, read process lists and world-readable files, race file operations | act as root or as the chisel user |
+| **Network attacker** | observe, drop, modify, replay and inject between client and server, run a rogue server on a path | break SSH or TLS primitives |
+
+A compromised host (root) is out of scope: it owns everything the process owns.
+
+## 4. STRIDE per feature
+
+Mitigation links point to rows in [behaviour.md](../behaviour.md), decisions and code. "Test" names the test
+or suite.
+
+### 4.1 Plain tunnels and SOCKS (Go-compatible)
+
+| Id | Threat | Mitigation |
+|---|---|---|
+| T-AUTH-2 | **S**: a client without `--fingerprint` does not check the host key, so a network attacker or rogue server is accepted | mitigated when pinned: B-065, B-066 (`TestFingerprintMatching`, `TestFingerprintMismatch`); **gap** for the default: crs-wwxa.18 warns in extended mode. Go parity keeps the default |
+| T-AUTH-1 | **S/E**: online password guessing, no throttling | gap: crs-wwxa.17. Today failures are logged only (B-075) and compared in constant time (B-076) |
+| T-AUTH-3 | **E**: a server with no `--auth` and no authfile lets everyone in, including `--reverse` and `socks` remotes | accepted risk, Go parity (B-070); warned in extended mode by crs-wwxa.18 |
+| T-NET-1 | **I/T**: no TLS means the WebSocket carries SSH in clear; SSH still encrypts and authenticates | mitigated by SSH (host key fingerprint); TLS adds server authentication through a CA (B-084). Two sharp edges are Go parity: giving only one of `--tls-key` and `--tls-cert` silently serves plain HTTP (B-081, `TestServerHalfTLSConfigurationStaysPlainHTTP`), and `--tls-skip-verify` accepts any certificate (B-085). The extended-mode warnings (crs-wwxa.18) should cover both; review: crs-wwxa.10 |
+| T-PLAIN-1 | **E**: a user reaches destinations or binds reverse listeners beyond their rights | per-user address ACL checked at `config` and on every channel against the live index (B-077, B-078, B-079); reverse listeners need `--reverse` (B-101); unanchored patterns are warned about (B-073); conformance tests in all four combos |
+| T-PLAIN-2 | **E**: SSRF into the server's own network or metadata service through a tunnel | accepted for plain remotes (the ACL is the operator's, Go parity); for the extension features it is closed by the internal-address rule (§4.7) |
+| T-PLAIN-3 | **D**: unauthenticated connections, half-open handshakes, huge UDP flows, many channels | partly mitigated: `CHISEL_CONFIG_TIMEOUT` closes a connection with no `config` in 10 s (B-109); UDP limits `CHISEL_UDP_MAX_CONNS`, `_MAX_SIZE`, `_DEADLINE` (B-107); WebSocket read limit `CHISEL_WS_READ_LIMIT`. A full review is crs-wwxa.9 |
+| T-PLAIN-4 | **R**: no record of who did what | server logs `Open`, `Login failed`, channel denials with user and address (B-075 and the logging rows); log hygiene is crs-wwxa.12 |
+| T-PLAIN-5 | **I**: the secret is on the command line (`--auth user:pass` shows in the process list) | mitigated by `$AUTH` / `--authfile` for those who use them; warning in crs-wwxa.18 |
+| T-PLAIN-6 | **T/I**: the `--backend` reverse proxy forwards non-chisel requests; the HTTP `--proxy` path sees the upgrade | accepted: the backend is operator-chosen (B-122, B-127); the proxy sees only what TLS or SSH already protect |
+| T-PLAIN-7 | **T**: a malformed SSH or WebSocket message crashes the parser | memory-safe Rust; the vendored russh patches are tested (`vendor/russh/CHISEL_PATCHES.md`); fuzzing: crs-wwxa.6; sanitizers: crs-wwxa.15 |
+
+### 4.2 Extension negotiation (0005)
+
+| Id | Threat | Mitigation |
+|---|---|---|
+| T-EXT-1 | **T**: a downgrade, stripping the offer so the peer falls back to a weaker mode | the offer and answer travel inside the authenticated SSH session, so the network attacker cannot edit them; an unagreed capability is never used (0005 §2); tests in `conformance/ext/` |
+| T-EXT-2 | **E**: a peer uses an extension it was not offered | every extension channel and request is refused unless the capability was agreed for that session (0005 §4, 0007 §2.4); unit tests per extension |
+| T-EXT-3 | **S**: the runtime domain lets an attacker pick names that collide with Go's | names are `name@domain` and Go ignores unknown ones; the domain is validated (`chisel_core::extensions::validate_domain`) and never hardcoded |
+| T-EXT-4 | **D/T**: oversized or malformed extension payloads | JSON payloads are size-capped (0011 §7: 4 KiB for mappings; frame length checks for VPN, B-190); fuzz targets: crs-wwxa.6 |
+| T-EXT-5 | **I**: a Go server reveals that the client is chisel-rs | accepted: the offer is a JSON key Go ignores; it is sent only with `--extended` |
+
+### 4.3 Identities and key authentication (0006)
+
+| Id | Threat | Mitigation |
+|---|---|---|
+| T-ID-1 | **S/E**: an unknown or stolen key signs in | a key authenticates only if the identities file lists it, under an empty username or its identity's name (B-186); revocation by reload closes the sessions at once (0006 §5, `TestExtIdentityRevokedByReloadClosesTheSession`); a stolen **private** key is the user's to rotate |
+| T-ID-2 | **I**: a refused key makes the client send its **password** to a server that may be an impostor | gap: crs-wwxa.16 (opt-out of the fallback, and a pinned fingerprint requirement). Pinning (B-065) closes it today |
+| T-ID-3 | **E**: a password user gains an extension feature, or one identity uses another's permissions | extension features are for key identities only, deny by default, resolved by identity name from the live index per use (0006 §8); unknown fields fail the load |
+| T-ID-4 | **T**: an attacker edits the identities file | file permissions are the operator's; a bad file is rejected and the last good one kept (0006 §5); a permission check and tests: crs-wwxa.11 |
+| T-ID-5 | **T**: a symlink swap or partial write during a reload | the reload watches the parent directory with a debounce and reconciles symlinks (B-074, `crates/server/src/users.rs`), as for the authfile |
+| T-ID-6 | **R**: a key cannot be tied to actions | the `Open` line carries `key=SHA256:…`; grants and refusals of extension features log identity and fingerprint (0006 §5, §8) |
+| T-ID-7 | **I**: key material in logs | private keys are never logged and full public keys only at debug (0006 §5); a test for secrets in logs: crs-wwxa.12 |
+| T-ID-8 | **E**: a policy-enforcement bug | a review of the paths is crs-wwxa.8 |
+
+### 4.4 Chains (0012)
+
+| Id | Threat | Mitigation |
+|---|---|---|
+| T-CHAIN-1 | **E**: a jump hop is used to reach arbitrary hosts | the `stdio:<next>` destination is checked against the user's ACL on the hop like any other, `access to '<next>' denied` (B-188); conformance `conformance/ext/chain_test.go` |
+| T-CHAIN-2 | **S/I**: a rogue middle hop | each hop authenticates and is pinned on its own (B-188); a hop sees only the next session's SSH, which it cannot read |
+| T-CHAIN-3 | **I**: credentials in a chain file | the file is strict JSON, and one that group or others can read gets a warning (B-187); `auth_env` avoids storing the secret |
+| T-CHAIN-4 | **D**: a dropped hop stalls or loops | later hops wait without backoff or counting attempts, then reconnect (B-188); up to 16 hops (B-187) |
+
+### 4.5 Dynamic mappings (0011)
+
+Built in part (server hub and client API); the control socket is design only.
+
+| Id | Threat | Mitigation |
+|---|---|---|
+| T-MAP-1 | **E**: a client binds listeners or dials destinations outside its grant | per-identity allowlist (`max`, `forward`, `reverse` rules with ports and protocol), checked at each add and re-checked on a reload (0011 §3, §5); password users never (0011 §6) |
+| T-MAP-2 | **E/I**: SSRF to loopback or cloud metadata, or DNS rebinding | internal-address rule (crs-t6dx, 0011 §3): refused unless a CIDR rule names the block; a name is resolved once and only the allowed addresses are dialled; tests in `crates/core/tests/mappings.rs` |
+| T-MAP-3 | **D**: add and remove floods, many mappings | per-identity `max`, per-server `--mappings-max`, a token bucket per identity, payload and one-in-flight limits (0011 §7); a limits review with tests: crs-wwxa.9 |
+| T-MAP-4 | **E**: a race between a remove and a connection leaves a listener open | teardown order in 0011 §5; `connections_racing_a_remove_are_closed_or_refused` |
+| T-MAP-5 | **E**: another local user drives the control socket | design: mode `0600` in a directory the user owns, peer credentials checked, no TCP control port (0011 §8); tests with the feature, and crs-wwxa.11 checks file and socket permissions |
+| T-MAP-6 | **R**: no audit of mapping changes | the audit writer logs every grant and refusal with identity and fingerprint (0011 §3, `crates/server/src/audit.rs`) |
+
+### 4.6 The forward VPN (0007)
+
+| Id | Threat | Mitigation |
+|---|---|---|
+| T-VPN-1 | **E**: a client reaches networks outside its policy, or lies about its routes | the server checks **every** flow open and packet against the identity's live `vpn.allow` (prefix, ports, protocol), whatever the client claims; routes are the intersection of request and policy (B-190, B-191, B-197, B-198; tests in `crates/server/src/session.rs` `tests::vpn`) |
+| T-VPN-2 | **E/I**: SSRF to loopback, link-local or cloud metadata, mapped IPv4 forms | the internal-address rule shared with mappings: only a prefix wholly inside the block reaches it, never `0.0.0.0/0` (B-191; `chisel_core::prefix`) |
+| T-VPN-3 | **S**: a client spoofs another's virtual address | the source address is informational and never used to route; the server keys by the session's identity (0007 §2.3, §3) |
+| T-VPN-4 | **D**: flow, UDP and ICMP floods | per-session UDP flow limit (B-193), 64 ICMP sockets per packet channel and bounded queues with tail drop (B-194, 0007 §5); a limits review: crs-wwxa.9 |
+| T-VPN-5 | **I/T**: the pool is derived from the host key fingerprint | the fingerprint is public by design; addresses carry no secret and nothing routes by them |
+| T-VPN-6 | **D**: TCP-in-TCP collapse as an availability problem | not applicable by design: flows, not packets (0007 §1) |
+| T-VPN-7 | **E**: a packet-device adapter leaks traffic around the tunnel | the full-tunnel contract excludes the server's own address (0007 §3); adapters are not built yet (crs-10g.4, .5) and carry their own review |
+| T-VPN-8 | **T**: malformed frames or ICMP | length-checked framing closes the channel (B-190); ICMP validated and rewritten (B-194); fuzzing: crs-wwxa.6 |
+
+### 4.7 The reverse VPN (0013, as designed)
+
+Nothing here is built yet: each mitigation is a requirement on the implementation beads crs-10g.21 to .26,
+and each should land with the named test.
+
+| Id | Threat | Mitigation (design) |
+|---|---|---|
+| T-RVPN-1 | **E**: a client offers a network it does not own (captures others' traffic) | both sides must agree: the identity needs a matching `vpn.offer` rule, containment not intersection; refusals `not-authorised`, `invalid` (0013 §3); password users never offer |
+| T-RVPN-2 | **E**: a compromised server makes a client dial anywhere in its LAN, or loopback | the client re-checks every incoming flow: inside an accepted offer, the internal-address rule, offer ports and protocol, its own lists (0013 §4); IP literals only, no resolution on the client |
+| T-RVPN-3 | **E**: a **local user** on the server host uses the proxies | the proxy reaches an offer only with a server policy rule for `@local`; no rule, no access; loopback bind by default (0013 §5). All local processes are still one consumer: gap, crs-wwxa.19 |
+| T-RVPN-4 | **S**: an offering client cannot verify who the consumer is | accepted risk: `Via` is the server's assertion (0013 §10); a source list protects against an honest server asking for the wrong people, not a compromised one. The client's destination limits do not depend on it |
+| T-RVPN-5 | **E/T**: overlap hijack, a second client claims a range already used | the second offer is refused, claims outlive the session for a hold time, and a prefix any identity may offer is reserved against server egress (0013 §7, §8); tests in the plan (0013 §13) |
+| T-RVPN-6 | **I**: an overlap reply discloses who owns a range | the reply carries a code and never names the other identity; the server log names both (0013 §2) |
+| T-RVPN-7 | **D**: flow floods through the hub or proxies, claim squatting | `--vpn-offer-max-flows` per identity, UDP limits, hub flows counted to the consumer, hold time bounds squatting (0013 §5, §8, open questions 1 and 6); limits review: crs-wwxa.9 |
+| T-RVPN-8 | **E**: a hub consumer reaches an offer it has no right to, or falls through to server egress | `reach` rules per identity; an owned offer always wins over egress, and no `reach` means refused, not retried as egress (0013 §6) |
+| T-RVPN-9 | **R**: no trail of who reached which network | both sides log each denial and each accepted offer with identity and fingerprint, rate-limited per (identity, destination, reason) (0013 §10, §12) |
+| T-RVPN-10 | **T**: a bad policy file widens access | strict grammar: an unknown field or a non-canonical prefix fails the load, the last good file is kept; deny wins over allow (0013 §10); fuzz targets for the grammar: crs-wwxa.6 |
+
+## 5. Gaps filed as beads
+
+| Bead | Priority | Covers |
+|---|---|---|
+| crs-wwxa.16 | P2 | T-ID-2: key refused, password sent to an impostor |
+| crs-wwxa.17 | P2 | T-AUTH-1: no throttling of failed logins |
+| crs-wwxa.18 | P3 | T-AUTH-2, T-AUTH-3, T-NET-1, T-PLAIN-5: extended-mode warnings (open server, unpinned client, half-configured TLS, argv secrets) |
+| crs-wwxa.19 | P2 | T-RVPN-3: authenticate local consumers of the server proxies |
+
+Already tracked, linked above: crs-wwxa.6 (fuzzing), .8 (identity and policy review), .9 (limits), .10
+(crypto and TLS), .11 (file and socket permissions), .12 (log hygiene), .15 (sanitizers). SECURITY.md and the
+reporting process are crs-wwxa.13.
+
+## 6. Accepted risks
+
+- **Go parity defaults** (T-AUTH-2, T-AUTH-3, T-PLAIN-2): chisel-rs stays wire- and behaviour-compatible with
+  Go chisel, so an open server and an unpinned client remain the default. The extended-mode warnings are the
+  mitigation.
+- **`Via` is unverifiable by the client** (T-RVPN-4): the server is trusted for what it reports about
+  consumers, and for nothing else.
+- **A stolen private key** is a credential theft, handled by revocation (T-ID-1), not by chisel.
+
+## 7. Keeping this document true
+
+When a decision changes a trust boundary, a feature or its policy, update the row. When a gap bead closes,
+move its row to mitigated with the test. The reverse-VPN rows turn from "design" to code references as
+crs-10g.21 to .26 land.
