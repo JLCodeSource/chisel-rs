@@ -155,6 +155,10 @@ impl<'a> Engine<'a> {
         iface.set_any_ip(true);
         let (events, events_rx) = mpsc::unbounded_channel();
         let get = |name: &str| std::env::var(name).ok();
+        let mut udp_limits = chisel_tunnel::socks_udp::limits_from_env(&get);
+        if let Some(deadline) = vpn.udp_deadline {
+            udp_limits.deadline = deadline;
+        }
         Engine {
             vpn,
             device,
@@ -166,7 +170,7 @@ impl<'a> Engine<'a> {
             tcp: HashMap::new(),
             opening: HashSet::new(),
             udp: HashMap::new(),
-            udp_limits: chisel_tunnel::socks_udp::limits_from_env(&get),
+            udp_limits,
             events,
             events_rx,
             wake: Arc::new(Notify::new()),
