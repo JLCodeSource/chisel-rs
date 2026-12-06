@@ -103,8 +103,10 @@ class Workflow(unittest.TestCase):
         # On a push the `changes` job always says run.
         self.assertRegex(self.top, r"\n  push:\n    branches: \[main, dev\]\n")
         guard = condition(self.dry_run)
+        # A merge group (GitHub's merge queue, crs-mergequeue) gets it too.
         self.assertEqual(guard, "(github.event_name == 'pull_request' || "
-                                "github.event_name == 'push') && "
+                                "github.event_name == 'push' || "
+                                "github.event_name == 'merge_group') && "
                                 "needs.changes.outputs.run == 'true'")
         self.assertIn("REF: ${{ github.event.pull_request.head.sha || github.sha }}",
                       self.dry_run)
