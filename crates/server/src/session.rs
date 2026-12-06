@@ -2147,13 +2147,25 @@ pub(crate) mod tests {
             );
         }
 
-        /// Go's open door stays open when the identities index is empty.
+        /// crs-wwxa.20 (security review crs-wwxa.8): with `--identities` configured the open
+        /// door is never taken, so revoking the last identity (the file reloaded as `{}`)
+        /// does not let every password in.
         #[tokio::test]
-        async fn an_empty_index_keeps_gos_open_password_door() {
+        async fn an_empty_index_does_not_open_the_password_door() {
             let (file, ids) = identities("open");
             write_identities(&file, &serde_json::json!({}));
             ids.reload().unwrap();
             let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            assert!(
+                !authenticate_to_open_server(&mut handle).await,
+                "an emptied identities file opened the door"
+            );
+        }
+
+        /// Go's open door stays only when no identities file is configured at all.
+        #[tokio::test]
+        async fn no_identities_file_keeps_gos_open_password_door() {
+            let (mut handle, _stop) = connect_ssh(Options::default()).await;
             assert!(authenticate_to_open_server(&mut handle).await);
         }
 
