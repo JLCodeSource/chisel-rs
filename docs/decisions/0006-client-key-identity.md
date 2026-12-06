@@ -127,14 +127,14 @@ Alternatives considered:
 `--extended` is a parse error that names it). No environment variable, matching Go's
 `--authfile`. Embedding: `server::Config.identities: String` (path, `""` = none).
 
-**Client:** a path to the private key, valid only with `--extended`. The bead's working name is
-`--key` / `CHISEL_CLIENT_KEY`. **Recommendation: `--identity` / `CHISEL_IDENTITY`** (like
-`ssh -i`), because chisel already has two other "keys":
+**Client:** a path to the private key, valid only with `--extended`. The flag is
+`--identity` / `CHISEL_IDENTITY` (like `ssh -i`; the bead's working name was `--key` /
+`CHISEL_CLIENT_KEY`), because chisel already has two other "keys":
 - the server's `--key` is the deprecated host-key *seed*;
 - the client's `--tls-key` is the TLS client-certificate key.
 
-A third, unrelated `--key` on the client invites mistakes in scripts and docs. The orchestrator
-should pick one; the rest of this document says `--identity`.
+A third, unrelated `--key` on the client invites mistakes in scripts and docs (open question 1,
+answered).
 
 The environment variable holds a path, or the key itself if it starts with
 `-----BEGIN OPENSSH PRIVATE KEY-----`, mirroring how Go's `--keyfile` accepts an inline `ck-` key.
