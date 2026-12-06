@@ -529,3 +529,77 @@ async fn the_socks_proxy_replies_with_why_a_flow_failed() {
     assert_eq!(socks_connect(socks, &name).await.1, 8);
     client.close();
 }
+
+/// A UDP echo server on loopback; its address.
+async fn udp_echo() -> SocketAddr {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+            let _ = socket.send_to(&buf[..n], from).await;
+        }
+    });
+    addr
+}
+
+/// crs-10g.3: a SOCKS5 `UDP ASSOCIATE` relays each datagram as a `vpn-udp@D` flow, and the
+/// reply comes back with a header naming the responder.
+#[tokio::test]
+async fn the_socks_proxy_relays_udp_through_the_vpn() {
+    let key = test_keys::ed25519();
+    let (server, _, _file, _) = loopback_server(&key).await;
+    let echo = udp_echo().await;
+    let socks = SocketAddr::from(([127, 0, 0, 1], common::free_port()));
+    let client = userspace_client(&server, &key, &[], Some(socks)).await;
+    let mut control = timeout(LONG, async {
+        loop {
+            if let Ok(c) = TcpStream::connect(socks).await {
+                return c;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the proxy listens");
+    control.write_all(&[5, 1, 0]).await.unwrap();
+    let mut method = [0u8; 2];
+    control.read_exact(&mut method).await.unwrap();
+    control
+        .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    let mut reply = [0u8; 10];
+    timeout(LONG, control.read_exact(&mut reply))
+        .await
+        .expect("a reply")
+        .unwrap();
+    assert_eq!(reply[..4], [5, 0, 0, 1], "associated over IPv4");
+    let relay = SocketAddr::from((
+        [reply[4], reply[5], reply[6], reply[7]],
+        u16::from_be_bytes([reply[8], reply[9]]),
+    ));
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut datagram = vec![0, 0, 0];
+    datagram.extend(socks_v4(echo));
+    datagram.extend_from_slice(b"ping over the vpn");
+    let mut buf = [0u8; 2048];
+    // UDP may drop the first datagram while the flow opens; send until one comes back.
+    let n = timeout(LONG, async {
+        loop {
+            udp.send_to(&datagram, relay).await.unwrap();
+            let got = timeout(Duration::from_millis(500), udp.recv_from(&mut buf)).await;
+            if let Ok(Ok((n, _))) = got {
+                return n;
+            }
+        }
+    })
+    .await
+    .expect("the echo comes back");
+    assert_eq!(
+        &buf[..n],
+        &datagram[..],
+        "the responder's header, then the payload"
+    );
+    client.close();
+}
