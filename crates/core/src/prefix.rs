@@ -80,6 +80,22 @@ impl Prefix {
         self.contains(ip) && (!internal(ip) || INTERNAL.iter().any(|b| b.covers(self)))
     }
 
+    /// Whether this prefix lies wholly within a loopback, link-local or unspecified block.
+    pub fn within_internal(&self) -> bool {
+        INTERNAL.iter().any(|b| b.covers(self))
+    }
+
+    /// Whether this prefix shares addresses with such a block, without lying inside one:
+    /// a prefix that would name internal addresses by accident.
+    pub fn straddles_internal(&self) -> bool {
+        !self.within_internal() && INTERNAL.iter().any(|b| self.covers(b))
+    }
+
+    /// Whether the two prefixes share an address: one covers the other.
+    pub fn overlaps(&self, other: &Prefix) -> bool {
+        self.covers(other) || other.covers(self)
+    }
+
     fn width(addr: IpAddr) -> u8 {
         if addr.is_ipv4() { 32 } else { 128 }
     }
