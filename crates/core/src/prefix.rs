@@ -76,8 +76,13 @@ impl Prefix {
     /// is a loopback, link-local or unspecified address, this prefix lies wholly within such
     /// a block, so `0.0.0.0/0` does not reach cloud metadata. Shared by VPN flows and
     /// mappings (decision 0011 §3, crs-t6dx).
+    ///
+    /// An IPv4-mapped address is dialled as its IPv4 host, so only a prefix inside
+    /// `::ffff:0:0/96` reaches one: `::/0` stays IPv6 only (review crs-wwxa.8).
     pub fn reaches(&self, ip: IpAddr) -> bool {
-        self.contains(ip) && (!internal(ip) || INTERNAL.iter().any(|b| b.covers(self)))
+        self.contains(ip)
+            && (!internal(ip) || INTERNAL.iter().any(|b| b.covers(self)))
+            && (ip.to_canonical() == ip || V4_MAPPED.covers(self))
     }
 
     /// Whether this prefix lies wholly within a loopback, link-local or unspecified block.
@@ -174,27 +179,47 @@ impl<'de> Deserialize<'de> for Prefix {
     }
 }
 
-/// Loopback, link-local and unspecified addresses, IPv4-mapped ones included.
+/// The IPv4-mapped addresses, `::ffff:0:0/96`.
+static V4_MAPPED: LazyLock<Prefix> =
+    LazyLock::new(|| "::ffff:0:0/96".parse().expect("a valid prefix"));
+
+/// The addresses a broad prefix or a host-name rule never reaches, by kind.
 static INTERNAL: LazyLock<Vec<Prefix>> = LazyLock::new(|| {
     [
+        // Loopback, link-local (cloud metadata at 169.254.169.254) and unspecified.
         "127.0.0.0/8",
         "169.254.0.0/16",
         "0.0.0.0/32",
         "::1/128",
         "::/128",
         "fe80::/10",
+        // The same IPv4 blocks as IPv4-mapped IPv6 addresses.
         "::ffff:127.0.0.0/104",
         "::ffff:169.254.0.0/112",
         "::ffff:0.0.0.0/128",
+        // The same IPv4 blocks behind NAT64 (RFC 6052) and 6to4 (RFC 3056), whose gateways
+        // deliver the embedded IPv4 address.
+        "64:ff9b::7f00:0/104",
+        "64:ff9b::a9fe:0/112",
+        "64:ff9b::/128",
+        "2002:7f00::/24",
+        "2002:a9fe::/32",
+        "2002::/48",
+        // Metadata services that are not link-local: Alibaba Cloud, Oracle Cloud (old),
+        // Azure's wire server, and AWS's IPv6 endpoint.
+        "100.100.100.200/32",
+        "192.0.0.192/32",
+        "168.63.129.16/32",
+        "fd00:ec2::254/128",
     ]
     .iter()
     .map(|b| b.parse().expect("a valid prefix"))
     .collect()
 });
 
-/// Whether `ip` is a loopback, link-local (cloud metadata at 169.254.169.254) or unspecified
-/// address, IPv4-mapped ones included: what a broad prefix or a host-name rule never
-/// reaches (decision 0011 §3).
+/// Whether `ip` is an address that only a prefix naming it reaches: loopback, link-local,
+/// unspecified (IPv4-mapped, NAT64 and 6to4 forms included) or a cloud metadata endpoint.
+/// A broad prefix or a host-name rule never reaches one (decision 0011 §3).
 pub fn internal(ip: IpAddr) -> bool {
     INTERNAL.iter().any(|b| b.contains(ip))
 }
@@ -255,6 +280,66 @@ mod tests {
         assert!(p("fd00::/8").contains("fd12::1".parse().unwrap()));
         assert!(p("10.1.2.3").contains("10.1.2.3".parse().unwrap()));
         assert!(!p("10.1.2.3").contains("10.1.2.4".parse().unwrap()));
+    }
+
+    /// Review crs-wwxa.8: NAT64 (`64:ff9b::/96`) and 6to4 (`2002::/16`) carry an IPv4 address
+    /// that a gateway delivers, so they are loopback, link-local and unspecified addresses
+    /// in disguise, like the IPv4-mapped forms.
+    #[test]
+    fn nat64_and_6to4_forms_of_internal_addresses_are_internal() {
+        for ip in [
+            "64:ff9b::7f00:1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::",
+            "2002:7f00:1::",
+            "2002:a9fe:a9fe::1",
+            "2002::",
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(internal(ip), "{ip}");
+            assert!(!p("::/0").reaches(ip), "{ip}");
+        }
+        for ip in ["64:ff9b::808:808", "2002:808:808::1"] {
+            assert!(!internal(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    /// Review crs-wwxa.8: the cloud metadata services that are not link-local `169.254.169.254`
+    /// are as private as it is, so a broad prefix does not reach them either.
+    #[test]
+    fn other_cloud_metadata_addresses_are_internal() {
+        for ip in [
+            "100.100.100.200",
+            "192.0.0.192",
+            "168.63.129.16",
+            "fd00:ec2::254",
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(internal(ip), "{ip}");
+            assert!(
+                !p("0.0.0.0/0").reaches(ip) && !p("::/0").reaches(ip),
+                "{ip}"
+            );
+            assert!(Prefix::host(ip).reaches(ip), "{ip} by its own entry");
+        }
+        assert!(!internal("100.100.100.201".parse().unwrap()));
+        assert!(!internal("fd00:ec2::255".parse().unwrap()));
+    }
+
+    /// Review crs-wwxa.8: a v4-mapped address is dialled as its IPv4 host, so a prefix that
+    /// is not itself in `::ffff:0:0/96` never reaches it: `::/0` is IPv6 only, as the IPv4
+    /// prefixes already are.
+    #[test]
+    fn only_a_v4_mapped_prefix_reaches_a_v4_mapped_address() {
+        let mapped = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(!p("::/0").reaches(mapped("::ffff:8.8.8.8")));
+        assert!(!p("::/1").reaches(mapped("::ffff:8.8.8.8")));
+        assert!(!p("10.0.0.0/8").reaches(mapped("::ffff:10.1.2.3")));
+        assert!(p("::ffff:0:0/96").reaches(mapped("::ffff:8.8.8.8")));
+        assert!(p("::ffff:10.0.0.0/104").reaches(mapped("::ffff:10.1.2.3")));
+        assert!(p("::ffff:127.0.0.0/104").reaches(mapped("::ffff:127.0.0.1")));
+        assert!(!p("::ffff:0:0/96").reaches(mapped("::ffff:127.0.0.1")));
+        assert!(p("::/0").reaches(mapped("fd00::1")));
     }
 
     #[test]

@@ -129,7 +129,12 @@ How a requested mapping is checked:
     refused unless a CIDR rule names them explicitly: only a rule whose prefix lies wholly
     within one of those blocks reaches them (`127.0.0.1/32`, `127.0.0.0/8`,
     `169.254.169.254`). A broad rule (`0.0.0.0/0`, `::/0`, `169.254.0.0/15`) never does, and a
-    host-name rule never does either, whatever the name resolves to. This is the same check
+    host-name rule never does either, whatever the name resolves to. The same holds for the
+    NAT64 (`64:ff9b::/96`) and 6to4 (`2002::/16`) forms of those addresses, and for the other
+    cloud metadata endpoints (`100.100.100.200`, `192.0.0.192`, `168.63.129.16`,
+    `fd00:ec2::254`). An IPv4-mapped destination (`::ffff:a.b.c.d`) is dialled as IPv4, so only
+    a rule inside `::ffff:0:0/96` reaches it: `::/0` does not (security review crs-wwxa.8).
+    This is the same check
     as a VPN identity's `vpn.allow` (0007), one implementation shared by both
     (`chisel_core::prefix`).
   - The local side is the client's own business.
