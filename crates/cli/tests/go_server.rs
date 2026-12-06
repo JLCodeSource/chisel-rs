@@ -26,7 +26,9 @@ fn go_chisel() -> &'static PathBuf {
             return PathBuf::from(bin);
         }
         let module = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../upstream/chisel");
-        let out = std::env::temp_dir().join(format!("chisel-go-interop-{}", std::process::id()));
+        // Under target/, rebuilt in place: a per-process file in the temporary directory left a
+        // whole Go binary behind on every run (crs-v00g), and `cargo clean` removes this one.
+        let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("chisel-go-interop");
         let status = Command::new("go")
             .args(["build", "-o"])
             .arg(&out)
