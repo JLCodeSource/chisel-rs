@@ -20,7 +20,20 @@ class ReleaseDocs(unittest.TestCase):
         cargo = re.search(r'(?m)^version = "([^"]+)"', read("Cargo.toml")).group(1)
         entries = re.findall(r"(?m)^## \[(\d+\.\d+\.\d+)\]", read("CHANGELOG.md"))
         self.assertTrue(entries, "CHANGELOG.md has no '## [x.y.z]' entry")
-        self.assertEqual(cargo, entries[0])
+        if cargo != entries[0]:
+            # Between releases `dev` carries the next version under `## [Unreleased]`: the
+            # same major and a higher minor or patch than the newest released entry.
+            self.assertIn("## [Unreleased]", read("CHANGELOG.md"))
+            self.assertGreater(
+                tuple(map(int, cargo.split("."))), tuple(map(int, entries[0].split(".")))
+            )
+
+    def test_internal_crate_pins_are_the_workspace_version(self):
+        text = read("Cargo.toml")
+        cargo = re.search(r'(?m)^version = "([^"]+)"', text).group(1)
+        pins = re.findall(r'(?m)^chisel-\w+ = \{ package = "chisel-rs-\w+", version = "=([^"]+)"', text)
+        self.assertEqual(len(pins), 4)
+        self.assertEqual(set(pins), {cargo})
 
     def test_changelog_states_known_limits(self):
         text = read("CHANGELOG.md")

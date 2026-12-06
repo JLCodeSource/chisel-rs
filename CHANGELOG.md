@@ -4,6 +4,8 @@ This is the changelog of chisel-rs, the Rust port. The history of the upstream G
 
 ## [Unreleased]
 
+The 0.3 cycle: the workspace is at 0.3.0, so breaking changes are allowed, and the Semver job compares with 0.2.0 on that basis.
+
 ### Releases and testing
 
 - CI runs `cargo semver-checks` on the `chisel_rs` library API against its newest release on crates.io, so 0.2.x stays additive ([decision 0004](docs/decisions/0004-embedding-api.md), section 6).
