@@ -17,23 +17,25 @@ x-node: &node
       BASE_IMAGE: ${E2E_BASE_IMAGE:-ubuntu:24.04}
   init: true
 
+# A hop server: chisel-rs with the extensions on (reverse remotes, SOCKS5, chains).
+x-hop: &hop
+  <<: *node
+  command: chisel-rs server --port 8080 --reverse --socks5 --extended --extension-domain ${E2E_DOMAIN:?set by the test run}
+
 services:
   client:
     <<: *node
     networks: [edge]
 
-  # Hop servers: chisel-rs with the extensions on (reverse remotes, SOCKS5, chains).
+  # Hop servers (x-hop above).
   hop1:
-    <<: *node
-    command: chisel-rs server --port 8080 --reverse --socks5 --extended --extension-domain ${E2E_DOMAIN:?set by the test run}
+    <<: *hop
     networks: [edge, transit-a]
   hop2:
-    <<: *node
-    command: chisel-rs server --port 8080 --reverse --socks5 --extended --extension-domain ${E2E_DOMAIN:?set by the test run}
+    <<: *hop
     networks: [transit-a, transit-b]
   hop3:
-    <<: *node
-    command: chisel-rs server --port 8080 --reverse --socks5 --extended --extension-domain ${E2E_DOMAIN:?set by the test run}
+    <<: *hop
     networks: [transit-b, internal]
   # The same hop as hop2, but the Go reference server: the plain protocol only.
   hop2-go:
