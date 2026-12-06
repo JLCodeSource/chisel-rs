@@ -15,9 +15,11 @@ use chisel_core::mappings::{MappingPolicy, Proto};
 use chisel_core::remote::{Remote, decode_remote};
 use chisel_tunnel::ssh::prohibited;
 use chisel_tunnel::stats::{Unopened, pipe, pipe_remote};
+use chisel_tunnel::udp::Limits;
+use chisel_tunnel::udp_flows::{serve_connected, serve_peers};
 use russh::Channel;
 use russh::server::{self, ChannelOpenHandle, GlobalRequestReply, Msg};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::JoinHandle;
 
 use crate::audit::{Event, Op, Outcome};
@@ -74,6 +76,8 @@ struct Table {
 struct Entry {
     /// The remote as the client wrote it.
     text: String,
+    /// What the mapping carries: connections, or a UDP peer's datagrams per channel.
+    proto: Proto,
     since: chrono::DateTime<chrono::Utc>,
     /// A reverse mapping's bind, as asked, and the address its listener is bound to.
     bind: Option<(String, u16)>,
@@ -96,6 +100,7 @@ impl Table {
             .map(|(id, e)| Live {
                 id: id.clone(),
                 text: e.text.clone(),
+                proto: e.proto,
                 bind: e.bind.clone(),
                 forward: e.forward.clone(),
             })
@@ -107,6 +112,7 @@ impl Table {
 struct Live {
     id: String,
     text: String,
+    proto: Proto,
     bind: Option<(String, u16)>,
     forward: Option<(String, u16)>,
 }
@@ -118,9 +124,10 @@ impl Entry {
             .is_some_and(|limit| self.conns.len() >= limit as usize)
     }
 
-    fn new(text: &str) -> Entry {
+    fn new(text: &str, proto: Proto) -> Entry {
         Entry {
             text: text.to_owned(),
+            proto,
             since: chrono::Utc::now(),
             bind: None,
             bound: None,
@@ -138,11 +145,29 @@ struct Prepared {
     listen: Listen,
 }
 
+/// Where a forward mapping's connection goes.
+enum Dst {
+    Tcp(TcpStream),
+    Udp(UdpSocket, Limits),
+}
+
+/// The UDP limits of the environment (`CHISEL_UDP_*`), with at most `conns` flows when a
+/// rule's `conns` caps them.
+fn udp_limits(conns: Option<u32>) -> Limits {
+    let mut limits = Limits::from_env(&|k| std::env::var(k).ok());
+    if let Some(conns) = conns {
+        limits.max_conns = limits.max_conns.min(conns as usize);
+    }
+    limits
+}
+
 /// A prepared reverse mapping's listener.
 enum Listen {
     /// A forward mapping has none.
     None,
     New(TcpListener),
+    /// A `/udp` mapping's socket.
+    NewUdp(UdpSocket),
     /// It replaces a mapping on the same bind, whose listener it takes over.
     Keep,
 }
@@ -308,9 +333,14 @@ impl SessionMappings {
             )
         })?;
         mappable(&remote)?;
+        let proto = proto_of(&remote);
         let policy = self.policy()?;
-        let old_bind = self.table().entries.get(&req.id).map(|e| e.bind.clone());
-        match (req.replace, old_bind) {
+        let old = self
+            .table()
+            .entries
+            .get(&req.id)
+            .map(|e| (e.bind.clone(), e.proto));
+        match (req.replace, old) {
             (false, Some(_)) => Err(Refusal::new(
                 Code::Duplicate,
                 format!("mapping {} exists", req.id),
@@ -329,10 +359,10 @@ impl SessionMappings {
             }
             // A replacement keeps the mapping's place: the new one is checked and bound
             // before the old one goes, and a failure leaves the old one as it was (§4).
-            (true, Some(old_bind)) => {
-                let prepared = self
-                    .prepare(&req, &remote, &policy, old_bind.as_ref())
-                    .await?;
+            (true, Some((old_bind, old_proto))) => {
+                // Its listener or socket is kept only for the same protocol on the same bind.
+                let reuse = old_bind.filter(|_| old_proto == proto);
+                let prepared = self.prepare(&req, &remote, &policy, reuse.as_ref()).await?;
                 self.commit(&req.id, prepared, true).await
             }
         }
@@ -347,7 +377,8 @@ impl SessionMappings {
         policy: &MappingPolicy,
         reuse: Option<&(String, u16)>,
     ) -> Result<Prepared, Refusal> {
-        let mut entry = Entry::new(&req.remote);
+        let proto = proto_of(remote);
+        let mut entry = Entry::new(&req.remote, proto);
         if !remote.reverse {
             // The client listens; the server dials the registered destination per
             // `mapping-conn@D` channel.
@@ -356,12 +387,13 @@ impl SessionMappings {
                 .parse::<u16>()
                 .map_err(|_| Refusal::new(Code::Invalid, "invalid destination port"))?;
             let host = remote.remote_host.clone();
-            let addrs = check_forward(policy.clone(), &host, port, &self.hub.settings).await?;
+            let addrs =
+                check_forward(policy.clone(), &host, port, proto, &self.hub.settings).await?;
             entry.conns_limit = policy.forward_conns(
                 &host,
                 &addrs,
                 port,
-                Proto::Tcp,
+                proto,
                 self.hub.settings.allow_privileged,
             );
             entry.forward = Some((host, port));
@@ -376,37 +408,41 @@ impl SessionMappings {
             .map_err(|_| Refusal::new(Code::Invalid, "invalid listen port"))?;
         let bind = (remote.local_host.clone(), port);
         policy
-            .check_reverse(
-                &bind.0,
-                port,
-                Proto::Tcp,
-                self.hub.settings.allow_privileged,
-            )
+            .check_reverse(&bind.0, port, proto, self.hub.settings.allow_privileged)
             .map_err(|d| Refusal::new(Code::Denied, d.to_string()))?;
-        entry.conns_limit = policy.reverse_conns(
-            &bind.0,
-            port,
-            Proto::Tcp,
-            self.hub.settings.allow_privileged,
-        );
+        entry.conns_limit =
+            policy.reverse_conns(&bind.0, port, proto, self.hub.settings.allow_privileged);
         let listen = if reuse == Some(&bind) {
             Listen::Keep
         } else {
-            let listener = chisel_tunnel::listen::tcp(&remote.local())
-                .await
-                .map_err(|e| {
-                    Refusal::new(
-                        Code::BindFailed,
-                        format!("reverse listen on {} failed: {e}", remote.local()),
-                    )
-                })?;
+            let failed = |e: std::io::Error| {
+                Refusal::new(
+                    Code::BindFailed,
+                    format!("reverse listen on {} failed: {e}", remote.local()),
+                )
+            };
+            let (listen, bound) = match proto {
+                Proto::Tcp => {
+                    let listener = chisel_tunnel::listen::tcp(&remote.local())
+                        .await
+                        .map_err(failed)?;
+                    let bound = listener.local_addr();
+                    (Listen::New(listener), bound)
+                }
+                Proto::Udp => {
+                    let socket = chisel_tunnel::listen::udp(&remote.local())
+                        .await
+                        .map_err(failed)?;
+                    let bound = socket.local_addr();
+                    (Listen::NewUdp(socket), bound)
+                }
+            };
             entry.bound = Some(
-                listener
-                    .local_addr()
+                bound
                     .map(|a| a.to_string())
                     .unwrap_or_else(|_| remote.local()),
             );
-            Listen::New(listener)
+            listen
         };
         entry.bind = Some(bind);
         Ok(Prepared { entry, listen })
@@ -432,6 +468,11 @@ impl SessionMappings {
                 Listen::None => {}
                 Listen::New(listener) => {
                     entry.listener = Some(tokio::spawn(self.accept_loop(listener, id.to_owned())));
+                }
+                Listen::NewUdp(socket) => {
+                    let limits = udp_limits(entry.conns_limit);
+                    entry.listener =
+                        Some(tokio::spawn(self.peer_loop(socket, limits, id.to_owned())));
                 }
                 Listen::Keep => {
                     let old = old.as_mut().expect("only a replacement keeps a listener");
@@ -481,8 +522,8 @@ impl SessionMappings {
             .table()
             .entries
             .get(&id)
-            .and_then(|e| e.forward.clone().map(|f| (f, e.full())));
-        let Some(((host, port), full)) = forward else {
+            .and_then(|e| e.forward.clone().map(|f| (f, e.full(), e.proto)));
+        let Some(((host, port), full, proto)) = forward else {
             return reply
                 .reject(refuse(format!("no forward mapping {id}")))
                 .await;
@@ -493,7 +534,7 @@ impl SessionMappings {
                 .await;
         }
         let checked = match self.policy() {
-            Ok(policy) => check_forward(policy, &host, port, &self.hub.settings).await,
+            Ok(policy) => check_forward(policy, &host, port, proto, &self.hub.settings).await,
             Err(refusal) => Err(refusal),
         };
         let addrs = match checked {
@@ -501,7 +542,7 @@ impl SessionMappings {
             Err(refusal) => return reply.reject(refuse(refusal.text)).await,
         };
         let dest = format!("{host}:{port}");
-        let dst = match self.dial(&addrs, port).await {
+        let dst = match self.reach(proto, &addrs, port).await {
             Ok(dst) => dst,
             Err(e) => {
                 debug!(
@@ -524,8 +565,15 @@ impl SessionMappings {
                         n,
                         tokio::spawn(async move {
                             reply.accept().await;
-                            let (mut channel, mut dst) = (channel.into_stream(), dst);
-                            pipe(&mut channel, &mut dst).await;
+                            let mut channel = channel.into_stream();
+                            match dst {
+                                Dst::Tcp(mut dst) => {
+                                    pipe(&mut channel, &mut dst).await;
+                                }
+                                Dst::Udp(socket, limits) => {
+                                    serve_connected(channel, socket, limits).await;
+                                }
+                            }
                             forget(&table, &id, n);
                         }),
                     );
@@ -537,6 +585,26 @@ impl SessionMappings {
         reply
             .reject(refuse(format!("mapping {id} was removed")))
             .await;
+    }
+
+    /// What a forward connection reaches: a dialled TCP connection, or a UDP socket
+    /// connected to the first of `addrs` (no packet is sent to check it).
+    async fn reach(&self, proto: Proto, addrs: &[IpAddr], port: u16) -> std::io::Result<Dst> {
+        match proto {
+            Proto::Tcp => self.dial(addrs, port).await.map(Dst::Tcp),
+            Proto::Udp => {
+                let ip = *addrs
+                    .first()
+                    .ok_or_else(|| std::io::Error::other("no addresses"))?;
+                let any: IpAddr = match ip {
+                    IpAddr::V4(_) => std::net::Ipv4Addr::UNSPECIFIED.into(),
+                    IpAddr::V6(_) => std::net::Ipv6Addr::UNSPECIFIED.into(),
+                };
+                let socket = chisel_tunnel::udp::bind(SocketAddr::new(any, 0)).await?;
+                socket.connect(SocketAddr::new(ip, port)).await?;
+                Ok(Dst::Udp(socket, udp_limits(None)))
+            }
+        }
     }
 
     /// Dial the first of `addrs` that answers.
@@ -601,6 +669,37 @@ impl SessionMappings {
                         forget(&table, &id, n);
                     }),
                 );
+            }
+        }
+    }
+
+    /// Serve a reverse `/udp` mapping's socket: each peer that sends to it gets a
+    /// `mapping-conn@D` channel to the client, carrying its datagrams in the `vpn-udp@D`
+    /// framing (§4), and gets the replies back.
+    fn peer_loop(
+        &self,
+        socket: UdpSocket,
+        limits: Limits,
+        id: String,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let handle = self.link.handle.clone();
+        let typ = wire::wire_name(wire::CONN, &self.link.domain);
+        let log = self.link.log.clone();
+        let prefix = format!("session#{}: mapping {id}", self.link.session);
+        async move {
+            let open = json!(ConnOpen { id });
+            let opened = || {
+                let (handle, typ, open) = (handle.clone(), typ.clone(), open.clone());
+                async move {
+                    handle
+                        .channel_open_custom(typ, &open)
+                        .await
+                        .map(|chan| chan.into_stream())
+                        .map_err(|e| std::io::Error::other(chisel_tunnel::open_error_text(&e)))
+                }
+            };
+            if let Err(e) = serve_peers(socket, limits, opened).await {
+                debug!(log, "{prefix}: udp socket failed: {e}");
             }
         }
     }
@@ -688,12 +787,13 @@ async fn check_forward(
     policy: MappingPolicy,
     host: &str,
     port: u16,
+    proto: Proto,
     settings: &Settings,
 ) -> Result<Vec<IpAddr>, Refusal> {
     let host = host.to_owned();
     let (resolve, allow_privileged) = (settings.resolve.clone(), settings.allow_privileged);
     tokio::task::spawn_blocking(move || {
-        policy.check_forward(&host, port, Proto::Tcp, allow_privileged, |h| {
+        policy.check_forward(&host, port, proto, allow_privileged, |h| {
             resolve.resolve(h, port)
         })
     })
@@ -720,13 +820,16 @@ async fn recheck_on_reload(
         for Live {
             id,
             text,
+            proto,
             bind,
             forward,
         } in live
         {
             let why = match &policy {
                 None => Some("identity has no mappings permission".to_owned()),
-                Some(policy) => recheck(policy, bind, forward, &hub.settings).await.err(),
+                Some(policy) => recheck(policy, proto, bind, forward, &hub.settings)
+                    .await
+                    .err(),
             };
             if let Some(why) = why {
                 refused.push((id, text, why));
@@ -767,16 +870,17 @@ async fn recheck_on_reload(
 /// Whether `policy` still allows a live mapping; why not if it doesn't.
 async fn recheck(
     policy: &MappingPolicy,
+    proto: Proto,
     bind: Option<(String, u16)>,
     forward: Option<(String, u16)>,
     settings: &Settings,
 ) -> Result<(), String> {
     let refused = if let Some((host, port)) = bind {
         policy
-            .check_reverse(&host, port, Proto::Tcp, settings.allow_privileged)
+            .check_reverse(&host, port, proto, settings.allow_privileged)
             .map_err(|d| d.to_string())
     } else if let Some((host, port)) = forward {
-        check_forward(policy.clone(), &host, port, settings)
+        check_forward(policy.clone(), &host, port, proto, settings)
             .await
             .map(|_| ())
             .map_err(|r| r.text)
@@ -819,18 +923,20 @@ async fn serve_reverse(
     .await;
 }
 
-/// v1 maps TCP port mappings only (§1; UDP arrives later).
+/// What `remote` carries (a `/udp` suffix, on both ends: a cross-protocol remote does not decode).
+fn proto_of(remote: &Remote) -> Proto {
+    match remote.remote_proto.as_str() {
+        "udp" => Proto::Udp,
+        _ => Proto::Tcp,
+    }
+}
+
+/// Dynamic mappings are port mappings, TCP or UDP (§1): not the socks and stdio remotes.
 fn mappable(remote: &Remote) -> Result<(), Refusal> {
     if remote.socks || remote.udpsocks || remote.stdio {
         return Err(Refusal::new(
             Code::Unsupported,
             "socks, udpsocks and stdio remotes are not port mappings",
-        ));
-    }
-    if remote.local_proto == "udp" || remote.remote_proto == "udp" {
-        return Err(Refusal::new(
-            Code::Unsupported,
-            "UDP mappings are not supported yet",
         ));
     }
     Ok(())

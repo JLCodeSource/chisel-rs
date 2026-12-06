@@ -167,6 +167,21 @@ requests one at a time, so each reply reflects all earlier requests on that sess
     destination per connection. Teardown can find every connection of a mapping. After the open the
     channel is a byte stream (TCP), or uses `vpn-udp@D`'s `uint16`-length datagram framing for `/udp`
     mappings (0007 §2.3).
+  - **UDP** (crs-mpln): a `mapping-conn@D` channel is one *peer's* flow, not one connection.
+    The framing has no source address, so each peer (the source of the datagrams on the
+    listening socket) gets its own channel, opened at its first datagram, and the datagrams that
+    come back on it go to that peer.
+    - The entry (the client's local socket of a forward mapping, the server's bound socket of a
+      reverse one) keeps a bounded queue per flow and drops when it is full, as 0007 §5 does.
+      A flow closes after `CHISEL_UDP_DEADLINE` without a datagram either way, and the next
+      datagram from that peer opens another. At most `CHISEL_UDP_MAX_CONNS` flows are open per
+      mapping, and a rule's `conns` lowers that further; a datagram for one more is dropped.
+    - The exit connects a UDP socket to the registered destination, so only the replies of that
+      destination come back. A forward mapping's server connects it to the first allowed address
+      of the resolver's answer, since UDP has no failed connect to move on from.
+    - The id check, the policy check (for proto `udp`: a rule for `tcp` does not allow it) and
+      the re-check on a reload are those of a TCP mapping. A `Replace` that changes the
+      protocol binds anew.
 - **Why not reuse `config` remotes or the `chisel` channel:** 0005 forbids changing their meaning.
   The `chisel` channel lets the client name any destination its regex ACL allows; a mapping channel
   can only reach what was registered and authorised.
