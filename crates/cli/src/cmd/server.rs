@@ -143,7 +143,7 @@ impl ServerArgs {
 
     /// A flag that needs `--extension-domain` without it (or with an empty one): a usage
     /// error naming the first.
-    pub fn vpn_needs_domain(&self) -> Result<(), String> {
+    pub fn flags_need_domain(&self) -> Result<(), String> {
         let has_domain = self
             .extension_domain
             .as_deref()
@@ -316,27 +316,30 @@ mod tests {
     /// Decision 0005 §4: `--vpn` has wire names, so it needs `--extension-domain`; a usage
     /// error otherwise, like `--extended`.
     #[test]
-    fn vpn_needs_an_extension_domain() {
+    fn flags_with_wire_names_need_an_extension_domain() {
         let args = ServerArgs {
             extended: true,
             vpn: true,
             ..ServerArgs::default()
         };
         assert_eq!(
-            args.vpn_needs_domain(),
+            args.flags_need_domain(),
             Err("flag --vpn requires --extension-domain".to_string())
         );
         let empty = ServerArgs {
             extension_domain: Some(String::new()),
             ..args.clone()
         };
-        assert!(empty.vpn_needs_domain().is_err(), "an empty domain is none");
+        assert!(
+            empty.flags_need_domain().is_err(),
+            "an empty domain is none"
+        );
         let with = ServerArgs {
             extension_domain: Some("chisel.example".into()),
             ..args
         };
-        assert_eq!(with.vpn_needs_domain(), Ok(()));
-        assert_eq!(ServerArgs::default().vpn_needs_domain(), Ok(()));
+        assert_eq!(with.flags_need_domain(), Ok(()));
+        assert_eq!(ServerArgs::default().flags_need_domain(), Ok(()));
     }
 
     /// Decision 0011: the mapping flags are extension flags and reach the config.
