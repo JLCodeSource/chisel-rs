@@ -402,7 +402,15 @@ extended-but-alone lane (0005 §5) must stay green with `vpn` compiled in.
 1. The `@D` domain (inherited from 0005).
 2. Default pool `100.64.0.0/10`: it collides with Tailscale's (and with CGNAT) on machines that
    run both. Should the default instead be drawn from a random `/16` of `100.64.0.0/10` per server?
+   *Answered:* yes, a `/16` inside `100.64.0.0/10` plus a ULA `/48` inside `fd00::/8`, derived from
+   the server's host key fingerprint rather than drawn at random on each start (§3). The pool is
+   then stable across restarts with the same key, with no state file to keep, and each server's
+   pool rarely collides with another's or with Tailscale's. Merged in
+   `crates/core/src/vpn/pool.rs`; see B-192 in `docs/behaviour.md`.
 3. ICMP on Windows servers has no unprivileged route. Is "unsupported" acceptable there for v1?
+   *Answered:* yes. Windows has no unprivileged ICMP sockets, so ping is unsupported on Windows VPN servers in v1;
+   TCP and UDP flows are unaffected. The server logs `vpn: ICMP echo is unsupported on this
+   server: <reason>` once. See B-194 in `docs/behaviour.md` and the `--vpn` help.
 4. Should a client whose VPN cannot be set up exit (VPN as the reason for running), or keep running
    with plain remotes only? This design picks "keep running, log an error" for embedders, and makes
    the CLI exit when `--vpn-*` was the only thing asked for.
