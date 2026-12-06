@@ -504,7 +504,6 @@ impl Vpn {
         }
     }
 
-    /// A TCP connection to `dst` through the current connection's VPN.
     /// Bind userspace mode's proxies, SOCKS5 and HTTP, and give what serves them until it is
     /// dropped; `None` without either.
     pub(crate) async fn bind_proxies(
