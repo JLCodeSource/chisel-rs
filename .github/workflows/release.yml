@@ -83,9 +83,8 @@ jobs:
       - name: Install musl tools
         if: matrix.musl
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: release-${{ matrix.target }}
+      # No build cache here: these jobs produce the release binaries, and a restored cache is
+      # an input a poisoned run could taint (zizmor cache-poisoning).
       - name: Build
         # chisel_core::BUILD_VERSION reads this at compile time, so `chisel --version` and the
         # protocol config carry the tag's version, like Go's -ldflags -X BuildVersion.
