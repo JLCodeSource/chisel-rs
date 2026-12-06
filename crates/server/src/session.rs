@@ -357,7 +357,7 @@ where
     // guard goes with the session, so a session that outlives the server logs it then.
     let hijacked = Hijacked(request);
     tokio::select! {
-        ended = tunnel_session(config, stream, &key, options, id, (peer, ip, pending), hijacked) => ended,
+        ended = tunnel_session(config, stream, &key, options, id, Source { peer, ip, pending }, hijacked) => ended,
         () = stopped(&mut stop) => Ok(()),
     }
 }
@@ -380,6 +380,14 @@ async fn stopped(stop: &mut Stop) {
     let _ = stop.wait_for(|stopping| *stopping).await;
 }
 
+/// Who a tunnel session's client is: its address for log lines, its IP for the login throttle,
+/// and the slot it holds among its address's unauthenticated connections until it logs in.
+struct Source {
+    peer: String,
+    ip: Option<std::net::IpAddr>,
+    pending: Option<crate::throttle::Pending>,
+}
+
 /// One chisel WebSocket session, from the upgrade to the SSH connection closing.
 async fn tunnel_session<S>(
     config: Arc<server::Config>,
@@ -387,11 +395,7 @@ async fn tunnel_session<S>(
     key: &str,
     options: Options,
     id: u32,
-    (peer, ip, pending): (
-        String,
-        Option<std::net::IpAddr>,
-        Option<crate::throttle::Pending>,
-    ),
+    Source { peer, ip, pending }: Source,
     hijacked: Hijacked,
 ) -> Result<(), String>
 where
