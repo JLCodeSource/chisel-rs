@@ -244,6 +244,15 @@ fn capabilities(config: &Config) -> Vec<Capability> {
 /// names adds its own.
 fn domain_settings(config: &Config) -> Vec<&'static str> {
     let mut set = Vec::new();
+    if config.mappings_max != crate::mappings::DEFAULT_MAX {
+        set.push("mappings_max");
+    }
+    if config.mappings_allow_privileged {
+        set.push("mappings_allow_privileged");
+    }
+    if !config.mappings_audit.is_empty() {
+        set.push("mappings_audit");
+    }
     if config.vpn {
         set.push("vpn");
     }
@@ -384,6 +393,17 @@ impl Server {
         .map_err(|e| Error::Key(format!("server: {e}")))?;
         let vpn = vpn_addressing(&config, &key.fingerprint())?;
         let identities = load_identities(&config, &users, &log, vpn.as_ref().map(|v| v.pool))?;
+        // Identity-only servers are valid, so no error; but mappings need wire names (0005 §4).
+        if config.extension_domain.is_empty()
+            && !config.no_mappings
+            && identities.as_ref().is_some_and(|i| i.grants_mappings())
+        {
+            info!(
+                log,
+                "identities grant mappings, but dynamic mappings are not offered \
+                 without --extension-domain"
+            );
+        }
         let mappings = mappings_hub(&config)?;
         let backend = non_empty(&config.backend)
             .map(http::Backend::parse)

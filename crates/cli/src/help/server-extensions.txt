@@ -5,14 +5,16 @@
                  its sessions at once.
   --no-mappings  Turn off dynamic port mappings: key identities with a "mappings"
                  permission in the identities file may otherwise add and remove forward
-                 and reverse mappings on a live session.
-  --mappings-max Dynamic mappings across all sessions (default 1024).
+                 and reverse mappings on a live session. Mappings are offered only with
+                 --extension-domain; without it the server logs a warning.
+  --mappings-max Dynamic mappings across all sessions (default 1024); requires
+                 --extension-domain.
   --mappings-allow-privileged
                  Let a mapping rule's port range include ports below 1024; otherwise
-                 they must be listed on their own.
+                 they must be listed on their own. Requires --extension-domain.
   --mappings-audit
                  Append every mapping request and teardown to this file, one JSON object
-                 per line.
+                 per line. Requires --extension-domain.
   --vpn          Offer VPN mode to clients (requires --extension-domain). Only key
                  identities with a "vpn" entry may use it, and only towards the prefixes
                  it allows. Ping through the VPN uses unprivileged ICMP sockets: on Linux
