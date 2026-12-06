@@ -1049,14 +1049,26 @@ impl ChiselHandler {
         }
     }
 
-    /// Close the session as soon as a reload takes its key away (decision 0006 §5).
-    fn watch_revocation(&mut self, session: &Session) {
-        let (Some(principal), Some(ids)) = (self.identity.clone(), self.options.identities.clone())
-        else {
-            return;
-        };
+    /// This session's identity, the identities it is one of, and a receiver that fires on each
+    /// reload from now on; `None` for a session with no identity.
+    fn identity_changes(
+        &self,
+    ) -> Option<(
+        Principal,
+        Arc<Identities>,
+        tokio::sync::watch::Receiver<u64>,
+    )> {
+        let (principal, ids) = (self.identity.clone()?, self.options.identities.clone()?);
         let mut changed = ids.subscribe();
         changed.mark_unchanged();
+        Some((principal, ids, changed))
+    }
+
+    /// Close the session as soon as a reload takes its key away (decision 0006 §5).
+    fn watch_revocation(&mut self, session: &Session) {
+        let Some((principal, ids, mut changed)) = self.identity_changes() else {
+            return;
+        };
         let (handle, log, id) = (session.handle(), self.options.log.clone(), self.id);
         self.spawn(async move {
             while changed.changed().await.is_ok() {
@@ -1074,12 +1086,9 @@ impl ChiselHandler {
     /// On every identities reload, close the VPN flows the identity's new policy no longer
     /// allows (crs-wwxa.21); a removed identity has none, and is hung up by `watch_revocation`.
     fn watch_flows(&mut self) {
-        let (Some(principal), Some(ids)) = (self.identity.clone(), self.options.identities.clone())
-        else {
+        let Some((principal, ids, mut changed)) = self.identity_changes() else {
             return;
         };
-        let mut changed = ids.subscribe();
-        changed.mark_unchanged();
         let (flows, log, id, who) = (
             self.live_flows.clone(),
             self.options.log.clone(),
@@ -2784,11 +2793,7 @@ pub(crate) mod tests {
                 .unwrap();
             let mut established = channel.into_stream();
             round_trip(&mut established, b"up").await;
-            file.rewrite(
-                &serde_json::json!({"alice": {"keys": [alice().line], "vpn": {"allow": ["10.0.0.0/8"]}}})
-                    .to_string(),
-            );
-            ids.reload().unwrap();
+            reload_alice(&file, &ids, Some(&["10.0.0.0/8"]));
             let opened = handle
                 .channel_open_custom(tcp_channel(), &flow(&target.to_string()))
                 .await;
@@ -2980,7 +2985,7 @@ pub(crate) mod tests {
             let (log, lines) = captured();
             let (options, _egress) = vpn_server(&ids, log);
             let (handle, _stop) = set_up(options).await;
-            let mut open = |dst: std::net::SocketAddr| {
+            let open = |dst: std::net::SocketAddr| {
                 let handle = &handle;
                 async move {
                     handle
