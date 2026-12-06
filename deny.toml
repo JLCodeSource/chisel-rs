@@ -8,9 +8,7 @@ all-features = true
 
 [advisories]
 # RustSec. A vulnerable or unmaintained crate fails the check.
-ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, with no fixed version; chisel-rs-core and -server use it for log timestamps. Removed by crs-96ql." },
-]
+ignore = []
 
 [licenses]
 # Permissive licences only, consistent with the project's MIT licence. A copyleft dependency
