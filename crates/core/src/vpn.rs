@@ -113,13 +113,14 @@ impl AllowEntry {
 
     /// Whether the entry lets a `proto` flow reach `dst`: its prefix reaches the address
     /// (the internal-address rule of `Prefix::reaches` included), and port and protocol are
-    /// listed. Ports are checked as for mappings, so a range does not cover privileged ones.
+    /// listed. A range covers every port in it, privileged ones included: a flow only dials out,
+    /// where a mapping may bind on the server (0011 §3).
     fn allows_flow(&self, dst: SocketAddr, proto: Proto) -> bool {
         self.prefix.reaches(dst.ip())
             && self
                 .ports
                 .as_ref()
-                .is_none_or(|p| p.allows(dst.port(), false))
+                .is_none_or(|p| p.allows(dst.port(), true))
             && self.proto.is_none_or(|p| p == proto)
     }
 }
@@ -665,8 +666,8 @@ mod tests {
     fn a_port_range_covers_privileged_ports() {
         let policy = policy_of(&[
             "10.0.0.0/8:1-65535/tcp",
-            "10.2.0.0/16:1-1024",
-            "10.3.0.0/16:22",
+            "11.2.0.0/16:1-1024",
+            "11.3.0.0/16:22",
         ]);
         assert!(flow_ok(&policy, "10.0.0.1:443", Proto::Tcp));
         assert!(flow_ok(&policy, "10.0.0.1:1", Proto::Tcp));
