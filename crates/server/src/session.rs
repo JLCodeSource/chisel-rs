@@ -110,6 +110,10 @@ fn ssh_config(key: &HostKey) -> Result<server::Config, String> {
 pub struct Options {
     /// `CHISEL_CONFIG_TIMEOUT`: how long a client may take to send its `config` request.
     pub config_timeout: Duration,
+    /// `CHISEL_HEAD_TIMEOUT`: how long a new connection may take to finish its TLS handshake and
+    /// send its request head. Go has no such limit; here a connection that sends nothing, or
+    /// drips, cannot pin a socket and a task before any login.
+    pub head_timeout: Duration,
     /// `CHISEL_DIAL_TIMEOUT`: how long a tunnelled TCP dial may take.
     pub dial_timeout: Duration,
     /// `CHISEL_SHUTDOWN_GRACE`: how long shutdown waits for in-flight plain HTTP requests.
@@ -165,6 +169,7 @@ impl Options {
         let defaults = Options::default();
         Options {
             config_timeout: env_duration(get, "CONFIG_TIMEOUT", defaults.config_timeout),
+            head_timeout: env_duration(get, "HEAD_TIMEOUT", defaults.head_timeout),
             dial_timeout: env_duration(get, "DIAL_TIMEOUT", defaults.dial_timeout),
             ws_buff_size: env::int(get, "WS_BUFF_SIZE", defaults.ws_buff_size),
             shutdown_grace: env_duration(get, "SHUTDOWN_GRACE", defaults.shutdown_grace),
@@ -180,6 +185,7 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             config_timeout: Duration::from_secs(10),
+            head_timeout: Duration::from_secs(30),
             dial_timeout: Duration::from_secs(30),
             shutdown_grace: Duration::from_secs(5),
             keepalive: Duration::ZERO,
@@ -230,7 +236,10 @@ async fn connection(
     };
     match options.tls.clone() {
         Some(Tls::Static(acceptor)) => {
-            let tls = acceptor.accept(tcp).await.map_err(|e| e.to_string())?;
+            let tls = tokio::time::timeout(options.head_timeout, acceptor.accept(tcp))
+                .await
+                .map_err(|_| "timed out in the TLS handshake".to_owned())?
+                .map_err(|e| e.to_string())?;
             session(config, tls, options, origin).await
         }
         Some(Tls::Acme(manager)) => match manager.accept(tcp).await.inspect_err(|e| {
@@ -263,7 +272,9 @@ where
     } = origin;
     let mut stream = Prefixed::new(stream);
     let head = tokio::select! {
-        head = Head::read(&mut stream) => head?,
+        head = tokio::time::timeout(options.head_timeout, Head::read(&mut stream)) => {
+            head.map_err(|_| "timed out waiting for the request head".to_owned())??
+        }
         () = stopped(&mut stop) => return Ok(()),
     };
     let request = options
