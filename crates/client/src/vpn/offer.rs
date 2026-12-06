@@ -354,7 +354,7 @@ mod tests {
             let (code, text) = refusal(handle.channel_open_custom(tcp(), &flow(&dst)).await);
             assert_eq!(code, 1, "{dst}");
             assert!(text.contains(why), "{dst}: {text}");
-            logged(&lines, &format!("vpn: Denied tcp flow to {dst}: {why}")).await;
+            logged(&lines, &format!("VPN: Denied tcp flow to {dst}: {why}")).await;
         }
     }
 
@@ -362,7 +362,7 @@ mod tests {
     #[tokio::test]
     async fn a_wide_offer_never_reaches_an_internal_address() {
         let (handle, _vpn, lines) =
-            connected(Some(&["0.0.0.0/1", "128.0.0.0/1", "169.254.0.0/16"])).await;
+            connected(Some(&["0.0.0.0/1", "128.0.0.0/1", "169.254.0.0/15"])).await;
         for dst in ["127.0.0.1:80", "169.254.169.254:80"] {
             let (code, _) = refusal(handle.channel_open_custom(tcp(), &flow(dst)).await);
             assert_eq!(code, 1, "{dst}");
@@ -450,7 +450,7 @@ mod tests {
         assert_eq!(code, 1);
         logged(
             &lines,
-            "vpn: Denied udp flow to 8.8.8.8:53: not inside an accepted offer",
+            "VPN: Denied udp flow to 8.8.8.8:53: not inside an accepted offer",
         )
         .await;
         // The offer is for UDP: a TCP flow to it is refused for its protocol.
