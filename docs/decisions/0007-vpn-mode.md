@@ -31,10 +31,11 @@ The maintainer wants "connect to a chisel server and get a VPN", with these deci
 ### 1. Architecture: flows, not packets
 
 ```text
- apps ──► [TUN fd | packet stream | local SOCKS5/HTTP]          client
-              │
-        userspace TCP/IP stack (smoltcp) ── terminates every TCP and UDP flow
-              │ one SSH channel per flow                 one packet channel (ICMP)
+ apps ──► [TUN fd | packet stream]       [local SOCKS5/HTTP]          client
+              │                                 │
+        userspace TCP/IP stack (smoltcp)        │ (already terminated by the OS's TCP)
+        terminates every TCP and UDP flow       │
+              │ one SSH channel per flow ◄──────┘              one packet channel (ICMP)
   ════════════╪══════════ chisel SSH session over WebSocket ═══╪════════════
               ▼                                                 ▼         server
         egress forwarder: connect()/UDP sockets      unprivileged ICMP sockets
@@ -43,9 +44,11 @@ The maintainer wants "connect to a chisel server and get a VPN", with these deci
 ```
 
 The client engine owns a userspace TCP/IP stack (smoltcp, 0BSD) fed by a **packet device**: a TUN
-file descriptor, a platform packet stream, or nothing at all in pure userspace mode (§8). The
-stack accepts each new TCP connection and UDP flow addressed to a VPN route, and the engine carries
-it to the server as an ordinary **flow**:
+file descriptor or a platform packet stream (§8). The stack accepts each new TCP connection and
+UDP flow addressed to a VPN route, and the engine carries it to the server as an ordinary
+**flow**. In pure userspace mode there is no device and no stack: the local SOCKS5/HTTP proxy
+receives connections the OS has already terminated, and opens the same flows directly (§8,
+crs-10g.3).
 
 - **TCP:** the client stack completes the handshake locally only once the server has connected to
   the destination (§5), then pipes bytes both ways over one SSH channel. The server opens a plain
@@ -271,7 +274,14 @@ Provided implementations:
 |---|---|---|
 | `TunFd::from_raw_fd(fd)` | Linux (a user-owned TUN, crs-10g.4), Android `VpnService`, iOS/macOS Network Extension packet tunnel (via `packetFlow` bridged to an fd or callbacks) | the platform adapter, from `VpnSetup` (below) |
 | `Wintun` | Windows, through a privileged helper or service (crs-10g.5, crs-10g.14) | the helper |
-| none: `Userspace { socks5, http }` | everywhere, unprivileged (crs-10g.3) | nobody: apps use the local SOCKS5/HTTP proxy, which feeds the stack directly |
+| none: userspace mode, `VpnConfig { socks, .. }` | everywhere, unprivileged (crs-10g.3) | nobody: apps use the local SOCKS5 proxy, or an embedder calls `Client::vpn_connect` |
+
+**Userspace mode opens flows directly** (crs-10g.3). A proxied connection reaches the client
+already terminated by the OS's own TCP on loopback, and the wire carries flows, not packets
+(§1). So the SOCKS5 proxy, and `Client::vpn_connect` for embedders, open a `vpn-tcp@D` flow per
+connection with no userspace stack in between. The stack (smoltcp) terminates the packets of a
+device: TUN adapters (crs-10g.4) and `DeviceEnd`. This is where Tailscale needs its userspace
+stack and chisel does not: Tailscale's transport is WireGuard packets.
 
 The adapter's whole job is to obtain the device and apply `VpnSetup`: addresses, routes (minus the
 server's own address), DNS and MTU. Everything else (stack, flows, policy errors, stats,
@@ -281,11 +291,13 @@ for the adapter to re-apply.
 
 ### 9. Embedding API (0004)
 
-Additive, extension-gated (0005 §7). As built in crs-10g.2.4, in `chisel_rs::client::vpn`
-(documented there, with an example):
+Additive, extension-gated (0005 §7). As built in crs-10g.2.4 and crs-10g.3, in
+`chisel_rs::client::vpn` (documented there, with an example):
 
 ```rust
-pub struct VpnConfig { pub routes: Vec<Route>, pub mtu: usize, pub device: PacketDevice }  // non_exhaustive
+pub struct VpnConfig { pub routes: Vec<Route>, pub mtu: usize,                      // non_exhaustive
+                       pub device: Option<PacketDevice>, pub socks: Option<SocketAddr> }
+// VpnConfig::new(device): a packet device; VpnConfig::default(): userspace mode
 pub struct Route;            // "10.0.0.0/8".parse()?; addr(), prefix_len(), contains(ip)
 pub fn packet_device(capacity: usize) -> (PacketDevice, DeviceEnd);  // DeviceEnd: the embedder's mpsc pair
 pub struct VpnSetup { pub address4: Option<Ipv4Addr>, pub address6: Option<Ipv6Addr>,
@@ -295,22 +307,27 @@ pub enum VpnError { NotNegotiated, Refused(String), Failed(String) }            
 client::Config.vpn: Option<VpnConfig>   // requires extended = true, else Client::new fails
 client::Client::vpn(&self) -> Option<Result<VpnSetup, VpnError>>   // the current connection's
 client::Client::vpn_updates(&self) -> Option<VpnUpdates>   // next().await: each (re)connect's outcome
+client::Client::vpn_connect(&self, dst: SocketAddr) -> io::Result<VpnStream>   // a vpn-tcp@D flow
 server::Config.vpn: bool, .vpn_pool: Vec<String>, .vpn_dns: Vec<String>   // need extended (§3)
 ```
 
 Differences from the first sketch:
 - **The packet device is a pair of `mpsc` queues** (`packet_device`), not a trait object. A TUN
-  adapter or the userspace engine owns the `DeviceEnd`. `Device::Userspace` arrives with
-  crs-10g.3, which also adds the `vpn` cargo feature to keep smoltcp out of plain builds. Until
-  then there is nothing to gate.
+  adapter owns the `DeviceEnd`. Userspace mode is no device at all (`device: None`).
+- **The `vpn` cargo feature** keeps smoltcp out of plain builds, so it comes with the stack
+  (§8), not with userspace mode, which needs none.
+- **`vpn_connect` errors are `io::Error`s** of the kind a local connect would give:
+  `ConnectionRefused` for a closed port, `PermissionDenied` for the server's policy,
+  `NetworkUnreachable` outside the granted routes, `NotConnected` without a VPN.
 - **Addresses are plain `Ipv4Addr`/`Ipv6Addr`:** a client's address is always one host.
 - **Errors:** the VPN never fails the client, so they are a `VpnError` from `vpn()`, not an
   `Error` variant.
 - **Server settings** are flat fields, like the rest of `server::Config`, not a nested struct.
 
-**CLI.** `chisel server --extended --vpn [--vpn-pool P]… [--vpn-dns R]…` (§3). The client flags
-(`--vpn-route`, `--vpn-socks` for userspace mode, `--vpn-tun-fd N` for an fd from a launcher)
-need a packet device the CLI can offer, so they come with crs-10g.3 and crs-10g.4.
+**CLI.** `chisel server --extended --vpn [--vpn-pool P]… [--vpn-dns R]…` (§3), and
+`chisel client --extended --identity K --vpn-socks [ADDR:]PORT [--vpn-route NET]… <server>
+[remote]…` for userspace mode (crs-10g.3): with `--vpn-socks` no remote is needed.
+`--vpn-tun-fd N`, for an fd from a launcher, comes with crs-10g.4.
 
 ### 10. Test plan
 
@@ -365,7 +382,8 @@ extended-but-alone lane (0005 §5) must stay green with `vpn` compiled in.
    behind `--extended --vpn`, exercised with a test `PacketDevice` and stub egress.
 2. crs-10g.2.3: the server's egress forwarder: TCP dial and UDP sockets through the existing code,
    the per-flow policy check, and unprivileged ICMP sockets.
-3. crs-10g.3: the client engine (smoltcp) and userspace mode (SOCKS5/HTTP front).
+3. crs-10g.3: userspace mode (SOCKS5/HTTP front, opening flows directly), then the client engine
+   (smoltcp) for packet devices.
 4. crs-10g.2.4: addresses, routes, DNS, and the flags.
 5. crs-10g.2.5: UDP, ICMP and MTU end to end; then the platform adapters (crs-10g.4, .5, .14-.16)
    and crs-10g.2.6 (benchmarks, docs).
