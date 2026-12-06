@@ -166,13 +166,8 @@ fn parse_ports(s: &str) -> Result<Ports, String> {
 }
 
 impl Rule {
-    /// The `from` of a rule that names none.
-    pub(crate) fn default_from() -> Source {
-        Source::default_source()
-    }
-
     /// The destination part of the compact form: `TO[:PORTS][/PROTO]`.
-    fn parse_target(s: &str) -> Result<(Dest, Option<Ports>, Option<Proto>), String> {
+    pub(crate) fn parse_target(s: &str) -> Result<(Dest, Option<Ports>, Option<Proto>), String> {
         let whole = Dest::parse(s);
         if let Ok(to) = whole {
             return Ok((to, None, None));

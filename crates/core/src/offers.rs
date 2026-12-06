@@ -59,14 +59,10 @@ impl FromStr for Offer {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Offer, String> {
-        let rule: Rule = s.parse()?;
-        match rule.to {
-            Dest::Net(net) if rule.from == Rule::default_from() && !s.contains("->") => Ok(Offer {
-                net,
-                ports: rule.ports,
-                proto: rule.proto,
-            }),
-            _ => Err(format!("invalid offer {s:?}: expected NET[:PORTS][/PROTO]")),
+        let invalid = |why: &str| format!("invalid offer {s:?}: {why}");
+        match Rule::parse_target(s.trim()).map_err(|why| invalid(&why))? {
+            (Dest::Net(net), ports, proto) => Ok(Offer { net, ports, proto }),
+            (Dest::Any, ..) => Err(invalid("expected a network, not *")),
         }
     }
 }
