@@ -1,6 +1,8 @@
 name: E2E containers
 # The container topology suite, e2e/ (docs/e2e-containers.md): chisel across isolated Docker networks.
 on:
+  # GitHub's merge queue tests queued PRs combined with dev (crs-mergequeue).
+  merge_group:
   pull_request:
   push:
     branches: [main, dev, master]

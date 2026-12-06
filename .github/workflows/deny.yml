@@ -6,6 +6,8 @@ name: Deny
 #   pull request.
 # The tool is pinned: a new release brings new checks, which belong in a reviewed bump.
 on:
+  # GitHub's merge queue tests queued PRs combined with dev (crs-mergequeue).
+  merge_group:
   pull_request:
   schedule:
     - cron: "17 6 * * *" # daily, 06:17 UTC
