@@ -49,5 +49,7 @@ jobs:
         run: python3 scripts/readme-status --check
       - name: README and perf page match the recorded Bench run
         run: python3 scripts/readme-perf --check
+      - name: Decisions index lists every decision
+        run: python3 scripts/decisions-index
       - name: No lockfile pins a yanked crates.io version
         run: python3 scripts/yanked-check
