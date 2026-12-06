@@ -4,6 +4,8 @@
 //! chisel-tun-helper --allow-user alice [--allow-uid N]... [--socket PATH] [--tun-prefix chisel]
 //! ```
 
+#![deny(unsafe_code)]
+
 #[cfg(target_os = "linux")]
 fn main() {
     if let Err(e) = linux::run(std::env::args().skip(1).collect()) {
@@ -19,6 +21,7 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
 mod linux {
     use chisel_tun_helper::linux::Linux;
     use chisel_tun_helper::server::{Policy, serve_connection};
@@ -38,10 +41,12 @@ mod linux {
 
     fn uid_of(user: &str) -> Result<u32, String> {
         let name = CString::new(user).map_err(|_| format!("bad user name {user:?}"))?;
+        // SAFETY: `name` is a valid NUL-terminated string, and the result is checked for null below.
         let entry = unsafe { libc::getpwnam(name.as_ptr()) };
         if entry.is_null() {
             return Err(format!("no such user {user:?}"));
         }
+        // SAFETY: `entry` is non-null (checked above), and its uid is copied out before another call can reuse libc's record.
         Ok(unsafe { (*entry).pw_uid })
     }
 
@@ -94,9 +99,9 @@ mod linux {
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666))
             .map_err(|e| e.to_string())?;
         eprintln!(
-            "chisel-tun-helper: serving {} for uids {:?}",
+            "chisel-tun-helper: serving {} for {} allowed users",
             socket.display(),
-            policy.allowed_uids
+            policy.allowed_uids.len()
         );
 
         let policy = Arc::new(policy);
@@ -116,5 +121,15 @@ mod linux {
             });
         }
         Ok(())
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::uid_of;
+
+        #[test]
+        fn a_user_name_is_its_uid_and_an_unknown_one_is_an_error() {
+            assert_eq!(uid_of("root"), Ok(0));
+            assert!(uid_of("no-such-user-chisel").is_err());
+        }
     }
 }

@@ -47,8 +47,10 @@ impl Policy {
 /// The uid of the process at the other end of `stream`, as the kernel reports it
 /// (`SO_PEERCRED`): the peer cannot forge it.
 pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    // SAFETY: an all-zero ucred is valid (integers).
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `cred` and `len` are live and sized for SO_PEERCRED, which fills at most `len` bytes.
     let rc = unsafe {
         libc::getsockopt(
             stream.as_raw_fd(),
@@ -265,6 +267,7 @@ pub(crate) mod tests {
     }
 
     fn me() -> u32 {
+        // SAFETY: getuid has no preconditions.
         unsafe { libc::getuid() }
     }
 

@@ -9,6 +9,7 @@ use std::os::fd::AsRawFd;
 use std::process::Command;
 
 fn skip_reason() -> Option<&'static str> {
+    // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != 0 {
         return Some("not root (CAP_NET_ADMIN is needed to create a TUN)");
     }

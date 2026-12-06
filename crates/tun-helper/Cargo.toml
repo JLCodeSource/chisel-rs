@@ -17,5 +17,6 @@ name = "chisel_tun_helper"
 name = "chisel-tun-helper"
 path = "src/main.rs"
 
-[dependencies]
+# Linux-only (SCM_RIGHTS, SO_PEERCRED, TUNSETIFF): the library is empty elsewhere.
+[target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

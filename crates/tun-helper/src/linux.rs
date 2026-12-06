@@ -67,6 +67,7 @@ impl Backend for Linux {
             return Err(io::Error::other("interface name too long"));
         }
         request.name[..bytes.len()].copy_from_slice(bytes);
+        // SAFETY: `request` is a live ifreq of the layout TUNSETIFF reads, and the fd is the open /dev/net/tun.
         if unsafe { libc::ioctl(device.as_raw_fd(), TUNSETIFF, &mut request) } < 0 {
             return Err(io::Error::last_os_error());
         }

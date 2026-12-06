@@ -12,9 +12,14 @@
 //! - [`client`]: the unprivileged side: ask for a TUN, receive its descriptor.
 //! - [`fdpass`]: `SCM_RIGHTS` over a Unix socket.
 
+#![cfg(target_os = "linux")]
+#![deny(unsafe_code)]
+
 pub mod client;
+#[allow(unsafe_code)]
 pub mod fdpass;
-#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
 pub mod linux;
 pub mod protocol;
+#[allow(unsafe_code)]
 pub mod server;

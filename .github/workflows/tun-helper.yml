@@ -3,6 +3,8 @@ name: TUN helper
 # run in rust.yml with everything else; this workflow runs the one test that needs root and
 # /dev/net/tun, under sudo. It is its own workflow so the sudo step stays off the main one.
 on:
+  # GitHub's merge queue tests queued PRs combined with dev.
+  merge_group:
   pull_request:
     branches: [main, dev]
   push:
@@ -24,7 +26,7 @@ jobs:
     outputs:
       run: ${{ steps.filter.outputs.run }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 2
       - id: filter
@@ -39,9 +41,9 @@ jobs:
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build the test as the runner user, run it as root
         run: |
           set -o pipefail
@@ -61,7 +63,7 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - env:
           NEEDS: ${{ toJSON(needs) }}
         run: python3 scripts/ci-gate verdict
