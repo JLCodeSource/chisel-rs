@@ -7,9 +7,10 @@ keeps it true: CI runs it on every push (the `Commit lint` workflow), and it is 
 ## The rule
 
 - A crate that needs no `unsafe` says `#![forbid(unsafe_code)]` at each root (`lib.rs`,
-  `main.rs`): `chisel-rs` (cli), `chisel-rs-client`, `chisel-rs-server`, `chisel-test-keys`.
+  `main.rs`): `chisel-rs` (cli), `chisel-rs-server`, `chisel-test-keys`.
 - A crate that needs some says `#![deny(unsafe_code)]`, and only the module that needs it
-  says `#[allow(unsafe_code)]`: `chisel-rs-core`, `chisel-rs-tunnel`, `chisel-rs-tun-helper` (Linux only).
+  says `#[allow(unsafe_code)]`: `chisel-rs-core`, `chisel-rs-tunnel`, `chisel-rs-client`,
+  `chisel-rs-tun-helper` (Linux only).
 - Every `unsafe` is listed in [unsafe-sites.txt](unsafe-sites.txt) with its file, how many
   there are, and a test that exercises it; has a `// SAFETY:` comment within six lines above;
   and the named test must exist. A new `unsafe`, one removed but still listed, a count that
@@ -22,6 +23,7 @@ keeps it true: CI runs it on every push (the `Commit lint` workflow), and it is 
 
 | Site | What | Why it is sound | Test |
 |---|---|---|---|
+| `crates/client/src/vpn/tun.rs` | `open`, `fcntl`, `ioctl` (`TUNSETIFF`, `SIOCGIFMTU`), `socket`, `read` and `write` on a TUN's descriptor, `OwnedFd::from_raw_fd`, `AsyncFd::register_with_interest` (Linux, `vpn` feature): the unprivileged attach to an admin-created TUN as the VPN's packet device (decision 0007 §8, crs-10g.4), plus one `geteuid` in a test | every raw descriptor is fresh from its own call and checked before use, then owned by an `OwnedFd` that closes it; each `ioctl` gets a valid, initialised `ifreq`; reads and writes use buffers valid for the length passed; the device is opened by name only, never created | `a_real_tun_carries_packets_both_ways` (the `real TUN (Linux)` CI lane, with `packets_are_pumped_both_ways` on a socketpair) |
 | `crates/core/src/errno.rs`, `windows::format_message` | `FormatMessageW` (Windows only): the system text of an OS error, as Go prints it | `buf` is a live `[u16; 300]` writable for its whole length, which is the length passed; no source and no arguments are passed (`IGNORE_INSERTS`), so no pointer from the caller is read; the result is bounded by `n <= buf.len()` | `windows_tests::format_message_asks_for_us_english` (runs on the Windows lane) |
 | `crates/tunnel/src/udp.rs`, `windows::no_icmp_unreachable_errors` | `WSAIoctl` (Windows only): turns off the ICMP-unreachable reset on a UDP socket, as Go does | the handle comes from an owned `AsRawSocket`, so it is valid for the call; the input is a 4-byte `u32` that outlives it; no output buffer and no overlapped I/O, so nothing is written or kept after return | `a_bound_socket_does_not_report_icmp_port_unreachable` (fails on Windows without the call) |
 | `crates/cli/tests/logging.rs` | `std::env::set_var` (edition 2024 makes it unsafe), in one test | the one environment write in that test binary, made before the server it configures starts a thread; nothing else there reads or writes the variable | the test itself, `tls_handshake_errors_reach_the_sink_without_a_prefix` |
@@ -41,6 +43,5 @@ and is listed so a new one cannot appear unseen. russh upstream's other code is 
 - Dependencies' `unsafe` (ring, tokio, smoltcp, windows-sys, and so on): that is a supply-chain
   question for `cargo-deny` (crs-wwxa.1) and, if wanted later, `cargo-geiger`. The grep check
   was chosen because it needs nothing installed and is exact about our own tree.
-- The crates of the VPN work (`tun-helper`, the client's `vpn/tun.rs`; PRs 269 and 275)
-  are not on `dev` yet. They will need `unsafe` for TUN devices; when they land the inventory is
-  extended and `unsafe-check` fails until it is.
+- The VPN work's other crates (`tun-helper`, PR 275) are not on `dev` yet. They will need
+  `unsafe`; when they land the inventory is extended and `unsafe-check` fails until it is.

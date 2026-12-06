@@ -193,6 +193,8 @@ impl Tun {
     /// privileges. Packets carry no packet-information header.
     pub fn open(name: &str) -> Result<Tun, TunError> {
         check_name(name)?;
+        // SAFETY: the path is a NUL-terminated C string literal, and the flags are plain
+        // `open(2)` flags; the result is checked before it is used.
         let raw = unsafe {
             libc::open(
                 c"/dev/net/tun".as_ptr(),
@@ -202,6 +204,7 @@ impl Tun {
         if raw < 0 {
             return Err(explain(name, Stage::Control, io::Error::last_os_error()));
         }
+        // SAFETY: `raw` is a freshly opened descriptor that nothing else owns.
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
         let mut req = IfReq::new(name);
         let flags = (libc::IFF_TUN | libc::IFF_NO_PI) as i16;
@@ -538,6 +541,7 @@ mod tests {
     #[test]
     fn a_missing_device_is_explained_not_created() {
         // Run as root, opening would create the device (the kernel allows it).
+        // SAFETY: `geteuid` takes no arguments and cannot fail.
         if unsafe { libc::geteuid() } == 0 {
             eprintln!("skipped: running as root, where a TUN can be created");
             return;
@@ -569,16 +573,25 @@ mod tests {
         assert!(tun.mtu() >= 576, "{}", tun.mtu());
         let (device, end) = packet_device(16);
         let _tasks = tun.pump(end).unwrap();
-        // The kernel sends a datagram to an address on the device's subnet: it arrives.
+        // The kernel sends a datagram to an address on the device's subnet: it arrives. A device
+        // that has only just been attached may not carry traffic yet (its route can still be
+        // marked link-down), so the datagram is sent again until one comes through.
         let sock = std::net::UdpSocket::bind("10.77.0.1:0").unwrap();
-        sock.send_to(b"ping", "10.77.0.2:9").unwrap();
         // The kernel also sends IPv6 router solicitations and the like on a new interface:
         // skip to the datagram's packet.
-        let got = tokio::time::timeout(Duration::from_secs(5), async {
+        let got = tokio::time::timeout(Duration::from_secs(15), async {
+            let mut resend = tokio::time::interval(Duration::from_millis(250));
             loop {
-                let packet = device.to_tunnel.lock().await.recv().await.unwrap();
-                if packet.len() >= 20 && packet[0] >> 4 == 4 && packet[16..20] == [10, 77, 0, 2] {
-                    break packet;
+                tokio::select! {
+                    _ = resend.tick() => {
+                        let _ = sock.send_to(b"ping", "10.77.0.2:9");
+                    }
+                    packet = async { device.to_tunnel.lock().await.recv().await } => {
+                        let packet = packet.unwrap();
+                        if packet.len() >= 20 && packet[0] >> 4 == 4 && packet[16..20] == [10, 77, 0, 2] {
+                            break packet;
+                        }
+                    }
                 }
             }
         })
