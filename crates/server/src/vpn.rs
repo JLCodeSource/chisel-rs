@@ -207,8 +207,7 @@ where
     if let Some(e) = error {
         debug!(log, "{prefix}: {e}; closing the packet channel");
     }
-    let counts = Counts::from(closing.pumped);
-    counts
+    Counts::from(closing.pumped)
 }
 
 /// Datagrams from a UDP flow's destination waiting for the channel; beyond this they are
