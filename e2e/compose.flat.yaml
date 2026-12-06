@@ -7,6 +7,7 @@ services:
   hop2: {networks: !override [flat]}
   hop3: {networks: !override [flat]}
   hop2-go: {networks: !override [flat]}
+  gw: {networks: !override [flat]}
   target-a: {networks: !override [flat]}
   target-b: {networks: !override [flat]}
   target-c: {networks: !override [flat]}
