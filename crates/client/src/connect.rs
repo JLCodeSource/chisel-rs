@@ -1845,6 +1845,7 @@ chisel-rs without --extended/--identities, or key not authorised): using passwor
             log: &log,
             auth: Some(&auth),
             identity: Some(&identity),
+            fingerprint: server.fingerprint(),
             ..Options::default()
         };
         let (session, _ended) = authenticate(&server, opts).await.expect("fallback failed");
@@ -1853,6 +1854,33 @@ chisel-rs without --extended/--identities, or key not authorised): using passwor
             .expect("config refused");
         assert!(
             lines.lock().unwrap().iter().any(|l| l == FALLBACK_LINE),
+            "{:?}",
+            lines.lock().unwrap()
+        );
+    }
+
+    /// crs-wwxa.16: the fallback needs a pinned `--fingerprint`. Unpinned, the server is
+    /// unproven, so the password is not sent (it is right, so connecting would prove it was)
+    /// and the error says how to allow the fallback.
+    #[tokio::test]
+    async fn a_refused_key_without_a_pinned_fingerprint_does_not_send_the_password() {
+        let auth = alice();
+        let server = embedded_server(&auth).await;
+        let (log, lines) = recording_log();
+        let identity = test_identity();
+        let opts = Options {
+            log: &log,
+            auth: Some(&auth),
+            identity: Some(&identity),
+            ..Options::default()
+        };
+        let err = authenticate(&server, opts).await.err().expect("connected");
+        assert!(
+            err.contains("not sending the --auth password") && err.contains("--fingerprint"),
+            "{err}"
+        );
+        assert!(
+            !lines.lock().unwrap().iter().any(|l| l == FALLBACK_LINE),
             "{:?}",
             lines.lock().unwrap()
         );
@@ -1887,6 +1915,7 @@ chisel-rs without --extended/--identities, or key not authorised): using passwor
             log: &log,
             auth: Some(&wrong),
             identity: Some(&identity),
+            fingerprint: server.fingerprint(),
             ..Options::default()
         };
         let err = authenticate(&server, opts).await.err().expect("connected");

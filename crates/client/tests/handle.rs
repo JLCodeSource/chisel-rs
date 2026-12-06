@@ -91,13 +91,26 @@ fn inline_key() -> String {
     test_keys::openssh(&test_keys::ed25519())
 }
 
-/// A started extended client of `server` with the OpenSSH key `key` and `auth` (empty:
-/// none), which gives up after one failed attempt.
+/// A started extended client of `server`, pinned to its fingerprint, with the OpenSSH key
+/// `key` and `auth` (empty: none), which gives up after one failed attempt.
 async fn keyed_client(server: &chisel_server::Server, key: String, auth: String) -> Client {
+    keyed_client_pinned(server, key, auth, true).await
+}
+
+/// [`keyed_client`], pinned to the server's fingerprint or not (`pin`).
+async fn keyed_client_pinned(
+    server: &chisel_server::Server,
+    key: String,
+    auth: String,
+    pin: bool,
+) -> Client {
     let mut config = config(server, free_port());
     config.extended = true;
     config.identity = key;
     config.auth = auth;
+    if !pin {
+        config.fingerprint.clear();
+    }
     config.max_retry_count = Some(0);
     let client = Client::new(config).unwrap();
     client.start().await.unwrap();
@@ -145,6 +158,18 @@ async fn an_identity_falls_back_to_the_password_on_a_plain_server() {
     let client = keyed_client(&server, inline_key(), auth).await;
     assert!(timeout(LONG, client.ready()).await.expect("connects"));
     client.close();
+}
+
+/// crs-wwxa.16: without a pinned `fingerprint` the server is unproven, so a refused key is a
+/// login failure and the password is never sent (an impostor would collect it).
+#[tokio::test]
+async fn an_unpinned_client_does_not_send_its_password_after_a_refused_key() {
+    let auth = format!("alice:{}", test_keys::password());
+    let server = server_with_auth(&auth).await;
+    let client = keyed_client_pinned(&server, inline_key(), auth, false).await;
+    let err = timeout(LONG, client.wait()).await.unwrap().unwrap_err();
+    assert!(matches!(err, Error::Connection(_)), "{err:?}");
+    assert!(!client.ready().await);
 }
 
 #[test]
