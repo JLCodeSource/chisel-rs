@@ -1,0 +1,21 @@
+[package]
+name = "chisel-rs-tun-helper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "A small privileged helper that owns the VPN's TUN device for an unprivileged chisel-rs client (Linux)."
+# An installed program, not a library: built from this tree (docs/vpn-helper.md), not published.
+publish = false
+
+[lib]
+name = "chisel_tun_helper"
+
+[[bin]]
+name = "chisel-tun-helper"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
