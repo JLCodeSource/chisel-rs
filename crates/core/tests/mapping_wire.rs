@@ -74,11 +74,23 @@ fn requests_and_replies_use_0011s_shapes() {
     assert_eq!(
         serde_json::to_string(&RemoveReply {
             id: "web".into(),
-            closed: 3
+            closed: 3,
+            draining: 0
         })
         .unwrap(),
         r#"{"Id":"web","Closed":3}"#
     );
+    assert_eq!(
+        serde_json::to_string(&RemoveReply {
+            id: "web".into(),
+            closed: 0,
+            draining: 2
+        })
+        .unwrap(),
+        r#"{"Id":"web","Closed":0,"Draining":2}"#
+    );
+    let old: RemoveReply = serde_json::from_str(r#"{"Id":"web","Closed":3}"#).unwrap();
+    assert_eq!(old.draining, 0, "an older server's reply has no Draining");
     assert_eq!(
         serde_json::to_string(&ListReply {
             mappings: vec![Listed {
