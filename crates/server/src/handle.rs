@@ -411,6 +411,12 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
         set.push("no_mappings");
     }
     set.extend(mappings_settings(config));
+    if config.login_throttle != crate::throttle::DEFAULT_FREE {
+        set.push("login_throttle");
+    }
+    if config.max_unauthenticated != crate::throttle::DEFAULT_MAX_PENDING {
+        set.push("max_unauthenticated");
+    }
     if config.vpn {
         set.push("vpn");
     }
@@ -707,6 +713,12 @@ impl Server {
             backend: self.backend.clone(),
             extensions: self.extensions.clone(),
             mappings: self.mappings.clone(),
+            throttle: self.config.extended.then(|| {
+                crate::throttle::Throttle::new(
+                    self.config.login_throttle,
+                    self.config.max_unauthenticated,
+                )
+            }),
             log: self.log.clone(),
             ..session::Options::from_env(&|k| std::env::var(k).ok())
         };

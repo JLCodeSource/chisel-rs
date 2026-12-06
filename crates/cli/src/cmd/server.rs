@@ -150,6 +150,12 @@ impl ServerArgs {
         if self.mappings_audit.is_some() {
             used.push("--mappings-audit");
         }
+        if self.login_throttle.is_some() {
+            used.push("--login-throttle");
+        }
+        if self.max_unauthenticated.is_some() {
+            used.push("--max-unauthenticated");
+        }
         if self.vpn {
             used.push("--vpn");
         }

@@ -230,6 +230,8 @@ struct Origin {
     id: u32,
     peer: String,
     ip: Option<std::net::IpAddr>,
+    /// The address's slot among its unauthenticated connections (B-204), until it logs in.
+    pending: Option<crate::throttle::Pending>,
     stop: Stop,
 }
 
@@ -246,10 +248,25 @@ async fn connection(
         .ok()
         .map(|a| std::net::SocketAddr::new(a.ip().to_canonical(), a.port()));
     let peer = peer_addr.map(|a| a.to_string()).unwrap_or_default();
+    let ip = peer_addr.map(|a| a.ip());
+    let pending = match options.throttle.as_ref().zip(ip) {
+        Some((throttle, ip)) => match throttle.admit(ip) {
+            Some(pending) => Some(pending),
+            None => {
+                info!(
+                    options.log,
+                    "Too many unauthenticated connections from {ip}: refusing {peer}"
+                );
+                return Ok(());
+            }
+        },
+        None => None,
+    };
     let origin = Origin {
         id,
         peer: peer.clone(),
-        ip: peer_addr.map(|a| a.ip()),
+        ip,
+        pending,
         stop,
     };
     match options.tls.clone() {
@@ -301,6 +318,7 @@ where
         id,
         peer,
         ip,
+        pending,
         mut stop,
     } = origin;
     let mut stream = Prefixed::new(stream);
@@ -315,9 +333,11 @@ where
     let key = match head.route(&options.log) {
         Route::Chisel(key) => key,
         Route::Rejected(rejection) => {
+            drop(pending);
             return reject(&mut stream, rejection, request.as_ref()).await;
         }
         Route::Plain => {
+            drop(pending);
             return serve_plain(
                 stream,
                 head,
@@ -337,7 +357,7 @@ where
     // guard goes with the session, so a session that outlives the server logs it then.
     let hijacked = Hijacked(request);
     tokio::select! {
-        ended = tunnel_session(config, stream, &key, options, id, peer, hijacked) => ended,
+        ended = tunnel_session(config, stream, &key, options, id, (peer, ip, pending), hijacked) => ended,
         () = stopped(&mut stop) => Ok(()),
     }
 }
@@ -367,7 +387,11 @@ async fn tunnel_session<S>(
     key: &str,
     options: Options,
     id: u32,
-    peer: String,
+    (peer, ip, pending): (
+        String,
+        Option<std::net::IpAddr>,
+        Option<crate::throttle::Pending>,
+    ),
     hijacked: Hijacked,
 ) -> Result<(), String>
 where
@@ -389,6 +413,8 @@ where
             options,
             id,
             peer,
+            ip,
+            pending,
             user: None,
             identity: None,
             phase: Phase::AwaitingConfig,
@@ -520,6 +546,10 @@ struct ChiselHandler {
     id: u32,
     /// The client's address, for log lines.
     peer: String,
+    /// The client's IP, for the login throttle (B-204).
+    ip: Option<std::net::IpAddr>,
+    /// The slot held until the client authenticates (B-204).
+    pending: Option<crate::throttle::Pending>,
     /// The authenticated password user; `None` when authentication is off or by key.
     user: Option<User>,
     /// The key identity, for a session authenticated by key (decision 0006 §4).
@@ -1204,6 +1234,39 @@ impl ChiselHandler {
         })
     }
 
+    /// Wait out the backoff of this source and username before judging an attempt (B-204).
+    async fn throttle_wait(&self, user: &str) {
+        let Some(throttle) = &self.options.throttle else {
+            return;
+        };
+        let wait = throttle.delay(self.ip, user, tokio::time::Instant::now());
+        if !wait.is_zero() {
+            info!(
+                self.options.log,
+                "Login throttled for user {user:?} ({}): waiting {:.1}s",
+                self.peer,
+                wait.as_secs_f64()
+            );
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// A refused login counts against its source and username (B-204).
+    fn login_refused(&self, user: &str) -> Auth {
+        if let Some(throttle) = &self.options.throttle {
+            throttle.failed(self.ip, user, tokio::time::Instant::now());
+        }
+        self.refusal()
+    }
+
+    /// A login that succeeded clears its source and username (B-204).
+    fn login_accepted(&self, user: &str) -> Auth {
+        if let Some(throttle) = &self.options.throttle {
+            throttle.succeeded(self.ip, user);
+        }
+        Auth::Accept
+    }
+
     /// What a refused attempt lists: `password`, as Go's server rebuilds it from its callbacks on
     /// every failure (russh would otherwise drop a refused method from the set); with a
     /// non-empty identities index, `publickey` too (decision 0006 §4).
@@ -1290,6 +1353,8 @@ impl Handler for ChiselHandler {
     async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
         // A stored permit if the deadline is not waiting yet.
         self.authenticated.notify_one();
+        // Logged in: the slot among the address's unauthenticated connections is free.
+        self.pending = None;
         self.watch_revocation(session);
         self.watch_flows();
         if !self.close_if_user_removed(session)? {
@@ -1306,6 +1371,7 @@ impl Handler for ChiselHandler {
     }
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        self.throttle_wait(user).await;
         let users = &self.options.users;
         if users.is_empty() && self.password_door_is_open() {
             return Ok(Auth::Accept);
@@ -1313,14 +1379,14 @@ impl Handler for ChiselHandler {
         match users.authenticate(user, password) {
             Some(found) => {
                 self.user = Some(found);
-                Ok(Auth::Accept)
+                Ok(self.login_accepted(user))
             }
             None => {
                 info!(
                     self.options.log,
                     "Login failed for user {user:?} ({})", self.peer
                 );
-                Ok(self.refusal())
+                Ok(self.login_refused(user))
             }
         }
     }
@@ -1329,9 +1395,10 @@ impl Handler for ChiselHandler {
     /// check; outside extension mode every key is refused, as by Go's password-only server.
     async fn auth_publickey_offered(
         &mut self,
-        _user: &str,
+        user: &str,
         offer: russh::server::PublicKeyOffer<'_>,
     ) -> Result<Auth, Self::Error> {
+        self.throttle_wait(user).await;
         let Some(ids) = &self.options.identities else {
             return Ok(Auth::reject());
         };
@@ -1344,7 +1411,7 @@ impl Handler for ChiselHandler {
             chisel_core::identities::fingerprint(offer.public_key),
             self.peer
         );
-        Ok(self.refusal())
+        Ok(self.login_refused(user))
     }
 
     /// The signature is verified: bind the identity, if the key is still known, is ed25519
@@ -1360,10 +1427,10 @@ impl Handler for ChiselHandler {
             .as_ref()
             .and_then(|ids| ids.find(key.public_key));
         let Some(principal) = found else {
-            return Ok(self.refusal());
+            return Ok(self.login_refused(user));
         };
         if key.public_key.algorithm() != russh::keys::Algorithm::Ed25519 {
-            return Ok(self.refusal());
+            return Ok(self.login_refused(user));
         }
         if !user.is_empty() && user != principal.name {
             info!(
@@ -1373,10 +1440,10 @@ impl Handler for ChiselHandler {
                 principal.name,
                 self.peer
             );
-            return Ok(self.refusal());
+            return Ok(self.login_refused(user));
         }
         self.identity = Some(principal);
-        Ok(Auth::Accept)
+        Ok(self.login_accepted(user))
     }
 
     async fn global_request_unknown(
@@ -1860,6 +1927,7 @@ pub(crate) mod tests {
             id: 1,
             peer: "in-memory".into(),
             ip,
+            pending: None,
             stop,
         };
         tokio::spawn(async move {

@@ -3,6 +3,7 @@
 //! allows. In extension mode each source address and each username backs off exponentially
 //! after repeated failures, and one address may hold only so many unauthenticated connections.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,16 +20,83 @@ pub const MAX_DELAY: Duration = Duration::from_secs(30);
 /// A source that stays quiet this long starts again from zero.
 pub const QUIET: Duration = Duration::from_secs(600);
 
+/// Usernames are keyed by their first bytes, so a flood of long names costs bounded memory.
+const KEY_MAX: usize = 128;
+/// Past this many tracked sources, stale entries are dropped on the next failure.
+const PRUNE_AT: usize = 4096;
+
+/// One source's run of failures.
+#[derive(Clone, Copy)]
+struct Streak {
+    count: u32,
+    last: Instant,
+    until: Instant,
+}
+
+#[derive(Default)]
+struct State {
+    addrs: HashMap<IpAddr, Streak>,
+    names: HashMap<String, Streak>,
+    pending: HashMap<IpAddr, usize>,
+}
+
 /// The throttle's shared state.
 pub struct Throttle {
     free: u32,
     max_pending: usize,
-    state: Mutex<()>,
+    state: Mutex<State>,
 }
 
 /// A held slot of the per-address cap on unauthenticated connections; dropping it frees it.
 pub struct Pending {
-    _throttle: Arc<Throttle>,
+    throttle: Arc<Throttle>,
+    ip: IpAddr,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let mut state = self.throttle.state.lock().unwrap();
+        if let Some(held) = state.pending.get_mut(&self.ip) {
+            *held -= 1;
+            if *held == 0 {
+                state.pending.remove(&self.ip);
+            }
+        }
+    }
+}
+
+fn name_key(user: &str) -> String {
+    user.chars().take(KEY_MAX).collect()
+}
+
+impl Streak {
+    /// The streak at `now`, or none if its source has been quiet.
+    fn live(self, now: Instant) -> Option<Streak> {
+        (now.saturating_duration_since(self.last) <= QUIET).then_some(self)
+    }
+
+    /// One more failure at `now`, starting again after a quiet period.
+    fn failed(streak: Option<Streak>, free: u32, now: Instant) -> Streak {
+        let count = streak
+            .and_then(|s| s.live(now))
+            .map_or(0, |s| s.count)
+            .saturating_add(1);
+        Streak {
+            count,
+            last: now,
+            until: now + backoff(count, free),
+        }
+    }
+}
+
+/// The wait after the `count`th failure in a row: none for the first `free` (and always none
+/// when `free` is 0), then 1 s doubling up to [`MAX_DELAY`].
+fn backoff(count: u32, free: u32) -> Duration {
+    if free == 0 || count <= free {
+        return Duration::ZERO;
+    }
+    let doublings = (count - free - 1).min(16);
+    (BASE_DELAY * 2u32.pow(doublings)).min(MAX_DELAY)
 }
 
 impl Throttle {
@@ -38,28 +106,64 @@ impl Throttle {
         Arc::new(Throttle {
             free,
             max_pending,
-            state: Mutex::new(()),
+            state: Mutex::default(),
         })
     }
 
-    /// How long an attempt by `user` from `ip` must wait at `now`.
-    pub fn delay(&self, _ip: Option<IpAddr>, _user: &str, _now: Instant) -> Duration {
-        let _ = (self.free, &self.state);
-        Duration::ZERO
+    /// How long an attempt by `user` from `ip` must wait at `now`: the longer of the address's
+    /// and the username's remaining backoff.
+    pub fn delay(&self, ip: Option<IpAddr>, user: &str, now: Instant) -> Duration {
+        let state = self.state.lock().unwrap();
+        let by_addr = ip.and_then(|ip| state.addrs.get(&ip));
+        let by_name = state.names.get(&name_key(user));
+        [by_addr, by_name]
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.live(now))
+            .map(|s| s.until.saturating_duration_since(now))
+            .max()
+            .unwrap_or_default()
     }
 
-    /// Record a failed attempt.
-    pub fn failed(&self, _ip: Option<IpAddr>, _user: &str, _now: Instant) {}
+    /// Record a failed attempt against the address and the username.
+    pub fn failed(&self, ip: Option<IpAddr>, user: &str, now: Instant) {
+        let mut state = self.state.lock().unwrap();
+        if state.addrs.len() + state.names.len() > PRUNE_AT {
+            state.addrs.retain(|_, s| s.live(now).is_some());
+            state.names.retain(|_, s| s.live(now).is_some());
+        }
+        if let Some(ip) = ip {
+            let streak = Streak::failed(state.addrs.get(&ip).copied(), self.free, now);
+            state.addrs.insert(ip, streak);
+        }
+        let key = name_key(user);
+        let streak = Streak::failed(state.names.get(&key).copied(), self.free, now);
+        state.names.insert(key, streak);
+    }
 
     /// Record a successful login: the address and the username start again from zero.
-    pub fn succeeded(&self, _ip: Option<IpAddr>, _user: &str) {}
+    pub fn succeeded(&self, ip: Option<IpAddr>, user: &str) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(ip) = ip {
+            state.addrs.remove(&ip);
+        }
+        state.names.remove(&name_key(user));
+    }
 
     /// Take a slot for an unauthenticated connection from `ip`; `None` when the address is at
     /// its cap.
-    pub fn admit(self: &Arc<Self>, _ip: IpAddr) -> Option<Pending> {
-        let _ = self.max_pending;
+    pub fn admit(self: &Arc<Self>, ip: IpAddr) -> Option<Pending> {
+        if self.max_pending > 0 {
+            let mut state = self.state.lock().unwrap();
+            let held = state.pending.entry(ip).or_default();
+            if *held >= self.max_pending {
+                return None;
+            }
+            *held += 1;
+        }
         Some(Pending {
-            _throttle: self.clone(),
+            throttle: self.clone(),
+            ip,
         })
     }
 }
