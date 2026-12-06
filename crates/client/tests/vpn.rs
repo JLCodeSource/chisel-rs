@@ -102,21 +102,46 @@ async fn client(
     routes: &[&str],
 ) -> (Client, DeviceEnd, Lines) {
     let (device, end) = packet_device(16);
-    let mut vpn = VpnConfig::new(device);
-    vpn.routes = routes.iter().map(|r| r.parse().unwrap()).collect();
     let (log, lines) = sink();
+    let client = started(server, key, VpnConfig::new(device), routes, log).await;
+    (client, end, lines)
+}
+
+/// The config of an extended client of the server at `addr` (with `fingerprint`),
+/// authenticating with `key`, with `vpn`.
+fn vpn_client_config(
+    addr: impl std::fmt::Display,
+    fingerprint: &str,
+    key: &test_keys::PrivateKey,
+    vpn: VpnConfig,
+) -> Config {
     let mut config = Config::default();
-    config.server = format!("http://{}", server.local_addr().unwrap());
-    config.fingerprint = server.fingerprint().into();
+    config.server = format!("http://{addr}");
+    config.fingerprint = fingerprint.into();
     config.extended = true;
     config.identity = test_keys::openssh(key);
     config.vpn = Some(vpn);
+    config
+}
+
+/// A client of `server` with `vpn` asking for `routes`, logging to `log`, started and
+/// connected, which gives up when the connection ends.
+async fn started(
+    server: &chisel_server::Server,
+    key: &test_keys::PrivateKey,
+    mut vpn: VpnConfig,
+    routes: &[&str],
+    log: LogSink,
+) -> Client {
+    vpn.routes = routes.iter().map(|r| r.parse().unwrap()).collect();
+    let addr = server.local_addr().unwrap();
+    let mut config = vpn_client_config(addr, server.fingerprint(), key, vpn);
     config.max_retry_count = Some(0);
     config.log = Some(log);
     let client = Client::new(config).unwrap();
     client.start().await.unwrap();
     assert!(timeout(LONG, client.ready()).await.expect("connects"));
-    (client, end, lines)
+    client
 }
 
 /// The VPN's outcome on the current connection, once it is known.
@@ -287,12 +312,8 @@ async fn vpn_updates_deliver_a_setup_on_each_connection() {
     let (server, _, _file) = server(&key, serde_json::json!({"allow": ["10.0.0.0/8"]}), true).await;
     let relay = Relay::start("127.0.0.1:0", server.local_addr().unwrap()).await;
     let (device, _end) = packet_device(16);
-    let mut config = Config::default();
-    config.server = format!("http://{}", relay.addr);
-    config.fingerprint = server.fingerprint().into();
-    config.extended = true;
-    config.identity = test_keys::openssh(&key);
-    config.vpn = Some(VpnConfig::new(device));
+    let vpn = VpnConfig::new(device);
+    let mut config = vpn_client_config(relay.addr, server.fingerprint(), &key, vpn);
     config.min_retry_interval = Duration::from_millis(50);
     let client = Client::new(config).unwrap();
     let mut updates = client
@@ -337,19 +358,8 @@ async fn userspace_client(
     socks: Option<SocketAddr>,
 ) -> Client {
     let mut vpn = VpnConfig::default();
-    vpn.routes = routes.iter().map(|r| r.parse().unwrap()).collect();
     vpn.socks = socks;
-    let mut config = Config::default();
-    config.server = format!("http://{}", server.local_addr().unwrap());
-    config.fingerprint = server.fingerprint().into();
-    config.extended = true;
-    config.identity = test_keys::openssh(key);
-    config.vpn = Some(vpn);
-    config.max_retry_count = Some(0);
-    config.log = Some(sink().0);
-    let client = Client::new(config).unwrap();
-    client.start().await.unwrap();
-    assert!(timeout(LONG, client.ready()).await.expect("connects"));
+    let client = started(server, key, vpn, routes, sink().0).await;
     vpn_outcome(&client).await.expect("the VPN is set up");
     client
 }
