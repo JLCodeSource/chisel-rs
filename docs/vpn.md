@@ -1,0 +1,267 @@
+# VPN mode
+
+VPN mode lets a client reach a private network through a chisel-rs server, with no
+administrator rights on either side. It is a chisel-rs extension
+([decision 0007](decisions/0007-vpn-mode.md)), so both sides need `--extended`. Go chisel has no
+VPN mode.
+
+> **How this guide was checked.** The flags are spelled as `chisel server --help` and
+> `chisel client --help` print them. Every JSON example below is loaded by the identities parser in
+> a unit test (`crates/core/tests/vpn_guide.rs`). The flows in the worked examples are the ones the
+> engine and conformance tests exercise (see [Where it is tested](#8-where-it-is-tested)). The
+> command lines were not run by hand for this guide.
+
+## 1. What it is
+
+VPN mode carries **flows, not packets**. When a program on the client opens a TCP connection or
+sends a UDP datagram into the VPN, the *server* makes that connection or sends that datagram, from
+its own network. The server never forwards raw IP packets, so it needs no TUN device, no routing
+changes and no root. The only packets it carries are ICMP echo (`ping`), which it answers through
+unprivileged ICMP sockets.
+
+What follows from that:
+
+- The client sees an address of its own in the VPN, and the routes it was granted.
+- What a client may reach is decided by the server, per identity, and checked on every flow.
+- Traffic to the server's own loopback, link-local and unspecified addresses is refused unless the
+  identity was granted that block on purpose (see [Security notes](#7-security-notes)).
+
+The client side has two modes today:
+
+- **Userspace, no device.** The client serves a local SOCKS5 and/or HTTP proxy
+  (`--vpn-socks`, `--vpn-http`); everything sent through the proxy goes into the VPN. This needs
+  no privileges.
+- **Packet device.** The client builds with the additive `vpn` cargo feature, which brings a
+  userspace TCP/IP stack (smoltcp) that turns packets into flows. It is off by default and used by
+  the embedding API (`Client::vpn_connect`). A user-owned TUN adapter built on it is planned
+  (crs-10g.4); until it lands there is no `--vpn-tun` flag.
+
+## 2. Server setup
+
+You need three things: extension mode, a domain for the extension's own wire names, and an
+identities file.
+
+```sh
+chisel server --extended --extension-domain example.org --vpn \
+  --identities ./identities.json --port 8080
+```
+
+- `--extended` turns the extensions on. Extension flags without it are a usage error.
+- `--extension-domain` is a hostname you control. The VPN's SSH requests and channels are named
+  `vpn-setup@example.org`, `vpn-tcp@example.org` and so on, so they can never collide with another
+  software's names. **`--vpn` without `--extension-domain` is refused at start-up** with
+  `flag --vpn requires --extension-domain`, because the VPN would never be offered. The client
+  needs the same domain (`--extension-domain example.org`).
+- `--vpn` offers VPN mode. Only client keys that have a `vpn` entry in the identities file may use
+  it.
+- `--identities` lists the keys; see below.
+
+### The identities file
+
+Identities are the same file as [client keys](client-keys.md): a name, its ed25519 public keys and
+what it may do. A `vpn` entry grants VPN access:
+
+```json
+{
+  "alice": {
+    "keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA… alice@laptop"],
+    "vpn": { "allow": ["10.0.0.0/8", "192.168.1.0/24"] }
+  }
+}
+```
+
+`vpn.allow` is a list of **prefixes**, each optionally narrowed to ports and a protocol:
+
+| Entry | Meaning |
+|---|---|
+| `10.0.0.0/8` | every port, TCP and UDP, and ping, on that network |
+| `10.1.2.3` | one host (the same as `10.1.2.3/32`) |
+| `10.1.2.3/32:443/tcp` | TCP port 443 on one host |
+| `10.0.0.0/8:22,443,8000-8099` | a list of ports and ranges |
+| `fd00::5/128:53/udp` | an IPv6 host, UDP port 53 (an IPv6 prefix needs its length when ports follow) |
+
+An entry **with ports** allows flows only. Ping, which is not a flow, needs an entry without ports
+that covers the host. The first example above allows all three; the next one allows web traffic and
+one resolver, and no ping:
+
+```json
+{
+  "ci": {
+    "keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA… ci-runner"],
+    "vpn": { "allow": ["10.20.0.0/16:80,443/tcp", "10.20.0.53/32:53/udp"] }
+  }
+}
+```
+
+The file is **reloaded while the server runs**, as the authfile is (see
+[client keys](client-keys.md)). A key that is removed or moved loses its sessions at once; a
+changed `allow` applies to the next flow.
+
+### Addresses and the pool
+
+Each connected client gets an address in the VPN, the same one on every connection. By default the
+server uses a /16 in `100.64.0.0/10` and a ULA /48 derived from its key (so they are stable across
+restarts when you give `--keyfile` or `--key`), and derives each client's address from its identity
+name.
+
+- `--vpn-pool 10.99.0.0/24` replaces the IPv4 default; `--vpn-pool fd42:1::/64` replaces the IPv6
+  one. Repeat the flag for both. The IPv4 prefix must be /8 to /30, the IPv6 one /16 to /126.
+- `--vpn-dns 10.20.0.53` offers a resolver to clients (repeatable). A client gets the resolvers its
+  `allow` list can reach.
+- An identity can fix its addresses and resolvers itself:
+
+```json
+{
+  "alice": {
+    "keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA… alice@laptop"],
+    "vpn": {
+      "allow": ["10.0.0.0/8"],
+      "address4": "100.64.0.7",
+      "address6": "fd00::7",
+      "dns": ["10.0.0.53"]
+    }
+  }
+}
+```
+
+A `dns` entry outside the identity's own `allow` is refused when the file loads, so a typo shows up
+at reload and not as a silent hole.
+
+## 3. Client setup
+
+The client needs its key (an unencrypted ed25519 key from `ssh-keygen`; see
+[client keys](client-keys.md)), the same domain, and a local address to serve a proxy on:
+
+```sh
+chisel client --extended --extension-domain example.org \
+  --identity ~/.chisel/id_ed25519 \
+  --vpn-socks 1080 \
+  server.example.com:8080
+```
+
+- `--vpn-socks 1080` serves SOCKS5 on `127.0.0.1:1080` (a bare port listens on `127.0.0.1`; give
+  `host:port` to bind elsewhere). Each connection through it is made by the server.
+  UDP ASSOCIATE works too.
+- `--vpn-http 8118` serves an HTTP proxy (`CONNECT` only) the same way, beside `--vpn-socks` or
+  instead of it.
+- `--vpn-route 10.0.0.0/8` limits the client to one network (repeatable). The server grants the
+  request narrowed to the identity's `allow`. Without it the client asks for everything it is
+  allowed. A route needs `--vpn-socks` or `--vpn-http`.
+- With a VPN proxy flag, **no remote is needed** on the command line.
+
+## 4. Worked example: reach an internal web server
+
+An internal host `10.20.0.10` serves HTTP on port 80, and the chisel server sits in the same
+network.
+
+On the server, the identities file grants exactly that:
+
+```json
+{
+  "alice": {
+    "keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA… alice@laptop"],
+    "vpn": { "allow": ["10.20.0.10/32:80/tcp"] }
+  }
+}
+```
+
+```sh
+chisel server --extended --extension-domain example.org --vpn \
+  --identities ./identities.json --port 8080
+```
+
+On Alice's laptop:
+
+```sh
+chisel client --extended --extension-domain example.org \
+  --identity ~/.chisel/id_ed25519 --vpn-socks 1080 server.example.com:8080
+curl --socks5-hostname 127.0.0.1:1080 http://10.20.0.10/
+```
+
+The HTTP request leaves the *server* for `10.20.0.10:80`. A request to `10.20.0.10:22`, or to any
+other host, is refused by the server's policy, whatever the client asks. The same flow, with the
+server and client binaries, is what `conformance/ext` drives.
+
+## 5. Worked example: DNS over UDP and ping
+
+A resolver at `10.20.0.53` and the network around it:
+
+```json
+{
+  "alice": {
+    "keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA… alice@laptop"],
+    "vpn": { "allow": ["10.20.0.53/32:53/udp", "10.20.0.0/24"], "dns": ["10.20.0.53"] }
+  }
+}
+```
+
+The first entry allows UDP to the resolver, the second (no ports) allows every flow and ping
+inside `10.20.0.0/24`. With a SOCKS5 client that speaks UDP ASSOCIATE (for example `dig` through
+`proxychains`, or any program with a SOCKS5 UDP library), queries to `10.20.0.53:53` are sent by
+the server. A UDP flow that stays idle for a while is closed by the server.
+
+Ping goes through the packet device, which carries ICMP echo as packets; see
+[Troubleshooting](#6-troubleshooting) for what the server needs for that.
+
+## 6. Troubleshooting
+
+**`flag --vpn requires --extension-domain`** (server): VPN mode has wire names, so it needs
+`--extension-domain`. Add one, and give the clients the same value.
+
+**The client says VPN is not available.** Check, in order:
+
+1. both sides have `--extended`;
+2. both have the same `--extension-domain`;
+3. the server has `--vpn`;
+4. the client signed in with a **key**, not a password, and the key's identity has a `vpn` entry
+   (VPN is never granted to a password user).
+
+**A connection is refused by the proxy.** The server logged it; look for the destination in the
+identity's `allow`. An entry with ports allows flows to those ports only, and an internal address
+(loopback, link-local, unspecified) is never covered by a wider prefix such as `0.0.0.0/0`.
+
+**Ping does not work.** The server answers ICMP echo through unprivileged ICMP datagram sockets.
+On Linux the server's group must be in `net.ipv4.ping_group_range`:
+
+```sh
+sysctl net.ipv4.ping_group_range
+sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
+```
+
+Windows has no such setting. When the server cannot open an ICMP socket it logs
+`vpn: ICMP echo is unsupported on this server: <reason>` once, and TCP and UDP flows still work.
+Ping also needs an `allow` entry **without ports** that covers the host.
+
+**Large transfers stall or are dropped.** The VPN's MTU is 1400 by default, never below 1280, and
+the server never fragments: a packet bigger than the MTU closes the VPN channel. The server grants
+the lesser of what the client asks and its own limit, so a client behind a smaller path MTU should
+ask for less.
+
+## 7. Security notes
+
+- **The policy lives on the server.** A client asks; the server grants what the identity's `allow`
+  covers, narrowed to the request, and checks every TCP flow, UDP datagram and ping against it.
+  A modified client gets nothing more.
+- **The internal-address rule.** Loopback (`127.0.0.0/8`, `::1`), link-local and unspecified
+  addresses, and IPv4-mapped forms of them, are reached only through a prefix that lies wholly
+  inside that block, such as `127.0.0.1/32:5432/tcp`. `0.0.0.0/0` or `::/0` never reaches the
+  server's own services. This is what keeps a "reach the internet" identity from also reaching the
+  server's admin ports or cloud metadata endpoint.
+- **What the operator sees.** The server makes every connection, so its operator sees every
+  destination address and port, the timing and the volume. Inside TCP the server sees the bytes
+  unless the application uses TLS or SSH on top. The VPN does not hide your traffic from the
+  chisel server's operator; it hides it only from the network between you and the server.
+- **What the operator cannot see.** The client's private key never leaves the client, and
+  the server cannot sign in elsewhere as it.
+- **Revocation.** Remove the key (or its `vpn` entry) from the identities file and reload. Sessions
+  of a removed key close at once; a narrower `allow` applies to the next flow.
+
+## 8. Where it is tested
+
+- **Engine and flows:** `crates/client/tests/vpn.rs` (TCP, UDP, ICMP, closed ports, MTU, IPv4 and
+  IPv6, bulk transfer, idle expiry) against a real server.
+- **Policy and grammar:** `crates/core/src/vpn.rs`, `crates/core/src/identities.rs` and
+  `crates/core/tests/vpn_guide.rs` (this guide's JSON).
+- **Server:** `crates/server/tests/handle.rs` (the domain rule) and the server's own VPN tests.
+- **Binaries:** the `conformance/ext` suite, run with `EXT=1 make ratchet`.
+- **Behaviour rows:** B-190 to B-197 in [behaviour.md](behaviour.md).

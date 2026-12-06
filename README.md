@@ -119,6 +119,7 @@ The Go original builds from its own module: `cd upstream/chisel && go build`.
 With `--extended` on both sides, chisel-rs adds features that Go chisel does not have. Each is negotiated, so a Go peer, or a chisel-rs peer without `--extended`, still gets plain chisel:
 
 - **Client keys:** sign in with an ed25519 key from `ssh-keygen` instead of a password, with live revocation. See [docs/client-keys.md](docs/client-keys.md).
+- **VPN mode:** reach a private network through the server, per-identity policy, with no TUN and no root. See [docs/vpn.md](docs/vpn.md).
 - **One-command chains:** `chisel client --chain hop1,hop2 …` reaches a server through jump hops, like `ssh -J`. See [docs/chaining.md](docs/chaining.md#one-command-for-a-whole-chain).
 
 ## How it's tested
