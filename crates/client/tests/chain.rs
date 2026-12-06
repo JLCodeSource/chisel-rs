@@ -93,6 +93,12 @@ async fn chain_client(
     chain_client_on(jumps, last, &mut free_port, configure).await
 }
 
+/// Starts `client` and waits until it is connected.
+async fn connect(client: &Client) {
+    client.start().await.unwrap();
+    assert!(timeout(LONG, client.ready()).await.expect("connects"));
+}
+
 /// A port that is free when it is picked can be taken before the client binds it (another
 /// test's connection draws it as its ephemeral port; on Windows that is common), and the
 /// client then cannot listen (crs-vj13). Such a port must not fail the test: another is picked.
@@ -110,8 +116,7 @@ async fn a_port_taken_between_the_probe_and_the_client_is_picked_again() {
     )
     .await;
     assert_ne!(local, taken.local_addr().unwrap().port());
-    client.start().await.unwrap();
-    assert!(timeout(LONG, client.ready()).await.expect("connects"));
+    connect(&client).await;
     assert!(round_trips(local).await, "no round trip through the chain");
 }
 
@@ -161,8 +166,7 @@ async fn two_hops_tunnel_through_both_servers() {
     let a = server("chain-a").await;
     let b = server("chain-b").await;
     let (client, local) = chain_client(&[&a], &b, |_| {}).await;
-    client.start().await.unwrap();
-    assert!(timeout(LONG, client.ready()).await.expect("connects"));
+    connect(&client).await;
     assert!(round_trips(local).await, "no round trip through the chain");
 }
 
@@ -172,8 +176,7 @@ async fn three_hops_tunnel_through_every_server() {
     let b = server("chain-b").await;
     let c = server("chain-c").await;
     let (client, local) = chain_client(&[&a, &b], &c, |_| {}).await;
-    client.start().await.unwrap();
-    assert!(timeout(LONG, client.ready()).await.expect("connects"));
+    connect(&client).await;
     assert!(round_trips(local).await, "no round trip through the chain");
 }
 
@@ -203,8 +206,7 @@ async fn a_jump_hop_declares_the_next_hop_as_a_stdio_remote() {
     let a = logged_server("chain-a", Some(sink)).await;
     let b = server("chain-b").await;
     let (client, _) = chain_client(&[&a], &b, |_| {}).await;
-    client.start().await.unwrap();
-    assert!(timeout(LONG, client.ready()).await.expect("connects"));
+    connect(&client).await;
     let want = format!("remotes=stdio:{})", url(&b));
     let lines = lines.lock().unwrap();
     assert!(
@@ -223,8 +225,7 @@ async fn jump_hops_log_under_their_hop_and_the_last_hop_as_a_client() {
     let b = server("chain-b").await;
     let (sink, lines) = capture();
     let (client, _) = chain_client(&[&a], &b, |c| c.log = Some(sink.clone())).await;
-    client.start().await.unwrap();
-    assert!(timeout(LONG, client.ready()).await.expect("connects"));
+    connect(&client).await;
     let (a, b) = (url(&a), url(&b));
     let lines = lines.lock().unwrap();
     let has = |want: &str| lines.iter().any(|l| l.starts_with(want));
@@ -273,8 +274,7 @@ async fn every_hop_negotiates_and_extensions_are_the_last_hops() {
         };
         let (sink, lines) = capture();
         let (client, _) = chain_client(&[&a], &b, |c| c.log = Some(sink.clone())).await;
-        client.start().await.unwrap();
-        assert!(timeout(LONG, client.ready()).await.expect("connects"));
+        connect(&client).await;
         let agreed = client.extensions().expect("connected");
         let (jump_says, last_says, last_domain) = if jump_extended {
             (NONE_AGREED, DECLINED, None)
