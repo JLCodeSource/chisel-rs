@@ -121,11 +121,12 @@ class Crate(unittest.TestCase):
         test = (ROOT / "crates" / "tun-helper" / "tests" / "real_tun.rs").read_text()
         self.assertIn('#![cfg(target_os = "linux")]', test)
 
-    def test_the_startup_line_does_not_list_the_allowed_uids(self):
-        """CodeQL's rust/cleartext-logging flags it; the count says what an operator needs."""
+    def test_the_startup_line_says_nothing_of_the_allowed_users(self):
+        """CodeQL's rust/cleartext-logging taints the allowed-users list, through .len() too:
+        the line names the socket only, and the users are in the helper's arguments."""
         main = (self.SRC / "main.rs").read_text()
-        self.assertNotIn("policy.allowed_uids\n", main)
-        self.assertNotRegex(main, r"uids \{:\?\}")
+        self.assertNotIn("allowed_uids.len()", main)
+        self.assertNotRegex(main, r"eprintln!\([^;]*allowed_uids")
 
 
 if __name__ == "__main__":
