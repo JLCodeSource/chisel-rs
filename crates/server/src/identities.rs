@@ -141,12 +141,6 @@ impl Identities {
             .cloned()
     }
 
-    /// The VPN addresses of the identity named `name`: `None` without a VPN pool, or when it
-    /// has no `vpn` entry.
-    pub fn addresses(&self, name: &str) -> Option<Addresses> {
-        self.read().addresses.get(name).copied()
-    }
-
     /// The identity's `vpn` policy and its addresses from one snapshot, so a reload cannot
     /// land between the two reads: `None` when it has no `vpn` entry.
     pub fn vpn_grant(&self, name: &str) -> Option<VpnGrant> {
@@ -267,6 +261,11 @@ pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    /// The identity's VPN addresses, if it has a `vpn` entry and the server a pool.
+    fn addresses(ids: &Identities, name: &str) -> Option<Addresses> {
+        ids.vpn_grant(name)?.addresses
+    }
+
     /// A throwaway identities file holding `json`, removed on drop.
     pub(crate) struct File(pub std::path::PathBuf);
 
@@ -363,7 +362,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let grant = ids.vpn_grant("alice").expect("alice has a vpn entry");
-        assert_eq!(grant.addresses, ids.addresses("alice"));
+        assert!(grant.addresses.is_some());
         assert_eq!(ids.vpn_grant("nobody"), None);
         file.rewrite(&without.to_string());
         ids.reload().unwrap();
@@ -431,17 +430,17 @@ pub(crate) mod tests {
         )
         .unwrap();
         let pool = vpn_pool();
-        let alice_addresses = ids.addresses("alice").expect("alice has a vpn entry");
+        let alice_addresses = addresses(&ids, "alice").expect("alice has a vpn entry");
         assert!(pool.v4.contains(alice_addresses.v4.into()));
         assert!(pool.v6.contains(alice_addresses.v6.into()));
-        let bob = ids.addresses("bob").unwrap();
+        let bob = addresses(&ids, "bob").unwrap();
         assert_eq!(bob.v4, std::net::Ipv4Addr::new(100, 99, 0, 7));
         assert!(pool.v6.contains(bob.v6.into()));
-        assert_eq!(ids.addresses("ci"), None, "no vpn entry");
+        assert_eq!(addresses(&ids, "ci"), None, "no vpn entry");
         ids.reload().unwrap();
-        assert_eq!(ids.addresses("alice"), Some(alice_addresses));
+        assert_eq!(addresses(&ids, "alice"), Some(alice_addresses));
         let no_pool = file.load();
-        assert_eq!(no_pool.addresses("alice"), None);
+        assert_eq!(addresses(&no_pool, "alice"), None);
     }
 
     #[test]
