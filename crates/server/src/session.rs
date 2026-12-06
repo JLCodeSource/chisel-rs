@@ -371,6 +371,7 @@ where
             packets_open: false,
             udp_flows: Arc::default(),
             live_flows: Default::default(),
+            offering: None,
             first_request: first_request.clone(),
             authenticated: authenticated.clone(),
             opened: opened.clone(),
@@ -499,6 +500,8 @@ struct ChiselHandler {
     udp_flows: Arc<AtomicUsize>,
     /// The established VPN flows, closed when a reload stops allowing them.
     live_flows: crate::vpn::LiveFlows,
+    /// Set once this session has offered (0013 §2): the registry learns when it ends.
+    offering: Option<OfferingSession>,
     /// Set once the first request has arrived, to stop the config deadline.
     first_request: Arc<AtomicBool>,
     /// Notified once the client has authenticated: the config deadline starts then.
@@ -653,6 +656,7 @@ impl ChiselHandler {
             .iter()
             .filter(|c| c.name != identities::CAPABILITY.name || self.identity.is_some())
             .filter(|c| c.name != mappings_wire::CAPABILITY.name || self.mapping_policy().is_some())
+            .filter(|c| c.name != vpn::OFFER_CAPABILITY.name || self.options.vpn_offers.is_some())
             .copied()
             .collect()
     }
@@ -691,6 +695,70 @@ impl ChiselHandler {
             };
             answer.data.insert(name.to_owned(), data.to_value());
         }
+    }
+}
+
+/// A session that has offered networks (0013 §2): the registry learns when it ends.
+struct OfferingSession {
+    offers: Arc<crate::vpn::Offers>,
+    identity: String,
+}
+
+impl Drop for OfferingSession {
+    fn drop(&mut self) {
+        self.offers.disconnect(&self.identity);
+    }
+}
+
+impl ChiselHandler {
+    /// `vpn-offer@D` (0013 §2): this identity's offers, each judged on its own, or the reason
+    /// the request fails.
+    fn vpn_offer(&mut self, payload: &[u8]) -> GlobalRequestReply {
+        let (id, who) = (self.id, self.who());
+        let (Some(offers), Some(principal)) =
+            (self.options.vpn_offers.clone(), self.identity.clone())
+        else {
+            return GlobalRequestReply::Failure(b"vpn-offer not allowed for this user".to_vec());
+        };
+        if self.offering.is_none() {
+            offers.connect(&principal.name);
+            self.offering = Some(OfferingSession {
+                offers: offers.clone(),
+                identity: principal.name.clone(),
+            });
+        }
+        match offers.declare(&principal.name, self.vpn_policy().as_ref(), payload) {
+            Ok(judged) => {
+                for offer in &judged.accepted {
+                    info!(
+                        self.options.log,
+                        "session#{id}: vpn: accepted offer {offer} from {who}"
+                    );
+                }
+                for (offer, code, owner) in &judged.refused {
+                    let owner = owner
+                        .as_ref()
+                        .map_or(String::new(), |o| format!(" (owned by {o})"));
+                    info!(
+                        self.options.log,
+                        "session#{id}: vpn: refused offer {offer} from {who}: {code}{owner}"
+                    );
+                }
+                GlobalRequestReply::Success(serde_json::to_vec(&judged.reply).expect("serialises"))
+            }
+            Err(e) => {
+                info!(self.options.log, "session#{id}: vpn: refused {who}: {e}");
+                GlobalRequestReply::Failure(e.into_bytes())
+            }
+        }
+    }
+
+    /// `<name>@<domain>` for this session, when it agreed `vpn-offer` and `vpn` with a server
+    /// that accepts offers: otherwise `vpn-offer@D` is unknown to it.
+    fn vpn_offer_wire_name(&self) -> Option<String> {
+        self.options.vpn_offers.as_ref()?;
+        self.agreed.version(vpn::OFFER_CAPABILITY.name)?;
+        self.vpn_wire_name(vpn::OFFER)
     }
 }
 
@@ -1283,6 +1351,9 @@ impl Handler for ChiselHandler {
             && self.vpn_wire_name(vpn::SETUP).as_deref() == Some(name)
         {
             return Ok(self.vpn_setup(data));
+        }
+        if self.phase == Phase::Configured && self.vpn_offer_wire_name().as_deref() == Some(name) {
+            return Ok(self.vpn_offer(data));
         }
         Ok(match (self.phase, name) {
             (Phase::Configured, "ping") => GlobalRequestReply::Success(b"pong".to_vec()),

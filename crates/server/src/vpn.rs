@@ -11,9 +11,11 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use chisel_core::log::Logger;
 use chisel_core::mappings::Proto;
+use chisel_core::offers::{Limits as OfferLimits, Offer, OfferReply, OfferRequest, Registry};
 use chisel_core::vpn::pool::Addresses;
 use chisel_core::vpn::{Prefix, SetupReply, SetupRequest, VpnPolicy, grant, granted_mtu, inspect};
 use chisel_tunnel::packets;
@@ -153,17 +155,85 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Killable<S> {
 /// The owned offers of every session of the server (0013 §2, §3), and what an offer must not
 /// collide with.
 pub struct Offers {
-    registry: std::sync::Mutex<chisel_core::offers::Registry>,
-    limits: chisel_core::offers::Limits,
+    registry: std::sync::Mutex<Registry>,
+    limits: OfferLimits,
+}
+
+/// What a session's offers amount to once judged.
+pub struct Judged {
+    /// The reply to send.
+    pub reply: OfferReply,
+    /// The accepted offers, as written.
+    pub accepted: Vec<String>,
+    /// The refused offers, as written, with the `Code`, and the owner of an overlapping range
+    /// (for the server's log alone, never the reply).
+    pub refused: Vec<(String, &'static str, Option<String>)>,
 }
 
 impl Offers {
     /// Offers whose claims outlive their owner's last session by `hold`.
-    pub fn new(hold: std::time::Duration, limits: chisel_core::offers::Limits) -> Offers {
+    pub fn new(hold: Duration, limits: OfferLimits) -> Offers {
         Offers {
-            registry: std::sync::Mutex::new(chisel_core::offers::Registry::new(hold)),
+            registry: std::sync::Mutex::new(Registry::new(hold)),
             limits,
         }
+    }
+
+    /// A session of `identity` started: its claims stand while it lives, and for the hold
+    /// time after (0013 §8).
+    pub fn connect(&self, identity: &str) {
+        self.registry
+            .lock()
+            .unwrap()
+            .connect(identity, Instant::now());
+    }
+
+    /// A session of `identity` ended.
+    pub fn disconnect(&self, identity: &str) {
+        self.registry
+            .lock()
+            .unwrap()
+            .disconnect(identity, Instant::now());
+    }
+
+    /// `vpn-offer@D` (0013 §2): replace `identity`'s offers by those in `payload`, each judged
+    /// against the identity's `offer` rules, the server's limits and the other identities'
+    /// claims. `Err` is the failure text of a request that cannot be judged at all.
+    pub fn declare(
+        &self,
+        identity: &str,
+        policy: Option<&VpnPolicy>,
+        payload: &[u8],
+    ) -> Result<Judged, String> {
+        let rules = match policy {
+            Some(policy) if !policy.offer.is_empty() => &policy.offer,
+            _ => return Err("vpn-offer not allowed for this identity".into()),
+        };
+        let invalid = |e: String| format!("invalid vpn-offer request: {e}");
+        let request: OfferRequest =
+            serde_json::from_slice(payload).map_err(|e| invalid(e.to_string()))?;
+        let offers = request
+            .offers
+            .iter()
+            .map(Offer::from_wire)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(invalid)?;
+        let declared = self.registry.lock().unwrap().declare(
+            identity,
+            offers,
+            rules,
+            &self.limits,
+            Instant::now(),
+        );
+        Ok(Judged {
+            reply: OfferReply::from_declared(&declared),
+            accepted: declared.accepted.iter().map(ToString::to_string).collect(),
+            refused: declared
+                .refused
+                .iter()
+                .map(|(o, r)| (o.to_string(), r.code.as_str(), r.owner.clone()))
+                .collect(),
+        })
     }
 }
 
