@@ -14,7 +14,7 @@ import subprocess
 import unittest
 from pathlib import Path
 
-from workflow_jobs import WORKFLOWS, job, jobs, needs, condition, top
+from workflow_jobs import WORKFLOWS, gate_problems, job, jobs, top
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / ".gitleaks.toml"
@@ -106,10 +106,7 @@ class Workflow(unittest.TestCase):
 
     def test_a_gate_always_reports(self):
         self.assertEqual(list(jobs(self.text)), ["gitleaks", "gate"])
-        gate = job(self.text, "gate")
-        self.assertEqual(needs(gate), ["gitleaks"])
-        self.assertEqual(condition(gate), "always()")
-        self.assertIn("ci-gate verdict", gate)
+        self.assertEqual(gate_problems(self.text, ["gitleaks"]), [])
 
 
 if __name__ == "__main__":
