@@ -146,6 +146,39 @@ class BehaviourCheck(unittest.TestCase):
         self.assertIn("B-002", r.stderr)
         self.assertIn("TestBeta", r.stderr)
 
+    def checked(self, doc):
+        """`--check` over a catalogue `doc`, after `--write`, so only its rows can fail it."""
+        root = self.tree(doc=doc)
+        run(root, "--write")
+        return run(root, "--check")
+
+    def test_check_fails_on_a_duplicate_b_number(self):
+        # Parallel PRs add rows in different places, which git merges without a conflict.
+        dup = DOC.replace("| B-010 | `X`", "| B-002 | `X`")
+        r = self.checked(dup)
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("B-002", r.stderr)
+        self.assertIn("already used", r.stderr)
+
+    def test_check_names_every_duplicate_with_its_lines(self):
+        dup = DOC.replace("| B-010 | `X`", "| B-001 | `X`").replace("| B-011 | `Y`", "| B-001 | `Y`")
+        r = self.checked(dup)
+        self.assertEqual(r.stderr.count("B-001"), 2, r.stderr)
+        self.assertIn("line", r.stderr)
+
+    def test_check_fails_on_numbers_out_of_order_in_a_table(self):
+        swapped = DOC.replace("| B-003 |", "| B-9003 |")
+        r = self.checked(swapped)
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("B-004", r.stderr)
+        self.assertIn("after B-9003", r.stderr)
+
+    def test_check_allows_a_lower_number_in_another_table_and_gaps(self):
+        # Tables are by topic: a row's number is only ordered within its own table.
+        other = DOC.replace("| B-010 | `X`", "| B-110 | `X`").replace("| B-011 | `Y`", "| B-111 | `Y`")
+        gaps = other.replace("| B-005 |", "| B-050 |")
+        self.assertEqual(self.checked(gaps).returncode, 0)
+
     def test_check_ignores_ellipsis_shorthand(self):
         root = self.tree()
         run(root, "--write")
