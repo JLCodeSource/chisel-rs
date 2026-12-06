@@ -107,7 +107,7 @@ class RusshSuite(unittest.TestCase):
         )
 
     def test_caches_the_russh_target_dir(self):
-        self.assertRegex(self.job, r"Swatinem/rust-cache@\S+\n\s+with:\n\s+workspaces: vendor/russh")
+        self.assertRegex(self.job, r"Swatinem/rust-cache@\S+(?: # \S+)?\n\s+with:\n\s+workspaces: vendor/russh")
 
 
 if __name__ == "__main__":

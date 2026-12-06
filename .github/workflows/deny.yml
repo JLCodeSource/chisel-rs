@@ -6,6 +6,8 @@ name: Deny
 #   pull request.
 # The tool is pinned: a new release brings new checks, which belong in a reviewed bump.
 on:
+  # GitHub's merge queue tests queued PRs combined with dev (crs-mergequeue).
+  merge_group:
   pull_request:
   schedule:
     - cron: "17 6 * * *" # daily, 06:17 UTC
@@ -24,8 +26,9 @@ jobs:
     outputs:
       run: ${{ steps.filter.outputs.run }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           fetch-depth: 2
       - id: filter
         env:
@@ -39,8 +42,10 @@ jobs:
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: taiki-e/install-action@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: cargo-deny@0.22.3
       - run: cargo deny --manifest-path Cargo.toml --workspace check
@@ -55,7 +60,9 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - env:
           NEEDS: ${{ toJSON(needs) }}
         run: python3 scripts/ci-gate verdict

@@ -22,8 +22,9 @@ jobs:
     name: Commit messages and red/green order
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           fetch-depth: 0
       - name: Lint the pushed or pull request commits
         env:
@@ -35,11 +36,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # Full history: test_upstream_tree.py diffs upstream/chisel against the synced upstream commit.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           fetch-depth: 0
       # test_cross_vet.py vets throwaway Go modules (scripts/cross-vet).
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: stable
           check-latest: true
@@ -58,3 +60,11 @@ jobs:
         run: python3 scripts/yanked-check
       - name: The unsafe inventory is in step with the tree
         run: python3 scripts/unsafe-check
+      - name: Workflows pass the zizmor security audit
+        # Pinned to an exact version so a new audit never fails an unrelated change; bump it
+        # deliberately. Deliberate exceptions carry an inline `zizmor: ignore[...]` reason.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -m pip install --quiet 'zizmor==1.33.1'
+          zizmor --no-progress .github/workflows

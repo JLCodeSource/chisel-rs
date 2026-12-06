@@ -9,15 +9,18 @@ import unittest
 from workflow_jobs import top, workflow
 
 # The workflows behind the dev ruleset's required checks (the gates, commit lint, the scripts
-# tests, spelling and CodeQL's Analyze jobs).
+# tests, spelling and CodeQL's Analyze jobs), plus the cargo-deny, e2e and gitleaks gates.
 REQUIRED = [
     "ci.yml",
     "codeql.yml",
     "commit-lint.yml",
     "conformance.yml",
     "crates.yml",
+    "deny.yml",
+    "e2e.yml",
     "fuzz.yml",
     "rust.yml",
+    "secrets.yml",
     "semver.yml",
     "spelling.yml",
 ]
