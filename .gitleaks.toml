@@ -1,0 +1,40 @@
+# gitleaks configuration (crs-wwxa.4). The default rules apply; what is allowed below is public
+# test data, and each entry says why. A real secret is never allowed here: rotate it instead.
+title = "chisel-rs"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Golden and test key material: keys derived from fixed seeds, upstream chisel's key-format test data, the patched russh's key tests, the CLI proxy test's TLS backend and Go's ACME account key. All public test data (scripts/test_secret_scan.py lists them with reasons)."
+paths = [
+  '''^fixtures/''',
+  '''^upstream/chisel/share/ccrypto/testdata/''',
+  '''^vendor/russh/''',
+  '''^crates/cli/tests/fixtures/backend\.key$''',
+  '''^crates/server/src/acme\.rs$''',
+  '''^crates/core/src/keys\.rs$''',
+  '''^docs/decisions/0006-client-key-identity\.md$''',
+]
+
+[[allowlists]]
+description = "Paths that exist only in history: the Go tree before it moved to upstream/chisel, the old rust/ and spikes/ trees, and tests that generated or moved their keys. They held the same kind of public test data as above."
+paths = [
+  '''^rust/''',
+  '''^spikes/''',
+  '''^share/ccrypto/testdata/''',
+  '''^test/e2e/tls/''',
+  '''^crates/client/tests/keys/''',
+  '''^crates/server/src/identities\.rs$''',
+]
+
+[[allowlists]]
+description = "Key fingerprints and WebSocket handshake nonces in tests: a SHA256 fingerprint is public by design, and Sec-WebSocket-Key is a random nonce of the handshake, not a credential."
+targetRules = ["generic-api-key"]
+paths = [
+  '''^conformance/http_test\.go$''',
+  '''^crates/cli/tests/http\.rs$''',
+  '''^crates/tunnel/tests/ws\.rs$''',
+  '''^crates/core/src/identities\.rs$''',
+  '''^fuzz/src/lib\.rs$''',
+]
