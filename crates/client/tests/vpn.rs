@@ -1353,6 +1353,19 @@ mod engine {
             self.sockets.get_mut::<tcp::Socket>(handle)
         }
 
+        /// Everything `handle`'s socket has received so far, appended to `into`.
+        fn read_into(&mut self, handle: SocketHandle, into: &mut Vec<u8>) {
+            let socket = self.socket(handle);
+            if socket.can_recv() {
+                socket
+                    .recv(|bytes| {
+                        into.extend_from_slice(bytes);
+                        (bytes.len(), ())
+                    })
+                    .unwrap();
+            }
+        }
+
         /// Move packets between the device and the stack, once.
         fn poll(&mut self) {
             while let Ok(packet) = self.end.from_tunnel.try_recv() {
@@ -1421,14 +1434,7 @@ mod engine {
                 if socket.can_send() && sent < TOTAL {
                     sent += socket.send_slice(&data[sent..]).unwrap();
                 }
-                if socket.can_recv() {
-                    socket
-                        .recv(|bytes| {
-                            got.extend_from_slice(bytes);
-                            (bytes.len(), ())
-                        })
-                        .unwrap();
-                }
+                s.read_into(conn, &mut got);
                 got.len() == TOTAL
             })
             .await;
@@ -1501,15 +1507,7 @@ mod engine {
         let mut read = Vec::with_capacity(SLOW_TOTAL);
         stack
             .until("the stalled flow's bytes", |s| {
-                let socket = s.socket(slow);
-                if socket.can_recv() {
-                    socket
-                        .recv(|bytes| {
-                            read.extend_from_slice(bytes);
-                            (bytes.len(), ())
-                        })
-                        .unwrap();
-                }
+                s.read_into(slow, &mut read);
                 read.len() == SLOW_TOTAL
             })
             .await;
