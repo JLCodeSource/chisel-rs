@@ -5,7 +5,6 @@
 
 use chisel_tun_helper::linux::Linux;
 use chisel_tun_helper::server::Backend;
-use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::process::Command;
 
@@ -47,8 +46,6 @@ fn a_tun_gets_its_mtu_address_and_routes_and_they_go_with_it() {
         .unwrap();
     assert!(!ip(&["route", "show", "dev", "chiseltest0"]).contains("10.99.0.0/16"));
     drop(fd);
-    let mut buf = String::new();
-    let _ = std::io::empty().read_to_string(&mut buf);
     assert!(
         !ip(&["link", "show"]).contains("chiseltest0"),
         "the device goes with its last descriptor"

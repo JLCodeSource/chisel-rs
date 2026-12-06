@@ -221,7 +221,6 @@ pub fn serve_connection(
 pub(crate) mod tests {
     use super::*;
     use crate::client::Helper;
-    use std::os::fd::AsRawFd;
     use std::sync::{Arc, Mutex};
     use std::thread;
 
@@ -432,6 +431,5 @@ pub(crate) mod tests {
         let _fd = helper.open_tun("chisel0", 1400).unwrap();
         drop(helper);
         handle.join().unwrap();
-        let _ = std::io::stdout().as_raw_fd();
     }
 }
