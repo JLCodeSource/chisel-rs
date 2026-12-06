@@ -26,13 +26,13 @@ pub const CAPABILITY: Capability = Capability {
 
 /// The `vpn-offer` extension (0013 §2): version 1, with wire names of its own.
 pub const OFFER_CAPABILITY: Capability = Capability {
-    name: "",
-    versions: &[0],
+    name: "vpn-offer",
+    versions: &[1],
     wire_names: true,
 };
 
 /// The request that declares the offered networks (0013 §2), before its `@<domain>`.
-pub const OFFER: &str = "";
+pub const OFFER: &str = "vpn-offer";
 
 /// The global request that sets the VPN up (0007 §2.1), before its `@<domain>`.
 pub const SETUP: &str = "vpn-setup";
@@ -206,28 +206,59 @@ impl<'de> Deserialize<'de> for AllowEntry {
 /// An identity's `vpn` entry in the identities file (0007 §7, 0006 §8): the prefixes it may
 /// reach, each optionally limited to ports and a protocol. Absent, or with an empty `allow`, the identity has no VPN.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawPolicy")]
 pub struct VpnPolicy {
     pub allow: Vec<AllowEntry>,
     /// The networks this identity may offer to the server (0013 §3); empty: none.
-    #[serde(skip)]
     pub offer: Vec<Rule>,
     /// The offered networks this identity may reach as a consumer (0013 §6).
-    #[serde(skip)]
     pub reach: Vec<Rule>,
     /// Rules that win over every allow-type entry, in both directions (0013 §10).
-    #[serde(skip)]
     pub deny: Vec<Rule>,
     /// A static IPv4 address from the server's pool (§3); `None`: derived from the name.
-    #[serde(default)]
     pub address4: Option<Ipv4Addr>,
     /// A static IPv6 address from the server's pool (§3); `None`: derived from the name.
-    #[serde(default)]
     pub address6: Option<Ipv6Addr>,
     /// Resolvers granted to the client, in place of the server's `--vpn-dns`; each must be
     /// inside `allow`.
-    #[serde(default)]
     pub dns: Vec<IpAddr>,
+}
+
+/// An identity's `vpn` entry as written: `allow` may be absent when the entry offers or
+/// reaches (0013 §3), but an entry with none of the three is not a VPN entry.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPolicy {
+    allow: Option<Vec<AllowEntry>>,
+    offer: Option<Vec<Rule>>,
+    reach: Option<Vec<Rule>>,
+    #[serde(default)]
+    deny: Vec<Rule>,
+    #[serde(default)]
+    address4: Option<Ipv4Addr>,
+    #[serde(default)]
+    address6: Option<Ipv6Addr>,
+    #[serde(default)]
+    dns: Vec<IpAddr>,
+}
+
+impl TryFrom<RawPolicy> for VpnPolicy {
+    type Error = String;
+
+    fn try_from(raw: RawPolicy) -> Result<VpnPolicy, String> {
+        if raw.allow.is_none() && raw.offer.is_none() && raw.reach.is_none() {
+            return Err("missing field `allow`".into());
+        }
+        Ok(VpnPolicy {
+            allow: raw.allow.unwrap_or_default(),
+            offer: raw.offer.unwrap_or_default(),
+            reach: raw.reach.unwrap_or_default(),
+            deny: raw.deny,
+            address4: raw.address4,
+            address6: raw.address6,
+            dns: raw.dns,
+        })
+    }
 }
 
 impl VpnPolicy {

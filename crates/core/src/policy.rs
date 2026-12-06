@@ -151,7 +151,7 @@ pub struct Rule {
     pub proto: Option<Proto>,
 }
 
-fn parse_proto(s: &str) -> Result<Proto, String> {
+pub(crate) fn parse_proto(s: &str) -> Result<Proto, String> {
     match s {
         "tcp" => Ok(Proto::Tcp),
         "udp" => Ok(Proto::Udp),
@@ -159,7 +159,7 @@ fn parse_proto(s: &str) -> Result<Proto, String> {
     }
 }
 
-fn parse_ports(s: &str) -> Result<Ports, String> {
+pub(crate) fn parse_ports(s: &str) -> Result<Ports, String> {
     Ports::parse(s).ok_or_else(|| {
         format!("ports {s:?}: expected ports and ranges from 1 to 65535, such as 22,8000-8099")
     })

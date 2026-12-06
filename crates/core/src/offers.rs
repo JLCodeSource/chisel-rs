@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::mappings::{Ports, Proto};
-use crate::policy::{Dest, Rule};
+use crate::policy::{Dest, Rule, parse_ports, parse_proto};
 use crate::prefix::Prefix;
 
 /// One offered network: a prefix, and optionally the ports and protocol offered of it
@@ -167,7 +167,11 @@ pub enum FlowRefusal {
 
 impl fmt::Display for FlowRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        unimplemented!("{self:?}")
+        f.write_str(match self {
+            FlowRefusal::NotOffered => "not inside an accepted offer",
+            FlowRefusal::InternalAddress => "an internal address no accepted offer names",
+            FlowRefusal::PortProto => "the port or protocol is not offered",
+        })
     }
 }
 
@@ -175,7 +179,20 @@ impl fmt::Display for FlowRefusal {
 /// accepted offer, an internal address only when an offer's prefix lies wholly inside its
 /// block, and the port and protocol are the offer's. The client's own lists (§10) are not here.
 pub fn check_flow(offers: &[Offer], dst: SocketAddr, proto: Proto) -> Result<(), FlowRefusal> {
-    unimplemented!("{offers:?} {dst} {proto}")
+    let ip = dst.ip();
+    let holding: Vec<&Offer> = offers.iter().filter(|o| o.net.contains(ip)).collect();
+    if holding.is_empty() {
+        return Err(FlowRefusal::NotOffered);
+    }
+    let reaching: Vec<&Offer> = holding.into_iter().filter(|o| o.net.reaches(ip)).collect();
+    if reaching.is_empty() {
+        return Err(FlowRefusal::InternalAddress);
+    }
+    if reaching.iter().any(|o| o.allows(dst.port(), proto)) {
+        Ok(())
+    } else {
+        Err(FlowRefusal::PortProto)
+    }
 }
 
 /// One offer on the wire (0013 §2): `{"Net":"192.168.1.0/24","Ports":"22,443","Proto":"tcp"}`.
@@ -192,12 +209,20 @@ pub struct WireOffer {
 impl Offer {
     /// The offer as sent in a `vpn-offer@D` request.
     pub fn to_wire(&self) -> WireOffer {
-        unimplemented!("{self:?}")
+        WireOffer {
+            net: self.net,
+            ports: self.ports.as_ref().map(ToString::to_string),
+            proto: self.proto.map(|p| p.to_string()),
+        }
     }
 
     /// An offer from the wire; `Err` says what is invalid about it.
     pub fn from_wire(wire: &WireOffer) -> Result<Offer, String> {
-        unimplemented!("{wire:?}")
+        Ok(Offer {
+            net: wire.net,
+            ports: wire.ports.as_deref().map(parse_ports).transpose()?,
+            proto: wire.proto.as_deref().map(parse_proto).transpose()?,
+        })
     }
 }
 
@@ -231,7 +256,18 @@ pub struct OfferReply {
 impl OfferReply {
     /// The reply for `declared`; an overlap never names the other identity.
     pub fn from_declared(declared: &Declared) -> OfferReply {
-        unimplemented!("{declared:?}")
+        OfferReply {
+            accepted: declared.accepted.iter().map(Offer::to_wire).collect(),
+            refused: declared
+                .refused
+                .iter()
+                .map(|(offer, refusal)| RefusedOffer {
+                    offer: offer.to_wire(),
+                    code: refusal.code.as_str().into(),
+                    reason: refusal.reason.clone(),
+                })
+                .collect(),
+        }
     }
 }
 
@@ -497,7 +533,7 @@ mod tests {
     /// names the block does, for that address alone.
     #[test]
     fn an_incoming_flow_reaches_an_internal_address_only_when_an_offer_names_its_block() {
-        let wide = offers(&["0.0.0.0/1", "169.254.0.0/15", "fe80::/9"]);
+        let wide = offers(&["0.0.0.0/1", "169.254.0.0/15", "::/1", "fe80::/9"]);
         for d in [
             "127.0.0.1:80",
             "169.254.169.254:80",
