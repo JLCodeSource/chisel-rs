@@ -303,19 +303,8 @@ mod tests {
 
     #[test]
     fn a_proxy_url_is_logged_without_its_password() {
-        let cases = [
-            (
-                "http://puser:s3cret@127.0.0.1:3128",
-                "http://puser:xxxxx@127.0.0.1:3128",
-            ),
-            ("socks5://u:p@h:1080/x?y=1", "socks5://u:xxxxx@h:1080/x?y=1"),
-            ("http://u:@h:1", "http://u:xxxxx@h:1"),
-            ("http://puser@h:1", "http://puser@h:1"),
-            ("http://h:1/a@b:c", "http://h:1/a@b:c"),
-        ];
-        for (raw, redacted) in cases {
-            assert_eq!(Proxy::parse(raw).unwrap().redacted(), redacted, "{raw}");
-        }
+        let proxy = Proxy::parse("socks5://u:s3cret@h:1080/x?y=1").unwrap();
+        assert_eq!(proxy.redacted(), "socks5://u:xxxxx@h:1080/x?y=1");
         let err = Proxy::parse("http://u:s3cret%zz@h:1").unwrap_err();
         assert!(
             !err.contains("s3cret") && err.contains("u:xxxxx@h:1"),

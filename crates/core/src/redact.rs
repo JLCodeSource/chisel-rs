@@ -66,6 +66,7 @@ mod tests {
     #[test]
     fn a_url_loses_its_password_only() {
         assert_eq!(url("http://u:p@h:1/x?y=1"), "http://u:xxxxx@h:1/x?y=1");
+        assert_eq!(url("http://u:@h:1"), "http://u:xxxxx@h:1");
         assert_eq!(url("http://u@h:1"), "http://u@h:1");
         assert_eq!(url("http://h:1/a@b:c"), "http://h:1/a@b:c");
         assert_eq!(url("h:1"), "h:1");
