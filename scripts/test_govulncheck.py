@@ -7,11 +7,9 @@ merge, so it is not gated; its known findings are recorded in UPSTREAM.md.
 
 import re
 import unittest
-from pathlib import Path
 
-from workflow_jobs import WORKFLOWS, job
+from workflow_jobs import ROOT, WORKFLOWS, job
 
-ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "govulncheck-conformance"
 CONFORMANCE_CI = WORKFLOWS / "conformance.yml"
 

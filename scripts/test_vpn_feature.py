@@ -13,11 +13,9 @@ brings in smoltcp, the userspace TCP/IP stack that terminates a packet device's 
 
 import tomllib
 import unittest
-from pathlib import Path
 
-from workflow_jobs import WORKFLOWS, job
+from workflow_jobs import ROOT, WORKFLOWS, job
 
-ROOT = Path(__file__).resolve().parent.parent
 
 
 def manifest(crate):
