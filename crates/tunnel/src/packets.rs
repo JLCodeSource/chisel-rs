@@ -25,15 +25,31 @@ pub async fn pump<S>(
     stream: S,
     mtu: usize,
     outgoing: &mut mpsc::Receiver<Vec<u8>>,
-    mut deliver: impl FnMut(Vec<u8>) -> bool,
+    deliver: impl FnMut(Vec<u8>) -> bool,
 ) -> (Counts, Option<FrameError>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut counts = Counts::default();
+    let error = pump_counting(stream, mtu, outgoing, deliver, &mut counts).await;
+    (counts, error)
+}
+
+/// [`pump`], adding to the caller's `counts` as it goes, so that a caller whose future is
+/// dropped mid-pump (a session that ended) still has what the channel carried.
+pub async fn pump_counting<S>(
+    stream: S,
+    mtu: usize,
+    outgoing: &mut mpsc::Receiver<Vec<u8>>,
+    mut deliver: impl FnMut(Vec<u8>) -> bool,
+    counts: &mut Counts,
+) -> Option<FrameError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (mut from_peer, mut to_peer) = tokio::io::split(stream);
     let mut frames = FrameReader::new(mtu);
     let (mut buf, mut out) = (vec![0u8; 16 * 1024], Vec::new());
-    let mut counts = Counts::default();
     let mut outgoing_open = true;
     let error = 'serve: loop {
         tokio::select! {
@@ -72,5 +88,5 @@ where
         }
     };
     let _ = to_peer.shutdown().await;
-    (counts, error)
+    error
 }

@@ -2899,6 +2899,45 @@ pub(crate) mod tests {
             assert!(reason.contains("CHISEL_UDP_MAX_CONNS"), "{reason}");
         }
 
+        /// §4: when the client disconnects with its packet channel still open, the session
+        /// is dropped, and the packet channel's closing counts are still logged.
+        #[tokio::test]
+        async fn a_disconnect_logs_the_packet_channels_closing_counts() {
+            let (_file, ids) = identities("close-counts");
+            let (log, lines) = captured();
+            let (options, mut egress) = vpn_server(&ids, log);
+            let (handle, _, _stop) = configured(options, alice(), BOTH).await;
+            let reply = handle
+                .global_request(&setup_request(), b"{}")
+                .await
+                .unwrap();
+            assert!(matches!(reply, GlobalRequestReply::Success(_)), "{reply:?}");
+            let channel = handle
+                .channel_open_custom(packets_channel(), b"")
+                .await
+                .unwrap();
+            let mut stream = channel.into_stream();
+            let ping = ipv4(ICMP, [10, 0, 0, 5]);
+            stream
+                .write_all(&frames(&[ipv4(ICMP, [8, 8, 8, 8]), ping.clone()]))
+                .await
+                .unwrap();
+            assert_eq!(egress.next().await, Some(ping));
+            // The channel stays open: it is the session that goes away.
+            handle
+                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                .await
+                .unwrap();
+            let want = "vpn: packet channel closed (sent 1, received 0, dropped 1)";
+            for _ in 0..100 {
+                if lines.lock().unwrap().iter().any(|l| l.contains(want)) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            panic!("no closing counts logged: {:#?}", lines.lock().unwrap());
+        }
+
         /// §2.2, §7: after setup, packets within policy reach the egress, its packets reach
         /// the client, and there is one packet channel per session.
         #[tokio::test]

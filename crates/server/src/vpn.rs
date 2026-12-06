@@ -131,6 +131,37 @@ pub struct Counts {
     pub dropped: u64,
 }
 
+/// Logs a packet channel's closing counts when dropped.
+struct ClosingCounts {
+    pumped: packets::Counts,
+    log: Logger,
+    prefix: String,
+}
+
+impl From<packets::Counts> for Counts {
+    fn from(pumped: packets::Counts) -> Counts {
+        Counts {
+            sent: pumped.from_peer,
+            received: pumped.to_peer,
+            dropped: pumped.dropped,
+        }
+    }
+}
+
+impl Drop for ClosingCounts {
+    fn drop(&mut self) {
+        let counts = Counts::from(self.pumped);
+        debug!(
+            self.log,
+            "{}: packet channel closed (sent {}, received {}, dropped {})",
+            self.prefix,
+            counts.sent,
+            counts.received,
+            counts.dropped
+        );
+    }
+}
+
 /// Serve one `vpn-packets@D` channel until either side ends it or a frame is malformed.
 pub async fn serve_packets<S>(
     stream: S,
@@ -164,23 +195,19 @@ where
             Err(_) => false,
         }
     };
-    let (pumped, error) = packets::pump(stream, mtu, &mut from_egress, deliver).await;
+    // The guard logs the counts when this future ends, however it ends: the channel
+    // closing, or the session being dropped and the task with it (0007 §4).
+    let mut closing = ClosingCounts {
+        pumped: packets::Counts::default(),
+        log: log.clone(),
+        prefix: prefix.clone(),
+    };
+    let error =
+        packets::pump_counting(stream, mtu, &mut from_egress, deliver, &mut closing.pumped).await;
     if let Some(e) = error {
         debug!(log, "{prefix}: {e}; closing the packet channel");
     }
-    let counts = Counts {
-        sent: pumped.from_peer,
-        received: pumped.to_peer,
-        dropped: pumped.dropped,
-    };
-    debug!(
-        log,
-        "{prefix}: packet channel closed (sent {}, received {}, dropped {})",
-        counts.sent,
-        counts.received,
-        counts.dropped
-    );
-    counts
+    Counts::from(closing.pumped)
 }
 
 /// Datagrams from a UDP flow's destination waiting for the channel; beyond this they are
