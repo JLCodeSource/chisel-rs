@@ -6,4 +6,12 @@
                  public-key authentication; defaults to the CHISEL_IDENTITY environment
                  variable. A server that does not accept client keys (Go chisel, or
                  chisel-rs without --extended) gets the --auth password instead.
-
+  --vpn-socks    VPN in userspace mode, unprivileged and with no TUN device: serve a
+                 SOCKS5 proxy into the VPN on this local address (a bare port listens
+                 on 127.0.0.1). Each connection through it is made by the server, on
+                 its own network. Needs a server started with --extended --vpn whose
+                 identities file gives this client's --identity a vpn entry. With it,
+                 no remote is needed.
+  --vpn-route    A network to reach through the VPN, such as 10.0.0.0/8 (repeatable);
+                 the server grants it narrowed to the identity's policy. Without it,
+                 the client asks for everything the policy allows. Needs --vpn-socks.

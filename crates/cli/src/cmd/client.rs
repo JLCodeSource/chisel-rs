@@ -1,10 +1,11 @@
 //! `chisel client`: the flags, `--header`/`--hostname`/`--sni` and process concerns (pid
 //! file, signals) around the [`Client`] handle. Flag names match the Go original's.
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use chisel_core::duration::parse_duration;
-use chisel_rs::client::vpn::VpnConfig;
+use chisel_rs::client::vpn::{RouteError, VpnConfig};
 use chisel_rs::client::{Client, Config};
 use clap::Args;
 
@@ -105,19 +106,50 @@ impl ClientArgs {
         if self.identity.is_some() {
             used.push("--identity");
         }
+        if self.vpn_socks.is_some() {
+            used.push("--vpn-socks");
+        }
+        if !self.vpn_route.is_empty() {
+            used.push("--vpn-route");
+        }
         used
     }
 
     /// `--vpn-route` without `--vpn-socks`: a usage error.
     pub fn vpn_flags_need_vpn_socks(&self) -> Result<(), String> {
+        if !self.vpn_route.is_empty() && self.vpn_socks.is_none() {
+            return Err("flag --vpn-route requires --vpn-socks".into());
+        }
         Ok(())
     }
 }
 
 /// The VPN of `--vpn-socks` and `--vpn-route`, or `None` without them.
 fn vpn_config(args: &ClientArgs) -> Result<Option<VpnConfig>, String> {
-    let _ = args;
-    Ok(None)
+    let Some(socks) = &args.vpn_socks else {
+        return Ok(None);
+    };
+    let invalid = |flag: &str, why: String| format!("invalid value for flag {flag}: {why}");
+    let addr = match socks.parse::<u16>() {
+        Ok(port) => SocketAddr::from(([127, 0, 0, 1], port)),
+        Err(_) => socks.parse().map_err(|_| {
+            invalid(
+                "--vpn-socks",
+                format!("{socks:?}: not a port or an address:port"),
+            )
+        })?,
+    };
+    let mut vpn = VpnConfig::default();
+    vpn.socks = Some(addr);
+    vpn.routes = args
+        .vpn_route
+        .iter()
+        .map(|r| {
+            r.parse()
+                .map_err(|e: RouteError| invalid("--vpn-route", e.to_string()))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Some(vpn))
 }
 
 /// Run the client, reconnecting per `--max-retry-count`, until SIGINT/SIGTERM.
