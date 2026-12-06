@@ -279,6 +279,28 @@ mod tests {
         }
     }
 
+    /// Review crs-wwxa.8: the cloud metadata services that are not link-local `169.254.169.254`
+    /// are as private as it is, so a broad prefix does not reach them either.
+    #[test]
+    fn other_cloud_metadata_addresses_are_internal() {
+        for ip in [
+            "100.100.100.200",
+            "192.0.0.192",
+            "168.63.129.16",
+            "fd00:ec2::254",
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(internal(ip), "{ip}");
+            assert!(
+                !p("0.0.0.0/0").reaches(ip) && !p("::/0").reaches(ip),
+                "{ip}"
+            );
+            assert!(Prefix::host(ip).reaches(ip), "{ip} by its own entry");
+        }
+        assert!(!internal("100.100.100.201".parse().unwrap()));
+        assert!(!internal("fd00:ec2::255".parse().unwrap()));
+    }
+
     /// Review crs-wwxa.8: a v4-mapped address is dialled as its IPv4 host, so a prefix that
     /// is not itself in `::ffff:0:0/96` never reaches it: `::/0` is IPv6 only, as the IPv4
     /// prefixes already are.
