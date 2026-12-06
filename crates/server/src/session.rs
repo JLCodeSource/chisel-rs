@@ -2376,6 +2376,46 @@ pub(crate) mod tests {
             assert!(lines.iter().any(|l| l.contains(&want)), "{lines:#?}");
         }
 
+        /// 0006 §8: with a VPN pool, the grant line names the addresses the client holds, so
+        /// a server log maps a VPN address back to the identity and key.
+        #[tokio::test]
+        async fn the_grant_line_names_the_clients_addresses() {
+            let file = File::new(
+                "session-vpn-grant-addresses",
+                &serde_json::json!({"alice": {"keys": [alice().line], "vpn": {
+                    "allow": ["10.1.0.0/16"],
+                    "address4": "100.99.0.7",
+                    "address6": "fd00:99::7",
+                }}}),
+            );
+            let pool = chisel_core::vpn::pool::Pool::derived("session-test")
+                .with(&["100.99.0.0/16".into(), "fd00:99::/48".into()])
+                .unwrap();
+            let ids = Arc::new(
+                Identities::load(
+                    file.path(),
+                    Arc::default(),
+                    crate::log::stderr(),
+                    Some(pool),
+                )
+                .unwrap(),
+            );
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _, _stop) = configured(options, alice(), BOTH).await;
+            let reply = handle
+                .global_request(&setup_request(), b"{}")
+                .await
+                .unwrap();
+            assert!(matches!(reply, GlobalRequestReply::Success(_)), "{reply:?}");
+            let want = format!(
+                "vpn: granted routes 10.1.0.0/16 (mtu 1400) addresses 100.99.0.7, fd00:99::7 to alice (key {})",
+                alice().fingerprint
+            );
+            let lines = lines.lock().unwrap().clone();
+            assert!(lines.iter().any(|l| l.contains(&want)), "{lines:#?}");
+        }
+
         /// §7: an identity without a `vpn` entry is refused, and the refusal logged.
         #[tokio::test]
         async fn setup_is_refused_to_an_identity_without_vpn() {
