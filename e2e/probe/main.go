@@ -214,7 +214,7 @@ func httpOnce(args []string, expect string) error {
 
 // socksConnect opens a SOCKS5 session to proxy and sends cmd for host:port, the name left to
 // the proxy to resolve: it returns the control connection and the reply's bound address.
-func socksConnect(proxy string, cmd byte, host string, port int) (net.Conn, *net.UDPAddr, error) {
+func socksConnect(proxy string, cmd byte, host string, port uint16) (net.Conn, *net.UDPAddr, error) {
 	c, err := net.DialTimeout("tcp", proxy, 2*time.Second)
 	if err != nil {
 		return nil, nil, err
@@ -230,7 +230,7 @@ func socksConnect(proxy string, cmd byte, host string, port int) (net.Conn, *net
 	}
 	req := []byte{5, cmd, 0, 3, byte(len(host))}
 	req = append(req, host...)
-	req = binary.BigEndian.AppendUint16(req, uint16(port))
+	req = binary.BigEndian.AppendUint16(req, port)
 	if _, err := c.Write(req); err != nil {
 		return fail(err)
 	}
@@ -261,13 +261,14 @@ func socksConnect(proxy string, cmd byte, host string, port int) (net.Conn, *net
 	return c, &net.UDPAddr{IP: ip, Port: int(binary.BigEndian.Uint16(tail[:]))}, nil
 }
 
-func hostPort(s string) (string, int, error) {
+// hostPort splits HOST:PORT; the port must fit 16 bits.
+func hostPort(s string) (string, uint16, error) {
 	host, p, err := net.SplitHostPort(s)
 	if err != nil {
 		return "", 0, err
 	}
-	port, err := strconv.Atoi(p)
-	return host, port, err
+	port, err := strconv.ParseUint(p, 10, 16)
+	return host, uint16(port), err
 }
 
 func socksTCPOnce(args []string, expect string) error {
@@ -311,7 +312,7 @@ func socksUDPOnce(args []string, expect string) error {
 	u.SetDeadline(time.Now().Add(3 * time.Second))
 	pkt := []byte{0, 0, 0, 3, byte(len(host))}
 	pkt = append(pkt, host...)
-	pkt = binary.BigEndian.AppendUint16(pkt, uint16(port))
+	pkt = binary.BigEndian.AppendUint16(pkt, port)
 	pkt = append(pkt, ping...)
 	if _, err := u.Write(pkt); err != nil {
 		return err
