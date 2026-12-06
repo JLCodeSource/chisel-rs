@@ -20,6 +20,29 @@ fn set(v: &Option<String>) -> bool {
 const AUTH_IN_ARGV: &str = "--auth on the command line is visible in the process list to every \
      local user: set $AUTH or use --authfile instead";
 
+/// Print `warnings` stamped and prefixed with `role`, as the library's own lines are.
+fn print(role: &str, warnings: Vec<String>) {
+    for warning in warnings {
+        chisel_core::log::print_stamped(&format!("{role}: Warning: {warning}"));
+    }
+}
+
+/// Warn of what `args` leaves exposed, for a server started from this process's command line.
+pub fn warn_server(args: &ServerArgs) {
+    print(
+        "server",
+        server(args, &std::env::args().collect::<Vec<_>>()),
+    );
+}
+
+/// Warn of what `args` leaves exposed, for a client started from this process's command line.
+pub fn warn_client(args: &ClientArgs) {
+    print(
+        "client",
+        client(args, &std::env::args().collect::<Vec<_>>()),
+    );
+}
+
 /// The warnings for a server started with `args` from `argv`.
 pub fn server(args: &ServerArgs, argv: &[String]) -> Vec<String> {
     let mut out = Vec::new();
@@ -43,7 +66,7 @@ pub fn server(args: &ServerArgs, argv: &[String]) -> Vec<String> {
                 .to_owned(),
         );
     }
-    out.into_iter().map(|w| format!("Warning: {w}")).collect()
+    out
 }
 
 /// The warnings for a client started with `args` from `argv`.
@@ -67,7 +90,7 @@ pub fn client(args: &ClientArgs, argv: &[String]) -> Vec<String> {
             "--tls-skip-verify: the server's certificate is not checked; use --tls-ca".to_owned(),
         );
     }
-    out.into_iter().map(|w| format!("Warning: {w}")).collect()
+    out
 }
 
 #[cfg(test)]
