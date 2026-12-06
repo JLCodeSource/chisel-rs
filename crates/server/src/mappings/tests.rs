@@ -1288,8 +1288,12 @@ async fn connections_racing_a_remove_are_closed_or_refused() {
                     let mut conns = Vec::new();
                     while !stop.load(std::sync::atomic::Ordering::SeqCst) {
                         if let Ok(conn) = std::net::TcpStream::connect(&addr) {
-                            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-                            conns.push(conn);
+                            // The remove may already have reset the connection; macOS then
+                            // answers set_read_timeout with EINVAL. That is a closed
+                            // connection, a valid outcome of the race: drop it.
+                            if conn.set_read_timeout(Some(Duration::from_secs(5))).is_ok() {
+                                conns.push(conn);
+                            }
                         }
                     }
                     conns
