@@ -179,7 +179,7 @@ impl Hub {
     /// Append `event` to the audit file, if there is one.
     pub(super) fn audit(&self, log: &Logger, event: &Event) {
         if let Some(audit) = &self.settings.audit
-            && let Err(e) = audit.append(event, chrono::Utc::now())
+            && let Err(e) = audit.append(event, jiff::Timestamp::now())
         {
             info!(log, "Failed to write the mappings audit file: {e}");
         }
