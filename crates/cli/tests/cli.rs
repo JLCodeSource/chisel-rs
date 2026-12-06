@@ -388,6 +388,11 @@ fn usage_errors_exit_one_with_help_and_error_on_stderr() {
             Some("flag --vpn requires --extended"),
         ),
         (
+            &["server", "--extended", "--vpn"],
+            "Usage: chisel server [options]",
+            Some("flag --vpn requires --extension-domain"),
+        ),
+        (
             &["server", "--vpn-dns", "10.0.0.53"],
             "Usage: chisel server [options]",
             Some("flag --vpn-dns requires --extended"),

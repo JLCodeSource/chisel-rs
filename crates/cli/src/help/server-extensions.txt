@@ -13,7 +13,7 @@
   --mappings-audit
                  Append every mapping request and teardown to this file, one JSON object
                  per line.
-  --vpn          Offer VPN mode to clients (needs --extension-domain). Only key
+  --vpn          Offer VPN mode to clients (requires --extension-domain). Only key
                  identities with a "vpn" entry may use it, and only towards the prefixes
                  it allows. Ping through the VPN uses unprivileged ICMP sockets: on Linux
                  the server's group must be in net.ipv4.ping_group_range, and it is not

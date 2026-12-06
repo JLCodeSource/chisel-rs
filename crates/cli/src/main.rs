@@ -73,7 +73,8 @@ impl Command {
     fn check_extension_flags(&self) -> Result<(), String> {
         match self {
             Command::Server(a) => cmd::require_extended(a.extended, &a.extension_flags())
-                .and_then(|()| a.vpn_flags_need_vpn()),
+                .and_then(|()| a.vpn_flags_need_vpn())
+                .and_then(|()| a.flags_need_domain()),
             Command::Client(a) => cmd::require_extended(a.extended, &a.extension_flags())
                 .and_then(|()| a.vpn_flags_need_vpn_socks()),
         }

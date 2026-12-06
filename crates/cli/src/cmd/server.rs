@@ -131,6 +131,31 @@ impl ServerArgs {
         used
     }
 
+    /// The extension flags given whose extension has wire names, so they need an
+    /// `--extension-domain` (decision 0005 §4). Each such extension adds its own.
+    fn domain_flags(&self) -> Vec<&'static str> {
+        let mut used = Vec::new();
+        if self.vpn {
+            used.push("--vpn");
+        }
+        used
+    }
+
+    /// A flag that needs `--extension-domain` without it (or with an empty one): a usage
+    /// error naming the first.
+    pub fn flags_need_domain(&self) -> Result<(), String> {
+        let has_domain = self
+            .extension_domain
+            .as_deref()
+            .is_some_and(|d| !d.is_empty());
+        chisel_core::extensions::require_domain(
+            has_domain,
+            &self.domain_flags(),
+            "--extension-domain",
+        )
+        .map_err(|m| format!("flag {m}"))
+    }
+
     /// `--vpn-pool` and `--vpn-dns` without `--vpn`: a usage error naming the first.
     pub fn vpn_flags_need_vpn(&self) -> Result<(), String> {
         let given = [
@@ -286,6 +311,35 @@ mod tests {
             without.vpn_flags_need_vpn(),
             Err("flag --vpn-pool requires --vpn".to_string())
         );
+    }
+
+    /// Decision 0005 §4: `--vpn` has wire names, so it needs `--extension-domain`; a usage
+    /// error otherwise, like `--extended`.
+    #[test]
+    fn flags_with_wire_names_need_an_extension_domain() {
+        let args = ServerArgs {
+            extended: true,
+            vpn: true,
+            ..ServerArgs::default()
+        };
+        assert_eq!(
+            args.flags_need_domain(),
+            Err("flag --vpn requires --extension-domain".to_string())
+        );
+        let empty = ServerArgs {
+            extension_domain: Some(String::new()),
+            ..args.clone()
+        };
+        assert!(
+            empty.flags_need_domain().is_err(),
+            "an empty domain is none"
+        );
+        let with = ServerArgs {
+            extension_domain: Some("chisel.example".into()),
+            ..args
+        };
+        assert_eq!(with.flags_need_domain(), Ok(()));
+        assert_eq!(ServerArgs::default().flags_need_domain(), Ok(()));
     }
 
     /// Decision 0011: the mapping flags are extension flags and reach the config.
