@@ -8,6 +8,7 @@ use chisel_core::duration::{env_duration, parse_duration};
 use chisel_core::extensions::{Capability, Extensions, Negotiation, require_extended};
 use chisel_core::lifecycle::Lifecycle;
 use chisel_core::log::{LogSink, Logger};
+use chisel_core::redact::{self, HeaderNames, Secret};
 use chisel_core::remote::{Remote, decode_remote};
 use chisel_core::users::parse_auth;
 use tokio::sync::{oneshot, watch};
@@ -24,7 +25,7 @@ use crate::tls;
 ///
 /// Unlike the `chisel` binary, the library does not read `$AUTH`; it does read the
 /// `CHISEL_*` tuning variables, as Go's library does.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct Config {
     /// The chisel server: a URL, or `host:port` (http is assumed).
@@ -79,7 +80,7 @@ pub struct Config {
 
 /// A jump hop of a chain (decision 0012 §4): its server and the per-connection settings of
 /// [`Config`] for it. `proxy` stays [`Config`]'s, and reaches the first hop.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct Hop {
     /// The hop's chisel server: a URL, or `host:port` (http is assumed).
@@ -96,6 +97,20 @@ pub struct Hop {
     pub tls: TlsConfig,
 }
 
+impl std::fmt::Debug for Hop {
+    /// Without the credentials: `auth` and the header values.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hop")
+            .field("server", &redact::url(&self.server))
+            .field("fingerprint", &self.fingerprint)
+            .field("auth", &Secret(&self.auth))
+            .field("keepalive", &self.keepalive)
+            .field("headers", &HeaderNames(&self.headers))
+            .field("tls", &self.tls)
+            .finish()
+    }
+}
+
 impl Default for Hop {
     fn default() -> Self {
         Hop {
@@ -106,6 +121,34 @@ impl Default for Hop {
             headers: Vec::new(),
             tls: TlsConfig::default(),
         }
+    }
+}
+
+impl std::fmt::Debug for Config {
+    /// Without the credentials: `auth`, the proxy's password, the header values, an inline
+    /// identity key and the TLS key.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("server", &redact::url(&self.server))
+            .field("remotes", &self.remotes)
+            .field("fingerprint", &self.fingerprint)
+            .field("auth", &Secret(&self.auth))
+            .field("keepalive", &self.keepalive)
+            .field("max_retry_count", &self.max_retry_count)
+            .field("min_retry_interval", &self.min_retry_interval)
+            .field("max_retry_interval", &self.max_retry_interval)
+            .field("proxy", &redact::url(&self.proxy))
+            .field("headers", &HeaderNames(&self.headers))
+            .field("tls", &self.tls)
+            .field("verbose", &self.verbose)
+            .field("log", &self.log)
+            .field("extended", &self.extended)
+            .field("extension_domain", &self.extension_domain)
+            .field("chain", &self.chain)
+            .field("identity", &Secret(&self.identity))
+            .field("vpn", &self.vpn)
+            .field("mappings_list_interval", &self.mappings_list_interval)
+            .finish()
     }
 }
 
@@ -136,7 +179,7 @@ impl Default for Config {
 }
 
 /// A client's TLS settings (Go `client.TLSConfig`).
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 #[non_exhaustive]
 pub struct TlsConfig {
     /// Accept any server certificate.
@@ -149,6 +192,18 @@ pub struct TlsConfig {
     pub key: String,
     /// The TLS server name (SNI). Empty: the server URL's host.
     pub server_name: String,
+}
+
+impl std::fmt::Debug for TlsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsConfig")
+            .field("skip_verify", &self.skip_verify)
+            .field("ca", &self.ca)
+            .field("cert", &self.cert)
+            .field("key", &Secret(&self.key))
+            .field("server_name", &self.server_name)
+            .finish()
+    }
 }
 
 /// Why a client could not be built, started or kept running. `Display` is the line the
@@ -805,5 +860,59 @@ mod tests {
         let spec = format!("127.0.0.1:{port}:udpsocks");
         let remotes = validate_remotes(&[spec]).expect("udpsocks must validate");
         assert!(remotes[0].udpsocks);
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    /// A `{:?}` of a config in an embedder's log must not print a credential (crs-wwxa.12).
+    #[test]
+    fn a_configs_debug_text_holds_no_secret() {
+        let hop = Hop {
+            server: "hop.example:1".into(),
+            auth: "hopuser:MARK-hop-pw".into(),
+            headers: vec![("Authorization".into(), "Bearer MARK-hop-header".into())],
+            tls: TlsConfig {
+                key: "MARK-hop-tls-key".into(),
+                ..TlsConfig::default()
+            },
+            ..Hop::default()
+        };
+        let mut config = Config {
+            server: "server.example:2".into(),
+            auth: "user:MARK-auth-pw".into(),
+            proxy: "http://puser:MARK-proxy-pw@proxy.example:3".into(),
+            headers: vec![("Authorization".into(), "Bearer MARK-header".into())],
+            identity: "-----BEGIN OPENSSH PRIVATE KEY-----\nMARK-identity".into(),
+            tls: TlsConfig {
+                key: "MARK-tls-key".into(),
+                ..TlsConfig::default()
+            },
+            ..Config::default()
+        };
+        config.chain = vec![hop];
+        let text = format!("{config:?}");
+        for secret in [
+            "MARK-hop-pw",
+            "MARK-hop-header",
+            "MARK-hop-tls-key",
+            "MARK-auth-pw",
+            "MARK-proxy-pw",
+            "MARK-header",
+            "MARK-identity",
+            "MARK-tls-key",
+        ] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+        for shown in [
+            "server.example:2",
+            "hop.example:1",
+            "Authorization",
+            "puser",
+        ] {
+            assert!(text.contains(shown), "{shown} missing from {text}");
+        }
     }
 }
