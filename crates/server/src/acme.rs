@@ -571,7 +571,18 @@ impl Manager {
         let io = |e: std::io::Error| e.to_string();
         std::fs::create_dir_all(dir).map_err(io)?;
         let path = dir.join(name);
-        std::fs::write(&path, data).map_err(io)?;
+        // Created private, so the key is never readable between writing and restricting it;
+        // a file that already exists (from an earlier, looser build) is restricted too.
+        {
+            use std::io::Write;
+            chisel_core::fsperm::private_options()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&path)
+                .and_then(|mut file| file.write_all(data))
+                .map_err(io)?;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

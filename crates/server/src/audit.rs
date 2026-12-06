@@ -3,7 +3,7 @@
 //! file as one JSON object per line.
 
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::Write;
 use std::sync::Mutex;
 
@@ -94,7 +94,7 @@ pub(crate) struct AuditFile {
 impl AuditFile {
     /// Open (or create) `path` for appending; `Err` is the startup message.
     pub fn open(path: &str) -> Result<AuditFile, String> {
-        let file = OpenOptions::new()
+        let file = chisel_core::fsperm::private_options()
             .create(true)
             .append(true)
             .open(path)
@@ -202,6 +202,18 @@ mod tests {
 
     fn at(s: &str) -> chrono::DateTime<chrono::Utc> {
         s.parse().unwrap()
+    }
+
+    /// The audit file names identities and addresses: only its owner may read it.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_audit_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_path("mode");
+        AuditFile::open(path.to_str().unwrap()).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

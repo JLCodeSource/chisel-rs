@@ -39,22 +39,13 @@ pub fn hops(
 
 /// The file can hold passwords: warn, but run, when group or others can read it (decision
 /// 0012 §1, as OpenSSH does for keys; Go's `--authfile` has no check at all).
-#[cfg(unix)]
 fn warn_if_readable_by_others(path: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    let Ok(meta) = std::fs::metadata(path) else {
-        return;
-    };
-    let mode = meta.permissions().mode() & 0o777;
-    if mode & 0o044 != 0 {
-        chisel_core::log::print_stamped(&format!(
-            "client: chain file {path} is readable by group or others (mode {mode:o}); it can hold passwords"
-        ));
+    if let Some(warning) =
+        chisel_core::fsperm::secret_file_warning(path, "chain file", "it can hold passwords")
+    {
+        chisel_core::log::print_stamped(&format!("client: {warning}"));
     }
 }
-
-#[cfg(not(unix))]
-fn warn_if_readable_by_others(_: &str) {}
 
 /// `--chain url1,url2`: one hop per server, with only the inherited TLS options.
 fn list(spec: &str, inherited: Inherited<'_>) -> Result<Vec<Hop>, String> {

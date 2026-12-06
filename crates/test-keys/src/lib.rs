@@ -41,6 +41,19 @@ pub fn security_key() -> PrivateKey {
     PrivateKey::new(KeypairData::SkEd25519(sk), "chisel-rs test key").expect("a key")
 }
 
+/// `contents` in a new file private to its owner, as a real key file is.
+fn write_private(path: &std::path::Path, contents: &str) {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(path)
+        .and_then(|mut f| f.write_all(contents.as_bytes()))
+        .expect("temporary file");
+}
+
 /// A file in a fresh directory under the temporary directory, removed with its directory
 /// when dropped.
 pub struct TempFile(std::path::PathBuf);
@@ -57,7 +70,7 @@ impl TempFile {
         ));
         std::fs::create_dir_all(&dir).expect("temporary directory");
         let path = dir.join(name);
-        std::fs::write(&path, contents).expect("temporary file");
+        write_private(&path, contents);
         TempFile(path)
     }
 
