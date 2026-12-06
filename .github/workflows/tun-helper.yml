@@ -1,0 +1,67 @@
+name: TUN helper
+# The privileged helper that owns the VPN's TUN (crs-10g.5, docs/vpn-helper.md). Its unit tests
+# run in rust.yml with everything else; this workflow runs the one test that needs root and
+# /dev/net/tun, under sudo. It is its own workflow so the sudo step stays off the main one.
+on:
+  pull_request:
+    branches: [main, dev]
+  push:
+    branches: [main, dev]
+    paths: ["crates/tun-helper/**", "Cargo.toml", "Cargo.lock", ".github/workflows/tun-helper.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  # Pull requests are filtered here, not on the trigger, so the workflow always starts and
+  # the gate below always reports (crs-rgax). Pushes keep the filter on the trigger.
+  changes:
+    name: Path filter
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          PATHS: '["crates/tun-helper/**", "Cargo.toml", "Cargo.lock", ".github/workflows/tun-helper.yml"]'
+        run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
+
+  real-tun:
+    name: Real TUN under sudo
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the test as the runner user, run it as root
+        run: |
+          set -o pipefail
+          exe=$(cargo test -p chisel-rs-tun-helper --test real_tun --no-run --message-format=json \
+            | python3 -c 'import json,sys; print([m["executable"] for m in map(json.loads, sys.stdin) if m.get("executable") and m["target"]["name"] == "real_tun"][0])')
+          ls -l /dev/net/tun
+          sudo "$exe" --nocapture 2>&1 | tee real_tun.log
+          # The test skips itself, saying why, without root or /dev/net/tun: a skip here is a failure.
+          if grep -q SKIPPED real_tun.log; then echo "the real-TUN test skipped itself"; exit 1; fi
+
+  # The required check (docs/orchestration.md, "Branch protection"): passes when every job
+  # passed or the path filter skipped it, fails when one failed or was cancelled. always(),
+  # because a skipped gate would count as passing.
+  gate:
+    name: TUN helper gate
+    needs: [changes, real-tun]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci-gate verdict

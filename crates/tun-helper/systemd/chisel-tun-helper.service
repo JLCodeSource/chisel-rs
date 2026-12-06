@@ -1,0 +1,46 @@
+# chisel-tun-helper: creates the VPN's TUN for an unprivileged chisel-rs client (crs-10g.5).
+#
+# Install: copy the binary to /usr/local/bin, this file to /etc/systemd/system, change
+# --allow-user to the account that runs the chisel client, then
+#   systemctl daemon-reload && systemctl enable --now chisel-tun-helper
+# docs/vpn-helper.md has the rest.
+[Unit]
+Description=chisel-rs TUN helper (owns the VPN's TUN for an unprivileged client)
+Documentation=https://github.com/JLCodeSource/chisel-rs/blob/main/docs/vpn-helper.md
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/chisel-tun-helper --allow-user alice --socket /run/chisel-tun-helper/helper.sock
+Restart=on-failure
+
+# Not root: a dynamic user that holds CAP_NET_ADMIN and nothing else.
+DynamicUser=yes
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+
+# The socket's directory, /run/chisel-tun-helper. Who may use the helper is decided by the
+# peer's uid (--allow-user), not by this mode.
+RuntimeDirectory=chisel-tun-helper
+RuntimeDirectoryMode=0755
+
+# The helper has no network code: a Unix socket for its client, netlink for `ip`, and the one
+# device it creates TUNs through. It must stay in the host's network namespace (no
+# PrivateNetwork=), because that is where the TUN and its routes have to be.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
