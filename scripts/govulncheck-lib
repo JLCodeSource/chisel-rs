@@ -1,0 +1,15 @@
+# Sourced by govulncheck-conformance and govulncheck-upstream (bead crs-wwxa.2): the pinned
+# govulncheck version, the repository root, and a scratch directory with the tool installed.
+#
+# Needs `set -euo pipefail` in the caller. After sourcing, $root, $bins and $bins/tool/govulncheck
+# exist, and $bins is removed when the caller exits.
+
+GOVULNCHECK_VERSION=v1.10.0
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+bins="$(mktemp -d)"
+trap 'rm -rf "$bins"' EXIT
+
+# Install the pinned govulncheck, from inside a module (go install needs one).
+install_govulncheck() {
+  GOBIN="$bins/tool" go install "golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION"
+}
