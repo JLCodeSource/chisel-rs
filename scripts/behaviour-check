@@ -15,7 +15,7 @@ conformance/*_test.go (and conformance/ext/*_test.go) that no row references.
            conformance/ext/*_test.go, an extension test is in no
            conformance/expectations/ext/<combo>.txt, an extension test is
            named by no row (every extension test is documented), or two rows
-           have the same text (a renumbering leftover).
+           have the same text (a renumbering leftover), or a B-number is used twice.
 
 Reading the Conformance cell of a row:
   * `TestName` tokens in backticks are tests. `…Suffix` shorthand is ignored.
@@ -52,8 +52,10 @@ FUNC_RE = re.compile(r"^func (Test\w+)\(", re.M)
 
 
 class Row:
-    def __init__(self, id_, area, behaviour, cell):
+    def __init__(self, id_, area, behaviour, cell, line=0, table=0):
         self.id = id_
+        self.line = line
+        self.table = table
         self.area = area
         self.behaviour = behaviour
         self.tests = list(dict.fromkeys(TEST_RE.findall(cell)))
@@ -73,8 +75,8 @@ def split_row(line):
 def parse_catalogue(text):
     """Rows in order, each tagged with its `## ` area; summary block skipped."""
     text = text.split(START)[0]
-    rows, area, conf_idx = [], None, None
-    for line in text.splitlines():
+    rows, area, conf_idx, table = [], None, None, 0
+    for number, line in enumerate(text.splitlines(), 1):
         m = AREA_RE.match(line)
         if m and not line.startswith("###"):
             area = m.group(1)
@@ -84,9 +86,10 @@ def parse_catalogue(text):
         cells = [c.strip() for c in split_row(line)]
         if cells[:1] == ["ID"] and "Conformance" in cells:
             conf_idx = cells.index("Conformance")
+            table += 1
         elif cells and re.fullmatch(r"B-\d+", cells[0]) and conf_idx is not None:
             cell = cells[conf_idx] if conf_idx < len(cells) else ""
-            rows.append(Row(cells[0], area, cells[1], cell))
+            rows.append(Row(cells[0], area, cells[1], cell, number, table))
     return rows
 
 
@@ -99,6 +102,18 @@ def duplicate_rows(text):
         if cells and re.fullmatch(r"B-\d+", cells[0]):
             seen.setdefault(tuple(cells[1:]), []).append(cells[0])
     return [ids for ids in seen.values() if len(ids) > 1]
+
+
+def check_numbering(rows):
+    """Problems with the B-numbers: one used twice. Parallel PRs add rows in different
+    places, which git merges without a conflict, so the catalogue itself has to refuse a
+    repeat. (Order is not checked: the tables are by topic and dev's rows are not sorted.)"""
+    problems, first = [], {}
+    for r in rows:
+        if r.id in first:
+            problems.append(f"line {r.line}: {r.id} is already used on line {first[r.id]}")
+        first.setdefault(r.id, r.line)
+    return problems
 
 
 def read_names(path):
@@ -267,6 +282,7 @@ def main():
             f"{' and '.join(ids)} have the same text: keep the number others cite, drop the rest"
             for ids in duplicate_rows(text)
         ]
+        problems += check_numbering(rows)
         if START not in text or END not in text:
             problems.append("docs/behaviour.md has no SUMMARY block")
         elif replace_summary(text, body) != text:
