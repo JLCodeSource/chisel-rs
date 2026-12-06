@@ -1,11 +1,13 @@
 //! Serving one client of the helper: who may ask, what it may ask, and the state of its TUNs.
 
-use std::io;
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
 use std::net::IpAddr;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 
-use crate::protocol::Cidr;
+use crate::fdpass::send_with_fd;
+use crate::protocol::{self, Cidr, Command, MAX_LINE, Reply};
 
 /// What the helper does to the system; [`crate::linux::Linux`] really does it, and a test
 /// double records it.
@@ -42,19 +44,177 @@ impl Policy {
     }
 }
 
-/// The uid of the process at the other end of `stream`, as the kernel reports it.
+/// The uid of the process at the other end of `stream`, as the kernel reports it
+/// (`SO_PEERCRED`): the peer cannot forge it.
 pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
-    todo!("{stream:?}")
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(cred.uid)
+}
+
+/// One line without its newline; `None` at a clean end of the stream. A longer line than
+/// [`MAX_LINE`] is an error: the stream cannot be resynchronised after it.
+fn read_line(stream: &mut impl Read) -> io::Result<Option<String>> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if stream.read(&mut byte)? == 0 {
+            return if line.is_empty() {
+                Ok(None)
+            } else {
+                Err(io::ErrorKind::UnexpectedEof.into())
+            };
+        }
+        if byte[0] == b'\n' {
+            return String::from_utf8(line)
+                .map(Some)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "not UTF-8"));
+        }
+        if line.len() + 1 >= MAX_LINE {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
+        }
+        line.push(byte[0]);
+    }
+}
+
+/// What one connection has: its TUNs, and the routes it added to each.
+#[derive(Default)]
+struct Session {
+    tuns: HashMap<String, Vec<Cidr>>,
+}
+
+impl Session {
+    fn routes(&self) -> usize {
+        self.tuns.values().map(Vec::len).sum()
+    }
+
+    fn tun(&mut self, name: &str) -> Result<&mut Vec<Cidr>, String> {
+        self.tuns
+            .get_mut(name)
+            .ok_or_else(|| format!("no tun {name} on this connection"))
+    }
+
+    /// Run one command; the descriptor to hand over with an `ok`, if the command made one.
+    fn run(
+        &mut self,
+        policy: &Policy,
+        backend: &mut dyn Backend,
+        command: Command,
+    ) -> Result<Option<OwnedFd>, String> {
+        let failed = |e: io::Error| e.to_string();
+        match command {
+            Command::OpenTun { name, mtu } => {
+                protocol::valid_name(&name, &policy.name_prefix).map_err(|e| e.to_string())?;
+                if self.tuns.contains_key(&name) {
+                    return Err(format!("tun {name} is already open on this connection"));
+                }
+                if self.tuns.len() >= policy.max_tuns {
+                    return Err(format!("at most {} tuns per connection", policy.max_tuns));
+                }
+                let fd = backend.open_tun(&name, mtu).map_err(failed)?;
+                self.tuns.insert(name, Vec::new());
+                Ok(Some(fd))
+            }
+            Command::Addr { name, cidr } => {
+                self.tun(&name)?;
+                backend
+                    .add_addr(&name, cidr.addr, cidr.len)
+                    .map_err(failed)?;
+                Ok(None)
+            }
+            Command::RouteAdd { name, prefix } => {
+                let total = self.routes();
+                let routes = self.tun(&name)?;
+                if routes.contains(&prefix) {
+                    return Err(format!("{prefix} is already routed to {name}"));
+                }
+                if total >= policy.max_routes {
+                    return Err(format!(
+                        "at most {} routes per connection",
+                        policy.max_routes
+                    ));
+                }
+                backend.add_route(&name, prefix).map_err(failed)?;
+                routes.push(prefix);
+                Ok(None)
+            }
+            Command::RouteDel { name, prefix } => {
+                let routes = self.tun(&name)?;
+                let at = routes
+                    .iter()
+                    .position(|r| *r == prefix)
+                    .ok_or_else(|| format!("{prefix} is not a route this connection added"))?;
+                backend.del_route(&name, prefix).map_err(failed)?;
+                routes.remove(at);
+                Ok(None)
+            }
+            Command::Close { name } => {
+                self.tun(&name)?;
+                self.release(backend, &name);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Forget `name` and remove its routes (best effort: the device itself goes with its last
+    /// descriptor).
+    fn release(&mut self, backend: &mut dyn Backend, name: &str) {
+        for prefix in self.tuns.remove(name).unwrap_or_default() {
+            let _ = backend.del_route(name, prefix);
+        }
+    }
+}
+
+fn reply(stream: &mut UnixStream, reply: &Reply, fd: Option<&OwnedFd>) -> io::Result<()> {
+    let line = reply.encode();
+    match fd {
+        Some(fd) => send_with_fd(stream, line.as_bytes(), fd.as_raw_fd()),
+        None => stream.write_all(line.as_bytes()),
+    }
 }
 
 /// Serve `stream` until its peer closes it: check the peer's uid, then answer each command.
 /// What the connection added (routes) is removed when it ends.
 pub fn serve_connection(
-    stream: UnixStream,
+    mut stream: UnixStream,
     policy: &Policy,
     backend: &mut dyn Backend,
 ) -> io::Result<()> {
-    todo!("{stream:?} {policy:?} {}", backend.add_route("", Cidr { addr: IpAddr::from([0, 0, 0, 0]), len: 0 }).is_ok())
+    let allowed = policy.allowed_uids.contains(&peer_uid(&stream)?);
+    let mut session = Session::default();
+    let result = (|| {
+        while let Some(line) = read_line(&mut stream)? {
+            let answer = if !allowed {
+                Err("not allowed: this uid is not in the helper's allowed users".to_string())
+            } else {
+                protocol::parse(&line)
+                    .map_err(|e| e.to_string())
+                    .and_then(|command| session.run(policy, backend, command))
+            };
+            match answer {
+                Ok(fd) => reply(&mut stream, &Reply::Ok, fd.as_ref())?,
+                Err(why) => reply(&mut stream, &Reply::Err(why), None)?,
+            }
+        }
+        Ok(())
+    })();
+    let names: Vec<String> = session.tuns.keys().cloned().collect();
+    for name in names {
+        session.release(backend, &name);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -74,21 +234,33 @@ pub(crate) mod tests {
 
     impl Backend for Fake {
         fn open_tun(&mut self, name: &str, mtu: u32) -> io::Result<OwnedFd> {
-            self.calls.lock().unwrap().push(format!("open-tun {name} {mtu}"));
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("open-tun {name} {mtu}"));
             let (ours, theirs) = UnixStream::pair()?;
             self.ends.lock().unwrap().push(ours);
             Ok(theirs.into())
         }
         fn add_addr(&mut self, name: &str, addr: IpAddr, len: u8) -> io::Result<()> {
-            self.calls.lock().unwrap().push(format!("addr {name} {addr}/{len}"));
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("addr {name} {addr}/{len}"));
             Ok(())
         }
         fn add_route(&mut self, name: &str, prefix: Cidr) -> io::Result<()> {
-            self.calls.lock().unwrap().push(format!("route-add {name} {prefix}"));
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("route-add {name} {prefix}"));
             Ok(())
         }
         fn del_route(&mut self, name: &str, prefix: Cidr) -> io::Result<()> {
-            self.calls.lock().unwrap().push(format!("route-del {name} {prefix}"));
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("route-del {name} {prefix}"));
             Ok(())
         }
     }
@@ -133,7 +305,10 @@ pub(crate) mod tests {
     fn a_tun_is_created_with_its_mtu_and_its_descriptor_reaches_the_client() {
         let (helper, fake, handle) = connect(allowing_me());
         let fd = helper.open_tun("chisel0", 1400).unwrap();
-        assert_eq!(fake.calls.lock().unwrap().as_slice(), ["open-tun chisel0 1400"]);
+        assert_eq!(
+            fake.calls.lock().unwrap().as_slice(),
+            ["open-tun chisel0 1400"]
+        );
         // The client's descriptor is the device's other end: a packet the device sends arrives.
         let mut ours = fake.ends.lock().unwrap().pop().unwrap();
         std::io::Write::write_all(&mut ours, b"packet").unwrap();
@@ -155,9 +330,15 @@ pub(crate) mod tests {
             assert!(result.unwrap_err().to_string().contains("no tun chisel0"));
         }
         let _fd = helper.open_tun("chisel0", 1400).unwrap();
-        helper.add_addr("chisel0", "100.70.0.5/32".parse().unwrap()).unwrap();
-        helper.add_route("chisel0", "10.0.0.0/8".parse().unwrap()).unwrap();
-        helper.remove_route("chisel0", "10.0.0.0/8".parse().unwrap()).unwrap();
+        helper
+            .add_addr("chisel0", "100.70.0.5/32".parse().unwrap())
+            .unwrap();
+        helper
+            .add_route("chisel0", "10.0.0.0/8".parse().unwrap())
+            .unwrap();
+        helper
+            .remove_route("chisel0", "10.0.0.0/8".parse().unwrap())
+            .unwrap();
         assert_eq!(
             fake.calls.lock().unwrap().as_slice(),
             [
@@ -202,7 +383,9 @@ pub(crate) mod tests {
         policy.max_routes = 1;
         let (helper, _fake, handle) = connect(policy);
         let _fd = helper.open_tun("chisel0", 1400).unwrap();
-        helper.add_route("chisel0", "10.0.0.0/8".parse().unwrap()).unwrap();
+        helper
+            .add_route("chisel0", "10.0.0.0/8".parse().unwrap())
+            .unwrap();
         let error = helper
             .add_route("chisel0", "172.16.0.0/12".parse().unwrap())
             .unwrap_err()
@@ -216,22 +399,29 @@ pub(crate) mod tests {
     fn closing_removes_the_routes_and_so_does_a_dropped_connection() {
         let (helper, fake, handle) = connect(allowing_me());
         let _fd = helper.open_tun("chisel0", 1400).unwrap();
-        helper.add_route("chisel0", "10.0.0.0/8".parse().unwrap()).unwrap();
-        helper.add_route("chisel0", "fd00::/8".parse().unwrap()).unwrap();
+        helper
+            .add_route("chisel0", "10.0.0.0/8".parse().unwrap())
+            .unwrap();
+        helper
+            .add_route("chisel0", "fd00::/8".parse().unwrap())
+            .unwrap();
         helper.close("chisel0").unwrap();
         let after_close: Vec<String> = fake.calls.lock().unwrap().clone();
         assert!(after_close.contains(&"route-del chisel0 10.0.0.0/8".to_string()));
         assert!(after_close.contains(&"route-del chisel0 fd00::/8".to_string()));
         // The name is free again.
         let _again = helper.open_tun("chisel0", 1400).unwrap();
-        helper.add_route("chisel0", "192.168.0.0/16".parse().unwrap()).unwrap();
+        helper
+            .add_route("chisel0", "192.168.0.0/16".parse().unwrap())
+            .unwrap();
         drop(helper);
         handle.join().unwrap();
-        assert!(fake
-            .calls
-            .lock()
-            .unwrap()
-            .contains(&"route-del chisel0 192.168.0.0/16".to_string()));
+        assert!(
+            fake.calls
+                .lock()
+                .unwrap()
+                .contains(&"route-del chisel0 192.168.0.0/16".to_string())
+        );
     }
 
     #[test]

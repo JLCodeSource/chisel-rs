@@ -1,3 +1,120 @@
+//! `chisel-tun-helper`: owns the VPN's TUN for an unprivileged chisel-rs client.
+//!
+//! ```text
+//! chisel-tun-helper --allow-user alice [--allow-uid N]... [--socket PATH] [--tun-prefix chisel]
+//! ```
+
+#[cfg(target_os = "linux")]
 fn main() {
-    todo!()
+    if let Err(e) = linux::run(std::env::args().skip(1).collect()) {
+        eprintln!("chisel-tun-helper: {e}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("chisel-tun-helper: only Linux is supported for now");
+    std::process::exit(1);
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use chisel_tun_helper::linux::Linux;
+    use chisel_tun_helper::server::{Policy, serve_connection};
+    use std::ffi::CString;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const DEFAULT_SOCKET: &str = "/run/chisel-tun-helper/helper.sock";
+    /// Connections served at once; more wait in the listen backlog.
+    const MAX_CONNECTIONS: usize = 16;
+
+    const USAGE: &str = "usage: chisel-tun-helper (--allow-user NAME | --allow-uid UID)... \
+[--socket PATH] [--tun-prefix PREFIX]";
+
+    fn uid_of(user: &str) -> Result<u32, String> {
+        let name = CString::new(user).map_err(|_| format!("bad user name {user:?}"))?;
+        let entry = unsafe { libc::getpwnam(name.as_ptr()) };
+        if entry.is_null() {
+            return Err(format!("no such user {user:?}"));
+        }
+        Ok(unsafe { (*entry).pw_uid })
+    }
+
+    pub fn run(args: Vec<String>) -> Result<(), String> {
+        let mut socket = PathBuf::from(DEFAULT_SOCKET);
+        let mut uids = Vec::new();
+        let mut prefix = String::from("chisel");
+        let mut args = args.into_iter();
+        while let Some(flag) = args.next() {
+            let mut value = || {
+                args.next()
+                    .ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))
+            };
+            match flag.as_str() {
+                "--socket" => socket = value()?.into(),
+                "--allow-uid" => {
+                    let v = value()?;
+                    uids.push(v.parse().map_err(|_| format!("bad uid {v:?}"))?);
+                }
+                "--allow-user" => uids.push(uid_of(&value()?)?),
+                "--tun-prefix" => prefix = value()?,
+                "-h" | "--help" => {
+                    println!("{USAGE}");
+                    return Ok(());
+                }
+                other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
+            }
+        }
+        if uids.is_empty() {
+            return Err(format!(
+                "name at least one allowed user: the helper serves nobody by default\n{USAGE}"
+            ));
+        }
+        let mut policy = Policy::new(uids);
+        chisel_tun_helper::protocol::valid_name(&format!("{prefix}0"), &prefix)
+            .map_err(|e| e.to_string())?;
+        policy.name_prefix = prefix;
+
+        // Replace a stale socket of an earlier run, and only a socket.
+        if let Ok(meta) = std::fs::symlink_metadata(&socket) {
+            if !meta.file_type().is_socket() {
+                return Err(format!("{} exists and is not a socket", socket.display()));
+            }
+            std::fs::remove_file(&socket).map_err(|e| e.to_string())?;
+        }
+        let listener =
+            UnixListener::bind(&socket).map_err(|e| format!("{}: {e}", socket.display()))?;
+        // The peer's uid, not the socket's mode, decides who is served; the directory's mode
+        // (systemd's RuntimeDirectoryMode) can narrow who can even connect.
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666))
+            .map_err(|e| e.to_string())?;
+        eprintln!(
+            "chisel-tun-helper: serving {} for uids {:?}",
+            socket.display(),
+            policy.allowed_uids
+        );
+
+        let policy = Arc::new(policy);
+        let live = Arc::new(AtomicUsize::new(0));
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            if live.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                live.fetch_sub(1, Ordering::SeqCst);
+                continue; // dropped: the client sees the connection close
+            }
+            let (policy, live) = (policy.clone(), live.clone());
+            std::thread::spawn(move || {
+                if let Err(e) = serve_connection(stream, &policy, &mut Linux) {
+                    eprintln!("chisel-tun-helper: connection ended: {e}");
+                }
+                live.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+        Ok(())
+    }
 }
