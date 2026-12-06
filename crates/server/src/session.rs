@@ -236,10 +236,13 @@ async fn connection(
     };
     match options.tls.clone() {
         Some(Tls::Static(acceptor)) => {
-            let tls = tokio::time::timeout(options.head_timeout, acceptor.accept(tcp))
-                .await
-                .map_err(|_| "timed out in the TLS handshake".to_owned())?
-                .map_err(|e| e.to_string())?;
+            let tls = within(
+                options.head_timeout,
+                "the TLS handshake",
+                acceptor.accept(tcp),
+            )
+            .await?
+            .map_err(|e| e.to_string())?;
             session(config, tls, options, origin).await
         }
         Some(Tls::Acme(manager)) => match manager.accept(tcp).await.inspect_err(|e| {
@@ -253,6 +256,18 @@ async fn connection(
         },
         None => session(config, tcp, options, origin).await,
     }
+}
+
+/// `what` within `limit`, else the error that says it took too long: a peer that stalls
+/// before login cannot keep its socket and task (`CHISEL_HEAD_TIMEOUT`).
+async fn within<T>(
+    limit: Duration,
+    what: &str,
+    step: impl Future<Output = T>,
+) -> Result<T, String> {
+    tokio::time::timeout(limit, step)
+        .await
+        .map_err(|_| format!("timed out waiting for {what}"))
 }
 
 async fn session<S>(
@@ -272,9 +287,7 @@ where
     } = origin;
     let mut stream = Prefixed::new(stream);
     let head = tokio::select! {
-        head = tokio::time::timeout(options.head_timeout, Head::read(&mut stream)) => {
-            head.map_err(|_| "timed out waiting for the request head".to_owned())??
-        }
+        head = within(options.head_timeout, "the request head", Head::read(&mut stream)) => head??,
         () = stopped(&mut stop) => return Ok(()),
     };
     let request = options
