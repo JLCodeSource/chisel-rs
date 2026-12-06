@@ -304,6 +304,44 @@ pub(crate) mod tests {
         );
     }
 
+    /// T-ID-4, T-MAP-5: a file anyone can write, or group or others can read, is warned
+    /// about, once, and still loads.
+    #[cfg(unix)]
+    #[test]
+    fn a_loosely_permissioned_identities_file_is_warned_about() {
+        use std::os::unix::fs::PermissionsExt;
+        let file = File::new("perms", &two_identities());
+        let path = file.path().to_owned();
+        let load = |mode: u32| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let (log, lines) = captured();
+            Identities::load(&path, Arc::default(), log, None).unwrap();
+            let lines = lines.lock().unwrap().clone();
+            lines
+                .into_iter()
+                .filter(|l| l.contains("identities file"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(load(0o600), Vec::<String>::new());
+        assert_eq!(
+            load(0o644),
+            [format!(
+                "server: identities file {path} is readable by group or others (mode 644); it names who may connect and how"
+            )]
+        );
+        assert_eq!(
+            load(0o666),
+            [
+                format!(
+                    "server: identities file {path} is readable by group or others (mode 666); it names who may connect and how"
+                ),
+                format!(
+                    "server: identities file {path} is writable by everyone (mode 666); anyone could change who may connect: chmod o-w {path}"
+                ),
+            ]
+        );
+    }
+
     fn vpn_pool() -> Pool {
         Pool::derived("identities-test")
             .with(&["100.99.0.0/16".into(), "fd00:99::/48".into()])
