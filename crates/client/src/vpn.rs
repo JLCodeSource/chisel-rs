@@ -108,7 +108,8 @@ pub struct VpnConfig {
     /// requests. `None`: no proxy.
     pub http: Option<SocketAddr>,
     /// How long a packet device's UDP flow lives without a datagram either way; `None` for
-    /// `CHISEL_UDP_DEADLINE` (15 s by default).
+    /// `CHISEL_UDP_DEADLINE` (15 s by default). Only the `vpn` cargo feature's engine has such
+    /// flows.
     pub udp_deadline: Option<Duration>,
 }
 
@@ -372,6 +373,9 @@ pub(crate) struct Vpn {
     device: Option<PacketDevice>,
     socks: Option<SocketAddr>,
     http: Option<SocketAddr>,
+    /// The device engine's UDP flow deadline, when the config sets one.
+    #[cfg(feature = "vpn")]
+    udp_deadline: Option<Duration>,
     /// The current connection's outcome: `None` while (re)connecting.
     state: watch::Sender<Option<Result<VpnSetup, VpnError>>>,
     /// Where flows open while the VPN is up: `None` otherwise.
@@ -405,6 +409,8 @@ impl Vpn {
             device: config.device.clone(),
             socks: config.socks,
             http: config.http,
+            #[cfg(feature = "vpn")]
+            udp_deadline: config.udp_deadline,
             state: watch::Sender::new(None),
             flows: watch::Sender::new(None),
             log,
