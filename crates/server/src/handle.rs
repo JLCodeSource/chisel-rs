@@ -926,3 +926,35 @@ mod tests {
         assert!(server.users.is_empty());
     }
 }
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    /// A `{:?}` of a config in an embedder's log must not print a credential (crs-wwxa.12).
+    #[test]
+    fn a_configs_debug_text_holds_no_secret() {
+        let mut config = Config::default();
+        config.key_seed = "MARK-seed".into();
+        config.key_file = "ck-MARK-inline-key".into();
+        config.auth = "user:MARK-auth-pw".into();
+        config.auth_file = "/etc/chisel/users.json".into();
+        config.tls.key = "MARK-tls-key".into();
+        let text = format!("{config:?}");
+        for secret in [
+            "MARK-seed",
+            "MARK-inline-key",
+            "MARK-auth-pw",
+            "MARK-tls-key",
+        ] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+        assert!(text.contains("/etc/chisel/users.json"), "{text}");
+        let user = User::new("alice", "MARK-user-pw", ["^10\\."]);
+        let text = format!("{user:?}");
+        assert!(
+            !text.contains("MARK-user-pw") && text.contains("alice"),
+            "{text}"
+        );
+    }
+}

@@ -807,3 +807,47 @@ mod tests {
         assert!(remotes[0].udpsocks);
     }
 }
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    /// A `{:?}` of a config in an embedder's log must not print a credential (crs-wwxa.12).
+    #[test]
+    fn a_configs_debug_text_holds_no_secret() {
+        let mut hop = Hop::default();
+        hop.server = "hop.example:1".into();
+        hop.auth = "hopuser:MARK-hop-pw".into();
+        hop.headers = vec![("Authorization".into(), "Bearer MARK-hop-header".into())];
+        hop.tls.key = "MARK-hop-tls-key".into();
+        let mut config = Config::default();
+        config.server = "server.example:2".into();
+        config.auth = "user:MARK-auth-pw".into();
+        config.proxy = "http://puser:MARK-proxy-pw@proxy.example:3".into();
+        config.headers = vec![("Authorization".into(), "Bearer MARK-header".into())];
+        config.identity = "-----BEGIN OPENSSH PRIVATE KEY-----\nMARK-identity".into();
+        config.tls.key = "MARK-tls-key".into();
+        config.chain = vec![hop];
+        let text = format!("{config:?}");
+        for secret in [
+            "MARK-hop-pw",
+            "MARK-hop-header",
+            "MARK-hop-tls-key",
+            "MARK-auth-pw",
+            "MARK-proxy-pw",
+            "MARK-header",
+            "MARK-identity",
+            "MARK-tls-key",
+        ] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+        for shown in [
+            "server.example:2",
+            "hop.example:1",
+            "Authorization",
+            "puser",
+        ] {
+            assert!(text.contains(shown), "{shown} missing from {text}");
+        }
+    }
+}
