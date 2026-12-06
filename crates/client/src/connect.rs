@@ -965,6 +965,22 @@ where
     Ok((session, (closed, cause)))
 }
 
+/// Whether a refused client key may fall back to the `--auth` password, or why not. Only a
+/// pinned `--fingerprint` proves the server is not an impostor that refused the key to collect
+/// the password (threat T-ID-2, crs-wwxa.16).
+fn password_fallback(opts: &Options<'_>) -> Result<(), &'static str> {
+    if opts.auth.is_none() {
+        return Err("server does not accept client keys, and no --auth password is set");
+    }
+    if opts.fingerprint.is_empty() {
+        return Err(
+            "server does not accept the client key, and not sending the --auth password to a \
+             server that is not pinned: set --fingerprint to allow the fallback",
+        );
+    }
+    Ok(())
+}
+
 /// Authenticates `session`: by the client key first when there is one (decision 0006 §4),
 /// then by the `--auth` password, as Go does.
 async fn authenticate(session: &mut Handle<Handler>, opts: Options<'_>) -> Result<(), String> {
@@ -979,20 +995,8 @@ async fn authenticate(session: &mut Handle<Handler>, opts: Options<'_>) -> Resul
         if result.success() {
             return Ok(());
         }
-        if opts.auth.is_none() {
-            return Err(log_handshake_failed(
-                log,
-                "server does not accept client keys, and no --auth password is set",
-            ));
-        }
-        // A server that refused the key may be an impostor: only a pinned host key proves it
-        // is not, so only then does the password follow (threat T-ID-2, crs-wwxa.16).
-        if opts.fingerprint.is_empty() {
-            return Err(log_handshake_failed(
-                log,
-                "server does not accept the client key, and not sending the --auth password to a \
-                 server that is not pinned: set --fingerprint to allow the fallback",
-            ));
+        if let Err(why) = password_fallback(&opts) {
+            return Err(log_handshake_failed(log, why));
         }
         info!(
             log,
