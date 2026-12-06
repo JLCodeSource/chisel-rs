@@ -115,7 +115,10 @@ func process(t *testing.T, svc, name, cmd string) {
 			log, _ := run(svc, "cat", "/tmp/"+name+".log")
 			t.Logf("%s in %s:\n%s", name, svc, log)
 		}
-		run(svc, "sh", "-c", fmt.Sprintf("kill $(cat /tmp/%[1]s.pid) 2>/dev/null; rm -f /tmp/%[1]s.pid /tmp/%[1]s.log", name))
+		// Wait for it to be gone: the next test binds the same ports.
+		run(svc, "sh", "-c", fmt.Sprintf("p=$(cat /tmp/%[1]s.pid); kill $p 2>/dev/null; "+
+			"for i in $(seq 100); do kill -0 $p 2>/dev/null || break; sleep 0.05; done; "+
+			"rm -f /tmp/%[1]s.pid /tmp/%[1]s.log", name))
 	})
 	time.Sleep(100 * time.Millisecond)
 }
