@@ -109,6 +109,10 @@ fn ssh_config(key: &HostKey) -> Result<server::Config, String> {
 pub struct Options {
     /// `CHISEL_CONFIG_TIMEOUT`: how long a client may take to send its `config` request.
     pub config_timeout: Duration,
+    /// `CHISEL_HEAD_TIMEOUT`: how long a new connection may take to finish its TLS handshake and
+    /// send its request head. Go has no such limit; here a connection that sends nothing, or
+    /// drips, cannot pin a socket and a task before any login.
+    pub head_timeout: Duration,
     /// `CHISEL_DIAL_TIMEOUT`: how long a tunnelled TCP dial may take.
     pub dial_timeout: Duration,
     /// `CHISEL_SHUTDOWN_GRACE`: how long shutdown waits for in-flight plain HTTP requests.
@@ -164,6 +168,7 @@ impl Options {
         let defaults = Options::default();
         Options {
             config_timeout: env_duration(get, "CONFIG_TIMEOUT", defaults.config_timeout),
+            head_timeout: env_duration(get, "HEAD_TIMEOUT", defaults.head_timeout),
             dial_timeout: env_duration(get, "DIAL_TIMEOUT", defaults.dial_timeout),
             ws_buff_size: env::int(get, "WS_BUFF_SIZE", defaults.ws_buff_size),
             shutdown_grace: env_duration(get, "SHUTDOWN_GRACE", defaults.shutdown_grace),
@@ -179,6 +184,7 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             config_timeout: Duration::from_secs(10),
+            head_timeout: Duration::from_secs(30),
             dial_timeout: Duration::from_secs(30),
             shutdown_grace: Duration::from_secs(5),
             keepalive: Duration::ZERO,
@@ -229,7 +235,13 @@ async fn connection(
     };
     match options.tls.clone() {
         Some(Tls::Static(acceptor)) => {
-            let tls = acceptor.accept(tcp).await.map_err(|e| e.to_string())?;
+            let tls = within(
+                options.head_timeout,
+                "the TLS handshake",
+                acceptor.accept(tcp),
+            )
+            .await?
+            .map_err(|e| e.to_string())?;
             session(config, tls, options, origin).await
         }
         Some(Tls::Acme(manager)) => match manager.accept(tcp).await.inspect_err(|e| {
@@ -243,6 +255,18 @@ async fn connection(
         },
         None => session(config, tcp, options, origin).await,
     }
+}
+
+/// `what` within `limit`, else the error that says it took too long: a peer that stalls
+/// before login cannot keep its socket and task (`CHISEL_HEAD_TIMEOUT`).
+async fn within<T>(
+    limit: Duration,
+    what: &str,
+    step: impl Future<Output = T>,
+) -> Result<T, String> {
+    tokio::time::timeout(limit, step)
+        .await
+        .map_err(|_| format!("timed out waiting for {what}"))
 }
 
 async fn session<S>(
@@ -262,7 +286,7 @@ where
     } = origin;
     let mut stream = Prefixed::new(stream);
     let head = tokio::select! {
-        head = Head::read(&mut stream) => head?,
+        head = within(options.head_timeout, "the request head", Head::read(&mut stream)) => head??,
         () = stopped(&mut stop) => return Ok(()),
     };
     let request = options
@@ -1450,6 +1474,40 @@ pub(crate) mod tests {
 
     /// Go cancels its context on SIGTERM: the server stops, `serve` returns `Ok`, and the
     /// connections it still held are closed rather than left to the process exit.
+    /// crs-wwxa.9: a connection that sends no request head, or a slow part of one, is closed
+    /// after `CHISEL_HEAD_TIMEOUT`, so idle sockets cannot pile up before any login.
+    #[tokio::test]
+    async fn a_connection_that_never_sends_its_head_is_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let key = chisel_core::keys::PrivateKey::from_seed(b"head-timeout").host_key();
+        let options = Options::from_env(&|k| (k == "CHISEL_HEAD_TIMEOUT").then(|| "200ms".into()));
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let client = async {
+            let silent = TcpStream::connect(addr).await.unwrap();
+            let mut dripping = TcpStream::connect(addr).await.unwrap();
+            dripping.write_all(b"GET / HTT").await.unwrap();
+            let mut buf = [0u8; 1];
+            let closed = |mut conn: TcpStream| async move {
+                tokio::time::timeout(Duration::from_secs(3), conn.read(&mut buf))
+                    .await
+                    .map(|read| read.unwrap_or(0))
+            };
+            let silent = closed(silent).await;
+            let dripping = closed(dripping).await;
+            stop.send(()).unwrap();
+            (silent, dripping)
+        };
+        let (_, (silent, dripping)) = tokio::join!(
+            serve(listener, &key, options, async {
+                let _ = stopped.await;
+            }),
+            client
+        );
+        assert_eq!(silent, Ok(0), "a silent connection stayed open");
+        assert_eq!(dripping, Ok(0), "a half-sent head stayed open");
+    }
+
     #[tokio::test]
     async fn shutdown_returns_ok_and_closes_open_connections() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
