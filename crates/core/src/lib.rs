@@ -38,7 +38,11 @@ pub mod log;
 #[doc(hidden)]
 pub mod mappings;
 #[doc(hidden)]
+pub mod offers;
+#[doc(hidden)]
 pub mod pid;
+#[doc(hidden)]
+pub mod policy;
 #[doc(hidden)]
 pub mod prefix;
 #[doc(hidden)]

@@ -111,6 +111,11 @@ impl Ports {
             .map(Ports)
     }
 
+    /// The listed ranges, ports as one-port ranges.
+    pub(crate) fn ranges(&self) -> &[(u16, u16)] {
+        &self.0
+    }
+
     /// `port` is listed. A privileged port (below 1024) counts only when its range lies
     /// wholly below 1024, a single port included, unless `allow_privileged` (0011 §3).
     pub fn allows(&self, port: u16, allow_privileged: bool) -> bool {
