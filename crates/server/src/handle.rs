@@ -817,8 +817,7 @@ mod tests {
                 ..Config::default()
             };
             Server::new(config).expect("the key is used");
-            let seen = seen.lock().unwrap().clone();
-            seen
+            seen.lock().unwrap().clone()
         };
         let warning = format!(
             "server: key file {path} is accessible by group or others (mode 644); anyone who can read it can impersonate this server: chmod 600 {path}"
