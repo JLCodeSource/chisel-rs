@@ -47,14 +47,9 @@ def check_links(path, problems):
             problems.append(f"{path.name}: broken link {target}")
 
 
-def check(root):
-    problems = []
-    decisions = root / "docs" / "decisions"
-    index = decisions / "README.md"
-    files = {p.name: p for p in sorted(decisions.glob("[0-9][0-9][0-9][0-9]-*.md"))}
+def check_rows(index, files, problems):
+    """One row per decision file: the link, number, title, status word and references."""
     numbers = {name[:4] for name in files}
-    if not index.exists():
-        return [f"{index.relative_to(root)} is missing"]
     seen = set()
     for line in index.read_text().splitlines():
         m = ROW.match(line)
@@ -80,17 +75,32 @@ def check(root):
     for name in files:
         if name not in seen:
             problems.append(f"index: {name} is not listed")
+
+
+def check_docs(root, index, problems):
+    """README.md links both documents, and their relative links resolve."""
     readme = root / "README.md"
     text = readme.read_text() if readme.exists() else ""
     for needed in ("docs/architecture.md", "docs/decisions/README.md"):
         if f"]({needed})" not in text:
             problems.append(f"README.md does not link {needed}")
     arch = root / "docs" / "architecture.md"
-    if not arch.exists():
-        problems.append("docs/architecture.md is missing")
-    else:
+    if arch.exists():
         check_links(arch, problems)
+    else:
+        problems.append("docs/architecture.md is missing")
     check_links(index, problems)
+
+
+def check(root):
+    decisions = root / "docs" / "decisions"
+    index = decisions / "README.md"
+    if not index.exists():
+        return [f"{index.relative_to(root)} is missing"]
+    files = {p.name: p for p in sorted(decisions.glob("[0-9][0-9][0-9][0-9]-*.md"))}
+    problems = []
+    check_rows(index, files, problems)
+    check_docs(root, index, problems)
     return problems
 
 
