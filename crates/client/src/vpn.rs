@@ -9,8 +9,10 @@
 //!
 //! - **Userspace mode** ([`VpnConfig::default`]), with no device and no privileges: each TCP
 //!   connection is a flow the server makes for the client, opened with
-//!   [`Client::vpn_connect`](crate::Client::vpn_connect) or through a local SOCKS5 proxy at
-//!   [`VpnConfig::socks`]. Only the bytes cross the tunnel, so there is no TCP over TCP.
+//!   [`Client::vpn_connect`](crate::Client::vpn_connect) or through a local proxy: SOCKS5
+//!   at [`VpnConfig::socks`] (UDP too) or HTTP `CONNECT` at [`VpnConfig::http`]. Only the bytes
+//!   cross the tunnel, so there is no TCP over TCP. The proxies resolve names through the
+//!   granted resolvers, else the OS's.
 //! - **A packet device** ([`VpnConfig::new`]): the client carries IP packets between a
 //!   [`PacketDevice`] and the server. Your code owns the device's other end, a
 //!   [`DeviceEnd`]: a TUN adapter or a test. It applies each [`VpnSetup`] (addresses,
@@ -61,7 +63,8 @@ use std::task::{Context, Poll};
 use chisel_core::extensions::Extensions;
 use chisel_core::log::Logger;
 use chisel_core::vpn::{
-    CAPABILITY, FlowOpen, PACKETS, Prefix, SETUP, SetupReply, SetupRequest, TCP, list, wire_name,
+    CAPABILITY, FlowOpen, PACKETS, Prefix, SETUP, SetupReply, SetupRequest, TCP, UDP, list,
+    wire_name,
 };
 use chisel_tunnel::packets;
 use russh::GlobalRequestReply;
@@ -72,8 +75,9 @@ use crate::log::{debug, info};
 
 use crate::connect::Handler;
 
+mod dns;
+mod http;
 mod socks;
-pub(crate) use socks::serve as serve_socks;
 
 /// One SSH connection to the server.
 type Session = russh::client::Handle<Handler>;
@@ -94,6 +98,9 @@ pub struct VpnConfig {
     /// Userspace mode: serve a SOCKS5 proxy into the VPN on this local address. `None`: no
     /// proxy.
     pub socks: Option<SocketAddr>,
+    /// Userspace mode: serve an HTTP proxy into the VPN on this local address, for `CONNECT`
+    /// requests. `None`: no proxy.
+    pub http: Option<SocketAddr>,
 }
 
 impl VpnConfig {
@@ -116,6 +123,7 @@ impl Default for VpnConfig {
             mtu: 0,
             device: None,
             socks: None,
+            http: None,
         }
     }
 }
@@ -353,6 +361,7 @@ pub(crate) struct Vpn {
     mtu: usize,
     device: Option<PacketDevice>,
     socks: Option<SocketAddr>,
+    http: Option<SocketAddr>,
     /// The current connection's outcome: `None` while (re)connecting.
     state: watch::Sender<Option<Result<VpnSetup, VpnError>>>,
     /// Where flows open while the VPN is up: `None` otherwise.
@@ -385,6 +394,7 @@ impl Vpn {
             mtu: config.mtu,
             device: config.device.clone(),
             socks: config.socks,
+            http: config.http,
             state: watch::Sender::new(None),
             flows: watch::Sender::new(None),
             log,
@@ -487,14 +497,125 @@ impl Vpn {
     }
 
     /// A TCP connection to `dst` through the current connection's VPN.
-    /// The local address of the SOCKS5 proxy into the VPN, if there is one.
-    pub(crate) fn socks(&self) -> Option<SocketAddr> {
-        self.socks
+    /// Bind userspace mode's proxies, SOCKS5 and HTTP, and give what serves them until it is
+    /// dropped; `None` without either.
+    pub(crate) async fn bind_proxies(
+        self: &Arc<Self>,
+    ) -> io::Result<Option<impl std::future::Future<Output = ()> + Send + 'static>> {
+        if self.socks.is_none() && self.http.is_none() {
+            return Ok(None);
+        }
+        let bind = |addr: Option<SocketAddr>| async move {
+            match addr {
+                Some(addr) => tokio::net::TcpListener::bind(addr).await.map(Some),
+                None => Ok(None),
+            }
+        };
+        let socks = bind(self.socks).await?;
+        let http = bind(self.http).await?;
+        let (for_socks, for_http) = (self.clone(), self.clone());
+        Ok(Some(async move {
+            let socks = async {
+                match socks {
+                    Some(l) => socks::serve(l, for_socks).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let http = async {
+                match http {
+                    Some(l) => http::serve(l, for_http).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::join!(socks, http);
+        }))
     }
 
     /// A TCP connection to `dst` through the current connection's VPN: a `vpn-tcp@D` flow
     /// (0007 §2.3), opened only to a granted route (§3).
     pub(crate) async fn connect(&self, dst: SocketAddr) -> io::Result<VpnStream> {
+        let inner = self.open_flow(TCP, dst).await?;
+        Ok(VpnStream { inner })
+    }
+
+    /// A UDP flow to `dst`: a `vpn-udp@D` channel, whose stream carries datagrams framed by
+    /// [`encode_datagram`](chisel_core::vpn::encode_datagram) both ways.
+    pub(crate) async fn udp(
+        &self,
+        dst: SocketAddr,
+    ) -> io::Result<russh::ChannelStream<russh::client::Msg>> {
+        self.open_flow(UDP, dst).await
+    }
+
+    /// A `vpn-tcp@D` flow to `host` (an address or a name, [`Vpn::resolve`]d) and `port`: what
+    /// a proxy's `CONNECT` asks for.
+    pub(crate) async fn connect_to(&self, host: &str, port: u16) -> io::Result<VpnStream> {
+        let dst = self.resolve(host, port).await?;
+        self.connect(dst).await
+    }
+
+    /// `host:port` as an address to reach through the VPN (0007 §3): asked of the granted
+    /// resolvers over `vpn-udp@D` flows, or of the OS resolver when none was granted. Of its
+    /// addresses, the first inside the granted routes, else the first.
+    pub(crate) async fn resolve(&self, host: &str, port: u16) -> io::Result<SocketAddr> {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(SocketAddr::new(ip, port));
+        }
+        let resolvers = match self.state() {
+            Some(Ok(setup)) => setup.dns,
+            _ => Vec::new(),
+        };
+        let found: Vec<IpAddr> = if resolvers.is_empty() {
+            tokio::net::lookup_host((host, port))
+                .await
+                .map_err(|e| {
+                    io::Error::new(io::ErrorKind::NotFound, format!("lookup {host}: {e}"))
+                })?
+                .map(|a| a.ip())
+                .collect()
+        } else {
+            let mut found = Vec::new();
+            for resolver in resolvers {
+                let asked = match self.udp(SocketAddr::new(resolver, DNS_PORT)).await {
+                    Ok(flow) => dns::lookup(flow, host, DNS_WAIT).await,
+                    Err(e) => Err(e),
+                };
+                match asked {
+                    Ok(addrs) if !addrs.is_empty() => {
+                        found = addrs;
+                        break;
+                    }
+                    Ok(_) => break,
+                    Err(e) => debug!(self.log, "VPN: lookup {host} at {resolver}: {e}"),
+                }
+            }
+            found
+        };
+        let routes = self
+            .flows
+            .borrow()
+            .as_ref()
+            .map(|f| f.routes.clone())
+            .unwrap_or_default();
+        found
+            .iter()
+            .find(|ip| routes.iter().any(|r| r.contains(**ip)))
+            .or(found.first())
+            .map(|ip| SocketAddr::new(*ip, port))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("lookup {host}: no such host"),
+                )
+            })
+    }
+
+    /// A `kind` flow channel to `dst` on the current connection, to a granted route only.
+    async fn open_flow(
+        &self,
+        kind: &str,
+        dst: SocketAddr,
+    ) -> io::Result<russh::ChannelStream<russh::client::Msg>> {
         let Some(flows) = self.flows.borrow().clone() else {
             let why = match self.state() {
                 Some(Err(e)) => format!("no VPN: {e}"),
@@ -511,12 +632,10 @@ impl Vpn {
         let open = serde_json::to_vec(&FlowOpen { dst, src: None }).expect("serialises");
         let channel = flows
             .session
-            .channel_open_custom(wire_name(TCP, &flows.domain), &open[..])
+            .channel_open_custom(wire_name(kind, &flows.domain), &open[..])
             .await
             .map_err(|e| open_error(&e))?;
-        Ok(VpnStream {
-            inner: channel.into_stream(),
-        })
+        Ok(channel.into_stream())
     }
 
     /// The connection ended.
@@ -525,6 +644,11 @@ impl Vpn {
         self.set(None);
     }
 }
+
+/// The port resolvers answer on.
+const DNS_PORT: u16 = 53;
+/// How long a lookup waits for one resolver.
+const DNS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A refused flow open as the error a local connect would give: the server's policy is
 /// [`PermissionDenied`](io::ErrorKind::PermissionDenied), and its dial error keeps its kind

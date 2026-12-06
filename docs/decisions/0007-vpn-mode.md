@@ -274,12 +274,16 @@ Provided implementations:
 |---|---|---|
 | `TunFd::from_raw_fd(fd)` | Linux (a user-owned TUN, crs-10g.4), Android `VpnService`, iOS/macOS Network Extension packet tunnel (via `packetFlow` bridged to an fd or callbacks) | the platform adapter, from `VpnSetup` (below) |
 | `Wintun` | Windows, through a privileged helper or service (crs-10g.5, crs-10g.14) | the helper |
-| none: userspace mode, `VpnConfig { socks, .. }` | everywhere, unprivileged (crs-10g.3) | nobody: apps use the local SOCKS5 proxy, or an embedder calls `Client::vpn_connect` |
+| none: userspace mode, `VpnConfig { socks, http, .. }` | everywhere, unprivileged (crs-10g.3) | nobody: apps use the local SOCKS5 or HTTP proxy, or an embedder calls `Client::vpn_connect` |
 
 **Userspace mode opens flows directly** (crs-10g.3). A proxied connection reaches the client
 already terminated by the OS's own TCP on loopback, and the wire carries flows, not packets
-(§1). So the SOCKS5 proxy, and `Client::vpn_connect` for embedders, open a `vpn-tcp@D` flow per
-connection with no userspace stack in between. The stack (smoltcp) terminates the packets of a
+(§1). So the SOCKS5 and HTTP `CONNECT` proxies, and `Client::vpn_connect` for embedders, open a
+`vpn-tcp@D` flow per connection with no userspace stack in between. SOCKS5 `UDP ASSOCIATE` opens
+a `vpn-udp@D` flow per destination, reusing the SOCKS5 relay of `--socks5-udp`. A name is
+resolved by the client before its flow opens: through the granted resolvers, as `vpn-udp@D`
+flows to port 53 (§3), or the OS resolver when none is granted. Of its addresses, the first
+inside the granted routes is used. The stack (smoltcp) terminates the packets of a
 device: TUN adapters (crs-10g.4) and `DeviceEnd`. This is where Tailscale needs its userspace
 stack and chisel does not: Tailscale's transport is WireGuard packets.
 
@@ -296,7 +300,8 @@ Additive, extension-gated (0005 §7). As built in crs-10g.2.4 and crs-10g.3, in
 
 ```rust
 pub struct VpnConfig { pub routes: Vec<Route>, pub mtu: usize,                      // non_exhaustive
-                       pub device: Option<PacketDevice>, pub socks: Option<SocketAddr> }
+                       pub device: Option<PacketDevice>, pub socks: Option<SocketAddr>,
+                       pub http: Option<SocketAddr> }
 // VpnConfig::new(device): a packet device; VpnConfig::default(): userspace mode
 pub struct Route;            // "10.0.0.0/8".parse()?; addr(), prefix_len(), contains(ip)
 pub fn packet_device(capacity: usize) -> (PacketDevice, DeviceEnd);  // DeviceEnd: the embedder's mpsc pair
@@ -325,8 +330,9 @@ Differences from the first sketch:
 - **Server settings** are flat fields, like the rest of `server::Config`, not a nested struct.
 
 **CLI.** `chisel server --extended --vpn [--vpn-pool P]… [--vpn-dns R]…` (§3), and
-`chisel client --extended --identity K --vpn-socks [ADDR:]PORT [--vpn-route NET]… <server>
-[remote]…` for userspace mode (crs-10g.3): with `--vpn-socks` no remote is needed.
+`chisel client --extended --identity K --vpn-socks [ADDR:]PORT --vpn-http [ADDR:]PORT
+[--vpn-route NET]… <server> [remote]…` for userspace mode (crs-10g.3), with either proxy or
+both: with one, no remote is needed.
 `--vpn-tun-fd N`, for an fd from a launcher, comes with crs-10g.4.
 
 ### 10. Test plan

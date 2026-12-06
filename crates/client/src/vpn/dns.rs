@@ -1,0 +1,266 @@
+//! Names through the VPN (0007 §3): the client asks a granted resolver as a `vpn-udp@D` flow,
+//! so a resolver is reached like any other destination, under the same policy. Only what a
+//! proxy needs: `A` and `AAAA` questions, and the addresses in their answers.
+
+use std::io;
+use std::net::IpAddr;
+use std::time::Duration;
+
+use chisel_core::vpn::{Datagram, DatagramReader, encode_datagram};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+/// The `A` record type: IPv4 addresses.
+pub(crate) const A: u16 = 1;
+/// The `AAAA` record type: IPv6 addresses.
+pub(crate) const AAAA: u16 = 28;
+
+/// A recursive DNS question for `name`'s records of type `qtype`, with `id`.
+pub(crate) fn query(id: u16, name: &str, qtype: u16) -> io::Result<Vec<u8>> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid name {name:?}"),
+        )
+    };
+    let trimmed = name.strip_suffix('.').unwrap_or(name);
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err(invalid());
+    }
+    // Header: the id, recursion desired, one question.
+    let mut q = Vec::with_capacity(18 + trimmed.len());
+    q.extend_from_slice(&id.to_be_bytes());
+    q.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
+    for label in trimmed.split('.') {
+        let len = u8::try_from(label.len()).map_err(|_| invalid())?;
+        if len == 0 || len > 63 {
+            return Err(invalid());
+        }
+        q.push(len);
+        q.extend_from_slice(label.as_bytes());
+    }
+    q.push(0);
+    q.extend_from_slice(&qtype.to_be_bytes());
+    q.extend_from_slice(&[0, 1]);
+    Ok(q)
+}
+
+/// The addresses a response to question `id` of type `qtype` answers with; `None` if
+/// `response` is not one (another id, not a response, malformed).
+pub(crate) fn answers(response: &[u8], id: u16, qtype: u16) -> Option<Vec<IpAddr>> {
+    let header = response.get(..12)?;
+    if u16::from_be_bytes([header[0], header[1]]) != id || header[2] & 0x80 == 0 {
+        return None;
+    }
+    if header[3] & 0x0f != 0 {
+        // NXDOMAIN, or the resolver failed: no addresses.
+        return Some(Vec::new());
+    }
+    let questions = u16::from_be_bytes([header[4], header[5]]);
+    let records = u16::from_be_bytes([header[6], header[7]]);
+    let mut at = 12;
+    for _ in 0..questions {
+        at = skip_name(response, at)? + 4;
+    }
+    let mut found = Vec::new();
+    for _ in 0..records {
+        at = skip_name(response, at)?;
+        let fixed = response.get(at..at + 10)?;
+        let rtype = u16::from_be_bytes([fixed[0], fixed[1]]);
+        let class = u16::from_be_bytes([fixed[2], fixed[3]]);
+        let len = usize::from(u16::from_be_bytes([fixed[8], fixed[9]]));
+        let data = response.get(at + 10..at + 10 + len)?;
+        at += 10 + len;
+        if rtype != qtype || class != 1 {
+            continue;
+        }
+        if let Ok(v4) = <[u8; 4]>::try_from(data) {
+            found.push(IpAddr::from(v4));
+        } else if let Ok(v6) = <[u8; 16]>::try_from(data) {
+            found.push(IpAddr::from(v6));
+        }
+    }
+    Some(found)
+}
+
+/// Where the name at `at` ends: its labels, then a zero or a compression pointer.
+fn skip_name(message: &[u8], mut at: usize) -> Option<usize> {
+    loop {
+        let len = *message.get(at)?;
+        match len {
+            0 => return Some(at + 1),
+            l if l & 0xc0 == 0xc0 => {
+                message.get(at + 1)?;
+                return Some(at + 2);
+            }
+            l => at += 1 + usize::from(l),
+        }
+    }
+}
+
+/// `name`'s addresses, asked of the resolver at the other end of `flow` (a `vpn-udp@D`
+/// stream) within `wait`: its `A` and `AAAA` answers, IPv4 first.
+pub(crate) async fn lookup<S>(flow: S, name: &str, wait: Duration) -> io::Result<Vec<IpAddr>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    // Distinct ids per lookup; the flow is this lookup's own, so they need not be secret.
+    let id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos() as u16);
+    let questions = [(id, A), (id.wrapping_add(1), AAAA)];
+    let (mut from_resolver, mut to_resolver) = tokio::io::split(flow);
+    let mut out = Vec::new();
+    for (id, qtype) in questions {
+        encode_datagram(&query(id, name, qtype)?, &mut out);
+    }
+    to_resolver.write_all(&out).await?;
+    let mut found: [Option<Vec<IpAddr>>; 2] = [None, None];
+    let gather = async {
+        let mut reader = DatagramReader::new(MAX_RESPONSE);
+        let mut buf = vec![0u8; MAX_RESPONSE];
+        while found.iter().any(Option::is_none) {
+            match from_resolver.read(&mut buf).await? {
+                0 => break,
+                n => reader.push(&buf[..n]),
+            }
+            while let Some(datagram) = reader.next_datagram() {
+                let Datagram::Data(response) = datagram else {
+                    continue;
+                };
+                for (slot, (id, qtype)) in found.iter_mut().zip(questions) {
+                    if slot.is_none() {
+                        *slot = answers(&response, id, qtype);
+                    }
+                }
+            }
+        }
+        Ok::<_, io::Error>(())
+    };
+    let ended = tokio::time::timeout(wait, gather).await;
+    if found.iter().all(Option::is_none) {
+        return Err(match ended {
+            Ok(Err(e)) => e,
+            _ => io::Error::new(io::ErrorKind::TimedOut, format!("lookup {name}: no answer")),
+        });
+    }
+    Ok(found.into_iter().flatten().flatten().collect())
+}
+
+/// The largest DNS response over UDP this lookup reads (EDNS's usual buffer).
+const MAX_RESPONSE: usize = 4096;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_query_asks_one_recursive_question() {
+        let q = query(0x1234, "db.example.org", A).unwrap();
+        let mut want = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in ["db", "example", "org"] {
+            want.push(u8::try_from(label.len()).unwrap());
+            want.extend_from_slice(label.as_bytes());
+        }
+        want.extend_from_slice(&[0, 0, 1, 0, 1]);
+        assert_eq!(q, want);
+        assert_eq!(query(1, "example.org.", AAAA).unwrap()[13..20], *b"example");
+    }
+
+    #[test]
+    fn bad_names_are_refused() {
+        for name in [
+            "",
+            "a..b",
+            &"x".repeat(64),
+            &format!("{}.org", "a.".repeat(130)),
+        ] {
+            let err = query(1, name, A).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{name:?}");
+        }
+    }
+
+    /// A response to `q` with `records` (type, data) as answers, the name compressed.
+    fn response(q: &[u8], rcode: u8, records: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut r = q.to_vec();
+        r[2] = 0x81;
+        r[3] = 0x80 | rcode;
+        r[6..8].copy_from_slice(&u16::try_from(records.len()).unwrap().to_be_bytes());
+        for (rtype, data) in records {
+            r.extend_from_slice(&[0xc0, 12]);
+            r.extend_from_slice(&rtype.to_be_bytes());
+            r.extend_from_slice(&[0, 1, 0, 0, 0, 60]);
+            r.extend_from_slice(&u16::try_from(data.len()).unwrap().to_be_bytes());
+            r.extend_from_slice(data);
+        }
+        r
+    }
+
+    #[test]
+    fn answers_are_the_addresses_of_the_asked_type() {
+        let q = query(7, "db.example.org", A).unwrap();
+        let cname: &[u8] = &[2, b'x', b'y', 0xc0, 12];
+        let r = response(
+            &q,
+            0,
+            &[(5, cname), (A, &[10, 0, 0, 5]), (A, &[10, 0, 0, 6])],
+        );
+        assert_eq!(
+            answers(&r, 7, A),
+            Some(vec![
+                "10.0.0.5".parse().unwrap(),
+                "10.0.0.6".parse().unwrap()
+            ])
+        );
+        let q6 = query(8, "db.example.org", AAAA).unwrap();
+        let six: [u8; 16] = "fd00::5".parse::<std::net::Ipv6Addr>().unwrap().octets();
+        assert_eq!(
+            answers(&response(&q6, 0, &[(AAAA, &six)]), 8, AAAA),
+            Some(vec!["fd00::5".parse().unwrap()])
+        );
+    }
+
+    #[test]
+    fn other_responses_are_not_answers() {
+        let q = query(7, "db.example.org", A).unwrap();
+        let r = response(&q, 0, &[(A, &[10, 0, 0, 5])]);
+        assert_eq!(answers(&r, 8, A), None, "another question's");
+        assert_eq!(answers(&q, 7, A), None, "a question, not a response");
+        assert_eq!(answers(&r[..r.len() - 2], 7, A), None, "truncated");
+        assert_eq!(
+            answers(&response(&q, 3, &[]), 7, A),
+            Some(vec![]),
+            "NXDOMAIN"
+        );
+    }
+
+    /// `lookup` asks for both families over the flow and gathers the answers.
+    #[tokio::test]
+    async fn lookup_asks_the_resolver_over_the_flow() {
+        let (client, mut resolver) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let mut reader = DatagramReader::new(4096);
+            let mut buf = [0u8; 4096];
+            loop {
+                let Ok(n @ 1..) = resolver.read(&mut buf).await else {
+                    return;
+                };
+                reader.push(&buf[..n]);
+                while let Some(Datagram::Data(q)) = reader.next_datagram() {
+                    let qtype = u16::from_be_bytes([q[q.len() - 4], q[q.len() - 3]]);
+                    let records: Vec<(u16, &[u8])> = if qtype == A {
+                        vec![(A, &[10, 0, 0, 5])]
+                    } else {
+                        vec![]
+                    };
+                    let mut out = Vec::new();
+                    encode_datagram(&response(&q, 0, &records), &mut out);
+                    resolver.write_all(&out).await.unwrap();
+                }
+            }
+        });
+        let found = lookup(client, "db.example.org", Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(found, vec!["10.0.0.5".parse::<IpAddr>().unwrap()]);
+    }
+}

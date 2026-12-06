@@ -421,7 +421,19 @@ fn usage_errors_exit_one_with_help_and_error_on_stderr() {
                 "1",
             ],
             "Usage: chisel client [options]",
-            Some("flag --vpn-route requires --vpn-socks"),
+            Some("flag --vpn-route requires --vpn-socks or --vpn-http"),
+        ),
+        (
+            &[
+                "client",
+                "--max-retry-count",
+                "0",
+                "--vpn-http",
+                "8118",
+                "http://x",
+            ],
+            "Usage: chisel client [options]",
+            Some("flag --vpn-http requires --extended"),
         ),
         (
             &["nope"],

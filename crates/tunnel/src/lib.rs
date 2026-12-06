@@ -17,8 +17,10 @@ pub mod packets;
 mod prefixed;
 #[doc(hidden)]
 pub mod socks;
-mod socks_relay;
-mod socks_udp;
+#[doc(hidden)]
+pub mod socks_relay;
+#[doc(hidden)]
+pub mod socks_udp;
 #[doc(hidden)]
 pub mod ssh;
 #[doc(hidden)]

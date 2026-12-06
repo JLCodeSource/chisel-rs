@@ -511,8 +511,8 @@ async fn the_socks_proxy_connects_through_the_vpn() {
 }
 
 /// crs-10g.3: the proxy answers a failed flow with the SOCKS5 reply that names it: refused
-/// (5) for a closed port, network unreachable (3) outside the routes, and address type not
-/// supported (8) for a name, which the VPN does not resolve yet.
+/// (5) for a closed port, network unreachable (3) outside the routes, and host unreachable
+/// (4) for a name that does not resolve.
 #[tokio::test]
 async fn the_socks_proxy_replies_with_why_a_flow_failed() {
     let key = test_keys::ed25519();
@@ -523,9 +523,179 @@ async fn the_socks_proxy_replies_with_why_a_flow_failed() {
     assert_eq!(socks_connect(socks, &socks_v4(closed)).await.1, 5);
     let outside: SocketAddr = "10.1.2.3:80".parse().unwrap();
     assert_eq!(socks_connect(socks, &socks_v4(outside)).await.1, 3);
-    let mut name = vec![3, 9];
-    name.extend_from_slice(b"localhost");
-    name.extend_from_slice(&80u16.to_be_bytes());
-    assert_eq!(socks_connect(socks, &name).await.1, 8);
+    assert_eq!(
+        socks_connect(socks, &socks_name("no-such-host.invalid", 80))
+            .await
+            .1,
+        4
+    );
+    client.close();
+}
+
+/// SOCKS5's name form of `host:port`.
+fn socks_name(host: &str, port: u16) -> Vec<u8> {
+    let mut out = vec![3, u8::try_from(host.len()).unwrap()];
+    out.extend_from_slice(host.as_bytes());
+    out.extend_from_slice(&port.to_be_bytes());
+    out
+}
+
+/// 0007 §3: with no resolvers granted the client keeps the OS resolver, so a name reaches the
+/// VPN at its address within the granted routes.
+#[tokio::test]
+async fn the_socks_proxy_resolves_names_with_the_os_when_no_resolver_is_granted() {
+    let key = test_keys::ed25519();
+    let (server, _, _file, echo) = loopback_server(&key).await;
+    let socks = SocketAddr::from(([127, 0, 0, 1], common::free_port()));
+    let client = userspace_client(&server, &key, &[], Some(socks)).await;
+    let (mut conn, code) = socks_connect(socks, &socks_name("localhost", echo.port())).await;
+    assert_eq!(code, 0, "succeeded");
+    echoes(&mut conn).await;
+    client.close();
+}
+
+/// A UDP echo server on loopback; its address.
+async fn udp_echo() -> SocketAddr {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+            let _ = socket.send_to(&buf[..n], from).await;
+        }
+    });
+    addr
+}
+
+/// crs-10g.3: a SOCKS5 `UDP ASSOCIATE` relays each datagram as a `vpn-udp@D` flow, and the
+/// reply comes back with a header naming the responder.
+#[tokio::test]
+async fn the_socks_proxy_relays_udp_through_the_vpn() {
+    let key = test_keys::ed25519();
+    let (server, _, _file, _) = loopback_server(&key).await;
+    let echo = udp_echo().await;
+    let socks = SocketAddr::from(([127, 0, 0, 1], common::free_port()));
+    let client = userspace_client(&server, &key, &[], Some(socks)).await;
+    let mut control = timeout(LONG, async {
+        loop {
+            if let Ok(c) = TcpStream::connect(socks).await {
+                return c;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the proxy listens");
+    control.write_all(&[5, 1, 0]).await.unwrap();
+    let mut method = [0u8; 2];
+    control.read_exact(&mut method).await.unwrap();
+    control
+        .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    let mut reply = [0u8; 10];
+    timeout(LONG, control.read_exact(&mut reply))
+        .await
+        .expect("a reply")
+        .unwrap();
+    assert_eq!(reply[..4], [5, 0, 0, 1], "associated over IPv4");
+    let relay = SocketAddr::from((
+        [reply[4], reply[5], reply[6], reply[7]],
+        u16::from_be_bytes([reply[8], reply[9]]),
+    ));
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut datagram = vec![0, 0, 0];
+    datagram.extend(socks_v4(echo));
+    datagram.extend_from_slice(b"ping over the vpn");
+    let mut buf = [0u8; 2048];
+    // UDP may drop the first datagram while the flow opens; send until one comes back.
+    let n = timeout(LONG, async {
+        loop {
+            udp.send_to(&datagram, relay).await.unwrap();
+            let got = timeout(Duration::from_millis(500), udp.recv_from(&mut buf)).await;
+            if let Ok(Ok((n, _))) = got {
+                return n;
+            }
+        }
+    })
+    .await
+    .expect("the echo comes back");
+    assert_eq!(
+        &buf[..n],
+        &datagram[..],
+        "the responder's header, then the payload"
+    );
+    client.close();
+}
+
+/// An HTTP proxy client's `CONNECT` to `target` at the proxy at `http`: the connection and
+/// the status code.
+async fn http_connect(http: SocketAddr, target: &str) -> (TcpStream, u16) {
+    let mut conn = timeout(LONG, async {
+        loop {
+            if let Ok(c) = TcpStream::connect(http).await {
+                return c;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the proxy listens");
+    let request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+    conn.write_all(request.as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    timeout(LONG, async {
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(conn.read_u8().await.unwrap());
+        }
+    })
+    .await
+    .expect("a response");
+    let line = String::from_utf8(head).unwrap();
+    let code = line.split(' ').nth(1).unwrap().parse().unwrap();
+    (conn, code)
+}
+
+/// A started userspace client of `server` whose VPN has an HTTP proxy at `http`.
+async fn http_proxy_client(
+    server: &chisel_server::Server,
+    key: &test_keys::PrivateKey,
+    http: SocketAddr,
+) -> Client {
+    let mut vpn = VpnConfig::default();
+    vpn.http = Some(http);
+    let client = started(server, key, vpn, &[], sink().0).await;
+    vpn_outcome(&client).await.expect("the VPN is set up");
+    client
+}
+
+/// crs-10g.3: userspace mode's HTTP proxy carries a `CONNECT` through the VPN.
+#[tokio::test]
+async fn the_http_proxy_connects_through_the_vpn() {
+    let key = test_keys::ed25519();
+    let (server, _, _file, echo) = loopback_server(&key).await;
+    let http = SocketAddr::from(([127, 0, 0, 1], common::free_port()));
+    let client = http_proxy_client(&server, &key, http).await;
+    let (mut conn, code) = http_connect(http, &echo.to_string()).await;
+    assert_eq!(code, 200);
+    echoes(&mut conn).await;
+    let (mut conn, code) = http_connect(http, &format!("localhost:{}", echo.port())).await;
+    assert_eq!(code, 200, "a name, resolved");
+    echoes(&mut conn).await;
+    client.close();
+}
+
+/// crs-10g.3: a failed `CONNECT` is answered with the status that names it: 502 for a closed
+/// port or a name that does not resolve, 403 outside the routes.
+#[tokio::test]
+async fn the_http_proxy_answers_a_failed_connect_with_its_status() {
+    let key = test_keys::ed25519();
+    let (server, _, _file, _) = loopback_server(&key).await;
+    let http = SocketAddr::from(([127, 0, 0, 1], common::free_port()));
+    let client = http_proxy_client(&server, &key, http).await;
+    let closed = SocketAddr::from(([127, 0, 0, 1], common::free_port()));
+    assert_eq!(http_connect(http, &closed.to_string()).await.1, 502);
+    assert_eq!(http_connect(http, "10.1.2.3:80").await.1, 403);
+    assert_eq!(http_connect(http, "no-such-host.invalid:80").await.1, 502);
     client.close();
 }

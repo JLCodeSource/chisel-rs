@@ -9,9 +9,13 @@
   --vpn-socks    VPN in userspace mode, unprivileged and with no TUN device: serve a
                  SOCKS5 proxy into the VPN on this local address (a bare port listens
                  on 127.0.0.1). Each connection through it is made by the server, on
-                 its own network. Needs a server started with --extended --vpn whose
-                 identities file gives this client's --identity a vpn entry. With it,
-                 no remote is needed.
+                 its own network; names resolve through the resolvers the server
+                 grants, else the OS's. Needs a server started with --extended --vpn
+                 whose identities file gives this client's --identity a vpn entry.
+                 With it, no remote is needed.
+  --vpn-http     VPN in userspace mode, as --vpn-socks, with an HTTP proxy (CONNECT
+                 only) on this local address; beside --vpn-socks or instead of it.
   --vpn-route    A network to reach through the VPN, such as 10.0.0.0/8 (repeatable);
                  the server grants it narrowed to the identity's policy. Without it,
-                 the client asks for everything the policy allows. Needs --vpn-socks.
+                 the client asks for everything the policy allows. Needs --vpn-socks
+                 or --vpn-http.
