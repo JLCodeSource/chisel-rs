@@ -310,6 +310,73 @@ pub(crate) mod tests {
             .unwrap()
     }
 
+    /// crs-wwxa.22: an identity's `vpn` policy and its addresses come from one snapshot, so
+    /// a reload that adds or removes its `vpn` entry never shows one without the other.
+    /// (The torn state cannot be provoked on demand with the old two-call API: it needs a
+    /// reload to land between two separate reads, so this pins the new single-read API.)
+    #[test]
+    fn a_vpn_grant_is_the_policy_and_its_addresses_together() {
+        let with_vpn = serde_json::json!({
+            "alice": {"keys": [alice().line], "vpn": {"allow": ["10.0.0.0/8"]}},
+        });
+        let without = serde_json::json!({"alice": {"keys": [alice().line]}});
+        let file = File::new("vpn-grant", &with_vpn);
+        let ids = Identities::load(
+            file.path(),
+            Arc::default(),
+            crate::log::stderr(),
+            Some(vpn_pool()),
+        )
+        .unwrap();
+        let grant = ids.vpn_grant("alice").expect("alice has a vpn entry");
+        assert_eq!(grant.addresses, ids.addresses("alice"));
+        assert_eq!(ids.vpn_grant("nobody"), None);
+        file.rewrite(&without.to_string());
+        ids.reload().unwrap();
+        assert_eq!(ids.vpn_grant("alice"), None, "no vpn entry, no grant");
+    }
+
+    /// While a writer flips an identity's `vpn` entry on and off, a reader never sees a
+    /// policy without addresses (or addresses without a policy).
+    #[test]
+    fn a_reload_never_tears_the_grant() {
+        let with_vpn = serde_json::json!({
+            "alice": {"keys": [alice().line], "vpn": {"allow": ["10.0.0.0/8"]}},
+        })
+        .to_string();
+        let without = serde_json::json!({"alice": {"keys": [alice().line]}}).to_string();
+        let file = File::new("vpn-torn", &serde_json::from_str(&with_vpn).unwrap());
+        let ids = Arc::new(
+            Identities::load(
+                file.path(),
+                Arc::default(),
+                crate::log::stderr(),
+                Some(vpn_pool()),
+            )
+            .unwrap(),
+        );
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let (ids, stop) = (ids.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut seen = 0u32;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Some(grant) = ids.vpn_grant("alice") {
+                        assert!(grant.addresses.is_some(), "a policy without addresses");
+                        seen += 1;
+                    }
+                }
+                seen
+            })
+        };
+        for i in 0..200 {
+            file.rewrite(if i % 2 == 0 { &without } else { &with_vpn });
+            ids.reload().unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        reader.join().unwrap();
+    }
+
     /// Decision 0007 §3: each identity with a `vpn` entry gets addresses from the pool, its
     /// static ones or else derived from its name, the same after a reload.
     #[test]
