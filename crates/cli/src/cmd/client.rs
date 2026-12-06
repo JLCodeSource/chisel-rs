@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use chisel_core::duration::parse_duration;
+use chisel_rs::client::vpn::VpnConfig;
 use chisel_rs::client::{Client, Config};
 use clap::Args;
 
@@ -17,7 +18,7 @@ pub struct ClientArgs {
     #[arg(value_name = "server")]
     pub server: String,
     /// Remotes tunneled through the server, e.g. 3000, 3000:google.com:80, R:2222:localhost:22.
-    #[arg(value_name = "remote", required = true)]
+    #[arg(value_name = "remote", required_unless_present = "vpn_socks")]
     pub remotes: Vec<String>,
     /// Fingerprint of the server's public key for host-key validation.
     #[arg(long)]
@@ -80,6 +81,14 @@ pub struct ClientArgs {
     /// (`$CHISEL_IDENTITY`). Needs `--extended` (decision 0006 §3).
     #[arg(long, env = "CHISEL_IDENTITY")]
     pub identity: Option<String>,
+    /// VPN userspace mode (decision 0007): a local SOCKS5 proxy into the VPN on this address
+    /// (a bare port listens on 127.0.0.1). Needs `--extended`.
+    #[arg(long)]
+    pub vpn_socks: Option<String>,
+    /// A network to reach through the VPN (repeatable); none asks for all the server allows.
+    /// Needs `--vpn-socks`.
+    #[arg(long)]
+    pub vpn_route: Vec<String>,
 }
 
 impl ClientArgs {
@@ -98,6 +107,17 @@ impl ClientArgs {
         }
         used
     }
+
+    /// `--vpn-route` without `--vpn-socks`: a usage error.
+    pub fn vpn_flags_need_vpn_socks(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// The VPN of `--vpn-socks` and `--vpn-route`, or `None` without them.
+fn vpn_config(args: &ClientArgs) -> Result<Option<VpnConfig>, String> {
+    let _ = args;
+    Ok(None)
 }
 
 /// Run the client, reconnecting per `--max-retry-count`, until SIGINT/SIGTERM.
@@ -107,6 +127,7 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
         .map_err(|e| format!("invalid value for flag --keepalive: {e}"))?;
     let min_retry_interval = parse_interval(&args.min_retry_interval)?;
     let max_retry_interval = parse_interval(&args.max_retry_interval)?;
+    let vpn = vpn_config(&args)?;
     let mut headers = headers::parse_headers(&args.header)?;
     let server_name =
         headers::apply_hostname(&mut headers, args.hostname.as_deref(), args.sni.as_deref());
@@ -138,6 +159,7 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
         config.chain = chain::hops(spec, inherited, &|name| std::env::var(name).ok())?;
     }
     config.identity = args.identity.unwrap_or_default();
+    config.vpn = vpn;
     let client = Client::new(config).map_err(|e| e.to_string())?;
     // Go writes it after building the client, before connecting (main.go:356).
     if args.pid {
@@ -158,6 +180,95 @@ fn parse_interval(value: &str) -> Result<Duration, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `ClientArgs` as `chisel client` parses them.
+    fn parse(args: &[&str]) -> Result<ClientArgs, clap::Error> {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: ClientArgs,
+        }
+        <Cli as clap::Parser>::try_parse_from(std::iter::once("client").chain(args.iter().copied()))
+            .map(|c| c.args)
+    }
+
+    /// crs-10g.3: `--vpn-socks` is userspace mode; a bare port listens on loopback.
+    #[test]
+    fn vpn_socks_is_userspace_mode_with_its_routes() {
+        let args = parse(&[
+            "--extended",
+            "--vpn-socks",
+            "1080",
+            "--vpn-route",
+            "10.0.0.0/8",
+            "--vpn-route",
+            "fd00::/8",
+            "http://x",
+        ])
+        .unwrap();
+        let vpn = vpn_config(&args).unwrap().expect("a VPN");
+        assert_eq!(vpn.socks, Some("127.0.0.1:1080".parse().unwrap()));
+        let routes: Vec<String> = vpn.routes.iter().map(|r| r.to_string()).collect();
+        assert_eq!(routes, ["10.0.0.0/8", "fd00::/8"]);
+        assert!(vpn.device.is_none(), "no device in userspace mode");
+        let args = parse(&["--extended", "--vpn-socks", "0.0.0.0:1080", "http://x"]).unwrap();
+        let vpn = vpn_config(&args).unwrap().expect("a VPN");
+        assert_eq!(vpn.socks, Some("0.0.0.0:1080".parse().unwrap()));
+        assert!(vpn.routes.is_empty());
+        assert!(
+            vpn_config(&parse(&["http://x", "1"]).unwrap())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A VPN needs no remotes; without one, a remote is still required (Go).
+    #[test]
+    fn vpn_socks_needs_no_remote() {
+        assert!(parse(&["--extended", "--vpn-socks", "1080", "http://x"]).is_ok());
+        assert!(parse(&["http://x"]).is_err());
+    }
+
+    #[test]
+    fn bad_vpn_values_name_their_flag() {
+        let err = |a: &[&str]| vpn_config(&parse(a).unwrap()).unwrap_err();
+        assert_eq!(
+            err(&["--vpn-socks", "nowhere", "http://x"]),
+            "invalid value for flag --vpn-socks: \"nowhere\": not a port or an address:port"
+        );
+        assert_eq!(
+            err(&[
+                "--vpn-socks",
+                "1080",
+                "--vpn-route",
+                "10.0.0.1/8",
+                "http://x"
+            ]),
+            "invalid value for flag --vpn-route: invalid prefix \"10.0.0.1/8\": address has \
+             bits set beyond the prefix length"
+        );
+    }
+
+    /// The VPN flags are extension flags, and routes need the proxy.
+    #[test]
+    fn vpn_flags_are_extension_flags() {
+        let args = parse(&[
+            "--vpn-socks",
+            "1080",
+            "--vpn-route",
+            "10.0.0.0/8",
+            "http://x",
+        ])
+        .unwrap();
+        assert_eq!(args.extension_flags(), ["--vpn-socks", "--vpn-route"]);
+        let args = parse(&["--extended", "--vpn-route", "10.0.0.0/8", "http://x", "1"]).unwrap();
+        assert_eq!(
+            args.vpn_flags_need_vpn_socks(),
+            Err("flag --vpn-route requires --vpn-socks".to_owned())
+        );
+        let args = parse(&["--extended", "--vpn-socks", "1080", "http://x"]).unwrap();
+        assert_eq!(args.vpn_flags_need_vpn_socks(), Ok(()));
+    }
 
     #[test]
     fn retry_intervals_parse_like_go_flags() {

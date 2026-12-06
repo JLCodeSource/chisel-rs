@@ -158,6 +158,17 @@ mod tests {
         }
     }
 
+    /// crs-10g.3: the client's VPN flags are in its extension help.
+    #[test]
+    fn client_extension_help_lists_the_vpn_flags() {
+        for flag in ["--vpn-socks", "--vpn-route"] {
+            assert!(
+                CLIENT_EXTENSIONS.contains(flag),
+                "{flag} is not in the help"
+            );
+        }
+    }
+
     #[test]
     fn selects_screen_and_substitutes_version() {
         let root = for_args(&[], "1.2.3").unwrap();

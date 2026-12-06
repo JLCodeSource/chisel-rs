@@ -398,6 +398,32 @@ fn usage_errors_exit_one_with_help_and_error_on_stderr() {
             Some("flag --vpn-pool requires --vpn"),
         ),
         (
+            &[
+                "client",
+                "--max-retry-count",
+                "0",
+                "--vpn-socks",
+                "1080",
+                "http://x",
+            ],
+            "Usage: chisel client [options]",
+            Some("flag --vpn-socks requires --extended"),
+        ),
+        (
+            &[
+                "client",
+                "--max-retry-count",
+                "0",
+                "--extended",
+                "--vpn-route",
+                "10.0.0.0/8",
+                "http://x",
+                "1",
+            ],
+            "Usage: chisel client [options]",
+            Some("flag --vpn-route requires --vpn-socks"),
+        ),
+        (
             &["nope"],
             "Usage: chisel [options] <command>",
             Some("unexpected arguments: nope"),
