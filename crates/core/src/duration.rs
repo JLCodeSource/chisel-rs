@@ -34,6 +34,11 @@ pub fn parse_duration(s: &str) -> Result<Duration, String> {
         total += n * secs;
         rest = &rest[unit_end..];
     }
+    // Go keeps a duration in an int64 of nanoseconds and refuses more (about 292 years); so does
+    // `from_secs_f64`, by panicking.
+    if total >= i64::MAX as f64 / 1e9 {
+        return Err(bad());
+    }
     Ok(Duration::from_secs_f64(total))
 }
 
