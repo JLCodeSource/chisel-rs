@@ -670,10 +670,10 @@ mod tests {
         ]);
         assert!(flow_ok(&policy, "10.0.0.1:443", Proto::Tcp));
         assert!(flow_ok(&policy, "10.0.0.1:1", Proto::Tcp));
-        assert!(flow_ok(&policy, "10.2.0.1:22", Proto::Tcp));
-        assert!(flow_ok(&policy, "10.2.0.1:1024", Proto::Udp));
-        assert!(!flow_ok(&policy, "10.2.0.1:1025", Proto::Tcp));
-        assert!(flow_ok(&policy, "10.3.0.1:22", Proto::Tcp));
+        assert!(flow_ok(&policy, "11.2.0.1:22", Proto::Tcp));
+        assert!(flow_ok(&policy, "11.2.0.1:1024", Proto::Udp));
+        assert!(!flow_ok(&policy, "11.2.0.1:1025", Proto::Tcp));
+        assert!(flow_ok(&policy, "11.3.0.1:22", Proto::Tcp));
     }
 
     /// Entries read back as written, whatever the spacing of their port lists.
