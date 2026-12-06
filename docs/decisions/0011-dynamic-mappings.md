@@ -298,6 +298,13 @@ same operations as newline-delimited JSON on a Unix socket (Windows: a named pip
   `mapping.list`), so the GUI can drive a CLI client and a daemon the same way.
 - `chisel mapping --control <path> add web R:127.0.0.1:20080:localhost:3000` (and `remove`, `list`)
   is a thin client for it.
+- **Implemented shapes** (crs-10g.7 step 4; 0010 left them open). A request is one JSON line:
+  `{"cmd":"mapping.add","id":…,"remote":…,"replace":false}`, `{"cmd":"mapping.remove","id":…,
+  "drain":"0s"}` or `{"cmd":"mapping.list"}`. A reply is one line: `{"ok":true,"mapping":{…}}`,
+  `{"ok":true,"closed":n}` or `{"ok":true,"mappings":[…]}`, where a mapping is `{"id","remote",
+  "state":"active"|"failed","reason"?,"bound"?}`; or `{"ok":false,"error":{"code","text"}}` with the
+  wire's refusal codes, plus `not-negotiated`, `connection` and `bad-request`. A client with
+  `--control` needs no static remote. Unix only; no Windows pipe yet.
 - The GUI (crs-10g.8, 0010) either embeds the engine and calls the API, or talks to an engine host
   over its local IPC. Both paths share one implementation.
 
