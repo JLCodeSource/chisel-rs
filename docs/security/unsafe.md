@@ -41,6 +41,6 @@ and is listed so a new one cannot appear unseen. russh upstream's other code is 
 - Dependencies' `unsafe` (ring, tokio, smoltcp, windows-sys, and so on): that is a supply-chain
   question for `cargo-deny` (crs-wwxa.1) and, if wanted later, `cargo-geiger`. The grep check
   was chosen because it needs nothing installed and is exact about our own tree.
-- The `new` crates of the VPN work (`tun-helper`, the client's `vpn/tun.rs`; PRs 269 and 275)
+- The crates of the VPN work (`tun-helper`, the client's `vpn/tun.rs`; PRs 269 and 275)
   are not on `dev` yet. They will need `unsafe` for TUN devices; when they land the inventory is
   extended and `unsafe-check` fails until it is.

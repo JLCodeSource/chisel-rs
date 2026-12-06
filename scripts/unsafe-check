@@ -53,21 +53,26 @@ def blank_comments_and_strings(text):
     return "".join(out)
 
 
+def rust_files(root):
+    """Every Rust source under the scanned trees, outside any `target` directory."""
+    for top in SCAN:
+        for path in sorted((root / top).rglob("*.rs")):
+            if "target" not in path.relative_to(root).parts:
+                yield path
+
+
 def sites(root):
     """`{relative path: [(line number, has a SAFETY comment)]}` for every `unsafe` found."""
     found = {}
-    for top in SCAN:
-        for path in sorted((root / top).rglob("*.rs")):
-            if "target" in path.relative_to(root).parts:
-                continue
-            text = path.read_text()
-            lines = text.split("\n")
-            code = blank_comments_and_strings(text).split("\n")
-            for number, line in enumerate(code, 1):
-                for _ in UNSAFE.finditer(line):
-                    window = lines[max(0, number - 1 - SAFETY_WINDOW) : number]
-                    safe = any("SAFETY:" in w or "# Safety" in w for w in window)
-                    found.setdefault(path.relative_to(root).as_posix(), []).append((number, safe))
+    for path in rust_files(root):
+        text = path.read_text()
+        lines = text.split("\n")
+        code = blank_comments_and_strings(text).split("\n")
+        for number, line in enumerate(code, 1):
+            for _ in UNSAFE.finditer(line):
+                window = lines[max(0, number - 1 - SAFETY_WINDOW) : number]
+                safe = any("SAFETY:" in w or "# Safety" in w for w in window)
+                found.setdefault(path.relative_to(root).as_posix(), []).append((number, safe))
     return found
 
 
@@ -87,12 +92,7 @@ def listed(root):
 
 def test_exists(root, name):
     pattern = re.compile(rf"\bfn {re.escape(name)}\b")
-    return any(
-        pattern.search(p.read_text())
-        for top in SCAN
-        for p in (root / top).rglob("*.rs")
-        if "target" not in p.parts
-    ) or any(pattern.search(p.read_text()) for p in (root / "conformance").rglob("*.go"))
+    return any(pattern.search(p.read_text()) for p in rust_files(root)) or any(pattern.search(p.read_text()) for p in (root / "conformance").rglob("*.go"))
 
 
 def crate_roots(crate):
