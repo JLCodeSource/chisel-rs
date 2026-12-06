@@ -154,6 +154,9 @@ impl Logger {
 }
 
 /// One info-level line through `logger`.
+///
+/// Hidden: exported only so chisel-rs-server and chisel-rs-client can use it; not chisel_rs API.
+#[doc(hidden)]
 #[macro_export]
 macro_rules! log_info {
     ($logger:expr, $($arg:tt)*) => {
@@ -162,6 +165,9 @@ macro_rules! log_info {
 }
 
 /// One debug-level line through `logger`, written only when it is verbose.
+///
+/// Hidden: exported only so chisel-rs-server and chisel-rs-client can use it; not chisel_rs API.
+#[doc(hidden)]
 #[macro_export]
 macro_rules! log_debug {
     ($logger:expr, $($arg:tt)*) => {

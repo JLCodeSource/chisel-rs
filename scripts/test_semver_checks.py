@@ -222,13 +222,18 @@ class ReExportVisibility(unittest.TestCase):
         version = re.search(r'(?m)^version = "(\d+)\.(\d+)\.\d+"', text).groups()
         self.assertGreaterEqual(tuple(map(int, version)), (0, 3))
 
-    def test_core_exports_only_the_macros_0_2_0_shipped(self):
-        # log_info! and log_debug! were visible in 0.2.0; hiding them within 0.2.x fails the
-        # check (macro_now_doc_hidden), so they go in 0.3. No new exported macro.
-        exported = set()
+    def test_core_exports_only_the_macros_0_2_0_shipped_and_hides_them(self):
+        # log_info! and log_debug! were visible in 0.2.0, so no new exported macro; the 0.3
+        # cycle hides them (#[doc(hidden)]), which is a break only the version bump allows.
+        exported, hidden = set(), set()
         for path in (CORE_LIB.parent).rglob("*.rs"):
-            exported.update(re.findall(r"#\[macro_export\]\nmacro_rules! (\w+)", path.read_text()))
+            text = path.read_text()
+            exported.update(re.findall(r"#\[macro_export\]\nmacro_rules! (\w+)", text))
+            hidden.update(
+                re.findall(r"#\[doc\(hidden\)\]\n#\[macro_export\]\nmacro_rules! (\w+)", text)
+            )
         self.assertEqual(exported, {"log_info", "log_debug"})
+        self.assertEqual(hidden, exported, "exported macros must be #[doc(hidden)]")
 
 
 if __name__ == "__main__":
