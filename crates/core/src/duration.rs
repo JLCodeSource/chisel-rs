@@ -113,6 +113,28 @@ mod tests {
         assert_eq!(format_duration(Duration::from_secs(90)), "1m30s");
     }
 
+    /// Go's `time.ParseDuration` refuses what a `time.Duration` (an int64 of nanoseconds, about
+    /// 292 years) cannot hold, with the same error as any other bad duration; it never panics.
+    #[test]
+    fn a_duration_too_large_for_go_is_invalid() {
+        assert_eq!(
+            parse_duration("9223372036s").unwrap(),
+            Duration::from_secs(9_223_372_036)
+        );
+        for too_big in [
+            "9223372037s",
+            "2562048h",
+            "31111111111111111111111111111111111111111111111110s",
+            &"9".repeat(400),
+        ] {
+            assert_eq!(
+                parse_duration(too_big),
+                Err(format!("invalid duration {too_big:?}")),
+                "{too_big}"
+            );
+        }
+    }
+
     #[test]
     fn parses_go_durations() {
         assert_eq!(parse_duration("100ms").unwrap(), MS(100));
