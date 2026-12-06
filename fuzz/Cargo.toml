@@ -3,6 +3,7 @@ name = "chisel-rs-fuzz"
 version = "0.0.0"
 edition = "2024"
 publish = false
+license = "MIT"
 description = "cargo-fuzz targets for chisel-rs's untrusted-input parsers (docs/fuzzing.md)"
 
 [package.metadata]
