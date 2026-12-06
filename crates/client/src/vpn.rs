@@ -14,7 +14,10 @@
 //!   cross the tunnel, so there is no TCP over TCP. The proxies resolve names through the
 //!   granted resolvers, else the OS's.
 //! - **A packet device** ([`VpnConfig::new`]): the client carries IP packets between a
-//!   [`PacketDevice`] and the server. Your code owns the device's other end, a
+//!   [`PacketDevice`] and the server. With the `vpn` cargo feature (off by default; it
+//!   brings in smoltcp) the client terminates the device's TCP and UDP itself and carries
+//!   each connection and flow as in userspace mode, so they reach the server's networks;
+//!   without it only ICMP does. Your code owns the device's other end, a
 //!   [`DeviceEnd`]: a TUN adapter or a test. It applies each [`VpnSetup`] (addresses,
 //!   routes, DNS, MTU) to whatever it drives, again after every reconnect: [`VpnUpdates`]
 //!   delivers them.
@@ -76,6 +79,8 @@ use crate::log::{debug, info};
 use crate::connect::Handler;
 
 mod dns;
+#[cfg(feature = "vpn")]
+mod engine;
 mod http;
 mod socks;
 
@@ -490,13 +495,15 @@ impl Vpn {
             .await
         {
             Ok(channel) => {
+                #[cfg(feature = "vpn")]
+                engine::run(channel.into_stream(), mtu, device, self.clone()).await;
+                #[cfg(not(feature = "vpn"))]
                 pump(channel.into_stream(), mtu, device, &self.log).await;
             }
             Err(e) => fail(VpnError::Failed(format!("vpn-packets: {e}"))),
         }
     }
 
-    /// A TCP connection to `dst` through the current connection's VPN.
     /// Bind userspace mode's proxies, SOCKS5 and HTTP, and give what serves them until it is
     /// dropped; `None` without either.
     pub(crate) async fn bind_proxies(
@@ -667,14 +674,30 @@ fn open_error(e: &russh::Error) -> io::Error {
 
 /// Serve one packet channel: the device's packets to the server, framed, and the server's
 /// frames to the device, until either side ends it or a frame is malformed.
+#[cfg(any(test, not(feature = "vpn")))]
 pub(crate) async fn pump<S>(stream: S, mtu: usize, device: &PacketDevice, log: &Logger) -> Counts
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut from_device = device.to_tunnel.lock().await;
+    carry(stream, mtu, &mut from_device, device, log).await
+}
+
+/// Serve one packet channel: the packets from `to_tunnel` to the server, framed, and the
+/// server's frames to the device, until either side ends it or a frame is malformed.
+pub(crate) async fn carry<S>(
+    stream: S,
+    mtu: usize,
+    to_tunnel: &mut mpsc::Receiver<Vec<u8>>,
+    device: &PacketDevice,
+    log: &Logger,
+) -> Counts
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // Never wait for the device: a full queue drops (§5).
     let deliver = |packet| device.from_tunnel.try_send(packet).is_ok();
-    let (pumped, error) = packets::pump(stream, mtu, &mut from_device, deliver).await;
+    let (pumped, error) = packets::pump(stream, mtu, to_tunnel, deliver).await;
     if let Some(e) = error {
         debug!(log, "VPN: {e}; closing the packet channel");
     }
