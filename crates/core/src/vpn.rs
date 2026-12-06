@@ -659,6 +659,23 @@ mod tests {
         assert!(!flow_ok(&named, "169.254.169.254:80", Proto::Udp));
     }
 
+    /// A flow only dials out, so a range covers every port in it, privileged ones included
+    /// (unlike a mapping, which may bind a port on the server).
+    #[test]
+    fn a_port_range_covers_privileged_ports() {
+        let policy = policy_of(&[
+            "10.0.0.0/8:1-65535/tcp",
+            "10.2.0.0/16:1-1024",
+            "10.3.0.0/16:22",
+        ]);
+        assert!(flow_ok(&policy, "10.0.0.1:443", Proto::Tcp));
+        assert!(flow_ok(&policy, "10.0.0.1:1", Proto::Tcp));
+        assert!(flow_ok(&policy, "10.2.0.1:22", Proto::Tcp));
+        assert!(flow_ok(&policy, "10.2.0.1:1024", Proto::Udp));
+        assert!(!flow_ok(&policy, "10.2.0.1:1025", Proto::Tcp));
+        assert!(flow_ok(&policy, "10.3.0.1:22", Proto::Tcp));
+    }
+
     /// Entries read back as written, whatever the spacing of their port lists.
     #[test]
     fn entries_display_in_the_form_they_are_read() {
