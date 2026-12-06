@@ -23,6 +23,8 @@ use russh::server::{self, ChannelOpenHandle, GlobalRequestReply, Msg};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::JoinHandle;
 
+use chisel_core::policy::{Consumer, Lists};
+
 use crate::audit::{Event, Op, Outcome};
 use crate::identities::{Identities, Principal};
 use crate::log::{debug, info};
@@ -33,6 +35,30 @@ pub use hub::{DEFAULT_MAX, Hub, Resolve, Settings};
 /// The identity's mapping permission, read live from the identities index (0006 §8).
 pub fn policy(ids: &crate::identities::Identities, name: &str) -> Option<MappingPolicy> {
     ids.get(name).and_then(|i| i.mappings)
+}
+
+/// Whom a mapping check is for, with the global lists as they are now (0013 §10): what the
+/// deny lists and the global allow list are matched against.
+#[derive(Clone)]
+struct Screen {
+    name: String,
+    global: Arc<Lists>,
+}
+
+impl Screen {
+    fn new(ids: &Identities, name: &str) -> Screen {
+        Screen {
+            name: name.to_owned(),
+            global: ids.global(),
+        }
+    }
+
+    fn consumer(&self) -> Consumer<'_> {
+        Consumer::Identity {
+            name: &self.name,
+            address: None,
+        }
+    }
 }
 
 /// One session's dynamic mappings: its table, and how it reaches the client. Dropping it
@@ -391,8 +417,16 @@ impl SessionMappings {
                 .parse::<u16>()
                 .map_err(|_| Refusal::new(Code::Invalid, "invalid destination port"))?;
             let host = remote.remote_host.clone();
-            let addrs =
-                check_forward(policy.clone(), &host, port, proto, &self.hub.settings).await?;
+            let screen = Screen::new(&self.ids, &self.principal.name);
+            let addrs = check_forward(
+                policy.clone(),
+                &screen,
+                &host,
+                port,
+                proto,
+                &self.hub.settings,
+            )
+            .await?;
             entry.conns_limit = policy.forward_conns(
                 &host,
                 &addrs,
@@ -411,8 +445,8 @@ impl SessionMappings {
             .parse::<u16>()
             .map_err(|_| Refusal::new(Code::Invalid, "invalid listen port"))?;
         let bind = (remote.local_host.clone(), port);
-        policy
-            .check_reverse(&bind.0, port, proto, self.hub.settings.allow_privileged)
+        let screen = Screen::new(&self.ids, &self.principal.name);
+        check_reverse(policy, &screen, &bind.0, port, proto, &self.hub.settings)
             .map_err(|d| Refusal::new(Code::Denied, d.to_string()))?;
         entry.conns_limit =
             policy.reverse_conns(&bind.0, port, proto, self.hub.settings.allow_privileged);
@@ -538,7 +572,10 @@ impl SessionMappings {
                 .await;
         }
         let checked = match self.policy() {
-            Ok(policy) => check_forward(policy, &host, port, proto, &self.hub.settings).await,
+            Ok(policy) => {
+                let screen = Screen::new(&self.ids, &self.principal.name);
+                check_forward(policy, &screen, &host, port, proto, &self.hub.settings).await
+            }
             Err(refusal) => Err(refusal),
         };
         let addrs = match checked {
@@ -843,25 +880,43 @@ async fn abort_and_wait(tasks: impl IntoIterator<Item = JoinHandle<()>>) {
     }
 }
 
-/// The addresses `host:port` may be dialled at under `policy`: resolved once with the
-/// settings' resolver, off the runtime, and only the allowed ones kept (§3).
+/// The addresses `host:port` may be dialled at under `policy` and the deny and global lists
+/// of `screen`: resolved once with the settings' resolver, off the runtime, and only the
+/// allowed ones kept (§3).
 async fn check_forward(
     policy: MappingPolicy,
+    screen: &Screen,
     host: &str,
     port: u16,
     proto: Proto,
     settings: &Settings,
 ) -> Result<Vec<IpAddr>, Refusal> {
     let host = host.to_owned();
+    let screen = screen.clone();
     let (resolve, allow_privileged) = (settings.resolve.clone(), settings.allow_privileged);
     tokio::task::spawn_blocking(move || {
-        policy.check_forward(&host, port, proto, allow_privileged, |h| {
+        let addrs = policy.check_forward(&host, port, proto, allow_privileged, |h| {
             resolve.resolve(h, port)
-        })
+        })?;
+        policy.screen_forward(&screen.consumer(), &screen.global, &addrs, port, proto)
     })
     .await
     .map_err(|e| Refusal::new(Code::Denied, e.to_string()))?
     .map_err(|d| Refusal::new(Code::Denied, d.to_string()))
+}
+
+/// Whether the server may bind `bind:port` for a reverse mapping under `policy` and the
+/// deny and global lists of `screen`.
+fn check_reverse(
+    policy: &MappingPolicy,
+    screen: &Screen,
+    bind: &str,
+    port: u16,
+    proto: Proto,
+    settings: &Settings,
+) -> Result<(), chisel_core::mappings::Denial> {
+    policy.check_reverse(bind, port, proto, settings.allow_privileged)?;
+    policy.screen_reverse(&screen.consumer(), &screen.global, bind, port, proto)
 }
 
 /// After every reload of the identities, re-check the session's live mappings against
@@ -877,6 +932,7 @@ async fn recheck_on_reload(
     let mut reloads = ids.subscribe();
     while reloads.changed().await.is_ok() {
         let policy = policy(&ids, &principal.name);
+        let screen = Screen::new(&ids, &principal.name);
         let mut refused = Vec::new();
         let live = table.lock().unwrap_or_else(|e| e.into_inner()).live();
         for Live {
@@ -889,7 +945,7 @@ async fn recheck_on_reload(
         {
             let why = match &policy {
                 None => Some("identity has no mappings permission".to_owned()),
-                Some(policy) => recheck(policy, proto, bind, forward, &hub.settings)
+                Some(policy) => recheck(policy, &screen, proto, bind, forward, &hub.settings)
                     .await
                     .err(),
             };
@@ -932,17 +988,16 @@ async fn recheck_on_reload(
 /// Whether `policy` still allows a live mapping; why not if it doesn't.
 async fn recheck(
     policy: &MappingPolicy,
+    screen: &Screen,
     proto: Proto,
     bind: Option<(String, u16)>,
     forward: Option<(String, u16)>,
     settings: &Settings,
 ) -> Result<(), String> {
     let refused = if let Some((host, port)) = bind {
-        policy
-            .check_reverse(&host, port, proto, settings.allow_privileged)
-            .map_err(|d| d.to_string())
+        check_reverse(policy, screen, &host, port, proto, settings).map_err(|d| d.to_string())
     } else if let Some((host, port)) = forward {
-        check_forward(policy.clone(), &host, port, proto, settings)
+        check_forward(policy.clone(), screen, &host, port, proto, settings)
             .await
             .map(|_| ())
             .map_err(|r| r.text)

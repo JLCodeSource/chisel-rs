@@ -6,6 +6,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
 
+use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
 use crate::mappings::{Ports, Proto};
@@ -25,7 +26,7 @@ pub enum Source {
 }
 
 impl Source {
-    fn default_source() -> Source {
+    pub(crate) fn default_source() -> Source {
         Source::Identity("*".into())
     }
 
@@ -210,17 +211,22 @@ impl Rule {
 
     /// Whether the rule's address, ports and protocol cover the flow; `reach` says whether
     /// an allow (internal addresses only when named) or a deny (any address) is matching.
-    fn covers(&self, flow: &Flow<'_>, reach: bool) -> bool {
+    /// A `portless` flow (a packet, an echo, a resolver) is covered only by a rule that
+    /// limits neither ports nor protocol.
+    fn covers(&self, flow: &Flow<'_>, reach: bool, portless: bool) -> bool {
         let ip = flow.dst.ip();
         let net = if reach {
             self.to.reaches(ip)
         } else {
             self.to.contains(ip)
         };
-        net && self.port_proto(flow)
+        net && self.port_proto(flow, portless)
     }
 
-    fn port_proto(&self, flow: &Flow<'_>) -> bool {
+    fn port_proto(&self, flow: &Flow<'_>, portless: bool) -> bool {
+        if portless {
+            return self.ports.is_none() && self.proto.is_none();
+        }
         self.ports
             .as_ref()
             .is_none_or(|p| p.allows(flow.dst.port(), true))
@@ -264,24 +270,47 @@ impl fmt::Display for Rule {
     }
 }
 
+/// A rule in either form (0013 §10): the compact string, or the object with `from`, `to`,
+/// `ports` and `proto`.
 impl<'de> Deserialize<'de> for Rule {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Rule, D::Error> {
+        struct Form;
+
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct Raw {
+        struct Object {
             from: Option<String>,
             to: String,
             ports: Option<String>,
             proto: Option<String>,
         }
-        let raw = Raw::deserialize(d)?;
-        Rule::from_parts(
-            raw.from.as_deref(),
-            &raw.to,
-            raw.ports.as_deref(),
-            raw.proto.as_deref(),
-        )
-        .map_err(|why| serde::de::Error::custom(format!("invalid rule {:?}: {why}", raw.to)))
+
+        impl<'de> Visitor<'de> for Form {
+            type Value = Rule;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a rule: a string such as \"10.0.0.0/8:22/tcp\" or an object")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Rule, E> {
+                s.parse().map_err(E::custom)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Rule, A::Error> {
+                let raw = Object::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Rule::from_parts(
+                    raw.from.as_deref(),
+                    &raw.to,
+                    raw.ports.as_deref(),
+                    raw.proto.as_deref(),
+                )
+                .map_err(|why| {
+                    serde::de::Error::custom(format!("invalid rule {:?}: {why}", raw.to))
+                })
+            }
+        }
+
+        d.deserialize_any(Form)
     }
 }
 
@@ -362,6 +391,42 @@ pub fn evaluate(
     global: &Lists,
     flow: &Flow<'_>,
 ) -> Result<(), Denial> {
+    decide(grant, deny, global, flow, false)
+}
+
+/// [`evaluate`] for traffic that has no port, a packet, an echo or a resolver, to `ip`: only
+/// a rule that limits neither ports nor protocol covers it, so a deny naming a port leaves
+/// the host reachable and an allow naming one never opens it.
+pub fn evaluate_host(
+    grant: &[Rule],
+    deny: &[Rule],
+    global: &Lists,
+    consumer: Consumer<'_>,
+    ip: IpAddr,
+) -> Result<(), Denial> {
+    let flow = Flow {
+        consumer,
+        dst: SocketAddr::new(ip, 0),
+        proto: Proto::Tcp,
+    };
+    decide(grant, deny, global, &flow, true)
+}
+
+/// Check what a grant of another form, such as a mapping's host-name rules, cannot say: the
+/// deny lists (global, then `deny`) and the global allow list. The grant and the
+/// internal-address rule are the caller's.
+pub fn screen(deny: &[Rule], global: &Lists, flow: &Flow<'_>) -> Result<(), Denial> {
+    denied(deny, global, flow, false)?;
+    global_permits(global, flow, false)
+}
+
+fn decide(
+    grant: &[Rule],
+    deny: &[Rule],
+    global: &Lists,
+    flow: &Flow<'_>,
+    portless: bool,
+) -> Result<(), Denial> {
     let ip = flow.dst.ip();
     if crate::prefix::internal(ip) {
         let names = |rules: &[Rule]| rules.iter().any(|r| r.to.reaches(ip));
@@ -369,36 +434,56 @@ pub fn evaluate(
             return Err(Denial::InternalAddress);
         }
     }
-    let denied = |rules: &[Rule], global: bool| {
+    denied(deny, global, flow, portless)?;
+    permits(grant, flow, portless)?;
+    global_permits(global, flow, portless)
+}
+
+/// A matching deny rule, the global list's first.
+fn denied(deny: &[Rule], global: &Lists, flow: &Flow<'_>, portless: bool) -> Result<(), Denial> {
+    let first = |rules: &[Rule], global: bool| {
         rules
             .iter()
-            .position(|r| r.from.matches(&flow.consumer) && r.covers(flow, false))
+            .position(|r| r.from.matches(&flow.consumer) && r.covers(flow, false, portless))
             .map(|index| Denial::Deny { global, index })
     };
-    if let Some(denial) = denied(&global.deny, true).or_else(|| denied(deny, false)) {
-        return Err(denial);
-    }
-    let permits = |rules: &[Rule]| -> Result<(), Denial> {
-        let mut seen = false;
-        for r in rules {
-            if r.from.matches(&flow.consumer) && r.to.reaches(ip) {
-                if r.port_proto(flow) {
-                    return Ok(());
-                }
-                seen = true;
-            }
-        }
-        Err(if seen {
-            Denial::PortProto
-        } else {
-            Denial::NoAllowRule
-        })
-    };
-    permits(grant)?;
-    match &global.allow {
-        Some(allow) => permits(allow).map_err(|_| Denial::GlobalAllow),
+    match first(&global.deny, true).or_else(|| first(deny, false)) {
+        Some(denial) => Err(denial),
         None => Ok(()),
     }
+}
+
+/// Some rule of `rules` covers the flow; why not if none does.
+fn permits(rules: &[Rule], flow: &Flow<'_>, portless: bool) -> Result<(), Denial> {
+    let ip = flow.dst.ip();
+    let mut seen = false;
+    for r in rules {
+        if r.from.matches(&flow.consumer) && r.to.reaches(ip) {
+            if r.port_proto(flow, portless) {
+                return Ok(());
+            }
+            seen = true;
+        }
+    }
+    Err(if seen {
+        Denial::PortProto
+    } else {
+        Denial::NoAllowRule
+    })
+}
+
+/// The global allow list, when there is one, permits the flow too.
+fn global_permits(global: &Lists, flow: &Flow<'_>, portless: bool) -> Result<(), Denial> {
+    match &global.allow {
+        Some(allow) => permits(allow, flow, portless).map_err(|_| Denial::GlobalAllow),
+        None => Ok(()),
+    }
+}
+
+/// Read a policy file (0013 §10): JSON, `{"allow": [..], "deny": [..]}`, rules in either
+/// form. `Err` is the message after the caller's own prefix.
+pub fn parse_lists(text: &str) -> Result<Lists, String> {
+    serde_json::from_str(text).map_err(|e| e.to_string())
 }
 
 /// Whether `pattern` matches `text`: `*` is any run of characters, `?` one, and everything

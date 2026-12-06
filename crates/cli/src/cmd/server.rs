@@ -94,6 +94,10 @@ pub struct ServerArgs {
     /// A resolver for VPN clients (repeatable); requires --vpn.
     #[arg(long)]
     pub vpn_dns: Vec<String>,
+    /// A JSON file of allow and deny rules for every identity's VPN flows and mappings
+    /// (decision 0013 §10), reloaded with the identities; requires --identities.
+    #[arg(long)]
+    pub vpn_policy: Option<String>,
 }
 
 impl ServerArgs {
@@ -127,6 +131,9 @@ impl ServerArgs {
         }
         if !self.vpn_dns.is_empty() {
             used.push("--vpn-dns");
+        }
+        if self.vpn_policy.is_some() {
+            used.push("--vpn-policy");
         }
         used
     }
@@ -230,6 +237,7 @@ fn config(
     config.vpn = args.vpn;
     config.vpn_pool = args.vpn_pool.clone();
     config.vpn_dns = args.vpn_dns.clone();
+    config.vpn_policy = args.vpn_policy.clone().unwrap_or_default();
     config
 }
 

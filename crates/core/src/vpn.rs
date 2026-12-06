@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::extensions::Capability;
 use crate::mappings::{Ports, Proto};
-use crate::policy::Rule;
+use crate::policy::{self, Consumer, Denial, Dest, Flow, Lists, Rule, Source};
 pub use crate::prefix::Prefix;
 
 pub mod icmp;
@@ -133,6 +133,18 @@ impl AllowEntry {
                 .as_ref()
                 .is_none_or(|p| p.allows(dst.port(), true))
             && self.proto.is_none_or(|p| p == proto)
+    }
+}
+
+impl AllowEntry {
+    /// The entry as a rule of the shared grammar (0013 §10), for every identity.
+    fn rule(&self) -> Rule {
+        Rule {
+            from: Source::default_source(),
+            to: Dest::Net(self.prefix),
+            ports: self.ports.clone(),
+            proto: self.proto,
+        }
     }
 }
 
@@ -268,9 +280,42 @@ impl VpnPolicy {
         self.allow.iter().map(|e| e.prefix).collect()
     }
 
-    /// Whether this policy lets a `proto` flow reach `dst`, port included.
+    /// Whether this policy lets a `proto` flow reach `dst`, port included, whoever asks and
+    /// without the global lists: the entries' own reach (0007 §7). [`decide`](Self::decide)
+    /// is the whole answer.
     pub fn allows_flow(&self, dst: SocketAddr, proto: Proto) -> bool {
         self.allow.iter().any(|e| e.allows_flow(dst, proto))
+    }
+
+    /// The shared evaluator's answer for a `proto` flow of `consumer` to `dst` (0013 §10):
+    /// the internal-address rule, the global and then the identity's `deny`, then `allow`
+    /// and the global allow list; the reason of the refusal otherwise.
+    pub fn decide(
+        &self,
+        consumer: &Consumer<'_>,
+        global: &Lists,
+        dst: SocketAddr,
+        proto: Proto,
+    ) -> Result<(), Denial> {
+        let grant: Vec<Rule> = self.allow.iter().map(AllowEntry::rule).collect();
+        let flow = Flow {
+            consumer: *consumer,
+            dst,
+            proto,
+        };
+        policy::evaluate(&grant, &self.deny, global, &flow)
+    }
+
+    /// [`decide`](Self::decide) for traffic with no port, a packet, an echo or a resolver,
+    /// to `ip`: only whole-host rules cover it.
+    pub fn decide_host(
+        &self,
+        consumer: &Consumer<'_>,
+        global: &Lists,
+        ip: IpAddr,
+    ) -> Result<(), Denial> {
+        let grant: Vec<Rule> = self.allow.iter().map(AllowEntry::rule).collect();
+        policy::evaluate_host(&grant, &self.deny, global, *consumer, ip)
     }
 
     /// Whether this policy lets traffic that has no port, a packet, an ICMP echo or a

@@ -79,6 +79,10 @@ pub struct Config {
     /// Accept `vpn-offer@D` from VPN clients (decision 0013 §2): identities offer networks
     /// they may reach to the server. An extension setting that needs `vpn`.
     pub vpn_offer: bool,
+    /// Path to the global policy file (0013 §10): `{"allow": [..], "deny": [..]}`, rules that
+    /// apply to every identity's VPN flows and mappings on top of its own, read and reloaded
+    /// with the identities file. An extension setting that needs `identities`. `""`: none.
+    pub vpn_policy: String,
 }
 
 impl std::fmt::Debug for Config {
@@ -135,6 +139,7 @@ impl Default for Config {
             vpn_pool: Vec::new(),
             vpn_dns: Vec::new(),
             vpn_offer: false,
+            vpn_policy: String::new(),
         }
     }
 }
@@ -356,6 +361,9 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
     }
     if config.vpn_offer {
         set.push("vpn_offer");
+    }
+    if !config.vpn_policy.is_empty() {
+        set.push("vpn_policy");
     }
     set
 }
@@ -746,11 +754,20 @@ fn load_identities(
     vpn_pool: Option<Pool>,
 ) -> Result<Option<Arc<Identities>>, Error> {
     let Some(path) = non_empty(&config.identities) else {
+        if !config.vpn_policy.is_empty() {
+            return Err(Error::Extension("vpn_policy requires identities".into()));
+        }
         return Ok(None);
     };
-    Identities::load(path, users.clone(), log.clone(), vpn_pool)
-        .map(|i| Some(Arc::new(i)))
-        .map_err(Error::Identities)
+    Identities::load_with(
+        path,
+        users.clone(),
+        log.clone(),
+        vpn_pool,
+        non_empty(&config.vpn_policy),
+    )
+    .map(|i| Some(Arc::new(i)))
+    .map_err(Error::Identities)
 }
 
 /// A setting that is not empty (Go treats an empty flag or env value as unset).

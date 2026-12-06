@@ -11,9 +11,10 @@ use chisel_core::extensions::{Answer, Capability, Extensions, Negotiation, Offer
 use chisel_core::identities;
 use chisel_core::mappings::Proto;
 use chisel_core::mappings::wire as mappings_wire;
+use chisel_core::policy::Consumer;
 use chisel_core::remote::{Remote, l4_proto};
 use chisel_core::users::User;
-use chisel_core::vpn::{self, VpnPolicy};
+use chisel_core::vpn;
 
 use chisel_core::keys::HostKey;
 use chisel_core::log::Logger;
@@ -757,7 +758,11 @@ impl ChiselHandler {
                 identity: principal.name.clone(),
             });
         }
-        match offers.declare(&principal.name, self.vpn_policy().as_ref(), payload) {
+        match offers.declare(
+            &principal.name,
+            self.vpn_grant().map(|g| g.policy).as_ref(),
+            payload,
+        ) {
             Ok(judged) => {
                 for offer in &judged.accepted {
                     info!(
@@ -817,9 +822,20 @@ impl ChiselHandler {
         self.options.identities.as_ref()?.vpn_grant(name)
     }
 
-    /// The live `vpn` policy of this session's identity; password sessions have none.
-    fn vpn_policy(&self) -> Option<VpnPolicy> {
-        self.vpn_grant().map(|g| g.policy)
+    /// The shared evaluator's answer for this session's `proto` flow to `dst`, against the
+    /// identity's live `vpn` entry and the global lists (0013 §10); the reason if refused.
+    fn vpn_decide(&self, dst: SocketAddr, proto: Proto) -> Result<(), String> {
+        let (Some(principal), Some(grant)) = (&self.identity, self.vpn_grant()) else {
+            return Err("no allow rule".into());
+        };
+        let consumer = Consumer::Identity {
+            name: &principal.name,
+            address: grant.addresses.map(|a| std::net::IpAddr::V4(a.v4)),
+        };
+        grant
+            .policy
+            .decide(&consumer, &grant.global, dst, proto)
+            .map_err(|d| d.to_string())
     }
 
     /// `vpn-setup@D` (0007 §2.1): grant routes within the identity's policy, or refuse.
@@ -902,10 +918,10 @@ impl ChiselHandler {
         let dst = serde_json::from_slice::<vpn::FlowOpen>(data)
             .map_err(|e| prohibited(&format!("invalid vpn flow: {e}")))?
             .dst;
-        if !self.vpn_policy().is_some_and(|p| p.allows_flow(dst, proto)) {
+        if let Err(why) = self.vpn_decide(dst, proto) {
             info!(
                 self.options.log,
-                "session#{id}: vpn: Denied {proto} flow to {dst} for {who} (policy)"
+                "session#{id}: vpn: Denied {proto} flow to {dst} for {who} (policy): {why}"
             );
             return Err(prohibited(&format!("vpn flow to {dst} not allowed")));
         }
