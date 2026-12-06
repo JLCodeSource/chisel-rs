@@ -2459,6 +2459,11 @@ pub(crate) mod tests {
             );
         }
 
+        /// A port that is not `port` (and neither 0 nor past 65535).
+        fn another_port(port: u16) -> u16 {
+            if port == u16::MAX { port - 1 } else { port + 1 }
+        }
+
         fn tcp_channel() -> String {
             vpn::wire_name(vpn::TCP, DOMAIN)
         }
@@ -2598,7 +2603,7 @@ pub(crate) mod tests {
         async fn a_tcp_flow_is_limited_to_the_ports_and_protocol_of_its_entry() {
             let target = echo_server().await;
             let port = target.port();
-            let other = if port == 1025 { 1026 } else { port + 1 };
+            let other = another_port(port);
             let (_file, ids) = alice_may_reach(
                 "tcp-ports",
                 &[
@@ -2770,7 +2775,7 @@ pub(crate) mod tests {
         async fn a_udp_flow_is_limited_to_the_ports_and_protocol_of_its_entry() {
             let target = udp_echo_server().await;
             let port = target.port();
-            let other = if port == 1025 { 1026 } else { port + 1 };
+            let other = another_port(port);
             let (_file, ids) = alice_may_reach(
                 "udp-ports",
                 &[
