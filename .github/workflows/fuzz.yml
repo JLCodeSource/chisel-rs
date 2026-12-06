@@ -37,7 +37,7 @@ jobs:
       - id: filter
         env:
           EVENT: ${{ github.event_name }}
-          PATHS: '["crates/core/**", "crates/tunnel/**", "crates/server/**", "vendor/**", "fixtures/**", "fuzz/**", "Cargo.toml", ".github/workflows/fuzz.yml"]'
+          PATHS: '["crates/core/**", "crates/tunnel/**", "crates/server/**", "crates/cli/src/cmd/**", "vendor/**", "fixtures/**", "fuzz/**", "Cargo.toml", ".github/workflows/fuzz.yml"]'
         run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
 
   replay:
@@ -67,7 +67,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [remote, config, udp_frames, http_head, authfile, go_regex]
+        target:
+          - remote
+          - config
+          - udp_frames
+          - http_head
+          - authfile
+          - go_regex
+          - extensions
+          - vpn_setup
+          - vpn_flow
+          - vpn_packets
+          - vpn_allow
+          - identities
+          - mappings_wire
+          - chain
     env:
       FUZZ_SECONDS: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && '60' || inputs.seconds || '600' }}
     steps:
