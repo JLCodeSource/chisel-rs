@@ -706,23 +706,12 @@ impl ChiselHandler {
             payload,
         ) {
             Ok(reply) => {
-                // The addresses are named so that a VPN address maps back to who held it.
-                let held = reply
-                    .address4
-                    .iter()
-                    .chain(&reply.address6)
-                    .map(|p| p.addr())
-                    .collect::<Vec<_>>();
-                let addresses = if held.is_empty() {
-                    String::new()
-                } else {
-                    format!(" addresses {}", vpn::list(&held))
-                };
                 info!(
                     self.options.log,
-                    "session#{id}: vpn: granted routes {} (mtu {}){addresses} to {who}",
+                    "session#{id}: vpn: granted routes {} (mtu {}){} to {who}",
                     vpn::list(&reply.routes),
-                    reply.mtu
+                    reply.mtu,
+                    crate::vpn::addresses_note(&reply)
                 );
                 self.vpn_mtu = Some(reply.mtu);
                 GlobalRequestReply::Success(serde_json::to_vec(&reply).expect("serialises"))
