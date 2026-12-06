@@ -1,6 +1,361 @@
 //! A user-owned TUN on Linux as the VPN's packet device (decision 0007 §8, crs-10g.4): an
-//! admin creates the device once (`sudo ip tuntap add dev tun7 mode tun user $USER`), and the
-//! client opens it by name with no privileges and carries its packets.
+//! admin creates the device once, and the client opens it by name with no privileges and
+//! carries its packets. Needs the `vpn` cargo feature.
+//!
+//! **One-time setup, as root** (the TUN then belongs to `<user>` and outlives the client):
+//!
+//! ```text
+//! sudo ip tuntap add dev tun7 mode tun user <user>
+//! sudo ip link set dev tun7 up
+//! ```
+//!
+//! The client then needs no privileges: [`Tun::open`] attaches to `tun7`, and
+//! [`Tun::into_device`] gives the [`PacketDevice`] for [`VpnConfig::new`]. The addresses,
+//! routes and MTU come from the server's [`VpnSetup`] on each connection and are applied by
+//! whoever owns the device's network configuration: [`Tun::setup_commands`] lists the
+//! `ip` commands, and [`Tun::mtu_warning`] says when the device's MTU is above what the
+//! server grants.
+//!
+//! **Routes and the server's own address.** Route the networks the server granted through the
+//! TUN, never the server's own address: the tunnel's carrier connection to it must keep going
+//! out of the normal network, or the VPN's packets would loop into the VPN. With a granted
+//! `0.0.0.0/0`, first add `sudo ip route add <server-ip>/32 via <your-gateway>`.
+//!
+//! **TCP over TCP.** The carrier is a TCP (or TLS) connection, so a TCP connection inside the
+//! VPN is TCP over TCP. The client's TCP stack terminates it and carries the bytes as a flow
+//! (decision 0007 §1), so what crosses the tunnel is the stream, not retransmitting
+//! packets; only UDP and ICMP are carried as packets.
+
+use std::fmt;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::Arc;
+
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
+use tokio::task::JoinHandle;
+
+use super::{DeviceEnd, PacketDevice, VpnSetup, packet_device};
+
+/// The longest interface name: `IFNAMSIZ` is 16, with the terminating NUL.
+const MAX_NAME: usize = 15;
+
+/// Why a TUN could not be opened; `Display` says what to run.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum TunError {
+    /// The name cannot be an interface name.
+    InvalidName { name: String, why: &'static str },
+    /// `/dev/net/tun` does not exist: the `tun` kernel module is not loaded.
+    NoTunModule(io::Error),
+    /// The kernel refused: the device does not exist, or is not the user's (`node` false),
+    /// or `/dev/net/tun` itself is not accessible (`node` true).
+    PermissionDenied { name: String, node: bool },
+    /// Another process has the device open: a TUN has one reader.
+    Busy { name: String },
+    /// Any other failure.
+    Io { name: String, error: io::Error },
+}
+
+impl fmt::Display for TunError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TunError::InvalidName { name, why } => write!(f, "invalid TUN name {name:?}: {why}"),
+            TunError::NoTunModule(error) => write!(
+                f,
+                "cannot open /dev/net/tun: {error}; load the tun module with `sudo modprobe tun`"
+            ),
+            TunError::PermissionDenied { name, node: true } => write!(
+                f,
+                "cannot open TUN {name}: /dev/net/tun is not accessible to you; an admin can run \
+                 `sudo chmod 0666 /dev/net/tun`"
+            ),
+            TunError::PermissionDenied { name, node: false } => write!(
+                f,
+                "cannot open TUN {name}: it does not exist, or is not owned by you. An admin \
+                 creates it once: `sudo ip tuntap add dev {name} mode tun user $USER` and \
+                 `sudo ip link set dev {name} up`"
+            ),
+            TunError::Busy { name } => write!(
+                f,
+                "cannot open TUN {name}: {name} is in use by another process (a TUN device has \
+                 one reader)"
+            ),
+            TunError::Io { name, error } => write!(f, "cannot open TUN {name}: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for TunError {}
+
+/// Which step of opening failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// Opening `/dev/net/tun`.
+    Control,
+    /// Attaching to the named device (`TUNSETIFF`).
+    Attach,
+}
+
+/// The error for `error` at `stage` of opening `name`.
+fn explain(name: &str, stage: Stage, error: io::Error) -> TunError {
+    let name = name.to_owned();
+    match (stage, error.raw_os_error()) {
+        (Stage::Control, Some(libc::ENOENT)) => TunError::NoTunModule(error),
+        (Stage::Control, Some(libc::EACCES | libc::EPERM)) => {
+            TunError::PermissionDenied { name, node: true }
+        }
+        (Stage::Attach, Some(libc::EACCES | libc::EPERM)) => {
+            TunError::PermissionDenied { name, node: false }
+        }
+        (_, Some(libc::EBUSY)) => TunError::Busy { name },
+        _ => TunError::Io { name, error },
+    }
+}
+
+/// `name` is usable as an interface name.
+fn check_name(name: &str) -> Result<(), TunError> {
+    let invalid = |why| TunError::InvalidName {
+        name: name.to_owned(),
+        why,
+    };
+    if name.is_empty() {
+        Err(invalid("it is empty"))
+    } else if name.len() > MAX_NAME {
+        Err(invalid("it is longer than 15 bytes"))
+    } else if name
+        .chars()
+        .any(|c| c == '/' || c == '\0' || c.is_whitespace())
+    {
+        Err(invalid("it has a slash, a space or a control character"))
+    } else {
+        Ok(())
+    }
+}
+
+/// The `ip` commands that apply `setup` to the TUN `name`, whose MTU is `tun_mtu`:
+/// addresses, the MTU when the device's is above the packet channel's, then routes.
+fn commands(name: &str, tun_mtu: usize, setup: &VpnSetup) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(a) = setup.address4 {
+        lines.push(format!("ip addr add {a}/32 dev {name}"));
+    }
+    if let Some(a) = setup.address6 {
+        lines.push(format!("ip addr add {a}/128 dev {name}"));
+    }
+    if tun_mtu > setup.mtu {
+        lines.push(format!("ip link set dev {name} mtu {}", setup.mtu));
+    }
+    for route in &setup.routes {
+        lines.push(format!("ip route add {route} dev {name}"));
+    }
+    lines
+}
+
+/// A warning when the device's MTU is above what the packet channel carries.
+fn mtu_warning(name: &str, tun_mtu: usize, granted: usize) -> Option<String> {
+    (tun_mtu > granted).then(|| {
+        format!(
+            "TUN {name} has MTU {tun_mtu} but the VPN carries {granted}; packets above that are \
+             dropped: run `sudo ip link set dev {name} mtu {granted}`"
+        )
+    })
+}
+
+/// `struct ifreq`: a name and a 24-byte union.
+#[repr(C)]
+struct IfReq {
+    name: [u8; 16],
+    data: [u8; 24],
+}
+
+impl IfReq {
+    fn new(name: &str) -> IfReq {
+        let mut req = IfReq {
+            name: [0; 16],
+            data: [0; 24],
+        };
+        req.name[..name.len()].copy_from_slice(name.as_bytes());
+        req
+    }
+}
+
+/// An opened TUN device, not yet carrying packets.
+#[derive(Debug)]
+pub struct Tun {
+    name: String,
+    mtu: usize,
+    fd: OwnedFd,
+}
+
+impl Tun {
+    /// Attach to the existing TUN `name`, which an admin made for this user, with no
+    /// privileges. Packets carry no packet-information header.
+    pub fn open(name: &str) -> Result<Tun, TunError> {
+        check_name(name)?;
+        let raw = unsafe {
+            libc::open(
+                c"/dev/net/tun".as_ptr(),
+                libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            return Err(explain(name, Stage::Control, io::Error::last_os_error()));
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let mut req = IfReq::new(name);
+        let flags = (libc::IFF_TUN | libc::IFF_NO_PI) as i16;
+        req.data[..2].copy_from_slice(&flags.to_ne_bytes());
+        // SAFETY: `req` is a valid, initialised `struct ifreq` for this ioctl.
+        let attached = unsafe { libc::ioctl(fd.as_raw_fd(), libc::TUNSETIFF as _, &mut req) };
+        if attached < 0 {
+            return Err(explain(name, Stage::Attach, io::Error::last_os_error()));
+        }
+        let mtu = interface_mtu(name).unwrap_or(1500);
+        Tun::from_fd(name.to_owned(), mtu, fd).map_err(|error| TunError::Io {
+            name: name.to_owned(),
+            error,
+        })
+    }
+
+    /// A device over `fd`, which carries one packet per read and write; a test double is a
+    /// datagram socket.
+    fn from_fd(name: String, mtu: usize, fd: OwnedFd) -> io::Result<Tun> {
+        // SAFETY: plain fcntl calls on a descriptor we own.
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0
+            || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Tun { name, mtu, fd })
+    }
+
+    /// The device's name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The device's MTU, as the admin set it.
+    pub fn mtu(&self) -> usize {
+        self.mtu
+    }
+
+    /// The `ip` commands that apply `setup` to this device (run them as root, or let your
+    /// network manager do it): addresses, the MTU when needed, and routes. Never route the
+    /// server's own address through the device (see the module docs).
+    pub fn setup_commands(&self, setup: &VpnSetup) -> Vec<String> {
+        commands(&self.name, self.mtu, setup)
+    }
+
+    /// A warning when this device's MTU is above the `setup`'s: packets over the channel's
+    /// MTU are dropped.
+    pub fn mtu_warning(&self, setup: &VpnSetup) -> Option<String> {
+        mtu_warning(&self.name, self.mtu, setup.mtu)
+    }
+
+    /// The packet device for [`VpnConfig::new`](super::VpnConfig::new), and the tasks that
+    /// move packets between it and this TUN, which stop when dropped. Must be called within
+    /// a Tokio runtime.
+    pub fn into_device(self, capacity: usize) -> io::Result<(PacketDevice, TunTasks)> {
+        let (device, end) = packet_device(capacity);
+        Ok((device, self.pump(end)?))
+    }
+
+    /// Move packets between the TUN and `end` until the tasks are dropped, the TUN fails or
+    /// the other end of the queues is gone.
+    fn pump(self, end: DeviceEnd) -> io::Result<TunTasks> {
+        // SAFETY: the descriptor is owned by `OwnedFd`, which `AsyncFd` keeps open and
+        // unchanged until it is dropped.
+        let fd = unsafe {
+            AsyncFd::register_with_interest(self.fd, Interest::READABLE | Interest::WRITABLE)
+        }
+        .map_err(|e| e.into_parts().1)?;
+        let fd = Arc::new(fd);
+        let DeviceEnd {
+            to_tunnel,
+            mut from_tunnel,
+        } = end;
+        let reader = {
+            let fd = fd.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                loop {
+                    let Ok(mut ready) = fd.readable().await else {
+                        return;
+                    };
+                    match ready.try_io(|inner| read(inner.as_raw_fd(), &mut buf)) {
+                        Ok(Ok(n)) => {
+                            if to_tunnel.send(buf[..n].to_vec()).await.is_err() {
+                                return;
+                            }
+                        }
+                        Ok(Err(_)) => return,
+                        Err(_would_block) => {}
+                    }
+                }
+            })
+        };
+        let writer = tokio::spawn(async move {
+            while let Some(packet) = from_tunnel.recv().await {
+                loop {
+                    let Ok(mut ready) = fd.writable().await else {
+                        return;
+                    };
+                    match ready.try_io(|inner| write(inner.as_raw_fd(), &packet)) {
+                        Ok(Ok(_)) => break,
+                        Ok(Err(_)) => return,
+                        Err(_would_block) => {}
+                    }
+                }
+            }
+        });
+        Ok(TunTasks { reader, writer })
+    }
+}
+
+/// The tasks that carry packets between a TUN and a [`PacketDevice`]; dropping them stops it.
+#[derive(Debug)]
+pub struct TunTasks {
+    reader: JoinHandle<()>,
+    writer: JoinHandle<()>,
+}
+
+impl Drop for TunTasks {
+    fn drop(&mut self) {
+        self.reader.abort();
+        self.writer.abort();
+    }
+}
+
+fn read(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
+    // SAFETY: `buf` is valid for `buf.len()` bytes.
+    let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+    usize::try_from(n).map_err(|_| io::Error::last_os_error())
+}
+
+fn write(fd: RawFd, packet: &[u8]) -> io::Result<usize> {
+    // SAFETY: `packet` is valid for `packet.len()` bytes.
+    let n = unsafe { libc::write(fd, packet.as_ptr().cast(), packet.len()) };
+    usize::try_from(n).map_err(|_| io::Error::last_os_error())
+}
+
+/// The MTU of interface `name`, from `SIOCGIFMTU`.
+fn interface_mtu(name: &str) -> Option<usize> {
+    // SAFETY: a datagram socket for the ioctl, closed by `OwnedFd`.
+    let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if raw < 0 {
+        return None;
+    }
+    let sock = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut req = IfReq::new(name);
+    // SAFETY: `req` is a valid `struct ifreq`.
+    if unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCGIFMTU as _, &mut req) } < 0 {
+        return None;
+    }
+    let mtu = i32::from_ne_bytes(req.data[..4].try_into().ok()?);
+    usize::try_from(mtu).ok().filter(|m| *m > 0)
+}
 
 #[cfg(test)]
 mod tests {
@@ -151,12 +506,12 @@ mod tests {
 
     /// The pump, on a datagram socket pair standing in for the TUN fd: packets read from
     /// the device reach the VPN, and packets from the VPN are written to it.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn packets_are_pumped_both_ways() {
         let (kernel, ours) = UnixDatagram::pair().unwrap();
         let tun = Tun::from_fd("tun7".into(), 1400, OwnedFd::from(ours)).unwrap();
         let (device, end) = packet_device(8);
-        let _tasks = tun.pump(end);
+        let _tasks = tun.pump(end).unwrap();
         // From the "kernel" into the VPN.
         kernel.send(&packet(1, 60)).unwrap();
         kernel.send(&packet(2, 1400)).unwrap();
@@ -198,7 +553,7 @@ mod tests {
 
     /// A real device, made by the admin step of the `tun` CI job: set `CHISEL_TEST_TUN` to
     /// its name, with `10.77.0.1/24` on it and up. Without it the test skips.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_real_tun_carries_packets_both_ways() {
         let Ok(name) = std::env::var("CHISEL_TEST_TUN") else {
             eprintln!(
@@ -211,7 +566,7 @@ mod tests {
         let tun = Tun::open(&name).unwrap();
         assert!(tun.mtu() >= 576, "{}", tun.mtu());
         let (device, end) = packet_device(16);
-        let _tasks = tun.pump(end);
+        let _tasks = tun.pump(end).unwrap();
         // The kernel sends a datagram to an address on the device's subnet: it arrives.
         let sock = std::net::UdpSocket::bind("10.77.0.1:0").unwrap();
         sock.send_to(b"ping", "10.77.0.2:9").unwrap();
