@@ -1462,20 +1462,11 @@ mod engine {
         let key = test_keys::ed25519();
         let (server, _, _file, echo) = loopback_server(&key).await;
         let (client, mut stack) = stack_client(&server, &key, 512).await;
-        let conn = stack.connect(40100, echo, 64 * 1024);
-        let data: Vec<u8> = (0..TOTAL).map(pattern).collect();
-        let (mut sent, mut got) = (0, Vec::with_capacity(TOTAL));
-        stack
-            .until_progress(LONG, "the 1 MiB to come back", |s| {
-                let socket = s.socket(conn);
-                if socket.can_send() && sent < TOTAL {
-                    sent += socket.send_slice(&data[sent..]).unwrap();
-                }
-                s.read_into(conn, &mut got);
-                (sent + got.len(), got.len() == TOTAL)
-            })
-            .await;
-        assert!(got == data, "the echoed bytes differ from the sent ones");
+        let (got, _) = echo_round(&mut stack, 40100, echo, TOTAL).await;
+        assert!(
+            got.iter().enumerate().all(|(i, b)| *b == pattern(i)),
+            "the echoed bytes differ from the sent ones"
+        );
         client.close();
     }
 
@@ -1529,16 +1520,16 @@ mod engine {
     }
 
     /// Connects from `port` to the echo server, sends `total` bytes of the pattern, waits for
-    /// all of them to come back, and says how long that took.
+    /// all of them to come back, and returns them with how long that took.
     async fn echo_round(
         stack: &mut TestStack,
         port: u16,
         echo: SocketAddr,
         total: usize,
-    ) -> Duration {
+    ) -> (Vec<u8>, Duration) {
         let flow = stack.connect(port, echo, 64 * 1024);
         let data: Vec<u8> = (0..total).map(pattern).collect();
-        let (mut sent, mut got) = (0, 0);
+        let (mut sent, mut got) = (0, Vec::with_capacity(total));
         let started = std::time::Instant::now();
         stack
             .until_progress(LONG, "the echo round to finish", |s| {
@@ -1546,13 +1537,11 @@ mod engine {
                 if socket.can_send() && sent < total {
                     sent += socket.send_slice(&data[sent..]).unwrap();
                 }
-                if socket.can_recv() {
-                    got += socket.recv(|b| (b.len(), b.len())).unwrap();
-                }
-                (sent + got, got == total)
+                s.read_into(flow, &mut got);
+                (sent + got.len(), got.len() == total)
             })
             .await;
-        started.elapsed()
+        (got, started.elapsed())
     }
 
     /// §5, §10: a flow whose app reads nothing backs up only itself. While one connection's
@@ -1567,14 +1556,14 @@ mod engine {
         let (server, _, _file, echo) = loopback_server(&key).await;
         let slow_server = firehose(SLOW_TOTAL).await;
         let (client, mut stack) = stack_client(&server, &key, 512).await;
-        let baseline = echo_round(&mut stack, 40100, echo, FAST_TOTAL).await;
+        let (_, baseline) = echo_round(&mut stack, 40100, echo, FAST_TOTAL).await;
         let slow = stack.connect(40101, slow_server, 8 * 1024);
         stack
             .until("the slow flow to connect and fill its window", |s| {
                 s.socket(slow).recv_queue() >= 8 * 1024 - 1400
             })
             .await;
-        let stalled = echo_round(&mut stack, 40102, echo, FAST_TOTAL).await;
+        let (_, stalled) = echo_round(&mut stack, 40102, echo, FAST_TOTAL).await;
         // A bound that does not depend on the machine: the same transfer, timed before the
         // stalled flow existed, on the same stack and server (a slow CI runner slows both).
         assert!(
