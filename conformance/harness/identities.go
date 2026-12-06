@@ -52,6 +52,9 @@ type Identity struct {
 	Keys    []string   `json:"keys"`
 	Remotes []string   `json:"remotes,omitempty"`
 	VPN     *VPNPolicy `json:"vpn,omitempty"`
+	// Mappings is the identity's dynamic-mappings policy (decision 0011 §3), as JSON: a
+	// map or a struct with max, forward and reverse. Nil: no permission.
+	Mappings any `json:"mappings,omitempty"`
 }
 
 // VPNPolicy is an identity's `vpn` entry (decision 0007 §7): the prefixes its VPN flows and
