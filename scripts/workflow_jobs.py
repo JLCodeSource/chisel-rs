@@ -11,6 +11,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / ".github" / "workflows"
 
+def all_workflows():
+    """Every workflow file, sorted by name."""
+    return sorted(WORKFLOWS.glob("*.yml"))
+
+
 def workflow(name):
     """The text of the workflow file `name` (for example `rust.yml`)."""
     return (WORKFLOWS / name).read_text()

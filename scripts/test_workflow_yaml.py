@@ -10,13 +10,13 @@ try:
 except ImportError:  # PyYAML is not part of the standard library
     yaml = None
 
-from workflow_jobs import WORKFLOWS
+from workflow_jobs import all_workflows
 
 
 class WorkflowYaml(unittest.TestCase):
     @unittest.skipIf(yaml is None, "PyYAML is not installed")
     def test_every_workflow_parses(self):
-        for path in sorted(WORKFLOWS.glob("*.yml")):
+        for path in all_workflows():
             with self.subTest(workflow=path.name):
                 yaml.safe_load(path.read_text())
 

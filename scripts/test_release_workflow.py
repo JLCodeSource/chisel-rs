@@ -8,7 +8,7 @@ images, upstream credentials) and must only ever create a DRAFT release.
 import re
 import unittest
 
-from workflow_jobs import WORKFLOWS, job, workflow
+from workflow_jobs import all_workflows, job, workflow
 
 
 # (cargo target, archive os_arch label)
@@ -70,7 +70,7 @@ class ReleaseWorkflow(unittest.TestCase):
 
 class NoUpstreamPublishing(unittest.TestCase):
     def test_no_disabled_jobs_left_in_any_workflow(self):
-        for wf in sorted(WORKFLOWS.glob("*.yml")):
+        for wf in all_workflows():
             text = wf.read_text()
             self.assertNotRegex(text, r"(?m)^\s+if: false", wf.name)
             self.assertNotIn("DOCKERHUB_TOKEN", text, wf.name)

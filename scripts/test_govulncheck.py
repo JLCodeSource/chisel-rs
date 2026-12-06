@@ -8,7 +8,7 @@ merge, so it is not gated; its known findings are recorded in UPSTREAM.md.
 import re
 import unittest
 
-from workflow_jobs import ROOT, WORKFLOWS, condition, job, needs
+from workflow_jobs import ROOT, WORKFLOWS, all_workflows, condition, job, needs
 from workflow_steps import steps
 
 SCRIPT = ROOT / "scripts" / "govulncheck-conformance"
@@ -54,7 +54,7 @@ class Ci(unittest.TestCase):
         """Without check-latest, setup-go may use the runner's cached Go, an older patch release
         without the latest stdlib security fixes."""
         missing, seen = [], 0
-        for wf in sorted(WORKFLOWS.glob("*.yml")):
+        for wf in all_workflows():
             for step in steps(wf.read_text()):
                 if "uses: actions/setup-go@" not in step:
                     continue
