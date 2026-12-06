@@ -1,5 +1,6 @@
 //! Keys and passwords made up at run time, for chisel-rs's own tests: no key material or
 //! credential is written into the source. Never published (`publish = false`).
+#![forbid(unsafe_code)]
 
 pub use russh::keys::ssh_key::PrivateKey;
 use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData, SkEd25519};

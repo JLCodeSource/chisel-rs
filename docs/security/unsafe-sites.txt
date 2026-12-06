@@ -1,0 +1,6 @@
+# Every `unsafe` in the tree (scripts/unsafe-check, docs/security/unsafe.md):
+#   <path> <count> <test fn that exercises it>
+crates/cli/tests/logging.rs 1 tls_handshake_errors_reach_the_sink_without_a_prefix
+crates/core/src/errno.rs 1 format_message_asks_for_us_english
+crates/tunnel/src/udp.rs 1 a_bound_socket_does_not_report_icmp_port_unreachable
+vendor/russh/src/server/encrypted.rs 1 a_known_key_authenticates_with_an_empty_or_matching_username
