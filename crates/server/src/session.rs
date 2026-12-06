@@ -979,6 +979,14 @@ impl ChiselHandler {
 }
 
 impl ChiselHandler {
+    /// Go's open door: with no password users any password is taken. It exists only when no
+    /// identities file is configured; with one, the door stays shut whatever the index holds
+    /// now, so revoking the last identity cannot open the server (decision 0006 §4,
+    /// crs-wwxa.20).
+    fn password_door_is_open(&self) -> bool {
+        self.options.identities.is_none()
+    }
+
     /// Key identities are configured: extension mode with a non-empty identities index.
     fn keys_configured(&self) -> bool {
         self.options
@@ -1081,10 +1089,7 @@ impl Handler for ChiselHandler {
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
         let users = &self.options.users;
-        // Go takes any password when there are no users; with an identities file configured
-        // the door is closed instead, whatever the index holds now, so revoking the last
-        // identity cannot open the server (decision 0006 §4, crs-wwxa.20).
-        if users.is_empty() && self.options.identities.is_none() {
+        if users.is_empty() && self.password_door_is_open() {
             return Ok(Auth::Accept);
         }
         match users.authenticate(user, password) {
