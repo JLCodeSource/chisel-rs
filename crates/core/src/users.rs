@@ -275,3 +275,17 @@ mod tests {
         assert_eq!(addr_sources(r#"{"u:p": ["a"], "u:p": ["b"]}"#), [["b"]]);
     }
 }
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    /// A `{:?}` in somebody's log must not print a password (crs-wwxa.12).
+    #[test]
+    fn a_users_debug_text_holds_no_password() {
+        let user = User::allow_all("alice", "MARK-user-pw");
+        let text = format!("{user:?}");
+        assert!(!text.contains("MARK-user-pw"), "{text}");
+        assert!(text.contains("alice"), "{text}");
+    }
+}
