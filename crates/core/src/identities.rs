@@ -123,6 +123,16 @@ pub fn parse_identities(content: &str) -> Result<Vec<Identity>, IdentitiesError>
             .map(parse_policy)
             .transpose()
             .map_err(|e| err(format!("identity {name:?}: mappings: {e}")))?;
+        let unreachable = raw
+            .vpn
+            .as_ref()
+            .and_then(|vpn| vpn.dns.iter().find(|r| !vpn.allows(**r)));
+        if let Some(resolver) = unreachable {
+            return Err(err(format!(
+                "identity {name:?}: vpn resolver {resolver} is outside its allow list, \
+                 so the client could not reach it"
+            )));
+        }
         identities.push(Identity {
             name,
             keys,
@@ -434,6 +444,52 @@ mod tests {
             serde_json::json!({"alice": {"keys": [generated_key("test-alice")], "vpn": {"routes": []}}}),
         );
         assert!(err.contains("unknown field `routes`"), "{err}");
+    }
+
+    /// Decision 0007 §3, §7: an identity may fix its VPN addresses and name its resolvers.
+    #[test]
+    fn a_vpn_policy_may_give_static_addresses_and_resolvers() {
+        let ids = parse(serde_json::json!({
+            "alice": {"keys": [generated_key("test-alice")], "vpn": {
+                "allow": ["10.0.0.0/8", "fd00::/8"],
+                "address4": "100.70.0.5",
+                "address6": "fd7a:1::5",
+                "dns": ["10.0.0.53", "fd00::53"],
+            }},
+            "ci": {"keys": [generated_key("test-ci")], "vpn": {"allow": ["10.0.0.0/8"]}},
+        }))
+        .unwrap();
+        let alice = ids[0].vpn.as_ref().unwrap();
+        assert_eq!(alice.address4, Some("100.70.0.5".parse().unwrap()));
+        assert_eq!(alice.address6, Some("fd7a:1::5".parse().unwrap()));
+        assert_eq!(
+            alice.dns,
+            [
+                "10.0.0.53".parse::<std::net::IpAddr>().unwrap(),
+                "fd00::53".parse().unwrap()
+            ]
+        );
+        let ci = ids[1].vpn.as_ref().unwrap();
+        assert_eq!((ci.address4, ci.address6), (None, None));
+        assert!(ci.dns.is_empty());
+    }
+
+    #[test]
+    fn a_bad_vpn_address_or_resolver_fails_the_load() {
+        let vpn = |vpn: serde_json::Value| {
+            error(serde_json::json!({"alice": {"keys": [generated_key("test-alice")], "vpn": vpn}}))
+        };
+        let err = vpn(serde_json::json!({"allow": ["10.0.0.0/8"], "address4": "fd00::5"}));
+        assert!(err.contains("invalid IPv4 address syntax"), "{err}");
+        let err = vpn(serde_json::json!({"allow": ["10.0.0.0/8"], "address6": "10.0.0.5"}));
+        assert!(err.contains("invalid IPv6 address syntax"), "{err}");
+        let err = vpn(serde_json::json!({"allow": ["10.0.0.0/8"], "dns": ["10.0.0.53:53"]}));
+        assert!(err.contains("invalid IP address syntax"), "{err}");
+        assert_eq!(
+            vpn(serde_json::json!({"allow": ["10.0.0.0/8"], "dns": ["8.8.8.8"]})),
+            "Invalid identities file: identity \"alice\": vpn resolver 8.8.8.8 is outside its \
+             allow list, so the client could not reach it"
+        );
     }
 
     #[test]

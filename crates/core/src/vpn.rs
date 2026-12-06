@@ -3,12 +3,14 @@
 //! `vpn-packets@D` channel. chisel-rs only: used only when `vpn` was agreed.
 
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 
 use crate::extensions::Capability;
 pub use crate::prefix::Prefix;
+
+pub mod pool;
 
 /// The `vpn` extension (0007 §2): version 1. Its request and channel are named
 /// `<name>@<domain>`, so it is agreed only with a domain.
@@ -28,6 +30,18 @@ pub const TCP: &str = "vpn-tcp";
 /// `<name>@<domain>`, the wire name of `name` in a session whose domain is `domain`.
 pub fn wire_name(name: &str, domain: &str) -> String {
     format!("{name}@{domain}")
+}
+
+/// `items` for a log line, comma-separated; `none` when there are none.
+pub fn list<T: fmt::Display>(items: &[T]) -> String {
+    if items.is_empty() {
+        return "none".into();
+    }
+    items
+        .iter()
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The packet channel's MTU when the client asks for none (0007 §6).
@@ -75,10 +89,20 @@ pub fn grant(requested: &[Prefix], allow: &[Prefix]) -> Vec<Prefix> {
 
 /// An identity's `vpn` entry in the identities file (0007 §7, 0006 §8): the prefixes it may
 /// reach. Absent, or with an empty `allow`, the identity has no VPN.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VpnPolicy {
     pub allow: Vec<Prefix>,
+    /// A static IPv4 address from the server's pool (§3); `None`: derived from the name.
+    #[serde(default)]
+    pub address4: Option<Ipv4Addr>,
+    /// A static IPv6 address from the server's pool (§3); `None`: derived from the name.
+    #[serde(default)]
+    pub address6: Option<Ipv6Addr>,
+    /// Resolvers granted to the client, in place of the server's `--vpn-dns`; each must be
+    /// inside `allow`.
+    #[serde(default)]
+    pub dns: Vec<IpAddr>,
 }
 
 impl VpnPolicy {
@@ -262,6 +286,16 @@ mod tests {
         assert_eq!(wire_name(PACKETS, "example.org"), "vpn-packets@example.org");
     }
 
+    #[test]
+    fn lists_for_log_lines() {
+        assert_eq!(list::<Prefix>(&[]), "none");
+        assert_eq!(list(&[p("10.0.0.0/8")]), "10.0.0.0/8");
+        assert_eq!(
+            list(&[p("10.0.0.0/8"), p("fd00::/8")]),
+            "10.0.0.0/8, fd00::/8"
+        );
+    }
+
     /// 0007 §3: routes are the requested ones intersected with policy, or the policy's when
     /// none were requested.
     #[test]
@@ -296,11 +330,12 @@ mod tests {
     fn a_policy_allows_the_addresses_of_its_prefixes() {
         let policy = VpnPolicy {
             allow: ps(&["10.0.0.0/8", "fd00::/8"]),
+            ..VpnPolicy::default()
         };
         assert!(policy.allows("10.9.8.7".parse().unwrap()));
         assert!(policy.allows("fd00::5".parse().unwrap()));
         assert!(!policy.allows("8.8.8.8".parse().unwrap()));
-        assert!(!VpnPolicy { allow: vec![] }.allows("10.0.0.1".parse().unwrap()));
+        assert!(!VpnPolicy::default().allows("10.0.0.1".parse().unwrap()));
     }
 
     /// Loopback, link-local (cloud metadata at 169.254.169.254) and unspecified addresses
@@ -321,6 +356,7 @@ mod tests {
         ];
         let everything = VpnPolicy {
             allow: ps(&["0.0.0.0/0", "::/0"]),
+            ..VpnPolicy::default()
         };
         for ip in internal {
             assert!(!everything.allows(ip.parse().unwrap()), "{ip}");
@@ -336,6 +372,7 @@ mod tests {
         }
         let wide = VpnPolicy {
             allow: ps(&["0.0.0.0/1", "169.254.0.0/15", "fe80::/9"]),
+            ..VpnPolicy::default()
         };
         for ip in ["127.0.0.1", "169.254.169.254", "fe80::1"] {
             assert!(!wide.allows(ip.parse().unwrap()), "{ip}");
@@ -351,6 +388,7 @@ mod tests {
                 "::ffff:127.0.0.0/104",
                 "::ffff:169.254.0.0/112",
             ]),
+            ..VpnPolicy::default()
         };
         for ip in internal {
             assert!(named.allows(ip.parse().unwrap()), "{ip}");

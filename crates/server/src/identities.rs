@@ -1,9 +1,11 @@
 //! The server's key identity index: `--identities` (decision 0006 §2, §5), extension mode only.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use chisel_core::identities::{Identity, fingerprint, parse_identities};
 use chisel_core::log::Logger;
+use chisel_core::vpn::pool::{Addresses, Pool, Wanted};
 use russh::keys::PublicKey;
 use tokio::sync::watch;
 
@@ -27,11 +29,21 @@ pub struct Identities {
     log: Logger,
     /// Bumped after every successful reload, so live sessions re-check their key (§5).
     generation: watch::Sender<u64>,
+    /// The VPN address pool, with `--vpn` (decision 0007 §3).
+    vpn_pool: Option<Pool>,
+    /// Each VPN identity's addresses from `vpn_pool`, swapped with `current`.
+    addresses: RwLock<BTreeMap<String, Addresses>>,
 }
 
 impl Identities {
-    /// Read the file at `path`; `Err` is the fatal startup message.
-    pub fn load(path: &str, users: Arc<Users>, log: Logger) -> Result<Identities, String> {
+    /// Read the file at `path`; `Err` is the fatal startup message. With `vpn_pool`, each
+    /// identity with a `vpn` entry gets its addresses from it (decision 0007 §3).
+    pub fn load(
+        path: &str,
+        users: Arc<Users>,
+        log: Logger,
+        vpn_pool: Option<Pool>,
+    ) -> Result<Identities, String> {
         info!(log, "Loading identities file {path}");
         let identities = Identities {
             current: RwLock::default(),
@@ -39,6 +51,8 @@ impl Identities {
             users,
             log,
             generation: watch::Sender::new(0),
+            vpn_pool,
+            addresses: RwLock::default(),
         };
         identities.reload()?;
         Ok(identities)
@@ -50,6 +64,12 @@ impl Identities {
         let content = std::fs::read_to_string(&self.path)
             .map_err(|e| format!("Failed to read identities file: {}, error: {e}", self.path))?;
         let identities = parse_identities(&content).map_err(|e| e.to_string())?;
+        let addresses = match &self.vpn_pool {
+            Some(pool) => pool
+                .assign(&vpn_wants(&identities))
+                .map_err(|e| format!("Invalid identities file: {e}"))?,
+            None => BTreeMap::new(),
+        };
         let keys: usize = identities.iter().map(|i| i.keys.len()).sum();
         info!(self.log, "{} identities, {keys} keys", identities.len());
         for identity in &identities {
@@ -70,6 +90,7 @@ impl Identities {
             }
         }
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = identities;
+        *self.addresses.write().unwrap_or_else(|e| e.into_inner()) = addresses;
         self.generation.send_modify(|g| *g += 1);
         Ok(())
     }
@@ -96,6 +117,16 @@ impl Identities {
     /// A copy of the identity named `name`, if any.
     pub fn get(&self, name: &str) -> Option<Identity> {
         self.read().iter().find(|i| i.name == name).cloned()
+    }
+
+    /// The VPN addresses of the identity named `name`: `None` without a VPN pool, or when it
+    /// has no `vpn` entry.
+    pub fn addresses(&self, name: &str) -> Option<Addresses> {
+        self.addresses
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .copied()
     }
 
     /// Changes whenever a reload succeeds.
@@ -127,6 +158,21 @@ fn unanchored_remotes(identity: &Identity) -> impl Iterator<Item = &str> {
         .iter()
         .map(|p| p.source())
         .filter(|p| unanchored(p))
+}
+
+/// What each identity with a `vpn` entry asks of the pool, in name order.
+fn vpn_wants(identities: &[Identity]) -> Vec<Wanted> {
+    identities
+        .iter()
+        .filter_map(|i| {
+            let vpn = i.vpn.as_ref()?;
+            Some(Wanted {
+                name: i.name.clone(),
+                v4: vpn.address4,
+                v6: vpn.address6,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -210,7 +256,9 @@ pub(crate) mod tests {
 
         /// The identities index of this file, loaded without password users or log capture.
         pub fn load(&self) -> Arc<Identities> {
-            Arc::new(Identities::load(self.path(), Arc::default(), crate::log::stderr()).unwrap())
+            Arc::new(
+                Identities::load(self.path(), Arc::default(), crate::log::stderr(), None).unwrap(),
+            )
         }
     }
 
@@ -245,7 +293,7 @@ pub(crate) mod tests {
     fn load_logs_the_file_and_its_counts() {
         let file = File::new("counts", &two_identities());
         let (log, lines) = captured();
-        let ids = Identities::load(file.path(), Arc::default(), log).unwrap();
+        let ids = Identities::load(file.path(), Arc::default(), log, None).unwrap();
         assert!(!ids.is_empty());
         assert_eq!(
             *lines.lock().unwrap(),
@@ -253,6 +301,65 @@ pub(crate) mod tests {
                 format!("server: Loading identities file {}", file.path()),
                 "server: 2 identities, 3 keys".to_string(),
             ]
+        );
+    }
+
+    fn vpn_pool() -> Pool {
+        Pool::derived("identities-test")
+            .with(&["100.99.0.0/16".into(), "fd00:99::/48".into()])
+            .unwrap()
+    }
+
+    /// Decision 0007 §3: each identity with a `vpn` entry gets addresses from the pool, its
+    /// static ones or else derived from its name, the same after a reload.
+    #[test]
+    fn vpn_identities_get_addresses_from_the_pool() {
+        let file = File::new(
+            "vpn-addresses",
+            &serde_json::json!({
+                "alice": {"keys": [alice().line], "vpn": {"allow": ["10.0.0.0/8"]}},
+                "bob": {"keys": [phone().line], "vpn": {"allow": ["10.0.0.0/8"], "address4": "100.99.0.7"}},
+                "ci": {"keys": [ci().line]},
+            }),
+        );
+        let ids = Identities::load(
+            file.path(),
+            Arc::default(),
+            crate::log::stderr(),
+            Some(vpn_pool()),
+        )
+        .unwrap();
+        let pool = vpn_pool();
+        let alice_addresses = ids.addresses("alice").expect("alice has a vpn entry");
+        assert!(pool.v4.contains(alice_addresses.v4.into()));
+        assert!(pool.v6.contains(alice_addresses.v6.into()));
+        let bob = ids.addresses("bob").unwrap();
+        assert_eq!(bob.v4, std::net::Ipv4Addr::new(100, 99, 0, 7));
+        assert!(pool.v6.contains(bob.v6.into()));
+        assert_eq!(ids.addresses("ci"), None, "no vpn entry");
+        ids.reload().unwrap();
+        assert_eq!(ids.addresses("alice"), Some(alice_addresses));
+        let no_pool = file.load();
+        assert_eq!(no_pool.addresses("alice"), None);
+    }
+
+    #[test]
+    fn a_static_vpn_address_outside_the_pool_fails_the_load() {
+        let file = File::new(
+            "vpn-outside",
+            &serde_json::json!({"alice": {"keys": [alice().line], "vpn": {"allow": ["10.0.0.0/8"], "address4": "100.98.0.7"}}}),
+        );
+        let err = Identities::load(
+            file.path(),
+            Arc::default(),
+            crate::log::stderr(),
+            Some(vpn_pool()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "Invalid identities file: identity \"alice\": vpn address4 100.98.0.7 is outside \
+             the pool 100.99.0.0/16"
         );
     }
 
@@ -286,6 +393,7 @@ pub(crate) mod tests {
             "/nonexistent/ids.json",
             Arc::default(),
             crate::log::stderr(),
+            None,
         )
         .unwrap_err();
         assert!(
@@ -296,7 +404,8 @@ pub(crate) mod tests {
             "invalid",
             &serde_json::json!({"a:b": {"keys": [alice().line]}}),
         );
-        let err = Identities::load(file.path(), Arc::default(), crate::log::stderr()).unwrap_err();
+        let err =
+            Identities::load(file.path(), Arc::default(), crate::log::stderr(), None).unwrap_err();
         assert_eq!(
             err,
             "Invalid identities file: identity name \"a:b\" contains ':'"
@@ -312,7 +421,7 @@ pub(crate) mod tests {
         let users = crate::users::Users::default();
         users.upsert(chisel_core::users::User::allow_all("alice", &password()));
         let (log, lines) = captured();
-        Identities::load(file.path(), Arc::new(users), log).unwrap();
+        Identities::load(file.path(), Arc::new(users), log, None).unwrap();
         let lines = lines.lock().unwrap();
         assert!(
             lines.contains(

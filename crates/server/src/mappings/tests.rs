@@ -40,7 +40,7 @@ pub(super) fn identities(tag: &str, alice_mappings: serde_json::Value) -> (File,
             "ci": {"keys": [ci().line], "remotes": ["*"]},
         }),
     );
-    let ids = Identities::load(file.path(), Arc::default(), crate::log::stderr()).unwrap();
+    let ids = Identities::load(file.path(), Arc::default(), crate::log::stderr(), None).unwrap();
     (file, Arc::new(ids))
 }
 

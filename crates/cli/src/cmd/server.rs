@@ -88,6 +88,12 @@ pub struct ServerArgs {
     /// VPN mode (decision 0007); requires --extended.
     #[arg(long)]
     pub vpn: bool,
+    /// The VPN address pool: an IPv4 and/or an IPv6 prefix (repeatable); requires --vpn.
+    #[arg(long)]
+    pub vpn_pool: Vec<String>,
+    /// A resolver for VPN clients (repeatable); requires --vpn.
+    #[arg(long)]
+    pub vpn_dns: Vec<String>,
 }
 
 impl ServerArgs {
@@ -116,7 +122,25 @@ impl ServerArgs {
         if self.vpn {
             used.push("--vpn");
         }
+        if !self.vpn_pool.is_empty() {
+            used.push("--vpn-pool");
+        }
+        if !self.vpn_dns.is_empty() {
+            used.push("--vpn-dns");
+        }
         used
+    }
+
+    /// `--vpn-pool` and `--vpn-dns` without `--vpn`: a usage error naming the first.
+    pub fn vpn_flags_need_vpn(&self) -> Result<(), String> {
+        let given = [
+            (!self.vpn_pool.is_empty(), "--vpn-pool"),
+            (!self.vpn_dns.is_empty(), "--vpn-dns"),
+        ];
+        match given.iter().find(|(set, _)| *set) {
+            Some((_, flag)) if !self.vpn => Err(format!("flag {flag} requires --vpn")),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -170,6 +194,8 @@ fn config(
     config.mappings_allow_privileged = args.mappings_allow_privileged;
     config.mappings_audit = args.mappings_audit.clone().unwrap_or_default();
     config.vpn = args.vpn;
+    config.vpn_pool = args.vpn_pool.clone();
+    config.vpn_dns = args.vpn_dns.clone();
     config
 }
 
@@ -237,6 +263,29 @@ mod tests {
         };
         assert_eq!(args.extension_flags(), ["--vpn"]);
         assert!(config(&args, std::time::Duration::ZERO, &|_| None).vpn);
+    }
+
+    /// Decision 0007 §3: `--vpn-pool` and `--vpn-dns` are extension flags that also need
+    /// `--vpn`, repeatable, and reach the config.
+    #[test]
+    fn vpn_pool_and_dns_flags_reach_the_config() {
+        let args = ServerArgs {
+            extended: true,
+            vpn: true,
+            vpn_pool: vec!["10.9.0.0/16".into(), "fd00:9::/48".into()],
+            vpn_dns: vec!["10.0.0.53".into()],
+            ..ServerArgs::default()
+        };
+        assert_eq!(args.extension_flags(), ["--vpn", "--vpn-pool", "--vpn-dns"]);
+        assert_eq!(args.vpn_flags_need_vpn(), Ok(()));
+        let config = config_of(&args);
+        assert_eq!(config.vpn_pool, ["10.9.0.0/16", "fd00:9::/48"]);
+        assert_eq!(config.vpn_dns, ["10.0.0.53"]);
+        let without = ServerArgs { vpn: false, ..args };
+        assert_eq!(
+            without.vpn_flags_need_vpn(),
+            Err("flag --vpn-pool requires --vpn".to_string())
+        );
     }
 
     /// Decision 0011: the mapping flags are extension flags and reach the config.

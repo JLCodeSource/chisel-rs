@@ -72,7 +72,8 @@ impl Command {
     /// An extension flag without `--extended` is a usage error (decision 0005 §1).
     fn check_extension_flags(&self) -> Result<(), String> {
         match self {
-            Command::Server(a) => cmd::require_extended(a.extended, &a.extension_flags()),
+            Command::Server(a) => cmd::require_extended(a.extended, &a.extension_flags())
+                .and_then(|()| a.vpn_flags_need_vpn()),
             Command::Client(a) => cmd::require_extended(a.extended, &a.extension_flags()),
         }
     }

@@ -2,7 +2,7 @@
 //! reaches: shared by VPN policies (decision 0007) and mapping rules (decision 0011 §3).
 
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 use std::sync::LazyLock;
 
@@ -17,6 +17,51 @@ pub struct Prefix {
 }
 
 impl Prefix {
+    /// The prefix of `addr` alone: `/32` or `/128`.
+    pub fn host(addr: IpAddr) -> Prefix {
+        Prefix {
+            addr,
+            len: Prefix::width(addr),
+        }
+    }
+
+    /// The prefix's first address.
+    pub fn addr(&self) -> IpAddr {
+        self.addr
+    }
+
+    /// The prefix length.
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> u8 {
+        self.len
+    }
+
+    /// The prefix of `len` bits at `addr`, which has no bits set beyond them.
+    pub(crate) fn new(addr: IpAddr, len: u8) -> Prefix {
+        let prefix = Prefix { addr, len };
+        debug_assert!(len <= Prefix::width(addr) && bits(addr) & !prefix.mask() == 0);
+        prefix
+    }
+
+    /// How many bits of an address the prefix leaves to the host.
+    pub(crate) fn host_bits(&self) -> u32 {
+        u32::from(Prefix::width(self.addr) - self.len)
+    }
+
+    /// `ip`'s host number within the prefix: its bits beyond the prefix length.
+    pub(crate) fn host_number(&self, ip: IpAddr) -> u128 {
+        bits(ip) & !self.mask()
+    }
+
+    /// The address with host number `host` within the prefix.
+    pub(crate) fn nth(&self, host: u128) -> IpAddr {
+        let n = bits(self.addr) | host;
+        match self.addr {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::from(u32::try_from(n).expect("an IPv4 address"))),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::from(n)),
+        }
+    }
+
     /// Whether `ip` is in this prefix. An IPv4 prefix holds IPv4 addresses only.
     pub fn contains(&self, ip: IpAddr) -> bool {
         self.addr.is_ipv4() == ip.is_ipv4() && bits(ip) & self.mask() == bits(self.addr)
@@ -141,7 +186,6 @@ pub fn internal(ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr};
 
     fn p(s: &str) -> Prefix {
         s.parse().unwrap()
@@ -154,6 +198,8 @@ mod tests {
         assert_eq!(p("fd00::/8").to_string(), "fd00::/8");
         assert_eq!(p("::1").to_string(), "::1/128");
         assert_eq!(p("0.0.0.0/0").to_string(), "0.0.0.0/0");
+        assert_eq!(Prefix::host("10.1.2.3".parse().unwrap()), p("10.1.2.3/32"));
+        assert_eq!(Prefix::host("fd00::1".parse().unwrap()), p("fd00::1/128"));
     }
 
     #[test]

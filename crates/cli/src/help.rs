@@ -131,6 +131,17 @@ mod tests {
         a.iter().map(|s| s.to_string()).collect()
     }
 
+    /// Decision 0007 §3: the VPN addressing flags are on the server's extension screen.
+    #[test]
+    fn server_extension_help_lists_the_vpn_addressing_flags() {
+        for flag in ["--vpn-pool", "--vpn-dns"] {
+            assert!(
+                SERVER_EXTENSIONS.contains(flag),
+                "{flag} is not in the help"
+            );
+        }
+    }
+
     #[test]
     fn selects_screen_and_substitutes_version() {
         let root = for_args(&[], "1.2.3").unwrap();

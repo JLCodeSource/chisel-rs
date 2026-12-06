@@ -7,7 +7,8 @@
 use std::sync::Arc;
 
 use chisel_core::log::Logger;
-use chisel_core::vpn::{SetupReply, SetupRequest, VpnPolicy, grant, granted_mtu, inspect};
+use chisel_core::vpn::pool::Addresses;
+use chisel_core::vpn::{Prefix, SetupReply, SetupRequest, VpnPolicy, grant, granted_mtu, inspect};
 use chisel_tunnel::packets;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::error::TrySendError;
@@ -40,18 +41,31 @@ pub fn stub_egress() -> Egress {
     })
 }
 
-/// The reply to `vpn-setup@D` with `payload` from a session whose policy is `policy`, or the
-/// refusal text (0007 §2.1).
-pub fn setup(policy: Option<&VpnPolicy>, payload: &[u8]) -> Result<SetupReply, String> {
+/// The reply to `vpn-setup@D` with `payload` from a session whose policy is `policy` and
+/// whose identity has `addresses`, with the server's resolvers `dns`; or the refusal text
+/// (0007 §2.1, §3).
+pub fn setup(
+    policy: Option<&VpnPolicy>,
+    addresses: Option<Addresses>,
+    dns: &[std::net::IpAddr],
+    payload: &[u8],
+) -> Result<SetupReply, String> {
     let policy = policy
         .filter(|p| !p.allow.is_empty())
         .ok_or("vpn not allowed for this user")?;
     let request: SetupRequest =
         serde_json::from_slice(payload).map_err(|e| format!("invalid vpn-setup request: {e}"))?;
+    let dns = if policy.dns.is_empty() {
+        dns.iter().copied().filter(|r| policy.allows(*r)).collect()
+    } else {
+        policy.dns.clone()
+    };
     Ok(SetupReply {
+        address4: addresses.map(|a| Prefix::host(a.v4.into())),
+        address6: addresses.map(|a| Prefix::host(a.v6.into())),
         routes: grant(&request.routes, &policy.allow),
         mtu: granted_mtu(request.mtu),
-        ..SetupReply::default()
+        dns,
     })
 }
 
@@ -175,6 +189,7 @@ pub(crate) mod tests {
     fn policy(allow: &[&str]) -> VpnPolicy {
         VpnPolicy {
             allow: allow.iter().map(|p| p.parse().unwrap()).collect(),
+            ..VpnPolicy::default()
         }
     }
 
@@ -189,6 +204,8 @@ pub(crate) mod tests {
         let allow = policy(&["10.0.0.0/8", "fd00::/8"]);
         let reply = setup(
             Some(&allow),
+            None,
+            &[],
             br#"{"Routes":["10.1.0.0/16","172.16.0.0/12"],"Mtu":1500}"#,
         )
         .unwrap();
@@ -200,16 +217,55 @@ pub(crate) mod tests {
                 ..SetupReply::default()
             }
         );
-        let all = setup(Some(&allow), b"{}").unwrap();
+        let all = setup(Some(&allow), None, &[], b"{}").unwrap();
         assert_eq!(all.routes, prefixes(&["10.0.0.0/8", "fd00::/8"]));
         assert_eq!(all.mtu, 1400);
+    }
+
+    /// 0007 §3: the identity's addresses as host prefixes, and resolvers: the identity's own,
+    /// or else the server's that its policy lets the client reach.
+    #[test]
+    fn setup_grants_the_identitys_addresses_and_resolvers() {
+        let allow = policy(&["10.0.0.0/8", "fd00::/8"]);
+        let addresses = Addresses {
+            v4: "100.70.0.5".parse().unwrap(),
+            v6: "fd7a:1::5".parse().unwrap(),
+        };
+        let ips = |list: &[&str]| -> Vec<std::net::IpAddr> {
+            list.iter().map(|a| a.parse().unwrap()).collect()
+        };
+        let server_dns = ips(&["10.0.0.53", "8.8.8.8", "fd00::53"]);
+        let reply = setup(Some(&allow), Some(addresses), &server_dns, b"{}").unwrap();
+        assert_eq!(reply.address4, Some(prefixes(&["100.70.0.5/32"])[0]));
+        assert_eq!(reply.address6, Some(prefixes(&["fd7a:1::5/128"])[0]));
+        assert_eq!(
+            reply.dns,
+            ips(&["10.0.0.53", "fd00::53"]),
+            "8.8.8.8 is outside the policy"
+        );
+        let own = VpnPolicy {
+            dns: ips(&["10.1.1.1"]),
+            ..allow.clone()
+        };
+        let reply = setup(Some(&own), Some(addresses), &server_dns, b"{}").unwrap();
+        assert_eq!(
+            reply.dns,
+            ips(&["10.1.1.1"]),
+            "the identity's own replace the server's"
+        );
+        let none = setup(Some(&allow), None, &[], b"{}").unwrap();
+        assert_eq!((none.address4, none.address6), (None, None));
+        assert!(none.dns.is_empty());
     }
 
     /// 0007 §7: no `vpn` entry, or an empty `allow`, is no VPN.
     #[test]
     fn setup_is_refused_without_a_policy() {
         for p in [None, Some(&policy(&[]))] {
-            assert_eq!(setup(p, b"{}"), Err("vpn not allowed for this user".into()));
+            assert_eq!(
+                setup(p, None, &[], b"{}"),
+                Err("vpn not allowed for this user".into())
+            );
         }
     }
 
@@ -217,7 +273,7 @@ pub(crate) mod tests {
     fn a_malformed_setup_request_is_refused() {
         let allow = policy(&["10.0.0.0/8"]);
         for payload in [&b"nope"[..], br#"{"Routes":["10.0.0.1/8"]}"#, b""] {
-            let err = setup(Some(&allow), payload).unwrap_err();
+            let err = setup(Some(&allow), None, &[], payload).unwrap_err();
             assert!(err.starts_with("invalid vpn-setup request: "), "{err}");
         }
     }

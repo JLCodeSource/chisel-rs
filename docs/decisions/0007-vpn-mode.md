@@ -141,12 +141,31 @@ Because the server egresses with its own sockets, the client's virtual address i
 beyond the server: it is the source address apps on the client see, and the key in server logs and
 stats. Nothing on the wire depends on it. So:
 
-- **Addresses are assigned by the server, per identity.** `--vpn` on the server enables the pool,
-  by default `100.64.0.0/10` (shared address space, as Tailscale uses) and an IPv6 ULA `/48` drawn
-  at random once and kept in the server's state file. A key identity (crs-10g.6) gets the same
-  address on every connection: it is derived from the key fingerprint, with collisions resolved by
-  probing. A password user gets one per session. crs-10g.2.4 implements this, and may add static
-  addresses in the authfile.
+- **The pool** is one IPv4 and one IPv6 prefix (crs-10g.2.4, review answer 2).
+  - **Default:** a `/16` inside `100.64.0.0/10` (shared address space) and a ULA `/48` inside
+    `fd00::/8`. Both are drawn from a SHA-256 of the server's host key fingerprint, not kept in a
+    state file:
+    - The pool is the same on every start with the same key (`--keyfile`, `--key`).
+    - A server with a random key gets a new pool on each start. Its clients must accept a new
+      fingerprint each time anyway.
+    - Each server has its own pool, so it rarely collides with another chisel server, Tailscale
+      (which uses all of `100.64.0.0/10`) or a CGNAT.
+  - **`--vpn-pool`** (repeatable; `Config.vpn_pool`) replaces either family: IPv4 `/8` to `/30`,
+    IPv6 `/16` to `/126`.
+  - The server logs `VPN address pool <v4>, <v6>` when it starts listening.
+- **Addresses are per identity.** Only key identities with a `vpn` entry have a VPN (0006 §8):
+  password sessions get none, so there are no per-session addresses.
+  - **Derived:** an identity's address comes from a SHA-256 of its *name*, not its key, so
+    adding or replacing a key keeps the addresses. It is the same on every connection and every
+    restart.
+  - **Collisions:** the next free address is probed. Static addresses are placed first, then the
+    derived ones in name order, so a new identity moves another only if both names hash to the
+    same address.
+  - **Excluded:** the network address and the IPv4 broadcast address are never given.
+  - **Static:** `address4` and `address6` in the `vpn` entry fix an identity's addresses. Each
+    must be inside the pool, not its network or broadcast address, and not already another
+    identity's. Otherwise the file fails to load, like any invalid identities file, and a reload
+    keeps the last good one.
 - **Routes are the intersection of what the client asks for and what policy allows** (§7). The
   client installs only granted routes (TUN adapters) or accepts only flows to them (userspace mode).
   The server enforces policy on every flow open anyway, so a client that lies about its routes gains
@@ -154,9 +173,16 @@ stats. Nothing on the wire depends on it. So:
 - **Full tunnel** (`0.0.0.0/0`, `::/0`) is allowed when policy allows it. The adapter must exclude
   the chisel server's own address (and the proxy's, when there is one) from the VPN route, or
   traffic loops. That is part of every adapter's contract (§8).
-- **DNS**: if the server grants resolvers, the client engine answers queries sent to the virtual
-  resolver address by forwarding them as `vpn-udp@D` flows. TUN adapters point the OS resolver
-  there (split DNS where the platform supports it).
+- **DNS** (decided in crs-10g.2.4): the server grants resolvers in setup. It runs no DNS server
+  and rewrites no names.
+  - **Which resolvers:** an identity's own `dns` list in its `vpn` entry replaces the server's
+    `--vpn-dns` (`Config.vpn_dns`). Each of an identity's own must be inside its `allow`, or the
+    file fails to load. From `--vpn-dns`, an identity gets only the resolvers its `allow` reaches.
+  - **None granted:** the reply has no `Dns`, and the client keeps its OS resolver.
+  - **Client side:** the client engine (crs-10g.3) forwards queries to a granted resolver as
+    `vpn-udp@D` flows. So a resolver is reached like any other destination, under the same
+    policy. TUN adapters point the OS resolver at the granted resolvers (split DNS where the
+    platform supports it).
 
 ### 4. The server's egress forwarder
 
@@ -213,7 +239,7 @@ design (0006, crs-10g.6.1); what VPN needs from it:
 - a `vpn` entry per user or key, absent meaning "no VPN for this identity", which is a setup failure;
 - `allow`: CIDR prefixes (and optionally ports and protocols, `10.0.0.0/8`, `10.1.2.3/32:443/tcp`)
   that this identity may reach, and that bound the routes it is granted;
-- optionally a static address, and resolvers.
+- optionally static addresses, `address4` and `address6`, and resolvers, `dns` (§3).
 
 The server checks every flow open and every packet against the session's identity's `allow`
 list, and refuses with `prohibited` otherwise. The authfile's existing address regexes keep
