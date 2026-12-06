@@ -131,6 +131,10 @@ impl ServerArgs {
         used
     }
 
+    pub fn vpn_needs_domain(&self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// `--vpn-pool` and `--vpn-dns` without `--vpn`: a usage error naming the first.
     pub fn vpn_flags_need_vpn(&self) -> Result<(), String> {
         let given = [
@@ -286,6 +290,32 @@ mod tests {
             without.vpn_flags_need_vpn(),
             Err("flag --vpn-pool requires --vpn".to_string())
         );
+    }
+
+    /// Decision 0005 §4: `--vpn` has wire names, so it needs `--extension-domain`; a usage
+    /// error otherwise, like `--extended`.
+    #[test]
+    fn vpn_needs_an_extension_domain() {
+        let args = ServerArgs {
+            extended: true,
+            vpn: true,
+            ..ServerArgs::default()
+        };
+        assert_eq!(
+            args.vpn_needs_domain(),
+            Err("flag --vpn requires --extension-domain".to_string())
+        );
+        let empty = ServerArgs {
+            extension_domain: Some(String::new()),
+            ..args.clone()
+        };
+        assert!(empty.vpn_needs_domain().is_err(), "an empty domain is none");
+        let with = ServerArgs {
+            extension_domain: Some("chisel.example".into()),
+            ..args
+        };
+        assert_eq!(with.vpn_needs_domain(), Ok(()));
+        assert_eq!(ServerArgs::default().vpn_needs_domain(), Ok(()));
     }
 
     /// Decision 0011: the mapping flags are extension flags and reach the config.

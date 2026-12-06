@@ -138,6 +138,18 @@ fn vpn_without_extension_mode_is_an_extension_error() {
     assert_eq!(err.to_string(), "vpn requires extended");
 }
 
+/// Decision 0005 §4, 0007 §2.4: `vpn` has wire names, so it is agreed only with an
+/// extension domain; `vpn` without one would never be offered, so it is a config error.
+#[test]
+fn vpn_without_an_extension_domain_is_an_extension_error() {
+    let mut config = config();
+    config.extended = true;
+    config.vpn = true;
+    let err = Server::new(config).unwrap_err();
+    assert!(matches!(err, Error::Extension(_)), "{err:?}");
+    assert_eq!(err.to_string(), "vpn requires extension_domain");
+}
+
 #[test]
 fn a_missing_identities_file_is_an_identities_error() {
     let mut config = config();
