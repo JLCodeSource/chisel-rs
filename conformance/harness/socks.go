@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"testing"
 	"time"
 )
 
@@ -91,4 +92,75 @@ func SocksDialContext(proxyAddr string) func(context.Context, string, string) (n
 	return func(_ context.Context, _, addr string) (net.Conn, error) {
 		return SocksConnect(proxyAddr, addr)
 	}
+}
+
+// SocksUDP is a SOCKS5 UDP ASSOCIATE (RFC 1928 §7) with the proxy at the address it was made
+// with: datagrams sent through it, and the replies with the address they came from.
+type SocksUDP struct {
+	ctrl  net.Conn
+	conn  *net.UDPConn
+	relay *net.UDPAddr
+}
+
+// SocksUDPAssociate opens a UDP association (no auth) with the SOCKS5 proxy at proxyAddr. The
+// association lasts until test cleanup.
+func SocksUDPAssociate(t testing.TB, proxyAddr string) *SocksUDP {
+	t.Helper()
+	ctrl, err := net.DialTimeout("tcp", proxyAddr, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ctrl.Close() })
+	ctrl.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := ctrl.Write([]byte{5, 1, 0}); err != nil {
+		t.Fatal(err)
+	}
+	greet := make([]byte, 2)
+	if _, err := io.ReadFull(ctrl, greet); err != nil || greet[0] != 5 || greet[1] != 0 {
+		t.Fatalf("socks greeting: %v %v", greet, err)
+	}
+	if _, err := ctrl.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	reply := make([]byte, 10)
+	if _, err := io.ReadFull(ctrl, reply); err != nil {
+		t.Fatalf("udp associate reply: %v", err)
+	}
+	if reply[1] != 0 || reply[3] != 1 {
+		t.Fatalf("udp associate: reply %v", reply)
+	}
+	ctrl.SetDeadline(time.Time{})
+	relay := &net.UDPAddr{IP: net.IP(reply[4:8]), Port: int(binary.BigEndian.Uint16(reply[8:10]))}
+	if relay.IP.IsUnspecified() {
+		relay.IP = net.IPv4(127, 0, 0, 1)
+	}
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return &SocksUDP{ctrl: ctrl, conn: conn, relay: relay}
+}
+
+// RoundTrip sends payload to dst through the proxy and returns the next reply: the address it
+// says it came from, and its payload. It fails the test if none arrives in 10 s.
+func (s *SocksUDP) RoundTrip(t testing.TB, dst *net.UDPAddr, payload []byte) (*net.UDPAddr, []byte) {
+	t.Helper()
+	pkt := append([]byte{0, 0, 0, 1}, dst.IP.To4()...)
+	pkt = binary.BigEndian.AppendUint16(pkt, uint16(dst.Port))
+	pkt = append(pkt, payload...)
+	if _, err := s.conn.WriteToUDP(pkt, s.relay); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 64*1024)
+	s.conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	n, _, err := s.conn.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("no reply through the socks proxy to %s: %v", dst, err)
+	}
+	if n < 10 || buf[2] != 0 || buf[3] != 1 {
+		t.Fatalf("malformed socks udp reply: % x", buf[:min(n, 16)])
+	}
+	from := &net.UDPAddr{IP: net.IP(append([]byte{}, buf[4:8]...)), Port: int(binary.BigEndian.Uint16(buf[8:10]))}
+	return from, append([]byte{}, buf[10:n]...)
 }
