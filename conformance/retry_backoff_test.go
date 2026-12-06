@@ -233,13 +233,21 @@ func waitPostEquals(t *testing.T, url, body, want string, timeout time.Duration)
 // waitFor polls cond every 50ms until it holds or the timeout expires.
 func waitFor(t testing.TB, timeout time.Duration, what string, cond func() bool) {
 	t.Helper()
+	if !pollFor(timeout, cond) {
+		t.Fatalf("timed out after %s waiting for %s", timeout, what)
+	}
+}
+
+// pollFor reports whether cond became true within timeout, checking every 50ms.
+func pollFor(timeout time.Duration, cond func() bool) bool {
 	deadline := time.Now().Add(timeout)
 	for !cond() {
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out after %s waiting for %s", timeout, what)
+			return false
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+	return true
 }
 
 // Without --min-retry-interval the first retry waits 1s and the delay doubles

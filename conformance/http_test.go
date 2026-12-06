@@ -173,12 +173,8 @@ func assertBadGateway(t *testing.T, srv *harness.Server, err string) {
 	// Show what the server did log, quoted onto one line (cmd/summary keeps only a
 	// failure's first line, so CI's summary would otherwise stop at the label): a platform
 	// that words the error differently fails here, and the timeout alone would not say how.
-	deadline := time.Now().Add(5 * time.Second)
-	for !line.MatchString(srv.Logs()) {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out after 5s waiting for proxy error line %s; server logs: %q", line, srv.Logs())
-		}
-		time.Sleep(50 * time.Millisecond)
+	if !pollFor(5*time.Second, func() bool { return line.MatchString(srv.Logs()) }) {
+		t.Fatalf("timed out after 5s waiting for proxy error line %s; server logs: %q", line, srv.Logs())
 	}
 }
 
