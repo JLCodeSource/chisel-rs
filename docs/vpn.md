@@ -93,8 +93,9 @@ one resolver, and no ping:
 }
 ```
 
-The file is **reloaded while the server runs** (as the authfile is; see [client keys](client-keys.md)). A key that is
-removed or moved loses its sessions at once; a changed `allow` applies to the next flow.
+The file is **reloaded while the server runs**, as the authfile is (see
+[client keys](client-keys.md)). A key that is removed or moved loses its sessions at once; a
+changed `allow` applies to the next flow.
 
 ### Addresses and the pool
 
@@ -232,14 +233,15 @@ Windows has no such setting. When the server cannot open an ICMP socket it logs
 Ping also needs an `allow` entry **without ports** that covers the host.
 
 **Large transfers stall or are dropped.** The VPN's MTU is 1400 by default, never below 1280, and
-the server never fragments: a packet bigger than the MTU closes the VPN channel. The server grants the lesser of what the client asks and its own limit, so a client behind a
-smaller path MTU should ask for less.
+the server never fragments: a packet bigger than the MTU closes the VPN channel. The server grants
+the lesser of what the client asks and its own limit, so a client behind a smaller path MTU should
+ask for less.
 
 ## 7. Security notes
 
 - **The policy lives on the server.** A client asks; the server grants what the identity's `allow`
   covers, narrowed to the request, and checks every TCP flow, UDP datagram and ping against it.
-  A hacked or modified client gets nothing more.
+  A modified client gets nothing more.
 - **The internal-address rule.** Loopback (`127.0.0.0/8`, `::1`), link-local and unspecified
   addresses, and IPv4-mapped forms of them, are reached only through a prefix that lies wholly
   inside that block, such as `127.0.0.1/32:5432/tcp`. `0.0.0.0/0` or `::/0` never reaches the
@@ -248,7 +250,7 @@ smaller path MTU should ask for less.
 - **What the operator sees.** The server makes every connection, so its operator sees every
   destination address and port, the timing and the volume. Inside TCP the server sees the bytes
   unless the application uses TLS or SSH on top. The VPN does not hide your traffic from the
-  chisel server's operator; it hides it from the network between you and the server.
+  chisel server's operator; it hides it only from the network between you and the server.
 - **What the operator cannot see.** The client's private key never leaves the client, and
   the server cannot sign in elsewhere as it.
 - **Revocation.** Remove the key (or its `vpn` entry) from the identities file and reload. Sessions
