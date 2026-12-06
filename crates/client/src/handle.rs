@@ -644,6 +644,13 @@ impl Client {
         self.prepared.vpn.as_ref()?.state()
     }
 
+    /// What the server decided on this client's offers on the current connection (decision
+    /// 0013 §2): which were accepted, and which refused and why, or why none stands. `None`
+    /// without [`VpnConfig::offers`](crate::vpn::VpnConfig::offers), and while (re)connecting.
+    pub fn offers(&self) -> Option<Result<crate::vpn::OfferStatus, crate::vpn::OfferError>> {
+        self.prepared.vpn.as_ref()?.offered()
+    }
+
     /// A TCP connection to `dst` through the VPN, as [`std::net::TcpStream::connect`] would
     /// make one on the server's network. Fails with
     /// [`NotConnected`](std::io::ErrorKind::NotConnected) without a VPN on the current
@@ -849,6 +856,27 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(capabilities(&config), [chisel_core::vpn::CAPABILITY]);
+    }
+
+    /// Decision 0013 §2: a client with offers also offers `vpn-offer` v1; one without never does.
+    #[test]
+    fn vpn_offer_is_offered_only_with_offers() {
+        let (device, _end) = crate::vpn::packet_device(1);
+        let mut vpn = crate::vpn::VpnConfig::new(device);
+        let config = |vpn: &crate::vpn::VpnConfig| Config {
+            extended: true,
+            vpn: Some(vpn.clone()),
+            ..Config::default()
+        };
+        assert_eq!(capabilities(&config(&vpn)), [chisel_core::vpn::CAPABILITY]);
+        vpn.offers = vec!["192.168.1.0/24:22/tcp".parse().unwrap()];
+        assert_eq!(
+            capabilities(&config(&vpn)),
+            [
+                chisel_core::vpn::CAPABILITY,
+                chisel_core::vpn::OFFER_CAPABILITY
+            ]
+        );
     }
 
     /// `udpsocks` is a real remote now (B-096/B-106), no longer "not implemented yet".

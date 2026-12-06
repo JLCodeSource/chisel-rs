@@ -83,7 +83,10 @@ mod dns;
 #[cfg(feature = "vpn")]
 mod engine;
 mod http;
+mod offer;
 mod socks;
+
+pub use offer::{Offer, OfferError, OfferStatus, RefusedOffer};
 
 /// One SSH connection to the server.
 type Session = russh::client::Handle<Handler>;
@@ -111,6 +114,10 @@ pub struct VpnConfig {
     /// `CHISEL_UDP_DEADLINE` (15 s by default). Only the `vpn` cargo feature's engine has such
     /// flows.
     pub udp_deadline: Option<Duration>,
+    /// The networks this client offers to the server (decision 0013): the server may open
+    /// flows to addresses inside them, which this client dials. Needs a server started with
+    /// `--vpn-offer` and an identity allowed to offer them. Empty: none.
+    pub offers: Vec<Offer>,
 }
 
 impl VpnConfig {
@@ -135,6 +142,7 @@ impl Default for VpnConfig {
             socks: None,
             http: None,
             udp_deadline: None,
+            offers: Vec::new(),
         }
     }
 }
@@ -376,6 +384,13 @@ pub(crate) struct Vpn {
     /// The device engine's UDP flow deadline, when the config sets one.
     #[cfg(feature = "vpn")]
     udp_deadline: Option<Duration>,
+    /// The networks offered to the server on every connection (decision 0013 §2).
+    offers: Vec<chisel_core::offers::Offer>,
+    /// What the server decided on the current connection's offers: `None` while
+    /// (re)connecting, or with no offers.
+    offered: watch::Sender<Option<Result<OfferStatus, OfferError>>>,
+    /// The flows the server may open on the current connection.
+    incoming: offer::Incoming,
     /// The current connection's outcome: `None` while (re)connecting.
     state: watch::Sender<Option<Result<VpnSetup, VpnError>>>,
     /// Where flows open while the VPN is up: `None` otherwise.
@@ -411,6 +426,9 @@ impl Vpn {
             http: config.http,
             #[cfg(feature = "vpn")]
             udp_deadline: config.udp_deadline,
+            offers: config.offers.iter().map(|o| o.0.clone()).collect(),
+            offered: watch::Sender::new(None),
+            incoming: offer::Incoming::default(),
             state: watch::Sender::new(None),
             flows: watch::Sender::new(None),
             log,
@@ -465,7 +483,10 @@ impl Vpn {
             info!(self.log, "VPN: {e}");
             self.set(Some(Err(e)));
         };
-        let setup = match self.setup(&session, &agreed).await {
+        let setup = self.setup(&session, &agreed).await;
+        // The offers stand whether or not this identity may reach anything (0013 §2).
+        self.offer(&session, &agreed).await;
+        let setup = match setup {
             Ok(setup) => setup,
             Err(e) => return fail(e),
         };
@@ -660,6 +681,7 @@ impl Vpn {
     pub(crate) fn disconnected(&self) {
         self.flows.send_replace(None);
         self.set(None);
+        self.set_offered_state(None);
     }
 }
 

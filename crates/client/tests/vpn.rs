@@ -6,7 +6,9 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chisel_client::vpn::{DeviceEnd, VpnConfig, VpnError, VpnSetup, packet_device};
+use chisel_client::vpn::{
+    DeviceEnd, Offer, OfferError, OfferStatus, VpnConfig, VpnError, VpnSetup, packet_device,
+};
 use chisel_client::{Client, Config, Error};
 use chisel_core::log::LogSink;
 use chisel_core::vpn::icmp::{Echo, reply_packet, request_packet};
@@ -1588,4 +1590,138 @@ mod engine {
         );
         client.close();
     }
+}
+
+/// An extended client of `server` that offers `offers`, with a userspace VPN.
+async fn offering_client(
+    server: &chisel_server::Server,
+    key: &test_keys::PrivateKey,
+    offers: &[&str],
+) -> (Client, Lines) {
+    let mut vpn = VpnConfig::default();
+    vpn.offers = offers.iter().map(|o| o.parse().unwrap()).collect();
+    let (log, lines) = sink();
+    let client = started(server, key, vpn, &[], log).await;
+    (client, lines)
+}
+
+/// The offers' outcome on the current connection, once it is known.
+async fn offer_outcome(client: &Client) -> Result<OfferStatus, OfferError> {
+    timeout(LONG, async {
+        loop {
+            if let Some(outcome) = client.offers() {
+                return outcome;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the offers are accepted or refused")
+}
+
+/// 0013 §2: the client declares its offers after `config`, each is judged on its own, and the
+/// client learns which were accepted and which refused with why.
+#[tokio::test]
+async fn the_client_learns_which_offers_were_accepted() {
+    let key = test_keys::ed25519();
+    let (server, server_lines, _file) = configured_server(
+        &key,
+        serde_json::json!({"allow": ["10.0.0.0/8"], "offer": [
+            {"to": "192.168.1.0/24", "ports": "22,443", "proto": "tcp"},
+            {"to": "10.9.0.0/16"}
+        ]}),
+        |config| {
+            config.vpn = true;
+            config.vpn_offer = true;
+        },
+    )
+    .await;
+    let (client, lines) = offering_client(
+        &server,
+        &key,
+        &["192.168.1.0/24:22/tcp", "10.9.0.0/16", "172.16.0.0/12"],
+    )
+    .await;
+    let status = offer_outcome(&client).await.unwrap();
+    let shown = |offers: &[Offer]| offers.iter().map(ToString::to_string).collect::<Vec<_>>();
+    assert_eq!(
+        shown(&status.accepted),
+        ["192.168.1.0/24:22/tcp", "10.9.0.0/16"]
+    );
+    assert_eq!(status.refused.len(), 1, "{status:?}");
+    assert_eq!(status.refused[0].offer.to_string(), "172.16.0.0/12");
+    assert_eq!(status.refused[0].code, "not-authorised");
+    logged(&lines, "VPN: offering 192.168.1.0/24:22/tcp, 10.9.0.0/16").await;
+    logged(&lines, "VPN: offer 172.16.0.0/12 refused: not-authorised").await;
+    logged(&server_lines, "vpn: accepted offer 10.9.0.0/16 from alice").await;
+}
+
+/// 0013 §2: against a server that does not accept offers, `offers()` is the named error and
+/// the VPN keeps working.
+#[tokio::test]
+async fn a_server_without_vpn_offer_is_the_named_error() {
+    let key = test_keys::ed25519();
+    let (server, _, _file) = server(&key, serde_json::json!({"allow": ["10.0.0.0/8"]}), true).await;
+    let (client, _) = offering_client(&server, &key, &["10.9.0.0/16"]).await;
+    let err = offer_outcome(&client).await.unwrap_err();
+    assert_eq!(err, OfferError::NotNegotiated);
+    assert_eq!(
+        err.to_string(),
+        "server did not negotiate the vpn-offer extension (Go chisel, or chisel-rs without \
+         --extended --vpn-offer)"
+    );
+    assert!(vpn_outcome(&client).await.is_ok());
+}
+
+/// 0013 §2: an identity with no `offer` rights has the whole request failed, with the reason;
+/// its VPN is unaffected.
+#[tokio::test]
+async fn an_identity_without_offer_rights_is_refused() {
+    let key = test_keys::ed25519();
+    let (server, _, _file) = configured_server(
+        &key,
+        serde_json::json!({"allow": ["10.0.0.0/8"]}),
+        |config| {
+            config.vpn = true;
+            config.vpn_offer = true;
+        },
+    )
+    .await;
+    let (client, _) = offering_client(&server, &key, &["10.9.0.0/16"]).await;
+    assert_eq!(
+        offer_outcome(&client).await.unwrap_err(),
+        OfferError::Refused("vpn-offer not allowed for this identity".into())
+    );
+    assert!(vpn_outcome(&client).await.is_ok());
+}
+
+/// 0013 §3: an identity that only offers, with no `allow`, still connects and offers; its own
+/// VPN setup is refused as it has nothing to reach.
+#[tokio::test]
+async fn an_identity_may_offer_without_reaching_anything() {
+    let key = test_keys::ed25519();
+    let (server, _, _file) = configured_server(
+        &key,
+        serde_json::json!({"offer": [{"to": "10.9.0.0/16"}]}),
+        |config| {
+            config.vpn = true;
+            config.vpn_offer = true;
+        },
+    )
+    .await;
+    let (client, _) = offering_client(&server, &key, &["10.9.0.0/16"]).await;
+    let status = offer_outcome(&client).await.unwrap();
+    assert_eq!(status.accepted.len(), 1, "{status:?}");
+}
+
+/// A client with offers needs `extended`, and a VPN to carry them.
+#[test]
+fn offers_without_extended_are_an_extension_error() {
+    let mut vpn = VpnConfig::default();
+    vpn.offers = vec!["10.9.0.0/16".parse().unwrap()];
+    let mut config = Config::default();
+    config.server = "127.0.0.1:1".into();
+    config.vpn = Some(vpn);
+    let err = Client::new(config).unwrap_err();
+    assert!(matches!(err, Error::Extension(_)), "{err:?}");
 }
