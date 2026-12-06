@@ -1081,9 +1081,10 @@ impl Handler for ChiselHandler {
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
         let users = &self.options.users;
-        // Go takes any password when there are no users; with key identities configured the
-        // door is closed instead (decision 0006 §4).
-        if users.is_empty() && !self.keys_configured() {
+        // Go takes any password when there are no users; with an identities file configured
+        // the door is closed instead, whatever the index holds now, so revoking the last
+        // identity cannot open the server (decision 0006 §4, crs-wwxa.20).
+        if users.is_empty() && self.options.identities.is_none() {
             return Ok(Auth::Accept);
         }
         match users.authenticate(user, password) {
