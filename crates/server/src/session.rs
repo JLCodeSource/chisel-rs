@@ -3429,6 +3429,42 @@ pub(crate) mod tests {
             );
         }
 
+        /// 0013 §10 with crs-wwxa.21: a reload of the global policy that adds a deny for an
+        /// established flow's destination closes that flow too, though `allow` still covers it.
+        #[tokio::test]
+        async fn a_reload_closes_the_flows_a_new_global_deny_covers() {
+            let (kept, denied) = (echo_server().await, echo_server().await);
+            let (file, _) = alice_may_reach("reload-deny", &["127.0.0.1/32"]);
+            let policy = File::policy("reload-deny-global", "{}");
+            let ids = file.load_with_policy(&policy);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _stop) = set_up(options).await;
+            let open = |dst: std::net::SocketAddr| {
+                let (handle, data) = (&handle, flow_bytes(dst));
+                async move {
+                    handle
+                        .channel_open_custom(tcp_channel(), &data)
+                        .await
+                        .unwrap()
+                        .into_stream()
+                }
+            };
+            let mut kept_stream = open(kept).await;
+            let mut denied_stream = open(denied).await;
+            round_trip(&mut kept_stream, b"before").await;
+            round_trip(&mut denied_stream, b"before").await;
+            policy.rewrite(&format!(r#"{{"deny": ["127.0.0.1:{}"]}}"#, denied.port()));
+            ids.reload().unwrap();
+            assert!(
+                ends(&mut denied_stream).await,
+                "the denied flow stayed open"
+            );
+            let want = format!("vpn: closed tcp flow to {denied} for alice");
+            assert!(logged(&lines, &want).await, "{:#?}", lines.lock().unwrap());
+            round_trip(&mut kept_stream, b"after").await;
+        }
+
         #[tokio::test]
         async fn a_reload_closes_the_udp_flows_the_new_policy_no_longer_allows() {
             let (kept, dropped) = (udp_echo_server().await, udp_echo_server().await);
