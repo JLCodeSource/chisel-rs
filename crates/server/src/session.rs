@@ -979,6 +979,14 @@ impl ChiselHandler {
 }
 
 impl ChiselHandler {
+    /// Go's open door: with no password users any password is taken. It exists only when no
+    /// identities file is configured; with one, the door stays shut whatever the index holds
+    /// now, so revoking the last identity cannot open the server (decision 0006 §4,
+    /// crs-wwxa.20).
+    fn password_door_is_open(&self) -> bool {
+        self.options.identities.is_none()
+    }
+
     /// Key identities are configured: extension mode with a non-empty identities index.
     fn keys_configured(&self) -> bool {
         self.options
@@ -1081,9 +1089,7 @@ impl Handler for ChiselHandler {
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
         let users = &self.options.users;
-        // Go takes any password when there are no users; with key identities configured the
-        // door is closed instead (decision 0006 §4).
-        if users.is_empty() && !self.keys_configured() {
+        if users.is_empty() && self.password_door_is_open() {
             return Ok(Auth::Accept);
         }
         match users.authenticate(user, password) {
@@ -2147,13 +2153,25 @@ pub(crate) mod tests {
             );
         }
 
-        /// Go's open door stays open when the identities index is empty.
+        /// crs-wwxa.20 (security review crs-wwxa.8): with `--identities` configured the open
+        /// door is never taken, so revoking the last identity (the file reloaded as `{}`)
+        /// does not let every password in.
         #[tokio::test]
-        async fn an_empty_index_keeps_gos_open_password_door() {
+        async fn an_empty_index_does_not_open_the_password_door() {
             let (file, ids) = identities("open");
             write_identities(&file, &serde_json::json!({}));
             ids.reload().unwrap();
             let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            assert!(
+                !authenticate_to_open_server(&mut handle).await,
+                "an emptied identities file opened the door"
+            );
+        }
+
+        /// Go's open door stays only when no identities file is configured at all.
+        #[tokio::test]
+        async fn no_identities_file_keeps_gos_open_password_door() {
+            let (mut handle, _stop) = connect_ssh(Options::default()).await;
             assert!(authenticate_to_open_server(&mut handle).await);
         }
 
