@@ -35,20 +35,9 @@ impl Offer {
     /// Whether `other` covers this offer: it lies wholly inside `other`'s network, and its
     /// ports and protocol are a subset of `other`'s.
     pub fn covered_by(&self, other: &Offer) -> bool {
-        let ports = match (&self.ports, &other.ports) {
-            (_, None) => true,
-            (None, Some(_)) => false,
-            (Some(mine), Some(theirs)) => mine
-                .ranges()
-                .iter()
-                .all(|&(a, b)| (a..=b).all(|port| theirs.allows(port, true))),
-        };
-        let proto = match (self.proto, other.proto) {
-            (_, None) => true,
-            (None, Some(_)) => false,
-            (Some(mine), Some(theirs)) => mine == theirs,
-        };
-        other.net.covers(&self.net) && ports && proto
+        other.net.covers(&self.net)
+            && self.ports_within(other.ports.as_ref())
+            && self.proto_within(other.proto)
     }
 
     /// Whether `rule` authorises this offer: it lies wholly inside the rule's network, and
@@ -59,20 +48,28 @@ impl Offer {
             Dest::Net(net) => net.covers(&self.net),
             Dest::Any => !self.net.within_internal(),
         };
-        let ports = match (&self.ports, &rule.ports) {
+        net && self.ports_within(rule.ports.as_ref()) && self.proto_within(rule.proto)
+    }
+
+    /// Whether every port this offer carries is one of `limit`'s (`None`: all ports).
+    fn ports_within(&self, limit: Option<&Ports>) -> bool {
+        match (&self.ports, limit) {
             (_, None) => true,
             (None, Some(_)) => false,
             (Some(mine), Some(theirs)) => mine
                 .ranges()
                 .iter()
                 .all(|&(a, b)| (a..=b).all(|port| theirs.allows(port, true))),
-        };
-        let proto = match (self.proto, rule.proto) {
+        }
+    }
+
+    /// Whether this offer's protocol is `limit` (`None`: both).
+    fn proto_within(&self, limit: Option<Proto>) -> bool {
+        match (self.proto, limit) {
             (_, None) => true,
             (None, Some(_)) => false,
             (Some(mine), Some(theirs)) => mine == theirs,
-        };
-        net && ports && proto
+        }
     }
 }
 
