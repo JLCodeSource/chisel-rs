@@ -294,8 +294,12 @@ fn capabilities(config: &Config) -> Vec<Capability> {
         offered.push(chisel_core::mappings::wire::CAPABILITY);
     }
     // Decision 0007 §2.4: the VPN is asked for, and set up only once agreed.
-    if config.vpn.is_some() {
+    if let Some(vpn) = &config.vpn {
         offered.push(chisel_core::vpn::CAPABILITY);
+        // Decision 0013 §2: offers ride on the VPN's identity and addressing.
+        if !vpn.offers.is_empty() {
+            offered.push(chisel_core::vpn::OFFER_CAPABILITY);
+        }
     }
     offered
 }

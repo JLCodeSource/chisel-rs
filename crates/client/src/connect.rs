@@ -39,7 +39,7 @@ use chisel_core::duration::format_duration;
 use chisel_core::log::Logger;
 
 /// Go's tunnel `connStats`: numbers the connections the server opens to this client (`R:`).
-static CONNS: ConnCount = ConnCount::new();
+pub(crate) static CONNS: ConnCount = ConnCount::new();
 
 /// Why the host key was refused, shared with the caller since russh only reports "unknown key".
 type Rejection = Arc<Mutex<Option<String>>>;
@@ -116,6 +116,8 @@ pub(crate) struct Handler {
     dial_timeout: Duration,
     /// The dynamic mappings, whose reverse connections the server opens (decision 0011).
     mappings: Option<Arc<Mappings>>,
+    /// The VPN, whose offers the server opens flows into (decision 0013).
+    vpn: Option<Arc<Vpn>>,
 }
 
 impl client::Handler for Handler {
@@ -180,6 +182,17 @@ impl client::Handler for Handler {
         reply: ChannelOpenHandle,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
+        // A flow into an offered network (decision 0013 §4); another `vpn-` channel is never a
+        // `chisel` target.
+        if let Some(vpn) = self.vpn.as_ref().filter(|v| v.claims(typ)) {
+            let (vpn, typ, data) = (vpn.clone(), typ.to_owned(), data.to_vec());
+            let dial_timeout = self.dial_timeout;
+            tokio::spawn(async move {
+                vpn.serve_incoming(&typ, channel, &data, reply, dial_timeout)
+                    .await;
+            });
+            return Ok(());
+        }
         // A reverse mapping's connection names its mapping, whose target this client chose
         // (decision 0011 §4).
         if let Some(mappings) = self.mappings.as_ref().filter(|m| m.is_conn(typ)) {
@@ -961,6 +974,7 @@ where
         socks: serves.socks,
         dial_timeout: opts.dial_timeout,
         mappings: opts.mappings.cloned(),
+        vpn: opts.vpn.cloned(),
         _closed: closed_tx,
     };
     let mut session = client::connect_stream(Arc::new(ssh_config()), ws, handler)

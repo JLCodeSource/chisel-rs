@@ -9,10 +9,18 @@ use std::time::Duration;
 
 use chisel_core::extensions::Extensions;
 use chisel_core::mappings::Proto;
-use russh::Channel;
+use chisel_core::offers::{OfferReply, OfferRequest, check_flow};
+use chisel_core::vpn::{FlowOpen, OFFER, OFFER_CAPABILITY, TCP, UDP, list, wire_name};
+use chisel_tunnel::ssh::prohibited;
+use chisel_tunnel::stats::counted_pipe;
+use chisel_tunnel::udp::Limits;
+use chisel_tunnel::udp_flows::serve_connected;
 use russh::client::{ChannelOpenHandle, Msg};
+use russh::{Channel, GlobalRequestReply};
 
 use super::{Session, Vpn};
+use crate::connect::CONNS;
+use crate::log::{debug, info};
 
 /// One network a client offers to the server: `NET[:PORTS][/PROTO]`, such as
 /// `192.168.1.0/24:22,443/tcp`. A canonical prefix, IPv4 or IPv6; ports and protocol absent
@@ -90,7 +98,77 @@ impl Vpn {
     /// `vpn-offer@D` (0013 §2): declare the configured offers on a connection that agreed
     /// `agreed`, and keep the accepted ones for the flows the server opens.
     pub(super) async fn offer(&self, session: &Session, agreed: &Extensions) {
-        let _ = (session, agreed);
+        if self.offers.is_empty() {
+            return;
+        }
+        let outcome = self.declare(session, agreed).await;
+        if let Err(e) = &outcome {
+            info!(self.log, "VPN: {e}");
+        }
+        self.offered.send_replace(Some(outcome));
+    }
+
+    async fn declare(
+        &self,
+        session: &Session,
+        agreed: &Extensions,
+    ) -> Result<OfferStatus, OfferError> {
+        let domain = agreed
+            .version(OFFER_CAPABILITY.name)
+            .and(agreed.domain())
+            .ok_or(OfferError::NotNegotiated)?;
+        // The server may open flows from the moment it has our request, even before its reply.
+        self.set_offered(domain, Vec::new());
+        let request = OfferRequest {
+            offers: self
+                .offers
+                .iter()
+                .map(chisel_core::offers::Offer::to_wire)
+                .collect(),
+        };
+        info!(self.log, "VPN: offering {}", list(&self.offers));
+        let request = serde_json::to_vec(&request).expect("serialises");
+        let reply = session
+            .global_request(wire_name(OFFER, domain), &request)
+            .await
+            .map_err(|e| OfferError::Failed(format!("vpn-offer: {e}")))?;
+        let reply = match reply {
+            GlobalRequestReply::Success(payload) => serde_json::from_slice::<OfferReply>(&payload)
+                .map_err(|e| OfferError::Failed(format!("vpn-offer: invalid reply: {e}")))?,
+            GlobalRequestReply::Failure(why) => {
+                return Err(OfferError::Refused(
+                    String::from_utf8_lossy(&why).into_owned(),
+                ));
+            }
+        };
+        let invalid = |e: String| OfferError::Failed(format!("vpn-offer: invalid reply: {e}"));
+        let accepted = reply
+            .accepted
+            .iter()
+            .map(chisel_core::offers::Offer::from_wire)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(invalid)?;
+        let refused = reply
+            .refused
+            .iter()
+            .map(|r| {
+                let offer = chisel_core::offers::Offer::from_wire(&r.offer).map_err(invalid)?;
+                info!(
+                    self.log,
+                    "VPN: offer {offer} refused: {}: {}", r.code, r.reason
+                );
+                Ok(RefusedOffer {
+                    offer: Offer(offer),
+                    code: r.code.clone(),
+                    reason: r.reason.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, OfferError>>()?;
+        self.set_offered(domain, accepted.clone());
+        Ok(OfferStatus {
+            accepted: accepted.into_iter().map(Offer).collect(),
+            refused,
+        })
     }
 
     /// The offers' outcome on the current connection, for [`crate::Client::offers`].
@@ -98,10 +176,29 @@ impl Vpn {
         self.offered.borrow().clone()
     }
 
+    /// The offers' outcome on the current connection; `None` clears it, and the flows the
+    /// server may open with it.
+    pub(super) fn clear_offered(&self) {
+        self.offered.send_replace(None);
+        *self.incoming.0.lock().unwrap() = None;
+    }
+
     /// Whether `typ` is a flow channel the server may open on this connection.
     pub(crate) fn claims(&self, typ: &str) -> bool {
-        let _ = typ;
-        false
+        self.flow_proto(typ).is_some()
+    }
+
+    fn flow_proto(&self, typ: &str) -> Option<(Proto, Vec<chisel_core::offers::Offer>)> {
+        let incoming = self.incoming.0.lock().unwrap();
+        let (domain, offers) = incoming.as_ref()?;
+        let proto = if typ == wire_name(TCP, domain) {
+            Proto::Tcp
+        } else if typ == wire_name(UDP, domain) {
+            Proto::Udp
+        } else {
+            return None;
+        };
+        Some((proto, offers.clone()))
     }
 
     /// A flow the server opened (0013 §4): dialled only when it passes the checks, else
@@ -114,25 +211,65 @@ impl Vpn {
         reply: ChannelOpenHandle,
         dial_timeout: Duration,
     ) {
-        let _ = (typ, channel, data, dial_timeout);
-        reply
-            .reject(chisel_tunnel::ssh::prohibited("not implemented"))
-            .await;
-    }
-
-    /// The offers' outcome on the current connection; `None` clears it.
-    pub(super) fn set_offered_state(&self, state: Option<Result<OfferStatus, OfferError>>) {
-        self.offered.send_replace(state);
+        let log = &self.log;
+        let Some((proto, offers)) = self.flow_proto(typ) else {
+            reply.reject(prohibited("vpn-offer not agreed")).await;
+            return;
+        };
+        let dst = match serde_json::from_slice::<FlowOpen>(data) {
+            Ok(open) => open.dst,
+            Err(e) => {
+                reply
+                    .reject(prohibited(&format!("invalid vpn flow: {e}")))
+                    .await;
+                return;
+            }
+        };
+        if let Err(why) = check_flow(&offers, dst, proto) {
+            info!(log, "VPN: Denied {proto} flow to {dst}: {why}");
+            reply
+                .reject(prohibited(&format!("vpn flow to {dst} not allowed: {why}")))
+                .await;
+            return;
+        }
+        let dest = dst.to_string();
+        match proto {
+            Proto::Tcp => match chisel_tunnel::tcp::connect_within(&dest, dial_timeout).await {
+                Ok(mut conn) => {
+                    reply.accept().await;
+                    counted_pipe(&CONNS, &mut channel.into_stream(), &mut conn, |l| {
+                        debug!(log, "VPN: {l}");
+                    })
+                    .await;
+                }
+                Err(e) => {
+                    debug!(log, "VPN: Failed to dial {dest}: {e}");
+                    reply
+                        .reject(chisel_tunnel::tcp::connect_failed(&dest, &e))
+                        .await;
+                }
+            },
+            Proto::Udp => match chisel_tunnel::udp::connected(dst).await {
+                Ok(socket) => {
+                    reply.accept().await;
+                    let limits = Limits::from_env(&|k| std::env::var(k).ok());
+                    serve_connected(channel.into_stream(), socket, limits).await;
+                }
+                Err(e) => {
+                    debug!(log, "VPN: Failed to reach {dest}: {e}");
+                    reply
+                        .reject(chisel_tunnel::tcp::connect_failed(&dest, &e))
+                        .await;
+                }
+            },
+        }
     }
 
     /// Keep `offers` as the ones the server accepted on a connection of `domain`.
     pub(crate) fn set_offered(&self, domain: &str, offers: Vec<chisel_core::offers::Offer>) {
-        let _ = (domain, offers);
+        *self.incoming.0.lock().unwrap() = Some((domain.to_owned(), offers));
     }
 }
-
-#[allow(dead_code)]
-fn _proto(_: Proto) {}
 
 #[cfg(test)]
 mod tests {

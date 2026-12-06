@@ -681,7 +681,7 @@ impl Vpn {
     pub(crate) fn disconnected(&self) {
         self.flows.send_replace(None);
         self.set(None);
-        self.set_offered_state(None);
+        self.clear_offered();
     }
 }
 
