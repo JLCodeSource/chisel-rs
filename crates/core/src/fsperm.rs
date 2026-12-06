@@ -61,10 +61,14 @@ pub fn require_private_key(path: &str) -> Result<(), String> {
 /// Options that create a file private to its owner (`0600`) from the first byte, so there
 /// is no window between creating it and restricting it. Everywhere but Unix, the default.
 pub fn private_options() -> OpenOptions {
-    let mut options = OpenOptions::new();
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options
+    {
+        let mut options = OpenOptions::new();
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options
+    }
+    #[cfg(not(unix))]
+    OpenOptions::new()
 }
 
 #[cfg(all(test, unix))]
