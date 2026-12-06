@@ -1457,6 +1457,33 @@ mod engine {
         addr
     }
 
+    /// Connects from `port` to the echo server, sends `total` bytes of the pattern, waits for
+    /// all of them to come back, and says how long that took.
+    async fn echo_round(
+        stack: &mut TestStack,
+        port: u16,
+        echo: SocketAddr,
+        total: usize,
+    ) -> Duration {
+        let flow = stack.connect(port, echo, 64 * 1024);
+        let data: Vec<u8> = (0..total).map(pattern).collect();
+        let (mut sent, mut got) = (0, 0);
+        let started = std::time::Instant::now();
+        stack
+            .until("the echo round to finish", |s| {
+                let socket = s.socket(flow);
+                if socket.can_send() && sent < total {
+                    sent += socket.send_slice(&data[sent..]).unwrap();
+                }
+                if socket.can_recv() {
+                    got += socket.recv(|b| (b.len(), b.len())).unwrap();
+                }
+                got == total
+            })
+            .await;
+        started.elapsed()
+    }
+
     /// §5, §10: a flow whose app reads nothing backs up only itself. While one connection's
     /// receive window is full and its server still has megabytes to send, another connection
     /// to an echo server completes a transfer; reading the stalled one afterwards still
@@ -1469,35 +1496,19 @@ mod engine {
         let (server, _, _file, echo) = loopback_server(&key).await;
         let slow_server = firehose(SLOW_TOTAL).await;
         let (client, mut stack) = stack_client(&server, &key, 512).await;
+        let baseline = echo_round(&mut stack, 40100, echo, FAST_TOTAL).await;
         let slow = stack.connect(40101, slow_server, 8 * 1024);
         stack
             .until("the slow flow to connect and fill its window", |s| {
                 s.socket(slow).recv_queue() >= 8 * 1024 - 1400
             })
             .await;
-        let fast = stack.connect(40102, echo, 64 * 1024);
-        let data: Vec<u8> = (0..FAST_TOTAL).map(pattern).collect();
-        let (mut sent, mut got) = (0, 0);
-        let started = std::time::Instant::now();
-        stack
-            .until(
-                "the fast flow to finish while the slow one is stalled",
-                |s| {
-                    let socket = s.socket(fast);
-                    if socket.can_send() && sent < FAST_TOTAL {
-                        sent += socket.send_slice(&data[sent..]).unwrap();
-                    }
-                    if socket.can_recv() {
-                        got += socket.recv(|b| (b.len(), b.len())).unwrap();
-                    }
-                    got == FAST_TOTAL
-                },
-            )
-            .await;
+        let stalled = echo_round(&mut stack, 40102, echo, FAST_TOTAL).await;
+        // A bound that does not depend on the machine: the same transfer, timed before the
+        // stalled flow existed, on the same stack and server (a slow CI runner slows both).
         assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "the fast flow took {:?}",
-            started.elapsed()
+            stalled < baseline * 3 + Duration::from_secs(1),
+            "the fast flow took {stalled:?} beside a stalled flow, against {baseline:?} alone"
         );
         assert!(
             stack.socket(slow).recv_queue() <= 8 * 1024,
