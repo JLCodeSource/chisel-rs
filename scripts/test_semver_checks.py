@@ -82,10 +82,19 @@ class SemverChecks(unittest.TestCase):
         self.assertRegex(job(workflow(), "semver-checks"), r"tool: cargo-semver-checks@\d+\.\d+\.\d+\n")
 
     def test_checks_chisel_rs_and_the_crates_it_re_exports(self):
-        self.assertEqual(len(commands()), 1, commands())
-        packages = re.findall(r"--package (\S+)", commands()[0])
-        self.assertEqual(packages[0], "chisel-rs")
-        self.assertEqual(sorted(packages[1:]), sorted(re_exported_packages()))
+        # Once with the default features, once with all of them (the additive `vpn` feature
+        # of crs-10g.3 is off by default): the same crates each time.
+        self.assertEqual(len(commands()), 2, commands())
+        for command in commands():
+            with self.subTest(command=command):
+                packages = re.findall(r"--package (\S+)", command)
+                self.assertEqual(packages[0], "chisel-rs")
+                self.assertEqual(sorted(packages[1:]), sorted(re_exported_packages()))
+
+    def test_checks_the_additive_features_on_and_off(self):
+        on = [c for c in commands() if "--all-features" in c]
+        self.assertEqual(len(on), 1, commands())
+        self.assertEqual(len(commands()) - len(on), 1, "one run with the default features")
 
     def test_checks_against_crates_io_only(self):
         text = job(workflow(), "semver-checks")
