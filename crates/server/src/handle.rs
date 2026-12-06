@@ -802,6 +802,7 @@ mod tests {
         Config {
             key_seed: "vpn-pool".into(),
             extended: true,
+            extension_domain: "chisel.example".into(),
             vpn: true,
             vpn_pool: pool.iter().map(|p| (*p).to_owned()).collect(),
             vpn_dns: dns.iter().map(|d| (*d).to_owned()).collect(),
@@ -853,6 +854,7 @@ mod tests {
         assert_eq!(
             extension_error(Config {
                 extended: false,
+                extension_domain: String::new(),
                 ..vpn_config(&["10.99.0.0/16"], &[])
             }),
             "vpn requires extended"
