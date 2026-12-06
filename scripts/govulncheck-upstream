@@ -7,13 +7,11 @@
 # scripts/govulncheck-conformance: it reports the standard library of the toolchain that built it.
 set -euo pipefail
 
-GOVULNCHECK_VERSION=v1.10.0
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-bins="$(mktemp -d)"
-trap 'rm -rf "$bins"' EXIT
+# shellcheck source=scripts/govulncheck-lib
+source "$(dirname "${BASH_SOURCE[0]}")/govulncheck-lib"
 
 cd "$root/upstream/chisel"
-GOBIN="$bins/tool" go install "golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION"
+install_govulncheck
 go build -o "$bins/chisel-upstream" .
 
 report="$bins/report.txt"
