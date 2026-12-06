@@ -134,3 +134,53 @@ fn provider() -> Arc<CryptoProvider> {
         .cloned()
         .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
 }
+
+/// The client's TLS policy, pinned (crs-wwxa.10; `docs/security/crypto.md`): rustls' defaults,
+/// which is TLS 1.2 and 1.3 with forward-secret AEAD suites only.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(opts: TlsOptions<'_>) -> Arc<ClientConfig> {
+        client_config(opts, &Logger::new("client", false, None)).unwrap()
+    }
+
+    fn suite_names(provider: &CryptoProvider) -> Vec<String> {
+        provider
+            .cipher_suites
+            .iter()
+            .map(|s| format!("{:?}", s.suite()))
+            .collect()
+    }
+
+    #[test]
+    fn every_offered_suite_is_forward_secret_and_authenticated() {
+        let suites = suite_names(config(TlsOptions::default()).crypto_provider());
+        assert!(!suites.is_empty());
+        for suite in &suites {
+            assert!(
+                suite.starts_with("TLS13_")
+                    || (suite.starts_with("TLS_ECDHE_")
+                        && (suite.contains("_GCM_") || suite.contains("CHACHA20_POLY1305"))),
+                "{suite}"
+            );
+        }
+        // TLS 1.2 stays for older servers and Go parity, so both versions are on offer.
+        assert!(suites.iter().any(|s| s.starts_with("TLS13_")));
+        assert!(suites.iter().any(|s| s.starts_with("TLS_ECDHE_")));
+    }
+
+    /// `--tls-skip-verify` changes the certificate check only: the same suites are offered.
+    #[test]
+    fn skip_verify_offers_the_same_suites() {
+        let strict = suite_names(config(TlsOptions::default()).crypto_provider());
+        let skipping = suite_names(
+            config(TlsOptions {
+                skip_verify: true,
+                ..TlsOptions::default()
+            })
+            .crypto_provider(),
+        );
+        assert_eq!(strict, skipping);
+    }
+}
