@@ -870,18 +870,28 @@ mod debug_tests {
     /// A `{:?}` of a config in an embedder's log must not print a credential (crs-wwxa.12).
     #[test]
     fn a_configs_debug_text_holds_no_secret() {
-        let mut hop = Hop::default();
-        hop.server = "hop.example:1".into();
-        hop.auth = "hopuser:MARK-hop-pw".into();
-        hop.headers = vec![("Authorization".into(), "Bearer MARK-hop-header".into())];
-        hop.tls.key = "MARK-hop-tls-key".into();
-        let mut config = Config::default();
-        config.server = "server.example:2".into();
-        config.auth = "user:MARK-auth-pw".into();
-        config.proxy = "http://puser:MARK-proxy-pw@proxy.example:3".into();
-        config.headers = vec![("Authorization".into(), "Bearer MARK-header".into())];
-        config.identity = "-----BEGIN OPENSSH PRIVATE KEY-----\nMARK-identity".into();
-        config.tls.key = "MARK-tls-key".into();
+        let hop = Hop {
+            server: "hop.example:1".into(),
+            auth: "hopuser:MARK-hop-pw".into(),
+            headers: vec![("Authorization".into(), "Bearer MARK-hop-header".into())],
+            tls: TlsConfig {
+                key: "MARK-hop-tls-key".into(),
+                ..TlsConfig::default()
+            },
+            ..Hop::default()
+        };
+        let mut config = Config {
+            server: "server.example:2".into(),
+            auth: "user:MARK-auth-pw".into(),
+            proxy: "http://puser:MARK-proxy-pw@proxy.example:3".into(),
+            headers: vec![("Authorization".into(), "Bearer MARK-header".into())],
+            identity: "-----BEGIN OPENSSH PRIVATE KEY-----\nMARK-identity".into(),
+            tls: TlsConfig {
+                key: "MARK-tls-key".into(),
+                ..TlsConfig::default()
+            },
+            ..Config::default()
+        };
         config.chain = vec![hop];
         let text = format!("{config:?}");
         for secret in [
