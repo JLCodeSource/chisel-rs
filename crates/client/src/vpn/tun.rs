@@ -617,11 +617,11 @@ mod tests {
         p.extend_from_slice(&[0, 0, 0x40, 0, 64, 17, 0, 0]);
         p.extend_from_slice(&src);
         p.extend_from_slice(&dst);
-        let sum = !p[..20]
+        let sum = p[..20]
             .chunks(2)
             .fold(0u32, |a, w| a + u32::from(u16::from_be_bytes([w[0], w[1]])));
         let sum = (sum & 0xffff) + (sum >> 16);
-        let sum = !(((sum & 0xffff) + (sum >> 16)) as u16);
+        let sum = !u16::try_from((sum & 0xffff) + (sum >> 16)).expect("folded to 16 bits");
         p[10..12].copy_from_slice(&sum.to_be_bytes());
         p.extend_from_slice(&sport.to_be_bytes());
         p.extend_from_slice(&dport.to_be_bytes());
