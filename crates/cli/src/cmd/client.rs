@@ -19,7 +19,7 @@ pub struct ClientArgs {
     #[arg(value_name = "server")]
     pub server: String,
     /// Remotes tunneled through the server, e.g. 3000, 3000:google.com:80, R:2222:localhost:22.
-    #[arg(value_name = "remote", required_unless_present = "vpn_socks")]
+    #[arg(value_name = "remote", required_unless_present_any = ["vpn_socks", "vpn_http"])]
     pub remotes: Vec<String>,
     /// Fingerprint of the server's public key for host-key validation.
     #[arg(long)]
@@ -86,8 +86,12 @@ pub struct ClientArgs {
     /// (a bare port listens on 127.0.0.1). Needs `--extended`.
     #[arg(long)]
     pub vpn_socks: Option<String>,
+    /// VPN userspace mode: a local HTTP proxy (for `CONNECT`) into the VPN on this address (a
+    /// bare port listens on 127.0.0.1). Needs `--extended`.
+    #[arg(long)]
+    pub vpn_http: Option<String>,
     /// A network to reach through the VPN (repeatable); none asks for all the server allows.
-    /// Needs `--vpn-socks`.
+    /// Needs `--vpn-socks` or `--vpn-http`.
     #[arg(long)]
     pub vpn_route: Vec<String>,
 }
@@ -258,7 +262,35 @@ mod tests {
     #[test]
     fn vpn_socks_needs_no_remote() {
         assert!(parse(&["--extended", "--vpn-socks", "1080", "http://x"]).is_ok());
+        assert!(parse(&["--extended", "--vpn-http", "8118", "http://x"]).is_ok());
         assert!(parse(&["http://x"]).is_err());
+    }
+
+    /// crs-10g.3: `--vpn-http` is userspace mode with an HTTP proxy, beside or instead of
+    /// SOCKS5.
+    #[test]
+    fn vpn_http_is_userspace_mode_with_an_http_proxy() {
+        let args = parse(&["--extended", "--vpn-http", "8118", "http://x"]).unwrap();
+        let vpn = vpn_config(&args).unwrap().expect("a VPN");
+        assert_eq!(vpn.http, Some("127.0.0.1:8118".parse().unwrap()));
+        assert_eq!(vpn.socks, None);
+        let args = parse(&[
+            "--extended",
+            "--vpn-socks",
+            "1080",
+            "--vpn-http",
+            "0.0.0.0:8118",
+            "http://x",
+        ])
+        .unwrap();
+        let vpn = vpn_config(&args).unwrap().expect("a VPN");
+        assert_eq!(vpn.socks, Some("127.0.0.1:1080".parse().unwrap()));
+        assert_eq!(vpn.http, Some("0.0.0.0:8118".parse().unwrap()));
+        let err = vpn_config(&parse(&["--vpn-http", "nowhere", "http://x"]).unwrap()).unwrap_err();
+        assert_eq!(
+            err,
+            "invalid value for flag --vpn-http: \"nowhere\": not a port or an address:port"
+        );
     }
 
     #[test]
@@ -287,18 +319,33 @@ mod tests {
         let args = parse(&[
             "--vpn-socks",
             "1080",
+            "--vpn-http",
+            "8118",
             "--vpn-route",
             "10.0.0.0/8",
             "http://x",
         ])
         .unwrap();
-        assert_eq!(args.extension_flags(), ["--vpn-socks", "--vpn-route"]);
+        assert_eq!(
+            args.extension_flags(),
+            ["--vpn-socks", "--vpn-http", "--vpn-route"]
+        );
         let args = parse(&["--extended", "--vpn-route", "10.0.0.0/8", "http://x", "1"]).unwrap();
         assert_eq!(
             args.vpn_flags_need_vpn_socks(),
-            Err("flag --vpn-route requires --vpn-socks".to_owned())
+            Err("flag --vpn-route requires --vpn-socks or --vpn-http".to_owned())
         );
         let args = parse(&["--extended", "--vpn-socks", "1080", "http://x"]).unwrap();
+        assert_eq!(args.vpn_flags_need_vpn_socks(), Ok(()));
+        let args = parse(&[
+            "--extended",
+            "--vpn-http",
+            "8118",
+            "--vpn-route",
+            "10.0.0.0/8",
+            "http://x",
+        ])
+        .unwrap();
         assert_eq!(args.vpn_flags_need_vpn_socks(), Ok(()));
     }
 

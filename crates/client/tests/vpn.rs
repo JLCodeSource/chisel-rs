@@ -627,3 +627,75 @@ async fn the_socks_proxy_relays_udp_through_the_vpn() {
     );
     client.close();
 }
+
+/// An HTTP proxy client's `CONNECT` to `target` at the proxy at `http`: the connection and
+/// the status code.
+async fn http_connect(http: SocketAddr, target: &str) -> (TcpStream, u16) {
+    let mut conn = timeout(LONG, async {
+        loop {
+            if let Ok(c) = TcpStream::connect(http).await {
+                return c;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the proxy listens");
+    let request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+    conn.write_all(request.as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    timeout(LONG, async {
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(conn.read_u8().await.unwrap());
+        }
+    })
+    .await
+    .expect("a response");
+    let line = String::from_utf8(head).unwrap();
+    let code = line.split(' ').nth(1).unwrap().parse().unwrap();
+    (conn, code)
+}
+
+/// A started userspace client of `server` whose VPN has an HTTP proxy at `http`.
+async fn http_proxy_client(
+    server: &chisel_server::Server,
+    key: &test_keys::PrivateKey,
+    http: SocketAddr,
+) -> Client {
+    let mut vpn = VpnConfig::default();
+    vpn.http = Some(http);
+    let client = started(server, key, vpn, &[], sink().0).await;
+    vpn_outcome(&client).await.expect("the VPN is set up");
+    client
+}
+
+/// crs-10g.3: userspace mode's HTTP proxy carries a `CONNECT` through the VPN.
+#[tokio::test]
+async fn the_http_proxy_connects_through_the_vpn() {
+    let key = test_keys::ed25519();
+    let (server, _, _file, echo) = loopback_server(&key).await;
+    let http = SocketAddr::from(([127, 0, 0, 1], common::free_port()));
+    let client = http_proxy_client(&server, &key, http).await;
+    let (mut conn, code) = http_connect(http, &echo.to_string()).await;
+    assert_eq!(code, 200);
+    echoes(&mut conn).await;
+    let (mut conn, code) = http_connect(http, &format!("localhost:{}", echo.port())).await;
+    assert_eq!(code, 200, "a name, resolved");
+    echoes(&mut conn).await;
+    client.close();
+}
+
+/// crs-10g.3: a failed `CONNECT` is answered with the status that names it: 502 for a closed
+/// port or a name that does not resolve, 403 outside the routes.
+#[tokio::test]
+async fn the_http_proxy_answers_a_failed_connect_with_its_status() {
+    let key = test_keys::ed25519();
+    let (server, _, _file, _) = loopback_server(&key).await;
+    let http = SocketAddr::from(([127, 0, 0, 1], common::free_port()));
+    let client = http_proxy_client(&server, &key, http).await;
+    let closed = SocketAddr::from(([127, 0, 0, 1], common::free_port()));
+    assert_eq!(http_connect(http, &closed.to_string()).await.1, 502);
+    assert_eq!(http_connect(http, "10.1.2.3:80").await.1, 403);
+    assert_eq!(http_connect(http, "no-such-host.invalid:80").await.1, 502);
+    client.close();
+}

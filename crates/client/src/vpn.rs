@@ -74,6 +74,8 @@ use crate::log::{debug, info};
 use crate::connect::Handler;
 
 mod dns;
+#[allow(dead_code)] // Served once the proxy is (the green step).
+mod http;
 mod socks;
 pub(crate) use socks::serve as serve_socks;
 
@@ -96,6 +98,9 @@ pub struct VpnConfig {
     /// Userspace mode: serve a SOCKS5 proxy into the VPN on this local address. `None`: no
     /// proxy.
     pub socks: Option<SocketAddr>,
+    /// Userspace mode: serve an HTTP proxy into the VPN on this local address, for `CONNECT`
+    /// requests. `None`: no proxy.
+    pub http: Option<SocketAddr>,
 }
 
 impl VpnConfig {
@@ -118,6 +123,7 @@ impl Default for VpnConfig {
             mtu: 0,
             device: None,
             socks: None,
+            http: None,
         }
     }
 }
