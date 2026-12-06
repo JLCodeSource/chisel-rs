@@ -601,12 +601,17 @@ mod tests {
     #[test]
     fn the_test_packet_has_a_valid_ipv4_header_checksum() {
         let p = ipv4_udp([10, 77, 0, 2], [10, 77, 0, 1], 9, 4000, b"pong");
-        let sum: u32 = p[..20]
+        assert_eq!(ones_complement_sum(&p[..20]), 0xffff, "{p:02x?}");
+    }
+
+    /// The ones' complement sum of `bytes` as 16-bit big-endian words.
+    fn ones_complement_sum(bytes: &[u8]) -> u16 {
+        let sum: u32 = bytes
             .chunks(2)
             .map(|w| u32::from(u16::from_be_bytes([w[0], w[1]])))
             .sum();
         let folded = (sum & 0xffff) + (sum >> 16);
-        assert_eq!((folded & 0xffff) + (folded >> 16), 0xffff, "{p:02x?}");
+        u16::try_from((folded & 0xffff) + (folded >> 16)).expect("folded to 16 bits")
     }
 
     /// An IPv4/UDP packet with a valid header checksum and no UDP checksum.
@@ -617,11 +622,7 @@ mod tests {
         p.extend_from_slice(&[0, 0, 0x40, 0, 64, 17, 0, 0]);
         p.extend_from_slice(&src);
         p.extend_from_slice(&dst);
-        let sum = p[..20]
-            .chunks(2)
-            .fold(0u32, |a, w| a + u32::from(u16::from_be_bytes([w[0], w[1]])));
-        let sum = (sum & 0xffff) + (sum >> 16);
-        let sum = !u16::try_from((sum & 0xffff) + (sum >> 16)).expect("folded to 16 bits");
+        let sum = !ones_complement_sum(&p[..20]);
         p[10..12].copy_from_slice(&sum.to_be_bytes());
         p.extend_from_slice(&sport.to_be_bytes());
         p.extend_from_slice(&dport.to_be_bytes());
