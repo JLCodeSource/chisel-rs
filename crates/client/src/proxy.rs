@@ -8,20 +8,51 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 /// A parsed `--proxy` URL.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Proxy {
-    /// The URL as given, for the "Connecting to ... via <proxy>" log line.
-    pub raw: String,
+    /// The URL as given with its password replaced by `xxxxx` (Go's `URL.Redacted`), for the
+    /// "Connecting to ... via <proxy>" log line: a log never holds the password.
+    redacted: String,
     scheme: String,
     /// `host:port` of the proxy itself.
     host_port: String,
     credentials: Option<(String, String)>,
 }
 
+/// `raw` with the password of its userinfo replaced by `xxxxx`, as Go's `URL.Redacted` does.
+fn redact(raw: &str) -> String {
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return raw.to_owned();
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    match authority.rsplit_once('@') {
+        Some((userinfo, host)) => match userinfo.split_once(':') {
+            Some((user, _)) => format!("{scheme}://{user}:xxxxx@{host}{tail}"),
+            None => raw.to_owned(),
+        },
+        None => raw.to_owned(),
+    }
+}
+
+impl std::fmt::Debug for Proxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Proxy")
+            .field("url", &self.redacted)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Proxy {
+    /// The proxy URL for logs: its password is `xxxxx`.
+    pub fn redacted(&self) -> &str {
+        &self.redacted
+    }
+
     /// Mirrors Go's `url.Parse` failure for the proxy flag: `Invalid proxy URL (<reason>)`.
+    /// The URL in it is redacted: this text is logged.
     pub fn parse(raw: &str) -> Result<Self, String> {
-        let invalid = |why: String| format!("Invalid proxy URL (parse {raw:?}: {why})");
+        let invalid = |why: String| format!("Invalid proxy URL (parse {:?}: {why})", redact(raw));
         let (scheme, rest) = raw
             .split_once("://")
             .ok_or_else(|| invalid("missing protocol scheme".into()))?;
@@ -40,7 +71,7 @@ impl Proxy {
             .map_err(invalid)?;
         percent_decode(host_port).map_err(invalid)?;
         Ok(Proxy {
-            raw: raw.to_string(),
+            redacted: redact(raw),
             scheme: scheme.to_ascii_lowercase(),
             host_port: host_port.to_string(),
             credentials,
@@ -279,5 +310,29 @@ mod tests {
             let e = Proxy::dial(Some(&p), "127.0.0.1:2").await.unwrap_err();
             assert_eq!(e.to_string(), format!("proxy: unknown scheme: {scheme}"));
         }
+    }
+
+    #[test]
+    fn a_proxy_url_is_logged_without_its_password() {
+        let cases = [
+            (
+                "http://puser:s3cret@127.0.0.1:3128",
+                "http://puser:xxxxx@127.0.0.1:3128",
+            ),
+            ("socks5://u:p@h:1080/x?y=1", "socks5://u:xxxxx@h:1080/x?y=1"),
+            ("http://u:@h:1", "http://u:xxxxx@h:1"),
+            ("http://puser@h:1", "http://puser@h:1"),
+            ("http://h:1/a@b:c", "http://h:1/a@b:c"),
+        ];
+        for (raw, redacted) in cases {
+            assert_eq!(Proxy::parse(raw).unwrap().redacted(), redacted, "{raw}");
+        }
+        let err = Proxy::parse("http://u:s3cret%zz@h:1").unwrap_err();
+        assert!(
+            !err.contains("s3cret") && err.contains("u:xxxxx@h:1"),
+            "{err}"
+        );
+        let debug = format!("{:?}", Proxy::parse("http://u:s3cret@h:1").unwrap());
+        assert!(!debug.contains("s3cret"), "{debug}");
     }
 }
