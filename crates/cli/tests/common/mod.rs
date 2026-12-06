@@ -235,8 +235,20 @@ pub fn with_bindable_port(
     mut pick: impl FnMut() -> u16,
     mut run: impl FnMut(u16) -> std::process::Output,
 ) -> (std::process::Output, u16) {
-    let port = pick();
-    (run(port), port)
+    let mut last = None;
+    for _ in 0..10 {
+        let port = pick();
+        let output = run(port);
+        let text = String::from_utf8_lossy(&output.stderr).into_owned();
+        if !port_not_bindable(&text) {
+            return (output, port);
+        }
+        last = Some(text);
+    }
+    panic!(
+        "no port could be bound; the last attempt said:\n{}",
+        last.unwrap()
+    );
 }
 
 /// A fresh scratch directory, `chisel-<tag>-<pid>` under the system temp dir, removed when

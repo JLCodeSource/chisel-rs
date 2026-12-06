@@ -164,9 +164,10 @@ fn undecodable_remote_is_reported_with_its_text_and_reason() {
 #[test]
 fn auth_without_colon_is_fatal_before_connecting() {
     // A fixed port collides with sockets lingering in TIME-WAIT from other test runs.
-    let port = common::free_port();
-    let remote = format!("127.0.0.1:{port}:127.0.0.1:1");
-    let o = chisel_bounded(&["client", "--auth", "nocolon", "http://127.0.0.1:1", &remote]);
+    let (o, _) = common::with_bindable_port(common::free_port, |port| {
+        let remote = format!("127.0.0.1:{port}:127.0.0.1:1");
+        chisel_bounded(&["client", "--auth", "nocolon", "http://127.0.0.1:1", &remote])
+    });
     assert_eq!(o.status.code(), Some(1), "{o:?}");
     let e = err(&o);
     assert!(
@@ -208,16 +209,17 @@ fn extended_flag_is_accepted_by_server_and_client() {
     );
     assert!(o.status.success(), "{o:?}");
     assert_eq!(out(&o), CHISEL_KEY);
-    let port = common::free_port();
-    let remote = format!("127.0.0.1:{port}:127.0.0.1:1");
-    let o = chisel_bounded(&[
-        "client",
-        "--extended",
-        "--auth",
-        "nocolon",
-        "http://127.0.0.1:1",
-        &remote,
-    ]);
+    let (o, _) = common::with_bindable_port(common::free_port, |port| {
+        let remote = format!("127.0.0.1:{port}:127.0.0.1:1");
+        chisel_bounded(&[
+            "client",
+            "--extended",
+            "--auth",
+            "nocolon",
+            "http://127.0.0.1:1",
+            &remote,
+        ])
+    });
     assert_eq!(o.status.code(), Some(1), "{o:?}");
     let e = err(&o);
     assert!(
