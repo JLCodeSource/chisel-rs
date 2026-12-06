@@ -221,6 +221,24 @@ pub fn with_free_ports<const N: usize, T>(
     panic!("could not find {N} free port(s)");
 }
 
+/// Whether the output of a chisel that was given a port says it could not bind it: the client
+/// (`Client cannot listen on`), a server, or a mapping (`bind-failed`).
+pub fn port_not_bindable(output: &str) -> bool {
+    output.contains("cannot listen on") || output.contains("bind-failed") || address_in_use(output)
+}
+
+/// Runs `run` with a port from `pick`; if its output says the port could not be bound, runs
+/// it again with another (at most 10 tries). A port is free only until the next `bind`, and
+/// another process (or test) can take it in between (crs-9ijd). Returns the output and the
+/// port it came from.
+pub fn with_bindable_port(
+    mut pick: impl FnMut() -> u16,
+    mut run: impl FnMut(u16) -> std::process::Output,
+) -> (std::process::Output, u16) {
+    let port = pick();
+    (run(port), port)
+}
+
 /// A fresh scratch directory, `chisel-<tag>-<pid>` under the system temp dir, removed when
 /// dropped: also when the test fails, so a failed run leaves nothing behind for the next one.
 pub struct TempDir(std::path::PathBuf);
