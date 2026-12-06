@@ -5,6 +5,7 @@ use std::sync::{Arc, RwLock};
 
 use chisel_core::identities::{Identity, fingerprint, parse_identities};
 use chisel_core::log::Logger;
+use chisel_core::vpn::VpnPolicy;
 use chisel_core::vpn::pool::{Addresses, Pool, Wanted};
 use russh::keys::PublicKey;
 use tokio::sync::watch;
@@ -19,10 +20,27 @@ pub struct Principal {
     pub fingerprint: String,
 }
 
+/// What one reload produces, swapped in whole so that no reader sees a new index with the
+/// old addresses (crs-wwxa.22).
+#[derive(Debug, Default)]
+struct Snapshot {
+    identities: Vec<Identity>,
+    /// Each VPN identity's addresses from `vpn_pool`.
+    addresses: BTreeMap<String, Addresses>,
+}
+
+/// An identity's live VPN access: its policy and its addresses, read together.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VpnGrant {
+    pub policy: VpnPolicy,
+    /// `None` without a VPN pool.
+    pub addresses: Option<Addresses>,
+}
+
 /// The live identities index, swapped whole by [`Identities::reload`].
 #[derive(Debug)]
 pub struct Identities {
-    current: RwLock<Vec<Identity>>,
+    current: RwLock<Snapshot>,
     path: String,
     /// The password users, for the shared-name warning.
     users: Arc<Users>,
@@ -31,8 +49,6 @@ pub struct Identities {
     generation: watch::Sender<u64>,
     /// The VPN address pool, with `--vpn` (decision 0007 §3).
     vpn_pool: Option<Pool>,
-    /// Each VPN identity's addresses from `vpn_pool`, swapped with `current`.
-    addresses: RwLock<BTreeMap<String, Addresses>>,
 }
 
 impl Identities {
@@ -52,7 +68,6 @@ impl Identities {
             log,
             generation: watch::Sender::new(0),
             vpn_pool,
-            addresses: RwLock::default(),
         };
         identities.reload()?;
         Ok(identities)
@@ -89,14 +104,16 @@ impl Identities {
                 );
             }
         }
-        *self.current.write().unwrap_or_else(|e| e.into_inner()) = identities;
-        *self.addresses.write().unwrap_or_else(|e| e.into_inner()) = addresses;
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = Snapshot {
+            identities,
+            addresses,
+        };
         self.generation.send_modify(|g| *g += 1);
         Ok(())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.read().is_empty()
+        self.read().identities.is_empty()
     }
 
     /// The identity `key` authenticates as, if any.
@@ -109,6 +126,7 @@ impl Identities {
     /// The name of the identity the key with `fingerprint` belongs to now.
     pub fn owner(&self, fingerprint: &str) -> Option<String> {
         self.read()
+            .identities
             .iter()
             .find(|i| i.keys.iter().any(|k| k.fingerprint == fingerprint))
             .map(|i| i.name.clone())
@@ -116,17 +134,27 @@ impl Identities {
 
     /// A copy of the identity named `name`, if any.
     pub fn get(&self, name: &str) -> Option<Identity> {
-        self.read().iter().find(|i| i.name == name).cloned()
+        self.read()
+            .identities
+            .iter()
+            .find(|i| i.name == name)
+            .cloned()
     }
 
-    /// The VPN addresses of the identity named `name`: `None` without a VPN pool, or when it
-    /// has no `vpn` entry.
-    pub fn addresses(&self, name: &str) -> Option<Addresses> {
-        self.addresses
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(name)
-            .copied()
+    /// The identity's `vpn` policy and its addresses from one snapshot, so a reload cannot
+    /// land between the two reads: `None` when it has no `vpn` entry.
+    pub fn vpn_grant(&self, name: &str) -> Option<VpnGrant> {
+        let snapshot = self.read();
+        let policy = snapshot
+            .identities
+            .iter()
+            .find(|i| i.name == name)?
+            .vpn
+            .clone()?;
+        Some(VpnGrant {
+            policy,
+            addresses: snapshot.addresses.get(name).copied(),
+        })
     }
 
     /// Changes whenever a reload succeeds.
@@ -146,7 +174,7 @@ impl Identities {
         })
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, Vec<Identity>> {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Snapshot> {
         self.current.read().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -233,6 +261,11 @@ pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    /// The identity's VPN addresses, if it has a `vpn` entry and the server a pool.
+    fn addresses(ids: &Identities, name: &str) -> Option<Addresses> {
+        ids.vpn_grant(name)?.addresses
+    }
+
     /// A throwaway identities file holding `json`, removed on drop.
     pub(crate) struct File(pub std::path::PathBuf);
 
@@ -310,6 +343,73 @@ pub(crate) mod tests {
             .unwrap()
     }
 
+    /// crs-wwxa.22: an identity's `vpn` policy and its addresses come from one snapshot, so
+    /// a reload that adds or removes its `vpn` entry never shows one without the other.
+    /// (The torn state cannot be provoked on demand with the old two-call API: it needs a
+    /// reload to land between two separate reads, so this pins the new single-read API.)
+    #[test]
+    fn a_vpn_grant_is_the_policy_and_its_addresses_together() {
+        let with_vpn = serde_json::json!({
+            "alice": {"keys": [alice().line], "vpn": {"allow": ["10.0.0.0/8"]}},
+        });
+        let without = serde_json::json!({"alice": {"keys": [alice().line]}});
+        let file = File::new("vpn-grant", &with_vpn);
+        let ids = Identities::load(
+            file.path(),
+            Arc::default(),
+            crate::log::stderr(),
+            Some(vpn_pool()),
+        )
+        .unwrap();
+        let grant = ids.vpn_grant("alice").expect("alice has a vpn entry");
+        assert!(grant.addresses.is_some());
+        assert_eq!(ids.vpn_grant("nobody"), None);
+        file.rewrite(&without.to_string());
+        ids.reload().unwrap();
+        assert_eq!(ids.vpn_grant("alice"), None, "no vpn entry, no grant");
+    }
+
+    /// While a writer flips an identity's `vpn` entry on and off, a reader never sees a
+    /// policy without addresses (or addresses without a policy).
+    #[test]
+    fn a_reload_never_tears_the_grant() {
+        let with_vpn = serde_json::json!({
+            "alice": {"keys": [alice().line], "vpn": {"allow": ["10.0.0.0/8"]}},
+        })
+        .to_string();
+        let without = serde_json::json!({"alice": {"keys": [alice().line]}}).to_string();
+        let file = File::new("vpn-torn", &serde_json::from_str(&with_vpn).unwrap());
+        let ids = Arc::new(
+            Identities::load(
+                file.path(),
+                Arc::default(),
+                crate::log::stderr(),
+                Some(vpn_pool()),
+            )
+            .unwrap(),
+        );
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let (ids, stop) = (ids.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut seen = 0u32;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Some(grant) = ids.vpn_grant("alice") {
+                        assert!(grant.addresses.is_some(), "a policy without addresses");
+                        seen += 1;
+                    }
+                }
+                seen
+            })
+        };
+        for i in 0..200 {
+            file.rewrite(if i % 2 == 0 { &without } else { &with_vpn });
+            ids.reload().unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        reader.join().unwrap();
+    }
+
     /// Decision 0007 §3: each identity with a `vpn` entry gets addresses from the pool, its
     /// static ones or else derived from its name, the same after a reload.
     #[test]
@@ -330,17 +430,17 @@ pub(crate) mod tests {
         )
         .unwrap();
         let pool = vpn_pool();
-        let alice_addresses = ids.addresses("alice").expect("alice has a vpn entry");
+        let alice_addresses = addresses(&ids, "alice").expect("alice has a vpn entry");
         assert!(pool.v4.contains(alice_addresses.v4.into()));
         assert!(pool.v6.contains(alice_addresses.v6.into()));
-        let bob = ids.addresses("bob").unwrap();
+        let bob = addresses(&ids, "bob").unwrap();
         assert_eq!(bob.v4, std::net::Ipv4Addr::new(100, 99, 0, 7));
         assert!(pool.v6.contains(bob.v6.into()));
-        assert_eq!(ids.addresses("ci"), None, "no vpn entry");
+        assert_eq!(addresses(&ids, "ci"), None, "no vpn entry");
         ids.reload().unwrap();
-        assert_eq!(ids.addresses("alice"), Some(alice_addresses));
+        assert_eq!(addresses(&ids, "alice"), Some(alice_addresses));
         let no_pool = file.load();
-        assert_eq!(no_pool.addresses("alice"), None);
+        assert_eq!(addresses(&no_pool, "alice"), None);
     }
 
     #[test]

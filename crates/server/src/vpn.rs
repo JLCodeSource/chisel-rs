@@ -103,7 +103,7 @@ impl LivePolicy {
     pub fn new(ids: Arc<Identities>, name: &str) -> LivePolicy {
         let mut changed = ids.subscribe();
         changed.mark_unchanged();
-        let current = ids.get(name).and_then(|i| i.vpn);
+        let current = ids.vpn_grant(name).map(|g| g.policy);
         LivePolicy {
             ids,
             name: name.to_owned(),
@@ -116,7 +116,7 @@ impl LivePolicy {
     pub fn get(&mut self) -> Option<&VpnPolicy> {
         if self.changed.has_changed().unwrap_or(false) {
             self.changed.mark_unchanged();
-            self.current = self.ids.get(&self.name).and_then(|i| i.vpn);
+            self.current = self.ids.vpn_grant(&self.name).map(|g| g.policy);
         }
         self.current.as_ref()
     }

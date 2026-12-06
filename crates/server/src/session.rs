@@ -13,7 +13,6 @@ use chisel_core::mappings::Proto;
 use chisel_core::mappings::wire as mappings_wire;
 use chisel_core::remote::{Remote, l4_proto};
 use chisel_core::users::User;
-use chisel_core::vpn::pool::Addresses;
 use chisel_core::vpn::{self, VpnPolicy};
 
 use chisel_core::keys::HostKey;
@@ -31,7 +30,7 @@ use crate::acme::Manager;
 use crate::env;
 use crate::handshake::{channel_allowed, check_config, version_mismatch};
 use crate::http::{Backend, Head, RequestLog, Route, reject, serve_plain};
-use crate::identities::{Identities, Principal};
+use crate::identities::{Identities, Principal, VpnGrant};
 use crate::log::{debug, info};
 use crate::reverse::bind_reverse;
 use crate::users::Users;
@@ -683,25 +682,25 @@ impl ChiselHandler {
         }
     }
 
-    /// This session's identity's VPN addresses (decision 0007 §3).
-    fn vpn_addresses(&self) -> Option<Addresses> {
+    /// The live `vpn` policy of this session's identity and its addresses (decisions 0006
+    /// §8, 0007 §3), from one snapshot; password sessions have none.
+    fn vpn_grant(&self) -> Option<VpnGrant> {
         let name = &self.identity.as_ref()?.name;
-        self.options.identities.as_ref()?.addresses(name)
+        self.options.identities.as_ref()?.vpn_grant(name)
     }
 
-    /// The live `vpn` policy of this session's identity; password sessions have none
-    /// (decision 0006 §8).
+    /// The live `vpn` policy of this session's identity; password sessions have none.
     fn vpn_policy(&self) -> Option<VpnPolicy> {
-        let name = &self.identity.as_ref()?.name;
-        self.options.identities.as_ref()?.get(name)?.vpn
+        self.vpn_grant().map(|g| g.policy)
     }
 
     /// `vpn-setup@D` (0007 §2.1): grant routes within the identity's policy, or refuse.
     fn vpn_setup(&mut self, payload: &[u8]) -> GlobalRequestReply {
         let (id, who) = (self.id, self.who());
+        let grant = self.vpn_grant();
         match crate::vpn::setup(
-            self.vpn_policy().as_ref(),
-            self.vpn_addresses(),
+            grant.as_ref().map(|g| &g.policy),
+            grant.as_ref().and_then(|g| g.addresses),
             &self.options.vpn_dns,
             payload,
         ) {
