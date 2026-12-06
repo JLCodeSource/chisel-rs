@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use chisel_core::log::Logger;
 use chisel_core::vpn::pool::Addresses;
-use chisel_core::vpn::{SetupReply, SetupRequest, VpnPolicy, grant, granted_mtu, inspect};
+use chisel_core::vpn::{Prefix, SetupReply, SetupRequest, VpnPolicy, grant, granted_mtu, inspect};
 use chisel_tunnel::packets;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::error::TrySendError;
@@ -50,16 +50,22 @@ pub fn setup(
     dns: &[std::net::IpAddr],
     payload: &[u8],
 ) -> Result<SetupReply, String> {
-    let _ = (addresses, dns);
     let policy = policy
         .filter(|p| !p.allow.is_empty())
         .ok_or("vpn not allowed for this user")?;
     let request: SetupRequest =
         serde_json::from_slice(payload).map_err(|e| format!("invalid vpn-setup request: {e}"))?;
+    let dns = if policy.dns.is_empty() {
+        dns.iter().copied().filter(|r| policy.allows(*r)).collect()
+    } else {
+        policy.dns.clone()
+    };
     Ok(SetupReply {
+        address4: addresses.map(|a| Prefix::host(a.v4.into())),
+        address6: addresses.map(|a| Prefix::host(a.v6.into())),
         routes: grant(&request.routes, &policy.allow),
         mtu: granted_mtu(request.mtu),
-        ..SetupReply::default()
+        dns,
     })
 }
 

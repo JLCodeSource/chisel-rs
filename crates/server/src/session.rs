@@ -11,6 +11,7 @@ use chisel_core::identities;
 use chisel_core::mappings::wire as mappings_wire;
 use chisel_core::remote::{Remote, l4_proto};
 use chisel_core::users::User;
+use chisel_core::vpn::pool::Addresses;
 use chisel_core::vpn::{self, VpnPolicy};
 
 use chisel_core::keys::HostKey;
@@ -131,6 +132,8 @@ pub struct Options {
     pub mappings: Option<Arc<crate::mappings::Hub>>,
     /// `--vpn` (decision 0007): where packets that pass policy go. `None`: no VPN.
     pub vpn: Option<Egress>,
+    /// `--vpn-dns` (decision 0007 §3): resolvers for identities that name none.
+    pub vpn_dns: Vec<std::net::IpAddr>,
     /// `--tls-key`/`--tls-cert` or `--tls-domain`: terminate TLS before the WebSocket upgrade.
     pub tls: Option<Tls>,
     /// `--backend`/`--proxy`: where non-chisel HTTP requests go.
@@ -182,6 +185,7 @@ impl Default for Options {
             identities: None,
             mappings: None,
             vpn: None,
+            vpn_dns: Vec::new(),
             tls: None,
             backend: None,
             log: crate::log::stderr(),
@@ -667,6 +671,12 @@ impl ChiselHandler {
         }
     }
 
+    /// This session's identity's VPN addresses (decision 0007 §3).
+    fn vpn_addresses(&self) -> Option<Addresses> {
+        let name = &self.identity.as_ref()?.name;
+        self.options.identities.as_ref()?.addresses(name)
+    }
+
     /// The live `vpn` policy of this session's identity; password sessions have none
     /// (decision 0006 §8).
     fn vpn_policy(&self) -> Option<VpnPolicy> {
@@ -677,7 +687,12 @@ impl ChiselHandler {
     /// `vpn-setup@D` (0007 §2.1): grant routes within the identity's policy, or refuse.
     fn vpn_setup(&mut self, payload: &[u8]) -> GlobalRequestReply {
         let (id, who) = (self.id, self.who());
-        match crate::vpn::setup(self.vpn_policy().as_ref(), None, &[], payload) {
+        match crate::vpn::setup(
+            self.vpn_policy().as_ref(),
+            self.vpn_addresses(),
+            &self.options.vpn_dns,
+            payload,
+        ) {
             Ok(reply) => {
                 let routes: Vec<String> = reply.routes.iter().map(|r| r.to_string()).collect();
                 info!(

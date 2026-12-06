@@ -174,6 +174,18 @@ impl Vpn {
             Ok(setup) => setup,
             Err(e) => return fail(e),
         };
+        let addresses: Vec<String> = [setup.address4, setup.address6]
+            .iter()
+            .flatten()
+            .map(|a| a.to_string())
+            .collect();
+        if !addresses.is_empty() {
+            info!(self.log, "VPN: addresses {}", addresses.join(", "));
+        }
+        if !setup.dns.is_empty() {
+            let dns: Vec<String> = setup.dns.iter().map(|r| r.to_string()).collect();
+            info!(self.log, "VPN: resolvers {}", dns.join(", "));
+        }
         let routes: Vec<String> = setup.routes.iter().map(|r| r.to_string()).collect();
         info!(
             self.log,

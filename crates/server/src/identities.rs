@@ -1,10 +1,11 @@
 //! The server's key identity index: `--identities` (decision 0006 §2, §5), extension mode only.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use chisel_core::identities::{Identity, fingerprint, parse_identities};
 use chisel_core::log::Logger;
-use chisel_core::vpn::pool::{Addresses, Pool};
+use chisel_core::vpn::pool::{Addresses, Pool, Wanted};
 use russh::keys::PublicKey;
 use tokio::sync::watch;
 
@@ -28,6 +29,10 @@ pub struct Identities {
     log: Logger,
     /// Bumped after every successful reload, so live sessions re-check their key (§5).
     generation: watch::Sender<u64>,
+    /// The VPN address pool, with `--vpn` (decision 0007 §3).
+    vpn_pool: Option<Pool>,
+    /// Each VPN identity's addresses from `vpn_pool`, swapped with `current`.
+    addresses: RwLock<BTreeMap<String, Addresses>>,
 }
 
 impl Identities {
@@ -39,7 +44,6 @@ impl Identities {
         log: Logger,
         vpn_pool: Option<Pool>,
     ) -> Result<Identities, String> {
-        let _ = vpn_pool;
         info!(log, "Loading identities file {path}");
         let identities = Identities {
             current: RwLock::default(),
@@ -47,6 +51,8 @@ impl Identities {
             users,
             log,
             generation: watch::Sender::new(0),
+            vpn_pool,
+            addresses: RwLock::default(),
         };
         identities.reload()?;
         Ok(identities)
@@ -58,6 +64,12 @@ impl Identities {
         let content = std::fs::read_to_string(&self.path)
             .map_err(|e| format!("Failed to read identities file: {}, error: {e}", self.path))?;
         let identities = parse_identities(&content).map_err(|e| e.to_string())?;
+        let addresses = match &self.vpn_pool {
+            Some(pool) => pool
+                .assign(&vpn_wants(&identities))
+                .map_err(|e| format!("Invalid identities file: {e}"))?,
+            None => BTreeMap::new(),
+        };
         let keys: usize = identities.iter().map(|i| i.keys.len()).sum();
         info!(self.log, "{} identities, {keys} keys", identities.len());
         for identity in &identities {
@@ -78,6 +90,7 @@ impl Identities {
             }
         }
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = identities;
+        *self.addresses.write().unwrap_or_else(|e| e.into_inner()) = addresses;
         self.generation.send_modify(|g| *g += 1);
         Ok(())
     }
@@ -109,8 +122,11 @@ impl Identities {
     /// The VPN addresses of the identity named `name`: `None` without a VPN pool, or when it
     /// has no `vpn` entry.
     pub fn addresses(&self, name: &str) -> Option<Addresses> {
-        let _ = name;
-        None
+        self.addresses
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .copied()
     }
 
     /// Changes whenever a reload succeeds.
@@ -142,6 +158,21 @@ fn unanchored_remotes(identity: &Identity) -> impl Iterator<Item = &str> {
         .iter()
         .map(|p| p.source())
         .filter(|p| unanchored(p))
+}
+
+/// What each identity with a `vpn` entry asks of the pool, in name order.
+fn vpn_wants(identities: &[Identity]) -> Vec<Wanted> {
+    identities
+        .iter()
+        .filter_map(|i| {
+            let vpn = i.vpn.as_ref()?;
+            Some(Wanted {
+                name: i.name.clone(),
+                v4: vpn.address4,
+                v6: vpn.address6,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

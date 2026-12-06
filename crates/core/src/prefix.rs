@@ -17,6 +17,14 @@ pub struct Prefix {
 }
 
 impl Prefix {
+    /// The prefix of `addr` alone: `/32` or `/128`.
+    pub fn host(addr: IpAddr) -> Prefix {
+        Prefix {
+            addr,
+            len: Prefix::width(addr),
+        }
+    }
+
     /// The prefix's first address.
     pub fn addr(&self) -> IpAddr {
         self.addr
@@ -190,6 +198,8 @@ mod tests {
         assert_eq!(p("fd00::/8").to_string(), "fd00::/8");
         assert_eq!(p("::1").to_string(), "::1/128");
         assert_eq!(p("0.0.0.0/0").to_string(), "0.0.0.0/0");
+        assert_eq!(Prefix::host("10.1.2.3".parse().unwrap()), p("10.1.2.3/32"));
+        assert_eq!(Prefix::host("fd00::1".parse().unwrap()), p("fd00::1/128"));
     }
 
     #[test]
