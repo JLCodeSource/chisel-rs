@@ -20,39 +20,42 @@ x-node: &node
 services:
   client:
     <<: *node
-    networks: [flat]
+    networks: [edge]
 
   # Hop servers: chisel-rs with the extensions on (reverse remotes, SOCKS5, chains).
   hop1:
     <<: *node
     command: chisel-rs server --port 8080 --reverse --socks5 --extended --extension-domain ${E2E_DOMAIN:?set by the test run}
-    networks: [flat]
+    networks: [edge, transit-a]
   hop2:
     <<: *node
     command: chisel-rs server --port 8080 --reverse --socks5 --extended --extension-domain ${E2E_DOMAIN:?set by the test run}
-    networks: [flat]
+    networks: [transit-a, transit-b]
   hop3:
     <<: *node
     command: chisel-rs server --port 8080 --reverse --socks5 --extended --extension-domain ${E2E_DOMAIN:?set by the test run}
-    networks: [flat]
+    networks: [transit-b, internal]
   # The same hop as hop2, but the Go reference server: the plain protocol only.
   hop2-go:
     <<: *node
     command: chisel-go server --port 8080 --reverse --socks5
-    networks: [flat]
+    networks: [transit-a, transit-b]
 
   target-a:
     <<: *node
     command: probe serve target-a
-    networks: [flat]
+    networks: [transit-a]
   target-b:
     <<: *node
     command: probe serve target-b
-    networks: [flat]
+    networks: [transit-b]
   target-c:
     <<: *node
     command: probe serve target-c
-    networks: [flat]
+    networks: [internal]
 
 networks:
-  flat: {}
+  edge: {}
+  transit-a: {}
+  transit-b: {}
+  internal: {}
