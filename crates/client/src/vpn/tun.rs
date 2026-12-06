@@ -595,6 +595,20 @@ mod tests {
         assert_eq!((&buf[..n], from.port()), (&b"pong"[..], 9));
     }
 
+    /// The kernel drops a packet whose IPv4 header checksum is wrong, so the real-device
+    /// test's packet must have the right one: the header's words, checksum included, sum to
+    /// 0xffff in ones' complement.
+    #[test]
+    fn the_test_packet_has_a_valid_ipv4_header_checksum() {
+        let p = ipv4_udp([10, 77, 0, 2], [10, 77, 0, 1], 9, 4000, b"pong");
+        let sum: u32 = p[..20]
+            .chunks(2)
+            .map(|w| u32::from(u16::from_be_bytes([w[0], w[1]])))
+            .sum();
+        let folded = (sum & 0xffff) + (sum >> 16);
+        assert_eq!((folded & 0xffff) + (folded >> 16), 0xffff, "{p:02x?}");
+    }
+
     /// An IPv4/UDP packet with a valid header checksum and no UDP checksum.
     fn ipv4_udp(src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16, data: &[u8]) -> Vec<u8> {
         let total = 20 + 8 + data.len();
