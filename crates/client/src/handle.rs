@@ -480,6 +480,22 @@ impl Client {
         if !self.lifecycle.begin() {
             return Err(Error::AlreadyStarted);
         }
+        // Userspace mode's proxy is bound before connecting, like the remotes' listeners.
+        let socks = match self
+            .prepared
+            .vpn
+            .as_ref()
+            .and_then(|v| Some((v, v.socks()?)))
+        {
+            Some((vpn, addr)) => match tokio::net::TcpListener::bind(addr).await {
+                Ok(listener) => Some(crate::vpn::serve_socks(listener, vpn.clone())),
+                Err(e) => {
+                    self.lifecycle.abandon();
+                    return Err(Error::Listen(e));
+                }
+            },
+            None => None,
+        };
         let (stop, stopped) = oneshot::channel();
         let prepared = self.prepared.clone();
         let finisher = self.lifecycle.finisher();
@@ -524,7 +540,7 @@ impl Client {
             let shutdown = async {
                 let _ = stopped.await;
             };
-            let result = connect::run(
+            let run = connect::run(
                 &chain,
                 p.last.server.clone(),
                 p.remotes.clone(),
@@ -532,8 +548,15 @@ impl Client {
                 p.retry,
                 &p.live,
                 shutdown,
-            )
-            .await;
+            );
+            // The proxy serves for as long as the client runs.
+            let result = match socks {
+                Some(socks) => tokio::select! {
+                    result = run => result,
+                    () = socks => unreachable!("the proxy serves until dropped"),
+                },
+                None => run.await,
+            };
             finisher.finish(result);
         });
         *self.lock() = Some(Running {

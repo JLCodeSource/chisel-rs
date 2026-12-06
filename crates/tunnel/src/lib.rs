@@ -15,7 +15,8 @@ pub mod listen;
 #[doc(hidden)]
 pub mod packets;
 mod prefixed;
-mod socks;
+#[doc(hidden)]
+pub mod socks;
 mod socks_relay;
 mod socks_udp;
 #[doc(hidden)]

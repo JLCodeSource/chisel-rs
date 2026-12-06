@@ -5,10 +5,17 @@
 //!
 //! The client asks the server for [`VpnConfig::routes`] once each connection is up, and the
 //! server grants a [`VpnSetup`]: the routes it allows, the client's addresses, the resolvers
-//! and the MTU. The client then carries IP packets between a [`PacketDevice`] and the server.
-//! Your code owns the device's other end, a [`DeviceEnd`]: a TUN adapter, a userspace
-//! network stack, or a test. It applies each [`VpnSetup`] (addresses, routes, DNS, MTU) to
-//! whatever it drives, again after every reconnect: [`VpnUpdates`] delivers them.
+//! and the MTU. Connections then reach the server's networks in one of two ways:
+//!
+//! - **Userspace mode** ([`VpnConfig::default`]), with no device and no privileges: each TCP
+//!   connection is a flow the server makes for the client, opened with
+//!   [`Client::vpn_connect`](crate::Client::vpn_connect) or through a local SOCKS5 proxy at
+//!   [`VpnConfig::socks`]. Only the bytes cross the tunnel, so there is no TCP over TCP.
+//! - **A packet device** ([`VpnConfig::new`]): the client carries IP packets between a
+//!   [`PacketDevice`] and the server. Your code owns the device's other end, a
+//!   [`DeviceEnd`]: a TUN adapter or a test. It applies each [`VpnSetup`] (addresses,
+//!   routes, DNS, MTU) to whatever it drives, again after every reconnect: [`VpnUpdates`]
+//!   delivers them.
 //!
 //! The VPN never stops the client: if it cannot be set up (a Go server, a server without
 //! `--vpn`, an identity without a `vpn` entry), [`Client::vpn`](crate::Client::vpn) reports
@@ -54,7 +61,7 @@ use std::task::{Context, Poll};
 use chisel_core::extensions::Extensions;
 use chisel_core::log::Logger;
 use chisel_core::vpn::{
-    CAPABILITY, PACKETS, Prefix, SETUP, SetupReply, SetupRequest, list, wire_name,
+    CAPABILITY, FlowOpen, PACKETS, Prefix, SETUP, SetupReply, SetupRequest, TCP, list, wire_name,
 };
 use chisel_tunnel::packets;
 use russh::GlobalRequestReply;
@@ -64,6 +71,9 @@ use tokio::sync::{mpsc, watch};
 use crate::log::{debug, info};
 
 use crate::connect::Handler;
+
+mod socks;
+pub(crate) use socks::serve as serve_socks;
 
 /// One SSH connection to the server.
 type Session = russh::client::Handle<Handler>;
@@ -342,9 +352,29 @@ pub(crate) struct Vpn {
     routes: Vec<Prefix>,
     mtu: usize,
     device: Option<PacketDevice>,
+    socks: Option<SocketAddr>,
     /// The current connection's outcome: `None` while (re)connecting.
     state: watch::Sender<Option<Result<VpnSetup, VpnError>>>,
+    /// Where flows open while the VPN is up: `None` otherwise.
+    flows: watch::Sender<Option<Flows>>,
     log: Logger,
+}
+
+/// What a flow needs from the connection it opens on.
+#[derive(Clone)]
+struct Flows {
+    session: Arc<Session>,
+    domain: String,
+    routes: Vec<Prefix>,
+}
+
+impl fmt::Debug for Flows {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Flows")
+            .field("domain", &self.domain)
+            .field("routes", &self.routes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Vpn {
@@ -354,7 +384,9 @@ impl Vpn {
             routes: config.routes.iter().map(|r| r.0).collect(),
             mtu: config.mtu,
             device: config.device.clone(),
+            socks: config.socks,
             state: watch::Sender::new(None),
+            flows: watch::Sender::new(None),
             log,
         }
     }
@@ -431,9 +463,14 @@ impl Vpn {
             setup.mtu
         );
         let mtu = setup.mtu;
-        self.set(Some(Ok(setup)));
         // `setup` succeeded, so `vpn` was agreed with a domain.
         let domain = agreed.domain().unwrap_or_default();
+        self.flows.send_replace(Some(Flows {
+            session: session.clone(),
+            domain: domain.to_owned(),
+            routes: setup.routes.iter().map(|r| r.0).collect(),
+        }));
+        self.set(Some(Ok(setup)));
         // Userspace mode has no packets to carry.
         let Some(device) = &self.device else {
             return;
@@ -450,15 +487,58 @@ impl Vpn {
     }
 
     /// A TCP connection to `dst` through the current connection's VPN.
+    /// The local address of the SOCKS5 proxy into the VPN, if there is one.
+    pub(crate) fn socks(&self) -> Option<SocketAddr> {
+        self.socks
+    }
+
+    /// A TCP connection to `dst` through the current connection's VPN: a `vpn-tcp@D` flow
+    /// (0007 §2.3), opened only to a granted route (§3).
     pub(crate) async fn connect(&self, dst: SocketAddr) -> io::Result<VpnStream> {
-        let _ = dst;
-        Err(io::Error::other("not implemented"))
+        let Some(flows) = self.flows.borrow().clone() else {
+            let why = match self.state() {
+                Some(Err(e)) => format!("no VPN: {e}"),
+                _ => "no VPN: not connected".into(),
+            };
+            return Err(io::Error::new(io::ErrorKind::NotConnected, why));
+        };
+        if !flows.routes.iter().any(|r| r.contains(dst.ip())) {
+            return Err(io::Error::new(
+                io::ErrorKind::NetworkUnreachable,
+                format!("no VPN route to {dst}"),
+            ));
+        }
+        let open = serde_json::to_vec(&FlowOpen { dst, src: None }).expect("serialises");
+        let channel = flows
+            .session
+            .channel_open_custom(wire_name(TCP, &flows.domain), &open[..])
+            .await
+            .map_err(|e| open_error(&e))?;
+        Ok(VpnStream {
+            inner: channel.into_stream(),
+        })
     }
 
     /// The connection ended.
     pub(crate) fn disconnected(&self) {
+        self.flows.send_replace(None);
         self.set(None);
     }
+}
+
+/// A refused flow open as the error a local connect would give: the server's policy is
+/// [`PermissionDenied`](io::ErrorKind::PermissionDenied), and its dial error keeps its kind
+/// where the text names one.
+fn open_error(e: &russh::Error) -> io::Error {
+    let text = chisel_tunnel::open_error_text(e);
+    let kind = match e {
+        russh::Error::ChannelOpenFailure(f) if f.code() == 1 => io::ErrorKind::PermissionDenied,
+        _ if text.contains("refused") => io::ErrorKind::ConnectionRefused,
+        _ if text.contains("timed out") => io::ErrorKind::TimedOut,
+        _ if text.contains("unreachable") => io::ErrorKind::HostUnreachable,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, text)
 }
 
 /// Serve one packet channel: the device's packets to the server, framed, and the server's
