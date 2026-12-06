@@ -160,6 +160,9 @@ pub struct Options {
     pub tls: Option<Tls>,
     /// `--backend`/`--proxy`: where non-chisel HTTP requests go.
     pub backend: Option<Backend>,
+    /// Failed-login backoff and the cap on unauthenticated connections (B-204): `Some` only in
+    /// extension mode, `None` is Go's behaviour.
+    pub throttle: Option<Arc<crate::throttle::Throttle>>,
     /// The handle's logger; with `-v` it also logs every HTTP request, like Go's requestlog
     /// wrapper (`server/server.go:175-179`).
     pub log: Logger,
@@ -216,6 +219,7 @@ impl Default for Options {
             udp: Limits::default(),
             tls: None,
             backend: None,
+            throttle: None,
             log: crate::log::stderr(),
         }
     }
@@ -1840,6 +1844,14 @@ pub(crate) mod tests {
     async fn connect_in_memory(
         options: Options,
     ) -> (client::Handle<Client>, tokio::sync::watch::Sender<bool>) {
+        connect_in_memory_from(options, None).await
+    }
+
+    /// [`connect_in_memory`] from the client address `ip`.
+    async fn connect_in_memory_from(
+        options: Options,
+        ip: Option<std::net::IpAddr>,
+    ) -> (client::Handle<Client>, tokio::sync::watch::Sender<bool>) {
         let key = chisel_core::keys::PrivateKey::from_seed(b"in-memory").host_key();
         let config = Arc::new(ssh_config(&key).unwrap());
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
@@ -1847,7 +1859,7 @@ pub(crate) mod tests {
         let origin = Origin {
             id: 1,
             peer: "in-memory".into(),
-            ip: None,
+            ip,
             stop,
         };
         tokio::spawn(async move {
@@ -1860,6 +1872,114 @@ pub(crate) mod tests {
             .await
             .unwrap();
         (handle, stop_tx)
+    }
+
+    /// B-204 (T-AUTH-1): failed-login throttling, in extension mode only.
+    mod throttling {
+        use super::*;
+        use crate::throttle::Throttle;
+
+        fn secret() -> String {
+            format!("secret-{}", std::process::id())
+        }
+
+        fn alice_only() -> Arc<Users> {
+            let users = Arc::new(Users::default());
+            users.upsert(User::allow_all("alice", &secret()));
+            users
+        }
+
+        fn client_ip() -> Option<std::net::IpAddr> {
+            Some("192.0.2.7".parse().unwrap())
+        }
+
+        /// One login attempt on a connection of its own (the server ends a connection after a
+        /// refusal, as Go's does): whether it succeeded and how long it took, on the paused clock.
+        async fn login(
+            options: &Options,
+            ip: Option<std::net::IpAddr>,
+            user: &str,
+            pass: &str,
+        ) -> (bool, Duration) {
+            let (mut handle, _stop) = connect_in_memory_from(options.clone(), ip).await;
+            tokio::time::advance(Duration::from_micros(500)).await;
+            let start = tokio::time::Instant::now();
+            let ok = handle
+                .authenticate_password(user, pass)
+                .await
+                .unwrap()
+                .success();
+            (ok, start.elapsed())
+        }
+
+        fn options(throttle: Option<Arc<Throttle>>, log: Logger) -> Options {
+            Options {
+                users: alice_only(),
+                throttle,
+                log,
+                ..Options::default()
+            }
+        }
+
+        /// The free failures are refused at once; the attempt after them waits out the backoff.
+        #[tokio::test(start_paused = true)]
+        async fn failures_delay_the_next_attempt() {
+            let options = options(Some(Throttle::new(2, 0)), crate::log::stderr());
+            for _ in 0..3 {
+                let (ok, took) = login(&options, client_ip(), "alice", "wrong").await;
+                assert!(!ok && took < Duration::from_millis(500), "{took:?}");
+            }
+            let (ok, took) = login(&options, client_ip(), "alice", "wrong").await;
+            assert!(!ok);
+            assert!(
+                took >= Duration::from_secs(1),
+                "the attempt after the free failures was not delayed: {took:?}"
+            );
+        }
+
+        /// A success resets the count: failures before it no longer delay.
+        #[tokio::test(start_paused = true)]
+        async fn a_success_resets_the_backoff() {
+            let options = options(Some(Throttle::new(2, 0)), crate::log::stderr());
+            for _ in 0..3 {
+                login(&options, client_ip(), "alice", "wrong").await;
+            }
+            let (ok, took) = login(&options, client_ip(), "alice", &secret()).await;
+            assert!(ok && took >= Duration::from_secs(1), "{ok} {took:?}");
+            let (ok, took) = login(&options, client_ip(), "alice", "wrong").await;
+            assert!(
+                !ok && took < Duration::from_millis(500),
+                "count not reset: {took:?}"
+            );
+        }
+
+        /// Without extension mode there is no throttle: Go's behaviour, no delay however many
+        /// failures.
+        #[tokio::test(start_paused = true)]
+        async fn no_throttle_means_no_delay() {
+            let options = options(None, crate::log::stderr());
+            for _ in 0..8 {
+                let (ok, took) = login(&options, client_ip(), "alice", "wrong").await;
+                assert!(!ok && took < Duration::from_millis(500), "{took:?}");
+            }
+        }
+
+        /// A source that is throttled is logged.
+        #[tokio::test(start_paused = true)]
+        async fn a_throttled_source_is_logged() {
+            let (log, lines) = captured();
+            let options = options(Some(Throttle::new(1, 0)), log);
+            for _ in 0..3 {
+                login(&options, client_ip(), "alice", "wrong").await;
+            }
+            let lines = lines.lock().unwrap().clone();
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains("Login throttled") && l.contains("alice")),
+                "{lines:?}"
+            );
+        }
     }
 
     /// Authenticates against a server without users, which takes any credentials (as Go's does

@@ -85,6 +85,14 @@ pub struct ServerArgs {
     /// Append every mapping event to this file as a JSON line; requires --extended.
     #[arg(long)]
     pub mappings_audit: Option<String>,
+    /// Failed logins tolerated per address or username before backoff (default 5, 0 = off);
+    /// requires --extended.
+    #[arg(long)]
+    pub login_throttle: Option<u32>,
+    /// Unauthenticated connections one address may hold (default 32, 0 = no cap); requires
+    /// --extended.
+    #[arg(long)]
+    pub max_unauthenticated: Option<usize>,
     /// VPN mode (decision 0007); requires --extended.
     #[arg(long)]
     pub vpn: bool,
@@ -288,6 +296,12 @@ fn config(
     }
     config.mappings_allow_privileged = args.mappings_allow_privileged;
     config.mappings_audit = args.mappings_audit.clone().unwrap_or_default();
+    if let Some(n) = args.login_throttle {
+        config.login_throttle = n;
+    }
+    if let Some(n) = args.max_unauthenticated {
+        config.max_unauthenticated = n;
+    }
     config.vpn = args.vpn;
     config.vpn_pool = args.vpn_pool.clone();
     config.vpn_dns = args.vpn_dns.clone();
@@ -533,6 +547,28 @@ mod tests {
         assert_eq!(config.mappings_audit, "audit.jsonl");
         let default = config_of(&ServerArgs::default());
         assert_eq!(default.mappings_max, 1024);
+    }
+
+    /// B-204: the login-throttle flags are extension flags and reach the config.
+    #[test]
+    fn login_throttle_flags_are_extension_flags_passed_to_the_config() {
+        let args = ServerArgs {
+            extended: true,
+            login_throttle: Some(3),
+            max_unauthenticated: Some(9),
+            ..ServerArgs::default()
+        };
+        assert_eq!(
+            args.extension_flags(),
+            ["--login-throttle", "--max-unauthenticated"]
+        );
+        let config = config_of(&args);
+        assert_eq!((config.login_throttle, config.max_unauthenticated), (3, 9));
+        let default = config_of(&ServerArgs::default());
+        assert_eq!(
+            (default.login_throttle, default.max_unauthenticated),
+            (5, 32)
+        );
     }
 
     fn config_of(args: &ServerArgs) -> Config {
