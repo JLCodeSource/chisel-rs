@@ -7,7 +7,7 @@ use std::time::Duration;
 
 mod common;
 
-use common::{Proc, StartError, free_port};
+use common::{Proc, StartError, free_port, with_bindable_port};
 
 const CHISEL: &str = env!("CARGO_BIN_EXE_chisel");
 
@@ -173,21 +173,17 @@ fn backend_without_host_is_fatal() {
 
 #[test]
 fn backend_logs_reverse_proxy_enabled() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_chisel"))
-        .args([
-            "server",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            &free_port().to_string(),
-        ])
-        .args(["--backend", "http://127.0.0.1:1"])
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    std::thread::sleep(Duration::from_millis(800));
-    let _ = child.kill();
-    let o = child.wait_with_output().unwrap();
+    let (o, _) = with_bindable_port(free_port, |port| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_chisel"))
+            .args(["server", "--host", "127.0.0.1", "--port", &port.to_string()])
+            .args(["--backend", "http://127.0.0.1:1"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(800));
+        let _ = child.kill();
+        child.wait_with_output().unwrap()
+    });
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("server: Reverse proxy enabled"), "{err}");
 }

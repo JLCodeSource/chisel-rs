@@ -164,9 +164,10 @@ fn undecodable_remote_is_reported_with_its_text_and_reason() {
 #[test]
 fn auth_without_colon_is_fatal_before_connecting() {
     // A fixed port collides with sockets lingering in TIME-WAIT from other test runs.
-    let port = common::free_port();
-    let remote = format!("127.0.0.1:{port}:127.0.0.1:1");
-    let o = chisel_bounded(&["client", "--auth", "nocolon", "http://127.0.0.1:1", &remote]);
+    let (o, _) = common::with_bindable_port(common::free_port, |port| {
+        let remote = format!("127.0.0.1:{port}:127.0.0.1:1");
+        chisel_bounded(&["client", "--auth", "nocolon", "http://127.0.0.1:1", &remote])
+    });
     assert_eq!(o.status.code(), Some(1), "{o:?}");
     let e = err(&o);
     assert!(
@@ -174,6 +175,28 @@ fn auth_without_colon_is_fatal_before_connecting() {
         "{e}"
     );
     assert!(!e.contains("Connecting"), "{e}");
+}
+
+// A port that is free when picked can be taken before the client binds it (macOS CI, crs-9ijd),
+// and the client then says it cannot listen, before it ever checks the auth string. The run is
+// repeated on another port, so the test still sees the error it is about.
+#[test]
+fn a_port_taken_before_the_client_binds_it_is_picked_again() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut ports = vec![taken.local_addr().unwrap().port()].into_iter();
+    let (o, port) = common::with_bindable_port(
+        || ports.next().unwrap_or_else(common::free_port),
+        |port| {
+            let remote = format!("127.0.0.1:{port}:127.0.0.1:1");
+            chisel_bounded(&["client", "--auth", "nocolon", "http://127.0.0.1:1", &remote])
+        },
+    );
+    assert_ne!(port, taken.local_addr().unwrap().port());
+    assert!(
+        err(&o).contains("invalid auth string, expected <user>:<pass>"),
+        "{}",
+        err(&o)
+    );
 }
 
 // Decision 0005 §1: both commands take `--extended`. A run that gets past flag parsing
@@ -186,16 +209,17 @@ fn extended_flag_is_accepted_by_server_and_client() {
     );
     assert!(o.status.success(), "{o:?}");
     assert_eq!(out(&o), CHISEL_KEY);
-    let port = common::free_port();
-    let remote = format!("127.0.0.1:{port}:127.0.0.1:1");
-    let o = chisel_bounded(&[
-        "client",
-        "--extended",
-        "--auth",
-        "nocolon",
-        "http://127.0.0.1:1",
-        &remote,
-    ]);
+    let (o, _) = common::with_bindable_port(common::free_port, |port| {
+        let remote = format!("127.0.0.1:{port}:127.0.0.1:1");
+        chisel_bounded(&[
+            "client",
+            "--extended",
+            "--auth",
+            "nocolon",
+            "http://127.0.0.1:1",
+            &remote,
+        ])
+    });
     assert_eq!(o.status.code(), Some(1), "{o:?}");
     let e = err(&o);
     assert!(

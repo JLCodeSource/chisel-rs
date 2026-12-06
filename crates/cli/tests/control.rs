@@ -127,6 +127,18 @@ fn mapping(socket: &Path, args: &[&str]) -> Output {
     chisel(&all)
 }
 
+/// `mapping add <args> <remote>` on a free port: `remote` is the remote for a port, and the
+/// add is repeated on another while the port is taken (crs-9ijd). The output and the port.
+fn add_on_free_port(socket: &Path, args: &[&str], remote: impl Fn(u16) -> String) -> (Output, u16) {
+    common::with_bindable_port(common::free_port, |port| {
+        let mut all = vec!["add"];
+        all.extend_from_slice(args);
+        let remote = remote(port);
+        all.push(&remote);
+        mapping(socket, &all)
+    })
+}
+
 /// Sends one JSON line on the control socket and returns the reply line, parsed.
 fn ask(socket: &Path, line: &str) -> serde_json::Value {
     let mut conn = UnixStream::connect(socket).unwrap();
@@ -167,9 +179,17 @@ fn control_socket_is_private_to_the_user() {
 fn mapping_adds_reaches_lists_and_removes_a_reverse_mapping() {
     let s = setup("control-reverse");
     let target = echo();
-    let bind = common::free_port();
+    let (o, bind) = common::with_bindable_port(common::free_port, |bind| {
+        mapping(
+            &s.socket,
+            &[
+                "add",
+                "web",
+                &format!("R:127.0.0.1:{bind}:127.0.0.1:{target}"),
+            ],
+        )
+    });
     let remote = format!("R:127.0.0.1:{bind}:127.0.0.1:{target}");
-    let o = mapping(&s.socket, &["add", "web", &remote]);
     assert!(o.status.success(), "{o:?}\n{}", s.client.logs());
     assert!(out(&o).contains("web"), "{}", out(&o));
     round_trip(bind);
@@ -191,9 +211,16 @@ fn mapping_adds_reaches_lists_and_removes_a_reverse_mapping() {
 fn mapping_adds_a_forward_mapping() {
     let s = setup("control-forward");
     let target = echo();
-    let local = common::free_port();
-    let remote = format!("127.0.0.1:{local}:127.0.0.1:{target}");
-    let o = mapping(&s.socket, &["add", "db", &remote]);
+    let (o, local) = common::with_bindable_port(common::free_port, |local| {
+        mapping(
+            &s.socket,
+            &[
+                "add",
+                "db",
+                &format!("127.0.0.1:{local}:127.0.0.1:{target}"),
+            ],
+        )
+    });
     assert!(o.status.success(), "{o:?}\n{}", s.client.logs());
     round_trip(local);
 }
@@ -213,11 +240,16 @@ fn mapping_reports_a_refusal_and_exits_1() {
 fn mapping_replace_swaps_the_remote() {
     let s = setup("control-replace");
     let target = echo();
-    let (a, b) = (common::free_port(), common::free_port());
-    let first = format!("R:127.0.0.1:{a}:127.0.0.1:{target}");
-    let second = format!("R:127.0.0.1:{b}:127.0.0.1:{target}");
-    assert!(mapping(&s.socket, &["add", "web", &first]).status.success());
-    let o = mapping(&s.socket, &["add", "--replace", "web", &second]);
+    let (o, a) = common::with_bindable_port(common::free_port, |a| {
+        mapping(
+            &s.socket,
+            &["add", "web", &format!("R:127.0.0.1:{a}:127.0.0.1:{target}")],
+        )
+    });
+    assert!(o.status.success(), "{o:?}");
+    let (o, b) = add_on_free_port(&s.socket, &["--replace", "web"], |b| {
+        format!("R:127.0.0.1:{b}:127.0.0.1:{target}")
+    });
     assert!(o.status.success(), "{o:?}");
     round_trip(b);
     assert!(free(a), "the replaced bind is still open");
@@ -228,10 +260,16 @@ fn mapping_replace_swaps_the_remote() {
 fn control_socket_speaks_json_lines() {
     let s = setup("control-json");
     let target = echo();
-    let bind = common::free_port();
-    let remote = format!("R:127.0.0.1:{bind}:127.0.0.1:{target}");
-    let add = serde_json::json!({"cmd": "mapping.add", "id": "web", "remote": remote});
-    let reply = ask(&s.socket, &add.to_string());
+    // A port taken since it was picked is a bind-failed reply: ask again on another (crs-9ijd).
+    let (mut reply, mut remote) = (serde_json::Value::Null, String::new());
+    for _ in 0..10 {
+        remote = format!("R:127.0.0.1:{}:127.0.0.1:{target}", common::free_port());
+        let add = serde_json::json!({"cmd": "mapping.add", "id": "web", "remote": remote});
+        reply = ask(&s.socket, &add.to_string());
+        if !common::port_not_bindable(&reply.to_string()) {
+            break;
+        }
+    }
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["mapping"]["id"], "web", "{reply}");
     assert_eq!(reply["mapping"]["state"], "active", "{reply}");
