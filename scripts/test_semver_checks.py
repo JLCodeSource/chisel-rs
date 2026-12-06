@@ -210,8 +210,13 @@ class ReExportVisibility(unittest.TestCase):
                 self.assertEqual(visible, module_names(module) | nested_modules(module))
             # A nested module is the crate's module of that name, shown whole.
             for nested in nested_modules(module):
-                items = top_level_items((ROOT / "crates" / crate / "src" / f"{nested}.rs").read_text())
+                text = (ROOT / "crates" / crate / "src" / f"{nested}.rs").read_text()
+                items = top_level_items(text)
                 shown = {name for name, attrs in items.items() if not hidden(attrs)}
+                # A name the module re-exports from a private submodule (the Linux TUN
+                # adapter of client::vpn, crs-10g.4) is shown too.
+                for names in re.findall(r"(?m)^pub use [\w:]*?(\{[^}]*\}|\w+);", text):
+                    shown.update(names_in(names))
                 with self.subTest(crate=crate, module=nested):
                     self.assertEqual(shown, module_names(f"{module}::{nested}"))
 
