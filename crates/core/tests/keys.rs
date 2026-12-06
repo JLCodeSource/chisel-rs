@@ -195,3 +195,15 @@ fn host_key_signatures_are_randomized_like_gos_and_verify() {
         Verifier::verify(key.ssh_key().public_key().key_data(), data, &signature).unwrap();
     }
 }
+
+/// crs-v00g: a case's scratch directory must not outlive the case; about a thousand of them
+/// once built up in the temporary directory.
+#[test]
+fn a_scratch_dir_is_removed_when_dropped() {
+    let scratch = Scratch::new("drop-guard");
+    let dir = scratch.path().to_path_buf();
+    std::fs::write(dir.join("f"), "x").unwrap();
+    assert!(dir.is_dir());
+    drop(scratch);
+    assert!(!dir.exists(), "{} was left behind", dir.display());
+}
