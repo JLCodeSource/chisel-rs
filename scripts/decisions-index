@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Check that docs/decisions/README.md indexes every decision, and only real ones.
+
+usage: decisions-index [--root DIR]
+
+Exit status 0 when the index matches the files, 1 with one line per problem otherwise.
+
+What is checked:
+  - every docs/decisions/NNNN-*.md has exactly one row in the index table, and every row links a
+    file that exists, with the same number;
+  - the row's title is the file's `# NNNN: title` heading;
+  - the row's status starts with the same word as the file's `Status:` line (accepted, proposed,
+    superseded, rejected), and an `amended by` / `superseded by` reference names a decision that
+    exists;
+  - README.md links docs/architecture.md and docs/decisions/README.md, and every relative link
+    in those two documents resolves.
+"""
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+ROW = re.compile(r"^\|\s*\[(\d{4})\]\(([^)]+)\)\s*\|\s*([^|]*?)\s*\|\s*([^|]*?)\s*\|\s*([^|]*?)\s*\|\s*$")
+HEADING = re.compile(r"^#\s+(\d{4}):\s*(.+?)\s*$")
+STATUS = re.compile(r"^Status:\s*(\w+)")
+REF = re.compile(r"\b(?:amended|superseded) by\s+\[(\d{4})\]", re.I)
+LINK = re.compile(r"\[[^\]]*\]\(([^)#\s]+)(?:#[^)]*)?\)")
+
+
+def file_facts(path):
+    """(title, status word) of a decision file; None for a part that is missing."""
+    title = status = None
+    for line in path.read_text().splitlines():
+        if title is None and (m := HEADING.match(line)):
+            title = m.group(2)
+        if status is None and (m := STATUS.match(line)):
+            status = m.group(1).lower()
+    return title, status
+
+
+def check_links(path, problems):
+    for target in LINK.findall(path.read_text()):
+        if "://" in target or target.startswith("mailto:"):
+            continue
+        if not (path.parent / target).exists():
+            problems.append(f"{path.name}: broken link {target}")
+
+
+def check(root):
+    problems = []
+    decisions = root / "docs" / "decisions"
+    index = decisions / "README.md"
+    files = {p.name: p for p in sorted(decisions.glob("[0-9][0-9][0-9][0-9]-*.md"))}
+    numbers = {name[:4] for name in files}
+    if not index.exists():
+        return [f"{index.relative_to(root)} is missing"]
+    seen = set()
+    for line in index.read_text().splitlines():
+        m = ROW.match(line)
+        if not m:
+            continue
+        number, target, title, status, _summary = m.groups()
+        if target in seen:
+            problems.append(f"index: {target} is listed twice")
+        seen.add(target)
+        if target not in files:
+            problems.append(f"index: {target} does not exist")
+            continue
+        if not target.startswith(number):
+            problems.append(f"index: row {number} links {target}")
+        file_title, file_status = file_facts(files[target])
+        if title != file_title:
+            problems.append(f"index: {target} is titled {file_title!r}, the row says {title!r}")
+        if status.split(",")[0].split()[:1] != [file_status]:
+            problems.append(f"index: {target} has Status {file_status!r}, the row says {status!r}")
+        for ref in REF.findall(status):
+            if ref not in numbers:
+                problems.append(f"index: {target} names decision {ref}, which does not exist")
+    for name in files:
+        if name not in seen:
+            problems.append(f"index: {name} is not listed")
+    readme = root / "README.md"
+    text = readme.read_text() if readme.exists() else ""
+    for needed in ("docs/architecture.md", "docs/decisions/README.md"):
+        if f"]({needed})" not in text:
+            problems.append(f"README.md does not link {needed}")
+    arch = root / "docs" / "architecture.md"
+    if not arch.exists():
+        problems.append("docs/architecture.md is missing")
+    else:
+        check_links(arch, problems)
+    check_links(index, problems)
+    return problems
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
+    problems = check(ap.parse_args().root)
+    for p in problems:
+        print(p, file=sys.stderr)
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
