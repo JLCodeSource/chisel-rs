@@ -9,6 +9,7 @@ use chisel_core::BUILD_VERSION;
 use chisel_core::duration::{env_duration, format_duration};
 use chisel_core::extensions::{Answer, Capability, Extensions, Negotiation, Offer};
 use chisel_core::identities;
+use chisel_core::mappings::Proto;
 use chisel_core::mappings::wire as mappings_wire;
 use chisel_core::remote::{Remote, l4_proto};
 use chisel_core::users::User;
@@ -761,22 +762,22 @@ impl ChiselHandler {
 impl ChiselHandler {
     /// The destination of a `vpn-<kind>@D` open with extra data `data`, after setup and
     /// within the identity's live policy (0007 §2.3, §7); otherwise the refusal, logged.
-    fn vpn_flow_dst(&self, kind: &str, data: &[u8]) -> Result<SocketAddr, ChannelOpenFailure> {
+    fn vpn_flow_dst(&self, proto: Proto, data: &[u8]) -> Result<SocketAddr, ChannelOpenFailure> {
         let (id, who) = (self.id, self.who());
         if self.vpn_mtu.is_none() {
             debug!(
                 self.options.log,
-                "session#{id}: vpn: Denied {kind} flow before setup"
+                "session#{id}: vpn: Denied {proto} flow before setup"
             );
             return Err(prohibited("vpn not set up"));
         }
         let dst = serde_json::from_slice::<vpn::FlowOpen>(data)
             .map_err(|e| prohibited(&format!("invalid vpn flow: {e}")))?
             .dst;
-        if !self.vpn_policy().is_some_and(|p| p.allows(dst.ip())) {
+        if !self.vpn_policy().is_some_and(|p| p.allows_flow(dst, proto)) {
             info!(
                 self.options.log,
-                "session#{id}: vpn: Denied {kind} flow to {dst} for {who} (policy)"
+                "session#{id}: vpn: Denied {proto} flow to {dst} for {who} (policy)"
             );
             return Err(prohibited(&format!("vpn flow to {dst} not allowed")));
         }
@@ -791,7 +792,7 @@ impl ChiselHandler {
         data: &[u8],
         reply: server::ChannelOpenHandle,
     ) {
-        let dst = match self.vpn_flow_dst("tcp", data) {
+        let dst = match self.vpn_flow_dst(Proto::Tcp, data) {
             Ok(dst) => dst,
             Err(refusal) => return reply.reject(refusal).await,
         };
@@ -817,7 +818,7 @@ impl ChiselHandler {
         data: &[u8],
         reply: server::ChannelOpenHandle,
     ) {
-        let dst = match self.vpn_flow_dst("udp", data) {
+        let dst = match self.vpn_flow_dst(Proto::Udp, data) {
             Ok(dst) => dst,
             Err(refusal) => return reply.reject(refusal).await,
         };
@@ -2458,6 +2459,11 @@ pub(crate) mod tests {
             );
         }
 
+        /// A port that is not `port` (and neither 0 nor past 65535).
+        fn another_port(port: u16) -> u16 {
+            if port == u16::MAX { port - 1 } else { port + 1 }
+        }
+
         fn tcp_channel() -> String {
             vpn::wire_name(vpn::TCP, DOMAIN)
         }
@@ -2582,6 +2588,41 @@ pub(crate) mod tests {
                 target.to_string(),
                 "169.254.169.254:80".into(),
                 "[::1]:22".into(),
+            ] {
+                let opened = handle.channel_open_custom(tcp_channel(), &flow(&dst)).await;
+                assert_eq!(
+                    refusal(opened),
+                    (1, format!("vpn flow to {dst} not allowed"))
+                );
+            }
+        }
+
+        /// §7: an `allow` entry that names ports and a protocol limits `vpn-tcp@D` to them:
+        /// the right port is dialled, any other port or the other protocol is refused.
+        #[tokio::test]
+        async fn a_tcp_flow_is_limited_to_the_ports_and_protocol_of_its_entry() {
+            let target = echo_server().await;
+            let port = target.port();
+            let other = another_port(port);
+            let (_file, ids) = alice_may_reach(
+                "tcp-ports",
+                &[
+                    &format!("127.0.0.1/32:{port}/tcp"),
+                    "10.0.0.0/8:443/udp",
+                    "192.0.2.0/24:80",
+                ],
+            );
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let (handle, _stop) = set_up(options).await;
+            let channel = handle
+                .channel_open_custom(tcp_channel(), &flow(&target.to_string()))
+                .await
+                .unwrap();
+            round_trip(&mut channel.into_stream(), b"on the listed port").await;
+            for dst in [
+                format!("127.0.0.1:{other}"),
+                "10.0.0.5:443".to_owned(),
+                "192.0.2.1:8080".to_owned(),
             ] {
                 let opened = handle.channel_open_custom(tcp_channel(), &flow(&dst)).await;
                 assert_eq!(
@@ -2726,6 +2767,38 @@ pub(crate) mod tests {
             );
             let lines = lines.lock().unwrap().clone();
             assert!(lines.iter().any(|l| l.contains(&want)), "{lines:#?}");
+        }
+
+        /// §7: a UDP flow is limited by the entry's ports and protocol as a TCP flow is: a
+        /// `/tcp` entry never opens a UDP flow, and another port is refused.
+        #[tokio::test]
+        async fn a_udp_flow_is_limited_to_the_ports_and_protocol_of_its_entry() {
+            let target = udp_echo_server().await;
+            let port = target.port();
+            let other = another_port(port);
+            let (_file, ids) = alice_may_reach(
+                "udp-ports",
+                &[
+                    &format!("127.0.0.1/32:{port}/udp"),
+                    &format!("127.0.0.2/32:{port}/tcp"),
+                ],
+            );
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let (handle, _stop) = set_up(options).await;
+            let channel = handle
+                .channel_open_custom(udp_channel(), &flow(&target.to_string()))
+                .await
+                .unwrap();
+            let mut stream = channel.into_stream();
+            stream.write_all(&datagrams(&[b"listed"])).await.unwrap();
+            assert_eq!(next_datagram(&mut stream).await, b"listed");
+            for dst in [format!("127.0.0.1:{other}"), format!("127.0.0.2:{port}")] {
+                let opened = handle.channel_open_custom(udp_channel(), &flow(&dst)).await;
+                assert_eq!(
+                    refusal(opened),
+                    (1, format!("vpn flow to {dst} not allowed"))
+                );
+            }
         }
 
         /// §7: the same policy check as TCP flows, logged as a UDP flow.
