@@ -98,11 +98,7 @@ mod linux {
         // (systemd's RuntimeDirectoryMode) can narrow who can even connect.
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666))
             .map_err(|e| e.to_string())?;
-        eprintln!(
-            "chisel-tun-helper: serving {} for {} allowed users",
-            socket.display(),
-            policy.allowed_uids.len()
-        );
+        eprintln!("chisel-tun-helper: serving {}", socket.display());
 
         let policy = Arc::new(policy);
         let live = Arc::new(AtomicUsize::new(0));
