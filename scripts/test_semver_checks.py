@@ -215,6 +215,13 @@ class ReExportVisibility(unittest.TestCase):
                 with self.subTest(crate=crate, module=nested):
                     self.assertEqual(shown, module_names(f"{module}::{nested}"))
 
+    def test_workspace_is_in_the_0_3_cycle(self):
+        # The Semver job compares with the newest release on crates.io, 0.2.0. The 0.3 cycle
+        # takes breaking changes (the hidden log macros), which that job refuses at 0.2.x.
+        text = (ROOT / "Cargo.toml").read_text()
+        version = re.search(r'(?m)^version = "(\d+)\.(\d+)\.\d+"', text).groups()
+        self.assertGreaterEqual(tuple(map(int, version)), (0, 3))
+
     def test_core_exports_only_the_macros_0_2_0_shipped(self):
         # log_info! and log_debug! were visible in 0.2.0; hiding them within 0.2.x fails the
         # check (macro_now_doc_hidden), so they go in 0.3. No new exported macro.
