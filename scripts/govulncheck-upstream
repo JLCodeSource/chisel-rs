@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# govulncheck over upstream/chisel, the Go reference binary we build and run (bead crs-wwxa.2).
+#
+# Report-only: it prints what it finds, writes it to the job summary, and always exits 0.
+# upstream/chisel only moves with an upstream merge (UPSTREAM.md), so a finding is raised
+# upstream or taken at the next sync (bead crs-9ax), not fixed here. Binary mode, like
+# scripts/govulncheck-conformance: it reports the standard library of the toolchain that built it.
+set -euo pipefail
+
+GOVULNCHECK_VERSION=v1.10.0
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+bins="$(mktemp -d)"
+trap 'rm -rf "$bins"' EXIT
+
+cd "$root/upstream/chisel"
+GOBIN="$bins/tool" go install "golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION"
+go build -o "$bins/chisel-upstream" .
+
+report="$bins/report.txt"
+"$bins/tool/govulncheck" -mode binary "$bins/chisel-upstream" 2>&1 | tee "$report" || true
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  {
+    echo "### govulncheck: upstream/chisel (report-only; findings go to crs-9ax)"
+    echo '```'
+    cat "$report"
+    echo '```'
+  } >>"$GITHUB_STEP_SUMMARY"
+fi
+exit 0
