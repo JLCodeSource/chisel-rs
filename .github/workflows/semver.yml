@@ -61,6 +61,9 @@ jobs:
         with:
           tool: cargo-semver-checks@0.52.0
       - run: cargo semver-checks --package chisel-rs --package chisel-rs-server --package chisel-rs-client --package chisel-rs-core
+      # The additive `vpn` feature (crs-10g.3) is off above. A feature the baseline lacks is
+      # ignored there, so this checks the API with it on against the same release.
+      - run: cargo semver-checks --all-features --package chisel-rs --package chisel-rs-server --package chisel-rs-client --package chisel-rs-core
 
   # The required check (docs/orchestration.md, "Branch protection"): passes when every job
   # passed or the path filter skipped it, fails when one failed or was cancelled. always(),
