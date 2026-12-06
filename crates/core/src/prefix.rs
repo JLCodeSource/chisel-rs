@@ -2,7 +2,7 @@
 //! reaches: shared by VPN policies (decision 0007) and mapping rules (decision 0011 §3).
 
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 use std::sync::LazyLock;
 
@@ -19,13 +19,39 @@ pub struct Prefix {
 impl Prefix {
     /// The prefix's first address.
     pub fn addr(&self) -> IpAddr {
-        unimplemented!()
+        self.addr
     }
 
     /// The prefix length.
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> u8 {
-        unimplemented!()
+        self.len
+    }
+
+    /// The prefix of `len` bits at `addr`, which has no bits set beyond them.
+    pub(crate) fn new(addr: IpAddr, len: u8) -> Prefix {
+        let prefix = Prefix { addr, len };
+        debug_assert!(len <= Prefix::width(addr) && bits(addr) & !prefix.mask() == 0);
+        prefix
+    }
+
+    /// How many bits of an address the prefix leaves to the host.
+    pub(crate) fn host_bits(&self) -> u32 {
+        u32::from(Prefix::width(self.addr) - self.len)
+    }
+
+    /// `ip`'s host number within the prefix: its bits beyond the prefix length.
+    pub(crate) fn host_number(&self, ip: IpAddr) -> u128 {
+        bits(ip) & !self.mask()
+    }
+
+    /// The address with host number `host` within the prefix.
+    pub(crate) fn nth(&self, host: u128) -> IpAddr {
+        let n = bits(self.addr) | host;
+        match self.addr {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::from(u32::try_from(n).expect("an IPv4 address"))),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::from(n)),
+        }
     }
 
     /// Whether `ip` is in this prefix. An IPv4 prefix holds IPv4 addresses only.
@@ -152,7 +178,6 @@ pub fn internal(ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr};
 
     fn p(s: &str) -> Prefix {
         s.parse().unwrap()

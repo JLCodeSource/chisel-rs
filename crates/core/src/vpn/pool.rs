@@ -10,7 +10,8 @@
 //! every restart. A static address in the identities file takes precedence, and collisions are
 //! resolved by probing the next free address.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::prefix::Prefix;
@@ -40,27 +41,174 @@ pub struct Wanted {
 impl Pool {
     /// The default pool of a server whose key fingerprint is `seed`.
     pub fn derived(seed: &str) -> Pool {
-        let _ = seed;
-        unimplemented!()
+        let h = digest(b"chisel-rs vpn pool", seed);
+        let v4 = Ipv4Addr::new(100, 64 | (h[0] & 0x3f), 0, 0);
+        let mut v6 = [0u8; 16];
+        v6[0] = 0xfd;
+        v6[1..6].copy_from_slice(&h[1..6]);
+        Pool {
+            v4: Prefix::new(IpAddr::V4(v4), 16),
+            v6: Prefix::new(IpAddr::V6(Ipv6Addr::from(v6)), 48),
+        }
     }
 
     /// This pool with the prefixes of `--vpn-pool` in place of the defaults: at most one per
     /// family, IPv4 `/8` to `/30`, IPv6 `/16` to `/126`.
     pub fn with(self, prefixes: &[String]) -> Result<Pool, String> {
-        let _ = prefixes;
-        unimplemented!()
+        let (mut v4, mut v6) = (None, None);
+        for s in prefixes {
+            let prefix: Prefix = s.parse().map_err(|e| format!("--vpn-pool: {e}"))?;
+            let (slot, family, min, max) = if prefix.addr().is_ipv4() {
+                (&mut v4, "IPv4", 8, 30)
+            } else {
+                (&mut v6, "IPv6", 16, 126)
+            };
+            if let Some(first) = slot {
+                return Err(format!(
+                    "--vpn-pool: two {family} prefixes, {first} and {prefix}; give at most one"
+                ));
+            }
+            let size = if prefix.len() > max {
+                "small"
+            } else if prefix.len() < min {
+                "large"
+            } else {
+                ""
+            };
+            if !size.is_empty() {
+                return Err(format!(
+                    "--vpn-pool: {prefix} is too {size}; an {family} pool is /{min} to /{max}"
+                ));
+            }
+            *slot = Some(prefix);
+        }
+        Ok(Pool {
+            v4: v4.unwrap_or(self.v4),
+            v6: v6.unwrap_or(self.v6),
+        })
     }
 
-    /// The addresses of every identity in `wanted`, or why they cannot be given.
+    /// The addresses of every identity in `wanted`, or why they cannot be given. Static
+    /// addresses are placed first, in order; then each other identity gets the address its
+    /// name hashes to, or the next free one.
     pub fn assign(&self, wanted: &[Wanted]) -> Result<BTreeMap<String, Addresses>, String> {
-        let _ = wanted;
-        unimplemented!()
+        let mut v4 = Family::new(self.v4, "address4");
+        let mut v6 = Family::new(self.v6, "address6");
+        for w in wanted {
+            if let Some(a) = w.v4 {
+                v4.place(&w.name, IpAddr::V4(a))?;
+            }
+            if let Some(a) = w.v6 {
+                v6.place(&w.name, IpAddr::V6(a))?;
+            }
+        }
+        let mut assigned = BTreeMap::new();
+        for w in wanted {
+            let h = digest(b"chisel-rs vpn address", &w.name);
+            let a4 = match w.v4 {
+                Some(a) => a,
+                None => match v4.probe(&w.name, &h)? {
+                    IpAddr::V4(a) => a,
+                    IpAddr::V6(_) => unreachable!("an IPv4 pool"),
+                },
+            };
+            let a6 = match w.v6 {
+                Some(a) => a,
+                None => match v6.probe(&w.name, &h)? {
+                    IpAddr::V6(a) => a,
+                    IpAddr::V4(_) => unreachable!("an IPv6 pool"),
+                },
+            };
+            assigned.insert(w.name.clone(), Addresses { v4: a4, v6: a6 });
+        }
+        Ok(assigned)
+    }
+}
+
+/// SHA-256 of `label`, a zero byte, then `value`.
+fn digest(label: &[u8], value: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(label);
+    h.update([0]);
+    h.update(value.as_bytes());
+    h.finalize().into()
+}
+
+/// One family of the pool while addresses are given out: host numbers taken, and by whom.
+struct Family {
+    prefix: Prefix,
+    /// `address4` or `address6`, as the identities file names it.
+    field: &'static str,
+    /// The highest host number that may be given: IPv4 keeps its broadcast address.
+    last: u128,
+    taken: BTreeMap<u128, String>,
+}
+
+impl Family {
+    fn new(prefix: Prefix, field: &'static str) -> Family {
+        let size_minus_one = u128::MAX >> (128 - prefix.host_bits());
+        let last = if prefix.addr().is_ipv4() {
+            size_minus_one - 1
+        } else {
+            size_minus_one
+        };
+        Family {
+            prefix,
+            field,
+            last,
+            taken: BTreeMap::new(),
+        }
+    }
+
+    /// Take `addr`, a static address of `name`.
+    fn place(&mut self, name: &str, addr: IpAddr) -> Result<(), String> {
+        let refuse = |why: String| {
+            Err(format!(
+                "identity {name:?}: vpn {} {addr} {why}",
+                self.field
+            ))
+        };
+        if !self.prefix.contains(addr) {
+            return refuse(format!("is outside the pool {}", self.prefix));
+        }
+        let host = self.prefix.host_number(addr);
+        if host == 0 {
+            return refuse("is the pool's network address".into());
+        }
+        if host > self.last {
+            return refuse("is the pool's broadcast address".into());
+        }
+        if let Some(owner) = self.taken.get(&host) {
+            return refuse(format!("is already {owner:?}'s"));
+        }
+        self.taken.insert(host, name.to_owned());
+        Ok(())
+    }
+
+    /// The first free address from the one `hash` picks, for `name`.
+    fn probe(&mut self, name: &str, hash: &[u8; 32]) -> Result<IpAddr, String> {
+        let picked = u128::from_be_bytes(hash[..16].try_into().expect("16 bytes"));
+        // Host numbers 1..=last, so `last` of them.
+        let mut host = 1 + picked % self.last;
+        for _ in 0..self.last.min(u128::from(u32::MAX)) {
+            if let Entry::Vacant(free) = self.taken.entry(host) {
+                free.insert(name.to_owned());
+                return Ok(self.prefix.nth(host));
+            }
+            host = host % self.last + 1;
+        }
+        Err(format!(
+            "vpn pool {} has no address left for identity {name:?}",
+            self.prefix
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     fn p(s: &str) -> Prefix {
         s.parse().unwrap()
