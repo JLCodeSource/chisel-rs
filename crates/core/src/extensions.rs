@@ -76,6 +76,17 @@ pub fn require_extended(on: bool, used: &[&str], extended: &str) -> Result<(), S
     }
 }
 
+/// Decision 0005 §4: an extension with wire names is agreed only with an extension domain, so
+/// a setting that needs one is an error without it. `used` names the settings given that need
+/// a domain; the error names the first and `domain`, the name of the domain setting.
+#[doc(hidden)]
+pub fn require_domain(has_domain: bool, used: &[&str], domain: &str) -> Result<(), String> {
+    match used.first() {
+        Some(setting) if !has_domain => Err(format!("{setting} requires {domain}")),
+        _ => Ok(()),
+    }
+}
+
 /// The client's offer: for each extension name, every version it implements.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

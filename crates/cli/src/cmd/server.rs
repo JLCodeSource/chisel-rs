@@ -131,8 +131,29 @@ impl ServerArgs {
         used
     }
 
+    /// The extension flags given whose extension has wire names, so they need an
+    /// `--extension-domain` (decision 0005 §4). Each such extension adds its own.
+    fn domain_flags(&self) -> Vec<&'static str> {
+        let mut used = Vec::new();
+        if self.vpn {
+            used.push("--vpn");
+        }
+        used
+    }
+
+    /// A flag that needs `--extension-domain` without it (or with an empty one): a usage
+    /// error naming the first.
     pub fn vpn_needs_domain(&self) -> Result<(), String> {
-        Ok(())
+        let has_domain = self
+            .extension_domain
+            .as_deref()
+            .is_some_and(|d| !d.is_empty());
+        chisel_core::extensions::require_domain(
+            has_domain,
+            &self.domain_flags(),
+            "--extension-domain",
+        )
+        .map_err(|m| format!("flag {m}"))
     }
 
     /// `--vpn-pool` and `--vpn-dns` without `--vpn`: a usage error naming the first.

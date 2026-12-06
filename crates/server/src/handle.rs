@@ -5,7 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chisel_core::extensions::{Capability, Negotiation, require_extended};
+use chisel_core::extensions::{Capability, Negotiation, require_domain, require_extended};
 use chisel_core::keys::HostKey;
 use chisel_core::lifecycle::Lifecycle;
 use chisel_core::log::{LogSink, Logger};
@@ -239,6 +239,17 @@ fn capabilities(config: &Config) -> Vec<Capability> {
     capabilities
 }
 
+/// The extension settings of `config` that are set and need an `extension_domain`, because
+/// their extension has wire names (decision 0005 §4), by field name. Each extension with wire
+/// names adds its own.
+fn domain_settings(config: &Config) -> Vec<&'static str> {
+    let mut set = Vec::new();
+    if config.vpn {
+        set.push("vpn");
+    }
+    set
+}
+
 /// The extension settings of `config` that are set, by field name: each needs `extended`
 /// (decision 0005 §7). Each extension adds its own, as the binary's `extension_flags` does.
 fn extension_settings(config: &Config) -> Vec<&'static str> {
@@ -347,6 +358,12 @@ impl Server {
     pub fn new(config: Config) -> Result<Server, Error> {
         require_extended(config.extended, &extension_settings(&config), "extended")
             .map_err(Error::Extension)?;
+        require_domain(
+            !config.extension_domain.is_empty(),
+            &domain_settings(&config),
+            "extension_domain",
+        )
+        .map_err(Error::Extension)?;
         let extensions = Negotiation::from_config(
             config.extended,
             &config.extension_domain,
