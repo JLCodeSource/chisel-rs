@@ -32,6 +32,7 @@ GATES = {
     "ci.yml": "CI gate",
     "conformance.yml": "Conformance gate",
     "crates.yml": "Crates gate",
+    "deny.yml": "Deny gate",
     "fuzz.yml": "Fuzz gate",
     "rust.yml": "Rust gate",
     "semver.yml": "Semver gate",
