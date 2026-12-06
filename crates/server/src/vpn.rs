@@ -718,7 +718,7 @@ pub(crate) mod tests {
         policy.rewrite("{}");
         ids.reload().unwrap();
         r.client
-            .write_all(&frames(&[global.clone()]))
+            .write_all(&frames(std::slice::from_ref(&global)))
             .await
             .unwrap();
         assert_eq!(
