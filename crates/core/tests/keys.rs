@@ -63,11 +63,26 @@ fn cli_cases(mode: &str) -> Vec<Value> {
         .collect()
 }
 
-fn scratch_dir(name: &str) -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!("chisel-keys-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+/// A case's scratch directory, removed with the guard.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Scratch {
+        let d = std::env::temp_dir().join(format!("chisel-keys-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        Scratch(d)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn expand(s: &str, dir: &std::path::Path) -> String {
@@ -93,16 +108,17 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 fn server_cases_resolve_the_expected_key_or_error() {
     for case in cli_cases("server") {
         let name = case["name"].as_str().unwrap();
-        let dir = scratch_dir(name);
+        let scratch = Scratch::new(name);
+        let dir = scratch.path();
         for (f, content) in case["files"].as_object().into_iter().flatten() {
             std::fs::write(dir.join(f), content.as_str().unwrap()).unwrap();
         }
-        let args = case_args(&case, &dir);
+        let args = case_args(&case, dir);
         let env: std::collections::HashMap<String, String> = case["env"]
             .as_object()
             .into_iter()
             .flatten()
-            .map(|(k, v)| (k.clone(), expand(v.as_str().unwrap(), &dir)))
+            .map(|(k, v)| (k.clone(), expand(v.as_str().unwrap(), dir)))
             .collect();
         let lookup = |k: &str| env.get(k).cloned();
         let got = server_key(
@@ -139,8 +155,9 @@ fn server_cases_resolve_the_expected_key_or_error() {
 fn keygen_cases_write_the_expected_key() {
     for case in cli_cases("keygen") {
         let name = case["name"].as_str().unwrap();
-        let dir = scratch_dir(name);
-        let args = case_args(&case, &dir);
+        let scratch = Scratch::new(name);
+        let dir = scratch.path();
+        let args = case_args(&case, dir);
         let mut out = Vec::new();
         // CHISEL_KEY is deliberately not consulted by keygen.
         generate_key_file(
@@ -194,4 +211,16 @@ fn host_key_signatures_are_randomized_like_gos_and_verify() {
         let signature = russh::keys::ssh_key::Signature::decode(&mut &blob[..]).unwrap();
         Verifier::verify(key.ssh_key().public_key().key_data(), data, &signature).unwrap();
     }
+}
+
+/// crs-v00g: a case's scratch directory must not outlive the case; about a thousand of them
+/// once built up in the temporary directory.
+#[test]
+fn a_scratch_dir_is_removed_when_dropped() {
+    let scratch = Scratch::new("drop-guard");
+    let dir = scratch.path().to_path_buf();
+    std::fs::write(dir.join("f"), "x").unwrap();
+    assert!(dir.is_dir());
+    drop(scratch);
+    assert!(!dir.exists(), "{} was left behind", dir.display());
 }
