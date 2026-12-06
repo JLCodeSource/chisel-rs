@@ -102,7 +102,7 @@ pub enum MappingError {
     Invalid(String),
     /// A listener could not be bound.
     BindFailed(String),
-    /// Not supported (yet): UDP, a non-zero drain, or a remote that is no port mapping.
+    /// Not supported (yet): UDP, or a remote that is no port mapping.
     Unsupported(String),
     /// The connection failed during the request.
     Connection(String),
@@ -214,9 +214,21 @@ struct Conns {
 impl Local {
     /// Close the listener, then every live connection, and wait until they are gone.
     async fn close(self) {
+        self.close_after(Duration::ZERO).await;
+    }
+
+    /// Close the listener now; give the live connections up to `drain` to end by
+    /// themselves, then close the rest, and wait until they are gone.
+    async fn close_after(self, drain: Duration) {
         self.accept.abort();
         let _ = self.accept.await;
-        let live = std::mem::take(&mut lock(&self.conns).live);
+        let mut live = std::mem::take(&mut lock(&self.conns).live);
+        let _ = tokio::time::timeout(drain, async {
+            for task in live.values_mut() {
+                let _ = task.await;
+            }
+        })
+        .await;
         for task in live.values() {
             task.abort();
         }
@@ -466,7 +478,7 @@ impl Mappings {
                 Some(d) => d.state == MappingState::Active,
             }
         };
-        let closed = if active {
+        let (closed, draining) = if active {
             let reply: RemoveReply = request(
                 link,
                 wire::REMOVE,
@@ -476,9 +488,9 @@ impl Mappings {
                 }),
             )
             .await?;
-            reply.closed
+            (reply.closed, reply.draining)
         } else {
-            0
+            (0, 0)
         };
         let gone = {
             let mut state = self.state();
@@ -486,10 +498,10 @@ impl Mappings {
             at.map(|at| state.desired.remove(at))
         };
         if let Some(local) = gone.and_then(|d| d.local) {
-            local.close().await;
+            local.close_after(drain).await;
         }
         info!(self.log, "Mapping {id} removed");
-        Ok(closed)
+        Ok(closed + draining)
     }
 
     /// Bind a forward mapping's local port and serve it: each connection waits for the
