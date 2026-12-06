@@ -334,6 +334,15 @@ mod tests {
         assert!(parse(&["http://x"]).is_err());
     }
 
+    /// Decision 0011 §8: mappings are added through `--control`, so a client with it needs no
+    /// static remote; without any of the three, a remote is still required (Go).
+    #[test]
+    fn control_needs_no_remote() {
+        assert!(parse(&["--extended", "--control", "c.sock", "http://x"]).is_ok());
+        assert!(parse(&["--control", "c.sock", "http://x"]).is_ok()); // --extended is checked later
+        assert!(parse(&["http://x"]).is_err());
+    }
+
     /// crs-10g.3: `--vpn-http` is userspace mode with an HTTP proxy, beside or instead of
     /// SOCKS5.
     #[test]
