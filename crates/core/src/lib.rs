@@ -42,6 +42,8 @@ pub mod pid;
 #[doc(hidden)]
 pub mod prefix;
 #[doc(hidden)]
+pub mod redact;
+#[doc(hidden)]
 pub mod remote;
 #[doc(hidden)]
 pub mod signal;
