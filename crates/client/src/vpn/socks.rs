@@ -75,12 +75,13 @@ where
 {
     let dst = match socks::accept(conn).await? {
         Target::Ip(dst) => dst,
-        Target::Domain(name, port) => {
-            socks::reply(conn, socks::ADDRESS_NOT_SUPPORTED, None).await?;
-            return Err(io::Error::other(format!(
-                "{name}:{port}: names are not resolved through the VPN"
-            )));
-        }
+        Target::Domain(name, port) => match vpn.resolve(&name, port).await {
+            Ok(dst) => dst,
+            Err(e) => {
+                socks::reply(conn, reply_code(&e), None).await?;
+                return Err(e);
+            }
+        },
     };
     let mut flow = match vpn.connect(dst).await {
         Ok(flow) => flow,
@@ -96,15 +97,17 @@ where
 
 /// One `UDP ASSOCIATE` (the exit side of `socks-udp-v1`): each framed SOCKS5 datagram goes
 /// to its destination over a `vpn-udp@D` flow, opened at the first and kept while it lives;
-/// each reply comes back framed, with a header naming the destination. Destinations must
-/// be addresses; datagrams to names, outside the routes, or over the flow limit are
-/// dropped, as a router would.
+/// each reply comes back framed, with a header naming the destination. A name is
+/// resolved at its first datagram ([`Vpn::resolve`]); datagrams to names that do not
+/// resolve, outside the routes, or over the flow limit are dropped, as a router would.
 async fn associate(stream: DuplexStream, vpn: &Vpn, limits: Limits) -> io::Result<()> {
     let mut stream = stream;
     stream.write_all(READY).await?;
     let (mut from_entry, to_entry) = tokio::io::split(stream);
     let to_entry = Arc::new(Mutex::new(to_entry));
     let mut flows: HashMap<SocketAddr, WriteHalf<FlowStream>> = HashMap::new();
+    // Each name's address, resolved at its first datagram.
+    let mut names: HashMap<String, std::net::IpAddr> = HashMap::new();
     // Dropping the set on return ends every flow's reply reader.
     let mut readers = JoinSet::new();
     loop {
@@ -112,15 +115,21 @@ async fn associate(stream: DuplexStream, vpn: &Vpn, limits: Limits) -> io::Resul
         let Ok((addr, payload)) = parse_datagram(&frame) else {
             continue;
         };
-        let Ok(ip) = addr.host.parse() else {
-            debug!(
-                vpn.log,
-                "VPN: SOCKS5 UDP: {}: names are not resolved through the VPN",
-                addr.destination()
-            );
-            continue;
+        let dst = match names.get(&addr.host) {
+            Some(ip) => SocketAddr::new(*ip, addr.port),
+            None => match vpn.resolve(&addr.host, addr.port).await {
+                Ok(dst) => {
+                    if dst.ip().to_string() != addr.host {
+                        names.insert(addr.host.clone(), dst.ip());
+                    }
+                    dst
+                }
+                Err(e) => {
+                    debug!(vpn.log, "VPN: SOCKS5 UDP to {}: {e}", addr.destination());
+                    continue;
+                }
+            },
         };
-        let dst = SocketAddr::new(ip, addr.port);
         let mut framed = Vec::with_capacity(2 + payload.len());
         encode_datagram(payload, &mut framed);
         if let Some(flow) = flows.get_mut(&dst) {
@@ -191,7 +200,9 @@ fn reply_code(e: &io::Error) -> u8 {
         io::ErrorKind::NetworkUnreachable => socks::NETWORK_UNREACHABLE,
         io::ErrorKind::PermissionDenied => socks::NOT_ALLOWED,
         io::ErrorKind::ConnectionRefused => socks::CONNECTION_REFUSED,
-        io::ErrorKind::HostUnreachable | io::ErrorKind::TimedOut => socks::HOST_UNREACHABLE,
+        io::ErrorKind::HostUnreachable | io::ErrorKind::TimedOut | io::ErrorKind::NotFound => {
+            socks::HOST_UNREACHABLE
+        }
         _ => socks::GENERAL_FAILURE,
     }
 }
@@ -208,6 +219,11 @@ mod tests {
         assert_eq!(code(io::ErrorKind::ConnectionRefused), 5);
         assert_eq!(code(io::ErrorKind::HostUnreachable), 4);
         assert_eq!(code(io::ErrorKind::TimedOut), 4);
+        assert_eq!(
+            code(io::ErrorKind::NotFound),
+            4,
+            "a name that does not resolve"
+        );
         assert_eq!(code(io::ErrorKind::NotConnected), 1);
     }
 }

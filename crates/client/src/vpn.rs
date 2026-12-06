@@ -73,7 +73,6 @@ use crate::log::{debug, info};
 
 use crate::connect::Handler;
 
-#[allow(dead_code)] // Used once names resolve (the green step).
 mod dns;
 mod socks;
 pub(crate) use socks::serve as serve_socks;
@@ -511,6 +510,62 @@ impl Vpn {
         self.open_flow(UDP, dst).await
     }
 
+    /// `host:port` as an address to reach through the VPN (0007 §3): asked of the granted
+    /// resolvers over `vpn-udp@D` flows, or of the OS resolver when none was granted. Of its
+    /// addresses, the first inside the granted routes, else the first.
+    pub(crate) async fn resolve(&self, host: &str, port: u16) -> io::Result<SocketAddr> {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(SocketAddr::new(ip, port));
+        }
+        let resolvers = match self.state() {
+            Some(Ok(setup)) => setup.dns,
+            _ => Vec::new(),
+        };
+        let found: Vec<IpAddr> = if resolvers.is_empty() {
+            tokio::net::lookup_host((host, port))
+                .await
+                .map_err(|e| {
+                    io::Error::new(io::ErrorKind::NotFound, format!("lookup {host}: {e}"))
+                })?
+                .map(|a| a.ip())
+                .collect()
+        } else {
+            let mut found = Vec::new();
+            for resolver in resolvers {
+                let asked = match self.udp(SocketAddr::new(resolver, DNS_PORT)).await {
+                    Ok(flow) => dns::lookup(flow, host, DNS_WAIT).await,
+                    Err(e) => Err(e),
+                };
+                match asked {
+                    Ok(addrs) if !addrs.is_empty() => {
+                        found = addrs;
+                        break;
+                    }
+                    Ok(_) => break,
+                    Err(e) => debug!(self.log, "VPN: lookup {host} at {resolver}: {e}"),
+                }
+            }
+            found
+        };
+        let routes = self
+            .flows
+            .borrow()
+            .as_ref()
+            .map(|f| f.routes.clone())
+            .unwrap_or_default();
+        found
+            .iter()
+            .find(|ip| routes.iter().any(|r| r.contains(**ip)))
+            .or(found.first())
+            .map(|ip| SocketAddr::new(*ip, port))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("lookup {host}: no such host"),
+                )
+            })
+    }
+
     /// A `kind` flow channel to `dst` on the current connection, to a granted route only.
     async fn open_flow(
         &self,
@@ -545,6 +600,11 @@ impl Vpn {
         self.set(None);
     }
 }
+
+/// The port resolvers answer on.
+const DNS_PORT: u16 = 53;
+/// How long a lookup waits for one resolver.
+const DNS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A refused flow open as the error a local connect would give: the server's policy is
 /// [`PermissionDenied`](io::ErrorKind::PermissionDenied), and its dial error keeps its kind
