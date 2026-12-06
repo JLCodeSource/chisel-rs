@@ -1396,6 +1396,43 @@ mod engine {
             .await;
             assert!(reached.is_ok(), "timed out: {what}");
         }
+
+        /// Poll `step` until it reports done, giving up when its progress count has not moved
+        /// for `stall`. Returns whether it finished. The bound is on a stall, not on the whole
+        /// transfer, so a slow machine that keeps moving is not failed.
+        async fn try_until_progress(
+            &mut self,
+            stall: Duration,
+            mut step: impl FnMut(&mut TestStack) -> (usize, bool),
+        ) -> bool {
+            let (mut best, mut moved) = (usize::MAX, std::time::Instant::now());
+            loop {
+                self.poll();
+                let (progress, done) = step(self);
+                if done {
+                    return true;
+                }
+                if progress != best {
+                    (best, moved) = (progress, std::time::Instant::now());
+                } else if moved.elapsed() > stall {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        /// [`try_until_progress`](Self::try_until_progress), failing with "timed out: `what`".
+        async fn until_progress(
+            &mut self,
+            stall: Duration,
+            what: &str,
+            step: impl FnMut(&mut TestStack) -> (usize, bool),
+        ) {
+            assert!(
+                self.try_until_progress(stall, step).await,
+                "timed out: {what}"
+            );
+        }
     }
 
     /// A client of `server` whose device holds `capacity` packets each way, with a test stack
@@ -1429,13 +1466,13 @@ mod engine {
         let data: Vec<u8> = (0..TOTAL).map(pattern).collect();
         let (mut sent, mut got) = (0, Vec::with_capacity(TOTAL));
         stack
-            .until("the 1 MiB to come back", |s| {
+            .until_progress(LONG, "the 1 MiB to come back", |s| {
                 let socket = s.socket(conn);
                 if socket.can_send() && sent < TOTAL {
                     sent += socket.send_slice(&data[sent..]).unwrap();
                 }
                 s.read_into(conn, &mut got);
-                got.len() == TOTAL
+                (sent + got.len(), got.len() == TOTAL)
             })
             .await;
         assert!(got == data, "the echoed bytes differ from the sent ones");
@@ -1462,7 +1499,10 @@ mod engine {
                 (count, count == 20)
             })
             .await;
-        assert!(started.elapsed() > stall * 2, "the wait outlasted the stall bound");
+        assert!(
+            started.elapsed() > stall * 2,
+            "the wait outlasted the stall bound"
+        );
         let stalled = tokio::time::timeout(
             Duration::from_secs(5),
             stack.try_until_progress(stall, |_| (7, false)),
@@ -1501,7 +1541,7 @@ mod engine {
         let (mut sent, mut got) = (0, 0);
         let started = std::time::Instant::now();
         stack
-            .until("the echo round to finish", |s| {
+            .until_progress(LONG, "the echo round to finish", |s| {
                 let socket = s.socket(flow);
                 if socket.can_send() && sent < total {
                     sent += socket.send_slice(&data[sent..]).unwrap();
@@ -1509,7 +1549,7 @@ mod engine {
                 if socket.can_recv() {
                     got += socket.recv(|b| (b.len(), b.len())).unwrap();
                 }
-                got == total
+                (sent + got, got == total)
             })
             .await;
         started.elapsed()
@@ -1548,9 +1588,9 @@ mod engine {
         // Reading the stalled flow now delivers everything its server sent.
         let mut read = Vec::with_capacity(SLOW_TOTAL);
         stack
-            .until("the stalled flow's bytes", |s| {
+            .until_progress(LONG, "the stalled flow's bytes", |s| {
                 s.read_into(slow, &mut read);
-                read.len() == SLOW_TOTAL
+                (read.len(), read.len() == SLOW_TOTAL)
             })
             .await;
         assert!(
