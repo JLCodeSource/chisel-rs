@@ -262,6 +262,51 @@ mod tests {
         ping_through_the_egress(client, Ipv6Addr::LOCALHOST.into()).await;
     }
 
+    /// crs-wwxa.9: a packet channel holds at most `MAX_PINGS` pings in flight; a request for
+    /// one more distinct identifier gets no socket and no reply.
+    #[tokio::test]
+    async fn a_packet_channel_holds_at_most_max_pings() {
+        if !ping_sockets_expected() {
+            return;
+        }
+        let PacketPipe {
+            to_egress,
+            mut from_egress,
+        } = egress(crate::log::stderr())(&principal());
+        let (client, host) = (
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 7)),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        );
+        let ids = (1..=u16::try_from(MAX_PINGS + 1).unwrap()).collect::<Vec<_>>();
+        for id in &ids {
+            to_egress
+                .send(ping(client, host, *id, 1, b"x"))
+                .await
+                .unwrap();
+        }
+        let mut answered = std::collections::HashSet::new();
+        while let Ok(Some(reply)) =
+            tokio::time::timeout(Duration::from_secs(2), from_egress.recv()).await
+        {
+            let want = |id| {
+                reply_packet(&Echo {
+                    src: host,
+                    dst: client,
+                    id,
+                    seq: 1,
+                    data: b"x".to_vec(),
+                })
+            };
+            answered.extend(ids.iter().copied().filter(|id| want(*id) == reply));
+        }
+        assert!(answered.len() <= MAX_PINGS, "{} answered", answered.len());
+        assert!(
+            !answered.contains(ids.last().unwrap()),
+            "the last was served"
+        );
+        assert!(!answered.is_empty(), "none were served");
+    }
+
     /// Two clients pinging the same host with the same identifier each get their own reply;
     /// without ICMP sockets, neither ping is taken.
     #[tokio::test]
