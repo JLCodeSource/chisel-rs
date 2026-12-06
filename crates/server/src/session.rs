@@ -2718,9 +2718,10 @@ pub(crate) mod tests {
             }
         }
 
-        /// §7: a reload applies to new flows, and does not interrupt established ones.
+        /// §7: a reload refuses new flows the narrowed policy does not allow (it also closes
+        /// the established ones, `a_reload_closes_the_tcp_flows_…`).
         #[tokio::test]
-        async fn a_reload_applies_to_new_flows_only() {
+        async fn a_reload_applies_to_new_flows() {
             let target = echo_server().await;
             let (file, ids) = alice_may_reach("tcp-reload", &["127.0.0.1/32"]);
             let (options, _egress) = vpn_server(&ids, crate::log::stderr());
@@ -2730,6 +2731,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             let mut established = channel.into_stream();
+            round_trip(&mut established, b"up").await;
             file.rewrite(
                 &serde_json::json!({"alice": {"keys": [alice().line], "vpn": {"allow": ["10.0.0.0/8"]}}})
                     .to_string(),
@@ -2739,7 +2741,6 @@ pub(crate) mod tests {
                 .channel_open_custom(tcp_channel(), &flow(&target.to_string()))
                 .await;
             assert_eq!(refusal(opened).0, 1);
-            round_trip(&mut established, b"still up").await;
         }
 
         fn udp_channel() -> String {
