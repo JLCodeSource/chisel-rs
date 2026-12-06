@@ -223,6 +223,9 @@ fn file_identity(path: &Path) -> Option<Identity> {
 fn read_authfile(path: &str, log: &Logger) -> Result<Vec<User>, String> {
     let content = std::fs::read_to_string(path)
         .map_err(|e| format!("Failed to read auth file: {path}, error: {e}"))?;
+    if let Some(warning) = chisel_core::fsperm::world_writable_warning(path, "auth file") {
+        info!(log, "users: {warning}");
+    }
     let users = parse_authfile(&content).map_err(|e| e.to_string())?;
     for user in &users {
         for pattern in user.addrs.iter().map(|a| a.source()) {

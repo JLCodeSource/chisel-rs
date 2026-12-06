@@ -375,6 +375,12 @@ impl Server {
         let users = Users::load(pinned, non_empty(&config.auth_file), log.clone())
             .map_err(Error::AuthFile)?;
         let users = Arc::new(users);
+        // A key file is read as in Go, but one that others can read gets a warning (T-ID-4).
+        if let Some(path) = non_empty(&config.key_file).filter(|k| !k.starts_with("ck-"))
+            && let Some(warning) = chisel_core::fsperm::key_file_warning(path)
+        {
+            info!(log, "{warning}");
+        }
         let key = chisel_core::keys::server_key(
             non_empty(&config.key_file),
             non_empty(&config.key_seed),

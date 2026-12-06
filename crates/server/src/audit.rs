@@ -3,7 +3,7 @@
 //! file as one JSON object per line.
 
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::Write;
 use std::sync::Mutex;
 
@@ -94,7 +94,7 @@ pub(crate) struct AuditFile {
 impl AuditFile {
     /// Open (or create) `path` for appending; `Err` is the startup message.
     pub fn open(path: &str) -> Result<AuditFile, String> {
-        let file = OpenOptions::new()
+        let file = chisel_core::fsperm::private_options()
             .create(true)
             .append(true)
             .open(path)

@@ -2,7 +2,72 @@
 //! T-ID-4, T-MAP-5): keys, the identities file, the authfile and chain files. Unix only;
 //! elsewhere every check passes, as there are no mode bits to read.
 
-#[cfg(test)]
+use std::fs::OpenOptions;
+
+/// The permission bits of `path`, `None` when it cannot be read or has none (not Unix).
+#[cfg(unix)]
+fn mode(path: &str) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .ok()
+        .map(|m| m.permissions().mode() & 0o777)
+}
+
+#[cfg(not(unix))]
+fn mode(_: &str) -> Option<u32> {
+    None
+}
+
+/// A warning when a private key file is accessible by group or others, as OpenSSH insists
+/// it is not. A warning only: Go chisel reads such a key without a word.
+pub fn key_file_warning(path: &str) -> Option<String> {
+    let mode = mode(path).filter(|m| m & 0o077 != 0)?;
+    Some(format!(
+        "key file {path} is accessible by group or others (mode {mode:o}); anyone who can \
+         read it can impersonate this server: chmod 600 {path}"
+    ))
+}
+
+/// A warning when group or others can read `path`, a `what` such as `chain file`, with
+/// `why` it matters.
+pub fn secret_file_warning(path: &str, what: &str, why: &str) -> Option<String> {
+    let mode = mode(path).filter(|m| m & 0o044 != 0)?;
+    Some(format!(
+        "{what} {path} is readable by group or others (mode {mode:o}); {why}"
+    ))
+}
+
+/// A warning when everyone can write `path`, a file that decides who may connect.
+pub fn world_writable_warning(path: &str, what: &str) -> Option<String> {
+    let mode = mode(path).filter(|m| m & 0o002 != 0)?;
+    Some(format!(
+        "{what} {path} is writable by everyone (mode {mode:o}); anyone could change who may \
+         connect: chmod o-w {path}"
+    ))
+}
+
+/// The client's `--identity` key file must be private: unlike the server's, it is a
+/// chisel-rs extension, so there is no Go behaviour to match and loose access is an error.
+pub fn require_private_key(path: &str) -> Result<(), String> {
+    match mode(path).filter(|m| m & 0o077 != 0) {
+        Some(mode) => Err(format!(
+            "client key {path} is accessible by group or others (mode {mode:o}); restrict it: \
+             chmod 600 {path}"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Options that create a file private to its owner (`0600`) from the first byte, so there
+/// is no window between creating it and restricting it. Everywhere but Unix, the default.
+pub fn private_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

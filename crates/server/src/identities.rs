@@ -45,6 +45,18 @@ impl Identities {
         vpn_pool: Option<Pool>,
     ) -> Result<Identities, String> {
         info!(log, "Loading identities file {path}");
+        let file = "identities file";
+        let warnings = [
+            chisel_core::fsperm::secret_file_warning(
+                path,
+                file,
+                "it names who may connect and how",
+            ),
+            chisel_core::fsperm::world_writable_warning(path, file),
+        ];
+        for warning in warnings.into_iter().flatten() {
+            info!(log, "{warning}");
+        }
         let identities = Identities {
             current: RwLock::default(),
             path: path.to_owned(),
@@ -242,7 +254,15 @@ pub(crate) mod tests {
                 "chisel-identities-{tag}-{}.json",
                 std::process::id()
             ));
-            std::fs::write(&path, json.to_string()).unwrap();
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            std::io::Write::write_all(
+                &mut options.open(&path).unwrap(),
+                json.to_string().as_bytes(),
+            )
+            .unwrap();
             File(path)
         }
 
@@ -319,7 +339,7 @@ pub(crate) mod tests {
             let lines = lines.lock().unwrap().clone();
             lines
                 .into_iter()
-                .filter(|l| l.contains("identities file"))
+                .filter(|l| l.contains("readable by") || l.contains("writable by"))
                 .collect::<Vec<_>>()
         };
         assert_eq!(load(0o600), Vec::<String>::new());
