@@ -938,16 +938,8 @@ impl ChiselHandler {
                 .reject(ChannelOpenFailure::Other { code: 4, reason })
                 .await;
         }
-        let local: SocketAddr = if dst.is_ipv4() {
-            ([0, 0, 0, 0], 0).into()
-        } else {
-            ([0u16; 8], 0).into()
-        };
         let dest = dst.to_string();
-        let socket = match chisel_tunnel::udp::bind(local).await {
-            Ok(socket) => socket.connect(dst).await.map(|()| socket),
-            Err(e) => Err(e),
-        };
+        let socket = chisel_tunnel::udp::connected(dst).await;
         let socket = match socket {
             Ok(socket) => socket,
             Err(e) => {
