@@ -1,0 +1,71 @@
+"""Guards for the security of .github/workflows (bead crs-wwxa.3).
+
+- Every third-party action is pinned by its full commit SHA, with the version in a comment, so a
+  moved tag cannot change what CI runs (Dependabot's github-actions ecosystem keeps them current).
+- Every workflow sets `permissions:` at the top (read-only), and widens them per job only.
+- No `pull_request_target` (it runs with secrets, so it must never meet a PR's code).
+- Checkouts do not persist the token, unless the job pushes (the allowlist below).
+- No untrusted context (`github.event.*`, `github.head_ref`, `inputs.*`) is interpolated into a
+  `run:` script: it goes through `env:`.
+
+Parsed as text, like the other workflow guards.
+"""
+
+import re
+import unittest
+
+from workflow_jobs import WORKFLOWS, jobs, top
+from workflow_steps import run_blocks, steps
+
+# Jobs that push with the checkout's token, so their checkout keeps it: (workflow, job).
+PUSHING = {("bench.yml", "record")}
+PINNED = re.compile(r"^[\w.-]+/[\w./-]+@[0-9a-f]{40}$")
+UNTRUSTED = re.compile(r"\$\{\{[^}]*\b(?:github\.event\.|github\.head_ref|inputs\.)")
+USES = re.compile(r"(?m)^ *(?:- )?uses: *(\S+)(?: *#(.*))?$")
+
+
+def workflows():
+    return {p.name: p.read_text() for p in sorted(WORKFLOWS.glob("*.yml"))}
+
+
+class WorkflowSecurity(unittest.TestCase):
+    def test_every_action_is_pinned_by_full_sha_with_its_version_in_a_comment(self):
+        bad = []
+        for name, text in workflows().items():
+            for ref, comment in USES.findall(text):
+                if ref.startswith("./"):
+                    continue
+                if not PINNED.match(ref) or not (comment or "").strip():
+                    bad.append(f"{name}: {ref}{' # ' + comment.strip() if comment else ''}")
+        self.assertEqual(bad, [], "pin each by SHA with `# vX` after it")
+
+    def test_every_workflow_sets_permissions_at_the_top(self):
+        missing = [n for n, t in workflows().items() if not re.search(r"(?m)^permissions:", top(t))]
+        self.assertEqual(missing, [])
+
+    def test_no_workflow_uses_pull_request_target(self):
+        found = [n for n, t in workflows().items() if "pull_request_target" in t]
+        self.assertEqual(found, [])
+
+    def test_checkouts_do_not_persist_credentials_unless_the_job_pushes(self):
+        bad = []
+        for name, text in workflows().items():
+            for job_id, job_text in jobs(text).items():
+                if (name, job_id) in PUSHING:
+                    continue
+                for step in steps(job_text):
+                    if re.search(r"uses: *actions/checkout@", step) and "persist-credentials: false" not in step:
+                        bad.append(f"{name}: {job_id}")
+        self.assertEqual(bad, [])
+
+    def test_untrusted_context_is_not_interpolated_into_run_scripts(self):
+        bad = []
+        for name, text in workflows().items():
+            for block in run_blocks(text):
+                if UNTRUSTED.search(block):
+                    bad.append(f"{name}: {block.strip().splitlines()[0][:60]}")
+        self.assertEqual(bad, [], "pass it through env: and quote the variable")
+
+
+if __name__ == "__main__":
+    unittest.main()
