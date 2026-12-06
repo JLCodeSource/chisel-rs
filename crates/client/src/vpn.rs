@@ -83,6 +83,10 @@ mod dns;
 mod engine;
 mod http;
 mod socks;
+#[cfg(all(feature = "vpn", target_os = "linux"))]
+mod tun;
+#[cfg(all(feature = "vpn", target_os = "linux"))]
+pub use tun::{Tun, TunError, TunTasks};
 
 /// One SSH connection to the server.
 type Session = russh::client::Handle<Handler>;
