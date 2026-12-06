@@ -19,7 +19,7 @@ pub struct ClientArgs {
     #[arg(value_name = "server")]
     pub server: String,
     /// Remotes tunneled through the server, e.g. 3000, 3000:google.com:80, R:2222:localhost:22.
-    #[arg(value_name = "remote", required_unless_present_any = ["vpn_socks", "vpn_http"])]
+    #[arg(value_name = "remote", required_unless_present_any = ["vpn_socks", "vpn_http", "control"])]
     pub remotes: Vec<String>,
     /// Fingerprint of the server's public key for host-key validation.
     #[arg(long)]
