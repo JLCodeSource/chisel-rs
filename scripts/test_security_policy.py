@@ -21,7 +21,7 @@ class SecurityPolicy(unittest.TestCase):
         text = read("SECURITY.md")
         self.assertIn("private vulnerability reporting", text.lower())
         self.assertIn("https://github.com/JLCodeSource/chisel-rs/security", text)
-        self.assertNotIn("open a public issue", text.lower().replace("do not open a public issue", ""))
+        self.assertIn("do not open a public issue", text.lower())
 
     def test_security_md_states_supported_versions_and_scope(self):
         text = read("SECURITY.md")
