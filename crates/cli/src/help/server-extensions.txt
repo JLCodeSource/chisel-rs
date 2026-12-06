@@ -15,7 +15,9 @@
                  per line.
   --vpn          Offer VPN mode to clients (needs --extension-domain). Only key
                  identities with a "vpn" entry may use it, and only towards the prefixes
-                 it allows.
+                 it allows. Ping through the VPN uses unprivileged ICMP sockets: on Linux
+                 the server's group must be in net.ipv4.ping_group_range, and it is not
+                 on Windows servers.
   --vpn-pool     The VPN address pool: an IPv4 prefix (/8 to /30) and/or an IPv6
                  prefix (/16 to /126), repeatable. Each replaces that family's default,
                  a /16 inside 100.64.0.0/10 and a ULA /48 drawn from the server's key, so

@@ -10,6 +10,7 @@ mod env;
 mod handle;
 mod handshake;
 mod http;
+mod icmp;
 mod identities;
 mod log;
 mod mappings;

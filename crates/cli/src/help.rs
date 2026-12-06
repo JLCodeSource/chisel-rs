@@ -142,6 +142,22 @@ mod tests {
         }
     }
 
+    /// Decision 0007 §4: the help says what ping through the VPN needs on the server.
+    #[test]
+    fn server_extension_help_says_when_vpn_ping_works() {
+        let help = SERVER_EXTENSIONS
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for phrase in [
+            "ICMP sockets",
+            "net.ipv4.ping_group_range",
+            "not on Windows servers",
+        ] {
+            assert!(help.contains(phrase), "{phrase:?} is not in the help");
+        }
+    }
+
     #[test]
     fn selects_screen_and_substitutes_version() {
         let root = for_args(&[], "1.2.3").unwrap();
