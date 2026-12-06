@@ -7,6 +7,7 @@ use std::time::Duration;
 use chisel_client::vpn::{DeviceEnd, VpnConfig, VpnError, VpnSetup, packet_device};
 use chisel_client::{Client, Config, Error};
 use chisel_core::log::LogSink;
+use chisel_core::vpn::icmp::{Echo, reply_packet, request_packet};
 use chisel_test_keys as test_keys;
 use chisel_test_keys::TempFile;
 use tokio::time::timeout;
@@ -171,22 +172,6 @@ async fn the_client_gets_its_addresses_and_resolvers() {
     client.close();
 }
 
-/// An IPv4 echo request from `src` to `dst` (0007 §4); the kernel fills the checksum in.
-fn echo_request(src: std::net::Ipv4Addr, dst: std::net::Ipv4Addr, data: &[u8]) -> Vec<u8> {
-    let mut p = vec![0u8; 28];
-    p[0] = 0x45;
-    p[2..4].copy_from_slice(&u16::try_from(28 + data.len()).unwrap().to_be_bytes());
-    p[8] = 64;
-    p[9] = 1;
-    p[12..16].copy_from_slice(&src.octets());
-    p[16..20].copy_from_slice(&dst.octets());
-    p[20] = 8;
-    p[24..26].copy_from_slice(&0x0bee_u16.to_be_bytes());
-    p[26..28].copy_from_slice(&3_u16.to_be_bytes());
-    p.extend_from_slice(data);
-    p
-}
-
 /// §2.2, §4: a ping from the device to a host the policy names crosses the packet channel,
 /// and the server answers it from an unprivileged ICMP socket: the reply reaches the device
 /// from that host, to the client's address, with its identifier. A server without ICMP
@@ -200,10 +185,14 @@ async fn a_ping_through_the_vpn_is_answered() {
     let setup = vpn_outcome(&client).await.expect("granted");
     let me = setup.address4.expect("an IPv4 address");
     let host = std::net::Ipv4Addr::LOCALHOST;
-    end.to_tunnel
-        .send(echo_request(me, host, b"through the vpn"))
-        .await
-        .unwrap();
+    let request = Echo {
+        src: me.into(),
+        dst: host.into(),
+        id: 0x0bee,
+        seq: 3,
+        data: b"through the vpn".to_vec(),
+    };
+    end.to_tunnel.send(request_packet(&request)).await.unwrap();
     let unsupported = "vpn: ICMP echo is unsupported on this server: ";
     let outcome = timeout(LONG, async {
         loop {
@@ -223,12 +212,10 @@ async fn a_ping_through_the_vpn_is_answered() {
     match outcome {
         Ok(reply) => assert_eq!(
             reply,
-            chisel_core::vpn::icmp::reply_packet(&chisel_core::vpn::icmp::Echo {
-                src: host.into(),
-                dst: me.into(),
-                id: 0x0bee,
-                seq: 3,
-                data: b"through the vpn".to_vec(),
+            reply_packet(&Echo {
+                src: request.dst,
+                dst: request.src,
+                ..request
             })
         ),
         Err(()) => {

@@ -128,10 +128,26 @@ pub fn echo_reply(message: &[u8], v6: bool) -> Option<(u16, u16, &[u8])> {
 /// The IP packet that carries `echo`, a reply, to the client: from `echo.src` (the host
 /// that answered) to `echo.dst` (the client's address), with every checksum filled in.
 pub fn reply_packet(echo: &Echo) -> Vec<u8> {
+    echo_packet(echo, false)
+}
+
+/// The IP packet that carries `echo`, a request, from `echo.src` to `echo.dst`, with every
+/// checksum filled in: what a client's stack sends to ping through the VPN.
+pub fn request_packet(echo: &Echo) -> Vec<u8> {
+    echo_packet(echo, true)
+}
+
+/// An IPv4 or ICMPv6 echo request or reply in its IP packet, every checksum filled in.
+fn echo_packet(echo: &Echo, request: bool) -> Vec<u8> {
     match (echo.src, echo.dst) {
         (IpAddr::V6(src), IpAddr::V6(dst)) => {
-            let mut message = echo_message(ECHO_REPLY_V6, echo);
-            let len = u32::try_from(message.len()).expect("a reply fits an IP packet");
+            let kind = if request {
+                ECHO_REQUEST_V6
+            } else {
+                ECHO_REPLY_V6
+            };
+            let mut message = echo_message(kind, echo);
+            let len = u32::try_from(message.len()).expect("an echo fits an IP packet");
             let mut pseudo = Vec::with_capacity(40);
             pseudo.extend_from_slice(&src.octets());
             pseudo.extend_from_slice(&dst.octets());
@@ -148,10 +164,11 @@ pub fn reply_packet(echo: &Echo) -> Vec<u8> {
             packet
         }
         (IpAddr::V4(src), IpAddr::V4(dst)) => {
-            let mut message = echo_message(ECHO_REPLY, echo);
+            let kind = if request { ECHO_REQUEST } else { ECHO_REPLY };
+            let mut message = echo_message(kind, echo);
             let sum = checksum(&[&message]);
             set_checksum(&mut message, sum);
-            let total = u16::try_from(20 + message.len()).expect("a reply fits an IP packet");
+            let total = u16::try_from(20 + message.len()).expect("an echo fits an IP packet");
             let mut packet = vec![0x45, 0];
             packet.extend_from_slice(&total.to_be_bytes());
             packet.extend_from_slice(&[0, 0, 0, 0, TTL, ICMP, 0, 0]);
@@ -375,6 +392,20 @@ mod tests {
             [0x12, 0x34, 0, 7, b'h', b'e', b'l', b'l', b'o']
         );
         assert_eq!(checksum(&[message]), 0, "ICMP checksum");
+    }
+
+    /// A request packet is read back as the same echo, in both families.
+    #[test]
+    fn a_request_packet_reads_back_as_its_echo() {
+        for e in [
+            echo(CLIENT4.into(), HOST4.into()),
+            echo(CLIENT6.into(), HOST6.into()),
+        ] {
+            assert_eq!(echo_request(&request_packet(&e)), Some(e));
+        }
+        let v4 = request_packet(&echo(CLIENT4.into(), HOST4.into()));
+        assert_eq!(checksum(&[&v4[..20]]), 0, "header checksum");
+        assert_eq!(checksum(&[&v4[20..]]), 0, "ICMP checksum");
     }
 
     /// The IPv6 reply's ICMPv6 checksum covers the pseudo-header (RFC 4443 §2.3).

@@ -167,7 +167,7 @@ mod tests {
     use crate::identities::Principal;
     use crate::session::tests::captured;
     use crate::vpn::PacketPipe;
-    use chisel_core::vpn::icmp::{Echo, reply_packet};
+    use chisel_core::vpn::icmp::{reply_packet, request_packet};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::time::Duration;
 
@@ -202,40 +202,15 @@ mod tests {
         }
     }
 
-    /// An echo request packet from the client's `src` to `dst`, ICMP checksum left zero
-    /// (the kernel fills it in for the socket).
+    /// An echo request packet from the client's `src` to `dst`.
     fn ping(src: IpAddr, dst: IpAddr, id: u16, seq: u16, data: &[u8]) -> Vec<u8> {
-        let mut message = vec![0u8; 8];
-        message[4..6].copy_from_slice(&id.to_be_bytes());
-        message[6..8].copy_from_slice(&seq.to_be_bytes());
-        message.extend_from_slice(data);
-        match (src, dst) {
-            (IpAddr::V4(s), IpAddr::V4(d)) => {
-                message[0] = 8;
-                let mut p = vec![0u8; 20];
-                p[0] = 0x45;
-                p[2..4].copy_from_slice(&u16::try_from(20 + message.len()).unwrap().to_be_bytes());
-                p[8] = 64;
-                p[9] = 1;
-                p[12..16].copy_from_slice(&s.octets());
-                p[16..20].copy_from_slice(&d.octets());
-                p.extend_from_slice(&message);
-                p
-            }
-            (IpAddr::V6(s), IpAddr::V6(d)) => {
-                message[0] = 128;
-                let mut p = vec![0u8; 40];
-                p[0] = 0x60;
-                p[4..6].copy_from_slice(&u16::try_from(message.len()).unwrap().to_be_bytes());
-                p[6] = 58;
-                p[7] = 64;
-                p[8..24].copy_from_slice(&s.octets());
-                p[24..40].copy_from_slice(&d.octets());
-                p.extend_from_slice(&message);
-                p
-            }
-            _ => panic!("mixed families"),
-        }
+        request_packet(&Echo {
+            src,
+            dst,
+            id,
+            seq,
+            data: data.to_vec(),
+        })
     }
 
     /// Ping `host` from the client address `client` through a fresh egress: where ICMP
