@@ -97,6 +97,8 @@ The crate is `chisel-rs` (the name `chisel` on crates.io belongs to an unrelated
 chisel-rs = { version = "0.2", default-features = false, features = ["client"] }
 ```
 
+A VPN over a packet device (a TUN adapter you write) needs the `vpn` feature, which adds a userspace TCP/IP stack: `features = ["client", "vpn"]`. Userspace mode needs no feature.
+
 See the [crate documentation](https://docs.rs/chisel-rs), [`crates/cli/examples/embed.rs`](crates/cli/examples/embed.rs) (`cargo run -p chisel-rs --example embed`) and [decision 0004](docs/decisions/0004-embedding-api.md).
 
 ### Building from source

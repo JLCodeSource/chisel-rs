@@ -14,7 +14,10 @@
 //!   cross the tunnel, so there is no TCP over TCP. The proxies resolve names through the
 //!   granted resolvers, else the OS's.
 //! - **A packet device** ([`VpnConfig::new`]): the client carries IP packets between a
-//!   [`PacketDevice`] and the server. Your code owns the device's other end, a
+//!   [`PacketDevice`] and the server. With the `vpn` cargo feature (off by default; it
+//!   brings in smoltcp) the client terminates the device's TCP and UDP itself and carries
+//!   each connection and flow as in userspace mode, so they reach the server's networks;
+//!   without it only ICMP does. Your code owns the device's other end, a
 //!   [`DeviceEnd`]: a TUN adapter or a test. It applies each [`VpnSetup`] (addresses,
 //!   routes, DNS, MTU) to whatever it drives, again after every reconnect: [`VpnUpdates`]
 //!   delivers them.

@@ -319,8 +319,13 @@ server::Config.vpn: bool, .vpn_pool: Vec<String>, .vpn_dns: Vec<String>   // nee
 Differences from the first sketch:
 - **The packet device is a pair of `mpsc` queues** (`packet_device`), not a trait object. A TUN
   adapter owns the `DeviceEnd`. Userspace mode is no device at all (`device: None`).
-- **The `vpn` cargo feature** keeps smoltcp out of plain builds, so it comes with the stack
-  (§8), not with userspace mode, which needs none.
+- **The `vpn` cargo feature** (crs-10g.3) keeps smoltcp out of plain builds, so it comes with
+  the stack (§8), not with userspace mode, which needs none. It is additive and off by default
+  (`chisel-rs-client/vpn`, forwarded as `chisel-rs/vpn`), adds no public item, and changes one
+  behaviour: a packet device's TCP and UDP are terminated by the stack and carried as flows,
+  where without it every packet crosses the packet channel and the server drops all but ICMP.
+  CI builds, lints and tests it on, and `cargo semver-checks` runs with all features as well as
+  the defaults.
 - **`vpn_connect` errors are `io::Error`s** of the kind a local connect would give:
   `ConnectionRefused` for a closed port, `PermissionDenied` for the server's policy,
   `NetworkUnreachable` outside the granted routes, `NotConnected` without a VPN.
@@ -334,6 +339,26 @@ Differences from the first sketch:
 [--vpn-route NET]… <server> [remote]…` for userspace mode (crs-10g.3), with either proxy or
 both: with one, no remote is needed.
 `--vpn-tun-fd N`, for an fd from a launcher, comes with crs-10g.4.
+
+**The engine as built** (crs-10g.3, `crates/client/src/vpn/engine.rs`). smoltcp runs as a
+medium-IP interface in "any IP" mode, with its own addresses (RFC 7600's `192.0.0.8`, RFC 6666's
+`100::1`) as the gateway of default routes, so it accepts packets for every destination. The
+engine reads the device's packets itself:
+
+- a **SYN** is held while `vpn-tcp@D` opens (the route check is the same as `vpn_connect`'s). Then
+  a socket listening on the destination takes it. Retransmitted SYNs wait for the open. A flow
+  that fails is answered with RST (refused, timed out, any dial error), ICMP "network
+  unreachable" (outside the routes) or "administratively prohibited" (the server's policy).
+  The socket buffers are 64 KiB each way, and a flow's bytes cross only as the other side has
+  room, so one slow app backs up its own SSH window only (§5);
+- **UDP** is not given to smoltcp: each (source, destination) is a `vpn-udp@D` flow, opened at
+  the first datagram, with a bounded queue (a full one drops), closed idle after
+  `CHISEL_UDP_DEADLINE`, at most `CHISEL_UDP_MAX_CONNS` open, and its replies are built as
+  UDP packets from the destination;
+- **everything else** goes to the packet channel, unless it is over its MTU: then the device
+  gets ICMP "fragmentation needed" or ICMPv6 "packet too big" naming that MTU (§6).
+
+The stack's MTU is `VpnConfig.mtu` (1500 when `0`).
 
 ### 10. Test plan
 
