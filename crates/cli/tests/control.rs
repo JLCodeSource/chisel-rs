@@ -127,6 +127,18 @@ fn mapping(socket: &Path, args: &[&str]) -> Output {
     chisel(&all)
 }
 
+/// `mapping add <args> <remote>` on a free port: `remote` is the remote for a port, and the
+/// add is repeated on another while the port is taken (crs-9ijd). The output and the port.
+fn add_on_free_port(socket: &Path, args: &[&str], remote: impl Fn(u16) -> String) -> (Output, u16) {
+    common::with_bindable_port(common::free_port, |port| {
+        let mut all = vec!["add"];
+        all.extend_from_slice(args);
+        let remote = remote(port);
+        all.push(&remote);
+        mapping(socket, &all)
+    })
+}
+
 /// Sends one JSON line on the control socket and returns the reply line, parsed.
 fn ask(socket: &Path, line: &str) -> serde_json::Value {
     let mut conn = UnixStream::connect(socket).unwrap();
@@ -235,9 +247,8 @@ fn mapping_replace_swaps_the_remote() {
         )
     });
     assert!(o.status.success(), "{o:?}");
-    let (o, b) = common::with_bindable_port(common::free_port, |b| {
-        let second = format!("R:127.0.0.1:{b}:127.0.0.1:{target}");
-        mapping(&s.socket, &["add", "--replace", "web", &second])
+    let (o, b) = add_on_free_port(&s.socket, &["--replace", "web"], |b| {
+        format!("R:127.0.0.1:{b}:127.0.0.1:{target}")
     });
     assert!(o.status.success(), "{o:?}");
     round_trip(b);
