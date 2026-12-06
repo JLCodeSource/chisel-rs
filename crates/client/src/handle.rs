@@ -894,7 +894,7 @@ mod debug_tests {
         };
         config.chain = vec![hop];
         let text = format!("{config:?}");
-        for secret in [
+        for (n, marker) in [
             "MARK-hop-pw",
             "MARK-hop-header",
             "MARK-hop-tls-key",
@@ -903,10 +903,13 @@ mod debug_tests {
             "MARK-header",
             "MARK-identity",
             "MARK-tls-key",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert!(
-                !text.contains(secret),
-                "{secret} leaked into a Debug output"
+                !text.contains(marker),
+                "marker number {n} leaked into a Debug output"
             );
         }
         for shown in [

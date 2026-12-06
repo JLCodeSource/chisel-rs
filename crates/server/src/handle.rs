@@ -997,15 +997,18 @@ mod debug_tests {
             ..Config::default()
         };
         let text = format!("{config:?}");
-        for secret in [
+        for (n, marker) in [
             "MARK-seed",
             "MARK-inline-key",
             "MARK-auth-pw",
             "MARK-tls-key",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert!(
-                !text.contains(secret),
-                "{secret} leaked into a Debug output"
+                !text.contains(marker),
+                "marker number {n} leaked into a Debug output"
             );
         }
         assert!(text.contains("/etc/chisel/users.json"), "{text}");
