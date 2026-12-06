@@ -49,8 +49,15 @@ func NewClientKey(t testing.TB) ClientKey {
 
 // Identity is one entry of a server's identities file (decision 0006 §2).
 type Identity struct {
-	Keys    []string `json:"keys"`
-	Remotes []string `json:"remotes,omitempty"`
+	Keys    []string   `json:"keys"`
+	Remotes []string   `json:"remotes,omitempty"`
+	VPN     *VPNPolicy `json:"vpn,omitempty"`
+}
+
+// VPNPolicy is an identity's `vpn` entry (decision 0007 §7): the prefixes its VPN flows and
+// packets may reach.
+type VPNPolicy struct {
+	Allow []string `json:"allow"`
 }
 
 // IdentitiesFile is a server's --identities file.
