@@ -179,6 +179,12 @@ static INTERNAL: LazyLock<Vec<Prefix>> = LazyLock::new(|| {
         "::ffff:127.0.0.0/104",
         "::ffff:169.254.0.0/112",
         "::ffff:0.0.0.0/128",
+        // Metadata services that are not link-local: Alibaba Cloud, Oracle Cloud (old),
+        // Azure's wire server, and AWS's IPv6 endpoint.
+        "100.100.100.200/32",
+        "192.0.0.192/32",
+        "168.63.129.16/32",
+        "fd00:ec2::254/128",
         // NAT64 (RFC 6052) and 6to4 (RFC 3056) carry an IPv4 address that a gateway delivers.
         "64:ff9b::7f00:0/104",
         "64:ff9b::a9fe:0/112",
