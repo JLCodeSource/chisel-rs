@@ -4,6 +4,9 @@ Status: proposed (bead crs-10g.2.1, parent crs-10g.2, epic crs-10g). Design only
 orchestrator reviews it before any implementation. Numbered 0007: 0006 is reserved for the client
 identity design (crs-10g.6.1).
 
+Amended by [0013](0013-reverse-vpn.md) (the reverse VPN supersedes the one-way rule, see
+Consequences).
+
 Builds on [0004](0004-embedding-api.md) (embedding API) and [0005](0005-extension-mode.md)
 (`--extended`, the capability offer in `config`, `name@domain` wire names, extensions only add).
 Go source references are relative to `upstream/chisel/`; protocol sections (§) refer to
@@ -391,8 +394,11 @@ extended-but-alone lane (0005 §5) must stay green with `vpn` compiled in.
 - One engine and one wire protocol on every platform. The platform code is device and route
   plumbing only.
 - No TCP-in-TCP, no privileges on the server, and none on the client in userspace mode.
-- The VPN is NAT-like: clients reach destinations through the server, and destinations cannot
-  reach clients (use `R:` remotes for that). Peer-to-peer between clients is not a goal of v1.
+- The VPN is NAT-like: clients reach destinations through the server. **Superseded by
+  [0013](0013-reverse-vpn.md):** a client may now offer its own network, so destinations on the
+  server side (through the server's proxies, or other VPN clients through the hub) can reach it.
+  That is extended mode only, opt-in on both sides, and the forward direction here is unchanged.
+  Peer-to-peer between clients, outside the server, is still not a goal.
 - Each flow costs an SSH channel open (one round trip to the server) before the client's TCP
   handshake completes. A connection's first byte therefore takes one extra RTT, like any proxy.
 - New dependency: smoltcp, behind the off-by-default `vpn` feature.
