@@ -14,6 +14,7 @@ pub(crate) fn load(value: &str) -> Result<Arc<PrivateKey>, String> {
     let text = if value.starts_with(INLINE_HEADER) {
         value.to_owned()
     } else {
+        chisel_core::fsperm::require_private_key(value)?;
         std::fs::read_to_string(value)
             .map_err(|e| format!("failed to read client key {value}: {e}"))?
     };
