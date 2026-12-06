@@ -19,7 +19,7 @@ Tests: `chisel_tunnel::ssh::tests`.
 | Key exchange | `mlkem768x25519-sha256`, `curve25519-sha256`, `curve25519-sha256@libssh.org`, `diffie-hellman-group-exchange-sha256`, `diffie-hellman-group18/17/16/15-sha512`, `diffie-hellman-group14-sha256` | All forward-secret, none SHA-1, no group 1. The hybrid ML-KEM first is post-quantum for recorded traffic; Go's `x/crypto` supports it, and any peer without it falls to `curve25519-sha256`, which every Go version has. Group 14 (2048-bit) is the weakest and is kept for peers without elliptic curves. |
 | Strict kex | `kex-strict-c/s-v00@openssh.com` (and `ext-info-c/s`) | On: closes the Terrapin prefix-truncation attack when the peer also supports it. |
 | Ciphers | `aes128-gcm`, `aes256-gcm`, `chacha20-poly1305`, `aes128/192/256-ctr` | Go's order (`x/crypto/ssh/common.go`), AEAD first. No CBC, no 3DES, no RC4. The CTR modes are Go's own fallback and are used only with a peer that lacks GCM and ChaCha20, with an `-etm` MAC. |
-| MACs | `hmac-sha2-512-etm`, `hmac-sha2-256-etm`, `hmac-sha2-512`, `hmac-sha2-256` | SHA-2 only. Go also lists `hmac-sha1`; we do not, because Go always offers a SHA-2 MAC too, so interop is unaffected. |
+| MACs | `hmac-sha2-512-etm`, `hmac-sha2-256-etm`, `hmac-sha2-512`, `hmac-sha2-256` | SHA-2 only. Go's list may also carry `hmac-sha1`; we do not, because Go always offers a SHA-2 MAC too, so interop is unaffected. |
 | Compression | `none` | `zlib` and `zlib@openssh.com` are **not** offered. Go offers no compression, so nothing is lost, and a decompressor before authentication is attack surface. (Fixed in this review: russh's default offered both.) |
 | Host-key types | `ssh-ed25519`, `ecdsa-sha2-nistp256/384/521`, `rsa-sha2-512`, `rsa-sha2-256`, **`ssh-rsa`** | See below. |
 
@@ -51,9 +51,9 @@ suite either belongs to TLS 1.3 or is ECDHE with an AEAD.
 | Server certificate check (client) | System roots, or `--tls-ca` instead of them; host name and chain verified | As Go (B-084). |
 | `--tls-skip-verify` (client) | Logs `TLS verification disabled`, accepts any certificate chain and name, but **still verifies the handshake signature** (so the peer must hold the key of the certificate it sent) | Go's `InsecureSkipVerify` (B-085). It gives no protection against an active attacker: it is for tests and for pairing with `--fingerprint`, which pins the SSH host key inside the tunnel. Offered suites are the same (test). |
 | Client certificate (mTLS) | `--tls-cert` and `--tls-key` both or neither: `Please specify client BOTH cert and key` (B-086) | As Go. |
-| Server certificate (`--tls-key`, `--tls-cert`) | **Both or TLS is silently off** (plain HTTP), B-081 | Go parity, and a footgun: a server started with only one of them listens in the clear. It does log `Listening on http://…` rather than `https://`. In extended mode a warning would be an improvement; filed as part of the follow-on below only if the maintainer wants it. |
+| Server certificate (`--tls-key`, `--tls-cert`) | **Both or TLS is silently off** (plain HTTP), B-081 | Go parity, and a footgun: a server started with only one of them listens in the clear. The startup line says `Listening on http://…` rather than `https://`, which is the only hint. A warning in extended mode would help; not filed yet. |
 | Client CA (`--tls-ca` on the server) | Enables and requires client certificates (B-083); every client must chain to it | As Go. |
-| `--tls-domain` (ACME) | Certificates from Let's Encrypt, TLS-ALPN-01 | As Go (B-082). The account key and the issued keys stay in the cache directory. |
+| `--tls-domain` (ACME) | Certificates from Let's Encrypt, TLS-ALPN-01 | As Go (B-082). |
 
 ## 3. Host keys and fingerprints
 
