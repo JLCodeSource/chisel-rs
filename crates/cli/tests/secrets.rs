@@ -69,7 +69,7 @@ fn relay(mut client: TcpStream, saw: Arc<Mutex<bool>>) {
     client
         .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
         .unwrap();
-    let (mut a, mut b) = (client.try_clone().unwrap(), upstream.try_clone().unwrap());
+    let (mut a, b) = (client.try_clone().unwrap(), upstream.try_clone().unwrap());
     std::thread::spawn(move || {
         let _ = std::io::copy(&mut a, &mut b.try_clone().unwrap());
     });
