@@ -541,11 +541,110 @@ async fn bad_requests_are_invalid_and_unmappable_remotes_unsupported() {
     assert_eq!(refusal["Code"], "invalid", "{refusal}");
 }
 
-/// Departure from 0011 for step 2: a non-zero drain is refused as `unsupported` (see the
-/// PR body). UDP mappings are served since crs-mpln.
+/// `conn` after one more round trip, off the runtime (the test's runtime also runs the
+/// server).
+async fn ping_again(conn: std::net::TcpStream) -> std::net::TcpStream {
+    use std::io::{Read, Write};
+    tokio::task::spawn_blocking(move || {
+        let mut conn = conn;
+        conn.write_all(b"ping").unwrap();
+        let mut buf = [0u8; 4];
+        conn.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ping");
+        conn
+    })
+    .await
+    .unwrap()
+}
+
+/// 0011 §5 with a Drain (crs-5xdo): the reply comes at once, with the listener closed and
+/// the id gone, and the live connections keep working until the deadline, then close.
+/// A reply that waited for the drain would block the session loop that carries them.
 #[tokio::test]
-async fn draining_is_unsupported_for_now() {
-    let f = fixture("reverse-later").await;
+async fn a_drain_lets_connections_finish_and_closes_the_rest_at_the_deadline() {
+    let f = fixture("reverse-drain").await;
+    *f.mapper.target.lock().unwrap() = Some(echo().await);
+    let port = free_port();
+    let remote = format!("R:127.0.0.1:{port}:localhost:3000");
+    f.request(
+        wire::ADD,
+        serde_json::json!({"Id": "web", "Remote": remote}),
+    )
+    .await
+    .unwrap();
+    let addr = format!("127.0.0.1:{port}");
+    let [first, second] = {
+        let addr = addr.clone();
+        tokio::task::spawn_blocking(move || [round_trip(&addr), round_trip(&addr)])
+            .await
+            .unwrap()
+    };
+    let started = std::time::Instant::now();
+    let reply = f
+        .request(
+            wire::REMOVE,
+            serde_json::json!({"Id": "web", "Drain": "1500ms"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reply,
+        serde_json::json!({"Id": "web", "Closed": 0, "Draining": 2})
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(1000),
+        "the reply waited"
+    );
+    assert!(
+        std::net::TcpStream::connect(&addr).is_err(),
+        "something still listens on the removed bind"
+    );
+    let list = f.request(wire::LIST, serde_json::json!({})).await.unwrap();
+    assert_eq!(list, serde_json::json!({"Mappings": []}));
+    // Within the drain both connections still carry data, and one finishes by itself.
+    let first = ping_again(first).await;
+    let mut second = ping_again(second).await;
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    assert_closed(&mut second);
+}
+
+/// A drain ends the moment its last connection does, and the id and bind are free again
+/// as soon as the reply arrives, while old connections still drain.
+#[tokio::test]
+async fn a_draining_mapping_does_not_hold_its_id_or_bind() {
+    let f = fixture("reverse-drain-reuse").await;
+    *f.mapper.target.lock().unwrap() = Some(echo().await);
+    let port = free_port();
+    let add =
+        serde_json::json!({"Id": "web", "Remote": format!("R:127.0.0.1:{port}:localhost:3000")});
+    f.request(wire::ADD, add.clone()).await.unwrap();
+    let addr = format!("127.0.0.1:{port}");
+    let old = {
+        let addr = addr.clone();
+        tokio::task::spawn_blocking(move || round_trip(&addr))
+            .await
+            .unwrap()
+    };
+    f.request(
+        wire::REMOVE,
+        serde_json::json!({"Id": "web", "Drain": "10s"}),
+    )
+    .await
+    .unwrap();
+    f.request(wire::ADD, add).await.unwrap();
+    let new = tokio::task::spawn_blocking(move || round_trip(&addr))
+        .await
+        .unwrap();
+    let old = ping_again(old).await;
+    let new = ping_again(new).await;
+    drop((old, new));
+}
+
+/// 0011 §4: a drain is at most 60 seconds.
+#[tokio::test]
+async fn a_drain_over_sixty_seconds_is_invalid() {
+    let f = fixture("reverse-drain-max").await;
     let port = free_port();
     f.request(
         wire::ADD,
@@ -556,14 +655,17 @@ async fn draining_is_unsupported_for_now() {
     let refusal = f
         .request(
             wire::REMOVE,
-            serde_json::json!({"Id": "web", "Drain": "5s"}),
+            serde_json::json!({"Id": "web", "Drain": "61s"}),
         )
         .await
         .unwrap_err();
-    assert_eq!(refusal["Code"], "unsupported", "{refusal}");
-    f.request(wire::REMOVE, serde_json::json!({"Id": "web"}))
-        .await
-        .unwrap();
+    assert_eq!(refusal["Code"], "invalid", "{refusal}");
+    f.request(
+        wire::REMOVE,
+        serde_json::json!({"Id": "web", "Drain": "60s"}),
+    )
+    .await
+    .unwrap();
 }
 
 /// Without `mappings` agreed, or under another domain, mapping requests are unknown
