@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""The unsafe-code inventory gate (bead crs-wwxa.5, docs/security/unsafe.md).
+
+Every `unsafe` in the workspace crates, fuzz/ and vendored russh's sources must be listed in
+docs/security/unsafe-sites.txt (`<path> <count> <test fn that exercises it>`), carry a
+`// SAFETY:` comment within the lines above it, and name a test that exists. A crate with no
+unsafe must `#![forbid(unsafe_code)]` at each root, one with some `#![deny(unsafe_code)]`. A new
+unsafe block, a removed one the list still names, or a missing attribute fails the run.
+
+Usage: scripts/unsafe-check [repo-root]
+"""
+
+import re
+import sys
+from pathlib import Path
+
+SITES = Path("docs/security/unsafe-sites.txt")
+SCAN = ("crates", "fuzz", "vendor/russh/src", "vendor/russh/tests")
+SAFETY_WINDOW = 6  # a SAFETY comment sits within this many lines above the `unsafe`
+UNSAFE = re.compile(r"\bunsafe\b")
+
+
+def blank_comments_and_strings(text):
+    """`text` with comments and string literals replaced by spaces, newlines kept."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        two = text[i : i + 2]
+        if two == "//":
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            out.append(" " * (j - i))
+            i = j
+        elif two == "/*":
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if text[j : j + 2] == "/*":
+                    depth, j = depth + 1, j + 2
+                elif text[j : j + 2] == "*/":
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+            out.append(re.sub(r"[^\n]", " ", text[i:j]))
+            i = j
+        elif text[i] == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            out.append(re.sub(r"[^\n]", " ", text[i : j + 1]))
+            i = j + 1
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+def sites(root):
+    """`{relative path: [(line number, has a SAFETY comment)]}` for every `unsafe` found."""
+    found = {}
+    for top in SCAN:
+        for path in sorted((root / top).rglob("*.rs")):
+            if "target" in path.relative_to(root).parts:
+                continue
+            text = path.read_text()
+            lines = text.split("\n")
+            code = blank_comments_and_strings(text).split("\n")
+            for number, line in enumerate(code, 1):
+                for _ in UNSAFE.finditer(line):
+                    window = lines[max(0, number - 1 - SAFETY_WINDOW) : number]
+                    safe = any("SAFETY:" in w or "# Safety" in w for w in window)
+                    found.setdefault(path.relative_to(root).as_posix(), []).append((number, safe))
+    return found
+
+
+def listed(root):
+    """`{path: (count, test)}` from the list, or `{}` when there is none."""
+    path = root / SITES
+    entries = {}
+    if not path.exists():
+        return entries
+    for raw in path.read_text().splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if line:
+            file, count, test = line.split()
+            entries[file] = (int(count), test)
+    return entries
+
+
+def test_exists(root, name):
+    pattern = re.compile(rf"\bfn {re.escape(name)}\b")
+    return any(
+        pattern.search(p.read_text())
+        for top in SCAN
+        for p in (root / top).rglob("*.rs")
+        if "target" not in p.parts
+    ) or any(pattern.search(p.read_text()) for p in (root / "conformance").rglob("*.go"))
+
+
+def crate_roots(crate):
+    return [crate / "src" / r for r in ("lib.rs", "main.rs") if (crate / "src" / r).exists()]
+
+
+def attribute_problems(root, found):
+    problems = []
+    for manifest in sorted((root / "crates").glob("*/Cargo.toml")):
+        crate = manifest.parent
+        prefix = crate.relative_to(root).as_posix() + "/src/"
+        uses_unsafe = any(p.startswith(prefix) for p in found)
+        want = "deny" if uses_unsafe else "forbid"
+        for rootfile in crate_roots(crate):
+            if f"#![{want}(unsafe_code)]" not in rootfile.read_text():
+                problems.append(f"{rootfile.relative_to(root)}: needs #![{want}(unsafe_code)]")
+    return problems
+
+
+def check(root):
+    """The problems with the tree at `root`, as lines; none when it is in step with the list."""
+    root = Path(root)
+    found = sites(root)
+    entries = listed(root)
+    problems = []
+    for path, hits in sorted(found.items()):
+        if path not in entries:
+            problems.append(f"{path}: {len(hits)} unsafe not in {SITES} (new unsafe needs review)")
+            continue
+        count, test = entries[path]
+        if count != len(hits):
+            problems.append(f"{path}: {len(hits)} unsafe, {SITES} says {count}")
+        for number, safe in hits:
+            if not safe:
+                problems.append(f"{path}:{number}: unsafe without a // SAFETY: comment")
+        if not test_exists(root, test):
+            problems.append(f"{path}: the test {test!r} does not exist")
+    for path in sorted(set(entries) - set(found)):
+        problems.append(f"{path}: listed in {SITES} but has no unsafe; remove the line")
+    return problems + attribute_problems(root, found)
+
+
+def main(argv):
+    root = Path(argv[1]) if len(argv) > 1 else Path(__file__).resolve().parent.parent
+    problems = check(root)
+    for problem in problems:
+        print(problem)
+    if not problems:
+        print("unsafe inventory in step")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
