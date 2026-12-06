@@ -565,7 +565,12 @@ async fn run_session(
     let log = opts.log;
     match (via, opts.proxy) {
         (Some(v), _) => info!(log, "Connecting to {} via hop#{}", server.to_url(), v.hop),
-        (None, Some(p)) => info!(log, "Connecting to {} via {}", server.to_url(), p.raw),
+        (None, Some(p)) => info!(
+            log,
+            "Connecting to {} via {}",
+            server.to_url(),
+            p.redacted()
+        ),
         (None, None) => info!(log, "Connecting to {}", server.to_url()),
     }
     let fail = |error: String| SessionEnd {
