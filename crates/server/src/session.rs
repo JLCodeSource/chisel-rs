@@ -1392,6 +1392,40 @@ pub(crate) mod tests {
 
     /// Go cancels its context on SIGTERM: the server stops, `serve` returns `Ok`, and the
     /// connections it still held are closed rather than left to the process exit.
+    /// crs-wwxa.9: a connection that sends no request head, or a slow part of one, is closed
+    /// after `CHISEL_HEAD_TIMEOUT`, so idle sockets cannot pile up before any login.
+    #[tokio::test]
+    async fn a_connection_that_never_sends_its_head_is_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let key = chisel_core::keys::PrivateKey::from_seed(b"head-timeout").host_key();
+        let options = Options::from_env(&|k| (k == "CHISEL_HEAD_TIMEOUT").then(|| "200ms".into()));
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let client = async {
+            let mut silent = TcpStream::connect(addr).await.unwrap();
+            let mut dripping = TcpStream::connect(addr).await.unwrap();
+            dripping.write_all(b"GET / HTT").await.unwrap();
+            let mut buf = [0u8; 1];
+            let closed = |mut conn: TcpStream| async move {
+                tokio::time::timeout(Duration::from_secs(3), conn.read(&mut buf))
+                    .await
+                    .map(|read| read.unwrap_or(0))
+            };
+            let silent = closed(silent).await;
+            let dripping = closed(dripping).await;
+            stop.send(()).unwrap();
+            (silent, dripping)
+        };
+        let (_, (silent, dripping)) = tokio::join!(
+            serve(listener, &key, options, async {
+                let _ = stopped.await;
+            }),
+            client
+        );
+        assert_eq!(silent, Ok(0), "a silent connection stayed open");
+        assert_eq!(dripping, Ok(0), "a half-sent head stayed open");
+    }
+
     #[tokio::test]
     async fn shutdown_returns_ok_and_closes_open_connections() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
