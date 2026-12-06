@@ -154,6 +154,7 @@ impl Logger {
 }
 
 /// One info-level line through `logger`.
+#[doc(hidden)]
 #[macro_export]
 macro_rules! log_info {
     ($logger:expr, $($arg:tt)*) => {
@@ -162,6 +163,7 @@ macro_rules! log_info {
 }
 
 /// One debug-level line through `logger`, written only when it is verbose.
+#[doc(hidden)]
 #[macro_export]
 macro_rules! log_debug {
     ($logger:expr, $($arg:tt)*) => {
