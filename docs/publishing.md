@@ -121,7 +121,7 @@ commit message on `dev` or `main`, or a bead, until the fix is released.
 2. **Draft the advisory.** On the report, choose **Start a temporary private fork** (GitHub's
    draft security advisory, "Security" tab, "Advisories"). Fill in the package (`chisel-rs` on
    crates.io, and the library crates if they are affected), the affected and patched versions, the
-   severity and a CWE. Request a CVE from GitHub on the draft: GitHub is the CNA, so no other
+   severity and a CWE. Request a CVE from GitHub on the draft: GitHub is the CVE Numbering Authority, so no other
    form is needed.
 3. **Fix it on the private fork.** Work on a branch in the advisory's temporary private fork,
    with the usual red, green and refactor commits and the full checks (`AGENTS.md`). Public CI
