@@ -74,7 +74,6 @@ fn setup(tag: &str) -> Setup {
     let key = test_keys::ed25519();
     let ids = serde_json::json!({ "alice": {
         "keys": [key.public_key().to_openssh().unwrap()],
-        "remotes": ["^127\\.0\\.0\\.1:"],
         "mappings": {
             "max": 8,
             "forward": [{"to": "127.0.0.0/8", "ports": "1024-65535"}],
@@ -97,8 +96,6 @@ fn setup(tag: &str) -> Setup {
     let dir = TempDir::new(tag);
     let socket = dir.join("control.sock");
     let url = format!("http://127.0.0.1:{port}");
-    // The CLI needs one static remote, as Go's does.
-    let fixed = format!("127.0.0.1:{}:127.0.0.1:1", common::free_port());
     let client = Proc::start(
         BIN,
         &[
@@ -111,7 +108,6 @@ fn setup(tag: &str) -> Setup {
             "--control",
             socket.to_str().unwrap(),
             &url,
-            &fixed,
         ],
         &[],
     );
