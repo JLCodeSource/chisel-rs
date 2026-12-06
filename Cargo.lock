@@ -522,6 +522,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "chisel-rs-tun-helper"
+version = "0.3.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "chisel-rs-tunnel"
 version = "0.3.0"
 dependencies = [
