@@ -469,6 +469,21 @@ mod tests {
         assert_eq!(&got, b"hello");
     }
 
+    /// crs-wwxa.9: a peer cannot make the reader buffer a huge message before any SSH packet
+    /// check: a frame far over the largest message the writer sends (`MAX_MESSAGE`) is an error.
+    #[tokio::test]
+    async fn an_oversized_incoming_frame_is_refused() {
+        let len = 300 * 1024;
+        let mut frame = vec![0x82, 127];
+        frame.extend_from_slice(&(len as u64).to_be_bytes());
+        frame.extend(std::iter::repeat_n(0u8, len));
+        let (server, _) = Scripted::new(frame);
+        let mut ws = ws_upgrade(server, "h:1", "/", &[], 0).await.unwrap();
+        let mut got = [0u8; 5];
+        let read = ws.read_exact(&mut got).await;
+        assert!(read.is_err(), "a {len}-byte frame was accepted");
+    }
+
     /// `CHISEL_WS_BUFF_SIZE` unset (0) keeps the library defaults, as Go's 0 does.
     #[test]
     fn zero_buffer_size_keeps_the_defaults() {
