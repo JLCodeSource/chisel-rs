@@ -1276,12 +1276,13 @@ mod tests {
     use super::*;
     use chisel_core::extensions::Capability;
 
-    /// The negotiated cipher follows the client's order, so the client must lead with GCM.
+    /// The client uses the shared SSH preferences in full (Go's cipher order, which the
+    /// negotiated cipher follows, no compression, the pinned lists of `chisel_tunnel::ssh`).
     #[test]
-    fn ssh_client_prefers_aes_gcm() {
+    fn ssh_client_uses_the_shared_preferences() {
         assert_eq!(
-            ssh_config().preferred.cipher[0].as_ref(),
-            "aes128-gcm@openssh.com"
+            format!("{:?}", ssh_config().preferred),
+            format!("{:?}", chisel_tunnel::ssh::preferred())
         );
     }
 

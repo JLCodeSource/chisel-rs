@@ -1326,24 +1326,15 @@ pub(crate) mod tests {
         assert_eq!(Options::from_env(&|_| None).udp, Limits::default());
     }
 
-    /// Go's `x/crypto/ssh` prefers AES-GCM (hardware-accelerated) over ChaCha20-Poly1305
-    /// (`ssh/common.go:116-123`, x/crypto v0.59.0); russh defaults to ChaCha20 first, which
-    /// costs the server far more CPU per byte than AES-NI under the same load.
+    /// The server uses the shared SSH preferences in full (Go's cipher order, no compression,
+    /// the pinned lists of `chisel_tunnel::ssh`), not russh's defaults.
     #[test]
-    fn ssh_prefers_go_cipher_order() {
+    fn ssh_uses_the_shared_preferences() {
         let key = chisel_core::keys::PrivateKey::from_seed(b"cipher").host_key();
         let config = ssh_config(&key).unwrap();
-        let got: Vec<&str> = config.preferred.cipher.iter().map(|c| c.as_ref()).collect();
         assert_eq!(
-            got,
-            [
-                "aes128-gcm@openssh.com",
-                "aes256-gcm@openssh.com",
-                "chacha20-poly1305@openssh.com",
-                "aes128-ctr",
-                "aes192-ctr",
-                "aes256-ctr",
-            ]
+            format!("{:?}", config.preferred),
+            format!("{:?}", chisel_tunnel::ssh::preferred())
         );
     }
 
