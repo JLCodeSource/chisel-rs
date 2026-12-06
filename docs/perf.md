@@ -1,6 +1,6 @@
 # Performance: Rust vs Go
 
-Benchmarks run only on a GitHub-hosted runner (an unloaded, standard box), never on the shared laptop and never on pull requests. The harness is `conformance/cmd/bench` (see its README); the **Bench** workflow runs it on `workflow_dispatch`, weekly, and on `v*` tags, and puts the median/p95 table and the Rust/Go ratio in the job summary and a `bench-results` artifact.
+Benchmarks run only on a GitHub-hosted runner (an unloaded, standard box), never on the shared laptop and never on pull requests. Chisel against WireGuard, OpenVPN and ssh is a separate benchmark: [vpn-bench.md](vpn-bench.md). The harness is `conformance/cmd/bench` (see its README); the **Bench** workflow runs it on `workflow_dispatch`, weekly, and on `v*` tags, and puts the median/p95 table and the Rust/Go ratio in the job summary and a `bench-results` artifact.
 
 ## Results
 
