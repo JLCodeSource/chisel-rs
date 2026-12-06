@@ -22,10 +22,10 @@ name = "chisel_server"
 fuzzing = []
 
 [dependencies]
-chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 chisel-core.workspace = true
 chisel-tunnel.workspace = true
 instant-acme = "0.8.5"
+jiff = "1.1.0"
 rcgen = "0.14.10"
 russh.workspace = true
 serde_json.workspace = true
