@@ -50,22 +50,7 @@ func vpnSocks(t *testing.T, srv *harness.Server, key harness.ClientKey) string {
 // udpEcho is a UDP echo server on loopback; its address.
 func udpEcho(t *testing.T) *net.UDPAddr {
 	t.Helper()
-	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { c.Close() })
-	go func() {
-		buf := make([]byte, 64*1024)
-		for {
-			n, from, err := c.ReadFromUDP(buf)
-			if err != nil {
-				return
-			}
-			c.WriteToUDP(buf[:n], from)
-		}
-	}()
-	return c.LocalAddr().(*net.UDPAddr)
+	return startUDPServer(t, func(d []byte) []byte { return d })
 }
 
 // Datagrams cross the VPN whole and in order of use, whatever their size: 0007 §6 says UDP

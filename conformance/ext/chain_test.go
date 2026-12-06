@@ -96,22 +96,7 @@ func containsAll(s string, parts []string) bool {
 // udpDoubler is a UDP server that replies with each datagram twice; its address.
 func udpDoubler(t *testing.T) string {
 	t.Helper()
-	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { c.Close() })
-	go func() {
-		buf := make([]byte, 65535)
-		for {
-			n, from, err := c.ReadFromUDP(buf)
-			if err != nil {
-				return
-			}
-			c.WriteToUDP(append(buf[:n:n], buf[:n]...), from)
-		}
-	}()
-	return c.LocalAddr().String()
+	return startUDPServer(t, func(d []byte) []byte { return append(d[:len(d):len(d)], d...) }).String()
 }
 
 // assertUDPDoubled sends msg to the client's UDP listener at inbound and expects it doubled.
