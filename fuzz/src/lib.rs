@@ -12,17 +12,30 @@ use chisel_core::config::Config;
 use chisel_core::remote::decode_remote;
 use chisel_tunnel::udp::{Encoder, Packet, read_packet};
 
+mod v03;
+pub use v03::{
+    chain, extensions, identities, mappings_wire, vpn_allow, vpn_flow, vpn_packets, vpn_setup,
+};
+
 /// libFuzzer's entry-point macro, for `fuzz_targets/`.
 pub use libfuzzer_sys::fuzz_target;
 
 /// Every target, by its `fuzz_targets/<name>.rs` name.
-pub const TARGETS: [&str; 6] = [
+pub const TARGETS: [&str; 14] = [
     "remote",
     "config",
     "udp_frames",
     "http_head",
     "authfile",
     "go_regex",
+    "extensions",
+    "vpn_setup",
+    "vpn_flow",
+    "vpn_packets",
+    "vpn_allow",
+    "identities",
+    "mappings_wire",
+    "chain",
 ];
 
 /// Runs `target` on `data`.
@@ -34,6 +47,14 @@ pub fn run(target: &str, data: &[u8]) {
         "http_head" => http_head(data),
         "authfile" => authfile(data),
         "go_regex" => go_regex(data),
+        "extensions" => extensions(data),
+        "vpn_setup" => vpn_setup(data),
+        "vpn_flow" => vpn_flow(data),
+        "vpn_packets" => vpn_packets(data),
+        "vpn_allow" => vpn_allow(data),
+        "identities" => identities(data),
+        "mappings_wire" => mappings_wire(data),
+        "chain" => chain(data),
         other => panic!("unknown fuzz target {other}"),
     }
 }
@@ -244,7 +265,7 @@ pub fn seeds(target: &str) -> Vec<Vec<u8>> {
                 .filter_map(|p| p.as_str().map(|s| s.as_bytes().to_vec()))
                 .collect()
         }
-        other => panic!("unknown fuzz target {other}"),
+        other => v03::seeds(other).unwrap_or_else(|| panic!("unknown fuzz target {other}")),
     }
 }
 
