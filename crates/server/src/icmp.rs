@@ -2,13 +2,163 @@
 //! channel are sent from unprivileged ICMP sockets, and the replies go back to the client
 //! as IP packets with its own identifier and address restored.
 
+use std::collections::HashMap;
+use std::io::ErrorKind;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::time::{Duration, Instant};
+
 use chisel_core::log::Logger;
+use chisel_core::vpn::icmp::{self, Echo};
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::task::JoinHandle;
 
-use crate::vpn::{Egress, stub_egress};
+use crate::log::info;
+use crate::vpn::{Egress, PacketPipe};
 
-/// The egress of a `--vpn` server, logging to `log`.
-pub fn egress(_log: Logger) -> Egress {
-    stub_egress()
+/// Packets waiting for the egress, and replies waiting for the packet channel.
+const QUEUE: usize = 64;
+/// The most pings in flight per packet channel: one socket each per client address,
+/// destination and identifier.
+const MAX_PINGS: usize = 64;
+/// How long a ping's socket waits for further requests before it is closed.
+const IDLE: Duration = Duration::from_secs(30);
+
+/// The egress of a `--vpn` server, logging to `log`: each packet channel's echo requests
+/// are sent from unprivileged ICMP sockets, and their replies come back to it. Where this
+/// process may not open ICMP sockets (Windows; Linux without ping sockets for its group),
+/// the reason is logged once, and the egress takes no packets, so each session says so
+/// once and drops them.
+pub fn egress(log: Logger) -> Egress {
+    let said = Arc::new(AtomicBool::new(false));
+    Arc::new(move |_| {
+        let (to_egress, packets) = mpsc::channel(QUEUE);
+        let (replies, from_egress) = mpsc::channel(QUEUE);
+        match chisel_tunnel::icmp::available() {
+            Ok(()) => {
+                tokio::spawn(relay(packets, replies));
+            }
+            Err(e) => {
+                if !said.swap(true, Ordering::Relaxed) {
+                    info!(log, "vpn: ICMP echo is unsupported on this server: {e}");
+                }
+            }
+        }
+        PacketPipe {
+            to_egress,
+            from_egress,
+        }
+    })
+}
+
+/// The identifier the next ping socket sends with.
+static NEXT_ID: AtomicU16 = AtomicU16::new(1);
+
+/// One ping's socket, and the task that relays its replies.
+struct Ping {
+    socket: Arc<UdpSocket>,
+    /// The identifier its requests carry. Linux replaces it with the socket's own, and
+    /// gives the socket only its replies; elsewhere (macOS) it is kept, and replies are
+    /// matched by it, since another socket to the same host may receive them too.
+    id: u16,
+    replies: JoinHandle<()>,
+    last: Instant,
+}
+
+impl Drop for Ping {
+    fn drop(&mut self) {
+        self.replies.abort();
+    }
+}
+
+/// Send each echo request in `packets` from the socket of its client address, destination
+/// and identifier, opened at its first request; other packets are dropped (0007 §4).
+async fn relay(mut packets: mpsc::Receiver<Vec<u8>>, replies: mpsc::Sender<Vec<u8>>) {
+    let mut pings: HashMap<(IpAddr, IpAddr, u16), Ping> = HashMap::new();
+    while let Some(packet) = packets.recv().await {
+        let Some(echo) = icmp::echo_request(&packet) else {
+            continue;
+        };
+        pings.retain(|_, p| p.last.elapsed() < IDLE && !p.replies.is_finished());
+        let key = (echo.src, echo.dst, echo.id);
+        if !pings.contains_key(&key) {
+            if pings.len() >= MAX_PINGS {
+                continue;
+            }
+            let Ok(socket) = chisel_tunnel::icmp::socket(echo.dst).await else {
+                continue;
+            };
+            let socket = Arc::new(socket);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let task = tokio::spawn(relay_replies(
+                socket.clone(),
+                echo.clone(),
+                id,
+                replies.clone(),
+            ));
+            pings.insert(
+                key,
+                Ping {
+                    socket,
+                    id,
+                    replies: task,
+                    last: Instant::now(),
+                },
+            );
+        }
+        let ping = pings.get_mut(&key).expect("opened above");
+        ping.last = Instant::now();
+        let request = Echo {
+            id: ping.id,
+            ..echo
+        };
+        let _ = ping.socket.send(&icmp::request_message(&request)).await;
+    }
+}
+
+/// Relay the replies `socket` receives for `request`'s pings, sent with identifier `id`,
+/// to the client, as IP packets from the host it pinged with the client's own identifier,
+/// until the channel goes. A full queue drops a reply (0007 §5).
+async fn relay_replies(
+    socket: Arc<UdpSocket>,
+    request: Echo,
+    id: u16,
+    replies: mpsc::Sender<Vec<u8>>,
+) {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = match socket.recv(&mut buf).await {
+            Ok(n) => n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return,
+        };
+        let Some((reply_id, seq, data)) = icmp::echo_reply(&buf[..n], request.dst.is_ipv6()) else {
+            continue;
+        };
+        if !cfg!(target_os = "linux") && reply_id != id {
+            continue;
+        }
+        let reply = icmp::reply_packet(&Echo {
+            src: request.dst,
+            dst: request.src,
+            id: request.id,
+            seq,
+            data: data.to_vec(),
+        });
+        if let Err(TrySendError::Closed(_)) = replies.try_send(reply) {
+            return;
+        }
+    }
 }
 
 #[cfg(test)]

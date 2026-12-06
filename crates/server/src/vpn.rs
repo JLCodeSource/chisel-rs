@@ -1,7 +1,7 @@
 //! VPN mode on the server (decision 0007 §2.1, §2.2, §7): the `vpn-setup@D` request and the
 //! `vpn-packets@D` channel, checked against the session identity's live `vpn` policy. What
-//! happens to a packet that passes the check is the egress's; until ICMP sockets arrive
-//! (crs-10g.2.3), a stub drops every packet. TCP flows (`vpn-tcp@D`) are dialled by the
+//! happens to a packet that passes the check is the egress's: ICMP echo through unprivileged
+//! sockets ([`crate::icmp::egress`]). TCP flows (`vpn-tcp@D`) are dialled by the
 //! session itself (`ChiselHandler::open_tcp_flow`); UDP flows (`vpn-udp@D`) are served here,
 //! through a connected socket ([`serve_udp_flow`]).
 
@@ -36,8 +36,9 @@ pub struct PacketPipe {
 /// identity.
 pub type Egress = Arc<dyn Fn(&Principal) -> PacketPipe + Send + Sync>;
 
-/// The egress until crs-10g.2.3: it takes nothing, so every packet is counted as dropped, and
-/// sends nothing back.
+/// An egress that takes nothing, as on a server without ICMP sockets: every packet is
+/// dropped, and nothing comes back.
+#[cfg(test)]
 pub fn stub_egress() -> Egress {
     Arc::new(|_| {
         let (to_egress, _) = mpsc::channel(1);

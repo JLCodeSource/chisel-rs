@@ -15,32 +15,176 @@ pub struct Echo {
     pub data: Vec<u8>,
 }
 
+/// ICMP echo request and reply types, for IPv4 and ICMPv6.
+const ECHO_REQUEST: u8 = 8;
+const ECHO_REPLY: u8 = 0;
+const ECHO_REQUEST_V6: u8 = 128;
+const ECHO_REPLY_V6: u8 = 129;
+/// IP protocol numbers.
+const ICMP: u8 = 1;
+const ICMPV6: u8 = 58;
+/// The hop limit of a reply packet.
+const TTL: u8 = 64;
+
 /// The echo request `packet` carries: ICMP type 8 (IPv4) or ICMPv6 type 128, code 0, in an
 /// unfragmented packet with no IPv6 extension headers; `None` for anything else.
-pub fn echo_request(_packet: &[u8]) -> Option<Echo> {
-    None
+pub fn echo_request(packet: &[u8]) -> Option<Echo> {
+    let (src, dst, message, kind) = match packet.first()? >> 4 {
+        4 => {
+            let header = usize::from(packet[0] & 0x0f) * 4;
+            let total = usize::from(u16::from_be_bytes([*packet.get(2)?, *packet.get(3)?]));
+            let fragment = u16::from_be_bytes([*packet.get(6)?, *packet.get(7)?]) & 0x3fff;
+            if header < 20 || total < header || total > packet.len() {
+                return None;
+            }
+            if packet[9] != ICMP || fragment != 0 {
+                return None;
+            }
+            let src: [u8; 4] = packet[12..16].try_into().ok()?;
+            let dst: [u8; 4] = packet[16..20].try_into().ok()?;
+            (src.into(), dst.into(), &packet[header..total], ECHO_REQUEST)
+        }
+        6 => {
+            let len = usize::from(u16::from_be_bytes([*packet.get(4)?, *packet.get(5)?]));
+            if packet.len() < 40 || packet[6] != ICMPV6 {
+                return None;
+            }
+            let src: [u8; 16] = packet[8..24].try_into().ok()?;
+            let dst: [u8; 16] = packet[24..40].try_into().ok()?;
+            (
+                src.into(),
+                dst.into(),
+                packet.get(40..40 + len)?,
+                ECHO_REQUEST_V6,
+            )
+        }
+        _ => return None,
+    };
+    let (id, seq, data) = echo_fields(message, kind)?;
+    Some(Echo {
+        src,
+        dst,
+        id,
+        seq,
+        data: data.to_vec(),
+    })
 }
 
-/// The ICMP message to send for `echo` on an ICMP datagram socket.
-pub fn request_message(_echo: &Echo) -> Vec<u8> {
-    Vec::new()
+/// The identifier, sequence number and data of `message` when it is an echo of `kind`,
+/// code 0.
+fn echo_fields(message: &[u8], kind: u8) -> Option<(u16, u16, &[u8])> {
+    if message.len() < 8 || message[0] != kind || message[1] != 0 {
+        return None;
+    }
+    let id = u16::from_be_bytes([message[4], message[5]]);
+    let seq = u16::from_be_bytes([message[6], message[7]]);
+    Some((id, seq, &message[8..]))
+}
+
+/// An echo message of `kind`: type, code 0, a zero checksum, identifier, sequence, data.
+fn echo_message(kind: u8, echo: &Echo) -> Vec<u8> {
+    let mut message = vec![kind, 0, 0, 0];
+    message.extend_from_slice(&echo.id.to_be_bytes());
+    message.extend_from_slice(&echo.seq.to_be_bytes());
+    message.extend_from_slice(&echo.data);
+    message
+}
+
+/// Write `sum` into the checksum field of `message`.
+fn set_checksum(message: &mut [u8], sum: u16) {
+    message[2..4].copy_from_slice(&sum.to_be_bytes());
+}
+
+/// The ICMP message to send for `echo` on an ICMP datagram socket. An IPv4 one carries its
+/// checksum; for ICMPv6 the kernel computes it, over a pseudo-header only it knows the
+/// source address of.
+pub fn request_message(echo: &Echo) -> Vec<u8> {
+    if echo.dst.is_ipv6() {
+        return echo_message(ECHO_REQUEST_V6, echo);
+    }
+    let mut message = echo_message(ECHO_REQUEST, echo);
+    let sum = checksum(&[&message]);
+    set_checksum(&mut message, sum);
+    message
 }
 
 /// The identifier, sequence number and data of an echo reply read from an ICMP datagram
-/// socket; `None` for any other message.
-pub fn echo_reply(_message: &[u8], _v6: bool) -> Option<(u16, u16, &[u8])> {
-    None
+/// socket; `None` for any other message. macOS puts the IPv4 header in front of an ICMP
+/// message; Linux does not, and an ICMPv6 message never has one.
+pub fn echo_reply(message: &[u8], v6: bool) -> Option<(u16, u16, &[u8])> {
+    let (message, kind) = if v6 {
+        (message, ECHO_REPLY_V6)
+    } else if message.first().is_some_and(|b| b >> 4 == 4) {
+        (
+            message.get(usize::from(message[0] & 0x0f) * 4..)?,
+            ECHO_REPLY,
+        )
+    } else {
+        (message, ECHO_REPLY)
+    };
+    echo_fields(message, kind)
 }
 
 /// The IP packet that carries `echo`, a reply, to the client: from `echo.src` (the host
-/// that answered) to `echo.dst` (the client's address).
-pub fn reply_packet(_echo: &Echo) -> Vec<u8> {
-    Vec::new()
+/// that answered) to `echo.dst` (the client's address), with every checksum filled in.
+pub fn reply_packet(echo: &Echo) -> Vec<u8> {
+    match (echo.src, echo.dst) {
+        (IpAddr::V6(src), IpAddr::V6(dst)) => {
+            let mut message = echo_message(ECHO_REPLY_V6, echo);
+            let len = u32::try_from(message.len()).expect("a reply fits an IP packet");
+            let mut pseudo = Vec::with_capacity(40);
+            pseudo.extend_from_slice(&src.octets());
+            pseudo.extend_from_slice(&dst.octets());
+            pseudo.extend_from_slice(&len.to_be_bytes());
+            pseudo.extend_from_slice(&[0, 0, 0, ICMPV6]);
+            let sum = checksum(&[&pseudo, &message]);
+            set_checksum(&mut message, sum);
+            let mut packet = vec![0x60, 0, 0, 0];
+            packet.extend_from_slice(&u16::try_from(len).expect("fits").to_be_bytes());
+            packet.extend_from_slice(&[ICMPV6, TTL]);
+            packet.extend_from_slice(&src.octets());
+            packet.extend_from_slice(&dst.octets());
+            packet.extend_from_slice(&message);
+            packet
+        }
+        (IpAddr::V4(src), IpAddr::V4(dst)) => {
+            let mut message = echo_message(ECHO_REPLY, echo);
+            let sum = checksum(&[&message]);
+            set_checksum(&mut message, sum);
+            let total = u16::try_from(20 + message.len()).expect("a reply fits an IP packet");
+            let mut packet = vec![0x45, 0];
+            packet.extend_from_slice(&total.to_be_bytes());
+            packet.extend_from_slice(&[0, 0, 0, 0, TTL, ICMP, 0, 0]);
+            packet.extend_from_slice(&src.octets());
+            packet.extend_from_slice(&dst.octets());
+            let sum = checksum(&[&packet]);
+            packet[10..12].copy_from_slice(&sum.to_be_bytes());
+            packet.extend_from_slice(&message);
+            packet
+        }
+        _ => panic!("an echo's addresses are of one family"),
+    }
 }
 
-/// The Internet checksum (RFC 1071) of `chunks`, taken as one byte string.
-pub fn checksum(_chunks: &[&[u8]]) -> u16 {
-    0
+/// The Internet checksum (RFC 1071) of `chunks`, taken as one byte string: the ones'
+/// complement of the ones'-complement sum of its 16-bit big-endian words, an odd last byte
+/// padded with zero.
+pub fn checksum(chunks: &[&[u8]]) -> u16 {
+    let mut sum: u64 = 0;
+    let mut high: Option<u8> = None;
+    for &byte in chunks.iter().flat_map(|c| c.iter()) {
+        match high.take() {
+            None => high = Some(byte),
+            Some(h) => sum += u64::from(u16::from_be_bytes([h, byte])),
+        }
+    }
+    if let Some(h) = high {
+        sum += u64::from(u16::from_be_bytes([h, 0]));
+    }
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !u16::try_from(sum).expect("folded to 16 bits")
 }
 
 #[cfg(test)]

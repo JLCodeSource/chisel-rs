@@ -458,7 +458,10 @@ impl Server {
             socks5: self.config.socks5,
             users: self.users.clone(),
             identities: self.identities.clone(),
-            vpn: self.config.vpn.then(crate::vpn::stub_egress),
+            vpn: self
+                .config
+                .vpn
+                .then(|| crate::icmp::egress(self.log.clone())),
             vpn_dns: self.vpn.as_ref().map(|v| v.dns.clone()).unwrap_or_default(),
             tls,
             backend: self.backend.clone(),
