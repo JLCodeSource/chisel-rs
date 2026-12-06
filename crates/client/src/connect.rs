@@ -985,6 +985,15 @@ async fn authenticate(session: &mut Handle<Handler>, opts: Options<'_>) -> Resul
                 "server does not accept client keys, and no --auth password is set",
             ));
         }
+        // A server that refused the key may be an impostor: only a pinned host key proves it
+        // is not, so only then does the password follow (threat T-ID-2, crs-wwxa.16).
+        if opts.fingerprint.is_empty() {
+            return Err(log_handshake_failed(
+                log,
+                "server does not accept the client key, and not sending the --auth password to a \
+                 server that is not pinned: set --fingerprint to allow the fallback",
+            ));
+        }
         info!(
             log,
             "Server did not accept the client key (Go chisel, chisel-rs without \
