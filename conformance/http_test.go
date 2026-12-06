@@ -169,7 +169,15 @@ func assertBadGateway(t *testing.T, srv *harness.Server, err string) {
 			r.Status, r.Body, r.Header.Get("Content-Length"))
 	}
 	line := regexp.MustCompile(`(?m)^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d http: proxy error: ` + err)
-	waitFor(t, 5*time.Second, "proxy error line", func() bool { return line.MatchString(srv.Logs()) })
+	// Show what the server did log: a platform that words the error differently (Windows
+	// does for a reset) fails here, and the timeout alone would not say how.
+	deadline := time.Now().Add(5 * time.Second)
+	for !line.MatchString(srv.Logs()) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out after 5s waiting for proxy error line %s; server logs:\n%s", line, srv.Logs())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // B-127: an unreachable backend is answered "502 Bad Gateway" with an empty
