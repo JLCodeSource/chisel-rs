@@ -24,9 +24,9 @@ def manifest(crate):
 
 
 class VpnFeature(unittest.TestCase):
-    def test_the_client_feature_is_off_by_default_and_brings_in_smoltcp(self):
+    def test_the_client_feature_is_off_by_default_and_brings_in_smoltcp_and_libc(self):
         client = manifest("client")
-        self.assertEqual(client["features"]["vpn"], ["dep:smoltcp"])
+        self.assertEqual(client["features"]["vpn"], ["dep:smoltcp", "dep:libc"])
         self.assertNotIn("default", client["features"])
         self.assertTrue(client["dependencies"]["smoltcp"]["optional"])
 
