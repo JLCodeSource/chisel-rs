@@ -1442,6 +1442,37 @@ mod engine {
         client.close();
     }
 
+    /// The wait for a transfer is a bound on a stall, not on the whole transfer: a transfer
+    /// that keeps moving is never failed for taking long (a slow CI runner), one that stops
+    /// is. Checked with a short stall bound on a counter that moves every 50 ms.
+    #[tokio::test]
+    async fn a_wait_for_progress_fails_on_a_stall_not_on_slowness() {
+        let key = test_keys::ed25519();
+        let (server, _, _file, _echo) = loopback_server(&key).await;
+        let (client, mut stack) = stack_client(&server, &key, 8).await;
+        let stall = Duration::from_millis(300);
+        let (mut count, mut last) = (0, std::time::Instant::now());
+        let started = std::time::Instant::now();
+        stack
+            .until_progress(stall, "a slow but moving count", |_| {
+                if last.elapsed() >= Duration::from_millis(50) {
+                    count += 1;
+                    last = std::time::Instant::now();
+                }
+                (count, count == 20)
+            })
+            .await;
+        assert!(started.elapsed() > stall * 2, "the wait outlasted the stall bound");
+        let stalled = tokio::time::timeout(
+            Duration::from_secs(5),
+            stack.try_until_progress(stall, |_| (7, false)),
+        )
+        .await
+        .expect("a stalled wait gives up");
+        assert!(!stalled, "a count that never moves is a stall");
+        client.close();
+    }
+
     /// A TCP server that sends `total` bytes of the pattern to each connection, then closes.
     async fn firehose(total: usize) -> SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
