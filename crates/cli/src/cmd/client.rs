@@ -178,6 +178,10 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
     let min_retry_interval = parse_interval(&args.min_retry_interval)?;
     let max_retry_interval = parse_interval(&args.max_retry_interval)?;
     let vpn = vpn_config(&args)?;
+    let argv: Vec<String> = std::env::args().collect();
+    for warning in super::warnings::client(&args, &argv) {
+        chisel_core::log::print_stamped(&format!("client: {warning}"));
+    }
     let mut headers = headers::parse_headers(&args.header)?;
     let server_name =
         headers::apply_hostname(&mut headers, args.hostname.as_deref(), args.sni.as_deref());
