@@ -311,6 +311,13 @@ def identities_json(public_key, peer_ip):
 # ---- namespaces and processes ------------------------------------------------------------
 
 
+def ssh_key(path):
+    """An unencrypted ed25519 key at path (made once); the path."""
+    if not Path(path).exists():
+        run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(path))
+    return Path(path)
+
+
 def run(*argv, check=True, **kw):
     return subprocess.run(list(argv), check=check, capture_output=True, text=True, **kw)
 
@@ -458,9 +465,7 @@ def chisel_contender(binary_attr, kind):
         binary = getattr(env, binary_attr)
         identities = identity = None
         if kind == "vpn-socks":
-            identity = str(env.work / "chisel-key")
-            if not Path(identity).exists():
-                run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", identity)
+            identity = str(ssh_key(env.work / "chisel-key"))
             identities = str(env.work / "identities.json")
             public = Path(identity + ".pub").read_text().strip()
             Path(identities).write_text(json.dumps(identities_json(public, SERVER_IP)))
@@ -535,12 +540,8 @@ def start_openvpn(proto):
 
 
 def start_ssh_socks(env):
-    key = env.work / "ssh-key"
-    if not key.exists():
-        run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key))
-    hostkey = env.work / "ssh-host"
-    if not hostkey.exists():
-        run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(hostkey))
+    key = ssh_key(env.work / "ssh-key")
+    hostkey = ssh_key(env.work / "ssh-host")
     authorized = env.work / "authorized_keys"
     shutil.copy(str(key) + ".pub", authorized)
     os.chmod(authorized, 0o600)
