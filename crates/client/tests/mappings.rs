@@ -210,6 +210,112 @@ async fn a_reverse_mapping_is_added_reached_listed_and_removed() {
     drop(s.server);
 }
 
+/// A UDP echo server on loopback; its address.
+fn udp_echo() -> String {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = socket.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, peer)) = socket.recv_from(&mut buf) {
+            let _ = socket.send_to(&buf[..n], peer);
+        }
+    });
+    addr
+}
+
+/// Send `payload` to `addr` from a new socket and return what comes back, if anything.
+fn udp_round_trip(addr: &str, payload: &[u8]) -> Option<Vec<u8>> {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_read_timeout(Some(LONG)).unwrap();
+    socket.send_to(payload, addr).unwrap();
+    let mut buf = [0u8; 2048];
+    let n = socket.recv(&mut buf).ok()?;
+    Some(buf[..n].to_vec())
+}
+
+fn udp_free(addr: &str) -> bool {
+    std::net::UdpSocket::bind(addr).is_ok()
+}
+
+/// §4, §8: a reverse `/udp` mapping is bound by the server as a UDP socket, each peer's
+/// datagrams reach the client's local target and the replies come back to that peer; once
+/// `remove_mapping` returns, the bind is free.
+#[tokio::test]
+async fn a_reverse_udp_mapping_is_added_reached_and_removed() {
+    let s = setup(Some(policy())).await;
+    let target = udp_echo();
+    let port = free_port();
+    let stats = s
+        .client
+        .add_mapping(Mapping::new(
+            "dns",
+            format!("R:127.0.0.1:{port}:{target}/udp"),
+        ))
+        .await
+        .unwrap();
+    let bound = format!("127.0.0.1:{port}");
+    assert_eq!(stats.state, MappingState::Active);
+    assert_eq!(stats.bound.as_deref(), Some(bound.as_str()));
+    for peer in [&b"one"[..], b"two"] {
+        let (bound, peer) = (bound.clone(), peer.to_vec());
+        let got = {
+            let peer = peer.clone();
+            blocking(move || udp_round_trip(&bound, &peer)).await
+        };
+        assert_eq!(got, Some(peer), "one echo each");
+    }
+    s.client
+        .remove_mapping("dns", Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(udp_free(&bound), "the bind is closed");
+    drop(s.server);
+}
+
+/// §4, §8: a forward `/udp` mapping listens on a local UDP port, and its datagrams reach the
+/// destination the server dials, and the replies come back.
+#[tokio::test]
+async fn a_forward_udp_mapping_listens_locally_and_is_removed() {
+    let s = setup(Some(policy())).await;
+    let target = udp_echo();
+    let local = format!("127.0.0.1:{}", free_port());
+    s.client
+        .add_mapping(Mapping::new("dns", format!("{local}:{target}/udp")))
+        .await
+        .unwrap();
+    let got = {
+        let local = local.clone();
+        blocking(move || udp_round_trip(&local, b"ping")).await
+    };
+    assert_eq!(got.as_deref(), Some(&b"ping"[..]));
+    s.client
+        .remove_mapping("dns", Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(udp_free(&local), "the local socket is closed");
+}
+
+/// §3: a rule for `tcp` does not allow a `udp` mapping, forward or reverse.
+#[tokio::test]
+async fn a_tcp_rule_does_not_allow_a_udp_mapping() {
+    let s = setup(Some(serde_json::json!({
+        "max": 8,
+        "forward": [{"to": "127.0.0.0/8", "ports": "1024-65535", "proto": "tcp"}],
+        "reverse": [{"bind": "127.0.0.1", "ports": "1024-65535", "proto": "tcp"}]
+    })))
+    .await;
+    let target = udp_echo();
+    let port = free_port();
+    for remote in [
+        format!("R:127.0.0.1:{port}:{target}/udp"),
+        format!("127.0.0.1:{port}:{target}/udp"),
+    ] {
+        let error = mapping_error(s.client.add_mapping(Mapping::new("dns", remote)).await);
+        assert!(matches!(error, MappingError::Denied(_)), "{error:?}");
+    }
+    assert!(udp_free(&format!("127.0.0.1:{port}")));
+}
+
 /// §8: the server's refusals become `MappingError`s, and nothing is kept.
 #[tokio::test]
 async fn refusals_are_mapping_errors() {
