@@ -63,25 +63,116 @@ impl fmt::Display for ProtocolError {
 impl std::error::Error for ProtocolError {}
 
 /// Parse a `a.b.c.d/n` or `x::y/n` prefix or interface address.
+///
+/// The host bits are cleared, so `10.1.2.3/8` is the route `10.0.0.0/8`. An interface address
+/// keeps them: see [`parse_ifaddr`].
 pub fn parse_cidr(text: &str) -> Result<Cidr, ProtocolError> {
-    todo!("{text}")
+    let cidr = parse_ifaddr(text)?;
+    Ok(Cidr {
+        addr: mask(cidr.addr, cidr.len),
+        len: cidr.len,
+    })
+}
+
+/// Parse an interface address with its prefix length, host bits kept.
+pub fn parse_ifaddr(text: &str) -> Result<Cidr, ProtocolError> {
+    let bad = |why: &str| ProtocolError(format!("bad prefix {text:?}: {why}"));
+    let (addr, len) = text
+        .split_once('/')
+        .ok_or_else(|| bad("it needs a /length"))?;
+    let addr: IpAddr = addr.parse().map_err(|_| bad("not an IP address"))?;
+    let len: u8 = len.parse().map_err(|_| bad("the length is not a number"))?;
+    let max = if addr.is_ipv4() { 32 } else { 128 };
+    if len > max {
+        return Err(bad(&format!("the length is at most {max}")));
+    }
+    Ok(Cidr { addr, len })
+}
+
+fn mask(addr: IpAddr, len: u8) -> IpAddr {
+    match addr {
+        IpAddr::V4(a) => {
+            let bits = u32::from(a) & u32::MAX.checked_shl(32 - u32::from(len)).unwrap_or(0);
+            IpAddr::V4(bits.into())
+        }
+        IpAddr::V6(a) => {
+            let bits = u128::from(a) & u128::MAX.checked_shl(128 - u32::from(len)).unwrap_or(0);
+            IpAddr::V6(bits.into())
+        }
+    }
 }
 
 /// Parse one command line (without its newline).
 pub fn parse(line: &str) -> Result<Command, ProtocolError> {
-    todo!("{line}")
+    let words: Vec<&str> = line.split(' ').collect();
+    let err = |why: &str| Err(ProtocolError(why.to_string()));
+    match words.as_slice() {
+        [""] => err("empty command"),
+        ["open-tun", name, mtu] => {
+            let mtu = mtu
+                .parse::<u32>()
+                .ok()
+                .filter(|m| MTU_RANGE.contains(m))
+                .ok_or_else(|| {
+                    ProtocolError(format!(
+                        "mtu must be {} to {}",
+                        MTU_RANGE.start(),
+                        MTU_RANGE.end()
+                    ))
+                })?;
+            Ok(Command::OpenTun {
+                name: (*name).into(),
+                mtu,
+            })
+        }
+        ["open-tun", ..] => err("open-tun takes a name and an mtu"),
+        ["addr", name, cidr] => Ok(Command::Addr {
+            name: (*name).into(),
+            cidr: parse_ifaddr(cidr)?,
+        }),
+        ["addr", ..] => err("addr takes a name and an address/length"),
+        ["route-add", name, prefix] => Ok(Command::RouteAdd {
+            name: (*name).into(),
+            prefix: parse_cidr(prefix)?,
+        }),
+        ["route-add", ..] => err("route-add takes a name and a prefix"),
+        ["route-del", name, prefix] => Ok(Command::RouteDel {
+            name: (*name).into(),
+            prefix: parse_cidr(prefix)?,
+        }),
+        ["route-del", ..] => err("route-del takes a name and a prefix"),
+        ["close", name] => Ok(Command::Close {
+            name: (*name).into(),
+        }),
+        ["close", ..] => err("close takes a name"),
+        _ => err("unknown command"),
+    }
 }
 
 /// Whether `name` is an interface name the helper will touch: at most [`MAX_NAME`] bytes of
 /// letters, digits, `-`, `_` and `.`, and starting with `prefix` (so it can never name `eth0`).
 pub fn valid_name(name: &str, prefix: &str) -> Result<(), ProtocolError> {
-    todo!("{name} {prefix}")
+    let plain = name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if name.is_empty() || name.len() > MAX_NAME || !plain || !name.starts_with(prefix) {
+        return Err(ProtocolError(format!(
+            "invalid name {name:?}: at most {MAX_NAME} letters, digits, - _ . starting with {prefix:?}"
+        )));
+    }
+    Ok(())
 }
 
 impl Command {
     /// The command's line, newline included.
     pub fn encode(&self) -> String {
-        todo!()
+        match self {
+            Command::OpenTun { name, mtu } => format!("open-tun {name} {mtu}\n"),
+            Command::Addr { name, cidr } => format!("addr {name} {cidr}\n"),
+            Command::RouteAdd { name, prefix } => format!("route-add {name} {prefix}\n"),
+            Command::RouteDel { name, prefix } => format!("route-del {name} {prefix}\n"),
+            Command::Close { name } => format!("close {name}\n"),
+        }
     }
 }
 
@@ -94,11 +185,21 @@ pub enum Reply {
 
 impl Reply {
     pub fn encode(&self) -> String {
-        todo!()
+        match self {
+            Reply::Ok => "ok\n".into(),
+            // A reply is one line whatever the error says.
+            Reply::Err(why) => format!("err {}\n", why.replace(['\n', '\r'], " ")),
+        }
     }
 
     pub fn parse(line: &str) -> Result<Reply, ProtocolError> {
-        todo!("{line}")
+        match line {
+            "ok" => Ok(Reply::Ok),
+            _ => match line.strip_prefix("err ") {
+                Some(why) => Ok(Reply::Err(why.into())),
+                None => Err(ProtocolError(format!("unexpected reply {line:?}"))),
+            },
+        }
     }
 }
 

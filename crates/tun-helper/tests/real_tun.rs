@@ -33,15 +33,24 @@ fn a_tun_gets_its_mtu_address_and_routes_and_they_go_with_it() {
     let mut linux = Linux;
     let fd = linux.open_tun("chiseltest0", 1380).unwrap();
     assert!(fd.as_raw_fd() >= 0);
-    linux.add_addr("chiseltest0", "100.99.0.2".parse().unwrap(), 32).unwrap();
-    linux.add_route("chiseltest0", "10.99.0.0/16".parse().unwrap()).unwrap();
+    linux
+        .add_addr("chiseltest0", "100.99.0.2".parse().unwrap(), 32)
+        .unwrap();
+    linux
+        .add_route("chiseltest0", "10.99.0.0/16".parse().unwrap())
+        .unwrap();
     let link = ip(&["link", "show", "chiseltest0"]);
     assert!(link.contains("mtu 1380"), "{link}");
     assert!(ip(&["route", "show", "dev", "chiseltest0"]).contains("10.99.0.0/16"));
-    linux.del_route("chiseltest0", "10.99.0.0/16".parse().unwrap()).unwrap();
+    linux
+        .del_route("chiseltest0", "10.99.0.0/16".parse().unwrap())
+        .unwrap();
     assert!(!ip(&["route", "show", "dev", "chiseltest0"]).contains("10.99.0.0/16"));
     drop(fd);
     let mut buf = String::new();
     let _ = std::io::empty().read_to_string(&mut buf);
-    assert!(!ip(&["link", "show"]).contains("chiseltest0"), "the device goes with its last descriptor");
+    assert!(
+        !ip(&["link", "show"]).contains("chiseltest0"),
+        "the device goes with its last descriptor"
+    );
 }
