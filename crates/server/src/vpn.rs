@@ -5,21 +5,150 @@
 //! session itself (`ChiselHandler::open_tcp_flow`); UDP flows (`vpn-udp@D`) are served here,
 //! through a connected socket ([`serve_udp_flow`]).
 
+use std::future::Future;
+use std::io::{self, ErrorKind};
+use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use chisel_core::log::Logger;
+use chisel_core::mappings::Proto;
 use chisel_core::vpn::pool::Addresses;
 use chisel_core::vpn::{Prefix, SetupReply, SetupRequest, VpnPolicy, grant, granted_mtu, inspect};
 use chisel_tunnel::packets;
 use chisel_tunnel::udp::Limits;
 use chisel_tunnel::udp_flows::serve_connected;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::identities::{Identities, Principal};
 use crate::log::{debug, info};
+
+/// The established `vpn-tcp@D` and `vpn-udp@D` flows of one session, so a reload that narrows
+/// the identity's policy can close the ones it no longer allows (crs-wwxa.21). A flow is
+/// closed by failing its stream, so the pipe that serves it ends the way it does for a
+/// peer's close, and logs and counts it the same.
+#[derive(Clone, Default)]
+pub struct LiveFlows(Arc<std::sync::Mutex<Registry>>);
+
+#[derive(Default)]
+struct Registry {
+    next: u64,
+    open: std::collections::HashMap<u64, Flow>,
+}
+
+struct Flow {
+    proto: Proto,
+    dst: SocketAddr,
+    kill: Option<oneshot::Sender<()>>,
+}
+
+impl LiveFlows {
+    /// Register a flow to `dst`; `stream` is the one that carries it, and fails once the flow
+    /// is closed. The flow is forgotten when the returned stream is dropped.
+    pub fn admit<S>(&self, proto: Proto, dst: SocketAddr, stream: S) -> Killable<S> {
+        let (kill, killed) = oneshot::channel();
+        let mut registry = self.0.lock().unwrap();
+        let id = registry.next;
+        registry.next += 1;
+        registry.open.insert(
+            id,
+            Flow {
+                proto,
+                dst,
+                kill: Some(kill),
+            },
+        );
+        Killable {
+            stream,
+            killed: Some(killed),
+            gone: false,
+            id,
+            flows: self.clone(),
+        }
+    }
+
+    /// Close every flow `policy` (`None`: no policy at all) does not allow, and say which.
+    pub fn close_disallowed(&self, policy: Option<&VpnPolicy>) -> Vec<(Proto, SocketAddr)> {
+        let mut closed = Vec::new();
+        for flow in self.0.lock().unwrap().open.values_mut() {
+            let allowed = policy.is_some_and(|p| p.allows_flow(flow.dst, flow.proto));
+            if let (false, Some(kill)) = (allowed, flow.kill.take()) {
+                let _ = kill.send(());
+                closed.push((flow.proto, flow.dst));
+            }
+        }
+        closed
+    }
+}
+
+/// A flow's stream: reads and writes fail with `ConnectionAborted` once [`LiveFlows`] closes it.
+pub struct Killable<S> {
+    stream: S,
+    killed: Option<oneshot::Receiver<()>>,
+    gone: bool,
+    id: u64,
+    flows: LiveFlows,
+}
+
+impl<S> Killable<S> {
+    fn check(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        if let Some(killed) = &mut self.killed {
+            match Pin::new(killed).poll(cx) {
+                Poll::Ready(Ok(())) => self.gone = true,
+                // The registry dropped the sender without closing: never closed.
+                Poll::Ready(Err(_)) => self.killed = None,
+                Poll::Pending => {}
+            }
+        }
+        if self.gone {
+            return Err(io::Error::new(
+                ErrorKind::ConnectionAborted,
+                "no longer allowed by its policy",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl<S> Drop for Killable<S> {
+    fn drop(&mut self) {
+        self.flows.0.lock().unwrap().open.remove(&self.id);
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Killable<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.check(cx)?;
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Killable<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.check(cx)?;
+        Pin::new(&mut self.stream).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
 
 /// One session's link to the egress: packets that passed policy go into `to_egress`, and
 /// packets for the client come back on `from_egress`.

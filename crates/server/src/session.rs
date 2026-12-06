@@ -343,6 +343,7 @@ where
             vpn_mtu: None,
             packets_open: false,
             udp_flows: Arc::default(),
+            live_flows: Default::default(),
             first_request: first_request.clone(),
             authenticated: authenticated.clone(),
             opened: opened.clone(),
@@ -469,6 +470,8 @@ struct ChiselHandler {
     packets_open: bool,
     /// This session's open `vpn-udp@D` flows, capped by `CHISEL_UDP_MAX_CONNS` (§4).
     udp_flows: Arc<AtomicUsize>,
+    /// The established VPN flows, closed when a reload stops allowing them.
+    live_flows: crate::vpn::LiveFlows,
     /// Set once the first request has arrived, to stop the config deadline.
     first_request: Arc<AtomicBool>,
     /// Notified once the client has authenticated: the config deadline starts then.
@@ -797,7 +800,13 @@ impl ChiselHandler {
             Err(refusal) => return reply.reject(refusal).await,
         };
         if self
-            .dial_and_pipe(channel, reply, &dst.to_string(), "vpn")
+            .dial_and_pipe(
+                channel,
+                reply,
+                &dst.to_string(),
+                "vpn",
+                Some((Proto::Tcp, dst)),
+            )
             .await
         {
             debug!(
@@ -860,8 +869,11 @@ impl ChiselHandler {
             self.who()
         );
         reply.accept().await;
+        let stream = self
+            .live_flows
+            .admit(Proto::Udp, dst, channel.into_stream());
         self.spawn(async move {
-            let counts = serve_udp_flow(channel.into_stream(), socket, limits).await;
+            let counts = serve_udp_flow(stream, socket, limits).await;
             flows.fetch_sub(1, Ordering::SeqCst);
             debug!(
                 log,
@@ -883,8 +895,10 @@ impl ChiselHandler {
         reply: server::ChannelOpenHandle,
         dest: &str,
         what: &'static str,
+        flow: Option<(Proto, SocketAddr)>,
     ) -> bool {
         let (id, log) = (self.id, self.options.log.clone());
+        let live = self.live_flows.clone();
         let conn = match chisel_tunnel::tcp::connect_within(dest, self.options.dial_timeout).await {
             Ok(conn) => conn,
             Err(e) => {
@@ -898,11 +912,18 @@ impl ChiselHandler {
         reply.accept().await;
         let conns = self.conns.clone();
         self.spawn(async move {
-            let (mut channel, mut conn) = (channel.into_stream(), conn);
-            counted_pipe(&conns, &mut channel, &mut conn, |l| {
-                debug!(log, "session#{id}: {what}: {l}");
-            })
-            .await;
+            let mut conn = conn;
+            let report = |l: String| debug!(log, "session#{id}: {what}: {l}");
+            match flow {
+                Some((proto, dst)) => {
+                    let mut channel = live.admit(proto, dst, channel.into_stream());
+                    counted_pipe(&conns, &mut channel, &mut conn, report).await;
+                }
+                None => {
+                    let mut channel = channel.into_stream();
+                    counted_pipe(&conns, &mut channel, &mut conn, report).await;
+                }
+            }
         });
         true
     }
@@ -1036,14 +1057,26 @@ impl ChiselHandler {
         }
     }
 
-    /// Close the session as soon as a reload takes its key away (decision 0006 §5).
-    fn watch_revocation(&mut self, session: &Session) {
-        let (Some(principal), Some(ids)) = (self.identity.clone(), self.options.identities.clone())
-        else {
-            return;
-        };
+    /// This session's identity, the identities it is one of, and a receiver that fires on each
+    /// reload from now on; `None` for a session with no identity.
+    fn identity_changes(
+        &self,
+    ) -> Option<(
+        Principal,
+        Arc<Identities>,
+        tokio::sync::watch::Receiver<u64>,
+    )> {
+        let (principal, ids) = (self.identity.clone()?, self.options.identities.clone()?);
         let mut changed = ids.subscribe();
         changed.mark_unchanged();
+        Some((principal, ids, changed))
+    }
+
+    /// Close the session as soon as a reload takes its key away (decision 0006 §5).
+    fn watch_revocation(&mut self, session: &Session) {
+        let Some((principal, ids, mut changed)) = self.identity_changes() else {
+            return;
+        };
         let (handle, log, id) = (session.handle(), self.options.log.clone(), self.id);
         self.spawn(async move {
             while changed.changed().await.is_ok() {
@@ -1051,6 +1084,33 @@ impl ChiselHandler {
                     info!(log, "session#{id}: {}", revoked(&principal));
                     hang_up(&handle).await;
                     return;
+                }
+            }
+        });
+    }
+}
+
+impl ChiselHandler {
+    /// On every identities reload, close the VPN flows the identity's new policy no longer
+    /// allows (crs-wwxa.21); a removed identity has none, and is hung up by `watch_revocation`.
+    fn watch_flows(&mut self) {
+        let Some((principal, ids, mut changed)) = self.identity_changes() else {
+            return;
+        };
+        let (flows, log, id, who) = (
+            self.live_flows.clone(),
+            self.options.log.clone(),
+            self.id,
+            self.who(),
+        );
+        self.spawn(async move {
+            while changed.changed().await.is_ok() {
+                let policy = ids.get(&principal.name).and_then(|identity| identity.vpn);
+                for (proto, dst) in flows.close_disallowed(policy.as_ref()) {
+                    info!(
+                        log,
+                        "session#{id}: vpn: closed {proto} flow to {dst} for {who}: no longer allowed by its policy (identities reload)"
+                    );
                 }
             }
         });
@@ -1074,6 +1134,7 @@ impl Handler for ChiselHandler {
         // A stored permit if the deadline is not waiting yet.
         self.authenticated.notify_one();
         self.watch_revocation(session);
+        self.watch_flows();
         if !self.close_if_user_removed(session)? {
             debug!(
                 self.options.log,
@@ -1296,7 +1357,7 @@ impl Handler for ChiselHandler {
             });
             return Ok(());
         }
-        self.dial_and_pipe(channel, reply, &dest, "tun").await;
+        self.dial_and_pipe(channel, reply, &dest, "tun", None).await;
         Ok(())
     }
 }
@@ -2517,6 +2578,10 @@ pub(crate) mod tests {
             vpn::wire_name(vpn::TCP, DOMAIN)
         }
 
+        fn flow_bytes(dst: std::net::SocketAddr) -> Vec<u8> {
+            flow(&dst.to_string())
+        }
+
         fn flow(dst: &str) -> Vec<u8> {
             serde_json::json!({"Dst": dst, "Src": "100.64.0.1:40000"})
                 .to_string()
@@ -2723,9 +2788,10 @@ pub(crate) mod tests {
             }
         }
 
-        /// §7: a reload applies to new flows, and does not interrupt established ones.
+        /// §7: a reload refuses new flows the narrowed policy does not allow (it also closes
+        /// the established ones, `a_reload_closes_the_tcp_flows_…`).
         #[tokio::test]
-        async fn a_reload_applies_to_new_flows_only() {
+        async fn a_reload_applies_to_new_flows() {
             let target = echo_server().await;
             let (file, ids) = alice_may_reach("tcp-reload", &["127.0.0.1/32"]);
             let (options, _egress) = vpn_server(&ids, crate::log::stderr());
@@ -2735,16 +2801,12 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             let mut established = channel.into_stream();
-            file.rewrite(
-                &serde_json::json!({"alice": {"keys": [alice().line], "vpn": {"allow": ["10.0.0.0/8"]}}})
-                    .to_string(),
-            );
-            ids.reload().unwrap();
+            round_trip(&mut established, b"up").await;
+            reload_alice(&file, &ids, Some(&["10.0.0.0/8"]));
             let opened = handle
                 .channel_open_custom(tcp_channel(), &flow(&target.to_string()))
                 .await;
             assert_eq!(refusal(opened).0, 1);
-            round_trip(&mut established, b"still up").await;
         }
 
         fn udp_channel() -> String {
@@ -2848,6 +2910,162 @@ pub(crate) mod tests {
                     (1, format!("vpn flow to {dst} not allowed"))
                 );
             }
+        }
+
+        /// Alice's identities file, rewritten to allow `allow` (an empty list of identities
+        /// when `None`), and reloaded the way the file watcher does.
+        fn reload_alice(file: &File, ids: &Identities, allow: Option<&[&str]>) {
+            let json = match allow {
+                Some(allow) => serde_json::json!(
+                    {"alice": {"keys": [alice().line], "vpn": {"allow": allow}}}
+                ),
+                None => serde_json::json!({}),
+            };
+            file.rewrite(&json.to_string());
+            ids.reload().unwrap();
+        }
+
+        /// Whether `stream` ends (EOF or an error) within a few seconds.
+        async fn ends<S: AsyncReadExt + Unpin>(stream: &mut S) -> bool {
+            let mut byte = [0u8; 1];
+            matches!(
+                tokio::time::timeout(Duration::from_secs(5), stream.read(&mut byte)).await,
+                Ok(Ok(0) | Err(_))
+            )
+        }
+
+        async fn logged(lines: &Arc<Mutex<Vec<String>>>, want: &str) -> bool {
+            for _ in 0..100 {
+                if lines.lock().unwrap().iter().any(|l| l.contains(want)) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            false
+        }
+
+        /// Crs-wwxa.21: a reload that narrows `allow` closes the established TCP flows it no
+        /// longer allows, names them in the log, and leaves the flows it still allows.
+        #[tokio::test]
+        async fn a_reload_closes_the_tcp_flows_the_new_policy_no_longer_allows() {
+            let (kept, dropped) = (echo_server().await, echo_server().await);
+            let (file, ids) = alice_may_reach("reload-tcp", &["127.0.0.1/32"]);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _stop) = set_up(options).await;
+            let open = |dst: std::net::SocketAddr| {
+                let (handle, data) = (&handle, flow_bytes(dst));
+                async move {
+                    handle
+                        .channel_open_custom(tcp_channel(), &data)
+                        .await
+                        .unwrap()
+                        .into_stream()
+                }
+            };
+            let mut kept_stream = open(kept).await;
+            let mut dropped_stream = open(dropped).await;
+            round_trip(&mut kept_stream, b"before").await;
+            round_trip(&mut dropped_stream, b"before").await;
+            let only_kept = format!("127.0.0.1/32:{}/tcp", kept.port());
+            reload_alice(&file, &ids, Some(&[&only_kept]));
+            assert!(
+                ends(&mut dropped_stream).await,
+                "the narrowed flow stayed open"
+            );
+            let want = format!(
+                "vpn: closed tcp flow to {dropped} for alice (key {}): no longer allowed by its policy (identities reload)",
+                alice().fingerprint
+            );
+            assert!(logged(&lines, &want).await, "{:#?}", lines.lock().unwrap());
+            round_trip(&mut kept_stream, b"after").await;
+            let all = lines.lock().unwrap().clone();
+            assert!(
+                !all.iter()
+                    .any(|l| l.contains(&format!("closed tcp flow to {kept}"))),
+                "{all:#?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_reload_closes_the_udp_flows_the_new_policy_no_longer_allows() {
+            let (kept, dropped) = (udp_echo_server().await, udp_echo_server().await);
+            let (file, ids) = alice_may_reach("reload-udp", &["127.0.0.1/32"]);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _stop) = set_up(options).await;
+            let open = |dst: std::net::SocketAddr| {
+                let handle = &handle;
+                async move {
+                    handle
+                        .channel_open_custom(udp_channel(), &flow_bytes(dst))
+                        .await
+                        .unwrap()
+                        .into_stream()
+                }
+            };
+            let mut kept_stream = open(kept).await;
+            let mut dropped_stream = open(dropped).await;
+            for stream in [&mut kept_stream, &mut dropped_stream] {
+                stream.write_all(&datagrams(&[b"before"])).await.unwrap();
+                assert_eq!(next_datagram(stream).await, b"before");
+            }
+            let only_kept = format!("127.0.0.1/32:{}/udp", kept.port());
+            reload_alice(&file, &ids, Some(&[&only_kept]));
+            assert!(
+                ends(&mut dropped_stream).await,
+                "the narrowed flow stayed open"
+            );
+            let want = format!(
+                "vpn: closed udp flow to {dropped} for alice (key {}): no longer allowed by its policy (identities reload)",
+                alice().fingerprint
+            );
+            assert!(logged(&lines, &want).await, "{:#?}", lines.lock().unwrap());
+            kept_stream
+                .write_all(&datagrams(&[b"after"]))
+                .await
+                .unwrap();
+            assert_eq!(next_datagram(&mut kept_stream).await, b"after");
+        }
+
+        /// A reload that still allows a flow, even a wider one, leaves it alone.
+        #[tokio::test]
+        async fn a_reload_that_still_allows_a_flow_leaves_it_open() {
+            let target = echo_server().await;
+            let (file, ids) = alice_may_reach("reload-keep", &["127.0.0.1/32"]);
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let (handle, _stop) = set_up(options).await;
+            let mut stream = handle
+                .channel_open_custom(tcp_channel(), &flow_bytes(target))
+                .await
+                .unwrap()
+                .into_stream();
+            reload_alice(&file, &ids, Some(&["10.0.0.0/8", "127.0.0.1/32"]));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            round_trip(&mut stream, b"still open").await;
+        }
+
+        /// 0006 §5: removing the identity closes its session, and so its flows.
+        #[tokio::test]
+        async fn removing_the_identity_closes_its_flows() {
+            let target = echo_server().await;
+            let (file, ids) = alice_may_reach("reload-remove", &["127.0.0.1/32"]);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _stop) = set_up(options).await;
+            let mut stream = handle
+                .channel_open_custom(tcp_channel(), &flow_bytes(target))
+                .await
+                .unwrap()
+                .into_stream();
+            round_trip(&mut stream, b"before").await;
+            reload_alice(&file, &ids, None);
+            assert!(ends(&mut stream).await, "the flow outlived its identity");
+            let want = format!(
+                "key {} for identity alice was revoked; closing",
+                alice().fingerprint
+            );
+            assert!(logged(&lines, &want).await, "{:#?}", lines.lock().unwrap());
         }
 
         /// §7: the same policy check as TCP flows, logged as a UDP flow.
