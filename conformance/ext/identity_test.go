@@ -175,6 +175,21 @@ func TestExtIdentityRevokedByReloadClosesTheSession(t *testing.T) {
 	srv.WaitLog(t, "Login failed for key "+key.Fingerprint, identityWait)
 }
 
+// Revoking the last identity (the file reloaded as {}) must not open the password door:
+// with --identities configured the server never takes Go's open-door path (decision 0006 §4,
+// crs-wwxa.20), so any password is still refused.
+func TestExtIdentityEmptiedFileDoesNotOpenThePasswordDoor(t *testing.T) {
+	harness.RequireCombo(t, "rust", "rust")
+	key := harness.NewClientKey(t)
+	srv, f := identityServer(t, map[string]harness.Identity{"alice": {Keys: []string{key.Public}, Remotes: []string{"*"}}})
+	f.Write(t, map[string]harness.Identity{})
+	srv.WaitLogCount(t, "0 identities, 0 keys", 1, identityWait)
+	failsToConnect(t, srv.Via("--auth", "anyone:anything"))
+	if strings.Contains(srv.Logs(), "Open (") {
+		t.Fatalf("a password session opened on an emptied identities file:\n%s", srv.Logs())
+	}
+}
+
 // A change to an identity's remotes, its key unchanged, applies to new tunnels and leaves the
 // session up (decision 0006 §5), as the authfile does for password users.
 func TestExtIdentityRemotesChangeAppliesToNewTunnels(t *testing.T) {
