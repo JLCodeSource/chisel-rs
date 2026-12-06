@@ -1,6 +1,8 @@
 //! Decision 0007 §2.1, §2.2, §2.4, §4, both sides: a chisel-rs client's VPN against an embedded
 //! chisel-rs server, in process. Keys and passwords are made up at run time.
 
+use std::io::ErrorKind;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,8 +12,12 @@ use chisel_core::log::LogSink;
 use chisel_core::vpn::icmp::{Echo, reply_packet, request_packet};
 use chisel_test_keys as test_keys;
 use chisel_test_keys::TempFile;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::time::timeout;
 
+#[allow(dead_code)]
+mod common;
 #[path = "common/relay.rs"]
 mod relay;
 use relay::Relay;
@@ -320,4 +326,196 @@ fn a_client_without_a_vpn_has_no_vpn_updates() {
     let client = Client::new(config).unwrap();
     assert!(client.vpn_updates().is_none());
     assert!(client.vpn().is_none());
+}
+
+/// A started extended client of `server` authenticating with `key`, with a VPN in userspace
+/// mode (no device) asking for `routes`, and a SOCKS5 proxy into it on `socks` if given.
+async fn userspace_client(
+    server: &chisel_server::Server,
+    key: &test_keys::PrivateKey,
+    routes: &[&str],
+    socks: Option<SocketAddr>,
+) -> Client {
+    let mut vpn = VpnConfig::default();
+    vpn.routes = routes.iter().map(|r| r.parse().unwrap()).collect();
+    vpn.socks = socks;
+    let mut config = Config::default();
+    config.server = format!("http://{}", server.local_addr().unwrap());
+    config.fingerprint = server.fingerprint().into();
+    config.extended = true;
+    config.identity = test_keys::openssh(key);
+    config.vpn = Some(vpn);
+    config.max_retry_count = Some(0);
+    config.log = Some(sink().0);
+    let client = Client::new(config).unwrap();
+    client.start().await.unwrap();
+    assert!(timeout(LONG, client.ready()).await.expect("connects"));
+    vpn_outcome(&client).await.expect("the VPN is set up");
+    client
+}
+
+/// A server whose identity may reach loopback, and its echo server's address.
+async fn loopback_server(
+    key: &test_keys::PrivateKey,
+) -> (chisel_server::Server, Lines, TempFile, SocketAddr) {
+    let (server, lines, file) =
+        server(key, serde_json::json!({"allow": ["127.0.0.0/8"]}), true).await;
+    let echo = SocketAddr::from(([127, 0, 0, 1], common::echo().await));
+    (server, lines, file, echo)
+}
+
+/// Bytes written to `conn` come back.
+async fn echoes<S: AsyncReadExt + AsyncWriteExt + Unpin>(conn: &mut S) {
+    conn.write_all(b"through the vpn").await.unwrap();
+    let mut got = [0u8; 15];
+    timeout(LONG, conn.read_exact(&mut got))
+        .await
+        .expect("the echo comes back")
+        .unwrap();
+    assert_eq!(&got, b"through the vpn");
+}
+
+/// 0007 §1, §2.3, crs-10g.3: in userspace mode `vpn_connect` opens a `vpn-tcp@D` flow, and
+/// the server connects to the destination on its own network.
+#[tokio::test]
+async fn vpn_connect_reaches_a_tcp_server_behind_the_server() {
+    let key = test_keys::ed25519();
+    let (server, _, _file, echo) = loopback_server(&key).await;
+    let client = userspace_client(&server, &key, &[], None).await;
+    let mut conn = client.vpn_connect(echo).await.expect("a flow");
+    echoes(&mut conn).await;
+    client.close();
+}
+
+/// 0007 §5: a closed port behind the VPN is refused, as on a real network.
+#[tokio::test]
+async fn vpn_connect_to_a_closed_port_is_refused() {
+    let key = test_keys::ed25519();
+    let (server, _, _file, _) = loopback_server(&key).await;
+    let client = userspace_client(&server, &key, &[], None).await;
+    let closed = SocketAddr::from(([127, 0, 0, 1], common::free_port()));
+    let err = client.vpn_connect(closed).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::ConnectionRefused, "{err}");
+    client.close();
+}
+
+/// 0007 §3: the client opens flows only to its granted routes; nothing reaches the server.
+#[tokio::test]
+async fn vpn_connect_outside_the_routes_is_unreachable() {
+    let key = test_keys::ed25519();
+    let (server, server_lines, _file, _) = loopback_server(&key).await;
+    let client = userspace_client(&server, &key, &[], None).await;
+    let err = client
+        .vpn_connect("10.1.2.3:80".parse().unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NetworkUnreachable, "{err}");
+    assert_eq!(err.to_string(), "no VPN route to 10.1.2.3:80");
+    assert!(
+        !server_lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("tcp flow")),
+        "no flow was opened"
+    );
+    client.close();
+}
+
+/// Without a VPN on the connection there is nothing to connect through.
+#[tokio::test]
+async fn vpn_connect_without_a_vpn_is_not_connected() {
+    let key = test_keys::ed25519();
+    let (server, _, _file) =
+        server(&key, serde_json::json!({"allow": ["127.0.0.0/8"]}), false).await;
+    let (client, _end, _) = client(&server, &key, &[]).await;
+    assert_eq!(vpn_outcome(&client).await, Err(VpnError::NotNegotiated));
+    let err = client
+        .vpn_connect("127.0.0.1:80".parse().unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NotConnected, "{err}");
+    assert_eq!(
+        err.to_string(),
+        format!("no VPN: {}", VpnError::NotNegotiated)
+    );
+    client.close();
+}
+
+/// A SOCKS5 `CONNECT` to `dst` on the proxy at `socks`: the connection and the reply code.
+async fn socks_connect(socks: SocketAddr, dst: &[u8]) -> (TcpStream, u8) {
+    let mut conn = timeout(LONG, async {
+        loop {
+            if let Ok(c) = TcpStream::connect(socks).await {
+                return c;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the proxy listens");
+    conn.write_all(&[5, 1, 0]).await.unwrap();
+    let mut method = [0u8; 2];
+    conn.read_exact(&mut method).await.unwrap();
+    assert_eq!(method, [5, 0], "no authentication");
+    let mut request = vec![5, 1, 0];
+    request.extend_from_slice(dst);
+    conn.write_all(&request).await.unwrap();
+    let mut head = [0u8; 4];
+    timeout(LONG, conn.read_exact(&mut head))
+        .await
+        .expect("a reply")
+        .unwrap();
+    let rest = match head[3] {
+        1 => 4 + 2,
+        4 => 16 + 2,
+        other => panic!("reply address type {other}"),
+    };
+    let mut bound = vec![0u8; rest];
+    conn.read_exact(&mut bound).await.unwrap();
+    (conn, head[1])
+}
+
+/// SOCKS5's IPv4 address form of `addr`.
+fn socks_v4(addr: SocketAddr) -> Vec<u8> {
+    let SocketAddr::V4(a) = addr else {
+        panic!("IPv4 only")
+    };
+    let mut out = vec![1];
+    out.extend_from_slice(&a.ip().octets());
+    out.extend_from_slice(&a.port().to_be_bytes());
+    out
+}
+
+/// crs-10g.3: userspace mode's SOCKS5 proxy carries a `CONNECT` through the VPN.
+#[tokio::test]
+async fn the_socks_proxy_connects_through_the_vpn() {
+    let key = test_keys::ed25519();
+    let (server, _, _file, echo) = loopback_server(&key).await;
+    let socks = SocketAddr::from(([127, 0, 0, 1], common::free_port()));
+    let client = userspace_client(&server, &key, &[], Some(socks)).await;
+    let (mut conn, code) = socks_connect(socks, &socks_v4(echo)).await;
+    assert_eq!(code, 0, "succeeded");
+    echoes(&mut conn).await;
+    client.close();
+}
+
+/// crs-10g.3: the proxy answers a failed flow with the SOCKS5 reply that names it: refused
+/// (5) for a closed port, network unreachable (3) outside the routes, and address type not
+/// supported (8) for a name, which the VPN does not resolve yet.
+#[tokio::test]
+async fn the_socks_proxy_replies_with_why_a_flow_failed() {
+    let key = test_keys::ed25519();
+    let (server, _, _file, _) = loopback_server(&key).await;
+    let socks = SocketAddr::from(([127, 0, 0, 1], common::free_port()));
+    let client = userspace_client(&server, &key, &[], Some(socks)).await;
+    let closed = SocketAddr::from(([127, 0, 0, 1], common::free_port()));
+    assert_eq!(socks_connect(socks, &socks_v4(closed)).await.1, 5);
+    let outside: SocketAddr = "10.1.2.3:80".parse().unwrap();
+    assert_eq!(socks_connect(socks, &socks_v4(outside)).await.1, 3);
+    let mut name = vec![3, 9];
+    name.extend_from_slice(b"localhost");
+    name.extend_from_slice(&80u16.to_be_bytes());
+    assert_eq!(socks_connect(socks, &name).await.1, 8);
+    client.close();
 }

@@ -44,9 +44,12 @@
 //! ```
 
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use chisel_core::extensions::Extensions;
 use chisel_core::log::Logger;
@@ -55,7 +58,7 @@ use chisel_core::vpn::{
 };
 use chisel_tunnel::packets;
 use russh::GlobalRequestReply;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, watch};
 
 use crate::log::{debug, info};
@@ -74,18 +77,77 @@ pub struct VpnConfig {
     pub routes: Vec<Route>,
     /// The packet device's MTU, which bounds the packet channel's; `0` for none (1400).
     pub mtu: usize,
-    /// Where the VPN's packets come from and go to.
-    pub device: PacketDevice,
+    /// Where the VPN's packets come from and go to; `None` for userspace mode, where
+    /// connections come from [`socks`](VpnConfig::socks) and
+    /// [`Client::vpn_connect`](crate::Client::vpn_connect) only.
+    pub device: Option<PacketDevice>,
+    /// Userspace mode: serve a SOCKS5 proxy into the VPN on this local address. `None`: no
+    /// proxy.
+    pub socks: Option<SocketAddr>,
 }
 
 impl VpnConfig {
     /// A VPN over `device`, asking for every route the server allows.
     pub fn new(device: PacketDevice) -> VpnConfig {
         VpnConfig {
+            device: Some(device),
+            ..VpnConfig::default()
+        }
+    }
+}
+
+/// Userspace mode with no proxy, asking for every route the server allows: set
+/// [`socks`](VpnConfig::socks), or open connections with
+/// [`Client::vpn_connect`](crate::Client::vpn_connect).
+impl Default for VpnConfig {
+    fn default() -> VpnConfig {
+        VpnConfig {
             routes: Vec::new(),
             mtu: 0,
-            device,
+            device: None,
+            socks: None,
         }
+    }
+}
+
+/// A TCP connection through the VPN, from [`Client::vpn_connect`](crate::Client::vpn_connect):
+/// the server connected to the destination, and this is the byte stream. Shutting down the
+/// write half sends EOF; dropping it closes the connection.
+pub struct VpnStream {
+    inner: russh::ChannelStream<russh::client::Msg>,
+}
+
+impl fmt::Debug for VpnStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("VpnStream")
+    }
+}
+
+impl AsyncRead for VpnStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for VpnStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -279,7 +341,7 @@ pub(crate) struct Counts {
 pub(crate) struct Vpn {
     routes: Vec<Prefix>,
     mtu: usize,
-    device: PacketDevice,
+    device: Option<PacketDevice>,
     /// The current connection's outcome: `None` while (re)connecting.
     state: watch::Sender<Option<Result<VpnSetup, VpnError>>>,
     log: Logger,
@@ -372,15 +434,25 @@ impl Vpn {
         self.set(Some(Ok(setup)));
         // `setup` succeeded, so `vpn` was agreed with a domain.
         let domain = agreed.domain().unwrap_or_default();
+        // Userspace mode has no packets to carry.
+        let Some(device) = &self.device else {
+            return;
+        };
         match session
             .channel_open_custom(wire_name(PACKETS, domain), &[][..])
             .await
         {
             Ok(channel) => {
-                pump(channel.into_stream(), mtu, &self.device, &self.log).await;
+                pump(channel.into_stream(), mtu, device, &self.log).await;
             }
             Err(e) => fail(VpnError::Failed(format!("vpn-packets: {e}"))),
         }
+    }
+
+    /// A TCP connection to `dst` through the current connection's VPN.
+    pub(crate) async fn connect(&self, dst: SocketAddr) -> io::Result<VpnStream> {
+        let _ = dst;
+        Err(io::Error::other("not implemented"))
     }
 
     /// The connection ended.

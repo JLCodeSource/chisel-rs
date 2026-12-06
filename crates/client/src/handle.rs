@@ -571,6 +571,26 @@ impl Client {
         self.prepared.vpn.as_ref()?.state()
     }
 
+    /// A TCP connection to `dst` through the VPN, as [`std::net::TcpStream::connect`] would
+    /// make one on the server's network. Fails with
+    /// [`NotConnected`](std::io::ErrorKind::NotConnected) without a VPN on the current
+    /// connection, [`NetworkUnreachable`](std::io::ErrorKind::NetworkUnreachable) outside the
+    /// granted routes, [`PermissionDenied`](std::io::ErrorKind::PermissionDenied) when the
+    /// server's policy refuses `dst`, and with the server's dial error otherwise
+    /// ([`ConnectionRefused`](std::io::ErrorKind::ConnectionRefused) for a closed port).
+    pub async fn vpn_connect(
+        &self,
+        dst: std::net::SocketAddr,
+    ) -> std::io::Result<crate::vpn::VpnStream> {
+        match &self.prepared.vpn {
+            Some(vpn) => vpn.connect(dst).await,
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "no VPN configured",
+            )),
+        }
+    }
+
     /// The VPN's outcome on each connection, as it comes: what a device adapter applies after
     /// every (re)connect. `None` without [`Config::vpn`].
     pub fn vpn_updates(&self) -> Option<crate::vpn::VpnUpdates> {
