@@ -19,3 +19,7 @@
                  the server grants it narrowed to the identity's policy. Without it,
                  the client asks for everything the policy allows. Needs --vpn-socks
                  or --vpn-http.
+  --control      Serve mapping changes on this Unix socket (mode 0600, owner only), for
+                 `chisel mapping --control <path> add|remove|list` or other tools, which
+                 add and remove port mappings while the client runs (needs an --identity
+                 whose server grants mappings). With it, no remote is needed.
