@@ -9,6 +9,8 @@
 - The workflow's gate waits for both.
 """
 
+import fnmatch
+import re
 import unittest
 
 from workflow_jobs import WORKFLOWS, job, needs
@@ -39,8 +41,15 @@ class ExtensionLanes(unittest.TestCase):
         self.assertIn("EXTENDED: 1", gate)
         self.assertIn("go run ./cmd/ratchet", gate)
 
-    def test_the_plain_download_misses_the_extended_results(self):
-        self.assertFalse("conformance-extended-results-".startswith("conformance-results-"))
+    def test_the_plain_download_matches_only_the_plain_combo_uploads(self):
+        # Checked against the workflow's own names, not literals: every artifact the file
+        # uploads other than the plain combo results must miss the ratchet's download pattern.
+        pattern = re.search(r"pattern: (conformance-results-\*)", job(self.text, "ratchet")).group(1)
+        names = re.findall(r"(?m)^\s+name: ([\w-]+-results-.*)$", self.text)
+        self.assertGreaterEqual(len(names), 3, names)
+        for name in names:
+            plain = name == "conformance-results-${{ matrix.combo }}"
+            self.assertEqual(fnmatch.fnmatchcase(name, pattern), plain, name)
 
     def test_the_platform_lanes_upload_under_a_name_the_linux_download_misses(self):
         # The Linux ratchet downloads `conformance-results-*` with merge-multiple, so a macOS or
