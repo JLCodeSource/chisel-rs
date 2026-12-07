@@ -173,9 +173,9 @@ and each should land with the named test.
 | T-RVPN-9 | **R**: no trail of who reached which network | both sides log each denial and each accepted offer with identity and fingerprint, rate-limited per (identity, destination, reason) (0013 §10, §12) |
 | T-RVPN-10 | **T**: a bad policy file widens access | strict grammar: an unknown field or a non-canonical prefix fails the load, the last good file is kept; deny wins over allow (0013 §10); fuzz targets for the grammar: crs-wwxa.6 |
 
-### 4.8 The layer-2 VPN (0014, as designed, proposed)
+### 4.8 The layer-2 VPN (0014, accepted for a separate repository, as designed)
 
-A new trust boundary: **the server's LAN segment**. A client with `vpn.l2` is a bridge port on it, so the
+A new trust boundary: **the server's LAN segment**. It lives **out of tree** (`chisel-rs-l2`, on the extension API of crs-3kjg), so the core never carries bridging code and the surface exists only where an operator loads the extension (0014 §12). A client with `vpn.l2` is a bridge port on it, so the
 client and every host on the segment are one broadcast domain. Nothing is built: each mitigation is a
 requirement on the implementation beads of 0014, with the named test, and the mode is off unless the server
 runs `--vpn-l2`, the identity has an `l2` entry and the client asks. Having the TAP pool on the box is never
@@ -183,14 +183,14 @@ enough: 0014 §11 (crs-o4mp) makes the pool the service user's alone and L2 a ke
 
 | Id | Threat | Mitigation (design) |
 |---|---|---|
-| T-L2-1 | **E**: a client reaches hosts and ports its policy was meant to bound | accepted risk, logged in 0014 §4 and §7: L2 grants the **whole segment**; the L3 `allow` list does not apply. Only identities an operator would give a cable to get an `l2` entry; absent means no L2; password users never |
+| T-L2-1 | **E**: a client reaches hosts and ports its policy was meant to bound | accepted risk, logged in 0014 §4 and §7: L2 grants the **whole segment** unless the identity carries the optional stateless L3/L4 frame filter (0014 §4.1), a guard rail and not a firewall; stateful policy is the host's `nft` bridge family. Only identities an operator would give a cable to get an `l2` entry; absent means no L2; password users never |
 | T-L2-2 | **S**: a client uses another host's MAC (CAM poisoning, impersonation) | source MAC of every frame must be one the session was granted (`macs`, default 1; assigned from the identity name); anything else is dropped and counted (0014 §4) |
 | T-L2-3 | **S/T**: rogue DHCP server, router advertisement or ARP poisoning from the client | DHCP server messages, ICMPv6 router advertisements and redirects from the client are dropped; the ARP sender hardware address must be the session's MAC (0014 §4); on by default |
 | T-L2-4 | **D**: a loop (client bridges its TAP with a NIC on the same LAN) or a broadcast storm | a looped frame has a foreign source MAC and is dropped; STP and other BPDUs are dropped by the ethertype allowlist, so the bridge's `bpdu_guard` and port isolation are the admin's; broadcast and frame-rate budgets bound a storm; the client refuses a bridged TAP (0014 §5, §7). Residual: a misconfigured bridge |
 | T-L2-5 | **D**: the LAN's broadcast chatter, or a flood, saturates the tunnel or the server | per-session `max-broadcast-pps` and `max-pps`, bounded queues with tail drop, counters by reason (0014 §2.2, §4, §7) |
 | T-L2-6 | **E**: a compromised chisel process bridges a TAP onto an interface it should not touch | in v1 chisel holds no network privilege: the admin makes the bridge and the TAP pool and chisel only attaches (0014 §3). If the helper commands are ever built: no bridge creation, bridge named by the helper's own admin-written allowlist, never by chisel |
 | T-L2-7 | **T**: malformed frames, oversize frames, 802.1Q tags | length-checked framing closes the channel; a tagged frame is dropped (VLANs are the bridge port's PVID); fuzzing: crs-wwxa.6 |
-| T-L2-8 | **I**: a client sees the LAN's broadcast, multicast and ARP traffic | inherent to being on the segment; the broadcast budget and the optional `strict` mode (0014 §10) reduce it, they do not remove it. Accepted when the identity is granted L2 |
+| T-L2-8 | **I**: a client sees the LAN's broadcast, multicast and ARP traffic | inherent to being on the segment; **strict mode is on by default** (only unicast, ARP, DHCP and ND pass; mDNS, SSDP and NetBIOS opt in per identity, 0014 §4.1) and the broadcast budget reduce it, they do not remove it. Accepted when the identity is granted L2 |
 | T-L2-9 | **R**: no trail of what a client did on the LAN | per-reason drop counters in `stats`, rate-limited logs naming identity and MAC (0014 §7); LAN-side evidence is the bridge's own |
 | T-L2-10 | **E**: another local user attaches to a pool TAP, or a TAP is shared or already open | pool TAPs are persistent, owned by the chisel service user and group only, in the one named bridge; chisel checks owner, group, flags, master and `EBUSY` at start and at each claim, refuses and logs the cause, never repairs (0014 §11.1); test: a second local user cannot open a pool TAP |
 | T-L2-11 | **E**: a local process or `@local` consumer reaches the LAN through the server | there is no local proxy, listener or control-socket path into L2; frames reach a TAP only through an authorised session (0014 §11.1) |

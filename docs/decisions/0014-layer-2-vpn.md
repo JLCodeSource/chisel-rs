@@ -1,14 +1,22 @@
 # 0014: An optional layer-2 (Ethernet) VPN mode
 
-Status: proposed (bead crs-1sln, label vpn, v0.4). Design only: no code until the orchestrator and
-the maintainer have reviewed it and implementation beads are cut. The maintainer asked for it as
+Status: accepted, for a separate repository (bead crs-1sln, label vpn, v0.4; the maintainer's decisions
+are in §12). **Layer 2 lives out of tree, in `chisel-rs-l2`**, built on a chisel-rs extension API
+(bead crs-3kjg: an out-of-tree extension registers its own capability, setup request and channel, with
+the identity and policy evaluator). **The core never contains bridging code.** The reason is the attack
+surface: frame bridging puts the server on a LAN segment (§7, threat-model 4.8), and keeping that code
+and its privilege outside the core means a build, a deployment or a vulnerability of the core never
+includes it unless the operator chose the extension. No implementation until the extension API exists
+and `chisel-rs-l2`'s beads are cut. The maintainer asked for it as
 **one option among several, never the default, with the trade-offs logged**; §1 and §7 are written
 to that.
 
 **Amended after the maintainer's review (bead crs-o4mp):** even where the TAP pool exists on the
 box, only authorised users may ever reach the LAN through it. §11 is that requirement and is
 **decided** (the maintainer's), apart from the optional items it marks; it adds checks to §3, §4 and
-§9 and settles parts of questions 3 and 4 of §10. Status stays proposed.
+§9 and settles parts of questions 3 and 4 of §10. §12 records the later decisions on every open question.
+Wherever "the server" or `--vpn-l2` appears below, read it as the `chisel-rs-l2` extension loaded by
+the server; the flags and the policy file keep their names.
 
 Builds on [0005](0005-extension-mode.md) (`--extended`, capabilities, `name@domain` wire names),
 [0006](0006-client-key-identity.md) (key identities), [0007](0007-vpn-mode.md) (the forward VPN: flows
@@ -192,7 +200,9 @@ What the grammar can **not** do, and the record logs as a consequence rather tha
 destination host, port or protocol; tell a DNS query from an SSH login; or stop a client from
 scanning, ARP-probing, or attacking every host on the segment. If a deployment needs that, it
 needs the L3 VPN with `vpn.allow`. A "parse IPv4/IPv6 headers and apply `allow` per frame" mode is
-possible but would rebuild a packet filter inside chisel and is **not** proposed (§10, question 7).
+possible; **decided in part (§12, question 7):** an optional, **stateless** L3/L4 filter on frames is
+in, reusing the shared allow/deny evaluator (0013 §10); stateful filtering stays with the host's `nft`
+bridge family.
 
 **VLANs** are the bridge's job: the TAP is an access port with a PVID (`bridge vlan add dev
 chisel-l2-0 vid 20 pvid untagged`) on a VLAN-filtering bridge, so the client sees one VLAN and cannot
@@ -201,6 +211,80 @@ tag. Selecting a VLAN per identity then means one TAP pool per VLAN (`--vpn-l2-t
 
 **Reload.** An identities-file reload applies to new frames and, where the new policy refuses the
 session (no `l2` entry, fewer `macs`), closes the session, as 0007 §7 does for flows.
+
+#### 4.1 Strict by default, and the optional frame filter (decided, §12)
+
+- **Strict mode is on by default** (reverses the original recommendation of §10, question 6): in
+  both directions only **unicast, ARP, DHCP (v4 and v6) and IPv6 neighbour discovery** pass. Multicast
+  and broadcast beyond those, so **mDNS, SSDP and NetBIOS, are dropped** unless the identity opts in
+  per protocol: `"discovery": ["mdns","ssdp","netbios"]`. The broadcast budget of §4's table still
+  applies to what is let in.
+- **Optional frame filter.** An `l2` entry may carry `"allow"` and `"deny"` lists in 0013 §10's grammar
+  (CIDRs, protocol, ports), evaluated by the shared evaluator on the IP header and the TCP or UDP port
+  of each frame, **statelessly**: per frame, no connection tracking, no reassembly (non-first
+  fragments are judged on their IP header alone and dropped when ports are listed). Absent lists mean
+  no filter (the whole segment, as in §4's table). It is a guard rail, not a firewall: a stateful policy
+  (return traffic only, rate by connection) is the host's `nft` bridge family.
+
+#### 4.2 Worked examples
+
+All are `l2` entries of one identity's `vpn` object; "passes" is what the TAP carries in either
+direction. Everything not listed as passing is dropped and counted by reason (§7, item 9).
+
+1. **Join the LAN like a laptop.**
+   ```json
+   "l2": { "macs": 1 }
+   ```
+   *Passes:* unicast IPv4, IPv6 and ARP to and from the LAN, DHCP and ND, within the default
+   `max-pps` and broadcast budget. *Dropped:* mDNS, SSDP, NetBIOS (strict), other ethertypes (STP,
+   LLDP, 802.1Q), frames whose source MAC is not the session's, DHCP server replies and router
+   advertisements from the client.
+2. **A guest or IoT VLAN through a TAP group.**
+   ```json
+   "l2": { "group": "guest", "macs": 1, "max-pps": 5000 }
+   ```
+   with `--vpn-l2-taps chisel-l2-0:lab,chisel-l2-1:guest` (§10, question 5). *Passes:* as example 1,
+   on a TAP whose bridge port has the guest PVID. *Dropped:* as example 1; the client can neither see
+   the lab VLAN nor tag a frame onto it (tagged frames are dropped). No free `guest` TAP is `no free
+   tap`, never a fall-through to `lab`.
+3. **VMs behind the client.**
+   ```json
+   "l2": { "macs": 4 }
+   ```
+   *Passes:* frames from up to four source MACs (the session's own and three learned, first come), so
+   the VMs' NICs appear on the LAN. *Dropped:* a fifth MAC; a MAC another session holds; the rest as
+   example 1. The ARP sender check allows any of the four.
+4. **Discovery opted in.**
+   ```json
+   "l2": { "macs": 1, "discovery": ["mdns", "ssdp"] }
+   ```
+   *Passes:* example 1, plus mDNS (UDP 5353 to `224.0.0.251` and `ff02::fb`) and SSDP (UDP 1900 to
+   `239.255.255.250`), inside the broadcast budget. *Dropped:* NetBIOS (not listed) and the rest of
+   example 1.
+5. **Locked down, IPv4 only, with a rate cap.**
+   ```json
+   "l2": {
+     "macs": 1,
+     "ethertypes": ["0x0800", "0x0806"],
+     "allow": ["10.20.0.0/24:tcp/22,443", "udp/53"],
+     "max-pps": 2000,
+     "max-broadcast-pps": 20
+   }
+   ```
+   *Passes:* ARP, DHCPv4, IPv4 to `10.20.0.0/24` on TCP 22 and 443 and UDP 53 (anywhere), up to 2000
+   frames a second. *Dropped:* all IPv6 (so ND too), every other IPv4 destination and port, ICMP (not
+   listed), and anything over the caps. Stateless: a reply is judged by the same list on its own
+   ports, so a server answering from a port outside the list is dropped.
+
+An audit line for a refused frame (rate-limited per session and reason; the first of each reason per
+minute is always written, §11.3):
+
+```text
+l2 drop identity=lab-laptop key=SHA256:9uQ... tap=chisel-l2-0 mac=02:00:5e:00:00:07 peer=203.0.113.9 dir=to-lan reason=filter-deny frame=ipv4 src=10.20.0.7 dst=10.20.5.9 proto=tcp dport=3389 count=14 since=10:42:01
+```
+
+Fields are never frame payload: only the reason, the header facts the decision used, and the count since
+the last line.
 
 ### 5. The client
 
@@ -226,9 +310,12 @@ the rest.
 - **Same extension machinery and policy file.** `vpn` and `vpn-l2` are two capabilities; `--vpn` and
   `--vpn-l2` are two server flags; an identity's `vpn` object has `allow` (L3) or `l2` (this), not
   both in v1 (principle 3). A server may run both modes for different identities.
-- **Userspace stays the universal fallback** and the recommended mode for "reach these hosts". L2 is
-  for the cases L3 cannot do at all: DHCP, ARP-dependent devices, broadcast discovery, non-IP
-  protocols, Wake-on-LAN, a device or VM that must appear on the LAN with its own MAC.
+- **Userspace stays the universal fallback** and the recommended mode for "reach these hosts".
+  **Routed access covers most needs** without a bridge: the L3 VPN's hub routing between clients
+  (0013 §6), names of offered networks resolved on the offering client (crs-8q30), and an optional
+  mDNS/SSDP discovery relay between an offered LAN and VPN clients, without layer 2 (crs-pn4y). **L2 is
+  for what remains:** a DHCP address from the LAN, non-IP protocols, Wake-on-LAN, and a device or VM that
+  must appear on the LAN with its own MAC.
 - **The reverse VPN (0013) and L2** are separate. 0013 makes a client's LAN reachable by flows;
   an L2 offer would bridge a client's LAN to the server. It is a later bead if wanted (§10, question 2).
 - **QUIC and MASQUE** ([0008](0008-quic-data-path.md), [0009](0009-masque.md)): a datagram-capable
@@ -256,8 +343,8 @@ Each is a cost the maintainer accepts by turning the mode on. They go into `docs
    admin bridge. Documented, not solved.
 4. **Broadcast load over the tunnel.** A busy LAN delivers its broadcast and multicast to every
    port, so each client costs the LAN's chatter in bandwidth over a link that is much slower than
-   the LAN. The budget drops the excess (and counts it) rather than melting the carrier; a
-   `strict` mode (§10, question 6) would pass only unicast, ARP, DHCP and ND.
+   the LAN. The budget drops the excess (and counts it) rather than melting the carrier; 
+   strict mode (on by default, §4.1) passes only unicast, ARP, DHCP and ND.
 5. **TCP-in-TCP.** Inner TCP rides an outer TCP carrier: two retransmission loops stacked, and the
    collapse under loss that 0007 §1 gave as the reason for flows. The L2 mode accepts it, as OpenVPN
    over TCP and `ssh -w` do; the Bench-VPN `lossy` rows show the size of it. Use the L3 modes for
@@ -313,6 +400,9 @@ two TAPs as root, then runs the tests unprivileged):
 
 ### 10. Open questions, with a recommendation each
 
+The recommendations below are as first written; **§12 records the maintainer's decision on each**, and
+where it differs (questions 6 and 7), §12 and §4.1 govern.
+
 1. **A new capability or a mode of `vpn`?** *Recommendation:* new capability `vpn-l2` (§2). A
    mode field inside `vpn` would change what an agreed `vpn` means for old peers.
 2. **Which side bridges first?** *Recommendation:* the server in v1; the reverse (a client offering
@@ -331,10 +421,10 @@ two TAPs as root, then runs the tests unprivileged):
 5. **VLANs.** *Recommendation:* no tags on the wire; the VLAN is the bridge port's PVID. For
    per-identity VLANs, group the TAP pool (`--vpn-l2-taps chisel-l2-0:lab,chisel-l2-1:guest`) and let
    the identity name a group, rather than teaching chisel 802.1Q.
-6. **A `strict` mode** that passes only unicast, ARP, DHCP and ND (no mDNS/SSDP/NetBIOS
+6. **A `strict` mode** *(reversed, §12: on by default)* that passes only unicast, ARP, DHCP and ND (no mDNS/SSDP/NetBIOS
    multicast). *Recommendation:* off by default (the point of L2 is discovery to work) and
    offered as a per-identity option from the start; implementation bead after the base.
-7. **Per-frame L3 allow.** *Recommendation:* no. It is a packet filter inside chisel; the L3 VPN
+7. **Per-frame L3 allow.** *(Reversed in part, §12: an optional stateless filter is in.)* *Recommendation as first written:* no. It is a packet filter inside chisel; the L3 VPN
    exists for per-flow policy and the host's `nft` bridge family can filter at L2 for an admin who
    wants it.
 8. **One mode per session.** *Recommendation:* yes in v1 (principle 3); revisit if a real
@@ -469,6 +559,29 @@ Written first, red before green, each named in the bead that builds it:
 - **Audit.** `l2 attach`, `l2 detach` and `l2 refused` are written with identity, key fingerprint, TAP,
   MAC and peer for each case above, none with a secret or frame content, and refusals are rate-limited.
 
+### 12. The maintainer's decisions (review of 2026-12-07)
+
+**Where it lives.** Accepted for a **separate repository**, `chisel-rs-l2`, on the extension API of
+crs-3kjg. The core never contains bridging code, TAP handling or the `vpn-l2` wire: that keeps the
+LAN-bridging attack surface and its privileged setup out of every build that did not ask for it. The core
+supplies only the seams the extension needs (capability registration, the setup request, a channel type,
+the identity and policy evaluator, the audit writer).
+
+| Question | Decision |
+|---|---|
+| 1. Capability or mode | As recommended: a new capability `vpn-l2` |
+| 2. Which side bridges first | As recommended: the server; the reverse direction later, sharing the wire |
+| 3. Privilege for TAP and bridge | The **static pool** for now (admin-made, hardened and checked, §11.1). The helper's `open-tap` and `bridge-add` later, with the helper-side bridge allowlist and **no bridge creation** (§3) |
+| 4. MAC assignment | As recommended: server-assigned, derived from the identity, one per session; pinned (§11.3) |
+| 5. VLANs | **No tags in v1**; the VLAN is the bridge port's PVID and the TAP group (§4.2 example 2). 802.1Q on the wire is crs-enb8 (v0.5) |
+| 6. Strict mode | **Reversed: on by default** (§4.1). Only unicast, ARP, DHCP and IPv6 ND pass; mDNS, SSDP and NetBIOS are opt-in per identity |
+| 7. Per-frame L3 allow | **Reversed in part:** an optional, per-identity, **stateless** L3/L4 filter on frames using the shared allow/deny evaluator (§4.1); stateful filtering stays with the host's `nft` bridge family |
+| 8. One mode per session | As recommended: yes in v1 |
+| 9. Frame MTU | As recommended: the bridge's own |
+| 10. IPv6 and ND | As recommended: IPv6 allowed with the RA guard on. A direct peer-to-peer path between nodes that can reach each other (IPv6 or hole punching), with the chisel session as the control plane, is crs-agsy and would take frames off the TCP carrier |
+| 11. Naming | As recommended: `--vpn-l2`, `--vpn-l2-taps`, `--vpn-l2-tap`, `--vpn-l2-tap-fd`; capability `vpn-l2`; channel `vpn-frames@D`; request `vpn-l2-setup@D` |
+| 12. Platforms | As recommended: Linux only in v1 |
+
 ## Consequences
 
 - A client can join a remote LAN and take its DHCP lease, with ARP, broadcast, non-IP protocols and
@@ -480,7 +593,8 @@ Written first, red before green, each named in the bead that builds it:
   ([4.8](../security/threat-model.md)); each of its rows is a requirement on the implementation.
 - Wire and API additions are extension-only (0005): Go peers and `--extended`-less servers see no
   change, and the semver surface of `chisel_rs` grows only behind the existing `vpn` feature.
-- After acceptance, implementation beads in this order: (1) the `FrameDevice` seam and the Linux
+- After acceptance, and once the extension API (crs-3kjg) exists, implementation beads in the repository
+  `chisel-rs-l2`, in this order: (1) the `FrameDevice` seam and the Linux
   TAP device with a socket-pair double; (2) the wire (`vpn-l2`, setup, the frame channel) with the
   policy grammar and the filters; (3) the server's TAP pool and session claim; (4) the client's
   `--vpn-l2-tap`; (5) the privileged CI job with a bridge and a DHCP exchange; (6) docs, stats and
