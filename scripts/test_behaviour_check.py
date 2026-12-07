@@ -187,5 +187,94 @@ class BehaviourCheck(unittest.TestCase):
         self.assertEqual(first, (root / "docs" / "behaviour.md").read_text())
 
 
+EXT_DOC = DOC.replace(
+    "## 2. Second area",
+    """## 3. Extensions (chisel-rs only)
+
+| ID | Behaviour | Go source | Conformance | Rust today |
+|---|---|---|---|---|
+| B-020 | extension behaviour | n/a (extension) | `TestExtOne` (rust-rust), `TestExtTwo` | ✅ |
+
+## 2. Second area""",
+)
+EXT_GO = "package ext\n\n" + "".join(
+    f"func {n}(t *testing.T) {{}}\n" for n in ("TestExtOne", "TestExtTwo", "TestExtLoose")
+)
+
+
+def add_ext(root, expectations=None, go=EXT_GO):
+    """The extension suite: conformance/ext/*_test.go and expectations/ext/<combo>.txt."""
+    root = Path(root)
+    (root / "conformance" / "ext").mkdir()
+    (root / "conformance" / "ext" / "a_test.go").write_text(go)
+    (root / "conformance" / "expectations" / "ext").mkdir()
+    expectations = expectations or {"rust-rust": ["TestExtOne", "TestExtTwo", "TestExtLoose"]}
+    for combo in COMBOS:
+        names = expectations.get(combo, [])
+        (root / "conformance" / "expectations" / "ext" / f"{combo}.txt").write_text(
+            "# the extension suite\n" + "".join(n + "\n" for n in sorted(names))
+        )
+    return root
+
+
+class ExtensionSuite(unittest.TestCase):
+    """Decision 0005 section 6: rows for extension tests resolve against conformance/ext and
+    conformance/expectations/ext, not the parity suite."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+
+    def tree(self, expectations=None, ext_go=EXT_GO, doc=EXT_DOC):
+        root = make_tree(self.tmp, doc=doc)
+        return add_ext(root, expectations, ext_go)
+
+    def summary(self, root):
+        text = (root / "docs" / "behaviour.md").read_text()
+        return text.split(START)[1].split(END)[0]
+
+    def test_a_row_naming_an_extension_test_is_found_in_conformance_ext(self):
+        root = self.tree()
+        run(root, "--write")
+        r = run(root, "--check")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_check_fails_on_an_unknown_extension_test(self):
+        root = self.tree(ext_go=EXT_GO.replace("TestExtTwo", "TestExtRenamed"))
+        run(root, "--write")
+        r = run(root, "--check")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("B-020", r.stderr)
+        self.assertIn("TestExtTwo", r.stderr)
+
+    def test_check_fails_on_an_extension_test_no_ext_expectations_file_lists(self):
+        root = self.tree(expectations={"rust-rust": ["TestExtOne", "TestExtLoose"]})
+        run(root, "--write")
+        r = run(root, "--check")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("B-020", r.stderr)
+        self.assertIn("TestExtTwo", r.stderr)
+        self.assertIn("expectations/ext", r.stderr)
+
+    def test_extension_tests_are_not_reported_as_missing_from_parity_combos(self):
+        root = self.tree()
+        run(root, "--write")
+        s = self.summary(root)
+        self.assertIn("| Extensions (chisel-rs only) | 1 | 0 | 0 | 1 |", s)
+        self.assertNotIn("B-020:", s)
+
+    def test_report_names_the_combos_that_run_an_extension_test_and_orphans(self):
+        root = self.tree(
+            expectations={"rust-rust": ["TestExtOne", "TestExtTwo", "TestExtLoose"], "rust-go": ["TestExtOne"]}
+        )
+        r = run(root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        line = next(l for l in r.stdout.splitlines() if "TestExtOne" in l)
+        self.assertIn("rust-go", line)
+        self.assertIn("rust-rust", line)
+        self.assertIn("TestExtLoose", r.stdout.split("not referenced by any row")[1])
+
+
 if __name__ == "__main__":
     unittest.main()

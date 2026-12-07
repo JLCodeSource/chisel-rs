@@ -6,17 +6,22 @@ usage: behaviour-check [--root DIR] [--write | --check]
 With no mode flag, print a per-item report: for each catalogue row with
 tests, which combos (go-go, rust-go, go-rust, rust-rust) list them in
 conformance/expectations/<combo>.txt, plus Test functions in
-conformance/*_test.go that no row references.
+conformance/*_test.go (and conformance/ext/*_test.go) that no row references.
 
   --write  regenerate the block between <!-- SUMMARY:START --> and
            <!-- SUMMARY:END --> in docs/behaviour.md.
   --check  exit 1 if the committed summary is stale or a row names a test
-           that does not exist as a Test function in conformance/*_test.go.
+           that does not exist as a Test function in conformance/*_test.go or
+           conformance/ext/*_test.go, or an extension test is in no
+           conformance/expectations/ext/<combo>.txt.
 
 Reading the Conformance cell of a row:
   * `TestName` tokens in backticks are tests. `…Suffix` shorthand is ignored.
   * tests present -> covered; also containing "UNCOVERED" -> covered (partial).
   * no tests and "UNCOVERED" -> UNCOVERED.
+  * extension tests (conformance/ext, decision 0005 section 6) are listed in
+    conformance/expectations/ext/<combo>.txt only for the combos that can run
+    them, so they are never reported as missing from a parity combo.
   * no tests otherwise (n/a, "§4", "see those rows") -> excluded from counts.
 """
 
@@ -24,6 +29,7 @@ import argparse
 import re
 import sys
 import textwrap
+from dataclasses import dataclass
 from pathlib import Path
 
 COMBOS = ("go-go", "rust-go", "go-rust", "rust-rust")
@@ -94,9 +100,44 @@ def load_expectations(root):
     return {c: read_names(base / f"{c}.txt") | read_names(base / "slow" / f"{c}.txt") for c in COMBOS}
 
 
-def load_tests(root):
+def load_ext_expectations(root):
+    """Per combo, the extension tests expected to pass (conformance/expectations/ext)."""
+    base = root / "conformance" / "expectations" / "ext"
+    return {c: read_names(base / f"{c}.txt") for c in COMBOS}
+
+
+@dataclass
+class Suites:
+    """What the tests and expectations files say exists: the parity suite
+    (conformance/*_test.go, expectations/<combo>.txt) and the extension suite
+    (conformance/ext, expectations/ext/<combo>.txt)."""
+
+    parity: set
+    ext: set
+    expect: dict
+    ext_expect: dict
+
+    @property
+    def known(self):
+        return self.parity | self.ext
+
+    def ext_combos(self, test):
+        return [c for c in COMBOS if test in self.ext_expect[c]]
+
+
+def load_suites(root):
+    return Suites(
+        load_tests(root),
+        load_tests(root, "ext"),
+        load_expectations(root),
+        load_ext_expectations(root),
+    )
+
+
+def load_tests(root, subdir=""):
+    """Test functions in conformance/<subdir>/*_test.go."""
     names = set()
-    for path in sorted((root / "conformance").glob("*_test.go")):
+    for path in sorted((root / "conformance" / subdir).glob("*_test.go")):
         names.update(FUNC_RE.findall(path.read_text()))
     return names
 
@@ -152,7 +193,7 @@ def replace_summary(text, body):
 
 
 def annotate_missing(rows, tests, expect):
-    """Record on each row which combos lack each of its (existing) tests."""
+    """Record on each row which combos lack each of its (existing) parity tests."""
     for r in rows:
         for t in r.tests:
             lacking = [c for c in COMBOS if t not in expect[c]]
@@ -160,20 +201,22 @@ def annotate_missing(rows, tests, expect):
                 r.missing[t] = lacking
 
 
-def print_report(rows, tests):
+def print_report(rows, suites):
     for r in rows:
         if not r.tests:
             continue
         print(f"{r.id} {short(r.behaviour, 60)}")
         for t in r.tests:
-            if t not in tests:
+            if t in suites.ext:
+                state = "extension suite: " + (", ".join(suites.ext_combos(t)) or "in no combo")
+            elif t not in suites.parity:
                 state = "NO SUCH TEST"
             elif t in r.missing:
                 state = "missing from " + ", ".join(r.missing[t])
             else:
                 state = "all four combos"
             print(f"    {t}: {state}")
-    orphans = sorted(tests - {t for r in rows for t in r.tests})
+    orphans = sorted(suites.known - {t for r in rows for t in r.tests})
     print(f"\n{len(orphans)} tests not referenced by any row:")
     for t in orphans:
         print(f"    {t}")
@@ -191,17 +234,20 @@ def main():
     text = doc.read_text()
     rows = parse_catalogue(text)
     areas = list(dict.fromkeys(r.area for r in rows))
-    tests = load_tests(args.root)
-    expect = load_expectations(args.root)
-    annotate_missing(rows, tests, expect)
-    unknown = [(r.id, t) for r in rows for t in r.tests if t not in tests]
+    suites = load_suites(args.root)
+    annotate_missing(rows, suites.parity - suites.ext, suites.expect)
+    unknown = [(r.id, t) for r in rows for t in r.tests if t not in suites.known]
+    unlisted = [
+        (r.id, t) for r in rows for t in r.tests if t in suites.ext and not suites.ext_combos(t)
+    ]
     body = build_summary(rows, areas)
 
     if args.write:
         doc.write_text(replace_summary(text, body))
         return 0
     if args.check:
-        problems = [f"{i}: test {t} not found in conformance/*_test.go" for i, t in unknown]
+        problems = [f"{i}: test {t} not found in conformance/*_test.go or conformance/ext" for i, t in unknown]
+        problems += [f"{i}: extension test {t} is in no conformance/expectations/ext/<combo>.txt" for i, t in unlisted]
         if START not in text or END not in text:
             problems.append("docs/behaviour.md has no SUMMARY block")
         elif replace_summary(text, body) != text:
@@ -212,7 +258,7 @@ def main():
             print(p, file=sys.stderr)
         return 1 if problems else 0
 
-    print_report(rows, tests)
+    print_report(rows, suites)
     return 0
 
 
