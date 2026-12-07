@@ -13,8 +13,9 @@ conformance/*_test.go (and conformance/ext/*_test.go) that no row references.
   --check  exit 1 if the committed summary is stale, a row names a test
            that does not exist as a Test function in conformance/*_test.go or
            conformance/ext/*_test.go, an extension test is in no
-           conformance/expectations/ext/<combo>.txt, or two rows have the same
-           text (a renumbering leftover).
+           conformance/expectations/ext/<combo>.txt, an extension test is
+           named by no row (every extension test is documented), or two rows
+           have the same text (a renumbering leftover).
 
 Reading the Conformance cell of a row:
   * `TestName` tokens in backticks are tests. `…Suffix` shorthand is ignored.
@@ -252,6 +253,7 @@ def main():
     unlisted = [
         (r.id, t) for r in rows for t in r.tests if t in suites.ext and not suites.ext_combos(t)
     ]
+    rowless = sorted(suites.ext - {t for r in rows for t in r.tests})
     body = build_summary(rows, areas)
 
     if args.write:
@@ -260,6 +262,7 @@ def main():
     if args.check:
         problems = [f"{i}: test {t} not found in conformance/*_test.go or conformance/ext" for i, t in unknown]
         problems += [f"{i}: extension test {t} is in no conformance/expectations/ext/<combo>.txt" for i, t in unlisted]
+        problems += [f"extension test {t} has no row in docs/behaviour.md" for t in rowless]
         problems += [
             f"{' and '.join(ids)} have the same text: keep the number others cite, drop the rest"
             for ids in duplicate_rows(text)
