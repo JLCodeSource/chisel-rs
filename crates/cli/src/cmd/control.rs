@@ -14,7 +14,18 @@
 //! `not-negotiated` and `connection` from the client, and `bad-request` for a line that is no
 //! request.
 
-use std::path::{Path, PathBuf};
+#[cfg(any(windows, test))]
+mod pipe;
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+#[allow(unsafe_code)] // the pipe's security descriptor and token calls; docs/security/unsafe.md
+mod windows;
+#[cfg(unix)]
+pub use unix::Control;
+#[cfg(windows)]
+pub use windows::Control;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -173,70 +184,13 @@ async fn answer(client: &Client, line: &str) -> Reply {
     }
 }
 
-/// The listening control socket; the file is removed when this is dropped.
-pub struct Control {
-    listener: tokio::net::UnixListener,
-    path: PathBuf,
-}
-
-impl Control {
-    /// Binds the socket at `path`, mode 0600, in a directory the user owns. A stale socket
-    /// that nobody answers on is replaced; a live one is an error.
-    pub fn bind(path: &str) -> Result<Control, String> {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let fail = |e: &dyn std::fmt::Display| format!("control socket {path}: {e}");
-        let path = PathBuf::from(path);
-        if path.exists() {
-            if std::os::unix::net::UnixStream::connect(&path).is_ok() {
-                return Err(fail(&"in use by another process"));
-            }
-            std::fs::remove_file(&path).map_err(|e| fail(&e))?;
-        }
-        let listener = tokio::net::UnixListener::bind(&path).map_err(|e| fail(&e))?;
-        let control = Control { listener, path };
-        let path = &control.path;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| fail(&e))?;
-        let me = std::fs::metadata(path).map_err(|e| fail(&e))?.uid();
-        let dir = match path.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
-        let owner = std::fs::metadata(dir).map_err(|e| fail(&e))?.uid();
-        if owner != me {
-            return Err(fail(&"its directory must belong to this user"));
-        }
-        Ok(control)
-    }
-
-    /// Serves connections until the task is dropped. Only peers running as this user (the
-    /// socket file's owner) are answered.
-    pub async fn serve(self, client: Arc<Client>) {
-        use std::os::unix::fs::MetadataExt;
-        let Ok(me) = std::fs::metadata(&self.path).map(|m| m.uid()) else {
-            return;
-        };
-        loop {
-            let Ok((conn, _)) = self.listener.accept().await else {
-                continue;
-            };
-            if conn.peer_cred().map(|c| c.uid()).ok() != Some(me) {
-                continue;
-            }
-            tokio::spawn(session(conn, Arc::clone(&client)));
-        }
-    }
-}
-
-impl Drop for Control {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-async fn session(conn: tokio::net::UnixStream, client: Arc<Client>) {
+/// One connection: a reply line per request line, until the peer hangs up.
+async fn session<S>(conn: S, client: Arc<Client>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite,
+{
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let (read, mut write) = conn.into_split();
+    let (read, mut write) = tokio::io::split(conn);
     let mut lines = BufReader::new(read).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let reply = answer(&client, &line).await;
@@ -246,6 +200,19 @@ async fn session(conn: tokio::net::UnixStream, client: Arc<Client>) {
             return;
         }
     }
+}
+
+#[cfg(unix)]
+fn connect(path: &str) -> Result<std::os::unix::net::UnixStream, String> {
+    std::os::unix::net::UnixStream::connect(path).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+use windows::connect;
+
+#[cfg(not(any(unix, windows)))]
+fn connect(_: &str) -> Result<std::fs::File, String> {
+    Err("--control is not supported on this platform".into())
 }
 
 /// `chisel mapping`: change a running client's dynamic mappings through its control socket.
@@ -295,7 +262,7 @@ pub fn run(args: MappingArgs) -> Result<(), String> {
         Op::List => Request::List,
     };
     let fail = |e: &dyn std::fmt::Display| format!("control socket {}: {e}", args.control);
-    let mut conn = std::os::unix::net::UnixStream::connect(&args.control).map_err(|e| fail(&e))?;
+    let mut conn = connect(&args.control).map_err(|e| fail(&e))?;
     let mut line = serde_json::to_string(&request).expect("a request serialises");
     line.push('\n');
     conn.write_all(line.as_bytes()).map_err(|e| fail(&e))?;

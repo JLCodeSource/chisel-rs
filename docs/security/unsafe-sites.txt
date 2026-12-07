@@ -1,5 +1,6 @@
 # Every `unsafe` in the tree (scripts/unsafe-check, docs/security/unsafe.md):
 #   <path> <count> <test fn that exercises it>
+crates/cli/src/cmd/control/windows.rs 14 control_pipe_speaks_json_lines
 crates/cli/tests/logging.rs 1 tls_handshake_errors_reach_the_sink_without_a_prefix
 crates/client/src/vpn/tun.rs 12 a_real_tun_carries_packets_both_ways
 crates/core/src/errno.rs 1 format_message_asks_for_us_english

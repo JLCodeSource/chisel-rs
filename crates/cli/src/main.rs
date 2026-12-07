@@ -1,6 +1,6 @@
 //! The `chisel` binary: `chisel server`, `chisel client` and `chisel mapping`.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod argv;
 mod cmd;
@@ -29,8 +29,8 @@ enum Command {
     Server(ServerArgs),
     /// Runs chisel in client mode
     Client(ClientArgs),
-    /// Changes a running client's dynamic mappings through its `--control` socket
-    #[cfg(unix)]
+    /// Changes a running client's dynamic mappings through its `--control` socket or pipe
+    #[cfg(any(unix, windows))]
     Mapping(cmd::control::MappingArgs),
 }
 
@@ -82,7 +82,7 @@ impl Command {
                 .and_then(|()| a.flags_need_domain()),
             Command::Client(a) => cmd::require_extended(a.extended, &a.extension_flags())
                 .and_then(|()| a.vpn_flags_need_vpn_socks()),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Command::Mapping(_) => Ok(()),
         }
     }
@@ -103,7 +103,7 @@ fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Some(Command::Server(args)) => cmd::server::run(args),
         Some(Command::Client(args)) => cmd::client::run(args),
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         Some(Command::Mapping(args)) => cmd::control::run(args),
         None => Err("a command is required".into()),
     }

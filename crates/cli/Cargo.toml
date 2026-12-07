@@ -40,6 +40,10 @@ tokio = { workspace = true, optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true }
 
+# The Windows control pipe: owner-only DACL and a peer check (decision 0011 §8).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Pipes", "Win32_System_Threading"] }
+
 [[bin]]
 name = "chisel"
 path = "src/main.rs"
