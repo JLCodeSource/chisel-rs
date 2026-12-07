@@ -33,6 +33,13 @@ PUBLIC_TEST_KEYS = {
     "crates/server/src/acme.rs": "an account key written by Go, to prove the PEM round trip",
 }
 
+# path -> why it writes a key header with no key in it. gitleaks' `private-key` rule reads the
+# header and what follows it; these build the key at run time, so none is committed.
+HEADER_ONLY = {
+    "e2e/vpn_test.go": "writes the OPENSSH header for a client key the test generates at run time",
+}
+HEADER = "-----BEGIN OPENSSH " + "PRIVATE KEY-----"
+
 
 def tracked_files():
     out = subprocess.run(
@@ -68,6 +75,14 @@ class PrivateKeys(unittest.TestCase):
                     f"{prefix} holds no key: remove it from the list",
                 )
 
+    def test_every_header_only_file_still_writes_a_header_and_holds_no_key(self):
+        for path, why in HEADER_ONLY.items():
+            with self.subTest(path=path):
+                self.assertTrue(why)
+                text = (ROOT / path).read_text()
+                self.assertIn(HEADER, text, f"{path} writes no key header: remove it from the list")
+                self.assertNotIn(path, key_files())
+
     def test_the_detector_sees_a_key_and_not_a_header(self):
         body = "A" * 64
         # Built from parts, so this file holds no key header of its own for a scanner to find.
@@ -83,6 +98,19 @@ class Config(unittest.TestCase):
 
     def test_it_extends_the_default_rules(self):
         self.assertRegex(self.text, r"(?m)^useDefault\s*=\s*true")
+
+    def test_header_only_files_are_allowed_for_the_private_key_rule_alone(self):
+        blocks = re.split(r"(?m)^\[\[allowlists\]\]", self.text)[1:]
+        for path in HEADER_ONLY:
+            with self.subTest(path=path):
+                pattern = "^" + re.escape(path) + "$"
+                scoped = [
+                    b
+                    for b in blocks
+                    if re.search(r'(?m)^targetRules\s*=\s*\["private-key"\]\s*$', b)
+                    and pattern in b
+                ]
+                self.assertEqual(len(scoped), 1, f"{path} needs a private-key-only allowlist entry")
 
     def test_every_allowed_path_or_pattern_has_a_reason(self):
         for block in re.split(r"(?m)^\[\[allowlists\]\]", self.text)[1:]:
