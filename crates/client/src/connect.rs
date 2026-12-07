@@ -1004,7 +1004,7 @@ where
                     |tls| {
                         *group.lock().unwrap() = tls
                             .negotiated_key_exchange_group()
-                            .map(|g| format!("{:?}", g.name()));
+                            .map(|g| chisel_core::tls::group_label(g.name()).to_owned());
                     },
                 )
                 .await

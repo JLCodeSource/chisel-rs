@@ -27,6 +27,23 @@ pub fn pq_provider() -> Arc<CryptoProvider> {
     })
 }
 
+/// The name of a TLS key-exchange group, from a fixed table. The log lines name the group
+/// this way, not by formatting what the connection returned, so no value derived from the
+/// connection (which holds certificates) reaches a log (CodeQL `rust/cleartext-logging`).
+pub fn group_label(group: rustls::NamedGroup) -> &'static str {
+    use rustls::NamedGroup as G;
+    match group {
+        G::X25519MLKEM768 => "X25519MLKEM768",
+        G::secp256r1MLKEM768 => "secp256r1MLKEM768",
+        G::X25519 => "X25519",
+        G::X448 => "X448",
+        G::secp256r1 => "secp256r1",
+        G::secp384r1 => "secp384r1",
+        G::secp521r1 => "secp521r1",
+        _ => "other",
+    }
+}
+
 /// Go's `tls.LoadX509KeyPair(cert, key)` plus `addCA`, as a rustls server config
 /// (`server/server_listen.go:89-106`). With `ca`, clients must present a certificate it signed.
 /// With `require_pq`, only the hybrid post-quantum groups are offered ([`pq_provider`]).

@@ -243,7 +243,7 @@ struct Origin {
 /// The name of the TLS key-exchange group `conn` negotiated, as `X25519MLKEM768`.
 fn tls_group(conn: &tokio_rustls::rustls::ServerConnection) -> Option<String> {
     conn.negotiated_key_exchange_group()
-        .map(|g| format!("{:?}", g.name()))
+        .map(|g| chisel_core::tls::group_label(g.name()).to_owned())
 }
 
 async fn connection(
