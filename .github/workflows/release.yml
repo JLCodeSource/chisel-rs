@@ -117,19 +117,22 @@ jobs:
         if: matrix.linux
         run: cargo build --release --locked -p chisel-rs-tun-helper --target ${{ matrix.target }}
       - name: Package
+        env:
+          WINDOWS: ${{ matrix.windows }}
+          LINUX: ${{ matrix.linux }}
         run: |
           name="chisel-rs_${VERSION}_${{ matrix.label }}"
           bin=chisel
-          if [ "${{ matrix.windows }}" = true ]; then bin=chisel.exe; fi
+          if [ "$WINDOWS" = true ]; then bin=chisel.exe; fi
           echo "BIN=$bin" >> "$GITHUB_ENV"
           mkdir -p "dist/$name"
           cp "target/${{ matrix.target }}/release/$bin" LICENSE README.md "dist/$name/"
-          if [ "${{ matrix.linux }}" = true ]; then
+          if [ "$LINUX" = true ]; then
             cp "target/${{ matrix.target }}/release/chisel-tun-helper" \
               crates/tun-helper/systemd/chisel-tun-helper.service "dist/$name/"
           fi
           cd dist
-          if [ "${{ matrix.windows }}" = true ]; then
+          if [ "$WINDOWS" = true ]; then
             7z a -tzip "$name.zip" "$name" >/dev/null
             echo "ARCHIVE=$name.zip" >> "$GITHUB_ENV"
           else
@@ -139,6 +142,8 @@ jobs:
           echo "NAME=$name" >> "$GITHUB_ENV"
       - name: Verify the archive unpacks and the binary reports the version
         working-directory: dist
+        env:
+          LINUX: ${{ matrix.linux }}
         run: |
           rm -rf "$NAME"
           mkdir unpack
@@ -151,7 +156,7 @@ jobs:
           got="$("unpack/$NAME/$BIN" --version | tr -d '\r')"
           echo "chisel --version: $got"
           test "$got" = "$VERSION"
-          if [ "${{ matrix.linux }}" = true ]; then
+          if [ "$LINUX" = true ]; then
             test -s "unpack/$NAME/chisel-tun-helper.service"
             "unpack/$NAME/chisel-tun-helper" --help | grep -q '^usage: chisel-tun-helper'
           fi
