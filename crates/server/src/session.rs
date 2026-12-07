@@ -966,29 +966,10 @@ impl ChiselHandler {
                 Ok(flow) => return Ok(VpnTarget::Hub(dst, flow)),
                 // Not an offered network: an ordinary flow, below.
                 Err(FlowError::NotOffered) => {}
-                Err(FlowError::Denied(why)) => {
-                    denied("policy", &why);
-                    return Err(prohibited(&format!("vpn flow to {dst} not allowed")));
-                }
-                Err(FlowError::Offline | FlowError::Reserved) => {
-                    denied("offered network", "");
-                    return Err(prohibited(&format!(
-                        "vpn flow to {dst} not allowed: in an offered network"
-                    )));
-                }
-                Err(FlowError::Limit) => {
-                    denied("owner at its flow limit", "");
-                    return Err(ChannelOpenFailure::Other {
-                        code: 4,
-                        reason: format!("too many vpn flows to the client that offers {dst}"),
-                    });
-                }
-                Err(FlowError::Refused(text)) => return Err(prohibited(&text)),
-                Err(FlowError::Failed(text)) => {
-                    return Err(ChannelOpenFailure::Other {
-                        code: 2,
-                        reason: text,
-                    });
+                Err(e) => {
+                    let (label, why, refusal) = e.hub_refusal(dst);
+                    denied(label, &why);
+                    return Err(refusal);
                 }
             }
         }

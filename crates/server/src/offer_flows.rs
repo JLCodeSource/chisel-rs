@@ -17,6 +17,7 @@ use chisel_core::policy::{self, Consumer, Lists, Rule};
 use chisel_core::prefix::Prefix;
 use chisel_core::vpn::VpnPolicy;
 use chisel_tunnel::socks;
+use russh::ChannelOpenFailure;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::vpn::Offers;
@@ -179,15 +180,6 @@ impl Offers {
         self.registry.lock().unwrap().set_reserved(reserved);
     }
 
-    /// Whether `ip` is in an offer, owned now or not, or in a prefix some identity may offer:
-    /// such a destination is never reached through the server's own network (0013 §8).
-    pub fn is_offered(&self, ip: std::net::IpAddr) -> bool {
-        !matches!(
-            self.registry.lock().unwrap().route(ip, Instant::now()),
-            Route::Unoffered
-        )
-    }
-
     /// Open a `proto` flow to `dst` for `@local`.
     pub async fn open(&self, dst: SocketAddr, proto: Proto) -> Result<Flow, FlowError> {
         let owner = self.owner_of(dst)?;
@@ -344,6 +336,46 @@ impl FlowError {
             FlowError::Denied(_) | FlowError::Refused(_) => 403,
             FlowError::Limit => 503,
             _ => 502,
+        }
+    }
+}
+
+impl FlowError {
+    /// Why a client's flow to `dst` was not routed to an owner, for the log, and the
+    /// channel-open refusal for the client (0013 §6). Not for [`FlowError::NotOffered`]: such
+    /// a flow is an ordinary one.
+    pub fn hub_refusal(&self, dst: SocketAddr) -> (&'static str, String, ChannelOpenFailure) {
+        use chisel_tunnel::ssh::prohibited;
+        match self {
+            FlowError::Denied(why) => (
+                "policy",
+                why.clone(),
+                prohibited(&format!("vpn flow to {dst} not allowed")),
+            ),
+            FlowError::NotOffered | FlowError::Offline | FlowError::Reserved => (
+                "offered network",
+                String::new(),
+                prohibited(&format!(
+                    "vpn flow to {dst} not allowed: in an offered network"
+                )),
+            ),
+            FlowError::Limit => (
+                "owner at its flow limit",
+                String::new(),
+                ChannelOpenFailure::Other {
+                    code: 4,
+                    reason: format!("too many vpn flows to the client that offers {dst}"),
+                },
+            ),
+            FlowError::Refused(text) => ("refused", text.clone(), prohibited(text)),
+            FlowError::Failed(text) => (
+                "failed",
+                text.clone(),
+                ChannelOpenFailure::Other {
+                    code: 2,
+                    reason: text.clone(),
+                },
+            ),
         }
     }
 }
