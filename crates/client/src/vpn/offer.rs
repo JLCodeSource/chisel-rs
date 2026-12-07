@@ -155,7 +155,7 @@ impl Vpn {
                 let offer = chisel_core::offers::Offer::from_wire(&r.offer).map_err(invalid)?;
                 info!(
                     self.log,
-                    "VPN: offer {offer} refused: {}: {}", r.code, r.reason
+                    "VPN: server refused offer {offer}: {} ({})", r.code, r.reason
                 );
                 Ok(RefusedOffer {
                     offer: Offer(offer),
@@ -165,6 +165,9 @@ impl Vpn {
             })
             .collect::<Result<Vec<_>, OfferError>>()?;
         let accepted = self.within_configured(accepted);
+        for offer in &accepted {
+            info!(self.log, "VPN: offer {offer} accepted");
+        }
         self.set_offered(domain, accepted.clone());
         Ok(OfferStatus {
             accepted: accepted.into_iter().map(Offer).collect(),

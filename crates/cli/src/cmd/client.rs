@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use chisel_core::duration::parse_duration;
-use chisel_rs::client::vpn::{Route, RouteError, VpnConfig};
+use chisel_rs::client::vpn::{Offer, Route, RouteError, VpnConfig};
 use chisel_rs::client::{Client, Config};
 use clap::Args;
 
@@ -19,7 +19,7 @@ pub struct ClientArgs {
     #[arg(value_name = "server")]
     pub server: String,
     /// Remotes tunneled through the server, e.g. 3000, 3000:google.com:80, R:2222:localhost:22.
-    #[arg(value_name = "remote", required_unless_present_any = ["vpn_socks", "vpn_http", "vpn_tun_fd", "control"])]
+    #[arg(value_name = "remote", required_unless_present_any = ["vpn_socks", "vpn_http", "vpn_tun_fd", "vpn_offer", "control"])]
     pub remotes: Vec<String>,
     /// Fingerprint of the server's public key for host-key validation.
     #[arg(long)]
@@ -99,6 +99,11 @@ pub struct ClientArgs {
     /// feature. Needs `--extended`.
     #[arg(long)]
     pub vpn_tun_fd: Option<i32>,
+    /// A network to offer to the server, as `NET[:PORTS][/PROTO]` (repeatable): the server's
+    /// proxies and other VPN clients may then reach it through this client (decision 0013).
+    /// Needs `--extended`.
+    #[arg(long)]
+    pub vpn_offer: Vec<String>,
     /// Serve the mapping operations on this Unix socket (decision 0011 §8), for
     /// `chisel mapping`; needs `--extended`.
     #[arg(long)]
@@ -131,10 +136,24 @@ impl ClientArgs {
         if self.vpn_tun_fd.is_some() {
             used.push("--vpn-tun-fd");
         }
+        if !self.vpn_offer.is_empty() {
+            used.push("--vpn-offer");
+        }
         if self.control.is_some() {
             used.push("--control");
         }
         used
+    }
+
+    /// Whether the offers are all this client was asked to do: no remote, proxy or control
+    /// socket. Then a client none of whose offers stands has nothing to do (decision 0013 §7).
+    fn offers_only(&self) -> bool {
+        !self.vpn_offer.is_empty()
+            && self.remotes.is_empty()
+            && self.vpn_socks.is_none()
+            && self.vpn_http.is_none()
+            && self.vpn_tun_fd.is_none()
+            && self.control.is_none()
     }
 
     /// `--vpn-route` without a way to carry the VPN (`--vpn-socks`, `--vpn-http` or
@@ -162,10 +181,22 @@ fn routes(args: &ClientArgs) -> Result<Vec<Route>, String> {
         .collect()
 }
 
-/// The VPN of `--vpn-socks` and `--vpn-route`, or `None` without them. (`--vpn-tun-fd`'s is
+/// The networks of `--vpn-offer`, each a usage error naming the flag when it is not one.
+fn offers(args: &ClientArgs) -> Result<Vec<Offer>, String> {
+    args.vpn_offer
+        .iter()
+        .map(|o| {
+            o.parse()
+                .map_err(|e: String| format!("invalid value for flag --vpn-offer: {e}"))
+        })
+        .collect()
+}
+
+/// The VPN of `--vpn-socks`, `--vpn-route` and `--vpn-offer`, or `None` without a proxy or an
+/// offer. (`--vpn-tun-fd`'s is
 /// made by [`tun_vpn`], which needs the runtime.)
 fn vpn_config(args: &ClientArgs) -> Result<Option<VpnConfig>, String> {
-    if args.vpn_socks.is_none() && args.vpn_http.is_none() {
+    if args.vpn_socks.is_none() && args.vpn_http.is_none() && args.vpn_offer.is_empty() {
         return Ok(None);
     }
     let invalid = |flag: &str, why: String| format!("invalid value for flag {flag}: {why}");
@@ -185,6 +216,7 @@ fn vpn_config(args: &ClientArgs) -> Result<Option<VpnConfig>, String> {
     vpn.socks = listen("--vpn-socks", &args.vpn_socks)?;
     vpn.http = listen("--vpn-http", &args.vpn_http)?;
     vpn.routes = routes(args)?;
+    vpn.offers = offers(args)?;
     Ok(Some(vpn))
 }
 
@@ -205,6 +237,7 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
         Some((vpn, tasks)) => (Some(vpn), Some(tasks)),
         None => (vpn_config(&args)?, None),
     };
+    let offers_only = args.offers_only();
     super::warnings::warn_client(&args);
     let mut headers = headers::parse_headers(&args.header)?;
     let server_name =
@@ -245,7 +278,7 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
     }
     // Held to here: the packet tasks of `--vpn-tun-fd` stop when it ends.
     runtime
-        .block_on(serve(client, args.control))
+        .block_on(serve(client, args.control, offers_only))
         .map_err(|e| e.to_string())
 }
 
@@ -265,6 +298,7 @@ fn tun_vpn(
         .map_err(|e| format!("TUN fd {fd}: {e}"))?;
     let mut vpn = VpnConfig::new(device);
     vpn.routes = routes(args)?;
+    vpn.offers = offers(args)?;
     Ok(Some((vpn, tasks)))
 }
 
@@ -280,7 +314,13 @@ fn tun_vpn(args: &ClientArgs) -> Result<Option<(VpnConfig, ())>, String> {
 }
 
 /// Start `client` (and its `--control` socket), then run until it ends or is interrupted.
-async fn serve(client: std::sync::Arc<Client>, control_path: Option<String>) -> Result<(), Error> {
+/// With `offers_only`, it ends with an error as soon as the server's answer leaves no offer
+/// standing.
+async fn serve(
+    client: std::sync::Arc<Client>,
+    control_path: Option<String>,
+    offers_only: bool,
+) -> Result<(), Error> {
     let interrupt = chisel_core::signal::install();
     // Bound before connecting, so a bad path fails at start-up; removed at exit.
     let _control = match &control_path {
@@ -288,7 +328,32 @@ async fn serve(client: std::sync::Arc<Client>, control_path: Option<String>) -> 
         None => None,
     };
     client.start().await?;
-    Ok(wait_or_interrupt(interrupt, || client.wait(), || client.close()).await?)
+    let run =
+        async { Ok(wait_or_interrupt(interrupt, || client.wait(), || client.close()).await?) };
+    if !offers_only {
+        return run.await;
+    }
+    tokio::select! {
+        result = run => result,
+        why = no_offer_stands(&client) => {
+            client.close();
+            Err(Error::Offers(why))
+        }
+    }
+}
+
+/// Resolves, with the reason, once the server has answered this client's offers and accepted
+/// none (or refused the request): the refusals are in the log already.
+async fn no_offer_stands(client: &Client) -> String {
+    loop {
+        match client.offers() {
+            Some(Ok(status)) if status.accepted.is_empty() => {
+                return "no offer was accepted".into();
+            }
+            Some(Err(e)) => return e.to_string(),
+            _ => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    }
 }
 
 /// Serve `--control` for `client`; the returned guard stops it and removes the socket.
@@ -321,6 +386,7 @@ impl Drop for ControlTask {
 enum Error {
     Client(chisel_rs::client::Error),
     Control(String),
+    Offers(String),
 }
 
 impl From<chisel_rs::client::Error> for Error {
@@ -333,7 +399,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Client(e) => e.fmt(f),
-            Error::Control(m) => f.write_str(m),
+            Error::Control(m) | Error::Offers(m) => f.write_str(m),
         }
     }
 }
