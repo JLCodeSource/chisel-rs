@@ -781,6 +781,57 @@ pub(crate) mod tests {
         );
     }
 
+    /// 0013 §8: an echo to an offered or offerable prefix is dropped, not sent out through the
+    /// server's own network, though the identity's allow covers it; one to any other allowed
+    /// address still goes.
+    #[tokio::test]
+    async fn an_echo_into_an_offered_or_offerable_prefix_is_dropped() {
+        let (_file, ids) = alice_with_vpn("offered");
+        let offers = Arc::new(Offers::new(
+            Duration::from_secs(600),
+            chisel_core::offers::Limits::default(),
+        ));
+        offers.set_reserved(vec!["10.8.0.0/16".parse().unwrap(), "fd00:8::/32".parse().unwrap()]);
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (egress, mut test) = test_egress();
+        let principal = Principal {
+            name: "alice".into(),
+            fingerprint: alice().fingerprint.clone(),
+        };
+        let served = tokio::spawn(serve_packets(
+            server,
+            1400,
+            egress(&principal),
+            LivePolicy::new(ids.clone(), "alice").refusing_offers(Some(offers)),
+            crate::log::stderr(),
+            "session#1: vpn".into(),
+        ));
+        let mut client = client;
+        let through4 = ipv4(ICMP, [10, 0, 0, 5]);
+        let through6 = ipv6(ICMPV6, "fd00::5");
+        client
+            .write_all(&frames(&[
+                ipv4(ICMP, [10, 8, 0, 5]),
+                through4.clone(),
+                ipv6(ICMPV6, "fd00:8::5"),
+                through6.clone(),
+            ]))
+            .await
+            .unwrap();
+        assert_eq!(test.next().await, Some(through4));
+        assert_eq!(test.next().await, Some(through6));
+        assert_eq!(test.next().await, None);
+        drop(client);
+        assert_eq!(
+            served.await.unwrap(),
+            Counts {
+                sent: 2,
+                received: 0,
+                dropped: 2
+            }
+        );
+    }
+
     /// §2.2: what the egress sends back reaches the client as frames.
     #[tokio::test]
     async fn egress_packets_reach_the_client_framed() {
