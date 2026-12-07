@@ -464,7 +464,11 @@ impl Registry {
         self.release(now);
         self.claims.retain(|c| c.owner != identity);
         let mut declared = Declared::default();
-        for offer in offers {
+        for mut offer in offers {
+            offer
+                .domains
+                .iter_mut()
+                .for_each(|d| d.make_ascii_lowercase());
             let refusal = if let Some(why) = limits.invalid(&offer.net) {
                 Some(Refusal::new(Code::Invalid, why))
             } else if !authorised.iter().any(|r| offer.authorised_by(r)) {
@@ -520,7 +524,8 @@ impl Registry {
             ));
         }
         for domain in &offer.domains {
-            if parse_domain_claim(domain).is_err_and(|_| true) || domain.starts_with("*.") {
+            // A claim is a plain suffix: the wildcard form belongs to the rule's entries.
+            if parse_domain_claim(domain).is_err() || domain.starts_with("*.") {
                 return Some(Refusal::new(
                     Code::Invalid,
                     "not a DNS suffix of two or more labels",
