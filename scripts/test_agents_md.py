@@ -24,7 +24,7 @@ def push_rules(text):
     return [
         line
         for line in text.splitlines()
-        if re.match(r"- (Also )?[Bb]efore every push", line)
+        if re.match(r"- (Also )?before every push", line, re.IGNORECASE)
     ]
 
 
