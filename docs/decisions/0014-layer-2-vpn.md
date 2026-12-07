@@ -5,6 +5,11 @@ the maintainer have reviewed it and implementation beads are cut. The maintainer
 **one option among several, never the default, with the trade-offs logged**; §1 and §7 are written
 to that.
 
+**Amended after the maintainer's review (bead crs-o4mp):** even where the TAP pool exists on the
+box, only authorised users may ever reach the LAN through it. §11 is that requirement and is
+**decided** (the maintainer's), apart from the optional items it marks; it adds checks to §3, §4 and
+§9 and settles parts of questions 3 and 4 of §10. Status stays proposed.
+
 Builds on [0005](0005-extension-mode.md) (`--extended`, capabilities, `name@domain` wire names),
 [0006](0006-client-key-identity.md) (key identities), [0007](0007-vpn-mode.md) (the forward VPN: flows
 rather than packets, the platform adapter, the TUN helper, per-identity `vpn` policy) and
@@ -302,6 +307,7 @@ two TAPs as root, then runs the tests unprivileged):
 - Real devices (privileged job): two TAPs on a bridge, a frame in one is received on the other and
   on a veth stand-in for the LAN; a DHCP exchange against a `dnsmasq` on the veth gives the client
   TAP a lease, with no chisel code involved on the lease.
+- Access control (§11): the tests listed in §11.5 are part of this plan and are written first.
 - Docs: a test that every `vpn-l2` flag and the policy fields are in `docs/` (the existing docs
   tests extend; no new script is needed).
 
@@ -312,11 +318,14 @@ two TAPs as root, then runs the tests unprivileged):
 2. **Which side bridges first?** *Recommendation:* the server in v1; the reverse (a client offering
    its LAN as an L2 segment to the server) as a later bead sharing the wire, because the server-side
    needs of v1 (pool, filters, accounting) are all required by either direction.
-3. **Privilege for TAP and bridge.** *Recommendation:* admin-made TAP pool and bridge, attached
+3. **Privilege for TAP and bridge.** *Settled in part by §11 (crs-o4mp): the pool is
+   admin-made, owned by the chisel service user only, and refused otherwise; the helper's TAP commands, if
+   ever built, obey the same rule.* *Recommendation:* admin-made TAP pool and bridge, attached
    unprivileged (§3). Helper commands `open-tap` and `bridge-add` only if the static pool proves
    too limiting, with an allowlist of bridges the helper itself reads and never a bridge-creating
    command.
-4. **MAC assignment.** *Recommendation:* server-assigned, derived from the identity name,
+4. **MAC assignment.** *Settled in part by §11 (crs-o4mp): the session's MAC is pinned for the life of
+   the TAP claim and audited.* *Recommendation:* server-assigned, derived from the identity name,
    locally administered, one per session (`macs: 1`); a client `Mac` wish honoured only if policy
    names that MAC. `macs > 1` (VMs behind a client) is allowed per identity but defaults to 1.
 5. **VLANs.** *Recommendation:* no tags on the wire; the VLAN is the bridge port's PVID. For
@@ -340,6 +349,125 @@ two TAPs as root, then runs the tests unprivileged):
     `--vpn-l2-tap-fd`; capability `vpn-l2`; channel `vpn-frames@D`; request `vpn-l2-setup@D`.
 12. **Platforms.** *Recommendation:* Linux only in v1; Windows via TAP-Windows and macOS via
     `feth` are separate adapter beads after Linux works, and may never ship.
+
+### 11. Only authorised users reach the LAN (amendment, crs-o4mp)
+
+The principle, decided by the maintainer: **having a TAP pool on the box must never be enough to reach
+the LAN.** Layer 2 already needs three opt-ins (server `--vpn-l2`, an identity's `vpn.l2` entry, client
+`--vpn-l2-tap`) and the first-hop frame guards of §4. This section closes the local and authentication
+gaps around them. Each rule is a requirement on the implementation and has a test in §11.5.
+
+#### 11.1 The TAP pool is the chisel service user's alone
+
+- Every pool TAP is made **persistent** by the admin (§3) with `TUNSETOWNER` and `TUNSETGROUP` set to
+  the chisel service user and group (`ip tuntap add dev chisel-l2-0 mode tap user chisel group chisel`),
+  and is a port of **the one named bridge** and no other (§3). Nothing else is ever given the TAP.
+- chisel **checks each TAP before it will use it, at start and at every claim,** and refuses, and logs
+  the reason, when any of these holds:
+  - its owner or group is not exactly the user and group chisel runs as (so another local user could
+    attach with `TUNSETIFF`, or the TAP is one a different service made);
+  - it is not persistent, or its flags are not `IFF_TAP | IFF_NO_PI` (`/sys/class/net/<tap>/tun_flags`,
+    `owner`, `group`);
+  - it is already open: `TUNSETIFF` returns `EBUSY` for an attached TAP, which chisel reports as
+    "tap in use by another process", never as "try the next one silently";
+  - it is a port of any master other than the configured bridge, or of none (`/sys/class/net/<tap>/master`).
+  A pool entry that fails is **marked unusable** and the server logs it once at `error` level; if no
+  entry is usable the server refuses to start with `--vpn-l2` (the same posture as a TUN that cannot
+  open, 0007 §8). `chisel` never *fixes* an unsafe TAP: it has no privilege to, and a repair by the
+  process that is being protected is the wrong direction.
+- Pool device nodes and sysfs are the admin's: the record states the setup (owner, group, bridge) as the
+  required one and `docs/vpn-l2.md` (with the implementation) carries it, with a `chisel vpn-l2 check`
+  command that runs the same checks read-only and exits non-zero, so an admin can test a box before
+  starting the server.
+- **No local path into L2.** There is no `@local` consumer, local proxy or loopback listener for L2
+  (0013 §5's server proxies are L3 and flow-based and never carry frames). The only way to put a frame
+  on a pool TAP is a session of §11.2 holding it; the server never forwards between a TAP and any
+  local socket, and the control socket (0011 §8) has no L2 operation. The helper's TAP commands, if ever
+  built (§3), apply the same owner rule, take the bridge from the helper's own file and refuse a TAP the
+  helper did not create.
+
+#### 11.2 Who may hold an `l2` grant
+
+- **Key identities only.** An `l2` entry on a password user, on the shared `--auth` user or in the
+  authfile is a load error ("l2 needs a key identity"), not an ignored field (0006 §8); a session that
+  authenticated by password is refused `vpn-l2` at negotiation with that reason.
+- **Per-session proof of the grant.** `vpn-l2` is agreed only if the identity has an `l2` entry **and**
+  the session's authenticated key is one of that identity's keys at the moment of the request (the
+  policy lookup of 0006 §8, not a cached decision).
+- **Optional, per identity or per server, additional requirements** (off by default, since each needs
+  something outside this record to exist):
+  - `"require-pq": true` (or server `--vpn-l2-require-pq`): refuse L2 unless the session negotiated the
+    post-quantum hybrid key exchange (crs-nuc5). A recorded L2 session is the whole LAN's traffic, which
+    is the case that most deserves it.
+  - `"require-client-cert": true` (or server `--vpn-l2-require-client-cert`): refuse L2 unless the
+    transport presented a verified mTLS client certificate (crs-d222). A refused session says which
+    requirement was missing.
+  When either is configured and unmet, the capability is left out of `Accept` with the reason (0005 §2).
+- **Short-lived and revocable grants.** An `l2` entry may carry `"not-after": "<RFC 3339>"`; an expired
+  entry grants nothing, and a session past it is closed. A grant with no `not-after` is allowed but
+  logged at start as a warning. (The same expiry idea as 0015 §2's admin grants.)
+- **Live revocation.** Removing the `l2` entry, removing or changing the key, or an expiry **closes the
+  `vpn-frames@D` channel and the session at once**, before the next frame is forwarded: the frame pump
+  re-checks a generation counter of the identity index on every frame (a relaxed atomic load, not a lock)
+  and on a reload (0006 §5). The TAP is released only after the pump has stopped, so no frame is written
+  after revocation.
+
+#### 11.3 One TAP per session, never shared
+
+- A session claims **one** TAP and holds it exclusively until it closes; two sessions, and two
+  identities, never share a TAP, and a TAP is never reassigned while open. `no free tap` is the
+  refusal when the pool is exhausted (§3).
+- The session's **MAC is pinned** for the claim: it is the one of §4 (assigned from the identity name,
+  or the one policy names), fixed before the first frame and unchangeable by the client. A client's
+  frame with any other source MAC is dropped and counted (§4); a reconnect gets the same MAC.
+- **Audit lines**, one per event, at `info`, with the fields `identity`, `key` (fingerprint), `tap`,
+  `mac`, `peer` (the address the session came from), and for a close a `reason` and the counters:
+  - `l2 attach`: a TAP was claimed and the session agreed `vpn-l2`;
+  - `l2 detach`: the session closed, the TAP was released (reasons: client closed, revoked, expired,
+    error, server stopping);
+  - `l2 refused`: setup failed or was refused, with the **cause** (not a key identity, no `l2` entry,
+    expired, missing pq, missing client cert, no free tap, tap failed its checks, mac in use). Refusals are
+    rate-limited per peer so a flood cannot fill the log (0007 §7's pattern), and the first of each cause
+    per minute is always written.
+  These go through the audit writer of 0011 and never contain a key, a frame's payload or a password.
+
+#### 11.4 What this settles
+
+- **Question 3 (privilege)** in part: the TAP pool is admin-made and is hardened and verified by chisel
+  (§11.1); the helper commands remain optional and are bound by the same rule.
+- **Question 4 (MAC assignment)** in part: pinned for the claim, audited (§11.3).
+- It adds to the **trade-offs** of §7: the pool can be *unusable* on a badly set up box, by design, and
+  that is the failure mode wanted.
+- It leaves open, and does not decide: whether `require-pq` or `require-client-cert` become **default on**
+  for L2 (recommendation: off in v1, on in a later release once crs-nuc5 and crs-d222 have shipped), and a
+  per-session byte quota.
+
+#### 11.5 Tests the implementation carries
+
+Written first, red before green, each named in the bead that builds it:
+
+- **Pool hardening.** A pool TAP owned by a different user, or with a different group, is refused and
+  logged; one that is already open (second `TUNSETIFF`) is refused as in use; one that is not persistent,
+  has the wrong flags or is in a different bridge or none is refused; the server with no usable TAP does
+  not start; a refusal's log line names the TAP and the cause. In the privileged job (§9), a **second
+  local user cannot open a pool TAP** (`open(/dev/net/tun)` then `TUNSETIFF` for the name fails with
+  `EPERM`/`EBUSY`), and `chisel vpn-l2 check` exits non-zero on each bad setup and zero on the good one.
+- **No local path.** There is no listener, proxy or control-socket operation that reaches a TAP: a test
+  enumerates the server's sockets with `--vpn-l2` and a pool and finds none that carry frames; a
+  `@local` consumer cannot send a frame.
+- **Who may hold a grant.** A password-authenticated session, the shared `--auth` user and an identity
+  with no `l2` entry are each refused with the named reason, and `l2` on a password user fails the load
+  with the last good file kept; an expired `not-after` grants nothing; `require-pq` and
+  `require-client-cert` each refuse a session that lacks them and accept one that has them.
+- **Live revocation.** With frames flowing, removing the `l2` entry, removing the key, or the expiry
+  closes the channel and the session, and **no frame is written to the TAP after the revocation is
+  observed** (a test that counts TAP writes across the reload); the TAP is released afterwards and
+  reusable.
+- **One TAP per session.** Two sessions never receive the same TAP; two identities never share one; a
+  second session of the same identity gets a different TAP or `no free tap`; the session's MAC cannot be
+  changed by the client and is the same after a reconnect.
+- **Audit.** `l2 attach`, `l2 detach` and `l2 refused` are written with identity, key fingerprint, TAP,
+  MAC and peer for each case above, none with a secret or frame content, and refusals are rate-limited.
 
 ## Consequences
 
