@@ -19,6 +19,7 @@ mod pipe;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
+#[allow(unsafe_code)] // the pipe's security descriptor and token calls; docs/security/unsafe.md
 mod windows;
 #[cfg(unix)]
 pub use unix::Control;

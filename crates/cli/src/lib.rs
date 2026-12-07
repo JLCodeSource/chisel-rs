@@ -90,7 +90,7 @@
 //!
 //! This crate's API follows semver: within 0.2.x, changes are additive. The `chisel-rs-*`
 //! crates it is built from are internal and have no stable API.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 /// The build version, as `chisel --version` prints it.
 pub const VERSION: &str = chisel_core::BUILD_VERSION;

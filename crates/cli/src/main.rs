@@ -1,6 +1,6 @@
 //! The `chisel` binary: `chisel server`, `chisel client` and `chisel mapping`.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod argv;
 mod cmd;
