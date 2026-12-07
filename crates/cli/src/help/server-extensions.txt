@@ -15,6 +15,13 @@
   --mappings-audit
                  Append every mapping request and teardown to this file, one JSON object
                  per line. Requires --extension-domain.
+  --login-throttle
+                 Failed logins tolerated from one address, or for one username, before
+                 each further attempt waits 1 s, 2 s, 4 s ... up to 30 s (default 5; 0
+                 turns the backoff off). A success clears it; a quiet 10 minutes too.
+  --max-unauthenticated
+                 Connections one address may hold open without having logged in
+                 (default 32; 0 for no cap).
   --vpn          Offer VPN mode to clients (requires --extension-domain). Only key
                  identities with a "vpn" entry may use it, and only towards the prefixes
                  it allows. Ping through the VPN uses unprivileged ICMP sockets: on Linux

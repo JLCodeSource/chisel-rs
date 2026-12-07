@@ -161,6 +161,9 @@ pub struct Options {
     pub tls: Option<Tls>,
     /// `--backend`/`--proxy`: where non-chisel HTTP requests go.
     pub backend: Option<Backend>,
+    /// Failed-login backoff and the cap on unauthenticated connections (B-204): `Some` only in
+    /// extension mode, `None` is Go's behaviour.
+    pub throttle: Option<Arc<crate::throttle::Throttle>>,
     /// The handle's logger; with `-v` it also logs every HTTP request, like Go's requestlog
     /// wrapper (`server/server.go:175-179`).
     pub log: Logger,
@@ -217,6 +220,7 @@ impl Default for Options {
             udp: Limits::default(),
             tls: None,
             backend: None,
+            throttle: None,
             log: crate::log::stderr(),
         }
     }
@@ -227,6 +231,8 @@ struct Origin {
     id: u32,
     peer: String,
     ip: Option<std::net::IpAddr>,
+    /// The address's slot among its unauthenticated connections (B-204), until it logs in.
+    pending: Option<crate::throttle::Pending>,
     stop: Stop,
 }
 
@@ -243,10 +249,25 @@ async fn connection(
         .ok()
         .map(|a| std::net::SocketAddr::new(a.ip().to_canonical(), a.port()));
     let peer = peer_addr.map(|a| a.to_string()).unwrap_or_default();
+    let ip = peer_addr.map(|a| a.ip());
+    let pending = match options.throttle.as_ref().zip(ip) {
+        Some((throttle, ip)) => match throttle.admit(ip) {
+            Some(pending) => Some(pending),
+            None => {
+                info!(
+                    options.log,
+                    "Too many unauthenticated connections from {ip}: refusing {peer}"
+                );
+                return Ok(());
+            }
+        },
+        None => None,
+    };
     let origin = Origin {
         id,
         peer: peer.clone(),
-        ip: peer_addr.map(|a| a.ip()),
+        ip,
+        pending,
         stop,
     };
     match options.tls.clone() {
@@ -298,6 +319,7 @@ where
         id,
         peer,
         ip,
+        pending,
         mut stop,
     } = origin;
     let mut stream = Prefixed::new(stream);
@@ -312,9 +334,11 @@ where
     let key = match head.route(&options.log) {
         Route::Chisel(key) => key,
         Route::Rejected(rejection) => {
+            drop(pending);
             return reject(&mut stream, rejection, request.as_ref()).await;
         }
         Route::Plain => {
+            drop(pending);
             return serve_plain(
                 stream,
                 head,
@@ -334,7 +358,7 @@ where
     // guard goes with the session, so a session that outlives the server logs it then.
     let hijacked = Hijacked(request);
     tokio::select! {
-        ended = tunnel_session(config, stream, &key, options, id, peer, hijacked) => ended,
+        ended = tunnel_session(config, stream, &key, options, id, Source { peer, ip, pending }, hijacked) => ended,
         () = stopped(&mut stop) => Ok(()),
     }
 }
@@ -357,6 +381,14 @@ async fn stopped(stop: &mut Stop) {
     let _ = stop.wait_for(|stopping| *stopping).await;
 }
 
+/// Who a tunnel session's client is: its address for log lines, its IP for the login throttle,
+/// and the slot it holds among its address's unauthenticated connections until it logs in.
+struct Source {
+    peer: String,
+    ip: Option<std::net::IpAddr>,
+    pending: Option<crate::throttle::Pending>,
+}
+
 /// One chisel WebSocket session, from the upgrade to the SSH connection closing.
 async fn tunnel_session<S>(
     config: Arc<server::Config>,
@@ -364,7 +396,7 @@ async fn tunnel_session<S>(
     key: &str,
     options: Options,
     id: u32,
-    peer: String,
+    Source { peer, ip, pending }: Source,
     hijacked: Hijacked,
 ) -> Result<(), String>
 where
@@ -386,6 +418,8 @@ where
             options,
             id,
             peer,
+            ip,
+            pending,
             user: None,
             identity: None,
             phase: Phase::AwaitingConfig,
@@ -517,6 +551,10 @@ struct ChiselHandler {
     id: u32,
     /// The client's address, for log lines.
     peer: String,
+    /// The client's IP, for the login throttle (B-204).
+    ip: Option<std::net::IpAddr>,
+    /// The slot held until the client authenticates (B-204).
+    pending: Option<crate::throttle::Pending>,
     /// The authenticated password user; `None` when authentication is off or by key.
     user: Option<User>,
     /// The key identity, for a session authenticated by key (decision 0006 §4).
@@ -1266,6 +1304,39 @@ impl ChiselHandler {
         })
     }
 
+    /// Wait out the backoff of this source and username before judging an attempt (B-204).
+    async fn throttle_wait(&self, user: &str) {
+        let Some(throttle) = &self.options.throttle else {
+            return;
+        };
+        let wait = throttle.delay(self.ip, user, tokio::time::Instant::now());
+        if !wait.is_zero() {
+            info!(
+                self.options.log,
+                "Login throttled for user {user:?} ({}): waiting {:.1}s",
+                self.peer,
+                wait.as_secs_f64()
+            );
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// A refused login counts against its source and username (B-204).
+    fn login_refused(&self, user: &str) -> Auth {
+        if let Some(throttle) = &self.options.throttle {
+            throttle.failed(self.ip, user, tokio::time::Instant::now());
+        }
+        self.refusal()
+    }
+
+    /// A login that succeeded clears its source and username (B-204).
+    fn login_accepted(&self, user: &str) -> Auth {
+        if let Some(throttle) = &self.options.throttle {
+            throttle.succeeded(self.ip, user);
+        }
+        Auth::Accept
+    }
+
     /// What a refused attempt lists: `password`, as Go's server rebuilds it from its callbacks on
     /// every failure (russh would otherwise drop a refused method from the set); with a
     /// non-empty identities index, `publickey` too (decision 0006 §4).
@@ -1352,6 +1423,8 @@ impl Handler for ChiselHandler {
     async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
         // A stored permit if the deadline is not waiting yet.
         self.authenticated.notify_one();
+        // Logged in: the slot among the address's unauthenticated connections is free.
+        self.pending = None;
         self.watch_revocation(session);
         self.watch_flows();
         if !self.close_if_user_removed(session)? {
@@ -1368,6 +1441,7 @@ impl Handler for ChiselHandler {
     }
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        self.throttle_wait(user).await;
         let users = &self.options.users;
         if users.is_empty() && self.password_door_is_open() {
             return Ok(Auth::Accept);
@@ -1375,14 +1449,14 @@ impl Handler for ChiselHandler {
         match users.authenticate(user, password) {
             Some(found) => {
                 self.user = Some(found);
-                Ok(Auth::Accept)
+                Ok(self.login_accepted(user))
             }
             None => {
                 info!(
                     self.options.log,
                     "Login failed for user {user:?} ({})", self.peer
                 );
-                Ok(self.refusal())
+                Ok(self.login_refused(user))
             }
         }
     }
@@ -1391,9 +1465,10 @@ impl Handler for ChiselHandler {
     /// check; outside extension mode every key is refused, as by Go's password-only server.
     async fn auth_publickey_offered(
         &mut self,
-        _user: &str,
+        user: &str,
         offer: russh::server::PublicKeyOffer<'_>,
     ) -> Result<Auth, Self::Error> {
+        self.throttle_wait(user).await;
         let Some(ids) = &self.options.identities else {
             return Ok(Auth::reject());
         };
@@ -1406,7 +1481,7 @@ impl Handler for ChiselHandler {
             chisel_core::identities::fingerprint(offer.public_key),
             self.peer
         );
-        Ok(self.refusal())
+        Ok(self.login_refused(user))
     }
 
     /// The signature is verified: bind the identity, if the key is still known, is ed25519
@@ -1422,10 +1497,10 @@ impl Handler for ChiselHandler {
             .as_ref()
             .and_then(|ids| ids.find(key.public_key));
         let Some(principal) = found else {
-            return Ok(self.refusal());
+            return Ok(self.login_refused(user));
         };
         if key.public_key.algorithm() != russh::keys::Algorithm::Ed25519 {
-            return Ok(self.refusal());
+            return Ok(self.login_refused(user));
         }
         if !user.is_empty() && user != principal.name {
             info!(
@@ -1435,10 +1510,10 @@ impl Handler for ChiselHandler {
                 principal.name,
                 self.peer
             );
-            return Ok(self.refusal());
+            return Ok(self.login_refused(user));
         }
         self.identity = Some(principal);
-        Ok(Auth::Accept)
+        Ok(self.login_accepted(user))
     }
 
     async fn global_request_unknown(
@@ -1906,6 +1981,14 @@ pub(crate) mod tests {
     async fn connect_in_memory(
         options: Options,
     ) -> (client::Handle<Client>, tokio::sync::watch::Sender<bool>) {
+        connect_in_memory_from(options, None).await
+    }
+
+    /// [`connect_in_memory`] from the client address `ip`.
+    async fn connect_in_memory_from(
+        options: Options,
+        ip: Option<std::net::IpAddr>,
+    ) -> (client::Handle<Client>, tokio::sync::watch::Sender<bool>) {
         let key = chisel_core::keys::PrivateKey::from_seed(b"in-memory").host_key();
         let config = Arc::new(ssh_config(&key).unwrap());
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
@@ -1913,7 +1996,8 @@ pub(crate) mod tests {
         let origin = Origin {
             id: 1,
             peer: "in-memory".into(),
-            ip: None,
+            ip,
+            pending: None,
             stop,
         };
         tokio::spawn(async move {
@@ -1926,6 +2010,155 @@ pub(crate) mod tests {
             .await
             .unwrap();
         (handle, stop_tx)
+    }
+
+    /// B-204 (T-AUTH-1): failed-login throttling, in extension mode only.
+    mod throttling {
+        use super::*;
+        use crate::throttle::Throttle;
+
+        fn secret() -> String {
+            format!("secret-{}", std::process::id())
+        }
+
+        /// A password that is not alice's, made at run time like `secret()`.
+        fn wrong() -> String {
+            format!("not-{}", secret())
+        }
+
+        fn alice_only() -> Arc<Users> {
+            let users = Arc::new(Users::default());
+            users.upsert(User::allow_all("alice", &secret()));
+            users
+        }
+
+        fn client_ip() -> Option<std::net::IpAddr> {
+            Some("192.0.2.7".parse().unwrap())
+        }
+
+        /// One login attempt on a connection of its own (the server ends a connection after a
+        /// refusal, as Go's does): whether it succeeded and how long it took, on the paused clock.
+        async fn login(
+            options: &Options,
+            ip: Option<std::net::IpAddr>,
+            user: &str,
+            pass: &str,
+        ) -> (bool, Duration) {
+            let (mut handle, _stop) = connect_in_memory_from(options.clone(), ip).await;
+            tokio::time::advance(Duration::from_micros(500)).await;
+            let start = tokio::time::Instant::now();
+            let ok = handle
+                .authenticate_password(user, pass)
+                .await
+                .unwrap()
+                .success();
+            (ok, start.elapsed())
+        }
+
+        fn options(throttle: Option<Arc<Throttle>>, log: Logger) -> Options {
+            Options {
+                users: alice_only(),
+                throttle,
+                log,
+                ..Options::default()
+            }
+        }
+
+        /// The free failures are refused at once; the attempt after them waits out the backoff.
+        #[tokio::test(start_paused = true)]
+        async fn failures_delay_the_next_attempt() {
+            let options = options(Some(Throttle::new(2, 0)), crate::log::stderr());
+            for _ in 0..3 {
+                let (ok, took) = login(&options, client_ip(), "alice", &wrong()).await;
+                assert!(!ok && took < Duration::from_millis(500), "{took:?}");
+            }
+            let (ok, took) = login(&options, client_ip(), "alice", &wrong()).await;
+            assert!(!ok);
+            assert!(
+                took >= Duration::from_millis(900),
+                "the attempt after the free failures was not delayed: {took:?}"
+            );
+        }
+
+        /// A success resets the count: failures before it no longer delay.
+        #[tokio::test(start_paused = true)]
+        async fn a_success_resets_the_backoff() {
+            let options = options(Some(Throttle::new(2, 0)), crate::log::stderr());
+            for _ in 0..3 {
+                login(&options, client_ip(), "alice", &wrong()).await;
+            }
+            let (ok, took) = login(&options, client_ip(), "alice", &secret()).await;
+            assert!(ok && took >= Duration::from_millis(900), "{ok} {took:?}");
+            let (ok, took) = login(&options, client_ip(), "alice", &wrong()).await;
+            assert!(
+                !ok && took < Duration::from_millis(500),
+                "count not reset: {took:?}"
+            );
+        }
+
+        /// Without extension mode there is no throttle: Go's behaviour, no delay however many
+        /// failures.
+        #[tokio::test(start_paused = true)]
+        async fn no_throttle_means_no_delay() {
+            let options = options(None, crate::log::stderr());
+            for _ in 0..8 {
+                let (ok, took) = login(&options, client_ip(), "alice", &wrong()).await;
+                assert!(!ok && took < Duration::from_millis(500), "{took:?}");
+            }
+        }
+
+        /// B-204: an address holding its cap of unauthenticated connections is refused the next,
+        /// and a freed slot is usable again. Over real sockets: the slot is taken at accept.
+        #[tokio::test]
+        async fn the_per_address_cap_refuses_the_next_connection() {
+            use tokio::io::AsyncReadExt;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let key = chisel_core::keys::PrivateKey::from_seed(b"cap").host_key();
+            let options = options(Some(Throttle::new(5, 1)), crate::log::stderr());
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                let _ = serve(listener, &key, options, async {
+                    let _ = stopped.await;
+                })
+                .await;
+            });
+            let settle = || tokio::time::sleep(Duration::from_millis(150));
+            let mut first = TcpStream::connect(addr).await.unwrap();
+            settle().await;
+            let mut second = TcpStream::connect(addr).await.unwrap();
+            let mut buf = [0u8; 16];
+            let refused = tokio::time::timeout(Duration::from_secs(5), second.read(&mut buf)).await;
+            assert!(
+                matches!(refused, Ok(Ok(0))),
+                "the second connection was not closed: {refused:?}"
+            );
+            let held = tokio::time::timeout(Duration::from_millis(300), first.read(&mut buf)).await;
+            assert!(held.is_err(), "the first connection was closed: {held:?}");
+            drop(first);
+            settle().await;
+            let mut third = TcpStream::connect(addr).await.unwrap();
+            let open = tokio::time::timeout(Duration::from_millis(300), third.read(&mut buf)).await;
+            assert!(open.is_err(), "a freed slot was not usable: {open:?}");
+            drop(stop);
+        }
+
+        /// A source that is throttled is logged.
+        #[tokio::test(start_paused = true)]
+        async fn a_throttled_source_is_logged() {
+            let (log, lines) = captured();
+            let options = options(Some(Throttle::new(1, 0)), log);
+            for _ in 0..3 {
+                login(&options, client_ip(), "alice", &wrong()).await;
+            }
+            let lines = lines.lock().unwrap().clone();
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains("Login throttled") && l.contains("alice")),
+                "{lines:?}"
+            );
+        }
     }
 
     /// Authenticates against a server without users, which takes any credentials (as Go's does

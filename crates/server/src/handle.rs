@@ -65,6 +65,13 @@ pub struct Config {
     /// Append every mapping event to this file as a JSON line (0011 §4). An extension
     /// setting. `""`: none.
     pub mappings_audit: String,
+    /// Failed logins tolerated per address or username before each further one is answered
+    /// later and later, up to 30 s (B-204, T-AUTH-1); 5 by default, 0 turns the backoff off.
+    /// An extension setting.
+    pub login_throttle: u32,
+    /// Unauthenticated connections one address may hold open (B-204); 32 by default, 0 for no
+    /// cap. An extension setting.
+    pub max_unauthenticated: usize,
     /// VPN mode (decision 0007): offer the `vpn` extension to clients. An extension setting:
     /// valid only with `extended`, and agreed only with an `extension_domain`.
     pub vpn: bool,
@@ -148,6 +155,8 @@ impl Default for Config {
             mappings_max: crate::mappings::DEFAULT_MAX,
             mappings_allow_privileged: false,
             mappings_audit: String::new(),
+            login_throttle: crate::throttle::DEFAULT_FREE,
+            max_unauthenticated: crate::throttle::DEFAULT_MAX_PENDING,
             vpn: false,
             vpn_pool: Vec::new(),
             vpn_dns: Vec::new(),
@@ -402,6 +411,12 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
         set.push("no_mappings");
     }
     set.extend(mappings_settings(config));
+    if config.login_throttle != crate::throttle::DEFAULT_FREE {
+        set.push("login_throttle");
+    }
+    if config.max_unauthenticated != crate::throttle::DEFAULT_MAX_PENDING {
+        set.push("max_unauthenticated");
+    }
     if config.vpn {
         set.push("vpn");
     }
@@ -698,6 +713,12 @@ impl Server {
             backend: self.backend.clone(),
             extensions: self.extensions.clone(),
             mappings: self.mappings.clone(),
+            throttle: self.config.extended.then(|| {
+                crate::throttle::Throttle::new(
+                    self.config.login_throttle,
+                    self.config.max_unauthenticated,
+                )
+            }),
             log: self.log.clone(),
             ..session::Options::from_env(&|k| std::env::var(k).ok())
         };
@@ -1054,6 +1075,40 @@ mod tests {
             ..keys
         };
         assert_eq!(capabilities(&off), [chisel_core::identities::CAPABILITY]);
+    }
+
+    /// B-204: the throttle settings are extension settings, with the documented defaults.
+    #[test]
+    fn throttle_settings_need_extended() {
+        let base = || Config {
+            key_seed: "throttle".into(),
+            ..Config::default()
+        };
+        assert_eq!((base().login_throttle, base().max_unauthenticated), (5, 32));
+        for (config, name) in [
+            (
+                Config {
+                    login_throttle: 0,
+                    ..base()
+                },
+                "login_throttle",
+            ),
+            (
+                Config {
+                    max_unauthenticated: 0,
+                    ..base()
+                },
+                "max_unauthenticated",
+            ),
+        ] {
+            match Server::new(config) {
+                Err(super::Error::Extension(e)) => {
+                    assert_eq!(e, format!("{name} requires extended"))
+                }
+                Err(e) => panic!("{name}: {e}"),
+                Ok(_) => panic!("{name} accepted without extended"),
+            }
+        }
     }
 
     /// Decision 0011 §3, §4, §7: the mapping settings are extension settings.
