@@ -62,7 +62,7 @@ fn offering(s: &Setup, offers: &[&str]) -> Proc {
 #[test]
 fn a_client_whose_offers_are_all_refused_exits_non_zero() {
     let s = setup(
-        serde_json::json!({"allow": ["10.0.0.0/8"]}),
+        serde_json::json!({"allow": ["10.0.0.0/8"], "offer": [{"to": "10.9.0.0/16"}]}),
         &["--vpn", "--vpn-offer"],
     );
     let mut client = offering(&s, &["192.168.1.0/24"]);
@@ -71,6 +71,24 @@ fn a_client_whose_offers_are_all_refused_exits_non_zero() {
     assert_ne!(code, Some(0), "{log}");
     assert!(
         log.contains("server refused offer 192.168.1.0/24: not-authorised"),
+        "{log}"
+    );
+}
+
+/// An identity with no right to offer gets the whole request refused, which ends the client
+/// the same way.
+#[test]
+fn a_client_whose_request_is_refused_exits_non_zero() {
+    let s = setup(
+        serde_json::json!({"allow": ["10.0.0.0/8"]}),
+        &["--vpn", "--vpn-offer"],
+    );
+    let mut client = offering(&s, &["192.168.1.0/24"]);
+    let code = client.wait_exit(WITHIN);
+    let log = client.logs();
+    assert_ne!(code, Some(0), "{log}");
+    assert!(
+        log.contains("vpn-offer not allowed for this identity"),
         "{log}"
     );
 }
