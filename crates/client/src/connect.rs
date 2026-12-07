@@ -600,6 +600,13 @@ async fn run_session(
         Err(e) => return fail(e),
     };
     let session = Arc::new(session);
+    // However this future ends, even dropped by a shutdown, the session goes with it (Go's
+    // `defer sshConn.Close()`): its other handles live on in `live` and in the tasks below.
+    let mut ending = Ending {
+        session: session.clone(),
+        live,
+        tasks: Vec::new(),
+    };
     let t0 = Instant::now();
     debug!(log, "Sending config");
     let agreed = match send_config(&session, remotes, opts.extensions, log).await {
@@ -615,6 +622,7 @@ async fn run_session(
     let vpn = opts
         .vpn
         .map(|v| tokio::spawn(v.clone().run(session.clone(), agreed.clone())));
+    ending.tasks.extend(vpn.as_ref().map(|t| t.abort_handle()));
     if let Some(m) = opts.mappings {
         m.connected(&agreed);
     }
@@ -630,6 +638,9 @@ async fn run_session(
         }
         None => None,
     };
+    ending
+        .tasks
+        .extend(poller.as_ref().map(|t| t.abort_handle()));
     let pinger = (!opts.keepalive.is_zero()).then(|| {
         let timeout = opts.ping_timeout.unwrap_or(opts.keepalive);
         tokio::spawn(keep_alive(
@@ -639,6 +650,9 @@ async fn run_session(
             timeout,
         ))
     });
+    ending
+        .tasks
+        .extend(pinger.as_ref().map(|t| t.abort_handle()));
     live.send_replace(Some(session.clone()));
     // `closed` resolves (as an error) when russh drops the handler, however the session ended.
     // A session inside a channel of a hop that went away never sees its transport end, so it
@@ -668,14 +682,41 @@ async fn run_session(
     if let Some(m) = opts.mappings {
         m.disconnected();
     }
-    for task in [pinger, vpn, poller].into_iter().flatten() {
-        task.abort();
-    }
+    drop(ending);
     debug!(log, "tun: SSH disconnected");
     info!(log, "Disconnected");
     SessionEnd {
         stable: t0.elapsed() > STABLE_AFTER,
         error: cause.lock().unwrap().take(),
+    }
+}
+
+/// What ends with a session, however `run_session` ends: its tasks stop, it leaves `live`,
+/// and the SSH connection is closed (a no-op when it already ended).
+struct Ending<'a> {
+    session: Arc<Session>,
+    live: &'a Live,
+    tasks: Vec<tokio::task::AbortHandle>,
+}
+
+impl Drop for Ending<'_> {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+        self.live.send_replace(None);
+        if self.session.is_closed() {
+            return;
+        }
+        // A runtime that is going away takes the connection with it.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let session = self.session.clone();
+            runtime.spawn(async move {
+                let _ = session
+                    .disconnect(russh::Disconnect::ByApplication, "", "en")
+                    .await;
+            });
+        }
     }
 }
 
