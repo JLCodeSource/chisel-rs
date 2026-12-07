@@ -104,6 +104,11 @@ impl Proc {
         assert!(status.success());
     }
 
+    /// Whether the process has not exited.
+    pub fn is_running(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+
     /// Waits for the process to exit and returns its exit code, with its whole log collected;
     /// panics with the log after `within`.
     pub fn wait_exit(&mut self, within: Duration) -> Option<i32> {
