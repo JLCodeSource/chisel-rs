@@ -86,6 +86,11 @@ def workspace_minor():
     return ".".join(workspace_version().split(".")[:2])
 
 
+def release_section():
+    """The changelog section of the workspace version."""
+    return changelog_section(workspace_version())
+
+
 def changelog_section(version):
     text = read("CHANGELOG.md")
     m = re.search(rf"(?ms)^## \[{re.escape(version)}\].*?(?=^## \[|\Z)", text)
@@ -107,13 +112,13 @@ class ReleaseNotes(unittest.TestCase):
         self.assertNotRegex(body, r"(?m)^- ", "entries under [Unreleased] belong in the release section")
 
     def test_the_section_is_grouped_and_names_the_features(self):
-        section = changelog_section(workspace_version())
+        section = release_section()
         self.assertGreaterEqual(len(re.findall(r"(?m)^### ", section)), 6)
         for needle in ("--control", "named pipe", "VPN", "TUN", "chain", "throttl", "SBOM", "deny"):
             self.assertIn(needle, section)
 
     def test_the_section_links_pull_requests_in_full(self):
-        section = changelog_section(workspace_version())
+        section = release_section()
         links = re.findall(r"\[#(\d+)\]\(https://github\.com/JLCodeSource/chisel-rs/pull/(\d+)\)", section)
         self.assertGreaterEqual(len(links), 40)
         self.assertTrue(all(a == b for a, b in links), "a link's text and number differ")
@@ -138,14 +143,14 @@ class ReleaseNotes(unittest.TestCase):
 
     def test_the_section_covers_the_late_prs_and_keeps_no_pending_list(self):
         """Release prep lists every PR that landed after the first draft (crs-jx96)."""
-        section = changelog_section(workspace_version())
+        section = release_section()
         self.assertNotIn("Pending when", section)
         for pr in (308, 313, 316, 317, 318, 320, 321, 322, 325, 327, 328):
             self.assertIn(f"/pull/{pr})", section, f"PR {pr} is missing from the release section")
 
     def test_the_tun_fd_flag_is_not_described_as_missing(self):
         self.assertNotIn("has no `--vpn-tun` flag", read("docs/vpn.md"))
-        self.assertIn("--vpn-tun-fd", changelog_section(workspace_version()))
+        self.assertIn("--vpn-tun-fd", release_section())
 
 
 if __name__ == "__main__":
