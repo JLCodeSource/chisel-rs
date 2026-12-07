@@ -1,6 +1,7 @@
 //! The embedding API's server handle (decision 0004), a port of Go's `server.Server`
 //! (`server/server.go:56-246`).
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -331,6 +332,61 @@ fn offer_local(entries: &[String]) -> Result<Vec<chisel_core::policy::Rule>, Err
         .collect()
 }
 
+/// The named consumers of the proxies in `path` (crs-wwxa.19): each a password and rules
+/// written as `TO[:PORTS][/PROTO]`, for `@local`-style flows of its own. None for no file.
+fn load_consumers(
+    path: &str,
+    local: &[String],
+) -> Result<Option<HashMap<String, crate::offer_flows::ConsumerEntry>>, Error> {
+    if path.is_empty() {
+        return Ok(None);
+    }
+    let fail = |why: String| Error::Extension(format!("vpn_offer_consumers: {why}"));
+    if !local.is_empty() {
+        return Err(Error::Extension(
+            "vpn_offer_consumers replaces vpn_offer_local: give one".into(),
+        ));
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| fail(format!("{path}: {e}")))?;
+    let entries: HashMap<String, serde_json::Map<String, serde_json::Value>> =
+        serde_json::from_str(&text).map_err(|e| fail(format!("{path}: {e}")))?;
+    entries
+        .into_iter()
+        .map(|(name, entry)| {
+            let text = |key: &str| match entry.get(key) {
+                Some(serde_json::Value::String(text)) => Ok(text.clone()),
+                _ => Err(fail(format!("{name}: {key} is not a string"))),
+            };
+            let rules = |key: &str| -> Result<Vec<chisel_core::policy::Rule>, Error> {
+                let list = match entry.get(key) {
+                    None => return Ok(Vec::new()),
+                    Some(serde_json::Value::Array(list)) => list,
+                    Some(_) => return Err(fail(format!("{name}: {key} is not a list"))),
+                };
+                list.iter()
+                    .map(|rule| {
+                        let rule = rule.as_str().unwrap_or_default();
+                        format!("@local -> {rule}")
+                            .parse()
+                            .map_err(|e| fail(format!("{name}: {rule:?}: {e}")))
+                    })
+                    .collect()
+            };
+            let password = text("password")?;
+            if password.is_empty() {
+                return Err(fail(format!("{name}: the password is empty")));
+            }
+            let consumer = crate::offer_flows::ConsumerEntry {
+                password,
+                allow: rules("allow")?,
+                deny: rules("deny")?,
+            };
+            Ok((name, consumer))
+        })
+        .collect::<Result<_, _>>()
+        .map(Some)
+}
+
 /// The extensions this server implements (decision 0005 §4). Each extension adds its
 /// [`Capability`] here, subject to its own settings and policy.
 fn capabilities(config: &Config) -> Vec<Capability> {
@@ -376,6 +432,10 @@ fn offer_settings(config: &Config) -> Vec<&'static str> {
         (!config.vpn_offer_socks.is_empty(), "vpn_offer_socks"),
         (!config.vpn_offer_http.is_empty(), "vpn_offer_http"),
         (!config.vpn_offer_local.is_empty(), "vpn_offer_local"),
+        (
+            !config.vpn_offer_consumers.is_empty(),
+            "vpn_offer_consumers",
+        ),
         (
             config.vpn_offer_max_flows != DEFAULT_MAX_FLOWS,
             "vpn_offer_max_flows",
@@ -506,6 +566,8 @@ pub struct Server {
     vpn: Option<VpnAddressing>,
     /// What the offer proxies, as `@local`, may reach.
     offer_local: Vec<chisel_core::policy::Rule>,
+    /// The named consumers of the proxies, when `vpn_offer_consumers` is set.
+    offer_consumers: Option<HashMap<String, crate::offer_flows::ConsumerEntry>>,
     lifecycle: Lifecycle<String>,
     running: Mutex<Option<Running>>,
 }
@@ -595,6 +657,7 @@ impl Server {
             mappings,
             vpn,
             offer_local: offer_local(&config.vpn_offer_local)?,
+            offer_consumers: load_consumers(&config.vpn_offer_consumers, &config.vpn_offer_local)?,
             config,
             lifecycle: Lifecycle::default(),
             running: Mutex::new(None),
@@ -682,7 +745,7 @@ impl Server {
                     .with_flows(crate::offer_flows::FlowConfig {
                         max_flows: self.config.vpn_offer_max_flows,
                         local: self.offer_local.clone(),
-                        consumers: None,
+                        consumers: self.offer_consumers.clone(),
                     }),
                 )
             });

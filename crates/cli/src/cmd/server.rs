@@ -227,6 +227,7 @@ impl ServerArgs {
             (self.vpn_offer_socks.is_some(), "--vpn-offer-socks"),
             (self.vpn_offer_http.is_some(), "--vpn-offer-http"),
             (!self.vpn_offer_local.is_empty(), "--vpn-offer-local"),
+            (self.vpn_offer_consumers.is_some(), "--vpn-offer-consumers"),
             (self.vpn_offer_max_flows.is_some(), "--vpn-offer-max-flows"),
             (self.vpn_offer_hold.is_some(), "--vpn-offer-hold"),
         ]
@@ -320,6 +321,7 @@ fn config(
     config.vpn_offer_socks = args.vpn_offer_socks.clone().unwrap_or_default();
     config.vpn_offer_http = args.vpn_offer_http.clone().unwrap_or_default();
     config.vpn_offer_local = args.vpn_offer_local.clone();
+    config.vpn_offer_consumers = args.vpn_offer_consumers.clone().unwrap_or_default();
     if let Some(max) = args.vpn_offer_max_flows {
         config.vpn_offer_max_flows = max;
     }
