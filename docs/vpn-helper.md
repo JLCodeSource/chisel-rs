@@ -48,13 +48,24 @@ hold at most 4 TUNs and 256 routes.
 
 ## Install (Linux, systemd)
 
+Each Linux release archive (`chisel-rs_<version>_linux_<arch>[_musl].tar.gz`) holds the helper
+and its unit beside `chisel`. Check the archive against the release's `SHA256SUMS` (and with
+`gh attestation verify`, see the README), unpack it, and install:
+
 ```bash
-cargo build --release -p chisel-rs-tun-helper
-sudo install -m 0755 target/release/chisel-tun-helper /usr/local/bin/
-sudo install -m 0644 crates/tun-helper/systemd/chisel-tun-helper.service /etc/systemd/system/
+sha256sum -c --ignore-missing SHA256SUMS
+tar -xzf chisel-rs_<version>_linux_x86_64.tar.gz
+cd chisel-rs_<version>_linux_x86_64
+sudo install -m 0755 chisel-tun-helper /usr/local/bin/
+sudo install -m 0644 chisel-tun-helper.service /etc/systemd/system/
 sudo systemctl edit --full chisel-tun-helper.service   # set --allow-user to your account
 sudo systemctl enable --now chisel-tun-helper
 ```
+
+The helper is not on crates.io (a root-capable daemon is not something to `cargo install`).
+To build it from a checkout instead, `cargo build --release -p chisel-rs-tun-helper` puts the
+binary in `target/release/` (in `target/<triple>/release/` with `--target`), and the unit is
+`crates/tun-helper/systemd/chisel-tun-helper.service`: install both as above.
 
 The unit, `chisel-tun-helper.service`, runs as a dynamic user that holds `CAP_NET_ADMIN` and
 nothing else (`AmbientCapabilities`, `CapabilityBoundingSet`, `NoNewPrivileges`). It may open
