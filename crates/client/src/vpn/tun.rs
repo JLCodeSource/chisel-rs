@@ -319,6 +319,7 @@ impl Tun {
         }
         .map_err(|e| e.into_parts().1)?;
         let fd = Arc::new(fd);
+        let held = fd.clone();
         let DeviceEnd {
             to_tunnel,
             mut from_tunnel,
@@ -344,7 +345,11 @@ impl Tun {
                 }
             }
         });
-        Ok(TunTasks { reader, writer })
+        Ok(TunTasks {
+            reader,
+            writer,
+            held: std::panic::AssertUnwindSafe(held),
+        })
     }
 }
 
@@ -353,12 +358,30 @@ impl Tun {
 pub struct TunTasks {
     reader: JoinHandle<()>,
     writer: JoinHandle<()>,
+    /// Keeps the descriptor number ours until this is dropped, so `drop` can release the
+    /// device through it however the tasks have fared. Only its number is used, so an unwind
+    /// cannot leave it half-changed: `AssertUnwindSafe` keeps the type `UnwindSafe`.
+    held: std::panic::AssertUnwindSafe<Arc<AsyncFd<OwnedFd>>>,
 }
 
 impl Drop for TunTasks {
+    /// Stop the tasks and release the device now. An abort only takes effect when the runtime
+    /// next runs the tasks, and until then they keep the descriptor, so a reopen of the same
+    /// device would answer busy. Pointing the descriptor number at `/dev/null` closes the TUN
+    /// itself here and then; the tasks, which `held` keeps clear of a reused number, fail on
+    /// their next call, or are gone.
     fn drop(&mut self) {
         self.reader.abort();
         self.writer.abort();
+        // SAFETY: a plain `open`; the result is checked, and `dup2` replaces the descriptor
+        // number of an `OwnedFd` that `held` keeps open and that nothing else closes.
+        unsafe {
+            let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+            if null >= 0 {
+                libc::dup2(null, self.held.as_raw_fd());
+                libc::close(null);
+            }
+        }
     }
 }
 
@@ -582,6 +605,60 @@ mod tests {
         assert_eq!(&buf[..n], packet(3, 100).as_slice());
     }
 
+    /// `TunTasks` is part of the published API: it stays `UnwindSafe` and `RefUnwindSafe`
+    /// (cargo-semver-checks: `auto_trait_impl_removed`), whatever it holds.
+    #[test]
+    fn the_tasks_keep_their_unwind_safety() {
+        fn needs<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        needs::<TunTasks>();
+    }
+
+    /// crs-s0w7: dropping the tasks gives the descriptor up at once. A reopen of the real
+    /// device answered busy until the aborted tasks next ran, so the socket pair's far end
+    /// must see its peer gone with no yield to the runtime in between (this test's runtime
+    /// runs one thread, so an abort cannot take effect before the first `await`).
+    #[tokio::test]
+    async fn dropping_the_tasks_releases_the_descriptor_at_once() {
+        let (kernel, ours) = UnixDatagram::pair().unwrap();
+        let tun = Tun::from_fd("tun7", 1400, OwnedFd::from(ours)).unwrap();
+        let (_device, end) = packet_device(8);
+        let tasks = tun.pump(end).unwrap();
+        assert!(kernel.send(&packet(1, 60)).is_ok(), "the peer is there");
+        drop(tasks);
+        assert!(
+            kernel.send(&packet(2, 60)).is_err(),
+            "the descriptor is still held after the drop"
+        );
+    }
+
+    /// The real device's name and the right to attach it, or `None` (the test skips) without
+    /// `CHISEL_TEST_TUN`.
+    async fn real_tun() -> Option<(String, tokio::sync::MutexGuard<'static, ()>)> {
+        let Ok(name) = std::env::var("CHISEL_TEST_TUN") else {
+            eprintln!(
+                "skipped: CHISEL_TEST_TUN is not set (an admin creates the device: \
+                 sudo ip tuntap add dev NAME mode tun user $USER; \
+                 sudo ip addr add 10.77.0.1/24 dev NAME; sudo ip link set NAME up)"
+            );
+            return None;
+        };
+        Some((name, REAL_TUN.lock().await))
+    }
+
+    /// crs-s0w7: the real device can be opened again right after its pump is dropped, with no
+    /// retry. Needs `CHISEL_TEST_TUN`, as the tests below; skips without it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_real_tun_reopens_right_after_its_pump_is_dropped() {
+        let Some((name, _only)) = real_tun().await else {
+            return;
+        };
+        let first = Tun::open(&name).unwrap();
+        let (_device, end) = packet_device(16);
+        let tasks = first.pump(end).unwrap();
+        drop(tasks);
+        Tun::open(&name).expect("the device is free again at once");
+    }
+
     #[test]
     fn a_missing_device_is_explained_not_created() {
         // Run as root, opening would create the device (the kernel allows it).
@@ -605,31 +682,14 @@ mod tests {
     /// open), and tests run in parallel: the tests that open it hold this.
     static REAL_TUN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    /// Open the real device, waiting for it to be free. A finished test's pump may still hold
-    /// the descriptor for a moment: its reader thread is blocked in `read` until a packet comes,
-    /// so the next open answers busy until then.
-    async fn open_when_free(name: &str) -> Tun {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            match Tun::open(name) {
-                Err(TunError::Busy { .. }) if std::time::Instant::now() < deadline => {
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }
-                opened => return opened.unwrap(),
-            }
-        }
-    }
-
     /// A real device, as a launcher would pass it down (`--vpn-tun-fd`): its name and MTU
     /// come from the kernel. Needs `CHISEL_TEST_TUN`, as the test below; skips without it.
     #[tokio::test]
     async fn an_inherited_fd_of_a_real_tun_is_the_device() {
-        let Ok(name) = std::env::var("CHISEL_TEST_TUN") else {
-            eprintln!("skipped: CHISEL_TEST_TUN is not set");
+        let Some((name, _only)) = real_tun().await else {
             return;
         };
-        let _only = REAL_TUN.lock().await;
-        let opened = open_when_free(&name).await;
+        let opened = Tun::open(&name).unwrap();
         let inherited = Tun::from_inherited_fd(opened.fd.as_raw_fd()).unwrap();
         assert_eq!(
             (inherited.name(), inherited.mtu()),
@@ -641,16 +701,10 @@ mod tests {
     /// its name, with `10.77.0.1/24` on it and up. Without it the test skips.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_real_tun_carries_packets_both_ways() {
-        let Ok(name) = std::env::var("CHISEL_TEST_TUN") else {
-            eprintln!(
-                "skipped: CHISEL_TEST_TUN is not set (an admin creates the device: \
-                 sudo ip tuntap add dev NAME mode tun user $USER; \
-                 sudo ip addr add 10.77.0.1/24 dev NAME; sudo ip link set NAME up)"
-            );
+        let Some((name, _only)) = real_tun().await else {
             return;
         };
-        let _only = REAL_TUN.lock().await;
-        let tun = open_when_free(&name).await;
+        let tun = Tun::open(&name).unwrap();
         assert!(tun.mtu() >= 576, "{}", tun.mtu());
         let (device, end) = packet_device(16);
         let _tasks = tun.pump(end).unwrap();
