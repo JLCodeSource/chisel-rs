@@ -1193,6 +1193,40 @@ mod tests {
         );
     }
 
+    /// Decision 0013 §5: the proxies' settings need `vpn_offer`, and a bad `@local` rule is an
+    /// extension error naming it.
+    #[test]
+    fn the_offer_proxy_settings_need_vpn_offer_and_a_good_local_rule() {
+        let with = |vpn_offer: bool, edit: fn(&mut Config)| {
+            let mut config = Config {
+                vpn: true,
+                vpn_offer,
+                ..vpn_config(&[], &[])
+            };
+            edit(&mut config);
+            config
+        };
+        let socks: fn(&mut Config) = |c| c.vpn_offer_socks = "1080".into();
+        assert_eq!(
+            extension_error(with(false, socks)),
+            "vpn_offer_socks requires vpn_offer"
+        );
+        let hold: fn(&mut Config) = |c| c.vpn_offer_hold = std::time::Duration::from_secs(60);
+        assert_eq!(
+            extension_error(with(false, hold)),
+            "vpn_offer_hold requires vpn_offer"
+        );
+        assert!(Server::new(with(true, socks)).is_ok());
+        let bad: fn(&mut Config) = |c| c.vpn_offer_local = vec!["not a rule".into()];
+        assert!(
+            extension_error(with(true, bad)).starts_with("vpn_offer_local \"not a rule\""),
+            "{}",
+            extension_error(with(true, bad))
+        );
+        let from: fn(&mut Config) = |c| c.vpn_offer_local = vec!["ops -> 10.0.0.0/8".into()];
+        assert!(extension_error(with(true, from)).starts_with("vpn_offer_local"));
+    }
+
     fn vpn_config(pool: &[&str], dns: &[&str]) -> Config {
         Config {
             key_seed: "vpn-pool".into(),
