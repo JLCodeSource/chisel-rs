@@ -156,8 +156,8 @@ impl Default for Config {
             vpn_offer_socks: String::new(),
             vpn_offer_http: String::new(),
             vpn_offer_local: Vec::new(),
-            vpn_offer_max_flows: 1024,
-            vpn_offer_hold: Duration::from_secs(600),
+            vpn_offer_max_flows: DEFAULT_MAX_FLOWS,
+            vpn_offer_hold: OFFER_HOLD,
         }
     }
 }
@@ -298,8 +298,23 @@ impl std::error::Error for Error {
     }
 }
 
-/// How long an offer is held after its owner's last session ends (0013 §8, step 3 sets it).
+/// How long an offer is held after its owner's last session ends (0013 §8) by default.
 const OFFER_HOLD: Duration = Duration::from_secs(600);
+
+/// Concurrent TCP flows per offering identity (0013 §5) by default.
+const DEFAULT_MAX_FLOWS: usize = 1024;
+
+/// The `@local` rules of `--vpn-offer-local`: each written as a rule without its source.
+fn offer_local(entries: &[String]) -> Result<Vec<chisel_core::policy::Rule>, Error> {
+    entries
+        .iter()
+        .map(|entry| {
+            format!("@local -> {entry}")
+                .parse()
+                .map_err(|e| Error::Extension(format!("vpn_offer_local {entry:?}: {e}")))
+        })
+        .collect()
+}
 
 /// The extensions this server implements (decision 0005 §4). Each extension adds its
 /// [`Capability`] here, subject to its own settings and policy.
@@ -335,7 +350,26 @@ fn domain_settings(config: &Config) -> Vec<&'static str> {
     if config.vpn_offer {
         set.push("vpn_offer");
     }
+    set.extend(offer_settings(config));
     set
+}
+
+/// The settings of the offers (decision 0013) that are set apart from `vpn_offer` itself, by
+/// field name: they need `vpn_offer`.
+fn offer_settings(config: &Config) -> Vec<&'static str> {
+    [
+        (!config.vpn_offer_socks.is_empty(), "vpn_offer_socks"),
+        (!config.vpn_offer_http.is_empty(), "vpn_offer_http"),
+        (!config.vpn_offer_local.is_empty(), "vpn_offer_local"),
+        (
+            config.vpn_offer_max_flows != DEFAULT_MAX_FLOWS,
+            "vpn_offer_max_flows",
+        ),
+        (config.vpn_offer_hold != OFFER_HOLD, "vpn_offer_hold"),
+    ]
+    .into_iter()
+    .filter_map(|(set, name)| set.then_some(name))
+    .collect()
 }
 
 /// The explicit mappings settings of `config` that are set, by field name (not `no_mappings`,
@@ -383,6 +417,7 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
     if !config.vpn_policy.is_empty() {
         set.push("vpn_policy");
     }
+    set.extend(offer_settings(config));
     set
 }
 
@@ -397,6 +432,11 @@ fn vpn_addressing(config: &Config, fingerprint: &str) -> Result<Option<VpnAddres
         if set && !config.vpn {
             return Err(Error::Extension(format!("{name} requires vpn")));
         }
+    }
+    if let Some(name) = offer_settings(config).first()
+        && !config.vpn_offer
+    {
+        return Err(Error::Extension(format!("{name} requires vpn_offer")));
     }
     if !config.vpn {
         return Ok(None);
@@ -443,12 +483,16 @@ pub struct Server {
     mappings: Option<Arc<crate::mappings::Hub>>,
     /// The VPN address pool and resolvers: `Some` with `vpn`.
     vpn: Option<VpnAddressing>,
+    /// What the offer proxies, as `@local`, may reach.
+    offer_local: Vec<chisel_core::policy::Rule>,
     lifecycle: Lifecycle<String>,
     running: Mutex<Option<Running>>,
 }
 
 struct Running {
     addr: SocketAddr,
+    /// The offer proxies' addresses (0013 §5): SOCKS5, HTTP.
+    offer_proxies: (Option<SocketAddr>, Option<SocketAddr>),
     /// [`Server::shutdown`]: the graceful stop.
     stop: Option<oneshot::Sender<()>>,
     /// [`Server::close`]: the immediate stop. Dropping it (with the server) stops it too.
@@ -529,6 +573,7 @@ impl Server {
             extensions,
             mappings,
             vpn,
+            offer_local: offer_local(&config.vpn_offer_local)?,
             config,
             lifecycle: Lifecycle::default(),
             running: Mutex::new(None),
@@ -556,10 +601,18 @@ impl Server {
     async fn serve(&self, host: &str, port: &str) -> Result<(), Error> {
         let watcher = tokio::spawn(self.users.clone().watch());
         let identities_watcher = self.identities.clone().map(|i| tokio::spawn(i.watch()));
-        let stop_watchers = move || {
-            watcher.abort();
-            if let Some(w) = &identities_watcher {
-                w.abort();
+        // The offers' tasks: the proxies and the reserved prefixes' feed, added below.
+        let offer_tasks = Arc::new(Mutex::new(Vec::<tokio::task::JoinHandle<()>>::new()));
+        let stop_watchers = {
+            let offer_tasks = offer_tasks.clone();
+            move || {
+                watcher.abort();
+                if let Some(w) = &identities_watcher {
+                    w.abort();
+                }
+                for task in offer_tasks.lock().unwrap().drain(..) {
+                    task.abort();
+                }
             }
         };
         if self.config.reverse {
@@ -589,6 +642,67 @@ impl Server {
                 "VPN address pool {}, {}", vpn.pool.v4, vpn.pool.v6
             );
         }
+        let offers = self
+            .vpn
+            .as_ref()
+            .filter(|_| self.config.vpn_offer)
+            .map(|v| {
+                Arc::new(
+                    crate::vpn::Offers::new(
+                        self.config.vpn_offer_hold,
+                        chisel_core::offers::Limits {
+                            pool: vec![v.pool.v4, v.pool.v6],
+                            local: Some(addr.ip())
+                                .filter(|ip| !ip.is_unspecified())
+                                .into_iter()
+                                .collect(),
+                        },
+                    )
+                    .with_flows(crate::offer_flows::FlowConfig {
+                        max_flows: self.config.vpn_offer_max_flows,
+                        local: self.offer_local.clone(),
+                        local_deny: Vec::new(),
+                    }),
+                )
+            });
+        let mut offer_proxies = (None, None);
+        if let Some(offers) = &offers {
+            if let Some(ids) = &self.identities {
+                offers.set_reserved(ids.offerable());
+                let (offers, ids) = (offers.clone(), ids.clone());
+                let mut changed = ids.subscribe();
+                offer_tasks.lock().unwrap().push(tokio::spawn(async move {
+                    while changed.changed().await.is_ok() {
+                        offers.set_reserved(ids.offerable());
+                    }
+                }));
+            }
+            for (setting, serve, slot) in [
+                (&self.config.vpn_offer_socks, true, &mut offer_proxies.0),
+                (&self.config.vpn_offer_http, false, &mut offer_proxies.1),
+            ] {
+                if setting.is_empty() {
+                    continue;
+                }
+                match offer_proxy_listener(setting, &self.log).await {
+                    Ok(listener) => {
+                        *slot = listener.local_addr().ok();
+                        let (offers, log) = (offers.clone(), self.log.clone());
+                        offer_tasks.lock().unwrap().push(tokio::spawn(async move {
+                            if serve {
+                                crate::offer_proxy::serve_socks(listener, offers, log).await;
+                            } else {
+                                crate::offer_proxy::serve_http(listener, offers, log).await;
+                            }
+                        }));
+                    }
+                    Err(e) => {
+                        stop_watchers();
+                        return Err(Error::Listen(e));
+                    }
+                }
+            }
+        }
         let options = session::Options {
             keepalive: self.config.keepalive,
             reverse: self.config.reverse,
@@ -600,22 +714,7 @@ impl Server {
                 .vpn
                 .then(|| crate::icmp::egress(self.log.clone())),
             vpn_dns: self.vpn.as_ref().map(|v| v.dns.clone()).unwrap_or_default(),
-            vpn_offers: self
-                .vpn
-                .as_ref()
-                .filter(|_| self.config.vpn_offer)
-                .map(|v| {
-                    Arc::new(crate::vpn::Offers::new(
-                        OFFER_HOLD,
-                        chisel_core::offers::Limits {
-                            pool: vec![v.pool.v4, v.pool.v6],
-                            local: Some(addr.ip())
-                                .filter(|ip| !ip.is_unspecified())
-                                .into_iter()
-                                .collect(),
-                        },
-                    ))
-                }),
+            vpn_offers: offers.clone(),
             tls,
             backend: self.backend.clone(),
             extensions: self.extensions.clone(),
@@ -643,6 +742,7 @@ impl Server {
         });
         *self.lock() = Some(Running {
             addr,
+            offer_proxies,
             stop: Some(stop),
             kill,
         });
@@ -651,12 +751,12 @@ impl Server {
 
     /// The address of the SOCKS5 proxy into the offered networks, once started.
     pub fn offer_socks_addr(&self) -> Option<SocketAddr> {
-        None
+        self.lock().as_ref().and_then(|r| r.offer_proxies.0)
     }
 
     /// The address of the HTTP proxy into the offered networks, once started.
     pub fn offer_http_addr(&self) -> Option<SocketAddr> {
-        None
+        self.lock().as_ref().and_then(|r| r.offer_proxies.1)
     }
 
     /// The address the server listens on, once started.
@@ -813,6 +913,33 @@ async fn bind(host: &str, port: &str) -> std::io::Result<tokio::net::TcpListener
         ));
     }
     chisel_tunnel::listen::tcp(&format!("{host}:{port}")).await
+}
+
+/// Listen for an offer proxy on `[ADDR:]PORT`, by default on `127.0.0.1`. Anyone who can
+/// reach the port is `@local` (decision 0013 §5), so an address that is not loopback is warned
+/// about.
+async fn offer_proxy_listener(
+    setting: &str,
+    log: &Logger,
+) -> std::io::Result<tokio::net::TcpListener> {
+    let (host, port) = setting.rsplit_once(':').unwrap_or(("127.0.0.1", setting));
+    let loopback = host
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback());
+    if !loopback {
+        info!(
+            log,
+            "VPN offer proxy on {host}:{port}: anyone who can reach the port is @local"
+        );
+    }
+    let listener = bind(host, port).await?;
+    info!(
+        log,
+        "VPN offer proxy listening on {}",
+        listener.local_addr()?
+    );
+    Ok(listener)
 }
 
 /// TLS is on when both the key and the cert are set (`server/server_listen.go:26`).

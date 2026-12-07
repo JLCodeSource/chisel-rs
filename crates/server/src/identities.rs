@@ -223,6 +223,25 @@ impl Identities {
         })
     }
 
+    /// The prefixes some identity's `offer` rules name: reserved while nobody owns them
+    /// (decision 0013 §8). A `*` rule names no prefix.
+    pub fn offerable(&self) -> Vec<chisel_core::prefix::Prefix> {
+        let snapshot = self.read();
+        let mut nets: Vec<_> = snapshot
+            .identities
+            .iter()
+            .filter_map(|i| i.vpn.as_ref())
+            .flat_map(|vpn| &vpn.offer)
+            .filter_map(|rule| match rule.to {
+                chisel_core::policy::Dest::Net(net) => Some(net),
+                chisel_core::policy::Dest::Any => None,
+            })
+            .collect();
+        nets.sort();
+        nets.dedup();
+        nets
+    }
+
     /// Changes whenever a reload succeeds.
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.generation.subscribe()

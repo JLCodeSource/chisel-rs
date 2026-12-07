@@ -733,6 +733,8 @@ impl ChiselHandler {
 struct OfferingSession {
     offers: Arc<crate::vpn::Offers>,
     identity: String,
+    /// This session serves the proxies' new flows into its offers, until it ends.
+    _attached: crate::offer_flows::Attachment,
 }
 
 impl Drop for OfferingSession {
@@ -744,7 +746,7 @@ impl Drop for OfferingSession {
 impl ChiselHandler {
     /// `vpn-offer@D` (0013 §2): this identity's offers, each judged on its own, or the reason
     /// the request fails.
-    fn vpn_offer(&mut self, payload: &[u8]) -> GlobalRequestReply {
+    fn vpn_offer(&mut self, payload: &[u8], handle: server::Handle) -> GlobalRequestReply {
         let (id, who) = (self.id, self.who());
         let (Some(offers), Some(principal)) =
             (self.options.vpn_offers.clone(), self.identity.clone())
@@ -753,7 +755,12 @@ impl ChiselHandler {
         };
         if self.offering.is_none() {
             offers.connect(&principal.name);
+            let opener = crate::offer_flows::HandleOpener {
+                handle,
+                domain: self.agreed.domain().unwrap_or_default().to_owned(),
+            };
             self.offering = Some(OfferingSession {
+                _attached: offers.attach(&principal.name, id, Arc::new(opener)),
                 offers: offers.clone(),
                 identity: principal.name.clone(),
             });
@@ -1388,7 +1395,7 @@ impl Handler for ChiselHandler {
             return Ok(self.vpn_setup(data));
         }
         if self.phase == Phase::Configured && self.vpn_offer_wire_name().as_deref() == Some(name) {
-            return Ok(self.vpn_offer(data));
+            return Ok(self.vpn_offer(data, session.handle()));
         }
         Ok(match (self.phase, name) {
             (Phase::Configured, "ping") => GlobalRequestReply::Success(b"pong".to_vec()),

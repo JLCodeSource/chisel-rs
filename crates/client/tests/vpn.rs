@@ -1830,6 +1830,7 @@ async fn the_server_proxies_fail_at_once_outside_the_offers_and_for_an_absent_ow
     let socks = server.offer_socks_addr().expect("the SOCKS5 proxy listens");
     assert_eq!(socks_connect(socks, &socks_v4(elsewhere)).await.1, 3);
     client.close();
+    client.wait().await.unwrap();
     let absent = timeout(LONG, async {
         loop {
             if socks_connect(socks, &socks_v4(echo)).await.1 == 4 {

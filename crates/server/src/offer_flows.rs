@@ -3,9 +3,6 @@
 //! the server opens towards that client. A destination nobody owns, or whose owner is away,
 //! fails at once and never reaches the server's own egress.
 
-// Wired to the session and the proxies by the commits that follow.
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -37,6 +34,32 @@ pub type OpenFuture<'a> =
 /// A session's way to open `vpn-tcp@D` / `vpn-udp@D` channels towards its client.
 pub trait Opener: Send + Sync {
     fn open(&self, proto: Proto, dst: SocketAddr) -> OpenFuture<'_>;
+}
+
+/// A session's channels towards its client: `vpn-tcp@D` and `vpn-udp@D`, opened with the
+/// destination as their data (0013 §2, 0007 §2.3).
+pub struct HandleOpener {
+    pub handle: russh::server::Handle,
+    /// The extension domain the session agreed.
+    pub domain: String,
+}
+
+impl Opener for HandleOpener {
+    fn open(&self, proto: Proto, dst: SocketAddr) -> OpenFuture<'_> {
+        Box::pin(async move {
+            let name = match proto {
+                Proto::Tcp => chisel_core::vpn::TCP,
+                Proto::Udp => chisel_core::vpn::UDP,
+            };
+            let data = serde_json::to_vec(&chisel_core::vpn::FlowOpen { dst, src: None })
+                .expect("serialises");
+            let channel = self
+                .handle
+                .channel_open_custom(&chisel_core::vpn::wire_name(name, &self.domain), &data)
+                .await?;
+            Ok(Box::new(channel.into_stream()) as OfferStream)
+        })
+    }
 }
 
 /// What the server's flows into offered networks are limited by.
