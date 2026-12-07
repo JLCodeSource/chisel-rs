@@ -111,6 +111,16 @@ fn free_port() -> u16 {
     }
 }
 
+/// Nothing listens on `addr`: it can be bound. Unlike a refused connect, which takes about
+/// 2 s on Windows, this answers at once on every platform.
+fn free(addr: &str) -> bool {
+    std::net::TcpListener::bind(addr).is_ok()
+}
+
+fn udp_free(addr: &str) -> bool {
+    std::net::UdpSocket::bind(addr).is_ok()
+}
+
 /// The first port the OS may hand to a `bind(0)`: Linux reads its configured range, the
 /// others use the IANA one.
 fn ephemeral_start() -> u16 {
@@ -276,10 +286,6 @@ fn udp_round_trip(addr: &str, payload: &[u8]) -> Option<Vec<u8>> {
     let mut buf = [0u8; 2048];
     let n = socket.recv(&mut buf).ok()?;
     Some(buf[..n].to_vec())
-}
-
-fn udp_free(addr: &str) -> bool {
-    std::net::UdpSocket::bind(addr).is_ok()
 }
 
 /// §4, §8: a reverse `/udp` mapping is bound by the server as a UDP socket, each peer's
@@ -658,12 +664,6 @@ async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
     })
     .await
     .unwrap_or_else(|_| panic!("{what}"));
-}
-
-/// Nothing listens on `addr`: it can be bound. Unlike a refused connect, which takes about
-/// 2 s on Windows, this answers at once on every platform.
-fn free(addr: &str) -> bool {
-    std::net::TcpListener::bind(addr).is_ok()
 }
 
 /// Whether `addr` echoes now.
