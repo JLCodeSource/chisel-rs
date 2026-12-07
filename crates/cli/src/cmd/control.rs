@@ -14,6 +14,9 @@
 //! `not-negotiated` and `connection` from the client, and `bad-request` for a line that is no
 //! request.
 
+#[cfg(any(windows, test))]
+mod pipe;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
