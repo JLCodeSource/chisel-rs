@@ -5,7 +5,7 @@ Benchmarks run only on a GitHub-hosted runner (an unloaded, standard box), never
 ## Results
 
 <!-- PERF:START -->
-[Run 47231183573](https://github.com/JLCodeSource/chisel-rs/actions/runs/47231183573), a `workflow_dispatch` run of the Bench workflow on `main` at commit `a7fbb34`, 2026-12-03: 7 iterations, cells are median (p95). The ratio columns are each combo's median over go-go's. **Better** says which way is better: ↑ higher for throughput, ↓ lower for everything else. Treat it as indicative: one run, on a shared hosted runner.
+[Run 47231183573](https://github.com/JLCodeSource/chisel-rs/actions/runs/47231183573), a `workflow_dispatch` run of the [Bench job](../.github/workflows/nightly.yml) on `main` at commit `a7fbb34`, 2026-12-03: 7 iterations, cells are median (p95). The ratio columns are each combo's median over go-go's. **Better** says which way is better: ↑ higher for throughput, ↓ lower for everything else. Treat it as indicative: one run, on a shared hosted runner.
 
 | Metric | Unit | Better | go-go | rust-go | go-rust | rust-rust | rust-rust / go-go | go-rust / go-go |
 |---|---|---|---:|---:|---:|---:|---:|---:|
