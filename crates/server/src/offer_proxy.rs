@@ -144,6 +144,7 @@ mod tests {
     use super::*;
     use crate::offer_flows::tests::{offering, sock};
     use chisel_core::log::Logger;
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
@@ -161,7 +162,20 @@ mod tests {
         Arc<crate::offer_flows::tests::Fake>,
         impl Drop,
     ) {
-        let (offers, fake, attached) = offering(allow, 8);
+        proxy_limited(socks, allow, 8).await
+    }
+
+    /// [`proxy`] with at most `max_flows` concurrent flows to the offering client.
+    async fn proxy_limited(
+        socks: bool,
+        allow: &[&str],
+        max_flows: usize,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<crate::offer_flows::tests::Fake>,
+        impl Drop,
+    ) {
+        let (offers, fake, attached) = offering(allow, max_flows);
         let offers = Arc::new(offers);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -300,5 +314,126 @@ mod tests {
             http_connect(addr2, "10.8.0.7:22").await.0,
             "HTTP/1.1 403 Forbidden"
         );
+    }
+
+    /// A SOCKS5 `UDP ASSOCIATE`: the TCP connection that holds it open, and the relay's
+    /// address, from the reply.
+    async fn associate(proxy: std::net::SocketAddr) -> (TcpStream, std::net::SocketAddr) {
+        let mut conn = TcpStream::connect(proxy).await.unwrap();
+        conn.write_all(&[5, 1, 0]).await.unwrap();
+        let mut method = [0u8; 2];
+        conn.read_exact(&mut method).await.unwrap();
+        conn.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let mut reply = [0u8; 10];
+        conn.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[1], 0, "UDP ASSOCIATE refused: {reply:?}");
+        let port = u16::from_be_bytes([reply[8], reply[9]]);
+        (conn, std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+    }
+
+    /// A SOCKS5 UDP datagram to the IPv4 `dst`.
+    fn udp_packet(dst: &str, payload: &[u8]) -> Vec<u8> {
+        let dst = sock(dst);
+        let std::net::IpAddr::V4(ip) = dst.ip() else {
+            panic!("v4 only")
+        };
+        let mut packet = vec![0, 0, 0, 1];
+        packet.extend(ip.octets());
+        packet.extend(dst.port().to_be_bytes());
+        packet.extend(payload);
+        packet
+    }
+
+    /// 0013 §5: a SOCKS5 `UDP ASSOCIATE` relays datagrams into an offer, through a
+    /// `vpn-udp@D` flow to its owner, and each reply comes back naming its source.
+    #[tokio::test]
+    async fn socks_udp_associate_relays_datagrams_into_an_offer() {
+        let (addr, fake, _g) = proxy(true, &["@local -> 10.8.0.0/16"]).await;
+        let (_hold, relay) = associate(addr).await;
+        let app = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        app.send_to(&udp_packet("10.8.0.7:5353", b"hello"), relay)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 128];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), app.recv_from(&mut buf))
+            .await
+            .expect("a reply")
+            .unwrap();
+        assert_eq!(&buf[..n], &udp_packet("10.8.0.7:5353", b"hello")[..]);
+        assert_eq!(
+            *fake.opened.lock().unwrap(),
+            [(Proto::Udp, sock("10.8.0.7:5353"))]
+        );
+    }
+
+    /// 0013 §5, §8: the proxy is for offered networks only and never becomes a way out through
+    /// the server's own network: a datagram to an address in no offer, to a reserved prefix, to
+    /// a name, or without an `@local` rule is dropped, opens no flow, and reaches no socket on
+    /// the server's side.
+    #[tokio::test]
+    async fn socks_udp_never_falls_back_to_the_servers_own_network() {
+        let local = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = local.local_addr().unwrap();
+        let (addr, fake, _g) = proxy(true, &["@local -> 10.8.0.0/16"]).await;
+        let (_hold, relay) = associate(addr).await;
+        let app = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // In no offer, but a real socket on this machine would take it.
+        app.send_to(&udp_packet(&local_addr.to_string(), b"out"), relay)
+            .await
+            .unwrap();
+        app.send_to(&udp_packet("8.8.8.8:53", b"out"), relay)
+            .await
+            .unwrap();
+        // A name: not resolved.
+        let mut named = vec![0, 0, 0, 3, 11];
+        named.extend(b"db.internal");
+        named.extend(53u16.to_be_bytes());
+        named.extend(b"out");
+        app.send_to(&named, relay).await.unwrap();
+        let mut buf = [0u8; 64];
+        let silent = |r: Result<_, _>| r.is_err();
+        assert!(silent(
+            tokio::time::timeout(Duration::from_millis(300), local.recv_from(&mut buf)).await
+        ));
+        assert!(silent(
+            tokio::time::timeout(Duration::from_millis(100), app.recv_from(&mut buf)).await
+        ));
+        assert!(fake.opened.lock().unwrap().is_empty());
+        // No `@local` rule: an offer's own address is refused as well.
+        let (addr2, fake2, _g2) = proxy(true, &[]).await;
+        let (_hold2, relay2) = associate(addr2).await;
+        app.send_to(&udp_packet("10.8.0.7:5353", b"no"), relay2)
+            .await
+            .unwrap();
+        assert!(silent(
+            tokio::time::timeout(Duration::from_millis(300), app.recv_from(&mut buf)).await
+        ));
+        assert!(fake2.opened.lock().unwrap().is_empty());
+    }
+
+    /// 0013 §5: the per-client flow limit holds for an association's flows: beyond it a
+    /// datagram is dropped, not queued.
+    #[tokio::test]
+    async fn socks_udp_flows_count_against_the_clients_flow_limit() {
+        let (addr, fake, _g) = proxy_limited(true, &["@local -> 10.8.0.0/16"], 1).await;
+        let (_hold, relay) = associate(addr).await;
+        let app = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        app.send_to(&udp_packet("10.8.0.7:1", b"one"), relay)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 64];
+        tokio::time::timeout(Duration::from_secs(5), app.recv_from(&mut buf))
+            .await
+            .expect("the first flow answers")
+            .unwrap();
+        app.send_to(&udp_packet("10.8.0.8:2", b"two"), relay)
+            .await
+            .unwrap();
+        let second =
+            tokio::time::timeout(Duration::from_millis(300), app.recv_from(&mut buf)).await;
+        assert!(second.is_err(), "a second flow opened beyond the limit");
+        assert_eq!(fake.opened.lock().unwrap().len(), 1);
     }
 }
