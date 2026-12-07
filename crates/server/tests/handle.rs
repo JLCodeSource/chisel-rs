@@ -36,6 +36,39 @@ fn default_config_matches_the_cli_defaults() {
     assert!(config.auth.is_empty() && config.key_file.is_empty());
 }
 
+/// Decision 0005 §7: extension mode is opt-in; the default config is plain Go chisel.
+#[test]
+fn extension_mode_is_off_by_default() {
+    assert!(!Config::default().extended);
+}
+
+/// Decision 0005 §4: the wire-name domain must be a hostname.
+#[test]
+fn an_invalid_extension_domain_is_an_extension_error() {
+    let mut config = config();
+    config.extended = true;
+    config.extension_domain = "me@jlcodesource.github.io".into();
+    match Server::new(config) {
+        Err(Error::Extension(m)) => assert!(m.contains("invalid extension domain"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    let mut config = self::config();
+    config.extended = true;
+    config.extension_domain = "jlcodesource.github.io".into();
+    assert!(Server::new(config).is_ok());
+}
+
+/// Decision 0005 §7: an extension setting without `extended` is a config error.
+#[test]
+fn an_extension_domain_needs_extended() {
+    let mut config = config();
+    config.extension_domain = "jlcodesource.github.io".into();
+    match Server::new(config) {
+        Err(Error::Extension(m)) => assert_eq!(m, "extension_domain requires extended"),
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
 fn the_fingerprint_is_fixed_by_the_seed() {
     let a = Server::new(config()).unwrap();
@@ -80,6 +113,148 @@ fn an_unreadable_key_file_is_a_key_error() {
     assert!(
         err.to_string()
             .starts_with("server: Failed to read key file /nonexistent/key.pem"),
+        "{err}"
+    );
+}
+
+/// Decision 0006 §7: an identities file is an extension setting, refused without `extended`
+/// by the same check as every extension setting (decision 0005 §7).
+#[test]
+fn identities_without_extension_mode_is_an_extension_error() {
+    let mut config = config();
+    config.identities = "/nonexistent/ids.json".into();
+    let err = Server::new(config).unwrap_err();
+    assert!(matches!(err, Error::Extension(_)), "{err:?}");
+    assert_eq!(err.to_string(), "identities requires extended");
+}
+
+/// Decision 0007 §2.4: VPN mode is an extension setting.
+#[test]
+fn vpn_without_extension_mode_is_an_extension_error() {
+    let mut config = config();
+    config.vpn = true;
+    let err = Server::new(config).unwrap_err();
+    assert!(matches!(err, Error::Extension(_)), "{err:?}");
+    assert_eq!(err.to_string(), "vpn requires extended");
+}
+
+/// Decision 0005 §4, 0007 §2.4: `vpn` has wire names, so it is agreed only with an
+/// extension domain; `vpn` without one would never be offered, so it is a config error.
+#[test]
+fn vpn_without_an_extension_domain_is_an_extension_error() {
+    let mut config = config();
+    config.extended = true;
+    config.vpn = true;
+    let err = Server::new(config).unwrap_err();
+    assert!(matches!(err, Error::Extension(_)), "{err:?}");
+    assert_eq!(err.to_string(), "vpn requires extension_domain");
+}
+
+/// Decision 0005 §4, 0011 §2 (crs-sdgr): an explicit mappings setting without an extension
+/// domain would never take effect, so each is a config error, like `vpn`.
+#[test]
+fn mappings_settings_without_an_extension_domain_are_extension_errors() {
+    type Set = fn(&mut Config);
+    let settings: [(&str, Set); 3] = [
+        ("mappings_max", |c| c.mappings_max = 5),
+        ("mappings_allow_privileged", |c| {
+            c.mappings_allow_privileged = true
+        }),
+        ("mappings_audit", |c| {
+            c.mappings_audit = "audit.jsonl".into()
+        }),
+    ];
+    for (name, set) in settings {
+        let mut config = config();
+        config.extended = true;
+        set(&mut config);
+        let err = Server::new(config).unwrap_err();
+        assert!(matches!(err, Error::Extension(_)), "{name}: {err:?}");
+        assert_eq!(err.to_string(), format!("{name} requires extension_domain"));
+    }
+}
+
+/// An identities file whose one identity does (or does not) grant `mappings`.
+fn identities_file(tag: &str, mappings: bool) -> chisel_test_keys::TempFile {
+    let key = chisel_test_keys::ed25519()
+        .public_key()
+        .to_openssh()
+        .unwrap();
+    let mut alice = serde_json::json!({"keys": [key]});
+    if mappings {
+        alice["mappings"] = serde_json::json!(
+            {"max": 1, "forward": [{"to": "10.0.0.0/8", "ports": "22"}]}
+        );
+    }
+    chisel_test_keys::TempFile::new(
+        &format!("sdgr-{tag}.json"),
+        &serde_json::json!({"alice": alice}).to_string(),
+    )
+}
+
+/// The log lines a server built from `config` writes while loading.
+fn load_lines(mut config: Config) -> Vec<String> {
+    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = lines.clone();
+    config.log = Some(chisel_core::log::LogSink::new(move |r| {
+        sink.lock().unwrap().push(r.line())
+    }));
+    Server::new(config).unwrap();
+    // The server (and its copy of the sink) is dropped, so `lines` is the only owner.
+    Arc::try_unwrap(lines).unwrap().into_inner().unwrap()
+}
+
+const NO_DOMAIN_WARNING: &str = "server: identities grant mappings, but dynamic mappings are not \
+offered without --extension-domain";
+
+/// Identity-only servers stay valid (crs-sdgr), but one whose identities grant mappings and
+/// has no extension domain says, at start-up, that mappings are off and which setting fixes it.
+#[test]
+fn identities_granting_mappings_without_a_domain_log_a_warning() {
+    let file = identities_file("warn", true);
+    let mut config = config();
+    config.extended = true;
+    config.identities = file.path().into();
+    assert!(
+        load_lines(config)
+            .iter()
+            .any(|l| l.contains(NO_DOMAIN_WARNING))
+    );
+}
+
+#[test]
+fn no_warning_with_a_domain_without_mappings_grants_or_with_no_mappings() {
+    let granting = identities_file("quiet-grant", true);
+    let plain = identities_file("quiet-plain", false);
+    let cases = [
+        (granting.path(), "example.org", false),
+        (plain.path(), "", false),
+        (granting.path(), "", true),
+    ];
+    for (path, domain, no_mappings) in cases {
+        let mut config = config();
+        config.extended = true;
+        config.identities = path.into();
+        config.extension_domain = domain.into();
+        config.no_mappings = no_mappings;
+        let lines = load_lines(config);
+        assert!(
+            !lines.iter().any(|l| l.contains("--extension-domain")),
+            "{domain:?} {no_mappings}: {lines:?}"
+        );
+    }
+}
+
+#[test]
+fn a_missing_identities_file_is_an_identities_error() {
+    let mut config = config();
+    config.extended = true;
+    config.identities = "/nonexistent/ids.json".into();
+    let err = Server::new(config).unwrap_err();
+    assert!(matches!(err, Error::Identities(_)), "{err:?}");
+    assert!(
+        err.to_string()
+            .starts_with("Failed to read identities file: /nonexistent/ids.json"),
         "{err}"
     );
 }

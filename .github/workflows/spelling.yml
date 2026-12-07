@@ -1,9 +1,11 @@
 name: Spelling
 # Runs on every PR (docs-only included), unlike the heavy workflows.
 on:
+  # GitHub's merge queue tests queued PRs combined with dev (crs-mergequeue).
+  merge_group:
   pull_request: {}
   push:
-    branches: [master, main]
+    branches: [master, main, dev]
 permissions:
   contents: read
 concurrency:
@@ -15,6 +17,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: codespell
-        uses: codespell-project/actions-codespell@v2
+        uses: codespell-project/actions-codespell@8f01853be192eb0f849a5c7d721450e7a467c579 # v2

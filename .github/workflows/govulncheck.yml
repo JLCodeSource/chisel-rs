@@ -1,0 +1,86 @@
+name: Govulncheck
+# Known vulnerabilities in the Go we build: conformance/ (ours) gates, upstream/chisel (the
+# reference binary) is reported, for crs-9ax. Weekly too, since a new advisory needs no change.
+on:
+  # GitHub's merge queue tests queued PRs combined with dev.
+  merge_group:
+  pull_request:
+  push:
+    branches: [main, dev, master]
+    paths: ["**/*.go", "**/go.mod", "**/go.sum", "scripts/govulncheck-*", ".github/workflows/govulncheck.yml"]
+  schedule:
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  # Pull requests are filtered here, not on the trigger, so the workflow always starts and
+  # the gate below always reports (crs-rgax). Pushes keep the filter on the trigger; the
+  # weekly and manual runs always run.
+  changes:
+    name: Path filter
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          PATHS: '["**/*.go", "**/go.mod", "**/go.sum", "scripts/govulncheck-*", ".github/workflows/govulncheck.yml"]'
+        run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
+
+  conformance:
+    name: conformance/ (gated)
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: stable
+          check-latest: true
+          cache-dependency-path: conformance/go.sum
+      - run: scripts/govulncheck-conformance
+
+  # Not in the gate: upstream's findings are its own, raised upstream or taken at a sync.
+  upstream:
+    name: upstream/chisel (report-only)
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: stable
+          check-latest: true
+          cache-dependency-path: upstream/chisel/go.sum
+      - run: scripts/govulncheck-upstream
+        continue-on-error: true
+
+  # The check a ruleset can require: passes when every gated job passed or the path filter
+  # skipped it. always(), because a skipped gate would count as passing.
+  gate:
+    name: Govulncheck gate
+    needs: [changes, conformance]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci-gate verdict

@@ -3,14 +3,20 @@
 //! This crate is an internal building block of [chisel-rs](https://crates.io/crates/chisel-rs),
 //! published only because `chisel-rs` depends on it. It has no stable API: embed chisel
 //! through `chisel_rs::server` and `chisel_rs::client` instead.
+#![deny(unsafe_code)]
 
 mod connect;
 mod handle;
+mod identity;
 mod log;
+mod mappings;
 mod proxy;
 mod retry;
 mod reverse;
 mod server_url;
 mod tls;
+pub mod vpn;
 
-pub use handle::{Client, Config, Error, TlsConfig};
+pub use chisel_core::extensions::{Extensions, IdentityData};
+pub use handle::{Client, Config, Error, Hop, TlsConfig};
+pub use mappings::{Mapping, MappingError, MappingLimits, MappingState, MappingStats};

@@ -1,4 +1,6 @@
-//! The `chisel` binary: `chisel server` and `chisel client`.
+//! The `chisel` binary: `chisel server`, `chisel client` and `chisel mapping`.
+
+#![deny(unsafe_code)]
 
 mod argv;
 mod cmd;
@@ -27,6 +29,9 @@ enum Command {
     Server(ServerArgs),
     /// Runs chisel in client mode
     Client(ClientArgs),
+    /// Changes a running client's dynamic mappings through its `--control` socket or pipe
+    #[cfg(any(unix, windows))]
+    Mapping(cmd::control::MappingArgs),
 }
 
 fn main() -> ExitCode {
@@ -50,12 +55,36 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if let Err(m) = cli
+        .command
+        .as_ref()
+        .map_or(Ok(()), Command::check_extension_flags)
+    {
+        eprint!("{}", help::usage_error(&args, BUILD_VERSION, Some(&m)));
+        return ExitCode::from(1);
+    }
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             // Go: `log.Fatal(err)`.
             chisel_core::log::print_stamped(&msg);
             ExitCode::from(1)
+        }
+    }
+}
+
+impl Command {
+    /// An extension flag without `--extended` is a usage error (decision 0005 §1).
+    fn check_extension_flags(&self) -> Result<(), String> {
+        match self {
+            Command::Server(a) => cmd::require_extended(a.extended, &a.extension_flags())
+                .and_then(|()| a.vpn_flags_need_vpn())
+                .and_then(|()| a.offer_flags_need_offer())
+                .and_then(|()| a.flags_need_domain()),
+            Command::Client(a) => cmd::require_extended(a.extended, &a.extension_flags())
+                .and_then(|()| a.vpn_flags_need_vpn_socks()),
+            #[cfg(any(unix, windows))]
+            Command::Mapping(_) => Ok(()),
         }
     }
 }
@@ -75,6 +104,8 @@ fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Some(Command::Server(args)) => cmd::server::run(args),
         Some(Command::Client(args)) => cmd::client::run(args),
+        #[cfg(any(unix, windows))]
+        Some(Command::Mapping(args)) => cmd::control::run(args),
         None => Err("a command is required".into()),
     }
 }

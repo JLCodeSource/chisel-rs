@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -156,6 +157,27 @@ func TestBackendLogsReverseProxyEnabled(t *testing.T) {
 	assertContains(t, "server logs", srv.Logs(), "server: Reverse proxy enabled")
 }
 
+// assertBadGateway checks that a request through srv's --backend proxy is
+// answered as Go's httputil.ReverseProxy answers a failed backend
+// (defaultErrorHandler): "502 Bad Gateway" with an empty body, and
+// "http: proxy error: <err>" on the standard logger, with err given as a
+// regexp.
+func assertBadGateway(t *testing.T, srv *harness.Server, err string) {
+	t.Helper()
+	r := harness.Get(t, httpURL(srv, "/x"))
+	if r.Status != http.StatusBadGateway || r.Body != "" || r.Header.Get("Content-Length") != "0" {
+		t.Fatalf("got %d %q (Content-Length %q), want 502 with an empty body",
+			r.Status, r.Body, r.Header.Get("Content-Length"))
+	}
+	line := regexp.MustCompile(`(?m)^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d http: proxy error: ` + err)
+	// Show what the server did log, quoted onto one line (cmd/summary keeps only a
+	// failure's first line, so CI's summary would otherwise stop at the label): a platform
+	// that words the error differently fails here, and the timeout alone would not say how.
+	if !pollFor(5*time.Second, func() bool { return line.MatchString(srv.Logs()) }) {
+		t.Fatalf("timed out after 5s waiting for proxy error line %s; server logs: %q", line, srv.Logs())
+	}
+}
+
 // B-127: an unreachable backend is answered "502 Bad Gateway" with an empty
 // body, and the dial error is logged as Go's httputil.ReverseProxy does
 // (defaultErrorHandler: log.Printf("http: proxy error: %v", err), then
@@ -165,14 +187,7 @@ func TestBackendLogsReverseProxyEnabled(t *testing.T) {
 func TestBackendUnreachableIsBadGatewayAndLogged(t *testing.T) {
 	port := harness.FreePort(t)
 	srv := harness.StartServer(t, "--backend", fmt.Sprintf("http://127.0.0.1:%d", port))
-	r := harness.Get(t, httpURL(srv, "/x"))
-	if r.Status != http.StatusBadGateway || r.Body != "" || r.Header.Get("Content-Length") != "0" {
-		t.Fatalf("got %d %q (Content-Length %q), want 502 with an empty body",
-			r.Status, r.Body, r.Header.Get("Content-Length"))
-	}
-	line := regexp.MustCompile(`(?m)^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d http: proxy error: ` +
-		regexp.QuoteMeta(refusedDial(t, port)) + `$`)
-	waitFor(t, 5*time.Second, "proxy error line", func() bool { return line.MatchString(srv.Logs()) })
+	assertBadGateway(t, srv, regexp.QuoteMeta(refusedDial(t, port)))
 }
 
 // B-127: a backend that accepts and reads the request, then hangs up before
@@ -200,14 +215,61 @@ func TestBackendHangupBeforeAnswerIsBadGatewayAndLogged(t *testing.T) {
 				tc.hangup(c)
 			})
 			srv := harness.StartServer(t, "--backend", "http://"+addr)
-			r := harness.Get(t, httpURL(srv, "/x"))
-			if r.Status != http.StatusBadGateway || r.Body != "" || r.Header.Get("Content-Length") != "0" {
-				t.Fatalf("got %d %q (Content-Length %q), want 502 with an empty body",
-					r.Status, r.Body, r.Header.Get("Content-Length"))
-			}
-			line := regexp.MustCompile(`(?m)^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d http: proxy error: ` + tc.err(addr) + `$`)
-			waitFor(t, 5*time.Second, "proxy error line", func() bool { return line.MatchString(srv.Logs()) })
+			assertBadGateway(t, srv, tc.err(addr))
 		})
+	}
+}
+
+// B-127: a backend that sends part of its response head and then hangs up
+// has still failed before a complete head, which Go's httputil.ReverseProxy
+// answers like a hang-up before any byte: a 502 with an empty body and
+// "http: proxy error: <err>" on the standard logger, and nothing of the
+// partial head reaches the client. Go's transport reads the head line by line,
+// so a reset after some bytes is consumed with the partial line and the next
+// read sees EOF: a reset and a clean close are both "unexpected EOF", wrapped
+// as a broken connection, whether the head is cut inside the status line or
+// after a whole header line. (Windows also words a reset as the failed read,
+// "read tcp <local>-><remote>: wsarecv: ...", as resetRead gives it, and
+// accepts either there.) (A cut that leaves a line Go cannot parse is
+// logged as that parse error instead, which this test does not pin.)
+//
+// conformance:tags parity
+func TestBackendHangupMidHeadIsBadGatewayAndLogged(t *testing.T) {
+	const want = `net/http: HTTP/1.x transport connection broken: unexpected EOF`
+	for _, cut := range []struct{ name, partial string }{
+		{"status", "HTTP/1.1 200"},
+		{"header", "HTTP/1.1 200 OK\r\nFoo: b\r\n"},
+	} {
+		for _, hang := range []struct {
+			name   string
+			hangup func(net.Conn)
+		}{
+			{"reset", harness.Reset},
+			{"close", func(c net.Conn) { c.Close() }},
+		} {
+			t.Run(cut.name+"/"+hang.name, func(t *testing.T) {
+				wantErr := regexp.QuoteMeta(want)
+				if hang.name == "reset" && runtime.GOOS == "windows" {
+					// Windows words a reset either way, depending on how much of
+					// the head the proxy had read: the EOF POSIX sees, or the failed
+					// read (resetRead's "wsarecv: An existing connection was
+					// forcibly closed ...").
+					wantErr = `(?:` + wantErr + `|` +
+						regexp.QuoteMeta(`net/http: HTTP/1.x transport connection broken: `) +
+						`read tcp 127\.0\.0\.1:\d+->127\.0\.0\.1:\d+: ` + regexp.QuoteMeta(resetRead(t)) + `)`
+				}
+				addr := harness.StartTCP(t, func(c net.Conn) {
+					http.ReadRequest(bufio.NewReader(c))
+					c.Write([]byte(cut.partial))
+					// Let the proxy read the partial head before the hang-up, so a
+					// reset cannot discard it unread.
+					time.Sleep(50 * time.Millisecond)
+					hang.hangup(c)
+				})
+				srv := harness.StartServer(t, "--backend", "http://"+addr)
+				assertBadGateway(t, srv, wantErr)
+			})
+		}
 	}
 }
 

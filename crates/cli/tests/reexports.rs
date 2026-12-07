@@ -1,0 +1,65 @@
+//! Pins the names `chisel_rs` re-exports, one `use` per item, so dropping one from a
+//! `pub use` list in `crates/cli/src/lib.rs` is a compile error naming the item.
+//! cargo-semver-checks cannot catch that: rustdoc JSON does not describe re-exports.
+//!
+//! Within 0.2.x names may only be added (decision 0004). Removing one means a 0.3 bump,
+//! never an edit to this test. A name added to a `pub use` list is added here too.
+
+/// A test that `use`s each named type from a module, and names each so none is unused.
+/// Each list mirrors a `pub use` list in `crates/cli/src/lib.rs`.
+macro_rules! pins {
+    ($(#[$attr:meta])* $test:ident: $($module:ident)::+ => $($name:ident),+) => {
+        $(#[$attr])*
+        #[test]
+        fn $test() {
+            use $($module)::+::{$($name),+};
+            $(assert!(!std::any::type_name::<$name>().is_empty());)+
+        }
+    };
+}
+
+/// Like `pins!`, for functions, which have no type name to assert on.
+macro_rules! pin_fns {
+    ($(#[$attr:meta])* $test:ident: $($module:ident)::+ => $($name:ident),+) => {
+        $(#[$attr])*
+        #[test]
+        fn $test() {
+            use $($module)::+::{$($name),+};
+            $(let _ = $name;)+
+        }
+    };
+}
+
+#[test]
+fn the_crate_root_keeps_its_names() {
+    use chisel_rs::VERSION;
+
+    let _: &str = VERSION;
+}
+
+pins!(chisel_rs_log_keeps_its_names: chisel_rs::log => Level, LogSink, Record);
+
+pins!(
+    #[cfg(feature = "server")]
+    chisel_rs_server_keeps_its_names: chisel_rs::server => Config, Error, Server, TlsConfig, User
+);
+
+pins!(
+    #[cfg(feature = "client")]
+    chisel_rs_client_keeps_its_names: chisel_rs::client => Client, Config, Error, Extensions, Hop, IdentityData, Mapping, MappingError, MappingLimits, MappingState, MappingStats, TlsConfig
+);
+
+pins!(
+    #[cfg(feature = "client")]
+    chisel_rs_client_vpn_keeps_its_names: chisel_rs::client::vpn => DeviceEnd, Offer, OfferError, OfferStatus, PacketDevice, RefusedOffer, Route, RouteError, VpnConfig, VpnError, VpnSetup, VpnStream, VpnUpdates
+);
+
+pins!(
+    #[cfg(all(feature = "client", feature = "vpn", target_os = "linux"))]
+    chisel_rs_client_vpn_tun_keeps_its_names: chisel_rs::client::vpn => Tun, TunError, TunTasks
+);
+
+pin_fns!(
+    #[cfg(feature = "client")]
+    chisel_rs_client_vpn_keeps_its_functions: chisel_rs::client::vpn => packet_device
+);

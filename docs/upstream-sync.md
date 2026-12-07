@@ -5,7 +5,7 @@
 behaviour reaches us. This is the procedure (bead crs-cl3.4). [UPSTREAM.md](../UPSTREAM.md) has
 the background: the subtree layout, and the lists of our changes inside `upstream/chisel/`.
 
-**Never merge an upstream update straight to `main`.** A sync is a bead with its own branch and
+**Never merge an upstream update straight to `dev` or `main`.** A sync is a bead with its own branch and
 PR, like any other change, and it lands with a merge commit (never squash or rebase it: the next
 sync needs the shared history).
 
@@ -33,13 +33,13 @@ the same time.
 
 ## 3. The merge
 
-On a fresh bead branch (`git switch -c bead/<id> origin/main`):
+On a fresh bead branch (`git switch -c bead/<id> origin/dev`):
 
 ```sh
 scripts/upstream-sync vY
 ```
 
-It refuses `main` and a dirty tree. It makes the subtree merge commit
+It refuses `main`, `dev` and a dirty tree. It makes the subtree merge commit
 `Merge upstream jpillora/chisel vY` and moves UPSTREAM.md's `Current upstream` line to `vY`.
 If git stops on conflicts, the script lists each file with what to do:
 
@@ -75,9 +75,9 @@ Work through it on the same branch, and record what you did in the PR body.
    - run the matrix. Where a Rust combo fails, **do not** add it to the Rust expectations: file a
      bead per gap (`bd create … --deps discovered-from:<sync bead>`), and the Rust port catches up
      red-green-refactor as usual.
-5. **Re-run govulncheck.** `scripts/govulncheck-conformance` for our module, and a binary scan of
-   upstream:
-   `cd upstream/chisel && go build -o /tmp/chisel-up . && govulncheck -mode binary /tmp/chisel-up`.
+5. **Re-run govulncheck.** `scripts/govulncheck-conformance` for our module, and
+   `scripts/govulncheck-upstream` for upstream (a binary scan; it reports and never fails, and the
+   weekly `Govulncheck` workflow runs both).
    Update "Known vulnerability findings" in UPSTREAM.md, and close the parts of crs-9ax that the
    release fixed.
 6. **Docs.** Port wanted changes from upstream's `README.md` into the root `README.md` (below its

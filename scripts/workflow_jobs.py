@@ -5,6 +5,21 @@ included), which a parsed document would lose.
 """
 
 import re
+from pathlib import Path
+
+# The repository root and its workflow files, for the tests that read them.
+ROOT = Path(__file__).resolve().parent.parent
+WORKFLOWS = ROOT / ".github" / "workflows"
+
+def all_workflows():
+    """Every workflow file, sorted by name."""
+    return sorted(WORKFLOWS.glob("*.yml"))
+
+
+def workflow(name):
+    """The text of the workflow file `name` (for example `rust.yml`)."""
+    return (WORKFLOWS / name).read_text()
+
 
 JOB_KEY = re.compile(r"(?m)^  ([\w-]+):\n")
 
@@ -37,3 +52,31 @@ def needs(job_text):
     if not m:
         return []
     return [n.strip() for n in m.group(1).strip("[]").split(",") if n.strip()]
+
+
+CONDITION = re.compile(r"(?m)^    if: (.+)$")
+
+
+def condition(job_text):
+    """A job's own `if:` condition (not a step's), or "" if it runs unconditionally."""
+    m = CONDITION.search(job_text)
+    return m.group(1) if m else ""
+
+
+def gate_problems(text, gate_needs, name="gate"):
+    """What is wrong with a workflow's always-reporting gate job (crs-rgax); [] when it is right.
+
+    The gate must need exactly `gate_needs`, run under `always()` (a skipped gate would count as
+    passing) and call `ci-gate verdict`.
+    """
+    gate = job(text, name)
+    if gate is None:
+        return [f"no `{name}` job"]
+    problems = []
+    if needs(gate) != gate_needs:
+        problems.append(f"needs {needs(gate)}, expected {gate_needs}")
+    if condition(gate) != "always()":
+        problems.append(f"if is {condition(gate)!r}, expected 'always()'")
+    if "ci-gate verdict" not in gate:
+        problems.append("does not run `ci-gate verdict`")
+    return problems

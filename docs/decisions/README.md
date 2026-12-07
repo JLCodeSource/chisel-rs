@@ -1,0 +1,25 @@
+# Decisions
+
+Every design decision, in number order. Each file is a design record: context, decision, consequences
+and open questions. The overview of how the pieces fit together is
+[architecture.md](../architecture.md).
+
+**Status** is `accepted` or `proposed` (or `superseded`), then `and implemented` once the code is
+merged, then any `amended by`. `scripts/decisions-index` checks this table against the files in CI
+(titles, status words, references), so a new decision needs a row here.
+
+| # | Title | Status | Summary |
+|---|---|---|---|
+| [0001](0001-ssh-library.md) | SSH library for the Rust port | accepted | Keep russh, but patched: stock russh cannot speak chisel's dialect, so a small fork is vendored and is the one SSH stack for every crate. |
+| [0002](0002-stats-signal-number.md) | Which signal triggers the stats line | accepted | Go registers the number `0x1f`, which is SIGSYS on Linux; the Rust side listens for the real SIGUSR2 and the tests send `0x1f`. |
+| [0003](0003-tls-policy-and-wire-form-not-observable.md) | B-088 and B-098 are not black-box observable | accepted | The TLS version and cipher policy, and the wire form of a remote, cannot be seen from outside, so those rows are `n/a` for conformance. |
+| [0004](0004-embedding-api.md) | A stable embedding API for v0.2 | accepted and implemented | `chisel_rs::server` and `chisel_rs::client` mirror Go's packages as a semver-checked library. |
+| [0005](0005-extension-mode.md) | Opt-in extension mode and capability negotiation (v0.3) | accepted and implemented | `--extended` adds capabilities negotiated in `config`; wire names use a runtime domain; Go peers never see a change. |
+| [0006](0006-client-key-identity.md) | Client key identity (ed25519) as an extension (v0.3) | accepted and implemented | Clients sign in with an ed25519 key listed in an identities file; the identity is the unit of authorisation. |
+| [0007](0007-vpn-mode.md) | VPN mode over the SSH session (option A) | accepted, amended by [0013](0013-reverse-vpn.md) | A VPN of flows, not packets: userspace TCP/UDP termination on the client, an unprivileged egress forwarder on the server. Built in part. |
+| [0008](0008-quic-data-path.md) | A QUIC data path, set up through the chisel session (v0.3) | proposed | Bulk and UDP traffic over QUIC, negotiated inside the SSH session, compared with MASQUE. |
+| [0009](0009-masque.md) | HTTP/3 MASQUE transport (CONNECT-UDP, CONNECT-IP) as an extension (v0.3) | proposed | MASQUE as another transport; compared with 0008. |
+| [0010](0010-gui.md) | A cross-platform GUI on the embedding API (v0.3) | proposed | A GUI for links and port mappings, built on the library, not on the CLI. |
+| [0011](0011-dynamic-mappings.md) | Dynamic port mappings at run time, with a server-side allowlist | accepted and implemented | A client adds and removes mappings in a live session, within a per-identity allowlist. In progress. |
+| [0012](0012-one-command-chains.md) | One-command chains (`--chain`), like `ssh -J` | accepted and implemented | `--chain hop1,hop2` runs the whole jump chain from one command; each hop is an ordinary chisel channel. |
+| [0013](0013-reverse-vpn.md) | Reverse VPN, a client offers its own network | proposed | A client offers a network; the server's proxies and other VPN clients reach it. Allow and deny lists, and server-side options beyond proxies. Design merged, implementation not started. |

@@ -14,6 +14,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from workflow_jobs import WORKFLOWS
+
 SCRIPT = Path(__file__).resolve().parent / "upstream-sync"
 ENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
@@ -125,12 +127,16 @@ class Refusals(Repos):
         self.assertEqual(r.returncode, 2)
         self.assertIn("uncommitted", r.stderr)
 
-    def test_refuses_main(self):
+    def test_refuses_the_integration_branches(self):
+        # main takes release merges, dev bead PRs (crs-1zz), master is upstream's old name:
+        # a sync lands on any of them only through a reviewed bead PR.
         self.upstream_release("v1.1.0", main_go="package main // v1.1\n")
-        git(self.fork, "switch", "-q", "main")
-        r = self.sync("v1.1.0")
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("never on main", r.stderr)
+        for branch in ("main", "dev", "master"):
+            with self.subTest(branch=branch):
+                git(self.fork, "switch", "-q", "-C", branch)
+                r = self.sync("v1.1.0")
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn(f"never on {branch}", r.stderr)
 
     def test_refuses_an_older_or_unrelated_tag(self):
         self.upstream_release("v1.1.0", main_go="package main // v1.1\n")
@@ -194,7 +200,7 @@ class WatchWorkflow(unittest.TestCase):
     """.github/workflows/upstream-watch.yml: weekly, opens an issue for a new release, never more."""
 
     def setUp(self):
-        path = SCRIPT.parent.parent / ".github" / "workflows" / "upstream-watch.yml"
+        path = WORKFLOWS / "upstream-watch.yml"
         self.assertTrue(path.exists(), "no .github/workflows/upstream-watch.yml")
         self.text = path.read_text()
 

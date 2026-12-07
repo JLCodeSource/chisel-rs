@@ -5,14 +5,17 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chisel_core::duration::{env_duration, parse_duration};
+use chisel_core::extensions::{Capability, Extensions, Negotiation, require_extended};
 use chisel_core::lifecycle::Lifecycle;
 use chisel_core::log::{LogSink, Logger};
+use chisel_core::redact::{self, HeaderNames, Secret};
 use chisel_core::remote::{Remote, decode_remote};
 use chisel_core::users::parse_auth;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
-use crate::connect::{self, Failure, Live};
+use crate::connect::{self, Agreed, Failure, Live};
+use crate::mappings::{Mapping, MappingError, MappingLimits, MappingStats};
 use crate::proxy::Proxy;
 use crate::retry::Retry;
 use crate::server_url::{ServerUrl, parse_server_url};
@@ -22,7 +25,7 @@ use crate::tls;
 ///
 /// Unlike the `chisel` binary, the library does not read `$AUTH`; it does read the
 /// `CHISEL_*` tuning variables, as Go's library does.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct Config {
     /// The chisel server: a URL, or `host:port` (http is assumed).
@@ -52,6 +55,101 @@ pub struct Config {
     pub verbose: bool,
     /// Where this client's log lines go. `None`: Go's stamped `client: …` lines on stderr.
     pub log: Option<LogSink>,
+    /// chisel-rs extension mode (decision 0005): offer or accept extensions beyond Go chisel,
+    /// negotiated with the peer. `false` (the default) is plain Go chisel, byte for byte.
+    pub extended: bool,
+    /// A pinned domain for extensions' wire names, `<name>@<domain>` (decision 0005 §4).
+    /// Needs `extended`. Empty: use the server's.
+    pub extension_domain: String,
+    /// One-command chain (decision 0012): the jump hops, from this machine outwards, each
+    /// reached through the one before it; `server` is the last hop. Empty: no chain. A
+    /// chisel-rs extension, so it needs `extended`; on the wire every hop is a plain client.
+    pub chain: Vec<Hop>,
+    /// The client key for public-key authentication (decision 0006): the path of an
+    /// unencrypted OpenSSH ed25519 private key, or the key itself when it starts with
+    /// `-----BEGIN OPENSSH PRIVATE KEY-----`. Needs `extended`. Empty: password only.
+    pub identity: String,
+    /// VPN mode (decision 0007): reach the networks behind the server through a packet
+    /// device; see [`vpn`](crate::vpn). Needs `extended`. `None`: no VPN.
+    pub vpn: Option<crate::vpn::VpnConfig>,
+    /// How often, while dynamic mappings exist, the client lists the server's to find ones
+    /// the server removed, for instance after a policy change (decision 0011 §5); they then
+    /// show as [`MappingState::Failed`](crate::MappingState::Failed). Default 30 s.
+    pub mappings_list_interval: Duration,
+}
+
+/// A jump hop of a chain (decision 0012 §4): its server and the per-connection settings of
+/// [`Config`] for it. `proxy` stays [`Config`]'s, and reaches the first hop.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct Hop {
+    /// The hop's chisel server: a URL, or `host:port` (http is assumed).
+    pub server: String,
+    /// The hop server's expected SHA256 fingerprint. Empty: accept any host key.
+    pub fingerprint: String,
+    /// `<user>:<pass>` credentials for the hop's server.
+    pub auth: String,
+    /// SSH keepalive interval for the hop; zero disables it.
+    pub keepalive: Duration,
+    /// Headers sent with the hop's WebSocket upgrade, in order.
+    pub headers: Vec<(String, String)>,
+    /// TLS settings for an `https://` hop.
+    pub tls: TlsConfig,
+}
+
+impl std::fmt::Debug for Hop {
+    /// Without the credentials: `auth` and the header values.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hop")
+            .field("server", &redact::url(&self.server))
+            .field("fingerprint", &self.fingerprint)
+            .field("auth", &Secret(&self.auth))
+            .field("keepalive", &self.keepalive)
+            .field("headers", &HeaderNames(&self.headers))
+            .field("tls", &self.tls)
+            .finish()
+    }
+}
+
+impl Default for Hop {
+    fn default() -> Self {
+        Hop {
+            server: String::new(),
+            fingerprint: String::new(),
+            auth: String::new(),
+            keepalive: Duration::from_secs(25),
+            headers: Vec::new(),
+            tls: TlsConfig::default(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Config {
+    /// Without the credentials: `auth`, the proxy's password, the header values, an inline
+    /// identity key and the TLS key.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("server", &redact::url(&self.server))
+            .field("remotes", &self.remotes)
+            .field("fingerprint", &self.fingerprint)
+            .field("auth", &Secret(&self.auth))
+            .field("keepalive", &self.keepalive)
+            .field("max_retry_count", &self.max_retry_count)
+            .field("min_retry_interval", &self.min_retry_interval)
+            .field("max_retry_interval", &self.max_retry_interval)
+            .field("proxy", &redact::url(&self.proxy))
+            .field("headers", &HeaderNames(&self.headers))
+            .field("tls", &self.tls)
+            .field("verbose", &self.verbose)
+            .field("log", &self.log)
+            .field("extended", &self.extended)
+            .field("extension_domain", &self.extension_domain)
+            .field("chain", &self.chain)
+            .field("identity", &Secret(&self.identity))
+            .field("vpn", &self.vpn)
+            .field("mappings_list_interval", &self.mappings_list_interval)
+            .finish()
+    }
 }
 
 impl Default for Config {
@@ -70,12 +168,18 @@ impl Default for Config {
             tls: TlsConfig::default(),
             verbose: false,
             log: None,
+            extended: false,
+            extension_domain: String::new(),
+            chain: Vec::new(),
+            identity: String::new(),
+            vpn: None,
+            mappings_list_interval: crate::mappings::LIST_EVERY,
         }
     }
 }
 
 /// A client's TLS settings (Go `client.TLSConfig`).
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 #[non_exhaustive]
 pub struct TlsConfig {
     /// Accept any server certificate.
@@ -88,6 +192,18 @@ pub struct TlsConfig {
     pub key: String,
     /// The TLS server name (SNI). Empty: the server URL's host.
     pub server_name: String,
+}
+
+impl std::fmt::Debug for TlsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsConfig")
+            .field("skip_verify", &self.skip_verify)
+            .field("ca", &self.ca)
+            .field("cert", &self.cert)
+            .field("key", &Secret(&self.key))
+            .field("server_name", &self.server_name)
+            .finish()
+    }
 }
 
 /// Why a client could not be built, started or kept running. `Display` is the line the
@@ -105,6 +221,8 @@ pub enum Error {
     Auth(String),
     /// The TLS settings are invalid or their files unreadable.
     Tls(String),
+    /// The `identity` key cannot be read or used.
+    Identity(String),
     /// A local listener could not be bound when starting.
     Listen(std::io::Error),
     /// The connection attempts ran out.
@@ -113,6 +231,17 @@ pub enum Error {
     AlreadyStarted,
     /// [`Client::wait`] was called before [`Client::start`].
     NotStarted,
+    /// An extension setting is invalid, or set without `extended` (decision 0005).
+    Extension(String),
+    /// A dynamic mapping operation failed (decision 0011 §8).
+    Mapping(crate::MappingError),
+    /// Jump hop `hop` (1-based) of [`Config::chain`] is invalid, for the reason in `source`.
+    Chain {
+        /// The hop's position in the chain, from 1.
+        hop: usize,
+        /// What is wrong with it, as it would be for the top-level settings.
+        source: Box<Error>,
+    },
 }
 
 impl std::fmt::Display for Error {
@@ -123,7 +252,11 @@ impl std::fmt::Display for Error {
             | Error::Proxy(m)
             | Error::Auth(m)
             | Error::Tls(m)
-            | Error::Connection(m) => f.write_str(m),
+            | Error::Connection(m)
+            | Error::Extension(m)
+            | Error::Identity(m) => f.write_str(m),
+            Error::Chain { hop, source } => write!(f, "chain hop {hop}: {source}"),
+            Error::Mapping(e) => e.fmt(f),
             Error::Listen(e) => e.fmt(f),
             Error::AlreadyStarted => f.write_str("already started"),
             Error::NotStarted => f.write_str("not started yet"),
@@ -135,6 +268,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Listen(e) => Some(e),
+            Error::Chain { source, .. } => Some(source.as_ref()),
             _ => None,
         }
     }
@@ -149,21 +283,144 @@ impl From<Failure> for Error {
     }
 }
 
-/// What `new` resolves and every session reuses.
-struct Prepared {
+/// The extensions this client implements (decision 0005 §4). Each extension adds its
+/// [`Capability`] here, subject to its own settings: `identity` with a key, which a server
+/// requires of a session it authenticated by key (decision 0006 §4, §6), and `mappings`,
+/// which a server only grants an identity (decision 0011 §2).
+fn capabilities(config: &Config) -> Vec<Capability> {
+    let mut offered = Vec::new();
+    if !config.identity.is_empty() {
+        offered.push(chisel_core::identities::CAPABILITY);
+        offered.push(chisel_core::mappings::wire::CAPABILITY);
+    }
+    // Decision 0007 §2.4: the VPN is asked for, and set up only once agreed.
+    if let Some(vpn) = &config.vpn {
+        offered.push(chisel_core::vpn::CAPABILITY);
+        // Decision 0013 §2: offers ride on the VPN's identity and addressing.
+        if !vpn.offers.is_empty() {
+            offered.push(chisel_core::vpn::OFFER_CAPABILITY);
+        }
+    }
+    offered
+}
+
+/// The extension settings of `config` that are set, by field name: each needs `extended`
+/// (decision 0005 §7). Each extension adds its own, as the binary's `extension_flags` does.
+fn extension_settings(config: &Config) -> Vec<&'static str> {
+    let mut set = Vec::new();
+    if !config.extension_domain.is_empty() {
+        set.push("extension_domain");
+    }
+    if !config.chain.is_empty() {
+        set.push("chain");
+    }
+    if !config.identity.is_empty() {
+        set.push("identity");
+    }
+    if config.vpn.is_some() {
+        set.push("vpn");
+    }
+    set
+}
+
+/// One server the client connects to (a jump hop or the last hop), as `new` resolved it.
+struct Endpoint {
     server: ServerUrl,
-    remotes: Vec<Remote>,
+    /// The client's logger; a jump hop's is forked to `hop#k(host:port)`.
+    log: Logger,
     auth: String,
+    /// The client key (decision 0006), for the last hop only: `Config.identity` names the
+    /// key for `Config.server`.
+    identity: Option<Arc<russh::keys::PrivateKey>>,
     fingerprint: String,
     tls: Option<Arc<rustls::ClientConfig>>,
     headers: Vec<(String, String)>,
     server_name: String,
-    proxy: Option<Proxy>,
     keepalive: Duration,
+}
+
+impl Endpoint {
+    /// Checks the credentials, then loads the TLS files for an `https` server (Go's order).
+    fn new(
+        server: ServerUrl,
+        auth: String,
+        fingerprint: String,
+        headers: Vec<(String, String)>,
+        tls: &TlsConfig,
+        keepalive: Duration,
+        log: Logger,
+    ) -> Result<Endpoint, Error> {
+        if non_empty(&auth).is_some_and(|a| parse_auth(a).0.is_empty()) {
+            return Err(Error::Auth(
+                "invalid auth string, expected <user>:<pass>".into(),
+            ));
+        }
+        let client_tls = server
+            .tls
+            .then(|| {
+                tls::client_config(
+                    tls::TlsOptions {
+                        skip_verify: tls.skip_verify,
+                        ca: non_empty(&tls.ca),
+                        cert: non_empty(&tls.cert),
+                        key: non_empty(&tls.key),
+                    },
+                    &log,
+                )
+            })
+            .transpose()
+            .map_err(Error::Tls)?;
+        Ok(Endpoint {
+            server,
+            log,
+            auth,
+            identity: None,
+            fingerprint,
+            tls: client_tls,
+            headers,
+            server_name: tls.server_name.clone(),
+            keepalive,
+        })
+    }
+
+    /// The per-connection part of `base` for this endpoint.
+    fn options<'a>(&'a self, base: connect::Options<'a>) -> connect::Options<'a> {
+        connect::Options {
+            log: &self.log,
+            auth: non_empty(&self.auth),
+            identity: self.identity.as_ref(),
+            fingerprint: &self.fingerprint,
+            tls: self.tls.as_ref(),
+            headers: &self.headers,
+            server_name: non_empty(&self.server_name),
+            keepalive: self.keepalive,
+            ..base
+        }
+    }
+}
+
+/// What `new` resolves and every session reuses.
+struct Prepared {
+    /// The last hop: `Config.server` and its settings.
+    last: Endpoint,
+    /// The jump hops of `Config.chain`, in order.
+    chain: Vec<Endpoint>,
+    remotes: Vec<Remote>,
+    proxy: Option<Proxy>,
     retry: Retry,
     log: Logger,
     /// The live SSH connection, watched by [`Client::ready`].
     live: Live,
+    /// What this client offers; `None` without `extended`.
+    extensions: Option<Negotiation>,
+    /// The current connection's agreed extensions, for [`Client::extensions`].
+    agreed: Agreed,
+    /// VPN mode (decision 0007): `Some` with [`Config::vpn`].
+    vpn: Option<Arc<crate::vpn::Vpn>>,
+    /// The dynamic mappings (decision 0011 §8, §9).
+    mappings: Arc<crate::mappings::Mappings>,
+    /// `$CHISEL_SSH_WAIT`: how long a local connection waits for the tunnel.
+    ssh_wait: Duration,
 }
 
 /// A chisel client (Go `client.Client`). Needs a tokio runtime from [`Client::start`] on.
@@ -189,27 +446,61 @@ impl Client {
             .map(Proxy::parse)
             .transpose()
             .map_err(Error::Proxy)?;
-        if non_empty(&config.auth).is_some_and(|a| parse_auth(a).0.is_empty()) {
-            return Err(Error::Auth(
-                "invalid auth string, expected <user>:<pass>".into(),
-            ));
-        }
-        let log = Logger::new("client", config.verbose, config.log.clone());
-        let tls = server
-            .tls
-            .then(|| {
-                tls::client_config(
-                    tls::TlsOptions {
-                        skip_verify: config.tls.skip_verify,
-                        ca: non_empty(&config.tls.ca),
-                        cert: non_empty(&config.tls.cert),
-                        key: non_empty(&config.tls.key),
-                    },
-                    &log,
-                )
-            })
+        require_extended(config.extended, &extension_settings(&config), "extended")
+            .map_err(Error::Extension)?;
+        let extensions = Negotiation::from_config(
+            config.extended,
+            &config.extension_domain,
+            capabilities(&config),
+        )
+        .map_err(Error::Extension)?;
+        let identity = non_empty(&config.identity)
+            .map(crate::identity::load)
             .transpose()
-            .map_err(Error::Tls)?;
+            .map_err(Error::Identity)?;
+        let log = Logger::new("client", config.verbose, config.log.clone());
+        let vpn = config
+            .vpn
+            .as_ref()
+            .map(|v| Arc::new(crate::vpn::Vpn::new(v, log.clone())));
+        let mut last = Endpoint::new(
+            server,
+            config.auth,
+            config.fingerprint,
+            config.headers,
+            &config.tls,
+            config.keepalive,
+            log.clone(),
+        )?;
+        last.identity = identity;
+        let chain = config
+            .chain
+            .into_iter()
+            .enumerate()
+            .map(|(i, hop)| {
+                let server = parse_server_url(&hop.server).map_err(Error::ServerUrl);
+                server
+                    .and_then(|server| {
+                        let hop_log = log.fork(format_args!("hop#{}({})", i + 1, server.host_port));
+                        Endpoint::new(
+                            server,
+                            hop.auth,
+                            hop.fingerprint,
+                            hop.headers,
+                            &hop.tls,
+                            hop.keepalive,
+                            hop_log,
+                        )
+                    })
+                    .map_err(|e| Error::Chain {
+                        hop: i + 1,
+                        source: Box::new(e),
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let live: Live = watch::Sender::new(None);
+        let env = |k: &str| std::env::var(k).ok();
+        let ssh_wait = env_duration(&env, "SSH_WAIT", Duration::from_secs(35));
         let max_count = config.max_retry_count.map_or(-1, i64::from);
         let retry = Retry::new(
             max_count,
@@ -219,18 +510,23 @@ impl Client {
         );
         Ok(Client {
             prepared: Arc::new(Prepared {
-                server,
+                last,
+                chain,
                 remotes,
-                auth: config.auth,
-                fingerprint: config.fingerprint,
-                tls,
-                headers: config.headers,
-                server_name: config.tls.server_name,
                 proxy,
-                keepalive: config.keepalive,
                 retry,
+                extensions,
+                agreed: Agreed::default(),
+                vpn,
+                mappings: Arc::new(crate::mappings::Mappings::new(
+                    log.clone(),
+                    live.subscribe(),
+                    ssh_wait,
+                    config.mappings_list_interval,
+                )),
+                live,
+                ssh_wait,
                 log,
-                live: watch::Sender::new(None),
             }),
             lifecycle: Lifecycle::default(),
             running: Mutex::new(None),
@@ -243,41 +539,78 @@ impl Client {
         if !self.lifecycle.begin() {
             return Err(Error::AlreadyStarted);
         }
+        // Userspace mode's proxies are bound before connecting, like the remotes' listeners.
+        let proxies = match &self.prepared.vpn {
+            Some(vpn) => match vpn.bind_proxies().await {
+                Ok(proxies) => proxies,
+                Err(e) => {
+                    self.lifecycle.abandon();
+                    return Err(Error::Listen(e));
+                }
+            },
+            None => None,
+        };
         let (stop, stopped) = oneshot::channel();
         let prepared = self.prepared.clone();
         let finisher = self.lifecycle.finisher();
         let task = tokio::spawn(async move {
             let p = &*prepared;
             let env = |k: &str| std::env::var(k).ok();
-            let opts = connect::Options {
+            let base = connect::Options {
                 log: &p.log,
-                auth: non_empty(&p.auth),
-                fingerprint: &p.fingerprint,
-                tls: p.tls.as_ref(),
-                headers: &p.headers,
-                server_name: non_empty(&p.server_name),
-                proxy: p.proxy.as_ref(),
-                ssh_wait: env_duration(&env, "SSH_WAIT", Duration::from_secs(35)),
+                ssh_wait: p.ssh_wait,
                 dial_timeout: env_duration(&env, "DIAL_TIMEOUT", Duration::from_secs(30)),
-                keepalive: p.keepalive,
                 ping_timeout: env("CHISEL_PING_TIMEOUT").and_then(|v| parse_duration(&v).ok()),
                 ws_buff_size: env("CHISEL_WS_BUFF_SIZE")
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(0),
                 ws_timeout: Some(env_duration(&env, "WS_TIMEOUT", Duration::from_secs(45))),
+                extensions: p.extensions.as_ref(),
+                agreed: Some(&p.agreed),
+                vpn: p.vpn.as_ref(),
+                mappings: Some(&p.mappings),
+                ..connect::Options::default()
             };
+            // `--proxy` reaches the first server this machine connects to.
+            let mut chain: Vec<connect::Jump<'_>> = p
+                .chain
+                .iter()
+                .map(|hop| connect::Jump {
+                    server: hop.server.clone(),
+                    // Each hop offers extensions; `Client::extensions` reports the last hop's.
+                    opts: connect::Options {
+                        agreed: None,
+                        vpn: None,
+                        mappings: None,
+                        ..hop.options(base)
+                    },
+                })
+                .collect();
+            let mut opts = p.last.options(base);
+            match chain.first_mut() {
+                Some(first) => first.opts.proxy = p.proxy.as_ref(),
+                None => opts.proxy = p.proxy.as_ref(),
+            }
             let shutdown = async {
                 let _ = stopped.await;
             };
-            let result = connect::run(
-                p.server.clone(),
+            let run = connect::run(
+                &chain,
+                p.last.server.clone(),
                 p.remotes.clone(),
                 opts,
                 p.retry,
                 &p.live,
                 shutdown,
-            )
-            .await;
+            );
+            // The proxies serve for as long as the client runs.
+            let result = match proxies {
+                Some(proxies) => tokio::select! {
+                    result = run => result,
+                    () = proxies => unreachable!("the proxies serve until dropped"),
+                },
+                None => run.await,
+            };
             finisher.finish(result);
         });
         *self.lock() = Some(Running {
@@ -296,6 +629,134 @@ impl Client {
             () = self.lifecycle.ended() => false,
             up = live.wait_for(Option::is_some) => up.is_ok(),
         }
+    }
+
+    /// The extensions agreed with the server for the current connection (decision 0005 §7):
+    /// `None` while not connected; empty in compatible mode, which is always the case
+    /// without [`Config::extended`].
+    pub fn extensions(&self) -> Option<Extensions> {
+        self.prepared
+            .agreed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The VPN on the current connection (decision 0007 §2.1): what the server granted, or
+    /// why there is no VPN. `None` without [`Config::vpn`], and while (re)connecting.
+    pub fn vpn(&self) -> Option<Result<crate::vpn::VpnSetup, crate::vpn::VpnError>> {
+        self.prepared.vpn.as_ref()?.state()
+    }
+
+    /// What the server decided on this client's offers on the current connection (decision
+    /// 0013 §2): which were accepted, and which refused and why, or why none stands. `None`
+    /// without [`VpnConfig::offers`](crate::vpn::VpnConfig::offers), and while (re)connecting.
+    pub fn offers(&self) -> Option<Result<crate::vpn::OfferStatus, crate::vpn::OfferError>> {
+        self.prepared.vpn.as_ref()?.offered()
+    }
+
+    /// A TCP connection to `dst` through the VPN, as [`std::net::TcpStream::connect`] would
+    /// make one on the server's network. Fails with
+    /// [`NotConnected`](std::io::ErrorKind::NotConnected) without a VPN on the current
+    /// connection, [`NetworkUnreachable`](std::io::ErrorKind::NetworkUnreachable) outside the
+    /// granted routes, [`PermissionDenied`](std::io::ErrorKind::PermissionDenied) when the
+    /// server's policy refuses `dst`, and with the server's dial error otherwise
+    /// ([`ConnectionRefused`](std::io::ErrorKind::ConnectionRefused) for a closed port).
+    pub async fn vpn_connect(
+        &self,
+        dst: std::net::SocketAddr,
+    ) -> std::io::Result<crate::vpn::VpnStream> {
+        match &self.prepared.vpn {
+            Some(vpn) => vpn.connect(dst).await,
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "no VPN configured",
+            )),
+        }
+    }
+
+    /// The VPN's outcome on each connection, as it comes: what a device adapter applies after
+    /// every (re)connect. `None` without [`Config::vpn`].
+    pub fn vpn_updates(&self) -> Option<crate::vpn::VpnUpdates> {
+        Some(self.prepared.vpn.as_ref()?.updates())
+    }
+
+    /// The limits of dynamic mappings on the current connection (decision 0011 §8); `None`
+    /// when `mappings` is not agreed (not connected, a server without it, or an identity
+    /// without a mappings permission), when a mapping change needs a reconnect instead.
+    pub fn mappings_negotiated(&self) -> Option<MappingLimits> {
+        self.extensions().as_ref().and_then(crate::mappings::limits)
+    }
+
+    /// The dynamic mappings, in the order they were added.
+    pub fn mappings(&self) -> Vec<MappingStats> {
+        self.prepared.mappings.list()
+    }
+
+    /// Ask the server for a dynamic mapping (decision 0011 §4, §8). It is kept, and re-added
+    /// on every reconnect, until [`Client::remove_mapping`].
+    pub async fn add_mapping(&self, mapping: Mapping) -> Result<MappingStats, Error> {
+        let (session, domain) = self.mapping_link()?;
+        let link = crate::mappings::Link {
+            session: &session,
+            domain: &domain,
+        };
+        self.prepared
+            .mappings
+            .add(&link, mapping)
+            .await
+            .map_err(Error::Mapping)
+    }
+
+    /// Change dynamic mapping `mapping.id` to `mapping.remote` atomically (decision 0011
+    /// §4): the new one is checked and bound first, and if it fails the old one stays.
+    pub async fn replace_mapping(&self, mapping: Mapping) -> Result<MappingStats, Error> {
+        let (session, domain) = self.mapping_link()?;
+        let link = crate::mappings::Link {
+            session: &session,
+            domain: &domain,
+        };
+        self.prepared
+            .mappings
+            .replace(&link, mapping)
+            .await
+            .map_err(Error::Mapping)
+    }
+
+    /// Remove dynamic mapping `id`, letting its live connections drain for up to `drain`
+    /// (at most 60 s) before closing the rest. The listener closes and the id is free at
+    /// once. A forward mapping's call returns when its connections are closed; a reverse
+    /// mapping's returns once the server has stopped listening, and the server closes the
+    /// connections by the deadline. The number is the connections that were live.
+    pub async fn remove_mapping(&self, id: &str, drain: Duration) -> Result<usize, Error> {
+        let (session, domain) = self.mapping_link()?;
+        let link = crate::mappings::Link {
+            session: &session,
+            domain: &domain,
+        };
+        self.prepared
+            .mappings
+            .remove(&link, id, drain)
+            .await
+            .map_err(Error::Mapping)
+    }
+
+    /// The current connection and its wire-name domain, when it agreed `mappings`.
+    fn mapping_link(&self) -> Result<(Arc<connect::Session>, String), Error> {
+        let not = |why: &str| Error::Mapping(MappingError::NotNegotiated(why.into()));
+        let session = self
+            .prepared
+            .live
+            .borrow()
+            .clone()
+            .ok_or_else(|| not("not connected"))?;
+        let domain = self.prepared.mappings.domain().ok_or_else(|| {
+            not(
+                "the server did not agree to mappings (Go chisel, chisel-rs without \
+                 --extended, or an identity without a mappings permission)",
+            )
+        })?;
+        Ok((session, domain))
     }
 
     /// Wait until the client stops (Go `Wait`). [`Client::close`] is `Ok`; running out of
@@ -329,7 +790,7 @@ impl Client {
 impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Client")
-            .field("server", &self.prepared.server.to_url())
+            .field("server", &self.prepared.last.server.to_url())
             .finish_non_exhaustive()
     }
 }
@@ -369,6 +830,59 @@ fn validate_remotes(specs: &[String]) -> Result<Vec<Remote>, String> {
 mod tests {
     use super::*;
 
+    /// Decision 0006 §4, §6: a client with a key offers `identity`, which a server requires
+    /// of every session it authenticated by key; without a key it offers nothing. Decision
+    /// 0011 §2: `mappings` is only granted to an identity, so it comes with the key too.
+    #[test]
+    fn identity_and_mappings_are_offered_only_with_a_key() {
+        let mut config = Config {
+            extended: true,
+            ..Config::default()
+        };
+        assert!(capabilities(&config).is_empty());
+        config.identity = "key".into();
+        assert_eq!(
+            capabilities(&config),
+            [
+                chisel_core::identities::CAPABILITY,
+                chisel_core::mappings::wire::CAPABILITY
+            ]
+        );
+    }
+
+    /// Decision 0007 §2.4: a client with a VPN offers `vpn` v1.
+    #[test]
+    fn vpn_is_offered_only_with_a_vpn() {
+        let (device, _end) = crate::vpn::packet_device(1);
+        let config = Config {
+            extended: true,
+            vpn: Some(crate::vpn::VpnConfig::new(device)),
+            ..Config::default()
+        };
+        assert_eq!(capabilities(&config), [chisel_core::vpn::CAPABILITY]);
+    }
+
+    /// Decision 0013 §2: a client with offers also offers `vpn-offer` v1; one without never does.
+    #[test]
+    fn vpn_offer_is_offered_only_with_offers() {
+        let (device, _end) = crate::vpn::packet_device(1);
+        let mut vpn = crate::vpn::VpnConfig::new(device);
+        let config = |vpn: &crate::vpn::VpnConfig| Config {
+            extended: true,
+            vpn: Some(vpn.clone()),
+            ..Config::default()
+        };
+        assert_eq!(capabilities(&config(&vpn)), [chisel_core::vpn::CAPABILITY]);
+        vpn.offers = vec!["192.168.1.0/24:22/tcp".parse().unwrap()];
+        assert_eq!(
+            capabilities(&config(&vpn)),
+            [
+                chisel_core::vpn::CAPABILITY,
+                chisel_core::vpn::OFFER_CAPABILITY
+            ]
+        );
+    }
+
     /// `udpsocks` is a real remote now (B-096/B-106), no longer "not implemented yet".
     #[test]
     fn udpsocks_remotes_are_accepted() {
@@ -380,5 +894,65 @@ mod tests {
         let spec = format!("127.0.0.1:{port}:udpsocks");
         let remotes = validate_remotes(&[spec]).expect("udpsocks must validate");
         assert!(remotes[0].udpsocks);
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    /// A `{:?}` of a config in an embedder's log must not print a credential (crs-wwxa.12).
+    #[test]
+    fn a_configs_debug_text_holds_no_secret() {
+        let hop = Hop {
+            server: "hop.example:1".into(),
+            auth: "hopuser:MARK-hop-pw".into(),
+            headers: vec![("Authorization".into(), "Bearer MARK-hop-header".into())],
+            tls: TlsConfig {
+                key: "MARK-hop-tls-key".into(),
+                ..TlsConfig::default()
+            },
+            ..Hop::default()
+        };
+        let mut config = Config {
+            server: "server.example:2".into(),
+            auth: "user:MARK-auth-pw".into(),
+            proxy: "http://puser:MARK-proxy-pw@proxy.example:3".into(),
+            headers: vec![("Authorization".into(), "Bearer MARK-header".into())],
+            identity: "-----BEGIN OPENSSH PRIVATE KEY-----\nMARK-identity".into(),
+            tls: TlsConfig {
+                key: "MARK-tls-key".into(),
+                ..TlsConfig::default()
+            },
+            ..Config::default()
+        };
+        config.chain = vec![hop];
+        let text = format!("{config:?}");
+        for (n, marker) in [
+            "MARK-hop-pw",
+            "MARK-hop-header",
+            "MARK-hop-tls-key",
+            "MARK-auth-pw",
+            "MARK-proxy-pw",
+            "MARK-header",
+            "MARK-identity",
+            "MARK-tls-key",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                !text.contains(marker),
+                "marker number {n} leaked into a Debug output"
+            );
+        }
+        for shown in [
+            "server.example:2",
+            "hop.example:1",
+            "Authorization",
+            "puser",
+        ] {
+            assert!(text.contains(shown), "{shown} missing from {text}");
+        }
     }
 }

@@ -25,6 +25,15 @@ pub async fn bind(addr: impl tokio::net::ToSocketAddrs) -> io::Result<UdpSocket>
     Ok(socket)
 }
 
+/// A socket bound on the unspecified address of `dst`'s family and connected to `dst`: the
+/// exit end of one flow (decisions 0007 §4, 0013 §4), which then reaches that destination
+/// alone.
+pub async fn connected(dst: SocketAddr) -> io::Result<UdpSocket> {
+    let socket = bind_any(dst.is_ipv4()).await?;
+    socket.connect(dst).await?;
+    Ok(socket)
+}
+
 /// Windows' ICMP-unreachable errors off on `socket`, as [`bind`] does; nothing elsewhere. For
 /// sockets bound another way, such as `listen::udp`'s dual-stack listeners.
 pub(crate) fn quiet_icmp_errors(socket: &UdpSocket) -> io::Result<()> {
@@ -47,6 +56,7 @@ pub(crate) async fn bind_any(ipv4: bool) -> io::Result<UdpSocket> {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code)] // WSAIoctl; docs/security/unsafe.md
 mod windows {
     use std::io;
     use std::os::windows::io::AsRawSocket;
@@ -708,5 +718,35 @@ mod reset_tests {
             got.is_err(),
             "expected no datagram and no error, got {got:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod connected_tests {
+    use super::*;
+
+    /// A socket from [`connected`] sends to its destination and hears only from it.
+    #[tokio::test]
+    async fn a_connected_socket_talks_to_its_destination_alone() {
+        let dest = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = connected(dest.local_addr().unwrap()).await.unwrap();
+        socket.send(b"ping").await.unwrap();
+        let mut buf = [0u8; 16];
+        let (n, from) = dest.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"ping");
+        // A datagram from anyone else never reaches the socket.
+        other.send_to(b"intruder", from).await.unwrap();
+        dest.send_to(b"pong", from).await.unwrap();
+        let n = socket.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"pong");
+    }
+
+    #[tokio::test]
+    async fn a_connected_socket_follows_the_destinations_family() {
+        let v6 = UdpSocket::bind("[::1]:0").await;
+        let Ok(dest) = v6 else { return };
+        let socket = connected(dest.local_addr().unwrap()).await.unwrap();
+        assert!(socket.local_addr().unwrap().is_ipv6());
     }
 }

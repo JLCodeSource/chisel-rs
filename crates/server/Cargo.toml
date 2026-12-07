@@ -22,17 +22,21 @@ name = "chisel_server"
 fuzzing = []
 
 [dependencies]
-chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 chisel-core.workspace = true
 chisel-tunnel.workspace = true
+base64 = "0.22"
 instant-acme = "0.8.5"
+jiff = "1.1.0"
 rcgen = "0.14.10"
 russh.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 x509-parser = "0.18.1"
 
 [dev-dependencies]
+# Unpublished, and with no version, so `cargo package` drops it (crs-3cx5).
+chisel-test-keys = { path = "../test-keys" }
 serde_json.workspace = true
 time = "0.3"
 tokio = { workspace = true, features = ["test-util"] }

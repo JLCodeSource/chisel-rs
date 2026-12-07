@@ -10,6 +10,7 @@
 Nothing here talks to crates.io or runs cargo: the API and cargo are faked.
 """
 
+import json
 import re
 import shutil
 import subprocess
@@ -19,10 +20,10 @@ import unittest
 from pathlib import Path
 
 from script_module import load_script
-from workflow_jobs import jobs, top
+from workflow_jobs import WORKFLOWS, condition, jobs, top
 
 ROOT = Path(__file__).resolve().parent.parent
-WORKFLOW = ROOT / ".github" / "workflows" / "crates.yml"
+WORKFLOW = WORKFLOWS / "crates.yml"
 # The only events that may publish. Anything else (a push, a pull request) only dry-runs.
 PUBLISH_EVENTS = "github.event_name == 'release' || github.event_name == 'workflow_dispatch'"
 # Pull requests touching these get the packaging dry run (crs-rji). Globs, so a new crate's
@@ -39,12 +40,14 @@ PACKAGING_PATHS = [
 ]
 SCRIPT = ROOT / "scripts" / "publish-crates"
 
+# The publish order: each crate after every workspace crate it depends on, dev-dependencies
+# included (crs-yw9o). The tests below spell other orders only where the command shape matters.
 ORDER = [
     "chisel-rs-russh",
     "chisel-rs-core",
     "chisel-rs-tunnel",
-    "chisel-rs-client",
     "chisel-rs-server",
+    "chisel-rs-client",
     "chisel-rs",
 ]
 
@@ -88,17 +91,23 @@ class Workflow(unittest.TestCase):
         self.assertRegex(self.text, r"workflow_dispatch:\n\s+inputs:\n\s+tag:")
 
     def test_pull_requests_touching_packaging_get_a_dry_run(self):
-        m = re.search(r"\n  pull_request:\n    paths:\n((?:      - .*\n)+)", self.top)
-        self.assertIsNotNone(m, "pull_request needs a paths filter")
-        paths = re.findall(r'- "(.*)"', m.group(1))
-        self.assertEqual(sorted(paths), sorted(PACKAGING_PATHS))
+        # Filtered in the `changes` job, so the gate always reports (crs-rgax).
+        m = re.search(r"\n          PATHS: '(.*)'\n", jobs(self.text)["changes"])
+        self.assertIsNotNone(m, "pull requests need a paths filter")
+        self.assertEqual(sorted(json.loads(m.group(1))), sorted(PACKAGING_PATHS))
+        self.assertIn("needs: changes", self.dry_run)
         self.assertIn('publish-crates" --dry-run --root .', self.dry_run)
 
-    def test_every_push_to_main_gets_a_dry_run(self):
-        self.assertRegex(self.top, r"\n  push:\n    branches: \[main\]\n")
-        guard = self.guard(self.dry_run)
-        self.assertEqual(guard, "github.event_name == 'pull_request' || "
-                                "github.event_name == 'push'")
+    def test_every_push_to_main_or_dev_gets_a_dry_run(self):
+        # dev takes every merged bead, main only release merges (crs-1zz): both get it.
+        # On a push the `changes` job always says run.
+        self.assertRegex(self.top, r"\n  push:\n    branches: \[main, dev\]\n")
+        guard = condition(self.dry_run)
+        # A merge group (GitHub's merge queue, crs-mergequeue) gets it too.
+        self.assertEqual(guard, "(github.event_name == 'pull_request' || "
+                                "github.event_name == 'push' || "
+                                "github.event_name == 'merge_group') && "
+                                "needs.changes.outputs.run == 'true'")
         self.assertIn("REF: ${{ github.event.pull_request.head.sha || github.sha }}",
                       self.dry_run)
 
@@ -119,17 +128,12 @@ class Workflow(unittest.TestCase):
 
     def test_publish_job_only_runs_in_this_repository_for_a_release_or_by_hand(self):
         # An allow-list: a push or a pull request must never reach the publish job.
-        guard = self.guard(self.publish)
+        guard = condition(self.publish)
         self.assertEqual(guard, f"github.repository == 'JLCodeSource/chisel-rs' && "
                                 f"({PUBLISH_EVENTS})")
 
     def test_publish_job_runs_in_the_crates_io_environment(self):
         self.assertRegex(self.publish, r"\n    environment: crates-io\n")
-
-    @staticmethod
-    def guard(job):
-        """A job's `if:` condition."""
-        return re.search(r"\n    if: (.+)\n", job).group(1)
 
     @staticmethod
     def layout(job):
@@ -144,7 +148,7 @@ class Workflow(unittest.TestCase):
         # release tree (which may predate the script, as v0.1.0 does) then replaces the
         # checkout at the workspace root, so no other Cargo.toml sits above it.
         layout = self.layout(self.publish)
-        checkouts = re.findall(r"uses: actions/checkout@\S+\n((?:        .*\n)*)", layout)
+        checkouts = re.findall(r"uses: actions/checkout@\S+(?: # \S+)?\n((?:        .*\n)*)", layout)
         self.assertEqual(len(checkouts), 2, checkouts)
         self.assertNotIn("ref:", checkouts[0])
         self.assertIn("ref: ${{ env.REF }}", checkouts[1])
@@ -165,7 +169,7 @@ class Workflow(unittest.TestCase):
                         self.publish.index("actions/checkout"))
 
     def test_trusted_publishing_with_a_pinned_release_and_a_token_fallback(self):
-        self.assertRegex(self.publish, r"uses: rust-lang/crates-io-auth-action@v\d+\.\d+\.\d+\n")
+        self.assertRegex(self.publish, r"uses: rust-lang/crates-io-auth-action@[0-9a-f]{40} # v\d+\.\d+\.\d+\n")
         self.assertIn("secrets.CARGO_REGISTRY_TOKEN", self.publish)
         self.assertIn("steps.auth.outputs.token", self.publish)
 
@@ -241,6 +245,28 @@ class Versions(ScriptTest):
     def test_plan_matches_this_repository(self):
         plan = self.pc.plan(ROOT, "v" + workspace_version())
         self.assertEqual([c.name for c in plan], ORDER)
+
+    def test_plan_publishes_each_crate_after_the_workspace_crates_it_needs(self):
+        """cargo publish resolves every dependency that has a version, dev-dependencies
+        included, against crates.io, so each crate must follow the ones it names
+        (crs-yw9o: client dev-depends on server)."""
+        plan = [c.name for c in self.pc.plan(ROOT, "v" + workspace_version())]
+        with open(ROOT / "Cargo.toml", "rb") as f:
+            shared = tomllib.load(f)["workspace"]["dependencies"]
+        ours = {key: spec["package"] for key, spec in shared.items()
+                if isinstance(spec, dict) and spec.get("package") in plan}
+        for manifest in sorted((ROOT / "crates").glob("*/Cargo.toml")):
+            with open(manifest, "rb") as f:
+                crate = tomllib.load(f)
+            if crate["package"].get("publish") is False:
+                continue  # a dev-only crate: never published, so never in the plan
+            name = crate["package"]["name"]
+            for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                for key in crate.get(section, {}):
+                    if key in ours:
+                        self.assertLess(
+                            plan.index(ours[key]), plan.index(name),
+                            f"{name} [{section}] needs {ours[key]} published first")
 
     def test_plan_refuses_a_tag_that_is_not_the_workspace_version(self):
         with Fixture() as root, self.assertRaisesRegex(self.pc.VersionMismatch, "1.2.4"):
@@ -483,14 +509,10 @@ class Main(ScriptTest):
         api = FakeApi()
         cargo = FakeCargo(api, self.versions)
         self.assertEqual(self.run_main(["--tag", "v" + self.version], api, cargo), 0)
-        self.assertEqual(cargo.commands, [
-            ["cargo", "publish", "--manifest-path", "vendor/russh/Cargo.toml"],
-            ["cargo", "publish", "-p", "chisel-rs-core"],
-            ["cargo", "publish", "-p", "chisel-rs-tunnel"],
-            ["cargo", "publish", "-p", "chisel-rs-client"],
-            ["cargo", "publish", "-p", "chisel-rs-server"],
-            ["cargo", "publish", "-p", "chisel-rs"],
-        ])
+        self.assertEqual(
+            cargo.commands,
+            [["cargo", "publish", "--manifest-path", "vendor/russh/Cargo.toml"]]
+            + [["cargo", "publish", "-p", name] for name in ORDER[1:]])
         self.assertEqual(api.published, set(self.versions.items()))
 
     def test_a_rerun_skips_what_is_already_on_crates_io(self):
@@ -498,9 +520,7 @@ class Main(ScriptTest):
                                  ("chisel-rs-core", self.version)})
         cargo = FakeCargo(api, self.versions)
         self.assertEqual(self.run_main(["--tag", "v" + self.version], api, cargo), 0)
-        self.assertEqual([c[-1] for c in cargo.commands],
-                         ["chisel-rs-tunnel", "chisel-rs-client", "chisel-rs-server",
-                          "chisel-rs"])
+        self.assertEqual([c[-1] for c in cargo.commands], ORDER[2:])
 
     def test_retries_a_rate_limited_publish(self):
         api = FakeApi()
@@ -566,10 +586,10 @@ class Main(ScriptTest):
              "--config", 'patch.crates-io.chisel-rs-russh.path="vendor/russh"',
              "--config", 'patch.crates-io.chisel-rs-core.path="crates/core"',
              "--config", 'patch.crates-io.chisel-rs-tunnel.path="crates/tunnel"',
-             "--config", 'patch.crates-io.chisel-rs-client.path="crates/client"',
              "--config", 'patch.crates-io.chisel-rs-server.path="crates/server"',
-             "-p", "chisel-rs-core", "-p", "chisel-rs-tunnel", "-p", "chisel-rs-client",
-             "-p", "chisel-rs-server", "-p", "chisel-rs"],
+             "--config", 'patch.crates-io.chisel-rs-client.path="crates/client"',
+             "-p", "chisel-rs-core", "-p", "chisel-rs-tunnel", "-p", "chisel-rs-server",
+             "-p", "chisel-rs-client", "-p", "chisel-rs"],
         ])
         self.assertEqual(api.published, set())
 

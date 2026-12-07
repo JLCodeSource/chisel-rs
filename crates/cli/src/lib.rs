@@ -90,6 +90,7 @@
 //!
 //! This crate's API follows semver: within 0.2.x, changes are additive. The `chisel-rs-*`
 //! crates it is built from are internal and have no stable API.
+#![deny(unsafe_code)]
 
 /// The build version, as `chisel --version` prints it.
 pub const VERSION: &str = chisel_core::BUILD_VERSION;
@@ -108,5 +109,21 @@ pub mod server {
 /// A chisel client: Go's `client` package. Needs the `client` feature (on by default).
 #[cfg(feature = "client")]
 pub mod client {
-    pub use chisel_client::{Client, Config, Error, TlsConfig};
+    pub use chisel_client::{
+        Client, Config, Error, Hop, Mapping, MappingError, MappingLimits, MappingState,
+        MappingStats, TlsConfig,
+    };
+    pub use chisel_core::extensions::{Extensions, IdentityData};
+
+    /// VPN mode (decision 0007), a chisel-rs extension: a client's packet device, the
+    /// routes it asks for and what the server grants.
+    pub mod vpn {
+        pub use chisel_client::vpn::{
+            DeviceEnd, Offer, OfferError, OfferStatus, PacketDevice, RefusedOffer, Route,
+            RouteError, VpnConfig, VpnError, VpnSetup, VpnStream, VpnUpdates, packet_device,
+        };
+        /// A user-owned TUN as the packet device (Linux, crs-10g.4; needs the `vpn` feature).
+        #[cfg(all(feature = "vpn", target_os = "linux"))]
+        pub use chisel_client::vpn::{Tun, TunError, TunTasks};
+    }
 }

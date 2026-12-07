@@ -1,0 +1,645 @@
+//! The reverse VPN on the client (decision 0013 §2 to §4): the networks it offers, the
+//! `vpn-offer@D` request that declares them, and the `vpn-tcp@D` and `vpn-udp@D` flows the
+//! server opens into them.
+
+use std::fmt;
+use std::str::FromStr;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use chisel_core::extensions::Extensions;
+use chisel_core::mappings::Proto;
+use chisel_core::offers::{OfferReply, OfferRequest, check_flow};
+use chisel_core::vpn::{FlowOpen, OFFER, OFFER_CAPABILITY, TCP, UDP, list, wire_name};
+use chisel_tunnel::ssh::prohibited;
+use chisel_tunnel::stats::counted_pipe;
+use chisel_tunnel::udp::Limits;
+use chisel_tunnel::udp_flows::serve_connected;
+use russh::client::{ChannelOpenHandle, Msg};
+use russh::{Channel, GlobalRequestReply};
+
+use super::{Session, Vpn};
+use crate::connect::CONNS;
+use crate::log::{debug, info};
+
+/// One network a client offers to the server: `NET[:PORTS][/PROTO]`, such as
+/// `192.168.1.0/24:22,443/tcp`. A canonical prefix, IPv4 or IPv6; ports and protocol absent
+/// mean all. Parse one with [`str::parse`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Offer(pub(crate) chisel_core::offers::Offer);
+
+impl FromStr for Offer {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Offer, String> {
+        s.parse().map(Offer)
+    }
+}
+
+impl fmt::Display for Offer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// An offer the server refused, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RefusedOffer {
+    pub offer: Offer,
+    /// `not-authorised`, `overlap` or `invalid` (0013 §2).
+    pub code: String,
+    pub reason: String,
+}
+
+/// What the server decided on a connection's offers: each is judged on its own, so a partial
+/// success is a success.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OfferStatus {
+    pub accepted: Vec<Offer>,
+    pub refused: Vec<RefusedOffer>,
+}
+
+/// Why no offer stands on a connection. The connection and its `remotes` keep running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OfferError {
+    /// The server agreed no `vpn-offer` extension: Go chisel, or chisel-rs without
+    /// `--extended --vpn-offer`.
+    NotNegotiated,
+    /// The server failed the request as a whole, with its reason.
+    Refused(String),
+    /// The request could not be sent, or its reply was not understood.
+    Failed(String),
+}
+
+impl fmt::Display for OfferError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OfferError::NotNegotiated => f.write_str(
+                "server did not negotiate the vpn-offer extension (Go chisel, or chisel-rs \
+                 without --extended --vpn-offer)",
+            ),
+            OfferError::Refused(why) => write!(f, "vpn-offer refused: {why}"),
+            OfferError::Failed(what) => f.write_str(what),
+        }
+    }
+}
+
+impl std::error::Error for OfferError {}
+
+/// What a connection's server may open flows into: the connection's domain, and the offers it
+/// accepted.
+#[derive(Debug, Default)]
+pub(super) struct Incoming(Mutex<Option<(String, Vec<chisel_core::offers::Offer>)>>);
+
+impl Vpn {
+    /// `vpn-offer@D` (0013 §2): declare the configured offers on a connection that agreed
+    /// `agreed`, and keep the accepted ones for the flows the server opens.
+    pub(super) async fn offer(&self, session: &Session, agreed: &Extensions) {
+        if self.offers.is_empty() {
+            return;
+        }
+        let outcome = self.declare(session, agreed).await;
+        if let Err(e) = &outcome {
+            info!(self.log, "VPN: {e}");
+        }
+        self.offered.send_replace(Some(outcome));
+    }
+
+    async fn declare(
+        &self,
+        session: &Session,
+        agreed: &Extensions,
+    ) -> Result<OfferStatus, OfferError> {
+        let domain = agreed
+            .version(OFFER_CAPABILITY.name)
+            .and(agreed.domain())
+            .ok_or(OfferError::NotNegotiated)?;
+        // The server may open flows from the moment it has our request, even before its reply.
+        self.set_offered(domain, Vec::new());
+        let request = OfferRequest {
+            offers: self
+                .offers
+                .iter()
+                .map(chisel_core::offers::Offer::to_wire)
+                .collect(),
+        };
+        info!(self.log, "VPN: offering {}", list(&self.offers));
+        let request = serde_json::to_vec(&request).expect("serialises");
+        let reply = session
+            .global_request(wire_name(OFFER, domain), &request)
+            .await
+            .map_err(|e| OfferError::Failed(format!("vpn-offer: {e}")))?;
+        let reply = match reply {
+            GlobalRequestReply::Success(payload) => serde_json::from_slice::<OfferReply>(&payload)
+                .map_err(|e| OfferError::Failed(format!("vpn-offer: invalid reply: {e}")))?,
+            GlobalRequestReply::Failure(why) => {
+                return Err(OfferError::Refused(
+                    String::from_utf8_lossy(&why).into_owned(),
+                ));
+            }
+        };
+        let invalid = |e: String| OfferError::Failed(format!("vpn-offer: invalid reply: {e}"));
+        let accepted = reply
+            .accepted
+            .iter()
+            .map(chisel_core::offers::Offer::from_wire)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(invalid)?;
+        let refused = reply
+            .refused
+            .iter()
+            .map(|r| {
+                let offer = chisel_core::offers::Offer::from_wire(&r.offer).map_err(invalid)?;
+                info!(
+                    self.log,
+                    "VPN: server refused offer {offer}: {} ({})", r.code, r.reason
+                );
+                Ok(RefusedOffer {
+                    offer: Offer(offer),
+                    code: r.code.clone(),
+                    reason: r.reason.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, OfferError>>()?;
+        let accepted = self.within_configured(accepted);
+        for offer in &accepted {
+            info!(self.log, "VPN: offer {offer} accepted");
+        }
+        self.set_offered(domain, accepted.clone());
+        Ok(OfferStatus {
+            accepted: accepted.into_iter().map(Offer).collect(),
+            refused,
+        })
+    }
+
+    /// The offers' outcome on the current connection, for [`crate::Client::offers`].
+    pub(crate) fn offered(&self) -> Option<Result<OfferStatus, OfferError>> {
+        self.offered.borrow().clone()
+    }
+
+    /// The offers' outcome on the current connection; `None` clears it, and the flows the
+    /// server may open with it.
+    pub(super) fn clear_offered(&self) {
+        self.offered.send_replace(None);
+        *self.incoming.0.lock().unwrap() = None;
+    }
+
+    /// Whether `typ` is a flow channel the server may open on this connection.
+    pub(crate) fn claims(&self, typ: &str) -> bool {
+        self.flow_proto(typ).is_some()
+    }
+
+    fn flow_proto(&self, typ: &str) -> Option<(Proto, Vec<chisel_core::offers::Offer>)> {
+        let incoming = self.incoming.0.lock().unwrap();
+        let (domain, offers) = incoming.as_ref()?;
+        let proto = if typ == wire_name(TCP, domain) {
+            Proto::Tcp
+        } else if typ == wire_name(UDP, domain) {
+            Proto::Udp
+        } else {
+            return None;
+        };
+        Some((proto, offers.clone()))
+    }
+
+    /// A flow the server opened (0013 §4): dialled only when it passes the checks, else
+    /// refused `prohibited`.
+    pub(crate) async fn serve_incoming(
+        &self,
+        typ: &str,
+        channel: Channel<Msg>,
+        data: &[u8],
+        reply: ChannelOpenHandle,
+        dial_timeout: Duration,
+    ) {
+        let log = &self.log;
+        let Some((proto, offers)) = self.flow_proto(typ) else {
+            reply.reject(prohibited("vpn-offer not agreed")).await;
+            return;
+        };
+        let dst = match serde_json::from_slice::<FlowOpen>(data) {
+            Ok(open) => open.dst,
+            Err(e) => {
+                reply
+                    .reject(prohibited(&format!("invalid vpn flow: {e}")))
+                    .await;
+                return;
+            }
+        };
+        if let Err(why) = check_flow(&offers, dst, proto) {
+            info!(log, "VPN: Denied {proto} flow to {dst}: {why}");
+            reply
+                .reject(prohibited(&format!("vpn flow to {dst} not allowed: {why}")))
+                .await;
+            return;
+        }
+        let dest = dst.to_string();
+        match proto {
+            Proto::Tcp => match chisel_tunnel::tcp::connect_within(&dest, dial_timeout).await {
+                Ok(mut conn) => {
+                    reply.accept().await;
+                    counted_pipe(&CONNS, &mut channel.into_stream(), &mut conn, |l| {
+                        debug!(log, "VPN: {l}");
+                    })
+                    .await;
+                }
+                Err(e) => {
+                    debug!(log, "VPN: Failed to dial {dest}: {e}");
+                    reply
+                        .reject(chisel_tunnel::tcp::connect_failed(&dest, &e))
+                        .await;
+                }
+            },
+            Proto::Udp => match chisel_tunnel::udp::connected(dst).await {
+                Ok(socket) => {
+                    reply.accept().await;
+                    let limits = Limits::from_env(&|k| std::env::var(k).ok());
+                    serve_connected(channel.into_stream(), socket, limits).await;
+                }
+                Err(e) => {
+                    debug!(log, "VPN: Failed to reach {dest}: {e}");
+                    reply
+                        .reject(chisel_tunnel::tcp::connect_failed(&dest, &e))
+                        .await;
+                }
+            },
+        }
+    }
+
+    /// The entries of the server's `accepted` that one of this client's own offers covers:
+    /// nothing the server says can widen what the client dials (0013 §4).
+    pub(super) fn within_configured(
+        &self,
+        accepted: Vec<chisel_core::offers::Offer>,
+    ) -> Vec<chisel_core::offers::Offer> {
+        accepted
+            .into_iter()
+            .filter(|a| {
+                let own = self.offers.iter().any(|o| a.covered_by(o));
+                if !own {
+                    info!(
+                        self.log,
+                        "VPN: ignoring offer {a} the server accepted: not one of ours"
+                    );
+                }
+                own
+            })
+            .collect()
+    }
+
+    /// Keep `offers` as the ones the server accepted on a connection of `domain`.
+    pub(crate) fn set_offered(&self, domain: &str, offers: Vec<chisel_core::offers::Offer>) {
+        *self.incoming.0.lock().unwrap() = Some((domain.to_owned(), offers));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vpn::VpnConfig;
+    use chisel_core::log::{LogSink, Logger};
+    use chisel_core::vpn::{Datagram, DatagramReader, FlowOpen, encode_datagram};
+    use russh::client;
+    use russh::keys::PublicKeyOrCertificate;
+    use russh::server::{self, Auth};
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, UdpSocket};
+
+    const DOMAIN: &str = "example.test";
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// A raw server: it accepts anyone and hands out its handle, so the test can open
+    /// channels toward the client as the real server does.
+    struct Raw(Option<tokio::sync::oneshot::Sender<server::Handle>>);
+
+    impl server::Handler for Raw {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
+            Ok(Auth::Accept)
+        }
+
+        async fn auth_succeeded(
+            &mut self,
+            session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(session.handle());
+            }
+            Ok(())
+        }
+    }
+
+    /// The client's handler, as `connect::Handler` dispatches a server-opened channel.
+    struct Acceptor(Arc<Vpn>);
+
+    impl client::Handler for Acceptor {
+        type Error = russh::Error;
+
+        async fn check_server_key(
+            &mut self,
+            _: &PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+
+        async fn server_channel_open_custom(
+            &mut self,
+            channel: Channel<Msg>,
+            typ: &str,
+            data: &[u8],
+            reply: ChannelOpenHandle,
+            _session: &mut client::Session,
+        ) -> Result<(), Self::Error> {
+            if self.0.claims(typ) {
+                let vpn = self.0.clone();
+                let (typ, data) = (typ.to_owned(), data.to_vec());
+                tokio::spawn(async move {
+                    vpn.serve_incoming(&typ, channel, &data, reply, TIMEOUT)
+                        .await;
+                });
+            } else {
+                reply
+                    .reject(chisel_tunnel::ssh::prohibited("unknown channel"))
+                    .await;
+            }
+            Ok(())
+        }
+    }
+
+    type Lines = Arc<std::sync::Mutex<Vec<String>>>;
+
+    fn capture() -> (Logger, Lines) {
+        let lines = Lines::default();
+        let to = lines.clone();
+        let sink = LogSink::new(move |r| to.lock().unwrap().push(r.line()));
+        (Logger::new("client", true, Some(sink)), lines)
+    }
+
+    /// A client VPN that accepted `offers` (none: `None`) on a connection to a raw server,
+    /// and the server's handle.
+    async fn connected(offers: Option<&[&str]>) -> (server::Handle, Arc<Vpn>, Lines) {
+        let (log, lines) = capture();
+        let vpn = Arc::new(Vpn::new(&VpnConfig::default(), log));
+        let key = chisel_core::keys::PrivateKey::from_seed(b"raw-offer-server").host_key();
+        let config = Arc::new(server::Config {
+            keys: vec![key.ssh_key().clone()],
+            host_key_signer: Some(key.signer()),
+            preferred: chisel_tunnel::ssh::preferred(),
+            ..Default::default()
+        });
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _ = server::run_stream(config, server_io, Raw(Some(tx)))
+                .await
+                .unwrap()
+                .await;
+        });
+        let mut session = client::connect_stream(
+            Arc::new(client::Config::default()),
+            client_io,
+            Acceptor(vpn.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(session.authenticate_none("anyone").await.unwrap().success());
+        if let Some(offers) = offers {
+            vpn.set_offered(DOMAIN, offers.iter().map(|o| o.parse().unwrap()).collect());
+        }
+        // Keep the client's session alive for the test's length.
+        tokio::spawn(async move {
+            let _keep = session;
+            std::future::pending::<()>().await;
+        });
+        (rx.await.unwrap(), vpn, lines)
+    }
+
+    fn flow(dst: impl std::fmt::Display) -> Vec<u8> {
+        serde_json::to_vec(&FlowOpen {
+            dst: dst.to_string().parse().unwrap(),
+            src: Some("100.64.3.9:51123".into()),
+            via: None,
+        })
+        .unwrap()
+    }
+
+    fn tcp() -> String {
+        format!("vpn-tcp@{DOMAIN}")
+    }
+
+    fn udp() -> String {
+        format!("vpn-udp@{DOMAIN}")
+    }
+
+    /// The refusal of an open: its code and text.
+    fn refusal<T>(opened: Result<T, russh::Error>) -> (u32, String) {
+        match opened {
+            Err(russh::Error::ChannelOpenFailure(f)) => (
+                f.code(),
+                chisel_tunnel::open_error_text(&russh::Error::ChannelOpenFailure(f)),
+            ),
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("the open was accepted"),
+        }
+    }
+
+    async fn echo_server() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (mut r, mut w) = conn.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                });
+            }
+        });
+        addr
+    }
+
+    async fn logged(lines: &Lines, want: &str) {
+        for _ in 0..250 {
+            if lines.lock().unwrap().iter().any(|l| l.contains(want)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no line with {want:?} in {:#?}", lines.lock().unwrap());
+    }
+
+    /// 0013 §2, §4: a `vpn-tcp@D` the server opens into an accepted offer is dialled and
+    /// piped, though the address is loopback: the offer names it.
+    #[tokio::test]
+    async fn a_server_opened_tcp_flow_inside_an_offer_is_dialled_and_piped() {
+        let target = echo_server().await;
+        let offer = format!("127.0.0.1/32:{}/tcp", target.port());
+        let (handle, _vpn, _lines) = connected(Some(&[&offer])).await;
+        let channel = handle
+            .channel_open_custom(tcp(), &flow(target))
+            .await
+            .expect("accepted");
+        let mut stream = channel.into_stream();
+        stream.write_all(b"hello through the offer").await.unwrap();
+        let mut got = vec![0u8; 23];
+        tokio::time::timeout(TIMEOUT, stream.read_exact(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, b"hello through the offer");
+    }
+
+    /// 0013 §4: whatever the server says, a flow outside the accepted offers is refused
+    /// `prohibited`, and the client logs the destination and the reason.
+    #[tokio::test]
+    async fn a_flow_outside_the_accepted_offers_is_refused_and_logged() {
+        let target = echo_server().await;
+        let offer = format!("127.0.0.1/32:{}/tcp", target.port());
+        let (handle, _vpn, lines) = connected(Some(&[&offer, "192.168.1.0/24:22/tcp"])).await;
+        let other_port = SocketAddr::new(target.ip(), target.port() ^ 1);
+        for (dst, why) in [
+            (
+                other_port.to_string(),
+                "the port or protocol is not offered",
+            ),
+            ("8.8.8.8:53".into(), "not inside an accepted offer"),
+            (
+                "192.168.1.5:80".into(),
+                "the port or protocol is not offered",
+            ),
+            ("127.0.0.2:22".into(), "not inside an accepted offer"),
+        ] {
+            let (code, text) = refusal(handle.channel_open_custom(tcp(), &flow(&dst)).await);
+            assert_eq!(code, 1, "{dst}");
+            assert!(text.contains(why), "{dst}: {text}");
+            logged(&lines, &format!("VPN: Denied tcp flow to {dst}: {why}")).await;
+        }
+    }
+
+    /// 0013 §4: a wide offer never reaches loopback or the metadata address.
+    #[tokio::test]
+    async fn a_wide_offer_never_reaches_an_internal_address() {
+        let (handle, _vpn, lines) =
+            connected(Some(&["0.0.0.0/1", "128.0.0.0/1", "169.254.0.0/15"])).await;
+        for dst in ["127.0.0.1:80", "169.254.169.254:80"] {
+            let (code, _) = refusal(handle.channel_open_custom(tcp(), &flow(dst)).await);
+            assert_eq!(code, 1, "{dst}");
+        }
+        logged(
+            &lines,
+            "Denied tcp flow to 169.254.169.254:80: an internal address no accepted offer names",
+        )
+        .await;
+    }
+
+    /// 0013 §2: until the server accepted offers, it can make the client dial nothing, and a
+    /// malformed open is refused too.
+    #[tokio::test]
+    async fn without_accepted_offers_every_flow_is_refused() {
+        let target = echo_server().await;
+        let (handle, _vpn, _lines) = connected(None).await;
+        let (code, _) = refusal(handle.channel_open_custom(tcp(), &flow(target)).await);
+        assert_eq!(code, 1, "no vpn-offer was agreed");
+        let offer = format!("127.0.0.1/32:{}/tcp", target.port());
+        let (handle, _vpn, _lines) = connected(Some(&[&offer])).await;
+        let (code, text) = refusal(handle.channel_open_custom(tcp(), b"not json").await);
+        assert_eq!(
+            (code, text.contains("invalid vpn flow")),
+            (1, true),
+            "{text}"
+        );
+    }
+
+    /// 0013 §4: a dial that fails is `connect failed`, as for any `chisel` channel.
+    #[tokio::test]
+    async fn a_flow_to_a_closed_port_fails_to_connect() {
+        let closed = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap()
+        };
+        let offer = format!("127.0.0.1/32:{}/tcp", closed.port());
+        let (handle, _vpn, _lines) = connected(Some(&[&offer])).await;
+        let (code, text) = refusal(handle.channel_open_custom(tcp(), &flow(closed)).await);
+        assert_ne!(code, 1, "{text}");
+        assert!(
+            text.contains("connect failed") || text.contains("refused"),
+            "{text}"
+        );
+    }
+
+    /// 0013 §4: a server cannot widen the client's offers by claiming to have accepted more.
+    #[tokio::test]
+    async fn an_accepted_list_never_exceeds_the_clients_own_offers() {
+        let (log, _) = capture();
+        let config = VpnConfig {
+            offers: vec!["192.168.1.0/24:22/tcp".parse().unwrap()],
+            ..VpnConfig::default()
+        };
+        let vpn = Vpn::new(&config, log);
+        let said: Vec<chisel_core::offers::Offer> =
+            ["127.0.0.0/8", "10.0.0.0/8", "192.168.1.0/25:22/tcp"]
+                .iter()
+                .map(|o| o.parse().unwrap())
+                .collect();
+        let kept = vpn.within_configured(said);
+        assert_eq!(
+            kept.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["192.168.1.0/25:22/tcp"]
+        );
+    }
+
+    /// 0013 §4: a `vpn-udp@D` into an accepted offer relays datagrams, framed as `vpn-udp@D`
+    /// frames both ways, through a socket connected to the destination.
+    #[tokio::test]
+    async fn a_server_opened_udp_flow_inside_an_offer_relays_datagrams() {
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            while let Ok((n, from)) = echo.recv_from(&mut buf).await {
+                let _ = echo.send_to(&buf[..n], from).await;
+            }
+        });
+        let offer = format!("127.0.0.1/32:{}/udp", target.port());
+        let (handle, _vpn, lines) = connected(Some(&[&offer])).await;
+        let mut stream = handle
+            .channel_open_custom(udp(), &flow(target))
+            .await
+            .expect("accepted")
+            .into_stream();
+        let mut frame = Vec::new();
+        encode_datagram(b"dns?", &mut frame);
+        stream.write_all(&frame).await.unwrap();
+        let mut reader = DatagramReader::new(2048);
+        let mut buf = [0u8; 64];
+        let reply = tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let n = stream.read(&mut buf).await.unwrap();
+                reader.push(&buf[..n]);
+                if let Some(Datagram::Data(d)) = reader.next_datagram() {
+                    return d;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(reply, b"dns?");
+        // And outside the offer it is refused like a TCP flow.
+        let (code, _) = refusal(handle.channel_open_custom(udp(), &flow("8.8.8.8:53")).await);
+        assert_eq!(code, 1);
+        logged(
+            &lines,
+            "VPN: Denied udp flow to 8.8.8.8:53: not inside an accepted offer",
+        )
+        .await;
+        // The offer is for UDP: a TCP flow to it is refused for its protocol.
+        let (code, text) = refusal(handle.channel_open_custom(tcp(), &flow(target)).await);
+        assert_eq!(code, 1);
+        assert!(text.contains("port or protocol"), "{text}");
+    }
+}

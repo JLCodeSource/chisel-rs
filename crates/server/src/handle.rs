@@ -1,15 +1,20 @@
 //! The embedding API's server handle (decision 0004), a port of Go's `server.Server`
 //! (`server/server.go:56-246`).
 
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chisel_core::extensions::{Capability, Negotiation, require_domain, require_extended};
 use chisel_core::keys::HostKey;
 use chisel_core::lifecycle::Lifecycle;
 use chisel_core::log::{LogSink, Logger};
+use chisel_core::redact::{self, Secret};
+use chisel_core::vpn::pool::Pool;
 use tokio::sync::{oneshot, watch};
 
+use crate::identities::Identities;
 use crate::log::info;
 use crate::users::{Users, pinned_users};
 use crate::{acme, http, session};
@@ -18,7 +23,7 @@ use crate::{acme, http, session};
 ///
 /// Unlike the `chisel` binary, the library reads none of `$AUTH`, `$CHISEL_KEY` or
 /// `$CHISEL_KEY_FILE`; it does read the `CHISEL_*` tuning variables, as Go's library does.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct Config {
     /// Seed for the ECDSA host key (Go `KeySeed`, the deprecated `--key`). Empty: random.
@@ -43,6 +48,96 @@ pub struct Config {
     pub verbose: bool,
     /// Where this server's log lines go. `None`: Go's stamped `server: …` lines on stderr.
     pub log: Option<LogSink>,
+    /// chisel-rs extension mode (decision 0005): offer or accept extensions beyond Go chisel,
+    /// negotiated with the peer. `false` (the default) is plain Go chisel, byte for byte.
+    pub extended: bool,
+    /// The domain of extensions' wire names, `<name>@<domain>` (decision 0005 §4), sent to
+    /// clients in the answer. Needs `extended`. Empty: extensions with wire names are off.
+    pub extension_domain: String,
+    /// Path to the key identities file (decision 0006 §2), reloaded whenever it changes. An
+    /// extension setting: valid only with `extended`. `""`: none.
+    pub identities: String,
+    /// Turn dynamic mappings off (decision 0011 §2). An extension setting.
+    pub no_mappings: bool,
+    /// Dynamic mappings across all sessions (0011 §7); 1024 by default. An extension setting.
+    pub mappings_max: usize,
+    /// Let mapping rules' port ranges include ports below 1024 (0011 §3). An extension setting.
+    pub mappings_allow_privileged: bool,
+    /// Append every mapping event to this file as a JSON line (0011 §4). An extension
+    /// setting. `""`: none.
+    pub mappings_audit: String,
+    /// Failed logins tolerated per address or username before each further one is answered
+    /// later and later, up to 30 s (B-204, T-AUTH-1); 5 by default, 0 turns the backoff off.
+    /// An extension setting.
+    pub login_throttle: u32,
+    /// Unauthenticated connections one address may hold open (B-204); 32 by default, 0 for no
+    /// cap. An extension setting.
+    pub max_unauthenticated: usize,
+    /// VPN mode (decision 0007): offer the `vpn` extension to clients. An extension setting:
+    /// valid only with `extended`, and agreed only with an `extension_domain`.
+    pub vpn: bool,
+    /// The VPN address pool (0007 §3): at most one IPv4 prefix (`/8` to `/30`) and one IPv6
+    /// prefix (`/16` to `/126`), each replacing that family's default. The default is a
+    /// `/16` inside `100.64.0.0/10` and a ULA `/48`, drawn from the host key's fingerprint, so
+    /// it is the same on every start with the same key. Needs `vpn`.
+    pub vpn_pool: Vec<String>,
+    /// Resolvers granted to VPN clients whose identity names none and whose policy reaches
+    /// them (0007 §3). Needs `vpn`.
+    pub vpn_dns: Vec<String>,
+    /// Accept `vpn-offer@D` from VPN clients (decision 0013 §2): identities offer networks
+    /// they may reach to the server. An extension setting that needs `vpn`.
+    pub vpn_offer: bool,
+    /// Path to the global policy file (0013 §10): `{"allow": [..], "deny": [..]}`, rules that
+    /// apply to every identity's VPN flows and mappings on top of its own, read and reloaded
+    /// with the identities file. An extension setting that needs `identities`. `""`: none.
+    pub vpn_policy: String,
+    /// Where a SOCKS5 proxy into the offered networks listens, `[ADDR:]PORT` (decision 0013 §5);
+    /// empty: none. The address defaults to `127.0.0.1`. Needs `vpn_offer`.
+    pub vpn_offer_socks: String,
+    /// Where an HTTP `CONNECT` proxy into the offered networks listens, as `vpn_offer_socks`.
+    pub vpn_offer_http: String,
+    /// What the proxies, as `@local`, may reach (0013 §5): rules as `TO[:PORTS][/PROTO]`, for
+    /// example `192.168.1.0/24:22,443/tcp`. None: the proxies reach nothing. Needs `vpn_offer`.
+    pub vpn_offer_local: Vec<String>,
+    /// A JSON file of named consumers of the proxies, `{"name": {"password": "...", "allow":
+    /// ["TO[:PORTS][/PROTO]"], "deny": [...]}}` (crs-wwxa.19); empty: none, and every local
+    /// process is `@local`. Set, each request must log in, and the consumer's own rules apply
+    /// in place of `vpn_offer_local`. Needs `vpn_offer`.
+    pub vpn_offer_consumers: String,
+    /// Concurrent TCP flows per offering identity (0013 §5). Default 1024.
+    pub vpn_offer_max_flows: usize,
+    /// How long an offer is held after its owner's last session ends (0013 §8). Default ten
+    /// minutes.
+    pub vpn_offer_hold: Duration,
+}
+
+impl std::fmt::Debug for Config {
+    /// Everything but the credentials: the key seed, an inline key, `auth` and the TLS key.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("key_seed", &Secret(&self.key_seed))
+            .field("key_file", &Secret(&self.key_file))
+            .field("auth_file", &self.auth_file)
+            .field("auth", &Secret(&self.auth))
+            .field("backend", &redact::url(&self.backend))
+            .field("socks5", &self.socks5)
+            .field("reverse", &self.reverse)
+            .field("keepalive", &self.keepalive)
+            .field("tls", &self.tls)
+            .field("verbose", &self.verbose)
+            .field("log", &self.log)
+            .field("extended", &self.extended)
+            .field("extension_domain", &self.extension_domain)
+            .field("identities", &self.identities)
+            .field("no_mappings", &self.no_mappings)
+            .field("mappings_max", &self.mappings_max)
+            .field("mappings_allow_privileged", &self.mappings_allow_privileged)
+            .field("mappings_audit", &self.mappings_audit)
+            .field("vpn", &self.vpn)
+            .field("vpn_pool", &self.vpn_pool)
+            .field("vpn_dns", &self.vpn_dns)
+            .finish()
+    }
 }
 
 impl Default for Config {
@@ -59,12 +154,32 @@ impl Default for Config {
             tls: TlsConfig::default(),
             verbose: false,
             log: None,
+            extended: false,
+            extension_domain: String::new(),
+            identities: String::new(),
+            no_mappings: false,
+            mappings_max: crate::mappings::DEFAULT_MAX,
+            mappings_allow_privileged: false,
+            mappings_audit: String::new(),
+            login_throttle: crate::throttle::DEFAULT_FREE,
+            max_unauthenticated: crate::throttle::DEFAULT_MAX_PENDING,
+            vpn: false,
+            vpn_pool: Vec::new(),
+            vpn_dns: Vec::new(),
+            vpn_offer: false,
+            vpn_policy: String::new(),
+            vpn_offer_socks: String::new(),
+            vpn_offer_http: String::new(),
+            vpn_offer_local: Vec::new(),
+            vpn_offer_consumers: String::new(),
+            vpn_offer_max_flows: DEFAULT_MAX_FLOWS,
+            vpn_offer_hold: OFFER_HOLD,
         }
     }
 }
 
 /// A server's TLS settings (Go `server.TLSConfig`).
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 #[non_exhaustive]
 pub struct TlsConfig {
     /// PEM private key; TLS is on when both `key` and `cert` are set.
@@ -77,14 +192,35 @@ pub struct TlsConfig {
     pub ca: String,
 }
 
+impl std::fmt::Debug for TlsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsConfig")
+            .field("key", &Secret(&self.key))
+            .field("cert", &self.cert)
+            .field("domains", &self.domains)
+            .field("ca", &self.ca)
+            .finish()
+    }
+}
+
 /// A user for [`Server::reset_users`]: a name, a password and the address patterns
 /// (Go regex sources, unanchored; `""` matches anything) the user may reach.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct User {
     pub name: String,
     pub pass: String,
     pub addrs: Vec<String>,
+}
+
+impl std::fmt::Debug for User {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("User")
+            .field("name", &self.name)
+            .field("pass", &Secret(&self.pass))
+            .field("addrs", &self.addrs)
+            .finish()
+    }
 }
 
 impl User {
@@ -127,6 +263,8 @@ pub enum Error {
     Auth(String),
     /// The authfile cannot be read or parsed.
     AuthFile(String),
+    /// The identities file cannot be read or parsed.
+    Identities(String),
     /// The host key cannot be read or parsed.
     Key(String),
     /// The backend URL is invalid.
@@ -144,6 +282,8 @@ pub enum Error {
     AlreadyStarted,
     /// [`Server::wait`] was called before [`Server::start`].
     NotStarted,
+    /// An extension setting is invalid, or set without `extended` (decision 0005).
+    Extension(String),
 }
 
 impl std::fmt::Display for Error {
@@ -151,10 +291,12 @@ impl std::fmt::Display for Error {
         match self {
             Error::Auth(m)
             | Error::AuthFile(m)
+            | Error::Identities(m)
             | Error::Key(m)
             | Error::Backend(m)
             | Error::Tls(m)
-            | Error::Serve(m) => f.write_str(m),
+            | Error::Serve(m)
+            | Error::Extension(m) => f.write_str(m),
             Error::UserPattern { pattern } => write!(f, "Invalid address regex: {pattern}"),
             Error::Listen(e) => e.fmt(f),
             Error::AlreadyStarted => f.write_str("already started"),
@@ -172,6 +314,239 @@ impl std::error::Error for Error {
     }
 }
 
+/// How long an offer is held after its owner's last session ends (0013 §8) by default.
+const OFFER_HOLD: Duration = Duration::from_secs(600);
+
+/// Concurrent TCP flows per offering identity (0013 §5) by default.
+const DEFAULT_MAX_FLOWS: usize = 1024;
+
+/// The `@local` rules of `--vpn-offer-local`: each written as a rule without its source.
+fn offer_local(entries: &[String]) -> Result<Vec<chisel_core::policy::Rule>, Error> {
+    entries
+        .iter()
+        .map(|entry| {
+            format!("@local -> {entry}")
+                .parse()
+                .map_err(|e| Error::Extension(format!("vpn_offer_local {entry:?}: {e}")))
+        })
+        .collect()
+}
+
+/// The named consumers of the proxies in `path` (crs-wwxa.19): each a password and rules
+/// written as `TO[:PORTS][/PROTO]`, for `@local`-style flows of its own. None for no file.
+fn load_consumers(
+    path: &str,
+    local: &[String],
+) -> Result<Option<HashMap<String, crate::offer_flows::ConsumerEntry>>, Error> {
+    if path.is_empty() {
+        return Ok(None);
+    }
+    let fail = |why: String| Error::Extension(format!("vpn_offer_consumers: {why}"));
+    if !local.is_empty() {
+        return Err(Error::Extension(
+            "vpn_offer_consumers replaces vpn_offer_local: give one".into(),
+        ));
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| fail(format!("{path}: {e}")))?;
+    let entries: HashMap<String, serde_json::Map<String, serde_json::Value>> =
+        serde_json::from_str(&text).map_err(|e| fail(format!("{path}: {e}")))?;
+    entries
+        .into_iter()
+        .map(|(name, entry)| {
+            let text = |key: &str| match entry.get(key) {
+                Some(serde_json::Value::String(text)) => Ok(text.clone()),
+                _ => Err(fail(format!("{name}: {key} is not a string"))),
+            };
+            let rules = |key: &str| -> Result<Vec<chisel_core::policy::Rule>, Error> {
+                let list = match entry.get(key) {
+                    None => return Ok(Vec::new()),
+                    Some(serde_json::Value::Array(list)) => list,
+                    Some(_) => return Err(fail(format!("{name}: {key} is not a list"))),
+                };
+                list.iter()
+                    .map(|rule| {
+                        let rule = rule.as_str().unwrap_or_default();
+                        format!("@local -> {rule}")
+                            .parse()
+                            .map_err(|e| fail(format!("{name}: {rule:?}: {e}")))
+                    })
+                    .collect()
+            };
+            let password = text("password")?;
+            if password.is_empty() {
+                return Err(fail(format!("{name}: the password is empty")));
+            }
+            let consumer = crate::offer_flows::ConsumerEntry {
+                password,
+                allow: rules("allow")?,
+                deny: rules("deny")?,
+            };
+            Ok((name, consumer))
+        })
+        .collect::<Result<_, _>>()
+        .map(Some)
+}
+
+/// The extensions this server implements (decision 0005 §4). Each extension adds its
+/// [`Capability`] here, subject to its own settings and policy.
+fn capabilities(config: &Config) -> Vec<Capability> {
+    let mut capabilities = Vec::new();
+    // Decision 0006 §6: only a server with key identities can bind one.
+    if !config.identities.is_empty() {
+        capabilities.push(chisel_core::identities::CAPABILITY);
+        // Decision 0011 §2: dynamic mappings are granted to key identities only.
+        if !config.no_mappings {
+            capabilities.push(chisel_core::mappings::wire::CAPABILITY);
+        }
+    }
+    // Decision 0007 §2.4: only a server started with VPN mode.
+    if config.vpn {
+        capabilities.push(chisel_core::vpn::CAPABILITY);
+        // Decision 0013 §2: offers need `vpn`, whose identities and pool they build on.
+        if config.vpn_offer {
+            capabilities.push(chisel_core::vpn::OFFER_CAPABILITY);
+        }
+    }
+    capabilities
+}
+
+/// The extension settings of `config` that are set and need an `extension_domain`, because
+/// their extension has wire names (decision 0005 §4), by field name. Each extension with wire
+/// names adds its own.
+fn domain_settings(config: &Config) -> Vec<&'static str> {
+    let mut set = mappings_settings(config);
+    if config.vpn {
+        set.push("vpn");
+    }
+    if config.vpn_offer {
+        set.push("vpn_offer");
+    }
+    set.extend(offer_settings(config));
+    set
+}
+
+/// The settings of the offers (decision 0013) that are set apart from `vpn_offer` itself, by
+/// field name: they need `vpn_offer`.
+fn offer_settings(config: &Config) -> Vec<&'static str> {
+    [
+        (!config.vpn_offer_socks.is_empty(), "vpn_offer_socks"),
+        (!config.vpn_offer_http.is_empty(), "vpn_offer_http"),
+        (!config.vpn_offer_local.is_empty(), "vpn_offer_local"),
+        (
+            !config.vpn_offer_consumers.is_empty(),
+            "vpn_offer_consumers",
+        ),
+        (
+            config.vpn_offer_max_flows != DEFAULT_MAX_FLOWS,
+            "vpn_offer_max_flows",
+        ),
+        (config.vpn_offer_hold != OFFER_HOLD, "vpn_offer_hold"),
+    ]
+    .into_iter()
+    .filter_map(|(set, name)| set.then_some(name))
+    .collect()
+}
+
+/// The explicit mappings settings of `config` that are set, by field name (not `no_mappings`,
+/// which turns the feature off): they need `extended`, and a domain for the wire names.
+fn mappings_settings(config: &Config) -> Vec<&'static str> {
+    let mut set = Vec::new();
+    if config.mappings_max != crate::mappings::DEFAULT_MAX {
+        set.push("mappings_max");
+    }
+    if config.mappings_allow_privileged {
+        set.push("mappings_allow_privileged");
+    }
+    if !config.mappings_audit.is_empty() {
+        set.push("mappings_audit");
+    }
+    set
+}
+
+/// The extension settings of `config` that are set, by field name: each needs `extended`
+/// (decision 0005 §7). Each extension adds its own, as the binary's `extension_flags` does.
+fn extension_settings(config: &Config) -> Vec<&'static str> {
+    let mut set = Vec::new();
+    if !config.extension_domain.is_empty() {
+        set.push("extension_domain");
+    }
+    if !config.identities.is_empty() {
+        set.push("identities");
+    }
+    if config.no_mappings {
+        set.push("no_mappings");
+    }
+    set.extend(mappings_settings(config));
+    if config.login_throttle != crate::throttle::DEFAULT_FREE {
+        set.push("login_throttle");
+    }
+    if config.max_unauthenticated != crate::throttle::DEFAULT_MAX_PENDING {
+        set.push("max_unauthenticated");
+    }
+    if config.vpn {
+        set.push("vpn");
+    }
+    if !config.vpn_pool.is_empty() {
+        set.push("vpn_pool");
+    }
+    if !config.vpn_dns.is_empty() {
+        set.push("vpn_dns");
+    }
+    if config.vpn_offer {
+        set.push("vpn_offer");
+    }
+    if !config.vpn_policy.is_empty() {
+        set.push("vpn_policy");
+    }
+    set.extend(offer_settings(config));
+    set
+}
+
+/// The VPN address pool and the server's resolvers (decision 0007 §3): `None` without `vpn`.
+/// The default pool is drawn from `fingerprint`.
+fn vpn_addressing(config: &Config, fingerprint: &str) -> Result<Option<VpnAddressing>, Error> {
+    for (set, name) in [
+        (!config.vpn_pool.is_empty(), "vpn_pool"),
+        (!config.vpn_dns.is_empty(), "vpn_dns"),
+        (config.vpn_offer, "vpn_offer"),
+    ] {
+        if set && !config.vpn {
+            return Err(Error::Extension(format!("{name} requires vpn")));
+        }
+    }
+    if let Some(name) = offer_settings(config).first()
+        && !config.vpn_offer
+    {
+        return Err(Error::Extension(format!("{name} requires vpn_offer")));
+    }
+    if !config.vpn {
+        return Ok(None);
+    }
+    let pool = Pool::derived(fingerprint)
+        .with(&config.vpn_pool)
+        .map_err(Error::Extension)?;
+    let dns = config
+        .vpn_dns
+        .iter()
+        .map(|d| {
+            d.parse().map_err(|_| {
+                Error::Extension(format!(
+                    "--vpn-dns: invalid resolver {d:?}: not an IP address"
+                ))
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Some(VpnAddressing { pool, dns }))
+}
+
+/// A VPN server's addressing (decision 0007 §3).
+#[derive(Debug, Clone)]
+struct VpnAddressing {
+    pool: Pool,
+    /// `--vpn-dns`: resolvers for identities that name none.
+    dns: Vec<IpAddr>,
+}
+
 /// A chisel server (Go `server.Server`). Needs a tokio runtime from [`Server::start`] on.
 /// Dropping it closes it.
 pub struct Server {
@@ -179,15 +554,28 @@ pub struct Server {
     key: Arc<HostKey>,
     fingerprint: String,
     pub(crate) users: Arc<Users>,
+    /// Key identities: `Some` in extension mode with an identities file.
+    identities: Option<Arc<Identities>>,
     log: Logger,
     backend: Option<http::Backend>,
     tls: Option<session::Tls>,
+    extensions: Option<Negotiation>,
+    /// Dynamic mappings: `Some` in extension mode unless `no_mappings`.
+    mappings: Option<Arc<crate::mappings::Hub>>,
+    /// The VPN address pool and resolvers: `Some` with `vpn`.
+    vpn: Option<VpnAddressing>,
+    /// What the offer proxies, as `@local`, may reach.
+    offer_local: Vec<chisel_core::policy::Rule>,
+    /// The named consumers of the proxies, when `vpn_offer_consumers` is set.
+    offer_consumers: Option<HashMap<String, crate::offer_flows::ConsumerEntry>>,
     lifecycle: Lifecycle<String>,
     running: Mutex<Option<Running>>,
 }
 
 struct Running {
     addr: SocketAddr,
+    /// The offer proxies' addresses (0013 §5): SOCKS5, HTTP.
+    offer_proxies: (Option<SocketAddr>, Option<SocketAddr>),
     /// [`Server::shutdown`]: the graceful stop.
     stop: Option<oneshot::Sender<()>>,
     /// [`Server::close`]: the immediate stop. Dropping it (with the server) stops it too.
@@ -198,11 +586,31 @@ impl Server {
     /// Load the users, the host key, the backend and the TLS files (Go `NewServer`). Does not
     /// touch the network.
     pub fn new(config: Config) -> Result<Server, Error> {
+        require_extended(config.extended, &extension_settings(&config), "extended")
+            .map_err(Error::Extension)?;
+        require_domain(
+            !config.extension_domain.is_empty(),
+            &domain_settings(&config),
+            "extension_domain",
+        )
+        .map_err(Error::Extension)?;
+        let extensions = Negotiation::from_config(
+            config.extended,
+            &config.extension_domain,
+            capabilities(&config),
+        )
+        .map_err(Error::Extension)?;
         let log = Logger::new("server", config.verbose, config.log.clone());
         let pinned = pinned_users(non_empty(&config.auth)).map_err(Error::Auth)?;
         let users = Users::load(pinned, non_empty(&config.auth_file), log.clone())
             .map_err(Error::AuthFile)?;
         let users = Arc::new(users);
+        // A key file is read as in Go, but one that others can read gets a warning (T-ID-4).
+        if let Some(path) = non_empty(&config.key_file).filter(|k| !k.starts_with("ck-"))
+            && let Some(warning) = chisel_core::fsperm::key_file_warning(path)
+        {
+            info!(log, "{warning}");
+        }
         let key = chisel_core::keys::server_key(
             non_empty(&config.key_file),
             non_empty(&config.key_seed),
@@ -210,6 +618,20 @@ impl Server {
         )
         // Go's `server.Errorf` (server/server.go:99,107,111) prefixes `server: `.
         .map_err(|e| Error::Key(format!("server: {e}")))?;
+        let vpn = vpn_addressing(&config, &key.fingerprint())?;
+        let identities = load_identities(&config, &users, &log, vpn.as_ref().map(|v| v.pool))?;
+        // Identity-only servers are valid, so no error; but mappings need wire names (0005 §4).
+        if config.extension_domain.is_empty()
+            && !config.no_mappings
+            && identities.as_ref().is_some_and(|i| i.grants_mappings())
+        {
+            info!(
+                log,
+                "identities grant mappings, but dynamic mappings are not offered \
+                 without --extension-domain"
+            );
+        }
+        let mappings = mappings_hub(&config)?;
         let backend = non_empty(&config.backend)
             .map(http::Backend::parse)
             .transpose()
@@ -227,9 +649,15 @@ impl Server {
             fingerprint: key.fingerprint(),
             key: Arc::new(key),
             users,
+            identities,
             log,
             backend,
             tls,
+            extensions,
+            mappings,
+            vpn,
+            offer_local: offer_local(&config.vpn_offer_local)?,
+            offer_consumers: load_consumers(&config.vpn_offer_consumers, &config.vpn_offer_local)?,
             config,
             lifecycle: Lifecycle::default(),
             running: Mutex::new(None),
@@ -256,6 +684,21 @@ impl Server {
 
     async fn serve(&self, host: &str, port: &str) -> Result<(), Error> {
         let watcher = tokio::spawn(self.users.clone().watch());
+        let identities_watcher = self.identities.clone().map(|i| tokio::spawn(i.watch()));
+        // The offers' tasks: the proxies and the reserved prefixes' feed, added below.
+        let offer_tasks = Arc::new(Mutex::new(Vec::<tokio::task::JoinHandle<()>>::new()));
+        let stop_watchers = {
+            let offer_tasks = offer_tasks.clone();
+            move || {
+                watcher.abort();
+                if let Some(w) = &identities_watcher {
+                    w.abort();
+                }
+                for task in offer_tasks.lock().unwrap().drain(..) {
+                    task.abort();
+                }
+            }
+        };
         if self.config.reverse {
             info!(self.log, "Reverse tunnelling enabled");
         }
@@ -270,20 +713,81 @@ impl Server {
         let listener = match bind(host, port).await {
             Ok(listener) => listener,
             Err(e) => {
-                watcher.abort();
+                stop_watchers();
                 return Err(Error::Listen(e));
             }
         };
         let addr = listener.local_addr().map_err(Error::Listen)?;
         let proto = if tls.is_some() { "https" } else { "http" };
         info!(self.log, "Listening on {proto}://{host}:{port}{extra}");
+        if let Some(vpn) = &self.vpn {
+            info!(
+                self.log,
+                "VPN address pool {}, {}", vpn.pool.v4, vpn.pool.v6
+            );
+        }
+        let offers = self
+            .vpn
+            .as_ref()
+            .filter(|_| self.config.vpn_offer)
+            .map(|v| {
+                Arc::new(
+                    crate::vpn::Offers::new(
+                        self.config.vpn_offer_hold,
+                        chisel_core::offers::Limits {
+                            pool: vec![v.pool.v4, v.pool.v6],
+                            local: Some(addr.ip())
+                                .filter(|ip| !ip.is_unspecified())
+                                .into_iter()
+                                .collect(),
+                        },
+                    )
+                    .with_flows(crate::offer_flows::FlowConfig {
+                        max_flows: self.config.vpn_offer_max_flows,
+                        local: self.offer_local.clone(),
+                        consumers: self.offer_consumers.clone(),
+                    }),
+                )
+            });
+        let mut offer_proxies = (None, None);
+        if let Some(offers) = &offers {
+            offer_tasks
+                .lock()
+                .unwrap()
+                .extend(self.follow_offerable_prefixes(offers));
+            match self.start_offer_proxies(offers).await {
+                Ok((addrs, tasks)) => {
+                    offer_proxies = addrs;
+                    offer_tasks.lock().unwrap().extend(tasks);
+                }
+                Err(e) => {
+                    stop_watchers();
+                    return Err(Error::Listen(e));
+                }
+            }
+        }
         let options = session::Options {
             keepalive: self.config.keepalive,
             reverse: self.config.reverse,
             socks5: self.config.socks5,
             users: self.users.clone(),
+            identities: self.identities.clone(),
+            vpn: self
+                .config
+                .vpn
+                .then(|| crate::icmp::egress(self.log.clone())),
+            vpn_dns: self.vpn.as_ref().map(|v| v.dns.clone()).unwrap_or_default(),
+            vpn_offers: offers.clone(),
             tls,
             backend: self.backend.clone(),
+            extensions: self.extensions.clone(),
+            mappings: self.mappings.clone(),
+            throttle: self.config.extended.then(|| {
+                crate::throttle::Throttle::new(
+                    self.config.login_throttle,
+                    self.config.max_unauthenticated,
+                )
+            }),
             log: self.log.clone(),
             ..session::Options::from_env(&|k| std::env::var(k).ok())
         };
@@ -299,17 +803,92 @@ impl Server {
                 result = session::serve(listener, &key, options, shutdown) => result,
                 _ = killed.wait_for(|k| *k) => Ok(()),
             };
-            // The serve future, with the listener and every session, is dropped by now, so
-            // nothing listens once `wait` returns.
-            watcher.abort();
+            // The serve future, with the listener, is dropped by now, so nothing listens once
+            // `wait` returns. Established SSH sessions run in tasks of their own and live on,
+            // like Go's hijacked connections.
+            stop_watchers();
             finisher.finish(result);
         });
         *self.lock() = Some(Running {
             addr,
+            offer_proxies,
             stop: Some(stop),
             kill,
         });
         Ok(())
+    }
+
+    /// Keep the registry's reserved prefixes (0013 §8) those the identities' `offer` rules name
+    /// now, and the proxies' view of the global policy file (0013 §10), after every reload; the
+    /// task that does it, if there are identities.
+    fn follow_offerable_prefixes(
+        &self,
+        offers: &Arc<crate::vpn::Offers>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let ids = self.identities.clone()?;
+        offers.set_reserved(ids.offerable());
+        offers.set_global(ids.global());
+        let offers = offers.clone();
+        let mut changed = ids.subscribe();
+        Some(tokio::spawn(async move {
+            while changed.changed().await.is_ok() {
+                offers.set_reserved(ids.offerable());
+                offers.set_global(ids.global());
+            }
+        }))
+    }
+
+    /// Bind and serve the offer proxies (0013 §5) that are set: their addresses (SOCKS5, HTTP)
+    /// and tasks. Both are bound before either is served, so a failure leaves nothing running.
+    #[allow(clippy::type_complexity)]
+    async fn start_offer_proxies(
+        &self,
+        offers: &Arc<crate::vpn::Offers>,
+    ) -> std::io::Result<(
+        (Option<SocketAddr>, Option<SocketAddr>),
+        Vec<tokio::task::JoinHandle<()>>,
+    )> {
+        let bind = |setting: &str| {
+            let setting = setting.to_owned();
+            let log = self.log.clone();
+            async move {
+                match setting.as_str() {
+                    "" => Ok(None),
+                    setting => offer_proxy_listener(setting, &log).await.map(Some),
+                }
+            }
+        };
+        let socks = bind(&self.config.vpn_offer_socks).await?;
+        let http = bind(&self.config.vpn_offer_http).await?;
+        let addr =
+            |l: &Option<tokio::net::TcpListener>| l.as_ref().and_then(|l| l.local_addr().ok());
+        let addrs = (addr(&socks), addr(&http));
+        let mut tasks = Vec::new();
+        if let Some(listener) = socks {
+            tasks.push(tokio::spawn(crate::offer_proxy::serve_socks(
+                listener,
+                offers.clone(),
+                self.log.clone(),
+            )));
+        }
+        if let Some(listener) = http {
+            tasks.push(tokio::spawn(crate::offer_proxy::serve_http(
+                listener,
+                offers.clone(),
+                self.log.clone(),
+            )));
+        }
+        Ok((addrs, tasks))
+    }
+
+    /// The address of the SOCKS5 proxy into the offered networks, once started.
+    pub fn offer_socks_addr(&self) -> Option<SocketAddr> {
+        self.lock().as_ref().and_then(|r| r.offer_proxies.0)
+    }
+
+    /// The address of the HTTP proxy into the offered networks, once started.
+    pub fn offer_http_addr(&self) -> Option<SocketAddr> {
+        self.lock().as_ref().and_then(|r| r.offer_proxies.1)
     }
 
     /// The address the server listens on, once started.
@@ -332,16 +911,26 @@ impl Server {
         self.wait().await
     }
 
-    /// Stop gracefully, like cancelling Go's `StartContext` context: stop accepting, close
-    /// the tunnels and give plain HTTP requests `CHISEL_SHUTDOWN_GRACE` (5s) to finish.
+    /// Stop gracefully, like cancelling Go's `StartContext` context: stop accepting and give
+    /// plain HTTP requests `CHISEL_SHUTDOWN_GRACE` (5s) to finish.
+    ///
+    /// Connected clients keep their sessions, as in Go: a WebSocket tunnel is a hijacked
+    /// connection, which Go's `http.Server.Shutdown` leaves to its handler
+    /// (`share/cnet/http_server.go:46-74`). A session ends when its client or the network ends
+    /// it, or when the process exits.
     pub fn shutdown(&self) {
         if let Some(stop) = self.lock().as_mut().and_then(|r| r.stop.take()) {
             let _ = stop.send(());
         }
     }
 
-    /// Stop now, dropping every connection (Go `Close`). Once [`Server::wait`] returns,
-    /// nothing listens.
+    /// Stop now, with no grace period (Go `Close`): drop the listener and every connection
+    /// that has not become a tunnel yet. Once [`Server::wait`] returns, nothing listens.
+    ///
+    /// Connected clients keep their sessions, as in Go: `Close` is `http.Server.Close`, which
+    /// leaves hijacked connections, every WebSocket tunnel among them, to their handlers
+    /// (`server/server.go:189-191`, `share/cnet/http_server.go:76-83`). A session ends when
+    /// its client or the network ends it, or when the process exits.
     pub fn close(&self) {
         if let Some(running) = self.lock().as_ref() {
             running.kill.send_replace(true);
@@ -384,7 +973,7 @@ impl std::fmt::Debug for Server {
         f.debug_struct("Server")
             .field("fingerprint", &self.fingerprint)
             .field("local_addr", &self.local_addr())
-            .finish_non_exhaustive()
+            .finish()
     }
 }
 
@@ -394,6 +983,51 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+/// The mappings hub for `config` (decision 0011): none outside extension mode or with
+/// `no_mappings`. The audit file is opened here, so a bad path stops the server.
+fn mappings_hub(config: &Config) -> Result<Option<Arc<crate::mappings::Hub>>, Error> {
+    if !config.extended || config.no_mappings {
+        return Ok(None);
+    }
+    let audit = non_empty(&config.mappings_audit)
+        .map(crate::audit::AuditFile::open)
+        .transpose()
+        .map_err(Error::Extension)?;
+    Ok(Some(Arc::new(crate::mappings::Hub::new(
+        crate::mappings::Settings {
+            max: config.mappings_max,
+            allow_privileged: config.mappings_allow_privileged,
+            audit,
+            resolve: crate::mappings::Resolve::system(),
+        },
+    ))))
+}
+
+/// The identities index for `config.identities` (decision 0006 §3). `Server::new` has already
+/// refused it without extension mode.
+fn load_identities(
+    config: &Config,
+    users: &Arc<Users>,
+    log: &Logger,
+    vpn_pool: Option<Pool>,
+) -> Result<Option<Arc<Identities>>, Error> {
+    let Some(path) = non_empty(&config.identities) else {
+        if !config.vpn_policy.is_empty() {
+            return Err(Error::Extension("vpn_policy requires identities".into()));
+        }
+        return Ok(None);
+    };
+    Identities::load_with(
+        path,
+        users.clone(),
+        log.clone(),
+        vpn_pool,
+        non_empty(&config.vpn_policy),
+    )
+    .map(|i| Some(Arc::new(i)))
+    .map_err(Error::Identities)
 }
 
 /// A setting that is not empty (Go treats an empty flag or env value as unset).
@@ -411,6 +1045,33 @@ async fn bind(host: &str, port: &str) -> std::io::Result<tokio::net::TcpListener
         ));
     }
     chisel_tunnel::listen::tcp(&format!("{host}:{port}")).await
+}
+
+/// Listen for an offer proxy on `[ADDR:]PORT`, by default on `127.0.0.1`. Anyone who can
+/// reach the port is `@local` (decision 0013 §5), so an address that is not loopback is warned
+/// about.
+async fn offer_proxy_listener(
+    setting: &str,
+    log: &Logger,
+) -> std::io::Result<tokio::net::TcpListener> {
+    let (host, port) = setting.rsplit_once(':').unwrap_or(("127.0.0.1", setting));
+    let loopback = host
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback());
+    if !loopback {
+        info!(
+            log,
+            "VPN offer proxy on {host}:{port}: anyone who can reach the port is @local"
+        );
+    }
+    let listener = bind(host, port).await?;
+    info!(
+        log,
+        "VPN offer proxy listening on {}",
+        listener.local_addr()?
+    );
+    Ok(listener)
 }
 
 /// TLS is on when both the key and the cert are set (`server/server_listen.go:26`).
@@ -448,7 +1109,431 @@ fn with_acme(
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, Server, User};
+    use super::{Config, Server, User, capabilities};
+
+    /// Decision 0006 §6: the server implements `identity` only when it has an identities file.
+    #[test]
+    fn identity_is_a_capability_only_with_an_identities_file() {
+        let plain = Config {
+            extended: true,
+            ..Config::default()
+        };
+        assert!(capabilities(&plain).is_empty());
+        let keys = Config {
+            identities: "ids.json".into(),
+            ..plain
+        };
+        assert!(capabilities(&keys).contains(&chisel_core::identities::CAPABILITY));
+    }
+
+    /// Decision 0011 §2: a server with key identities implements `mappings` too, unless
+    /// `no_mappings`.
+    #[test]
+    fn mappings_is_a_capability_with_identities_unless_turned_off() {
+        let keys = Config {
+            extended: true,
+            identities: "ids.json".into(),
+            ..Config::default()
+        };
+        assert_eq!(
+            capabilities(&keys),
+            [
+                chisel_core::identities::CAPABILITY,
+                chisel_core::mappings::wire::CAPABILITY
+            ]
+        );
+        let off = Config {
+            no_mappings: true,
+            ..keys
+        };
+        assert_eq!(capabilities(&off), [chisel_core::identities::CAPABILITY]);
+    }
+
+    /// B-204: the throttle settings are extension settings, with the documented defaults.
+    #[test]
+    fn throttle_settings_need_extended() {
+        let base = || Config {
+            key_seed: "throttle".into(),
+            ..Config::default()
+        };
+        assert_eq!((base().login_throttle, base().max_unauthenticated), (5, 32));
+        for (config, name) in [
+            (
+                Config {
+                    login_throttle: 0,
+                    ..base()
+                },
+                "login_throttle",
+            ),
+            (
+                Config {
+                    max_unauthenticated: 0,
+                    ..base()
+                },
+                "max_unauthenticated",
+            ),
+        ] {
+            match Server::new(config) {
+                Err(super::Error::Extension(e)) => {
+                    assert_eq!(e, format!("{name} requires extended"))
+                }
+                Err(e) => panic!("{name}: {e}"),
+                Ok(_) => panic!("{name} accepted without extended"),
+            }
+        }
+    }
+
+    /// Decision 0011 §3, §4, §7: the mapping settings are extension settings.
+    #[test]
+    fn mapping_settings_need_extended() {
+        let base = || Config {
+            key_seed: "mappings".into(),
+            ..Config::default()
+        };
+        assert_eq!(base().mappings_max, 1024, "0011 §7's default");
+        let cases: [(Config, &str); 4] = [
+            (
+                Config {
+                    no_mappings: true,
+                    ..base()
+                },
+                "no_mappings",
+            ),
+            (
+                Config {
+                    mappings_max: 5,
+                    ..base()
+                },
+                "mappings_max",
+            ),
+            (
+                Config {
+                    mappings_allow_privileged: true,
+                    ..base()
+                },
+                "mappings_allow_privileged",
+            ),
+            (
+                Config {
+                    mappings_audit: "audit.jsonl".into(),
+                    ..base()
+                },
+                "mappings_audit",
+            ),
+        ];
+        for (config, setting) in cases {
+            match Server::new(config) {
+                Err(super::Error::Extension(e)) => {
+                    assert_eq!(e, format!("{setting} requires extended"))
+                }
+                Err(e) => panic!("{setting}: {e}"),
+                Ok(_) => panic!("{setting} accepted without extended"),
+            }
+        }
+    }
+
+    /// T-ID-4: a key file open to group or others is warned about, as ssh does, but still
+    /// used (Go has no check); an inline key and a private file are quiet.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_key_file_open_to_others_is_warned_about_but_used() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("chisel-keyperm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("key");
+        std::fs::write(
+            &path,
+            chisel_core::keys::PrivateKey::from_seed(b"x").chisel_key(),
+        )
+        .unwrap();
+        let path = path.to_str().unwrap().to_owned();
+        let lines = |key_file: &str, mode: u32| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let sink = seen.clone();
+            let config = Config {
+                key_file: key_file.into(),
+                log: Some(chisel_core::log::LogSink::new(move |r| {
+                    sink.lock().unwrap().push(r.line())
+                })),
+                ..Config::default()
+            };
+            Server::new(config).expect("the key is used");
+            seen.lock().unwrap().clone()
+        };
+        let warning = format!(
+            "server: key file {path} is accessible by group or others (mode 644); anyone who can read it can impersonate this server: chmod 600 {path}"
+        );
+        assert!(lines(&path, 0o644).contains(&warning));
+        assert!(!lines(&path, 0o600).iter().any(|l| l.contains("key file")));
+        let inline = chisel_core::keys::PrivateKey::from_seed(b"y").chisel_key();
+        assert!(!lines(&inline, 0o644).iter().any(|l| l.contains("key file")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 0013 §10: `vpn_policy` (`--vpn-policy`) is an extension setting, and its lists live
+    /// with the key identities, so it needs an identities file.
+    #[test]
+    fn the_global_policy_needs_extended_and_an_identities_file() {
+        let base = || Config {
+            key_seed: "policy".into(),
+            vpn_policy: "policy.json".into(),
+            ..Config::default()
+        };
+        match Server::new(base()) {
+            Err(super::Error::Extension(e)) => assert_eq!(e, "vpn_policy requires extended"),
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("accepted without extended"),
+        }
+        let extended = Config {
+            extended: true,
+            ..base()
+        };
+        match Server::new(extended) {
+            Err(super::Error::Extension(e)) => assert_eq!(e, "vpn_policy requires identities"),
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("accepted without identities"),
+        }
+    }
+
+    /// §4: an audit file that cannot be opened stops the server from starting.
+    #[test]
+    fn an_audit_file_that_cannot_be_opened_is_fatal() {
+        let dir = std::env::temp_dir();
+        let config = Config {
+            key_seed: "mappings".into(),
+            extended: true,
+            extension_domain: "example.org".into(),
+            mappings_audit: dir.to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        match Server::new(config) {
+            Err(super::Error::Extension(e)) => assert!(
+                e.starts_with("Failed to open the mappings audit file "),
+                "{e}"
+            ),
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("a directory was opened as the audit file"),
+        }
+    }
+
+    /// Decision 0007 §2.4: `vpn` is a capability only of a server started with it.
+    #[test]
+    fn vpn_is_a_capability_only_with_vpn_set() {
+        let vpn = Config {
+            extended: true,
+            vpn: true,
+            ..Config::default()
+        };
+        assert_eq!(capabilities(&vpn), [chisel_core::vpn::CAPABILITY]);
+    }
+
+    /// Decision 0013 §2: `vpn-offer` is a capability only of a server started with `vpn` and
+    /// `vpn_offer`, and the setting needs both `vpn` and the extension domain.
+    #[test]
+    fn vpn_offer_is_a_capability_only_with_vpn_and_vpn_offer_set() {
+        let config = |vpn: bool, vpn_offer: bool| Config {
+            vpn,
+            vpn_offer,
+            ..vpn_config(&[], &[])
+        };
+        assert_eq!(
+            capabilities(&config(true, true)),
+            [
+                chisel_core::vpn::CAPABILITY,
+                chisel_core::vpn::OFFER_CAPABILITY
+            ]
+        );
+        assert_eq!(
+            capabilities(&config(true, false)),
+            [chisel_core::vpn::CAPABILITY]
+        );
+        assert_eq!(
+            extension_error(config(false, true)),
+            "vpn_offer requires vpn"
+        );
+        assert!(super::domain_settings(&config(true, true)).contains(&"vpn_offer"));
+        assert!(
+            super::extension_settings(&config(true, true)).contains(&"vpn_offer"),
+            "an extension setting needs `extended`"
+        );
+    }
+
+    /// Decision 0013 §5: the proxies' settings need `vpn_offer`, and a bad `@local` rule is an
+    /// extension error naming it.
+    #[test]
+    fn the_offer_proxy_settings_need_vpn_offer_and_a_good_local_rule() {
+        let with = |vpn_offer: bool, edit: fn(&mut Config)| {
+            let mut config = Config {
+                vpn: true,
+                vpn_offer,
+                ..vpn_config(&[], &[])
+            };
+            edit(&mut config);
+            config
+        };
+        let socks: fn(&mut Config) = |c| c.vpn_offer_socks = "1080".into();
+        assert_eq!(
+            extension_error(with(false, socks)),
+            "vpn_offer_socks requires vpn_offer"
+        );
+        let hold: fn(&mut Config) = |c| c.vpn_offer_hold = std::time::Duration::from_secs(60);
+        assert_eq!(
+            extension_error(with(false, hold)),
+            "vpn_offer_hold requires vpn_offer"
+        );
+        assert!(Server::new(with(true, socks)).is_ok());
+        let bad: fn(&mut Config) = |c| c.vpn_offer_local = vec!["not a rule".into()];
+        assert!(
+            extension_error(with(true, bad)).starts_with("vpn_offer_local \"not a rule\""),
+            "{}",
+            extension_error(with(true, bad))
+        );
+        let from: fn(&mut Config) = |c| c.vpn_offer_local = vec!["ops -> 10.0.0.0/8".into()];
+        assert!(extension_error(with(true, from)).starts_with("vpn_offer_local"));
+    }
+
+    /// crs-wwxa.19: `vpn_offer_consumers` needs `vpn_offer`, excludes `vpn_offer_local`, and
+    /// its file is checked at start: missing, not JSON, a bad rule or an empty password each
+    /// name the setting.
+    #[test]
+    fn the_consumers_file_is_checked_at_start() {
+        let file =
+            |tag: &str, json: serde_json::Value| crate::identities::tests::File::new(tag, &json);
+        let with = |path: &str, edit: fn(&mut Config)| {
+            let mut config = Config {
+                vpn: true,
+                vpn_offer: true,
+                vpn_offer_consumers: path.into(),
+                ..vpn_config(&[], &[])
+            };
+            edit(&mut config);
+            config
+        };
+        let nothing: fn(&mut Config) = |_| {};
+        let good = file(
+            "consumers-good",
+            serde_json::json!({"ann": {"password": "pw", "allow": ["10.8.0.0/16:22/tcp"]}}),
+        );
+        assert!(Server::new(with(good.path(), nothing)).is_ok());
+        let off: fn(&mut Config) = |c| c.vpn_offer = false;
+        assert_eq!(
+            extension_error(with(good.path(), off)),
+            "vpn_offer_consumers requires vpn_offer"
+        );
+        let local: fn(&mut Config) = |c| c.vpn_offer_local = vec!["10.0.0.0/8".into()];
+        assert_eq!(
+            extension_error(with(good.path(), local)),
+            "vpn_offer_consumers replaces vpn_offer_local: give one"
+        );
+        assert!(
+            extension_error(with("/nonexistent/consumers.json", nothing))
+                .starts_with("vpn_offer_consumers: ")
+        );
+        let bad = |tag: &str, json: serde_json::Value| {
+            let f = file(tag, json);
+            (extension_error(with(f.path(), nothing)), f)
+        };
+        assert!(
+            bad(
+                "consumers-rule",
+                serde_json::json!({"ann": {"password": "pw", "allow": ["10.0.0.0/99"]}})
+            )
+            .0
+            .starts_with("vpn_offer_consumers: ann: ")
+        );
+        assert_eq!(
+            bad(
+                "consumers-empty",
+                serde_json::json!({"ann": {"password": "", "allow": []}})
+            )
+            .0,
+            "vpn_offer_consumers: ann: the password is empty"
+        );
+        assert!(
+            bad("consumers-shape", serde_json::json!(["ann"]))
+                .0
+                .starts_with("vpn_offer_consumers: ")
+        );
+    }
+
+    fn vpn_config(pool: &[&str], dns: &[&str]) -> Config {
+        Config {
+            key_seed: "vpn-pool".into(),
+            extended: true,
+            extension_domain: "chisel.example".into(),
+            vpn: true,
+            vpn_pool: pool.iter().map(|p| (*p).to_owned()).collect(),
+            vpn_dns: dns.iter().map(|d| (*d).to_owned()).collect(),
+            ..Config::default()
+        }
+    }
+
+    fn extension_error(config: Config) -> String {
+        match Server::new(config) {
+            Err(super::Error::Extension(e)) => e,
+            Err(e) => panic!("not an extension error: {e}"),
+            Ok(_) => panic!("accepted"),
+        }
+    }
+
+    /// Decision 0007 §3, review answer 2: the default pool follows the host key, and
+    /// `vpn_pool` replaces a family of it.
+    #[test]
+    fn the_vpn_pool_follows_the_host_key_unless_set() {
+        let server = Server::new(vpn_config(&[], &[])).unwrap();
+        let pool = server.vpn.as_ref().expect("a vpn server has a pool").pool;
+        assert_eq!(
+            pool,
+            chisel_core::vpn::pool::Pool::derived(server.fingerprint()),
+            "drawn from the fingerprint, so the same on every start"
+        );
+        let set = Server::new(vpn_config(&["10.99.0.0/16"], &[])).unwrap();
+        let set = set.vpn.as_ref().unwrap().pool;
+        assert_eq!(set.v4.to_string(), "10.99.0.0/16");
+        assert_eq!(set.v6, pool.v6);
+        let plain = Server::new(Config::default()).unwrap();
+        assert!(plain.vpn.is_none());
+    }
+
+    #[test]
+    fn vpn_pool_and_dns_need_vpn_and_valid_values() {
+        let without_vpn = |config: Config| Config {
+            vpn: false,
+            ..config
+        };
+        assert_eq!(
+            extension_error(without_vpn(vpn_config(&["10.99.0.0/16"], &[]))),
+            "vpn_pool requires vpn"
+        );
+        assert_eq!(
+            extension_error(without_vpn(vpn_config(&[], &["10.0.0.53"]))),
+            "vpn_dns requires vpn"
+        );
+        assert_eq!(
+            extension_error(Config {
+                extended: false,
+                extension_domain: String::new(),
+                ..vpn_config(&["10.99.0.0/16"], &[])
+            }),
+            "vpn requires extended"
+        );
+        assert_eq!(
+            extension_error(vpn_config(&["10.99.0.0/31"], &[])),
+            "--vpn-pool: 10.99.0.0/31 is too small; an IPv4 pool is /8 to /30"
+        );
+        assert_eq!(
+            extension_error(vpn_config(&[], &["10.0.0.53:53"])),
+            "--vpn-dns: invalid resolver \"10.0.0.53:53\": not an IP address"
+        );
+        assert!(
+            Server::new(vpn_config(
+                &["10.99.0.0/16", "fd00:99::/48"],
+                &["10.0.0.53"]
+            ))
+            .is_ok()
+        );
+    }
 
     /// `Server.AddUser`/`DeleteUser`/`ResetUsers` (`server/server.go:220-246`) act on the
     /// index the SSH handshake authenticates against.
@@ -481,5 +1566,48 @@ mod tests {
         );
         server.reset_users(Vec::new()).unwrap();
         assert!(server.users.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    /// A `{:?}` of a config in an embedder's log must not print a credential (crs-wwxa.12).
+    #[test]
+    fn a_configs_debug_text_holds_no_secret() {
+        let config = Config {
+            key_seed: "MARK-seed".into(),
+            key_file: "ck-MARK-inline-key".into(),
+            auth: "user:MARK-auth-pw".into(),
+            auth_file: "/etc/chisel/users.json".into(),
+            tls: TlsConfig {
+                key: "MARK-tls-key".into(),
+                ..TlsConfig::default()
+            },
+            ..Config::default()
+        };
+        let text = format!("{config:?}");
+        for (n, marker) in [
+            "MARK-seed",
+            "MARK-inline-key",
+            "MARK-auth-pw",
+            "MARK-tls-key",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                !text.contains(marker),
+                "marker number {n} leaked into a Debug output"
+            );
+        }
+        assert!(text.contains("/etc/chisel/users.json"), "{text}");
+        let user = User::new("alice", "MARK-user-pw", ["^10\\."]);
+        let text = format!("{user:?}");
+        assert!(
+            !text.contains("MARK-user-pw") && text.contains("alice"),
+            "a user's Debug output leaked its password or lost its name"
+        );
     }
 }

@@ -28,6 +28,16 @@ impl AddrPattern {
         Ok(Self { source, regex })
     }
 
+    /// An authfile value: `*` is the match-anything wildcard, like `""`; anything else is a
+    /// Go regex source.
+    pub fn from_remote(remote: String) -> Result<Self, AuthfileError> {
+        if remote == "*" {
+            Self::new(String::new())
+        } else {
+            Self::new(remote)
+        }
+    }
+
     /// The regex source (`""` for the match-anything wildcards).
     pub fn source(&self) -> &str {
         &self.source
@@ -48,12 +58,22 @@ impl PartialEq for AddrPattern {
 impl Eq for AddrPattern {}
 
 /// A user from an authfile.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct User {
     pub name: String,
     pub pass: String,
     /// Address regex sources in file order; `*` and `` become `` (match anything).
     pub addrs: Vec<AddrPattern>,
+}
+
+impl std::fmt::Debug for User {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("User")
+            .field("name", &self.name)
+            .field("pass", &crate::redact::Secret(&self.pass))
+            .field("addrs", &self.addrs)
+            .finish()
+    }
 }
 
 impl User {
@@ -113,10 +133,7 @@ pub fn parse_authfile(content: &str) -> Result<Vec<User>, AuthfileError> {
             let addrs = remotes
                 .unwrap_or_default()
                 .into_iter()
-                .map(|r| match r.unwrap_or_default() {
-                    r if r == "*" => AddrPattern::new(String::new()),
-                    r => AddrPattern::new(r),
-                })
+                .map(|r| AddrPattern::from_remote(r.unwrap_or_default()))
                 .collect::<Result<_, _>>()?;
             Ok(User { name, pass, addrs })
         })
@@ -266,5 +283,19 @@ mod tests {
     #[test]
     fn duplicate_keys_last_wins() {
         assert_eq!(addr_sources(r#"{"u:p": ["a"], "u:p": ["b"]}"#), [["b"]]);
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    /// A `{:?}` in somebody's log must not print a password (crs-wwxa.12).
+    #[test]
+    fn a_users_debug_text_holds_no_password() {
+        let user = User::allow_all("alice", "MARK-user-pw");
+        let text = format!("{user:?}");
+        assert!(!text.contains("MARK-user-pw"), "{text}");
+        assert!(text.contains("alice"), "{text}");
     }
 }

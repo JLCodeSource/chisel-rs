@@ -112,7 +112,12 @@ struct Table {
     pending: HashMap<IpAddr, u64>,
 }
 
+/// Checks a SOCKS5 username and password (RFC 1929), naming the consumer they belong to.
+pub type Authenticator = Arc<dyn Fn(&[u8], &[u8]) -> Option<String> + Send + Sync>;
+
 struct Shared {
+    /// `Some`: every connection must log in, and its consumer reaches `open`.
+    auth: Option<Authenticator>,
     log: Log,
     limits: Limits,
     udp: Option<Arc<UdpSocket>>,
@@ -221,7 +226,29 @@ where
     F: Fn(&'static str) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<S, OpenFailure>> + Send + 'static,
 {
+    serve_with(tcp, udp, limits, log, None, move |destination, _| {
+        open(destination)
+    })
+    .await
+}
+
+/// [`serve`] with an optional login: given `auth`, a connection offers username and password
+/// (the only method accepted), and `open` learns the consumer it named.
+pub async fn serve_with<S, F, Fut>(
+    tcp: TcpListener,
+    udp: Option<UdpSocket>,
+    limits: Limits,
+    log: Log,
+    auth: Option<Authenticator>,
+    open: F,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: Fn(&'static str, Option<String>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<S, OpenFailure>> + Send + 'static,
+{
     let shared = Arc::new(Shared {
+        auth,
         log,
         limits,
         udp: udp.map(Arc::new),
@@ -319,7 +346,7 @@ enum Setup<S> {
 async fn handle<S, F, Fut>(shared: Arc<Shared>, open: Arc<F>, mut src: TcpStream) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    F: Fn(&'static str) -> Fut + Send + Sync + 'static,
+    F: Fn(&'static str, Option<String>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<S, OpenFailure>> + Send + 'static,
 {
     // Bound unfinished handshakes without imposing a control-connection idle timeout.
@@ -344,7 +371,7 @@ where
 async fn setup<S, F, Fut>(shared: &Shared, open: &F, src: &mut TcpStream) -> io::Result<Setup<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
-    F: Fn(&'static str) -> Fut,
+    F: Fn(&'static str, Option<String>) -> Fut,
     Fut: Future<Output = Result<S, OpenFailure>>,
 {
     let mut greeting = [0u8; 2];
@@ -354,11 +381,20 @@ where
     }
     let mut methods = vec![0u8; usize::from(greeting[1])];
     src.read_exact(&mut methods).await?;
-    if !methods.contains(&0) {
-        src.write_all(&[5, 255]).await?;
-        return Err(other("no supported SOCKS authentication method"));
-    }
-    src.write_all(&[5, 0]).await?;
+    let consumer = match &shared.auth {
+        None if methods.contains(&0) => {
+            src.write_all(&[5, 0]).await?;
+            None
+        }
+        Some(auth) if methods.contains(&2) => {
+            src.write_all(&[5, 2]).await?;
+            Some(login(src, auth).await?)
+        }
+        _ => {
+            src.write_all(&[5, 255]).await?;
+            return Err(other("no supported SOCKS authentication method"));
+        }
+    };
     let mut header = [0u8; 3];
     src.read_exact(&mut header).await?;
     if header[0] != 5 || header[2] != 0 {
@@ -387,7 +423,7 @@ where
         reply(src, REP_FAILURE, None).await?;
         return Err(other("SOCKS UDP unavailable"));
     }
-    let mut ch = match open(if udp { UDP_DESTINATION } else { "socks" }).await {
+    let mut ch = match open(if udp { UDP_DESTINATION } else { "socks" }, consumer).await {
         Ok(ch) => ch,
         Err(failure) => {
             let code = match failure.kind {
@@ -432,6 +468,29 @@ where
         return Err(other("exit did not confirm SOCKS UDP support"));
     }
     Ok(Setup::Associate(ch, addr.port))
+}
+
+/// The RFC 1929 sub-negotiation: the consumer the login names, or an error after the failure
+/// status.
+async fn login(src: &mut TcpStream, auth: &Authenticator) -> io::Result<String> {
+    let mut version = [0u8; 2];
+    src.read_exact(&mut version).await?;
+    let mut user = vec![0u8; usize::from(version[1])];
+    src.read_exact(&mut user).await?;
+    let mut plen = [0u8; 1];
+    src.read_exact(&mut plen).await?;
+    let mut pass = vec![0u8; usize::from(plen[0])];
+    src.read_exact(&mut pass).await?;
+    match auth(&user, &pass).filter(|_| version[0] == 1) {
+        Some(consumer) => {
+            src.write_all(&[1, 0]).await?;
+            Ok(consumer)
+        }
+        None => {
+            src.write_all(&[1, 1]).await?;
+            Err(other("SOCKS login refused"))
+        }
+    }
 }
 
 /// Go `associate`: register, reply with the relay endpoint, then pump datagrams until the control

@@ -1,0 +1,1005 @@
+//! VPN mode on the server (decision 0007 §2.1, §2.2, §7): the `vpn-setup@D` request and the
+//! `vpn-packets@D` channel, checked against the session identity's live `vpn` policy. What
+//! happens to a packet that passes the check is the egress's: ICMP echo through unprivileged
+//! sockets ([`crate::icmp::egress`]). TCP flows (`vpn-tcp@D`) are dialled by the
+//! session itself (`ChiselHandler::open_tcp_flow`); UDP flows (`vpn-udp@D`) are served here,
+//! through a connected socket ([`serve_udp_flow`]).
+
+use std::future::Future;
+use std::io::{self, ErrorKind};
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use chisel_core::log::Logger;
+use chisel_core::mappings::Proto;
+use chisel_core::offers::{
+    Limits as OfferLimits, Offer, OfferReply, OfferRequest, Registry as OfferRegistry,
+};
+use chisel_core::vpn::pool::Addresses;
+use chisel_core::vpn::{Prefix, SetupReply, SetupRequest, VpnPolicy, grant, granted_mtu, inspect};
+use chisel_tunnel::packets;
+use chisel_tunnel::udp::Limits;
+use chisel_tunnel::udp_flows::serve_connected;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{mpsc, oneshot, watch};
+
+use crate::identities::{Identities, Principal, VpnGrant};
+use crate::log::{debug, info};
+
+/// The established `vpn-tcp@D` and `vpn-udp@D` flows of one session, so a reload that narrows
+/// the identity's policy can close the ones it no longer allows (crs-wwxa.21). A flow is
+/// closed by failing its stream, so the pipe that serves it ends the way it does for a
+/// peer's close, and logs and counts it the same.
+#[derive(Clone, Default)]
+pub struct LiveFlows(Arc<std::sync::Mutex<Registry>>);
+
+#[derive(Default)]
+struct Registry {
+    next: u64,
+    open: std::collections::HashMap<u64, Flow>,
+}
+
+struct Flow {
+    proto: Proto,
+    dst: SocketAddr,
+    kill: Option<oneshot::Sender<()>>,
+}
+
+impl LiveFlows {
+    /// Register a flow to `dst`; `stream` is the one that carries it, and fails once the flow
+    /// is closed. The flow is forgotten when the returned stream is dropped.
+    pub fn admit<S>(&self, proto: Proto, dst: SocketAddr, stream: S) -> Killable<S> {
+        let (kill, killed) = oneshot::channel();
+        let mut registry = self.0.lock().unwrap();
+        let id = registry.next;
+        registry.next += 1;
+        registry.open.insert(
+            id,
+            Flow {
+                proto,
+                dst,
+                kill: Some(kill),
+            },
+        );
+        Killable {
+            stream,
+            killed: Some(killed),
+            gone: false,
+            id,
+            flows: self.clone(),
+        }
+    }
+
+    /// Close every flow that `grant` (`None`: no VPN access at all) of the identity `name`
+    /// does not allow, its own entry and the global lists together, and say which.
+    pub fn close_disallowed(
+        &self,
+        name: &str,
+        grant: Option<&VpnGrant>,
+    ) -> Vec<(Proto, SocketAddr)> {
+        let mut closed = Vec::new();
+        for flow in self.0.lock().unwrap().open.values_mut() {
+            let allowed = grant.is_some_and(|g| {
+                g.policy
+                    .decide(&g.consumer(name), &g.global, flow.dst, flow.proto)
+                    .is_ok()
+            });
+            if let (false, Some(kill)) = (allowed, flow.kill.take()) {
+                let _ = kill.send(());
+                closed.push((flow.proto, flow.dst));
+            }
+        }
+        closed
+    }
+}
+
+/// A flow's stream: reads and writes fail with `ConnectionAborted` once [`LiveFlows`] closes it.
+pub struct Killable<S> {
+    stream: S,
+    killed: Option<oneshot::Receiver<()>>,
+    gone: bool,
+    id: u64,
+    flows: LiveFlows,
+}
+
+impl<S> Killable<S> {
+    fn check(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        if let Some(killed) = &mut self.killed {
+            match Pin::new(killed).poll(cx) {
+                Poll::Ready(Ok(())) => self.gone = true,
+                // The registry dropped the sender without closing: never closed.
+                Poll::Ready(Err(_)) => self.killed = None,
+                Poll::Pending => {}
+            }
+        }
+        if self.gone {
+            return Err(io::Error::new(
+                ErrorKind::ConnectionAborted,
+                "no longer allowed by its policy",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl<S> Drop for Killable<S> {
+    fn drop(&mut self) {
+        self.flows.0.lock().unwrap().open.remove(&self.id);
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Killable<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.check(cx)?;
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Killable<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.check(cx)?;
+        Pin::new(&mut self.stream).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// The owned offers of every session of the server (0013 §2, §3), and what an offer must not
+/// collide with.
+pub struct Offers {
+    pub(crate) registry: std::sync::Mutex<OfferRegistry>,
+    limits: OfferLimits,
+    /// The proxies' flows into the offers (0013 §5).
+    pub(crate) flows: crate::offer_flows::FlowState,
+}
+
+/// What a session's offers amount to once judged.
+pub struct Judged {
+    /// The reply to send.
+    pub reply: OfferReply,
+    /// The accepted offers, as written.
+    pub accepted: Vec<String>,
+    /// The refused offers, as written, with the `Code`, and the owner of an overlapping range
+    /// (for the server's log alone, never the reply).
+    pub refused: Vec<(String, &'static str, Option<String>)>,
+}
+
+impl Offers {
+    /// Offers whose claims outlive their owner's last session by `hold`.
+    pub fn new(hold: Duration, limits: OfferLimits) -> Offers {
+        Offers {
+            registry: std::sync::Mutex::new(OfferRegistry::new(hold)),
+            limits,
+            flows: Default::default(),
+        }
+    }
+
+    /// A session of `identity` started: its claims stand while it lives, and for the hold
+    /// time after (0013 §8).
+    pub fn connect(&self, identity: &str) {
+        self.registry
+            .lock()
+            .unwrap()
+            .connect(identity, Instant::now());
+    }
+
+    /// A session of `identity` ended.
+    pub fn disconnect(&self, identity: &str) {
+        self.registry
+            .lock()
+            .unwrap()
+            .disconnect(identity, Instant::now());
+    }
+
+    /// `vpn-offer@D` (0013 §2): replace `identity`'s offers by those in `payload`, each judged
+    /// against the identity's `offer` rules, the server's limits and the other identities'
+    /// claims. `Err` is the failure text of a request that cannot be judged at all.
+    pub fn declare(
+        &self,
+        identity: &str,
+        policy: Option<&VpnPolicy>,
+        payload: &[u8],
+    ) -> Result<Judged, String> {
+        let rules = match policy {
+            Some(policy) if !policy.offer.is_empty() => &policy.offer,
+            _ => return Err("vpn-offer not allowed for this identity".into()),
+        };
+        let invalid = |e: String| format!("invalid vpn-offer request: {e}");
+        let request: OfferRequest =
+            serde_json::from_slice(payload).map_err(|e| invalid(e.to_string()))?;
+        let offers = request
+            .offers
+            .iter()
+            .map(Offer::from_wire)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(invalid)?;
+        let declared = self.registry.lock().unwrap().declare(
+            identity,
+            offers,
+            rules,
+            &self.limits,
+            Instant::now(),
+        );
+        Ok(Judged {
+            reply: OfferReply::from_declared(&declared),
+            accepted: declared.accepted.iter().map(ToString::to_string).collect(),
+            refused: declared
+                .refused
+                .iter()
+                .map(|(o, r)| (o.to_string(), r.code.as_str(), r.owner.clone()))
+                .collect(),
+        })
+    }
+}
+
+/// One session's link to the egress: packets that passed policy go into `to_egress`, and
+/// packets for the client come back on `from_egress`.
+pub struct PacketPipe {
+    pub to_egress: mpsc::Sender<Vec<u8>>,
+    pub from_egress: mpsc::Receiver<Vec<u8>>,
+}
+
+/// What the server does with VPN packets: called once per packet channel, for the session's
+/// identity.
+pub type Egress = Arc<dyn Fn(&Principal) -> PacketPipe + Send + Sync>;
+
+/// An egress that takes nothing, as on a server without ICMP sockets: every packet is
+/// dropped, and nothing comes back.
+#[cfg(test)]
+pub fn stub_egress() -> Egress {
+    Arc::new(|_| {
+        let (to_egress, _) = mpsc::channel(1);
+        let (_, from_egress) = mpsc::channel(1);
+        PacketPipe {
+            to_egress,
+            from_egress,
+        }
+    })
+}
+
+/// ` addresses <v4>, <v6>` for the grant log line, so that a VPN address maps back to the
+/// identity and key that held it (0006 §8); empty when none were granted.
+pub fn addresses_note(reply: &SetupReply) -> String {
+    let held: Vec<_> = reply
+        .address4
+        .iter()
+        .chain(&reply.address6)
+        .map(|p| p.addr())
+        .collect();
+    if held.is_empty() {
+        String::new()
+    } else {
+        format!(" addresses {}", chisel_core::vpn::list(&held))
+    }
+}
+
+/// The reply to `vpn-setup@D` with `payload` from a session whose policy is `policy` and
+/// whose identity has `addresses`, with the server's resolvers `dns`, of which the client
+/// is granted those that pass `screen` (the deny lists); or the refusal text
+/// (0007 §2.1, §3).
+pub fn setup(
+    policy: Option<&VpnPolicy>,
+    addresses: Option<Addresses>,
+    dns: &[std::net::IpAddr],
+    screen: impl Fn(std::net::IpAddr) -> bool,
+    payload: &[u8],
+) -> Result<SetupReply, String> {
+    let policy = policy
+        .filter(|p| p.has_vpn())
+        .ok_or("vpn not allowed for this user")?;
+    let request: SetupRequest =
+        serde_json::from_slice(payload).map_err(|e| format!("invalid vpn-setup request: {e}"))?;
+    let dns = if policy.dns.is_empty() {
+        dns.iter().copied().filter(|r| policy.allows(*r)).collect()
+    } else {
+        policy.dns.clone()
+    };
+    let dns = dns.into_iter().filter(|r| screen(*r)).collect();
+    Ok(SetupReply {
+        address4: addresses.map(|a| Prefix::host(a.v4.into())),
+        address6: addresses.map(|a| Prefix::host(a.v6.into())),
+        routes: grant(&request.routes, &policy.routable_prefixes()),
+        mtu: granted_mtu(request.mtu),
+        dns,
+    })
+}
+
+/// An identity's `vpn` policy as the identities file has it now: re-read after every reload,
+/// so a reload applies to the next packet (0007 §7).
+pub struct LivePolicy {
+    ids: Arc<Identities>,
+    name: String,
+    changed: watch::Receiver<u64>,
+    current: Option<VpnGrant>,
+    /// The offers a packet must not reach the server's own network through (0013 §8).
+    offers: Option<Arc<Offers>>,
+}
+
+impl LivePolicy {
+    pub fn new(ids: Arc<Identities>, name: &str) -> LivePolicy {
+        let mut changed = ids.subscribe();
+        changed.mark_unchanged();
+        let current = ids.vpn_grant(name);
+        LivePolicy {
+            ids,
+            name: name.to_owned(),
+            changed,
+            current,
+            offers: None,
+        }
+    }
+
+    /// Also refuse a packet to an address in an offer, owned now or not, or in a prefix some
+    /// identity may offer: such a destination is never reached through the server's own
+    /// network (0013 §8), whatever the identity's allow says.
+    pub fn refusing_offers(mut self, offers: Option<Arc<Offers>>) -> LivePolicy {
+        self.offers = offers;
+        self
+    }
+
+    /// Re-read the policy if the identities have been reloaded.
+    fn refresh(&mut self) {
+        if self.changed.has_changed().unwrap_or(false) {
+            self.changed.mark_unchanged();
+            self.current = self.ids.vpn_grant(&self.name);
+        }
+    }
+
+    /// Whether `packet` may go to the egress: ICMP (the packet channel's only protocol in
+    /// v1, §2.2) to an address the policy allows (§7), and not into an offered or offerable
+    /// prefix (0013 §8).
+    fn admits(&mut self, packet: &[u8]) -> bool {
+        let Some(info) = inspect(packet) else {
+            return false;
+        };
+        if !info.icmp || Offers::is_offered_in(self.offers.as_ref(), info.dst) {
+            return false;
+        }
+        self.refresh();
+        let Some(grant) = &self.current else {
+            return false;
+        };
+        grant
+            .policy
+            .decide_host(&grant.consumer(&self.name), &grant.global, info.dst)
+            .is_ok()
+    }
+}
+
+/// What a packet channel or UDP flow carried, for its closing log line.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Counts {
+    /// Packets or datagrams from the client handed on.
+    pub sent: u64,
+    /// Packets or datagrams written to the client.
+    pub received: u64,
+    /// Packets or datagrams dropped: refused by policy, not ICMP, not IP, oversized, or a
+    /// full queue.
+    pub dropped: u64,
+}
+
+/// Logs a packet channel's closing counts when dropped.
+struct ClosingCounts {
+    pumped: packets::Counts,
+    log: Logger,
+    prefix: String,
+}
+
+impl From<packets::Counts> for Counts {
+    fn from(pumped: packets::Counts) -> Counts {
+        Counts {
+            sent: pumped.from_peer,
+            received: pumped.to_peer,
+            dropped: pumped.dropped,
+        }
+    }
+}
+
+impl Drop for ClosingCounts {
+    fn drop(&mut self) {
+        let counts = Counts::from(self.pumped);
+        debug!(
+            self.log,
+            "{}: packet channel closed (sent {}, received {}, dropped {})",
+            self.prefix,
+            counts.sent,
+            counts.received,
+            counts.dropped
+        );
+    }
+}
+
+/// Serve one `vpn-packets@D` channel until either side ends it or a frame is malformed.
+pub async fn serve_packets<S>(
+    stream: S,
+    mtu: usize,
+    pipe: PacketPipe,
+    policy: LivePolicy,
+    log: Logger,
+    prefix: String,
+) -> Counts
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let PacketPipe {
+        to_egress,
+        mut from_egress,
+    } = pipe;
+    let mut policy = policy;
+    // 0007 §4: an egress that takes nothing is said once per session.
+    let mut said_no_egress = false;
+    let deliver = |packet: Vec<u8>| {
+        if !policy.admits(&packet) {
+            return false;
+        }
+        match to_egress.try_send(packet) {
+            Ok(()) => true,
+            Err(TrySendError::Closed(_)) if !said_no_egress => {
+                info!(log, "{prefix}: no egress takes packets; dropping them");
+                said_no_egress = true;
+                false
+            }
+            Err(_) => false,
+        }
+    };
+    // The guard logs the counts when this future ends, however it ends: the channel
+    // closing, or the session being dropped and the task with it (0007 §4).
+    let mut closing = ClosingCounts {
+        pumped: packets::Counts::default(),
+        log: log.clone(),
+        prefix: prefix.clone(),
+    };
+    let error =
+        packets::pump_counting(stream, mtu, &mut from_egress, deliver, &mut closing.pumped).await;
+    if let Some(e) = error {
+        debug!(log, "{prefix}: {e}; closing the packet channel");
+    }
+    Counts::from(closing.pumped)
+}
+
+/// Serve one `vpn-udp@D` channel (0007 §2.3, §4, §5) through `socket`, already connected to
+/// the flow's destination, until either end stops or no datagram has passed for
+/// `limits.deadline`; what it carried (see [`serve_connected`], which 0011's `/udp` mappings
+/// share).
+pub async fn serve_udp_flow<S>(stream: S, socket: UdpSocket, limits: Limits) -> Counts
+where
+    S: AsyncRead + AsyncWrite,
+{
+    let carried = serve_connected(stream, socket, limits).await;
+    Counts {
+        sent: carried.sent,
+        received: carried.received,
+        dropped: carried.dropped,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::identities::test_keys::*;
+    use crate::identities::tests::File;
+    use chisel_core::vpn::{Prefix, encode_frame};
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// The test egress's queue: beyond it, packets are dropped (0007 §5).
+    pub(crate) const QUEUE: usize = 256;
+
+    fn policy(allow: &[&str]) -> VpnPolicy {
+        VpnPolicy {
+            allow: allow.iter().map(|e| e.parse().unwrap()).collect(),
+            ..VpnPolicy::default()
+        }
+    }
+
+    fn prefixes(list: &[&str]) -> Vec<Prefix> {
+        list.iter().map(|p| p.parse().unwrap()).collect()
+    }
+
+    /// 0007 §2.1, §3, §6: the routes are the request narrowed to policy, and the MTU the
+    /// packet channel's.
+    #[test]
+    fn setup_grants_the_requested_routes_within_policy() {
+        let allow = policy(&["10.0.0.0/8", "fd00::/8"]);
+        let reply = setup(
+            Some(&allow),
+            None,
+            &[],
+            |_| true,
+            br#"{"Routes":["10.1.0.0/16","172.16.0.0/12"],"Mtu":1500}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            reply,
+            SetupReply {
+                routes: prefixes(&["10.1.0.0/16"]),
+                mtu: 1400,
+                ..SetupReply::default()
+            }
+        );
+        let all = setup(Some(&allow), None, &[], |_| true, b"{}").unwrap();
+        assert_eq!(all.routes, prefixes(&["10.0.0.0/8", "fd00::/8"]));
+        assert_eq!(all.mtu, 1400);
+    }
+
+    /// 0013 §6: `reach` prefixes are granted as routes beside `allow`, from the identities
+    /// file, and an identity that only reaches still gets a setup.
+    #[test]
+    fn setup_grants_reach_prefixes_as_routes() {
+        let mut both = policy(&["10.0.0.0/8"]);
+        both.reach = vec!["* -> 192.168.50.0/24".parse().unwrap()];
+        let reply = setup(Some(&both), None, &[], |_| true, b"{}").unwrap();
+        assert_eq!(reply.routes, prefixes(&["10.0.0.0/8", "192.168.50.0/24"]));
+        let reply = setup(
+            Some(&both),
+            None,
+            &[],
+            |_| true,
+            br#"{"Routes":["192.168.0.0/16"]}"#,
+        )
+        .unwrap();
+        assert_eq!(reply.routes, prefixes(&["192.168.50.0/24"]));
+        let only = VpnPolicy {
+            reach: both.reach.clone(),
+            ..VpnPolicy::default()
+        };
+        let reply = setup(Some(&only), None, &[], |_| true, b"{}").unwrap();
+        assert_eq!(reply.routes, prefixes(&["192.168.50.0/24"]));
+        let offers_only = VpnPolicy {
+            offer: both.reach.clone(),
+            ..VpnPolicy::default()
+        };
+        assert!(setup(Some(&offers_only), None, &[], |_| true, b"{}").is_err());
+    }
+
+    /// 0007 §3: the identity's addresses as host prefixes, and resolvers: the identity's own,
+    /// or else the server's that its policy lets the client reach.
+    #[test]
+    fn setup_grants_the_identitys_addresses_and_resolvers() {
+        let allow = policy(&["10.0.0.0/8", "fd00::/8"]);
+        let addresses = Addresses {
+            v4: "100.70.0.5".parse().unwrap(),
+            v6: "fd7a:1::5".parse().unwrap(),
+        };
+        let ips = |list: &[&str]| -> Vec<std::net::IpAddr> {
+            list.iter().map(|a| a.parse().unwrap()).collect()
+        };
+        let server_dns = ips(&["10.0.0.53", "8.8.8.8", "fd00::53"]);
+        let reply = setup(Some(&allow), Some(addresses), &server_dns, |_| true, b"{}").unwrap();
+        assert_eq!(reply.address4, Some(prefixes(&["100.70.0.5/32"])[0]));
+        assert_eq!(reply.address6, Some(prefixes(&["fd7a:1::5/128"])[0]));
+        assert_eq!(
+            reply.dns,
+            ips(&["10.0.0.53", "fd00::53"]),
+            "8.8.8.8 is outside the policy"
+        );
+        let own = VpnPolicy {
+            dns: ips(&["10.1.1.1"]),
+            ..allow.clone()
+        };
+        let reply = setup(Some(&own), Some(addresses), &server_dns, |_| true, b"{}").unwrap();
+        assert_eq!(
+            reply.dns,
+            ips(&["10.1.1.1"]),
+            "the identity's own replace the server's"
+        );
+        let none = setup(Some(&allow), None, &[], |_| true, b"{}").unwrap();
+        assert_eq!((none.address4, none.address6), (None, None));
+        assert!(none.dns.is_empty());
+    }
+
+    /// crs-vsmm: the resolvers a setup grants, the server's and the identity's own, pass the
+    /// caller's screen (the deny lists), so a resolver a deny covers is never handed out.
+    #[test]
+    fn setup_grants_only_the_resolvers_the_screen_passes() {
+        let ips = |list: &[&str]| -> Vec<std::net::IpAddr> {
+            list.iter().map(|a| a.parse().unwrap()).collect()
+        };
+        let not_53 = |ip: std::net::IpAddr| ip != "10.0.0.53".parse::<std::net::IpAddr>().unwrap();
+        let allow = policy(&["10.0.0.0/8"]);
+        let server_dns = ips(&["10.0.0.53", "10.0.0.54"]);
+        let reply = setup(Some(&allow), None, &server_dns, not_53, b"{}").unwrap();
+        assert_eq!(reply.dns, ips(&["10.0.0.54"]), "the server's resolvers");
+        let own = VpnPolicy {
+            dns: ips(&["10.0.0.53", "10.0.0.55"]),
+            ..allow
+        };
+        let reply = setup(Some(&own), None, &server_dns, not_53, b"{}").unwrap();
+        assert_eq!(reply.dns, ips(&["10.0.0.55"]), "the identity's own");
+    }
+
+    /// 0007 §7: no `vpn` entry, or an empty `allow`, is no VPN.
+    #[test]
+    fn setup_is_refused_without_a_policy() {
+        for p in [None, Some(&policy(&[]))] {
+            assert_eq!(
+                setup(p, None, &[], |_| true, b"{}"),
+                Err("vpn not allowed for this user".into())
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_setup_request_is_refused() {
+        let allow = policy(&["10.0.0.0/8"]);
+        for payload in [&b"nope"[..], br#"{"Routes":["10.0.0.1/8"]}"#, b""] {
+            let err = setup(Some(&allow), None, &[], |_| true, payload).unwrap_err();
+            assert!(err.starts_with("invalid vpn-setup request: "), "{err}");
+        }
+    }
+
+    pub(crate) fn ipv4(proto: u8, dst: [u8; 4]) -> Vec<u8> {
+        let mut p = vec![0u8; 28];
+        p[0] = 0x45;
+        p[9] = proto;
+        p[12..16].copy_from_slice(&[100, 64, 0, 1]);
+        p[16..20].copy_from_slice(&dst);
+        p
+    }
+
+    pub(crate) fn ipv6(next: u8, dst: &str) -> Vec<u8> {
+        let dst: std::net::Ipv6Addr = dst.parse().unwrap();
+        let mut p = vec![0u8; 48];
+        p[0] = 0x60;
+        p[6] = next;
+        p[24..40].copy_from_slice(&dst.octets());
+        p
+    }
+
+    pub(crate) const ICMP: u8 = 1;
+    pub(crate) const TCP: u8 = 6;
+    pub(crate) const ICMPV6: u8 = 58;
+
+    pub(crate) fn frames(packets: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for p in packets {
+            encode_frame(p, &mut out);
+        }
+        out
+    }
+
+    /// The test's end of an [`Egress`]: what reached it, and a way to answer.
+    pub(crate) struct TestEgress {
+        pub reached: mpsc::Receiver<Vec<u8>>,
+        pub answer: mpsc::Sender<Vec<u8>>,
+    }
+
+    impl TestEgress {
+        /// The next packet that reached the egress, or `None` if none comes soon.
+        pub async fn next(&mut self) -> Option<Vec<u8>> {
+            tokio::time::timeout(Duration::from_millis(300), self.reached.recv())
+                .await
+                .ok()
+                .flatten()
+        }
+    }
+
+    /// An egress for one packet channel, and its test end.
+    pub(crate) fn test_egress() -> (Egress, TestEgress) {
+        let (to_egress, reached) = mpsc::channel(QUEUE);
+        let (answer, from_egress) = mpsc::channel(QUEUE);
+        let pipe = Mutex::new(Some(PacketPipe {
+            to_egress,
+            from_egress,
+        }));
+        let egress: Egress = Arc::new(move |_| pipe.lock().unwrap().take().expect("one channel"));
+        (egress, TestEgress { reached, answer })
+    }
+
+    /// Alice may reach 10.0.0.0/8 and fd00::/8; the file is removed on drop.
+    fn alice_with_vpn(tag: &str) -> (File, Arc<Identities>) {
+        let file = File::new(
+            &format!("vpn-{tag}"),
+            &serde_json::json!({
+                "alice": {"keys": [alice().line], "vpn": {"allow": ["10.0.0.0/8", "fd00::/8"]}},
+            }),
+        );
+        let ids = file.load();
+        (file, ids)
+    }
+
+    struct Running {
+        client: tokio::io::DuplexStream,
+        egress: TestEgress,
+        served: tokio::task::JoinHandle<Counts>,
+    }
+
+    fn run(ids: &Arc<Identities>, mtu: usize) -> Running {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (egress, test) = test_egress();
+        let principal = Principal {
+            name: "alice".into(),
+            fingerprint: alice().fingerprint.clone(),
+        };
+        let served = tokio::spawn(serve_packets(
+            server,
+            mtu,
+            egress(&principal),
+            LivePolicy::new(ids.clone(), "alice"),
+            crate::log::stderr(),
+            "session#1: vpn".into(),
+        ));
+        Running {
+            client,
+            egress: test,
+            served,
+        }
+    }
+
+    /// 0007 §2.2, §7: ICMP to an allowed address reaches the egress; anything else is dropped
+    /// and counted.
+    #[tokio::test]
+    async fn only_icmp_within_policy_reaches_the_egress() {
+        let (_file, ids) = alice_with_vpn("filter");
+        let mut r = run(&ids, 1400);
+        let allowed4 = ipv4(ICMP, [10, 0, 0, 5]);
+        let allowed6 = ipv6(ICMPV6, "fd00::5");
+        r.client
+            .write_all(&frames(&[
+                ipv4(ICMP, [8, 8, 8, 8]),
+                allowed4.clone(),
+                ipv4(TCP, [10, 0, 0, 5]),
+                vec![0; 20],
+                ipv6(ICMPV6, "2001:db8::1"),
+                allowed6.clone(),
+            ]))
+            .await
+            .unwrap();
+        assert_eq!(r.egress.next().await, Some(allowed4));
+        assert_eq!(r.egress.next().await, Some(allowed6));
+        assert_eq!(r.egress.next().await, None);
+        drop(r.client);
+        assert_eq!(
+            r.served.await.unwrap(),
+            Counts {
+                sent: 2,
+                received: 0,
+                dropped: 4
+            }
+        );
+    }
+
+    /// 0013 §10: a deny on the identity's entry, or in the global policy file, stops an echo
+    /// request to the address; a reload of either applies to the next packet.
+    #[tokio::test]
+    async fn a_deny_stops_a_packet_and_a_reload_of_it_applies() {
+        let file = File::new(
+            "vpn-deny",
+            &serde_json::json!({
+                "alice": {"keys": [alice().line], "vpn": {
+                    "allow": ["10.0.0.0/8"], "deny": ["10.9.0.0/16"]
+                }},
+            }),
+        );
+        let policy = File::policy("vpn-deny-global", r#"{"deny": ["10.8.0.0/16"]}"#);
+        let ids = file.load_with_policy(&policy);
+        let mut r = run(&ids, 1400);
+        let [fine, own, global] =
+            [[10, 0, 0, 5], [10, 9, 0, 5], [10, 8, 0, 5]].map(|a| ipv4(ICMP, a));
+        r.client
+            .write_all(&frames(&[own.clone(), global.clone(), fine.clone()]))
+            .await
+            .unwrap();
+        assert_eq!(r.egress.next().await, Some(fine.clone()));
+        assert_eq!(r.egress.next().await, None, "both denied");
+        policy.rewrite("{}");
+        ids.reload().unwrap();
+        r.client
+            .write_all(&frames(std::slice::from_ref(&global)))
+            .await
+            .unwrap();
+        assert_eq!(
+            r.egress.next().await,
+            Some(global),
+            "the global deny is gone"
+        );
+    }
+
+    /// 0013 §8: an echo to an offered or offerable prefix is dropped, not sent out through the
+    /// server's own network, though the identity's allow covers it; one to any other allowed
+    /// address still goes.
+    #[tokio::test]
+    async fn an_echo_into_an_offered_or_offerable_prefix_is_dropped() {
+        let (_file, ids) = alice_with_vpn("offered");
+        let offers = Arc::new(Offers::new(
+            Duration::from_secs(600),
+            chisel_core::offers::Limits::default(),
+        ));
+        offers.set_reserved(vec![
+            "10.8.0.0/16".parse().unwrap(),
+            "fd00:8::/32".parse().unwrap(),
+        ]);
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (egress, mut test) = test_egress();
+        let principal = Principal {
+            name: "alice".into(),
+            fingerprint: alice().fingerprint.clone(),
+        };
+        let served = tokio::spawn(serve_packets(
+            server,
+            1400,
+            egress(&principal),
+            LivePolicy::new(ids.clone(), "alice").refusing_offers(Some(offers)),
+            crate::log::stderr(),
+            "session#1: vpn".into(),
+        ));
+        let mut client = client;
+        let through4 = ipv4(ICMP, [10, 0, 0, 5]);
+        let through6 = ipv6(ICMPV6, "fd00::5");
+        client
+            .write_all(&frames(&[
+                ipv4(ICMP, [10, 8, 0, 5]),
+                through4.clone(),
+                ipv6(ICMPV6, "fd00:8::5"),
+                through6.clone(),
+            ]))
+            .await
+            .unwrap();
+        assert_eq!(test.next().await, Some(through4));
+        assert_eq!(test.next().await, Some(through6));
+        assert_eq!(test.next().await, None);
+        drop(client);
+        assert_eq!(
+            served.await.unwrap(),
+            Counts {
+                sent: 2,
+                received: 0,
+                dropped: 2
+            }
+        );
+    }
+
+    /// §2.2: what the egress sends back reaches the client as frames.
+    #[tokio::test]
+    async fn egress_packets_reach_the_client_framed() {
+        let (_file, ids) = alice_with_vpn("reply");
+        let mut r = run(&ids, 1400);
+        let reply = ipv4(ICMP, [100, 64, 0, 1]);
+        r.egress.answer.send(reply.clone()).await.unwrap();
+        r.egress.answer.send(reply.clone()).await.unwrap();
+        let mut got = vec![0u8; 2 * (4 + reply.len())];
+        r.client.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, frames(&[reply.clone(), reply]));
+    }
+
+    /// §2.2: a frame length outside 20..=MTU ends the channel.
+    #[tokio::test]
+    async fn a_framing_error_ends_the_channel() {
+        let (_file, ids) = alice_with_vpn("framing");
+        for len in [19u32, 1301] {
+            let mut r = run(&ids, 1300);
+            r.client.write_all(&len.to_be_bytes()).await.unwrap();
+            let served = tokio::time::timeout(Duration::from_secs(5), r.served).await;
+            assert!(served.is_ok(), "length {len}: the channel stayed open");
+            let mut rest = Vec::new();
+            r.client.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty());
+        }
+    }
+
+    /// §7: a reload applies to the next packet.
+    #[tokio::test]
+    async fn a_reload_applies_to_the_next_packet() {
+        let (file, ids) = alice_with_vpn("reload");
+        let mut r = run(&ids, 1400);
+        let packet = ipv4(ICMP, [10, 0, 0, 5]);
+        r.client
+            .write_all(&frames(std::slice::from_ref(&packet)))
+            .await
+            .unwrap();
+        assert_eq!(r.egress.next().await, Some(packet.clone()));
+        file.rewrite(&serde_json::json!({"alice": {"keys": [alice().line]}}).to_string());
+        ids.reload().unwrap();
+        r.client
+            .write_all(&frames(std::slice::from_ref(&packet)))
+            .await
+            .unwrap();
+        assert_eq!(r.egress.next().await, None, "vpn was taken away");
+        file.rewrite(
+            &serde_json::json!({"alice": {"keys": [alice().line], "vpn": {"allow": ["10.0.0.5"]}}})
+                .to_string(),
+        );
+        ids.reload().unwrap();
+        r.client
+            .write_all(&frames(std::slice::from_ref(&packet)))
+            .await
+            .unwrap();
+        assert_eq!(r.egress.next().await, Some(packet), "and given back");
+    }
+
+    /// §5: the packet channel never blocks: when the egress queue is full, packets are dropped.
+    #[tokio::test]
+    async fn a_full_egress_queue_drops_packets() {
+        let (_file, ids) = alice_with_vpn("full");
+        let mut r = run(&ids, 1400);
+        let packet = ipv4(ICMP, [10, 0, 0, 5]);
+        let burst = vec![packet; QUEUE + 10];
+        r.client.write_all(&frames(&burst)).await.unwrap();
+        // Nothing is taken from the egress until the channel has ended.
+        drop(r.client);
+        let counts = r.served.await.unwrap();
+        assert_eq!((counts.sent, counts.dropped), (QUEUE as u64, 10));
+        let mut reached = 0;
+        while r.egress.reached.try_recv().is_ok() {
+            reached += 1;
+        }
+        assert_eq!(reached, QUEUE);
+    }
+}
+
+#[cfg(test)]
+mod stub_tests {
+    use super::tests::{ICMP, frames, ipv4};
+    use super::*;
+    use crate::identities::test_keys::*;
+    use crate::identities::tests::File;
+    use std::sync::Mutex;
+    use tokio::io::AsyncWriteExt;
+
+    /// 0007 §4: when the egress takes no packets (the stub until crs-10g.2.3, or a platform
+    /// without ICMP sockets), the session says so once, and drops them.
+    #[tokio::test]
+    async fn an_egress_that_takes_nothing_is_logged_once() {
+        let file = File::new(
+            "vpn-stub",
+            &serde_json::json!({"alice": {"keys": [alice().line], "vpn": {"allow": ["10.0.0.0/8"]}}}),
+        );
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let log = Logger::new(
+            "server",
+            false,
+            Some(chisel_core::log::LogSink::new(move |r| {
+                sink.lock().unwrap().push(r.line());
+            })),
+        );
+        let principal = Principal {
+            name: "alice".into(),
+            fingerprint: alice().fingerprint.clone(),
+        };
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let served = tokio::spawn(serve_packets(
+            server,
+            1400,
+            stub_egress()(&principal),
+            LivePolicy::new(file.load(), "alice"),
+            log,
+            "session#1: vpn".into(),
+        ));
+        let ping = ipv4(ICMP, [10, 0, 0, 5]);
+        client
+            .write_all(&frames(&[ping.clone(), ping]))
+            .await
+            .unwrap();
+        drop(client);
+        let counts = served.await.unwrap();
+        assert_eq!((counts.sent, counts.dropped), (0, 2));
+        let lines = lines.lock().unwrap().clone();
+        let want = "server: session#1: vpn: no egress takes packets; dropping them";
+        assert_eq!(
+            lines.iter().filter(|l| l.as_str() == want).count(),
+            1,
+            "{lines:#?}"
+        );
+    }
+}

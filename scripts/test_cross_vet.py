@@ -15,11 +15,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from workflow_jobs import job
+from workflow_jobs import WORKFLOWS, job
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "cross-vet"
-CONFORMANCE_CI = ROOT / ".github" / "workflows" / "conformance.yml"
+CONFORMANCE_CI = WORKFLOWS / "conformance.yml"
 
 GO_MOD = "module example.com/crossvet\n\ngo 1.21\n"
 

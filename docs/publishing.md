@@ -26,7 +26,9 @@ run `cargo publish` or `cargo login`, and never handle a crates.io token.
 
 ### Normal flow
 
-1. Push the `vX.Y.Z` tag. `release.yml` builds the archives and drafts the GitHub release.
+1. Merge `dev` into `main` (the release merge, `docs/orchestration.md` "Releases") and push
+   the `vX.Y.Z` tag on that merge commit. `release.yml` builds the archives and drafts the
+   GitHub release.
 2. Review the draft and publish it.
 3. The `release: published` event starts `Publish crates`. If the `crates-io` environment
    requires approval, approve the run. The crates follow.
@@ -42,7 +44,7 @@ The job, which only runs in `JLCodeSource/chisel-rs` (never from a fork):
 - checks the workspace crates' versions equal the tag minus `v`, and that the
   `[workspace.dependencies]` versions agree (`chisel-rs-russh` keeps its own version);
 - publishes in dependency order: `vendor/russh` (`chisel-rs-russh`), `chisel-rs-core`,
-  `chisel-rs-tunnel`, `chisel-rs-client`, `chisel-rs-server`, `chisel-rs`.
+  `chisel-rs-tunnel`, `chisel-rs-server`, `chisel-rs-client`, `chisel-rs`.
 
 Before each crate it asks the crates.io API whether that name and version already exist,
 and skips it if so. A rerun after a failure therefore continues where it stopped, and
@@ -108,6 +110,62 @@ all of this, skipping what is already published.)
 `chisel-rs-russh` is not a workspace member, so `cargo publish --workspace` does not cover
 it.
 
+## Supply chain: SBOM, attestations, checksums
+
+`release.yml` (crs-wwxa.14) is where a release's integrity records are made, and nowhere
+else; nothing here publishes. On a pushed `v*` tag it builds the seven archives, then:
+
+- **SBOM.** The `sbom` job runs `cargo-cyclonedx` (version pinned, `--locked`) on the
+  `chisel-rs` crate and uploads `chisel-rs_<version>_sbom.cdx.json`, a CycloneDX 1.5 bill of
+  materials of every crate linked into the binary, from `Cargo.lock`.
+- **SHA256SUMS.** The `checksums` job sums the seven archives and the SBOM (eight files).
+- **Attestations.** The same job asks `actions/attest-build-provenance` for signed build
+  provenance of those eight files and of `SHA256SUMS`, which signs the checksums too. Only
+  this job holds `id-token: write` and `attestations: write`; the workflow's own permissions
+  stay read-only, and `contents: write` stays on the draft-release job alone.
+- The draft release holds the archives, the SBOM and `SHA256SUMS`. A human reviews it and
+  publishes it, as before.
+
+The **dry run** (a manual run, or a pull request that changes `release.yml`) builds the SBOM
+and the checksums and uploads them as workflow artifacts, but never attests (an attestation
+is a public, permanent record) and never creates a release. Run it with
+`gh workflow run release.yml` and check the `SBOM` job's output (`SBOM: 1.5 <n> components`).
+
+To verify a release by hand, see the README: `sha256sum -c`, then
+`gh attestation verify <file> --repo JLCodeSource/chisel-rs`.
+
+## Security advisories and patch releases
+
+A vulnerability report arrives privately, through GitHub private vulnerability reporting
+([SECURITY.md](../SECURITY.md)). Nothing about it goes into a public issue, a public branch, a
+commit message on `dev` or `main`, or a bead, until the fix is released.
+
+1. **Triage the report.** Reproduce it, decide the affected versions and the severity, and answer
+   the reporter. If it is also in the Go original, tell jpillora/chisel privately.
+2. **Draft the advisory.** On the report, choose **Start a temporary private fork** (GitHub's
+   draft security advisory, "Security" tab, "Advisories"). Fill in the package (`chisel-rs` on
+   crates.io, and the library crates if they are affected), the affected and patched versions, the
+   severity and a CWE. Request a CVE from GitHub on the draft: GitHub is the CVE Numbering Authority, so no other
+   form is needed.
+3. **Fix it on the private fork.** Work on a branch in the advisory's temporary private fork,
+   with the usual red, green and refactor commits and the full checks (`AGENTS.md`). Public CI
+   does not run there, so run the checks by hand. The fix is cut from the supported release
+   (`main`, at the latest release tag), not from `dev`, so the patch release carries only the fix.
+4. **Release the patch from `main`.** Merge the fork's branch into `main` from the advisory page,
+   bump the version (`docs/publishing.md` "Bumping versions"), update the changelog, push
+   `vX.Y.Z` on the merge commit and publish the GitHub release. Publishing it publishes the
+   crates ([Normal flow](#normal-flow)). Then merge `main` back into `dev`.
+5. **Publish the advisory.** Once the crates are on crates.io, publish the GitHub advisory, which
+   makes the CVE public. Credit the reporter, link the release and give the upgrade command.
+6. **RustSec.** For a vulnerability in a published crate, open a pull request to
+   [rustsec/advisory-db](https://github.com/rustsec/advisory-db) with an `RUSTSEC` entry under
+   `crates/<crate>`, naming the CVE and the patched versions. Do it after the release, so the
+   advisory points at a version that exists. If an old version was already yanked or should not
+   be used, yank it (`cargo yank`), by hand, never from an agent.
+
+A vulnerability in a dependency that the workspace takes is a normal change: bump it on `dev`,
+and cut a patch release if chisel-rs is affected.
+
 ## Bumping versions
 
 - Our crates share `version` in `[workspace.package]` of the root `Cargo.toml`. Bump it and
@@ -123,12 +181,44 @@ it.
   README, not in its version number. A rebase onto a newer russh takes that russh's version
   (for example 0.66.0) and starts its own patch count from there.
 
+## API compatibility
+
+The `chisel_rs` library API follows semver from 0.2: within 0.2.x, changes are additive
+(decision 0004, section 6). The `Semver` workflow
+([`.github/workflows/semver.yml`](../.github/workflows/semver.yml)) runs, on every pull
+request to and push to `dev` or `main` that touches Rust code or manifests:
+
+```sh
+cargo semver-checks --package chisel-rs --package chisel-rs-server --package chisel-rs-client --package chisel-rs-core
+```
+
+It compares each crate with its newest release on crates.io, so the baseline moves on with
+each release. A breaking change fails it until the workspace version says 0.3. The
+`cargo-semver-checks` version is pinned in the workflow; run the same version locally.
+
+`chisel-rs-server`, `chisel-rs-client` and `chisel-rs-core` are checked only because
+`chisel_rs` re-exports their types: `chisel_rs::server::Server` is `chisel_server::Server`.
+cargo-semver-checks reads rustdoc JSON, which describes a crate's own items only, so
+checking `chisel-rs` alone would miss a method removed from a re-exported type. It also
+skips `#[doc(hidden)]` items, and everything in `chisel-rs-core` is hidden except its `log`
+module, whose `Level`, `LogSink` and `Record` are `chisel_rs::log`'s. So
+`chisel-rs-core` is checked for its `log` module only. 0.2.0 still hid that module, so those
+three types are guarded from the first release after it. The internal crates still have
+no stable API of their own. If the check flags an item of theirs that is not part of the
+`chisel_rs` API, make it `#[doc(hidden)]` or `pub(crate)` in its own commit; never skip or
+narrow the check. `scripts/test_semver_checks.py` keeps `chisel_core::log` showing exactly
+the items `chisel_rs::log` re-exports. `chisel-rs-tunnel` and `chisel-rs-russh` are not
+checked, as `chisel_rs` re-exports nothing of theirs.
+
+One gap remains: the check cannot see a name dropped from the `pub use` lists in
+`crates/cli/src/lib.rs` (crs-t7mm).
+
 ## Dry run
 
 `python3 scripts/publish-crates --dry-run` runs the first two commands below; the
 `Publish crates` workflow runs it, in the publish job's checkout layout, on every push to
-`main` and on every pull request that touches packaging: any `Cargo.toml`, `Cargo.lock`,
-`build.rs`, `README.md` or `LICENSE`, `vendor/russh`, the workflow or the script. A file
+`dev` or `main` and on every pull request that touches packaging: any `Cargo.toml`,
+`Cargo.lock`, `build.rs`, `README.md` or `LICENSE`, `vendor/russh`, the workflow or the script. A file
 missing from an `include` list, or a packaged build that no longer compiles, fails there
 rather than at publish time. These never upload:
 
@@ -145,7 +235,7 @@ cargo package --allow-dirty \
   --config 'patch.crates-io.chisel-rs-tunnel.path="crates/tunnel"' \
   --config 'patch.crates-io.chisel-rs-client.path="crates/client"' \
   --config 'patch.crates-io.chisel-rs-server.path="crates/server"' \
-  -p chisel-rs-core -p chisel-rs-tunnel -p chisel-rs-client -p chisel-rs-server -p chisel-rs
+  -p chisel-rs-core -p chisel-rs-tunnel -p chisel-rs-server -p chisel-rs-client -p chisel-rs
 
 # What goes into each package.
 cargo package --list -p chisel-rs

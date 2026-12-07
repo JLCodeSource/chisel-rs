@@ -1,0 +1,89 @@
+name: Semver
+# The chisel_rs library API follows semver from 0.2 (decision 0004 section 6, crs-246):
+# within 0.2.x, changes are additive. cargo-semver-checks compares each crate below with its
+# newest release on crates.io and fails on a breaking change the version number does not
+# allow (in 0.x, one that needs 0.3).
+#
+# chisel-rs-server, chisel-rs-client and chisel-rs-core are checked only because chisel_rs
+# re-exports their types (chisel_rs::server::Server is chisel_server::Server). cargo-semver-checks
+# reads rustdoc JSON, which holds a crate's own items only, so a check of chisel-rs alone misses
+# a method removed from a re-exported type. It also skips #[doc(hidden)] items, and all of
+# chisel-rs-core is hidden but its log module (re-exported as chisel_rs::log), so core is in
+# effect checked for that module only. The internal crates still have no stable API of their
+# own. If the check flags one of their items that is not part of the chisel_rs API, make that
+# item #[doc(hidden)] or pub(crate) in its own commit; never skip or narrow the check.
+# chisel-rs-tunnel and the russh fork are not checked: chisel_rs re-exports nothing of theirs.
+#
+# The tool is pinned: a new release brings new lints, which belong in a reviewed bump, not
+# in an unrelated pull request. Bump it with the Rust toolchain when it stops reading the
+# stable rustdoc JSON.
+on:
+  # GitHub's merge queue tests queued PRs combined with dev (crs-mergequeue).
+  merge_group:
+  pull_request:
+    branches: [main, dev]
+  push:
+    branches: [main, dev]
+    paths: ["crates/**", "vendor/**", "Cargo.toml", "Cargo.lock", ".github/workflows/semver.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  # Pull requests are filtered here, not on the trigger, so the workflow always starts and
+  # the gate below always reports (crs-rgax). Pushes keep the filter on the trigger.
+  changes:
+    name: Path filter
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          PATHS: '["crates/**", "vendor/**", "Cargo.toml", "Cargo.lock", ".github/workflows/semver.yml"]'
+        run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
+
+  semver-checks:
+    name: chisel_rs API against crates.io
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
+        with:
+          tool: cargo-semver-checks@0.52.0
+      - run: cargo semver-checks --package chisel-rs --package chisel-rs-server --package chisel-rs-client --package chisel-rs-core
+      # The additive `vpn` feature (crs-10g.3) is off above. A feature the baseline lacks is
+      # ignored there, so this checks the API with it on against the same release.
+      - run: cargo semver-checks --all-features --package chisel-rs --package chisel-rs-server --package chisel-rs-client --package chisel-rs-core
+
+  # The required check (docs/orchestration.md, "Branch protection"): passes when every job
+  # passed or the path filter skipped it, fails when one failed or was cancelled. always(),
+  # because a skipped gate would count as passing.
+  gate:
+    name: Semver gate
+    needs: [changes, semver-checks]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci-gate verdict

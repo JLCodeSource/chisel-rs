@@ -2,8 +2,10 @@
 
 chisel-rs parses input it does not control: remote strings from the command line and from
 `config` requests, the `config` JSON a server receives, UDP frames from a peer, HTTP request heads
-from anyone who connects, authfiles, and Go-syntax regexes inside them. The `fuzz/` crate has one
-[cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) (libFuzzer) target for each.
+from anyone who connects, authfiles, and Go-syntax regexes inside them; and, with `--extended`,
+the v0.3 formats: the extension offer and answer, the VPN's requests, flows and frames, the
+identities file, `vpn.allow` entries, dynamic-mapping requests and `--chain` files. The `fuzz/`
+crate has one [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) (libFuzzer) target for each.
 
 | Target | Input | What must hold |
 |---|---|---|
@@ -13,9 +15,19 @@ from anyone who connects, authfiles, and Go-syntax regexes inside them. The `fuz
 | `http_head` | first byte: bytes per read (`0` reads as `1`); the rest: what a client sent | never panics; the head ends at the first blank line, and every byte after it reaches the WebSocket layer unchanged, whatever the read size (the reader from PR 105) |
 | `authfile` | an authfile (also tried as `--auth user:pass`) | never panics, including access checks against every parsed user |
 | `go_regex` | an authfile address pattern | translating from Go syntax, and compiling the result, never panics |
+| `extensions` | a `ChiselRsExtensions` offer or answer (0005) | never panics; an offer survives serde; the server's answer to it accepts only what both sides implement, nothing with wire names without a domain, and the client reads it back as exactly what was agreed |
+| `vpn_setup` | a `vpn-setup@D` request or reply (0007 §2.1) | never panics; survives serde; the MTU granted is within 1280..=1400; the routes granted are each covered by the policy, sorted and unique |
+| `vpn_flow` | a `vpn-tcp@D` / `vpn-udp@D` open's extra data (0007 §2.3) | never panics; survives serde; a policy of `0.0.0.0/0` and `::/0` never allows a flow to a loopback, link-local or unspecified address |
+| `vpn_packets` | byte 0: bytes per read; bytes 1-2: the MTU; the rest: a packet-channel stream (§2.2) and a `vpn-udp` datagram stream | never panics; the packets and datagrams read do not depend on how the stream is cut into reads; each packet is within 20..=MTU; they re-encode to a stream that reads as the same packets; inspecting a packet and reading it as an echo never panics, and an echo request survives its own encoding |
+| `vpn_allow` | a `vpn.allow` entry (`10.1.2.3/32:443/tcp`) | never panics; a parsed entry prints and parses back to itself; alone in a policy it never lets an internal address (loopback, link-local, unspecified, IPv4-mapped included) through unless its prefix lies wholly within that block, and a limited entry never opens a whole host to packets |
+| `identities` | an `--identities` file | never panics, `mappings` and `vpn` entries included; each identity has a name without `:` and keys no other identity has; each VPN resolver is within its `allow`; the internal-address rule as for `vpn_allow` |
+| `mappings_wire` | a mapping request, reply or `mapping-conn` open (0011 §4) | never panics; survives serde; an id that validates is 1 to 64 safe bytes |
+| `chain` | a `--chain @file` (0012 §1) | never panics; a chain it accepts has 1 to 16 hops (the reader is compiled in from `crates/cli/src/cmd/`) |
 
 Seeds come from `fixtures/`, the golden data generated from Go (`remotes.json`, `config.json`,
-`udp.json`, `users.json`), plus a few typical request heads for `http_head`.
+`udp.json`, `users.json`), plus a few typical request heads for `http_head`. The v0.3 targets
+have no Go original, so their seeds are written by hand in `seeds()`: a valid input of each shape
+and a few that are refused.
 
 The checks live in `fuzz/src/lib.rs` as plain functions. The `fuzz_targets/` files only hand
 them to libFuzzer, so the same checks also run in an ordinary `cargo test`.
@@ -57,6 +69,10 @@ or `fuzz/` get:
 **Weekly** (Wednesday) and **on demand** (`gh workflow run fuzz.yml -f seconds=600`) runs fuzz each
 target for **10 minutes**, and a finding **fails the run**. That's where new findings are meant to
 surface, to be triaged as below.
+
+**Nightly** (`sanitizers.yml`), the same seeds and saved findings are replayed once per target
+under AddressSanitizer, and Miri runs the parsing modules' unit tests; see
+[sanitizers](security/sanitizers.md).
 
 ## When a target finds something
 

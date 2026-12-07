@@ -1,14 +1,17 @@
 //! One client session: WebSocket, SSH, `config` handshake, then local listeners.
 
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use chisel_core::BUILD_VERSION;
 use chisel_core::config::Config;
+use chisel_core::extensions::{Extensions, Negotiation, Offer, Outcome, read_answer};
 use chisel_core::keys::{
     FingerprintMatch, fingerprint_sha256, legacy_md5_notice, verify_fingerprint,
 };
-use chisel_core::remote::Remote;
+use chisel_core::remote::{Remote, decode_remote};
 use chisel_core::users::parse_auth;
 use chisel_tunnel::ssh::prohibited;
 use chisel_tunnel::stats::{
@@ -18,7 +21,7 @@ use chisel_tunnel::tcp::OpErrors;
 use chisel_tunnel::{ws_upgrade, ws_upgrade_tls};
 use russh::client::{self, ChannelOpenHandle, Handle, Msg};
 use russh::keys::PublicKeyOrCertificate;
-use russh::{Channel, GlobalRequestReply};
+use russh::{Channel, ChannelStream, GlobalRequestReply};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -26,15 +29,17 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::log::{debug, info};
+use crate::mappings::Mappings;
 use crate::proxy::Proxy;
 use crate::retry::{Backoff, Retry, exhausted};
 use crate::reverse;
 use crate::server_url::ServerUrl;
+use crate::vpn::Vpn;
 use chisel_core::duration::format_duration;
 use chisel_core::log::Logger;
 
 /// Go's tunnel `connStats`: numbers the connections the server opens to this client (`R:`).
-static CONNS: ConnCount = ConnCount::new();
+pub(crate) static CONNS: ConnCount = ConnCount::new();
 
 /// Why the host key was refused, shared with the caller since russh only reports "unknown key".
 type Rejection = Arc<Mutex<Option<String>>>;
@@ -109,6 +114,10 @@ pub(crate) struct Handler {
     _closed: oneshot::Sender<()>,
     /// `$CHISEL_DIAL_TIMEOUT`: how long dialling a reverse remote's target may take.
     dial_timeout: Duration,
+    /// The dynamic mappings, whose reverse connections the server opens (decision 0011).
+    mappings: Option<Arc<Mappings>>,
+    /// The VPN, whose offers the server opens flows into (decision 0013).
+    vpn: Option<Arc<Vpn>>,
 }
 
 impl client::Handler for Handler {
@@ -168,11 +177,49 @@ impl client::Handler for Handler {
     async fn server_channel_open_custom(
         &mut self,
         channel: Channel<Msg>,
-        _typ: &str,
+        typ: &str,
         data: &[u8],
         reply: ChannelOpenHandle,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
+        // A flow into an offered network (decision 0013 §4); another `vpn-` channel is never a
+        // `chisel` target.
+        if let Some(vpn) = self.vpn.as_ref().filter(|v| v.claims(typ)) {
+            let (vpn, typ, data) = (vpn.clone(), typ.to_owned(), data.to_vec());
+            let dial_timeout = self.dial_timeout;
+            tokio::spawn(async move {
+                vpn.serve_incoming(&typ, channel, &data, reply, dial_timeout)
+                    .await;
+            });
+            return Ok(());
+        }
+        // A reverse mapping's connection names its mapping, whose target this client chose
+        // (decision 0011 §4).
+        if let Some(mappings) = self.mappings.as_ref().filter(|m| m.is_conn(typ)) {
+            let Some(target) = mappings.reverse_target(typ, data) else {
+                debug!(self.log, "tun: Denied connection for no reverse mapping");
+                reply.reject(prohibited("no such reverse mapping")).await;
+                return Ok(());
+            };
+            if target.udp {
+                tokio::spawn(reverse::serve_udp_flow(
+                    self.log.clone(),
+                    channel,
+                    reply,
+                    target.addr,
+                ));
+                return Ok(());
+            }
+            tokio::spawn(reverse::serve(
+                self.log.clone(),
+                channel,
+                reply,
+                target.addr,
+                &CONNS,
+                self.dial_timeout,
+            ));
+            return Ok(());
+        }
         if !self.outbound {
             debug!(self.log, "tun: Denied outbound connection");
             reply.reject(prohibited("Denied outbound connection")).await;
@@ -241,6 +288,8 @@ pub struct Options<'a> {
     pub log: &'a Logger,
     /// `--auth` / `$AUTH` as `user:pass`.
     pub auth: Option<&'a str>,
+    /// `--identity`: the client key, tried before the password (decision 0006 §4).
+    pub identity: Option<&'a Arc<russh::keys::PrivateKey>>,
     /// `--fingerprint`; empty accepts any host key.
     pub fingerprint: &'a str,
     /// The handshake settings for `wss://` servers.
@@ -265,6 +314,14 @@ pub struct Options<'a> {
     pub keepalive: Duration,
     /// `$CHISEL_PING_TIMEOUT`: how long a ping may stay unanswered; the keepalive interval when unset.
     pub ping_timeout: Option<Duration>,
+    /// `--extended`: what this client offers (decision 0005); `None` offers nothing.
+    pub extensions: Option<&'a Negotiation>,
+    /// Where each connection's agreed extensions go, for [`crate::Client::extensions`].
+    pub agreed: Option<&'a Agreed>,
+    /// VPN mode (decision 0007); `None` on a jump hop.
+    pub vpn: Option<&'a Arc<Vpn>>,
+    /// The client's dynamic mappings (decision 0011); `None` on a jump hop.
+    pub mappings: Option<&'a Arc<Mappings>>,
 }
 
 impl Default for Options<'_> {
@@ -272,6 +329,7 @@ impl Default for Options<'_> {
         Options {
             log: crate::log::stderr(),
             auth: None,
+            identity: None,
             fingerprint: "",
             tls: None,
             headers: &[],
@@ -283,6 +341,10 @@ impl Default for Options<'_> {
             dial_timeout: Duration::from_secs(30),
             keepalive: Duration::ZERO,
             ping_timeout: None,
+            extensions: None,
+            agreed: None,
+            vpn: None,
+            mappings: None,
         }
     }
 }
@@ -298,10 +360,20 @@ struct SessionEnd {
     error: Option<String>,
 }
 
+/// A jump hop of a chain (decision 0012): its server and how to connect to it.
+pub struct Jump<'a> {
+    /// The hop's server.
+    pub server: ServerUrl,
+    /// How to authenticate to it and check it.
+    pub opts: Options<'a>,
+}
+
 /// Go's `connectionLoop`: runs sessions, retrying with backoff until the retries run out. A
 /// shutdown, even mid-connect or mid-backoff, ends the client cleanly, and dropping the loop
-/// drops the session's listeners and SSH connection.
+/// drops the session's listeners and SSH connection. With a `chain`, each jump hop runs its own
+/// loop, and each next hop connects through the hop before it (decision 0012 §2).
 pub async fn run(
+    chain: &[Jump<'_>],
     server: ServerUrl,
     remotes: Vec<Remote>,
     opts: Options<'_>,
@@ -325,7 +397,7 @@ pub async fn run(
         debug!(log, "tun: Bound proxies");
     }
     tokio::select! {
-        result = retry_loop(&server, &remotes, opts, retry, live) => {
+        result = chain_loops(chain, &server, &remotes, opts, retry, live) => {
             listeners.shutdown().await;
             result
         }
@@ -340,19 +412,127 @@ pub async fn run(
     }
 }
 
-async fn retry_loop(
+/// One loop per hop, jump hops first, each dialling through the one before it; the last hop
+/// carries `remotes` and publishes its session on `live`. Ends when any hop gives up.
+async fn chain_loops(
+    chain: &[Jump<'_>],
     server: &ServerUrl,
     remotes: &[Remote],
     opts: Options<'_>,
     retry: Retry,
     live: &Live,
 ) -> Result<(), Failure> {
+    // Every hop in order, the last one being `server`; hop k+1 runs through hop k.
+    let servers: Vec<&ServerUrl> = chain.iter().map(|j| &j.server).chain([server]).collect();
+    if !chain.is_empty() {
+        let names: Vec<&str> = servers.iter().map(|s| s.host_port.as_str()).collect();
+        info!(opts.log, "Chain: {}", names.join(" -> "));
+    }
+    let jump_lives: Vec<Live> = chain.iter().map(|_| watch::Sender::new(None)).collect();
+    let lives: Vec<&Live> = jump_lives.iter().chain([live]).collect();
+    // Each jump hop declares the hop after it (decision 0012 §2).
+    let declared: Vec<Vec<Remote>> = servers[1..].iter().map(|next| jump_remotes(next)).collect();
+    let mut loops: Vec<HopLoop<'_>> = Vec::with_capacity(servers.len());
+    for (i, hop_server) in servers.iter().enumerate() {
+        let (hop_remotes, hop_opts) = match chain.get(i) {
+            Some(jump) => (declared[i].as_slice(), jump.opts),
+            None => (remotes, opts),
+        };
+        let via = i.checked_sub(1).map(|prev| Via {
+            hop: i,
+            slot: lives[prev].subscribe(),
+        });
+        loops.push(Box::pin(retry_loop(
+            hop_server,
+            hop_remotes,
+            hop_opts,
+            retry,
+            lives[i],
+            via,
+        )));
+    }
+    first_failure(loops).await
+}
+
+/// What a jump hop sends in `config`: `stdio:<next hop>`, the existing syntax for "one
+/// connection to that destination, nothing listening". Its server then checks the jump against
+/// the user's ACL at `config` time and logs it in its `Open` line; the client never serves it.
+fn jump_remotes(next: &ServerUrl) -> Vec<Remote> {
+    decode_remote(&format!("stdio:{}", next.host_port))
+        .into_iter()
+        .collect()
+}
+
+/// The hop a later hop connects through: its number in the chain and its live session.
+struct Via {
+    hop: usize,
+    slot: Slot,
+}
+
+impl Via {
+    /// The hop's live session as the carrier of one attempt, waiting for it, without a time
+    /// limit, while it is down.
+    async fn carrier(&self, log: &Logger) -> Carrier {
+        let mut slot = self.slot.clone();
+        let down = slot.borrow().is_none();
+        if down {
+            info!(log, "Waiting for hop#{}", self.hop);
+        }
+        let up = slot
+            .wait_for(Option::is_some)
+            .await
+            .map(|live| live.clone());
+        match up {
+            Ok(Some(session)) => Carrier {
+                hop: self.hop,
+                session,
+                slot: self.slot.clone(),
+            },
+            // The chain is shutting down: its loops are about to be dropped.
+            _ => std::future::pending().await,
+        }
+    }
+}
+
+/// A hop's retry loop, boxed so that a chain of any length runs in one task.
+type HopLoop<'a> = Pin<Box<dyn Future<Output = Result<(), Failure>> + Send + 'a>>;
+
+/// Polls every loop and returns the first one to end: retry loops only end by giving up.
+async fn first_failure(mut loops: Vec<HopLoop<'_>>) -> Result<(), Failure> {
+    std::future::poll_fn(|cx| {
+        for l in &mut loops {
+            if let Poll::Ready(result) = l.as_mut().poll(cx) {
+                return Poll::Ready(result);
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+async fn retry_loop(
+    server: &ServerUrl,
+    remotes: &[Remote],
+    opts: Options<'_>,
+    retry: Retry,
+    live: &Live,
+    via: Option<Via>,
+) -> Result<(), Failure> {
     let log = opts.log;
     let mut backoff = Backoff::new(retry.min_interval, retry.max_interval);
     loop {
-        let end = run_session(server, remotes, opts, live).await;
+        // Waiting for the hop this one runs through is not an attempt (decision 0012 §5).
+        let carrier = match &via {
+            Some(v) => Some(v.carrier(log).await),
+            None => None,
+        };
+        let end = run_session(server, remotes, opts, live, carrier.as_ref()).await;
         if end.stable {
             backoff.reset();
+        }
+        if carrier.as_ref().is_some_and(|c| !c.alive()) {
+            // The hop it ran through went away first: that hop retries, this one follows.
+            continue;
         }
         let attempt = backoff.attempt();
         if let Some(err) = &end.error {
@@ -372,40 +552,100 @@ async fn retry_loop(
         }
         let delay = backoff.next_delay();
         info!(log, "Retrying in {}...", format_duration(delay));
-        chisel_core::signal::sleep_or_hangup(delay).await;
+        match &carrier {
+            None => chisel_core::signal::sleep_or_hangup(delay).await,
+            // A change of the hop it runs through ends the wait early.
+            Some(c) => {
+                tokio::select! {
+                    () = chisel_core::signal::sleep_or_hangup(delay) => {}
+                    () = c.gone() => {}
+                }
+            }
+        }
     }
 }
 
-/// One session: connect, handshake, serve the listeners, and return when the SSH connection
-/// ends. The listeners die with the session.
+/// One session: connect (over TCP, or through the previous hop's session `via`), handshake,
+/// serve the listeners, and return when the SSH connection ends, or when the hop it runs
+/// through does. The listeners die with the session.
 async fn run_session(
     server: &ServerUrl,
     remotes: &[Remote],
     opts: Options<'_>,
     live: &Live,
+    via: Option<&Carrier>,
 ) -> SessionEnd {
     let log = opts.log;
-    match opts.proxy {
-        Some(p) => info!(log, "Connecting to {} via {}", server.to_url(), p.raw),
-        None => info!(log, "Connecting to {}", server.to_url()),
+    match (via, opts.proxy) {
+        (Some(v), _) => info!(log, "Connecting to {} via hop#{}", server.to_url(), v.hop),
+        (None, Some(p)) => info!(
+            log,
+            "Connecting to {} via {}",
+            server.to_url(),
+            p.redacted()
+        ),
+        (None, None) => info!(log, "Connecting to {}", server.to_url()),
     }
     let fail = |error: String| SessionEnd {
         stable: false,
         error: Some(error),
     };
-    let (session, (closed, cause)) = match connect_session(server, opts, Serves::of(remotes)).await
-    {
+    // Go's dial of a URL with credentials fails before it connects (gorilla/websocket's
+    // errMalformedURL), on every attempt, so the retry loop runs out as it does there.
+    if server.userinfo {
+        return fail("malformed ws or wss URL".to_string());
+    }
+    let serves = Serves::of(remotes);
+    let connected = match via {
+        None => connect_session(server, opts, serves, dial_tcp(server, opts)).await,
+        Some(c) => connect_session(server, opts, serves, c.dial(&server.host_port)).await,
+    };
+    let (session, (mut closed, cause)) = match connected {
         Ok(s) => s,
         Err(e) => return fail(e),
     };
     let session = Arc::new(session);
+    // However this future ends, even dropped by a shutdown, the session goes with it (Go's
+    // `defer sshConn.Close()`): its other handles live on in `live` and in the tasks below.
+    let mut ending = Ending {
+        session: session.clone(),
+        live,
+        tasks: Vec::new(),
+    };
     let t0 = Instant::now();
     debug!(log, "Sending config");
-    if let Err(e) = send_config(&session, remotes).await {
-        return fail(e);
+    let agreed = match send_config(&session, remotes, opts.extensions, log).await {
+        Ok(agreed) => agreed,
+        Err(e) => return fail(e),
+    };
+    let set_agreed = |e: Option<Extensions>| {
+        if let Some(slot) = opts.agreed {
+            *slot.lock().unwrap() = e;
+        }
+    };
+    // Decision 0007 §2.4: the VPN is set up once `config` succeeded, beside the remotes.
+    let vpn = opts
+        .vpn
+        .map(|v| tokio::spawn(v.clone().run(session.clone(), agreed.clone())));
+    ending.tasks.extend(vpn.as_ref().map(|t| t.abort_handle()));
+    if let Some(m) = opts.mappings {
+        m.connected(&agreed);
     }
+    set_agreed(Some(agreed));
     info!(log, "Connected (Latency {:?})", t0.elapsed());
     debug!(log, "tun: SSH connected");
+    // Dynamic mappings come back before the connection is announced (decision 0011 §9).
+    let poller = match opts.mappings {
+        Some(m) => {
+            m.re_add(&session).await;
+            let (m, session) = (m.clone(), session.clone());
+            Some(tokio::spawn(async move { m.poll(&session).await }))
+        }
+        None => None,
+    };
+    ending
+        .tasks
+        .extend(poller.as_ref().map(|t| t.abort_handle()));
     let pinger = (!opts.keepalive.is_zero()).then(|| {
         let timeout = opts.ping_timeout.unwrap_or(opts.keepalive);
         tokio::spawn(keep_alive(
@@ -415,18 +655,73 @@ async fn run_session(
             timeout,
         ))
     });
-    live.send_replace(Some(session));
-    // Resolves (as an error) when russh drops the handler, however the session ended.
-    let _ = closed.await;
-    live.send_replace(None);
-    if let Some(pinger) = pinger {
-        pinger.abort();
+    ending
+        .tasks
+        .extend(pinger.as_ref().map(|t| t.abort_handle()));
+    live.send_replace(Some(session.clone()));
+    // `closed` resolves (as an error) when russh drops the handler, however the session ended.
+    // A session inside a channel of a hop that went away never sees its transport end, so it
+    // is closed when that hop is gone.
+    match via {
+        None => {
+            let _ = closed.await;
+        }
+        Some(c) => {
+            tokio::select! {
+                _ = &mut closed => {}
+                () = c.gone() => {
+                    debug!(log, "hop#{} went away", c.hop);
+                    let _ = session
+                        .disconnect(russh::Disconnect::ByApplication, "", "en")
+                        .await;
+                    let _ = closed.await;
+                }
+            }
+        }
     }
+    live.send_replace(None);
+    set_agreed(None);
+    if let Some(v) = opts.vpn {
+        v.disconnected();
+    }
+    if let Some(m) = opts.mappings {
+        m.disconnected();
+    }
+    drop(ending);
     debug!(log, "tun: SSH disconnected");
     info!(log, "Disconnected");
     SessionEnd {
         stable: t0.elapsed() > STABLE_AFTER,
         error: cause.lock().unwrap().take(),
+    }
+}
+
+/// What ends with a session, however `run_session` ends: its tasks stop, it leaves `live`,
+/// and the SSH connection is closed (a no-op when it already ended).
+struct Ending<'a> {
+    session: Arc<Session>,
+    live: &'a Live,
+    tasks: Vec<tokio::task::AbortHandle>,
+}
+
+impl Drop for Ending<'_> {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+        self.live.send_replace(None);
+        if self.session.is_closed() {
+            return;
+        }
+        // A runtime that is going away takes the connection with it.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let session = self.session.clone();
+            runtime.spawn(async move {
+                let _ = session
+                    .disconnect(russh::Disconnect::ByApplication, "", "en")
+                    .await;
+            });
+        }
     }
 }
 
@@ -448,12 +743,18 @@ impl std::fmt::Display for Failure {
     }
 }
 
+/// The current connection's agreed extensions: `None` while (re)connecting.
+pub(crate) type Agreed = Mutex<Option<Extensions>>;
+
 /// The current SSH connection: `None` while (re)connecting.
-pub(crate) type Live = watch::Sender<Option<Arc<Handle<Handler>>>>;
-type Slot = watch::Receiver<Option<Arc<Handle<Handler>>>>;
+pub(crate) type Live = watch::Sender<Option<Arc<Session>>>;
+
+/// One SSH connection to the server.
+pub(crate) type Session = Handle<Handler>;
+pub(crate) type Slot = watch::Receiver<Option<Arc<Handle<Handler>>>>;
 
 /// Go's `getSSH`: the SSH connection, waiting up to `wait` for one to come up.
-async fn session_for(slot: &mut Slot, wait: Duration) -> Option<Arc<Handle<Handler>>> {
+pub(crate) async fn session_for(slot: &mut Slot, wait: Duration) -> Option<Arc<Handle<Handler>>> {
     let up = tokio::time::timeout(wait, slot.wait_for(Option::is_some))
         .await
         .ok()?
@@ -553,7 +854,7 @@ async fn keep_alive(
 }
 
 /// Go's `net.Listen` error text, e.g. `listen tcp 0.0.0.0:80: bind: address already in use`.
-fn listen_error(addr: &str, e: &std::io::Error) -> String {
+pub(crate) fn listen_error(addr: &str, e: &std::io::Error) -> String {
     let reason = match e.kind() {
         std::io::ErrorKind::AddrInUse => "address already in use".to_string(),
         std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),
@@ -562,29 +863,78 @@ fn listen_error(addr: &str, e: &std::io::Error) -> String {
     format!("listen tcp {addr}: bind: {reason}")
 }
 
-/// The TCP connection to the server, directly or through `--proxy`.
-async fn dial_server(server: &ServerUrl, opts: Options<'_>) -> Result<TcpStream, String> {
-    Proxy::dial(opts.proxy, &server.host_port)
+/// The TCP connection to the server, directly or through `--proxy`, its errors worded as Go's.
+async fn dial_tcp(server: &ServerUrl, opts: Options<'_>) -> Result<OpErrors<TcpStream>, String> {
+    let tcp = Proxy::dial(opts.proxy, &server.host_port)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    OpErrors::over(tcp).map_err(|e| e.to_string())
 }
 
-/// WebSocket upgrade, SSH handshake and password auth with the `--auth` credentials.
-async fn connect_session(
+/// The live session of the hop a later hop runs through, while that later hop uses it.
+struct Carrier {
+    /// The carrying hop's number in the chain.
+    hop: usize,
+    session: Arc<Handle<Handler>>,
+    slot: Slot,
+}
+
+impl Carrier {
+    /// A `chisel` channel to `target` on the carrying session, as the next hop's transport
+    /// (decision 0012 §2): the same request a forward remote makes for each connection.
+    async fn dial(&self, target: &str) -> Result<ChannelStream<Msg>, String> {
+        self.session
+            .channel_open_custom("chisel", target.as_bytes())
+            .await
+            .map(Channel::into_stream)
+            .map_err(|e| {
+                format!(
+                    "through hop#{}: {}",
+                    self.hop,
+                    chisel_tunnel::open_error_text(&e)
+                )
+            })
+    }
+
+    /// The carrying session is still the hop's live one.
+    fn alive(&self) -> bool {
+        let live = self.slot.borrow();
+        live.as_ref()
+            .is_some_and(|s| Arc::ptr_eq(s, &self.session) && !s.is_closed())
+    }
+
+    /// Resolves once the carrying session is no longer the hop's live one.
+    async fn gone(&self) {
+        let mut slot = self.slot.clone();
+        let session = self.session.clone();
+        let _ = slot
+            .wait_for(|s| !s.as_ref().is_some_and(|s| Arc::ptr_eq(s, &session)))
+            .await;
+    }
+}
+
+/// WebSocket upgrade, SSH handshake and [`authenticate`], over the
+/// stream `dial` yields: a TCP connection to the server, or any other byte stream that reaches
+/// it. `$CHISEL_WS_TIMEOUT` bounds the dial and the upgrade together, as Go's
+/// `HandshakeTimeout` does.
+async fn connect_session<S>(
     server: &ServerUrl,
     opts: Options<'_>,
     serves: Serves,
-) -> Result<(Handle<Handler>, Ended), String> {
+    dial: impl Future<Output = Result<S, String>>,
+) -> Result<(Handle<Handler>, Ended), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     match opts.tls {
         Some(config) => {
             let ws = within(opts.ws_timeout, async {
-                let tcp =
-                    OpErrors::over(dial_server(server, opts).await?).map_err(|e| e.to_string())?;
+                let stream = dial.await?;
                 let name =
                     ServerName::try_from(opts.server_name.unwrap_or(server.host()).to_string())
                         .map_err(|e| e.to_string())?;
                 ws_upgrade_tls(
-                    tcp,
+                    stream,
                     &server.host_port,
                     name,
                     config.clone(),
@@ -600,10 +950,9 @@ async fn connect_session(
         }
         None => {
             let ws = within(opts.ws_timeout, async {
-                let tcp =
-                    OpErrors::over(dial_server(server, opts).await?).map_err(|e| e.to_string())?;
+                let stream = dial.await?;
                 ws_upgrade(
-                    tcp,
+                    stream,
                     &server.host_port,
                     &server.path,
                     opts.headers,
@@ -648,7 +997,7 @@ impl Serves {
     }
 }
 
-/// SSH handshake and password auth, with the `--auth` credentials, over an upgraded WebSocket.
+/// SSH handshake and [`authenticate`], over an upgraded WebSocket.
 async fn ssh_session<S>(
     ws: S,
     opts: Options<'_>,
@@ -670,6 +1019,8 @@ where
         outbound: serves.outbound,
         socks: serves.socks,
         dial_timeout: opts.dial_timeout,
+        mappings: opts.mappings.cloned(),
+        vpn: opts.vpn.cloned(),
         _closed: closed_tx,
     };
     let mut session = client::connect_stream(Arc::new(ssh_config()), ws, handler)
@@ -684,7 +1035,49 @@ where
                     .unwrap_or_else(|| e.to_string()),
             )
         })?;
+    authenticate(&mut session, opts).await?;
+    Ok((session, (closed, cause)))
+}
+
+/// Whether a refused client key may fall back to the `--auth` password, or why not. Only a
+/// pinned `--fingerprint` proves the server is not an impostor that refused the key to collect
+/// the password (threat T-ID-2, crs-wwxa.16).
+fn password_fallback(opts: &Options<'_>) -> Result<(), &'static str> {
+    if opts.auth.is_none() {
+        return Err("server does not accept client keys, and no --auth password is set");
+    }
+    if opts.fingerprint.is_empty() {
+        return Err(
+            "server does not accept the client key, and not sending the --auth password to a \
+             server that is not pinned: set --fingerprint to allow the fallback",
+        );
+    }
+    Ok(())
+}
+
+/// Authenticates `session`: by the client key first when there is one (decision 0006 §4),
+/// then by the `--auth` password, as Go does.
+async fn authenticate(session: &mut Handle<Handler>, opts: Options<'_>) -> Result<(), String> {
+    let log = opts.log;
     let (user, pass) = credentials(opts.auth);
+    if let Some(key) = opts.identity {
+        let key = russh::keys::PrivateKeyWithHashAlg::new(key.clone(), None);
+        let result = session
+            .authenticate_publickey(user.clone(), key)
+            .await
+            .map_err(|e| log_handshake_failed(log, e))?;
+        if result.success() {
+            return Ok(());
+        }
+        if let Err(why) = password_fallback(&opts) {
+            return Err(log_handshake_failed(log, why));
+        }
+        info!(
+            log,
+            "Server did not accept the client key (Go chisel, chisel-rs without \
+             --extended/--identities, or key not authorised): using password"
+        );
+    }
     let result = session
         .authenticate_password(user, pass)
         .await
@@ -697,24 +1090,88 @@ where
         debug!(log, "{text}");
         return Err(text);
     }
-    Ok((session, (closed, cause)))
+    Ok(())
 }
 
-/// The chisel `config` handshake; the server's refusal text becomes the error.
-async fn send_config(session: &Handle<Handler>, remotes: &[Remote]) -> Result<(), String> {
+/// The chisel `config` handshake, with the extension offer when `extensions` is set; the
+/// server's refusal text becomes the error. Returns what was agreed (empty: plain chisel).
+async fn send_config(
+    session: &Handle<Handler>,
+    remotes: &[Remote],
+    extensions: Option<&Negotiation>,
+    log: &Logger,
+) -> Result<Extensions, String> {
+    let offer = extensions.map(|n| Offer::of(&n.capabilities));
     let cfg = Config {
         version: BUILD_VERSION.into(),
         remotes: remotes.to_vec(),
     }
-    .encode();
-    match session
+    .encode_with(offer.as_ref());
+    let reply = session
         .global_request("config", cfg.as_bytes())
         .await
-        .map_err(|e| e.to_string())?
-    {
-        GlobalRequestReply::Success(_) => Ok(()),
-        GlobalRequestReply::Failure(msg) => Err(String::from_utf8_lossy(&msg).into_owned()),
+        .map_err(|e| e.to_string())?;
+    read_reply(reply, extensions.zip(offer.as_ref()), log)
+}
+
+/// The `config` reply (decision 0005 §2-§3). Without an offer it is Go's: any payload is an
+/// error (`client/client_connect.go:135-137`). With one, the payload is the server's answer,
+/// logged once per connection; an answer that cannot be trusted leaves plain mode on.
+fn read_reply(
+    reply: GlobalRequestReply,
+    offered: Option<(&Negotiation, &Offer)>,
+    log: &Logger,
+) -> Result<Extensions, String> {
+    let payload = match reply {
+        GlobalRequestReply::Failure(msg) => return Err(String::from_utf8_lossy(&msg).into_owned()),
+        GlobalRequestReply::Success(payload) => payload,
+    };
+    let Some((ours, offer)) = offered else {
+        return if payload.is_empty() {
+            Ok(Extensions::default())
+        } else {
+            Err(String::from_utf8_lossy(&payload).into_owned())
+        };
+    };
+    let pinned = ours.domain.as_deref();
+    let agreed = match read_answer(&payload, offer, &ours.capabilities, pinned) {
+        Outcome::NotNegotiated => {
+            info!(
+                log,
+                "Server did not negotiate extensions (Go chisel, or chisel-rs without --extended): compatible mode"
+            );
+            return Ok(Extensions::default());
+        }
+        Outcome::Malformed => {
+            info!(log, "Ignoring malformed extension reply: compatible mode");
+            return Ok(Extensions::default());
+        }
+        Outcome::Agreed(agreed) => agreed,
+        Outcome::DomainMismatch {
+            extensions,
+            answered,
+        } => {
+            info!(
+                log,
+                "Server's extension domain ({}) is not --extension-domain ({}): extensions with wire names are off",
+                answered.as_deref().unwrap_or("none"),
+                pinned.unwrap_or_default()
+            );
+            extensions
+        }
+    };
+    if agreed.is_empty() {
+        info!(log, "Server accepted no extensions: compatible mode");
+    } else {
+        info!(log, "Extensions: {agreed}");
     }
+    if let Some(identity) = agreed.identity() {
+        info!(
+            log,
+            "Authenticated as identity {} (key {})", identity.name, identity.key
+        );
+    }
+    Ok(agreed)
 }
 
 /// A `stdio:` remote: this process's stdin/stdout are the one local connection (Go `runStdio`).
@@ -904,13 +1361,15 @@ fn ssh_config() -> client::Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chisel_core::extensions::Capability;
 
-    /// The negotiated cipher follows the client's order, so the client must lead with GCM.
+    /// The client uses the shared SSH preferences in full (Go's cipher order, which the
+    /// negotiated cipher follows, no compression, the pinned lists of `chisel_tunnel::ssh`).
     #[test]
-    fn ssh_client_prefers_aes_gcm() {
+    fn ssh_client_uses_the_shared_preferences() {
         assert_eq!(
-            ssh_config().preferred.cipher[0].as_ref(),
-            "aes128-gcm@openssh.com"
+            format!("{:?}", ssh_config().preferred),
+            format!("{:?}", chisel_tunnel::ssh::preferred())
         );
     }
 
@@ -918,6 +1377,20 @@ mod tests {
     /// listen on (crs-izc). A bound socket that is not listening would do on Linux only:
     /// macOS drops the SYN instead of refusing it (crs-bb55).
     const REFUSED_ADDR: &str = "127.0.0.1:0";
+
+    /// A server URL every dial to fails at once.
+    fn refused_server() -> ServerUrl {
+        crate::server_url::parse_server_url(REFUSED_ADDR).unwrap()
+    }
+
+    /// A server that accepts TCP connections but never answers the upgrade, and its URL. It
+    /// stops accepting when the listener is dropped.
+    async fn silent_server() -> (TcpListener, ServerUrl) {
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url =
+            crate::server_url::parse_server_url(&silent.local_addr().unwrap().to_string()).unwrap();
+        (silent, url)
+    }
 
     const UNLIMITED: Retry = Retry {
         max_count: -1,
@@ -967,10 +1440,11 @@ mod tests {
     /// With the server gone every attempt fails; unlimited retries keep going until shutdown.
     #[tokio::test]
     async fn unlimited_retries_run_until_shutdown() {
-        let server = crate::server_url::parse_server_url(REFUSED_ADDR).unwrap();
+        let server = refused_server();
         let result = tokio::time::timeout(
             Duration::from_secs(5),
             run(
+                &[],
                 server,
                 Vec::new(),
                 Options::default(),
@@ -989,12 +1463,13 @@ mod tests {
     /// With N retries the client makes N+1 attempts, then gives up with an error.
     #[tokio::test]
     async fn gives_up_after_max_retry_count() {
-        let server = crate::server_url::parse_server_url(REFUSED_ADDR).unwrap();
+        let server = refused_server();
         let retry = Retry {
             max_count: 2,
             ..UNLIMITED
         };
         let result = run(
+            &[],
             server,
             Vec::new(),
             Options::default(),
@@ -1010,20 +1485,19 @@ mod tests {
     /// a server that never answers the upgrade must not hold the client up.
     #[tokio::test]
     async fn shutdown_while_connecting_is_a_clean_exit() {
-        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let server =
-            crate::server_url::parse_server_url(&silent.local_addr().unwrap().to_string()).unwrap();
+        let (_silent, server) = silent_server().await;
         let opts = Options::default();
         let result = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            Duration::from_secs(5),
             run(
+                &[],
                 server,
                 Vec::new(),
                 opts,
                 UNLIMITED,
                 &watch::channel(None).0,
                 async {
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 },
             ),
         )
@@ -1036,9 +1510,7 @@ mod tests {
     /// the attempt once the timeout passes (B-157).
     #[tokio::test]
     async fn stalled_upgrade_fails_after_ws_timeout() {
-        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let server =
-            crate::server_url::parse_server_url(&silent.local_addr().unwrap().to_string()).unwrap();
+        let (_silent, server) = silent_server().await;
         let opts = Options {
             ws_timeout: Some(Duration::from_millis(200)),
             ..Options::default()
@@ -1046,11 +1518,270 @@ mod tests {
         let serves = Serves::of(&[]);
         let result = tokio::time::timeout(
             Duration::from_secs(3),
-            connect_session(&server, opts, serves),
+            connect_session(&server, opts, serves, dial_tcp(&server, opts)),
         )
         .await
         .expect("upgrade ignored the WebSocket timeout");
         assert!(result.is_err());
+    }
+
+    /// An embedded plain server on `port` ("0": any).
+    async fn embedded(seed: &str, port: &str) -> chisel_server::Server {
+        let mut config = chisel_server::Config::default();
+        config.key_seed = seed.into();
+        let server = chisel_server::Server::new(config).unwrap();
+        server.start("127.0.0.1", port).await.unwrap();
+        server
+    }
+
+    fn url_of(server: &chisel_server::Server) -> ServerUrl {
+        let addr = server.local_addr().unwrap();
+        crate::server_url::parse_server_url(&addr.to_string()).unwrap()
+    }
+
+    /// A TCP relay from `port` ("0": any) to `to`. Dropping the returned set drops the
+    /// listener and every relayed connection, as a network outage would; a server's `close`
+    /// would not, since it keeps its WebSocket sessions, like Go's `http.Server.Close`.
+    async fn relay(port: u16, to: std::net::SocketAddr) -> (u16, JoinSet<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut set = JoinSet::new();
+        set.spawn(async move {
+            let mut conns = JoinSet::new();
+            while let Ok((mut from, _)) = listener.accept().await {
+                conns.spawn(async move {
+                    if let Ok(mut to) = TcpStream::connect(to).await {
+                        let _ = tokio::io::copy_bidirectional(&mut from, &mut to).await;
+                    }
+                });
+            }
+        });
+        (port, set)
+    }
+
+    /// Decision 0012 §5: while a jump hop is down, the hop behind it waits for it instead of
+    /// spending attempts on it (here for far longer than `ssh_wait`), and follows it back up.
+    #[tokio::test]
+    async fn a_later_hop_waits_for_a_jump_hop_that_is_down() {
+        let a = embedded("chain-wait-a", "0").await;
+        let a_addr = a.local_addr().unwrap();
+        let (a_port, link) = relay(0, a_addr).await;
+        let b = embedded("chain-wait-b", "0").await;
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink_lines = lines.clone();
+        let sink = chisel_core::log::LogSink::new(move |r: &chisel_core::log::Record<'_>| {
+            sink_lines.lock().unwrap().push(r.line());
+        });
+        let log = Logger::new("client", false, Some(sink));
+        let hop_log = log.fork("hop#1");
+        let opts = Options {
+            log: &log,
+            ssh_wait: Duration::from_millis(100),
+            ..Options::default()
+        };
+        let jump = Jump {
+            server: crate::server_url::parse_server_url(&format!("127.0.0.1:{a_port}")).unwrap(),
+            opts: Options {
+                log: &hop_log,
+                ..opts
+            },
+        };
+        let live: Live = watch::Sender::new(None);
+        let mut up = live.subscribe();
+        let retry = Retry {
+            max_count: -1,
+            min_interval: Duration::from_millis(50),
+            max_interval: Duration::from_millis(100),
+        };
+        let chain = [jump];
+        let running = run(
+            &chain,
+            url_of(&b),
+            Vec::new(),
+            opts,
+            retry,
+            &live,
+            std::future::pending(),
+        );
+        let outage = async {
+            timeout_ok("first up", up.wait_for(Option::is_some)).await;
+            drop(link);
+            timeout_ok("down", up.wait_for(Option::is_none)).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let _back = relay(a_port, a_addr).await;
+            timeout_ok("back up", up.wait_for(Option::is_some)).await;
+        };
+        tokio::select! {
+            result = running => panic!("the chain stopped: {result:?}"),
+            () = outage => {}
+        }
+        let lines = lines.lock().unwrap();
+        let spent: Vec<_> = lines
+            .iter()
+            .filter(|l| !l.starts_with("client: hop#1") && l.contains("Connection error"))
+            .collect();
+        assert!(spent.is_empty(), "the last hop spent attempts: {spent:#?}");
+    }
+
+    /// Awaits a watch condition, failing the test after 5 s with `what` was awaited.
+    async fn timeout_ok<T, E: std::fmt::Debug>(what: &str, f: impl Future<Output = Result<T, E>>) {
+        tokio::time::timeout(Duration::from_secs(5), f)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for the last hop: {what}"))
+            .unwrap();
+    }
+
+    /// A session runs over any byte stream, not only a TCP socket to the server URL: here an
+    /// in-memory duplex whose far end is relayed to an embedded server, while the URL itself
+    /// refuses every dial. A chained hop's transport is an SSH channel (decision 0012 §2).
+    #[tokio::test]
+    async fn a_session_runs_over_a_non_tcp_stream() {
+        let embedded = embedded_server("").await;
+        let addr = embedded.local_addr().unwrap();
+        let (near, mut far) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let mut tcp = TcpStream::connect(addr).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut far, &mut tcp).await;
+        });
+        let server = refused_server();
+        let (session, _ended) = tokio::time::timeout(
+            Duration::from_secs(5),
+            connect_session(&server, Options::default(), Serves::of(&[]), async {
+                Ok(near)
+            }),
+        )
+        .await
+        .expect("handshake over the duplex stream stalled")
+        .expect("handshake over the duplex stream failed");
+        send_config(&session, &[], None, crate::log::stderr())
+            .await
+            .expect("config over the duplex stream refused");
+    }
+
+    /// A logger whose lines are collected.
+    fn captured() -> (Logger, Arc<Mutex<Vec<String>>>) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let log = Logger::new(
+            "client",
+            false,
+            Some(chisel_core::log::LogSink::new(move |r| {
+                sink.lock().unwrap().push(r.line());
+            })),
+        );
+        (log, lines)
+    }
+
+    /// Stand-in capability until extensions exist.
+    const AUTH: Capability = Capability {
+        name: "auth",
+        versions: &[1, 2],
+        wire_names: false,
+    };
+
+    /// A client implementing `capability`, with no pinned domain, and its offer.
+    fn offering(capability: Capability) -> (Negotiation, Offer) {
+        let ours = Negotiation {
+            capabilities: vec![capability],
+            domain: None,
+        };
+        let offer = Offer::of(&ours.capabilities);
+        (ours, offer)
+    }
+
+    fn ok(payload: &[u8]) -> GlobalRequestReply {
+        GlobalRequestReply::Success(payload.to_vec())
+    }
+
+    /// Go's client reads any payload of a `config` success as an error
+    /// (`client/client_connect.go:135-137`), so a client that sent no offer does too
+    /// (decision 0005 §2).
+    #[test]
+    fn without_an_offer_a_reply_payload_is_an_error_like_go() {
+        let (log, lines) = captured();
+        assert_eq!(read_reply(ok(b""), None, &log), Ok(Extensions::default()));
+        assert_eq!(
+            read_reply(ok(b"surprise"), None, &log),
+            Err("surprise".to_string())
+        );
+        assert!(lines.lock().unwrap().is_empty());
+    }
+
+    /// A refusal is the same with or without an offer.
+    #[test]
+    fn a_refusal_is_an_error_with_or_without_an_offer() {
+        let (log, _) = captured();
+        let (ours, offer) = offering(AUTH);
+        let denied = || GlobalRequestReply::Failure(b"access denied".to_vec());
+        assert_eq!(
+            read_reply(denied(), None, &log),
+            Err("access denied".to_string())
+        );
+        assert_eq!(
+            read_reply(denied(), Some((&ours, &offer)), &log),
+            Err("access denied".to_string())
+        );
+    }
+
+    /// Decision 0005 §2-§3: with an offer, the payload is the answer; a malformed one leaves
+    /// plain mode on, with a warning.
+    #[test]
+    fn with_an_offer_the_payload_is_the_answer() {
+        let (ours, offer) = offering(AUTH);
+        let (log, lines) = captured();
+        let agreed = read_reply(
+            ok(br#"{"ChiselRsExtensions":{"V":1,"Accept":{"auth":2}}}"#),
+            Some((&ours, &offer)),
+            &log,
+        )
+        .unwrap();
+        assert_eq!(agreed.version("auth"), Some(2));
+        let malformed = read_reply(ok(b"{oops"), Some((&ours, &offer)), &log).unwrap();
+        assert!(malformed.is_empty());
+        assert_eq!(
+            *lines.lock().unwrap(),
+            [
+                "client: Extensions: auth/2",
+                "client: Ignoring malformed extension reply: compatible mode",
+            ]
+        );
+    }
+
+    /// Decision 0006 §5: after `config` the client logs the identity the server bound.
+    #[test]
+    fn the_bound_identity_is_logged() {
+        let (ours, offer) = offering(chisel_core::identities::CAPABILITY);
+        let (log, lines) = captured();
+        read_reply(
+            ok(br#"{"ChiselRsExtensions":{"V":1,"Accept":{"identity":1},"Data":{"identity":{"Name":"alice","Key":"SHA256:abc"}}}}"#),
+            Some((&ours, &offer)),
+            &log,
+        )
+        .unwrap();
+        assert_eq!(
+            *lines.lock().unwrap(),
+            [
+                "client: Extensions: identity/1",
+                "client: Authenticated as identity alice (key SHA256:abc)",
+            ]
+        );
+    }
+
+    /// A password session (the server leaves `identity` out) logs no identity line.
+    #[test]
+    fn a_password_session_logs_no_identity() {
+        let (ours, offer) = offering(chisel_core::identities::CAPABILITY);
+        let (log, lines) = captured();
+        read_reply(
+            ok(br#"{"ChiselRsExtensions":{"V":1,"Accept":{}}}"#),
+            Some((&ours, &offer)),
+            &log,
+        )
+        .unwrap();
+        assert_eq!(
+            *lines.lock().unwrap(),
+            ["client: Server accepted no extensions: compatible mode"]
+        );
     }
 
     #[test]
@@ -1135,5 +1866,176 @@ mod tests {
     fn credentials_are_empty_without_auth_or_colon() {
         assert_eq!(credentials(None), (String::new(), String::new()));
         assert_eq!(credentials(Some("nocolon")), (String::new(), String::new()));
+    }
+
+    /// An embedded plain chisel-rs server with `--auth` set to `auth` (empty: none). Like Go,
+    /// it does not accept client keys.
+    async fn embedded_server(auth: &str) -> chisel_server::Server {
+        let mut config = chisel_server::Config::default();
+        config.key_seed = "client-connect-test".into();
+        config.auth = auth.into();
+        let server = chisel_server::Server::new(config).unwrap();
+        server.start("127.0.0.1", "0").await.unwrap();
+        server
+    }
+
+    /// A logger whose lines are collected, and the collected lines.
+    fn recording_log() -> (Logger, Arc<Mutex<Vec<String>>>) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let log = Logger::new(
+            "client",
+            true,
+            Some(chisel_core::log::LogSink::new(move |r| {
+                sink.lock().unwrap().push(r.line());
+            })),
+        );
+        (log, lines)
+    }
+
+    /// The test-only ed25519 client key.
+    fn test_identity() -> Arc<russh::keys::PrivateKey> {
+        Arc::new(chisel_test_keys::ed25519())
+    }
+
+    /// `alice:<a password made up for this test>`.
+    fn alice() -> String {
+        format!("alice:{}", chisel_test_keys::password())
+    }
+
+    /// The SSH handshake and authentication with `opts`, against `server` over TCP.
+    async fn authenticate(
+        server: &chisel_server::Server,
+        opts: Options<'_>,
+    ) -> Result<(Handle<Handler>, Ended), String> {
+        let addr = server.local_addr().unwrap();
+        let url = crate::server_url::parse_server_url(&addr.to_string()).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            connect_session(&url, opts, Serves::of(&[]), dial_tcp(&url, opts)),
+        )
+        .await
+        .expect("authentication stalled")
+    }
+
+    const FALLBACK_LINE: &str = "client: Server did not accept the client key (Go chisel, \
+chisel-rs without --extended/--identities, or key not authorised): using password";
+
+    /// Decision 0006 §4: a server that refuses the key (Go, or chisel-rs without
+    /// `--identities`) gets the `--auth` password next, and the fallback is logged.
+    #[tokio::test]
+    async fn a_refused_key_falls_back_to_the_auth_password() {
+        let auth = alice();
+        let server = embedded_server(&auth).await;
+        let (log, lines) = recording_log();
+        let identity = test_identity();
+        let opts = Options {
+            log: &log,
+            auth: Some(&auth),
+            identity: Some(&identity),
+            fingerprint: server.fingerprint(),
+            ..Options::default()
+        };
+        let (session, _ended) = authenticate(&server, opts).await.expect("fallback failed");
+        send_config(&session, &[], None, &log)
+            .await
+            .expect("config refused");
+        assert!(
+            lines.lock().unwrap().iter().any(|l| l == FALLBACK_LINE),
+            "{:?}",
+            lines.lock().unwrap()
+        );
+    }
+
+    /// crs-wwxa.16: the fallback needs a pinned `--fingerprint`. Unpinned, the server is
+    /// unproven, so the password is not sent (it is right, so connecting would prove it was)
+    /// and the error says how to allow the fallback.
+    #[tokio::test]
+    async fn a_refused_key_without_a_pinned_fingerprint_does_not_send_the_password() {
+        let auth = alice();
+        let server = embedded_server(&auth).await;
+        let (log, lines) = recording_log();
+        let identity = test_identity();
+        let opts = Options {
+            log: &log,
+            auth: Some(&auth),
+            identity: Some(&identity),
+            ..Options::default()
+        };
+        let err = authenticate(&server, opts).await.err().expect("connected");
+        assert!(
+            err.contains("not sending the --auth password") && err.contains("--fingerprint"),
+            "{err}"
+        );
+        assert!(
+            !lines.lock().unwrap().iter().any(|l| l == FALLBACK_LINE),
+            "{:?}",
+            lines.lock().unwrap()
+        );
+    }
+
+    /// Decision 0006 §4: with no `--auth` to fall back on, a refused key fails with the reason.
+    #[tokio::test]
+    async fn a_refused_key_without_auth_fails_with_the_reason() {
+        let server = embedded_server("").await;
+        let (log, _lines) = recording_log();
+        let identity = test_identity();
+        let opts = Options {
+            log: &log,
+            identity: Some(&identity),
+            ..Options::default()
+        };
+        let err = authenticate(&server, opts).await.err().expect("connected");
+        assert!(
+            err.contains("server does not accept client keys, and no --auth password is set"),
+            "{err}"
+        );
+    }
+
+    /// A wrong `--auth` password after the fallback fails as a plain password failure does.
+    #[tokio::test]
+    async fn a_wrong_password_after_the_fallback_fails_as_before() {
+        let server = embedded_server(&alice()).await;
+        let (log, _lines) = recording_log();
+        let identity = test_identity();
+        let wrong = alice();
+        let opts = Options {
+            log: &log,
+            auth: Some(&wrong),
+            identity: Some(&identity),
+            fingerprint: server.fingerprint(),
+            ..Options::default()
+        };
+        let err = authenticate(&server, opts).await.err().expect("connected");
+        assert!(
+            err.starts_with("ssh: handshake failed: ssh: unable to authenticate"),
+            "{err}"
+        );
+    }
+
+    /// Without an identity nothing changes: password only, and no fallback line.
+    #[tokio::test]
+    async fn without_an_identity_the_password_is_used_alone() {
+        let auth = alice();
+        let server = embedded_server(&auth).await;
+        let (log, lines) = recording_log();
+        let opts = Options {
+            log: &log,
+            auth: Some(&auth),
+            ..Options::default()
+        };
+        let (session, _ended) = authenticate(&server, opts).await.expect("password failed");
+        send_config(&session, &[], None, &log)
+            .await
+            .expect("config refused");
+        assert!(
+            !lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("client key")),
+            "{:?}",
+            lines.lock().unwrap()
+        );
     }
 }

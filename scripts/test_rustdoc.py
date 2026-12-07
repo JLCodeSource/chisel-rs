@@ -9,9 +9,9 @@
 
 import tomllib
 import unittest
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+from workflow_jobs import ROOT, workflow
+
 DOC_CMD = "RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --workspace --all-features"
 
 
@@ -21,7 +21,7 @@ class Rustdoc(unittest.TestCase):
         self.assertIn(f"\ndoc:\n\t{DOC_CMD}\n", makefile)
 
     def test_ci_runs_make_doc(self):
-        ci = (ROOT / ".github" / "workflows" / "rust.yml").read_text()
+        ci = workflow("rust.yml")
         self.assertIn("      - run: make doc\n", ci)
 
     def test_docs_rs_builds_chisel_rs_with_all_features(self):

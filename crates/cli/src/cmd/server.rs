@@ -64,6 +64,198 @@ pub struct ServerArgs {
     /// Enable verbose logging.
     #[arg(long, short)]
     pub verbose: bool,
+    /// chisel-rs extension mode: negotiate extensions beyond Go chisel with the peer.
+    #[arg(long)]
+    pub extended: bool,
+    /// The domain of extensions' wire names (decision 0005 §4); needs `--extended`.
+    #[arg(long)]
+    pub extension_domain: Option<String>,
+    /// Path to a key identities file (decision 0006); requires --extended.
+    #[arg(long)]
+    pub identities: Option<String>,
+    /// Turn off dynamic port mappings (decision 0011); requires --extended.
+    #[arg(long)]
+    pub no_mappings: bool,
+    /// Dynamic mappings across all sessions (default 1024); requires --extended.
+    #[arg(long)]
+    pub mappings_max: Option<usize>,
+    /// Let mapping rules' port ranges include ports below 1024; requires --extended.
+    #[arg(long)]
+    pub mappings_allow_privileged: bool,
+    /// Append every mapping event to this file as a JSON line; requires --extended.
+    #[arg(long)]
+    pub mappings_audit: Option<String>,
+    /// Failed logins tolerated per address or username before backoff (default 5, 0 = off);
+    /// requires --extended.
+    #[arg(long)]
+    pub login_throttle: Option<u32>,
+    /// Unauthenticated connections one address may hold (default 32, 0 = no cap); requires
+    /// --extended.
+    #[arg(long)]
+    pub max_unauthenticated: Option<usize>,
+    /// VPN mode (decision 0007); requires --extended.
+    #[arg(long)]
+    pub vpn: bool,
+    /// The VPN address pool: an IPv4 and/or an IPv6 prefix (repeatable); requires --vpn.
+    #[arg(long)]
+    pub vpn_pool: Vec<String>,
+    /// A resolver for VPN clients (repeatable); requires --vpn.
+    #[arg(long)]
+    pub vpn_dns: Vec<String>,
+    /// A JSON file of allow and deny rules for every identity's VPN flows and mappings
+    /// (decision 0013 §10), reloaded with the identities; requires --identities.
+    #[arg(long)]
+    pub vpn_policy: Option<String>,
+    /// Accept network offers from VPN clients (decision 0013); requires --vpn.
+    #[arg(long)]
+    pub vpn_offer: bool,
+    /// Serve a SOCKS5 proxy into the offered networks on `[ADDR:]PORT`; requires --vpn-offer.
+    #[arg(long)]
+    pub vpn_offer_socks: Option<String>,
+    /// Serve an HTTP CONNECT proxy into the offered networks on `[ADDR:]PORT`; requires
+    /// --vpn-offer.
+    #[arg(long)]
+    pub vpn_offer_http: Option<String>,
+    /// What the proxies may reach, as `TO[:PORTS][/PROTO]` (repeatable); requires --vpn-offer.
+    #[arg(long)]
+    pub vpn_offer_local: Vec<String>,
+    /// A JSON file of named proxy consumers, each with a password and its own rules; requires
+    /// --vpn-offer.
+    #[arg(long)]
+    pub vpn_offer_consumers: Option<String>,
+    /// Concurrent TCP flows per offering identity; requires --vpn-offer.
+    #[arg(long)]
+    pub vpn_offer_max_flows: Option<usize>,
+    /// How long an offer is held after its owner leaves, e.g. `10m`; requires --vpn-offer.
+    #[arg(long)]
+    pub vpn_offer_hold: Option<String>,
+}
+
+impl ServerArgs {
+    /// The extension flags given, as `--name` (decision 0005 §1): each is valid only with
+    /// `--extended`. Each extension adds its own.
+    pub fn extension_flags(&self) -> Vec<&'static str> {
+        let mut used = Vec::new();
+        if self.extension_domain.is_some() {
+            used.push("--extension-domain");
+        }
+        if self.identities.is_some() {
+            used.push("--identities");
+        }
+        if self.no_mappings {
+            used.push("--no-mappings");
+        }
+        if self.mappings_max.is_some() {
+            used.push("--mappings-max");
+        }
+        if self.mappings_allow_privileged {
+            used.push("--mappings-allow-privileged");
+        }
+        if self.mappings_audit.is_some() {
+            used.push("--mappings-audit");
+        }
+        if self.login_throttle.is_some() {
+            used.push("--login-throttle");
+        }
+        if self.max_unauthenticated.is_some() {
+            used.push("--max-unauthenticated");
+        }
+        if self.vpn {
+            used.push("--vpn");
+        }
+        if !self.vpn_pool.is_empty() {
+            used.push("--vpn-pool");
+        }
+        if !self.vpn_dns.is_empty() {
+            used.push("--vpn-dns");
+        }
+        if self.vpn_policy.is_some() {
+            used.push("--vpn-policy");
+        }
+        used.extend(self.offer_flags());
+        used
+    }
+
+    /// The extension flags given whose extension has wire names, so they need an
+    /// `--extension-domain` (decision 0005 §4). Each such extension adds its own.
+    fn domain_flags(&self) -> Vec<&'static str> {
+        let mut used = Vec::new();
+        if self.mappings_max.is_some() {
+            used.push("--mappings-max");
+        }
+        if self.mappings_allow_privileged {
+            used.push("--mappings-allow-privileged");
+        }
+        if self.mappings_audit.is_some() {
+            used.push("--mappings-audit");
+        }
+        if self.vpn {
+            used.push("--vpn");
+        }
+        used.extend(self.offer_flags());
+        used
+    }
+
+    /// A flag that needs `--extension-domain` without it (or with an empty one): a usage
+    /// error naming the first.
+    pub fn flags_need_domain(&self) -> Result<(), String> {
+        let has_domain = self
+            .extension_domain
+            .as_deref()
+            .is_some_and(|d| !d.is_empty());
+        chisel_core::extensions::require_domain(
+            has_domain,
+            &self.domain_flags(),
+            "--extension-domain",
+        )
+        .map_err(|m| format!("flag {m}"))
+    }
+
+    /// The `--vpn-offer-hold` duration, when given.
+    pub fn offer_hold(&self) -> Result<Option<std::time::Duration>, String> {
+        self.vpn_offer_hold
+            .as_deref()
+            .map(chisel_core::duration::parse_duration)
+            .transpose()
+            .map_err(|e| format!("invalid value for flag --vpn-offer-hold: {e}"))
+    }
+
+    /// The offer flags given (decision 0013), as `--name`, `--vpn-offer` first.
+    fn offer_flags(&self) -> Vec<&'static str> {
+        [
+            (self.vpn_offer, "--vpn-offer"),
+            (self.vpn_offer_socks.is_some(), "--vpn-offer-socks"),
+            (self.vpn_offer_http.is_some(), "--vpn-offer-http"),
+            (!self.vpn_offer_local.is_empty(), "--vpn-offer-local"),
+            (self.vpn_offer_consumers.is_some(), "--vpn-offer-consumers"),
+            (self.vpn_offer_max_flows.is_some(), "--vpn-offer-max-flows"),
+            (self.vpn_offer_hold.is_some(), "--vpn-offer-hold"),
+        ]
+        .into_iter()
+        .filter_map(|(given, flag)| given.then_some(flag))
+        .collect()
+    }
+
+    /// The `--vpn-offer-*` flags without `--vpn-offer`: a usage error naming the first.
+    pub fn offer_flags_need_offer(&self) -> Result<(), String> {
+        match self.offer_flags().iter().find(|f| **f != "--vpn-offer") {
+            Some(flag) if !self.vpn_offer => Err(format!("flag {flag} requires --vpn-offer")),
+            _ => Ok(()),
+        }
+    }
+
+    /// `--vpn-pool` and `--vpn-dns` without `--vpn`: a usage error naming the first.
+    pub fn vpn_flags_need_vpn(&self) -> Result<(), String> {
+        let given = [
+            (!self.vpn_pool.is_empty(), "--vpn-pool"),
+            (!self.vpn_dns.is_empty(), "--vpn-dns"),
+            (self.vpn_offer, "--vpn-offer"),
+        ];
+        match given.iter().find(|(set, _)| *set) {
+            Some((_, flag)) if !self.vpn => Err(format!("flag {flag} requires --vpn")),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Go's defaults: `--host`/`$HOST` else 0.0.0.0, `--port`/`$PORT` else 8080.
@@ -106,6 +298,33 @@ fn config(
     config.tls.domains = args.tls_domain.clone();
     config.tls.ca = args.tls_ca.clone().unwrap_or_default();
     config.verbose = args.verbose;
+    config.extended = args.extended;
+    config.extension_domain = args.extension_domain.clone().unwrap_or_default();
+    config.identities = args.identities.clone().unwrap_or_default();
+    config.no_mappings = args.no_mappings;
+    if let Some(max) = args.mappings_max {
+        config.mappings_max = max;
+    }
+    config.mappings_allow_privileged = args.mappings_allow_privileged;
+    config.mappings_audit = args.mappings_audit.clone().unwrap_or_default();
+    if let Some(n) = args.login_throttle {
+        config.login_throttle = n;
+    }
+    if let Some(n) = args.max_unauthenticated {
+        config.max_unauthenticated = n;
+    }
+    config.vpn = args.vpn;
+    config.vpn_pool = args.vpn_pool.clone();
+    config.vpn_dns = args.vpn_dns.clone();
+    config.vpn_policy = args.vpn_policy.clone().unwrap_or_default();
+    config.vpn_offer = args.vpn_offer;
+    config.vpn_offer_socks = args.vpn_offer_socks.clone().unwrap_or_default();
+    config.vpn_offer_http = args.vpn_offer_http.clone().unwrap_or_default();
+    config.vpn_offer_local = args.vpn_offer_local.clone();
+    config.vpn_offer_consumers = args.vpn_offer_consumers.clone().unwrap_or_default();
+    if let Some(max) = args.vpn_offer_max_flows {
+        config.vpn_offer_max_flows = max;
+    }
     config
 }
 
@@ -130,10 +349,14 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
         return chisel_core::keys::generate_key_file(path, seed, &mut std::io::stdout());
     }
     warn_key_deprecated(&args);
+    super::warnings::warn_server(&args);
     let keepalive = chisel_core::duration::parse_duration(&args.keepalive)
         .map_err(|e| format!("invalid value for flag --keepalive: {e}"))?;
-    let server = Server::new(config(&args, keepalive, &|k| std::env::var(k).ok()))
-        .map_err(|e| e.to_string())?;
+    let mut config = config(&args, keepalive, &|k| std::env::var(k).ok());
+    if let Some(hold) = args.offer_hold()? {
+        config.vpn_offer_hold = hold;
+    }
+    let server = Server::new(config).map_err(|e| e.to_string())?;
     let (host, port) = listen_addr(&args);
     if args.pid {
         chisel_core::pid::write_pid_file()?;
@@ -143,4 +366,228 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
         let interrupt = chisel_core::signal::install();
         wait_or_interrupt(interrupt, || server.wait(), || server.shutdown()).await
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Decision 0006 §3: `--identities` is an extension flag and reaches `Config.identities`.
+    #[test]
+    fn identities_is_an_extension_flag_passed_to_the_config() {
+        assert!(ServerArgs::default().extension_flags().is_empty());
+        let args = ServerArgs {
+            extended: true,
+            identities: Some("ids.json".into()),
+            ..ServerArgs::default()
+        };
+        assert_eq!(args.extension_flags(), ["--identities"]);
+        let config = config(&args, std::time::Duration::ZERO, &|_| None);
+        assert_eq!(config.identities, "ids.json");
+    }
+
+    /// Decision 0007 §2.4: `--vpn` is an extension flag and reaches `Config.vpn`.
+    #[test]
+    fn vpn_is_an_extension_flag_passed_to_the_config() {
+        let args = ServerArgs {
+            extended: true,
+            vpn: true,
+            ..ServerArgs::default()
+        };
+        assert_eq!(args.extension_flags(), ["--vpn"]);
+        assert!(config(&args, std::time::Duration::ZERO, &|_| None).vpn);
+    }
+
+    /// Decision 0007 §3: `--vpn-pool` and `--vpn-dns` are extension flags that also need
+    /// `--vpn`, repeatable, and reach the config.
+    #[test]
+    fn vpn_pool_and_dns_flags_reach_the_config() {
+        let args = ServerArgs {
+            extended: true,
+            vpn: true,
+            vpn_pool: vec!["10.9.0.0/16".into(), "fd00:9::/48".into()],
+            vpn_dns: vec!["10.0.0.53".into()],
+            ..ServerArgs::default()
+        };
+        assert_eq!(args.extension_flags(), ["--vpn", "--vpn-pool", "--vpn-dns"]);
+        assert_eq!(args.vpn_flags_need_vpn(), Ok(()));
+        let config = config_of(&args);
+        assert_eq!(config.vpn_pool, ["10.9.0.0/16", "fd00:9::/48"]);
+        assert_eq!(config.vpn_dns, ["10.0.0.53"]);
+        let without = ServerArgs { vpn: false, ..args };
+        assert_eq!(
+            without.vpn_flags_need_vpn(),
+            Err("flag --vpn-pool requires --vpn".to_string())
+        );
+    }
+
+    /// 0013 §10: `--vpn-policy FILE` is an extension flag and reaches the config.
+    #[test]
+    fn vpn_policy_is_an_extension_flag_passed_to_the_config() {
+        let args = ServerArgs {
+            extended: true,
+            identities: Some("ids.json".into()),
+            vpn_policy: Some("policy.json".into()),
+            ..ServerArgs::default()
+        };
+        assert_eq!(args.extension_flags(), ["--identities", "--vpn-policy"]);
+        assert_eq!(config_of(&args).vpn_policy, "policy.json");
+        assert_eq!(config_of(&ServerArgs::default()).vpn_policy, "");
+    }
+
+    /// Decision 0013 §5, §8: `--vpn-offer` and its settings are extension flags that reach the
+    /// config, and the settings need `--vpn-offer`.
+    #[test]
+    fn vpn_offer_flags_reach_the_config_and_need_vpn_offer() {
+        let args = ServerArgs {
+            extended: true,
+            vpn: true,
+            vpn_offer: true,
+            vpn_offer_socks: Some("127.0.0.1:1080".into()),
+            vpn_offer_http: Some("8080".into()),
+            vpn_offer_local: vec!["192.168.1.0/24:22/tcp".into()],
+            vpn_offer_consumers: Some("consumers.json".into()),
+            vpn_offer_max_flows: Some(5),
+            vpn_offer_hold: Some("2m".into()),
+            ..ServerArgs::default()
+        };
+        assert_eq!(
+            args.extension_flags(),
+            [
+                "--vpn",
+                "--vpn-offer",
+                "--vpn-offer-socks",
+                "--vpn-offer-http",
+                "--vpn-offer-local",
+                "--vpn-offer-consumers",
+                "--vpn-offer-max-flows",
+                "--vpn-offer-hold"
+            ]
+        );
+        assert_eq!(args.offer_flags_need_offer(), Ok(()));
+        let config = config_of(&args);
+        assert!(config.vpn_offer);
+        assert_eq!(config.vpn_offer_socks, "127.0.0.1:1080");
+        assert_eq!(config.vpn_offer_http, "8080");
+        assert_eq!(config.vpn_offer_local, ["192.168.1.0/24:22/tcp"]);
+        assert_eq!(config.vpn_offer_consumers, "consumers.json");
+        assert_eq!(config.vpn_offer_max_flows, 5);
+        assert_eq!(
+            args.offer_hold(),
+            Ok(Some(std::time::Duration::from_secs(120)))
+        );
+        let without = ServerArgs {
+            vpn_offer: false,
+            ..args
+        };
+        assert_eq!(
+            without.offer_flags_need_offer(),
+            Err("flag --vpn-offer-socks requires --vpn-offer".to_string())
+        );
+        let bad = ServerArgs {
+            vpn_offer_hold: Some("soon".into()),
+            ..ServerArgs::default()
+        };
+        assert!(bad.offer_hold().unwrap_err().contains("--vpn-offer-hold"));
+    }
+
+    /// Decision 0013: the offer flags are on the server's extension screen.
+    #[test]
+    fn server_extension_help_lists_the_vpn_offer_flags() {
+        let help = include_str!("../help/server-extensions.txt");
+        for flag in [
+            "--vpn-offer ",
+            "--vpn-offer-socks",
+            "--vpn-offer-http",
+            "--vpn-offer-local",
+            "--vpn-offer-consumers",
+            "--vpn-offer-max-flows",
+            "--vpn-offer-hold",
+        ] {
+            assert!(help.contains(flag), "{flag} is not in the help");
+        }
+    }
+
+    /// Decision 0005 §4: `--vpn` has wire names, so it needs `--extension-domain`; a usage
+    /// error otherwise, like `--extended`.
+    #[test]
+    fn flags_with_wire_names_need_an_extension_domain() {
+        let args = ServerArgs {
+            extended: true,
+            vpn: true,
+            ..ServerArgs::default()
+        };
+        assert_eq!(
+            args.flags_need_domain(),
+            Err("flag --vpn requires --extension-domain".to_string())
+        );
+        let empty = ServerArgs {
+            extension_domain: Some(String::new()),
+            ..args.clone()
+        };
+        assert!(
+            empty.flags_need_domain().is_err(),
+            "an empty domain is none"
+        );
+        let with = ServerArgs {
+            extension_domain: Some("chisel.example".into()),
+            ..args
+        };
+        assert_eq!(with.flags_need_domain(), Ok(()));
+        assert_eq!(ServerArgs::default().flags_need_domain(), Ok(()));
+    }
+
+    /// Decision 0011: the mapping flags are extension flags and reach the config.
+    #[test]
+    fn mapping_flags_are_extension_flags_passed_to_the_config() {
+        let args = ServerArgs {
+            extended: true,
+            no_mappings: true,
+            mappings_max: Some(7),
+            mappings_allow_privileged: true,
+            mappings_audit: Some("audit.jsonl".into()),
+            ..ServerArgs::default()
+        };
+        assert_eq!(
+            args.extension_flags(),
+            [
+                "--no-mappings",
+                "--mappings-max",
+                "--mappings-allow-privileged",
+                "--mappings-audit"
+            ]
+        );
+        let config = config(&args, std::time::Duration::ZERO, &|_| None);
+        assert!(config.no_mappings && config.mappings_allow_privileged);
+        assert_eq!(config.mappings_max, 7);
+        assert_eq!(config.mappings_audit, "audit.jsonl");
+        let default = config_of(&ServerArgs::default());
+        assert_eq!(default.mappings_max, 1024);
+    }
+
+    /// B-204: the login-throttle flags are extension flags and reach the config.
+    #[test]
+    fn login_throttle_flags_are_extension_flags_passed_to_the_config() {
+        let args = ServerArgs {
+            extended: true,
+            login_throttle: Some(3),
+            max_unauthenticated: Some(9),
+            ..ServerArgs::default()
+        };
+        assert_eq!(
+            args.extension_flags(),
+            ["--login-throttle", "--max-unauthenticated"]
+        );
+        let config = config_of(&args);
+        assert_eq!((config.login_throttle, config.max_unauthenticated), (3, 9));
+        let default = config_of(&ServerArgs::default());
+        assert_eq!(
+            (default.login_throttle, default.max_unauthenticated),
+            (5, 32)
+        );
+    }
+
+    fn config_of(args: &ServerArgs) -> Config {
+        config(args, std::time::Duration::ZERO, &|_| None)
+    }
 }

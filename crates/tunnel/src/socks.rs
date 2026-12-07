@@ -14,19 +14,22 @@ pub const DESTINATION: &str = "socks";
 const VERSION: u8 = 5;
 const CMD_CONNECT: u8 = 1;
 
-const SUCCESS: u8 = 0;
-const HOST_UNREACHABLE: u8 = 4;
-const NETWORK_UNREACHABLE: u8 = 3;
-const CONNECTION_REFUSED: u8 = 5;
-const COMMAND_NOT_SUPPORTED: u8 = 7;
-const ADDRESS_NOT_SUPPORTED: u8 = 8;
+/// Reply codes (RFC 1928 §6).
+pub const SUCCESS: u8 = 0;
+pub const GENERAL_FAILURE: u8 = 1;
+pub const NOT_ALLOWED: u8 = 2;
+pub const NETWORK_UNREACHABLE: u8 = 3;
+pub const HOST_UNREACHABLE: u8 = 4;
+pub const CONNECTION_REFUSED: u8 = 5;
+pub const COMMAND_NOT_SUPPORTED: u8 = 7;
+pub const ADDRESS_NOT_SUPPORTED: u8 = 8;
 
 const NO_AUTH: u8 = 0;
 const NO_ACCEPTABLE_METHOD: u8 = 0xff;
 
 /// Where a request wants to connect.
 #[derive(Debug, PartialEq, Eq)]
-enum Target {
+pub enum Target {
     Ip(SocketAddr),
     Domain(String, u16),
 }
@@ -36,24 +39,7 @@ pub async fn serve<S>(mut stream: S) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    negotiate(&mut stream).await?;
-    let mut head = [0u8; 3];
-    stream.read_exact(&mut head).await?;
-    if head[0] != VERSION {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad version"));
-    }
-    let target = match read_target(&mut stream).await {
-        Ok(target) => target,
-        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-            reply(&mut stream, ADDRESS_NOT_SUPPORTED, None).await?;
-            return Err(e);
-        }
-        Err(e) => return Err(e),
-    };
-    if head[1] != CMD_CONNECT {
-        reply(&mut stream, COMMAND_NOT_SUPPORTED, None).await?;
-        return Err(io::Error::other(format!("unsupported command {}", head[1])));
-    }
+    let target = accept(&mut stream).await?;
     let dialed = match &target {
         Target::Ip(addr) => crate::tcp::connect(addr).await,
         Target::Domain(host, port) => crate::tcp::connect((host.as_str(), *port)).await,
@@ -68,6 +54,34 @@ where
     reply(&mut stream, SUCCESS, upstream.local_addr().ok()).await?;
     crate::stats::copy_both(&mut stream, &mut upstream).await?;
     Ok(())
+}
+
+/// Read a SOCKS5 session's method negotiation and its `CONNECT` request, and return the
+/// target, for the caller to connect to and [`reply`]. An address type or a command that is
+/// not served is answered here, and is an error.
+pub async fn accept<S>(stream: &mut S) -> io::Result<Target>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    negotiate(stream).await?;
+    let mut head = [0u8; 3];
+    stream.read_exact(&mut head).await?;
+    if head[0] != VERSION {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad version"));
+    }
+    let target = match read_target(stream).await {
+        Ok(target) => target,
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+            reply(stream, ADDRESS_NOT_SUPPORTED, None).await?;
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
+    if head[1] != CMD_CONNECT {
+        reply(stream, COMMAND_NOT_SUPPORTED, None).await?;
+        return Err(io::Error::other(format!("unsupported command {}", head[1])));
+    }
+    Ok(target)
 }
 
 /// The method negotiation: accept "no authentication" if the client offers it.
@@ -119,7 +133,7 @@ fn failure_code(e: &io::Error) -> u8 {
 }
 
 /// `VER REP RSV ATYP BND.ADDR BND.PORT`; no address is sent as IPv4 0.0.0.0:0.
-async fn reply<S: AsyncWrite + Unpin>(
+pub async fn reply<S: AsyncWrite + Unpin>(
     stream: &mut S,
     code: u8,
     bound: Option<SocketAddr>,

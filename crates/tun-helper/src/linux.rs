@@ -1,0 +1,90 @@
+//! The Linux backend: `/dev/net/tun` for the device, `ip` for the link, addresses and routes.
+//!
+//! `ip` is run by absolute path, with its arguments as an array (never through a shell) and an
+//! empty environment. The names and prefixes in them have been through the protocol's checks.
+
+use std::fs::OpenOptions;
+use std::io;
+use std::net::IpAddr;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::process::Command;
+
+use crate::protocol::Cidr;
+use crate::server::Backend;
+
+const TUN_DEVICE: &str = "/dev/net/tun";
+/// `_IOW('T', 202, int)`.
+const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
+const IFF_TUN: libc::c_short = 0x0001;
+const IFF_NO_PI: libc::c_short = 0x1000;
+const IP_PATHS: [&str; 4] = ["/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip", "/bin/ip"];
+
+/// `struct ifreq`, as far as `TUNSETIFF` reads it.
+#[repr(C)]
+struct IfReq {
+    name: [u8; libc::IFNAMSIZ],
+    flags: libc::c_short,
+    _rest: [u8; 22],
+}
+
+/// Does the real thing; needs `CAP_NET_ADMIN`.
+#[derive(Debug, Default)]
+pub struct Linux;
+
+fn ip(args: &[&str]) -> io::Result<()> {
+    let path = IP_PATHS
+        .iter()
+        .find(|p| Path::new(p).exists())
+        .ok_or_else(|| io::Error::other("the ip command was not found"))?;
+    let out = Command::new(path).args(args).env_clear().output()?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    Err(io::Error::other(format!(
+        "ip {}: {}",
+        args.join(" "),
+        stderr.lines().next().unwrap_or("failed")
+    )))
+}
+
+impl Backend for Linux {
+    fn open_tun(&mut self, name: &str, mtu: u32) -> io::Result<OwnedFd> {
+        let device = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(TUN_DEVICE)?;
+        let mut request = IfReq {
+            name: [0; libc::IFNAMSIZ],
+            flags: IFF_TUN | IFF_NO_PI,
+            _rest: [0; 22],
+        };
+        let bytes = name.as_bytes();
+        if bytes.len() >= libc::IFNAMSIZ {
+            return Err(io::Error::other("interface name too long"));
+        }
+        request.name[..bytes.len()].copy_from_slice(bytes);
+        // SAFETY: `request` is a live ifreq of the layout TUNSETIFF reads, and the fd is the open /dev/net/tun.
+        if unsafe { libc::ioctl(device.as_raw_fd(), TUNSETIFF, &mut request) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // The device goes with its last descriptor, so a failure below drops `device` and it is gone.
+        ip(&["link", "set", "dev", name, "mtu", &mtu.to_string(), "up"])?;
+        Ok(device.into())
+    }
+
+    fn add_addr(&mut self, name: &str, addr: IpAddr, len: u8) -> io::Result<()> {
+        ip(&["addr", "add", &format!("{addr}/{len}"), "dev", name])
+    }
+
+    fn add_route(&mut self, name: &str, prefix: Cidr) -> io::Result<()> {
+        ip(&["route", "add", &prefix.to_string(), "dev", name])
+    }
+
+    fn del_route(&mut self, name: &str, prefix: Cidr) -> io::Result<()> {
+        ip(&["route", "del", &prefix.to_string(), "dev", name])
+    }
+}

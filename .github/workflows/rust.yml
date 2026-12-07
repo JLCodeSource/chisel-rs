@@ -1,9 +1,10 @@
 name: Rust
 on:
+  # GitHub's merge queue tests queued PRs combined with dev (crs-mergequeue).
+  merge_group:
   pull_request:
-    paths: ["crates/**", "vendor/**", "fixtures/**", "Cargo.toml", "Cargo.lock", "Makefile", ".github/workflows/rust.yml"]
   push:
-    branches: [main, master]
+    branches: [main, dev, master]
     paths: ["crates/**", "vendor/**", "fixtures/**", "Cargo.toml", "Cargo.lock", "Makefile", ".github/workflows/rust.yml"]
 permissions:
   contents: read
@@ -11,17 +12,40 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  # Pull requests are filtered here, not on the trigger, so the workflow always starts and
+  # the gate below always reports (crs-rgax). Pushes keep the filter on the trigger.
+  changes:
+    name: Path filter
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          PATHS: '["crates/**", "vendor/**", "fixtures/**", "Cargo.toml", "Cargo.lock", "Makefile", ".github/workflows/rust.yml"]'
+        run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
+
   rust:
     name: fmt, clippy, test
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # A local ACME server for the --tls-domain test (never the real LetsEncrypt).
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: stable
           check-latest: true
@@ -38,6 +62,12 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # The additive `vpn` feature (smoltcp, the packet-device engine) is off above: build and
+      # test it on too (decision 0007 §8).
+      - run: cargo clippy -p chisel-rs-client --all-targets --features vpn -- -D warnings
+      - run: cargo test -p chisel-rs-client --features vpn
+      - run: cargo clippy -p chisel-rs --all-targets --features vpn -- -D warnings
+      - run: cargo test -p chisel-rs --features vpn --test tun_fd
       # The embedding example (decision 0004) must keep running, not just compiling.
       - run: cargo run -p chisel-rs --example embed
       - name: Release binary is where the conformance matrix looks
@@ -47,11 +77,17 @@ jobs:
   # footnote or an unclosed HTML tag fails here instead of on docs.rs (crs-14d).
   doc:
     name: rustdoc (-D warnings)
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: make doc
 
   # The vendored russh fork's own suite (crs-5yd), so the patches in
@@ -59,11 +95,17 @@ jobs:
   # the workspace, with its own Cargo.lock and target dir. Nothing in it is skipped.
   russh:
     name: vendored russh tests
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: vendor/russh
       # The agent tests spawn ssh-agent (openssh-client); russh_matches_openssh in
@@ -79,19 +121,24 @@ jobs:
   # non-unix ctrl_c fallback (crs-o7t), which Linux never builds.
   os:
     name: build, clippy, test (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # tests/go_server.rs builds the upstream Go binary to interoperate with.
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: stable
           check-latest: true
@@ -99,4 +146,50 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # --no-fail-fast: one platform quirk must not hide the others.
       - run: cargo test --workspace --no-fail-fast
+      # The additive `vpn` feature, on (decision 0007 §8).
+      - run: cargo clippy -p chisel-rs-client --all-targets --features vpn -- -D warnings
+      - run: cargo test -p chisel-rs-client --features vpn
+      - run: cargo clippy -p chisel-rs --all-targets --features vpn -- -D warnings
+      - run: cargo test -p chisel-rs --features vpn --test tun_fd
       - run: cargo build --release
+
+  # A real TUN, made as an admin would (crs-10g.4, decision 0007 §8): the unprivileged test
+  # process opens it by name. The test skips, with its reason, where no device is named.
+  tun:
+    name: real TUN (Linux)
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Create the TUN once, as the admin step
+        run: |
+          sudo ip tuntap add dev chisel-ci0 mode tun user "$(id -un)"
+          sudo ip addr add 10.77.0.1/24 dev chisel-ci0
+          sudo ip link set dev chisel-ci0 up
+      - name: Carry packets through it, unprivileged
+        env:
+          CHISEL_TEST_TUN: chisel-ci0
+        run: cargo test -p chisel-rs-client --features vpn --lib vpn::tun -- --nocapture
+
+  # The required check (docs/orchestration.md, "Branch protection"): passes when every job
+  # passed or the path filter skipped it, fails when one failed or was cancelled. always(),
+  # because a skipped gate would count as passing.
+  gate:
+    name: Rust gate
+    needs: [changes, rust, doc, russh, os, tun]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci-gate verdict

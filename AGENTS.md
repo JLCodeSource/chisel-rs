@@ -10,7 +10,7 @@ A Rust port of [jpillora/chisel](https://github.com/jpillora/chisel), wire-compa
 - `conformance/`: Go module, a black-box e2e suite that drives binaries via `CHISEL_SERVER_BIN` / `CHISEL_CLIENT_BIN`. It never imports chisel packages.
 - `conformance/expectations/<combo>.txt`: the ratchet, listing the tests expected to pass per combo (`go-go`, `rust-go`, `go-rust`, `rust-rust`, written client-server).
 - `fixtures/`: language-neutral golden data generated from Go (keys, remotes, users, UDP frames).
-- `docs/`: protocol.md, behaviour.md, decisions/, orchestration.md.
+- `docs/`: protocol.md (the wire), behaviour.md (every observable behaviour), decisions/ (design records), security/threat-model.md (the v0.3 threat model, update it when a trust boundary or a feature policy changes), orchestration.md.
 
 ## Non-negotiable: red, green, refactor
 Every change to behaviour goes through all three steps, as **separate commits**:
@@ -24,29 +24,32 @@ Rules:
 - Expectations files are kept sorted (`LC_ALL=C sort`, enforced by a test): insert a new test name in its sorted position, never append at EOF. A `merge=union` gitattribute is deliberately not used: it silently drops deletions.
 - Never remove a line from an expectations file unless the bead explicitly allows it. Regressions are bugs: file a bead.
 - Conformance tests must pass against the Go binary (`go-go`). If one fails against Go, the test is wrong.
+- **Behaviour-row numbers (`docs/behaviour.md`, B-nnn) are handed out by the orchestrator:** a new row takes the block of numbers your bead was given. Without one, take the next number above everything on `dev` and in open PRs. Never reuse a number. If two PRs clash, the one that lands second renumbers its rows on rebase (the row, and every comment or test that names it).
 - Before every push: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test` at the repo root, `go test ./...` in `conformance/` (and in `upstream/chisel/` if Go was touched), and the matrix ratchet once it exists.
-- Also before every push: `python3 -m unittest discover -s scripts -p 'test_*.py'`, and `python3 scripts/commit-lint origin/main HEAD` (CI runs the same over each push: bad subjects, empty commits and whitespace-only `refactor:` commits fail; red/green-order findings are warnings).
+- Also before every push: `python3 -m unittest discover -s scripts -p 'test_*.py'`, `python3 scripts/readme-status --check` and `scripts/behaviour-check --check` (the README's status block and the behaviour catalogue go stale as soon as a test list or a row changes; CI fails the push), and `python3 scripts/commit-lint origin/dev HEAD` (CI runs the same over each push: bad subjects, empty commits and whitespace-only `refactor:` commits fail; red/green-order findings are warnings).
 
 ## Branches and pull requests
-Every bead lands through its own branch and pull request. **Nobody pushes straight to `main`.**
-- **Workers:** do the work on `bead/<id>` (for example `bead/crs-05d.7`), push that branch, and open a PR against `main`. Use the REST API: `gh api repos/JLCodeSource/chisel-rs/pulls -f title='<bead-id>: <title>' -f head='bead/<id>' -f base=main -f body='<report>'`.
+Two long-lived branches: **`dev`** takes the work, **`main`** takes only releases.
+- Every bead lands on `dev` through its own branch and pull request. **Nobody pushes straight to `dev` or `main`.**
+- `main` receives only **release merges**: `dev` merged into `main` with a merge commit, through a pull request from `dev`. Every release tag (`vX.Y.Z`) is cut from `main`, on that merge commit. The release flow and its dry run are in `docs/orchestration.md` ("Releases").
+- **Workers:** cut `bead/<id>` (for example `bead/crs-05d.7`) from `origin/dev`, do the work there, push that branch, and open a PR against `dev`. Use the REST API: `gh api repos/JLCodeSource/chisel-rs/pulls -f title='<bead-id>: <title>' -f head='bead/<id>' -f base=dev -f body='<report>'`.
   - The PR title starts with the bead id. The body carries the worker's report: the red/green/refactor commit list, checks run and their results, tests added, follow-on beads and open questions.
-  - Keep the branch up to date by rebasing on `origin/main`, and force-push with lease. Don't merge `main` into it. (This only tidies the branch before review; the PR itself lands on `main` with a merge commit, see below.)
+  - Keep the branch up to date by rebasing on `origin/dev`, and force-push with lease. Don't merge `dev` into it. (This only tidies the branch before review; the PR itself lands on `dev` with a merge commit, see below.)
   - Workers never merge their own PR.
 - **The orchestrator integrates PRs one at a time,** acting as an expert coder and code reviewer. For each PR:
   1. Review the diff as a senior reviewer would: correctness, Go parity, the red → green → refactor history, test quality, any weakened or deleted assertions, naming and structure.
   2. Assess fit with the rest of the codebase. Decide whether integrating it calls for a wider refactoring. A small one is done on the branch, or as a follow-up commit before merge; a larger one becomes a bead.
   - **Refactors handed up:** read the PR's "Refactor handed up" section, review that code in depth and do the refactor on the branch before merging. If it is too large for this PR, raise a bead and send the cycle back for a smaller real refactor, so no merged cycle ends without one.
-  3. Check out the branch, rebase it on the latest `main`, and run the **full** checks: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` at the repo root; `go test ./...` in `conformance/` (and in `upstream/chisel/` if Go was touched); `make ratchet` twice; the `scripts/` unittests; `scripts/commit-lint`.
+  3. Check out the branch, rebase it on the latest `dev`, and run the **full** checks: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` at the repo root; `go test ./...` in `conformance/` (and in `upstream/chisel/` if Go was touched); `make ratchet` twice; the `scripts/` unittests; `scripts/commit-lint`.
   4. If it's not ready, comment on the PR with specific feedback and send the worker back (a note on its bead, and a message in its session). If it is, merge it with a **merge commit** ("Create a merge commit"; `gh api -X PUT repos/JLCodeSource/chisel-rs/pulls/<n>/merge -f merge_method=merge`), then delete the branch. Never use "Rebase and merge" or "Squash and merge": the merge commit keeps the branch's red/green/refactor commits, with their original SHAs, and records where each bead landed.
   5. Close the bead only once its PR has merged, then `bd sync`.
-- **Close merged branches on the remote.** A merged branch is deleted straight away (`git push origin --delete <branch>`, or the PR merge's delete-branch option). Never delete a branch whose commits aren't on `main`. The orchestrator checks for leftover merged branches on every tick.
+- **Close merged branches on the remote.** A merged branch is deleted straight away (`git push origin --delete <branch>`, or the PR merge's delete-branch option). Never delete a branch whose commits aren't on `dev`, and never delete `dev` or `main`. The orchestrator checks for leftover merged branches on every tick.
 
 ## Where sessions run
 All sessions (orchestrator and workers) run as **local Claude Code sessions on the maintainer's laptop**, each started with Remote Control so it can be followed and steered from the Claude app. Cloud sessions can pull beads but are refused when pushing them (HTTP 403 on `refs/dolt/data`, bead crs-312), so they are not used for bead work.
 - The main clone is `~/code/JLCodeSource/chisel-rs`. It belongs to the orchestrator.
 - Each worker gets its own git worktree at `~/code/JLCodeSource/chisel-rs-wt/<bead-id>` on branch `bead/<bead-id>`. Workers never touch the main clone or another worker's worktree.
-- At most two workers run at once: the builds and `make ratchet` run on the laptop too.
+- At most five workers run at once: the builds and `make ratchet` run on the laptop too.
 
 ## Beads (issue tracking)
 Beads (`bd`) is the source of truth for work. The local database is `~/beads-chisel/.beads`. It syncs through its Dolt remote to **this repo's `refs/dolt/data` ref**. That ref is not a branch: it isn't checked out, isn't in a normal clone, and doesn't trigger CI. No branch or commit ever carries bead changes (`.beads/` is gitignored).
@@ -64,7 +67,7 @@ Beads (`bd`) is the source of truth for work. The local database is `~/beads-chi
 
 ## Session wrap-up (every session, workers and orchestrator)
 Before a session reports that its work is finished:
-1. Close off everything necessary. Workers: all work is committed on `bead/<id>`, rebased on `origin/main`, pushed, with the PR open and the full checks green. Leave no loose ends.
+1. Close off everything necessary. Workers: all work is committed on `bead/<id>`, rebased on `origin/dev`, pushed, with the PR open and the full checks green. Leave no loose ends.
 2. Raise follow-on beads for anything that would improve the system or the platform, including wider refactorings that warrant a bigger change.
 3. **Push the beads with `bd sync`. This is the last action before reporting.**
 4. Report up the chain: worker → orchestrator (in the PR body and as a note on the bead, since local sessions can't message each other), orchestrator → user. Cover everything done, what was verified and how, the PR link, the follow-ons raised, and an explicit `READY FOR ARCHIVAL`.

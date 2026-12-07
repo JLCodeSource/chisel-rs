@@ -104,6 +104,11 @@ impl Proc {
         assert!(status.success());
     }
 
+    /// Whether the process has not exited.
+    pub fn is_running(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+
     /// Waits for the process to exit and returns its exit code, with its whole log collected;
     /// panics with the log after `within`.
     pub fn wait_exit(&mut self, within: Duration) -> Option<i32> {
@@ -219,4 +224,66 @@ pub fn with_free_ports<const N: usize, T>(
         }
     }
     panic!("could not find {N} free port(s)");
+}
+
+/// Whether the output of a chisel that was given a port says it could not bind it: the client
+/// (`Client cannot listen on`), a server, or a mapping (`bind-failed`).
+pub fn port_not_bindable(output: &str) -> bool {
+    output.contains("cannot listen on") || output.contains("bind-failed") || address_in_use(output)
+}
+
+/// Runs `run` with a port from `pick`; if its output says the port could not be bound, runs
+/// it again with another (at most 10 tries). A port is free only until the next `bind`, and
+/// another process (or test) can take it in between (crs-9ijd). Returns the output and the
+/// port it came from.
+pub fn with_bindable_port(
+    mut pick: impl FnMut() -> u16,
+    mut run: impl FnMut(u16) -> std::process::Output,
+) -> (std::process::Output, u16) {
+    let mut last = None;
+    for _ in 0..10 {
+        let port = pick();
+        let output = run(port);
+        let text = String::from_utf8_lossy(&output.stderr).into_owned();
+        if !port_not_bindable(&text) {
+            return (output, port);
+        }
+        last = Some(text);
+    }
+    panic!(
+        "no port could be bound; the last attempt said:\n{}",
+        last.unwrap()
+    );
+}
+
+/// A fresh scratch directory, `chisel-<tag>-<pid>` under the system temp dir, removed when
+/// dropped: also when the test fails, so a failed run leaves nothing behind for the next one.
+pub struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    pub fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("chisel-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        TempDir(dir)
+    }
+}
+
+impl std::ops::Deref for TempDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl AsRef<std::path::Path> for TempDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
 }

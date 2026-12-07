@@ -1,0 +1,854 @@
+//! The server's key identity index: `--identities` (decision 0006 §2, §5), extension mode only.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
+
+use chisel_core::identities::{Identity, fingerprint, parse_identities};
+use chisel_core::log::Logger;
+use chisel_core::policy::{Consumer, Lists, parse_lists};
+use chisel_core::vpn::VpnPolicy;
+use chisel_core::vpn::pool::{Addresses, Pool, Wanted};
+use russh::keys::PublicKey;
+use tokio::sync::watch;
+
+use crate::log::{debug, info};
+use crate::users::{Users, unanchored, watch_file};
+
+/// Who a key session authenticated as: the identity's name and the key's fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Principal {
+    pub name: String,
+    pub fingerprint: String,
+}
+
+/// What one reload produces, swapped in whole so that no reader sees a new index with the
+/// old addresses (crs-wwxa.22).
+#[derive(Debug, Default)]
+struct Snapshot {
+    identities: Vec<Identity>,
+    /// Each VPN identity's addresses from `vpn_pool`.
+    addresses: BTreeMap<String, Addresses>,
+    /// The global policy file's lists (empty without one).
+    global: Arc<Lists>,
+}
+
+/// An identity's live VPN access: its policy and its addresses, read together.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VpnGrant {
+    pub policy: VpnPolicy,
+    /// `None` without a VPN pool.
+    pub addresses: Option<Addresses>,
+    /// The global lists (0013 §10) of the same reload.
+    pub global: Arc<Lists>,
+}
+
+impl VpnGrant {
+    /// The consumer of `name`'s flows, matched by its identity and pool address.
+    pub fn consumer<'a>(&self, name: &'a str) -> Consumer<'a> {
+        Consumer::Identity {
+            name,
+            address: self.addresses.map(|a| std::net::IpAddr::V4(a.v4)),
+        }
+    }
+}
+
+/// The live identities index, swapped whole by [`Identities::reload`].
+#[derive(Debug)]
+pub struct Identities {
+    current: RwLock<Snapshot>,
+    path: String,
+    /// The password users, for the shared-name warning.
+    users: Arc<Users>,
+    log: Logger,
+    /// Bumped after every successful reload, so live sessions re-check their key (§5).
+    generation: watch::Sender<u64>,
+    /// The VPN address pool, with `--vpn` (decision 0007 §3).
+    vpn_pool: Option<Pool>,
+    /// `--vpn-policy`: the global allow and deny lists (0013 §10), read with the identities.
+    policy_path: Option<String>,
+}
+
+impl Identities {
+    /// Read the file at `path`; `Err` is the fatal startup message. With `vpn_pool`, each
+    /// identity with a `vpn` entry gets its addresses from it (decision 0007 §3).
+    #[cfg(test)]
+    pub fn load(
+        path: &str,
+        users: Arc<Users>,
+        log: Logger,
+        vpn_pool: Option<Pool>,
+    ) -> Result<Identities, String> {
+        Identities::load_with(path, users, log, vpn_pool, None)
+    }
+
+    /// [`load`](Identities::load) with the global policy file `policy` (0013 §10), which is
+    /// read and reloaded with the identities.
+    pub fn load_with(
+        path: &str,
+        users: Arc<Users>,
+        log: Logger,
+        vpn_pool: Option<Pool>,
+        policy: Option<&str>,
+    ) -> Result<Identities, String> {
+        info!(log, "Loading identities file {path}");
+        let file = "identities file";
+        let warnings = [
+            chisel_core::fsperm::secret_file_warning(
+                path,
+                file,
+                "it names who may connect and how",
+            ),
+            chisel_core::fsperm::world_writable_warning(path, file),
+        ];
+        for warning in warnings.into_iter().flatten() {
+            info!(log, "{warning}");
+        }
+        let identities = Identities {
+            current: RwLock::default(),
+            path: path.to_owned(),
+            users,
+            log,
+            generation: watch::Sender::new(0),
+            vpn_pool,
+            policy_path: policy.map(str::to_owned),
+        };
+        identities.reload()?;
+        Ok(identities)
+    }
+
+    /// Re-read the file. On error the previous index stays (as for the authfile); on success
+    /// subscribers are notified.
+    pub fn reload(&self) -> Result<(), String> {
+        let content = std::fs::read_to_string(&self.path)
+            .map_err(|e| format!("Failed to read identities file: {}, error: {e}", self.path))?;
+        let identities = parse_identities(&content).map_err(|e| e.to_string())?;
+        let global = self.read_policy()?;
+        let addresses = match &self.vpn_pool {
+            Some(pool) => pool
+                .assign(&vpn_wants(&identities))
+                .map_err(|e| format!("Invalid identities file: {e}"))?,
+            None => BTreeMap::new(),
+        };
+        let keys: usize = identities.iter().map(|i| i.keys.len()).sum();
+        info!(self.log, "{} identities, {keys} keys", identities.len());
+        for identity in &identities {
+            for pattern in unanchored_remotes(identity) {
+                info!(
+                    self.log,
+                    "identities: pattern {pattern:?} (identity {}) is unanchored and may \
+                     match unintended addresses; anchor it with ^ and $",
+                    identity.name
+                );
+            }
+            if self.users.get(&identity.name).is_some() {
+                info!(
+                    self.log,
+                    "name {:?} is both a password user and a key identity; they are separate",
+                    identity.name
+                );
+            }
+        }
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = Snapshot {
+            identities,
+            addresses,
+            global: Arc::new(global.unwrap_or_default()),
+        };
+        self.generation.send_modify(|g| *g += 1);
+        Ok(())
+    }
+
+    /// The global policy file now, if there is one.
+    fn read_policy(&self) -> Result<Option<Lists>, String> {
+        let Some(path) = &self.policy_path else {
+            return Ok(None);
+        };
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read policy file: {path}, error: {e}"))?;
+        let lists = parse_lists(&content).map_err(|e| format!("Invalid policy file: {e}"))?;
+        info!(
+            self.log,
+            "policy: {} allow, {} deny",
+            lists
+                .allow
+                .as_ref()
+                .map_or("no".to_owned(), |a| a.len().to_string()),
+            lists.deny.len()
+        );
+        Ok(Some(lists))
+    }
+
+    /// The global allow and deny lists (empty without a policy file), as of the last reload.
+    pub fn global(&self) -> Arc<Lists> {
+        self.read().global.clone()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.read().identities.is_empty()
+    }
+
+    /// Whether any identity grants dynamic mappings (decision 0011 §3).
+    pub fn grants_mappings(&self) -> bool {
+        self.read().identities.iter().any(|i| i.mappings.is_some())
+    }
+
+    /// The identity `key` authenticates as, if any.
+    pub fn find(&self, key: &PublicKey) -> Option<Principal> {
+        let fingerprint = fingerprint(key);
+        self.owner(&fingerprint)
+            .map(|name| Principal { name, fingerprint })
+    }
+
+    /// The name of the identity the key with `fingerprint` belongs to now.
+    pub fn owner(&self, fingerprint: &str) -> Option<String> {
+        self.read()
+            .identities
+            .iter()
+            .find(|i| i.keys.iter().any(|k| k.fingerprint == fingerprint))
+            .map(|i| i.name.clone())
+    }
+
+    /// A copy of the identity named `name`, if any.
+    pub fn get(&self, name: &str) -> Option<Identity> {
+        self.read()
+            .identities
+            .iter()
+            .find(|i| i.name == name)
+            .cloned()
+    }
+
+    /// The identity's `vpn` policy and its addresses from one snapshot, so a reload cannot
+    /// land between the two reads: `None` when it has no `vpn` entry.
+    pub fn vpn_grant(&self, name: &str) -> Option<VpnGrant> {
+        let snapshot = self.read();
+        let policy = snapshot
+            .identities
+            .iter()
+            .find(|i| i.name == name)?
+            .vpn
+            .clone()?;
+        Some(VpnGrant {
+            policy,
+            addresses: snapshot.addresses.get(name).copied(),
+            global: snapshot.global.clone(),
+        })
+    }
+
+    /// The prefixes some identity's `offer` rules name: reserved while nobody owns them
+    /// (decision 0013 §8). A `*` rule names no prefix.
+    pub fn offerable(&self) -> Vec<chisel_core::prefix::Prefix> {
+        let snapshot = self.read();
+        let mut nets: Vec<_> = snapshot
+            .identities
+            .iter()
+            .filter_map(|i| i.vpn.as_ref())
+            .flat_map(|vpn| &vpn.offer)
+            .filter_map(|rule| match rule.to {
+                chisel_core::policy::Dest::Net(net) => Some(net),
+                chisel_core::policy::Dest::Any | chisel_core::policy::Dest::Host(_) => None,
+            })
+            .collect();
+        nets.sort();
+        nets.dedup();
+        nets
+    }
+
+    /// The identity's VPN pool IPv4 address, which a source CIDR of a rule matches; only an
+    /// identity with a `vpn` entry has one, on a server with a pool.
+    pub fn pool_address(&self, name: &str) -> Option<std::net::IpAddr> {
+        let snapshot = self.read();
+        snapshot
+            .addresses
+            .get(name)
+            .map(|a| std::net::IpAddr::V4(a.v4))
+    }
+
+    /// Changes whenever a reload succeeds.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.generation.subscribe()
+    }
+
+    /// Reload whenever the identities file or the policy file changes, until the task is
+    /// dropped; the authfile's watcher.
+    pub fn watch(self: Arc<Self>) -> impl Future<Output = ()> + Send + 'static {
+        let watching = |path: String, what: &'static str| {
+            let ids = self.clone();
+            watch_file(path.clone(), move || match ids.reload() {
+                Ok(()) => debug!(ids.log, "{what} file successfully reloaded from: {path}"),
+                Err(e) => info!(
+                    ids.log,
+                    "Failed to reload the {} file: {e}",
+                    what.to_lowercase()
+                ),
+            })
+        };
+        let identities = watching(self.path.clone(), "Identities");
+        let policy = self.policy_path.clone().map(|p| watching(p, "Policy"));
+        async move {
+            tokio::join!(identities, async {
+                match policy {
+                    Some(policy) => policy.await,
+                    None => std::future::pending().await,
+                }
+            });
+        }
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Snapshot> {
+        self.current.read().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The identity's remote patterns that are not anchored with `^…$`.
+fn unanchored_remotes(identity: &Identity) -> impl Iterator<Item = &str> {
+    identity
+        .remotes
+        .iter()
+        .map(|p| p.source())
+        .filter(|p| unanchored(p))
+}
+
+/// What each identity with a `vpn` entry asks of the pool, in name order.
+fn vpn_wants(identities: &[Identity]) -> Vec<Wanted> {
+    identities
+        .iter()
+        .filter_map(|i| {
+            let vpn = i.vpn.as_ref()?;
+            Some(Wanted {
+                name: i.name.clone(),
+                v4: vpn.address4,
+                v6: vpn.address6,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) mod test_keys {
+    //! Throwaway ed25519 keys, generated afresh for each test run (chisel-test-keys): no key
+    //! material in the source.
+
+    use std::sync::{Arc, OnceLock};
+
+    use russh::keys::PrivateKey;
+
+    pub use chisel_test_keys::password;
+
+    /// A generated key with its OpenSSH public line and fingerprint.
+    pub struct TestKey {
+        pub private: Arc<PrivateKey>,
+        /// `ssh-ed25519 AAAA… <comment>`, as an identities file lists it.
+        pub line: String,
+        pub fingerprint: String,
+    }
+
+    impl TestKey {
+        fn generate(comment: &str) -> TestKey {
+            let mut private = chisel_test_keys::ed25519();
+            private.set_comment(comment);
+            let public = private.public_key();
+            TestKey {
+                line: public.to_openssh().unwrap(),
+                fingerprint: chisel_core::identities::fingerprint(public),
+                private: Arc::new(private),
+            }
+        }
+
+        pub fn public(&self) -> &russh::keys::PublicKey {
+            self.private.public_key()
+        }
+    }
+
+    pub fn alice() -> &'static TestKey {
+        static KEY: OnceLock<TestKey> = OnceLock::new();
+        KEY.get_or_init(|| TestKey::generate("test-alice"))
+    }
+
+    pub fn ci() -> &'static TestKey {
+        static KEY: OnceLock<TestKey> = OnceLock::new();
+        KEY.get_or_init(|| TestKey::generate("test-ci"))
+    }
+
+    pub fn phone() -> &'static TestKey {
+        static KEY: OnceLock<TestKey> = OnceLock::new();
+        KEY.get_or_init(|| TestKey::generate("test-phone"))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::test_keys::*;
+    use super::*;
+    use std::sync::Mutex;
+
+    /// The identity's VPN addresses, if it has a `vpn` entry and the server a pool.
+    fn addresses(ids: &Identities, name: &str) -> Option<Addresses> {
+        ids.vpn_grant(name)?.addresses
+    }
+
+    /// A throwaway identities file holding `json`, removed on drop.
+    pub(crate) struct File(pub std::path::PathBuf);
+
+    impl File {
+        pub fn new(tag: &str, json: &serde_json::Value) -> File {
+            let path = std::env::temp_dir().join(format!(
+                "chisel-identities-{tag}-{}.json",
+                std::process::id()
+            ));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            std::io::Write::write_all(
+                &mut options.open(&path).unwrap(),
+                json.to_string().as_bytes(),
+            )
+            .unwrap();
+            File(path)
+        }
+
+        pub fn rewrite(&self, content: &str) {
+            std::fs::write(&self.0, content).unwrap();
+        }
+
+        pub fn path(&self) -> &str {
+            self.0.to_str().unwrap()
+        }
+
+        /// A throwaway file holding `json` (the global policy of 0013 §10), `.json` too.
+        pub fn policy(tag: &str, json: &str) -> File {
+            let file = File::new(tag, &serde_json::Value::Null);
+            file.rewrite(json);
+            file
+        }
+
+        /// The identities index of this file with the global policy file `policy`.
+        pub fn load_with_policy(&self, policy: &File) -> Arc<Identities> {
+            Arc::new(
+                Identities::load_with(
+                    self.path(),
+                    Arc::default(),
+                    crate::log::stderr(),
+                    None,
+                    Some(policy.path()),
+                )
+                .unwrap(),
+            )
+        }
+
+        /// The identities index of this file, loaded without password users or log capture.
+        pub fn load(&self) -> Arc<Identities> {
+            Arc::new(
+                Identities::load(self.path(), Arc::default(), crate::log::stderr(), None).unwrap(),
+            )
+        }
+    }
+
+    impl Drop for File {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// A logger whose info lines are collected.
+    fn captured() -> (Logger, Arc<Mutex<Vec<String>>>) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let log = Logger::new(
+            "server",
+            false,
+            Some(chisel_core::log::LogSink::new(move |r| {
+                sink.lock().unwrap().push(r.line())
+            })),
+        );
+        (log, lines)
+    }
+
+    fn two_identities() -> serde_json::Value {
+        serde_json::json!({
+            "alice": {"keys": [alice().line, phone().line], "remotes": ["^0.0.0.0:3000$"]},
+            "ci": {"keys": [ci().line], "remotes": ["*"]},
+        })
+    }
+
+    #[test]
+    fn load_logs_the_file_and_its_counts() {
+        let file = File::new("counts", &two_identities());
+        let (log, lines) = captured();
+        let ids = Identities::load(file.path(), Arc::default(), log, None).unwrap();
+        assert!(!ids.is_empty());
+        assert_eq!(
+            *lines.lock().unwrap(),
+            [
+                format!("server: Loading identities file {}", file.path()),
+                "server: 2 identities, 3 keys".to_string(),
+            ]
+        );
+    }
+
+    /// T-ID-4, T-MAP-5: a file anyone can write, or group or others can read, is warned
+    /// about, once, and still loads.
+    #[cfg(unix)]
+    #[test]
+    fn a_loosely_permissioned_identities_file_is_warned_about() {
+        use std::os::unix::fs::PermissionsExt;
+        let file = File::new("perms", &two_identities());
+        let path = file.path().to_owned();
+        let load = |mode: u32| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let (log, lines) = captured();
+            Identities::load(&path, Arc::default(), log, None).unwrap();
+            let lines = lines.lock().unwrap().clone();
+            lines
+                .into_iter()
+                .filter(|l| l.contains("readable by") || l.contains("writable by"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(load(0o600), Vec::<String>::new());
+        assert_eq!(
+            load(0o644),
+            [format!(
+                "server: identities file {path} is readable by group or others (mode 644); it names who may connect and how"
+            )]
+        );
+        assert_eq!(
+            load(0o666),
+            [
+                format!(
+                    "server: identities file {path} is readable by group or others (mode 666); it names who may connect and how"
+                ),
+                format!(
+                    "server: identities file {path} is writable by everyone (mode 666); anyone could change who may connect: chmod o-w {path}"
+                ),
+            ]
+        );
+    }
+
+    /// 0013 §10: `--vpn-policy FILE` is read with the identities file and reloaded the same
+    /// way: a good reload applies and wakes subscribers, a bad one keeps the lists.
+    #[test]
+    fn the_global_policy_is_read_and_reloaded_with_the_identities() {
+        let file = File::new("policy-ids", &two_identities());
+        let policy = File::policy("policy-file", r#"{"deny": ["10.66.0.0/16"]}"#);
+        let ids = file.load_with_policy(&policy);
+        assert_eq!(ids.global().deny.len(), 1);
+        assert_eq!(ids.global().allow, None);
+        let mut changed = ids.subscribe();
+        changed.mark_unchanged();
+        policy.rewrite(r#"{"allow": ["10.0.0.0/8"], "deny": []}"#);
+        ids.reload().unwrap();
+        assert!(
+            changed.has_changed().unwrap(),
+            "a reload wakes the sessions"
+        );
+        assert_eq!(ids.global().allow.as_ref().map(Vec::len), Some(1));
+        assert!(ids.global().deny.is_empty());
+        policy.rewrite(r#"{"deny": ["10.0.0.0/33"]}"#);
+        let err = ids.reload().unwrap_err();
+        assert!(err.starts_with("Invalid policy file: "), "{err}");
+        assert_eq!(
+            ids.global().allow.as_ref().map(Vec::len),
+            Some(1),
+            "the previous lists stay"
+        );
+    }
+
+    /// Without the flag there are no lists, and a bad file stops the server at startup.
+    #[test]
+    fn a_missing_global_policy_is_empty_and_a_bad_one_is_a_startup_error() {
+        let file = File::new("policy-none", &two_identities());
+        assert_eq!(*file.load().global(), chisel_core::policy::Lists::default());
+        for (tag, body, why) in [
+            (
+                "policy-unknown",
+                r#"{"permit": []}"#,
+                "unknown field `permit`",
+            ),
+            ("policy-yaml", "allow: []", "expected value"),
+        ] {
+            let bad = File::policy(tag, body);
+            let err = Identities::load_with(
+                file.path(),
+                Arc::default(),
+                crate::log::stderr(),
+                None,
+                Some(bad.path()),
+            )
+            .unwrap_err();
+            assert!(
+                err.starts_with("Invalid policy file: ") && err.contains(why),
+                "{err}"
+            );
+        }
+        let err = Identities::load_with(
+            file.path(),
+            Arc::default(),
+            crate::log::stderr(),
+            None,
+            Some("/nonexistent/policy.json"),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("Failed to read policy file: "), "{err}");
+    }
+
+    fn vpn_pool() -> Pool {
+        Pool::derived("identities-test")
+            .with(&["100.99.0.0/16".into(), "fd00:99::/48".into()])
+            .unwrap()
+    }
+
+    /// crs-vsmm: a mapping's consumer is matched by the identity's pool address, which only
+    /// an identity with a `vpn` entry has, on a server with a pool.
+    #[test]
+    fn the_pool_address_is_the_identitys_ipv4_address() {
+        let file = File::new(
+            "pool-address",
+            &serde_json::json!({
+                "alice": {"keys": [alice().line], "vpn": {"allow": ["10.0.0.0/8"]}},
+                "bob": {"keys": [phone().line]},
+            }),
+        );
+        let ids = Identities::load(
+            file.path(),
+            Arc::default(),
+            crate::log::stderr(),
+            Some(vpn_pool()),
+        )
+        .unwrap();
+        let alice = ids.pool_address("alice").expect("alice has a vpn entry");
+        assert_eq!(Some(alice), addresses(&ids, "alice").map(|a| a.v4.into()));
+        assert_eq!(ids.pool_address("bob"), None, "no vpn entry");
+        assert_eq!(ids.pool_address("nobody"), None);
+    }
+
+    /// crs-wwxa.22: an identity's `vpn` policy and its addresses come from one snapshot, so
+    /// a reload that adds or removes its `vpn` entry never shows one without the other.
+    /// (The torn state cannot be provoked on demand with the old two-call API: it needs a
+    /// reload to land between two separate reads, so this pins the new single-read API.)
+    #[test]
+    fn a_vpn_grant_is_the_policy_and_its_addresses_together() {
+        let with_vpn = serde_json::json!({
+            "alice": {"keys": [alice().line], "vpn": {"allow": ["10.0.0.0/8"]}},
+        });
+        let without = serde_json::json!({"alice": {"keys": [alice().line]}});
+        let file = File::new("vpn-grant", &with_vpn);
+        let ids = Identities::load(
+            file.path(),
+            Arc::default(),
+            crate::log::stderr(),
+            Some(vpn_pool()),
+        )
+        .unwrap();
+        let grant = ids.vpn_grant("alice").expect("alice has a vpn entry");
+        assert!(grant.addresses.is_some());
+        assert_eq!(ids.vpn_grant("nobody"), None);
+        file.rewrite(&without.to_string());
+        ids.reload().unwrap();
+        assert_eq!(ids.vpn_grant("alice"), None, "no vpn entry, no grant");
+    }
+
+    /// While a writer flips an identity's `vpn` entry on and off, a reader never sees a
+    /// policy without addresses (or addresses without a policy).
+    #[test]
+    fn a_reload_never_tears_the_grant() {
+        let with_vpn = serde_json::json!({
+            "alice": {"keys": [alice().line], "vpn": {"allow": ["10.0.0.0/8"]}},
+        })
+        .to_string();
+        let without = serde_json::json!({"alice": {"keys": [alice().line]}}).to_string();
+        let file = File::new("vpn-torn", &serde_json::from_str(&with_vpn).unwrap());
+        let ids = Arc::new(
+            Identities::load(
+                file.path(),
+                Arc::default(),
+                crate::log::stderr(),
+                Some(vpn_pool()),
+            )
+            .unwrap(),
+        );
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let (ids, stop) = (ids.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut seen = 0u32;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Some(grant) = ids.vpn_grant("alice") {
+                        assert!(grant.addresses.is_some(), "a policy without addresses");
+                        seen += 1;
+                    }
+                }
+                seen
+            })
+        };
+        for i in 0..200 {
+            file.rewrite(if i % 2 == 0 { &without } else { &with_vpn });
+            ids.reload().unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        reader.join().unwrap();
+    }
+
+    /// Decision 0007 §3: each identity with a `vpn` entry gets addresses from the pool, its
+    /// static ones or else derived from its name, the same after a reload.
+    #[test]
+    fn vpn_identities_get_addresses_from_the_pool() {
+        let file = File::new(
+            "vpn-addresses",
+            &serde_json::json!({
+                "alice": {"keys": [alice().line], "vpn": {"allow": ["10.0.0.0/8"]}},
+                "bob": {"keys": [phone().line], "vpn": {"allow": ["10.0.0.0/8"], "address4": "100.99.0.7"}},
+                "ci": {"keys": [ci().line]},
+            }),
+        );
+        let ids = Identities::load(
+            file.path(),
+            Arc::default(),
+            crate::log::stderr(),
+            Some(vpn_pool()),
+        )
+        .unwrap();
+        let pool = vpn_pool();
+        let alice_addresses = addresses(&ids, "alice").expect("alice has a vpn entry");
+        assert!(pool.v4.contains(alice_addresses.v4.into()));
+        assert!(pool.v6.contains(alice_addresses.v6.into()));
+        let bob = addresses(&ids, "bob").unwrap();
+        assert_eq!(bob.v4, std::net::Ipv4Addr::new(100, 99, 0, 7));
+        assert!(pool.v6.contains(bob.v6.into()));
+        assert_eq!(addresses(&ids, "ci"), None, "no vpn entry");
+        ids.reload().unwrap();
+        assert_eq!(addresses(&ids, "alice"), Some(alice_addresses));
+        let no_pool = file.load();
+        assert_eq!(addresses(&no_pool, "alice"), None);
+    }
+
+    #[test]
+    fn a_static_vpn_address_outside_the_pool_fails_the_load() {
+        let file = File::new(
+            "vpn-outside",
+            &serde_json::json!({"alice": {"keys": [alice().line], "vpn": {"allow": ["10.0.0.0/8"], "address4": "100.98.0.7"}}}),
+        );
+        let err = Identities::load(
+            file.path(),
+            Arc::default(),
+            crate::log::stderr(),
+            Some(vpn_pool()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "Invalid identities file: identity \"alice\": vpn address4 100.98.0.7 is outside \
+             the pool 100.99.0.0/16"
+        );
+    }
+
+    #[test]
+    fn keys_resolve_to_their_identity() {
+        let file = File::new("find", &two_identities());
+        let ids = file.load();
+        assert_eq!(
+            ids.find(alice().public()),
+            Some(Principal {
+                name: "alice".into(),
+                fingerprint: alice().fingerprint.clone(),
+            })
+        );
+        assert_eq!(ids.owner(&ci().fingerprint).as_deref(), Some("ci"));
+        assert!(ids.get("alice").unwrap().has_access("0.0.0.0:3000"));
+        assert!(ids.get("bob").is_none());
+    }
+
+    #[test]
+    fn an_empty_file_is_an_empty_index() {
+        let file = File::new("empty", &serde_json::json!({}));
+        let ids = file.load();
+        assert!(ids.is_empty());
+        assert_eq!(ids.find(alice().public()), None);
+    }
+
+    #[test]
+    fn a_missing_or_invalid_file_fails_the_load() {
+        let err = Identities::load(
+            "/nonexistent/ids.json",
+            Arc::default(),
+            crate::log::stderr(),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.starts_with("Failed to read identities file: /nonexistent/ids.json, error: "),
+            "{err}"
+        );
+        let file = File::new(
+            "invalid",
+            &serde_json::json!({"a:b": {"keys": [alice().line]}}),
+        );
+        let err =
+            Identities::load(file.path(), Arc::default(), crate::log::stderr(), None).unwrap_err();
+        assert_eq!(
+            err,
+            "Invalid identities file: identity name \"a:b\" contains ':'"
+        );
+    }
+
+    #[test]
+    fn unanchored_remotes_and_names_shared_with_password_users_are_warned_about() {
+        let file = File::new(
+            "warn",
+            &serde_json::json!({"alice": {"keys": [alice().line], "remotes": ["0.0.0.0:3000", "^ok$", "*"]}}),
+        );
+        let users = crate::users::Users::default();
+        users.upsert(chisel_core::users::User::allow_all("alice", &password()));
+        let (log, lines) = captured();
+        Identities::load(file.path(), Arc::new(users), log, None).unwrap();
+        let lines = lines.lock().unwrap();
+        assert!(
+            lines.contains(
+                &"server: identities: pattern \"0.0.0.0:3000\" (identity alice) is unanchored \
+                  and may match unintended addresses; anchor it with ^ and $"
+                    .to_string()
+            ),
+            "{lines:?}"
+        );
+        assert!(
+            lines.contains(
+                &"server: name \"alice\" is both a password user and a key identity; \
+                  they are separate"
+                    .to_string()
+            ),
+            "{lines:?}"
+        );
+        assert_eq!(lines.len(), 4, "one warning each: {lines:?}");
+    }
+
+    #[test]
+    fn a_failed_reload_keeps_the_old_index_and_a_good_one_notifies() {
+        let file = File::new("reload", &two_identities());
+        let ids = file.load();
+        let mut changed = ids.subscribe();
+        file.rewrite("{");
+        assert!(ids.reload().is_err());
+        assert_eq!(ids.owner(&alice().fingerprint).as_deref(), Some("alice"));
+        assert!(!changed.has_changed().unwrap(), "a failed reload notified");
+        file.rewrite(&serde_json::json!({"ci": {"keys": [ci().line]}}).to_string());
+        ids.reload().unwrap();
+        assert!(changed.has_changed().unwrap(), "a reload did not notify");
+        changed.mark_unchanged();
+        assert_eq!(ids.owner(&alice().fingerprint), None);
+        assert!(
+            !ids.get("ci").unwrap().has_access("x:1"),
+            "remotes now absent"
+        );
+    }
+
+    /// The file is watched like the authfile: a change is reloaded once it settles. On a paused
+    /// clock the debounce ticks pass at once.
+    #[tokio::test(start_paused = true)]
+    async fn the_watcher_reloads_a_changed_file() {
+        let file = File::new("watch", &two_identities());
+        let ids = file.load();
+        let watcher = tokio::spawn(ids.clone().watch());
+        file.rewrite(&serde_json::json!({"bob": {"keys": [alice().line]}}).to_string());
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        watcher.abort();
+        assert_eq!(ids.owner(&alice().fingerprint).as_deref(), Some("bob"));
+    }
+}

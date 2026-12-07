@@ -47,11 +47,17 @@ func run() error {
 			return err
 		}
 	}
+	if sel.Extended && bins.Rust != "" {
+		if bins.Rust, err = buildShim(confDir, tmp, bins.Rust); err != nil {
+			return err
+		}
+	}
 	results, err := matrix.Run(matrix.Config{
-		Combos: sel.Combos,
-		Bins:   bins,
-		OutDir: filepath.Join(confDir, sel.ResultsDir),
-		Runner: goTestRunner(confDir, sel.Lane),
+		Combos:      sel.Combos,
+		Bins:        bins,
+		OutDir:      filepath.Join(confDir, sel.ResultsDir),
+		Runner:      goTestRunner(confDir, sel.Lane),
+		ExportImpls: sel.ExportImpls,
 	})
 	if err != nil {
 		return err
@@ -74,6 +80,21 @@ func build(root, tmp string) (matrix.Bins, error) {
 	}
 	rustBin, _ := matrix.RustBinary(root)
 	return matrix.Bins{Go: goBin, Rust: rustBin}, nil
+}
+
+// buildShim builds cmd/extshim into tmp for the EXTENDED=1 lane: the Rust binary rust,
+// started with --extended after the subcommand (decision 0005 §5).
+func buildShim(confDir, tmp, rust string) (string, error) {
+	abs, err := filepath.Abs(rust)
+	if err != nil {
+		return "", err
+	}
+	shim := filepath.Join(tmp, "chisel-rust-extended")
+	ldflags := fmt.Sprintf("-X 'main.target=%s'", abs)
+	if err := runIn(confDir, "go", "build", "-ldflags", ldflags, "-o", shim, "./cmd/extshim"); err != nil {
+		return "", fmt.Errorf("building the --extended shim: %w", err)
+	}
+	return shim, nil
 }
 
 // goTestRunner runs the lane's tests (see matrix.LaneFor) once per call.

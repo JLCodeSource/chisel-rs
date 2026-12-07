@@ -1,0 +1,65 @@
+  --identities   Path to a JSON file of client key identities: {"<name>": {"keys":
+                 ["ssh-ed25519 ..."], "remotes": ["<addr-regex>", ...], "vpn": {"allow":
+                 ["<cidr>", ...]}}}. Clients that authenticate with one of these ed25519
+                 keys act as that identity. Reloaded when it changes; a removed key closes
+                 its sessions at once.
+  --no-mappings  Turn off dynamic port mappings: key identities with a "mappings"
+                 permission in the identities file may otherwise add and remove forward
+                 and reverse mappings on a live session. Mappings are offered only with
+                 --extension-domain; without it the server logs a warning.
+  --mappings-max Dynamic mappings across all sessions (default 1024); requires
+                 --extension-domain.
+  --mappings-allow-privileged
+                 Let a mapping rule's port range include ports below 1024; otherwise
+                 they must be listed on their own. Requires --extension-domain.
+  --mappings-audit
+                 Append every mapping request and teardown to this file, one JSON object
+                 per line. Requires --extension-domain.
+  --login-throttle
+                 Failed logins tolerated from one address, or for one username, before
+                 each further attempt waits 1 s, 2 s, 4 s ... up to 30 s (default 5; 0
+                 turns the backoff off). A success clears it; a quiet 10 minutes too.
+  --max-unauthenticated
+                 Connections one address may hold open without having logged in
+                 (default 32; 0 for no cap).
+  --vpn          Offer VPN mode to clients (requires --extension-domain). Only key
+                 identities with a "vpn" entry may use it, and only towards the prefixes
+                 it allows. Ping through the VPN uses unprivileged ICMP sockets: on Linux
+                 the server's group must be in net.ipv4.ping_group_range, and it is not
+                 on Windows servers.
+  --vpn-pool     The VPN address pool: an IPv4 prefix (/8 to /30) and/or an IPv6
+                 prefix (/16 to /126), repeatable. Each replaces that family's default,
+                 a /16 inside 100.64.0.0/10 and a ULA /48 drawn from the server's key, so
+                 they stay the same across restarts with --keyfile or --key. Each key
+                 identity gets the same addresses on every connection; "address4" and
+                 "address6" in its "vpn" entry fix them.
+  --vpn-dns      A resolver to offer VPN clients, repeatable. A client gets the ones its
+                 identity's "allow" reaches, unless its "vpn" entry lists its own "dns".
+  --vpn-offer    Accept networks that VPN clients offer to the server (requires --vpn).
+                 Only identities with an "offer" entry may offer, and only within it.
+                 Nothing in an offered network, or in a prefix an identity may offer, is
+                 ever reached through the server's own network.
+  --vpn-offer-socks [ADDR:]PORT
+                 Serve a SOCKS5 proxy into the offered networks (requires --vpn-offer).
+                 IP addresses only, no names. ADDR defaults to 127.0.0.1: anyone who can
+                 reach the port is "@local", so any other address is warned about.
+  --vpn-offer-http [ADDR:]PORT
+                 Serve an HTTP CONNECT proxy into the offered networks, as above.
+  --vpn-offer-local TO[:PORTS][/PROTO]
+                 What the proxies may reach, repeatable, for example
+                 192.168.1.0/24:22,443/tcp. None given, and none in the --vpn-policy
+                 file's "@local" rules: the proxies reach nothing. A "deny" there that
+                 names "@local" (or "@any") wins over both.
+  --vpn-offer-consumers FILE
+                 Tell the proxies' users apart: a JSON file {"name": {"password": "...",
+                 "allow": ["TO[:PORTS][/PROTO]"], "deny": [...]}}. Each request then logs
+                 in (SOCKS5 username and password, HTTP Proxy-Authorization: Basic) and
+                 reaches what its consumer's rules allow. Replaces --vpn-offer-local and the
+                 policy file's "@local" allow rules; the file's denies still apply.
+  --vpn-offer-max-flows N
+                 Concurrent TCP flows per offering identity (default 1024). Beyond it a
+                 flow is refused.
+  --vpn-offer-hold DURATION
+                 How long an offer stays owned after its client's last session ends
+                 (default 10m). Its flows fail at once meanwhile.
+

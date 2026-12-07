@@ -1,0 +1,15 @@
+# Every container on one network: the topology flattened. make e2e-flat runs the negative
+# control with this override and expects it to FAIL, which shows the control detects a flat
+# network (and that the isolation is the compose file's doing).
+services:
+  client: {networks: !override [flat]}
+  hop1: {networks: !override [flat]}
+  hop2: {networks: !override [flat]}
+  hop3: {networks: !override [flat]}
+  hop2-go: {networks: !override [flat]}
+  gw: {networks: !override [flat]}
+  target-a: {networks: !override [flat]}
+  target-b: {networks: !override [flat]}
+  target-c: {networks: !override [flat]}
+networks:
+  flat: {}

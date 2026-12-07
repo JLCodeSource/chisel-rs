@@ -46,8 +46,8 @@ FROM_REGISTRY_RE = re.compile(
 WORKSPACE_CRATES = (
     ("chisel-rs-core", "core"),
     ("chisel-rs-tunnel", "tunnel"),
-    ("chisel-rs-client", "client"),
     ("chisel-rs-server", "server"),
+    ("chisel-rs-client", "client"),
     ("chisel-rs", "cli"),
 )
 TAG_RE = re.compile(r"v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)")
@@ -105,7 +105,7 @@ def _check_path_dependencies(workspace, versions):
     for spec in workspace["dependencies"].values():
         if isinstance(spec, dict) and "path" in spec:
             name = spec.get("package")
-            # An exact pin (`=0.2.0`, decision 0004) names the same version.
+            # An exact pin (`=x.y.z`, decision 0004) names the same version.
             if spec.get("version", "").removeprefix("=") != versions.get(name):
                 raise VersionMismatch(
                     f"[workspace.dependencies] has {name} at {spec.get('version')!r}, the "

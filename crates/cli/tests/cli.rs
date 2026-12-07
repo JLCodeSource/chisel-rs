@@ -10,8 +10,14 @@ fn chisel(args: &[&str]) -> Output {
 /// Like `chisel`, but kills a client that is still running after 60s (an upper bound for a hang, not an expected wait: a healthy run returns as soon as the process exits), so a missing
 /// fail-fast check shows up as a failed assertion instead of a hang.
 fn chisel_bounded(args: &[&str]) -> Output {
+    chisel_bounded_env(args, &[])
+}
+
+/// [`chisel_bounded`] with `env` added to the environment.
+fn chisel_bounded_env(args: &[&str], env: &[(&str, &str)]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_chisel"))
         .args(args)
+        .envs(env.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -158,9 +164,10 @@ fn undecodable_remote_is_reported_with_its_text_and_reason() {
 #[test]
 fn auth_without_colon_is_fatal_before_connecting() {
     // A fixed port collides with sockets lingering in TIME-WAIT from other test runs.
-    let port = common::free_port();
-    let remote = format!("127.0.0.1:{port}:127.0.0.1:1");
-    let o = chisel_bounded(&["client", "--auth", "nocolon", "http://127.0.0.1:1", &remote]);
+    let (o, _) = common::with_bindable_port(common::free_port, |port| {
+        let remote = format!("127.0.0.1:{port}:127.0.0.1:1");
+        chisel_bounded(&["client", "--auth", "nocolon", "http://127.0.0.1:1", &remote])
+    });
     assert_eq!(o.status.code(), Some(1), "{o:?}");
     let e = err(&o);
     assert!(
@@ -168,6 +175,182 @@ fn auth_without_colon_is_fatal_before_connecting() {
         "{e}"
     );
     assert!(!e.contains("Connecting"), "{e}");
+}
+
+// A port that is free when picked can be taken before the client binds it (macOS CI, crs-9ijd),
+// and the client then says it cannot listen, before it ever checks the auth string. The run is
+// repeated on another port, so the test still sees the error it is about.
+#[test]
+fn a_port_taken_before_the_client_binds_it_is_picked_again() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut ports = vec![taken.local_addr().unwrap().port()].into_iter();
+    let (o, port) = common::with_bindable_port(
+        || ports.next().unwrap_or_else(common::free_port),
+        |port| {
+            let remote = format!("127.0.0.1:{port}:127.0.0.1:1");
+            chisel_bounded(&["client", "--auth", "nocolon", "http://127.0.0.1:1", &remote])
+        },
+    );
+    assert_ne!(port, taken.local_addr().unwrap().port());
+    assert!(
+        err(&o).contains("invalid auth string, expected <user>:<pass>"),
+        "{}",
+        err(&o)
+    );
+}
+
+// Decision 0005 §1: both commands take `--extended`. A run that gets past flag parsing
+// shows it was accepted: the server's keygen, and the client's auth check.
+#[test]
+fn extended_flag_is_accepted_by_server_and_client() {
+    let o = chisel_env(
+        &["server", "--extended", "--keygen", "-", "--key", "chisel"],
+        &[],
+    );
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(out(&o), CHISEL_KEY);
+    let (o, _) = common::with_bindable_port(common::free_port, |port| {
+        let remote = format!("127.0.0.1:{port}:127.0.0.1:1");
+        chisel_bounded(&[
+            "client",
+            "--extended",
+            "--auth",
+            "nocolon",
+            "http://127.0.0.1:1",
+            &remote,
+        ])
+    });
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let e = err(&o);
+    assert!(
+        e.contains("invalid auth string, expected <user>:<pass>"),
+        "{e}"
+    );
+}
+
+// Decision 0005 §1, §4: `--extension-domain` is an extension flag, so without `--extended`
+// it is a usage error that names `--extended`, on both commands.
+#[test]
+fn extension_domain_without_extended_is_a_usage_error() {
+    let port = common::free_port().to_string();
+    for args in [
+        &["server", "--extension-domain", "jlcodesource.github.io"][..],
+        &[
+            "client",
+            "--extension-domain",
+            "jlcodesource.github.io",
+            "http://127.0.0.1:1",
+            &port,
+        ],
+    ] {
+        let o = chisel_bounded(args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}: {o:?}");
+        assert_eq!(out(&o), "", "{args:?}");
+        let e = err(&o);
+        assert!(
+            e.contains(&format!("Usage: chisel {}", args[0])),
+            "{args:?}: {e}"
+        );
+        assert!(
+            e.ends_with("  Error:\n    flag --extension-domain requires --extended\n\n"),
+            "{args:?}: {e}"
+        );
+    }
+}
+
+// Decision 0005 §4: an invalid domain is fatal, with the library's message.
+#[test]
+fn an_invalid_extension_domain_is_fatal() {
+    let o = chisel_bounded(&[
+        "server",
+        "--extended",
+        "--extension-domain",
+        "me@jlcodesource.github.io",
+    ]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(err(&o).contains("invalid extension domain"), "{}", err(&o));
+}
+
+use chisel_test_keys as test_keys;
+
+// Decision 0006 §3: `--identity` is an extension flag, so it needs `--extended`.
+#[test]
+fn identity_flag_requires_extended() {
+    // The flag check comes before the key is read, so no file is needed.
+    let key = "client.key";
+    let o = chisel_bounded(&["client", "--identity", key, "http://127.0.0.1:1", "3000"]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let e = err(&o);
+    assert!(e.contains("flag --identity requires --extended"), "{e}");
+    assert!(!e.contains("Connecting"), "{e}");
+}
+
+// `CHISEL_IDENTITY` is the same setting as `--identity`, with the same rule.
+#[test]
+fn identity_env_requires_extended() {
+    let key = test_keys::openssh(&test_keys::ed25519());
+    let o = chisel_bounded_env(
+        &["client", "http://127.0.0.1:1", "3000"],
+        &[("CHISEL_IDENTITY", &key)],
+    );
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let e = err(&o);
+    assert!(e.contains("flag --identity requires --extended"), "{e}");
+}
+
+// Decision 0006 §1: an encrypted client key fails at start-up, before connecting.
+#[test]
+fn encrypted_identity_fails_at_start_up() {
+    let file = test_keys::TempFile::new(
+        "id_ed25519",
+        &test_keys::openssh(&test_keys::encrypted_ed25519()),
+    );
+    let key = file.path();
+    let port = common::free_port();
+    let remote = format!("127.0.0.1:{port}:127.0.0.1:1");
+    let o = chisel_bounded(&[
+        "client",
+        "--extended",
+        "--identity",
+        key,
+        "http://127.0.0.1:1",
+        &remote,
+    ]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let e = err(&o);
+    assert!(e.contains("client key is encrypted: not supported"), "{e}");
+    assert!(!e.contains("Connecting"), "{e}");
+}
+
+// `CHISEL_IDENTITY` may carry the key itself; a security key is refused by type.
+#[test]
+fn inline_identity_env_names_an_unsupported_key_type() {
+    let key = test_keys::openssh(&test_keys::security_key());
+    let port = common::free_port();
+    let remote = format!("127.0.0.1:{port}:127.0.0.1:1");
+    let o = chisel_bounded_env(
+        &["client", "--extended", "http://127.0.0.1:1", &remote],
+        &[("CHISEL_IDENTITY", &key)],
+    );
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let e = err(&o);
+    assert!(
+        e.contains(
+            "client key type sk-ssh-ed25519@openssh.com is not supported: use an ed25519 key"
+        ),
+        "{e}"
+    );
+}
+
+// The client help lists `--identity` in its extensions block; the server help does not.
+#[test]
+fn identity_is_in_the_client_extensions_help_only() {
+    let client = out(&chisel(&["client", "--help"]));
+    let server = out(&chisel(&["server", "--help"]));
+    let block = client.split("chisel-rs extensions:").nth(1).expect("block");
+    assert!(block.contains("--identity"), "{client}");
+    assert!(block.contains("CHISEL_IDENTITY"), "{client}");
+    assert!(!server.contains("--identity"), "{server}");
 }
 
 // Go: client/client.go:170-173 checks every non-reverse local listener before connecting.
@@ -207,6 +390,94 @@ fn usage_errors_exit_one_with_help_and_error_on_stderr() {
             &["client", "http://x"],
             "Usage: chisel client [options]",
             None,
+        ),
+        (
+            &["server", "--identities", "ids.json"],
+            "Usage: chisel server [options]",
+            Some("flag --identities requires --extended"),
+        ),
+        (
+            &["server", "--no-mappings"],
+            "Usage: chisel server [options]",
+            Some("flag --no-mappings requires --extended"),
+        ),
+        (
+            &["server", "--mappings-audit", "audit.jsonl"],
+            "Usage: chisel server [options]",
+            Some("flag --mappings-audit requires --extended"),
+        ),
+        (
+            &["server", "--vpn"],
+            "Usage: chisel server [options]",
+            Some("flag --vpn requires --extended"),
+        ),
+        (
+            &["server", "--extended", "--vpn"],
+            "Usage: chisel server [options]",
+            Some("flag --vpn requires --extension-domain"),
+        ),
+        (
+            &["server", "--extended", "--mappings-max", "5"],
+            "Usage: chisel server [options]",
+            Some("flag --mappings-max requires --extension-domain"),
+        ),
+        (
+            &["server", "--extended", "--mappings-allow-privileged"],
+            "Usage: chisel server [options]",
+            Some("flag --mappings-allow-privileged requires --extension-domain"),
+        ),
+        (
+            &["server", "--extended", "--mappings-audit", "audit.jsonl"],
+            "Usage: chisel server [options]",
+            Some("flag --mappings-audit requires --extension-domain"),
+        ),
+        (
+            &["server", "--vpn-dns", "10.0.0.53"],
+            "Usage: chisel server [options]",
+            Some("flag --vpn-dns requires --extended"),
+        ),
+        (
+            &["server", "--extended", "--vpn-pool", "10.9.0.0/16"],
+            "Usage: chisel server [options]",
+            Some("flag --vpn-pool requires --vpn"),
+        ),
+        (
+            &[
+                "client",
+                "--max-retry-count",
+                "0",
+                "--vpn-socks",
+                "1080",
+                "http://x",
+            ],
+            "Usage: chisel client [options]",
+            Some("flag --vpn-socks requires --extended"),
+        ),
+        (
+            &[
+                "client",
+                "--max-retry-count",
+                "0",
+                "--extended",
+                "--vpn-route",
+                "10.0.0.0/8",
+                "http://x",
+                "1",
+            ],
+            "Usage: chisel client [options]",
+            Some("flag --vpn-route requires --vpn-socks or --vpn-http"),
+        ),
+        (
+            &[
+                "client",
+                "--max-retry-count",
+                "0",
+                "--vpn-http",
+                "8118",
+                "http://x",
+            ],
+            "Usage: chisel client [options]",
+            Some("flag --vpn-http requires --extended"),
         ),
         (
             &["nope"],
@@ -270,8 +541,7 @@ fn keygen_ignores_chisel_key_env_like_go() {
 #[test]
 fn keygen_to_file_writes_key_with_mode_0600() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!("chisel-cli-keygen-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::TempDir::new("cli-keygen");
     let path = dir.join("out.key");
     let o = chisel_env(
         &[
@@ -301,6 +571,17 @@ fn golden(name: &str) -> String {
         .replace("{version}", "0.0.0-src")
 }
 
+// The `chisel-rs extensions:` block (decision 0005 §1), printed after all of Go's text.
+fn extensions_block() -> String {
+    let path = format!("{}/src/help/extensions.txt", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read_to_string(path).expect("extensions help")
+}
+
+/// Root help is Go's byte for byte. `server` and `client` help is Go's byte for byte as a
+/// prefix, followed only by the `chisel-rs extensions:` block (decision 0005 §1) and, for
+/// each command, its own extension flags (`--identities` and `--identity`, decision 0006 §3;
+/// `--chain`, decision 0012), in the same block: the shared lines have no closing blank line, each command's own
+/// lines end the block.
 #[test]
 fn help_screens_match_go_byte_for_byte() {
     let cases: &[(&[&str], &str)] = &[
@@ -318,7 +599,13 @@ fn help_screens_match_go_byte_for_byte() {
         let o = chisel(args);
         assert_eq!(o.status.code(), Some(0), "{args:?}: {o:?}");
         assert_eq!(err(&o), "", "{args:?}");
-        assert_eq!(out(&o), golden(name), "{args:?}");
+        let want = match *name {
+            "root" => golden(name),
+            "server" => golden(name) + &extensions_block() + &golden("server-extensions"),
+            "client" => golden(name) + &extensions_block() + &golden("client-extensions"),
+            _ => unreachable!("{name}"),
+        };
+        assert_eq!(out(&o), want, "{args:?}");
     }
 }
 
@@ -357,8 +644,7 @@ fn single_dash_unknown_flag_reports_the_flag_as_typed() {
 // and log.Fatal prints it, exit 1.
 #[test]
 fn server_key_file_errors_are_fatal_with_server_prefix() {
-    let dir = std::env::temp_dir().join(format!("chisel-keyerr-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::TempDir::new("keyerr");
     let bad = dir.join("bad.pem");
     std::fs::write(&bad, "not a pem\n").unwrap();
     let missing = dir.join("missing.key");
@@ -422,8 +708,7 @@ fn wait_for_pid_file(path: &std::path::Path, pid: u32) -> Option<String> {
 #[cfg(unix)]
 #[test]
 fn server_pid_writes_chisel_pid_in_cwd_like_go() {
-    let dir = std::env::temp_dir().join(format!("chisel-pid-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::TempDir::new("pid");
     // Group-writable umask: Go still creates 0644 (mode &~umask); `exec` keeps the pid.
     let mut child = Command::new("sh")
         .args([
@@ -444,7 +729,6 @@ fn server_pid_writes_chisel_pid_in_cwd_like_go() {
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o644);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // Go logs the fingerprint, then `log.Fatal`s with net.Listen's error (exit 1).
@@ -464,8 +748,7 @@ fn server_invalid_port_fails_after_fingerprint_like_go() {
 #[cfg(unix)]
 #[test]
 fn client_pid_writes_chisel_pid_in_cwd_like_go() {
-    let dir = std::env::temp_dir().join(format!("chisel-client-pid-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::TempDir::new("client-pid");
     // Group-writable umask: Go still creates 0644 (mode &~umask); `exec` keeps the pid.
     let remote = format!("{}:127.0.0.1:9", common::free_port());
     let mut child = Command::new("sh")
@@ -488,5 +771,98 @@ fn client_pid_writes_chisel_pid_in_cwd_like_go() {
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o644);
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Decision 0012 §3: `--chain` is an extension flag (maintainer's decision), so without
+// `--extended` it is a usage error that names `--extended`.
+#[test]
+fn chain_without_extended_is_a_usage_error() {
+    let port = common::free_port().to_string();
+    let o = chisel_bounded(&[
+        "client",
+        "--chain",
+        "127.0.0.1:1",
+        "http://127.0.0.1:2",
+        &port,
+    ]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let e = err(&o);
+    assert!(
+        e.ends_with("  Error:\n    flag --chain requires --extended\n\n"),
+        "{e}"
+    );
+}
+
+// Decision 0012 §1: a chain file that cannot be read, parsed or used is fatal before
+// connecting, and the message names the file and the hop.
+#[test]
+fn a_bad_chain_file_is_fatal_naming_the_file_and_hop() {
+    let dir = common::TempDir::new("chain");
+    let unknown = dir.join("unknown.json");
+    std::fs::write(&unknown, r#"{"hops":[{"server":"a:1","proxy":"x"}]}"#).unwrap();
+    let bad_auth = dir.join("bad-auth.json");
+    std::fs::write(&bad_auth, r#"{"hops":[{"server":"a:1","auth":"nocolon"}]}"#).unwrap();
+    let missing = dir.join("missing.json");
+    let port = common::free_port().to_string();
+    for (file, want) in [
+        (
+            &unknown,
+            format!(
+                "chain file {}: hop 1: unknown field `proxy`",
+                unknown.display()
+            ),
+        ),
+        (
+            &bad_auth,
+            "chain hop 1: invalid auth string, expected <user>:<pass>".to_string(),
+        ),
+        (&missing, format!("chain file {}: ", missing.display())),
+    ] {
+        let chain = format!("@{}", file.display());
+        let o = chisel_bounded(&[
+            "client",
+            "--extended",
+            "--chain",
+            &chain,
+            "http://127.0.0.1:1",
+            &port,
+        ]);
+        assert_eq!(o.status.code(), Some(1), "{file:?}: {o:?}");
+        assert!(err(&o).contains(&want), "{file:?}: {}", err(&o));
+    }
+}
+
+/// Decision 0012 §1: a chain file can hold passwords, so the client warns when group or others
+/// can read it (as OpenSSH does for keys), and still runs.
+#[cfg(unix)]
+#[test]
+fn a_chain_file_readable_by_others_is_warned_about() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = common::TempDir::new("chain-mode");
+    let port = common::free_port().to_string();
+    for (mode, warned) in [(0o600, false), (0o640, true), (0o604, true)] {
+        let file = dir.join(format!("chain-{mode:o}.json"));
+        // A bad hop makes the run fail fast, after the file was read.
+        std::fs::write(&file, r#"{"hops":[{"server":"a:1","auth":"nocolon"}]}"#).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        let chain = format!("@{}", file.display());
+        let o = chisel_bounded(&[
+            "client",
+            "--extended",
+            "--chain",
+            &chain,
+            "http://127.0.0.1:1",
+            &port,
+        ]);
+        let want = format!(
+            "client: chain file {} is readable by group or others (mode {mode:o}); it can hold passwords",
+            file.display()
+        );
+        assert_eq!(
+            err(&o).contains(&want),
+            warned,
+            "mode {mode:o}: {}",
+            err(&o)
+        );
+    }
 }

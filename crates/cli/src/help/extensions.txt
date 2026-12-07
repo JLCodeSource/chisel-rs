@@ -1,0 +1,9 @@
+  chisel-rs extensions:
+  --extended     Turn on chisel-rs extensions beyond Go chisel. Each extension is negotiated
+                 with the peer, so a Go chisel peer, or a chisel-rs peer without --extended,
+                 still gets plain chisel. Extension flags are only valid with --extended.
+  --extension-domain
+                 The domain that names extensions' own SSH requests and channels
+                 (<name>@<domain>): one you control, such as example.org. A server sends it
+                 to its clients, so only the server needs it; a client that sets it only
+                 accepts that domain. Unset: extensions that need it are off.

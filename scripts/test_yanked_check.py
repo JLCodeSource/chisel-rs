@@ -14,11 +14,12 @@ import urllib.error
 from pathlib import Path
 
 from script_module import load_script
+from workflow_jobs import WORKFLOWS
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "yanked-check"
-WORKFLOW = ROOT / ".github" / "workflows" / "commit-lint.yml"
-SCHEDULED = ROOT / ".github" / "workflows" / "yanked-check.yml"
+WORKFLOW = WORKFLOWS / "commit-lint.yml"
+SCHEDULED = WORKFLOWS / "yanked-check.yml"
 
 LOCK = """\
 version = 4

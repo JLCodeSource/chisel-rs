@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -55,13 +56,33 @@ func DialSSHPeer(t testing.TB, port int, user, pass string, answerPings bool) *S
 
 func dialSSH(t testing.TB, port int, user, pass string, answerPings *bool) *SSHConn {
 	t.Helper()
+	return dialSSHAuth(t, port, user, ssh.Password(pass), answerPings)
+}
+
+// DialSSHKey is DialSSH for a chisel-rs key identity (decision 0006): it authenticates as user
+// with the private key file at keyPath (a ClientKey's Path).
+func DialSSHKey(t testing.TB, port int, user, keyPath string) *SSHConn {
+	t.Helper()
+	pem, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.ParsePrivateKey(pem)
+	if err != nil {
+		t.Fatalf("client key: %v", err)
+	}
+	return dialSSHAuth(t, port, user, ssh.PublicKeys(signer), nil)
+}
+
+func dialSSHAuth(t testing.TB, port int, user string, auth ssh.AuthMethod, answerPings *bool) *SSHConn {
+	t.Helper()
 	ws, err := DialChiselWS(port)
 	if err != nil {
 		t.Fatalf("websocket dial: %v", err)
 	}
 	sc, chans, reqs, err := ssh.NewClientConn(&wsConn{ws: ws}, "", &ssh.ClientConfig{
 		User:            user,
-		Auth:            []ssh.AuthMethod{ssh.Password(pass)},
+		Auth:            []ssh.AuthMethod{auth},
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
 	})
 	if err != nil {
@@ -121,7 +142,14 @@ func (c *SSHConn) TrySendConfigVersion(t testing.TB, version string, remotes ...
 	if err != nil {
 		t.Fatal(err)
 	}
-	ok, reply, err := c.SendRequest("config", true, cfg)
+	return c.TrySendConfigRaw(t, cfg)
+}
+
+// TrySendConfigRaw sends payload, as it is, as the "config" request: whether the server
+// accepted it, and its reply payload.
+func (c *SSHConn) TrySendConfigRaw(t testing.TB, payload []byte) (bool, string) {
+	t.Helper()
+	ok, reply, err := c.SendRequest("config", true, payload)
 	if err != nil {
 		t.Fatalf("config request: %v", err)
 	}

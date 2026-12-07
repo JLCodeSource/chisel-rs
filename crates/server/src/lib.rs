@@ -3,16 +3,26 @@
 //! This crate is an internal building block of [chisel-rs](https://crates.io/crates/chisel-rs),
 //! published only because `chisel-rs` depends on it. It has no stable API: embed chisel
 //! through `chisel_rs::server` and `chisel_rs::client` instead.
+#![forbid(unsafe_code)]
 
 mod acme;
+mod audit;
 mod env;
 mod handle;
 mod handshake;
 mod http;
+mod icmp;
+mod identities;
 mod log;
+mod mappings;
+mod offer_flows;
+mod offer_proxy;
 mod reverse;
 mod session;
+mod stamp;
+mod throttle;
 mod users;
+mod vpn;
 
 pub use handle::{Config, Error, Server, TlsConfig, User};
 

@@ -138,18 +138,49 @@ func TestFailingRunIsRecordedNotFatal(t *testing.T) {
 	}
 }
 
-func TestRustBinaryDiscovery(t *testing.T) {
-	root := t.TempDir()
-	if p, ok := matrix.RustBinary(root); ok {
-		t.Fatalf("found %q in empty tree", p)
-	}
-	bin := filepath.Join(root, "target", "release", "chisel")
+// writeBin makes a stand-in executable at bin, creating its directory.
+func writeBin(t *testing.T, bin string) {
+	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(bin, []byte("x"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// The build output may be outside the repo: CARGO_TARGET_DIR says where (crs-1uzo).
+func TestTargetDirFollowsCargoTargetDir(t *testing.T) {
+	root := t.TempDir()
+	out := t.TempDir()
+	t.Setenv("CARGO_TARGET_DIR", out)
+	if got := matrix.TargetDir(root); got != out {
+		t.Fatalf("TargetDir = %q, want %q", got, out)
+	}
+	bin := filepath.Join(out, "release", "chisel")
+	writeBin(t, bin)
+	if p, ok := matrix.RustBinary(root); !ok || p != bin {
+		t.Fatalf("RustBinary = %q, %v; want %q", p, ok, bin)
+	}
+}
+
+// With no CARGO_TARGET_DIR and no workspace to ask, the default is root/target.
+func TestTargetDirDefaultsToTargetUnderRoot(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("CARGO_TARGET_DIR", "")
+	if got, want := matrix.TargetDir(root), filepath.Join(root, "target"); got != want {
+		t.Fatalf("TargetDir = %q, want %q", got, want)
+	}
+}
+
+func TestRustBinaryDiscovery(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("CARGO_TARGET_DIR", "")
+	if p, ok := matrix.RustBinary(root); ok {
+		t.Fatalf("found %q in empty tree", p)
+	}
+	bin := filepath.Join(matrix.TargetDir(root), "release", "chisel")
+	writeBin(t, bin)
 	if p, ok := matrix.RustBinary(root); !ok || p != bin {
 		t.Fatalf("RustBinary = %q, %v; want %q", p, ok, bin)
 	}
@@ -228,6 +259,7 @@ func TestLaneArgs(t *testing.T) {
 		{matrix.Lane{Run: "TestTLS"}, []string{"test", "-json", "-count=1", "-run", "TestTLS", "."}},
 		{matrix.Lane{Count: 2}, []string{"test", "-json", "-count=2", "."}},
 		{matrix.Lane{Slow: true, Run: "^TestSlow", Count: 2}, []string{"test", "-timeout", "30m", "-json", "-count=2", "-run", "^TestSlow", "."}},
+		{matrix.Lane{Pkg: "./ext"}, []string{"test", "-json", "-count=1", "./ext"}},
 	} {
 		if got := c.lane.Args(); !slices.Equal(got, c.want) {
 			t.Errorf("%+v: Args = %v, want %v", c.lane, got, c.want)
@@ -401,5 +433,79 @@ func TestFromEnvRejectsAnUnknownOS(t *testing.T) {
 	_, err := matrix.FromEnv(func(k string) string { return map[string]string{"CONFORMANCE_OS": "linux"}[k] })
 	if err == nil || !strings.Contains(err.Error(), "CONFORMANCE_OS") {
 		t.Fatalf("err = %v, want one naming CONFORMANCE_OS (linux is the default lane, not a value)", err)
+	}
+}
+
+// laneEnv is a getenv over vars.
+func laneEnv(vars map[string]string) func(string) string {
+	return func(k string) string { return vars[k] }
+}
+
+// EXTENDED=1 (decision 0005 §5) reruns the whole parity suite with every Rust binary in
+// extension mode, against the same expectations, so its results go to their own directory.
+func TestLaneExtendedRerunsTheParitySuiteWithOwnResults(t *testing.T) {
+	l := matrix.LaneFor(laneEnv(map[string]string{"EXTENDED": "1"}))
+	if !l.Extended || l.Ext || l.ExportImpls || l.ExpectDir != "expectations" || l.ResultsDir != "results/extended" || l.Run != "" {
+		t.Fatalf("extended lane = %+v", l)
+	}
+	if args := l.Args(); args[len(args)-1] != "." {
+		t.Fatalf("extended Args = %v, want the parity package", args)
+	}
+}
+
+// EXT=1 (decision 0005 §6) runs the extension suite, conformance/ext, against
+// expectations/ext, and is the only lane that tells the tests which side is Rust.
+func TestLaneExtRunsTheExtPackageWithImpls(t *testing.T) {
+	l := matrix.LaneFor(laneEnv(map[string]string{"EXT": "1", "COUNT": "2"}))
+	if !l.Ext || l.Extended || !l.ExportImpls || l.ExpectDir != "expectations/ext" || l.ResultsDir != "results/ext" {
+		t.Fatalf("ext lane = %+v", l)
+	}
+	want := []string{"test", "-json", "-count=2", "./ext"}
+	if args := l.Args(); !slices.Equal(args, want) {
+		t.Fatalf("ext Args = %v, want %v", args, want)
+	}
+}
+
+// The extension lanes stand alone: each has one set of expectations and results.
+func TestFromEnvRejectsMixedExtensionLanes(t *testing.T) {
+	for _, vars := range []map[string]string{
+		{"EXT": "1", "EXTENDED": "1"},
+		{"EXT": "1", "SLOW": "1"},
+		{"EXTENDED": "1", "SLOW": "1"},
+		{"EXT": "1", "CONFORMANCE_OS": "macos"},
+		{"EXTENDED": "1", "CONFORMANCE_OS": "windows"},
+	} {
+		if _, err := matrix.FromEnv(laneEnv(vars)); err == nil {
+			t.Errorf("%v: want an error", vars)
+		}
+	}
+	for _, vars := range []map[string]string{{"EXT": "1"}, {"EXTENDED": "1", "COMBO": "rust-go"}} {
+		if _, err := matrix.FromEnv(laneEnv(vars)); err != nil {
+			t.Errorf("%v: %v", vars, err)
+		}
+	}
+}
+
+// With ExportImpls (the ext lane only) each combo's process learns which implementation
+// each side is; otherwise the parity suite stays implementation-blind, even if the
+// variables are set in the ambient environment.
+func TestRunExportsImplsOnlyWhenAsked(t *testing.T) {
+	t.Setenv("CHISEL_CLIENT_IMPL", "ambient")
+	t.Setenv("CHISEL_SERVER_IMPL", "ambient")
+	for _, export := range []bool{false, true} {
+		fr := &fakeRunner{}
+		_, err := matrix.Run(matrix.Config{OutDir: t.TempDir(), Runner: fr.run, ExportImpls: export})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, c := range matrix.Combos() {
+			client, server := envOf(fr.envs[i], "CHISEL_CLIENT_IMPL"), envOf(fr.envs[i], "CHISEL_SERVER_IMPL")
+			if export && (client != c.Client || server != c.Server) {
+				t.Errorf("%s: impls = %q, %q", c.Name(), client, server)
+			}
+			if !export && (client != "" || server != "") {
+				t.Errorf("%s: impls leaked into the parity suite: %q, %q", c.Name(), client, server)
+			}
+		}
 	}
 }

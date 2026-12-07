@@ -1,11 +1,14 @@
 package harness_test
 
 import (
+	"bytes"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -13,6 +16,7 @@ import (
 	"time"
 
 	"github.com/jpillora/chisel/conformance/harness"
+	"golang.org/x/crypto/ssh"
 )
 
 // conformance:tags mvp
@@ -312,5 +316,103 @@ func TestLogTimesRecordsWhenEachLineArrived(t *testing.T) {
 	}
 	if gap := ts[1].Sub(ts[0]); gap < 300*time.Millisecond || gap > 3*time.Second {
 		t.Fatalf("gap between the two tick lines was %s, want about 400ms", gap)
+	}
+}
+
+// Decision 0005 §6: extension flags go only to a chisel-rs side; Go chisel rejects them.
+func TestExtendedAddsTheFlagOnlyForRust(t *testing.T) {
+	if got := harness.Extended("rust", "-v"); !slices.Equal(got, []string{"--extended", "-v"}) {
+		t.Errorf("rust: %q", got)
+	}
+	if got := harness.Extended("go", "-v"); !slices.Equal(got, []string{"-v"}) {
+		t.Errorf("go: %q", got)
+	}
+}
+
+// Outside the extension lane the implementations are unknown, so a combo-bound test skips.
+func TestRequireComboSkipsOutsideItsCombo(t *testing.T) {
+	t.Setenv("CHISEL_CLIENT_IMPL", "go")
+	t.Setenv("CHISEL_SERVER_IMPL", "rust")
+	ran := map[string]bool{}
+	for _, c := range [][2]string{{"go", "rust"}, {"rust", "rust"}} {
+		t.Run(c[0]+"-"+c[1], func(t *testing.T) {
+			harness.RequireCombo(t, c[0], c[1])
+			ran[c[0]+"-"+c[1]] = true
+		})
+	}
+	if !ran["go-rust"] || ran["rust-rust"] {
+		t.Fatalf("ran = %v, want go-rust only", ran)
+	}
+}
+
+// A test of a chisel-rs client feature that any server takes (decision 0012: a chain's
+// servers are plain chisel) runs in every combo with that client, and skips elsewhere.
+func TestRequireClientSkipsOtherClients(t *testing.T) {
+	ran := map[string]bool{}
+	for _, c := range [][2]string{{"rust", "go"}, {"rust", "rust"}, {"go", "rust"}, {"", ""}} {
+		t.Run(c[0]+"-"+c[1], func(t *testing.T) {
+			t.Setenv("CHISEL_CLIENT_IMPL", c[0])
+			t.Setenv("CHISEL_SERVER_IMPL", c[1])
+			harness.RequireClient(t, "rust")
+			ran[c[0]+"-"+c[1]] = true
+		})
+	}
+	if !ran["rust-go"] || !ran["rust-rust"] || ran["go-rust"] || ran["-"] {
+		t.Fatalf("ran = %v, want rust-go and rust-rust only", ran)
+	}
+}
+
+// Decision 0006 §1: a client key is an unencrypted OpenSSH ed25519 key, made per run (no key
+// material in the repo); its public half is an authorized_keys line, fingerprinted as
+// ssh-keygen -lf prints it.
+func TestNewClientKeyIsAnOpenSSHEd25519Pair(t *testing.T) {
+	k := harness.NewClientKey(t)
+	pem, err := os.ReadFile(k.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.ParsePrivateKey(pem)
+	if err != nil {
+		t.Fatalf("private key: %v", err)
+	}
+	pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(k.Public))
+	if err != nil {
+		t.Fatalf("public key %q: %v", k.Public, err)
+	}
+	if pub.Type() != ssh.KeyAlgoED25519 || !bytes.Equal(pub.Marshal(), signer.PublicKey().Marshal()) {
+		t.Fatalf("public key %q does not match the private key", k.Public)
+	}
+	if k.Fingerprint != ssh.FingerprintSHA256(pub) || !strings.HasPrefix(k.Fingerprint, "SHA256:") {
+		t.Fatalf("fingerprint %q", k.Fingerprint)
+	}
+	if other := harness.NewClientKey(t); other.Public == k.Public {
+		t.Fatal("two keys are the same")
+	}
+}
+
+// Decision 0006 §2: the identities file is JSON, name -> keys and remotes; Write replaces it
+// in one step, as a live reload expects.
+func TestIdentitiesFileWritesAndReplaces(t *testing.T) {
+	k := harness.NewClientKey(t)
+	f := harness.NewIdentitiesFile(t, map[string]harness.Identity{
+		"alice": {Keys: []string{k.Public}, Remotes: []string{"^127.0.0.1:1$"}},
+	})
+	read := func() map[string]map[string][]string {
+		b, err := os.ReadFile(f.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got map[string]map[string][]string
+		if err := json.Unmarshal(b, &got); err != nil {
+			t.Fatalf("%s: %v", b, err)
+		}
+		return got
+	}
+	if got := read(); got["alice"]["keys"][0] != k.Public || got["alice"]["remotes"][0] != "^127.0.0.1:1$" {
+		t.Fatalf("got %v", got)
+	}
+	f.Write(t, map[string]harness.Identity{"bob": {Keys: []string{k.Public}}})
+	if got := read(); len(got) != 1 || got["bob"] == nil {
+		t.Fatalf("after Write: %v", got)
 	}
 }

@@ -1,8 +1,16 @@
 # 0007: VPN mode over the SSH session (option A)
 
-Status: proposed (bead crs-10g.2.1, parent crs-10g.2, epic crs-10g). Design only; the
-orchestrator reviews it before any implementation. Numbered 0007: 0006 is reserved for the client
-identity design (crs-10g.6.1).
+Status: accepted (bead crs-10g.2.1, parent crs-10g.2, epic crs-10g); implemented in part. Built:
+the capability and wire (crs-10g.2.2), the server's egress forwarder (crs-10g.2.3), addresses and
+policy (crs-10g.2.4), userspace mode and the packet-device engine (crs-10g.3). Open: UDP, ICMP and
+MTU end to end (crs-10g.2.5), benchmarks (crs-10g.2.6) and the platform adapters (crs-10g.4, .5,
+.14 to .16).
+
+Amended by [0013](0013-reverse-vpn.md) (the reverse VPN supersedes the one-way rule, see
+Consequences).
+
+Amended by [0013](0013-reverse-vpn.md) (the reverse VPN supersedes the one-way rule, see
+Consequences).
 
 Builds on [0004](0004-embedding-api.md) (embedding API) and [0005](0005-extension-mode.md)
 (`--extended`, the capability offer in `config`, `name@domain` wire names, extensions only add).
@@ -31,10 +39,11 @@ The maintainer wants "connect to a chisel server and get a VPN", with these deci
 ### 1. Architecture: flows, not packets
 
 ```text
- apps ──► [TUN fd | packet stream | local SOCKS5/HTTP]          client
-              │
-        userspace TCP/IP stack (smoltcp) ── terminates every TCP and UDP flow
-              │ one SSH channel per flow                 one packet channel (ICMP)
+ apps ──► [TUN fd | packet stream]       [local SOCKS5/HTTP]          client
+              │                                 │
+        userspace TCP/IP stack (smoltcp)        │ (already terminated by the OS's TCP)
+        terminates every TCP and UDP flow       │
+              │ one SSH channel per flow ◄──────┘              one packet channel (ICMP)
   ════════════╪══════════ chisel SSH session over WebSocket ═══╪════════════
               ▼                                                 ▼         server
         egress forwarder: connect()/UDP sockets      unprivileged ICMP sockets
@@ -43,9 +52,11 @@ The maintainer wants "connect to a chisel server and get a VPN", with these deci
 ```
 
 The client engine owns a userspace TCP/IP stack (smoltcp, 0BSD) fed by a **packet device**: a TUN
-file descriptor, a platform packet stream, or nothing at all in pure userspace mode (§8). The
-stack accepts each new TCP connection and UDP flow addressed to a VPN route, and the engine carries
-it to the server as an ordinary **flow**:
+file descriptor or a platform packet stream (§8). The stack accepts each new TCP connection and
+UDP flow addressed to a VPN route, and the engine carries it to the server as an ordinary
+**flow**. In pure userspace mode there is no device and no stack: the local SOCKS5/HTTP proxy
+receives connections the OS has already terminated, and opens the same flows directly (§8,
+crs-10g.3).
 
 - **TCP:** the client stack completes the handshake locally only once the server has connected to
   the destination (§5), then pipes bytes both ways over one SSH channel. The server opens a plain
@@ -141,12 +152,31 @@ Because the server egresses with its own sockets, the client's virtual address i
 beyond the server: it is the source address apps on the client see, and the key in server logs and
 stats. Nothing on the wire depends on it. So:
 
-- **Addresses are assigned by the server, per identity.** `--vpn` on the server enables the pool,
-  by default `100.64.0.0/10` (shared address space, as Tailscale uses) and an IPv6 ULA `/48` drawn
-  at random once and kept in the server's state file. A key identity (crs-10g.6) gets the same
-  address on every connection: it is derived from the key fingerprint, with collisions resolved by
-  probing. A password user gets one per session. crs-10g.2.4 implements this, and may add static
-  addresses in the authfile.
+- **The pool** is one IPv4 and one IPv6 prefix (crs-10g.2.4, review answer 2).
+  - **Default:** a `/16` inside `100.64.0.0/10` (shared address space) and a ULA `/48` inside
+    `fd00::/8`. Both are drawn from a SHA-256 of the server's host key fingerprint, not kept in a
+    state file:
+    - The pool is the same on every start with the same key (`--keyfile`, `--key`).
+    - A server with a random key gets a new pool on each start. Its clients must accept a new
+      fingerprint each time anyway.
+    - Each server has its own pool, so it rarely collides with another chisel server, Tailscale
+      (which uses all of `100.64.0.0/10`) or a CGNAT.
+  - **`--vpn-pool`** (repeatable; `Config.vpn_pool`) replaces either family: IPv4 `/8` to `/30`,
+    IPv6 `/16` to `/126`.
+  - The server logs `VPN address pool <v4>, <v6>` when it starts listening.
+- **Addresses are per identity.** Only key identities with a `vpn` entry have a VPN (0006 §8):
+  password sessions get none, so there are no per-session addresses.
+  - **Derived:** an identity's address comes from a SHA-256 of its *name*, not its key, so
+    adding or replacing a key keeps the addresses. It is the same on every connection and every
+    restart.
+  - **Collisions:** the next free address is probed. Static addresses are placed first, then the
+    derived ones in name order, so a new identity moves another only if both names hash to the
+    same address.
+  - **Excluded:** the network address and the IPv4 broadcast address are never given.
+  - **Static:** `address4` and `address6` in the `vpn` entry fix an identity's addresses. Each
+    must be inside the pool, not its network or broadcast address, and not already another
+    identity's. Otherwise the file fails to load, like any invalid identities file, and a reload
+    keeps the last good one.
 - **Routes are the intersection of what the client asks for and what policy allows** (§7). The
   client installs only granted routes (TUN adapters) or accepts only flows to them (userspace mode).
   The server enforces policy on every flow open anyway, so a client that lies about its routes gains
@@ -154,9 +184,16 @@ stats. Nothing on the wire depends on it. So:
 - **Full tunnel** (`0.0.0.0/0`, `::/0`) is allowed when policy allows it. The adapter must exclude
   the chisel server's own address (and the proxy's, when there is one) from the VPN route, or
   traffic loops. That is part of every adapter's contract (§8).
-- **DNS**: if the server grants resolvers, the client engine answers queries sent to the virtual
-  resolver address by forwarding them as `vpn-udp@D` flows. TUN adapters point the OS resolver
-  there (split DNS where the platform supports it).
+- **DNS** (decided in crs-10g.2.4): the server grants resolvers in setup. It runs no DNS server
+  and rewrites no names.
+  - **Which resolvers:** an identity's own `dns` list in its `vpn` entry replaces the server's
+    `--vpn-dns` (`Config.vpn_dns`). Each of an identity's own must be inside its `allow`, or the
+    file fails to load. From `--vpn-dns`, an identity gets only the resolvers its `allow` reaches.
+  - **None granted:** the reply has no `Dns`, and the client keeps its OS resolver.
+  - **Client side:** the client engine (crs-10g.3) forwards queries to a granted resolver as
+    `vpn-udp@D` flows. So a resolver is reached like any other destination, under the same
+    policy. TUN adapters point the OS resolver at the granted resolvers (split DNS where the
+    platform supports it).
 
 ### 4. The server's egress forwarder
 
@@ -213,14 +250,14 @@ design (0006, crs-10g.6.1); what VPN needs from it:
 - a `vpn` entry per user or key, absent meaning "no VPN for this identity", which is a setup failure;
 - `allow`: CIDR prefixes (and optionally ports and protocols, `10.0.0.0/8`, `10.1.2.3/32:443/tcp`)
   that this identity may reach, and that bound the routes it is granted;
-- optionally a static address, and resolvers.
+- optionally static addresses, `address4` and `address6`, and resolvers, `dns` (§3).
 
 The server checks every flow open and every packet against the session's identity's `allow`
 list, and refuses with `prohibited` otherwise. The authfile's existing address regexes keep
 governing plain `chisel` channels only. CIDRs, not regexes, because the destination is an IP and
 port: prefix matching is exact, whereas unanchored regexes over addresses are the trap documented
-in Go's `--authfile` help. Reloading the authfile applies to new flows, and does not interrupt
-established ones, like Go's remotes.
+in Go's `--authfile` help. Reloading the authfile applies to new flows, and closes the established
+flows the new policy no longer allows (unlike Go's remotes, which a reload leaves running).
 
 ### 8. The platform adapter interface
 
@@ -245,7 +282,18 @@ Provided implementations:
 |---|---|---|
 | `TunFd::from_raw_fd(fd)` | Linux (a user-owned TUN, crs-10g.4), Android `VpnService`, iOS/macOS Network Extension packet tunnel (via `packetFlow` bridged to an fd or callbacks) | the platform adapter, from `VpnSetup` (below) |
 | `Wintun` | Windows, through a privileged helper or service (crs-10g.5, crs-10g.14) | the helper |
-| none: `Userspace { socks5, http }` | everywhere, unprivileged (crs-10g.3) | nobody: apps use the local SOCKS5/HTTP proxy, which feeds the stack directly |
+| none: userspace mode, `VpnConfig { socks, http, .. }` | everywhere, unprivileged (crs-10g.3) | nobody: apps use the local SOCKS5 or HTTP proxy, or an embedder calls `Client::vpn_connect` |
+
+**Userspace mode opens flows directly** (crs-10g.3). A proxied connection reaches the client
+already terminated by the OS's own TCP on loopback, and the wire carries flows, not packets
+(§1). So the SOCKS5 and HTTP `CONNECT` proxies, and `Client::vpn_connect` for embedders, open a
+`vpn-tcp@D` flow per connection with no userspace stack in between. SOCKS5 `UDP ASSOCIATE` opens
+a `vpn-udp@D` flow per destination, reusing the SOCKS5 relay of `--socks5-udp`. A name is
+resolved by the client before its flow opens: through the granted resolvers, as `vpn-udp@D`
+flows to port 53 (§3), or the OS resolver when none is granted. Of its addresses, the first
+inside the granted routes is used. The stack (smoltcp) terminates the packets of a
+device: TUN adapters (crs-10g.4) and `DeviceEnd`. This is where Tailscale needs its userspace
+stack and chisel does not: Tailscale's transport is WireGuard packets.
 
 The adapter's whole job is to obtain the device and apply `VpnSetup`: addresses, routes (minus the
 server's own address), DNS and MTU. Everything else (stack, flows, policy errors, stats,
@@ -255,23 +303,70 @@ for the adapter to re-apply.
 
 ### 9. Embedding API (0004)
 
-Additive, extension-gated (0005 §7):
+Additive, extension-gated (0005 §7). As built in crs-10g.2.4 and crs-10g.3, in
+`chisel_rs::client::vpn` (documented there, with an example):
 
 ```rust
-// chisel_rs::vpn (feature "vpn")
-pub struct VpnConfig { pub routes: Vec<IpNet>, pub device: Device, /* non_exhaustive */ }
-pub enum Device { Packets(Box<dyn DynPacketDevice>), Userspace { socks5: Option<SocketAddr>, http: Option<SocketAddr> } }
-pub struct VpnSetup { pub address4: Option<IpNet>, pub address6: Option<IpNet>, pub routes: Vec<IpNet>, pub mtu: usize, pub dns: Vec<IpAddr> }
+pub struct VpnConfig { pub routes: Vec<Route>, pub mtu: usize,                      // non_exhaustive
+                       pub device: Option<PacketDevice>, pub socks: Option<SocketAddr>,
+                       pub http: Option<SocketAddr> }
+// VpnConfig::new(device): a packet device; VpnConfig::default(): userspace mode
+pub struct Route;            // "10.0.0.0/8".parse()?; addr(), prefix_len(), contains(ip)
+pub fn packet_device(capacity: usize) -> (PacketDevice, DeviceEnd);  // DeviceEnd: the embedder's mpsc pair
+pub struct VpnSetup { pub address4: Option<Ipv4Addr>, pub address6: Option<Ipv6Addr>,
+                      pub routes: Vec<Route>, pub mtu: usize, pub dns: Vec<IpAddr> }  // non_exhaustive
+pub enum VpnError { NotNegotiated, Refused(String), Failed(String) }                 // non_exhaustive
 
-client::Config.vpn: Option<VpnConfig>        // requires extended = true, else Client::new fails
-client::Client::vpn_setup(&self) -> impl Stream<Item = VpnSetup>   // what to apply, on each (re)connect
-server::Config.vpn: Option<ServerVpnConfig>  // pool prefixes; requires extended = true
+client::Config.vpn: Option<VpnConfig>   // requires extended = true, else Client::new fails
+client::Client::vpn(&self) -> Option<Result<VpnSetup, VpnError>>   // the current connection's
+client::Client::vpn_updates(&self) -> Option<VpnUpdates>   // next().await: each (re)connect's outcome
+client::Client::vpn_connect(&self, dst: SocketAddr) -> io::Result<VpnStream>   // a vpn-tcp@D flow
+server::Config.vpn: bool, .vpn_pool: Vec<String>, .vpn_dns: Vec<String>   // need extended (§3)
 ```
 
-Errors gain variants (`Error::Vpn(...)`), additive under `#[non_exhaustive]`. The CLI maps flags
-onto this: `chisel client --extended --vpn-route 10.0.0.0/8 --vpn-socks 127.0.0.1:1080 …` for
-userspace mode, `--vpn-tun-fd N` for an fd handed over by a launcher, and `chisel server --extended
---vpn`. Flag details are crs-10g.2.4's.
+Differences from the first sketch:
+- **The packet device is a pair of `mpsc` queues** (`packet_device`), not a trait object. A TUN
+  adapter owns the `DeviceEnd`. Userspace mode is no device at all (`device: None`).
+- **The `vpn` cargo feature** (crs-10g.3) keeps smoltcp out of plain builds, so it comes with
+  the stack (§8), not with userspace mode, which needs none. It is additive and off by default
+  (`chisel-rs-client/vpn`, forwarded as `chisel-rs/vpn`), adds no public item, and changes one
+  behaviour: a packet device's TCP and UDP are terminated by the stack and carried as flows,
+  where without it every packet crosses the packet channel and the server drops all but ICMP.
+  CI builds, lints and tests it on, and `cargo semver-checks` runs with all features as well as
+  the defaults.
+- **`vpn_connect` errors are `io::Error`s** of the kind a local connect would give:
+  `ConnectionRefused` for a closed port, `PermissionDenied` for the server's policy,
+  `NetworkUnreachable` outside the granted routes, `NotConnected` without a VPN.
+- **Addresses are plain `Ipv4Addr`/`Ipv6Addr`:** a client's address is always one host.
+- **Errors:** the VPN never fails the client, so they are a `VpnError` from `vpn()`, not an
+  `Error` variant.
+- **Server settings** are flat fields, like the rest of `server::Config`, not a nested struct.
+
+**CLI.** `chisel server --extended --vpn [--vpn-pool P]… [--vpn-dns R]…` (§3), and
+`chisel client --extended --identity K --vpn-socks [ADDR:]PORT --vpn-http [ADDR:]PORT
+[--vpn-route NET]… <server> [remote]…` for userspace mode (crs-10g.3), with either proxy or
+both: with one, no remote is needed.
+`--vpn-tun-fd N`, for an fd from a launcher, comes with crs-10g.4.
+
+**The engine as built** (crs-10g.3, `crates/client/src/vpn/engine.rs`). smoltcp runs as a
+medium-IP interface in "any IP" mode, with its own addresses (RFC 7600's `192.0.0.8`, RFC 6666's
+`100::1`) as the gateway of default routes, so it accepts packets for every destination. The
+engine reads the device's packets itself:
+
+- a **SYN** is held while `vpn-tcp@D` opens (the route check is the same as `vpn_connect`'s). Then
+  a socket listening on the destination takes it. Retransmitted SYNs wait for the open. A flow
+  that fails is answered with RST (refused, timed out, any dial error), ICMP "network
+  unreachable" (outside the routes) or "administratively prohibited" (the server's policy).
+  The socket buffers are 64 KiB each way, and a flow's bytes cross only as the other side has
+  room, so one slow app backs up its own SSH window only (§5);
+- **UDP** is not given to smoltcp: each (source, destination) is a `vpn-udp@D` flow, opened at
+  the first datagram, with a bounded queue (a full one drops), closed idle after
+  `CHISEL_UDP_DEADLINE`, at most `CHISEL_UDP_MAX_CONNS` open, and its replies are built as
+  UDP packets from the destination;
+- **everything else** goes to the packet channel, unless it is over its MTU: then the device
+  gets ICMP "fragmentation needed" or ICMPv6 "packet too big" naming that MTU (§6).
+
+The stack's MTU is `VpnConfig.mtu` (1500 when `0`).
 
 ### 10. Test plan
 
@@ -292,7 +387,7 @@ extended-but-alone lane (0005 §5) must stay green with `vpn` compiled in.
 - **Extension suite (`conformance/ext/`, 0005 §6):**
   - rust-rust `TestExtVpn…` in userspace mode: `curl` through the VPN's SOCKS5 port to a test
     server behind the chisel server, UDP via a DNS-style echo, policy refusal, address stability
-    per key, and a reload changing policy for new flows only;
+    per key, and a reload changing policy for new flows and closing the disallowed established ones;
   - go-rust / rust-go `TestExtVpnFallback…`: the VPN fails with the named error, and plain remotes
     in the same session work.
 - **Linux TUN lane (CI, GitHub-hosted, `sudo` only to create a user-owned TUN once):** the same
@@ -304,8 +399,11 @@ extended-but-alone lane (0005 §5) must stay green with `vpn` compiled in.
 - One engine and one wire protocol on every platform. The platform code is device and route
   plumbing only.
 - No TCP-in-TCP, no privileges on the server, and none on the client in userspace mode.
-- The VPN is NAT-like: clients reach destinations through the server, and destinations cannot
-  reach clients (use `R:` remotes for that). Peer-to-peer between clients is not a goal of v1.
+- The VPN is NAT-like: clients reach destinations through the server. **Superseded by
+  [0013](0013-reverse-vpn.md):** a client may now offer its own network, so destinations on the
+  server side (through the server's proxies, or other VPN clients through the hub) can reach it.
+  That is extended mode only, opt-in on both sides, and the forward direction here is unchanged.
+  Peer-to-peer between clients, outside the server, is still not a goal.
 - Each flow costs an SSH channel open (one round trip to the server) before the client's TCP
   handshake completes. A connection's first byte therefore takes one extra RTT, like any proxy.
 - New dependency: smoltcp, behind the off-by-default `vpn` feature.
@@ -315,7 +413,15 @@ extended-but-alone lane (0005 §5) must stay green with `vpn` compiled in.
 1. The `@D` domain (inherited from 0005).
 2. Default pool `100.64.0.0/10`: it collides with Tailscale's (and with CGNAT) on machines that
    run both. Should the default instead be drawn from a random `/16` of `100.64.0.0/10` per server?
+   *Answered:* yes, a `/16` inside `100.64.0.0/10` plus a ULA `/48` inside `fd00::/8`, derived from
+   the server's host key fingerprint rather than drawn at random on each start (§3). The pool is
+   then stable across restarts with the same key, with no state file to keep, and each server's
+   pool rarely collides with another's or with Tailscale's. Merged in
+   `crates/core/src/vpn/pool.rs`; see B-192 in `docs/behaviour.md`.
 3. ICMP on Windows servers has no unprivileged route. Is "unsupported" acceptable there for v1?
+   *Answered:* yes. Windows has no unprivileged ICMP sockets, so ping is unsupported on Windows VPN servers in v1;
+   TCP and UDP flows are unaffected. The server logs `vpn: ICMP echo is unsupported on this
+   server: <reason>` once. See B-194 in `docs/behaviour.md` and the `--vpn` help.
 4. Should a client whose VPN cannot be set up exit (VPN as the reason for running), or keep running
    with plain remotes only? This design picks "keep running, log an error" for embedders, and makes
    the CLI exit when `--vpn-*` was the only thing asked for.
@@ -326,7 +432,8 @@ extended-but-alone lane (0005 §5) must stay green with `vpn` compiled in.
    behind `--extended --vpn`, exercised with a test `PacketDevice` and stub egress.
 2. crs-10g.2.3: the server's egress forwarder: TCP dial and UDP sockets through the existing code,
    the per-flow policy check, and unprivileged ICMP sockets.
-3. crs-10g.3: the client engine (smoltcp) and userspace mode (SOCKS5/HTTP front).
+3. crs-10g.3: userspace mode (SOCKS5/HTTP front, opening flows directly), then the client engine
+   (smoltcp) for packet devices.
 4. crs-10g.2.4: addresses, routes, DNS, and the flags.
 5. crs-10g.2.5: UDP, ICMP and MTU end to end; then the platform adapters (crs-10g.4, .5, .14-.16)
    and crs-10g.2.6 (benchmarks, docs).

@@ -1,7 +1,6 @@
 # 0011: Dynamic port mappings at run time, with a server-side allowlist
 
-Status: proposed (bead crs-10g.7, epic crs-10g). Design only; the orchestrator reviews it before
-implementation.
+Status: accepted and implemented (bead crs-10g.7, epic crs-10g): steps 1 to 4, and the Windows named pipe of §8.
 
 Builds on [0004](0004-embedding-api.md) (embedding API), [0005](0005-extension-mode.md)
 (`--extended`, the capability offer, `name@domain` wire names, extensions only add),
@@ -116,11 +115,28 @@ How a requested mapping is checked:
 
 - **Forward** `local:host:port[/proto]`:
   - The `host:port/proto` must match a `forward` rule.
-  - For a CIDR rule given a host name, the server resolves it **once**. It checks every address, and
-    dials the checked address, not the name again. That way a DNS answer that changes between the
-    check and the dial (rebinding) cannot reach an unlisted address.
+  - For a CIDR rule given a host name, the server resolves it **once** and checks each address. It
+    keeps the allowed ones, in the resolver's order, and dials only those, never the name again;
+    it refuses the mapping only when none is allowed. A disallowed address is never reached, a
+    dual-stack name (`localhost` answering `::1` before `127.0.0.1`) still works under an IPv4
+    rule, and a DNS answer that changes between the check and the dial (rebinding) cannot reach
+    an unlisted address.
   - For a host-name rule, the server dials the name as resolved at connection time. That is what the
     operator allowed, and the doc says so.
+  - **Internal addresses** (answer to open question 3, crs-t6dx): loopback (`127.0.0.0/8`,
+    `::1`), link-local (`169.254.0.0/16`, which holds cloud metadata at `169.254.169.254`, and
+    `fe80::/10`) and unspecified (`0.0.0.0`, `::`) addresses, IPv4-mapped ones included, are
+    refused unless a CIDR rule names them explicitly: only a rule whose prefix lies wholly
+    within one of those blocks reaches them (`127.0.0.1/32`, `127.0.0.0/8`,
+    `169.254.169.254`). A broad rule (`0.0.0.0/0`, `::/0`, `169.254.0.0/15`) never does, and a
+    host-name rule never does either, whatever the name resolves to. The same holds for the
+    NAT64 (`64:ff9b::/96`) and 6to4 (`2002::/16`) forms of those addresses, and for the other
+    cloud metadata endpoints (`100.100.100.200`, `192.0.0.192`, `168.63.129.16`,
+    `fd00:ec2::254`). An IPv4-mapped destination (`::ffff:a.b.c.d`) is dialled as IPv4, so only
+    a rule inside `::ffff:0:0/96` reaches it: `::/0` does not (security review crs-wwxa.8).
+    This is the same check
+    as a VPN identity's `vpn.allow` (0007), one implementation shared by both
+    (`chisel_core::prefix`).
   - The local side is the client's own business.
 - **Reverse** `R:bind:port:host:port[/proto]`: the server-side `bind:port/proto` must match a
   `reverse` rule. The client-side destination is the client's own business (it dials locally).
@@ -137,7 +153,7 @@ requests one at a time, so each reply reflects all earlier requests on that sess
 | Request | Payload | Success reply |
 |---|---|---|
 | `mapping-add@D` | `{"Id":"web","Remote":"R:127.0.0.1:20080:localhost:3000","Replace":false}` | `{"Id":"web","Bound":"127.0.0.1:20080"}` (reverse) or `{"Id":"web"}` (forward) |
-| `mapping-remove@D` | `{"Id":"web","Drain":"0s"}` | `{"Id":"web","Closed":3}`, the number of live connections closed |
+| `mapping-remove@D` | `{"Id":"web","Drain":"0s"}` | `{"Id":"web","Closed":3}`, the number of live connections closed; with a non-zero `Drain`, `{"Id":"web","Closed":0,"Draining":3}` (`Draining` is left out when zero) |
 | `mapping-list@D` | `{}` | `{"Mappings":[{"Id":"web","Remote":"…","Conns":2,"Since":"…"}]}` |
 
 - **Failure replies** carry a reason code and text: `{"Code":"denied","Text":"reverse bind 0.0.0.0:8080 not allowed for alice"}`.
@@ -156,6 +172,21 @@ requests one at a time, so each reply reflects all earlier requests on that sess
     destination per connection. Teardown can find every connection of a mapping. After the open the
     channel is a byte stream (TCP), or uses `vpn-udp@D`'s `uint16`-length datagram framing for `/udp`
     mappings (0007 §2.3).
+  - **UDP** (crs-mpln): a `mapping-conn@D` channel is one *peer's* flow, not one connection.
+    The framing has no source address, so each peer (the source of the datagrams on the
+    listening socket) gets its own channel, opened at its first datagram, and the datagrams that
+    come back on it go to that peer.
+    - The entry (the client's local socket of a forward mapping, the server's bound socket of a
+      reverse one) keeps a bounded queue per flow and drops when it is full, as 0007 §5 does.
+      A flow closes after `CHISEL_UDP_DEADLINE` without a datagram either way, and the next
+      datagram from that peer opens another. At most `CHISEL_UDP_MAX_CONNS` flows are open per
+      mapping, and a rule's `conns` lowers that further; a datagram for one more is dropped.
+    - The exit connects a UDP socket to the registered destination, so only the replies of that
+      destination come back. A forward mapping's server connects it to the first allowed address
+      of the resolver's answer, since UDP has no failed connect to move on from.
+    - The id check, the policy check (for proto `udp`: a rule for `tcp` does not allow it) and
+      the re-check on a reload are those of a TCP mapping. A `Replace` that changes the
+      protocol binds anew.
 - **Why not reuse `config` remotes or the `chisel` channel:** 0005 forbids changing their meaning.
   The `chisel` channel lets the client name any destination its regex ACL allows; a mapping channel
   can only reach what was registered and authorised.
@@ -181,13 +212,20 @@ real.
 - **Remove (and `Replace`):** under the session's mapping lock, the server marks the id gone, so new
   `mapping-conn@D` opens for it fail `prohibited`. Then it:
   1. closes a reverse listener (dropped, not just asked to stop);
-  2. closes the mapping's live channels (both sockets closed), or lets them drain up to `Drain`
-     (≤ 60s) and then closes the rest;
+  2. closes the mapping's live channels (both sockets closed), or, with a non-zero `Drain`
+     (≤ 60s), hands them to a drain that ends the moment they have all ended and closes the rest
+     at the deadline;
   3. replies.
 
-  When the client sees success, nothing listens on the old bind and no old connection remains. The
-  client does the same for forward mappings: close the local listener, close the live connections,
-  then report.
+  With a zero `Drain`, when the client sees success, nothing listens on the old bind and no old
+  connection remains. With a non-zero one the reply comes after step 1 and does not wait: the
+  server replies from the session loop, which also carries the draining connections, so a reply
+  held back until the drain ended would stop them (crs-5xdo). The reply says how many connections
+  are `Draining`; they close by the deadline, and the session ending closes them at once. The id
+  and the bind are free from the reply on, so the mapping can be added again while its old
+  connections drain. The
+  client does the same for forward mappings: close the local listener, let the live connections
+  drain up to `Drain`, close the rest, then report.
 - **A new connection racing a remove:** the id check and the connection registration happen under
   the same lock as the removal, so a connection either is registered before the removal (and gets
   closed by it), or is refused.
@@ -267,6 +305,13 @@ same operations as newline-delimited JSON on a Unix socket (Windows: a named pip
   `mapping.list`), so the GUI can drive a CLI client and a daemon the same way.
 - `chisel mapping --control <path> add web R:127.0.0.1:20080:localhost:3000` (and `remove`, `list`)
   is a thin client for it.
+- **Implemented shapes** (crs-10g.7 step 4; 0010 left them open). A request is one JSON line:
+  `{"cmd":"mapping.add","id":…,"remote":…,"replace":false}`, `{"cmd":"mapping.remove","id":…,
+  "drain":"0s"}` or `{"cmd":"mapping.list"}`. A reply is one line: `{"ok":true,"mapping":{…}}`,
+  `{"ok":true,"closed":n}` or `{"ok":true,"mappings":[…]}`, where a mapping is `{"id","remote",
+  "state":"active"|"failed","reason"?,"bound"?}`; or `{"ok":false,"error":{"code","text"}}` with the
+  wire's refusal codes, plus `not-negotiated`, `connection` and `bad-request`. A client with
+  `--control` needs no static remote. Unix only; no Windows pipe yet.
 - The GUI (crs-10g.8, 0010) either embeds the engine and calls the API, or talks to an engine host
   over its local IPC. Both paths share one implementation.
 
@@ -333,13 +378,27 @@ The parity suite is untouched, and passes in the 0005 `EXTENDED=1` lane with map
 2. Should port `0` (server picks a free port within an allowed range) be allowed for reverse
    mappings? It's convenient for ad hoc sharing, but the bound port then comes from the server, and
    policy only checks the range.
+   *Answered:* no. A mapping's ports run from 1 to 65535 (`crates/core/src/mappings.rs` rejects
+   anything else), so the port a policy checked is the port that gets bound, not one the server
+   chose afterwards. A client that wants a free port picks one itself.
 3. Should host-name forward rules also resolve and check against a deny list (for example cloud
    metadata `169.254.169.254`, loopback)? This design leaves name rules dialled by name, and
    recommends CIDR rules wherever an address is known.
+   *Answered:* loopback, link-local and unspecified addresses are refused unless a CIDR rule
+   names them explicitly, for name rules and broad CIDR rules alike (§3, "Internal addresses").
 4. A server-to-client notification (`mapping-changed@D`) instead of the 30 s list poll: worth a
    capability version 2?
 5. Should `--control` accept a TCP address guarded by a token, for platforms without Unix sockets?
    This design says no.
+   *Answered:* no. The control socket is Unix only, `0600` and checked against the peer's user
+   (§8). A local TCP port would let any local user reconfigure the tunnel, and the socket's own
+   permissions are the guard. On Windows the named pipe of §8 is the plan.
+   Neither is merged yet: the CLI has no `--control`, and the embedding API is the surface for
+   now.
+6. How do host-name forward rules dial, and in what order? *Answered:* a name under a CIDR rule
+   is resolved once, through the server's resolver, only its allowed addresses are kept, in the
+   resolver's order, and only those are dialled, never the name again (§3). Merged in
+   `crates/server/src/mappings.rs`; the loopback and link-local rule is answer 3 (crs-t6dx).
 
 ## Implementation order (after acceptance)
 

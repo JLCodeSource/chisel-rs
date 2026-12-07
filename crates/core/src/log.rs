@@ -1,4 +1,7 @@
 //! Go's `cio.Logger`: `<prefix>: <msg>` lines with an info level and a `-v` debug level.
+//!
+//! [`Level`], [`LogSink`] and [`Record`] are visible because `chisel_rs::log` re-exports them:
+//! use them from there. The rest is internal, like everything else in this crate.
 
 use std::fmt;
 use std::sync::Arc;
@@ -57,9 +60,12 @@ impl fmt::Debug for LogSink {
 
 /// A handle's logger (Go's `cio.Logger`): a prefix, a debug switch, and a destination. Cheap
 /// to clone; everything that logs for a handle carries one.
+#[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct Logger {
     prefix: &'static str,
+    /// A sub-scope written at the start of every message (Go's `Fork`), if forked.
+    scope: Option<std::sync::Arc<str>>,
     verbose: bool,
     sink: Option<LogSink>,
 }
@@ -69,8 +75,22 @@ impl Logger {
     pub fn new(prefix: &'static str, verbose: bool, sink: Option<LogSink>) -> Logger {
         Logger {
             prefix,
+            scope: None,
             verbose,
             sink,
+        }
+    }
+
+    /// Go's `Logger.Fork`: the same logger, with `scope` (for example `hop#1(a:8080)`) at the
+    /// start of every message it emits, after any scope it already has.
+    pub fn fork(&self, scope: impl fmt::Display) -> Logger {
+        let scope = match &self.scope {
+            Some(outer) => format!("{outer}: {scope}"),
+            None => scope.to_string(),
+        };
+        Logger {
+            scope: Some(scope.into()),
+            ..self.clone()
         }
     }
 
@@ -120,7 +140,10 @@ impl Logger {
         if level == Level::Debug && !self.verbose {
             return;
         }
-        let message = message.to_string();
+        let message = match &self.scope {
+            Some(scope) => format!("{scope}: {message}"),
+            None => message.to_string(),
+        };
         let record = Record {
             level,
             prefix: self.prefix,
@@ -131,6 +154,9 @@ impl Logger {
 }
 
 /// One info-level line through `logger`.
+///
+/// Hidden: exported only so chisel-rs-server and chisel-rs-client can use it; not chisel_rs API.
+#[doc(hidden)]
 #[macro_export]
 macro_rules! log_info {
     ($logger:expr, $($arg:tt)*) => {
@@ -139,6 +165,9 @@ macro_rules! log_info {
 }
 
 /// One debug-level line through `logger`, written only when it is verbose.
+///
+/// Hidden: exported only so chisel-rs-server and chisel-rs-client can use it; not chisel_rs API.
+#[doc(hidden)]
 #[macro_export]
 macro_rules! log_debug {
     ($logger:expr, $($arg:tt)*) => {
@@ -147,13 +176,18 @@ macro_rules! log_debug {
 }
 
 /// Go's `log.Ldate|log.Ltime` stamp for local time `now`.
-pub fn timestamp(now: chrono::NaiveDateTime) -> String {
-    now.format("%Y/%m/%d %H:%M:%S").to_string()
+#[doc(hidden)]
+pub fn timestamp(now: jiff::civil::DateTime) -> String {
+    now.strftime("%Y/%m/%d %H:%M:%S").to_string()
 }
 
 /// Print `line` to stderr with Go's timestamp, as `log.Print` does.
+#[doc(hidden)]
 pub fn print_stamped(line: &str) {
-    eprintln!("{} {line}", timestamp(chrono::Local::now().naive_local()));
+    eprintln!(
+        "{} {line}",
+        timestamp(jiff::ZonedDateTime::now().datetime())
+    );
 }
 
 #[cfg(test)]
@@ -162,10 +196,7 @@ mod tests {
 
     #[test]
     fn timestamp_matches_gos_date_and_time_flags() {
-        let now = chrono::NaiveDate::from_ymd_opt(2026, 1, 2)
-            .unwrap()
-            .and_hms_opt(3, 4, 5)
-            .unwrap();
+        let now = jiff::civil::date(2026, 1, 2).at(3, 4, 5, 0);
         assert_eq!(timestamp(now), "2026/01/02 03:04:05");
     }
 

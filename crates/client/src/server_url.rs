@@ -9,6 +9,10 @@ pub struct ServerUrl {
     pub host_port: String,
     /// Request path including any query; at least `/`.
     pub path: String,
+    /// The URL has a `user:pass@`. Go keeps it, and gorilla/websocket refuses a URL with one
+    /// ("User name and password are not allowed in websocket URIs"), so no connection attempt
+    /// can succeed: the credentials are never used, and never sent.
+    pub userinfo: bool,
 }
 
 impl ServerUrl {
@@ -42,7 +46,10 @@ pub fn parse_server_url(server: &str) -> Result<ServerUrl, String> {
     let tls = scheme.replacen("http", "ws", 1) == "wss";
     let split = rest.find(['/', '?']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(split);
-    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (userinfo, host) = match authority.rsplit_once('@') {
+        Some((_, host)) => (true, host),
+        None => (false, authority),
+    };
     if host.is_empty() {
         return Err(format!("invalid server URL: {server}"));
     }
@@ -63,6 +70,7 @@ pub fn parse_server_url(server: &str) -> Result<ServerUrl, String> {
         tls,
         host_port,
         path,
+        userinfo,
     })
 }
 
@@ -98,6 +106,14 @@ mod tests {
     #[test]
     fn https_is_tls() {
         assert!(parse_server_url("https://h:1").unwrap().tls);
+    }
+
+    #[test]
+    fn userinfo_is_noted_and_left_out_of_the_host() {
+        let u = parse_server_url("http://alice:secret@example.com:8080").unwrap();
+        assert!(u.userinfo);
+        assert_eq!(u.host_port, "example.com:8080");
+        assert!(!parse_server_url("example.com:8080").unwrap().userinfo);
     }
 
     #[test]

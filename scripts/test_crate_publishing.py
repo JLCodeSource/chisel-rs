@@ -7,14 +7,16 @@
   ship) and `publish = true`.
 - Every dependency on one of our crates has a `version` next to its `path`, which
   `cargo publish` needs.
+- No published crate ships a test helper: the files its `include` list packages hold no
+  `test_*` source (crs-3cx5).
 """
 
 import re
 import tomllib
 import unittest
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+from workflow_jobs import ROOT, workflow
+
 REPOSITORY = "https://github.com/JLCodeSource/chisel-rs"
 REQUIRED = (
     "description",
@@ -28,6 +30,12 @@ REQUIRED = (
     "include",
 )
 LIBRARIES = ("core", "tunnel", "client", "server")
+# Workspace crates for this tree's tests only: `publish = false`, and named by the crates
+# that use them as a path-only dev-dependency, which `cargo package` drops (crs-3cx5).
+DEV_ONLY = ("test-keys",)
+# Workspace binaries that are built and shipped by their own means, not published to crates.io
+# (crs-10g.5: the privileged TUN helper, installed by hand or by a package).
+UNPUBLISHED = ("tun-helper",)
 RUSSH = ROOT / "vendor" / "russh"
 
 
@@ -64,10 +72,34 @@ def dependency_tables(manifest):
             yield f"target.{target}.{key}", table.get(key, {})
 
 
+def packaged(crate):
+    """The files `cargo package` takes from `crate`: those its `include` globs match (every
+    published manifest has one), as paths relative to the crate. Read from the tree, so no
+    cargo, registry or network is needed."""
+    files = set()
+    for pattern in package(crate)["include"]:
+        files |= {p.relative_to(crate).as_posix()
+                  for p in crate.glob(pattern.lstrip("/")) if p.is_file()}
+    return sorted(files)
+
+
+def dev_only(crate, spec):
+    """Whether the path dependency `spec` of `crate` points at a dev-only crate."""
+    target = (crate / spec["path"]).resolve()
+    return any(target == (ROOT / "crates" / dev).resolve() for dev in DEV_ONLY)
+
+
 class CrateManifests(unittest.TestCase):
     def test_every_crate_dir_is_covered(self):
         dirs = sorted(p.name for p in (ROOT / "crates").iterdir() if (p / "Cargo.toml").is_file())
-        self.assertEqual(dirs, sorted(("cli",) + LIBRARIES))
+        self.assertEqual(sorted(set(dirs) - set(DEV_ONLY) - set(UNPUBLISHED)), sorted(("cli",) + LIBRARIES))
+
+    def test_dev_only_crates_are_never_published(self):
+        for dev in DEV_ONLY + UNPUBLISHED:
+            crate = ROOT / "crates" / dev
+            if (crate / "Cargo.toml").is_file():
+                with self.subTest(crate=dev):
+                    self.assertIs(package(crate).get("publish"), False)
 
     def test_package_names(self):
         for crate, name, _ in crates():
@@ -87,10 +119,24 @@ class CrateManifests(unittest.TestCase):
                 self.assertLessEqual(len(pkg["keywords"]), 5, "crates.io allows 5 keywords")
 
     def test_packages_ship_no_tests_or_fixtures(self):
+        """Judged on the files the include list selects, not its text, so a broad glob
+        (`/**/*.rs`) that would pull in `tests/` is caught too."""
         for crate, name, _ in crates():
-            for entry in package(crate).get("include", []):
-                with self.subTest(crate=name, entry=entry):
-                    self.assertNotRegex(entry, r"^/?(tests|benches|fixtures|examples)\b")
+            shipped = [f for f in packaged(crate)
+                       if re.match(r"(tests|benches|fixtures|examples)/", f)]
+            with self.subTest(crate=name):
+                self.assertEqual(shipped, [], f"{name} ships tests or fixtures")
+
+    def test_packages_ship_no_test_helpers(self):
+        """Test helpers (keys and passwords made at run time, temporary files) are for this
+        tree's tests only, never part of a published crate (crs-3cx5)."""
+        for crate, name, _ in crates():
+            if crate == RUSSH:
+                continue  # the fork ships upstream russh's own src/test_agent.rs as is
+            helpers = [f for f in packaged(crate)
+                       if re.search(r"(^|/)test_[^/]*\.rs$|(^|/)test_[^/]*/", f)]
+            with self.subTest(crate=name):
+                self.assertEqual(helpers, [], f"{name} ships test helpers")
 
     def test_libraries_say_they_are_internal(self):
         for lib in LIBRARIES:
@@ -119,7 +165,7 @@ class Binary(unittest.TestCase):
         self.assertIn("cargo install chisel-rs", (ROOT / "README.md").read_text())
 
     def test_release_builds_the_renamed_package(self):
-        text = (ROOT / ".github" / "workflows" / "release.yml").read_text()
+        text = workflow("release.yml")
         self.assertRegex(text, r"cargo build [^\n]*-p chisel-rs ")
 
 
@@ -136,6 +182,11 @@ class Dependencies(unittest.TestCase):
             for table, deps in dependency_tables(load(crate / "Cargo.toml")):
                 for dep, spec in deps.items():
                     if isinstance(spec, dict) and "path" in spec:
+                        if table.endswith("dev-dependencies") and dev_only(crate, spec):
+                            # No version, so `cargo package` drops it.
+                            with self.subTest(crate=name, table=table, dep=dep):
+                                self.assertNotIn("version", spec)
+                            continue
                         with self.subTest(crate=name, table=table, dep=dep):
                             self.assertIn("version", spec)
 

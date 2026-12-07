@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Lint a push's or a pull request's commits: Conventional Commit subjects and TDD order.
 
-usage: commit-lint BEFORE AFTER [--strict] [--default-branch NAME]
+usage: commit-lint BEFORE AFTER [--strict] [--base-branch NAME]
 
 Hard failures (exit 1):
   * (commits authored by dependabot[bot] are exempt from this rule)
@@ -24,9 +24,11 @@ Warnings (GitHub `::warning::` annotations; failures with --strict):
 Range: BEFORE..AFTER as in github.event.before/after, or a pull request's
 base.sha/head.sha (a base that moved on is handled as a rewrite). When BEFORE is all
 zeros (new branch) or not present in this clone (force push), commits are
-those reachable from AFTER but not from origin/<default-branch> (or the
-local branch). When BEFORE is not an ancestor of AFTER (rewritten branch),
-the merge base of the two is used. Merge commits are skipped.
+those reachable from AFTER but not from origin/<base-branch> (or the
+local branch). The base branch is where work branches are cut from: dev, not
+the repository's default branch main, which takes only release merges. When
+BEFORE is not an ancestor of AFTER (rewritten branch), the merge base of the
+two is used. Merge commits are skipped.
 """
 
 import argparse
@@ -176,9 +178,11 @@ def main(argv=None):
     ap.add_argument("before")
     ap.add_argument("after")
     ap.add_argument("--strict", action="store_true", help="treat warnings as failures")
-    ap.add_argument("--default-branch", default="main")
+    # --default-branch is the old spelling, kept so existing invocations still work.
+    ap.add_argument("--base-branch", "--default-branch", dest="base_branch", default="dev",
+                    help="branch work is cut from, for a first push's range (default: dev)")
     a = ap.parse_args(argv)
-    errors, warnings = lint(commits(a.before, a.after, a.default_branch))
+    errors, warnings = lint(commits(a.before, a.after, a.base_branch))
     for e in errors:
         print("::error title=commit-lint::" + e)
     for w in warnings:

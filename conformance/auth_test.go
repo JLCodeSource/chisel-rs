@@ -133,3 +133,23 @@ func TestServerOffersOnlyPasswordAuth(t *testing.T) {
 		t.Fatalf("server advertises %v, want only %v", got, want)
 	}
 }
+
+// After a refused password the server lists "password" again (Go's failureMsg.Methods, from
+// its only PasswordCallback): a client may try another password, as with a real sshd. Only a
+// raw SSH peer sees the list; x/crypto's client never retries a method.
+//
+// B-183
+// conformance:tags parity
+func TestServerListsPasswordAfterAWrongPassword(t *testing.T) {
+	srv := harness.StartServer(t, "--auth", "foo:bar")
+	got := harness.SSHAuthFailures(t, srv.Port, "foo", "wrong", "wrong again")
+	want := [][]string{{"password"}, {"password"}, {"password"}}
+	if len(got) != len(want) {
+		t.Fatalf("method lists %v, want %v", got, want)
+	}
+	for i := range want {
+		if !slices.Equal(got[i], want[i]) {
+			t.Fatalf("failure %d lists %v, want %v (all: %v)", i, got[i], want[i], got)
+		}
+	}
+}

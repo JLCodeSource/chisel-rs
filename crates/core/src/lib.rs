@@ -4,10 +4,15 @@
 //! This crate is an internal building block of [chisel-rs](https://crates.io/crates/chisel-rs),
 //! published only because `chisel-rs` depends on it. It has no stable API: embed chisel
 //! through `chisel_rs::server` and `chisel_rs::client` instead.
+#![deny(unsafe_code)]
 
 #[cfg(test)]
 mod build_version;
+#[doc(hidden)]
+pub mod fsperm;
 mod go_regex;
+#[doc(hidden)]
+pub mod identities;
 mod json;
 #[doc(hidden)]
 pub mod users;
@@ -25,22 +30,34 @@ pub mod config;
 pub mod duration;
 #[doc(hidden)]
 pub mod errno;
+pub mod extensions;
 #[doc(hidden)]
 pub mod keepalive;
 #[doc(hidden)]
 pub mod keys;
 #[doc(hidden)]
 pub mod lifecycle;
-#[doc(hidden)]
 pub mod log;
 #[doc(hidden)]
+pub mod mappings;
+#[doc(hidden)]
+pub mod offers;
+#[doc(hidden)]
 pub mod pid;
+#[doc(hidden)]
+pub mod policy;
+#[doc(hidden)]
+pub mod prefix;
+#[doc(hidden)]
+pub mod redact;
 #[doc(hidden)]
 pub mod remote;
 #[doc(hidden)]
 pub mod signal;
 #[doc(hidden)]
 pub mod tls;
+#[doc(hidden)]
+pub mod vpn;
 
 /// Entry points for the `fuzz/` crate only (feature `fuzzing`); not an API.
 #[cfg(feature = "fuzzing")]

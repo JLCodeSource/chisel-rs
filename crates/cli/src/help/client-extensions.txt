@@ -1,0 +1,31 @@
+  --chain        Reach the server through jump hops, in one command (like ssh -J): a list of
+                 servers (url1,url2), which inherit --tls-ca and --tls-skip-verify, or
+                 @file, a JSON chain file with each hop's own settings. Each hop is a plain
+                 chisel connection carried inside the previous one.
+  --identity     Path to an unencrypted OpenSSH ed25519 private key (or the key itself), for
+                 public-key authentication; defaults to the CHISEL_IDENTITY environment
+                 variable. A server that does not accept client keys (Go chisel, or
+                 chisel-rs without --extended) gets the --auth password instead.
+  --vpn-socks    VPN in userspace mode, unprivileged and with no TUN device: serve a
+                 SOCKS5 proxy into the VPN on this local address (a bare port listens
+                 on 127.0.0.1). Each connection through it is made by the server, on
+                 its own network; names resolve through the resolvers the server
+                 grants, else the OS's. Needs a server started with --extended --vpn
+                 whose identities file gives this client's --identity a vpn entry.
+                 With it, no remote is needed.
+  --vpn-http     VPN in userspace mode, as --vpn-socks, with an HTTP proxy (CONNECT
+                 only) on this local address; beside --vpn-socks or instead of it.
+  --vpn-route    A network to reach through the VPN, such as 10.0.0.0/8 (repeatable);
+                 the server grants it narrowed to the identity's policy. Without it,
+                 the client asks for everything the policy allows. Needs --vpn-socks
+                 or --vpn-http.
+  --control      Serve mapping changes on this Unix socket (mode 0600, owner only), for
+                 `chisel mapping --control <path> add|remove|list` or other tools, which
+                 add and remove port mappings while the client runs (needs an --identity
+                 whose server grants mappings). With it, no remote is needed.
+  --vpn-tun-fd   VPN over a TUN device (Linux, a build with the vpn feature): the number of
+                 an open file descriptor of a TUN created without packet information, which
+                 a launcher passed down or the TUN helper (chisel-tun-helper) returned. The
+                 client carries the device's packets and needs no privileges; addresses and
+                 routes are the helper's or yours to apply (see docs/vpn-tun.md). With it,
+                 no remote is needed; not with --vpn-socks or --vpn-http.

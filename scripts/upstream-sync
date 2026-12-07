@@ -6,7 +6,7 @@ usage: upstream-sync [--url URL] [--dry-run] TAG    merge upstream tag TAG (e.g.
 
 The merge is git's subtree merge (`-X subtree=upstream/chisel`) of the tag, made on the current
 branch as a merge commit "Merge upstream jpillora/chisel TAG", with UPSTREAM.md's
-"Current upstream" line moved to the tag. It refuses to run on main or with uncommitted
+"Current upstream" line moved to the tag. It refuses to run on main or dev or with uncommitted
 changes, and refuses a tag that does not contain the current upstream commit (an older or
 unrelated release). On a conflict it stops with the merge in progress and lists the files.
 --dry-run does the merge in a throwaway worktree and reports the outcome without changing
@@ -130,8 +130,9 @@ def sync(root, url, tag, dry):
     if dry:
         return dry_run(root, tag, sha)
     branch = git("symbolic-ref", "-q", "--short", "HEAD", cwd=root, check=False).stdout.strip()
-    if branch in ("", "main", "master"):
-        raise Refused("sync on a bead branch, never on main (or a detached HEAD)")
+    if branch in ("", "main", "master", "dev"):
+        raise Refused(f"sync on a bead branch, never on {branch or 'a detached HEAD'}"
+                      " (main, dev and master take only reviewed merges)")
     if git("status", "--porcelain", cwd=root).stdout.strip():
         raise Refused("uncommitted changes: commit or stash them first")
 

@@ -1,0 +1,43 @@
+# cargo-deny (bead crs-wwxa.1): advisories, bans, licences and sources, on the root workspace
+# and on fuzz/ (its own workspace). CI: .github/workflows/deny.yml, on pull requests and daily.
+# Run it locally with the two commands in that workflow.
+
+[graph]
+# Every feature, so the optional `vpn` and `fuzzing` code is checked as well.
+all-features = true
+
+[advisories]
+# RustSec. A vulnerable or unmaintained crate fails the check.
+ignore = []
+
+[licenses]
+# Permissive licences only, consistent with the project's MIT licence. A copyleft dependency
+# is a decision for the maintainer, not a line to add here.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "NCSA",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[bans]
+# Two versions of one crate are common while the ecosystem moves (rand, getrandom); they are
+# reported, not failed. Bans for particular crates go in `deny` below.
+multiple-versions = "warn"
+wildcards = "allow"
+deny = []
+
+[sources]
+# crates.io only. The vendored russh is a path dependency, which is not a source; no git.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

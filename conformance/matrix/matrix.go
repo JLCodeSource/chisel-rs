@@ -3,9 +3,11 @@
 package matrix
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"slices"
@@ -76,7 +78,14 @@ type Config struct {
 	OutDir string
 	Runner Runner
 	Combos []Combo // nil means all
+	// ExportImpls tells each combo's tests which implementation each side is, through
+	// ImplEnvs. Only the extension lane sets it: the parity suite stays implementation-blind.
+	ExportImpls bool
 }
+
+// ImplEnvs name the variables carrying each side's implementation ("go" or "rust") in the
+// extension lane (decision 0005 §6), for the client and the server.
+var ImplEnvs = [2]string{"CHISEL_CLIENT_IMPL", "CHISEL_SERVER_IMPL"}
 
 // Result is the outcome of one combo.
 type Result struct {
@@ -116,6 +125,9 @@ func (cfg Config) runCombo(i int, c Combo) (Result, error) {
 		"CHISEL_SERVER_BIN="+cfg.binFor(c.Server),
 		PortRangeEnv+"="+portRange(i),
 	)
+	if cfg.ExportImpls {
+		env = append(env, ImplEnvs[0]+"="+c.Client, ImplEnvs[1]+"="+c.Server)
+	}
 	out, err := cfg.Runner(env)
 	passed := err == nil
 	if err != nil && !errors.Is(err, ErrTestsFailed) {
@@ -128,12 +140,14 @@ func (cfg Config) runCombo(i int, c Combo) (Result, error) {
 	return Result{Combo: c, File: file, Passed: passed}, nil
 }
 
-// cleanEnv drops any ambient CHISEL_CLIENT_BIN/CHISEL_SERVER_BIN so only the
-// matrix's own values reach the child.
+// cleanEnv drops any ambient CHISEL_CLIENT_BIN/CHISEL_SERVER_BIN, port range and
+// implementation variables, so only the matrix's own values reach the child.
 func cleanEnv(env []string) []string {
+	owned := []string{"CHISEL_CLIENT_BIN", "CHISEL_SERVER_BIN", PortRangeEnv, ImplEnvs[0], ImplEnvs[1]}
 	var out []string
 	for _, kv := range env {
-		if strings.HasPrefix(kv, "CHISEL_CLIENT_BIN=") || strings.HasPrefix(kv, "CHISEL_SERVER_BIN=") || strings.HasPrefix(kv, PortRangeEnv+"=") {
+		name, _, _ := strings.Cut(kv, "=")
+		if slices.Contains(owned, name) {
 			continue
 		}
 		out = append(out, kv)
@@ -155,9 +169,30 @@ func (c Config) binFor(impl string) string {
 	return p
 }
 
+// TargetDir is where cargo puts the build output of the workspace at root: CARGO_TARGET_DIR
+// if set, else the target_directory `cargo metadata` reports there, else root/target (no
+// workspace to ask). The output may live outside the repo (a shared cache), so nothing may
+// assume root/target.
+func TargetDir(root string) string {
+	if dir := os.Getenv("CARGO_TARGET_DIR"); dir != "" {
+		return dir
+	}
+	cmd := exec.Command("cargo", "metadata", "--format-version", "1", "--no-deps")
+	cmd.Dir = root
+	if out, err := cmd.Output(); err == nil {
+		var meta struct {
+			TargetDirectory string `json:"target_directory"`
+		}
+		if json.Unmarshal(out, &meta) == nil && meta.TargetDirectory != "" {
+			return meta.TargetDirectory
+		}
+	}
+	return filepath.Join(root, "target")
+}
+
 // RustBinary returns the release binary built from the Cargo workspace at root, if present.
 func RustBinary(root string) (string, bool) {
-	p := filepath.Join(root, "target", "release", "chisel")
+	p := filepath.Join(TargetDir(root), "release", "chisel")
 	if st, err := os.Stat(p); err == nil && !st.IsDir() {
 		return p, true
 	}
@@ -186,6 +221,15 @@ type Lane struct {
 	ExcludeDir string   // a platform lane's <combo>.exclude files, subtracted from ExpectDir's lists ("" = none)
 	ResultsDir string   // where <combo>.json results are written
 	Env        []string // extra environment for the test process
+	// Extended (EXTENDED=1, decision 0005 §5) reruns the parity suite with every Rust binary
+	// started with --extended (cmd/matrix wraps it in cmd/extshim), against the same
+	// expectations: extension mode alone must change nothing a test can see.
+	Extended bool
+	// Ext (EXT=1, decision 0005 §6) runs the extension suite, conformance/ext, against
+	// expectations/ext, with ExportImpls set.
+	Ext         bool
+	ExportImpls bool   // tell the tests each side's implementation (Config.ExportImpls)
+	Pkg         string // the package `go test` runs; "" is "." (the parity suite)
 }
 
 // LaneFor reads SLOW, RUN and COUNT via getenv. The slow lane runs only
@@ -196,6 +240,16 @@ func LaneFor(getenv func(string) string) Lane {
 	l := Lane{Run: getenv("RUN"), Count: 1, ExpectDir: "expectations", ResultsDir: "results"}
 	if n, err := strconv.Atoi(getenv("COUNT")); err == nil && n > 0 {
 		l.Count = n
+	}
+	// The extension lanes stand alone (FromEnv rejects mixing them with SLOW or a platform).
+	if getenv("EXTENDED") != "" {
+		l.Extended, l.ResultsDir = true, path.Join(l.ResultsDir, "extended")
+		return l
+	}
+	if getenv("EXT") != "" {
+		l.Ext, l.ExportImpls, l.Pkg = true, true, "./ext"
+		l.ExpectDir, l.ResultsDir = path.Join(l.ExpectDir, "ext"), path.Join(l.ResultsDir, "ext")
+		return l
 	}
 	// A platform lane (CONFORMANCE_OS) expects Linux's lists minus its own exclusions, and has its
 	// own results. Linux, the gate, has no exclusions.
@@ -235,7 +289,11 @@ func (l Lane) Args() []string {
 	if l.Run != "" {
 		args = append(args, "-run", l.Run)
 	}
-	return append(args, ".")
+	pkg := l.Pkg
+	if pkg == "" {
+		pkg = "."
+	}
+	return append(args, pkg)
 }
 
 // Selection is what one run of a conformance command covers: the lane and
@@ -256,6 +314,15 @@ func FromEnv(getenv func(string) string) (Selection, error) {
 	}
 	if goos := getenv(OSEnv); goos != "" && !slices.Contains(PlatformLanes, goos) {
 		return Selection{}, fmt.Errorf("%s=%q: want one of %v (Linux is the default lane)", OSEnv, goos, PlatformLanes)
+	}
+	ext, extended := getenv("EXT") != "", getenv("EXTENDED") != ""
+	switch {
+	case ext && extended:
+		return Selection{}, errors.New("EXT=1 and EXTENDED=1 are separate lanes: run one at a time")
+	case (ext || extended) && getenv("SLOW") != "":
+		return Selection{}, errors.New("SLOW=1 cannot be combined with EXT=1 or EXTENDED=1")
+	case (ext || extended) && getenv(OSEnv) != "":
+		return Selection{}, fmt.Errorf("%s cannot be combined with EXT=1 or EXTENDED=1", OSEnv)
 	}
 	combos, err := SelectCombos(getenv("COMBO"))
 	if err != nil {

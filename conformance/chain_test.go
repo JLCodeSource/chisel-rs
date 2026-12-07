@@ -14,14 +14,6 @@ import (
 	"github.com/jpillora/chisel/conformance/harness"
 )
 
-// through returns a copy of s whose clients connect to 127.0.0.1:port instead: a local
-// remote of an earlier hop that forwards to s.
-func through(s *harness.Server, port int) *harness.Server {
-	c := *s
-	c.Port = port
-	return &c
-}
-
 // socksHop starts a server with --socks5 and a client giving it a SOCKS remote on a free
 // local port, optionally through proxy, and returns that port's address.
 func socksHop(t *testing.T, proxy string) string {
@@ -45,7 +37,7 @@ func TestChainThroughALocalRemote(t *testing.T) {
 	hop := harness.FreePort(t)
 	harness.StartClient(t, a, fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%d", hop, b.Port))
 	remote := echoRemote(t)
-	harness.StartClient(t, through(b, hop), remote)
+	harness.StartClient(t, b.Through(hop), remote)
 	local, _ := splitRemote(remote)
 	harness.AssertRoundTrip(t, local)
 }

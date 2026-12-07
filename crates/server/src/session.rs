@@ -1,13 +1,19 @@
 //! One client connection: WebSocket upgrade, SSH server, `config` handshake, `chisel` channels.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chisel_core::BUILD_VERSION;
 use chisel_core::duration::{env_duration, format_duration};
+use chisel_core::extensions::{Answer, Capability, Extensions, Negotiation, Offer};
+use chisel_core::identities;
+use chisel_core::mappings::Proto;
+use chisel_core::mappings::wire as mappings_wire;
 use chisel_core::remote::{Remote, l4_proto};
 use chisel_core::users::User;
+use chisel_core::vpn;
 
 use chisel_core::keys::HostKey;
 use chisel_core::log::Logger;
@@ -24,9 +30,12 @@ use crate::acme::Manager;
 use crate::env;
 use crate::handshake::{channel_allowed, check_config, version_mismatch};
 use crate::http::{Backend, Head, RequestLog, Route, reject, serve_plain};
+use crate::identities::{Identities, Principal, VpnGrant};
 use crate::log::{debug, info};
+use crate::offer_flows::{Flow as HubFlow, FlowError, Origin as HubOrigin};
 use crate::reverse::bind_reverse;
 use crate::users::Users;
+use crate::vpn::{Egress, LivePolicy, serve_packets, serve_udp_flow};
 use chisel_tunnel::Prefixed;
 use chisel_tunnel::listen::can_listen;
 use chisel_tunnel::stats::{ConnCount, counted_pipe};
@@ -78,6 +87,17 @@ const FAILED_LOGIN_WAIT: Duration = Duration::from_millis(10);
 /// 1 ms tick (crs-byw4).
 const PROBE_REFUSAL_WAIT: Duration = Duration::ZERO;
 
+/// The auth methods the server lists: `password` (Go's only one), and `publickey` too while
+/// identity keys are configured (decision 0006 §4). One place, so the first offer after `none`
+/// and every refusal agree.
+fn advertised_methods(keys: bool) -> russh::MethodSet {
+    let mut methods = vec![russh::MethodKind::Password];
+    if keys {
+        methods.push(russh::MethodKind::PublicKey);
+    }
+    russh::MethodSet::from(&methods[..])
+}
+
 /// The SSH server settings: chisel's banner and the chisel host key.
 fn ssh_config(key: &HostKey) -> Result<server::Config, String> {
     Ok(server::Config {
@@ -85,9 +105,9 @@ fn ssh_config(key: &HostKey) -> Result<server::Config, String> {
             format!("SSH-{}-server", chisel_tunnel::PROTOCOL_VERSION).into(),
         ),
         keys: vec![key.ssh_key().clone()],
-        // Go's server has only a PasswordCallback (server/server.go:118), so a failed attempt
-        // lists `password` alone; russh's default would also offer publickey and the rest.
-        methods: russh::MethodSet::from(&[russh::MethodKind::Password][..]),
+        // Go's server has only a PasswordCallback (server/server.go:118), so it lists
+        // `password` alone; russh's default would also offer publickey and the rest.
+        methods: advertised_methods(false),
         auth_rejection_time: FAILED_LOGIN_WAIT,
         auth_rejection_time_initial: Some(PROBE_REFUSAL_WAIT),
         preferred: chisel_tunnel::ssh::preferred(),
@@ -101,6 +121,10 @@ fn ssh_config(key: &HostKey) -> Result<server::Config, String> {
 pub struct Options {
     /// `CHISEL_CONFIG_TIMEOUT`: how long a client may take to send its `config` request.
     pub config_timeout: Duration,
+    /// `CHISEL_HEAD_TIMEOUT`: how long a new connection may take to finish its TLS handshake and
+    /// send its request head. Go has no such limit; here a connection that sends nothing, or
+    /// drips, cannot pin a socket and a task before any login.
+    pub head_timeout: Duration,
     /// `CHISEL_DIAL_TIMEOUT`: how long a tunnelled TCP dial may take.
     pub dial_timeout: Duration,
     /// `CHISEL_SHUTDOWN_GRACE`: how long shutdown waits for in-flight plain HTTP requests.
@@ -115,12 +139,30 @@ pub struct Options {
     pub reverse: bool,
     /// `--socks5`: serve the built-in SOCKS5 proxy on `socks` channels.
     pub socks5: bool,
+    /// `--extended`: what this server negotiates; `None` answers no offer (decision 0005).
+    pub extensions: Option<Negotiation>,
     /// Who may connect; empty means everybody.
     pub users: Arc<Users>,
+    /// Key identities (decision 0006): `Some` only in extension mode with `--identities`.
+    pub identities: Option<Arc<Identities>>,
+    /// Dynamic mappings (decision 0011): `Some` in extension mode unless `--no-mappings`.
+    pub mappings: Option<Arc<crate::mappings::Hub>>,
+    /// `--vpn` (decision 0007): where packets that pass policy go. `None`: no VPN.
+    pub vpn: Option<Egress>,
+    /// `--vpn-dns` (decision 0007 §3): resolvers for identities that name none.
+    pub vpn_dns: Vec<std::net::IpAddr>,
+    /// `--vpn-offer` (decision 0013): the networks clients offer. `None`: no offers.
+    pub vpn_offers: Option<Arc<crate::vpn::Offers>>,
+    /// `CHISEL_UDP_MAX_SIZE`, `_MAX_CONNS` and `_DEADLINE`: the limits of UDP forwarding on
+    /// `chisel` channels, reverse UDP listeners and VPN UDP flows, read once at start.
+    pub udp: Limits,
     /// `--tls-key`/`--tls-cert` or `--tls-domain`: terminate TLS before the WebSocket upgrade.
     pub tls: Option<Tls>,
     /// `--backend`/`--proxy`: where non-chisel HTTP requests go.
     pub backend: Option<Backend>,
+    /// Failed-login backoff and the cap on unauthenticated connections (B-204): `Some` only in
+    /// extension mode, `None` is Go's behaviour.
+    pub throttle: Option<Arc<crate::throttle::Throttle>>,
     /// The handle's logger; with `-v` it also logs every HTTP request, like Go's requestlog
     /// wrapper (`server/server.go:175-179`).
     pub log: Logger,
@@ -137,14 +179,17 @@ pub enum Tls {
 
 impl Options {
     /// The environment-driven settings (`CHISEL_CONFIG_TIMEOUT`, `CHISEL_DIAL_TIMEOUT`,
-    /// `CHISEL_WS_BUFF_SIZE`, `CHISEL_SHUTDOWN_GRACE`) read through `get`; the rest keep their defaults.
+    /// `CHISEL_WS_BUFF_SIZE`, `CHISEL_SHUTDOWN_GRACE`, `CHISEL_UDP_*`) read through `get`; the
+    /// rest keep their defaults.
     pub fn from_env(get: &dyn Fn(&str) -> Option<String>) -> Self {
         let defaults = Options::default();
         Options {
             config_timeout: env_duration(get, "CONFIG_TIMEOUT", defaults.config_timeout),
+            head_timeout: env_duration(get, "HEAD_TIMEOUT", defaults.head_timeout),
             dial_timeout: env_duration(get, "DIAL_TIMEOUT", defaults.dial_timeout),
             ws_buff_size: env::int(get, "WS_BUFF_SIZE", defaults.ws_buff_size),
             shutdown_grace: env_duration(get, "SHUTDOWN_GRACE", defaults.shutdown_grace),
+            udp: Limits::from_env(get),
             ping_timeout: get("CHISEL_PING_TIMEOUT")
                 .and_then(|v| chisel_core::duration::parse_duration(&v).ok()),
             ..defaults
@@ -156,6 +201,7 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             config_timeout: Duration::from_secs(10),
+            head_timeout: Duration::from_secs(30),
             dial_timeout: Duration::from_secs(30),
             shutdown_grace: Duration::from_secs(5),
             keepalive: Duration::ZERO,
@@ -163,9 +209,17 @@ impl Default for Options {
             ws_buff_size: 0,
             reverse: false,
             socks5: false,
+            extensions: None,
             users: Arc::default(),
+            identities: None,
+            mappings: None,
+            vpn: None,
+            vpn_dns: Vec::new(),
+            vpn_offers: None,
+            udp: Limits::default(),
             tls: None,
             backend: None,
+            throttle: None,
             log: crate::log::stderr(),
         }
     }
@@ -176,6 +230,8 @@ struct Origin {
     id: u32,
     peer: String,
     ip: Option<std::net::IpAddr>,
+    /// The address's slot among its unauthenticated connections (B-204), until it logs in.
+    pending: Option<crate::throttle::Pending>,
     stop: Stop,
 }
 
@@ -192,15 +248,36 @@ async fn connection(
         .ok()
         .map(|a| std::net::SocketAddr::new(a.ip().to_canonical(), a.port()));
     let peer = peer_addr.map(|a| a.to_string()).unwrap_or_default();
+    let ip = peer_addr.map(|a| a.ip());
+    let pending = match options.throttle.as_ref().zip(ip) {
+        Some((throttle, ip)) => match throttle.admit(ip) {
+            Some(pending) => Some(pending),
+            None => {
+                info!(
+                    options.log,
+                    "Too many unauthenticated connections from {ip}: refusing {peer}"
+                );
+                return Ok(());
+            }
+        },
+        None => None,
+    };
     let origin = Origin {
         id,
         peer: peer.clone(),
-        ip: peer_addr.map(|a| a.ip()),
+        ip,
+        pending,
         stop,
     };
     match options.tls.clone() {
         Some(Tls::Static(acceptor)) => {
-            let tls = acceptor.accept(tcp).await.map_err(|e| e.to_string())?;
+            let tls = within(
+                options.head_timeout,
+                "the TLS handshake",
+                acceptor.accept(tcp),
+            )
+            .await?
+            .map_err(|e| e.to_string())?;
             session(config, tls, options, origin).await
         }
         Some(Tls::Acme(manager)) => match manager.accept(tcp).await.inspect_err(|e| {
@@ -216,6 +293,18 @@ async fn connection(
     }
 }
 
+/// `what` within `limit`, else the error that says it took too long: a peer that stalls
+/// before login cannot keep its socket and task (`CHISEL_HEAD_TIMEOUT`).
+async fn within<T>(
+    limit: Duration,
+    what: &str,
+    step: impl Future<Output = T>,
+) -> Result<T, String> {
+    tokio::time::timeout(limit, step)
+        .await
+        .map_err(|_| format!("timed out waiting for {what}"))
+}
+
 async fn session<S>(
     config: Arc<server::Config>,
     stream: S,
@@ -229,11 +318,12 @@ where
         id,
         peer,
         ip,
+        pending,
         mut stop,
     } = origin;
     let mut stream = Prefixed::new(stream);
     let head = tokio::select! {
-        head = Head::read(&mut stream) => head?,
+        head = within(options.head_timeout, "the request head", Head::read(&mut stream)) => head??,
         () = stopped(&mut stop) => return Ok(()),
     };
     let request = options
@@ -243,9 +333,11 @@ where
     let key = match head.route(&options.log) {
         Route::Chisel(key) => key,
         Route::Rejected(rejection) => {
+            drop(pending);
             return reject(&mut stream, rejection, request.as_ref()).await;
         }
         Route::Plain => {
+            drop(pending);
             return serve_plain(
                 stream,
                 head,
@@ -257,18 +349,28 @@ where
             .await;
         }
     };
-    // Tunnels are hijacked connections in Go: shutdown closes them at once, only plain
-    // requests are drained.
-    let ended = tokio::select! {
-        ended = tunnel_session(config, stream, &key, options, id, peer) => ended,
-        () = stopped(&mut stop) => Ok(()),
-    };
+    // Tunnels are hijacked connections in Go: shutdown stops waiting for them at once, and
+    // only plain requests are drained. The SSH session runs in a task of its own, so it lives
+    // on, as Go's does, until its client or the network ends it.
     // Go logs a hijacked request once its handler returns, i.e. when the session ends, and
-    // as a 200 with no body: the upgrade never went through `WriteHeader` or `Write`.
-    if let Some(request) = request {
-        request.finish(200, 0);
+    // as a 200 with no body: the upgrade never went through `WriteHeader` or `Write`. The
+    // guard goes with the session, so a session that outlives the server logs it then.
+    let hijacked = Hijacked(request);
+    tokio::select! {
+        ended = tunnel_session(config, stream, &key, options, id, Source { peer, ip, pending }, hijacked) => ended,
+        () = stopped(&mut stop) => Ok(()),
     }
-    ended
+}
+
+/// A hijacked request's log line, written when the guard is dropped: with the handler's end.
+struct Hijacked(Option<RequestLog>);
+
+impl Drop for Hijacked {
+    fn drop(&mut self) {
+        if let Some(request) = &self.0 {
+            request.finish(200, 0);
+        }
+    }
 }
 
 /// Receives shutdown: the flag turns true when `serve` stops.
@@ -278,6 +380,14 @@ async fn stopped(stop: &mut Stop) {
     let _ = stop.wait_for(|stopping| *stopping).await;
 }
 
+/// Who a tunnel session's client is: its address for log lines, its IP for the login throttle,
+/// and the slot it holds among its address's unauthenticated connections until it logs in.
+struct Source {
+    peer: String,
+    ip: Option<std::net::IpAddr>,
+    pending: Option<crate::throttle::Pending>,
+}
+
 /// One chisel WebSocket session, from the upgrade to the SSH connection closing.
 async fn tunnel_session<S>(
     config: Arc<server::Config>,
@@ -285,7 +395,8 @@ async fn tunnel_session<S>(
     key: &str,
     options: Options,
     id: u32,
-    peer: String,
+    Source { peer, ip, pending }: Source,
+    hijacked: Hijacked,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -306,39 +417,48 @@ where
             options,
             id,
             peer,
+            ip,
+            pending,
             user: None,
+            identity: None,
             phase: Phase::AwaitingConfig,
+            agreed: Extensions::default(),
+            vpn_mtu: None,
+            packets_open: false,
+            udp_flows: Arc::default(),
+            live_flows: Default::default(),
+            offering: None,
             first_request: first_request.clone(),
             authenticated: authenticated.clone(),
             opened: opened.clone(),
             conns: Arc::default(),
             tasks: JoinSet::new(),
+            mappings: None,
         },
     )
     .await
     .map_err(|e| e.to_string())?;
-    tokio::pin!(running);
-    let ended = tokio::select! {
-        ended = &mut running => ended.map_err(|e| e.to_string()),
-        () = config_deadline(config_timeout, &authenticated, &first_request) => {
-            debug!(log, "session#{id}: Timeout waiting for configuration");
-            // The SSH task runs on its own; dropping `running` would leave it open.
-            hang_up(&running.handle()).await;
-            Ok(())
+    // The SSH task outlives a server that stops (Go's hijacked connections do), and so must
+    // the code that logs its end: it runs in a task of its own, which a dropped
+    // `tunnel_session` leaves running.
+    let finish = tokio::spawn(async move {
+        let _hijacked = hijacked;
+        tokio::pin!(running);
+        let ended = tokio::select! {
+            ended = &mut running => ended.map_err(|e| e.to_string()),
+            () = config_deadline(config_timeout, &authenticated, &first_request) => {
+                debug!(log, "session#{id}: Timeout waiting for configuration");
+                // The SSH task runs on its own; dropping `running` would leave it open.
+                hang_up(&running.handle()).await;
+                Ok(())
+            }
+        };
+        if let Some(opened) = opened.lock().unwrap().take() {
+            opened.log_end(&log, id, ended.as_ref().err());
         }
-    };
-    if let Some(opened) = opened.lock().unwrap().take() {
-        debug!(log, "session#{id}: tun: SSH disconnected");
-        if opened.bound {
-            debug!(log, "session#{id}: tun: Unbound proxies");
-        }
-        info!(
-            log,
-            "session#{id}: {}",
-            opened.close_line(ended.as_ref().err())
-        );
-    }
-    ended
+        ended
+    });
+    finish.await.unwrap_or_else(|e| Err(e.to_string()))
 }
 
 /// Resolves `timeout` after the client authenticated, unless its first request has arrived by
@@ -357,12 +477,14 @@ async fn config_deadline(
     }
 }
 
-/// Go's `Open (user=... addr=... remotes=...)` line, logged once a config is accepted.
-fn open_line(user: Option<&User>, addr: &str, remotes: &[Remote]) -> String {
+/// Go's `Open (user=... addr=... remotes=...)` line, logged once a config is accepted. A key
+/// session adds `key=<fingerprint>` after the user (decision 0006 §5).
+fn open_line(user: Option<&User>, key: Option<&str>, addr: &str, remotes: &[Remote]) -> String {
     let user = user.map_or("-", |u| u.name.as_str());
+    let key = key.map_or(String::new(), |k| format!(" key={k}"));
     let remotes: Vec<_> = remotes.iter().map(Remote::encode).collect();
     format!(
-        "Open (user={user} addr={addr} remotes={})",
+        "Open (user={user}{key} addr={addr} remotes={})",
         remotes.join(",")
     )
 }
@@ -386,6 +508,16 @@ impl Opened {
         }
     }
 
+    /// What Go logs as a configured session ends: the tunnel's disconnect and, if it bound
+    /// reverse listeners, their unbinding (debug), then the `Close` line.
+    fn log_end(&self, log: &Logger, id: u32, error: Option<&String>) {
+        debug!(log, "session#{id}: tun: SSH disconnected");
+        if self.bound {
+            debug!(log, "session#{id}: tun: Unbound proxies");
+        }
+        info!(log, "session#{id}: {}", self.close_line(error));
+    }
+
     /// Go's `Close (user=... addr=... duration=...)[ (error ...)]` line (`server_handler.go:197`);
     /// an error ending in `EOF` is a normal disconnect and is not shown.
     fn close_line(&self, error: Option<&String>) -> String {
@@ -399,22 +531,6 @@ impl Opened {
             self.addr
         )
     }
-}
-
-/// Dial the target within `timeout`; on failure, the channel-open rejection Go sends
-/// (`ssh.ConnectionFailed` carrying the dial error, `tunnel_out_ssh.go:69-75`).
-async fn dial(
-    log: &Logger,
-    id: u32,
-    dest: &str,
-    timeout: Duration,
-) -> Result<TcpStream, ChannelOpenFailure> {
-    chisel_tunnel::tcp::connect_within(dest, timeout)
-        .await
-        .map_err(|e| {
-            debug!(log, "session#{id}: tun: Failed to dial {dest}: {e}");
-            chisel_tunnel::tcp::connect_failed(dest, &e)
-        })
 }
 
 /// Where a session is in Go's config-first handshake (`server_handler.go:96-148`).
@@ -434,9 +550,27 @@ struct ChiselHandler {
     id: u32,
     /// The client's address, for log lines.
     peer: String,
-    /// The authenticated user; `None` when authentication is off.
+    /// The client's IP, for the login throttle (B-204).
+    ip: Option<std::net::IpAddr>,
+    /// The slot held until the client authenticates (B-204).
+    pending: Option<crate::throttle::Pending>,
+    /// The authenticated password user; `None` when authentication is off or by key.
     user: Option<User>,
+    /// The key identity, for a session authenticated by key (decision 0006 §4).
+    identity: Option<Principal>,
     phase: Phase,
+    /// The extensions agreed in `config` (decision 0005); empty in compatible mode.
+    agreed: Extensions,
+    /// The packet-channel MTU once `vpn-setup@D` has succeeded (decision 0007 §2.1).
+    vpn_mtu: Option<usize>,
+    /// Whether this session's one packet channel was opened (§2.2).
+    packets_open: bool,
+    /// This session's open `vpn-udp@D` flows, capped by `CHISEL_UDP_MAX_CONNS` (§4).
+    udp_flows: Arc<AtomicUsize>,
+    /// The established VPN flows, closed when a reload stops allowing them.
+    live_flows: crate::vpn::LiveFlows,
+    /// Set once this session has offered (0013 §2): the registry learns when it ends.
+    offering: Option<OfferingSession>,
     /// Set once the first request has arrived, to stop the config deadline.
     first_request: Arc<AtomicBool>,
     /// Notified once the client has authenticated: the config deadline starts then.
@@ -448,6 +582,8 @@ struct ChiselHandler {
     /// Everything this session spawned (reverse listeners, tunnelled
     /// connections). Dropping the handler drops the set, which aborts them all.
     tasks: JoinSet<()>,
+    /// Dynamic mappings, once agreed (decision 0011); dropped with the session.
+    mappings: Option<crate::mappings::SessionMappings>,
 }
 
 impl ChiselHandler {
@@ -467,12 +603,14 @@ impl ChiselHandler {
     /// The `config` request: validate it, start the reverse listeners, reply.
     fn handle_config(&mut self, payload: &[u8], session: &Session) -> GlobalRequestReply {
         let id = self.id;
-        let cfg = match check_config(
-            payload,
-            self.user.as_ref(),
-            self.options.reverse,
-            &can_listen,
-        ) {
+        if self.identity.is_some() && !negotiates_identity(payload) {
+            // Decision 0006 §4: a key session must agree on `identity`; close it.
+            let handle = session.handle();
+            self.spawn(async move { hang_up(&handle).await });
+            return self.refuse_config("identity extension not negotiated".into());
+        }
+        let acl = self.acl();
+        let cfg = match check_config(payload, acl.as_ref(), self.options.reverse, &can_listen) {
             Ok(cfg) => cfg,
             Err(msg) => return self.refuse_config(msg),
         };
@@ -485,16 +623,22 @@ impl ChiselHandler {
         info!(
             self.options.log,
             "session#{id}: {}",
-            open_line(self.user.as_ref(), &self.peer, &cfg.remotes)
+            open_line(
+                acl.as_ref(),
+                self.identity.as_ref().map(|p| p.fingerprint.as_str()),
+                &self.peer,
+                &cfg.remotes
+            )
         );
         let bound = cfg.remotes.iter().any(|r| r.reverse);
-        *self.opened.lock().unwrap() = Some(Opened::new(self.user.as_ref(), &self.peer, bound));
+        *self.opened.lock().unwrap() = Some(Opened::new(acl.as_ref(), &self.peer, bound));
         debug!(self.options.log, "session#{id}: tun: Created");
         for remote in cfg.remotes.into_iter().filter(|r| r.reverse) {
             self.spawn(bind_reverse(
                 self.options.log.clone(),
                 session.handle(),
                 remote,
+                self.options.udp,
                 format!("session#{id}: tun"),
             ));
         }
@@ -511,8 +655,551 @@ impl ChiselHandler {
                 self.options.ping_timeout.unwrap_or(self.options.keepalive),
             ));
         }
-        GlobalRequestReply::Success(Vec::new())
+        let (reply, agreed) = self.answer(payload);
+        self.agreed = agreed.clone();
+        if agreed.version(mappings_wire::CAPABILITY.name).is_some() {
+            self.start_mappings(session);
+        }
+        GlobalRequestReply::Success(reply)
     }
+
+    /// Decision 0011: `mappings` was agreed, so this session serves mapping requests.
+    fn start_mappings(&mut self, session: &Session) {
+        let (Some(hub), Some(ids), Some(principal), Some(domain)) = (
+            self.options.mappings.clone(),
+            self.options.identities.clone(),
+            self.identity.clone(),
+            self.options
+                .extensions
+                .as_ref()
+                .and_then(|e| e.domain.clone()),
+        ) else {
+            return;
+        };
+        self.mappings = Some(crate::mappings::SessionMappings::new(
+            hub,
+            ids,
+            principal,
+            crate::mappings::Link {
+                session: self.id,
+                log: self.options.log.clone(),
+                handle: session.handle(),
+                domain,
+                dial_timeout: self.options.dial_timeout,
+            },
+        ));
+    }
+
+    /// Decision 0005 §2-§3: an extended server answers an offer, and only an offer, so a Go
+    /// client never sees a payload.
+    fn answer(&self, payload: &[u8]) -> (Vec<u8>, Extensions) {
+        let (id, log) = (self.id, &self.options.log);
+        let Some(ours) = &self.options.extensions else {
+            return (Vec::new(), Extensions::default());
+        };
+        let Some(offer) = Offer::from_config(payload) else {
+            debug!(
+                log,
+                "session#{id}: compatible mode (client did not offer extensions)"
+            );
+            return (Vec::new(), Extensions::default());
+        };
+        let mut answer = Answer::select(&offer, &self.capabilities(ours), ours.domain.as_deref());
+        self.add_identity_data(&mut answer);
+        self.add_mappings_data(&mut answer);
+        let agreed = answer.agreed();
+        if agreed.is_empty() {
+            debug!(log, "session#{id}: compatible mode (no extensions agreed)");
+        } else {
+            info!(log, "session#{id}: extensions {agreed}");
+        }
+        (answer.encode(), agreed)
+    }
+}
+
+impl ChiselHandler {
+    /// The server's capabilities as this session may agree them: `identity` only for a key
+    /// session (decision 0006 §6).
+    fn capabilities(&self, ours: &Negotiation) -> Vec<Capability> {
+        ours.capabilities
+            .iter()
+            .filter(|c| c.name != identities::CAPABILITY.name || self.identity.is_some())
+            .filter(|c| c.name != mappings_wire::CAPABILITY.name || self.mapping_policy().is_some())
+            .filter(|c| c.name != vpn::OFFER_CAPABILITY.name || self.options.vpn_offers.is_some())
+            .copied()
+            .collect()
+    }
+
+    /// The session's mapping permission: a key identity's `mappings`, on a server with
+    /// mappings on (decision 0011 §2, §6).
+    fn mapping_policy(&self) -> Option<chisel_core::mappings::MappingPolicy> {
+        self.options.mappings.as_ref()?;
+        let principal = self.identity.as_ref()?;
+        crate::mappings::policy(self.options.identities.as_ref()?, &principal.name)
+    }
+
+    /// 0011 §2: when `mappings` was agreed, the answer carries the identity's limits.
+    fn add_mappings_data(&self, answer: &mut Answer) {
+        let name = mappings_wire::CAPABILITY.name;
+        if let Some(policy) = self.mapping_policy()
+            && answer.accept.contains_key(name)
+        {
+            let limits = mappings_wire::Limits::of(&policy);
+            answer.data.insert(
+                name.to_owned(),
+                serde_json::to_value(limits).expect("serialises"),
+            );
+        }
+    }
+
+    /// §6: when `identity` was agreed, the answer names the identity and key it bound.
+    fn add_identity_data(&self, answer: &mut Answer) {
+        let name = identities::CAPABILITY.name;
+        if let Some(principal) = &self.identity
+            && answer.accept.contains_key(name)
+        {
+            let data = identities::IdentityData {
+                name: principal.name.clone(),
+                key: principal.fingerprint.clone(),
+            };
+            answer.data.insert(name.to_owned(), data.to_value());
+        }
+    }
+}
+
+/// A session that has offered networks (0013 §2): the registry learns when it ends.
+struct OfferingSession {
+    offers: Arc<crate::vpn::Offers>,
+    identity: String,
+    /// This session serves the proxies' new flows into its offers, until it ends.
+    _attached: crate::offer_flows::Attachment,
+}
+
+impl Drop for OfferingSession {
+    fn drop(&mut self) {
+        self.offers.disconnect(&self.identity);
+    }
+}
+
+impl ChiselHandler {
+    /// `vpn-offer@D` (0013 §2): this identity's offers, each judged on its own, or the reason
+    /// the request fails.
+    fn vpn_offer(&mut self, payload: &[u8], handle: server::Handle) -> GlobalRequestReply {
+        let (id, who) = (self.id, self.who());
+        let (Some(offers), Some(principal)) =
+            (self.options.vpn_offers.clone(), self.identity.clone())
+        else {
+            return GlobalRequestReply::Failure(b"vpn-offer not allowed for this user".to_vec());
+        };
+        if self.offering.is_none() {
+            offers.connect(&principal.name);
+            let opener = crate::offer_flows::HandleOpener {
+                handle,
+                domain: self.agreed.domain().unwrap_or_default().to_owned(),
+            };
+            self.offering = Some(OfferingSession {
+                _attached: offers.attach(&principal.name, id, Arc::new(opener)),
+                offers: offers.clone(),
+                identity: principal.name.clone(),
+            });
+        }
+        match offers.declare(
+            &principal.name,
+            self.vpn_grant().map(|g| g.policy).as_ref(),
+            payload,
+        ) {
+            Ok(judged) => {
+                for offer in &judged.accepted {
+                    info!(
+                        self.options.log,
+                        "session#{id}: vpn: accepted offer {offer} from {who}"
+                    );
+                }
+                for (offer, code, owner) in &judged.refused {
+                    let owner = owner
+                        .as_ref()
+                        .map_or(String::new(), |o| format!(" (owned by {o})"));
+                    info!(
+                        self.options.log,
+                        "session#{id}: vpn: refused offer {offer} from {who}: {code}{owner}"
+                    );
+                }
+                GlobalRequestReply::Success(serde_json::to_vec(&judged.reply).expect("serialises"))
+            }
+            Err(e) => {
+                info!(self.options.log, "session#{id}: vpn: refused {who}: {e}");
+                GlobalRequestReply::Failure(e.into_bytes())
+            }
+        }
+    }
+
+    /// `<name>@<domain>` for this session, when it agreed `vpn-offer` and `vpn` with a server
+    /// that accepts offers: otherwise `vpn-offer@D` is unknown to it.
+    fn vpn_offer_wire_name(&self) -> Option<String> {
+        self.options.vpn_offers.as_ref()?;
+        self.agreed.version(vpn::OFFER_CAPABILITY.name)?;
+        self.vpn_wire_name(vpn::OFFER)
+    }
+}
+
+impl ChiselHandler {
+    /// `<name>@<domain>` for this session, when it agreed `vpn` with a VPN server (decision
+    /// 0007 §2): otherwise the VPN's requests and channels are unknown to it.
+    fn vpn_wire_name(&self, name: &str) -> Option<String> {
+        self.options.vpn.as_ref()?;
+        self.agreed.version(vpn::CAPABILITY.name)?;
+        Some(vpn::wire_name(name, self.agreed.domain()?))
+    }
+
+    /// Who this session is, for audit lines (decision 0006 §8).
+    fn who(&self) -> String {
+        match (&self.identity, &self.user) {
+            (Some(p), _) => format!("{} (key {})", p.name, p.fingerprint),
+            (None, Some(u)) => format!("user {}", u.name),
+            (None, None) => "anonymous".into(),
+        }
+    }
+
+    /// The live `vpn` policy of this session's identity and its addresses (decisions 0006
+    /// §8, 0007 §3), from one snapshot; password sessions have none.
+    fn vpn_grant(&self) -> Option<VpnGrant> {
+        let name = &self.identity.as_ref()?.name;
+        self.options.identities.as_ref()?.vpn_grant(name)
+    }
+
+    /// The shared evaluator's answer for this session's `proto` flow to `dst`, against the
+    /// identity's live `vpn` entry and the global lists (0013 §10); the reason if refused.
+    fn vpn_decide(&self, dst: SocketAddr, proto: Proto) -> Result<(), String> {
+        let (Some(principal), Some(grant)) = (&self.identity, self.vpn_grant()) else {
+            return Err("no allow rule".into());
+        };
+        grant
+            .policy
+            .decide(&grant.consumer(&principal.name), &grant.global, dst, proto)
+            .map_err(|d| d.to_string())
+    }
+
+    /// `vpn-setup@D` (0007 §2.1): grant routes within the identity's policy, or refuse.
+    fn vpn_setup(&mut self, payload: &[u8]) -> GlobalRequestReply {
+        let (id, who) = (self.id, self.who());
+        let grant = self.vpn_grant();
+        let name = self.identity.as_ref().map_or("", |p| p.name.as_str());
+        let screen = |ip| {
+            grant
+                .as_ref()
+                .is_some_and(|g| g.policy.screen_host(&g.consumer(name), &g.global, ip))
+        };
+        match crate::vpn::setup(
+            grant.as_ref().map(|g| &g.policy),
+            grant.as_ref().and_then(|g| g.addresses),
+            &self.options.vpn_dns,
+            screen,
+            payload,
+        ) {
+            Ok(reply) => {
+                info!(
+                    self.options.log,
+                    "session#{id}: vpn: granted routes {} (mtu {}){} to {who}",
+                    vpn::list(&reply.routes),
+                    reply.mtu,
+                    crate::vpn::addresses_note(&reply)
+                );
+                self.vpn_mtu = Some(reply.mtu);
+                GlobalRequestReply::Success(serde_json::to_vec(&reply).expect("serialises"))
+            }
+            Err(e) => {
+                info!(self.options.log, "session#{id}: vpn: refused {who}: {e}");
+                self.vpn_mtu = None;
+                GlobalRequestReply::Failure(e.into_bytes())
+            }
+        }
+    }
+
+    /// `vpn-packets@D` (0007 §2.2): one per session, after a successful setup.
+    async fn open_packets(&mut self, channel: Channel<Msg>, reply: server::ChannelOpenHandle) {
+        let ready = (
+            self.vpn_mtu,
+            self.identity.clone(),
+            self.options.identities.clone(),
+            self.options.vpn.clone(),
+        );
+        let (Some(mtu), Some(principal), Some(ids), Some(egress)) = ready else {
+            debug!(
+                self.options.log,
+                "session#{}: vpn: Denied packet channel before setup", self.id
+            );
+            reply.reject(prohibited("vpn not set up")).await;
+            return;
+        };
+        if self.packets_open {
+            reply
+                .reject(prohibited("vpn packet channel already open"))
+                .await;
+            return;
+        }
+        self.packets_open = true;
+        reply.accept().await;
+        let pipe = egress(&principal);
+        let policy =
+            LivePolicy::new(ids, &principal.name).refusing_offers(self.options.vpn_offers.clone());
+        let (log, prefix) = (
+            self.options.log.clone(),
+            format!("session#{}: vpn", self.id),
+        );
+        self.spawn(async move {
+            serve_packets(channel.into_stream(), mtu, pipe, policy, log, prefix).await;
+        });
+    }
+}
+
+/// Where a VPN flow goes (0013 §6).
+enum VpnTarget {
+    /// Dialled from the server's own network.
+    Egress(SocketAddr),
+    /// Into an offer, through its owner's client.
+    Hub(SocketAddr, HubFlow),
+}
+
+impl ChiselHandler {
+    /// Where a flow of this session goes (0013 §6): into an owned offer, to its owner, when the
+    /// client has a `reach` rule for it, and otherwise by the server's egress under `allow`. An
+    /// owned offer wins over egress, and a flow into an offer that nobody serves is refused,
+    /// never dialled from the server's own network (§8).
+    async fn vpn_flow_target(
+        &self,
+        proto: Proto,
+        data: &[u8],
+    ) -> Result<VpnTarget, ChannelOpenFailure> {
+        let (id, who) = (self.id, self.who());
+        if self.vpn_mtu.is_none() {
+            debug!(
+                self.options.log,
+                "session#{id}: vpn: Denied {proto} flow before setup"
+            );
+            return Err(prohibited("vpn not set up"));
+        }
+        let dst = serde_json::from_slice::<vpn::FlowOpen>(data)
+            .map_err(|e| prohibited(&format!("invalid vpn flow: {e}")))?
+            .dst;
+        let grant = self.vpn_grant();
+        let denied = |label: &str, why: &str| {
+            let why = if why.is_empty() {
+                String::new()
+            } else {
+                format!(": {why}")
+            };
+            info!(
+                self.options.log,
+                "session#{id}: vpn: Denied {proto} flow to {dst} for {who} ({label}){why}"
+            );
+        };
+        if let (Some(offers), Some(grant), Some(identity)) =
+            (&self.options.vpn_offers, &grant, &self.identity)
+        {
+            let origin = HubOrigin {
+                via: identity.name.clone(),
+                address: grant.addresses.map(|a| match dst.ip() {
+                    IpAddr::V4(_) => IpAddr::V4(a.v4),
+                    IpAddr::V6(_) => IpAddr::V6(a.v6),
+                }),
+            };
+            match offers.open_hub(&grant.policy, &origin, dst, proto).await {
+                Ok(flow) => return Ok(VpnTarget::Hub(dst, flow)),
+                // Not an offered network: an ordinary flow, below.
+                Err(FlowError::NotOffered) => {}
+                Err(e) => {
+                    let (label, why, refusal) = e.hub_refusal(dst);
+                    denied(label, &why);
+                    return Err(refusal);
+                }
+            }
+        }
+        if let Err(why) = self.vpn_decide(dst, proto) {
+            denied("policy", &why);
+            return Err(prohibited(&format!("vpn flow to {dst} not allowed")));
+        }
+        Ok(VpnTarget::Egress(dst))
+    }
+
+    /// `vpn-tcp@D` (0007 §2.3, §4, §7): after setup, dial a destination the identity's live
+    /// policy allows, and pipe the channel to it.
+    async fn open_tcp_flow(
+        &mut self,
+        channel: Channel<Msg>,
+        data: &[u8],
+        reply: server::ChannelOpenHandle,
+    ) {
+        let dst = match self.vpn_flow_target(Proto::Tcp, data).await {
+            Ok(VpnTarget::Egress(dst)) => dst,
+            Ok(VpnTarget::Hub(dst, flow)) => {
+                return self
+                    .pipe_hub_flow(channel, reply, Proto::Tcp, dst, flow)
+                    .await;
+            }
+            Err(refusal) => return reply.reject(refusal).await,
+        };
+        if self
+            .dial_and_pipe(
+                channel,
+                reply,
+                &dst.to_string(),
+                "vpn",
+                Some((Proto::Tcp, dst)),
+            )
+            .await
+        {
+            debug!(
+                self.options.log,
+                "session#{}: vpn: tcp flow to {dst} for {}",
+                self.id,
+                self.who()
+            );
+        }
+    }
+
+    /// `vpn-udp@D` (0007 §2.3, §4, §5): after setup, a socket connected to a destination
+    /// the identity's live policy allows, carrying the channel's datagrams; at most
+    /// `CHISEL_UDP_MAX_CONNS` flows per session.
+    async fn open_udp_flow(
+        &mut self,
+        channel: Channel<Msg>,
+        data: &[u8],
+        reply: server::ChannelOpenHandle,
+    ) {
+        let dst = match self.vpn_flow_target(Proto::Udp, data).await {
+            Ok(VpnTarget::Egress(dst)) => dst,
+            Ok(VpnTarget::Hub(dst, flow)) => {
+                return self
+                    .pipe_hub_flow(channel, reply, Proto::Udp, dst, flow)
+                    .await;
+            }
+            Err(refusal) => return reply.reject(refusal).await,
+        };
+        let limits = self.options.udp;
+        let flows = self.udp_flows.clone();
+        if flows.fetch_add(1, Ordering::SeqCst) >= limits.max_conns {
+            flows.fetch_sub(1, Ordering::SeqCst);
+            let reason = format!(
+                "vpn udp flow limit of {} reached (CHISEL_UDP_MAX_CONNS)",
+                limits.max_conns
+            );
+            return reply
+                .reject(ChannelOpenFailure::Other { code: 4, reason })
+                .await;
+        }
+        let dest = dst.to_string();
+        let socket = chisel_tunnel::udp::connected(dst).await;
+        let socket = match socket {
+            Ok(socket) => socket,
+            Err(e) => {
+                flows.fetch_sub(1, Ordering::SeqCst);
+                return reply
+                    .reject(chisel_tunnel::tcp::connect_failed(&dest, &e))
+                    .await;
+            }
+        };
+        let (id, log) = (self.id, self.options.log.clone());
+        debug!(
+            log,
+            "session#{id}: vpn: udp flow to {dst} for {}",
+            self.who()
+        );
+        reply.accept().await;
+        let stream = self
+            .live_flows
+            .admit(Proto::Udp, dst, channel.into_stream());
+        self.spawn(async move {
+            let counts = serve_udp_flow(stream, socket, limits).await;
+            flows.fetch_sub(1, Ordering::SeqCst);
+            debug!(
+                log,
+                "session#{id}: vpn: udp flow to {dst} closed (sent {}, received {}, dropped {})",
+                counts.sent,
+                counts.received,
+                counts.dropped
+            );
+        });
+    }
+
+    /// Pipe `channel`, a client's flow, to `flow`, the same flow towards the client that
+    /// offers `dst` (0013 §6). Both ends carry the same framing, so the bytes pass as they are.
+    async fn pipe_hub_flow(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: server::ChannelOpenHandle,
+        proto: Proto,
+        dst: SocketAddr,
+        flow: HubFlow,
+    ) {
+        let (id, log) = (self.id, self.options.log.clone());
+        debug!(
+            log,
+            "session#{id}: vpn: {proto} flow to {dst} for {} via {}",
+            self.who(),
+            flow.owner
+        );
+        reply.accept().await;
+        let conns = self.conns.clone();
+        self.spawn(async move {
+            let mut flow = flow;
+            let mut channel = channel.into_stream();
+            let report = |l: String| debug!(log, "session#{id}: vpn: {l}");
+            counted_pipe(&conns, &mut channel, &mut flow.stream, report).await;
+        });
+    }
+
+    /// Dial `dest` within the dial timeout and pipe `channel` to it, counted with the
+    /// session's connections; whether it was dialled. A failed dial is the open failure Go
+    /// sends (`ssh.ConnectionFailed` carrying the dial error, `tunnel_out_ssh.go:69-75`).
+    /// `what` labels the log lines: `tun` for `chisel` channels, `vpn` for VPN flows.
+    async fn dial_and_pipe(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: server::ChannelOpenHandle,
+        dest: &str,
+        what: &'static str,
+        flow: Option<(Proto, SocketAddr)>,
+    ) -> bool {
+        let (id, log) = (self.id, self.options.log.clone());
+        let live = self.live_flows.clone();
+        let conn = match chisel_tunnel::tcp::connect_within(dest, self.options.dial_timeout).await {
+            Ok(conn) => conn,
+            Err(e) => {
+                debug!(log, "session#{id}: {what}: Failed to dial {dest}: {e}");
+                reply
+                    .reject(chisel_tunnel::tcp::connect_failed(dest, &e))
+                    .await;
+                return false;
+            }
+        };
+        reply.accept().await;
+        let conns = self.conns.clone();
+        self.spawn(async move {
+            let mut conn = conn;
+            let report = |l: String| debug!(log, "session#{id}: {what}: {l}");
+            match flow {
+                Some((proto, dst)) => {
+                    let mut channel = live.admit(proto, dst, channel.into_stream());
+                    counted_pipe(&conns, &mut channel, &mut conn, report).await;
+                }
+                None => {
+                    let mut channel = channel.into_stream();
+                    counted_pipe(&conns, &mut channel, &mut conn, report).await;
+                }
+            }
+        });
+        true
+    }
+}
+
+/// Whether `payload`, a `config` request, agrees on `identity`: by the same selection as the
+/// answer, so the two cannot disagree.
+fn negotiates_identity(payload: &[u8]) -> bool {
+    Offer::from_config(payload).is_some_and(|offer| {
+        Answer::select(&offer, &[identities::CAPABILITY], None)
+            .accept
+            .contains_key(identities::CAPABILITY.name)
+    })
 }
 
 /// Go's `keepAliveLoop`: ping the client, and close the connection on the first failed ping.
@@ -547,6 +1234,19 @@ impl ChiselHandler {
     /// An authfile reload may remove the user after it authenticated. Go closes such a session
     /// (`server_handler.go:72-80`); returns whether this one was closed.
     fn close_if_user_removed(&self, session: &mut Session) -> Result<bool, russh::Error> {
+        if let Some(principal) = &self.identity {
+            if self.still_owns(principal) {
+                return Ok(false);
+            }
+            info!(
+                self.options.log,
+                "session#{}: {}",
+                self.id,
+                revoked(principal)
+            );
+            session.disconnect(russh::Disconnect::ByApplication, "", "en")?;
+            return Ok(true);
+        }
         let Some(user) = &self.user else {
             return Ok(false);
         };
@@ -562,6 +1262,162 @@ impl ChiselHandler {
     }
 }
 
+impl ChiselHandler {
+    /// Go's open door: with no password users any password is taken. It exists only when no
+    /// identities file is configured; with one, the door stays shut whatever the index holds
+    /// now, so revoking the last identity cannot open the server (decision 0006 §4,
+    /// crs-wwxa.20).
+    fn password_door_is_open(&self) -> bool {
+        self.options.identities.is_none()
+    }
+
+    /// Key identities are configured: extension mode with a non-empty identities index.
+    fn keys_configured(&self) -> bool {
+        self.options
+            .identities
+            .as_ref()
+            .is_some_and(|ids| !ids.is_empty())
+    }
+
+    /// Whether the key of `principal` still belongs to its identity (decision 0006 §5).
+    fn still_owns(&self, principal: &Principal) -> bool {
+        self.options.identities.as_ref().is_some_and(|ids| {
+            ids.owner(&principal.fingerprint).as_deref() == Some(principal.name.as_str())
+        })
+    }
+
+    /// The live ACL this session is checked against: the password user's, or the identity's
+    /// `remotes` looked up by name (decision 0006 §5); `None` when authentication is off.
+    /// A vanished identity allows nothing.
+    fn acl(&self) -> Option<User> {
+        let Some(principal) = &self.identity else {
+            return self.user.clone();
+        };
+        let remotes = self
+            .options
+            .identities
+            .as_ref()
+            .and_then(|ids| ids.get(&principal.name))
+            .map(|i| i.remotes)
+            .unwrap_or_default();
+        Some(User {
+            name: principal.name.clone(),
+            pass: String::new(),
+            addrs: remotes,
+        })
+    }
+
+    /// Wait out the backoff of this source and username before judging an attempt (B-204).
+    async fn throttle_wait(&self, user: &str) {
+        let Some(throttle) = &self.options.throttle else {
+            return;
+        };
+        let wait = throttle.delay(self.ip, user, tokio::time::Instant::now());
+        if !wait.is_zero() {
+            info!(
+                self.options.log,
+                "Login throttled for user {user:?} ({}): waiting {:.1}s",
+                self.peer,
+                wait.as_secs_f64()
+            );
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// A refused login counts against its source and username (B-204).
+    fn login_refused(&self, user: &str) -> Auth {
+        if let Some(throttle) = &self.options.throttle {
+            throttle.failed(self.ip, user, tokio::time::Instant::now());
+        }
+        self.refusal()
+    }
+
+    /// A login that succeeded clears its source and username (B-204).
+    fn login_accepted(&self, user: &str) -> Auth {
+        if let Some(throttle) = &self.options.throttle {
+            throttle.succeeded(self.ip, user);
+        }
+        Auth::Accept
+    }
+
+    /// What a refused attempt lists: `password`, as Go's server rebuilds it from its callbacks on
+    /// every failure (russh would otherwise drop a refused method from the set); with a
+    /// non-empty identities index, `publickey` too (decision 0006 §4).
+    fn refusal(&self) -> Auth {
+        Auth::Reject {
+            proceed_with_methods: Some(advertised_methods(self.keys_configured())),
+            partial_success: false,
+        }
+    }
+
+    /// This session's identity, the identities it is one of, and a receiver that fires on each
+    /// reload from now on; `None` for a session with no identity.
+    fn identity_changes(
+        &self,
+    ) -> Option<(
+        Principal,
+        Arc<Identities>,
+        tokio::sync::watch::Receiver<u64>,
+    )> {
+        let (principal, ids) = (self.identity.clone()?, self.options.identities.clone()?);
+        let mut changed = ids.subscribe();
+        changed.mark_unchanged();
+        Some((principal, ids, changed))
+    }
+
+    /// Close the session as soon as a reload takes its key away (decision 0006 §5).
+    fn watch_revocation(&mut self, session: &Session) {
+        let Some((principal, ids, mut changed)) = self.identity_changes() else {
+            return;
+        };
+        let (handle, log, id) = (session.handle(), self.options.log.clone(), self.id);
+        self.spawn(async move {
+            while changed.changed().await.is_ok() {
+                if ids.owner(&principal.fingerprint).as_deref() != Some(principal.name.as_str()) {
+                    info!(log, "session#{id}: {}", revoked(&principal));
+                    hang_up(&handle).await;
+                    return;
+                }
+            }
+        });
+    }
+}
+
+impl ChiselHandler {
+    /// On every identities reload, close the VPN flows the identity's new policy no longer
+    /// allows (crs-wwxa.21); a removed identity has none, and is hung up by `watch_revocation`.
+    fn watch_flows(&mut self) {
+        let Some((principal, ids, mut changed)) = self.identity_changes() else {
+            return;
+        };
+        let (flows, log, id, who) = (
+            self.live_flows.clone(),
+            self.options.log.clone(),
+            self.id,
+            self.who(),
+        );
+        self.spawn(async move {
+            while changed.changed().await.is_ok() {
+                let grant = ids.vpn_grant(&principal.name);
+                for (proto, dst) in flows.close_disallowed(&principal.name, grant.as_ref()) {
+                    info!(
+                        log,
+                        "session#{id}: vpn: closed {proto} flow to {dst} for {who}: no longer allowed by its policy (identities reload)"
+                    );
+                }
+            }
+        });
+    }
+}
+
+/// The log line for a session whose key was revoked.
+fn revoked(principal: &Principal) -> String {
+    format!(
+        "key {} for identity {} was revoked; closing",
+        principal.fingerprint, principal.name
+    )
+}
+
 impl Handler for ChiselHandler {
     type Error = russh::Error;
 
@@ -570,6 +1426,10 @@ impl Handler for ChiselHandler {
     async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
         // A stored permit if the deadline is not waiting yet.
         self.authenticated.notify_one();
+        // Logged in: the slot among the address's unauthenticated connections is free.
+        self.pending = None;
+        self.watch_revocation(session);
+        self.watch_flows();
         if !self.close_if_user_removed(session)? {
             debug!(
                 self.options.log,
@@ -579,24 +1439,84 @@ impl Handler for ChiselHandler {
         Ok(())
     }
 
+    async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
+        Ok(self.refusal())
+    }
+
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        self.throttle_wait(user).await;
         let users = &self.options.users;
-        if users.is_empty() {
+        if users.is_empty() && self.password_door_is_open() {
             return Ok(Auth::Accept);
         }
         match users.authenticate(user, password) {
             Some(found) => {
                 self.user = Some(found);
-                Ok(Auth::Accept)
+                Ok(self.login_accepted(user))
             }
             None => {
                 info!(
                     self.options.log,
                     "Login failed for user {user:?} ({})", self.peer
                 );
-                Ok(Auth::reject())
+                Ok(self.login_refused(user))
             }
         }
+    }
+
+    /// Only a key in the identities index gets the go-ahead, so unknown keys cost no signature
+    /// check; outside extension mode every key is refused, as by Go's password-only server.
+    async fn auth_publickey_offered(
+        &mut self,
+        user: &str,
+        offer: russh::server::PublicKeyOffer<'_>,
+    ) -> Result<Auth, Self::Error> {
+        self.throttle_wait(user).await;
+        let Some(ids) = &self.options.identities else {
+            return Ok(Auth::reject());
+        };
+        if ids.find(offer.public_key).is_some() {
+            return Ok(Auth::Accept);
+        }
+        info!(
+            self.options.log,
+            "Login failed for key {} ({})",
+            chisel_core::identities::fingerprint(offer.public_key),
+            self.peer
+        );
+        Ok(self.login_refused(user))
+    }
+
+    /// The signature is verified: bind the identity, if the key is still known, is ed25519
+    /// and the username is empty or the identity's name (decision 0006 §4).
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: russh::server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        let found = self
+            .options
+            .identities
+            .as_ref()
+            .and_then(|ids| ids.find(key.public_key));
+        let Some(principal) = found else {
+            return Ok(self.login_refused(user));
+        };
+        if key.public_key.algorithm() != russh::keys::Algorithm::Ed25519 {
+            return Ok(self.login_refused(user));
+        }
+        if !user.is_empty() && user != principal.name {
+            info!(
+                self.options.log,
+                "Login failed for key {} as {user:?}: key belongs to {:?} ({})",
+                principal.fingerprint,
+                principal.name,
+                self.peer
+            );
+            return Ok(self.login_refused(user));
+        }
+        self.identity = Some(principal);
+        Ok(self.login_accepted(user))
     }
 
     async fn global_request_unknown(
@@ -623,6 +1543,20 @@ impl Handler for ChiselHandler {
             };
             return Ok(reply);
         }
+        if self.phase == Phase::Configured
+            && let Some(mappings) = &self.mappings
+            && let Some(reply) = mappings.request(name, data).await
+        {
+            return Ok(reply);
+        }
+        if self.phase == Phase::Configured
+            && self.vpn_wire_name(vpn::SETUP).as_deref() == Some(name)
+        {
+            return Ok(self.vpn_setup(data));
+        }
+        if self.phase == Phase::Configured && self.vpn_offer_wire_name().as_deref() == Some(name) {
+            return Ok(self.vpn_offer(data, session.handle()));
+        }
         Ok(match (self.phase, name) {
             (Phase::Configured, "ping") => GlobalRequestReply::Success(b"pong".to_vec()),
             _ => GlobalRequestReply::Failure(Vec::new()),
@@ -645,6 +1579,24 @@ impl Handler for ChiselHandler {
             reply
                 .reject(ChannelOpenFailure::AdministrativelyProhibited)
                 .await;
+            return Ok(());
+        }
+        if let Some(mappings) = &self.mappings
+            && mappings.is_conn(typ)
+        {
+            mappings.open_conn(channel, data, reply).await;
+            return Ok(());
+        }
+        if self.vpn_wire_name(vpn::PACKETS).as_deref() == Some(typ) {
+            self.open_packets(channel, reply).await;
+            return Ok(());
+        }
+        if self.vpn_wire_name(vpn::TCP).as_deref() == Some(typ) {
+            self.open_tcp_flow(channel, data, reply).await;
+            return Ok(());
+        }
+        if self.vpn_wire_name(vpn::UDP).as_deref() == Some(typ) {
+            self.open_udp_flow(channel, data, reply).await;
             return Ok(());
         }
         if typ != "chisel" {
@@ -670,10 +1622,14 @@ impl Handler for ChiselHandler {
         }
         // Re-resolve the user per channel, so authfile reloads reach connected clients
         // (`server_handler.go:167-176`).
-        let allowed = self.user.as_ref().is_none_or(|u| {
-            let live = self.options.users.get(&u.name);
-            live.is_some_and(|live| channel_allowed(Some(&live), &dest))
-        });
+        let allowed = if self.identity.is_some() {
+            channel_allowed(self.acl().as_ref(), &dest)
+        } else {
+            self.user.as_ref().is_none_or(|u| {
+                let live = self.options.users.get(&u.name);
+                live.is_some_and(|live| channel_allowed(Some(&live), &dest))
+            })
+        };
         if !allowed {
             info!(self.options.log, "Denied connection to {addr} (ACL)");
             reply.reject(prohibited("access denied")).await;
@@ -695,57 +1651,57 @@ impl Handler for ChiselHandler {
         if proto == "udp" {
             // No dial: the target is a datagram endpoint, reached per flow.
             reply.accept().await;
-            let limits = Limits::from_env(&|k| std::env::var(k).ok());
+            let limits = self.options.udp;
             self.spawn(async move {
                 let _ = chisel_tunnel::udp::handle(channel.into_stream(), &addr, limits).await;
             });
             return Ok(());
         }
-        match dial(&self.options.log, self.id, &dest, self.options.dial_timeout).await {
-            Ok(dst) => {
-                reply.accept().await;
-                let (id, conns, log) = (self.id, self.conns.clone(), self.options.log.clone());
-                self.spawn(async move {
-                    let (mut channel, mut dst) = (channel.into_stream(), dst);
-                    counted_pipe(&conns, &mut channel, &mut dst, |l| {
-                        debug!(log, "session#{id}: tun: {l}");
-                    })
-                    .await;
-                });
-            }
-            Err(failure) => reply.reject(failure).await,
-        }
+        self.dial_and_pipe(channel, reply, &dest, "tun", None).await;
         Ok(())
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use chisel_core::extensions::Capability;
     use chisel_core::remote::decode_remote;
     use russh::client;
     use russh::keys::PublicKeyOrCertificate;
     use russh::server::GlobalRequestReply;
+    use std::sync::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// Go's `x/crypto/ssh` prefers AES-GCM (hardware-accelerated) over ChaCha20-Poly1305
-    /// (`ssh/common.go:116-123`, x/crypto v0.59.0); russh defaults to ChaCha20 first, which
-    /// costs the server far more CPU per byte than AES-NI under the same load.
+    /// `CHISEL_UDP_MAX_SIZE`, `_MAX_CONNS` and `_DEADLINE` reach the VPN's UDP flows.
     #[test]
-    fn ssh_prefers_go_cipher_order() {
+    fn options_read_the_udp_limits_from_the_environment() {
+        let env = |k: &str| match k {
+            "CHISEL_UDP_MAX_SIZE" => Some("1200".to_owned()),
+            "CHISEL_UDP_MAX_CONNS" => Some("7".to_owned()),
+            "CHISEL_UDP_DEADLINE" => Some("2s".to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            Options::from_env(&env).udp,
+            Limits {
+                max_size: 1200,
+                max_conns: 7,
+                deadline: Duration::from_secs(2),
+            }
+        );
+        assert_eq!(Options::from_env(&|_| None).udp, Limits::default());
+    }
+
+    /// The server uses the shared SSH preferences in full (Go's cipher order, no compression,
+    /// the pinned lists of `chisel_tunnel::ssh`), not russh's defaults.
+    #[test]
+    fn ssh_uses_the_shared_preferences() {
         let key = chisel_core::keys::PrivateKey::from_seed(b"cipher").host_key();
         let config = ssh_config(&key).unwrap();
-        let got: Vec<&str> = config.preferred.cipher.iter().map(|c| c.as_ref()).collect();
         assert_eq!(
-            got,
-            [
-                "aes128-gcm@openssh.com",
-                "aes256-gcm@openssh.com",
-                "chacha20-poly1305@openssh.com",
-                "aes128-ctr",
-                "aes192-ctr",
-                "aes256-ctr",
-            ]
+            format!("{:?}", config.preferred),
+            format!("{:?}", chisel_tunnel::ssh::preferred())
         );
     }
 
@@ -756,7 +1712,7 @@ mod tests {
             decode_remote("R:4000:5000").unwrap(),
         ];
         assert_eq!(
-            open_line(None, "10.0.0.1:5555", &remotes),
+            open_line(None, None, "10.0.0.1:5555", &remotes),
             "Open (user=- addr=10.0.0.1:5555 remotes=127.0.0.1:2000:127.0.0.1:3000,R:0.0.0.0:4000:127.0.0.1:5000)"
         );
     }
@@ -794,6 +1750,40 @@ mod tests {
 
     /// Go cancels its context on SIGTERM: the server stops, `serve` returns `Ok`, and the
     /// connections it still held are closed rather than left to the process exit.
+    /// crs-wwxa.9: a connection that sends no request head, or a slow part of one, is closed
+    /// after `CHISEL_HEAD_TIMEOUT`, so idle sockets cannot pile up before any login.
+    #[tokio::test]
+    async fn a_connection_that_never_sends_its_head_is_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let key = chisel_core::keys::PrivateKey::from_seed(b"head-timeout").host_key();
+        let options = Options::from_env(&|k| (k == "CHISEL_HEAD_TIMEOUT").then(|| "200ms".into()));
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let client = async {
+            let silent = TcpStream::connect(addr).await.unwrap();
+            let mut dripping = TcpStream::connect(addr).await.unwrap();
+            dripping.write_all(b"GET / HTT").await.unwrap();
+            let mut buf = [0u8; 1];
+            let closed = |mut conn: TcpStream| async move {
+                tokio::time::timeout(Duration::from_secs(3), conn.read(&mut buf))
+                    .await
+                    .map(|read| read.unwrap_or(0))
+            };
+            let silent = closed(silent).await;
+            let dripping = closed(dripping).await;
+            stop.send(()).unwrap();
+            (silent, dripping)
+        };
+        let (_, (silent, dripping)) = tokio::join!(
+            serve(listener, &key, options, async {
+                let _ = stopped.await;
+            }),
+            client
+        );
+        assert_eq!(silent, Ok(0), "a silent connection stayed open");
+        assert_eq!(dripping, Ok(0), "a half-sent head stayed open");
+    }
+
     #[tokio::test]
     async fn shutdown_returns_ok_and_closes_open_connections() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -917,7 +1907,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1, "host key signer calls");
     }
 
-    struct Client;
+    pub(crate) struct Client;
 
     impl client::Handler for Client {
         type Error = russh::Error;
@@ -944,6 +1934,30 @@ mod tests {
         user: &str,
         pass: &str,
     ) -> (client::Handle<Client>, tokio::sync::oneshot::Sender<()>) {
+        let (mut handle, stop) = connect_ssh(options).await;
+        assert!(
+            handle
+                .authenticate_password(user, pass)
+                .await
+                .unwrap()
+                .success()
+        );
+        (handle, stop)
+    }
+
+    /// Serve with `options` on a free port and return an SSH client that has finished the key
+    /// exchange but not authenticated. The server stops when the returned sender is dropped.
+    pub(crate) async fn connect_ssh(
+        options: Options,
+    ) -> (client::Handle<Client>, tokio::sync::oneshot::Sender<()>) {
+        connect_ssh_with(options, Client).await
+    }
+
+    /// [`connect_ssh`] with `handler` as the client's handler.
+    pub(crate) async fn connect_ssh_with<H: client::Handler + Send + 'static>(
+        options: Options,
+        handler: H,
+    ) -> (client::Handle<H>, tokio::sync::oneshot::Sender<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let key = chisel_core::keys::PrivateKey::from_seed(b"config-first").host_key();
@@ -958,16 +1972,9 @@ mod tests {
         let ws = chisel_tunnel::ws_upgrade(tcp, &addr.to_string(), "/", &[], 0)
             .await
             .unwrap();
-        let mut handle = client::connect_stream(Arc::new(client::Config::default()), ws, Client)
+        let handle = client::connect_stream(Arc::new(client::Config::default()), ws, handler)
             .await
             .unwrap();
-        assert!(
-            handle
-                .authenticate_password(user, pass)
-                .await
-                .unwrap()
-                .success()
-        );
         (handle, stop)
     }
 
@@ -977,6 +1984,14 @@ mod tests {
     async fn connect_in_memory(
         options: Options,
     ) -> (client::Handle<Client>, tokio::sync::watch::Sender<bool>) {
+        connect_in_memory_from(options, None).await
+    }
+
+    /// [`connect_in_memory`] from the client address `ip`.
+    async fn connect_in_memory_from(
+        options: Options,
+        ip: Option<std::net::IpAddr>,
+    ) -> (client::Handle<Client>, tokio::sync::watch::Sender<bool>) {
         let key = chisel_core::keys::PrivateKey::from_seed(b"in-memory").host_key();
         let config = Arc::new(ssh_config(&key).unwrap());
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
@@ -984,7 +1999,8 @@ mod tests {
         let origin = Origin {
             id: 1,
             peer: "in-memory".into(),
-            ip: None,
+            ip,
+            pending: None,
             stop,
         };
         tokio::spawn(async move {
@@ -997,6 +2013,155 @@ mod tests {
             .await
             .unwrap();
         (handle, stop_tx)
+    }
+
+    /// B-204 (T-AUTH-1): failed-login throttling, in extension mode only.
+    mod throttling {
+        use super::*;
+        use crate::throttle::Throttle;
+
+        fn secret() -> String {
+            format!("secret-{}", std::process::id())
+        }
+
+        /// A password that is not alice's, made at run time like `secret()`.
+        fn wrong() -> String {
+            format!("not-{}", secret())
+        }
+
+        fn alice_only() -> Arc<Users> {
+            let users = Arc::new(Users::default());
+            users.upsert(User::allow_all("alice", &secret()));
+            users
+        }
+
+        fn client_ip() -> Option<std::net::IpAddr> {
+            Some("192.0.2.7".parse().unwrap())
+        }
+
+        /// One login attempt on a connection of its own (the server ends a connection after a
+        /// refusal, as Go's does): whether it succeeded and how long it took, on the paused clock.
+        async fn login(
+            options: &Options,
+            ip: Option<std::net::IpAddr>,
+            user: &str,
+            pass: &str,
+        ) -> (bool, Duration) {
+            let (mut handle, _stop) = connect_in_memory_from(options.clone(), ip).await;
+            tokio::time::advance(Duration::from_micros(500)).await;
+            let start = tokio::time::Instant::now();
+            let ok = handle
+                .authenticate_password(user, pass)
+                .await
+                .unwrap()
+                .success();
+            (ok, start.elapsed())
+        }
+
+        fn options(throttle: Option<Arc<Throttle>>, log: Logger) -> Options {
+            Options {
+                users: alice_only(),
+                throttle,
+                log,
+                ..Options::default()
+            }
+        }
+
+        /// The free failures are refused at once; the attempt after them waits out the backoff.
+        #[tokio::test(start_paused = true)]
+        async fn failures_delay_the_next_attempt() {
+            let options = options(Some(Throttle::new(2, 0)), crate::log::stderr());
+            for _ in 0..3 {
+                let (ok, took) = login(&options, client_ip(), "alice", &wrong()).await;
+                assert!(!ok && took < Duration::from_millis(500), "{took:?}");
+            }
+            let (ok, took) = login(&options, client_ip(), "alice", &wrong()).await;
+            assert!(!ok);
+            assert!(
+                took >= Duration::from_millis(900),
+                "the attempt after the free failures was not delayed: {took:?}"
+            );
+        }
+
+        /// A success resets the count: failures before it no longer delay.
+        #[tokio::test(start_paused = true)]
+        async fn a_success_resets_the_backoff() {
+            let options = options(Some(Throttle::new(2, 0)), crate::log::stderr());
+            for _ in 0..3 {
+                login(&options, client_ip(), "alice", &wrong()).await;
+            }
+            let (ok, took) = login(&options, client_ip(), "alice", &secret()).await;
+            assert!(ok && took >= Duration::from_millis(900), "{ok} {took:?}");
+            let (ok, took) = login(&options, client_ip(), "alice", &wrong()).await;
+            assert!(
+                !ok && took < Duration::from_millis(500),
+                "count not reset: {took:?}"
+            );
+        }
+
+        /// Without extension mode there is no throttle: Go's behaviour, no delay however many
+        /// failures.
+        #[tokio::test(start_paused = true)]
+        async fn no_throttle_means_no_delay() {
+            let options = options(None, crate::log::stderr());
+            for _ in 0..8 {
+                let (ok, took) = login(&options, client_ip(), "alice", &wrong()).await;
+                assert!(!ok && took < Duration::from_millis(500), "{took:?}");
+            }
+        }
+
+        /// B-204: an address holding its cap of unauthenticated connections is refused the next,
+        /// and a freed slot is usable again. Over real sockets: the slot is taken at accept.
+        #[tokio::test]
+        async fn the_per_address_cap_refuses_the_next_connection() {
+            use tokio::io::AsyncReadExt;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let key = chisel_core::keys::PrivateKey::from_seed(b"cap").host_key();
+            let options = options(Some(Throttle::new(5, 1)), crate::log::stderr());
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                let _ = serve(listener, &key, options, async {
+                    let _ = stopped.await;
+                })
+                .await;
+            });
+            let settle = || tokio::time::sleep(Duration::from_millis(150));
+            let mut first = TcpStream::connect(addr).await.unwrap();
+            settle().await;
+            let mut second = TcpStream::connect(addr).await.unwrap();
+            let mut buf = [0u8; 16];
+            let refused = tokio::time::timeout(Duration::from_secs(5), second.read(&mut buf)).await;
+            assert!(
+                matches!(refused, Ok(Ok(0))),
+                "the second connection was not closed: {refused:?}"
+            );
+            let held = tokio::time::timeout(Duration::from_millis(300), first.read(&mut buf)).await;
+            assert!(held.is_err(), "the first connection was closed: {held:?}");
+            drop(first);
+            settle().await;
+            let mut third = TcpStream::connect(addr).await.unwrap();
+            let open = tokio::time::timeout(Duration::from_millis(300), third.read(&mut buf)).await;
+            assert!(open.is_err(), "a freed slot was not usable: {open:?}");
+            drop(stop);
+        }
+
+        /// A source that is throttled is logged.
+        #[tokio::test(start_paused = true)]
+        async fn a_throttled_source_is_logged() {
+            let (log, lines) = captured();
+            let options = options(Some(Throttle::new(1, 0)), log);
+            for _ in 0..3 {
+                login(&options, client_ip(), "alice", &wrong()).await;
+            }
+            let lines = lines.lock().unwrap().clone();
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains("Login throttled") && l.contains("alice")),
+                "{lines:?}"
+            );
+        }
     }
 
     /// Authenticates against a server without users, which takes any credentials (as Go's does
@@ -1093,6 +2258,181 @@ mod tests {
         );
     }
 
+    /// The off path of decision 0005 §5: a Go client's `config` (Go's exact bytes, from
+    /// `fixtures/config.json`) gets a success reply with no payload. A payload would break a Go
+    /// client, which reads any as an error (`client/client_connect.go:135-137`).
+    #[tokio::test]
+    async fn go_config_gets_a_success_reply_without_payload() {
+        let (handle, _stop) = connect_raw(Options::default()).await;
+        let reply = handle
+            .global_request("config", br#"{"Version":"v","Remotes":null}"#)
+            .await
+            .unwrap();
+        assert_eq!(reply, GlobalRequestReply::Success(Vec::new()));
+    }
+
+    /// Go's `Server.Close` and `Shutdown` leave hijacked connections to their handlers, which
+    /// go on and log `Close (user=... addr=... duration=...)` when the session really ends
+    /// (`server_handler.go:175-196`). A session that outlives the server's stop still logs it.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_outlives_the_server_logs_its_close_line() {
+        let (log, lines) = captured();
+        let (mut handle, stop) = connect_in_memory(Options {
+            log,
+            ..Options::default()
+        })
+        .await;
+        assert!(authenticate_to_open_server(&mut handle).await);
+        handle
+            .global_request("config", br#"{"Version":"v","Remotes":null}"#)
+            .await
+            .unwrap();
+        let has = |what: &str| lines.lock().unwrap().iter().any(|l| l.contains(what));
+        assert!(has("Open (user="), "no Open line: {:?}", lines.lock());
+
+        stop.send(true).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!has("Close (user="), "Close logged while the session lives");
+        // The hijacked request's own line (Go's request log) waits for the handler too.
+        assert!(!has("GET / 200"), "request logged while the session lives");
+        handle
+            .disconnect(russh::Disconnect::ByApplication, "", "en")
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            if has("Close (user=") && has("GET / 200") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "no Close and request line after the session ended: {:?}",
+            lines.lock()
+        );
+    }
+
+    /// Stand-in capabilities until extensions exist: `auth` needs no wire names, `tun` does.
+    const AUTH: Capability = Capability {
+        name: "auth",
+        versions: &[1, 2],
+        wire_names: false,
+    };
+    const TUN: Capability = Capability {
+        name: "tun",
+        versions: &[1],
+        wire_names: true,
+    };
+    const OFFER: &[u8] = br#"{"Version":"v","Remotes":null,"ChiselRsExtensions":{"V":1,"Offer":{"auth":[1,2,3],"tun":[1]}}}"#;
+
+    /// A verbose logger whose lines are collected.
+    pub(crate) fn captured() -> (Logger, Arc<Mutex<Vec<String>>>) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let log = Logger::new(
+            "server",
+            true,
+            Some(chisel_core::log::LogSink::new(move |r| {
+                sink.lock().unwrap().push(r.line());
+            })),
+        );
+        (log, lines)
+    }
+
+    /// Send `payload` as `config` to a server with `extensions`; the reply and the log lines.
+    async fn config_reply(
+        extensions: Option<Negotiation>,
+        payload: &[u8],
+    ) -> (GlobalRequestReply, Vec<String>) {
+        let (log, lines) = captured();
+        let (handle, _stop) = connect_raw(Options {
+            extensions,
+            log,
+            ..Options::default()
+        })
+        .await;
+        let reply = handle.global_request("config", payload).await.unwrap();
+        let lines = lines.lock().unwrap().clone();
+        (reply, lines)
+    }
+
+    fn extended(domain: Option<&str>) -> Option<Negotiation> {
+        Some(Negotiation {
+            capabilities: vec![AUTH, TUN],
+            domain: domain.map(str::to_owned),
+        })
+    }
+
+    /// Decision 0005 §2: a chisel-rs server without `--extended` ignores an offer, like Go.
+    #[tokio::test]
+    async fn a_plain_server_ignores_an_offer() {
+        let (reply, lines) = config_reply(None, OFFER).await;
+        assert_eq!(reply, GlobalRequestReply::Success(Vec::new()));
+        assert!(!lines.iter().any(|l| l.contains("xtensions")), "{lines:?}");
+    }
+
+    /// §2: an extended server answers only an offer, so a plain (Go) client gets no payload.
+    #[tokio::test]
+    async fn an_extended_server_answers_a_plain_client_with_no_payload() {
+        let go = br#"{"Version":"v","Remotes":null}"#;
+        let (reply, lines) = config_reply(extended(Some("jlcodesource.github.io")), go).await;
+        assert_eq!(reply, GlobalRequestReply::Success(Vec::new()));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.ends_with(": compatible mode (client did not offer extensions)")),
+            "{lines:?}"
+        );
+    }
+
+    /// §2, §4: an extended server answers an offer with its selection and its domain.
+    #[tokio::test]
+    async fn an_extended_server_answers_an_offer() {
+        let (reply, lines) = config_reply(extended(Some("jlcodesource.github.io")), OFFER).await;
+        assert_eq!(
+            reply,
+            GlobalRequestReply::Success(
+                br#"{"ChiselRsExtensions":{"V":1,"Accept":{"auth":2,"tun":1},"Domain":"jlcodesource.github.io"}}"#.to_vec()
+            )
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.ends_with(": extensions auth/2, tun/1")),
+            "{lines:?}"
+        );
+    }
+
+    /// §4: without a domain the server accepts no extension with wire names, and sends none.
+    #[tokio::test]
+    async fn an_extended_server_without_a_domain_accepts_no_wire_names() {
+        let (reply, _) = config_reply(extended(None), OFFER).await;
+        assert_eq!(
+            reply,
+            GlobalRequestReply::Success(
+                br#"{"ChiselRsExtensions":{"V":1,"Accept":{"auth":2}}}"#.to_vec()
+            )
+        );
+    }
+
+    /// §3: an offer with nothing in common is answered (so the client knows the server is
+    /// extended) and logged at debug only.
+    #[tokio::test]
+    async fn an_offer_with_nothing_in_common_gets_an_empty_accept() {
+        let offer =
+            br#"{"Version":"v","Remotes":null,"ChiselRsExtensions":{"V":1,"Offer":{"vpn":[1]}}}"#;
+        let (reply, lines) = config_reply(extended(None), offer).await;
+        assert_eq!(
+            reply,
+            GlobalRequestReply::Success(br#"{"ChiselRsExtensions":{"V":1,"Accept":{}}}"#.to_vec())
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.ends_with(": compatible mode (no extensions agreed)")),
+            "{lines:?}"
+        );
+    }
+
     /// Go only serves channels once the config request was accepted (`server_handler.go:150+`).
     #[tokio::test]
     async fn channel_before_config_is_rejected() {
@@ -1152,5 +2492,1737 @@ mod tests {
         })
         .await
         .expect("removed user kept its connection until the config timeout");
+    }
+
+    mod identity {
+        //! Decision 0006 §4/§5: key identities in extension mode.
+
+        use super::*;
+        use crate::handshake::tests::payload;
+        use crate::identities::Identities;
+        use crate::identities::test_keys::*;
+        use crate::identities::tests::File;
+        use russh::MethodKind;
+        use russh::keys::PrivateKeyWithHashAlg;
+
+        /// An identities file with `alice` (allowed `localhost:3000` only) and `ci` (allowed
+        /// everything), loaded; the file is unique to `tag` and removed on drop.
+        fn identities(tag: &str) -> (File, Arc<Identities>) {
+            let file = File::new(
+                &format!("session-{tag}"),
+                &serde_json::json!({
+                    "alice": {"keys": [alice().line], "remotes": ["^localhost:3000$"]},
+                    "ci": {"keys": [ci().line], "remotes": ["*"]},
+                }),
+            );
+            let ids = file.load();
+            (file, ids)
+        }
+
+        fn write_identities(file: &File, json: &serde_json::Value) {
+            file.rewrite(&json.to_string());
+        }
+
+        /// A Go `config` for `remotes` that also offers `identity`, as a key client's does
+        /// (decision 0006 §4).
+        fn config(remotes: &[&str]) -> Vec<u8> {
+            let mut config: serde_json::Value = serde_json::from_slice(&payload(remotes)).unwrap();
+            config["ChiselRsExtensions"] = serde_json::json!({"V": 1, "Offer": {"identity": [1]}});
+            serde_json::to_vec(&config).unwrap()
+        }
+
+        fn extended(ids: &Arc<Identities>) -> Options {
+            Options {
+                identities: Some(ids.clone()),
+                extensions: Some(Negotiation {
+                    capabilities: vec![chisel_core::identities::CAPABILITY],
+                    domain: None,
+                }),
+                ..Options::default()
+            }
+        }
+
+        /// A Go `config` with no remotes, offering `offer` (`{"identity":[1]}` and so on).
+        pub(super) fn offering(offer: &str) -> Vec<u8> {
+            format!(
+                r#"{{"Version":"v","Remotes":null,"ChiselRsExtensions":{{"V":1,"Offer":{offer}}}}}"#
+            )
+            .into_bytes()
+        }
+
+        /// The `ChiselRsExtensions` object of a success reply.
+        pub(super) fn answer(reply: GlobalRequestReply) -> serde_json::Value {
+            match reply {
+                GlobalRequestReply::Success(payload) => {
+                    let mut v: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                    v["ChiselRsExtensions"].take()
+                }
+                other => panic!("config refused: {other:?}"),
+            }
+        }
+
+        /// §6: a key session that offers `identity` gets it, with the bound name and key.
+        #[tokio::test]
+        async fn a_key_session_is_told_its_identity() {
+            let (_file, ids) = identities("answer");
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            assert!(with_key(&mut handle, "", alice()).await.success());
+            let reply = handle
+                .global_request("config", &offering(r#"{"identity":[1]}"#))
+                .await
+                .unwrap();
+            assert_eq!(
+                answer(reply),
+                serde_json::json!({
+                    "V": 1,
+                    "Accept": {"identity": 1},
+                    "Data": {"identity": {"Name": "alice", "Key": alice().fingerprint}},
+                })
+            );
+        }
+
+        /// §6: a password session may offer `identity` (a client that fell back); the answer
+        /// leaves it out.
+        #[tokio::test]
+        async fn a_password_session_offering_identity_is_not_given_it() {
+            let (_file, ids) = identities("password-offer");
+            let users = Arc::new(Users::default());
+            let pass = password();
+            users.upsert(User::allow_all("bob", &pass));
+            let options = Options {
+                users,
+                ..extended(&ids)
+            };
+            let (mut handle, _stop) = connect_ssh(options).await;
+            assert!(
+                handle
+                    .authenticate_password("bob", pass)
+                    .await
+                    .unwrap()
+                    .success()
+            );
+            let reply = handle
+                .global_request("config", &offering(r#"{"identity":[1]}"#))
+                .await
+                .unwrap();
+            assert_eq!(answer(reply), serde_json::json!({"V": 1, "Accept": {}}));
+        }
+
+        /// §4: a session authenticated by key must negotiate `identity` in its `config`;
+        /// otherwise the config is refused and the session closed.
+        #[tokio::test]
+        async fn a_key_session_that_does_not_negotiate_identity_is_refused_and_closed() {
+            let (_file, ids) = identities("consistency");
+            let go = br#"{"Version":"v","Remotes":null}"#.to_vec();
+            for payload in [
+                go,
+                offering(r#"{"vpn":[1]}"#),
+                offering(r#"{"identity":[9]}"#),
+            ] {
+                let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+                assert!(with_key(&mut handle, "", alice()).await.success());
+                let reply = handle.global_request("config", &payload).await.unwrap();
+                assert_eq!(
+                    reply,
+                    GlobalRequestReply::Failure(b"identity extension not negotiated".to_vec()),
+                    "{}",
+                    String::from_utf8_lossy(&payload)
+                );
+                wait_closed(&handle).await;
+            }
+        }
+
+        pub(super) async fn with_key(
+            handle: &mut client::Handle<Client>,
+            user: &str,
+            key: &TestKey,
+        ) -> russh::client::AuthResult {
+            handle
+                .authenticate_publickey(user, PrivateKeyWithHashAlg::new(key.private.clone(), None))
+                .await
+                .unwrap()
+        }
+
+        fn methods(result: &russh::client::AuthResult) -> Vec<MethodKind> {
+            match result {
+                russh::client::AuthResult::Success => panic!("authenticated"),
+                russh::client::AuthResult::Failure {
+                    remaining_methods, ..
+                } => remaining_methods.iter().copied().collect(),
+            }
+        }
+
+        /// Golden: without `--extended`/`--identities` the server lists `password` alone after
+        /// `none`, after a refused key and after a refused password, as Go's
+        /// PasswordCallback-only server does.
+        #[tokio::test]
+        async fn plain_mode_advertises_password_only_and_refuses_keys() {
+            let users = Arc::new(Users::default());
+            users.upsert(User::allow_all("alice", &password()));
+            let options = Options {
+                users,
+                ..Options::default()
+            };
+            let (mut handle, _stop) = connect_ssh(options).await;
+            let none = handle.authenticate_none("alice").await.unwrap();
+            assert_eq!(methods(&none), [MethodKind::Password]);
+            let key = with_key(&mut handle, "alice", alice()).await;
+            assert_eq!(methods(&key), [MethodKind::Password]);
+            let wrong = handle
+                .authenticate_password("alice", password())
+                .await
+                .unwrap();
+            // Go builds the failure's method list from its callbacks every time
+            // (x/crypto server.go: `failureMsg.Methods`), so `password` is listed again.
+            assert_eq!(methods(&wrong), [MethodKind::Password]);
+        }
+
+        /// Golden: extension mode with an empty identities index still lists `password` alone.
+        #[tokio::test]
+        async fn an_empty_index_advertises_password_only() {
+            let (file, ids) = identities("empty");
+            write_identities(&file, &serde_json::json!({}));
+            ids.reload().unwrap();
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            let none = handle.authenticate_none("").await.unwrap();
+            assert_eq!(methods(&none), [MethodKind::Password]);
+            let key = with_key(&mut handle, "", alice()).await;
+            assert_eq!(methods(&key), [MethodKind::Password]);
+        }
+
+        #[tokio::test]
+        async fn a_non_empty_index_advertises_publickey_too() {
+            let (_file, ids) = identities("advertise");
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            let none = handle.authenticate_none("").await.unwrap();
+            let mut got = methods(&none);
+            got.sort_by_key(|m| format!("{m:?}"));
+            assert_eq!(got, [MethodKind::Password, MethodKind::PublicKey]);
+        }
+
+        #[tokio::test]
+        async fn a_known_key_authenticates_with_an_empty_or_matching_username() {
+            let (_file, ids) = identities("known");
+            for user in ["", "alice"] {
+                let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+                assert!(
+                    with_key(&mut handle, user, alice()).await.success(),
+                    "{user:?}"
+                );
+            }
+        }
+
+        /// §4: the key selects the identity; a different username is refused.
+        #[tokio::test]
+        async fn a_key_presented_under_another_name_is_refused() {
+            let (_file, ids) = identities("mismatch");
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            assert!(!with_key(&mut handle, "ci", alice()).await.success());
+        }
+
+        #[tokio::test]
+        async fn an_unknown_key_is_refused() {
+            let (file, ids) = identities("unknown");
+            write_identities(&file, &serde_json::json!({"ci": {"keys": [ci().line]}}));
+            ids.reload().unwrap();
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            assert!(!with_key(&mut handle, "", alice()).await.success());
+        }
+
+        /// §4: with identities but no password users, password auth is closed, not open.
+        #[tokio::test]
+        async fn a_key_only_server_refuses_every_password() {
+            let (_file, ids) = identities("closed");
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            assert!(
+                !authenticate_to_open_server(&mut handle).await,
+                "an empty password index opened the door"
+            );
+        }
+
+        /// crs-wwxa.20 (security review crs-wwxa.8): with `--identities` configured the open
+        /// door is never taken, so revoking the last identity (the file reloaded as `{}`)
+        /// does not let every password in.
+        #[tokio::test]
+        async fn an_empty_index_does_not_open_the_password_door() {
+            let (file, ids) = identities("open");
+            write_identities(&file, &serde_json::json!({}));
+            ids.reload().unwrap();
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            assert!(
+                !authenticate_to_open_server(&mut handle).await,
+                "an emptied identities file opened the door"
+            );
+        }
+
+        /// Go's open door stays only when no identities file is configured at all.
+        #[tokio::test]
+        async fn no_identities_file_keeps_gos_open_password_door() {
+            let (mut handle, _stop) = connect_ssh(Options::default()).await;
+            assert!(authenticate_to_open_server(&mut handle).await);
+        }
+
+        /// Password users keep working next to key identities.
+        #[tokio::test]
+        async fn password_users_still_authenticate_beside_identities() {
+            let (_file, ids) = identities("mixed");
+            let users = Arc::new(Users::default());
+            let pass = password();
+            users.upsert(User::allow_all("bob", &pass));
+            let options = Options {
+                users,
+                ..extended(&ids)
+            };
+            let (mut handle, _stop) = connect_ssh(options).await;
+            assert!(
+                handle
+                    .authenticate_password("bob", pass)
+                    .await
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        /// §2: an identity's `remotes` is its ACL, checked on `config` like a password user's.
+        #[tokio::test]
+        async fn the_identitys_remotes_gate_the_config() {
+            let (_file, ids) = identities("acl");
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            assert!(with_key(&mut handle, "", alice()).await.success());
+            let reply = handle
+                .global_request("config", &config(&["3001:localhost:3001"]))
+                .await
+                .unwrap();
+            assert_eq!(
+                reply,
+                GlobalRequestReply::Failure(b"server: access to 'localhost:3001' denied".to_vec())
+            );
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            assert!(with_key(&mut handle, "", alice()).await.success());
+            let reply = handle
+                .global_request("config", &config(&["3000:localhost:3000"]))
+                .await
+                .unwrap();
+            assert!(matches!(reply, GlobalRequestReply::Success(_)), "{reply:?}");
+        }
+
+        /// §5: `remotes` is re-resolved by name on every channel, so an ACL change reaches a
+        /// connected key session.
+        #[tokio::test]
+        async fn an_acl_change_applies_to_new_channels() {
+            let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dest = target.local_addr().unwrap().to_string();
+            let (file, ids) = identities("channel-acl");
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            assert!(with_key(&mut handle, "", ci()).await.success());
+            let reply = handle.global_request("config", &config(&[])).await.unwrap();
+            assert!(matches!(reply, GlobalRequestReply::Success(_)), "{reply:?}");
+            assert!(
+                handle
+                    .channel_open_custom("chisel", dest.as_bytes())
+                    .await
+                    .is_ok()
+            );
+            write_identities(
+                &file,
+                &serde_json::json!({"ci": {"keys": [ci().line], "remotes": ["^nowhere$"]}}),
+            );
+            ids.reload().unwrap();
+            let opened = handle.channel_open_custom("chisel", dest.as_bytes()).await;
+            assert!(opened.is_err(), "the narrowed ACL let a channel through");
+            assert!(!handle.is_closed(), "an ACL change is not a revocation");
+        }
+
+        /// §5: a reload that removes a key closes its live sessions at once.
+        #[tokio::test]
+        async fn revoking_a_key_closes_its_session() {
+            let (file, ids) = identities("revoke");
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            assert!(with_key(&mut handle, "", alice()).await.success());
+            let reply = handle.global_request("config", &config(&[])).await.unwrap();
+            assert!(matches!(reply, GlobalRequestReply::Success(_)), "{reply:?}");
+            write_identities(&file, &serde_json::json!({"ci": {"keys": [ci().line]}}));
+            ids.reload().unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !handle.is_closed() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("a revoked key kept its session");
+        }
+
+        /// §5: a key moved to another identity is a revocation too.
+        #[tokio::test]
+        async fn moving_a_key_to_another_identity_closes_its_session() {
+            let (file, ids) = identities("move");
+            let (mut handle, _stop) = connect_ssh(extended(&ids)).await;
+            assert!(with_key(&mut handle, "", alice()).await.success());
+            write_identities(
+                &file,
+                &serde_json::json!({"mallory": {"keys": [alice().line]}}),
+            );
+            ids.reload().unwrap();
+            let reply = handle.global_request("config", &config(&[])).await;
+            assert!(reply.is_err(), "a moved key got a config reply: {reply:?}");
+        }
+    }
+
+    mod vpn {
+        //! Decision 0007 §2.1, §2.2, §2.4, §7: `vpn-setup@D` and `vpn-packets@D`.
+
+        use super::identity::{answer, offering, with_key};
+        use super::*;
+        use crate::identities::test_keys::*;
+        use crate::identities::tests::File;
+        use crate::vpn::tests::{ICMP, TestEgress, frames, ipv4, test_egress};
+        use chisel_core::vpn;
+
+        const DOMAIN: &str = "jlcodesource.github.io";
+
+        fn setup_request() -> String {
+            vpn::wire_name(vpn::SETUP, DOMAIN)
+        }
+
+        fn packets_channel() -> String {
+            vpn::wire_name(vpn::PACKETS, DOMAIN)
+        }
+
+        /// Alice may reach 10.0.0.0/8; ci has no VPN.
+        fn identities(tag: &str) -> (File, Arc<Identities>) {
+            let file = File::new(
+                &format!("session-vpn-{tag}"),
+                &serde_json::json!({
+                    "alice": {"keys": [alice().line], "vpn": {"allow": ["10.0.0.0/8"]}},
+                    "ci": {"keys": [ci().line], "remotes": ["*"]},
+                }),
+            );
+            let ids = file.load();
+            (file, ids)
+        }
+
+        /// An `--extended --vpn` server with `ids`, whose egress is the test's.
+        fn vpn_server(ids: &Arc<Identities>, log: Logger) -> (Options, TestEgress) {
+            let (egress, test) = test_egress();
+            let options = Options {
+                identities: Some(ids.clone()),
+                extensions: Some(Negotiation {
+                    capabilities: vec![chisel_core::identities::CAPABILITY, vpn::CAPABILITY],
+                    domain: Some(DOMAIN.into()),
+                }),
+                vpn: Some(egress),
+                log,
+                ..Options::default()
+            };
+            (options, test)
+        }
+
+        /// A session authenticated with `key` whose `config` offered `offer`; the answer.
+        async fn configured(
+            options: Options,
+            key: &TestKey,
+            offer: &str,
+        ) -> (
+            client::Handle<Client>,
+            serde_json::Value,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            let (mut handle, stop) = connect_ssh(options).await;
+            assert!(with_key(&mut handle, "", key).await.success());
+            let reply = handle
+                .global_request("config", &offering(offer))
+                .await
+                .unwrap();
+            (handle, answer(reply), stop)
+        }
+
+        const BOTH: &str = r#"{"identity":[1],"vpn":[1]}"#;
+
+        const OFFERING: &str = r#"{"identity":[1],"vpn":[1],"vpn-offer":[1]}"#;
+
+        fn offer_request() -> String {
+            vpn::wire_name(vpn::OFFER, DOMAIN)
+        }
+
+        /// Alice may offer `alice_offers` and phone `phone_offers` (rule objects); ci may not.
+        fn offerers(
+            tag: &str,
+            alice_offers: serde_json::Value,
+            phone_offers: serde_json::Value,
+        ) -> (File, Arc<Identities>) {
+            let file = File::new(
+                &format!("session-vpn-{tag}"),
+                &serde_json::json!({
+                    "alice": {"keys": [alice().line], "vpn": {"offer": alice_offers}},
+                    "phone": {"keys": [phone().line], "vpn": {"offer": phone_offers}},
+                    "ci": {"keys": [ci().line], "vpn": {"allow": ["10.0.0.0/8"]}},
+                }),
+            );
+            let ids = file.load();
+            (file, ids)
+        }
+
+        /// A VPN server that accepts offers.
+        fn offer_server(ids: &Arc<Identities>, log: Logger) -> Options {
+            let (mut options, _egress) = vpn_server(ids, log);
+            options
+                .extensions
+                .as_mut()
+                .unwrap()
+                .capabilities
+                .push(vpn::OFFER_CAPABILITY);
+            options.vpn_offers = Some(Arc::new(crate::vpn::Offers::new(
+                Duration::from_secs(600),
+                chisel_core::offers::Limits::default(),
+            )));
+            options
+        }
+
+        /// Send `body` as a `vpn-offer@D` request; the reply as JSON, or the failure text.
+        async fn declare(
+            handle: &client::Handle<Client>,
+            offers: serde_json::Value,
+        ) -> Result<serde_json::Value, String> {
+            let body = serde_json::json!({ "Offers": offers }).to_string();
+            match handle
+                .global_request(&offer_request(), body.as_bytes())
+                .await
+                .unwrap()
+            {
+                GlobalRequestReply::Success(p) => Ok(serde_json::from_slice(&p).unwrap()),
+                GlobalRequestReply::Failure(p) => Err(String::from_utf8_lossy(&p).into_owned()),
+            }
+        }
+
+        /// 0013 §2: `vpn-offer` is agreed alongside `vpn` on a server that accepts offers.
+        #[tokio::test]
+        async fn vpn_offer_is_agreed_with_vpn() {
+            let (_file, ids) =
+                offerers("offer-agree", serde_json::json!([]), serde_json::json!([]));
+            let options = offer_server(&ids, crate::log::stderr());
+            let (_handle, answer, _stop) = configured(options, alice(), OFFERING).await;
+            assert_eq!(
+                answer["Accept"],
+                serde_json::json!({"identity": 1, "vpn": 1, "vpn-offer": 1})
+            );
+        }
+
+        /// 0013 §2: a server not started with `--vpn-offer` does not agree it.
+        #[tokio::test]
+        async fn vpn_offer_is_not_agreed_without_the_server_setting() {
+            let (_file, ids) = offerers("offer-off", serde_json::json!([]), serde_json::json!([]));
+            let mut options = offer_server(&ids, crate::log::stderr());
+            options.vpn_offers = None;
+            let (handle, answer, _stop) = configured(options, alice(), OFFERING).await;
+            assert_eq!(
+                answer["Accept"],
+                serde_json::json!({"identity": 1, "vpn": 1})
+            );
+            let reply = declare(&handle, serde_json::json!([{"Net": "10.9.0.0/16"}])).await;
+            assert!(reply.is_err(), "{reply:?}");
+        }
+
+        /// 0013 §2, §3: every offer is judged on its own: the ones inside an `offer` rule are
+        /// accepted, the others refused with a code, and the server logs both.
+        #[tokio::test]
+        async fn each_offer_is_judged_on_its_own() {
+            let (_file, ids) = offerers(
+                "offer-each",
+                serde_json::json!([
+                    {"to": "192.168.1.0/24", "ports": "22,443,3389", "proto": "tcp"},
+                    {"to": "10.9.0.0/16"}
+                ]),
+                serde_json::json!([]),
+            );
+            let (log, lines) = captured();
+            let (handle, _, _stop) = configured(offer_server(&ids, log), alice(), OFFERING).await;
+            let reply = declare(
+                &handle,
+                serde_json::json!([
+                    {"Net": "192.168.1.0/24", "Ports": "22", "Proto": "tcp"},
+                    {"Net": "10.9.0.0/16"},
+                    {"Net": "172.16.0.0/12"},
+                    {"Net": "0.0.0.0/0"}
+                ]),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                reply,
+                serde_json::json!({
+                    "Accepted": [
+                        {"Net": "192.168.1.0/24", "Ports": "22", "Proto": "tcp"},
+                        {"Net": "10.9.0.0/16"}
+                    ],
+                    "Refused": [
+                        {"Net": "172.16.0.0/12", "Code": "not-authorised",
+                         "Reason": "not authorised to offer this network"},
+                        {"Net": "0.0.0.0/0", "Code": "invalid",
+                         "Reason": "default routes are not offered"}
+                    ]
+                })
+            );
+            let who = format!("alice (key {})", alice().fingerprint);
+            for want in [
+                format!("vpn: accepted offer 192.168.1.0/24:22/tcp from {who}"),
+                format!("vpn: accepted offer 10.9.0.0/16 from {who}"),
+                format!("vpn: refused offer 172.16.0.0/12 from {who}: not-authorised"),
+                format!("vpn: refused offer 0.0.0.0/0 from {who}: invalid"),
+            ] {
+                let lines = lines.lock().unwrap().clone();
+                assert!(
+                    lines.iter().any(|l| l.contains(&want)),
+                    "{want}\n{lines:#?}"
+                );
+            }
+        }
+
+        /// 0013 §7: the first claimant keeps an overlapping range; the other is refused
+        /// without learning who owns it, and the server's log names both.
+        #[tokio::test]
+        async fn an_overlapping_offer_is_refused_without_naming_the_owner() {
+            let both = serde_json::json!([{"to": "10.0.0.0/8"}]);
+            let (_file, ids) = offerers("offer-overlap", both.clone(), both);
+            let (log, lines) = captured();
+            let options = offer_server(&ids, log);
+            let (a, _, _stop_a) = configured(options.clone(), alice(), OFFERING).await;
+            let (b, _, _stop_b) = configured(options, phone(), OFFERING).await;
+            assert!(
+                declare(&a, serde_json::json!([{"Net": "10.9.0.0/16"}]))
+                    .await
+                    .is_ok()
+            );
+            let reply = declare(&b, serde_json::json!([{"Net": "10.9.1.0/24"}]))
+                .await
+                .unwrap();
+            assert_eq!(
+                reply,
+                serde_json::json!({
+                    "Accepted": [],
+                    "Refused": [{"Net": "10.9.1.0/24", "Code": "overlap",
+                                 "Reason": "overlaps an offer by another identity"}]
+                })
+            );
+            assert!(!reply.to_string().contains("alice"));
+            let lines = lines.lock().unwrap().clone();
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains("refused offer 10.9.1.0/24 from phone")
+                        && l.contains("overlap")
+                        && l.contains("alice")),
+                "{lines:#?}"
+            );
+        }
+
+        /// 0013 §2: a later request replaces the earlier one, releasing what it no longer offers.
+        #[tokio::test]
+        async fn a_later_request_replaces_the_earlier_offers() {
+            let both = serde_json::json!([{"to": "10.0.0.0/8"}]);
+            let (_file, ids) = offerers("offer-replace", both.clone(), both);
+            let options = offer_server(&ids, crate::log::stderr());
+            let (a, _, _stop_a) = configured(options.clone(), alice(), OFFERING).await;
+            let (b, _, _stop_b) = configured(options, phone(), OFFERING).await;
+            declare(&a, serde_json::json!([{"Net": "10.9.0.0/16"}]))
+                .await
+                .unwrap();
+            declare(&a, serde_json::json!([{"Net": "10.8.0.0/16"}]))
+                .await
+                .unwrap();
+            let reply = declare(&b, serde_json::json!([{"Net": "10.9.0.0/16"}]))
+                .await
+                .unwrap();
+            assert_eq!(reply["Accepted"].as_array().unwrap().len(), 1, "{reply}");
+        }
+
+        /// 0013 §2: an identity with no `offer` rights, and a malformed request, fail as
+        /// requests, with the reason.
+        #[tokio::test]
+        async fn a_request_without_offer_rights_or_well_formed_fails() {
+            let (_file, ids) = offerers(
+                "offer-rights",
+                serde_json::json!([{"to": "10.0.0.0/8"}]),
+                serde_json::json!([]),
+            );
+            let options = offer_server(&ids, crate::log::stderr());
+            let (no_rights, _, _stop) = configured(options.clone(), ci(), OFFERING).await;
+            assert_eq!(
+                declare(&no_rights, serde_json::json!([{"Net": "10.9.0.0/16"}]))
+                    .await
+                    .unwrap_err(),
+                "vpn-offer not allowed for this identity"
+            );
+            let (handle, _, _stop) = configured(options, alice(), OFFERING).await;
+            let reply = handle
+                .global_request(
+                    &offer_request(),
+                    b"{\"Offers\":[{\"Net\":\"10.0.0.0/8\",\"Ports\":\"0\"}]}",
+                )
+                .await
+                .unwrap();
+            let GlobalRequestReply::Failure(why) = reply else {
+                panic!("accepted a bad port: {reply:?}");
+            };
+            assert!(
+                String::from_utf8_lossy(&why).starts_with("invalid vpn-offer request: "),
+                "{}",
+                String::from_utf8_lossy(&why)
+            );
+        }
+
+        /// §2.4: `vpn` is agreed with the server's domain when offered.
+        #[tokio::test]
+        async fn vpn_is_agreed_when_offered() {
+            let (_file, ids) = identities("agree");
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let (_handle, answer, _stop) = configured(options, alice(), BOTH).await;
+            assert_eq!(
+                answer["Accept"],
+                serde_json::json!({"identity": 1, "vpn": 1})
+            );
+            assert_eq!(answer["Domain"], DOMAIN);
+        }
+
+        /// §2.1: the setup reply grants the routes within the identity's policy, and the grant
+        /// is logged with the identity and key (decision 0006 §8).
+        #[tokio::test]
+        async fn setup_grants_routes_within_the_identitys_policy() {
+            let (_file, ids) = identities("grant");
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _, _stop) = configured(options, alice(), BOTH).await;
+            let reply = handle
+                .global_request(
+                    &setup_request(),
+                    br#"{"Routes":["10.1.0.0/16","192.168.0.0/16"],"Mtu":1500}"#,
+                )
+                .await
+                .unwrap();
+            let GlobalRequestReply::Success(payload) = reply else {
+                panic!("setup refused: {reply:?}");
+            };
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&payload).unwrap(),
+                serde_json::json!({"Routes": ["10.1.0.0/16"], "Mtu": 1400})
+            );
+            let want = format!(
+                "vpn: granted routes 10.1.0.0/16 (mtu 1400) to alice (key {})",
+                alice().fingerprint
+            );
+            let lines = lines.lock().unwrap().clone();
+            assert!(lines.iter().any(|l| l.contains(&want)), "{lines:#?}");
+        }
+
+        /// 0006 §8: with a VPN pool, the grant line names the addresses the client holds, so
+        /// a server log maps a VPN address back to the identity and key.
+        #[tokio::test]
+        async fn the_grant_line_names_the_clients_addresses() {
+            let file = File::new(
+                "session-vpn-grant-addresses",
+                &serde_json::json!({"alice": {"keys": [alice().line], "vpn": {
+                    "allow": ["10.1.0.0/16"],
+                    "address4": "100.99.0.7",
+                    "address6": "fd00:99::7",
+                }}}),
+            );
+            let pool = chisel_core::vpn::pool::Pool::derived("session-test")
+                .with(&["100.99.0.0/16".into(), "fd00:99::/48".into()])
+                .unwrap();
+            let ids = Arc::new(
+                Identities::load(
+                    file.path(),
+                    Arc::default(),
+                    crate::log::stderr(),
+                    Some(pool),
+                )
+                .unwrap(),
+            );
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _, _stop) = configured(options, alice(), BOTH).await;
+            let reply = handle
+                .global_request(&setup_request(), b"{}")
+                .await
+                .unwrap();
+            assert!(matches!(reply, GlobalRequestReply::Success(_)), "{reply:?}");
+            let want = format!(
+                "vpn: granted routes 10.1.0.0/16 (mtu 1400) addresses 100.99.0.7, fd00:99::7 to alice (key {})",
+                alice().fingerprint
+            );
+            let lines = lines.lock().unwrap().clone();
+            assert!(lines.iter().any(|l| l.contains(&want)), "{lines:#?}");
+        }
+
+        /// §7: an identity without a `vpn` entry is refused, and the refusal logged.
+        #[tokio::test]
+        async fn setup_is_refused_to_an_identity_without_vpn() {
+            let (_file, ids) = identities("refuse");
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _, _stop) = configured(options, ci(), BOTH).await;
+            let reply = handle
+                .global_request(&setup_request(), b"{}")
+                .await
+                .unwrap();
+            assert_eq!(
+                reply,
+                GlobalRequestReply::Failure(b"vpn not allowed for this user".to_vec())
+            );
+            let want = format!(
+                "vpn: refused ci (key {}): vpn not allowed for this user",
+                ci().fingerprint
+            );
+            let lines = lines.lock().unwrap().clone();
+            assert!(lines.iter().any(|l| l.contains(&want)), "{lines:#?}");
+        }
+
+        /// Decision 0006 §8: extension features are for key identities only.
+        #[tokio::test]
+        async fn setup_is_refused_to_a_password_session() {
+            let (_file, ids) = identities("password");
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let users = Arc::new(Users::default());
+            let pass = password();
+            users.upsert(User::allow_all("bob", &pass));
+            let (mut handle, _stop) = connect_ssh(Options { users, ..options }).await;
+            assert!(
+                handle
+                    .authenticate_password("bob", pass)
+                    .await
+                    .unwrap()
+                    .success()
+            );
+            let reply = handle
+                .global_request("config", &offering(r#"{"vpn":[1]}"#))
+                .await
+                .unwrap();
+            assert_eq!(answer(reply)["Accept"], serde_json::json!({"vpn": 1}));
+            let reply = handle
+                .global_request(&setup_request(), b"{}")
+                .await
+                .unwrap();
+            assert_eq!(
+                reply,
+                GlobalRequestReply::Failure(b"vpn not allowed for this user".to_vec())
+            );
+        }
+
+        /// §2: without `vpn` agreed, its request and channel are unknown to the session.
+        #[tokio::test]
+        async fn without_vpn_agreed_its_request_and_channel_are_refused() {
+            let (_file, ids) = identities("unagreed");
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let (handle, answer, _stop) = configured(options, alice(), r#"{"identity":[1]}"#).await;
+            assert_eq!(answer["Accept"], serde_json::json!({"identity": 1}));
+            let reply = handle
+                .global_request(&setup_request(), b"{}")
+                .await
+                .unwrap();
+            assert_eq!(reply, GlobalRequestReply::Failure(Vec::new()));
+            let open = handle.channel_open_custom(packets_channel(), b"").await;
+            assert!(open.is_err(), "packet channel opened: {open:?}");
+        }
+
+        /// §2.2: the packet channel opens only after a successful setup.
+        #[tokio::test]
+        async fn the_packet_channel_needs_a_setup_first() {
+            let (_file, ids) = identities("order");
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let (handle, _, _stop) = configured(options, alice(), BOTH).await;
+            let open = handle.channel_open_custom(packets_channel(), b"").await;
+            assert!(
+                open.is_err(),
+                "packet channel opened before setup: {open:?}"
+            );
+        }
+
+        /// A port that is not `port` (and neither 0 nor past 65535).
+        fn another_port(port: u16) -> u16 {
+            if port == u16::MAX { port - 1 } else { port + 1 }
+        }
+
+        fn tcp_channel() -> String {
+            vpn::wire_name(vpn::TCP, DOMAIN)
+        }
+
+        fn flow_bytes(dst: std::net::SocketAddr) -> Vec<u8> {
+            flow(&dst.to_string())
+        }
+
+        fn flow(dst: &str) -> Vec<u8> {
+            serde_json::json!({"Dst": dst, "Src": "100.64.0.1:40000"})
+                .to_string()
+                .into_bytes()
+        }
+
+        /// Alice's VPN may reach `allow`.
+        fn alice_may_reach(tag: &str, allow: &[&str]) -> (File, Arc<Identities>) {
+            let file = File::new(
+                &format!("session-vpn-{tag}"),
+                &serde_json::json!({"alice": {"keys": [alice().line], "vpn": {"allow": allow}}}),
+            );
+            let ids = file.load();
+            (file, ids)
+        }
+
+        /// Alice's session after a successful `vpn-setup@D`.
+        async fn set_up(
+            options: Options,
+        ) -> (client::Handle<Client>, tokio::sync::oneshot::Sender<()>) {
+            let (handle, _, stop) = configured(options, alice(), BOTH).await;
+            let reply = handle
+                .global_request(&setup_request(), b"{}")
+                .await
+                .unwrap();
+            assert!(matches!(reply, GlobalRequestReply::Success(_)), "{reply:?}");
+            (handle, stop)
+        }
+
+        /// The code and description of a refused channel open.
+        fn refusal<T: std::fmt::Debug>(opened: Result<T, russh::Error>) -> (u32, String) {
+            match opened {
+                Err(russh::Error::ChannelOpenFailure(f)) => match f {
+                    russh::ChannelOpenFailure::Other { code, reason } => (code, reason),
+                    f => (f.code(), String::new()),
+                },
+                other => panic!("not refused: {other:?}"),
+            }
+        }
+
+        /// A listener that echoes what each connection sends.
+        async fn echo_server() -> std::net::SocketAddr {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                while let Ok((mut conn, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let (mut r, mut w) = conn.split();
+                        let _ = tokio::io::copy(&mut r, &mut w).await;
+                    });
+                }
+            });
+            addr
+        }
+
+        async fn round_trip<S: AsyncReadExt + AsyncWriteExt + Unpin>(stream: &mut S, text: &[u8]) {
+            stream.write_all(text).await.unwrap();
+            let mut got = vec![0u8; text.len()];
+            stream.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, text);
+        }
+
+        /// §2.3, §4: a TCP flow to a destination the policy allows is dialled, and the
+        /// channel is its byte stream.
+        #[tokio::test]
+        async fn a_tcp_flow_within_policy_is_dialled_and_piped() {
+            let target = echo_server().await;
+            let (_file, ids) = alice_may_reach("tcp", &["10.0.0.0/8", "127.0.0.1/32"]);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _stop) = set_up(options).await;
+            let channel = handle
+                .channel_open_custom(tcp_channel(), &flow(&target.to_string()))
+                .await
+                .unwrap();
+            let mut stream = channel.into_stream();
+            round_trip(&mut stream, b"through the vpn").await;
+            let want = format!(
+                "vpn: tcp flow to {target} for alice (key {})",
+                alice().fingerprint
+            );
+            let lines = lines.lock().unwrap().clone();
+            assert!(lines.iter().any(|l| l.contains(&want)), "{lines:#?}");
+        }
+
+        /// §7: a destination outside the policy is refused as prohibited, without a dial,
+        /// and the refusal is logged with the identity.
+        #[tokio::test]
+        async fn a_tcp_flow_outside_policy_is_refused() {
+            let (_file, ids) = alice_may_reach("tcp-deny", &["10.0.0.0/8"]);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _stop) = set_up(options).await;
+            let opened = handle
+                .channel_open_custom(tcp_channel(), &flow("192.0.2.1:80"))
+                .await;
+            assert_eq!(
+                refusal(opened),
+                (1, "vpn flow to 192.0.2.1:80 not allowed".into())
+            );
+            let want = format!(
+                "vpn: Denied tcp flow to 192.0.2.1:80 for alice (key {}) (policy)",
+                alice().fingerprint
+            );
+            let lines = lines.lock().unwrap().clone();
+            assert!(lines.iter().any(|l| l.contains(&want)), "{lines:#?}");
+        }
+
+        /// 0013 §8: a flow into a prefix some identity may offer never reaches the server's own
+        /// network: it is refused at once, owned or not, and a prefix outside the offers still is
+        /// dialled as before.
+        #[tokio::test]
+        async fn a_tcp_flow_into_an_offerable_prefix_is_not_dialled() {
+            let target = echo_server().await;
+            let (_file, ids) = alice_may_reach("tcp-offered", &["127.0.0.1/32"]);
+            let (log, lines) = captured();
+            let (mut options, _egress) = vpn_server(&ids, log);
+            let offers = Arc::new(crate::vpn::Offers::new(
+                std::time::Duration::from_secs(600),
+                chisel_core::offers::Limits::default(),
+            ));
+            offers.set_reserved(vec!["127.0.0.1/32".parse().unwrap()]);
+            options.vpn_offers = Some(offers);
+            let (handle, _stop) = set_up(options).await;
+            let opened = handle
+                .channel_open_custom(tcp_channel(), &flow_bytes(target))
+                .await;
+            assert_eq!(
+                refusal(opened),
+                (
+                    1,
+                    format!("vpn flow to {target} not allowed: in an offered network")
+                )
+            );
+            let lines = lines.lock().unwrap().clone();
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains(&format!("Denied tcp flow to {target}"))
+                        && l.contains("offered network")),
+                "{lines:#?}"
+            );
+        }
+
+        /// Alice may reach `allow` by the server's egress and `reach` (offerer, prefix) through
+        /// the offers; `lab` offers 10.8.0.0/16 through the returned opener.
+        fn alice_reaches_labs_offer(
+            tag: &str,
+            allow: &[&str],
+            reach: &[serde_json::Value],
+        ) -> (
+            File,
+            Arc<Identities>,
+            Arc<crate::vpn::Offers>,
+            Arc<crate::offer_flows::tests::Fake>,
+        ) {
+            let file = File::new(
+                &format!("session-vpn-{tag}"),
+                &serde_json::json!({"alice": {
+                    "keys": [alice().line], "vpn": {"allow": allow, "reach": reach}}}),
+            );
+            let ids = file.load();
+            let (offers, fake, attached) = crate::offer_flows::tests::offering(&[], 8);
+            std::mem::forget(attached);
+            (file, ids, Arc::new(offers), fake)
+        }
+
+        /// 0013 §6: a client with a `reach` rule for the offerer reaches an owned offer through
+        /// the server: the flow goes to the owner, tagged with the client's identity, and the
+        /// two channels are piped, TCP or UDP.
+        #[tokio::test]
+        async fn a_vpn_flow_into_an_owned_offer_goes_to_its_owner() {
+            let (_file, ids, offers, fake) = alice_reaches_labs_offer(
+                "hub",
+                &["10.0.0.0/8"],
+                &[serde_json::json!({"from": "lab", "to": "10.8.0.0/16"})],
+            );
+            let (log, lines) = captured();
+            let (mut options, _egress) = vpn_server(&ids, log);
+            options.vpn_offers = Some(offers);
+            let (handle, _stop) = set_up(options).await;
+            let channel = handle
+                .channel_open_custom(tcp_channel(), &flow("10.8.1.5:22"))
+                .await
+                .unwrap();
+            let mut stream = channel.into_stream();
+            stream.write_all(b"to the owner").await.unwrap();
+            let mut far = loop {
+                if let Some(far) = fake.far.lock().unwrap().pop() {
+                    break far;
+                }
+                tokio::task::yield_now().await;
+            };
+            let mut got = [0u8; 12];
+            far.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"to the owner");
+            far.write_all(b"and back").await.unwrap();
+            let mut back = [0u8; 8];
+            stream.read_exact(&mut back).await.unwrap();
+            assert_eq!(&back, b"and back");
+            assert_eq!(
+                *fake.opened.lock().unwrap(),
+                [(
+                    chisel_core::mappings::Proto::Tcp,
+                    "10.8.1.5:22".parse().unwrap()
+                )]
+            );
+            let via: Vec<_> = fake
+                .origins
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|o| o.as_ref().map(|o| o.via.clone()))
+                .collect();
+            assert_eq!(via, [Some("alice".to_string())]);
+            let udp = handle
+                .channel_open_custom(vpn::wire_name(vpn::UDP, DOMAIN), &flow("10.8.1.6:53"))
+                .await;
+            assert!(udp.is_ok(), "{udp:?}");
+            let lines = lines.lock().unwrap().clone();
+            assert!(
+                lines.iter().any(|l| l.contains("tcp flow to 10.8.1.5:22")
+                    && l.contains("alice")
+                    && l.contains("lab")),
+                "{lines:#?}"
+            );
+        }
+
+        /// 0013 §6: an owned offer wins over egress: without a `reach` rule the flow is
+        /// refused `prohibited`, even where `allow` covers it, and the owner is never asked.
+        #[tokio::test]
+        async fn an_owned_offer_wins_over_the_clients_own_egress_allow() {
+            for (tag, reach) in [
+                ("hub-none", vec![]),
+                (
+                    "hub-other",
+                    vec![serde_json::json!({"from": "other", "to": "10.8.0.0/16"})],
+                ),
+            ] {
+                let (_file, ids, offers, fake) =
+                    alice_reaches_labs_offer(tag, &["10.0.0.0/8"], &reach);
+                let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+                let options = Options {
+                    vpn_offers: Some(offers),
+                    ..options
+                };
+                let (handle, _stop) = set_up(options).await;
+                let opened = handle
+                    .channel_open_custom(tcp_channel(), &flow("10.8.1.5:22"))
+                    .await;
+                assert_eq!(
+                    refusal(opened),
+                    (1, "vpn flow to 10.8.1.5:22 not allowed".into()),
+                    "{tag}"
+                );
+                assert!(fake.opened.lock().unwrap().is_empty(), "{tag}");
+            }
+        }
+
+        /// §7, crs-10g.7: loopback and link-local (cloud metadata) are refused under
+        /// `0.0.0.0/0` before any dial; a prefix within them must name them.
+        #[tokio::test]
+        async fn internal_destinations_need_a_prefix_that_names_them() {
+            let target = echo_server().await;
+            let (_file, ids) = alice_may_reach("tcp-internal", &["0.0.0.0/0", "::/0"]);
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let (handle, _stop) = set_up(options).await;
+            for dst in [
+                target.to_string(),
+                "169.254.169.254:80".into(),
+                "[::1]:22".into(),
+            ] {
+                let opened = handle.channel_open_custom(tcp_channel(), &flow(&dst)).await;
+                assert_eq!(
+                    refusal(opened),
+                    (1, format!("vpn flow to {dst} not allowed"))
+                );
+            }
+        }
+
+        /// §7: an `allow` entry that names ports and a protocol limits `vpn-tcp@D` to them:
+        /// the right port is dialled, any other port or the other protocol is refused.
+        #[tokio::test]
+        async fn a_tcp_flow_is_limited_to_the_ports_and_protocol_of_its_entry() {
+            let target = echo_server().await;
+            let port = target.port();
+            let other = another_port(port);
+            let (_file, ids) = alice_may_reach(
+                "tcp-ports",
+                &[
+                    &format!("127.0.0.1/32:{port}/tcp"),
+                    "10.0.0.0/8:443/udp",
+                    "192.0.2.0/24:80",
+                ],
+            );
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let (handle, _stop) = set_up(options).await;
+            let channel = handle
+                .channel_open_custom(tcp_channel(), &flow(&target.to_string()))
+                .await
+                .unwrap();
+            round_trip(&mut channel.into_stream(), b"on the listed port").await;
+            for dst in [
+                format!("127.0.0.1:{other}"),
+                "10.0.0.5:443".to_owned(),
+                "192.0.2.1:8080".to_owned(),
+            ] {
+                let opened = handle.channel_open_custom(tcp_channel(), &flow(&dst)).await;
+                assert_eq!(
+                    refusal(opened),
+                    (1, format!("vpn flow to {dst} not allowed"))
+                );
+            }
+        }
+
+        /// §2.3, §4: a failed dial is the open failure the `chisel` channel sends, so the
+        /// client can answer the SYN with a RST.
+        #[tokio::test]
+        async fn a_tcp_flow_to_a_closed_port_fails_to_connect() {
+            let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dst = closed.local_addr().unwrap().to_string();
+            drop(closed);
+            let (_file, ids) = alice_may_reach("tcp-closed", &["127.0.0.1/32"]);
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let (handle, _stop) = set_up(options).await;
+            let opened = handle.channel_open_custom(tcp_channel(), &flow(&dst)).await;
+            // The OS's own refusal, in Go's wording for this platform (`connect:` on POSIX,
+            // `connectex:` on Windows).
+            let refused = std::net::TcpStream::connect(&dst).unwrap_err();
+            assert_eq!(
+                refusal(opened),
+                (2, chisel_tunnel::tcp::dial_error_text(&dst, &refused))
+            );
+        }
+
+        /// §2.4: flows open only after a successful setup, and with a well-formed open.
+        #[tokio::test]
+        async fn a_tcp_flow_needs_a_setup_and_a_well_formed_open() {
+            let (_file, ids) = alice_may_reach("tcp-order", &["10.0.0.0/8"]);
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let (handle, _, _stop) = configured(options, alice(), BOTH).await;
+            let opened = handle
+                .channel_open_custom(tcp_channel(), &flow("10.0.0.5:443"))
+                .await;
+            assert_eq!(refusal(opened), (1, "vpn not set up".into()));
+            let reply = handle
+                .global_request(&setup_request(), b"{}")
+                .await
+                .unwrap();
+            assert!(matches!(reply, GlobalRequestReply::Success(_)), "{reply:?}");
+            for bad in [&b"10.0.0.5:443"[..], br#"{"Dst":"example.com:443"}"#] {
+                let (code, reason) = refusal(handle.channel_open_custom(tcp_channel(), bad).await);
+                assert_eq!(code, 1);
+                assert!(reason.starts_with("invalid vpn flow: "), "{reason}");
+            }
+        }
+
+        /// §7: a reload refuses new flows the narrowed policy does not allow (it also closes
+        /// the established ones, `a_reload_closes_the_tcp_flows_…`).
+        #[tokio::test]
+        async fn a_reload_applies_to_new_flows() {
+            let target = echo_server().await;
+            let (file, ids) = alice_may_reach("tcp-reload", &["127.0.0.1/32"]);
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let (handle, _stop) = set_up(options).await;
+            let channel = handle
+                .channel_open_custom(tcp_channel(), &flow(&target.to_string()))
+                .await
+                .unwrap();
+            let mut established = channel.into_stream();
+            round_trip(&mut established, b"up").await;
+            reload_alice(&file, &ids, Some(&["10.0.0.0/8"]));
+            let opened = handle
+                .channel_open_custom(tcp_channel(), &flow(&target.to_string()))
+                .await;
+            assert_eq!(refusal(opened).0, 1);
+        }
+
+        fn udp_channel() -> String {
+            vpn::wire_name(vpn::UDP, DOMAIN)
+        }
+
+        /// A UDP socket that echoes every datagram to its sender.
+        async fn udp_echo_server() -> std::net::SocketAddr {
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = socket.local_addr().unwrap();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+                    let _ = socket.send_to(&buf[..n], from).await;
+                }
+            });
+            addr
+        }
+
+        fn datagrams(list: &[&[u8]]) -> Vec<u8> {
+            let mut out = Vec::new();
+            for d in list {
+                vpn::encode_datagram(d, &mut out);
+            }
+            out
+        }
+
+        /// The next datagram on a `vpn-udp@D` channel, within five seconds.
+        async fn next_datagram<S: AsyncReadExt + Unpin>(stream: &mut S) -> Vec<u8> {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut len = [0u8; 2];
+                stream.read_exact(&mut len).await.unwrap();
+                let mut payload = vec![0u8; usize::from(u16::from_be_bytes(len))];
+                stream.read_exact(&mut payload).await.unwrap();
+                payload
+            })
+            .await
+            .expect("a datagram within 5s")
+        }
+
+        /// A VPN server whose UDP flows have `udp` limits.
+        fn with_udp(options: Options, udp: Limits) -> Options {
+            Options { udp, ..options }
+        }
+
+        /// §2.3, §4: a UDP flow within policy carries length-framed datagrams both ways
+        /// through a connected socket, and is logged with the identity.
+        #[tokio::test]
+        async fn a_udp_flow_within_policy_carries_datagrams() {
+            let target = udp_echo_server().await;
+            let (_file, ids) = alice_may_reach("udp", &["127.0.0.1/32"]);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _stop) = set_up(options).await;
+            let channel = handle
+                .channel_open_custom(udp_channel(), &flow(&target.to_string()))
+                .await
+                .unwrap();
+            let mut stream = channel.into_stream();
+            stream
+                .write_all(&datagrams(&[b"first", b"second"]))
+                .await
+                .unwrap();
+            assert_eq!(next_datagram(&mut stream).await, b"first");
+            assert_eq!(next_datagram(&mut stream).await, b"second");
+            let want = format!(
+                "vpn: udp flow to {target} for alice (key {})",
+                alice().fingerprint
+            );
+            let lines = lines.lock().unwrap().clone();
+            assert!(lines.iter().any(|l| l.contains(&want)), "{lines:#?}");
+        }
+
+        /// §7: a UDP flow is limited by the entry's ports and protocol as a TCP flow is: a
+        /// `/tcp` entry never opens a UDP flow, and another port is refused.
+        #[tokio::test]
+        async fn a_udp_flow_is_limited_to_the_ports_and_protocol_of_its_entry() {
+            let target = udp_echo_server().await;
+            let port = target.port();
+            let other = another_port(port);
+            let (_file, ids) = alice_may_reach(
+                "udp-ports",
+                &[
+                    &format!("127.0.0.1/32:{port}/udp"),
+                    &format!("127.0.0.2/32:{port}/tcp"),
+                ],
+            );
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let (handle, _stop) = set_up(options).await;
+            let channel = handle
+                .channel_open_custom(udp_channel(), &flow(&target.to_string()))
+                .await
+                .unwrap();
+            let mut stream = channel.into_stream();
+            stream.write_all(&datagrams(&[b"listed"])).await.unwrap();
+            assert_eq!(next_datagram(&mut stream).await, b"listed");
+            for dst in [format!("127.0.0.1:{other}"), format!("127.0.0.2:{port}")] {
+                let opened = handle.channel_open_custom(udp_channel(), &flow(&dst)).await;
+                assert_eq!(
+                    refusal(opened),
+                    (1, format!("vpn flow to {dst} not allowed"))
+                );
+            }
+        }
+
+        /// Alice's identities file, rewritten to allow `allow` (an empty list of identities
+        /// when `None`), and reloaded the way the file watcher does.
+        fn reload_alice(file: &File, ids: &Identities, allow: Option<&[&str]>) {
+            let json = match allow {
+                Some(allow) => serde_json::json!(
+                    {"alice": {"keys": [alice().line], "vpn": {"allow": allow}}}
+                ),
+                None => serde_json::json!({}),
+            };
+            file.rewrite(&json.to_string());
+            ids.reload().unwrap();
+        }
+
+        /// Whether `stream` ends (EOF or an error) within a few seconds.
+        async fn ends<S: AsyncReadExt + Unpin>(stream: &mut S) -> bool {
+            let mut byte = [0u8; 1];
+            matches!(
+                tokio::time::timeout(Duration::from_secs(5), stream.read(&mut byte)).await,
+                Ok(Ok(0) | Err(_))
+            )
+        }
+
+        async fn logged(lines: &Arc<Mutex<Vec<String>>>, want: &str) -> bool {
+            for _ in 0..100 {
+                if lines.lock().unwrap().iter().any(|l| l.contains(want)) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            false
+        }
+
+        /// Crs-wwxa.21: a reload that narrows `allow` closes the established TCP flows it no
+        /// longer allows, names them in the log, and leaves the flows it still allows.
+        #[tokio::test]
+        async fn a_reload_closes_the_tcp_flows_the_new_policy_no_longer_allows() {
+            let (kept, dropped) = (echo_server().await, echo_server().await);
+            let (file, ids) = alice_may_reach("reload-tcp", &["127.0.0.1/32"]);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _stop) = set_up(options).await;
+            let open = |dst: std::net::SocketAddr| {
+                let (handle, data) = (&handle, flow_bytes(dst));
+                async move {
+                    handle
+                        .channel_open_custom(tcp_channel(), &data)
+                        .await
+                        .unwrap()
+                        .into_stream()
+                }
+            };
+            let mut kept_stream = open(kept).await;
+            let mut dropped_stream = open(dropped).await;
+            round_trip(&mut kept_stream, b"before").await;
+            round_trip(&mut dropped_stream, b"before").await;
+            let only_kept = format!("127.0.0.1/32:{}/tcp", kept.port());
+            reload_alice(&file, &ids, Some(&[&only_kept]));
+            assert!(
+                ends(&mut dropped_stream).await,
+                "the narrowed flow stayed open"
+            );
+            let want = format!(
+                "vpn: closed tcp flow to {dropped} for alice (key {}): no longer allowed by its policy (identities reload)",
+                alice().fingerprint
+            );
+            assert!(logged(&lines, &want).await, "{:#?}", lines.lock().unwrap());
+            round_trip(&mut kept_stream, b"after").await;
+            let all = lines.lock().unwrap().clone();
+            assert!(
+                !all.iter()
+                    .any(|l| l.contains(&format!("closed tcp flow to {kept}"))),
+                "{all:#?}"
+            );
+        }
+
+        /// 0013 §10 with crs-wwxa.21: a reload of the global policy that adds a deny for an
+        /// established flow's destination closes that flow too, though `allow` still covers it.
+        #[tokio::test]
+        async fn a_reload_closes_the_flows_a_new_global_deny_covers() {
+            let (kept, denied) = (echo_server().await, echo_server().await);
+            let (file, _) = alice_may_reach("reload-deny", &["127.0.0.1/32"]);
+            let policy = File::policy("reload-deny-global", "{}");
+            let ids = file.load_with_policy(&policy);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _stop) = set_up(options).await;
+            let open = |dst: std::net::SocketAddr| {
+                let (handle, data) = (&handle, flow_bytes(dst));
+                async move {
+                    handle
+                        .channel_open_custom(tcp_channel(), &data)
+                        .await
+                        .unwrap()
+                        .into_stream()
+                }
+            };
+            let mut kept_stream = open(kept).await;
+            let mut denied_stream = open(denied).await;
+            round_trip(&mut kept_stream, b"before").await;
+            round_trip(&mut denied_stream, b"before").await;
+            policy.rewrite(&format!(r#"{{"deny": ["127.0.0.1:{}"]}}"#, denied.port()));
+            ids.reload().unwrap();
+            assert!(
+                ends(&mut denied_stream).await,
+                "the denied flow stayed open"
+            );
+            let want = format!("vpn: closed tcp flow to {denied} for alice");
+            assert!(logged(&lines, &want).await, "{:#?}", lines.lock().unwrap());
+            round_trip(&mut kept_stream, b"after").await;
+        }
+
+        #[tokio::test]
+        async fn a_reload_closes_the_udp_flows_the_new_policy_no_longer_allows() {
+            let (kept, dropped) = (udp_echo_server().await, udp_echo_server().await);
+            let (file, ids) = alice_may_reach("reload-udp", &["127.0.0.1/32"]);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _stop) = set_up(options).await;
+            let open = |dst: std::net::SocketAddr| {
+                let handle = &handle;
+                async move {
+                    handle
+                        .channel_open_custom(udp_channel(), &flow_bytes(dst))
+                        .await
+                        .unwrap()
+                        .into_stream()
+                }
+            };
+            let mut kept_stream = open(kept).await;
+            let mut dropped_stream = open(dropped).await;
+            for stream in [&mut kept_stream, &mut dropped_stream] {
+                stream.write_all(&datagrams(&[b"before"])).await.unwrap();
+                assert_eq!(next_datagram(stream).await, b"before");
+            }
+            let only_kept = format!("127.0.0.1/32:{}/udp", kept.port());
+            reload_alice(&file, &ids, Some(&[&only_kept]));
+            assert!(
+                ends(&mut dropped_stream).await,
+                "the narrowed flow stayed open"
+            );
+            let want = format!(
+                "vpn: closed udp flow to {dropped} for alice (key {}): no longer allowed by its policy (identities reload)",
+                alice().fingerprint
+            );
+            assert!(logged(&lines, &want).await, "{:#?}", lines.lock().unwrap());
+            kept_stream
+                .write_all(&datagrams(&[b"after"]))
+                .await
+                .unwrap();
+            assert_eq!(next_datagram(&mut kept_stream).await, b"after");
+        }
+
+        /// A reload that still allows a flow, even a wider one, leaves it alone.
+        #[tokio::test]
+        async fn a_reload_that_still_allows_a_flow_leaves_it_open() {
+            let target = echo_server().await;
+            let (file, ids) = alice_may_reach("reload-keep", &["127.0.0.1/32"]);
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let (handle, _stop) = set_up(options).await;
+            let mut stream = handle
+                .channel_open_custom(tcp_channel(), &flow_bytes(target))
+                .await
+                .unwrap()
+                .into_stream();
+            reload_alice(&file, &ids, Some(&["10.0.0.0/8", "127.0.0.1/32"]));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            round_trip(&mut stream, b"still open").await;
+        }
+
+        /// 0006 §5: removing the identity closes its session, and so its flows.
+        #[tokio::test]
+        async fn removing_the_identity_closes_its_flows() {
+            let target = echo_server().await;
+            let (file, ids) = alice_may_reach("reload-remove", &["127.0.0.1/32"]);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _stop) = set_up(options).await;
+            let mut stream = handle
+                .channel_open_custom(tcp_channel(), &flow_bytes(target))
+                .await
+                .unwrap()
+                .into_stream();
+            round_trip(&mut stream, b"before").await;
+            reload_alice(&file, &ids, None);
+            assert!(ends(&mut stream).await, "the flow outlived its identity");
+            let want = format!(
+                "key {} for identity alice was revoked; closing",
+                alice().fingerprint
+            );
+            assert!(logged(&lines, &want).await, "{:#?}", lines.lock().unwrap());
+        }
+
+        /// §7: the same policy check as TCP flows, logged as a UDP flow.
+        #[tokio::test]
+        async fn a_udp_flow_outside_policy_is_refused() {
+            let (_file, ids) = alice_may_reach("udp-deny", &["10.0.0.0/8", "0.0.0.0/0"]);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _stop) = set_up(options).await;
+            for dst in ["169.254.169.254:53", "127.0.0.1:53"] {
+                let opened = handle.channel_open_custom(udp_channel(), &flow(dst)).await;
+                assert_eq!(
+                    refusal(opened),
+                    (1, format!("vpn flow to {dst} not allowed"))
+                );
+            }
+            let want = format!(
+                "vpn: Denied udp flow to 169.254.169.254:53 for alice (key {}) (policy)",
+                alice().fingerprint
+            );
+            let lines = lines.lock().unwrap().clone();
+            assert!(lines.iter().any(|l| l.contains(&want)), "{lines:#?}");
+        }
+
+        /// §2.3: a datagram over `CHISEL_UDP_MAX_SIZE` is dropped, and the flow goes on.
+        #[tokio::test]
+        async fn an_oversized_datagram_is_dropped_and_the_flow_goes_on() {
+            let target = udp_echo_server().await;
+            let (_file, ids) = alice_may_reach("udp-size", &["127.0.0.1/32"]);
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let udp = Limits {
+                max_size: 8,
+                ..Limits::default()
+            };
+            let (handle, _stop) = set_up(with_udp(options, udp)).await;
+            let channel = handle
+                .channel_open_custom(udp_channel(), &flow(&target.to_string()))
+                .await
+                .unwrap();
+            let mut stream = channel.into_stream();
+            stream
+                .write_all(&datagrams(&[b"too long!", b"fits"]))
+                .await
+                .unwrap();
+            assert_eq!(next_datagram(&mut stream).await, b"fits");
+        }
+
+        /// §1, B-163: a flow with no traffic for `CHISEL_UDP_DEADLINE` closes, and its counts
+        /// are logged.
+        #[tokio::test]
+        async fn an_idle_udp_flow_closes_after_the_deadline() {
+            let target = udp_echo_server().await;
+            let (_file, ids) = alice_may_reach("udp-idle", &["127.0.0.1/32"]);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let udp = Limits {
+                deadline: Duration::from_millis(300),
+                ..Limits::default()
+            };
+            let (handle, _stop) = set_up(with_udp(options, udp)).await;
+            let channel = handle
+                .channel_open_custom(udp_channel(), &flow(&target.to_string()))
+                .await
+                .unwrap();
+            let mut stream = channel.into_stream();
+            stream.write_all(&datagrams(&[b"ping"])).await.unwrap();
+            assert_eq!(next_datagram(&mut stream).await, b"ping");
+            let mut rest = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut rest))
+                .await
+                .expect("the idle flow closes")
+                .unwrap();
+            assert!(rest.is_empty(), "{rest:?}");
+            let want = format!("vpn: udp flow to {target} closed (sent 1, received 1, dropped 0)");
+            let lines = lines.lock().unwrap().clone();
+            assert!(lines.iter().any(|l| l.contains(&want)), "{lines:#?}");
+        }
+
+        /// §4: at most `CHISEL_UDP_MAX_CONNS` UDP flows per session; one more is refused as
+        /// a resource shortage.
+        #[tokio::test]
+        async fn udp_flows_are_capped_per_session() {
+            let target = udp_echo_server().await;
+            let (_file, ids) = alice_may_reach("udp-cap", &["127.0.0.1/32"]);
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let udp = Limits {
+                max_conns: 1,
+                ..Limits::default()
+            };
+            let (handle, _stop) = set_up(with_udp(options, udp)).await;
+            let open = flow(&target.to_string());
+            let _first = handle
+                .channel_open_custom(udp_channel(), &open)
+                .await
+                .unwrap();
+            let (code, reason) = refusal(handle.channel_open_custom(udp_channel(), &open).await);
+            assert_eq!(code, 4);
+            assert!(reason.contains("CHISEL_UDP_MAX_CONNS"), "{reason}");
+        }
+
+        /// §4: when the client disconnects with its packet channel still open, the session
+        /// is dropped, and the packet channel's closing counts are still logged.
+        #[tokio::test]
+        async fn a_disconnect_logs_the_packet_channels_closing_counts() {
+            let (_file, ids) = identities("close-counts");
+            let (log, lines) = captured();
+            let (options, mut egress) = vpn_server(&ids, log);
+            let (handle, _, _stop) = configured(options, alice(), BOTH).await;
+            let reply = handle
+                .global_request(&setup_request(), b"{}")
+                .await
+                .unwrap();
+            assert!(matches!(reply, GlobalRequestReply::Success(_)), "{reply:?}");
+            let channel = handle
+                .channel_open_custom(packets_channel(), b"")
+                .await
+                .unwrap();
+            let mut stream = channel.into_stream();
+            let ping = ipv4(ICMP, [10, 0, 0, 5]);
+            stream
+                .write_all(&frames(&[ipv4(ICMP, [8, 8, 8, 8]), ping.clone()]))
+                .await
+                .unwrap();
+            assert_eq!(egress.next().await, Some(ping));
+            // The channel stays open: it is the session that goes away.
+            handle
+                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                .await
+                .unwrap();
+            let want = "vpn: packet channel closed (sent 1, received 0, dropped 1)";
+            for _ in 0..100 {
+                if lines.lock().unwrap().iter().any(|l| l.contains(want)) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            panic!("no closing counts logged: {:#?}", lines.lock().unwrap());
+        }
+
+        /// §2.2, §7: after setup, packets within policy reach the egress, its packets reach
+        /// the client, and there is one packet channel per session.
+        #[tokio::test]
+        async fn packets_flow_between_client_and_egress() {
+            let (_file, ids) = identities("flow");
+            let (options, mut egress) = vpn_server(&ids, crate::log::stderr());
+            let (handle, _, _stop) = configured(options, alice(), BOTH).await;
+            let reply = handle
+                .global_request(&setup_request(), b"{}")
+                .await
+                .unwrap();
+            assert!(matches!(reply, GlobalRequestReply::Success(_)), "{reply:?}");
+            let channel = handle
+                .channel_open_custom(packets_channel(), b"")
+                .await
+                .unwrap();
+            let mut stream = channel.into_stream();
+            let ping = ipv4(ICMP, [10, 0, 0, 5]);
+            stream
+                .write_all(&frames(&[ipv4(ICMP, [8, 8, 8, 8]), ping.clone()]))
+                .await
+                .unwrap();
+            assert_eq!(egress.next().await, Some(ping));
+            let pong = ipv4(ICMP, [100, 64, 0, 1]);
+            egress.answer.send(pong.clone()).await.unwrap();
+            let mut got = vec![0u8; 4 + pong.len()];
+            stream.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, frames(&[pong]));
+            let second = handle.channel_open_custom(packets_channel(), b"").await;
+            assert!(
+                second.is_err(),
+                "a second packet channel opened: {second:?}"
+            );
+        }
+
+        /// 0013 §8, crs-ibks: with offers on, a ping into an offerable prefix is dropped at the
+        /// session's packet channel, inside the allow or not; one to another allowed address
+        /// still reaches the egress.
+        #[tokio::test]
+        async fn a_ping_into_an_offerable_prefix_never_reaches_the_egress() {
+            let (_file, ids) = identities("offered-ping");
+            let (mut options, mut egress) = vpn_server(&ids, crate::log::stderr());
+            let offers = Arc::new(crate::vpn::Offers::new(
+                Duration::from_secs(600),
+                chisel_core::offers::Limits::default(),
+            ));
+            offers.set_reserved(vec!["10.8.0.0/16".parse().unwrap()]);
+            options.vpn_offers = Some(offers);
+            let (handle, _, _stop) = configured(options, alice(), BOTH).await;
+            handle
+                .global_request(&setup_request(), b"{}")
+                .await
+                .unwrap();
+            let channel = handle
+                .channel_open_custom(packets_channel(), b"")
+                .await
+                .unwrap();
+            let mut stream = channel.into_stream();
+            let ping = ipv4(ICMP, [10, 0, 0, 5]);
+            stream
+                .write_all(&frames(&[ipv4(ICMP, [10, 8, 0, 5]), ping.clone()]))
+                .await
+                .unwrap();
+            assert_eq!(egress.next().await, Some(ping));
+        }
     }
 }

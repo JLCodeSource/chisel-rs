@@ -1,7 +1,8 @@
 # 0006: Client key identity (ed25519) as an extension (v0.3)
 
-Status: proposed (bead crs-10g.6.1, parent crs-10g.6). Design only; the orchestrator reviews
-it before implementation (crs-10g.6.2 server, crs-10g.6.3 client, crs-10g.6.4 tests).
+Status: accepted and implemented (design bead crs-10g.6.1, parent crs-10g.6; built in
+crs-10g.6.2 server, crs-10g.6.3 client and crs-10g.6.4 tests and docs; see
+[client-keys.md](../client-keys.md)).
 
 Builds on [0005](0005-extension-mode.md) (extension mode), §2 "Authentication-time
 extensions". Go source references are relative to `upstream/chisel/`. The extension flag is
@@ -127,14 +128,14 @@ Alternatives considered:
 `--extended` is a parse error that names it). No environment variable, matching Go's
 `--authfile`. Embedding: `server::Config.identities: String` (path, `""` = none).
 
-**Client:** a path to the private key, valid only with `--extended`. The bead's working name is
-`--key` / `CHISEL_CLIENT_KEY`. **Recommendation: `--identity` / `CHISEL_IDENTITY`** (like
-`ssh -i`), because chisel already has two other "keys":
+**Client:** a path to the private key, valid only with `--extended`. The flag is
+`--identity` / `CHISEL_IDENTITY` (like `ssh -i`; the bead's working name was `--key` /
+`CHISEL_CLIENT_KEY`), because chisel already has two other "keys":
 - the server's `--key` is the deprecated host-key *seed*;
 - the client's `--tls-key` is the TLS client-certificate key.
 
-A third, unrelated `--key` on the client invites mistakes in scripts and docs. The orchestrator
-should pick one; the rest of this document says `--identity`.
+A third, unrelated `--key` on the client invites mistakes in scripts and docs (open question 1,
+answered).
 
 The environment variable holds a path, or the key itself if it starts with
 `-----BEGIN OPENSSH PRIVATE KEY-----`, mirroring how Go's `--keyfile` accepts an inline `ck-` key.
@@ -245,9 +246,11 @@ Go peers are never affected:
 
 The identity object (§2) is the unit of authorisation for every extension:
 
-- **One field per feature**, defined by that feature's design. `remotes` exists now. `vpn`
-  (crs-10g.2.4: assigned addresses, allowed routes) and `mappings` (crs-10g.7: which bind
-  addresses, port ranges and destinations the identity may add at run time) come later.
+- **One field per feature**, defined by that feature's design. `remotes` is Go's. The
+  others are defined where their features are: `vpn` (assigned addresses, allowed routes) in
+  [0007](0007-vpn-mode.md) §7, with `offer`, `reach` and `deny` added by
+  [0013](0013-reverse-vpn.md) §3; `mappings` (which bind addresses, port ranges and destinations
+  the identity may add at run time) in [0011](0011-dynamic-mappings.md) §3.
 - **Deny by default.** An absent or empty field grants nothing. A field's grammar is strict, and
   an unknown field fails the load (§2), so an older server never ignores a newer permission.
 - **Live.** Permissions are looked up by identity name in the current index each time they are
@@ -286,6 +289,9 @@ The identity object (§2) is the unit of authorisation for every extension:
     before, and a Go client never sees `publickey` used against it.
 - Fixtures: test ed25519 key pairs generated once into `fixtures/` (test-only keys, public in the
   repo, clearly named as such).
+- Implemented (crs-10g.6.4): every case above is in `conformance/ext/identity_test.go`. The keys
+  there are made fresh for each run (`harness.NewClientKey`), not kept in `fixtures/`, so the
+  repo holds no key material. The operator guide is [client-keys.md](../client-keys.md).
 
 ## Consequences
 
@@ -302,6 +308,11 @@ The identity object (§2) is the unit of authorisation for every extension:
 
 1. The client flag name: `--identity` / `CHISEL_IDENTITY` (recommended) or the bead's `--key` /
    `CHISEL_CLIENT_KEY`.
+   *Answered:* `--identity` / `CHISEL_IDENTITY`. The client already has two other "keys" (the
+   server's deprecated `--key` host-key seed and the client's `--tls-key`), and a third, unrelated
+   `--key` would invite mistakes in scripts and docs. `--identity` reads like `ssh -i`. The merged
+   client takes it (`crates/cli/src/cmd/client.rs`, `crates/client/src/identity.rs`); see B-189 in
+   `docs/behaviour.md` and [client-keys.md](../client-keys.md).
 2. Accept the `Data` addition to the 0005 answer envelope (§6)?
 3. Should extension permissions ever be grantable to password users (§8)? This design says no.
 4. Wire names: identity uses only standard SSH methods and the `config` capability, so it needs

@@ -7,13 +7,23 @@
 //! This crate is an internal building block of [chisel-rs](https://crates.io/crates/chisel-rs),
 //! published only because `chisel-rs` depends on it. It has no stable API: embed chisel
 //! through `chisel_rs::server` and `chisel_rs::client` instead.
+#![deny(unsafe_code)]
 
 #[doc(hidden)]
+pub mod http_connect;
+#[doc(hidden)]
+pub mod icmp;
+#[doc(hidden)]
 pub mod listen;
+#[doc(hidden)]
+pub mod packets;
 mod prefixed;
-mod socks;
-mod socks_relay;
-mod socks_udp;
+#[doc(hidden)]
+pub mod socks;
+#[doc(hidden)]
+pub mod socks_relay;
+#[doc(hidden)]
+pub mod socks_udp;
 #[doc(hidden)]
 pub mod ssh;
 #[doc(hidden)]
@@ -22,6 +32,8 @@ pub mod stats;
 pub mod tcp;
 #[doc(hidden)]
 pub mod udp;
+#[doc(hidden)]
+pub mod udp_flows;
 mod ws;
 
 #[doc(hidden)]

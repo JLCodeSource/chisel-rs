@@ -1,0 +1,1042 @@
+//! Flows into offered networks, opened by the server's own proxies (decision 0013 §5, §8): a
+//! destination goes to the client that owns the offer holding it, over a `vpn-tcp@D` channel
+//! the server opens towards that client. A destination nobody owns, or whose owner is away,
+//! fails at once and never reaches the server's own egress.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use chisel_core::mappings::Proto;
+use chisel_core::offers::Route;
+use chisel_core::policy::{self, Consumer, Lists, Rule};
+use chisel_core::prefix::Prefix;
+use chisel_core::vpn::VpnPolicy;
+use chisel_tunnel::socks;
+use russh::ChannelOpenFailure;
+use tokio::io::{AsyncRead, AsyncWrite};
+
+use crate::vpn::Offers;
+
+/// A channel to a client, whatever carries it.
+pub trait OfferIo: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> OfferIo for T {}
+
+/// The open end of a flow.
+pub type OfferStream = Box<dyn OfferIo>;
+
+/// What opening a flow yields.
+pub type OpenFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<OfferStream, russh::Error>> + Send + 'a>>;
+
+/// A session's way to open `vpn-tcp@D` / `vpn-udp@D` channels towards its client.
+pub trait Opener: Send + Sync {
+    /// Open a flow to `dst`; `origin` is the VPN client it is for, when the server routes it
+    /// between clients (0013 §6), and none for the server's own proxies.
+    fn open(&self, proto: Proto, dst: SocketAddr, origin: Option<Origin>) -> OpenFuture<'_>;
+}
+
+/// The consumer of a flow routed between VPN clients (0013 §6): what the offerer is told,
+/// never the consumer's real network address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    /// The consumer's identity.
+    pub via: String,
+    /// The consumer's pool address, of the family of the destination.
+    pub address: Option<IpAddr>,
+}
+
+/// A session's channels towards its client: `vpn-tcp@D` and `vpn-udp@D`, opened with the
+/// destination as their data (0013 §2, 0007 §2.3).
+pub struct HandleOpener {
+    pub handle: russh::server::Handle,
+    /// The extension domain the session agreed.
+    pub domain: String,
+}
+
+impl Opener for HandleOpener {
+    fn open(&self, proto: Proto, dst: SocketAddr, origin: Option<Origin>) -> OpenFuture<'_> {
+        Box::pin(async move {
+            let name = match proto {
+                Proto::Tcp => chisel_core::vpn::TCP,
+                Proto::Udp => chisel_core::vpn::UDP,
+            };
+            let data = serde_json::to_vec(&chisel_core::vpn::FlowOpen {
+                dst,
+                src: origin
+                    .as_ref()
+                    .and_then(|o| o.address)
+                    .map(|ip| SocketAddr::new(ip, 0).to_string()),
+                via: origin.map(|o| o.via),
+            })
+            .expect("serialises");
+            let channel = self
+                .handle
+                .channel_open_custom(&chisel_core::vpn::wire_name(name, &self.domain), &data)
+                .await?;
+            Ok(Box::new(channel.into_stream()) as OfferStream)
+        })
+    }
+}
+
+/// What the server's flows into offered networks are limited by.
+#[derive(Debug, Clone)]
+pub struct FlowConfig {
+    /// Concurrent TCP flows per offering identity (`--vpn-offer-max-flows`).
+    pub max_flows: usize,
+    /// The allow rules for `@local`, the server's proxies (0013 §5), from `--vpn-offer-local`;
+    /// the global policy file's own `@local` rules join them (0013 §10). None: no access.
+    pub local: Vec<Rule>,
+    /// Named consumers of the proxies, each with its own rules (crs-wwxa.19). `Some`: every
+    /// request must authenticate as one of them, and the `@local` rules above are not used.
+    pub consumers: Option<HashMap<String, ConsumerEntry>>,
+}
+
+/// One named consumer of the server's proxies: its password and what it may reach.
+#[derive(Debug, Clone, Default)]
+pub struct ConsumerEntry {
+    pub password: String,
+    pub allow: Vec<Rule>,
+    pub deny: Vec<Rule>,
+}
+
+impl Default for FlowConfig {
+    fn default() -> Self {
+        FlowConfig {
+            max_flows: 1024,
+            local: Vec::new(),
+            consumers: None,
+        }
+    }
+}
+
+/// Why a flow into an offered network did not open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlowError {
+    /// In no offer, and in no prefix an identity may offer.
+    NotOffered,
+    /// In a prefix an identity may offer, which nobody owns now.
+    Reserved,
+    /// Its owner is away, within the hold time.
+    Offline,
+    /// `@local`'s policy refuses it.
+    Denied(String),
+    /// The owner is at its flow limit.
+    Limit,
+    /// The client refused it (0013 §4), with its text.
+    Refused(String),
+    /// The client could not reach it, with its text.
+    Failed(String),
+}
+
+/// An open flow: the channel, and its place among its owner's flows while it lives.
+pub struct Flow {
+    pub stream: OfferStream,
+    /// The identity serving it.
+    pub owner: String,
+    _slot: Slot,
+}
+
+impl AsyncRead for Flow {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Flow {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// One place among an identity's concurrent flows, given back on drop.
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+type Peers = Arc<Mutex<HashMap<String, Vec<(u32, Arc<dyn Opener>)>>>>;
+
+/// `@local`'s policy (0013 §5, §10), as `evaluate` takes it. Its allow rules are
+/// `--vpn-offer-local`'s and the global file's that name `@local`; the file's deny rules that
+/// name it win. The file's allow list is `@local`'s own, so it does not cut off the flag's rules.
+#[derive(Default)]
+struct LocalPolicy {
+    grant: Vec<Rule>,
+    denies: Lists,
+}
+
+impl LocalPolicy {
+    fn new(flag: &[Rule], global: &Lists) -> LocalPolicy {
+        let from_file = global
+            .allow
+            .iter()
+            .flatten()
+            .filter(|rule| rule.from.matches(&Consumer::Local));
+        LocalPolicy {
+            grant: flag.iter().chain(from_file).cloned().collect(),
+            denies: Lists {
+                allow: None,
+                deny: global.deny.clone(),
+            },
+        }
+    }
+}
+
+/// The proxies' side of [`Offers`]: who serves each identity's flows, how many are open, and
+/// what `@local` may reach.
+#[derive(Default)]
+pub(crate) struct FlowState {
+    config: FlowConfig,
+    /// What `@local` is allowed and denied now: the flag's rules and the global file's.
+    local: std::sync::RwLock<Arc<LocalPolicy>>,
+    peers: Peers,
+    counts: Mutex<HashMap<String, Arc<AtomicUsize>>>,
+}
+
+impl Offers {
+    /// The limits and `@local` rules of the proxies' flows.
+    pub fn with_flows(mut self, config: FlowConfig) -> Offers {
+        self.flows.local =
+            std::sync::RwLock::new(Arc::new(LocalPolicy::new(&config.local, &Lists::default())));
+        self.flows.config = config;
+        self
+    }
+
+    /// Session `session` of `identity` serves new flows from now on, in place of the older
+    /// ones (0013 §8: the newest serves, the others finish theirs); until the guard drops.
+    pub fn attach(&self, identity: &str, session: u32, opener: Arc<dyn Opener>) -> Attachment {
+        self.flows
+            .peers
+            .lock()
+            .unwrap()
+            .entry(identity.to_owned())
+            .or_default()
+            .push((session, opener));
+        Attachment {
+            peers: self.flows.peers.clone(),
+            identity: identity.to_owned(),
+            session,
+        }
+    }
+
+    /// The prefixes some identity may offer, reserved while unowned (0013 §8).
+    pub fn set_reserved(&self, reserved: Vec<Prefix>) {
+        self.registry.lock().unwrap().set_reserved(reserved);
+    }
+
+    /// The global policy file's lists (0013 §10), as of the last reload: `@local`'s own rules
+    /// in them join `--vpn-offer-local`'s, and a deny that names `@local` refuses a flow.
+    pub fn set_global(&self, global: Arc<Lists>) {
+        let local = LocalPolicy::new(&self.flows.config.local, &global);
+        *self.flows.local.write().unwrap() = Arc::new(local);
+    }
+
+    /// `@local`'s policy refuses the flow, or lets it through.
+    fn screen_local(&self, flow: &policy::Flow<'_>) -> Result<(), FlowError> {
+        let local = self.flows.local.read().unwrap().clone();
+        policy::evaluate(&local.grant, &[], &local.denies, flow)
+            .map_err(|denial| FlowError::Denied(denial.to_string()))
+    }
+
+    /// Whether `ip` lies in an offer, owned or not, or in a prefix some identity may offer
+    /// (0013 §8), for a server that may have no offers at all (no `--vpn-offer`): nothing is
+    /// offered then, so nothing is refused for it.
+    pub fn is_offered_in(offers: Option<&Arc<Offers>>, ip: std::net::IpAddr) -> bool {
+        offers.is_some_and(|o| {
+            !matches!(
+                o.registry.lock().unwrap().route(ip, Instant::now()),
+                Route::Unoffered
+            )
+        })
+    }
+
+    /// Whether the proxies serve named consumers, so every request must log in.
+    pub fn has_consumers(&self) -> bool {
+        self.flows.config.consumers.is_some()
+    }
+
+    /// The consumer `user` and `pass` are the credentials of. Every consumer is compared, so
+    /// the time taken does not say which names exist.
+    pub fn authenticate(&self, user: &[u8], pass: &[u8]) -> Option<String> {
+        let mut found = None;
+        for (name, entry) in self.flows.config.consumers.iter().flatten() {
+            let named = crate::users::constant_time_eq(name.as_bytes(), user);
+            let right = crate::users::constant_time_eq(entry.password.as_bytes(), pass);
+            if named & right {
+                found = Some(name.clone());
+            }
+        }
+        found
+    }
+
+    /// Open a `proto` flow to `dst` for the consumer `who`: with named consumers set, the
+    /// consumer's own rules decide, and `None` reaches nothing; without, `@local`'s do.
+    pub async fn open_as(
+        &self,
+        who: Option<&str>,
+        dst: SocketAddr,
+        proto: Proto,
+    ) -> Result<Flow, FlowError> {
+        let owner = self.owner_of(dst)?;
+        let flow = policy::Flow {
+            consumer: Consumer::Local,
+            dst,
+            host: None,
+            proto,
+        };
+        match (&self.flows.config.consumers, who) {
+            (None, _) => self.screen_local(&flow)?,
+            (Some(named), Some(name)) => match named.get(name) {
+                // The global file's deny lists still apply to a named consumer; its allow
+                // rules are `@local`'s own, which a consumer's replace (crs-wwxa.19).
+                Some(entry) => {
+                    let global = self.flows.local.read().unwrap().clone();
+                    policy::evaluate(&entry.allow, &entry.deny, &global.denies, &flow)
+                        .map_err(|denial| FlowError::Denied(denial.to_string()))?;
+                }
+                None => return Err(FlowError::Denied(format!("no consumer {name:?}"))),
+            },
+            (Some(_), None) => return Err(FlowError::Denied("authentication required".into())),
+        }
+        self.open_to(&owner, dst, proto, None).await
+    }
+
+    /// Open a `proto` flow to `dst` for the VPN client `origin`, whose policy is `policy`
+    /// (0013 §6): the destination must lie in an owned offer, the client must have a `reach`
+    /// rule for its owner, and the owner is never the client itself. Anything else fails, and
+    /// is never sent to the server's own egress; [`FlowError::NotOffered`] is the caller's cue
+    /// that the flow is an ordinary one.
+    pub async fn open_hub(
+        &self,
+        policy: &VpnPolicy,
+        origin: &Origin,
+        dst: SocketAddr,
+        proto: Proto,
+    ) -> Result<Flow, FlowError> {
+        let owner = self.owner_of(dst)?;
+        if owner == origin.via {
+            return Err(FlowError::Denied("it is the client's own offer".into()));
+        }
+        // A reach rule's `from` names the offerer, as a source rule's names the consumer.
+        let flow = policy::Flow {
+            consumer: Consumer::Identity {
+                name: &owner,
+                address: None,
+            },
+            dst,
+            host: None,
+            proto,
+        };
+        policy::evaluate(&policy.reach, &policy.deny, &Lists::default(), &flow)
+            .map_err(|denial| FlowError::Denied(denial.to_string()))?;
+        self.open_to(&owner, dst, proto, Some(origin.clone())).await
+    }
+
+    /// The identity that owns the offer holding `dst`, or why nobody serves it.
+    fn owner_of(&self, dst: SocketAddr) -> Result<String, FlowError> {
+        match self
+            .registry
+            .lock()
+            .unwrap()
+            .route(dst.ip(), Instant::now())
+        {
+            Route::Owned { owner, .. } => Ok(owner),
+            Route::Offline { .. } => Err(FlowError::Offline),
+            Route::Reserved => Err(FlowError::Reserved),
+            Route::Unoffered => Err(FlowError::NotOffered),
+        }
+    }
+
+    /// Open the flow through `owner`'s newest session, within its flow limit.
+    async fn open_to(
+        &self,
+        owner: &str,
+        dst: SocketAddr,
+        proto: Proto,
+        origin: Option<Origin>,
+    ) -> Result<Flow, FlowError> {
+        let opener = self
+            .flows
+            .peers
+            .lock()
+            .unwrap()
+            .get(owner)
+            .and_then(|sessions| sessions.last())
+            .map(|(_, opener)| opener.clone())
+            .ok_or(FlowError::Offline)?;
+        let count = self
+            .flows
+            .counts
+            .lock()
+            .unwrap()
+            .entry(owner.to_owned())
+            .or_default()
+            .clone();
+        let slot = Slot(count.clone());
+        if count.fetch_add(1, Ordering::AcqRel) >= self.flows.config.max_flows {
+            return Err(FlowError::Limit);
+        }
+        let stream = opener
+            .open(proto, dst, origin)
+            .await
+            .map_err(FlowError::from)?;
+        Ok(Flow {
+            stream,
+            owner: owner.to_owned(),
+            _slot: slot,
+        })
+    }
+}
+
+/// A session's place among the openers of its identity.
+pub struct Attachment {
+    peers: Peers,
+    identity: String,
+    session: u32,
+}
+
+impl Drop for Attachment {
+    fn drop(&mut self) {
+        let mut peers = self.peers.lock().unwrap();
+        if let Some(sessions) = peers.get_mut(&self.identity) {
+            sessions.retain(|(id, _)| *id != self.session);
+            if sessions.is_empty() {
+                peers.remove(&self.identity);
+            }
+        }
+    }
+}
+
+impl From<russh::Error> for FlowError {
+    /// A channel the client refused or could not dial keeps its text (0013 §5).
+    fn from(e: russh::Error) -> FlowError {
+        match &e {
+            russh::Error::ChannelOpenFailure(failure) => {
+                let text = match failure {
+                    russh::ChannelOpenFailure::Other { reason, .. } => reason.clone(),
+                    _ => chisel_tunnel::open_error_text(&e),
+                };
+                if failure.code() == 1 {
+                    FlowError::Refused(text)
+                } else {
+                    FlowError::Failed(text)
+                }
+            }
+            _ => FlowError::Failed(e.to_string()),
+        }
+    }
+}
+
+impl FlowError {
+    /// The SOCKS5 reply code for it (0013 §5).
+    pub fn socks_code(&self) -> u8 {
+        match self {
+            FlowError::NotOffered | FlowError::Reserved => socks::NETWORK_UNREACHABLE,
+            FlowError::Offline | FlowError::Failed(_) => socks::HOST_UNREACHABLE,
+            FlowError::Denied(_) | FlowError::Refused(_) => socks::NOT_ALLOWED,
+            FlowError::Limit => socks::GENERAL_FAILURE,
+        }
+    }
+
+    /// The HTTP status of it (0013 §5).
+    pub fn http_status(&self) -> u16 {
+        match self {
+            FlowError::Denied(_) | FlowError::Refused(_) => 403,
+            FlowError::Limit => 503,
+            _ => 502,
+        }
+    }
+}
+
+impl FlowError {
+    /// Why a client's flow to `dst` was not routed to an owner, for the log, and the
+    /// channel-open refusal for the client (0013 §6). Not for [`FlowError::NotOffered`]: such
+    /// a flow is an ordinary one.
+    pub fn hub_refusal(&self, dst: SocketAddr) -> (&'static str, String, ChannelOpenFailure) {
+        use chisel_tunnel::ssh::prohibited;
+        match self {
+            FlowError::Denied(why) => (
+                "policy",
+                why.clone(),
+                prohibited(&format!("vpn flow to {dst} not allowed")),
+            ),
+            FlowError::NotOffered | FlowError::Offline | FlowError::Reserved => (
+                "offered network",
+                String::new(),
+                prohibited(&format!(
+                    "vpn flow to {dst} not allowed: in an offered network"
+                )),
+            ),
+            FlowError::Limit => (
+                "owner at its flow limit",
+                String::new(),
+                ChannelOpenFailure::Other {
+                    code: 4,
+                    reason: format!("too many vpn flows to the client that offers {dst}"),
+                },
+            ),
+            FlowError::Refused(text) => ("refused", text.clone(), prohibited(text)),
+            FlowError::Failed(text) => (
+                "failed",
+                text.clone(),
+                ChannelOpenFailure::Other {
+                    code: 2,
+                    reason: text.clone(),
+                },
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for FlowError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FlowError::NotOffered => f.write_str("not in an offered network"),
+            FlowError::Reserved => f.write_str("in a network no client offers now"),
+            FlowError::Offline => f.write_str("its client is not connected"),
+            FlowError::Denied(why) => write!(f, "not allowed for @local: {why}"),
+            FlowError::Limit => f.write_str("too many flows to this client"),
+            FlowError::Refused(text) | FlowError::Failed(text) => f.write_str(text),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use chisel_core::offers::Limits;
+    use chisel_core::vpn::VpnPolicy;
+    use russh::ChannelOpenFailure;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// An opener whose far ends the test keeps, and which can be told to fail.
+    #[derive(Default)]
+    pub(crate) struct Fake {
+        pub(crate) opened: Mutex<Vec<(Proto, SocketAddr)>>,
+        pub(crate) origins: Mutex<Vec<Option<Origin>>>,
+        pub(crate) far: Mutex<Vec<tokio::io::DuplexStream>>,
+        pub(crate) fail: Mutex<Option<ChannelOpenFailure>>,
+    }
+
+    impl Opener for Fake {
+        fn open(&self, proto: Proto, dst: SocketAddr, origin: Option<Origin>) -> OpenFuture<'_> {
+            Box::pin(async move {
+                self.opened.lock().unwrap().push((proto, dst));
+                self.origins.lock().unwrap().push(origin);
+                if let Some(f) = self.fail.lock().unwrap().clone() {
+                    return Err(russh::Error::ChannelOpenFailure(f));
+                }
+                let (near, far) = tokio::io::duplex(1024);
+                self.far.lock().unwrap().push(far);
+                Ok(Box::new(near) as OfferStream)
+            })
+        }
+    }
+
+    pub(crate) fn sock(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    fn rules(list: &[&str]) -> Vec<Rule> {
+        list.iter().map(|r| r.parse().unwrap()).collect()
+    }
+
+    /// Offers where `lab` offers `10.8.0.0/16` through `fake`, and `@local` may reach `allow`.
+    pub(crate) fn offering(allow: &[&str], max_flows: usize) -> (Offers, Arc<Fake>, Attachment) {
+        offering_with(FlowConfig {
+            max_flows,
+            local: rules(allow),
+            ..FlowConfig::default()
+        })
+    }
+
+    /// Named consumers `(name, password, allow)`, each with its own allow rules.
+    pub(crate) fn consumers(list: &[(&str, &str, &[&str])]) -> FlowConfig {
+        FlowConfig {
+            max_flows: 8,
+            consumers: Some(
+                list.iter()
+                    .map(|(name, password, allow)| {
+                        let entry = ConsumerEntry {
+                            password: (*password).into(),
+                            allow: rules(allow),
+                            deny: Vec::new(),
+                        };
+                        ((*name).into(), entry)
+                    })
+                    .collect(),
+            ),
+            ..FlowConfig::default()
+        }
+    }
+
+    /// [`offering`] over any flow configuration.
+    pub(crate) fn offering_with(config: FlowConfig) -> (Offers, Arc<Fake>, Attachment) {
+        let offers = Offers::new(Duration::from_secs(600), Limits::default()).with_flows(config);
+        offers.connect("lab");
+        let policy: VpnPolicy = VpnPolicy {
+            offer: rules(&["10.8.0.0/16"]),
+            ..VpnPolicy::default()
+        };
+        let judged = offers
+            .declare(
+                "lab",
+                Some(&policy),
+                br#"{"Offers":[{"Net":"10.8.0.0/16"}]}"#,
+            )
+            .unwrap();
+        assert_eq!(judged.accepted, ["10.8.0.0/16"]);
+        let fake = Arc::new(Fake::default());
+        let attached = offers.attach("lab", 1, fake.clone());
+        (offers, fake, attached)
+    }
+
+    /// 0013 §5: a flow to an owned, allowed destination is a channel to its owner.
+    #[tokio::test]
+    async fn a_flow_into_an_offer_is_a_channel_to_its_owner() {
+        let (offers, fake, _a) = offering(&["@local -> 10.8.0.0/16"], 4);
+        let mut flow = offers
+            .open_as(None, sock("10.8.1.5:22"), Proto::Tcp)
+            .await
+            .unwrap();
+        assert_eq!(
+            *fake.opened.lock().unwrap(),
+            [(Proto::Tcp, sock("10.8.1.5:22"))]
+        );
+        let mut far = fake.far.lock().unwrap().pop().unwrap();
+        flow.stream.write_all(b"ping").await.unwrap();
+        let mut got = [0u8; 4];
+        far.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"ping");
+    }
+
+    /// 0013 §5, §8: nothing outside the offers is reached, and a prefix an identity may offer
+    /// is reserved: both fail at once, and neither asks a client.
+    #[tokio::test]
+    async fn a_destination_outside_the_offers_fails_without_asking_a_client() {
+        let (offers, fake, _a) = offering(&["@local -> *"], 4);
+        offers.set_reserved(vec!["192.168.0.0/16".parse().unwrap()]);
+        let err = |r: Result<Flow, FlowError>| r.err().unwrap();
+        assert_eq!(
+            err(offers.open_as(None, sock("8.8.8.8:53"), Proto::Tcp).await),
+            FlowError::NotOffered
+        );
+        assert_eq!(
+            err(offers
+                .open_as(None, sock("192.168.1.1:22"), Proto::Tcp)
+                .await),
+            FlowError::Reserved
+        );
+        assert!(fake.opened.lock().unwrap().is_empty());
+    }
+
+    /// 0013 §8: an owner that is away fails its flows at once, within the hold time.
+    #[tokio::test]
+    async fn an_offline_owner_fails_at_once() {
+        let (offers, fake, attached) = offering(&["@local -> 10.8.0.0/16"], 4);
+        drop(attached);
+        offers.disconnect("lab");
+        let e = offers
+            .open_as(None, sock("10.8.0.9:22"), Proto::Tcp)
+            .await
+            .err();
+        assert_eq!(e, Some(FlowError::Offline));
+        assert!(fake.opened.lock().unwrap().is_empty());
+    }
+
+    /// 0013 §5: `@local` reaches an offer only with an allow rule of its own, and a deny wins.
+    #[tokio::test]
+    async fn the_local_policy_decides_what_the_proxies_reach() {
+        let (offers, fake, _a) = offering(&[], 4);
+        let e = offers
+            .open_as(None, sock("10.8.0.9:22"), Proto::Tcp)
+            .await
+            .err();
+        assert!(matches!(e, Some(FlowError::Denied(_))), "{e:?}");
+        let (offers, fake2, _b) = offering(&["@local -> 10.8.0.0/16:22/tcp"], 4);
+        assert!(
+            offers
+                .open_as(None, sock("10.8.0.9:22"), Proto::Tcp)
+                .await
+                .is_ok()
+        );
+        let e = offers
+            .open_as(None, sock("10.8.0.9:23"), Proto::Tcp)
+            .await
+            .err();
+        assert!(matches!(e, Some(FlowError::Denied(_))), "{e:?}");
+        assert!(fake.opened.lock().unwrap().is_empty());
+        assert_eq!(fake2.opened.lock().unwrap().len(), 1);
+    }
+
+    /// A consumer VPN client `who`, at pool address `10.99.0.7`, whose `reach` rules are `reach`.
+    fn consumer(who: &str, reach: &[&str]) -> (Origin, VpnPolicy) {
+        let origin = Origin {
+            via: who.into(),
+            address: Some("10.99.0.7".parse().unwrap()),
+        };
+        let policy = VpnPolicy {
+            reach: rules(reach),
+            ..VpnPolicy::default()
+        };
+        (origin, policy)
+    }
+
+    /// 0013 §6: a client with a `reach` rule for the offerer reaches the offer through the
+    /// server, and the offerer is told whose flow it is: its pool address and identity.
+    #[tokio::test]
+    async fn a_hub_flow_with_a_reach_rule_reaches_the_owner_and_names_its_consumer() {
+        let (offers, fake, _a) = offering(&[], 4);
+        let (origin, policy) = consumer("bob", &["lab -> 10.8.0.0/16:22/tcp"]);
+        let mut flow = offers
+            .open_hub(&policy, &origin, sock("10.8.1.5:22"), Proto::Tcp)
+            .await
+            .unwrap();
+        assert_eq!(
+            *fake.opened.lock().unwrap(),
+            [(Proto::Tcp, sock("10.8.1.5:22"))]
+        );
+        assert_eq!(*fake.origins.lock().unwrap(), [Some(origin)]);
+        let mut far = fake.far.lock().unwrap().pop().unwrap();
+        flow.stream.write_all(b"hi").await.unwrap();
+        let mut got = [0u8; 2];
+        far.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"hi");
+    }
+
+    /// 0013 §6: no `reach` rule for that offerer, destination, port or protocol: refused,
+    /// and the owner is never asked. The consumer's `deny` wins over its `reach`.
+    #[tokio::test]
+    async fn a_hub_flow_needs_a_reach_rule_that_covers_it() {
+        let (offers, fake, _a) = offering(&[], 4);
+        let dst = sock("10.8.1.5:22");
+        for (reach, deny, flow_dst, proto) in [
+            (vec![], vec![], dst, Proto::Tcp),
+            (vec!["other -> 10.8.0.0/16"], vec![], dst, Proto::Tcp),
+            (vec!["lab -> 10.9.0.0/16"], vec![], dst, Proto::Tcp),
+            (vec!["lab -> 10.8.0.0/16:22/tcp"], vec![], dst, Proto::Udp),
+            (
+                vec!["lab -> 10.8.0.0/16:22/tcp"],
+                vec![],
+                sock("10.8.1.5:23"),
+                Proto::Tcp,
+            ),
+            (
+                vec!["lab -> 10.8.0.0/16"],
+                vec!["* -> 10.8.1.5"],
+                dst,
+                Proto::Tcp,
+            ),
+        ] {
+            let (origin, mut policy) = consumer("bob", &reach);
+            policy.deny = rules(&deny);
+            let e = offers
+                .open_hub(&policy, &origin, flow_dst, proto)
+                .await
+                .err();
+            assert!(matches!(e, Some(FlowError::Denied(_))), "{reach:?} {e:?}");
+        }
+        assert!(fake.opened.lock().unwrap().is_empty());
+    }
+
+    /// 0013 §6: a client reaching its own offer through the server is refused, not hairpinned.
+    #[tokio::test]
+    async fn a_hub_flow_to_the_consumers_own_offer_is_refused() {
+        let (offers, fake, _a) = offering(&[], 4);
+        let (origin, policy) = consumer("lab", &["lab -> 10.8.0.0/16"]);
+        let e = offers
+            .open_hub(&policy, &origin, sock("10.8.1.5:22"), Proto::Tcp)
+            .await
+            .err();
+        assert!(matches!(e, Some(FlowError::Denied(_))), "{e:?}");
+        assert!(fake.opened.lock().unwrap().is_empty());
+    }
+
+    /// 0013 §6, §8: a hub flow to an offer whose owner is away, or to a reserved prefix, fails
+    /// at once, and one outside the offers is for the caller's egress.
+    #[tokio::test]
+    async fn a_hub_flow_fails_at_once_when_the_owner_is_away_and_leaves_other_flows_alone() {
+        let (offers, fake, attached) = offering(&[], 4);
+        offers.set_reserved(vec!["192.168.0.0/16".parse().unwrap()]);
+        let (origin, policy) = consumer("bob", &["* -> *"]);
+        let open = |dst: &'static str| offers.open_hub(&policy, &origin, sock(dst), Proto::Tcp);
+        assert_eq!(open("8.8.8.8:53").await.err(), Some(FlowError::NotOffered));
+        assert_eq!(
+            open("192.168.1.1:22").await.err(),
+            Some(FlowError::Reserved)
+        );
+        drop(attached);
+        offers.disconnect("lab");
+        assert_eq!(open("10.8.0.9:22").await.err(), Some(FlowError::Offline));
+        assert!(fake.opened.lock().unwrap().is_empty());
+    }
+
+    /// 0013 §5, §6: hub flows count against the owner's flow limit with the proxies' flows.
+    #[tokio::test]
+    async fn hub_flows_share_the_owners_flow_limit() {
+        let (offers, _fake, _a) = offering(&["@local -> 10.8.0.0/16"], 1);
+        let (origin, policy) = consumer("bob", &["lab -> 10.8.0.0/16"]);
+        let first = offers
+            .open_hub(&policy, &origin, sock("10.8.0.1:22"), Proto::Tcp)
+            .await
+            .unwrap();
+        let e = offers
+            .open_hub(&policy, &origin, sock("10.8.0.2:22"), Proto::Tcp)
+            .await
+            .err();
+        assert_eq!(e, Some(FlowError::Limit));
+        drop(first);
+        assert!(
+            offers
+                .open_as(None, sock("10.8.0.2:22"), Proto::Tcp)
+                .await
+                .is_ok()
+        );
+    }
+
+    fn lists(json: &str) -> Arc<Lists> {
+        Arc::new(policy::parse_lists(json).unwrap())
+    }
+
+    async fn opens(offers: &Offers, dst: &str) -> bool {
+        offers.open_as(None, sock(dst), Proto::Tcp).await.is_ok()
+    }
+
+    /// 0013 §10: `@local`'s allow rules may come from the global policy file, with no flag.
+    #[tokio::test]
+    async fn the_global_file_allows_the_proxies_without_the_flag() {
+        let (offers, _fake, _a) = offering(&[], 4);
+        assert!(!opens(&offers, "10.8.0.9:22").await);
+        offers.set_global(lists(
+            r#"{"allow": [{"from": "@local", "to": "10.8.0.0/16", "ports": "22"}]}"#,
+        ));
+        assert!(opens(&offers, "10.8.0.9:22").await);
+        assert!(!opens(&offers, "10.8.0.9:23").await, "its ports hold");
+    }
+
+    /// 0013 §10: a rule for an identity, or a deny that does not name `@local`, is not
+    /// `@local`'s; a deny that names it, or `@any`, wins over the flag's allow.
+    #[tokio::test]
+    async fn only_the_global_rules_that_name_local_are_the_proxies() {
+        let (offers, _fake, _a) = offering(&["@local -> 10.8.0.0/16"], 8);
+        offers.set_global(lists(
+            r#"{"allow": [{"from": "ops", "to": "10.8.0.0/16"}]}"#,
+        ));
+        assert!(
+            opens(&offers, "10.8.0.9:22").await,
+            "an allow list for ops does not cut @local off"
+        );
+        offers.set_global(lists(r#"{"deny": [{"to": "10.8.0.9"}]}"#));
+        assert!(
+            opens(&offers, "10.8.0.9:22").await,
+            "a deny from `*` is for identities"
+        );
+        offers.set_global(lists(r#"{"deny": [{"from": "@local", "to": "10.8.0.9"}]}"#));
+        assert!(!opens(&offers, "10.8.0.9:22").await);
+        assert!(opens(&offers, "10.8.0.10:22").await);
+        offers.set_global(lists(
+            r#"{"deny": [{"from": "@any", "to": "10.8.0.0/24"}]}"#,
+        ));
+        assert!(!opens(&offers, "10.8.0.10:22").await);
+    }
+
+    /// 0013 §10: a reload changes what the proxies reach at once, without a restart.
+    #[tokio::test]
+    async fn a_reload_of_the_global_file_changes_the_proxies_reach() {
+        let (offers, _fake, _a) = offering(&[], 8);
+        let allow = lists(r#"{"allow": [{"from": "@local", "to": "10.8.0.0/16"}]}"#);
+        offers.set_global(allow);
+        assert!(opens(&offers, "10.8.0.9:22").await);
+        offers.set_global(lists("{}"));
+        assert!(!opens(&offers, "10.8.0.9:22").await, "the allow is gone");
+    }
+
+    /// 0013 §5: beyond `--vpn-offer-max-flows` a new flow is refused, and a closed one
+    /// frees its place.
+    #[tokio::test]
+    async fn flows_beyond_the_limit_are_refused_not_queued() {
+        let (offers, _fake, _a) = offering(&["@local -> 10.8.0.0/16"], 1);
+        let first = offers
+            .open_as(None, sock("10.8.0.1:22"), Proto::Tcp)
+            .await
+            .unwrap();
+        let e = offers
+            .open_as(None, sock("10.8.0.2:22"), Proto::Tcp)
+            .await
+            .err();
+        assert_eq!(e, Some(FlowError::Limit));
+        drop(first);
+        assert!(
+            offers
+                .open_as(None, sock("10.8.0.2:22"), Proto::Tcp)
+                .await
+                .is_ok()
+        );
+    }
+
+    /// 0013 §8: with two sessions of one identity the newest serves new flows, and the older
+    /// serves again when it goes.
+    #[tokio::test]
+    async fn the_newest_session_serves_new_flows() {
+        let (offers, first, _a) = offering(&["@local -> 10.8.0.0/16"], 4);
+        let second = Arc::new(Fake::default());
+        let attached = offers.attach("lab", 2, second.clone());
+        offers
+            .open_as(None, sock("10.8.0.1:22"), Proto::Tcp)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                first.opened.lock().unwrap().len(),
+                second.opened.lock().unwrap().len()
+            ),
+            (0, 1)
+        );
+        drop(attached);
+        offers
+            .open_as(None, sock("10.8.0.1:22"), Proto::Tcp)
+            .await
+            .unwrap();
+        assert_eq!(first.opened.lock().unwrap().len(), 1);
+    }
+
+    /// 0013 §5: a client's refusal and a dial failure keep their texts, and each has its SOCKS5
+    /// reply and HTTP status.
+    #[tokio::test]
+    async fn a_clients_answer_reaches_the_app_in_its_own_protocol() {
+        let (offers, fake, _a) = offering(&["@local -> 10.8.0.0/16"], 4);
+        *fake.fail.lock().unwrap() = Some(ChannelOpenFailure::Other {
+            code: 1,
+            reason: "vpn flow not allowed".into(),
+        });
+        let e = offers
+            .open_as(None, sock("10.8.0.1:22"), Proto::Tcp)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(e, FlowError::Refused("vpn flow not allowed".into()));
+        *fake.fail.lock().unwrap() = Some(ChannelOpenFailure::Other {
+            code: 2,
+            reason: "dial tcp 10.8.0.1:22: connect: connection refused".into(),
+        });
+        let e = offers
+            .open_as(None, sock("10.8.0.1:22"), Proto::Tcp)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(&e, FlowError::Failed(t) if t.contains("connection refused")));
+        let table = [
+            (FlowError::NotOffered, 3, 502),
+            (FlowError::Reserved, 3, 502),
+            (FlowError::Offline, 4, 502),
+            (FlowError::Denied("x".into()), 2, 403),
+            (FlowError::Limit, 1, 503),
+            (FlowError::Refused("x".into()), 2, 403),
+            (FlowError::Failed("x".into()), 4, 502),
+        ];
+        for (error, socks, http) in table {
+            assert_eq!(
+                (error.socks_code(), error.http_status()),
+                (socks, http),
+                "{error:?}"
+            );
+        }
+    }
+
+    /// crs-wwxa.19: with named consumers, credentials pick the consumer, each has its own
+    /// rules, and a request that is not one of them reaches nothing.
+    #[tokio::test]
+    async fn named_consumers_have_their_own_rules_and_nobody_else_reaches_anything() {
+        let (offers, fake, _a) = offering_with(consumers(&[
+            ("ann", "s3cret", &["@local -> 10.8.0.0/16:22/tcp"]),
+            ("bob", "hunter2", &["@local -> 10.8.0.0/16:80/tcp"]),
+        ]));
+        assert_eq!(
+            offers.authenticate(b"ann", b"s3cret").as_deref(),
+            Some("ann")
+        );
+        assert_eq!(
+            offers.authenticate(b"bob", b"hunter2").as_deref(),
+            Some("bob")
+        );
+        assert_eq!(offers.authenticate(b"ann", b"hunter2"), None);
+        assert_eq!(offers.authenticate(b"eve", b"s3cret"), None);
+        let open = |who: Option<&'static str>, dst: &'static str| {
+            let offers = &offers;
+            async move { offers.open_as(who, sock(dst), Proto::Tcp).await.err() }
+        };
+        assert!(open(Some("ann"), "10.8.0.9:22").await.is_none());
+        assert!(matches!(
+            open(Some("ann"), "10.8.0.9:80").await,
+            Some(FlowError::Denied(_))
+        ));
+        assert!(matches!(
+            open(Some("bob"), "10.8.0.9:22").await,
+            Some(FlowError::Denied(_))
+        ));
+        assert!(matches!(
+            open(None, "10.8.0.9:22").await,
+            Some(FlowError::Denied(_))
+        ));
+        assert_eq!(fake.opened.lock().unwrap().len(), 1);
+    }
+
+    /// crs-wwxa.19 with crs-pj0a: the policy file's `@local` allow rules are replaced by a
+    /// consumer's own, and its deny rules that name `@local` still refuse a consumer.
+    #[tokio::test]
+    async fn the_global_file_does_not_grant_named_consumers_but_still_denies_them() {
+        let (offers, _fake, _a) = offering_with(consumers(&[(
+            "ann",
+            "s3cret",
+            &["@local -> 10.8.0.0/16:22/tcp"],
+        )]));
+        let opens = |dst: &'static str| {
+            let offers = &offers;
+            async move {
+                offers
+                    .open_as(Some("ann"), sock(dst), Proto::Tcp)
+                    .await
+                    .is_ok()
+            }
+        };
+        offers.set_global(lists(
+            r#"{"allow": [{"from": "@local", "to": "10.8.0.0/16"}]}"#,
+        ));
+        assert!(opens("10.8.0.9:22").await, "her own rule");
+        assert!(!opens("10.8.0.9:80").await, "the file's allow is not hers");
+        offers.set_global(lists(r#"{"deny": [{"from": "@local", "to": "10.8.0.9"}]}"#));
+        assert!(!opens("10.8.0.9:22").await, "the file's deny wins");
+        assert!(opens("10.8.0.10:22").await, "and only where it names");
+    }
+}
