@@ -267,6 +267,26 @@ impl VpnPolicy {
         self.allow.iter().map(|e| e.prefix).collect()
     }
 
+    /// The prefixes a client may be granted routes for (0013 §6): its `allow` entries and the
+    /// `to` prefixes of its `reach` rules, from the identities file and not from live offers.
+    /// A `*` reach names no prefix: no default route is offered.
+    pub fn routable_prefixes(&self) -> Vec<Prefix> {
+        let reach = self.reach.iter().filter_map(|r| match r.to {
+            Dest::Net(net) => Some(net),
+            Dest::Any => None,
+        });
+        let mut all: Vec<Prefix> = self.prefixes().into_iter().chain(reach).collect();
+        all.sort();
+        all.dedup();
+        all
+    }
+
+    /// Whether the identity has a VPN at all: it reaches through the server's egress, or it
+    /// reaches other clients' offers.
+    pub fn has_vpn(&self) -> bool {
+        !self.allow.is_empty() || !self.reach.is_empty()
+    }
+
     /// Whether this policy lets a `proto` flow reach `dst`, port included: [`decide`](Self::decide)
     /// for an identity that no rule's `from` names and without the global lists, so what the
     /// entries and the deny rules for everyone say (0007 §7).
@@ -333,6 +353,10 @@ pub struct FlowOpen {
     /// The client's end, for logs only: the server never routes by it.
     #[serde(rename = "Src", default, skip_serializing_if = "Option::is_none")]
     pub src: Option<String>,
+    /// Who the flow is for when the server routes it between clients (0013 §6): the
+    /// consumer's identity. Absent on a flow the client opens towards the server.
+    #[serde(rename = "Via", default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
 }
 
 /// The `vpn-setup@D` request payload (0007 §2.1).

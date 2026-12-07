@@ -307,7 +307,7 @@ pub fn setup(
     payload: &[u8],
 ) -> Result<SetupReply, String> {
     let policy = policy
-        .filter(|p| !p.allow.is_empty())
+        .filter(|p| p.has_vpn())
         .ok_or("vpn not allowed for this user")?;
     let request: SetupRequest =
         serde_json::from_slice(payload).map_err(|e| format!("invalid vpn-setup request: {e}"))?;
@@ -319,7 +319,7 @@ pub fn setup(
     Ok(SetupReply {
         address4: addresses.map(|a| Prefix::host(a.v4.into())),
         address6: addresses.map(|a| Prefix::host(a.v6.into())),
-        routes: grant(&request.routes, &policy.prefixes()),
+        routes: grant(&request.routes, &policy.routable_prefixes()),
         mtu: granted_mtu(request.mtu),
         dns,
     })

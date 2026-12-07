@@ -421,6 +421,7 @@ mod tests {
         serde_json::to_vec(&FlowOpen {
             dst: dst.to_string().parse().unwrap(),
             src: Some("100.64.3.9:51123".into()),
+            via: None,
         })
         .unwrap()
     }
