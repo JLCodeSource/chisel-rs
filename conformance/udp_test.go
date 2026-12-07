@@ -174,12 +174,12 @@ func TestUDPReverse(t *testing.T) {
 func TestUDPConnCapRecovery(t *testing.T) {
 	end := udpEcho(t, "udp4", "127.0.0.1:0")
 	inbound := harness.FreePort(t)
-	udpTunnel(t, udpEnv("", "1", "300ms"), false, fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%d/udp", inbound, end.Port))
+	udpTunnel(t, udpEnv("", "1", "2s"), false, fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%d/udp", inbound, end.Port))
 	addr := fmt.Sprintf("127.0.0.1:%d", inbound)
 	// Each call uses a fresh source port, i.e. a new flow.
 	echo := func(msg string) (string, error) { return udpExchange(t, addr, msg, time.Second) }
 	// The listener may still be binding: retry flow 1 until it is served.
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for {
 		got, err := echo("one")
 		if err == nil && got == "one" {
@@ -189,7 +189,7 @@ func TestUDPConnCapRecovery(t *testing.T) {
 			t.Fatalf("flow 1 failed: %q %v", got, err)
 		}
 		// flow 1's slot must be free again before retrying
-		time.Sleep(1200 * time.Millisecond)
+		time.Sleep(2500 * time.Millisecond)
 	}
 	// A loaded machine can delay flow 2 (a scheduling stall between the two flows): the cap
 	// must still hold, since flow 1's slot is only freed by its own idle deadline.
@@ -197,7 +197,7 @@ func TestUDPConnCapRecovery(t *testing.T) {
 	if got, err := echo("two"); err == nil {
 		t.Fatalf("flow 2 got a reply (%q) despite the conn cap", got)
 	}
-	time.Sleep(1200 * time.Millisecond)
+	time.Sleep(2 * time.Second)
 	if got, err := echo("three"); err != nil || got != "three" {
 		t.Fatalf("flow 3 did not recover after sweep: %q %v", got, err)
 	}
