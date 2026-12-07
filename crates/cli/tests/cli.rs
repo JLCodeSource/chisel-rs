@@ -417,6 +417,21 @@ fn usage_errors_exit_one_with_help_and_error_on_stderr() {
             Some("flag --vpn requires --extension-domain"),
         ),
         (
+            &["server", "--extended", "--mappings-max", "5"],
+            "Usage: chisel server [options]",
+            Some("flag --mappings-max requires --extension-domain"),
+        ),
+        (
+            &["server", "--extended", "--mappings-allow-privileged"],
+            "Usage: chisel server [options]",
+            Some("flag --mappings-allow-privileged requires --extension-domain"),
+        ),
+        (
+            &["server", "--extended", "--mappings-audit", "audit.jsonl"],
+            "Usage: chisel server [options]",
+            Some("flag --mappings-audit requires --extension-domain"),
+        ),
+        (
             &["server", "--vpn-dns", "10.0.0.53"],
             "Usage: chisel server [options]",
             Some("flag --vpn-dns requires --extended"),
