@@ -302,14 +302,16 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct Fake {
         pub(crate) opened: Mutex<Vec<(Proto, SocketAddr)>>,
+        pub(crate) origins: Mutex<Vec<Option<Origin>>>,
         pub(crate) far: Mutex<Vec<tokio::io::DuplexStream>>,
         pub(crate) fail: Mutex<Option<ChannelOpenFailure>>,
     }
 
     impl Opener for Fake {
-        fn open(&self, proto: Proto, dst: SocketAddr) -> OpenFuture<'_> {
+        fn open(&self, proto: Proto, dst: SocketAddr, origin: Option<Origin>) -> OpenFuture<'_> {
             Box::pin(async move {
                 self.opened.lock().unwrap().push((proto, dst));
+                self.origins.lock().unwrap().push(origin);
                 if let Some(f) = self.fail.lock().unwrap().clone() {
                     return Err(russh::Error::ChannelOpenFailure(f));
                 }
@@ -411,6 +413,126 @@ pub(crate) mod tests {
         assert!(matches!(e, Some(FlowError::Denied(_))), "{e:?}");
         assert!(fake.opened.lock().unwrap().is_empty());
         assert_eq!(fake2.opened.lock().unwrap().len(), 1);
+    }
+
+    /// A consumer VPN client `who`, at pool address `10.99.0.7`, whose `reach` rules are `reach`.
+    fn consumer(who: &str, reach: &[&str]) -> (Origin, VpnPolicy) {
+        let origin = Origin {
+            via: who.into(),
+            address: Some("10.99.0.7".parse().unwrap()),
+        };
+        let policy = VpnPolicy {
+            reach: rules(reach),
+            ..VpnPolicy::default()
+        };
+        (origin, policy)
+    }
+
+    /// 0013 §6: a client with a `reach` rule for the offerer reaches the offer through the
+    /// server, and the offerer is told whose flow it is: its pool address and identity.
+    #[tokio::test]
+    async fn a_hub_flow_with_a_reach_rule_reaches_the_owner_and_names_its_consumer() {
+        let (offers, fake, _a) = offering(&[], 4);
+        let (origin, policy) = consumer("bob", &["lab -> 10.8.0.0/16:22/tcp"]);
+        let mut flow = offers
+            .open_hub(&policy, &origin, sock("10.8.1.5:22"), Proto::Tcp)
+            .await
+            .unwrap();
+        assert_eq!(
+            *fake.opened.lock().unwrap(),
+            [(Proto::Tcp, sock("10.8.1.5:22"))]
+        );
+        assert_eq!(*fake.origins.lock().unwrap(), [Some(origin)]);
+        let mut far = fake.far.lock().unwrap().pop().unwrap();
+        flow.stream.write_all(b"hi").await.unwrap();
+        let mut got = [0u8; 2];
+        far.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"hi");
+    }
+
+    /// 0013 §6: no `reach` rule for that offerer, destination, port or protocol: refused,
+    /// and the owner is never asked. The consumer's `deny` wins over its `reach`.
+    #[tokio::test]
+    async fn a_hub_flow_needs_a_reach_rule_that_covers_it() {
+        let (offers, fake, _a) = offering(&[], 4);
+        let dst = sock("10.8.1.5:22");
+        for (reach, deny, flow_dst, proto) in [
+            (vec![], vec![], dst, Proto::Tcp),
+            (vec!["other -> 10.8.0.0/16"], vec![], dst, Proto::Tcp),
+            (vec!["lab -> 10.9.0.0/16"], vec![], dst, Proto::Tcp),
+            (vec!["lab -> 10.8.0.0/16:22/tcp"], vec![], dst, Proto::Udp),
+            (
+                vec!["lab -> 10.8.0.0/16:22/tcp"],
+                vec![],
+                sock("10.8.1.5:23"),
+                Proto::Tcp,
+            ),
+            (
+                vec!["lab -> 10.8.0.0/16"],
+                vec!["* -> 10.8.1.5"],
+                dst,
+                Proto::Tcp,
+            ),
+        ] {
+            let (origin, mut policy) = consumer("bob", &reach);
+            policy.deny = rules(&deny);
+            let e = offers
+                .open_hub(&policy, &origin, flow_dst, proto)
+                .await
+                .err();
+            assert!(matches!(e, Some(FlowError::Denied(_))), "{reach:?} {e:?}");
+        }
+        assert!(fake.opened.lock().unwrap().is_empty());
+    }
+
+    /// 0013 §6: a client reaching its own offer through the server is refused, not hairpinned.
+    #[tokio::test]
+    async fn a_hub_flow_to_the_consumers_own_offer_is_refused() {
+        let (offers, fake, _a) = offering(&[], 4);
+        let (origin, policy) = consumer("lab", &["lab -> 10.8.0.0/16"]);
+        let e = offers
+            .open_hub(&policy, &origin, sock("10.8.1.5:22"), Proto::Tcp)
+            .await
+            .err();
+        assert!(matches!(e, Some(FlowError::Denied(_))), "{e:?}");
+        assert!(fake.opened.lock().unwrap().is_empty());
+    }
+
+    /// 0013 §6, §8: a hub flow to an offer whose owner is away, or to a reserved prefix, fails
+    /// at once, and one outside the offers is for the caller's egress.
+    #[tokio::test]
+    async fn a_hub_flow_fails_at_once_when_the_owner_is_away_and_leaves_other_flows_alone() {
+        let (offers, fake, attached) = offering(&[], 4);
+        offers.set_reserved(vec!["192.168.0.0/16".parse().unwrap()]);
+        let (origin, policy) = consumer("bob", &["* -> *"]);
+        let open = |dst: &'static str| offers.open_hub(&policy, &origin, sock(dst), Proto::Tcp);
+        assert_eq!(open("8.8.8.8:53").await.err(), Some(FlowError::NotOffered));
+        assert_eq!(
+            open("192.168.1.1:22").await.err(),
+            Some(FlowError::Reserved)
+        );
+        drop(attached);
+        offers.disconnect("lab");
+        assert_eq!(open("10.8.0.9:22").await.err(), Some(FlowError::Offline));
+        assert!(fake.opened.lock().unwrap().is_empty());
+    }
+
+    /// 0013 §5, §6: hub flows count against the owner's flow limit with the proxies' flows.
+    #[tokio::test]
+    async fn hub_flows_share_the_owners_flow_limit() {
+        let (offers, _fake, _a) = offering(&["@local -> 10.8.0.0/16"], 1);
+        let (origin, policy) = consumer("bob", &["lab -> 10.8.0.0/16"]);
+        let first = offers
+            .open_hub(&policy, &origin, sock("10.8.0.1:22"), Proto::Tcp)
+            .await
+            .unwrap();
+        let e = offers
+            .open_hub(&policy, &origin, sock("10.8.0.2:22"), Proto::Tcp)
+            .await
+            .err();
+        assert_eq!(e, Some(FlowError::Limit));
+        drop(first);
+        assert!(offers.open(sock("10.8.0.2:22"), Proto::Tcp).await.is_ok());
     }
 
     /// 0013 §5: beyond `--vpn-offer-max-flows` a new flow is refused, and a closed one

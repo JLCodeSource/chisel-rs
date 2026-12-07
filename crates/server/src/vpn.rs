@@ -535,6 +535,29 @@ pub(crate) mod tests {
         assert_eq!(all.mtu, 1400);
     }
 
+    /// 0013 §6: `reach` prefixes are granted as routes beside `allow`, from the identities
+    /// file, and an identity that only reaches still gets a setup.
+    #[test]
+    fn setup_grants_reach_prefixes_as_routes() {
+        let mut both = policy(&["10.0.0.0/8"]);
+        both.reach = vec!["* -> 192.168.50.0/24".parse().unwrap()];
+        let reply = setup(Some(&both), None, &[], b"{}").unwrap();
+        assert_eq!(reply.routes, prefixes(&["10.0.0.0/8", "192.168.50.0/24"]));
+        let reply = setup(Some(&both), None, &[], br#"{"Routes":["192.168.0.0/16"]}"#).unwrap();
+        assert_eq!(reply.routes, prefixes(&["192.168.50.0/24"]));
+        let only = VpnPolicy {
+            reach: both.reach.clone(),
+            ..VpnPolicy::default()
+        };
+        let reply = setup(Some(&only), None, &[], b"{}").unwrap();
+        assert_eq!(reply.routes, prefixes(&["192.168.50.0/24"]));
+        let offers_only = VpnPolicy {
+            offer: both.reach.clone(),
+            ..VpnPolicy::default()
+        };
+        assert!(setup(Some(&offers_only), None, &[], b"{}").is_err());
+    }
+
     /// 0007 §3: the identity's addresses as host prefixes, and resolvers: the identity's own,
     /// or else the server's that its policy lets the client reach.
     #[test]

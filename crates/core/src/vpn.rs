@@ -1141,6 +1141,37 @@ mod tests {
         );
     }
 
+    /// 0013 §6: `Via` is the consumer's identity, sent beside `Src`, and absent when unset.
+    #[test]
+    fn flow_open_names_the_consumer_with_via() {
+        let open: FlowOpen =
+            serde_json::from_str(r#"{"Dst":"10.0.0.5:22","Src":"100.64.3.7:1","Via":"bob"}"#)
+                .unwrap();
+        assert_eq!(open.via.as_deref(), Some("bob"));
+        assert_eq!(
+            serde_json::to_string(&open).unwrap(),
+            r#"{"Dst":"10.0.0.5:22","Src":"100.64.3.7:1","Via":"bob"}"#
+        );
+    }
+
+    /// 0013 §6: the routes an identity may be granted are its `allow` prefixes and the `to`
+    /// prefixes of its `reach` rules; a `*` reach adds none (no default route is offered).
+    #[test]
+    fn reach_prefixes_are_routable() {
+        let policy: VpnPolicy = serde_json::from_str(
+            r#"{"allow":["10.0.0.0/8"],"reach":[{"from":"home-*","to":"192.168.50.0/24"},{"to":"*"},{"to":"192.168.50.0/24"}]}"#,
+        )
+        .unwrap();
+        let want: Vec<Prefix> = ["10.0.0.0/8", "192.168.50.0/24"]
+            .iter()
+            .map(|p| p.parse().unwrap())
+            .collect();
+        assert_eq!(policy.routable_prefixes(), want);
+        assert!(policy.has_vpn());
+        let none: VpnPolicy = serde_json::from_str(r#"{"offer":[{"to":"10.9.0.0/16"}]}"#).unwrap();
+        assert!(!none.has_vpn());
+    }
+
     #[test]
     fn a_policy_reads_from_json_strictly() {
         let policy: VpnPolicy = serde_json::from_str(r#"{"allow":["10.0.0.0/8"]}"#).unwrap();
