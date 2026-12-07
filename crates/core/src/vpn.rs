@@ -206,12 +206,18 @@ impl<'de> Deserialize<'de> for AllowEntry {
 /// would never match a packet, so it fails the load instead.
 fn address_rules<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Rule>, D::Error> {
     let rules = Vec::<Rule>::deserialize(d)?;
+    by_address(&rules).map_err(serde::de::Error::custom)?;
+    Ok(rules)
+}
+
+/// `Err` names the first rule of `rules` whose destination is a host name.
+fn by_address(rules: &[Rule]) -> Result<(), String> {
     match rules.iter().find(|r| r.to.is_host()) {
-        Some(r) => Err(serde::de::Error::custom(format!(
+        Some(r) => Err(format!(
             "invalid rule {:?}: host names are for mappings; a VPN rule is by address",
             r.to.to_string()
-        ))),
-        None => Ok(rules),
+        )),
+        None => Ok(()),
     }
 }
 
@@ -261,10 +267,12 @@ impl TryFrom<RawPolicy> for VpnPolicy {
         if raw.allow.is_none() && raw.offer.is_none() && raw.reach.is_none() {
             return Err("missing field `allow`".into());
         }
+        let reach = raw.reach.unwrap_or_default();
+        by_address(&reach)?;
         Ok(VpnPolicy {
             allow: raw.allow.unwrap_or_default(),
             offer: raw.offer.unwrap_or_default(),
-            reach: raw.reach.unwrap_or_default(),
+            reach,
             deny: raw.deny,
             address4: raw.address4,
             address6: raw.address6,
