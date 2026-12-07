@@ -1437,7 +1437,7 @@ mod tests {
         assert!(
             bad(
                 "consumers-rule",
-                serde_json::json!({"ann": {"password": "pw", "allow": ["nonsense"]}})
+                serde_json::json!({"ann": {"password": "pw", "allow": ["10.0.0.0/99"]}})
             )
             .0
             .starts_with("vpn_offer_consumers: ann: ")
