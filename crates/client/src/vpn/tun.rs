@@ -582,6 +582,40 @@ mod tests {
         assert_eq!(&buf[..n], packet(3, 100).as_slice());
     }
 
+    /// crs-s0w7: dropping the tasks gives the descriptor up at once. A reopen of the real
+    /// device answered busy until the aborted tasks next ran, so the socket pair's far end
+    /// must see its peer gone with no yield to the runtime in between (this test's runtime
+    /// runs one thread, so an abort cannot take effect before the first `await`).
+    #[tokio::test]
+    async fn dropping_the_tasks_releases_the_descriptor_at_once() {
+        let (kernel, ours) = UnixDatagram::pair().unwrap();
+        let tun = Tun::from_fd("tun7", 1400, OwnedFd::from(ours)).unwrap();
+        let (_device, end) = packet_device(8);
+        let tasks = tun.pump(end).unwrap();
+        assert!(kernel.send(&packet(1, 60)).is_ok(), "the peer is there");
+        drop(tasks);
+        assert!(
+            kernel.send(&packet(2, 60)).is_err(),
+            "the descriptor is still held after the drop"
+        );
+    }
+
+    /// crs-s0w7: the real device can be opened again right after its pump is dropped, with no
+    /// retry. Needs `CHISEL_TEST_TUN`, as the tests below; skips without it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_real_tun_reopens_right_after_its_pump_is_dropped() {
+        let Ok(name) = std::env::var("CHISEL_TEST_TUN") else {
+            eprintln!("skipped: CHISEL_TEST_TUN is not set");
+            return;
+        };
+        let _only = REAL_TUN.lock().await;
+        let first = open_when_free(&name).await;
+        let (_device, end) = packet_device(16);
+        let tasks = first.pump(end).unwrap();
+        drop(tasks);
+        Tun::open(&name).expect("the device is free again at once");
+    }
+
     #[test]
     fn a_missing_device_is_explained_not_created() {
         // Run as root, opening would create the device (the kernel allows it).
