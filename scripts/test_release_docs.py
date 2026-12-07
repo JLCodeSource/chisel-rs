@@ -1,11 +1,12 @@
-"""Guards for the v0.1.0 release documents: version, changelog, README and perf page."""
+"""Guards for the release documents: version, changelog, README, perf page and the
+publishing flow (crs-5vip)."""
 
 import json
 import re
 import unittest
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+from workflow_jobs import ROOT
+
 BENCH_RUN = "47231183573"
 # The README and the perf page must cite the same Bench run.
 RUN_LINK = f"actions/runs/{BENCH_RUN}"
