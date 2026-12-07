@@ -604,6 +604,14 @@ mod tests {
         assert_eq!(&buf[..n], packet(3, 100).as_slice());
     }
 
+    /// `TunTasks` is part of the published API: it stays `UnwindSafe` and `RefUnwindSafe`
+    /// (cargo-semver-checks: `auto_trait_impl_removed`), whatever it holds.
+    #[test]
+    fn the_tasks_keep_their_unwind_safety() {
+        fn needs<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        needs::<TunTasks>();
+    }
+
     /// crs-s0w7: dropping the tasks gives the descriptor up at once. A reopen of the real
     /// device answered busy until the aborted tasks next ran, so the socket pair's far end
     /// must see its peer gone with no yield to the runtime in between (this test's runtime
