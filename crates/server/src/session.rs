@@ -2179,7 +2179,8 @@ pub(crate) mod tests {
         }
 
         /// Golden: without `--extended`/`--identities` the server lists `password` alone after
-        /// `none` and refuses any key, as Go's PasswordCallback-only server does.
+        /// `none`, after a refused key and after a refused password, as Go's
+        /// PasswordCallback-only server does.
         #[tokio::test]
         async fn plain_mode_advertises_password_only_and_refuses_keys() {
             let users = Arc::new(Users::default());
@@ -2197,7 +2198,9 @@ pub(crate) mod tests {
                 .authenticate_password("alice", password())
                 .await
                 .unwrap();
-            assert_eq!(methods(&wrong), Vec::<MethodKind>::new());
+            // Go builds the failure's method list from its callbacks every time
+            // (x/crypto server.go: `failureMsg.Methods`), so `password` is listed again.
+            assert_eq!(methods(&wrong), [MethodKind::Password]);
         }
 
         /// Golden: extension mode with an empty identities index still lists `password` alone.
