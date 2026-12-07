@@ -298,12 +298,14 @@ pub fn addresses_note(reply: &SetupReply) -> String {
 }
 
 /// The reply to `vpn-setup@D` with `payload` from a session whose policy is `policy` and
-/// whose identity has `addresses`, with the server's resolvers `dns`; or the refusal text
+/// whose identity has `addresses`, with the server's resolvers `dns`, of which the client
+/// is granted those that pass `screen` (the deny lists); or the refusal text
 /// (0007 §2.1, §3).
 pub fn setup(
     policy: Option<&VpnPolicy>,
     addresses: Option<Addresses>,
     dns: &[std::net::IpAddr],
+    screen: impl Fn(std::net::IpAddr) -> bool,
     payload: &[u8],
 ) -> Result<SetupReply, String> {
     let policy = policy
@@ -316,6 +318,7 @@ pub fn setup(
     } else {
         policy.dns.clone()
     };
+    let dns = dns.into_iter().filter(|r| screen(*r)).collect();
     Ok(SetupReply {
         address4: addresses.map(|a| Prefix::host(a.v4.into())),
         address6: addresses.map(|a| Prefix::host(a.v6.into())),

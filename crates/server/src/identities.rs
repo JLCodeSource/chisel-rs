@@ -234,12 +234,22 @@ impl Identities {
             .flat_map(|vpn| &vpn.offer)
             .filter_map(|rule| match rule.to {
                 chisel_core::policy::Dest::Net(net) => Some(net),
-                chisel_core::policy::Dest::Any => None,
+                chisel_core::policy::Dest::Any | chisel_core::policy::Dest::Host(_) => None,
             })
             .collect();
         nets.sort();
         nets.dedup();
         nets
+    }
+
+    /// The identity's VPN pool IPv4 address, which a source CIDR of a rule matches; only an
+    /// identity with a `vpn` entry has one, on a server with a pool.
+    pub fn pool_address(&self, name: &str) -> Option<std::net::IpAddr> {
+        let snapshot = self.read();
+        snapshot
+            .addresses
+            .get(name)
+            .map(|a| std::net::IpAddr::V4(a.v4))
     }
 
     /// Changes whenever a reload succeeds.

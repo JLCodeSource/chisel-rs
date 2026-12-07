@@ -817,6 +817,7 @@ fn without_lists_a_screen_is_a_pass() {
         p.screen_forward(
             &ci(),
             &none,
+            "db.internal",
             &ips(&["10.1.0.1", "127.0.0.1"]),
             22,
             Proto::Tcp

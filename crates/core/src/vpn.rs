@@ -202,6 +202,19 @@ impl<'de> Deserialize<'de> for AllowEntry {
     }
 }
 
+/// A `deny` list of a VPN entry: the shared rules, but by address. A host name (mappings only)
+/// would never match a packet, so it fails the load instead.
+fn address_rules<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Rule>, D::Error> {
+    let rules = Vec::<Rule>::deserialize(d)?;
+    match rules.iter().find(|r| r.to.is_host()) {
+        Some(r) => Err(serde::de::Error::custom(format!(
+            "invalid rule {:?}: host names are for mappings; a VPN rule is by address",
+            r.to.to_string()
+        ))),
+        None => Ok(rules),
+    }
+}
+
 /// An identity's `vpn` entry in the identities file (0007 §7, 0006 §8): the prefixes it may
 /// reach, each optionally limited to ports and a protocol. Absent, or with an empty `allow`, the identity has no VPN.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -231,7 +244,7 @@ struct RawPolicy {
     allow: Option<Vec<AllowEntry>>,
     offer: Option<Vec<Rule>>,
     reach: Option<Vec<Rule>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "address_rules")]
     deny: Vec<Rule>,
     #[serde(default)]
     address4: Option<Ipv4Addr>,
@@ -317,8 +330,15 @@ impl VpnPolicy {
             consumer: *consumer,
             dst,
             proto,
+            host: None,
         };
         policy::evaluate(&self.grant(), &self.deny, global, &flow)
+    }
+
+    /// Whether the deny lists (the global ones, then this entry's) and the global allow list
+    /// leave a resolver at `ip` to the client: what a setup may grant, after its own `allow`.
+    pub fn screen_host(&self, consumer: &Consumer<'_>, global: &Lists, ip: IpAddr) -> bool {
+        policy::screen_host(&self.deny, global, *consumer, ip).is_ok()
     }
 
     /// [`decide`](Self::decide) for traffic with no port, a packet, an echo or a resolver,

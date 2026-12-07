@@ -187,6 +187,7 @@ impl Offers {
         let flow = policy::Flow {
             consumer: Consumer::Local,
             dst,
+            host: None,
             proto,
         };
         policy::evaluate(&config.local, &config.local_deny, &Lists::default(), &flow)

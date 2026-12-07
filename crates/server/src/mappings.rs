@@ -42,6 +42,8 @@ pub fn policy(ids: &crate::identities::Identities, name: &str) -> Option<Mapping
 #[derive(Clone)]
 struct Screen {
     name: String,
+    /// The identity's VPN pool address, if it has one: what a source CIDR is matched against.
+    address: Option<IpAddr>,
     global: Arc<Lists>,
 }
 
@@ -49,6 +51,7 @@ impl Screen {
     fn new(ids: &Identities, name: &str) -> Screen {
         Screen {
             name: name.to_owned(),
+            address: ids.pool_address(name),
             global: ids.global(),
         }
     }
@@ -56,7 +59,7 @@ impl Screen {
     fn consumer(&self) -> Consumer<'_> {
         Consumer::Identity {
             name: &self.name,
-            address: None,
+            address: self.address,
         }
     }
 }
@@ -898,7 +901,14 @@ async fn check_forward(
         let addrs = policy.check_forward(&host, port, proto, allow_privileged, |h| {
             resolve.resolve(h, port)
         })?;
-        policy.screen_forward(&screen.consumer(), &screen.global, &addrs, port, proto)
+        policy.screen_forward(
+            &screen.consumer(),
+            &screen.global,
+            &host,
+            &addrs,
+            port,
+            proto,
+        )
     })
     .await
     .map_err(|e| Refusal::new(Code::Denied, e.to_string()))?
