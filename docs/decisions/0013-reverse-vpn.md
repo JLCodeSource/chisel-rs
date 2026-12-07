@@ -498,6 +498,189 @@ extended-but-alone lane (0005 §5) must stay green with `vpn-offer` compiled in.
    evaluator.
 7. **The follow-on from §11** (option C).
 
+### 15. Names in offered networks (addendum, crs-8q30; answers open question 3)
+
+Status of this section: **proposed**, a design addendum; the maintainer reviews it before the code
+bead. It makes names work through offers **without the server ever resolving one**, and gives the
+forward VPN per-suffix (split) DNS for offered domains. Capability `vpn-offer` goes to **version 2**
+for the parts that change the wire (§15.1 `Domains`, §15.3 name flows); a peer at version 1 ignores
+the new fields and keeps §5's literal-IP behaviour.
+
+#### 15.1 How an offer advertises its resolvers and suffixes
+
+The `vpn-offer@D` request (§2) gains two optional fields **per offer**:
+
+```json
+{"Offers":[{"Net":"192.168.1.0/24",
+            "Resolvers":["192.168.1.1"],
+            "Domains":["home.lan","corp.home.lan"]}]}
+```
+
+- **`Resolvers`**: addresses of resolvers on the offering side, in order. **Each must lie inside the
+  same offer's `Net`**, and the offer's ports must admit 53 (`udp` and `tcp`), so a resolver is
+  reached only through the offer's own checks (§4) and nothing outside the offered network can be
+  made the resolver. Absent: the offering client resolves with the **OS resolver of the offering
+  host** (that is the home network's, for a gateway at home), which is what most operators want.
+- **`Domains`**: DNS suffixes (`home.lan`) the offer answers for, lower case, no leading dot, at
+  least two labels (a single label such as `lan` or `com` is refused `invalid`; so is the root).
+  A name matches the **longest** suffix among accepted offers (`a.corp.home.lan` matches
+  `corp.home.lan`).
+- **Authorisation, like prefixes.** The identity's `offer` rule (§3) gains `domains`: the suffixes it may
+  claim, with a leading `*.` wildcard form for a whole subtree (`*.home.lan`). **No `domains`, no
+  names:** an offer without an authorised suffix is still IP-only. A claim is accepted only when it
+  lies inside a `domains` entry of that rule (containment, never narrowed silently, as for `Net`).
+- **Overlap.** Two live offers (§8's hold included) may not claim the same suffix or nest one inside
+  the other: the later is refused `domain-overlap` per offer, as `overlap` is for prefixes (§7), and
+  the reply never names the other identity. Without this, a hostile offerer could claim
+  `corp.example.com` and capture names a user meant for another site.
+- **Reply codes.** `Refused` gains `domain-overlap`, `domain-not-authorised`, `resolver-outside-offer`
+  and the existing `invalid`. A refusal of the names does **not** refuse the prefix: the offer is
+  accepted as an IP-only offer and the reply says so.
+- **Client CLI.** `--vpn-offer NET[:PORTS][/PROTO]` gains `@RESOLVER[,RESOLVER]` and
+  `+DOMAIN[,DOMAIN]` suffixes on the same argument (`--vpn-offer 192.168.1.0/24@192.168.1.1+home.lan`);
+  the embedding API's `Offer` gains `resolvers` and `domains` (`#[non_exhaustive]` already).
+
+#### 15.2 The server's offer proxies resolve on the owner, never on the server
+
+For a SOCKS5 `CONNECT` or `UDP ASSOCIATE` with a **domain name** (ATYP 3) and an HTTP `CONNECT host:port`:
+
+1. The proxy matches the name against the accepted offers' `Domains` (longest suffix). **No match:**
+   `address type not supported` / HTTP 400, as in §5 today; the proxy never falls back to the server's
+   resolver or egress.
+2. Policy is decided on the **offer and the name**, before anything is sent (§15.5).
+3. The server opens `vpn-tcp@D` (or `vpn-udp@D`) towards the owner with the name in the extra data
+   instead of an address: `{"DstName":"nas.home.lan","DstPort":22,"Via":"proxy"}`. **The server learns no
+   address.** A version-1 client refuses the open, so the proxy answers `host unreachable`.
+4. The **offering client resolves the name** with the offer's `Resolvers` (or its OS resolver),
+   asks for A and AAAA, and then applies the same rules as an IP flow: **every resolved address must lie
+   inside an accepted offer** and pass the client's own lists (§4, §10); addresses outside are discarded
+   (DNS-rebinding defence, the same as crs-t6dx's resolve-once rule for mappings), and none left is a
+   refusal. It dials the first allowed address in the resolver's order and logs name and address.
+5. UDP: a SOCKS5 `UDP ASSOCIATE` datagram to a name uses the same `DstName` form per destination.
+
+Why not resolve on the server and send an IP: it would answer with the *server's* view of the name
+(the wrong split-horizon answer), let a name on the server's network be steered into an offer, and
+leak the offered network's names to the server's resolver. Why not a DNS flow from the server to the
+owner's resolver: the server would then need a DNS stack and would still receive the addresses.
+
+#### 15.3 The forward VPN: per-suffix split DNS in `vpn-setup`
+
+A VPN client's own engine resolves names itself, through the granted resolvers over `vpn-udp@D`
+flows (0007 §3). The setup reply (`Dns`) gains an optional `Split`:
+
+```json
+"Dns":["10.0.0.53"],
+"Split":[{"Domain":"home.lan","Resolvers":["192.168.1.1"]}]
+```
+
+- **Built from the identities file, not from live offers**, like `Routes` (§6): for each `reach` rule
+  of the client, the offerer identities its `from` matches contribute their `offer` rules' `domains`
+  that are bound to resolvers in the **file** (§15.4), and the entry is granted only when the
+  client's `reach` covers the resolver address on **udp and tcp 53**. A suffix is **live only while the
+  owner's offer is accepted**: a query for it with no live offer fails `SERVFAIL` locally, so a
+  client queries a name that the owner is not currently offering without a stale answer.
+- **Client side.** The engine matches a query's name against `Split` first (longest suffix) and sends
+  it as a `vpn-udp@D` flow to that resolver, which the server routes as a reverse flow to the owner
+  (§6) under the reach rule. Other names use `Dns` as before. The client's SOCKS5 and HTTP front ends
+  (userspace mode) get this automatically, since they already resolve through the engine; a TUN adapter
+  applies it as the OS's per-domain resolver where there is one (systemd-resolved, macOS resolver
+  files) and logs when it cannot, in which case the engine's own proxy remains the way to use names.
+- **No split granted** (a version-1 server, no `reach`, no authorised `domains`): the reply has no
+  `Split` and nothing changes; an offered name then resolves with the granted or OS resolvers, which
+  normally return nothing for `nas.home.lan`.
+- A TCP fall-back for answers too large for UDP uses `vpn-tcp@D` to the same resolver on port 53, under
+  the same rule.
+
+#### 15.4 Which identities may query which offer's resolver
+
+- **Authority is the `reach` rule, as for every flow.** A consumer queries an offer's resolver only if
+  its `reach` covers the resolver address on port 53, and a `Split` entry is granted only on that
+  condition (§15.3). There is no separate "may query" switch; one fewer thing to get wrong.
+- **Which resolver an offer is bound to is a server-side choice** when it matters: the `offer` rule's
+  `domains` entries may carry `"resolvers": [...]`, in which case an offerer's advertised `Resolvers`
+  must be among them (else `resolver-outside-offer`); absent, the offerer's own are used inside the
+  offer's `Net`. The server never trusts an offerer-chosen resolver for **setup grants** unless the file
+  names it, so the `Split` list a consumer is granted is a function of the identities file (as
+  `Routes` is), not of what a client said at connect time. A hostile offerer cannot point a consumer's
+  `home.lan` queries at an address it controls outside its offer, and cannot point them at a host
+  it controls inside the offer unless the operator allowed that range to it.
+- **Server proxies** (`@local`, named consumers, §5): a name is allowed when the consumer's rules allow
+  the offer's `Net` and (when the rule lists them) the name's suffix (§15.5).
+
+#### 15.5 Deny rules and allow rules applied to names
+
+crs-vsmm made host names a rule form for mappings and filtered the resolvers `vpn-setup` grants
+through the deny lists. The same grammar now applies to **offered names** (reversing §10's "VPN flows
+carry IPs" for this one case):
+
+- A rule's `to` may be a **host name or a `*.suffix` pattern** (`nas.home.lan`, `*.home.lan`), matched
+  case-insensitively on the full query name, in `allow`, `deny`, `reach` and the global policy file.
+  A name rule never matches an address flow and an address rule never matches a name flow: a name flow
+  is judged on the **name** (before resolution, by the server for the proxies, by the engine for a
+  VPN client) **and on every resolved address** (by the owner, §15.2 step 4), so a deny of `10.0.0.5`
+  still stops `db.home.lan` that resolves to it.
+- **Deny wins** over any allow, in the order of §10 (internal-address rule, deny, allow, ports).
+- **The resolvers a setup grants** are already filtered through the deny lists (crs-vsmm); a `Split`
+  entry is dropped when a deny covers its resolver, or its suffix as a name rule.
+- **Logging** follows §10's denial line with `name` in place of `dst` when the flow is a name flow.
+
+#### 15.6 Open questions, with a recommendation each
+
+1. **Resolver default: advertised or the OS resolver on the owner?** *Recommend the owner's OS
+   resolver when none is advertised*, and an explicit list when the operator wants the home DNS (a
+   gateway often has a public resolver configured; `Resolvers` is how a site picks the right one).
+2. **Wildcard `domains` authorisation (`*.home.lan`).** *Recommend allowing it*, with exact duplicates
+   and nesting refused across identities (§15.1), so a wildcard does not become a first-come race.
+3. **Does a `Split` entry persist for a suffix whose owner is offline?** *Recommend no*: live only
+   while an owner's offer is accepted, and the hold time of §8 counts, so a reboot does not churn names.
+4. **TUN adapters and per-domain OS DNS.** *Recommend best effort per OS* (systemd-resolved first); the
+   engine's proxy always works. A TUN adapter that cannot set per-domain DNS must not replace the OS
+   resolver globally.
+5. **Names through `vpn-udp@D` ASSOCIATE** (§15.2 step 5). *Recommend including it* (same code path),
+   with the name cache of 60 s capped at the record TTL on the owner.
+6. **A `name.<identity>` form** (the alternative in the original question). *Recommend no:* suffixes the
+   operator chose are more honest than a name the offerer invents, and they keep the owner's real names.
+7. **DNS over the offer for non-A records** (SRV, TXT). *Recommend no on the proxies* (they carry
+   connections, not DNS); a VPN client's engine passes any record type to the resolver as it does today.
+
+#### 15.7 Test plan
+
+Written first, red before green; each is a unit, in-process or conformance-style test:
+
+- **Offer wire:** `Resolvers` outside `Net` is refused; a single-label or root domain is `invalid`;
+  `domain-not-authorised` for a suffix outside the rule; `domain-overlap` for equal and nested
+  suffixes across identities, with the reply not naming the other; a refused name keeps the prefix
+  accepted; a version-1 peer ignores the fields.
+- **Proxy resolve on owner:** a SOCKS5 name inside an offered domain is sent as `DstName`, the
+  server resolves nothing (a resolver double that fails the test if called), the owner resolves with
+  the offer's resolver, an answer outside the offers is discarded and the flow refused, an
+  unmatched name is `address type not supported`, a version-1 owner gives `host unreachable`.
+- **Policy on names:** a `*.suffix` deny wins over an allow; a deny of an address stops a name that
+  resolves to it; case-insensitive match; the denial line carries the name; a name rule never
+  matches an address flow.
+- **Split DNS:** `vpn-setup` carries `Split` only for suffixes of offers the client reaches, with the
+  resolver covered on udp and tcp 53; none when `reach` is missing or a deny covers it; the engine
+  sends `nas.home.lan` to the split resolver and `example.org` to `Dns`; an offline owner gives
+  `SERVFAIL` locally; a reload that removes the `reach` rule drops the entry.
+- **Conformance-style (rust-rust, ext suite):** an owner with a local resolver double, a consumer
+  through the server's SOCKS5 and through the VPN userspace proxy, both reaching a name that only
+  the owner can resolve.
+- **Docs:** the flags, the `Split` field and the new refusal codes are in `docs/vpn.md`.
+
+#### 15.8 Implementation order
+
+1. **Policy core:** name rules (`to` as a host name or `*.suffix`) in the shared evaluator, with
+   deny-wins, and the `domains` and `resolvers` fields of an `offer` rule with strict load.
+2. **Wire, version 2:** `Resolvers` and `Domains` on `vpn-offer@D`, the reply codes, the owned
+   suffix registry with overlap, and the `DstName` open on the owner with
+   resolve-on-owner and the address checks.
+3. **Server proxies:** names by suffix to the owner, the errors, the log line.
+4. **Split DNS in `vpn-setup`:** `Split` built from the file, the engine's per-suffix routing, the
+   TUN adapter hook.
+5. **CLI, docs and the ext suite rows.**
+
+Rows (B-370 upward) are taken with the code bead; this section adds none.
+
 ## Consequences
 
 - 0007's "destinations cannot reach clients" is superseded (and amended there): in extended mode
@@ -520,7 +703,7 @@ extended-but-alone lane (0005 §5) must stay green with `vpn-offer` compiled in.
 2. **Default-route offers** (`0.0.0.0/0`, `::/0`). v1 refuses them (`invalid`). Needed for "exit
    through a client"? *Recommend refusing in v1*: it is the largest blast radius and needs its own
    loop-avoidance story.
-3. **Names through the proxies.** v1 takes IP literals only. Should a name resolve on the
+3. **Names through the proxies.** *Answered by §15 (crs-8q30, proposed).* v1 takes IP literals only. Should a name resolve on the
    offering client (a `vpn-udp@D` flow to a resolver there, or a `name.<identity>` form)?
    *Recommend later, as capability version 2*: resolve on the client, never on the server, so
    split-horizon names work.
