@@ -201,6 +201,19 @@ fn normal(name: &str) -> String {
     name.trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// Why an offer's resolvers are refused: each lies inside the offer, and inside the rules'
+/// `resolvers` when they name some (0013 §15.1).
+fn resolver_refusal(offer: &Offer, rules: &[&Rule]) -> Option<Refusal> {
+    let named: Vec<IpAddr> = rules.iter().flat_map(|r| r.resolvers.clone()).collect();
+    let allowed = |ip: &IpAddr| offer.net.contains(*ip) && (named.is_empty() || named.contains(ip));
+    (!offer.resolvers.iter().all(allowed)).then(|| {
+        Refusal::new(
+            Code::ResolverOutsideOffer,
+            "a resolver is outside the offered network or not one the server allows",
+        )
+    })
+}
+
 /// What the server knows about itself that an offer must not collide with.
 #[derive(Debug, Clone, Default)]
 pub struct Limits {
@@ -506,53 +519,47 @@ impl Registry {
         declared
     }
 
-    /// Why `offer`'s resolvers and suffixes are refused, if they are (0013 §15.1): a resolver
-    /// outside the offer or the rule's list, a suffix the rules do not let `identity` claim,
-    /// or one another identity holds, equal or nested.
+    /// Why `offer`'s resolvers and suffixes are refused, if they are (0013 §15.1).
     fn name_refusal(&self, identity: &str, offer: &Offer, authorised: &[Rule]) -> Option<Refusal> {
         let rules: Vec<&Rule> = authorised
             .iter()
             .filter(|r| offer.authorised_by(r))
             .collect();
-        let named: Vec<IpAddr> = rules.iter().flat_map(|r| r.resolvers.clone()).collect();
-        let resolver_ok =
-            |ip: &IpAddr| offer.net.contains(*ip) && (named.is_empty() || named.contains(ip));
-        if !offer.resolvers.iter().all(resolver_ok) {
+        resolver_refusal(offer, &rules).or_else(|| {
+            offer
+                .domains
+                .iter()
+                .find_map(|domain| self.domain_refusal(identity, domain, &rules))
+        })
+    }
+
+    /// Why `identity` may not claim the plain suffix `domain`: it is no suffix, no rule lets
+    /// the identity claim it, or another identity holds it, equal or nested.
+    fn domain_refusal(&self, identity: &str, domain: &str, rules: &[&Rule]) -> Option<Refusal> {
+        // A claim is a plain suffix: the wildcard form belongs to the rule's entries.
+        if parse_domain_claim(domain).is_err() || domain.starts_with("*.") {
             return Some(Refusal::new(
-                Code::ResolverOutsideOffer,
-                "a resolver is outside the offered network or not one the server allows",
+                Code::Invalid,
+                "not a DNS suffix of two or more labels",
             ));
         }
-        for domain in &offer.domains {
-            // A claim is a plain suffix: the wildcard form belongs to the rule's entries.
-            if parse_domain_claim(domain).is_err() || domain.starts_with("*.") {
-                return Some(Refusal::new(
-                    Code::Invalid,
-                    "not a DNS suffix of two or more labels",
-                ));
-            }
-            if !rules
-                .iter()
-                .any(|r| r.domains.iter().any(|e| entry_covers(e, domain)))
-            {
-                return Some(Refusal::new(
-                    Code::DomainNotAuthorised,
-                    "not authorised to claim this domain",
-                ));
-            }
-            let holder = self
-                .claims
-                .iter()
-                .find(|c| c.owner != identity && c.offer.domains.iter().any(|d| nested(d, domain)));
-            if let Some(c) = holder {
-                return Some(Refusal {
-                    code: Code::DomainOverlap,
-                    reason: "overlaps a domain claimed by another identity".into(),
-                    owner: Some(c.owner.clone()),
-                });
-            }
+        if !rules
+            .iter()
+            .any(|r| r.domains.iter().any(|e| entry_covers(e, domain)))
+        {
+            return Some(Refusal::new(
+                Code::DomainNotAuthorised,
+                "not authorised to claim this domain",
+            ));
         }
-        None
+        self.claims
+            .iter()
+            .find(|c| c.owner != identity && c.offer.domains.iter().any(|d| nested(d, domain)))
+            .map(|c| Refusal {
+                code: Code::DomainOverlap,
+                reason: "overlaps a domain claimed by another identity".into(),
+                owner: Some(c.owner.clone()),
+            })
     }
 
     /// Where a flow to the name `name` goes at `now` (0013 §15.2): the owner of the offer with
