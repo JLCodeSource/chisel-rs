@@ -58,9 +58,17 @@ type Identity struct {
 }
 
 // VPNPolicy is an identity's `vpn` entry (decision 0007 §7): the prefixes its VPN flows and
-// packets may reach.
+// packets may reach, and (decision 0013 §3) the networks it may offer.
 type VPNPolicy struct {
-	Allow []string `json:"allow"`
+	Allow []string    `json:"allow,omitempty"`
+	Offer []OfferRule `json:"offer,omitempty"`
+}
+
+// OfferRule is one network an identity may offer: a CIDR and optional ports and protocol.
+type OfferRule struct {
+	To    string `json:"to"`
+	Ports string `json:"ports,omitempty"`
+	Proto string `json:"proto,omitempty"`
 }
 
 // IdentitiesFile is a server's --identities file.
