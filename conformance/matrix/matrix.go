@@ -167,9 +167,14 @@ func (c Config) binFor(impl string) string {
 	return p
 }
 
+// TargetDir is where cargo puts the build output of the workspace at root. (Stub: crs-1uzo.)
+func TargetDir(root string) string {
+	return filepath.Join(root, "target")
+}
+
 // RustBinary returns the release binary built from the Cargo workspace at root, if present.
 func RustBinary(root string) (string, bool) {
-	p := filepath.Join(root, "target", "release", "chisel")
+	p := filepath.Join(TargetDir(root), "release", "chisel")
 	if st, err := os.Stat(p); err == nil && !st.IsDir() {
 		return p, true
 	}
