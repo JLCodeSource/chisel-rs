@@ -83,6 +83,19 @@ pub struct Config {
     /// apply to every identity's VPN flows and mappings on top of its own, read and reloaded
     /// with the identities file. An extension setting that needs `identities`. `""`: none.
     pub vpn_policy: String,
+    /// Where a SOCKS5 proxy into the offered networks listens, `[ADDR:]PORT` (decision 0013 §5);
+    /// empty: none. The address defaults to `127.0.0.1`. Needs `vpn_offer`.
+    pub vpn_offer_socks: String,
+    /// Where an HTTP `CONNECT` proxy into the offered networks listens, as `vpn_offer_socks`.
+    pub vpn_offer_http: String,
+    /// What the proxies, as `@local`, may reach (0013 §5): rules as `TO[:PORTS][/PROTO]`, for
+    /// example `192.168.1.0/24:22,443/tcp`. None: the proxies reach nothing. Needs `vpn_offer`.
+    pub vpn_offer_local: Vec<String>,
+    /// Concurrent TCP flows per offering identity (0013 §5). Default 1024.
+    pub vpn_offer_max_flows: usize,
+    /// How long an offer is held after its owner's last session ends (0013 §8). Default ten
+    /// minutes.
+    pub vpn_offer_hold: Duration,
 }
 
 impl std::fmt::Debug for Config {
@@ -140,6 +153,11 @@ impl Default for Config {
             vpn_dns: Vec::new(),
             vpn_offer: false,
             vpn_policy: String::new(),
+            vpn_offer_socks: String::new(),
+            vpn_offer_http: String::new(),
+            vpn_offer_local: Vec::new(),
+            vpn_offer_max_flows: 1024,
+            vpn_offer_hold: Duration::from_secs(600),
         }
     }
 }
@@ -629,6 +647,16 @@ impl Server {
             kill,
         });
         Ok(())
+    }
+
+    /// The address of the SOCKS5 proxy into the offered networks, once started.
+    pub fn offer_socks_addr(&self) -> Option<SocketAddr> {
+        None
+    }
+
+    /// The address of the HTTP proxy into the offered networks, once started.
+    pub fn offer_http_addr(&self) -> Option<SocketAddr> {
+        None
     }
 
     /// The address the server listens on, once started.

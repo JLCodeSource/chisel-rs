@@ -1773,3 +1773,89 @@ fn offers_without_extended_are_an_extension_error() {
     let err = Client::new(config).unwrap_err();
     assert!(matches!(err, Error::Extension(_)), "{err:?}");
 }
+
+/// An extended server with VPN mode that accepts offers, whose proxies listen on free
+/// loopback ports and reach `local` as `@local`, and whose identity `alice` may offer
+/// `127.0.0.2/32` (a loopback address that is not the server's own).
+async fn proxy_server(
+    key: &test_keys::PrivateKey,
+    local: &[&str],
+) -> (chisel_server::Server, Lines, TempFile) {
+    configured_server(
+        key,
+        serde_json::json!({"offer": [{"to": "127.0.0.2/32"}]}),
+        |config| {
+            config.vpn = true;
+            config.vpn_offer = true;
+            config.vpn_offer_socks = "127.0.0.1:0".into();
+            config.vpn_offer_http = "127.0.0.1:0".into();
+            config.vpn_offer_local = local.iter().map(|r| (*r).into()).collect();
+        },
+    )
+    .await
+}
+
+/// 0013 §5: an app on the server's host reaches a client's offered network through the SOCKS5
+/// proxy, and through the HTTP proxy, as `@local`.
+#[tokio::test]
+async fn the_server_proxies_reach_a_clients_offered_network() {
+    let key = test_keys::ed25519();
+    let (server, _, _file) = proxy_server(&key, &["127.0.0.2/32"]).await;
+    let echo = common::echo_at("127.0.0.2").await;
+    let offer = format!("127.0.0.2/32:{}/tcp", echo.port());
+    let (client, _) = offering_client(&server, &key, &[&offer]).await;
+    offer_outcome(&client).await.unwrap();
+    let socks = server.offer_socks_addr().expect("the SOCKS5 proxy listens");
+    let (mut conn, code) = socks_connect(socks, &socks_v4(echo)).await;
+    assert_eq!(code, 0, "succeeded");
+    echoes(&mut conn).await;
+    let http = server.offer_http_addr().expect("the HTTP proxy listens");
+    let (mut conn, status) = http_connect(http, &echo.to_string()).await;
+    assert_eq!(status, 200);
+    echoes(&mut conn).await;
+    client.close();
+}
+
+/// 0013 §5, §8: a destination outside the offers is network unreachable and never reaches the
+/// server's own network; one whose owner is away fails at once, as host unreachable.
+#[tokio::test]
+async fn the_server_proxies_fail_at_once_outside_the_offers_and_for_an_absent_owner() {
+    let key = test_keys::ed25519();
+    let (server, _, _file) = proxy_server(&key, &["127.0.0.0/8"]).await;
+    let echo = common::echo_at("127.0.0.2").await;
+    let elsewhere = common::echo_at("127.0.0.3").await;
+    let offer = format!("127.0.0.2/32:{}/tcp", echo.port());
+    let (client, _) = offering_client(&server, &key, &[&offer]).await;
+    offer_outcome(&client).await.unwrap();
+    let socks = server.offer_socks_addr().expect("the SOCKS5 proxy listens");
+    assert_eq!(socks_connect(socks, &socks_v4(elsewhere)).await.1, 3);
+    client.close();
+    let absent = timeout(LONG, async {
+        loop {
+            if socks_connect(socks, &socks_v4(echo)).await.1 == 4 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(absent.is_ok(), "an absent owner is host unreachable");
+}
+
+/// 0013 §5: `@local` reaches an offer only with a rule of its own.
+#[tokio::test]
+async fn the_server_proxies_need_a_local_rule() {
+    let key = test_keys::ed25519();
+    let (server, _, _file) = proxy_server(&key, &[]).await;
+    let echo = common::echo_at("127.0.0.2").await;
+    let offer = format!("127.0.0.2/32:{}/tcp", echo.port());
+    let (client, _) = offering_client(&server, &key, &[&offer]).await;
+    offer_outcome(&client).await.unwrap();
+    let socks = server.offer_socks_addr().expect("the SOCKS5 proxy listens");
+    assert_eq!(
+        socks_connect(socks, &socks_v4(echo)).await.1,
+        2,
+        "not allowed"
+    );
+    client.close();
+}
