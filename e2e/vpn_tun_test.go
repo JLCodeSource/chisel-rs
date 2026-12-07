@@ -13,8 +13,10 @@ package e2e
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 const tunDevice = "tun0"
@@ -71,6 +73,28 @@ func stopClient(t *testing.T, name string) {
 		"for i in $(seq 100); do kill -0 $p 2>/dev/null || exit 0; sleep 0.05; done; exit 1")
 }
 
+var closingCounts = regexp.MustCompile(`packet channel closed \(sent (\d+), received (\d+), dropped (\d+)\)`)
+
+// counts waits for the server's closing line of the packet channel in the log of process name
+// in container svc: the packets it sent out, got back, and dropped. Dropped also holds what
+// the device's own kernel sends unasked (IPv6 neighbour and router discovery), so a test reads
+// it as a lower bound.
+func counts(t *testing.T, svc, name string) (sent, received, dropped int) {
+	t.Helper()
+	var log string
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+		log, _ = run(svc, "cat", "/tmp/"+name+".log")
+		if m := closingCounts.FindStringSubmatch(log); m != nil {
+			sent, _ = strconv.Atoi(m[1])
+			received, _ = strconv.Atoi(m[2])
+			dropped, _ = strconv.Atoi(m[3])
+			return
+		}
+	}
+	t.Fatalf("%s in %s never logged the packet channel's counts:\n%s", name, svc, log)
+	return
+}
+
 // A ping to an allowed address on another network is answered: the client's only way to
 // target-c is the VPN, so the reply came through the packet channel and the server's ICMP
 // socket. Before the TUN is routed there is no answer, and the server's counts show the echoes
@@ -87,26 +111,29 @@ func TestVpnTunPingReachesAnAllowedAddressInAnotherNetwork(t *testing.T) {
 		t.Fatalf("no answer to a ping of %s through the VPN", c)
 	}
 	stopClient(t, "vpnclient")
-	waitLog(t, "gw", "vpnserver", "dropped 0)")
+	if sent, received, _ := counts(t, "gw", "vpnserver"); sent < 1 || received != sent {
+		t.Errorf("the server sent %d echoes and got %d back, want some, all answered", sent, received)
+	}
 }
 
 // A ping to an address outside the identity's allow is dropped by the policy: it gets no
-// answer though the address answers (the gateway's own address on the internal network does
-// reply to a ping from the gateway), and the server counts the echoes as dropped and sends none.
+// answer though the address answers (the gateway's own address on the internal network replies
+// to hop3), and the server counts the echoes as dropped and sends none.
 func TestVpnTunPingOutsideTheAllowIsDropped(t *testing.T) {
 	c := ip(t, "target-c")
 	other := sameNetwork(t, "gw", c)
 	identityServer(t, "gw", "vpnserver", "--vpn -v", map[string]any{
 		"remotes": []string{"*"}, "vpn": map[string]any{"allow": []string{c + "/32"}}})
-	tunClient(t, "vpnclient", c, other)
-	if !pings(t, c, 4) {
-		t.Fatalf("no answer to a ping of the allowed %s", c)
-	}
+	// The negative control: the address answers a ping from a host that may reach it.
+	must(t, "hop3", "probe", "ping", "-n", "3", other)
+	tunClient(t, "vpnclient", other)
 	if pings(t, other, 3) {
 		t.Fatalf("a ping of %s, outside the allow, was answered", other)
 	}
 	stopClient(t, "vpnclient")
-	waitLog(t, "gw", "vpnserver", "dropped 3)")
+	if sent, received, dropped := counts(t, "gw", "vpnserver"); sent != 0 || received != 0 || dropped < 3 {
+		t.Errorf("counts sent %d, received %d, dropped %d: want none sent, the 3 echoes dropped", sent, received, dropped)
+	}
 }
 
 // A ping into a prefix another client offers is refused, not sent out through the server's own
@@ -123,5 +150,7 @@ func TestVpnTunPingIntoAnOfferedPrefixIsRefused(t *testing.T) {
 		t.Fatalf("a ping of the offered %s was answered", a)
 	}
 	stopClient(t, "bobclient")
-	waitLog(t, "gw", "revserver", "sent 0, received 0, dropped 3)")
+	if sent, received, dropped := counts(t, "gw", "revserver"); sent != 0 || received != 0 || dropped < 3 {
+		t.Errorf("counts sent %d, received %d, dropped %d: want none sent, the 3 echoes dropped", sent, received, dropped)
+	}
 }
