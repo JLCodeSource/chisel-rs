@@ -258,7 +258,7 @@ impl std::fmt::Display for FlowError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use chisel_core::offers::Limits;
     use chisel_core::vpn::VpnPolicy;
@@ -268,10 +268,10 @@ mod tests {
 
     /// An opener whose far ends the test keeps, and which can be told to fail.
     #[derive(Default)]
-    struct Fake {
-        opened: Mutex<Vec<(Proto, SocketAddr)>>,
-        far: Mutex<Vec<tokio::io::DuplexStream>>,
-        fail: Mutex<Option<ChannelOpenFailure>>,
+    pub(crate) struct Fake {
+        pub(crate) opened: Mutex<Vec<(Proto, SocketAddr)>>,
+        pub(crate) far: Mutex<Vec<tokio::io::DuplexStream>>,
+        pub(crate) fail: Mutex<Option<ChannelOpenFailure>>,
     }
 
     impl Opener for Fake {
@@ -288,7 +288,7 @@ mod tests {
         }
     }
 
-    fn sock(s: &str) -> SocketAddr {
+    pub(crate) fn sock(s: &str) -> SocketAddr {
         s.parse().unwrap()
     }
 
@@ -297,7 +297,7 @@ mod tests {
     }
 
     /// Offers where `lab` offers `10.8.0.0/16` through `fake`, and `@local` may reach `allow`.
-    fn offering(allow: &[&str], max_flows: usize) -> (Offers, Arc<Fake>, Attachment) {
+    pub(crate) fn offering(allow: &[&str], max_flows: usize) -> (Offers, Arc<Fake>, Attachment) {
         let offers =
             Offers::new(Duration::from_secs(600), Limits::default()).with_flows(FlowConfig {
                 max_flows,
