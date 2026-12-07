@@ -82,12 +82,23 @@ async fn setup(mappings: Option<serde_json::Value>) -> Setup {
     }
 }
 
+/// A port that is free on TCP and UDP, and that no other call of this test process has been
+/// given. Windows hands a just-closed ephemeral port out again at once, so two parallel tests
+/// asking for one got the same number and the second bind failed.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+    loop {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut given = GIVEN.lock().unwrap();
+        if !given.contains(&port) && udp_free(&format!("127.0.0.1:{port}")) {
+            given.push(port);
+            return port;
+        }
+    }
 }
 
 /// A TCP echo server on loopback; its address.
