@@ -2,8 +2,9 @@
 
 Status: v0.3, written for crs-wwxa.7 (security epic crs-wwxa). It covers the Go-compatible core and the
 `--extended` features of [0005](../decisions/0005-extension-mode.md) to
-[0013](../decisions/0013-reverse-vpn.md). The reverse VPN is **as designed**, not built; its rows say
-"design" where the control is not in code yet. How the pieces fit is in [architecture.md](../architecture.md);
+[0013](../decisions/0013-reverse-vpn.md), and the layer-2 VPN of [0014](../decisions/0014-layer-2-vpn.md). The
+reverse VPN and the layer-2 VPN are **as designed**, not built; their rows say "design" where the control is
+not in code yet. How the pieces fit is in [architecture.md](../architecture.md);
 behaviour rows (B-nnn) are in [behaviour.md](../behaviour.md).
 
 Method: assets, trust boundaries and attackers first, then STRIDE (**S**poofing, **T**ampering,
@@ -169,6 +170,25 @@ and each should land with the named test.
 | T-RVPN-9 | **R**: no trail of who reached which network | both sides log each denial and each accepted offer with identity and fingerprint, rate-limited per (identity, destination, reason) (0013 §10, §12) |
 | T-RVPN-10 | **T**: a bad policy file widens access | strict grammar: an unknown field or a non-canonical prefix fails the load, the last good file is kept; deny wins over allow (0013 §10); fuzz targets for the grammar: crs-wwxa.6 |
 
+### 4.8 The layer-2 VPN (0014, as designed, proposed)
+
+A new trust boundary: **the server's LAN segment**. A client with `vpn.l2` is a bridge port on it, so the
+client and every host on the segment are one broadcast domain. Nothing is built: each mitigation is a
+requirement on the implementation beads of 0014, with the named test, and the mode is off unless the server
+runs `--vpn-l2`, the identity has an `l2` entry and the client asks.
+
+| Id | Threat | Mitigation (design) |
+|---|---|---|
+| T-L2-1 | **E**: a client reaches hosts and ports its policy was meant to bound | accepted risk, logged in 0014 §4 and §7: L2 grants the **whole segment**; the L3 `allow` list does not apply. Only identities an operator would give a cable to get an `l2` entry; absent means no L2; password users never |
+| T-L2-2 | **S**: a client uses another host's MAC (CAM poisoning, impersonation) | source MAC of every frame must be one the session was granted (`macs`, default 1; assigned from the identity name); anything else is dropped and counted (0014 §4) |
+| T-L2-3 | **S/T**: rogue DHCP server, router advertisement or ARP poisoning from the client | DHCP server messages, ICMPv6 router advertisements and redirects from the client are dropped; the ARP sender hardware address must be the session's MAC (0014 §4); on by default |
+| T-L2-4 | **D**: a loop (client bridges its TAP with a NIC on the same LAN) or a broadcast storm | a looped frame has a foreign source MAC and is dropped; STP and other BPDUs are dropped by the ethertype allowlist, so the bridge's `bpdu_guard` and port isolation are the admin's; broadcast and frame-rate budgets bound a storm; the client refuses a bridged TAP (0014 §5, §7). Residual: a misconfigured bridge |
+| T-L2-5 | **D**: the LAN's broadcast chatter, or a flood, saturates the tunnel or the server | per-session `max-broadcast-pps` and `max-pps`, bounded queues with tail drop, counters by reason (0014 §2.2, §4, §7) |
+| T-L2-6 | **E**: a compromised chisel process bridges a TAP onto an interface it should not touch | in v1 chisel holds no network privilege: the admin makes the bridge and the TAP pool and chisel only attaches (0014 §3). If the helper commands are ever built: no bridge creation, bridge named by the helper's own admin-written allowlist, never by chisel |
+| T-L2-7 | **T**: malformed frames, oversize frames, 802.1Q tags | length-checked framing closes the channel; a tagged frame is dropped (VLANs are the bridge port's PVID); fuzzing: crs-wwxa.6 |
+| T-L2-8 | **I**: a client sees the LAN's broadcast, multicast and ARP traffic | inherent to being on the segment; the broadcast budget and the optional `strict` mode (0014 §10) reduce it, they do not remove it. Accepted when the identity is granted L2 |
+| T-L2-9 | **R**: no trail of what a client did on the LAN | per-reason drop counters in `stats`, rate-limited logs naming identity and MAC (0014 §7); LAN-side evidence is the bridge's own |
+
 ## 5. Gaps filed as beads
 
 | Bead | Priority | Covers |
@@ -195,4 +215,4 @@ reporting process are crs-wwxa.13.
 
 When a decision changes a trust boundary, a feature or its policy, update the row. When a gap bead closes,
 move its row to mitigated with the test. The reverse-VPN rows turn from "design" to code references as
-crs-10g.21 to .26 land.
+crs-10g.21 to .26 land; the layer-2 rows (4.8) when the beads of 0014 are cut and land.
