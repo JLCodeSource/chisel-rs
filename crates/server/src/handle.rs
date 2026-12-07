@@ -667,39 +667,18 @@ impl Server {
             });
         let mut offer_proxies = (None, None);
         if let Some(offers) = &offers {
-            if let Some(ids) = &self.identities {
-                offers.set_reserved(ids.offerable());
-                let (offers, ids) = (offers.clone(), ids.clone());
-                let mut changed = ids.subscribe();
-                offer_tasks.lock().unwrap().push(tokio::spawn(async move {
-                    while changed.changed().await.is_ok() {
-                        offers.set_reserved(ids.offerable());
-                    }
-                }));
-            }
-            for (setting, serve, slot) in [
-                (&self.config.vpn_offer_socks, true, &mut offer_proxies.0),
-                (&self.config.vpn_offer_http, false, &mut offer_proxies.1),
-            ] {
-                if setting.is_empty() {
-                    continue;
+            offer_tasks
+                .lock()
+                .unwrap()
+                .extend(self.follow_offerable_prefixes(offers));
+            match self.start_offer_proxies(offers).await {
+                Ok((addrs, tasks)) => {
+                    offer_proxies = addrs;
+                    offer_tasks.lock().unwrap().extend(tasks);
                 }
-                match offer_proxy_listener(setting, &self.log).await {
-                    Ok(listener) => {
-                        *slot = listener.local_addr().ok();
-                        let (offers, log) = (offers.clone(), self.log.clone());
-                        offer_tasks.lock().unwrap().push(tokio::spawn(async move {
-                            if serve {
-                                crate::offer_proxy::serve_socks(listener, offers, log).await;
-                            } else {
-                                crate::offer_proxy::serve_http(listener, offers, log).await;
-                            }
-                        }));
-                    }
-                    Err(e) => {
-                        stop_watchers();
-                        return Err(Error::Listen(e));
-                    }
+                Err(e) => {
+                    stop_watchers();
+                    return Err(Error::Listen(e));
                 }
             }
         }
@@ -747,6 +726,66 @@ impl Server {
             kill,
         });
         Ok(())
+    }
+
+    /// Keep the registry's reserved prefixes (0013 §8) those the identities' `offer` rules name
+    /// now, after every reload; the task that does it, if there are identities.
+    fn follow_offerable_prefixes(
+        &self,
+        offers: &Arc<crate::vpn::Offers>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let ids = self.identities.clone()?;
+        offers.set_reserved(ids.offerable());
+        let offers = offers.clone();
+        let mut changed = ids.subscribe();
+        Some(tokio::spawn(async move {
+            while changed.changed().await.is_ok() {
+                offers.set_reserved(ids.offerable());
+            }
+        }))
+    }
+
+    /// Bind and serve the offer proxies (0013 §5) that are set: their addresses (SOCKS5, HTTP)
+    /// and tasks. Both are bound before either is served, so a failure leaves nothing running.
+    #[allow(clippy::type_complexity)]
+    async fn start_offer_proxies(
+        &self,
+        offers: &Arc<crate::vpn::Offers>,
+    ) -> std::io::Result<(
+        (Option<SocketAddr>, Option<SocketAddr>),
+        Vec<tokio::task::JoinHandle<()>>,
+    )> {
+        let bind = |setting: &str| {
+            let setting = setting.to_owned();
+            let log = self.log.clone();
+            async move {
+                match setting.as_str() {
+                    "" => Ok(None),
+                    setting => offer_proxy_listener(setting, &log).await.map(Some),
+                }
+            }
+        };
+        let socks = bind(&self.config.vpn_offer_socks).await?;
+        let http = bind(&self.config.vpn_offer_http).await?;
+        let addr =
+            |l: &Option<tokio::net::TcpListener>| l.as_ref().and_then(|l| l.local_addr().ok());
+        let addrs = (addr(&socks), addr(&http));
+        let mut tasks = Vec::new();
+        if let Some(listener) = socks {
+            tasks.push(tokio::spawn(crate::offer_proxy::serve_socks(
+                listener,
+                offers.clone(),
+                self.log.clone(),
+            )));
+        }
+        if let Some(listener) = http {
+            tasks.push(tokio::spawn(crate::offer_proxy::serve_http(
+                listener,
+                offers.clone(),
+                self.log.clone(),
+            )));
+        }
+        Ok((addrs, tasks))
     }
 
     /// The address of the SOCKS5 proxy into the offered networks, once started.
