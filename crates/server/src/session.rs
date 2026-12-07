@@ -938,7 +938,8 @@ impl ChiselHandler {
         self.packets_open = true;
         reply.accept().await;
         let pipe = egress(&principal);
-        let policy = LivePolicy::new(ids, &principal.name);
+        let policy =
+            LivePolicy::new(ids, &principal.name).refusing_offers(self.options.vpn_offers.clone());
         let (log, prefix) = (
             self.options.log.clone(),
             format!("session#{}: vpn", self.id),
@@ -4189,6 +4190,37 @@ pub(crate) mod tests {
                 second.is_err(),
                 "a second packet channel opened: {second:?}"
             );
+        }
+
+        /// 0013 §8, crs-ibks: with offers on, a ping into an offerable prefix is dropped at the
+        /// session's packet channel, inside the allow or not; one to another allowed address
+        /// still reaches the egress.
+        #[tokio::test]
+        async fn a_ping_into_an_offerable_prefix_never_reaches_the_egress() {
+            let (_file, ids) = identities("offered-ping");
+            let (mut options, mut egress) = vpn_server(&ids, crate::log::stderr());
+            let offers = Arc::new(crate::vpn::Offers::new(
+                Duration::from_secs(600),
+                chisel_core::offers::Limits::default(),
+            ));
+            offers.set_reserved(vec!["10.8.0.0/16".parse().unwrap()]);
+            options.vpn_offers = Some(offers);
+            let (handle, _, _stop) = configured(options, alice(), BOTH).await;
+            handle
+                .global_request(&setup_request(), b"{}")
+                .await
+                .unwrap();
+            let channel = handle
+                .channel_open_custom(packets_channel(), b"")
+                .await
+                .unwrap();
+            let mut stream = channel.into_stream();
+            let ping = ipv4(ICMP, [10, 0, 0, 5]);
+            stream
+                .write_all(&frames(&[ipv4(ICMP, [10, 8, 0, 5]), ping.clone()]))
+                .await
+                .unwrap();
+            assert_eq!(egress.next().await, Some(ping));
         }
     }
 }

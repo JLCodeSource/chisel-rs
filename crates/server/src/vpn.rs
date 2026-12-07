@@ -332,6 +332,8 @@ pub struct LivePolicy {
     name: String,
     changed: watch::Receiver<u64>,
     current: Option<VpnGrant>,
+    /// The offers a packet must not reach the server's own network through (0013 §8).
+    offers: Option<Arc<Offers>>,
 }
 
 impl LivePolicy {
@@ -344,7 +346,16 @@ impl LivePolicy {
             name: name.to_owned(),
             changed,
             current,
+            offers: None,
         }
+    }
+
+    /// Also refuse a packet to an address in an offer, owned now or not, or in a prefix some
+    /// identity may offer: such a destination is never reached through the server's own
+    /// network (0013 §8), whatever the identity's allow says.
+    pub fn refusing_offers(mut self, offers: Option<Arc<Offers>>) -> LivePolicy {
+        self.offers = offers;
+        self
     }
 
     /// Re-read the policy if the identities have been reloaded.
@@ -356,12 +367,13 @@ impl LivePolicy {
     }
 
     /// Whether `packet` may go to the egress: ICMP (the packet channel's only protocol in
-    /// v1, §2.2) to an address the policy allows (§7).
+    /// v1, §2.2) to an address the policy allows (§7), and not into an offered or offerable
+    /// prefix (0013 §8).
     fn admits(&mut self, packet: &[u8]) -> bool {
         let Some(info) = inspect(packet) else {
             return false;
         };
-        if !info.icmp {
+        if !info.icmp || self.offers.as_ref().is_some_and(|o| o.is_offered(info.dst)) {
             return false;
         }
         self.refresh();
@@ -791,7 +803,10 @@ pub(crate) mod tests {
             Duration::from_secs(600),
             chisel_core::offers::Limits::default(),
         ));
-        offers.set_reserved(vec!["10.8.0.0/16".parse().unwrap(), "fd00:8::/32".parse().unwrap()]);
+        offers.set_reserved(vec![
+            "10.8.0.0/16".parse().unwrap(),
+            "fd00:8::/32".parse().unwrap(),
+        ]);
         let (client, server) = tokio::io::duplex(64 * 1024);
         let (egress, mut test) = test_egress();
         let principal = Principal {
