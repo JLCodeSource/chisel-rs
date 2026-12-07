@@ -299,11 +299,6 @@ impl Offers {
         found
     }
 
-    /// Open a `proto` flow to `dst` for `@local`, the unauthenticated consumer.
-    pub async fn open(&self, dst: SocketAddr, proto: Proto) -> Result<Flow, FlowError> {
-        self.open_as(None, dst, proto).await
-    }
-
     /// Open a `proto` flow to `dst` for the consumer `who`: with named consumers set, the
     /// consumer's own rules decide, and `None` reaches nothing; without, `@local`'s do.
     pub async fn open_as(
@@ -631,7 +626,10 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_flow_into_an_offer_is_a_channel_to_its_owner() {
         let (offers, fake, _a) = offering(&["@local -> 10.8.0.0/16"], 4);
-        let mut flow = offers.open(sock("10.8.1.5:22"), Proto::Tcp).await.unwrap();
+        let mut flow = offers
+            .open_as(None, sock("10.8.1.5:22"), Proto::Tcp)
+            .await
+            .unwrap();
         assert_eq!(
             *fake.opened.lock().unwrap(),
             [(Proto::Tcp, sock("10.8.1.5:22"))]
@@ -651,11 +649,13 @@ pub(crate) mod tests {
         offers.set_reserved(vec!["192.168.0.0/16".parse().unwrap()]);
         let err = |r: Result<Flow, FlowError>| r.err().unwrap();
         assert_eq!(
-            err(offers.open(sock("8.8.8.8:53"), Proto::Tcp).await),
+            err(offers.open_as(None, sock("8.8.8.8:53"), Proto::Tcp).await),
             FlowError::NotOffered
         );
         assert_eq!(
-            err(offers.open(sock("192.168.1.1:22"), Proto::Tcp).await),
+            err(offers
+                .open_as(None, sock("192.168.1.1:22"), Proto::Tcp)
+                .await),
             FlowError::Reserved
         );
         assert!(fake.opened.lock().unwrap().is_empty());
@@ -667,7 +667,10 @@ pub(crate) mod tests {
         let (offers, fake, attached) = offering(&["@local -> 10.8.0.0/16"], 4);
         drop(attached);
         offers.disconnect("lab");
-        let e = offers.open(sock("10.8.0.9:22"), Proto::Tcp).await.err();
+        let e = offers
+            .open_as(None, sock("10.8.0.9:22"), Proto::Tcp)
+            .await
+            .err();
         assert_eq!(e, Some(FlowError::Offline));
         assert!(fake.opened.lock().unwrap().is_empty());
     }
@@ -676,11 +679,22 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_local_policy_decides_what_the_proxies_reach() {
         let (offers, fake, _a) = offering(&[], 4);
-        let e = offers.open(sock("10.8.0.9:22"), Proto::Tcp).await.err();
+        let e = offers
+            .open_as(None, sock("10.8.0.9:22"), Proto::Tcp)
+            .await
+            .err();
         assert!(matches!(e, Some(FlowError::Denied(_))), "{e:?}");
         let (offers, fake2, _b) = offering(&["@local -> 10.8.0.0/16:22/tcp"], 4);
-        assert!(offers.open(sock("10.8.0.9:22"), Proto::Tcp).await.is_ok());
-        let e = offers.open(sock("10.8.0.9:23"), Proto::Tcp).await.err();
+        assert!(
+            offers
+                .open_as(None, sock("10.8.0.9:22"), Proto::Tcp)
+                .await
+                .is_ok()
+        );
+        let e = offers
+            .open_as(None, sock("10.8.0.9:23"), Proto::Tcp)
+            .await
+            .err();
         assert!(matches!(e, Some(FlowError::Denied(_))), "{e:?}");
         assert!(fake.opened.lock().unwrap().is_empty());
         assert_eq!(fake2.opened.lock().unwrap().len(), 1);
@@ -803,7 +817,12 @@ pub(crate) mod tests {
             .err();
         assert_eq!(e, Some(FlowError::Limit));
         drop(first);
-        assert!(offers.open(sock("10.8.0.2:22"), Proto::Tcp).await.is_ok());
+        assert!(
+            offers
+                .open_as(None, sock("10.8.0.2:22"), Proto::Tcp)
+                .await
+                .is_ok()
+        );
     }
 
     fn lists(json: &str) -> Arc<Lists> {
@@ -811,7 +830,7 @@ pub(crate) mod tests {
     }
 
     async fn opens(offers: &Offers, dst: &str) -> bool {
-        offers.open(sock(dst), Proto::Tcp).await.is_ok()
+        offers.open_as(None, sock(dst), Proto::Tcp).await.is_ok()
     }
 
     /// 0013 §10: `@local`'s allow rules may come from the global policy file, with no flag.
@@ -868,11 +887,22 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn flows_beyond_the_limit_are_refused_not_queued() {
         let (offers, _fake, _a) = offering(&["@local -> 10.8.0.0/16"], 1);
-        let first = offers.open(sock("10.8.0.1:22"), Proto::Tcp).await.unwrap();
-        let e = offers.open(sock("10.8.0.2:22"), Proto::Tcp).await.err();
+        let first = offers
+            .open_as(None, sock("10.8.0.1:22"), Proto::Tcp)
+            .await
+            .unwrap();
+        let e = offers
+            .open_as(None, sock("10.8.0.2:22"), Proto::Tcp)
+            .await
+            .err();
         assert_eq!(e, Some(FlowError::Limit));
         drop(first);
-        assert!(offers.open(sock("10.8.0.2:22"), Proto::Tcp).await.is_ok());
+        assert!(
+            offers
+                .open_as(None, sock("10.8.0.2:22"), Proto::Tcp)
+                .await
+                .is_ok()
+        );
     }
 
     /// 0013 §8: with two sessions of one identity the newest serves new flows, and the older
@@ -882,7 +912,10 @@ pub(crate) mod tests {
         let (offers, first, _a) = offering(&["@local -> 10.8.0.0/16"], 4);
         let second = Arc::new(Fake::default());
         let attached = offers.attach("lab", 2, second.clone());
-        offers.open(sock("10.8.0.1:22"), Proto::Tcp).await.unwrap();
+        offers
+            .open_as(None, sock("10.8.0.1:22"), Proto::Tcp)
+            .await
+            .unwrap();
         assert_eq!(
             (
                 first.opened.lock().unwrap().len(),
@@ -891,7 +924,10 @@ pub(crate) mod tests {
             (0, 1)
         );
         drop(attached);
-        offers.open(sock("10.8.0.1:22"), Proto::Tcp).await.unwrap();
+        offers
+            .open_as(None, sock("10.8.0.1:22"), Proto::Tcp)
+            .await
+            .unwrap();
         assert_eq!(first.opened.lock().unwrap().len(), 1);
     }
 
@@ -905,7 +941,7 @@ pub(crate) mod tests {
             reason: "vpn flow not allowed".into(),
         });
         let e = offers
-            .open(sock("10.8.0.1:22"), Proto::Tcp)
+            .open_as(None, sock("10.8.0.1:22"), Proto::Tcp)
             .await
             .err()
             .unwrap();
@@ -915,7 +951,7 @@ pub(crate) mod tests {
             reason: "dial tcp 10.8.0.1:22: connect: connection refused".into(),
         });
         let e = offers
-            .open(sock("10.8.0.1:22"), Proto::Tcp)
+            .open_as(None, sock("10.8.0.1:22"), Proto::Tcp)
             .await
             .err()
             .unwrap();
