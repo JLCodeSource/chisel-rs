@@ -42,6 +42,15 @@ class ExtensionLanes(unittest.TestCase):
     def test_the_plain_download_misses_the_extended_results(self):
         self.assertFalse("conformance-extended-results-".startswith("conformance-results-"))
 
+    def test_the_platform_lanes_upload_under_a_name_the_linux_download_misses(self):
+        # The Linux ratchet downloads `conformance-results-*` with merge-multiple, so a macOS or
+        # Windows artifact of that prefix would overwrite its go-go.json and fail the gate
+        # (PR 338: tests that macOS skips showed as regressions in every Linux combo).
+        platform = job(self.text, "platform")
+        self.assertIsNotNone(platform, "no `platform` job in conformance.yml")
+        self.assertIn("name: platform-results-${{ matrix.lane }}", platform)
+        self.assertNotIn("name: conformance-results-", platform)
+
     def test_the_ext_lane_runs_and_gates_the_extension_suite(self):
         ext = job(self.text, "ext")
         self.assertIsNotNone(ext, "no `ext` job in conformance.yml")
