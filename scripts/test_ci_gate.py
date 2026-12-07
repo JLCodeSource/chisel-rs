@@ -20,7 +20,7 @@ import unittest
 from contextlib import redirect_stdout
 
 from script_module import load_script
-from workflow_jobs import ROOT, condition, gate_problems, jobs, needs, top, workflow
+from workflow_jobs import ROOT, condition, jobs, needs, top, workflow
 
 SCRIPT = ROOT / "scripts" / "ci-gate"
 ORCHESTRATION = ROOT / "docs" / "orchestration.md"
@@ -38,10 +38,6 @@ PARTS = [
      {"unit", "build", "combo", "extended-combo", "ext", "ratchet"}),
     ("checks.yml", "deny-changes", "deny-gate", "Deny gate", {"deny"}),
 ]
-# Real jobs of those files that no gate waits for, and why.
-#  * conformance.yml `coverage`: advisory and slow (pf-wrt).
-#  * conformance.yml `platform`, with its filter: not a required check (docs/conformance-platforms.md).
-#  * rust.yml `tun`-helper's parts: their own gate, tested in test_tun_helper.py.
 STATUS_FUNCTIONS = re.compile(r"always\(\)|cancelled\(\)|failure\(\)|success\(\)")
 
 _script = []
@@ -110,6 +106,8 @@ class Workflows(unittest.TestCase):
 
     def test_every_real_job_of_a_gated_workflow_is_gated_or_listed_here(self):
         """A job added to rust.yml, conformance.yml or checks.yml must join a part or be listed."""
+        # The jobs no part gates: the TUN helper's (its own gate, tested in test_tun_helper.py),
+        # coverage (advisory and slow, pf-wrt) and the macOS and Windows lanes (not required).
         apart = {
             "rust.yml": {"tun-changes", "real-tun", "tun-gate", "semver-changes", "semver-gate",
                          "ci-changes", "ci-gate", "crates-changes", "crates-gate", "fuzz-changes",
