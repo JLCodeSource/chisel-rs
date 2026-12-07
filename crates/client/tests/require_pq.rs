@@ -55,14 +55,14 @@ struct Pair {
 async fn connected(require_pq: bool, tls: bool) -> Pair {
     let (server_sink, server_log) = capture();
     let (client_sink, client_log) = capture();
-    let (cert, key) = self_signed();
+    let (ca_file, key) = self_signed();
     let mut sconfig = chisel_server::Config::default();
     sconfig.key_seed = "require-pq-test".into();
     sconfig.extended = true;
     sconfig.require_pq = require_pq;
     sconfig.log = Some(server_sink);
     if tls {
-        sconfig.tls.cert = cert.path().into();
+        sconfig.tls.cert = ca_file.path().into();
         sconfig.tls.key = key.path().into();
     }
     let server = chisel_server::Server::new(sconfig).unwrap();
@@ -76,7 +76,7 @@ async fn connected(require_pq: bool, tls: bool) -> Pair {
     config.max_retry_count = Some(0);
     config.fingerprint = server.fingerprint().to_owned();
     if tls {
-        config.tls.ca = cert.path().into();
+        config.tls.ca = ca_file.path().into();
     }
     let client = Client::new(config).unwrap();
     client.start().await.unwrap();
