@@ -78,6 +78,17 @@ tar -xzf chisel-rs_<version>_linux_x86_64.tar.gz
 ./chisel-rs_<version>_linux_x86_64/chisel --version
 ```
 
+Every release is built by its own workflow, which also publishes build provenance
+attestations (signed through GitHub, Sigstore) for each archive, for `SHA256SUMS` and for
+the software bill of materials, `chisel-rs_<version>_sbom.cdx.json` (CycloneDX: every crate
+linked into the binary). Check that an archive was built by this repository's release
+workflow from the tag, not just that it matches the checksums:
+
+```sh
+gh attestation verify chisel-rs_<version>_linux_x86_64.tar.gz --repo JLCodeSource/chisel-rs
+gh attestation verify SHA256SUMS --repo JLCodeSource/chisel-rs
+```
+
 ### From crates.io
 
 With a Rust toolchain (1.89 or later):

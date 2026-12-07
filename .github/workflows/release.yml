@@ -2,10 +2,13 @@ name: Release
 # chisel-rs's own release pipeline for the Rust `chisel` binary.
 #
 #  * Push of a `v*` tag: build every target, then create a DRAFT GitHub release holding the
-#    archives and SHA256SUMS. A human reviews and publishes it; nothing is published here.
+#    archives, a CycloneDX SBOM and SHA256SUMS, and attest build provenance for all of them
+#    (verify with `gh attestation verify`, see README.md). A human reviews and publishes the
+#    draft; nothing is published here.
 #  * Manual run (workflow_dispatch) or a pull request that changes this file: a dry run. It
-#    builds and verifies everything and uploads the archives as workflow artifacts, but never
-#    creates a release.
+#    builds and verifies everything, SBOM included, and uploads the files as workflow
+#    artifacts, but never creates a release and never attests (an attestation is a public,
+#    permanent record, so only a pushed tag makes one).
 #
 # Each target is built natively on a runner of its own architecture (plain `cargo build`, no
 # `cross`), so the binary can also be executed to check `--version` before it is archived.
@@ -27,9 +30,32 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      # The tag's version, or the dry run's input: one place, for every job below.
+      - name: Work out the version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="${INPUT_VERSION:-0.0.0-dryrun}"
+          fi
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build ${{ matrix.label }}
+    needs: version
     runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
@@ -65,17 +91,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Work out the version
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
-            version="${GITHUB_REF_NAME#v}"
-          else
-            version="${INPUT_VERSION:-0.0.0-dryrun}"
-          fi
-          test -n "$version"
-          echo "VERSION=$version" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
@@ -130,10 +145,52 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  sbom:
+    name: SBOM
+    needs: version
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      # The chisel-rs crate is the shipped binary, so its bill of materials is every crate
+      # linked into it (the workspace's library crates and all dependencies, from Cargo.lock).
+      - name: CycloneDX SBOM
+        run: |
+          cargo install cargo-cyclonedx --version 0.5.10 --locked
+          cargo cyclonedx --format json --spec-version 1.5 --override-filename sbom
+          mkdir dist
+          mv crates/cli/sbom.json "dist/chisel-rs_${VERSION}_sbom.cdx.json"
+          python3 - "dist/chisel-rs_${VERSION}_sbom.cdx.json" <<'PY'
+          import json, sys
+          bom = json.load(open(sys.argv[1]))
+          assert bom["bomFormat"] == "CycloneDX", bom["bomFormat"]
+          assert bom["metadata"]["component"]["name"] == "chisel-rs"
+          assert len(bom["components"]) > 50, len(bom["components"])
+          print("SBOM:", bom["specVersion"], len(bom["components"]), "components")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: chisel-rs_${{ env.VERSION }}_sbom.cdx.json
+          path: dist/chisel-rs_${{ env.VERSION }}_sbom.cdx.json
+          if-no-files-found: error
+          retention-days: 14
+
   checksums:
     name: Checksums
-    needs: build
+    needs: [build, sbom]
     runs-on: ubuntu-latest
+    # Provenance attestations are signed through GitHub's OIDC token (Sigstore): the only job
+    # that may ask for one, and it can write nothing else.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -144,10 +201,19 @@ jobs:
         working-directory: archives
         run: |
           ls -l
-          test "$(ls | wc -l)" -eq 7
+          # Seven archives and the SBOM.
+          test "$(ls | wc -l)" -eq 8
           sha256sum chisel-rs_* > SHA256SUMS
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
+      - name: Attest build provenance of the archives, the SBOM and SHA256SUMS
+        # Only a pushed version tag in this repository, like the draft release below.
+        if: github.repository == 'JLCodeSource/chisel-rs' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            archives/chisel-rs_*
+            archives/SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: SHA256SUMS
