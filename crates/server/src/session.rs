@@ -3139,6 +3139,42 @@ pub(crate) mod tests {
             assert!(lines.iter().any(|l| l.contains(&want)), "{lines:#?}");
         }
 
+        /// 0013 §8: a flow into a prefix some identity may offer never reaches the server's own
+        /// network: it is refused at once, owned or not, and a prefix outside the offers still is
+        /// dialled as before.
+        #[tokio::test]
+        async fn a_tcp_flow_into_an_offerable_prefix_is_not_dialled() {
+            let target = echo_server().await;
+            let (_file, ids) = alice_may_reach("tcp-offered", &["127.0.0.1/32"]);
+            let (log, lines) = captured();
+            let (mut options, _egress) = vpn_server(&ids, log);
+            let offers = Arc::new(crate::vpn::Offers::new(
+                std::time::Duration::from_secs(600),
+                chisel_core::offers::Limits::default(),
+            ));
+            offers.set_reserved(vec!["127.0.0.1/32".parse().unwrap()]);
+            options.vpn_offers = Some(offers);
+            let (handle, _stop) = set_up(options).await;
+            let opened = handle
+                .channel_open_custom(tcp_channel(), &flow_bytes(target))
+                .await;
+            assert_eq!(
+                refusal(opened),
+                (
+                    1,
+                    format!("vpn flow to {target} not allowed: in an offered network")
+                )
+            );
+            let lines = lines.lock().unwrap().clone();
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains(&format!("Denied tcp flow to {target}"))
+                        && l.contains("offered network")),
+                "{lines:#?}"
+            );
+        }
+
         /// §7, crs-10g.7: loopback and link-local (cloud metadata) are refused under
         /// `0.0.0.0/0` before any dial; a prefix within them must name them.
         #[tokio::test]
