@@ -622,15 +622,27 @@ mod tests {
         );
     }
 
+    /// The real device's name and the right to attach it, or `None` (the test skips) without
+    /// `CHISEL_TEST_TUN`.
+    async fn real_tun() -> Option<(String, tokio::sync::MutexGuard<'static, ()>)> {
+        let Ok(name) = std::env::var("CHISEL_TEST_TUN") else {
+            eprintln!(
+                "skipped: CHISEL_TEST_TUN is not set (an admin creates the device: \
+                 sudo ip tuntap add dev NAME mode tun user $USER; \
+                 sudo ip addr add 10.77.0.1/24 dev NAME; sudo ip link set NAME up)"
+            );
+            return None;
+        };
+        Some((name, REAL_TUN.lock().await))
+    }
+
     /// crs-s0w7: the real device can be opened again right after its pump is dropped, with no
     /// retry. Needs `CHISEL_TEST_TUN`, as the tests below; skips without it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_real_tun_reopens_right_after_its_pump_is_dropped() {
-        let Ok(name) = std::env::var("CHISEL_TEST_TUN") else {
-            eprintln!("skipped: CHISEL_TEST_TUN is not set");
+        let Some((name, _only)) = real_tun().await else {
             return;
         };
-        let _only = REAL_TUN.lock().await;
         let first = Tun::open(&name).unwrap();
         let (_device, end) = packet_device(16);
         let tasks = first.pump(end).unwrap();
@@ -665,11 +677,9 @@ mod tests {
     /// come from the kernel. Needs `CHISEL_TEST_TUN`, as the test below; skips without it.
     #[tokio::test]
     async fn an_inherited_fd_of_a_real_tun_is_the_device() {
-        let Ok(name) = std::env::var("CHISEL_TEST_TUN") else {
-            eprintln!("skipped: CHISEL_TEST_TUN is not set");
+        let Some((name, _only)) = real_tun().await else {
             return;
         };
-        let _only = REAL_TUN.lock().await;
         let opened = Tun::open(&name).unwrap();
         let inherited = Tun::from_inherited_fd(opened.fd.as_raw_fd()).unwrap();
         assert_eq!(
@@ -682,15 +692,9 @@ mod tests {
     /// its name, with `10.77.0.1/24` on it and up. Without it the test skips.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_real_tun_carries_packets_both_ways() {
-        let Ok(name) = std::env::var("CHISEL_TEST_TUN") else {
-            eprintln!(
-                "skipped: CHISEL_TEST_TUN is not set (an admin creates the device: \
-                 sudo ip tuntap add dev NAME mode tun user $USER; \
-                 sudo ip addr add 10.77.0.1/24 dev NAME; sudo ip link set NAME up)"
-            );
+        let Some((name, _only)) = real_tun().await else {
             return;
         };
-        let _only = REAL_TUN.lock().await;
         let tun = Tun::open(&name).unwrap();
         assert!(tun.mtu() >= 576, "{}", tun.mtu());
         let (device, end) = packet_device(16);
