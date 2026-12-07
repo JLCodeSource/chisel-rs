@@ -535,6 +535,17 @@ mod tests {
         );
     }
 
+    /// crs-nuc5: `--require-pq` is an extension flag and reaches the config.
+    #[test]
+    fn require_pq_is_an_extension_flag_passed_to_the_config() {
+        let args = parse(&["--extended", "--require-pq", "http://x", "1"]).unwrap();
+        assert_eq!(args.extension_flags(), ["--require-pq"]);
+        assert!(args.require_pq);
+        let args = parse(&["http://x", "1"]).unwrap();
+        assert!(!args.require_pq);
+        assert!(args.extension_flags().is_empty());
+    }
+
     /// The VPN flags are extension flags, and routes need the proxy.
     #[test]
     fn vpn_flags_are_extension_flags() {

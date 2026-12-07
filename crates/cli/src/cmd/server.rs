@@ -587,6 +587,20 @@ mod tests {
         );
     }
 
+    /// crs-nuc5: `--require-pq` is an extension flag (decision 0005 §1: it has no Go
+    /// counterpart) and reaches the config; the library field itself needs no `extended`.
+    #[test]
+    fn require_pq_is_an_extension_flag_passed_to_the_config() {
+        let args = ServerArgs {
+            extended: true,
+            require_pq: true,
+            ..ServerArgs::default()
+        };
+        assert_eq!(args.extension_flags(), ["--require-pq"]);
+        assert!(config_of(&args).require_pq);
+        assert!(!config_of(&ServerArgs::default()).require_pq);
+    }
+
     fn config_of(args: &ServerArgs) -> Config {
         config(args, std::time::Duration::ZERO, &|_| None)
     }
