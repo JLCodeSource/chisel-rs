@@ -23,6 +23,28 @@ Tests: `chisel_tunnel::ssh::tests`.
 | Compression | `none` | `zlib` and `zlib@openssh.com` are **not** offered. Go offers no compression, so nothing is lost, and a decompressor before authentication is attack surface. (Fixed in this review: russh's default offered both.) |
 | Host-key types | `ssh-ed25519`, `ecdsa-sha2-nistp256/384/521`, `rsa-sha2-512`, `rsa-sha2-256`, **`ssh-rsa`** | See below. |
 
+### `--require-pq` (opt-in post-quantum only)
+
+`--require-pq` (`Config.require_pq`, on the server and on the client; the flag is an extension
+flag and needs `--extended`, the library field works either way) restricts what that side
+offers, and is never the default. Pinned by `ssh::tests::require_pq_key_exchange_is_pinned`
+and `chisel_core::tls::tests::require_pq_groups_are_pinned`.
+
+| Layer | Restricted list | Peer without it |
+|---|---|---|
+| SSH key exchange | `mlkem768x25519-sha256`, plus `ext-info-c/s` and `kex-strict-c/s-v00@openssh.com` | no common algorithm; the client says `(--require-pq: the server offers no post-quantum key exchange)` (`require_pq_refuses_a_peer_without_mlkem`) |
+| TLS key-exchange groups | `X25519MLKEM768`, `secp256r1MLKEM768` (TLS 1.3 only; there is no 1.2 hybrid) | handshake failure (`require_pq_refuses_a_classical_client` / `_server`) |
+
+Ciphers, MACs and host-key types are unchanged. For ACME, the serving certificate config
+requires the hybrid; the TLS-ALPN-01 challenge config does not, because the CA's validator is
+classical and would otherwise fail validation. Go parity: the restriction only narrows what this
+side offers, so Go chisel (x/crypto with `mlkem768x25519-sha256`) still connects, as the
+`go-rust` and `rust-go` extension tests show.
+
+**Negotiated algorithms are logged** at connect: `SSH key exchange: <name>` and
+`TLS key exchange group: <group>` (on the server prefixed `session#N:`), at info with `--extended`
+and debug otherwise, so plain-mode output stays Go's. `Client::negotiated()` returns them.
+
 **Weak, enabled for Go parity: `ssh-rsa` (RSA with SHA-1)** as a host-key signature algorithm.
 chisel-rs' own server key is always ECDSA P-256 (§3), so it is never used with a chisel-rs
 server. It matters only when a client connects to a Go server started with an RSA `--keyfile`
@@ -54,6 +76,7 @@ suite either belongs to TLS 1.3 or is ECDHE with an AEAD.
 | Server certificate (`--tls-key`, `--tls-cert`) | **Both or TLS is silently off** (plain HTTP), B-081 | Go parity, and a footgun: a server started with only one of them listens in the clear. The startup line says `Listening on http://…` rather than `https://`, which is the only hint. A warning in extended mode would help; not filed yet. |
 | Client CA (`--tls-ca` on the server) | Enables and requires client certificates (B-083); every client must chain to it | As Go. |
 | `--tls-domain` (ACME) | Certificates from Let's Encrypt, TLS-ALPN-01 | As Go (B-082). |
+| Key-exchange groups | rustls with aws-lc-rs prefers `X25519MLKEM768`, then classical groups; `--require-pq` allows the hybrids only (§1) | Hybrid is TLS 1.3 only. |
 
 ## 3. Host keys and fingerprints
 
@@ -91,6 +114,41 @@ suite either belongs to TLS 1.3 or is ECDHE with an AEAD.
 | `diffie-hellman-group14-sha256` | A peer without elliptic curves | none: still SHA-2 and 2048-bit |
 | TLS 1.2 | Go parity; older servers | none: only forward-secret AEAD suites |
 | No `--fingerprint` accepts any host key | Go parity | crs-63hg |
+| Classical signatures (host keys, certificates) | No PQ signature standard in SSH or WebPKI yet (§5) | revisit with ML-DSA |
 | `--key` seeds | Go parity; deprecated in Go | none: documented above |
 | `--tls-skip-verify` | Go parity; testing | none |
 | Half a TLS configuration serves plain HTTP | Go parity (B-081) | none |
+
+## 5. Where classical public-key cryptography remains
+
+Key exchange is post-quantum-hybrid by default (SSH) or by preference (TLS). Authentication is
+not:
+
+- **SSH host keys:** ECDSA P-256 (§3); `ssh-rsa`/RSA host keys from a Go server; ed25519 and
+  ECDSA offered by peers.
+- **Client identity keys:** ed25519 (decision 0006).
+- **TLS certificates:** whatever the operator supplies (`--tls-cert`, `--tls-ca`) or the ACME CA
+  issues: usually ECDSA or RSA. rustls verifies their signatures classically.
+- **Classical key exchange as a fallback:** `curve25519-sha256` and DH groups 14 to 18 with a
+  peer that has no ML-KEM, unless `--require-pq` is set.
+
+What a break of RSA or elliptic-curve cryptography (a large quantum computer) would and would
+not expose:
+
+- **Recorded traffic:** not exposed when the hybrid was negotiated, because the session keys also
+  depend on ML-KEM (harvest-now-decrypt-later is the threat the hybrid answers). Exposed for a
+  session that fell back to a classical exchange; `--require-pq` and the negotiated-algorithm log
+  line exist to tell the two apart.
+- **Live impersonation:** exposed. An attacker able to forge ECDSA/ed25519/RSA signatures could
+  impersonate a server or a client key at connection time, so `--fingerprint` pinning, identity
+  keys and certificate checks stop protecting. This is an online attack, not a decryption of
+  past traffic, and it only starts once such a computer exists.
+- **Passwords** are sent inside the encrypted SSH channel, so they follow the key-exchange rule.
+- **Not affected:** symmetric ciphers and hashes (AES-256, ChaCha20, SHA-2), which keep an
+  adequate margin against Grover.
+
+**PQ signatures (ML-DSA, FIPS 204)** are not used: SSH has no standardised ML-DSA host-key or
+user-key algorithm yet, and WebPKI CAs issue none, so there is nothing to interoperate with.
+When OpenSSH, `x/crypto` and rustls/aws-lc-rs support them, they would be added to the host-key
+list and offered first, like `mlkem768x25519-sha256` was; until then a `--require-pq` side still
+authenticates classically.
