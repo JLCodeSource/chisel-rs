@@ -98,6 +98,11 @@ pub struct Config {
     /// What the proxies, as `@local`, may reach (0013 §5): rules as `TO[:PORTS][/PROTO]`, for
     /// example `192.168.1.0/24:22,443/tcp`. None: the proxies reach nothing. Needs `vpn_offer`.
     pub vpn_offer_local: Vec<String>,
+    /// A JSON file of named consumers of the proxies, `{"name": {"password": "...", "allow":
+    /// ["TO[:PORTS][/PROTO]"], "deny": [...]}}` (crs-wwxa.19); empty: none, and every local
+    /// process is `@local`. Set, each request must log in, and the consumer's own rules apply
+    /// in place of `vpn_offer_local`. Needs `vpn_offer`.
+    pub vpn_offer_consumers: String,
     /// Concurrent TCP flows per offering identity (0013 §5). Default 1024.
     pub vpn_offer_max_flows: usize,
     /// How long an offer is held after its owner's last session ends (0013 §8). Default ten
@@ -165,6 +170,7 @@ impl Default for Config {
             vpn_offer_socks: String::new(),
             vpn_offer_http: String::new(),
             vpn_offer_local: Vec::new(),
+            vpn_offer_consumers: String::new(),
             vpn_offer_max_flows: DEFAULT_MAX_FLOWS,
             vpn_offer_hold: OFFER_HOLD,
         }
@@ -1322,6 +1328,70 @@ mod tests {
         );
         let from: fn(&mut Config) = |c| c.vpn_offer_local = vec!["ops -> 10.0.0.0/8".into()];
         assert!(extension_error(with(true, from)).starts_with("vpn_offer_local"));
+    }
+
+    /// crs-wwxa.19: `vpn_offer_consumers` needs `vpn_offer`, excludes `vpn_offer_local`, and
+    /// its file is checked at start: missing, not JSON, a bad rule or an empty password each
+    /// name the setting.
+    #[test]
+    fn the_consumers_file_is_checked_at_start() {
+        let file =
+            |tag: &str, json: serde_json::Value| crate::identities::tests::File::new(tag, &json);
+        let with = |path: &str, edit: fn(&mut Config)| {
+            let mut config = Config {
+                vpn: true,
+                vpn_offer: true,
+                vpn_offer_consumers: path.into(),
+                ..vpn_config(&[], &[])
+            };
+            edit(&mut config);
+            config
+        };
+        let nothing: fn(&mut Config) = |_| {};
+        let good = file(
+            "consumers-good",
+            serde_json::json!({"ann": {"password": "pw", "allow": ["10.8.0.0/16:22/tcp"]}}),
+        );
+        assert!(Server::new(with(good.path(), nothing)).is_ok());
+        let off: fn(&mut Config) = |c| c.vpn_offer = false;
+        assert_eq!(
+            extension_error(with(good.path(), off)),
+            "vpn_offer_consumers requires vpn_offer"
+        );
+        let local: fn(&mut Config) = |c| c.vpn_offer_local = vec!["10.0.0.0/8".into()];
+        assert_eq!(
+            extension_error(with(good.path(), local)),
+            "vpn_offer_consumers replaces vpn_offer_local: give one"
+        );
+        assert!(
+            extension_error(with("/nonexistent/consumers.json", nothing))
+                .starts_with("vpn_offer_consumers: ")
+        );
+        let bad = |tag: &str, json: serde_json::Value| {
+            let f = file(tag, json);
+            (extension_error(with(f.path(), nothing)), f)
+        };
+        assert!(
+            bad(
+                "consumers-rule",
+                serde_json::json!({"ann": {"password": "pw", "allow": ["nonsense"]}})
+            )
+            .0
+            .starts_with("vpn_offer_consumers: ann: ")
+        );
+        assert_eq!(
+            bad(
+                "consumers-empty",
+                serde_json::json!({"ann": {"password": "", "allow": []}})
+            )
+            .0,
+            "vpn_offer_consumers: ann: the password is empty"
+        );
+        assert!(
+            bad("consumers-shape", serde_json::json!(["ann"]))
+                .0
+                .starts_with("vpn_offer_consumers: ")
+        );
     }
 
     fn vpn_config(pool: &[&str], dns: &[&str]) -> Config {

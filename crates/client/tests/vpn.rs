@@ -1937,3 +1937,55 @@ async fn the_global_policy_file_decides_what_the_server_proxies_reach() {
     assert_eq!(socks_connect(socks, &socks_v4(echo)).await.1, 2, "denied");
     client.close();
 }
+
+/// crs-wwxa.19: with a consumers file, the proxies take a login only, and each consumer
+/// reaches what its own rules allow.
+#[tokio::test]
+async fn the_server_proxies_serve_named_consumers_from_a_file() {
+    let key = test_keys::ed25519();
+    let echo = common::echo_at("127.0.0.2").await;
+    let consumers =
+        std::env::temp_dir().join(format!("chisel-consumers-{}.json", std::process::id()));
+    std::fs::write(
+        &consumers,
+        serde_json::json!({"ann": {"password": "s3cret", "allow": ["127.0.0.2/32"]}}).to_string(),
+    )
+    .unwrap();
+    let path = consumers.to_str().unwrap().to_owned();
+    let (server, _, _file) = configured_server(
+        &key,
+        serde_json::json!({"offer": [{"to": "127.0.0.2/32"}]}),
+        move |config| {
+            config.vpn = true;
+            config.vpn_offer = true;
+            config.vpn_offer_socks = "127.0.0.1:0".into();
+            config.vpn_offer_consumers = path.clone();
+        },
+    )
+    .await;
+    let offer = format!("127.0.0.2/32:{}/tcp", echo.port());
+    let (client, _) = offering_client(&server, &key, &[&offer]).await;
+    offer_outcome(&client).await.unwrap();
+    let socks = server.offer_socks_addr().expect("the SOCKS5 proxy listens");
+    let mut anon = TcpStream::connect(socks).await.unwrap();
+    anon.write_all(&[5, 1, 0]).await.unwrap();
+    let mut chosen = [0u8; 2];
+    anon.read_exact(&mut chosen).await.unwrap();
+    assert_eq!(chosen, [5, 255], "no login, no method");
+    let mut ann = TcpStream::connect(socks).await.unwrap();
+    ann.write_all(&[5, 1, 2]).await.unwrap();
+    ann.read_exact(&mut chosen).await.unwrap();
+    assert_eq!(chosen, [5, 2]);
+    ann.write_all(b"\x01\x03ann\x06s3cret").await.unwrap();
+    ann.read_exact(&mut chosen).await.unwrap();
+    assert_eq!(chosen, [1, 0], "logged in");
+    let mut request = vec![5, 1, 0];
+    request.extend_from_slice(&socks_v4(echo));
+    ann.write_all(&request).await.unwrap();
+    let mut reply = [0u8; 10];
+    ann.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[1], 0, "succeeded");
+    echoes(&mut ann).await;
+    client.close();
+    let _ = std::fs::remove_file(consumers);
+}
