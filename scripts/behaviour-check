@@ -29,6 +29,7 @@ import argparse
 import re
 import sys
 import textwrap
+from dataclasses import dataclass
 from pathlib import Path
 
 COMBOS = ("go-go", "rust-go", "go-rust", "rust-rust")
@@ -105,6 +106,34 @@ def load_ext_expectations(root):
     return {c: read_names(base / f"{c}.txt") for c in COMBOS}
 
 
+@dataclass
+class Suites:
+    """What the tests and expectations files say exists: the parity suite
+    (conformance/*_test.go, expectations/<combo>.txt) and the extension suite
+    (conformance/ext, expectations/ext/<combo>.txt)."""
+
+    parity: set
+    ext: set
+    expect: dict
+    ext_expect: dict
+
+    @property
+    def known(self):
+        return self.parity | self.ext
+
+    def ext_combos(self, test):
+        return [c for c in COMBOS if test in self.ext_expect[c]]
+
+
+def load_suites(root):
+    return Suites(
+        load_tests(root),
+        load_tests(root, "ext"),
+        load_expectations(root),
+        load_ext_expectations(root),
+    )
+
+
 def load_tests(root, subdir=""):
     """Test functions in conformance/<subdir>/*_test.go."""
     names = set()
@@ -172,23 +201,22 @@ def annotate_missing(rows, tests, expect):
                 r.missing[t] = lacking
 
 
-def print_report(rows, tests, ext_tests, ext_expect):
+def print_report(rows, suites):
     for r in rows:
         if not r.tests:
             continue
         print(f"{r.id} {short(r.behaviour, 60)}")
         for t in r.tests:
-            if t in ext_tests:
-                runs = [c for c in COMBOS if t in ext_expect[c]]
-                state = "extension suite: " + (", ".join(runs) or "in no combo")
-            elif t not in tests:
+            if t in suites.ext:
+                state = "extension suite: " + (", ".join(suites.ext_combos(t)) or "in no combo")
+            elif t not in suites.parity:
                 state = "NO SUCH TEST"
             elif t in r.missing:
                 state = "missing from " + ", ".join(r.missing[t])
             else:
                 state = "all four combos"
             print(f"    {t}: {state}")
-    orphans = sorted((tests | ext_tests) - {t for r in rows for t in r.tests})
+    orphans = sorted(suites.known - {t for r in rows for t in r.tests})
     print(f"\n{len(orphans)} tests not referenced by any row:")
     for t in orphans:
         print(f"    {t}")
@@ -206,17 +234,11 @@ def main():
     text = doc.read_text()
     rows = parse_catalogue(text)
     areas = list(dict.fromkeys(r.area for r in rows))
-    tests = load_tests(args.root)
-    ext_tests = load_tests(args.root, "ext")
-    expect = load_expectations(args.root)
-    ext_expect = load_ext_expectations(args.root)
-    annotate_missing(rows, tests - ext_tests, expect)
-    unknown = [(r.id, t) for r in rows for t in r.tests if t not in tests | ext_tests]
+    suites = load_suites(args.root)
+    annotate_missing(rows, suites.parity - suites.ext, suites.expect)
+    unknown = [(r.id, t) for r in rows for t in r.tests if t not in suites.known]
     unlisted = [
-        (r.id, t)
-        for r in rows
-        for t in r.tests
-        if t in ext_tests and not any(t in ext_expect[c] for c in COMBOS)
+        (r.id, t) for r in rows for t in r.tests if t in suites.ext and not suites.ext_combos(t)
     ]
     body = build_summary(rows, areas)
 
@@ -236,7 +258,7 @@ def main():
             print(p, file=sys.stderr)
         return 1 if problems else 0
 
-    print_report(rows, tests, ext_tests, ext_expect)
+    print_report(rows, suites)
     return 0
 
 
