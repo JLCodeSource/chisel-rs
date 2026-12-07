@@ -3191,6 +3191,121 @@ pub(crate) mod tests {
             );
         }
 
+        /// Alice may reach `allow` by the server's egress and `reach` (offerer, prefix) through
+        /// the offers; `lab` offers 10.8.0.0/16 through the returned opener.
+        fn alice_reaches_labs_offer(
+            tag: &str,
+            allow: &[&str],
+            reach: &[serde_json::Value],
+        ) -> (
+            File,
+            Arc<Identities>,
+            Arc<crate::vpn::Offers>,
+            Arc<crate::offer_flows::tests::Fake>,
+        ) {
+            let file = File::new(
+                &format!("session-vpn-{tag}"),
+                &serde_json::json!({"alice": {
+                    "keys": [alice().line], "vpn": {"allow": allow, "reach": reach}}}),
+            );
+            let ids = file.load();
+            let (offers, fake, attached) = crate::offer_flows::tests::offering(&[], 8);
+            std::mem::forget(attached);
+            (file, ids, Arc::new(offers), fake)
+        }
+
+        /// 0013 §6: a client with a `reach` rule for the offerer reaches an owned offer through
+        /// the server: the flow goes to the owner, tagged with the client's identity, and the
+        /// two channels are piped, TCP or UDP.
+        #[tokio::test]
+        async fn a_vpn_flow_into_an_owned_offer_goes_to_its_owner() {
+            let (_file, ids, offers, fake) = alice_reaches_labs_offer(
+                "hub",
+                &["10.0.0.0/8"],
+                &[serde_json::json!({"from": "lab", "to": "10.8.0.0/16"})],
+            );
+            let (log, lines) = captured();
+            let (mut options, _egress) = vpn_server(&ids, log);
+            options.vpn_offers = Some(offers);
+            let (handle, _stop) = set_up(options).await;
+            let channel = handle
+                .channel_open_custom(tcp_channel(), &flow("10.8.1.5:22"))
+                .await
+                .unwrap();
+            let mut stream = channel.into_stream();
+            stream.write_all(b"to the owner").await.unwrap();
+            let mut far = loop {
+                if let Some(far) = fake.far.lock().unwrap().pop() {
+                    break far;
+                }
+                tokio::task::yield_now().await;
+            };
+            let mut got = [0u8; 12];
+            far.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"to the owner");
+            far.write_all(b"and back").await.unwrap();
+            let mut back = [0u8; 8];
+            stream.read_exact(&mut back).await.unwrap();
+            assert_eq!(&back, b"and back");
+            assert_eq!(
+                *fake.opened.lock().unwrap(),
+                [(
+                    chisel_core::mappings::Proto::Tcp,
+                    "10.8.1.5:22".parse().unwrap()
+                )]
+            );
+            let via: Vec<_> = fake
+                .origins
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|o| o.as_ref().map(|o| o.via.clone()))
+                .collect();
+            assert_eq!(via, [Some("alice".to_string())]);
+            let udp = handle
+                .channel_open_custom(vpn::wire_name(vpn::UDP, DOMAIN), &flow("10.8.1.6:53"))
+                .await;
+            assert!(udp.is_ok(), "{udp:?}");
+            let lines = lines.lock().unwrap().clone();
+            assert!(
+                lines.iter().any(|l| l.contains("tcp flow to 10.8.1.5:22")
+                    && l.contains("alice")
+                    && l.contains("lab")),
+                "{lines:#?}"
+            );
+        }
+
+        /// 0013 §6: an owned offer wins over egress: without a `reach` rule the flow is
+        /// refused `prohibited`, even where `allow` covers it, and the owner is never asked.
+        #[tokio::test]
+        async fn an_owned_offer_wins_over_the_clients_own_egress_allow() {
+            for (tag, reach) in [
+                ("hub-none", vec![]),
+                (
+                    "hub-other",
+                    vec![serde_json::json!({"from": "other", "to": "10.8.0.0/16"})],
+                ),
+            ] {
+                let (_file, ids, offers, fake) =
+                    alice_reaches_labs_offer(tag, &["10.0.0.0/8"], &reach);
+                let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+                let options = Options {
+                    vpn_offers: Some(offers),
+                    ..options
+                };
+                let (handle, _stop) = set_up(options).await;
+                let opened = handle
+                    .channel_open_custom(tcp_channel(), &flow("10.8.1.5:22"))
+                    .await;
+                assert_eq!(
+                    refusal(opened),
+                    (1, "vpn flow to 10.8.1.5:22 not allowed".into()),
+                    "{tag}"
+                );
+                assert!(fake.opened.lock().unwrap().is_empty(), "{tag}");
+            }
+        }
+
         /// §7, crs-10g.7: loopback and link-local (cloud metadata) are refused under
         /// `0.0.0.0/0` before any dial; a prefix within them must name them.
         #[tokio::test]
