@@ -6,10 +6,10 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chisel_client::{Client, Config, Negotiated};
+use chisel_client::{Client, Config};
 use chisel_core::log::LogSink;
 use chisel_test_keys::TempFile;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::time::timeout;
 
@@ -92,13 +92,12 @@ async fn connected(require_pq: bool, tls: bool) -> Pair {
 #[tokio::test]
 async fn the_negotiated_ssh_key_exchange_is_logged_and_in_the_clients_state() {
     let p = connected(false, false).await;
+    let got = p.client.negotiated().unwrap();
     assert_eq!(
-        p.client.negotiated(),
-        Some(Negotiated {
-            ssh_kex: HYBRID.into(),
-            tls_group: None
-        })
+        (got.ssh_kex.as_str(), got.tls_group.as_deref()),
+        (HYBRID, None)
     );
+    assert!(got.post_quantum());
     assert!(said(&p.client_log, &format!("SSH key exchange: {HYBRID}")));
     assert!(said(&p.server_log, &format!("SSH key exchange: {HYBRID}")));
     p.client.close();
@@ -195,21 +194,33 @@ async fn require_pq_refuses_a_server_without_post_quantum_key_exchange() {
         let mut config = Config::default();
         config.server = format!("127.0.0.1:{port}");
         config.require_pq = require_pq;
+        config.verbose = true;
         config.log = Some(sink);
         config.max_retry_count = Some(0);
         (Client::new(config).unwrap(), lines)
     };
-    let (client, _) = attempt(false);
+    // The stand-in server answers no `config`, so the connection never gets as far as ready:
+    // the key exchange is what the log shows.
+    let (client, lines) = attempt(false);
     client.start().await.unwrap();
-    assert!(timeout(LONG, client.ready()).await.unwrap());
-    assert_eq!(client.negotiated().unwrap().ssh_kex, "curve25519-sha256");
+    timeout(LONG, async {
+        while !said(&lines, "SSH key exchange: curve25519-sha256") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("without the switch the client falls back to curve25519");
+    client.close();
 
     let (client, lines) = attempt(true);
     client.start().await.unwrap();
-    let err = timeout(LONG, client.wait()).await.unwrap().unwrap_err();
-    let text = err.to_string();
-    assert!(text.contains("handshake failed"), "{text}");
-    assert!(text.contains("--require-pq"), "{text}");
-    assert!(text.contains("post-quantum"), "{text}");
-    assert!(said(&lines, "--require-pq"), "the log says why too");
+    assert!(timeout(LONG, client.wait()).await.unwrap().is_err());
+    let log = lines.lock().unwrap().join("\n");
+    assert!(log.contains("ssh: handshake failed"), "{log}");
+    assert!(log.contains("No common Kex algorithm"), "{log}");
+    assert!(
+        log.contains("(--require-pq: the server offers no post-quantum key exchange)"),
+        "{log}"
+    );
+    assert_eq!(client.negotiated(), None);
 }

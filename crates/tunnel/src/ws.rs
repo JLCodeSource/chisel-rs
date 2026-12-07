@@ -170,7 +170,37 @@ pub async fn ws_upgrade_tls<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    ws_upgrade_tls_with(
+        tcp,
+        host_port,
+        server_name,
+        config,
+        path,
+        headers,
+        buff_size,
+        |_| {},
+    )
+    .await
+}
+
+/// [`ws_upgrade_tls`], calling `handshaken` with the TLS connection as soon as its handshake
+/// is done, before the upgrade: the caller reads what was negotiated (crs-nuc5).
+#[allow(clippy::too_many_arguments)]
+pub async fn ws_upgrade_tls_with<S>(
+    tcp: S,
+    host_port: &str,
+    server_name: ServerName<'static>,
+    config: Arc<ClientConfig>,
+    path: &str,
+    headers: &[(String, String)],
+    buff_size: usize,
+    handshaken: impl FnOnce(&tokio_rustls::rustls::ClientConnection),
+) -> io::Result<WsStream<WebSocketStream<Prefixed<TlsStream<S>>>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let tls = TlsConnector::from(config).connect(server_name, tcp).await?;
+    handshaken(tls.get_ref().1);
     ws_upgrade(tls, host_port, path, headers, buff_size).await
 }
 

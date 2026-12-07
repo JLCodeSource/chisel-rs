@@ -427,6 +427,8 @@ struct Prepared {
     agreed: Agreed,
     /// [`Config::require_pq`], for the SSH settings of every connection.
     require_pq: bool,
+    /// The current connection's key exchanges, for [`Client::negotiated`].
+    negotiated: connect::Agreement,
     /// VPN mode (decision 0007): `Some` with [`Config::vpn`].
     vpn: Option<Arc<crate::vpn::Vpn>>,
     /// The dynamic mappings (decision 0011 §8, §9).
@@ -532,6 +534,7 @@ impl Client {
                 extensions,
                 agreed: Agreed::default(),
                 require_pq: config.require_pq,
+                negotiated: connect::Agreement::default(),
                 vpn,
                 mappings: Arc::new(crate::mappings::Mappings::new(
                     log.clone(),
@@ -582,6 +585,7 @@ impl Client {
                 ws_timeout: Some(env_duration(&env, "WS_TIMEOUT", Duration::from_secs(45))),
                 extensions: p.extensions.as_ref(),
                 agreed: Some(&p.agreed),
+                negotiated: Some(&p.negotiated),
                 require_pq: p.require_pq,
                 vpn: p.vpn.as_ref(),
                 mappings: Some(&p.mappings),
@@ -596,6 +600,7 @@ impl Client {
                     // Each hop offers extensions; `Client::extensions` reports the last hop's.
                     opts: connect::Options {
                         agreed: None,
+                        negotiated: None,
                         vpn: None,
                         mappings: None,
                         ..hop.options(base)
@@ -653,6 +658,17 @@ impl Client {
     pub fn extensions(&self) -> Option<Extensions> {
         self.prepared
             .agreed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The key exchanges the current connection agreed (crs-nuc5): the SSH exchange, and the
+    /// TLS group of a `wss://` connection. `None` while not connected. A chain reports its last
+    /// hop's. See [`Negotiated::post_quantum`] and [`Config::require_pq`].
+    pub fn negotiated(&self) -> Option<crate::Negotiated> {
+        self.prepared
+            .negotiated
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()

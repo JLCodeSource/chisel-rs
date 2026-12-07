@@ -236,6 +236,14 @@ struct Origin {
     /// The address's slot among its unauthenticated connections (B-204), until it logs in.
     pending: Option<crate::throttle::Pending>,
     stop: Stop,
+    /// The TLS key-exchange group the connection negotiated; `None` without TLS.
+    tls_group: Option<String>,
+}
+
+/// The name of the TLS key-exchange group `conn` negotiated, as `X25519MLKEM768`.
+fn tls_group(conn: &tokio_rustls::rustls::ServerConnection) -> Option<String> {
+    conn.negotiated_key_exchange_group()
+        .map(|g| format!("{:?}", g.name()))
 }
 
 async fn connection(
@@ -271,6 +279,7 @@ async fn connection(
         ip,
         pending,
         stop,
+        tls_group: None,
     };
     match options.tls.clone() {
         Some(Tls::Static(acceptor)) => {
@@ -281,6 +290,10 @@ async fn connection(
             )
             .await?
             .map_err(|e| e.to_string())?;
+            let origin = Origin {
+                tls_group: tls_group(tls.get_ref().1),
+                ..origin
+            };
             session(config, tls, options, origin).await
         }
         Some(Tls::Acme(manager)) => match manager.accept(tcp).await.inspect_err(|e| {
@@ -289,7 +302,13 @@ async fn connection(
                 .log
                 .unprefixed(format_args!("http: TLS handshake error from {peer}: {e}"));
         })? {
-            Some(tls) => session(config, tls, options, origin).await,
+            Some(tls) => {
+                let origin = Origin {
+                    tls_group: tls_group(tls.get_ref().1),
+                    ..origin
+                };
+                session(config, tls, options, origin).await
+            }
             None => Ok(()),
         },
         None => session(config, tcp, options, origin).await,
@@ -323,6 +342,7 @@ where
         ip,
         pending,
         mut stop,
+        tls_group,
     } = origin;
     let mut stream = Prefixed::new(stream);
     let head = tokio::select! {
@@ -360,7 +380,7 @@ where
     // guard goes with the session, so a session that outlives the server logs it then.
     let hijacked = Hijacked(request);
     tokio::select! {
-        ended = tunnel_session(config, stream, &key, options, id, Source { peer, ip, pending }, hijacked) => ended,
+        ended = tunnel_session(config, stream, &key, options, id, Source { peer, ip, pending, tls_group }, hijacked) => ended,
         () = stopped(&mut stop) => Ok(()),
     }
 }
@@ -389,6 +409,7 @@ struct Source {
     peer: String,
     ip: Option<std::net::IpAddr>,
     pending: Option<crate::throttle::Pending>,
+    tls_group: Option<String>,
 }
 
 /// One chisel WebSocket session, from the upgrade to the SSH connection closing.
@@ -398,7 +419,12 @@ async fn tunnel_session<S>(
     key: &str,
     options: Options,
     id: u32,
-    Source { peer, ip, pending }: Source,
+    Source {
+        peer,
+        ip,
+        pending,
+        tls_group,
+    }: Source,
     hijacked: Hijacked,
 ) -> Result<(), String>
 where
@@ -408,6 +434,14 @@ where
         .await
         .map_err(|e| e.to_string())?;
     let log = options.log.clone();
+    if let Some(group) = tls_group {
+        // Extension mode may say more than Go's server; plain mode keeps its output.
+        if options.extensions.is_some() {
+            info!(log, "session#{id}: TLS key exchange group: {group}");
+        } else {
+            debug!(log, "session#{id}: TLS key exchange group: {group}");
+        }
+    }
     debug!(log, "session#{id}: Handshaking with {peer}...");
     let config_timeout = options.config_timeout;
     let first_request = Arc::new(AtomicBool::new(false));
@@ -437,6 +471,7 @@ where
             conns: Arc::default(),
             tasks: JoinSet::new(),
             mappings: None,
+            kex_logged: false,
         },
     )
     .await
@@ -548,6 +583,8 @@ enum Phase {
 }
 
 struct ChiselHandler {
+    /// Whether the session's key exchange has been logged (the initial one only).
+    kex_logged: bool,
     options: Options,
     /// Go's `session#N` counter, for log lines.
     id: u32,
@@ -1424,6 +1461,25 @@ fn revoked(principal: &Principal) -> String {
 impl Handler for ChiselHandler {
     type Error = russh::Error;
 
+    /// Logs the SSH key exchange the session agreed (crs-nuc5): an info line in extension
+    /// mode, a debug line in plain mode, and for the initial exchange only.
+    async fn kex_done(
+        &mut self,
+        names: &russh::Names,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if !self.kex_logged {
+            self.kex_logged = true;
+            let (log, id, kex) = (&self.options.log, self.id, names.kex.as_ref());
+            if self.options.extensions.is_some() {
+                info!(log, "session#{id}: SSH key exchange: {kex}");
+            } else {
+                debug!(log, "session#{id}: SSH key exchange: {kex}");
+            }
+        }
+        Ok(())
+    }
+
     /// Go checks for a removed user straight after the SSH handshake, before it waits for `config`.
     /// Then, like Go (`server_handler.go:82`), it logs `Verifying configuration` before any request.
     async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
@@ -2005,6 +2061,7 @@ pub(crate) mod tests {
             ip,
             pending: None,
             stop,
+            tls_group: None,
         };
         tokio::spawn(async move {
             let _ = session(config, server_io, options, origin).await;
