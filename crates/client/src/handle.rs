@@ -680,7 +680,7 @@ impl Client {
 
     /// The key exchanges the current connection agreed (crs-nuc5): the SSH exchange, and the
     /// TLS group of a `wss://` connection. `None` while not connected. A chain reports its last
-    /// hop's. See [`Negotiated::post_quantum`] and [`Config::require_pq`].
+    /// hop's. See [`crate::Negotiated::post_quantum`] and [`Config::require_pq`].
     pub fn negotiated(&self) -> Option<crate::Negotiated> {
         self.prepared
             .negotiated
