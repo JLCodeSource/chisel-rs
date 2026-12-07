@@ -469,6 +469,15 @@ extended-but-alone lane (0005 §5) must stay green with `vpn-offer` compiled in.
 4. **Client CLI and embedding API:** `--vpn-offer`, refusal reporting, exit rule; the ext suite
    for the proxies.
 5. **Hub routing:** `reach`, routes in `vpn-setup@D`, the owned-offer-wins rule, tests.
+   *Done (crs-10g.25), with these choices:* `Offers::open_hub` (`offer_flows.rs`) is the one
+   hub router, beside `Offers::open`: it picks the owner, refuses self, and evaluates the
+   consumer's `reach` and `deny` with the owner's name as the rule's `from`. The session asks it
+   first, and a flow outside every offer falls through to egress under `allow`, so the owned
+   offer wins and nothing is retried as egress (B-290 to B-294). The offerer's `Src` is the
+   consumer's pool address with port 0 (the port of a flow is not known to the server), and
+   `Via` its identity. A reload that revokes a `reach` rule does not yet close the hub flows it
+   admitted (`LiveFlows` re-checks `allow` only): file it as its own bead. The global lists
+   (§10) are crs-10g.19's, so hub flows are checked against the identity's grant alone.
 6. **Lists on forward VPN and mappings** (§10): move 0007 §7 and 0011 §3 onto the shared
    evaluator.
 7. **The follow-on from §11** (option C).
