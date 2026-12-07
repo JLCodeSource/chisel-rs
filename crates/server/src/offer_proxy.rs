@@ -17,7 +17,7 @@ use chisel_core::vpn::encode_datagram;
 use chisel_tunnel::Prefixed;
 use chisel_tunnel::http_connect::{BAD_REQUEST, MAX_HEAD, Status, parse_connect, respond};
 use chisel_tunnel::socks::{self, Target};
-use chisel_tunnel::socks_relay::{self, OpenFailure};
+use chisel_tunnel::socks_relay::{self, Authenticator, OpenFailure};
 use chisel_tunnel::socks_udp::{self, READY, UDP_DESTINATION, parse_datagram};
 use chisel_tunnel::udp::Limits;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream, WriteHalf};
@@ -53,26 +53,37 @@ pub async fn serve_socks(listener: TcpListener, offers: Arc<Offers>, log: Logger
     let say: socks_relay::Log =
         Arc::new(move |line: &str| debug!(relay_log, "vpn: offer proxy: {line}"));
     let exit_log = log.clone();
-    let open = move |destination: &'static str| {
+    // With named consumers every connection logs in; without, none does.
+    let auth: Option<Authenticator> = offers.has_consumers().then(|| {
+        let offers = offers.clone();
+        Arc::new(move |user: &[u8], pass: &[u8]| offers.authenticate(user, pass)) as Authenticator
+    });
+    let open = move |destination: &'static str, who: Option<String>| {
         let (offers, log) = (offers.clone(), exit_log.clone());
-        async move { Ok::<_, OpenFailure>(exit(destination, offers, limits, log)) }
+        async move { Ok::<_, OpenFailure>(exit(destination, who, offers, limits, log)) }
     };
-    if let Err(e) = socks_relay::serve(listener, udp, limits, say, open).await {
+    if let Err(e) = socks_relay::serve_with(listener, udp, limits, say, auth, open).await {
         debug!(log, "vpn: offer proxy: SOCKS5: {e}");
     }
 }
 
 /// The channel a SOCKS5 request opens: a pipe whose far end this proxy serves itself, as the
 /// server's exit would serve a `socks` or `socks-udp-v1` channel.
-fn exit(destination: &str, offers: Arc<Offers>, limits: Limits, log: Logger) -> DuplexStream {
+fn exit(
+    destination: &str,
+    who: Option<String>,
+    offers: Arc<Offers>,
+    limits: Limits,
+    log: Logger,
+) -> DuplexStream {
     let (ours, theirs) = tokio::io::duplex(PIPE);
     let udp = destination == UDP_DESTINATION;
     tokio::spawn(async move {
         let mut theirs = theirs;
         let served = if udp {
-            associate(theirs, &offers, limits, &log).await
+            associate(theirs, who.as_deref(), &offers, limits, &log).await
         } else {
-            socks_session(&mut theirs, &offers).await
+            socks_session(&mut theirs, who.as_deref(), &offers).await
         };
         if let Err(e) = served {
             debug!(log, "vpn: offer proxy: {e}");
@@ -126,7 +137,7 @@ fn literal(host: &str, port: u16) -> Option<std::net::SocketAddr> {
         .map(|ip| std::net::SocketAddr::new(ip, port))
 }
 
-async fn socks_session<S>(conn: &mut S, offers: &Offers) -> io::Result<()>
+async fn socks_session<S>(conn: &mut S, who: Option<&str>, offers: &Offers) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -140,7 +151,7 @@ where
             }
         },
     };
-    let mut flow = match offers.open(dst, Proto::Tcp).await {
+    let mut flow = match offers.open_as(who, dst, Proto::Tcp).await {
         Ok(flow) => flow,
         Err(e) => {
             socks::reply(conn, e.socks_code(), None).await?;
@@ -159,6 +170,7 @@ where
 /// the flow limit is dropped, as a router would, and never sent on the server's own network.
 async fn associate(
     stream: DuplexStream,
+    who: Option<&str>,
     offers: &Offers,
     limits: Limits,
     log: &Logger,
@@ -195,7 +207,7 @@ async fn associate(
         if flows.len() >= limits.max_conns {
             continue;
         }
-        let flow = match offers.open(dst, Proto::Udp).await {
+        let flow = match offers.open_as(who, dst, Proto::Udp).await {
             Ok(flow) => flow,
             Err(e) => {
                 debug!(log, "vpn: offer proxy: UDP to {dst}: {e}");
@@ -229,10 +241,21 @@ async fn http_session(conn: TcpStream, offers: &Offers) -> io::Result<()> {
         Ok(target) => target,
         Err(status) => return respond(&mut conn, status).await,
     };
+    let who = if offers.has_consumers() {
+        let consumer =
+            proxy_login(&head).and_then(|(user, pass)| offers.authenticate(&user, &pass));
+        if consumer.is_none() {
+            conn.write_all(PROXY_AUTH_REQUIRED).await?;
+            return Err(io::Error::other("CONNECT without a valid login"));
+        }
+        consumer
+    } else {
+        None
+    };
     let Some(dst) = literal(&host, port) else {
         return respond(&mut conn, BAD_REQUEST).await;
     };
-    let mut flow = match offers.open(dst, Proto::Tcp).await {
+    let mut flow = match offers.open_as(who.as_deref(), dst, Proto::Tcp).await {
         Ok(flow) => flow,
         Err(e) => {
             respond(&mut conn, status_of(&e)).await?;
@@ -243,6 +266,31 @@ async fn http_session(conn: TcpStream, offers: &Offers) -> io::Result<()> {
         .await?;
     chisel_tunnel::stats::copy_both(&mut conn, &mut flow.stream).await?;
     Ok(())
+}
+
+/// The answer to a `CONNECT` with no good login (RFC 7235 §3.2).
+const PROXY_AUTH_REQUIRED: &[u8] = b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+Proxy-Authenticate: Basic realm=\"chisel\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+/// The user and password of a request head's `Proxy-Authorization: Basic` line.
+fn proxy_login(head: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    use base64::Engine;
+    let head = std::str::from_utf8(head).ok()?;
+    let value = head.lines().skip(1).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("proxy-authorization")
+            .then_some(value.trim())
+    })?;
+    let (scheme, encoded) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .ok()?;
+    let at = decoded.iter().position(|&b| b == b':')?;
+    Some((decoded[..at].to_vec(), decoded[at + 1..].to_vec()))
 }
 
 fn status_of(e: &FlowError) -> Status {

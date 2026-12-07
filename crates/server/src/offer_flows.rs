@@ -280,23 +280,38 @@ impl Offers {
         })
     }
 
-    /// The consumer `user` and `pass` name, if they are one's credentials.
-    pub fn authenticate(&self, _user: &[u8], _pass: &[u8]) -> Option<String> {
-        None
+    /// Whether the proxies serve named consumers, so every request must log in.
+    pub fn has_consumers(&self) -> bool {
+        self.flows.config.consumers.is_some()
     }
 
-    /// Open a `proto` flow to `dst` for the consumer `who`, `None` for an unauthenticated one.
+    /// The consumer `user` and `pass` are the credentials of. Every consumer is compared, so
+    /// the time taken does not say which names exist.
+    pub fn authenticate(&self, user: &[u8], pass: &[u8]) -> Option<String> {
+        let mut found = None;
+        for (name, entry) in self.flows.config.consumers.iter().flatten() {
+            let named = crate::users::constant_time_eq(name.as_bytes(), user);
+            let right = crate::users::constant_time_eq(entry.password.as_bytes(), pass);
+            if named & right {
+                found = Some(name.clone());
+            }
+        }
+        found
+    }
+
+    /// Open a `proto` flow to `dst` for `@local`, the unauthenticated consumer.
+    pub async fn open(&self, dst: SocketAddr, proto: Proto) -> Result<Flow, FlowError> {
+        self.open_as(None, dst, proto).await
+    }
+
+    /// Open a `proto` flow to `dst` for the consumer `who`: with named consumers set, the
+    /// consumer's own rules decide, and `None` reaches nothing; without, `@local`'s do.
     pub async fn open_as(
         &self,
-        _who: Option<&str>,
+        who: Option<&str>,
         dst: SocketAddr,
         proto: Proto,
     ) -> Result<Flow, FlowError> {
-        self.open(dst, proto).await
-    }
-
-    /// Open a `proto` flow to `dst` for `@local`.
-    pub async fn open(&self, dst: SocketAddr, proto: Proto) -> Result<Flow, FlowError> {
         let owner = self.owner_of(dst)?;
         let flow = policy::Flow {
             consumer: Consumer::Local,
@@ -304,7 +319,20 @@ impl Offers {
             host: None,
             proto,
         };
-        self.screen_local(&flow)?;
+        match (&self.flows.config.consumers, who) {
+            (None, _) => self.screen_local(&flow)?,
+            (Some(named), Some(name)) => match named.get(name) {
+                // The global file's deny lists still apply to a named consumer; its allow
+                // rules are `@local`'s own, which a consumer's replace (crs-wwxa.19).
+                Some(entry) => {
+                    let global = self.flows.local.read().unwrap().clone();
+                    policy::evaluate(&entry.allow, &entry.deny, &global.denies, &flow)
+                        .map_err(|denial| FlowError::Denied(denial.to_string()))?;
+                }
+                None => return Err(FlowError::Denied(format!("no consumer {name:?}"))),
+            },
+            (Some(_), None) => return Err(FlowError::Denied("authentication required".into())),
+        }
         self.open_to(&owner, dst, proto, None).await
     }
 
