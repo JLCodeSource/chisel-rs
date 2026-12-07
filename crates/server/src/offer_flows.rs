@@ -157,6 +157,15 @@ impl Offers {
         self.registry.lock().unwrap().set_reserved(reserved);
     }
 
+    /// Whether `ip` is in an offer, owned now or not, or in a prefix some identity may offer:
+    /// such a destination is never reached through the server's own network (0013 §8).
+    pub fn is_offered(&self, ip: std::net::IpAddr) -> bool {
+        !matches!(
+            self.registry.lock().unwrap().route(ip, Instant::now()),
+            Route::Unoffered
+        )
+    }
+
     /// Open a `proto` flow to `dst` for `@local`.
     pub async fn open(&self, dst: SocketAddr, proto: Proto) -> Result<Flow, FlowError> {
         let route = self

@@ -932,6 +932,22 @@ impl ChiselHandler {
             );
             return Err(prohibited(&format!("vpn flow to {dst} not allowed")));
         }
+        // 0013 §8: an offered or offerable prefix is never reached through the server's own
+        // network. Hub routing to the owner is crs-10g.25's.
+        if self
+            .options
+            .vpn_offers
+            .as_ref()
+            .is_some_and(|offers| offers.is_offered(dst.ip()))
+        {
+            info!(
+                self.options.log,
+                "session#{id}: vpn: Denied {proto} flow to {dst} for {who} (offered network)"
+            );
+            return Err(prohibited(&format!(
+                "vpn flow to {dst} not allowed: in an offered network"
+            )));
+        }
         Ok(dst)
     }
 
