@@ -135,6 +135,15 @@ impl ServerArgs {
     /// `--extension-domain` (decision 0005 §4). Each such extension adds its own.
     fn domain_flags(&self) -> Vec<&'static str> {
         let mut used = Vec::new();
+        if self.mappings_max.is_some() {
+            used.push("--mappings-max");
+        }
+        if self.mappings_allow_privileged {
+            used.push("--mappings-allow-privileged");
+        }
+        if self.mappings_audit.is_some() {
+            used.push("--mappings-audit");
+        }
         if self.vpn {
             used.push("--vpn");
         }
@@ -245,6 +254,7 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
         return chisel_core::keys::generate_key_file(path, seed, &mut std::io::stdout());
     }
     warn_key_deprecated(&args);
+    super::warnings::warn_server(&args);
     let keepalive = chisel_core::duration::parse_duration(&args.keepalive)
         .map_err(|e| format!("invalid value for flag --keepalive: {e}"))?;
     let server = Server::new(config(&args, keepalive, &|k| std::env::var(k).ok()))
