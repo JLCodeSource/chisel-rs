@@ -51,7 +51,12 @@ pins!(
 
 pins!(
     #[cfg(feature = "client")]
-    chisel_rs_client_vpn_keeps_its_names: chisel_rs::client::vpn => DeviceEnd, PacketDevice, Route, RouteError, VpnConfig, VpnError, VpnSetup, VpnStream, VpnUpdates
+    chisel_rs_client_vpn_keeps_its_names: chisel_rs::client::vpn => DeviceEnd, Offer, OfferError, OfferStatus, PacketDevice, RefusedOffer, Route, RouteError, VpnConfig, VpnError, VpnSetup, VpnStream, VpnUpdates
+);
+
+pins!(
+    #[cfg(all(feature = "client", feature = "vpn", target_os = "linux"))]
+    chisel_rs_client_vpn_tun_keeps_its_names: chisel_rs::client::vpn => Tun, TunError, TunTasks
 );
 
 pin_fns!(

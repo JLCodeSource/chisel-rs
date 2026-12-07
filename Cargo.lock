@@ -404,6 +404,7 @@ dependencies = [
  "chisel-rs-server",
  "chisel-rs-tunnel",
  "chisel-test-keys",
+ "libc",
  "rustls",
  "serde",
  "serde_json",
