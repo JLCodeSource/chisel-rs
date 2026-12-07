@@ -66,6 +66,8 @@ jobs:
       # test it on too (decision 0007 §8).
       - run: cargo clippy -p chisel-rs-client --all-targets --features vpn -- -D warnings
       - run: cargo test -p chisel-rs-client --features vpn
+      - run: cargo clippy -p chisel-rs --all-targets --features vpn -- -D warnings
+      - run: cargo test -p chisel-rs --features vpn --test tun_fd
       # The embedding example (decision 0004) must keep running, not just compiling.
       - run: cargo run -p chisel-rs --example embed
       - name: Release binary is where the conformance matrix looks
@@ -147,6 +149,8 @@ jobs:
       # The additive `vpn` feature, on (decision 0007 §8).
       - run: cargo clippy -p chisel-rs-client --all-targets --features vpn -- -D warnings
       - run: cargo test -p chisel-rs-client --features vpn
+      - run: cargo clippy -p chisel-rs --all-targets --features vpn -- -D warnings
+      - run: cargo test -p chisel-rs --features vpn --test tun_fd
       - run: cargo build --release
 
   # A real TUN, made as an admin would (crs-10g.4, decision 0007 §8): the unprivileged test

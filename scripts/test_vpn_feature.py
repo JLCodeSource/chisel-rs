@@ -41,6 +41,8 @@ class VpnFeature(unittest.TestCase):
             for command in (
                 "cargo clippy -p chisel-rs-client --all-targets --features vpn -- -D warnings",
                 "cargo test -p chisel-rs-client --features vpn",
+                "cargo clippy -p chisel-rs --all-targets --features vpn -- -D warnings",
+                "cargo test -p chisel-rs --features vpn --test tun_fd",
             ):
                 with self.subTest(job=name, command=command):
                     self.assertIn(f"      - run: {command}\n", job(text, name))

@@ -53,6 +53,9 @@ pub enum TunError {
     PermissionDenied { name: String, node: bool },
     /// Another process has the device open: a TUN has one reader.
     Busy { name: String },
+    /// A descriptor handed over is not a TUN opened without packet information (the helper's
+    /// `open_tun` and `ip tuntap` devices are).
+    NotATun { fd: RawFd },
     /// Any other failure.
     Io { name: String, error: io::Error },
 }
@@ -80,6 +83,11 @@ impl fmt::Display for TunError {
                 f,
                 "cannot open TUN {name}: {name} is in use by another process (a TUN device has \
                  one reader)"
+            ),
+            TunError::NotATun { fd } => write!(
+                f,
+                "fd {fd} is not a TUN device opened without packet information: pass the \
+                 descriptor of a TUN (the TUN helper's open-tun, or `ip tuntap`)"
             ),
             TunError::Io { name, error } => write!(f, "cannot open TUN {name}: {error}"),
         }
@@ -215,15 +223,17 @@ impl Tun {
             return Err(explain(name, Stage::Attach, io::Error::last_os_error()));
         }
         let mtu = interface_mtu(name).unwrap_or(1500);
-        Tun::from_fd(name.to_owned(), mtu, fd).map_err(|error| TunError::Io {
+        Tun::from_fd(name, mtu, fd).map_err(|error| TunError::Io {
             name: name.to_owned(),
             error,
         })
     }
 
-    /// A device over `fd`, which carries one packet per read and write; a test double is a
-    /// datagram socket.
-    fn from_fd(name: String, mtu: usize, fd: OwnedFd) -> io::Result<Tun> {
+    /// A device over `fd`, an open TUN that carries one packet per read and write (no
+    /// packet-information header): the descriptor the TUN helper's `open_tun` returns, for
+    /// the `name` and `mtu` it was asked for. The client takes the descriptor. A test double
+    /// is a datagram socket.
+    pub fn from_fd(name: &str, mtu: usize, fd: OwnedFd) -> io::Result<Tun> {
         // SAFETY: plain fcntl calls on a descriptor we own.
         let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
         if flags < 0
@@ -231,7 +241,41 @@ impl Tun {
         {
             return Err(io::Error::last_os_error());
         }
-        Ok(Tun { name, mtu, fd })
+        Ok(Tun {
+            name: name.to_owned(),
+            mtu,
+            fd,
+        })
+    }
+
+    /// A device over descriptor `fd`, which a launcher passed down (`--vpn-tun-fd`): the
+    /// name and MTU are asked of the kernel. The client works on a duplicate, so `fd` stays
+    /// the caller's. `fd` must be a TUN opened without packet information.
+    pub fn from_inherited_fd(fd: RawFd) -> Result<Tun, TunError> {
+        let io = |error| TunError::Io {
+            name: format!("fd {fd}"),
+            error,
+        };
+        // SAFETY: `F_DUPFD_CLOEXEC` only reads `fd` and returns a new descriptor or -1.
+        let raw = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+        if raw < 0 {
+            return Err(io(io::Error::last_os_error()));
+        }
+        // SAFETY: `raw` is a descriptor this call just made, which nothing else owns.
+        let own = unsafe { OwnedFd::from_raw_fd(raw) };
+        let mut req = IfReq::new("");
+        // SAFETY: `req` is a valid, initialised `struct ifreq` for this ioctl.
+        if unsafe { libc::ioctl(own.as_raw_fd(), libc::TUNGETIFF as _, &mut req) } < 0 {
+            return Err(TunError::NotATun { fd });
+        }
+        let flags = i16::from_ne_bytes([req.data[0], req.data[1]]);
+        if flags & libc::IFF_TUN as i16 == 0 || flags & libc::IFF_NO_PI as i16 == 0 {
+            return Err(TunError::NotATun { fd });
+        }
+        let len = req.name.iter().position(|b| *b == 0).unwrap_or(MAX_NAME);
+        let name = String::from_utf8_lossy(&req.name[..len]).into_owned();
+        let mtu = interface_mtu(&name).unwrap_or(1500);
+        Tun::from_fd(&name, mtu, own).map_err(io)
     }
 
     /// The device's name.
@@ -514,7 +558,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn packets_are_pumped_both_ways() {
         let (kernel, ours) = UnixDatagram::pair().unwrap();
-        let tun = Tun::from_fd("tun7".into(), 1400, OwnedFd::from(ours)).unwrap();
+        let tun = Tun::from_fd("tun7", 1400, OwnedFd::from(ours)).unwrap();
         let (device, end) = packet_device(8);
         let _tasks = tun.pump(end).unwrap();
         // From the "kernel" into the VPN.
@@ -555,6 +599,22 @@ mod tests {
             "{err}"
         );
         assert!(err.to_string().contains("sudo"), "{err}");
+    }
+
+    /// A real device, as a launcher would pass it down (`--vpn-tun-fd`): its name and MTU
+    /// come from the kernel. Needs `CHISEL_TEST_TUN`, as the test below; skips without it.
+    #[tokio::test]
+    async fn an_inherited_fd_of_a_real_tun_is_the_device() {
+        let Ok(name) = std::env::var("CHISEL_TEST_TUN") else {
+            eprintln!("skipped: CHISEL_TEST_TUN is not set");
+            return;
+        };
+        let opened = Tun::open(&name).unwrap();
+        let inherited = Tun::from_inherited_fd(opened.fd.as_raw_fd()).unwrap();
+        assert_eq!(
+            (inherited.name(), inherited.mtu()),
+            (name.as_str(), opened.mtu())
+        );
     }
 
     /// A real device, made by the admin step of the `tun` CI job: set `CHISEL_TEST_TUN` to
