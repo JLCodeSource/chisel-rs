@@ -136,6 +136,17 @@ class ReleaseNotes(unittest.TestCase):
         for needle in ("--control", "named pipe", "reverse", "TUN", "deny"):
             self.assertIn(needle, section)
 
+    def test_the_section_covers_the_late_prs_and_keeps_no_pending_list(self):
+        """Release prep lists every PR that landed after the first draft (crs-jx96)."""
+        section = changelog_section(workspace_version())
+        self.assertNotIn("Pending when", section)
+        for pr in (308, 313, 316, 317, 318, 320, 321, 322, 325, 327, 328):
+            self.assertIn(f"/pull/{pr})", section, f"PR {pr} is missing from the release section")
+
+    def test_the_tun_fd_flag_is_not_described_as_missing(self):
+        self.assertNotIn("has no `--vpn-tun` flag", read("docs/vpn.md"))
+        self.assertIn("--vpn-tun-fd", changelog_section(workspace_version()))
+
 
 if __name__ == "__main__":
     unittest.main()
