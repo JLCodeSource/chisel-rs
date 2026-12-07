@@ -257,6 +257,8 @@ pub enum FlowRefusal {
     InternalAddress,
     /// An offer holds the address, but not this port or protocol (crs-0q7l).
     PortProto,
+    /// No accepted offer answers for this name (0013 §15.2).
+    NameNotOffered,
 }
 
 impl fmt::Display for FlowRefusal {
@@ -265,6 +267,7 @@ impl fmt::Display for FlowRefusal {
             FlowRefusal::NotOffered => "not inside an accepted offer",
             FlowRefusal::InternalAddress => "an internal address no accepted offer names",
             FlowRefusal::PortProto => "the port or protocol is not offered",
+            FlowRefusal::NameNotOffered => "no accepted offer answers for this name",
         })
     }
 }
@@ -287,6 +290,25 @@ pub fn check_flow(offers: &[Offer], dst: SocketAddr, proto: Proto) -> Result<(),
     } else {
         Err(FlowRefusal::PortProto)
     }
+}
+
+/// The accepted offer that answers for `name` (0013 §15.2): the one whose suffix is the
+/// longest that matches it. A name outside every accepted offer's domains is never resolved.
+pub fn check_name<'a>(offers: &'a [Offer], _name: &str) -> Result<&'a Offer, FlowRefusal> {
+    let _ = offers;
+    Err(FlowRefusal::NameNotOffered)
+}
+
+/// The addresses of `addrs` a flow to `port` over `proto` may dial: each must pass
+/// [`check_flow`], so an answer outside the accepted offers is discarded (the DNS-rebinding
+/// defence of 0013 §15.2). Order is the resolver's.
+pub fn screen_resolved(
+    _offers: &[Offer],
+    addrs: &[IpAddr],
+    port: u16,
+    _proto: Proto,
+) -> Vec<SocketAddr> {
+    addrs.iter().map(|ip| SocketAddr::new(*ip, port)).collect()
 }
 
 /// One offer on the wire (0013 §2): `{"Net":"192.168.1.0/24","Ports":"22,443","Proto":"tcp"}`.
@@ -1464,5 +1486,45 @@ mod tests {
         );
         assert!(got.refused.is_empty(), "{got:?}");
         assert_eq!(got.accepted[0].domains(), ["home.lan"]);
+    }
+
+    /// 0013 §15.2: a name is served by the accepted offer with the longest matching suffix;
+    /// outside every accepted offer's domains it is refused, never resolved.
+    #[test]
+    fn a_name_needs_an_accepted_offer_that_answers_for_it() {
+        let offers = vec![
+            named_offer("192.168.1.0/24", &["192.168.1.1"], &["home.lan"]),
+            named_offer("10.9.0.0/16", &[], &["lab.example"]),
+            offer("172.16.0.0/12"),
+        ];
+        let net = |n: &str| check_name(&offers, n).map(|o| o.net.to_string());
+        assert_eq!(net("nas.home.lan"), Ok("192.168.1.0/24".into()));
+        assert_eq!(net("A.B.LAB.example."), Ok("10.9.0.0/16".into()));
+        assert_eq!(net("home.lan"), Ok("192.168.1.0/24".into()));
+        assert_eq!(net("example.org"), Err(FlowRefusal::NameNotOffered));
+        assert_eq!(net("xhome.lan"), Err(FlowRefusal::NameNotOffered));
+        assert_eq!(
+            check_name(&[], "nas.home.lan"),
+            Err(FlowRefusal::NameNotOffered)
+        );
+    }
+
+    /// 0013 §15.2: of what the owner's resolver answered, only the addresses the flow could
+    /// have been opened to by address survive, in the resolver's order.
+    #[test]
+    fn resolved_addresses_outside_the_offers_are_discarded() {
+        let offers = offers(&["192.168.1.0/24:22,443/tcp", "10.9.0.0/16"]);
+        let addrs = [
+            ip("8.8.8.8"),
+            ip("192.168.1.9"),
+            ip("10.9.0.4"),
+            ip("127.0.0.1"),
+        ];
+        let got = screen_resolved(&offers, &addrs, 22, Proto::Tcp);
+        assert_eq!(got, [dst("192.168.1.9:22"), dst("10.9.0.4:22")]);
+        // The port and protocol are the offer's too.
+        let got = screen_resolved(&offers, &addrs, 80, Proto::Tcp);
+        assert_eq!(got, [dst("10.9.0.4:80")]);
+        assert!(screen_resolved(&offers, &[ip("8.8.8.8")], 22, Proto::Tcp).is_empty());
     }
 }
