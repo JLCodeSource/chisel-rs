@@ -9,7 +9,7 @@ keeps it true: CI runs it on every push (the `Commit lint` workflow), and it is 
 - A crate that needs no `unsafe` says `#![forbid(unsafe_code)]` at each root (`lib.rs`,
   `main.rs`): `chisel-rs` (cli), `chisel-rs-client`, `chisel-rs-server`, `chisel-test-keys`.
 - A crate that needs some says `#![deny(unsafe_code)]`, and only the module that needs it
-  says `#[allow(unsafe_code)]`: `chisel-rs-core`, `chisel-rs-tunnel`.
+  says `#[allow(unsafe_code)]`: `chisel-rs-core`, `chisel-rs-tunnel`, `chisel-rs-tun-helper` (Linux only).
 - Every `unsafe` is listed in [unsafe-sites.txt](unsafe-sites.txt) with its file, how many
   there are, and a test that exercises it; has a `// SAFETY:` comment within six lines above;
   and the named test must exist. A new `unsafe`, one removed but still listed, a count that

@@ -33,6 +33,9 @@ LIBRARIES = ("core", "tunnel", "client", "server")
 # Workspace crates for this tree's tests only: `publish = false`, and named by the crates
 # that use them as a path-only dev-dependency, which `cargo package` drops (crs-3cx5).
 DEV_ONLY = ("test-keys",)
+# Workspace binaries that are built and shipped by their own means, not published to crates.io
+# (crs-10g.5: the privileged TUN helper, installed by hand or by a package).
+UNPUBLISHED = ("tun-helper",)
 RUSSH = ROOT / "vendor" / "russh"
 
 
@@ -89,10 +92,10 @@ def dev_only(crate, spec):
 class CrateManifests(unittest.TestCase):
     def test_every_crate_dir_is_covered(self):
         dirs = sorted(p.name for p in (ROOT / "crates").iterdir() if (p / "Cargo.toml").is_file())
-        self.assertEqual(sorted(set(dirs) - set(DEV_ONLY)), sorted(("cli",) + LIBRARIES))
+        self.assertEqual(sorted(set(dirs) - set(DEV_ONLY) - set(UNPUBLISHED)), sorted(("cli",) + LIBRARIES))
 
     def test_dev_only_crates_are_never_published(self):
-        for dev in DEV_ONLY:
+        for dev in DEV_ONLY + UNPUBLISHED:
             crate = ROOT / "crates" / dev
             if (crate / "Cargo.toml").is_file():
                 with self.subTest(crate=dev):
