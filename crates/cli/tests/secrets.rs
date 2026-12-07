@@ -7,7 +7,7 @@
 mod common;
 
 use chisel_test_keys::{TempFile, ed25519, openssh};
-use common::{Proc, free_port};
+use common::{Proc, StartError, free_port, port_not_bindable};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -89,16 +89,47 @@ fn assert_connected(who: &str, client: &Proc) {
     panic!("{who} never connected:\n{}", client.logs());
 }
 
-fn server(port: u16, extra: &[&str]) -> Proc {
+fn server(port: u16, extra: &[&str]) -> Result<Proc, StartError> {
     let mut args = vec!["-v"];
     args.extend_from_slice(extra);
-    Proc::start_server_on(CHISEL, port, &args, &[]).unwrap_or_else(|e| panic!("{e:?}"))
+    Proc::start_server_on(CHISEL, port, &args, &[])
 }
 
-fn client(args: &[&str], env: &[(&str, &str)]) -> Proc {
-    let mut all = vec!["client", "-v"];
-    all.extend_from_slice(args);
-    Proc::start(CHISEL, &all, env)
+/// Starts a client with `args` and a remote that listens on a port from `pick`; if the client
+/// says it cannot listen on that port (another process took it between the pick and the bind),
+/// starts it again on the next pick, at most 10 times (crs-yiyw).
+fn client_on(mut pick: impl FnMut() -> u16, args: &[&str], env: &[(&str, &str)]) -> Proc {
+    for _ in 0..10 {
+        let remote = format!("{}:127.0.0.1:9", pick());
+        let mut all = vec!["client", "-v"];
+        all.extend_from_slice(args);
+        all.push(&remote);
+        // "Connecting to" comes after the client has checked it can listen on its remotes.
+        let started = Proc::start_ready(
+            CHISEL,
+            &all,
+            env,
+            |c| c.logs().contains("Connecting to"),
+            port_not_bindable,
+        );
+        match started {
+            Err(StartError::AddrInUse(_)) => continue,
+            other => return other.unwrap_or_else(|e| panic!("{e:?}")),
+        }
+    }
+    panic!("no free port for a client");
+}
+
+#[test]
+fn a_client_whose_port_is_taken_starts_again_on_another() {
+    let (main, [main_port]) = common::with_free_ports(|[port]| server(port, &[]));
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken_port = taken.local_addr().unwrap().port();
+    let mut ports = vec![taken_port, free_port()].into_iter();
+    let url = format!("http://127.0.0.1:{main_port}");
+    let started = client_on(|| ports.next().unwrap(), &[&url], &[]);
+    assert_connected("the retried client", &started);
+    drop(main);
 }
 
 #[test]
@@ -128,29 +159,31 @@ fn no_secret_reaches_a_log() {
         &serde_json::json!({format!("hop:{HOP_PW}"): [""]}).to_string(),
     );
 
-    let (main_port, hop_port) = (free_port(), free_port());
-    let main = server(
-        main_port,
-        &[
-            "--extended",
-            "--authfile",
-            authfile.path(),
-            "--auth",
-            &format!("srv:{SERVER_FLAG_PW}"),
-            "--identities",
-            identities.path(),
-            "--key",
-            SERVER_KEY_SEED,
-        ],
-    );
-    let hop = server(hop_port, &["--authfile", hop_authfile.path()]);
+    let ((main, hop), [main_port, hop_port]) = common::with_free_ports(|[main_port, hop_port]| {
+        let main = server(
+            main_port,
+            &[
+                "--extended",
+                "--authfile",
+                authfile.path(),
+                "--auth",
+                &format!("srv:{SERVER_FLAG_PW}"),
+                "--identities",
+                identities.path(),
+                "--key",
+                SERVER_KEY_SEED,
+            ],
+        )?;
+        let hop = server(hop_port, &["--authfile", hop_authfile.path()])?;
+        Ok((main, hop))
+    });
     let main_url = format!("http://127.0.0.1:{main_port}");
     let hop_url = format!("http://127.0.0.1:{hop_port}");
     let proxy = proxy();
-    let remote = |local: u16| format!("{local}:127.0.0.1:9");
 
     // A password login through a proxy that wants credentials, with an Authorization header.
-    let proxied = client(
+    let proxied = client_on(
+        free_port,
         &[
             "--auth",
             &format!("admin:{CLIENT_PW}"),
@@ -159,7 +192,6 @@ fn no_secret_reaches_a_log() {
             "--proxy",
             &format!("http://puser:{PROXY_PW}@127.0.0.1:{}", proxy.port),
             &main_url,
-            &remote(free_port()),
         ],
         &[],
     );
@@ -170,42 +202,39 @@ fn no_secret_reaches_a_log() {
     );
 
     // A failed login, from the flag and from the environment.
-    let wrong = client(
-        &[
-            "--auth",
-            &format!("admin:{WRONG_PW}"),
-            &main_url,
-            &remote(free_port()),
-        ],
+    let wrong = client_on(
+        free_port,
+        &["--auth", &format!("admin:{WRONG_PW}"), &main_url],
         &[],
     );
     main.wait_log("Login failed for user");
-    let wrong_env = client(
-        &[&main_url, &remote(free_port())],
+    let wrong_env = client_on(
+        free_port,
+        &[&main_url],
         &[("CHISEL_AUTH", &format!("other:{ENV_PW}"))],
     );
     main.wait_log_count("Login failed for user", 2, Duration::from_secs(10));
 
     // A key login.
-    let keyed = client(
-        &[
-            "--extended",
-            "--identity",
-            key_file.path(),
-            &main_url,
-            &remote(free_port()),
-        ],
+    let keyed = client_on(
+        free_port,
+        &["--extended", "--identity", key_file.path(), &main_url],
         &[],
     );
     assert_connected("key login", &keyed);
 
     // A proxy URL that does not parse.
-    let bad = client(
+    // It stops on its proxy URL before it binds anything, so no port can be lost to it.
+    let bad_proxy = format!("http://puser:{BAD_PROXY_PW}%zz@127.0.0.1:1");
+    let bad = Proc::start(
+        CHISEL,
         &[
+            "client",
+            "-v",
             "--proxy",
-            &format!("http://puser:{BAD_PROXY_PW}%zz@127.0.0.1:1"),
+            &bad_proxy,
             &main_url,
-            &remote(free_port()),
+            "9:127.0.0.1:9",
         ],
         &[],
     );
@@ -216,7 +245,8 @@ fn no_secret_reaches_a_log() {
         &serde_json::json!({"hops": [{"server": hop_url, "auth": format!("hop:{HOP_PW}")}]})
             .to_string(),
     );
-    let chained = client(
+    let chained = client_on(
+        free_port,
         &[
             "--extended",
             "--chain",
@@ -224,7 +254,6 @@ fn no_secret_reaches_a_log() {
             "--auth",
             &format!("admin:{CLIENT_PW}"),
             &main_url,
-            &remote(free_port()),
         ],
         &[],
     );
