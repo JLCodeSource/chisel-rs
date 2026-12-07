@@ -91,6 +91,17 @@ pub struct FlowConfig {
     /// The allow rules for `@local`, the server's proxies (0013 §5), from `--vpn-offer-local`;
     /// the global policy file's own `@local` rules join them (0013 §10). None: no access.
     pub local: Vec<Rule>,
+    /// Named consumers of the proxies, each with its own rules (crs-wwxa.19). `Some`: every
+    /// request must authenticate as one of them, and the `@local` rules above are not used.
+    pub consumers: Option<HashMap<String, ConsumerEntry>>,
+}
+
+/// One named consumer of the server's proxies: its password and what it may reach.
+#[derive(Debug, Clone, Default)]
+pub struct ConsumerEntry {
+    pub password: String,
+    pub allow: Vec<Rule>,
+    pub deny: Vec<Rule>,
 }
 
 impl Default for FlowConfig {
@@ -98,6 +109,7 @@ impl Default for FlowConfig {
         FlowConfig {
             max_flows: 1024,
             local: Vec::new(),
+            consumers: None,
         }
     }
 }
@@ -266,6 +278,21 @@ impl Offers {
                 Route::Unoffered
             )
         })
+    }
+
+    /// The consumer `user` and `pass` name, if they are one's credentials.
+    pub fn authenticate(&self, _user: &[u8], _pass: &[u8]) -> Option<String> {
+        None
+    }
+
+    /// Open a `proto` flow to `dst` for the consumer `who`, `None` for an unauthenticated one.
+    pub async fn open_as(
+        &self,
+        _who: Option<&str>,
+        dst: SocketAddr,
+        proto: Proto,
+    ) -> Result<Flow, FlowError> {
+        self.open(dst, proto).await
     }
 
     /// Open a `proto` flow to `dst` for `@local`.
@@ -524,11 +551,36 @@ pub(crate) mod tests {
 
     /// Offers where `lab` offers `10.8.0.0/16` through `fake`, and `@local` may reach `allow`.
     pub(crate) fn offering(allow: &[&str], max_flows: usize) -> (Offers, Arc<Fake>, Attachment) {
-        let offers =
-            Offers::new(Duration::from_secs(600), Limits::default()).with_flows(FlowConfig {
-                max_flows,
-                local: rules(allow),
-            });
+        offering_with(FlowConfig {
+            max_flows,
+            local: rules(allow),
+            ..FlowConfig::default()
+        })
+    }
+
+    /// Named consumers `(name, password, allow)`, each with its own allow rules.
+    pub(crate) fn consumers(list: &[(&str, &str, &[&str])]) -> FlowConfig {
+        FlowConfig {
+            max_flows: 8,
+            consumers: Some(
+                list.iter()
+                    .map(|(name, password, allow)| {
+                        let entry = ConsumerEntry {
+                            password: (*password).into(),
+                            allow: rules(allow),
+                            deny: Vec::new(),
+                        };
+                        ((*name).into(), entry)
+                    })
+                    .collect(),
+            ),
+            ..FlowConfig::default()
+        }
+    }
+
+    /// [`offering`] over any flow configuration.
+    pub(crate) fn offering_with(config: FlowConfig) -> (Offers, Arc<Fake>, Attachment) {
+        let offers = Offers::new(Duration::from_secs(600), Limits::default()).with_flows(config);
         offers.connect("lab");
         let policy: VpnPolicy = VpnPolicy {
             offer: rules(&["10.8.0.0/16"]),
@@ -856,5 +908,43 @@ pub(crate) mod tests {
                 "{error:?}"
             );
         }
+    }
+
+    /// crs-wwxa.19: with named consumers, credentials pick the consumer, each has its own
+    /// rules, and a request that is not one of them reaches nothing.
+    #[tokio::test]
+    async fn named_consumers_have_their_own_rules_and_nobody_else_reaches_anything() {
+        let (offers, fake, _a) = offering_with(consumers(&[
+            ("ann", "s3cret", &["@local -> 10.8.0.0/16:22/tcp"]),
+            ("bob", "hunter2", &["@local -> 10.8.0.0/16:80/tcp"]),
+        ]));
+        assert_eq!(
+            offers.authenticate(b"ann", b"s3cret").as_deref(),
+            Some("ann")
+        );
+        assert_eq!(
+            offers.authenticate(b"bob", b"hunter2").as_deref(),
+            Some("bob")
+        );
+        assert_eq!(offers.authenticate(b"ann", b"hunter2"), None);
+        assert_eq!(offers.authenticate(b"eve", b"s3cret"), None);
+        let open = |who: Option<&'static str>, dst: &'static str| {
+            let offers = &offers;
+            async move { offers.open_as(who, sock(dst), Proto::Tcp).await.err() }
+        };
+        assert!(open(Some("ann"), "10.8.0.9:22").await.is_none());
+        assert!(matches!(
+            open(Some("ann"), "10.8.0.9:80").await,
+            Some(FlowError::Denied(_))
+        ));
+        assert!(matches!(
+            open(Some("bob"), "10.8.0.9:22").await,
+            Some(FlowError::Denied(_))
+        ));
+        assert!(matches!(
+            open(None, "10.8.0.9:22").await,
+            Some(FlowError::Denied(_))
+        ));
+        assert_eq!(fake.opened.lock().unwrap().len(), 1);
     }
 }

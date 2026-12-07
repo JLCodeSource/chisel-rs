@@ -260,7 +260,7 @@ fn failed(dst: std::net::SocketAddr, e: &FlowError) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::offer_flows::tests::{offering, sock};
+    use crate::offer_flows::tests::{consumers, offering, offering_with, sock};
     use chisel_core::log::Logger;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -293,7 +293,22 @@ mod tests {
         Arc<crate::offer_flows::tests::Fake>,
         impl Drop,
     ) {
-        let (offers, fake, attached) = offering(allow, max_flows);
+        proxy_over(socks, offering(allow, max_flows)).await
+    }
+
+    /// A proxy over `offering`'s offers.
+    async fn proxy_over(
+        socks: bool,
+        (offers, fake, attached): (
+            Offers,
+            Arc<crate::offer_flows::tests::Fake>,
+            crate::offer_flows::Attachment,
+        ),
+    ) -> (
+        std::net::SocketAddr,
+        Arc<crate::offer_flows::tests::Fake>,
+        impl Drop,
+    ) {
         let offers = Arc::new(offers);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -553,5 +568,176 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(300), app.recv_from(&mut buf)).await;
         assert!(second.is_err(), "a second flow opened beyond the limit");
         assert_eq!(fake.opened.lock().unwrap().len(), 1);
+    }
+
+    /// A SOCKS5 greeting offering `methods`, then (for method 2) the user and password; the
+    /// server's method choice and the sub-negotiation status, `None` when none was sent.
+    async fn socks_login(
+        conn: &mut TcpStream,
+        methods: &[u8],
+        login: Option<(&str, &str)>,
+    ) -> (u8, Option<u8>) {
+        let mut greeting = vec![5, methods.len() as u8];
+        greeting.extend(methods);
+        conn.write_all(&greeting).await.unwrap();
+        let mut chosen = [0u8; 2];
+        conn.read_exact(&mut chosen).await.unwrap();
+        let Some((user, pass)) = login.filter(|_| chosen[1] == 2) else {
+            return (chosen[1], None);
+        };
+        let mut auth = vec![1, user.len() as u8];
+        auth.extend(user.as_bytes());
+        auth.push(pass.len() as u8);
+        auth.extend(pass.as_bytes());
+        conn.write_all(&auth).await.unwrap();
+        let mut status = [0u8; 2];
+        conn.read_exact(&mut status).await.unwrap();
+        (chosen[1], Some(status[1]))
+    }
+
+    /// A SOCKS5 `CONNECT` to `dst` on a logged-in connection: the reply code.
+    async fn socks_connect_code(conn: &mut TcpStream, dst: &str) -> u8 {
+        let dst = sock(dst);
+        let std::net::IpAddr::V4(ip) = dst.ip() else {
+            panic!("v4 only")
+        };
+        let mut request = vec![5, 1, 0, 1];
+        request.extend(ip.octets());
+        request.extend(dst.port().to_be_bytes());
+        conn.write_all(&request).await.unwrap();
+        let mut reply = [0u8; 10];
+        conn.read_exact(&mut reply).await.unwrap();
+        reply[1]
+    }
+
+    fn two_consumers() -> crate::offer_flows::FlowConfig {
+        consumers(&[
+            ("ann", "s3cret", &["@local -> 10.8.0.0/16:22/tcp"]),
+            ("bob", "hunter2", &["@local -> 10.8.0.0/16:80/tcp"]),
+        ])
+    }
+
+    /// crs-wwxa.19: with named consumers the SOCKS5 proxy takes only user and password,
+    /// refuses a wrong one, and a consumer reaches what its own rules allow.
+    #[tokio::test]
+    async fn socks_with_consumers_needs_a_login_and_applies_the_consumers_rules() {
+        let (addr, fake, _g) = proxy_over(true, offering_with(two_consumers())).await;
+        let mut anon = TcpStream::connect(addr).await.unwrap();
+        assert_eq!(socks_login(&mut anon, &[0], None).await, (255, None));
+        let mut wrong = TcpStream::connect(addr).await.unwrap();
+        let (method, status) = socks_login(&mut wrong, &[0, 2], Some(("ann", "nope"))).await;
+        assert_eq!((method, status.is_some_and(|s| s != 0)), (2, true));
+        let mut ann = TcpStream::connect(addr).await.unwrap();
+        assert_eq!(
+            socks_login(&mut ann, &[0, 2], Some(("ann", "s3cret"))).await,
+            (2, Some(0))
+        );
+        assert_eq!(socks_connect_code(&mut ann, "10.8.0.7:22").await, 0);
+        ann.write_all(b"hi").await.unwrap();
+        let mut got = [0u8; 2];
+        ann.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"hi");
+        let mut again = TcpStream::connect(addr).await.unwrap();
+        socks_login(&mut again, &[2], Some(("ann", "s3cret"))).await;
+        assert_eq!(
+            socks_connect_code(&mut again, "10.8.0.7:80").await,
+            2,
+            "ann may not reach :80"
+        );
+        assert_eq!(fake.opened.lock().unwrap().len(), 1);
+    }
+
+    /// A `CONNECT` head with an optional `Proxy-Authorization: Basic` login; the status line.
+    async fn http_login(addr: std::net::SocketAddr, dst: &str, login: Option<&str>) -> String {
+        let mut conn = TcpStream::connect(addr).await.unwrap();
+        let mut head = format!("CONNECT {dst} HTTP/1.1\r\nHost: {dst}\r\n");
+        if let Some(login) = login {
+            head += &format!("Proxy-Authorization: Basic {}\r\n", base64_of(login));
+        }
+        conn.write_all(format!("{head}\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut got = vec![0u8; 256];
+        let n = conn.read(&mut got).await.unwrap();
+        let text = String::from_utf8_lossy(&got[..n]).into_owned();
+        text.lines().next().unwrap_or_default().to_owned()
+    }
+
+    fn base64_of(text: &str) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(text)
+    }
+
+    /// crs-wwxa.19: the HTTP proxy answers 407 without a good `Proxy-Authorization`, and a
+    /// consumer's own rules decide the rest.
+    #[tokio::test]
+    async fn http_with_consumers_needs_proxy_authorization_and_applies_the_rules() {
+        let (addr, _fake, _g) = proxy_over(false, offering_with(two_consumers())).await;
+        let proxy_auth = "HTTP/1.1 407 Proxy Authentication Required";
+        assert_eq!(http_login(addr, "10.8.0.7:22", None).await, proxy_auth);
+        assert_eq!(
+            http_login(addr, "10.8.0.7:22", Some("ann:nope")).await,
+            proxy_auth
+        );
+        assert_eq!(
+            http_login(addr, "10.8.0.7:22", Some("ann:s3cret")).await,
+            "HTTP/1.1 200 Connection established"
+        );
+        assert_eq!(
+            http_login(addr, "10.8.0.7:80", Some("ann:s3cret")).await,
+            "HTTP/1.1 403 Forbidden"
+        );
+    }
+
+    /// crs-wwxa.19: a UDP association is its control connection's consumer: a consumer whose
+    /// rules allow UDP is relayed, one whose rules do not is dropped, and an unauthenticated
+    /// connection is refused outright.
+    #[tokio::test]
+    async fn socks_udp_associate_with_consumers_is_the_logged_in_consumers() {
+        let mut config = two_consumers();
+        config.consumers.as_mut().unwrap().insert(
+            "cy".into(),
+            crate::offer_flows::ConsumerEntry {
+                password: "pw".into(),
+                allow: vec!["@local -> 10.8.0.0/16/udp".parse().unwrap()],
+                deny: Vec::new(),
+            },
+        );
+        let (addr, fake, _g) = proxy_over(true, offering_with(config)).await;
+        let mut anon = TcpStream::connect(addr).await.unwrap();
+        assert_eq!(socks_login(&mut anon, &[0], None).await, (255, None));
+        let app = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = [0u8; 64];
+        let associate_as = |user: &'static str, pass: &'static str| async move {
+            let mut ctl = TcpStream::connect(addr).await.unwrap();
+            socks_login(&mut ctl, &[2], Some((user, pass))).await;
+            ctl.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            let mut reply = [0u8; 10];
+            ctl.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply[1], 0);
+            let port = u16::from_be_bytes([reply[8], reply[9]]);
+            (ctl, std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+        };
+        let (_bob, bob_relay) = associate_as("bob", "hunter2").await;
+        app.send_to(&udp_packet("10.8.0.7:80", b"x"), bob_relay)
+            .await
+            .unwrap();
+        let dropped =
+            tokio::time::timeout(Duration::from_millis(300), app.recv_from(&mut buf)).await;
+        assert!(
+            dropped.is_err(),
+            "a datagram outside the consumer's rules was relayed"
+        );
+        assert!(fake.opened.lock().unwrap().is_empty());
+        let (_cy, cy_relay) = associate_as("cy", "pw").await;
+        app.send_to(&udp_packet("10.8.0.7:80", b"y"), cy_relay)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), app.recv_from(&mut buf))
+            .await
+            .expect("the consumer allowed UDP is answered")
+            .unwrap();
     }
 }

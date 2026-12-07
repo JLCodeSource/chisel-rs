@@ -676,6 +676,7 @@ impl Server {
                     .with_flows(crate::offer_flows::FlowConfig {
                         max_flows: self.config.vpn_offer_max_flows,
                         local: self.offer_local.clone(),
+                        consumers: None,
                     }),
                 )
             });
