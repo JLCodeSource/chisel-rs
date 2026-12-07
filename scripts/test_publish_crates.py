@@ -20,7 +20,7 @@ import unittest
 from pathlib import Path
 
 from script_module import load_script
-from workflow_jobs import WORKFLOWS, condition, jobs, top
+from workflow_jobs import WORKFLOWS, condition, jobs, top, workflow
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = WORKFLOWS / "crates.yml"
@@ -36,6 +36,7 @@ PACKAGING_PATHS = [
     "**/LICENSE",
     "vendor/russh/**",
     ".github/workflows/crates.yml",
+    ".github/workflows/rust.yml",
     "scripts/publish-crates",
 ]
 SCRIPT = ROOT / "scripts" / "publish-crates"
@@ -81,9 +82,10 @@ def workspace_version():
 class Workflow(unittest.TestCase):
     def setUp(self):
         self.text = WORKFLOW.read_text()
-        by_id = jobs(self.text)
-        self.publish = by_id["publish"]
-        self.dry_run = by_id["dry-run"]
+        self.publish = jobs(self.text)["publish"]
+        # The dry run, its path filter and the Crates gate moved to rust.yml (crs-n0pf).
+        self.rust = workflow("rust.yml")
+        self.dry_run = jobs(self.rust)["dry-run"]
         self.top = top(self.text)
 
     def test_triggers_on_a_published_release_and_by_hand_with_a_tag(self):
@@ -92,30 +94,33 @@ class Workflow(unittest.TestCase):
 
     def test_pull_requests_touching_packaging_get_a_dry_run(self):
         # Filtered in the `changes` job, so the gate always reports (crs-rgax).
-        m = re.search(r"\n          PATHS: '(.*)'\n", jobs(self.text)["changes"])
+        m = re.search(r"\n          PATHS: '(.*)'\n", jobs(self.rust)["crates-changes"])
         self.assertIsNotNone(m, "pull requests need a paths filter")
         self.assertEqual(sorted(json.loads(m.group(1))), sorted(PACKAGING_PATHS))
-        self.assertIn("needs: changes", self.dry_run)
+        self.assertIn("needs: crates-changes", self.dry_run)
         self.assertIn('publish-crates" --dry-run --root .', self.dry_run)
 
     def test_every_push_to_main_or_dev_gets_a_dry_run(self):
         # dev takes every merged bead, main only release merges (crs-1zz): both get it.
         # On a push the `changes` job always says run.
-        self.assertRegex(self.top, r"\n  push:\n    branches: \[main, dev\]\n")
+        self.assertRegex(top(self.rust), r"\n  push:\n    branches: \[main, dev, master\]\n")
+        # It is not filtered on a push: its `changes` job has no BEFORE.
+        self.assertNotIn("BEFORE", jobs(self.rust)["crates-changes"])
         guard = condition(self.dry_run)
         # A merge group (GitHub's merge queue, crs-mergequeue) gets it too.
         self.assertEqual(guard, "(github.event_name == 'pull_request' || "
                                 "github.event_name == 'push' || "
                                 "github.event_name == 'merge_group') && "
-                                "needs.changes.outputs.run == 'true'")
+                                "needs.crates-changes.outputs.run == 'true'")
         self.assertIn("REF: ${{ github.event.pull_request.head.sha || github.sha }}",
                       self.dry_run)
 
     def test_dry_runs_never_queue_behind_a_publish(self):
-        # A publish may wait for approval in the crates-io environment; dry runs on a
-        # branch or PR get their own concurrency group.
-        group = re.search(r"\n  group: (.+)\n", self.top).group(1)
-        self.assertIn(f"({PUBLISH_EVENTS}) && 'publish' || github.ref", group)
+        # A publish may wait for approval in the crates-io environment. The dry runs are in
+        # rust.yml, a workflow of their own, so they cannot queue behind it; this workflow
+        # has no trigger but a release and a manual run.
+        self.assertNotRegex(self.top, r"(?m)^  (push|pull_request|merge_group):")
+        self.assertIn("-publish", re.search(r"\n  group: (.+)\n", self.top).group(1))
 
     def test_workflow_default_permissions_are_read_only(self):
         self.assertRegex(self.top, r"(?m)^permissions:\n  contents: read\n")

@@ -5,11 +5,9 @@ name: Publish crates
 #    publish the crates for its tag.
 #  * Manual run (workflow_dispatch) with a tag: the same, for an existing release tag, e.g.
 #    to publish v0.1.0 or to resume after a failure. Crates already on crates.io are skipped.
-#  * Every push to main or dev, and a pull request that touches packaging (any Cargo.toml,
-#    Cargo.lock, build.rs, README.md or LICENSE, vendor/russh, this file or the script): a
-#    dry run that packages and verifies every crate and uploads nothing (crs-rji). It checks
-#    out exactly as the publish job does (with the PR head or the pushed commit as the
-#    release tree), so a layout or packaging bug fails here, not in a real run.
+#
+# The dry run, with its path filter and the Crates gate, is in rust.yml (crs-n0pf): it must run on
+# every pull request, and this workflow only ever runs for a release or by hand.
 #
 # Layout: the script is taken from the workflow's own commit (an older tag such as v0.1.0
 # predates it) and kept in RUNNER_TEMP; the release tree is then checked out over the
@@ -22,8 +20,6 @@ name: Publish crates
 # first publish of each crate, before Trusted Publishing can be configured). Otherwise the
 # job gets a short-lived token from crates.io Trusted Publishing (OIDC).
 on:
-  # GitHub's merge queue tests queued PRs combined with dev (crs-mergequeue).
-  merge_group:
   release:
     types: [published]
   workflow_dispatch:
@@ -31,60 +27,15 @@ on:
       tag:
         description: "Release tag to publish to crates.io, e.g. v0.1.0"
         required: true
-  push:
-    branches: [main, dev]
-  pull_request:
 permissions:
   contents: read
 concurrency:
-  # Publishes share one group; a dry run never queues behind a publish awaiting approval.
-  group: ${{ github.workflow }}-${{ (github.event_name == 'release' || github.event_name == 'workflow_dispatch') && 'publish' || github.ref }}
+  # Publishes share one group.
+  group: ${{ github.workflow }}-publish
   cancel-in-progress: false
 env:
   CARGO_TERM_COLOR: always
 jobs:
-  # Pull requests are filtered here, not on the trigger, so the workflow always starts and
-  # the gate below always reports (crs-rgax). Pushes, releases and manual runs are not filtered.
-  changes:
-    name: Path filter
-    runs-on: ubuntu-latest
-    outputs:
-      run: ${{ steps.filter.outputs.run }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-          fetch-depth: 2
-      - id: filter
-        env:
-          EVENT: ${{ github.event_name }}
-          PATHS: '["**/Cargo.toml", "Cargo.lock", "**/build.rs", "**/README.md", "**/LICENSE", "vendor/russh/**", ".github/workflows/crates.yml", "scripts/publish-crates"]'
-        run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
-
-  dry-run:
-    name: Dry run
-    needs: changes
-    if: (github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'merge_group') && needs.changes.outputs.run == 'true'
-    runs-on: ubuntu-latest
-    env:
-      REF: ${{ github.event.pull_request.head.sha || github.sha }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Keep the workflow's publish script
-        run: cp scripts/publish-crates "$RUNNER_TEMP/publish-crates"
-      # The release tree replaces the workflow checkout at the workspace root.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-          ref: ${{ env.REF }}
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2  # zizmor: ignore[cache-poisoning] dry-run only, the publish job below builds nothing from this cache
-      - run: python3 "$RUNNER_TEMP/publish-crates" --dry-run --root .
-
   publish:
     name: Publish to crates.io
     # Never from a fork, and only for a published release or a manual run: a push or a
@@ -135,19 +86,3 @@ jobs:
             echo "Auth: crates.io Trusted Publishing"
           fi
           python3 "$RUNNER_TEMP/publish-crates" --tag "$TAG" --root .
-
-  # The required check (docs/orchestration.md, "Branch protection"): passes when every job
-  # passed or the path filter skipped it, fails when one failed or was cancelled. always(),
-  # because a skipped gate would count as passing.
-  gate:
-    name: Crates gate
-    needs: [changes, dry-run]
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - env:
-          NEEDS: ${{ toJSON(needs) }}
-        run: python3 scripts/ci-gate verdict

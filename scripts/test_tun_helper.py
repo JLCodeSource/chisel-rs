@@ -6,8 +6,7 @@ to be is pinned here:
 - the systemd unit grants that one capability and nothing else, runs as an unprivileged user,
   and lets the service reach only /dev/net/tun and the Unix and netlink address families;
 - docs/vpn-helper.md documents the install, the allowed users and the uid check;
-- CI runs the real-TUN test under sudo in its own workflow, and that workflow always reports
-  through a gate job, as the others do (crs-rgax).
+- CI runs the real-TUN test under sudo in rust.yml, whose TUN helper gate always reports, as the others do (crs-rgax).
 """
 
 import re
@@ -19,7 +18,7 @@ from workflow_jobs import WORKFLOWS, job, jobs, needs, condition, top
 ROOT = Path(__file__).resolve().parent.parent
 UNIT = ROOT / "crates" / "tun-helper" / "systemd" / "chisel-tun-helper.service"
 DOC = ROOT / "docs" / "vpn-helper.md"
-WORKFLOW = WORKFLOWS / "tun-helper.yml"
+WORKFLOW = WORKFLOWS / "rust.yml"
 
 
 def settings(text):
@@ -86,15 +85,18 @@ class Workflow(unittest.TestCase):
         self.assertIn("SKIPPED", test, "the job must fail if the test skipped itself")
 
     def test_a_gate_always_reports(self):
-        self.assertEqual(list(jobs(self.text)), ["changes", "real-tun", "gate"])
-        gate = job(self.text, "gate")
-        self.assertEqual(needs(gate), ["changes", "real-tun"])
+        gate = job(self.text, "tun-gate")
+        self.assertIn("    name: TUN helper gate\n", gate)
+        self.assertEqual(needs(gate), ["tun-changes", "real-tun"])
+        self.assertEqual(needs(job(self.text, "real-tun")), ["tun-changes"])
         self.assertEqual(condition(gate), "always()")
         self.assertIn("ci-gate verdict", gate)
 
     def test_it_runs_when_the_helper_changes(self):
-        self.assertIn("crates/tun-helper/**", top(self.text))
-        self.assertIn("ci-gate changes", job(self.text, "changes"))
+        changes = job(self.text, "tun-changes")
+        self.assertIn("crates/tun-helper/**", changes)
+        self.assertIn("BEFORE: ${{ github.event.before }}", changes)
+        self.assertIn("ci-gate changes", changes)
 
     def test_it_runs_in_the_merge_queue(self):
         self.assertRegex(top(self.text), r"(?m)^  merge_group:")

@@ -89,7 +89,7 @@ class WorkflowLayout(unittest.TestCase):
 
     def test_the_nightly_workflow_runs_the_fuzz_long_run_and_the_kex_cost(self):
         text = workflow("nightly.yml")
-        for job_id, which in (("fuzz", "fuzz"), ("kex-cost", "kex-cost")):
+        for job_id, which in (("fuzz-long", "fuzz"), ("kex-cost", "kex-cost")):
             self.assertIn(f"inputs.job == '{which}'", jobs(text)[job_id])
 
     def test_the_workflow_count_only_goes_down(self):

@@ -52,7 +52,7 @@ target on stable. That is what a pull request runs first.
 
 ## In CI
 
-`.github/workflows/fuzz.yml`, on GitHub-hosted runners only.
+`.github/workflows/rust.yml` (pull requests: jobs `fuzz-replay` and `fuzz`) and `.github/workflows/nightly.yml` (job `fuzz-long`), on GitHub-hosted runners only.
 
 **Pull requests** that touch `crates/core`, `crates/tunnel`, `crates/server`, `vendor/`, `fixtures/`
 or `fuzz/` get:
@@ -66,7 +66,7 @@ or `fuzz/` get:
   fail the PR: it shows as a warning in the job summary, and the input is uploaded as the
   `fuzz-<target>-crash` artifact (its Base64 is also in the job log).
 
-**Weekly** (Wednesday) and **on demand** (`gh workflow run fuzz.yml -f seconds=600`) runs fuzz each
+**Weekly** (Wednesday) and **on demand** (`gh workflow run nightly.yml -f job=fuzz -f seconds=600`) runs fuzz each
 target for **10 minutes**, and a finding **fails the run**. That's where new findings are meant to
 surface, to be triaged as below.
 
@@ -97,7 +97,7 @@ keeps the input.
    `TARGETS`, and give it seeds in `seeds()`.
 2. Add `fuzz/fuzz_targets/<name>.rs` (copy one of the others) and a `[[bin]]` entry in
    `fuzz/Cargo.toml`.
-3. Add it to the matrix in `.github/workflows/fuzz.yml`.
+3. Add it to the matrix of both jobs, `fuzz` in `.github/workflows/rust.yml` and `fuzz-long` in `.github/workflows/nightly.yml`.
 4. If the parser is not public, expose it in the crate's hidden `fuzzing` module, behind that
    crate's `fuzzing` feature (as `chisel-rs-core` and `chisel-rs-server` do). These modules are
    not an API.

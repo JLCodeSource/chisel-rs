@@ -21,8 +21,8 @@ import unittest
 
 from workflow_jobs import ROOT, WORKFLOWS, job, jobs, top
 
-WORKFLOW = WORKFLOWS / "semver.yml"
-PATHS = '["crates/**", "vendor/**", "Cargo.toml", "Cargo.lock", ".github/workflows/semver.yml"]'
+WORKFLOW = WORKFLOWS / "rust.yml"
+PATHS = '["crates/**", "vendor/**", "Cargo.toml", "Cargo.lock", ".github/workflows/rust.yml"]'
 CORE_LIB = ROOT / "crates" / "core" / "src" / "lib.rs"
 CHISEL_RS_LIB = ROOT / "crates" / "cli" / "src" / "lib.rs"
 # A top-level item with the attribute and doc lines just above it.
@@ -71,10 +71,13 @@ def commands():
 class SemverChecks(unittest.TestCase):
     def test_runs_on_pull_requests_and_pushes_to_dev_and_main(self):
         triggers = top(workflow())
-        self.assertIn(f"  push:\n    branches: [main, dev]\n    paths: {PATHS}\n", triggers)
-        # Pull requests filter the same paths in a job, so the gate always reports (crs-rgax).
-        self.assertIn("  pull_request:\n    branches: [main, dev]\n", triggers)
-        self.assertIn(f"          PATHS: '{PATHS}'\n", jobs(workflow())["changes"])
+        # Pushes and pull requests filter the same paths in a job, so the gate always reports
+        # (crs-rgax); a push's filter is taken from the event's `before` (crs-n0pf).
+        self.assertIn("  push:\n    branches: [main, dev, master]\n", triggers)
+        self.assertIn("  pull_request:\n", triggers)
+        changes = jobs(workflow())["semver-changes"]
+        self.assertIn(f"          PATHS: '{PATHS}'\n", changes)
+        self.assertIn("BEFORE: ${{ github.event.before }}", changes)
 
     def test_pins_the_cargo_semver_checks_version(self):
         self.assertRegex(job(workflow(), "semver-checks"), r"tool: cargo-semver-checks@\d+\.\d+\.\d+\n")
@@ -103,7 +106,7 @@ class SemverChecks(unittest.TestCase):
     def test_publishing_docs_describe_the_check(self):
         docs = (ROOT / "docs" / "publishing.md").read_text()
         self.assertIn(commands()[0], docs)
-        self.assertIn(".github/workflows/semver.yml", docs)
+        self.assertIn(".github/workflows/rust.yml", docs)
         for phrase in (
             "re-exports",
             "no stable API of their own",

@@ -25,25 +25,23 @@ from workflow_jobs import ROOT, condition, gate_problems, jobs, needs, top, work
 SCRIPT = ROOT / "scripts" / "ci-gate"
 ORCHESTRATION = ROOT / "docs" / "orchestration.md"
 
-# Workflow -> its gate job's name (the check a ruleset requires).
-GATES = {
-    "ci.yml": "CI gate",
-    "conformance.yml": "Conformance gate",
-    "crates.yml": "Crates gate",
-    "fuzz.yml": "Fuzz gate",
-    "rust.yml": "Rust gate",
-    "semver.yml": "Semver gate",
-}
-# Real jobs the gate deliberately does not wait for, and why.
-NOT_GATED = {
-    # The coverage report is advisory and slow; the gate never waits for it (pf-wrt).
-    "conformance.yml": {"coverage"},
-    # Publishing runs only for a release or by hand, never on a pull request.
-    "crates.yml": {"publish"},
-}
-# Real jobs that are not path-filtered.
-UNFILTERED = {"crates.yml": {"publish"}}
-FILTERED_IF = "needs.changes.outputs.run == 'true'"
+# Each path-filtered part of a workflow: (file, its `changes` job, its gate job, the gate's name
+# (the check a ruleset requires), the real jobs the gate waits for). A file holds several parts
+# once workflows are merged (crs-n0pf), so a part's filter and gate carry a prefix.
+PARTS = [
+    ("rust.yml", "changes", "gate", "Rust gate", {"rust", "doc", "russh", "os", "tun"}),
+    ("rust.yml", "ci-changes", "ci-gate", "CI gate", {"ci-test"}),
+    ("rust.yml", "semver-changes", "semver-gate", "Semver gate", {"semver-checks"}),
+    ("rust.yml", "crates-changes", "crates-gate", "Crates gate", {"dry-run"}),
+    ("rust.yml", "fuzz-changes", "fuzz-gate", "Fuzz gate", {"fuzz-replay", "fuzz"}),
+    ("conformance.yml", "changes", "gate", "Conformance gate",
+     {"unit", "build", "combo", "extended-combo", "ext", "ratchet"}),
+    ("checks.yml", "deny-changes", "deny-gate", "Deny gate", {"deny"}),
+]
+# Real jobs of those files that no gate waits for, and why.
+#  * conformance.yml `coverage`: advisory and slow (pf-wrt).
+#  * conformance.yml `platform`, with its filter: not a required check (docs/conformance-platforms.md).
+#  * rust.yml `tun`-helper's parts: their own gate, tested in test_tun_helper.py.
 STATUS_FUNCTIONS = re.compile(r"always\(\)|cancelled\(\)|failure\(\)|success\(\)")
 
 _script = []
@@ -58,21 +56,21 @@ def script():
 
 class Workflows(unittest.TestCase):
     def each(self):
-        """(workflow, gate name, text) for each gated workflow; callers open the subTest."""
-        return [(name, check, workflow(name)) for name, check in GATES.items()]
+        """(file, changes id, gate id, check, real jobs, text) per part; callers open the subTest."""
+        return [(f, c, g, check, real, workflow(f)) for f, c, g, check, real in PARTS]
 
     def test_pull_requests_always_start_the_workflow(self):
-        for name, _, text in self.each():
+        for name in sorted({f for f, *_ in PARTS}):
             with self.subTest(workflow=name):
-                m = re.search(r"(?ms)^  pull_request:\n(.*?)(?=^  \S|\Z)", top(text))
+                m = re.search(r"(?ms)^  pull_request:\n(.*?)(?=^  \S|\Z)", top(workflow(name)))
                 self.assertIsNotNone(m, "no pull_request trigger")
                 self.assertNotRegex(m.group(1), r"paths(-ignore)?:")
 
     def test_a_changes_job_filters_the_paths(self):
-        for name, _, text in self.each():
-            with self.subTest(workflow=name):
-                changes = jobs(text).get("changes")
-                self.assertIsNotNone(changes, "no `changes` job")
+        for name, c, _, check, _, text in self.each():
+            with self.subTest(part=check):
+                changes = jobs(text).get(c)
+                self.assertIsNotNone(changes, f"no `{c}` job")
                 self.assertEqual(needs(changes), [])
                 self.assertIn("fetch-depth: 2", changes)
                 self.assertIn("run: python3 scripts/ci-gate changes >> \"$GITHUB_OUTPUT\"", changes)
@@ -80,54 +78,55 @@ class Workflows(unittest.TestCase):
                 self.assertRegex(changes, r"\n          PATHS(_IGNORE)?: '\[.+\]'\n")
 
     def test_every_real_job_waits_for_the_filter(self):
-        for name, _, text in self.each():
-            with self.subTest(workflow=name):
+        for name, c, _, check, real, text in self.each():
+            with self.subTest(part=check):
                 all_jobs = jobs(text)
-                real = set(all_jobs) - {"changes", "gate"} - UNFILTERED.get(name, set())
+                filtered = f"needs.{c}.outputs.run == 'true'"
 
                 def reaches_changes(job_id):
                     deps = needs(all_jobs[job_id])
-                    return "changes" in deps or any(reaches_changes(d) for d in deps)
+                    return c in deps or any(reaches_changes(d) for d in deps)
 
                 for job_id in sorted(real):
                     with self.subTest(job=job_id):
                         body = all_jobs[job_id]
-                        if "changes" in needs(body):
-                            self.assertIn(FILTERED_IF, condition(body))
+                        if c in needs(body):
+                            self.assertIn(filtered, condition(body))
                         else:
                             self.assertTrue(reaches_changes(job_id), "not filtered")
                             # A status function would run it even when its filtered needs were skipped.
                             self.assertNotRegex(condition(body), STATUS_FUNCTIONS)
 
-    def test_the_gate_needs_every_real_job(self):
-        for name, check, text in self.each():
-            with self.subTest(workflow=name):
-                all_jobs = jobs(text)
-                g = all_jobs.get("gate")
-                self.assertIsNotNone(g, "no `gate` job")
-                self.assertIn(f"    name: {check}\n", g)
-                expected = set(all_jobs) - {"gate"} - NOT_GATED.get(name, set())
-                self.assertEqual(sorted(needs(g)), sorted(expected))
-                self.assertEqual(condition(g), "always()")
-                self.assertIn("NEEDS: ${{ toJSON(needs) }}", g)
-                self.assertIn("run: python3 scripts/ci-gate verdict", g)
+    def test_the_gate_needs_its_filter_and_every_real_job(self):
+        for name, c, g, check, real, text in self.each():
+            with self.subTest(part=check):
+                gate = jobs(text).get(g)
+                self.assertIsNotNone(gate, f"no `{g}` job")
+                self.assertIn(f"    name: {check}\n", gate)
+                self.assertEqual(sorted(needs(gate)), sorted(real | {c}))
+                self.assertEqual(condition(gate), "always()")
+                self.assertIn("NEEDS: ${{ toJSON(needs) }}", gate)
+                self.assertIn("run: python3 scripts/ci-gate verdict", gate)
 
-    def test_checks_has_a_filtered_deny_with_its_own_gate(self):
-        """checks.yml holds several workflows' jobs, so its filter and gate carry the `deny-` prefix."""
-        text = workflow("checks.yml")
-        self.assertEqual(gate_problems(text, ["deny-changes", "deny"], "deny-gate"), [])
-        all_jobs = jobs(text)
-        self.assertIn("fetch-depth: 2", all_jobs["deny-changes"])
-        self.assertIn("scripts/ci-gate changes", all_jobs["deny-changes"])
-        self.assertEqual(needs(all_jobs["deny"]), ["deny-changes"])
-        self.assertIn("needs.deny-changes.outputs.run == 'true'", condition(all_jobs["deny"]))
-        self.assertIn("    name: Deny gate\n", all_jobs["deny-gate"])
+    def test_every_real_job_of_a_gated_workflow_is_gated_or_listed_here(self):
+        """A job added to rust.yml, conformance.yml or checks.yml must join a part or be listed."""
+        apart = {
+            "rust.yml": {"tun-changes", "real-tun", "tun-gate", "semver-changes", "semver-gate",
+                         "ci-changes", "ci-gate", "crates-changes", "crates-gate", "fuzz-changes",
+                         "fuzz-gate", "changes", "gate"},
+            "conformance.yml": {"changes", "gate", "coverage", "platforms-changes", "platform"},
+            "checks.yml": {"commit-lint", "scripts-tests", "codespell", "gitleaks", "secrets-gate",
+                           "deny-changes", "deny-gate"},
+        }
+        for name, listed in apart.items():
+            parts = set().union(*(real for f, _, _, _, real in PARTS if f == name))
+            self.assertEqual(set(jobs(workflow(name))) - parts - listed, set(), name)
 
     def test_the_rulesets_require_every_gate(self):
         docs = ORCHESTRATION.read_text()
         section = docs[docs.index("## Branch protection") :]
         section = section[: section.index("\n## ", 1)]
-        for check in GATES.values():
+        for _, _, _, check, _ in PARTS:
             with self.subTest(check=check):
                 self.assertIn(f"`{check}`", section)
 

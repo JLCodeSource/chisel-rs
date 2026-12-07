@@ -109,5 +109,5 @@ question (it is `publish = false` today).
 Unit tests cover the command parsing, the name rules, the peer-uid check, descriptor passing over
 a socketpair and whole sessions against a recording backend, none of which need root. The
 real-TUN test (`crates/tun-helper/tests/real_tun.rs`) needs root and `/dev/net/tun`, and skips
-with its reason otherwise; CI runs it under `sudo` in `tun-helper.yml` and fails the job if it
+with its reason otherwise; CI runs it under `sudo` in `rust.yml` (job `real-tun`) and fails the job if it
 skipped.
