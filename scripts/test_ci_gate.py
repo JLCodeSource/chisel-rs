@@ -135,7 +135,7 @@ class Workflows(unittest.TestCase):
 def run(argv, env):
     out = io.StringIO()
     with redirect_stdout(out):
-        code = script().main(argv, env, changed_files=lambda: FILES)
+        code = script().main(argv, env, changed_files=lambda before=None: FILES)
     return code, out.getvalue()
 
 
@@ -195,6 +195,67 @@ class Changes(unittest.TestCase):
         for env in (pr, {**pr, "PATHS": "[]", "PATHS_IGNORE": "[]"}):
             with self.subTest(env=env), self.assertRaises(SystemExit):
                 run(["changes"], env)
+
+
+class PushChanges(unittest.TestCase):
+    """A push is filtered like a pull request when its job says where it started (crs-n0pf):
+    BEFORE is the event's `before`, and the changed files are BEFORE..HEAD."""
+
+    SHA = "1" * 40
+
+    def changes(self, env, files=FILES):
+        asked = []
+
+        def changed_files(before=None):
+            asked.append(before)
+            return files
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = script().main(["changes"], {"EVENT": "push", **env}, changed_files=changed_files)
+        return code, out.getvalue(), asked
+
+    def test_a_push_diffs_from_before_and_applies_the_paths(self):
+        env = {"BEFORE": self.SHA, "PATHS": '["crates/**"]'}
+        self.assertEqual(self.changes(env), (0, "run=true\n", [self.SHA]))
+        self.assertEqual(self.changes({**env, "PATHS": '["fuzz/**"]'}), (0, "run=false\n", [self.SHA]))
+
+    def test_a_push_applies_paths_ignore_too(self):
+        env = {"BEFORE": self.SHA, "PATHS_IGNORE": '["docs/**", "crates/**"]'}
+        self.assertEqual(self.changes(env)[1], "run=false\n")
+        self.assertEqual(self.changes({**env, "PATHS_IGNORE": '["docs/**"]'})[1], "run=true\n")
+
+    def test_a_new_branch_or_a_force_push_runs_everything_without_a_diff(self):
+        for before in ("", "0" * 40):
+            with self.subTest(before=before):
+                env = {"BEFORE": before, "PATHS": '["fuzz/**"]'}
+                self.assertEqual(self.changes(env), (0, "run=true\n", []))
+
+    def test_a_before_that_cannot_be_diffed_runs_everything(self):
+        env = {"BEFORE": self.SHA, "PATHS": '["fuzz/**"]'}
+        self.assertEqual(self.changes(env, files=None)[1], "run=true\n")
+
+    def test_a_push_can_have_its_own_filter(self):
+        env = {"BEFORE": self.SHA, "PATHS": '["nope/**"]', "PUSH_PATHS_IGNORE": '["docs/**"]'}
+        self.assertEqual(self.changes(env)[1], "run=true\n")
+
+    def test_a_push_job_without_before_still_runs_always(self):
+        self.assertEqual(self.changes({"PATHS": '["fuzz/**"]'}), (0, "run=true\n", []))
+
+    def test_the_git_diff_of_a_push_names_before_and_falls_back_to_none(self):
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            raise script().subprocess.CalledProcessError(128, cmd)
+
+        real = script().subprocess.run
+        script().subprocess.run = fake_run
+        try:
+            self.assertIsNone(script().git_changed_files(self.SHA))
+        finally:
+            script().subprocess.run = real
+        self.assertIn(["git", "diff", "--name-only", "--no-renames", self.SHA, "HEAD"], calls)
 
 
 class Verdict(unittest.TestCase):
