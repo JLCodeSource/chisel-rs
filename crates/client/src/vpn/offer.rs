@@ -3,14 +3,17 @@
 //! server opens into them.
 
 use std::fmt;
+use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use chisel_core::extensions::Extensions;
 use chisel_core::mappings::Proto;
-use chisel_core::offers::{OfferReply, OfferRequest, check_flow};
-use chisel_core::vpn::{FlowOpen, OFFER, OFFER_CAPABILITY, TCP, UDP, list, wire_name};
+use chisel_core::offers::{OfferReply, OfferRequest, check_flow, check_name, screen_resolved};
+use chisel_core::vpn::{
+    FlowOpen, NameFlowOpen, OFFER, OFFER_CAPABILITY, TCP, UDP, list, wire_name,
+};
 use chisel_tunnel::ssh::prohibited;
 use chisel_tunnel::stats::counted_pipe;
 use chisel_tunnel::udp::Limits;
@@ -92,12 +95,74 @@ impl std::error::Error for OfferError {}
 /// What a connection's server may open flows into: the connection's domain, and the offers it
 /// accepted.
 #[derive(Debug, Default)]
-pub(super) struct Incoming(Mutex<Option<(String, Vec<chisel_core::offers::Offer>)>>);
+pub(super) struct Incoming(
+    Mutex<Option<(String, Vec<chisel_core::offers::Offer>)>>,
+    /// The port the offered resolvers answer on: 0 is 53, anything else is a test's.
+    std::sync::atomic::AtomicU16,
+);
 
 impl Vpn {
     /// The port the offered resolvers answer on, 53 but for tests (0013 §15.2).
     #[cfg(test)]
-    pub(super) fn set_dns_port(&self, _port: u16) {}
+    pub(super) fn set_dns_port(&self, port: u16) {
+        self.incoming
+            .1
+            .store(port, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn dns_port(&self) -> u16 {
+        match self.incoming.1.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => 53,
+            port => port,
+        }
+    }
+
+    /// The address a name flow dials (0013 §15.2): the name must be one an accepted offer
+    /// answers for, and of the addresses this client resolves it to, the first inside the
+    /// accepted offers.
+    async fn resolved(
+        &self,
+        offers: &[chisel_core::offers::Offer],
+        proto: Proto,
+        open: &NameFlowOpen,
+        wait: Duration,
+    ) -> Result<SocketAddr, String> {
+        let offer = check_name(offers, &open.name).map_err(|why| why.to_string())?;
+        let found = self.resolve_name(offer, &open.name, open.port, wait).await;
+        screen_resolved(offers, &found, open.port, proto)
+            .first()
+            .copied()
+            .ok_or_else(|| "it resolves to nothing inside the accepted offers".to_owned())
+    }
+
+    /// The addresses the owner finds for `name` (0013 §15.2): its offer's resolvers in order,
+    /// else the OS resolver of this host.
+    async fn resolve_name(
+        &self,
+        offer: &chisel_core::offers::Offer,
+        name: &str,
+        port: u16,
+        wait: Duration,
+    ) -> Vec<IpAddr> {
+        if offer.resolvers().is_empty() {
+            return match tokio::net::lookup_host((name, port)).await {
+                Ok(found) => found.map(|a| a.ip()).collect(),
+                Err(e) => {
+                    debug!(self.log, "VPN: lookup {name}: {e}");
+                    Vec::new()
+                }
+            };
+        }
+        for resolver in offer.resolvers() {
+            let at = SocketAddr::new(*resolver, self.dns_port());
+            match super::dns::lookup_udp(at, name, wait).await {
+                Ok(found) if !found.is_empty() => return found,
+                Ok(_) => {}
+                Err(e) => debug!(self.log, "VPN: lookup {name} at {resolver}: {e}"),
+            }
+        }
+        Vec::new()
+    }
 }
 
 impl Vpn {
@@ -228,12 +293,28 @@ impl Vpn {
         };
         let dst = match serde_json::from_slice::<FlowOpen>(data) {
             Ok(open) => open.dst,
-            Err(e) => {
-                reply
-                    .reject(prohibited(&format!("invalid vpn flow: {e}")))
-                    .await;
-                return;
-            }
+            Err(address_err) => match serde_json::from_slice::<NameFlowOpen>(data) {
+                // A name: this client resolves it (0013 §15.2).
+                Ok(open) => match self.resolved(&offers, proto, &open, dial_timeout).await {
+                    Ok(dst) => dst,
+                    Err(why) => {
+                        info!(log, "VPN: Denied {proto} flow to {}: {why}", open.name);
+                        reply
+                            .reject(prohibited(&format!(
+                                "vpn flow to {} not allowed: {why}",
+                                open.name
+                            )))
+                            .await;
+                        return;
+                    }
+                },
+                Err(_) => {
+                    reply
+                        .reject(prohibited(&format!("invalid vpn flow: {address_err}")))
+                        .await;
+                    return;
+                }
+            },
         };
         if let Err(why) = check_flow(&offers, dst, proto) {
             info!(log, "VPN: Denied {proto} flow to {dst}: {why}");
@@ -283,15 +364,22 @@ impl Vpn {
     ) -> Vec<chisel_core::offers::Offer> {
         accepted
             .into_iter()
-            .filter(|a| {
-                let own = self.offers.iter().any(|o| a.covered_by(o));
-                if !own {
+            .filter_map(|a| {
+                let own = self.offers.iter().find(|o| a.covered_by(o));
+                let Some(own) = own else {
                     info!(
                         self.log,
                         "VPN: ignoring offer {a} the server accepted: not one of ours"
                     );
-                }
-                own
+                    return None;
+                };
+                // The names too: the server never widens what this client answers for.
+                let resolvers = a.resolvers().iter().filter(|r| own.resolvers().contains(r));
+                let domains = a.domains().iter().filter(|d| own.domains().contains(d));
+                Some(
+                    a.clone()
+                        .with_names(resolvers.copied().collect(), domains.cloned().collect()),
+                )
             })
             .collect()
     }
