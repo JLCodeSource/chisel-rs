@@ -422,7 +422,7 @@ class WorkflowTest(unittest.TestCase):
     """The CI workflow lints pull requests too, over base..head (crs-8wt)."""
 
     def setUp(self):
-        self.workflow = workflow("commit-lint.yml")
+        self.workflow = workflow("checks.yml")
 
     def test_runs_on_pull_requests(self):
         on = self.workflow.split("\npermissions:", 1)[0]

@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 AGENTS = ROOT / "AGENTS.md"
 
-# CI runs both over every push (commit-lint.yml, the scripts-tests job); each needs `--check`.
+# CI runs both over every push (checks.yml, the scripts-tests job); each needs `--check`.
 PUSH_CHECKS = [
     "python3 scripts/readme-status --check",
     "scripts/behaviour-check --check",

@@ -20,7 +20,7 @@ import unittest
 from contextlib import redirect_stdout
 
 from script_module import load_script
-from workflow_jobs import ROOT, condition, jobs, needs, top, workflow
+from workflow_jobs import ROOT, condition, gate_problems, jobs, needs, top, workflow
 
 SCRIPT = ROOT / "scripts" / "ci-gate"
 ORCHESTRATION = ROOT / "docs" / "orchestration.md"
@@ -30,7 +30,6 @@ GATES = {
     "ci.yml": "CI gate",
     "conformance.yml": "Conformance gate",
     "crates.yml": "Crates gate",
-    "deny.yml": "Deny gate",
     "fuzz.yml": "Fuzz gate",
     "rust.yml": "Rust gate",
     "semver.yml": "Semver gate",
@@ -112,6 +111,17 @@ class Workflows(unittest.TestCase):
                 self.assertEqual(condition(g), "always()")
                 self.assertIn("NEEDS: ${{ toJSON(needs) }}", g)
                 self.assertIn("run: python3 scripts/ci-gate verdict", g)
+
+    def test_checks_has_a_filtered_deny_with_its_own_gate(self):
+        """checks.yml holds several workflows' jobs, so its filter and gate carry the `deny-` prefix."""
+        text = workflow("checks.yml")
+        self.assertEqual(gate_problems(text, ["deny-changes", "deny"], "deny-gate"), [])
+        all_jobs = jobs(text)
+        self.assertIn("fetch-depth: 2", all_jobs["deny-changes"])
+        self.assertIn("scripts/ci-gate changes", all_jobs["deny-changes"])
+        self.assertEqual(needs(all_jobs["deny"]), ["deny-changes"])
+        self.assertIn("needs.deny-changes.outputs.run == 'true'", condition(all_jobs["deny"]))
+        self.assertIn("    name: Deny gate\n", all_jobs["deny-gate"])
 
     def test_the_rulesets_require_every_gate(self):
         docs = ORCHESTRATION.read_text()

@@ -19,7 +19,7 @@ from workflow_jobs import WORKFLOWS, gate_problems, job, jobs, top
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / ".gitleaks.toml"
-WORKFLOW = WORKFLOWS / "secrets.yml"
+WORKFLOW = WORKFLOWS / "checks.yml"
 
 # A PEM private key block with its body, as a source literal, a JSON string or a file. A mention
 # of the header alone (a format string, a doc) has no body and is not key material.
@@ -134,8 +134,8 @@ class Workflow(unittest.TestCase):
         self.assertIn("fetch-depth: 0", scan)
 
     def test_a_gate_always_reports(self):
-        self.assertEqual(list(jobs(self.text)), ["gitleaks", "gate"])
-        self.assertEqual(gate_problems(self.text, ["gitleaks"]), [])
+        self.assertIn("secrets-gate", jobs(self.text))
+        self.assertEqual(gate_problems(self.text, ["gitleaks"], "secrets-gate"), [])
 
 
 if __name__ == "__main__":

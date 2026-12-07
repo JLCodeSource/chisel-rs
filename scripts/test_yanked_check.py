@@ -18,7 +18,7 @@ from workflow_jobs import WORKFLOWS
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "yanked-check"
-WORKFLOW = WORKFLOWS / "commit-lint.yml"
+WORKFLOW = WORKFLOWS / "checks.yml"
 SCHEDULED = WORKFLOWS / "nightly.yml"
 
 LOCK = """\
