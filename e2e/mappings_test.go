@@ -6,7 +6,6 @@ package e2e
 // well as the successes, and names the refusal's code.
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -23,15 +22,7 @@ const (
 // it with `via`. It returns once the client is connected.
 func mappingsEnv(t *testing.T, svc, via string, policy map[string]any) {
 	t.Helper()
-	private, public := newKey(t)
-	ids, _ := json.Marshal(map[string]any{"alice": map[string]any{
-		"keys": []string{public}, "mappings": policy,
-	}})
-	put(t, "client", "/tmp/id_ed25519", private)
-	put(t, svc, "/tmp/identities.json", string(ids))
-	process(t, svc, "mapserver", "chisel-rs server --port 8081 --extended --extension-domain "+domain+
-		" --identities /tmp/identities.json --mappings-audit /tmp/audit.jsonl")
-	waitLog(t, svc, "mapserver", "Listening")
+	identityServer(t, svc, "mapserver", "--mappings-audit /tmp/audit.jsonl", map[string]any{"mappings": policy})
 	process(t, "client", "mapclient", rust("--identity /tmp/id_ed25519 --control "+controlSock+" "+via))
 	waitLog(t, "client", "mapclient", "Connected")
 }

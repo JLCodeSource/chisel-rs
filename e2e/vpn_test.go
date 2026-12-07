@@ -97,6 +97,22 @@ func ip(t *testing.T, svc string) string {
 	return ipsOf(t, svc)[0]
 }
 
+// identityServer starts a chisel-rs server on svc (port 8081, as `name`, with the extra flags)
+// whose identity alice has a fresh key and the given permissions (the identities file's other
+// fields), and puts the key in the client's container at /tmp/id_ed25519. It returns once the
+// server listens.
+func identityServer(t *testing.T, svc, name, flags string, permissions map[string]any) {
+	t.Helper()
+	private, public := newKey(t)
+	permissions["keys"] = []string{public}
+	ids, _ := json.Marshal(map[string]any{"alice": permissions})
+	put(t, "client", "/tmp/id_ed25519", private)
+	put(t, svc, "/tmp/identities.json", string(ids))
+	process(t, svc, name, "chisel-rs server --port 8081 --extended --extension-domain "+domain+
+		" --identities /tmp/identities.json "+flags)
+	waitLog(t, svc, name, "Listening")
+}
+
 // vpn starts a chisel-rs server with --vpn on container svc (port 8080 is the hop servers'
 // own, so it listens on 8081) whose identity alice may reach allow, and a client on the edge
 // that reaches it with `via` (the server's address, or a --chain of hops, then the server),
@@ -104,15 +120,7 @@ func ip(t *testing.T, svc string) string {
 // has granted the VPN.
 func vpn(t *testing.T, svc, via string, allow ...string) {
 	t.Helper()
-	private, public := newKey(t)
-	ids, _ := json.Marshal(map[string]any{"alice": map[string]any{
-		"keys": []string{public}, "remotes": []string{"*"}, "vpn": map[string]any{"allow": allow},
-	}})
-	put(t, "client", "/tmp/id_ed25519", private)
-	put(t, svc, "/tmp/identities.json", string(ids))
-	process(t, svc, "vpnserver", "chisel-rs server --port 8081 --extended --extension-domain "+domain+
-		" --identities /tmp/identities.json --vpn")
-	waitLog(t, svc, "vpnserver", "Listening")
+	identityServer(t, svc, "vpnserver", "--vpn", map[string]any{"remotes": []string{"*"}, "vpn": map[string]any{"allow": allow}})
 	process(t, "client", "vpnclient", rust("--identity /tmp/id_ed25519 --vpn-socks "+vpnSocksAddr+
 		" --vpn-http "+vpnHTTPAddr+" "+via))
 	waitLog(t, "client", "vpnclient", "VPN: routes")
