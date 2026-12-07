@@ -463,7 +463,7 @@ extended-but-alone lane (0005 §5) must stay green with `vpn-offer` compiled in.
    yet (§10 is crs-10g.19's), so `@local`'s allow list is `--vpn-offer-local`, repeatable,
    written without its source; the file will replace it. SOCKS5 `UDP ASSOCIATE` is not served
    (it answers `command not supported`): file it as its own bead. A VPN client's own flow into
-   an offered or offerable prefix is refused now rather than egressed (B-224), and step 5
+   an offered or offerable prefix is refused now rather than egressed (B-254), and step 5
    replaces the refusal by routing to the owner. ICMP through the VPN to those prefixes is not
    checked yet.
 4. **Client CLI and embedding API:** `--vpn-offer`, refusal reporting, exit rule; the ext suite
