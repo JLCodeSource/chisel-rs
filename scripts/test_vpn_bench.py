@@ -7,9 +7,12 @@ report.
 """
 
 import socket
+import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import vpn_bench as vb
 
@@ -169,10 +172,6 @@ class Contenders(unittest.TestCase):
 class WireGuard(unittest.TestCase):
     def wg_set_calls(self):
         """The `wg set` argument lists start_wireguard runs, with `run` recorded, not executed."""
-        import tempfile
-        from types import SimpleNamespace
-        from unittest import mock
-
         calls = []
         self.inputs = {}
 
