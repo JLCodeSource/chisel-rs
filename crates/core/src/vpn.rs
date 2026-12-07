@@ -131,6 +131,8 @@ impl AllowEntry {
             to: Dest::Net(self.prefix),
             ports: self.ports.clone(),
             proto: self.proto,
+            domains: Vec::new(),
+            resolvers: Vec::new(),
         }
     }
 }

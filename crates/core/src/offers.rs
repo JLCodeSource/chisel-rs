@@ -23,9 +23,30 @@ pub struct Offer {
     ports: Option<Ports>,
     /// `None`: both protocols.
     proto: Option<Proto>,
+    /// Resolvers on the offering side, inside `net` (0013 §15.1); empty: the owner's OS resolver.
+    resolvers: Vec<IpAddr>,
+    /// DNS suffixes this offer answers for (0013 §15.1); empty: an IP-only offer.
+    domains: Vec<String>,
 }
 
 impl Offer {
+    /// The offer with `resolvers` and `domains` (0013 §15.1).
+    pub fn with_names(mut self, resolvers: Vec<IpAddr>, domains: Vec<String>) -> Offer {
+        self.resolvers = resolvers;
+        self.domains = domains;
+        self
+    }
+
+    /// The resolvers this offer names.
+    pub fn resolvers(&self) -> &[IpAddr] {
+        &self.resolvers
+    }
+
+    /// The suffixes this offer answers for.
+    pub fn domains(&self) -> &[String] {
+        &self.domains
+    }
+
     /// Whether a flow to `port` over `proto` is inside what is offered.
     pub fn allows(&self, port: u16, proto: Proto) -> bool {
         self.ports.as_ref().is_none_or(|p| p.allows(port, true))
@@ -80,7 +101,13 @@ impl FromStr for Offer {
     fn from_str(s: &str) -> Result<Offer, String> {
         let invalid = |why: &str| format!("invalid offer {s:?}: {why}");
         match Rule::parse_target(s.trim()).map_err(|why| invalid(&why))? {
-            (Dest::Net(net), ports, proto) => Ok(Offer { net, ports, proto }),
+            (Dest::Net(net), ports, proto) => Ok(Offer {
+                net,
+                ports,
+                proto,
+                resolvers: Vec::new(),
+                domains: Vec::new(),
+            }),
             (Dest::Any, ..) => Err(invalid("expected a network, not *")),
             (Dest::Host(_), ..) => Err(invalid("expected a network, not a host name")),
         }
@@ -106,6 +133,12 @@ pub enum Code {
     NotAuthorised,
     Overlap,
     Invalid,
+    /// A suffix outside the identity's `domains` (0013 §15.1).
+    DomainNotAuthorised,
+    /// A suffix equal to, or nested with, one another identity holds (0013 §15.1).
+    DomainOverlap,
+    /// A resolver outside the offer's network, or not one the rule names (0013 §15.1).
+    ResolverOutsideOffer,
 }
 
 impl Code {
@@ -114,6 +147,9 @@ impl Code {
             Code::NotAuthorised => "not-authorised",
             Code::Overlap => "overlap",
             Code::Invalid => "invalid",
+            Code::DomainNotAuthorised => "domain-not-authorised",
+            Code::DomainOverlap => "domain-overlap",
+            Code::ResolverOutsideOffer => "resolver-outside-offer",
         }
     }
 }
@@ -222,6 +258,10 @@ pub struct WireOffer {
     pub ports: Option<String>,
     #[serde(rename = "Proto", default, skip_serializing_if = "Option::is_none")]
     pub proto: Option<String>,
+    #[serde(rename = "Resolvers", default, skip_serializing_if = "Vec::is_empty")]
+    pub resolvers: Vec<IpAddr>,
+    #[serde(rename = "Domains", default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<String>,
 }
 
 impl Offer {
@@ -231,6 +271,8 @@ impl Offer {
             net: self.net,
             ports: self.ports.as_ref().map(ToString::to_string),
             proto: self.proto.map(|p| p.to_string()),
+            resolvers: self.resolvers.clone(),
+            domains: self.domains.clone(),
         }
     }
 
@@ -240,6 +282,8 @@ impl Offer {
             net: wire.net,
             ports: wire.ports.as_deref().map(parse_ports).transpose()?,
             proto: wire.proto.as_deref().map(parse_proto).transpose()?,
+            resolvers: wire.resolvers.clone(),
+            domains: wire.domains.clone(),
         })
     }
 }
@@ -423,6 +467,12 @@ impl Registry {
             }
         }
         declared
+    }
+
+    /// Where a flow to the name `name` goes at `now` (0013 §15.2): the owner of the offer with
+    /// the longest suffix matching it.
+    pub fn route_name(&self, _name: &str, _now: Instant) -> Route {
+        Route::Unoffered
     }
 
     /// Where a flow to `ip` goes at `now`: the owner of the narrowest offer holding it,
@@ -675,6 +725,8 @@ mod tests {
             net: net("10.0.0.0/8"),
             ports: ports.map(Into::into),
             proto: proto.map(Into::into),
+            resolvers: Vec::new(),
+            domains: Vec::new(),
         };
         assert!(Offer::from_wire(&wire(Some("0"), None)).is_err());
         assert!(Offer::from_wire(&wire(Some("22,"), None)).is_err());
@@ -1009,5 +1061,277 @@ mod tests {
             .map(|c| c.as_str())
             .collect();
         assert_eq!(codes, ["not-authorised", "overlap", "invalid"]);
+    }
+
+    // ---- names in offers (0013 §15, crs-8q30) ----
+
+    /// An `offer` rule in its object form, with the suffixes and resolvers it may claim.
+    fn named_rule(to: &str, domains: &[&str], resolvers: &[&str]) -> Rule {
+        serde_json::from_value(serde_json::json!({
+            "to": to, "domains": domains, "resolvers": resolvers,
+        }))
+        .unwrap_or_else(|e| panic!("{to}: {e}"))
+    }
+
+    fn named_offer(net: &str, resolvers: &[&str], domains: &[&str]) -> Offer {
+        offer(net).with_names(
+            resolvers.iter().map(|r| ip(r)).collect(),
+            domains.iter().map(|d| (*d).to_owned()).collect(),
+        )
+    }
+
+    fn declare_named(
+        reg: &mut Registry,
+        who: &str,
+        offers: Vec<Offer>,
+        rules: &[Rule],
+        now: Instant,
+    ) -> Declared {
+        reg.declare(who, offers, rules, &limits(), now)
+    }
+
+    fn codes(d: &Declared) -> Vec<&'static str> {
+        d.refused.iter().map(|(_, r)| r.code.as_str()).collect()
+    }
+
+    /// 0013 §15.1: a rule reads `domains` and `resolvers`; a suffix has two labels or more
+    /// (`*.` allowed), and a bad one fails the load.
+    #[test]
+    fn an_offer_rule_reads_domains_and_resolvers_and_rejects_bad_suffixes() {
+        let rule = named_rule(
+            "192.168.1.0/24",
+            &["Home.LAN", "*.corp.example"],
+            &["192.168.1.1"],
+        );
+        assert_eq!(rule.domains, ["home.lan", "*.corp.example"]);
+        assert_eq!(rule.resolvers, [ip("192.168.1.1")]);
+        for bad in [
+            "lan",
+            "*.lan",
+            ".home.lan",
+            "home..lan",
+            "",
+            "a b.lan",
+            "-x.lan",
+        ] {
+            let got = serde_json::from_value::<Rule>(serde_json::json!({
+                "to": "192.168.1.0/24", "domains": [bad],
+            }));
+            assert!(got.is_err(), "{bad:?} should not load");
+        }
+        let got = serde_json::from_value::<Rule>(serde_json::json!({
+            "to": "192.168.1.0/24", "resolvers": ["nas"],
+        }));
+        assert!(got.is_err());
+    }
+
+    /// 0013 §15.1: names ride the wire as `Resolvers` and `Domains`; an offer without them is
+    /// the version 1 shape, byte for byte.
+    #[test]
+    fn names_round_trip_the_wire_and_a_plain_offer_is_unchanged() {
+        let named = named_offer("192.168.1.0/24", &["192.168.1.1"], &["home.lan"]);
+        let json = serde_json::to_string(&named.to_wire()).unwrap();
+        assert_eq!(
+            json,
+            r#"{"Net":"192.168.1.0/24","Resolvers":["192.168.1.1"],"Domains":["home.lan"]}"#
+        );
+        assert_eq!(
+            Offer::from_wire(&serde_json::from_str(&json).unwrap()),
+            Ok(named)
+        );
+        let plain = serde_json::to_string(&offer("10.9.0.0/16").to_wire()).unwrap();
+        assert_eq!(plain, r#"{"Net":"10.9.0.0/16"}"#);
+    }
+
+    /// 0013 §15.1: a suffix is accepted only inside a `domains` entry of the rule that
+    /// authorises the prefix; `*.x` covers `x` and everything under it, `x` only itself.
+    #[test]
+    fn a_suffix_must_lie_inside_the_rules_domains() {
+        let now = Instant::now();
+        let rules = [named_rule(
+            "192.168.1.0/24",
+            &["home.lan", "*.lab.example"],
+            &[],
+        )];
+        let mut reg = Registry::new(HOLD);
+        let got = declare_named(
+            &mut reg,
+            "home",
+            vec![named_offer(
+                "192.168.1.0/24",
+                &[],
+                &["home.lan", "a.lab.example", "lab.example"],
+            )],
+            &rules,
+            now,
+        );
+        assert_eq!(codes(&got), Vec::<&str>::new(), "{got:?}");
+        assert_eq!(
+            got.accepted[0].domains(),
+            ["home.lan", "a.lab.example", "lab.example"]
+        );
+
+        let mut reg = Registry::new(HOLD);
+        let got = declare_named(
+            &mut reg,
+            "home",
+            vec![named_offer("192.168.1.0/24", &[], &["sub.home.lan"])],
+            &rules,
+            now,
+        );
+        assert_eq!(codes(&got), ["domain-not-authorised"]);
+        // The refusal of the names does not refuse the prefix: it is accepted IP-only.
+        assert_eq!(accepted(&got), ["192.168.1.0/24"]);
+        assert!(got.accepted[0].domains().is_empty());
+    }
+
+    /// 0013 §15.1: no `domains` in the rule, no names: the offer stays IP-only.
+    #[test]
+    fn a_rule_without_domains_authorises_no_names() {
+        let mut reg = Registry::new(HOLD);
+        let got = declare_named(
+            &mut reg,
+            "home",
+            vec![named_offer("192.168.1.0/24", &[], &["home.lan"])],
+            &[named_rule("192.168.1.0/24", &[], &[])],
+            Instant::now(),
+        );
+        assert_eq!(codes(&got), ["domain-not-authorised"]);
+        assert_eq!(accepted(&got), ["192.168.1.0/24"]);
+    }
+
+    /// 0013 §15.1: a resolver lies inside its own offer, and inside the rule's `resolvers`
+    /// when the rule names some.
+    #[test]
+    fn a_resolver_must_be_inside_the_offer_and_the_rules_list() {
+        let now = Instant::now();
+        let free = [named_rule("192.168.1.0/24", &["home.lan"], &[])];
+        let mut reg = Registry::new(HOLD);
+        let outside = named_offer("192.168.1.0/24", &["8.8.8.8"], &["home.lan"]);
+        let got = declare_named(&mut reg, "home", vec![outside], &free, now);
+        assert_eq!(codes(&got), ["resolver-outside-offer"]);
+        assert_eq!(accepted(&got), ["192.168.1.0/24"]);
+        assert!(got.accepted[0].domains().is_empty() && got.accepted[0].resolvers().is_empty());
+
+        let bound = [named_rule(
+            "192.168.1.0/24",
+            &["home.lan"],
+            &["192.168.1.53"],
+        )];
+        let mut reg = Registry::new(HOLD);
+        let other = named_offer("192.168.1.0/24", &["192.168.1.99"], &["home.lan"]);
+        assert_eq!(
+            codes(&declare_named(&mut reg, "home", vec![other], &bound, now)),
+            ["resolver-outside-offer"]
+        );
+        let mut reg = Registry::new(HOLD);
+        let ok = named_offer("192.168.1.0/24", &["192.168.1.53"], &["home.lan"]);
+        let got = declare_named(&mut reg, "home", vec![ok], &bound, now);
+        assert!(got.refused.is_empty(), "{got:?}");
+        assert_eq!(got.accepted[0].resolvers(), [ip("192.168.1.53")]);
+    }
+
+    /// 0013 §15.1: two identities never hold the same suffix or one nested in the other, and
+    /// the refusal does not name the other; one identity's own re-declare is not a clash.
+    #[test]
+    fn suffixes_never_overlap_across_identities() {
+        let now = Instant::now();
+        let wild = |net| [named_rule(net, &["*.example"], &[])];
+        let mut reg = Registry::new(HOLD);
+        let a = declare_named(
+            &mut reg,
+            "office",
+            vec![named_offer("192.168.1.0/24", &[], &["corp.example"])],
+            &wild("192.168.1.0/24"),
+            now,
+        );
+        assert!(a.refused.is_empty(), "{a:?}");
+        for claimed in ["corp.example", "sub.corp.example", "example"] {
+            let got = declare_named(
+                &mut reg,
+                "home",
+                vec![named_offer("10.9.0.0/16", &[], &[claimed])],
+                &wild("10.9.0.0/16"),
+                now,
+            );
+            assert_eq!(codes(&got), ["domain-overlap"], "{claimed}");
+            assert_eq!(
+                accepted(&got),
+                ["10.9.0.0/16"],
+                "the prefix is still accepted"
+            );
+            assert_eq!(got.refused[0].1.owner.as_deref(), Some("office"));
+            assert!(!got.refused[0].1.reason.contains("office"));
+        }
+        let again = declare_named(
+            &mut reg,
+            "office",
+            vec![named_offer("192.168.1.0/24", &[], &["corp.example"])],
+            &wild("192.168.1.0/24"),
+            now,
+        );
+        assert!(again.refused.is_empty(), "{again:?}");
+        let sibling = declare_named(
+            &mut reg,
+            "home",
+            vec![named_offer("10.9.0.0/16", &[], &["other.example"])],
+            &wild("10.9.0.0/16"),
+            now,
+        );
+        assert!(sibling.refused.is_empty(), "{sibling:?}");
+    }
+
+    /// 0013 §15.2: a name goes to the owner of the longest matching suffix, case aside and
+    /// with or without a trailing dot; an unmatched name is unoffered, never egress.
+    #[test]
+    fn a_name_routes_to_the_longest_matching_suffix() {
+        let now = Instant::now();
+        let mut reg = Registry::new(HOLD);
+        let rules_a = [named_rule("192.168.1.0/24", &["home.lan"], &[])];
+        declare_named(
+            &mut reg,
+            "home",
+            vec![named_offer("192.168.1.0/24", &[], &["home.lan"])],
+            &rules_a,
+            now,
+        );
+        let owner = |name: &str| match reg.route_name(name, now) {
+            Route::Owned { owner, .. } => Some(owner),
+            _ => None,
+        };
+        assert_eq!(owner("nas.home.lan").as_deref(), Some("home"));
+        assert_eq!(owner("NAS.Home.LAN.").as_deref(), Some("home"));
+        assert_eq!(owner("home.lan").as_deref(), Some("home"));
+        assert_eq!(owner("nas.example.org"), None);
+        assert_eq!(owner("xhome.lan"), None, "a suffix matches whole labels");
+        assert_eq!(reg.route_name("nas.example.org", now), Route::Unoffered);
+    }
+
+    /// 0013 §15.3, §8: a name whose owner is offline within the hold fails at once; after the
+    /// hold the suffix is free for another identity.
+    #[test]
+    fn a_name_of_an_offline_owner_fails_until_the_hold_ends() {
+        let t0 = Instant::now();
+        let mut reg = Registry::new(HOLD);
+        reg.connect("home", t0);
+        let rules = [named_rule("192.168.1.0/24", &["home.lan"], &[])];
+        declare_named(
+            &mut reg,
+            "home",
+            vec![named_offer("192.168.1.0/24", &[], &["home.lan"])],
+            &rules,
+            t0,
+        );
+        reg.disconnect("home", t0);
+        assert_eq!(
+            reg.route_name("nas.home.lan", t0 + Duration::from_secs(5)),
+            Route::Offline {
+                owner: "home".into()
+            }
+        );
+        assert_eq!(
+            reg.route_name("nas.home.lan", t0 + HOLD + Duration::from_secs(1)),
+            Route::Unoffered
+        );
     }
 }

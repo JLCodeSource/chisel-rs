@@ -179,6 +179,11 @@ pub struct Rule {
     pub ports: Option<Ports>,
     /// `None`: both protocols.
     pub proto: Option<Proto>,
+    /// Only on an identity's `offer` rule (0013 §15.1): the DNS suffixes it may claim, lower
+    /// case; `*.home.lan` is that suffix and everything under it.
+    pub domains: Vec<String>,
+    /// Only on an `offer` rule with `domains` (0013 §15.4): the resolvers its offers may name.
+    pub resolvers: Vec<IpAddr>,
 }
 
 pub(crate) fn parse_proto(s: &str) -> Result<Proto, String> {
@@ -228,6 +233,8 @@ impl Rule {
         to: &str,
         ports: Option<&str>,
         proto: Option<&str>,
+        domains: &[String],
+        resolvers: &[String],
     ) -> Result<Rule, String> {
         let from = from.map_or_else(|| Ok(Source::default_source()), Source::parse)?;
         Ok(Rule {
@@ -235,6 +242,14 @@ impl Rule {
             to: Dest::parse(to)?,
             ports: ports.map(parse_ports).transpose()?,
             proto: proto.map(parse_proto).transpose()?,
+            domains: domains.to_vec(),
+            resolvers: resolvers
+                .iter()
+                .map(|r| {
+                    r.parse()
+                        .map_err(|_| format!("resolver {r:?} is not an IP address"))
+                })
+                .collect::<Result<_, _>>()?,
         })
     }
 
@@ -273,6 +288,8 @@ impl FromStr for Rule {
             to,
             ports,
             proto,
+            domains: Vec::new(),
+            resolvers: Vec::new(),
         })
     }
 }
@@ -306,6 +323,10 @@ impl<'de> Deserialize<'de> for Rule {
             to: String,
             ports: Option<String>,
             proto: Option<String>,
+            #[serde(default)]
+            domains: Vec<String>,
+            #[serde(default)]
+            resolvers: Vec<String>,
         }
 
         impl<'de> Visitor<'de> for Form {
@@ -326,6 +347,8 @@ impl<'de> Deserialize<'de> for Rule {
                     &raw.to,
                     raw.ports.as_deref(),
                     raw.proto.as_deref(),
+                    &raw.domains,
+                    &raw.resolvers,
                 )
                 .map_err(|why| {
                     serde::de::Error::custom(format!("invalid rule {:?}: {why}", raw.to))
