@@ -11,9 +11,10 @@ use chisel_core::extensions::{Answer, Capability, Extensions, Negotiation, Offer
 use chisel_core::identities;
 use chisel_core::mappings::Proto;
 use chisel_core::mappings::wire as mappings_wire;
+use chisel_core::policy::Consumer;
 use chisel_core::remote::{Remote, l4_proto};
 use chisel_core::users::User;
-use chisel_core::vpn::{self, VpnPolicy};
+use chisel_core::vpn;
 
 use chisel_core::keys::HostKey;
 use chisel_core::log::Logger;
@@ -757,7 +758,11 @@ impl ChiselHandler {
                 identity: principal.name.clone(),
             });
         }
-        match offers.declare(&principal.name, self.vpn_policy().as_ref(), payload) {
+        match offers.declare(
+            &principal.name,
+            self.vpn_grant().map(|g| g.policy).as_ref(),
+            payload,
+        ) {
             Ok(judged) => {
                 for offer in &judged.accepted {
                     info!(
@@ -817,9 +822,20 @@ impl ChiselHandler {
         self.options.identities.as_ref()?.vpn_grant(name)
     }
 
-    /// The live `vpn` policy of this session's identity; password sessions have none.
-    fn vpn_policy(&self) -> Option<VpnPolicy> {
-        self.vpn_grant().map(|g| g.policy)
+    /// The shared evaluator's answer for this session's `proto` flow to `dst`, against the
+    /// identity's live `vpn` entry and the global lists (0013 §10); the reason if refused.
+    fn vpn_decide(&self, dst: SocketAddr, proto: Proto) -> Result<(), String> {
+        let (Some(principal), Some(grant)) = (&self.identity, self.vpn_grant()) else {
+            return Err("no allow rule".into());
+        };
+        let consumer = Consumer::Identity {
+            name: &principal.name,
+            address: grant.addresses.map(|a| std::net::IpAddr::V4(a.v4)),
+        };
+        grant
+            .policy
+            .decide(&consumer, &grant.global, dst, proto)
+            .map_err(|d| d.to_string())
     }
 
     /// `vpn-setup@D` (0007 §2.1): grant routes within the identity's policy, or refuse.
@@ -902,10 +918,10 @@ impl ChiselHandler {
         let dst = serde_json::from_slice::<vpn::FlowOpen>(data)
             .map_err(|e| prohibited(&format!("invalid vpn flow: {e}")))?
             .dst;
-        if !self.vpn_policy().is_some_and(|p| p.allows_flow(dst, proto)) {
+        if let Err(why) = self.vpn_decide(dst, proto) {
             info!(
                 self.options.log,
-                "session#{id}: vpn: Denied {proto} flow to {dst} for {who} (policy)"
+                "session#{id}: vpn: Denied {proto} flow to {dst} for {who} (policy): {why}"
             );
             return Err(prohibited(&format!("vpn flow to {dst} not allowed")));
         }
@@ -1219,8 +1235,8 @@ impl ChiselHandler {
         );
         self.spawn(async move {
             while changed.changed().await.is_ok() {
-                let policy = ids.get(&principal.name).and_then(|identity| identity.vpn);
-                for (proto, dst) in flows.close_disallowed(policy.as_ref()) {
+                let grant = ids.vpn_grant(&principal.name);
+                for (proto, dst) in flows.close_disallowed(&principal.name, grant.as_ref()) {
                     info!(
                         log,
                         "session#{id}: vpn: closed {proto} flow to {dst} for {who}: no longer allowed by its policy (identities reload)"
@@ -3411,6 +3427,42 @@ pub(crate) mod tests {
                     .any(|l| l.contains(&format!("closed tcp flow to {kept}"))),
                 "{all:#?}"
             );
+        }
+
+        /// 0013 §10 with crs-wwxa.21: a reload of the global policy that adds a deny for an
+        /// established flow's destination closes that flow too, though `allow` still covers it.
+        #[tokio::test]
+        async fn a_reload_closes_the_flows_a_new_global_deny_covers() {
+            let (kept, denied) = (echo_server().await, echo_server().await);
+            let (file, _) = alice_may_reach("reload-deny", &["127.0.0.1/32"]);
+            let policy = File::policy("reload-deny-global", "{}");
+            let ids = file.load_with_policy(&policy);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _stop) = set_up(options).await;
+            let open = |dst: std::net::SocketAddr| {
+                let (handle, data) = (&handle, flow_bytes(dst));
+                async move {
+                    handle
+                        .channel_open_custom(tcp_channel(), &data)
+                        .await
+                        .unwrap()
+                        .into_stream()
+                }
+            };
+            let mut kept_stream = open(kept).await;
+            let mut denied_stream = open(denied).await;
+            round_trip(&mut kept_stream, b"before").await;
+            round_trip(&mut denied_stream, b"before").await;
+            policy.rewrite(&format!(r#"{{"deny": ["127.0.0.1:{}"]}}"#, denied.port()));
+            ids.reload().unwrap();
+            assert!(
+                ends(&mut denied_stream).await,
+                "the denied flow stayed open"
+            );
+            let want = format!("vpn: closed tcp flow to {denied} for alice");
+            assert!(logged(&lines, &want).await, "{:#?}", lines.lock().unwrap());
+            round_trip(&mut kept_stream, b"after").await;
         }
 
         #[tokio::test]

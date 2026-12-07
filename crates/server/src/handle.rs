@@ -79,6 +79,10 @@ pub struct Config {
     /// Accept `vpn-offer@D` from VPN clients (decision 0013 §2): identities offer networks
     /// they may reach to the server. An extension setting that needs `vpn`.
     pub vpn_offer: bool,
+    /// Path to the global policy file (0013 §10): `{"allow": [..], "deny": [..]}`, rules that
+    /// apply to every identity's VPN flows and mappings on top of its own, read and reloaded
+    /// with the identities file. An extension setting that needs `identities`. `""`: none.
+    pub vpn_policy: String,
 }
 
 impl std::fmt::Debug for Config {
@@ -135,6 +139,7 @@ impl Default for Config {
             vpn_pool: Vec::new(),
             vpn_dns: Vec::new(),
             vpn_offer: false,
+            vpn_policy: String::new(),
         }
     }
 }
@@ -356,6 +361,9 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
     }
     if config.vpn_offer {
         set.push("vpn_offer");
+    }
+    if !config.vpn_policy.is_empty() {
+        set.push("vpn_policy");
     }
     set
 }
@@ -746,11 +754,20 @@ fn load_identities(
     vpn_pool: Option<Pool>,
 ) -> Result<Option<Arc<Identities>>, Error> {
     let Some(path) = non_empty(&config.identities) else {
+        if !config.vpn_policy.is_empty() {
+            return Err(Error::Extension("vpn_policy requires identities".into()));
+        }
         return Ok(None);
     };
-    Identities::load(path, users.clone(), log.clone(), vpn_pool)
-        .map(|i| Some(Arc::new(i)))
-        .map_err(Error::Identities)
+    Identities::load_with(
+        path,
+        users.clone(),
+        log.clone(),
+        vpn_pool,
+        non_empty(&config.vpn_policy),
+    )
+    .map(|i| Some(Arc::new(i)))
+    .map_err(Error::Identities)
 }
 
 /// A setting that is not empty (Go treats an empty flag or env value as unset).
@@ -931,6 +948,31 @@ mod tests {
         let inline = chisel_core::keys::PrivateKey::from_seed(b"y").chisel_key();
         assert!(!lines(&inline, 0o644).iter().any(|l| l.contains("key file")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 0013 §10: `vpn_policy` (`--vpn-policy`) is an extension setting, and its lists live
+    /// with the key identities, so it needs an identities file.
+    #[test]
+    fn the_global_policy_needs_extended_and_an_identities_file() {
+        let base = || Config {
+            key_seed: "policy".into(),
+            vpn_policy: "policy.json".into(),
+            ..Config::default()
+        };
+        match Server::new(base()) {
+            Err(super::Error::Extension(e)) => assert_eq!(e, "vpn_policy requires extended"),
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("accepted without extended"),
+        }
+        let extended = Config {
+            extended: true,
+            ..base()
+        };
+        match Server::new(extended) {
+            Err(super::Error::Extension(e)) => assert_eq!(e, "vpn_policy requires identities"),
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("accepted without identities"),
+        }
     }
 
     /// §4: an audit file that cannot be opened stops the server from starting.

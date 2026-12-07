@@ -10,6 +10,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::extensions::validate_domain;
+use crate::policy::{self, Consumer, Flow, Lists, Rule};
 use crate::prefix::{Prefix, internal};
 
 pub mod wire;
@@ -25,6 +26,9 @@ pub struct MappingPolicy {
     pub forward: Vec<ForwardRule>,
     /// What the server may bind for its reverse mappings.
     pub reverse: Vec<ReverseRule>,
+    /// What it may not dial or bind, in the shared rule forms (0013 §10), by address: wins
+    /// over `forward` and `reverse` and over the global allow list.
+    pub deny: Vec<Rule>,
 }
 
 /// `<count>/s` or `<count>/m`: a token bucket of `count` per `per`, with a burst of twice the
@@ -255,6 +259,73 @@ impl MappingPolicy {
 }
 
 impl MappingPolicy {
+    /// What the deny lists and the global allow list leave of `addrs`, the checked
+    /// addresses of a forward mapping to `host:port` for `consumer` (0013 §10): a deny wins
+    /// over the rule that allowed the address. Denied addresses are dropped, and all of them
+    /// denied is the first one's denial.
+    pub fn screen_forward(
+        &self,
+        consumer: &Consumer<'_>,
+        global: &Lists,
+        addrs: &[IpAddr],
+        port: u16,
+        proto: Proto,
+    ) -> Result<Vec<IpAddr>, Denial> {
+        let mut kept = Vec::new();
+        let mut first = None;
+        for &ip in addrs {
+            match self.screen(consumer, global, SocketAddr::new(ip, port), proto) {
+                Ok(()) => kept.push(ip),
+                Err(why) => {
+                    first.get_or_insert((ip, why));
+                }
+            }
+        }
+        match first {
+            Some((ip, why)) if kept.is_empty() => Err(Denial(format!(
+                "forward {} not allowed: {why}",
+                endpoint(&ip.to_string(), port, proto)
+            ))),
+            _ => Ok(kept),
+        }
+    }
+
+    /// [`screen_forward`](Self::screen_forward) for the reverse bind `bind:port`.
+    pub fn screen_reverse(
+        &self,
+        consumer: &Consumer<'_>,
+        global: &Lists,
+        bind: &str,
+        port: u16,
+        proto: Proto,
+    ) -> Result<(), Denial> {
+        let Ok(ip) = bind.parse::<IpAddr>() else {
+            return Ok(());
+        };
+        self.screen(consumer, global, SocketAddr::new(ip, port), proto)
+            .map_err(|why| {
+                Denial(format!(
+                    "reverse bind {} not allowed: {why}",
+                    endpoint(bind, port, proto)
+                ))
+            })
+    }
+
+    fn screen(
+        &self,
+        consumer: &Consumer<'_>,
+        global: &Lists,
+        dst: SocketAddr,
+        proto: Proto,
+    ) -> Result<(), policy::Denial> {
+        let flow = Flow {
+            consumer: *consumer,
+            dst,
+            proto,
+        };
+        policy::screen(&self.deny, global, &flow)
+    }
+
     /// The connection cap of a reverse mapping on `bind:port`: the smallest `conns` among
     /// the rules that allow it; `None` is unlimited (§7).
     pub fn reverse_conns(
@@ -345,6 +416,9 @@ struct RawPolicy {
     forward: Vec<RawForward>,
     #[serde(default)]
     reverse: Vec<RawReverse>,
+    /// Rules of the shared grammar, parsed one by one so an error names the rule.
+    #[serde(default)]
+    deny: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -393,11 +467,15 @@ pub fn parse_policy(value: &serde_json::Value) -> Result<MappingPolicy, String> 
             conns: conns(r.conns)?,
         })
     })?;
+    let deny = numbered("deny", &raw.deny, |r| {
+        serde_json::from_value::<Rule>(r.clone()).map_err(|e| e.to_string())
+    })?;
     Ok(MappingPolicy {
         max: raw.max as u16,
         rate: raw.rate.as_deref().map(rate).transpose()?,
         forward,
         reverse,
+        deny,
     })
 }
 

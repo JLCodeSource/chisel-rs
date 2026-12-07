@@ -316,6 +316,33 @@ async fn a_tcp_rule_does_not_allow_a_udp_mapping() {
     assert!(udp_free(&format!("127.0.0.1:{port}")));
 }
 
+/// 0013 §10: a `deny` beside the rules wins over a rule that allows the mapping, for a
+/// reverse bind and a forward alike; a mapping it does not cover is added.
+#[tokio::test]
+async fn a_deny_beats_the_rule_that_allows_the_mapping() {
+    let denied = free_port();
+    let s = setup(Some(serde_json::json!({
+        "max": 8,
+        "forward": [{"to": "127.0.0.0/8", "ports": "1024-65535"}],
+        "reverse": [{"bind": "127.0.0.1", "ports": "1024-65535"}],
+        "deny": [format!("127.0.0.1:{denied}")]
+    })))
+    .await;
+    for remote in [
+        format!("R:127.0.0.1:{denied}:x:1"),
+        format!("127.0.0.1:{}:127.0.0.1:{denied}", free_port()),
+    ] {
+        match mapping_error(s.client.add_mapping(Mapping::new("web", remote)).await) {
+            MappingError::Denied(text) => {
+                assert!(text.contains("not allowed: deny[0]"), "{text}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    let ok = format!("R:127.0.0.1:{}:x:1", free_port());
+    s.client.add_mapping(Mapping::new("web", ok)).await.unwrap();
+}
+
 /// §8: the server's refusals become `MappingError`s, and nothing is kept.
 #[tokio::test]
 async fn refusals_are_mapping_errors() {

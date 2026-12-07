@@ -399,6 +399,54 @@ async fn vpn_connect_reaches_a_tcp_server_behind_the_server() {
     client.close();
 }
 
+/// 0013 §10: a `deny` in the identity's `vpn` entry wins over the `allow` that covers the
+/// destination; the flow is refused and the server logs which rule did it.
+#[tokio::test]
+async fn a_deny_entry_refuses_a_flow_the_allow_covers() {
+    let key = test_keys::ed25519();
+    let (denied, open) = (common::echo().await, common::echo().await);
+    let vpn = serde_json::json!({
+        "allow": ["127.0.0.0/8"],
+        "deny": [format!("127.0.0.1:{denied}")]
+    });
+    let (server, lines, _file) = server(&key, vpn, true).await;
+    let client = userspace_client(&server, &key, &[], None).await;
+    let dst = |port| SocketAddr::from(([127, 0, 0, 1], port));
+    assert!(client.vpn_connect(dst(denied)).await.is_err());
+    logged(
+        &lines,
+        &format!("Denied tcp flow to 127.0.0.1:{denied} for"),
+    )
+    .await;
+    logged(&lines, "deny[0]").await;
+    let mut conn = client.vpn_connect(dst(open)).await.expect("not denied");
+    echoes(&mut conn).await;
+    client.close();
+}
+
+/// 0013 §10: `--vpn-policy FILE` is the server-wide list: its deny refuses the flow for an
+/// identity whose own entry allows it.
+#[tokio::test]
+async fn the_global_policy_file_refuses_a_flow() {
+    let key = test_keys::ed25519();
+    let denied = common::echo().await;
+    let policy = TempFile::new(
+        "vpn-policy.json",
+        &serde_json::json!({"deny": [format!("127.0.0.1:{denied}")]}).to_string(),
+    );
+    let vpn = serde_json::json!({"allow": ["127.0.0.0/8"]});
+    let (server, lines, _file) = configured_server(&key, vpn, |config| {
+        config.vpn = true;
+        config.vpn_policy = policy.path().to_owned();
+    })
+    .await;
+    let client = userspace_client(&server, &key, &[], None).await;
+    let dst = SocketAddr::from(([127, 0, 0, 1], denied));
+    assert!(client.vpn_connect(dst).await.is_err());
+    logged(&lines, "global deny[0]").await;
+    client.close();
+}
+
 /// 0007 §5: a closed port behind the VPN is refused, as on a real network.
 #[tokio::test]
 async fn vpn_connect_to_a_closed_port_is_refused() {

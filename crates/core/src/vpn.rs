@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::extensions::Capability;
 use crate::mappings::{Ports, Proto};
-use crate::policy::Rule;
+use crate::policy::{self, Consumer, Denial, Dest, Flow, Lists, Rule, Source};
 pub use crate::prefix::Prefix;
 
 pub mod icmp;
@@ -121,18 +121,17 @@ impl AllowEntry {
     fn is_limited(&self) -> bool {
         self.ports.is_some()
     }
+}
 
-    /// Whether the entry lets a `proto` flow reach `dst`: its prefix reaches the address
-    /// (the internal-address rule of `Prefix::reaches` included), and port and protocol are
-    /// listed. A range covers every port in it, privileged ones included: a flow only dials out,
-    /// where a mapping may bind on the server (0011 §3).
-    fn allows_flow(&self, dst: SocketAddr, proto: Proto) -> bool {
-        self.prefix.reaches(dst.ip())
-            && self
-                .ports
-                .as_ref()
-                .is_none_or(|p| p.allows(dst.port(), true))
-            && self.proto.is_none_or(|p| p == proto)
+impl AllowEntry {
+    /// The entry as a rule of the shared grammar (0013 §10), for every identity.
+    fn rule(&self) -> Rule {
+        Rule {
+            from: Source::default_source(),
+            to: Dest::Net(self.prefix),
+            ports: self.ports.clone(),
+            proto: self.proto,
+        }
     }
 }
 
@@ -268,9 +267,49 @@ impl VpnPolicy {
         self.allow.iter().map(|e| e.prefix).collect()
     }
 
-    /// Whether this policy lets a `proto` flow reach `dst`, port included.
+    /// Whether this policy lets a `proto` flow reach `dst`, port included: [`decide`](Self::decide)
+    /// for an identity that no rule's `from` names and without the global lists, so what the
+    /// entries and the deny rules for everyone say (0007 §7).
     pub fn allows_flow(&self, dst: SocketAddr, proto: Proto) -> bool {
-        self.allow.iter().any(|e| e.allows_flow(dst, proto))
+        let anyone = Consumer::Identity {
+            name: "",
+            address: None,
+        };
+        self.decide(&anyone, &Lists::default(), dst, proto).is_ok()
+    }
+
+    /// The `allow` entries as rules of the shared grammar, which grant what they list.
+    fn grant(&self) -> Vec<Rule> {
+        self.allow.iter().map(AllowEntry::rule).collect()
+    }
+
+    /// The shared evaluator's answer for a `proto` flow of `consumer` to `dst` (0013 §10):
+    /// the internal-address rule, the global and then the identity's `deny`, then `allow`
+    /// and the global allow list; the reason of the refusal otherwise.
+    pub fn decide(
+        &self,
+        consumer: &Consumer<'_>,
+        global: &Lists,
+        dst: SocketAddr,
+        proto: Proto,
+    ) -> Result<(), Denial> {
+        let flow = Flow {
+            consumer: *consumer,
+            dst,
+            proto,
+        };
+        policy::evaluate(&self.grant(), &self.deny, global, &flow)
+    }
+
+    /// [`decide`](Self::decide) for traffic with no port, a packet, an echo or a resolver,
+    /// to `ip`: only whole-host rules cover it.
+    pub fn decide_host(
+        &self,
+        consumer: &Consumer<'_>,
+        global: &Lists,
+        ip: IpAddr,
+    ) -> Result<(), Denial> {
+        policy::evaluate_host(&self.grant(), &self.deny, global, *consumer, ip)
     }
 
     /// Whether this policy lets traffic that has no port, a packet, an ICMP echo or a
@@ -502,6 +541,7 @@ pub fn inspect(packet: &[u8]) -> Option<PacketInfo> {
 mod tests {
     use super::*;
     use crate::mappings::Proto;
+    use crate::policy::{Consumer, Lists};
     use std::net::Ipv6Addr;
 
     fn p(s: &str) -> Prefix {
@@ -928,6 +968,177 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<FlowOpen>(bad).is_err(), "{bad}");
         }
+    }
+
+    fn lists(json: &str) -> Lists {
+        serde_json::from_str(json).unwrap()
+    }
+
+    fn alice() -> Consumer<'static> {
+        Consumer::Identity {
+            name: "alice",
+            address: Some("100.64.0.9".parse().unwrap()),
+        }
+    }
+
+    fn decide(policy: &VpnPolicy, global: &Lists, dst: &str, proto: Proto) -> Result<(), String> {
+        policy
+            .decide(&alice(), global, dst.parse().unwrap(), proto)
+            .map_err(|d| d.to_string())
+    }
+
+    /// 0013 §10: `deny` sits beside `allow` in the `vpn` entry, takes the shared rule forms
+    /// (compact string or object), and wins over any `allow`.
+    #[test]
+    fn a_deny_entry_wins_over_an_allow_entry() {
+        let policy: VpnPolicy = serde_json::from_value(serde_json::json!({
+            "allow": ["10.0.0.0/8", "192.168.0.0/16:22/tcp"],
+            "deny": [
+                "10.9.0.0/16",
+                {"to": "10.2.0.0/16", "ports": "22", "proto": "tcp"},
+                "ops-* -> 10.3.0.0/16"
+            ]
+        }))
+        .unwrap();
+        let none = Lists::default();
+        assert_eq!(decide(&policy, &none, "10.1.0.1:22", Proto::Tcp), Ok(()));
+        assert_eq!(
+            decide(&policy, &none, "10.9.4.4:80", Proto::Tcp),
+            Err("deny[0]".into()),
+            "the whole block"
+        );
+        assert_eq!(
+            decide(&policy, &none, "10.2.0.1:22", Proto::Tcp),
+            Err("deny[1]".into())
+        );
+        assert_eq!(
+            decide(&policy, &none, "10.2.0.1:22", Proto::Udp),
+            Ok(()),
+            "a deny for tcp leaves udp"
+        );
+        assert_eq!(
+            decide(&policy, &none, "10.2.0.1:23", Proto::Tcp),
+            Ok(()),
+            "and other ports"
+        );
+        assert_eq!(
+            decide(&policy, &none, "10.3.0.1:80", Proto::Tcp),
+            Ok(()),
+            "alice is not an ops-* identity"
+        );
+    }
+
+    /// A policy without `deny`, which is every file written before it existed, reads and
+    /// decides as it did.
+    #[test]
+    fn an_entry_without_deny_is_as_before() {
+        let policy = policy_of(&["10.0.0.0/8:443/tcp"]);
+        assert!(policy.deny.is_empty());
+        let none = Lists::default();
+        assert_eq!(decide(&policy, &none, "10.1.1.1:443", Proto::Tcp), Ok(()));
+        assert_eq!(
+            decide(&policy, &none, "10.1.1.1:80", Proto::Tcp),
+            Err("port/proto".into())
+        );
+        assert_eq!(
+            decide(&policy, &none, "11.1.1.1:443", Proto::Tcp),
+            Err("no allow rule".into())
+        );
+    }
+
+    /// 0013 §10: the global deny list is checked before the identity's, and the global allow
+    /// list, when there is one, must also permit.
+    #[test]
+    fn the_global_lists_apply_to_every_identity() {
+        let policy = policy_of(&["10.0.0.0/8", "192.168.0.0/16"]);
+        let global = lists(
+            r#"{"allow": ["10.0.0.0/8", "alice -> 192.168.1.0/24"],
+                "deny": ["10.66.0.0/16", "bob -> 10.7.0.0/16"]}"#,
+        );
+        assert_eq!(decide(&policy, &global, "10.1.1.1:80", Proto::Tcp), Ok(()));
+        assert_eq!(
+            decide(&policy, &global, "10.66.1.1:80", Proto::Tcp),
+            Err("global deny[0]".into())
+        );
+        assert_eq!(
+            decide(&policy, &global, "10.7.1.1:80", Proto::Tcp),
+            Ok(()),
+            "bob's deny is not alice's"
+        );
+        assert_eq!(
+            decide(&policy, &global, "192.168.1.5:80", Proto::Tcp),
+            Ok(())
+        );
+        assert_eq!(
+            decide(&policy, &global, "192.168.2.5:80", Proto::Tcp),
+            Err("global allow list".into()),
+            "the grant permits it, the global allow list does not"
+        );
+        let own = VpnPolicy {
+            deny: vec!["10.66.0.0/16".parse().unwrap()],
+            ..policy_of(&["10.0.0.0/8"])
+        };
+        let all_deny = lists(r#"{"deny": ["10.66.0.0/16"]}"#);
+        assert_eq!(
+            decide(&own, &all_deny, "10.66.0.1:1", Proto::Tcp),
+            Err("global deny[0]".into()),
+            "the global deny comes first"
+        );
+    }
+
+    /// The internal-address rule is checked first: a wildcard in a list cannot reopen it,
+    /// and a deny can still close a block the grant names.
+    #[test]
+    fn internal_addresses_stay_closed_under_the_lists() {
+        let wide = policy_of(&["0.0.0.0/0"]);
+        let global = lists(r#"{"allow": ["*"]}"#);
+        assert_eq!(
+            decide(&wide, &global, "127.0.0.1:80", Proto::Tcp),
+            Err("internal address".into())
+        );
+        let named: VpnPolicy = serde_json::from_value(serde_json::json!({
+            "allow": ["127.0.0.0/8"], "deny": ["127.0.0.1:22"]
+        }))
+        .unwrap();
+        let none = Lists::default();
+        assert_eq!(decide(&named, &none, "127.0.0.1:80", Proto::Tcp), Ok(()));
+        assert_eq!(
+            decide(&named, &none, "127.0.0.1:22", Proto::Tcp),
+            Err("deny[0]".into())
+        );
+    }
+
+    /// A packet or a resolver has no port: a deny covering the whole host stops it, a deny
+    /// that names ports does not, and the global allow list needs a whole-host rule too.
+    #[test]
+    fn a_whole_host_deny_stops_traffic_that_has_no_port() {
+        let policy: VpnPolicy = serde_json::from_value(serde_json::json!({
+            "allow": ["10.0.0.0/8"],
+            "deny": ["10.9.0.0/16", "10.8.0.0/16:22"]
+        }))
+        .unwrap();
+        let echo = |policy: &VpnPolicy, global: &Lists, ip: &str| {
+            policy
+                .decide_host(&alice(), global, ip.parse().unwrap())
+                .map_err(|d| d.to_string())
+        };
+        let none = Lists::default();
+        assert_eq!(echo(&policy, &none, "10.1.0.1"), Ok(()));
+        assert_eq!(echo(&policy, &none, "10.9.0.1"), Err("deny[0]".into()));
+        assert_eq!(echo(&policy, &none, "10.8.0.1"), Ok(()), "ports only");
+        assert_eq!(
+            echo(&policy, &lists(r#"{"deny": ["10.1.0.0/16"]}"#), "10.1.0.1"),
+            Err("global deny[0]".into())
+        );
+        assert_eq!(
+            echo(
+                &policy,
+                &lists(r#"{"allow": ["10.0.0.0/8:443"]}"#),
+                "10.1.0.1"
+            ),
+            Err("global allow list".into()),
+            "a limited global rule never opens a whole host"
+        );
     }
 
     #[test]

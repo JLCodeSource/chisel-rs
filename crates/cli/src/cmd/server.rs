@@ -94,6 +94,10 @@ pub struct ServerArgs {
     /// A resolver for VPN clients (repeatable); requires --vpn.
     #[arg(long)]
     pub vpn_dns: Vec<String>,
+    /// A JSON file of allow and deny rules for every identity's VPN flows and mappings
+    /// (decision 0013 §10), reloaded with the identities; requires --identities.
+    #[arg(long)]
+    pub vpn_policy: Option<String>,
 }
 
 impl ServerArgs {
@@ -127,6 +131,9 @@ impl ServerArgs {
         }
         if !self.vpn_dns.is_empty() {
             used.push("--vpn-dns");
+        }
+        if self.vpn_policy.is_some() {
+            used.push("--vpn-policy");
         }
         used
     }
@@ -230,6 +237,7 @@ fn config(
     config.vpn = args.vpn;
     config.vpn_pool = args.vpn_pool.clone();
     config.vpn_dns = args.vpn_dns.clone();
+    config.vpn_policy = args.vpn_policy.clone().unwrap_or_default();
     config
 }
 
@@ -321,6 +329,20 @@ mod tests {
             without.vpn_flags_need_vpn(),
             Err("flag --vpn-pool requires --vpn".to_string())
         );
+    }
+
+    /// 0013 §10: `--vpn-policy FILE` is an extension flag and reaches the config.
+    #[test]
+    fn vpn_policy_is_an_extension_flag_passed_to_the_config() {
+        let args = ServerArgs {
+            extended: true,
+            identities: Some("ids.json".into()),
+            vpn_policy: Some("policy.json".into()),
+            ..ServerArgs::default()
+        };
+        assert_eq!(args.extension_flags(), ["--identities", "--vpn-policy"]);
+        assert_eq!(config_of(&args).vpn_policy, "policy.json");
+        assert_eq!(config_of(&ServerArgs::default()).vpn_policy, "");
     }
 
     /// Decision 0005 §4: `--vpn` has wire names, so it needs `--extension-domain`; a usage

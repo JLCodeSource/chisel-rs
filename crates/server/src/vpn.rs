@@ -7,7 +7,7 @@
 
 use std::future::Future;
 use std::io::{self, ErrorKind};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -18,6 +18,7 @@ use chisel_core::mappings::Proto;
 use chisel_core::offers::{
     Limits as OfferLimits, Offer, OfferReply, OfferRequest, Registry as OfferRegistry,
 };
+use chisel_core::policy::Consumer;
 use chisel_core::vpn::pool::Addresses;
 use chisel_core::vpn::{Prefix, SetupReply, SetupRequest, VpnPolicy, grant, granted_mtu, inspect};
 use chisel_tunnel::packets;
@@ -28,7 +29,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::identities::{Identities, Principal};
+use crate::identities::{Identities, Principal, VpnGrant};
 use crate::log::{debug, info};
 
 /// The established `vpn-tcp@D` and `vpn-udp@D` flows of one session, so a reload that narrows
@@ -75,11 +76,24 @@ impl LiveFlows {
         }
     }
 
-    /// Close every flow `policy` (`None`: no policy at all) does not allow, and say which.
-    pub fn close_disallowed(&self, policy: Option<&VpnPolicy>) -> Vec<(Proto, SocketAddr)> {
+    /// Close every flow that `grant` (`None`: no VPN access at all) of the identity `name`
+    /// does not allow, its own entry and the global lists together, and say which.
+    pub fn close_disallowed(
+        &self,
+        name: &str,
+        grant: Option<&VpnGrant>,
+    ) -> Vec<(Proto, SocketAddr)> {
         let mut closed = Vec::new();
         for flow in self.0.lock().unwrap().open.values_mut() {
-            let allowed = policy.is_some_and(|p| p.allows_flow(flow.dst, flow.proto));
+            let allowed = grant.is_some_and(|g| {
+                let consumer = Consumer::Identity {
+                    name,
+                    address: g.addresses.map(|a| IpAddr::V4(a.v4)),
+                };
+                g.policy
+                    .decide(&consumer, &g.global, flow.dst, flow.proto)
+                    .is_ok()
+            });
             if let (false, Some(kill)) = (allowed, flow.kill.take()) {
                 let _ = kill.send(());
                 closed.push((flow.proto, flow.dst));
@@ -314,14 +328,14 @@ pub struct LivePolicy {
     ids: Arc<Identities>,
     name: String,
     changed: watch::Receiver<u64>,
-    current: Option<VpnPolicy>,
+    current: Option<VpnGrant>,
 }
 
 impl LivePolicy {
     pub fn new(ids: Arc<Identities>, name: &str) -> LivePolicy {
         let mut changed = ids.subscribe();
         changed.mark_unchanged();
-        let current = ids.vpn_grant(name).map(|g| g.policy);
+        let current = ids.vpn_grant(name);
         LivePolicy {
             ids,
             name: name.to_owned(),
@@ -330,13 +344,12 @@ impl LivePolicy {
         }
     }
 
-    /// The policy now.
-    pub fn get(&mut self) -> Option<&VpnPolicy> {
+    /// Re-read the policy if the identities have been reloaded.
+    fn refresh(&mut self) {
         if self.changed.has_changed().unwrap_or(false) {
             self.changed.mark_unchanged();
-            self.current = self.ids.vpn_grant(&self.name).map(|g| g.policy);
+            self.current = self.ids.vpn_grant(&self.name);
         }
-        self.current.as_ref()
     }
 
     /// Whether `packet` may go to the egress: ICMP (the packet channel's only protocol in
@@ -345,7 +358,21 @@ impl LivePolicy {
         let Some(info) = inspect(packet) else {
             return false;
         };
-        info.icmp && self.get().is_some_and(|p| p.allows(info.dst))
+        if !info.icmp {
+            return false;
+        }
+        self.refresh();
+        let Some(grant) = &self.current else {
+            return false;
+        };
+        let consumer = Consumer::Identity {
+            name: &self.name,
+            address: grant.addresses.map(|a| IpAddr::V4(a.v4)),
+        };
+        grant
+            .policy
+            .decide_host(&consumer, &grant.global, info.dst)
+            .is_ok()
     }
 }
 
@@ -689,6 +716,42 @@ pub(crate) mod tests {
                 received: 0,
                 dropped: 4
             }
+        );
+    }
+
+    /// 0013 §10: a deny on the identity's entry, or in the global policy file, stops an echo
+    /// request to the address; a reload of either applies to the next packet.
+    #[tokio::test]
+    async fn a_deny_stops_a_packet_and_a_reload_of_it_applies() {
+        let file = File::new(
+            "vpn-deny",
+            &serde_json::json!({
+                "alice": {"keys": [alice().line], "vpn": {
+                    "allow": ["10.0.0.0/8"], "deny": ["10.9.0.0/16"]
+                }},
+            }),
+        );
+        let policy = File::policy("vpn-deny-global", r#"{"deny": ["10.8.0.0/16"]}"#);
+        let ids = file.load_with_policy(&policy);
+        let mut r = run(&ids, 1400);
+        let [fine, own, global] =
+            [[10, 0, 0, 5], [10, 9, 0, 5], [10, 8, 0, 5]].map(|a| ipv4(ICMP, a));
+        r.client
+            .write_all(&frames(&[own.clone(), global.clone(), fine.clone()]))
+            .await
+            .unwrap();
+        assert_eq!(r.egress.next().await, Some(fine.clone()));
+        assert_eq!(r.egress.next().await, None, "both denied");
+        policy.rewrite("{}");
+        ids.reload().unwrap();
+        r.client
+            .write_all(&frames(std::slice::from_ref(&global)))
+            .await
+            .unwrap();
+        assert_eq!(
+            r.egress.next().await,
+            Some(global),
+            "the global deny is gone"
         );
     }
 

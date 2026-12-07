@@ -5,6 +5,7 @@ use std::sync::{Arc, RwLock};
 
 use chisel_core::identities::{Identity, fingerprint, parse_identities};
 use chisel_core::log::Logger;
+use chisel_core::policy::{Lists, parse_lists};
 use chisel_core::vpn::VpnPolicy;
 use chisel_core::vpn::pool::{Addresses, Pool, Wanted};
 use russh::keys::PublicKey;
@@ -27,6 +28,8 @@ struct Snapshot {
     identities: Vec<Identity>,
     /// Each VPN identity's addresses from `vpn_pool`.
     addresses: BTreeMap<String, Addresses>,
+    /// The global policy file's lists (empty without one).
+    global: Arc<Lists>,
 }
 
 /// An identity's live VPN access: its policy and its addresses, read together.
@@ -35,6 +38,8 @@ pub struct VpnGrant {
     pub policy: VpnPolicy,
     /// `None` without a VPN pool.
     pub addresses: Option<Addresses>,
+    /// The global lists (0013 §10) of the same reload.
+    pub global: Arc<Lists>,
 }
 
 /// The live identities index, swapped whole by [`Identities::reload`].
@@ -49,16 +54,31 @@ pub struct Identities {
     generation: watch::Sender<u64>,
     /// The VPN address pool, with `--vpn` (decision 0007 §3).
     vpn_pool: Option<Pool>,
+    /// `--vpn-policy`: the global allow and deny lists (0013 §10), read with the identities.
+    policy_path: Option<String>,
 }
 
 impl Identities {
     /// Read the file at `path`; `Err` is the fatal startup message. With `vpn_pool`, each
     /// identity with a `vpn` entry gets its addresses from it (decision 0007 §3).
+    #[cfg(test)]
     pub fn load(
         path: &str,
         users: Arc<Users>,
         log: Logger,
         vpn_pool: Option<Pool>,
+    ) -> Result<Identities, String> {
+        Identities::load_with(path, users, log, vpn_pool, None)
+    }
+
+    /// [`load`](Identities::load) with the global policy file `policy` (0013 §10), which is
+    /// read and reloaded with the identities.
+    pub fn load_with(
+        path: &str,
+        users: Arc<Users>,
+        log: Logger,
+        vpn_pool: Option<Pool>,
+        policy: Option<&str>,
     ) -> Result<Identities, String> {
         info!(log, "Loading identities file {path}");
         let file = "identities file";
@@ -80,6 +100,7 @@ impl Identities {
             log,
             generation: watch::Sender::new(0),
             vpn_pool,
+            policy_path: policy.map(str::to_owned),
         };
         identities.reload()?;
         Ok(identities)
@@ -91,6 +112,7 @@ impl Identities {
         let content = std::fs::read_to_string(&self.path)
             .map_err(|e| format!("Failed to read identities file: {}, error: {e}", self.path))?;
         let identities = parse_identities(&content).map_err(|e| e.to_string())?;
+        let global = self.read_policy()?;
         let addresses = match &self.vpn_pool {
             Some(pool) => pool
                 .assign(&vpn_wants(&identities))
@@ -119,9 +141,35 @@ impl Identities {
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = Snapshot {
             identities,
             addresses,
+            global: Arc::new(global.unwrap_or_default()),
         };
         self.generation.send_modify(|g| *g += 1);
         Ok(())
+    }
+
+    /// The global policy file now, if there is one.
+    fn read_policy(&self) -> Result<Option<Lists>, String> {
+        let Some(path) = &self.policy_path else {
+            return Ok(None);
+        };
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read policy file: {path}, error: {e}"))?;
+        let lists = parse_lists(&content).map_err(|e| format!("Invalid policy file: {e}"))?;
+        info!(
+            self.log,
+            "policy: {} allow, {} deny",
+            lists
+                .allow
+                .as_ref()
+                .map_or("no".to_owned(), |a| a.len().to_string()),
+            lists.deny.len()
+        );
+        Ok(Some(lists))
+    }
+
+    /// The global allow and deny lists (empty without a policy file), as of the last reload.
+    pub fn global(&self) -> Arc<Lists> {
+        self.read().global.clone()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -171,6 +219,7 @@ impl Identities {
         Some(VpnGrant {
             policy,
             addresses: snapshot.addresses.get(name).copied(),
+            global: snapshot.global.clone(),
         })
     }
 
@@ -179,16 +228,30 @@ impl Identities {
         self.generation.subscribe()
     }
 
-    /// Reload the file whenever it changes, until the task is dropped; the authfile's watcher.
+    /// Reload whenever the identities file or the policy file changes, until the task is
+    /// dropped; the authfile's watcher.
     pub fn watch(self: Arc<Self>) -> impl Future<Output = ()> + Send + 'static {
-        let path = self.path.clone();
-        watch_file(path.clone(), move || match self.reload() {
-            Ok(()) => debug!(
-                self.log,
-                "Identities file successfully reloaded from: {path}"
-            ),
-            Err(e) => info!(self.log, "Failed to reload the identities file: {e}"),
-        })
+        let watching = |path: String, what: &'static str| {
+            let ids = self.clone();
+            watch_file(path.clone(), move || match ids.reload() {
+                Ok(()) => debug!(ids.log, "{what} file successfully reloaded from: {path}"),
+                Err(e) => info!(
+                    ids.log,
+                    "Failed to reload the {} file: {e}",
+                    what.to_lowercase()
+                ),
+            })
+        };
+        let identities = watching(self.path.clone(), "Identities");
+        let policy = self.policy_path.clone().map(|p| watching(p, "Policy"));
+        async move {
+            tokio::join!(identities, async {
+                match policy {
+                    Some(policy) => policy.await,
+                    None => std::future::pending().await,
+                }
+            });
+        }
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Snapshot> {
@@ -312,6 +375,27 @@ pub(crate) mod tests {
             self.0.to_str().unwrap()
         }
 
+        /// A throwaway file holding `json` (the global policy of 0013 §10), `.json` too.
+        pub fn policy(tag: &str, json: &str) -> File {
+            let file = File::new(tag, &serde_json::Value::Null);
+            file.rewrite(json);
+            file
+        }
+
+        /// The identities index of this file with the global policy file `policy`.
+        pub fn load_with_policy(&self, policy: &File) -> Arc<Identities> {
+            Arc::new(
+                Identities::load_with(
+                    self.path(),
+                    Arc::default(),
+                    crate::log::stderr(),
+                    None,
+                    Some(policy.path()),
+                )
+                .unwrap(),
+            )
+        }
+
         /// The identities index of this file, loaded without password users or log capture.
         pub fn load(&self) -> Arc<Identities> {
             Arc::new(
@@ -398,6 +482,73 @@ pub(crate) mod tests {
                 ),
             ]
         );
+    }
+
+    /// 0013 §10: `--vpn-policy FILE` is read with the identities file and reloaded the same
+    /// way: a good reload applies and wakes subscribers, a bad one keeps the lists.
+    #[test]
+    fn the_global_policy_is_read_and_reloaded_with_the_identities() {
+        let file = File::new("policy-ids", &two_identities());
+        let policy = File::policy("policy-file", r#"{"deny": ["10.66.0.0/16"]}"#);
+        let ids = file.load_with_policy(&policy);
+        assert_eq!(ids.global().deny.len(), 1);
+        assert_eq!(ids.global().allow, None);
+        let mut changed = ids.subscribe();
+        changed.mark_unchanged();
+        policy.rewrite(r#"{"allow": ["10.0.0.0/8"], "deny": []}"#);
+        ids.reload().unwrap();
+        assert!(
+            changed.has_changed().unwrap(),
+            "a reload wakes the sessions"
+        );
+        assert_eq!(ids.global().allow.as_ref().map(Vec::len), Some(1));
+        assert!(ids.global().deny.is_empty());
+        policy.rewrite(r#"{"deny": ["10.0.0.0/33"]}"#);
+        let err = ids.reload().unwrap_err();
+        assert!(err.starts_with("Invalid policy file: "), "{err}");
+        assert_eq!(
+            ids.global().allow.as_ref().map(Vec::len),
+            Some(1),
+            "the previous lists stay"
+        );
+    }
+
+    /// Without the flag there are no lists, and a bad file stops the server at startup.
+    #[test]
+    fn a_missing_global_policy_is_empty_and_a_bad_one_is_a_startup_error() {
+        let file = File::new("policy-none", &two_identities());
+        assert_eq!(*file.load().global(), chisel_core::policy::Lists::default());
+        for (tag, body, why) in [
+            (
+                "policy-unknown",
+                r#"{"permit": []}"#,
+                "unknown field `permit`",
+            ),
+            ("policy-yaml", "allow: []", "expected value"),
+        ] {
+            let bad = File::policy(tag, body);
+            let err = Identities::load_with(
+                file.path(),
+                Arc::default(),
+                crate::log::stderr(),
+                None,
+                Some(bad.path()),
+            )
+            .unwrap_err();
+            assert!(
+                err.starts_with("Invalid policy file: ") && err.contains(why),
+                "{err}"
+            );
+        }
+        let err = Identities::load_with(
+            file.path(),
+            Arc::default(),
+            crate::log::stderr(),
+            None,
+            Some("/nonexistent/policy.json"),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("Failed to read policy file: "), "{err}");
     }
 
     fn vpn_pool() -> Pool {
