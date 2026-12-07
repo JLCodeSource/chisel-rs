@@ -110,6 +110,15 @@ class ReadmePerf(unittest.TestCase):
         self.assertIn("rust-rust moves 1.85x go-go's throughput", text)
         self.assertIn("go-rust reaches 0.99x", text)
 
+    def test_the_pages_name_the_bench_job_of_nightly_yml_not_a_workflow_of_its_own(self):
+        # The bench folded into nightly.yml (crs-n0pf); bench.yml no longer exists.
+        tree(self.root)
+        run(self.root, "--write")
+        self.assertIn("(.github/workflows/nightly.yml)", self.read("README.md"))
+        self.assertIn("(../.github/workflows/nightly.yml)", self.read("docs/perf.md"))
+        for name in ("README.md", "docs/perf.md"):
+            self.assertNotIn("bench.yml", self.read(name), name)
+
     def test_perf_page_has_median_p95_cells_and_the_go_rust_range(self):
         tree(self.root)
         run(self.root, "--write")
