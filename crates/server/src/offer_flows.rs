@@ -222,6 +222,18 @@ impl Offers {
             .map_err(|denial| FlowError::Denied(denial.to_string()))
     }
 
+    /// Whether `ip` lies in an offer, owned or not, or in a prefix some identity may offer
+    /// (0013 §8), for a server that may have no offers at all (no `--vpn-offer`): nothing is
+    /// offered then, so nothing is refused for it.
+    pub fn is_offered_in(offers: Option<&Arc<Offers>>, ip: std::net::IpAddr) -> bool {
+        offers.is_some_and(|o| {
+            !matches!(
+                o.registry.lock().unwrap().route(ip, Instant::now()),
+                Route::Unoffered
+            )
+        })
+    }
+
     /// Open a `proto` flow to `dst` for `@local`.
     pub async fn open(&self, dst: SocketAddr, proto: Proto) -> Result<Flow, FlowError> {
         let owner = self.owner_of(dst)?;

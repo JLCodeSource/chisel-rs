@@ -373,7 +373,7 @@ impl LivePolicy {
         let Some(info) = inspect(packet) else {
             return false;
         };
-        if !info.icmp || self.offers.as_ref().is_some_and(|o| o.is_offered(info.dst)) {
+        if !info.icmp || Offers::is_offered_in(self.offers.as_ref(), info.dst) {
             return false;
         }
         self.refresh();
