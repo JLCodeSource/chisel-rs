@@ -19,7 +19,7 @@ from workflow_jobs import WORKFLOWS
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "yanked-check"
 WORKFLOW = WORKFLOWS / "commit-lint.yml"
-SCHEDULED = WORKFLOWS / "yanked-check.yml"
+SCHEDULED = WORKFLOWS / "nightly.yml"
 
 LOCK = """\
 version = 4
@@ -248,12 +248,15 @@ class Scheduled(unittest.TestCase):
     failing the next unrelated push."""
 
     def setUp(self):
-        self.assertTrue(SCHEDULED.is_file(), "no .github/workflows/yanked-check.yml")
-        self.text = SCHEDULED.read_text()
+        self.assertTrue(SCHEDULED.is_file(), "no .github/workflows/nightly.yml")
+        self.whole = SCHEDULED.read_text()
+        self.text = "\n  yanked-check:\n" + self.whole.split("\n  yanked-check:\n")[1].split("\n  watch:\n")[0]
 
     def test_runs_weekly(self):
-        cron = re.search(r"\n  schedule:\n    - cron: [\"']([^\"']+)[\"'](?: #.*)?\n", self.text)
-        self.assertIsNotNone(cron, "no schedule trigger")
+        # The job names its own cron; the workflow lists it.
+        cron = re.search(r"github.event.schedule == '([^']+)'", self.text)
+        self.assertIsNotNone(cron, "the job names no schedule")
+        self.assertIn(f'- cron: "{cron.group(1)}"', self.whole)
         minute, hour, day, month, weekday = cron.group(1).split()
         # Once a week: one fixed time on one day of the week.
         self.assertTrue(minute.isdigit() and hour.isdigit(), cron.group(1))
@@ -261,11 +264,12 @@ class Scheduled(unittest.TestCase):
         self.assertRegex(weekday, r"^[0-6]$")
 
     def test_can_be_run_by_hand(self):
-        self.assertIn("\n  workflow_dispatch:\n", self.text)
+        self.assertIn("\n  workflow_dispatch:\n", self.whole)
+        self.assertIn("inputs.job == 'yanked'", self.text)
 
     def test_runs_the_check_with_read_only_permissions(self):
         self.assertIn("run: python3 scripts/yanked-check", self.text)
-        self.assertRegex(self.text, r"(?m)^permissions:\n  contents: read$")
+        self.assertRegex(self.whole, r"(?m)^permissions:\n  contents: read$")
         self.assertNotIn(": write", self.text)
 
 

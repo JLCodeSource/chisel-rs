@@ -14,7 +14,7 @@ ratchet and run in an opt-in lane.
   `COMBO=` works as usual. The lane logic is `matrix.LaneFor`; every command reads it, with the combos, through `matrix.FromEnv`.
 - `slow_*_test.go` files are excluded from the "go-go lists every test" check,
   since go-go's slow tests live in `expectations/slow/`.
-- CI: `.github/workflows/conformance-slow.yml` runs it nightly and on demand.
+- CI: `.github/workflows/nightly.yml` (job `slow`) runs it nightly and on demand.
 
 Prefer a fast proof where one exists, and keep a slow test only if nothing
 else observes the default:

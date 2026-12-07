@@ -16,7 +16,7 @@ scripts/upstream-sync --check
 ```
 
 This prints `up to date: vX` (exit 0), or `new upstream release: vY (current vX)` (exit 3). The
-Upstream watch workflow (`.github/workflows/upstream-watch.yml`) runs it weekly and opens one issue
+Upstream watch workflow (job `watch` of `.github/workflows/nightly.yml`) runs it weekly and opens one issue
 per new release. It only reads the repository and writes issues: it never opens a PR and never
 merges.
 

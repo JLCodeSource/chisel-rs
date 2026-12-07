@@ -3,8 +3,8 @@
 crs-wwxa.15. chisel-rs parses bytes it does not control (see [fuzzing](../fuzzing.md)), and the
 fuzz and unit tests only see a memory error if it happens to crash. Two nightly checks catch the
 ones that do not: AddressSanitizer over the fuzz inputs, and Miri over the parsing modules'
-unit tests. Both are in `.github/workflows/sanitizers.yml`, which runs every night (02:23 UTC) and
-on demand (`gh workflow run sanitizers.yml`). They never run on a pull request: both are slow, and
+unit tests. Both are in `.github/workflows/nightly.yml` (jobs `asan` and `miri`), which runs every night (02:23 UTC) and
+on demand (`gh workflow run nightly.yml -f job=sanitizers`). They never run on a pull request: both are slow, and
 a finding is triaged, not a reason to block an unrelated change.
 
 ## AddressSanitizer over the fuzz inputs
