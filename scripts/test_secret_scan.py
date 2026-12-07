@@ -9,6 +9,7 @@
 - `.gitleaks.toml` extends gitleaks' default rules; everything it allows says why.
 """
 
+import functools
 import re
 import subprocess
 import unittest
@@ -48,6 +49,7 @@ def tracked_files():
     return [p for p in out.decode().split("\0") if p]
 
 
+@functools.cache
 def key_files():
     found = []
     for path in tracked_files():
@@ -57,7 +59,7 @@ def key_files():
             continue
         if KEY_BODY.search(text):
             found.append(path)
-    return found
+    return tuple(found)
 
 
 class PrivateKeys(unittest.TestCase):
