@@ -1348,7 +1348,7 @@ mod tests {
     }
 
     /// 0013 §15.1: two identities never hold the same suffix or one nested in the other, and
-    /// the refusal does not name the other; one identity's own re-declare is not a clash.
+    /// the refusal does not name the other; one identity's own redeclare is not a clash.
     #[test]
     fn suffixes_never_overlap_across_identities() {
         let now = Instant::now();
