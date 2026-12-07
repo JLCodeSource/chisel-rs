@@ -115,8 +115,8 @@ make e2e-flat    # the negative control must fail on a flattened topology
 
 ## CI
 
-`.github/workflows/e2e.yml` runs on pull requests that touch the binaries or the suite, on pushes
-to `main` and `dev`, nightly and by hand. Like the other path-filtered workflows it always starts,
+the `e2e-changes`, `topology` and `e2e-gate` jobs of `.github/workflows/conformance.yml` run on pull requests that touch the binaries or the suite, on pushes
+to `main` and `dev`, nightly and by hand. Like the other path-filtered parts it always starts,
 and its `E2E gate` job always reports, so the gate can become a required check. The containers'
 logs are uploaded as `e2e-container-logs` when the run fails.
 

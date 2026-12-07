@@ -13,7 +13,6 @@ from workflow_jobs import top, workflow
 REQUIRED = [
     "checks.yml",
     "conformance.yml",
-    "e2e.yml",
     "rust.yml",
 ]
 

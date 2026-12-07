@@ -11,7 +11,7 @@ from pathlib import Path
 from workflow_jobs import condition, job, needs
 
 ROOT = Path(__file__).resolve().parent.parent
-WORKFLOW = (ROOT / ".github" / "workflows" / "e2e.yml").read_text()
+WORKFLOW = (ROOT / ".github" / "workflows" / "conformance.yml").read_text()
 
 
 class E2eWorkflow(unittest.TestCase):
@@ -21,15 +21,19 @@ class E2eWorkflow(unittest.TestCase):
             self.assertIn(trigger, head)
 
     def test_the_gate_always_runs_over_the_path_filter_and_the_scenarios(self):
-        gate = job(WORKFLOW, "gate")
-        self.assertEqual(sorted(needs(gate)), ["changes", "topology"])
+        gate = job(WORKFLOW, "e2e-gate")
+        self.assertEqual(sorted(needs(gate)), ["e2e-changes", "topology"])
         self.assertEqual(condition(gate), "always()")
         self.assertIn("ci-gate verdict", gate)
-        self.assertIn("ci-gate changes", job(WORKFLOW, "changes"))
+        changes = job(WORKFLOW, "e2e-changes")
+        self.assertIn("ci-gate changes", changes)
+        # The nightly cron is its own; a push is filtered from `before` (crs-n0pf).
+        self.assertIn("github.event.schedule == '17 3 * * *'", changes)
+        self.assertIn("BEFORE: ${{ github.event.before }}", changes)
 
     def test_the_scenarios_run_through_make_with_the_flat_check_and_upload_logs(self):
         topology = job(WORKFLOW, "topology")
-        self.assertEqual(needs(topology), ["changes"])
+        self.assertEqual(needs(topology), ["e2e-changes"])
         self.assertIn("run: make e2e\n", topology)
         self.assertIn("run: make e2e-flat\n", topology)
         self.assertIn("upload-artifact", topology)
