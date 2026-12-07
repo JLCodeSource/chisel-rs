@@ -24,9 +24,17 @@ async fn server() -> chisel_server::Server {
 
 /// An embedded server with `--auth` set to `auth` (empty: none).
 async fn server_with_auth(auth: &str) -> chisel_server::Server {
+    started_server(|config| config.auth = auth.into()).await
+}
+
+/// An embedded server on a free loopback port, with the tests' host key and whatever
+/// `configure` sets.
+async fn started_server(
+    configure: impl FnOnce(&mut chisel_server::Config),
+) -> chisel_server::Server {
     let mut config = chisel_server::Config::default();
     config.key_seed = "client-handle-test".into();
-    config.auth = auth.into();
+    configure(&mut config);
     let server = chisel_server::Server::new(config).unwrap();
     server.start("127.0.0.1", "0").await.unwrap();
     server
@@ -277,13 +285,12 @@ async fn identities_server(
     auth: &str,
 ) -> (chisel_server::Server, TempFile) {
     let file = identities_file(key);
-    let mut config = chisel_server::Config::default();
-    config.key_seed = "client-handle-test".into();
-    config.extended = true;
-    config.identities = file.path().to_owned();
-    config.auth = auth.into();
-    let server = chisel_server::Server::new(config).unwrap();
-    server.start("127.0.0.1", "0").await.unwrap();
+    let server = started_server(|config| {
+        config.extended = true;
+        config.identities = file.path().to_owned();
+        config.auth = auth.into();
+    })
+    .await;
     (server, file)
 }
 
@@ -396,13 +403,12 @@ async fn logged_session() -> (
 ) {
     let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let sink = lines.clone();
-    let mut server_config = chisel_server::Config::default();
-    server_config.key_seed = "client-handle-test".into();
-    server_config.log = Some(chisel_core::log::LogSink::new(move |r| {
-        sink.lock().unwrap().push(r.line())
-    }));
-    let server = chisel_server::Server::new(server_config).unwrap();
-    server.start("127.0.0.1", "0").await.unwrap();
+    let server = started_server(|config| {
+        config.log = Some(chisel_core::log::LogSink::new(move |r| {
+            sink.lock().unwrap().push(r.line())
+        }));
+    })
+    .await;
     let client = Client::new(config(&server, free_port())).unwrap();
     client.start().await.unwrap();
     assert!(timeout(LONG, client.ready()).await.expect("connects"));
