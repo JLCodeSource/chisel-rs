@@ -98,6 +98,19 @@ fn load_ca_pool(ca: &str) -> Result<RootCertStore, String> {
 mod tests {
     use super::*;
 
+    /// `--require-pq` (crs-nuc5): the hybrid groups and nothing else, in this order, so a peer
+    /// without one fails the handshake instead of falling back to X25519 or P-256. The
+    /// hybrids are TLS 1.3 only, so no TLS 1.2 handshake can succeed either.
+    #[test]
+    fn require_pq_groups_are_pinned() {
+        use rustls::NamedGroup;
+        let names: Vec<NamedGroup> = pq_provider().kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(
+            names,
+            [NamedGroup::X25519MLKEM768, NamedGroup::secp256r1MLKEM768]
+        );
+    }
+
     // POSIX wording; Go and Windows say "The system cannot find the path specified.".
     #[cfg(unix)]
     #[test]
