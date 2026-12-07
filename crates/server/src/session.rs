@@ -1903,6 +1903,46 @@ pub(crate) mod tests {
         assert_eq!(reply, GlobalRequestReply::Success(Vec::new()));
     }
 
+    /// Go's `Server.Close` and `Shutdown` leave hijacked connections to their handlers, which
+    /// go on and log `Close (user=... addr=... duration=...)` when the session really ends
+    /// (`server_handler.go:175-196`). A session that outlives the server's stop still logs it.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_outlives_the_server_logs_its_close_line() {
+        let (log, lines) = captured();
+        let (mut handle, stop) = connect_in_memory(Options {
+            log,
+            ..Options::default()
+        })
+        .await;
+        assert!(authenticate_to_open_server(&mut handle).await);
+        handle
+            .global_request("config", br#"{"Version":"v","Remotes":null}"#)
+            .await
+            .unwrap();
+        let has = |what: &str| lines.lock().unwrap().iter().any(|l| l.contains(what));
+        assert!(has("Open (user="), "no Open line: {:?}", lines.lock());
+
+        stop.send(true).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!has("Close (user="), "Close logged while the session lives");
+        // The hijacked request's own line (Go's request log) waits for the handler too.
+        assert!(!has("GET / 200"), "request logged while the session lives");
+        handle
+            .disconnect(russh::Disconnect::ByApplication, "", "en")
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            if has("Close (user=") && has("GET / 200") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "no Close and request line after the session ended: {:?}",
+            lines.lock()
+        );
+    }
+
     /// Stand-in capabilities until extensions exist: `auth` needs no wire names, `tun` does.
     const AUTH: Capability = Capability {
         name: "auth",
