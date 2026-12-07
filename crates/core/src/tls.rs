@@ -128,6 +128,19 @@ mod tests {
     /// without one fails the handshake instead of falling back to X25519 or P-256. The
     /// hybrids are TLS 1.3 only, so no TLS 1.2 handshake can succeed either.
     #[test]
+    fn group_label_names_the_groups_from_a_fixed_table() {
+        use rustls::NamedGroup;
+        assert_eq!(group_label(NamedGroup::X25519MLKEM768), "X25519MLKEM768");
+        assert_eq!(
+            group_label(NamedGroup::secp256r1MLKEM768),
+            "secp256r1MLKEM768"
+        );
+        assert_eq!(group_label(NamedGroup::X25519), "X25519");
+        assert_eq!(group_label(NamedGroup::secp256r1), "secp256r1");
+        assert_eq!(group_label(NamedGroup::from(0x7777)), "other");
+    }
+
+    #[test]
     fn require_pq_groups_are_pinned() {
         use rustls::NamedGroup;
         let names: Vec<NamedGroup> = pq_provider().kx_groups.iter().map(|g| g.name()).collect();
