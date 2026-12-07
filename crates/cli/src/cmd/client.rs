@@ -232,7 +232,7 @@ async fn serve(client: std::sync::Arc<Client>, control_path: Option<String>) -> 
 }
 
 /// Serve `--control` for `client`; the returned guard stops it and removes the socket.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn control(path: &str, client: &std::sync::Arc<Client>) -> Result<ControlTask, Error> {
     let control = super::control::Control::bind(path).map_err(Error::Control)?;
     Ok(ControlTask(tokio::spawn(
@@ -240,10 +240,11 @@ fn control(path: &str, client: &std::sync::Arc<Client>) -> Result<ControlTask, E
     )))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn control(_: &str, _: &std::sync::Arc<Client>) -> Result<ControlTask, Error> {
     Err(Error::Control(
-        "--control needs Unix sockets: not supported on this platform".into(),
+        "--control needs a Unix socket or a Windows named pipe: not supported on this platform"
+            .into(),
     ))
 }
 

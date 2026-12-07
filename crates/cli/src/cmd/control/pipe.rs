@@ -2,18 +2,37 @@
 //! reachable by the current user alone. The parts that are plain string logic live here, so
 //! they are tested on every platform; the pipe itself is in `windows.rs`.
 
+const PREFIX: &str = r"\\.\pipe\";
+
 /// The pipe path for `--control <name>`: a bare name, or `\\.\pipe\<name>` itself. Anything
 /// that names another machine's pipe or another namespace is refused.
 pub fn pipe_path(name: &str) -> Result<String, String> {
-    let _ = name;
-    todo!("crs-wpe8")
+    let local = name
+        .get(..PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(PREFIX));
+    let bare = if local { &name[PREFIX.len()..] } else { name };
+    let fine =
+        !bare.is_empty() && !bare.contains(['\\', '/', ':']) && !bare.contains(char::is_control);
+    match fine {
+        true if local => Ok(name.to_string()),
+        true => Ok(format!("{PREFIX}{bare}")),
+        false => Err(format!(
+            r"a control pipe is a plain name or \\.\pipe\<name>, not {name:?}"
+        )),
+    }
 }
 
 /// The SDDL for a pipe only `sid` may use: a protected DACL (no inherited entries) with one
 /// allow-all entry for that SID. `sid` is checked, since it ends up inside the descriptor text.
 pub fn owner_only_sddl(sid: &str) -> Result<String, String> {
-    let _ = sid;
-    todo!("crs-wpe8")
+    let digits = sid.strip_prefix("S-1-").map(|rest| {
+        rest.split('-')
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    });
+    match digits {
+        Some(true) => Ok(format!("D:P(A;;GA;;;{sid})")),
+        _ => Err(format!("not a security identifier: {sid:?}")),
+    }
 }
 
 #[cfg(test)]

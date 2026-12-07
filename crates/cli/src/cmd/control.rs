@@ -16,6 +16,10 @@
 
 #[cfg(any(windows, test))]
 mod pipe;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::Control;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -177,11 +181,13 @@ async fn answer(client: &Client, line: &str) -> Reply {
 }
 
 /// The listening control socket; the file is removed when this is dropped.
+#[cfg(unix)]
 pub struct Control {
     listener: tokio::net::UnixListener,
     path: PathBuf,
 }
 
+#[cfg(unix)]
 impl Control {
     /// Binds the socket at `path`, mode 0600, in a directory the user owns. A stale socket
     /// that nobody answers on is replaced; a live one is an error.
@@ -231,15 +237,20 @@ impl Control {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Control {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
 }
 
-async fn session(conn: tokio::net::UnixStream, client: Arc<Client>) {
+/// One connection: a reply line per request line, until the peer hangs up.
+async fn session<S>(conn: S, client: Arc<Client>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite,
+{
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let (read, mut write) = conn.into_split();
+    let (read, mut write) = tokio::io::split(conn);
     let mut lines = BufReader::new(read).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let reply = answer(&client, &line).await;
@@ -249,6 +260,19 @@ async fn session(conn: tokio::net::UnixStream, client: Arc<Client>) {
             return;
         }
     }
+}
+
+#[cfg(unix)]
+fn connect(path: &str) -> Result<std::os::unix::net::UnixStream, String> {
+    std::os::unix::net::UnixStream::connect(path).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+use windows::connect;
+
+#[cfg(not(any(unix, windows)))]
+fn connect(_: &str) -> Result<std::fs::File, String> {
+    Err("--control is not supported on this platform".into())
 }
 
 /// `chisel mapping`: change a running client's dynamic mappings through its control socket.
@@ -298,7 +322,7 @@ pub fn run(args: MappingArgs) -> Result<(), String> {
         Op::List => Request::List,
     };
     let fail = |e: &dyn std::fmt::Display| format!("control socket {}: {e}", args.control);
-    let mut conn = std::os::unix::net::UnixStream::connect(&args.control).map_err(|e| fail(&e))?;
+    let mut conn = connect(&args.control).map_err(|e| fail(&e))?;
     let mut line = serde_json::to_string(&request).expect("a request serialises");
     line.push('\n');
     conn.write_all(line.as_bytes()).map_err(|e| fail(&e))?;
