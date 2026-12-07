@@ -235,20 +235,26 @@ fn malformed_chisel_upgrades_get_400_like_gorilla() {
     assert_eq!(&first, b"HTTP/1.1 101");
 }
 
-/// A one-shot HTTPS backend using the committed self-signed fixture (CA:FALSE, SAN 127.0.0.1).
+/// A running `tls_backend`: its `https://` URL, the file that trusts its certificate, and the
+/// thread that serves the one request (kept so it is not detached).
+struct TlsBackend {
+    url: String,
+    trust: chisel_test_keys::TempFile,
+    _served: std::thread::JoinHandle<()>,
+}
+
+/// A one-shot HTTPS backend with a self-signed certificate for 127.0.0.1 made up for the
+/// call (CA:FALSE, SAN 127.0.0.1), and the file that trusts exactly it.
 /// It answers with the SNI name it was asked for, then closes.
-fn tls_backend() -> (u16, std::thread::JoinHandle<()>) {
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
-    let certs: Vec<_> = CertificateDer::pem_file_iter(format!("{dir}/backend.pem"))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    let key = PrivateKeyDer::from_pem_file(format!("{dir}/backend.key")).unwrap();
+fn tls_backend() -> TlsBackend {
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+    let trust = chisel_test_keys::TempFile::new("backend.pem", &cert.cert.pem());
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
     let config = std::sync::Arc::new(
         rustls::ServerConfig::builder()
             .with_no_client_auth()
-            .with_single_cert(certs, key)
+            .with_single_cert(vec![cert.cert.der().clone()], key)
             .unwrap(),
     );
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -270,17 +276,22 @@ fn tls_backend() -> (u16, std::thread::JoinHandle<()>) {
         tls.conn.send_close_notify();
         let _ = tls.flush();
     });
-    (port, h)
+    TlsBackend {
+        url: format!("https://127.0.0.1:{port}"),
+        trust,
+        _served: h,
+    }
 }
 
 /// Go's `ReverseProxy` speaks TLS to an `https://` backend, verifying against the system
 /// roots (which `SSL_CERT_FILE` overrides, as in Go).
 #[test]
 fn https_backend_is_proxied_over_tls() {
-    let (bport, _h) = tls_backend();
-    let url = format!("https://127.0.0.1:{bport}");
-    let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/backend.pem");
-    let (_s, port) = start_with_env(&["--backend", &url], &[("SSL_CERT_FILE", ca)]);
+    let backend = tls_backend();
+    let (_s, port) = start_with_env(
+        &["--backend", &backend.url],
+        &[("SSL_CERT_FILE", backend.trust.path())],
+    );
     let resp = get(port, "/secure");
     let (status, body) = status_and_body(&resp);
     assert!(status.contains("200"), "{resp}");
@@ -290,9 +301,8 @@ fn https_backend_is_proxied_over_tls() {
 /// An untrusted backend certificate is a failed proxy, never a cleartext or unverified one.
 #[test]
 fn https_backend_with_untrusted_certificate_is_not_proxied() {
-    let (bport, _h) = tls_backend();
-    let url = format!("https://127.0.0.1:{bport}");
-    let (_s, port) = start(&["--backend", &url]);
+    let backend = tls_backend();
+    let (_s, port) = start(&["--backend", &backend.url]);
     let resp = get(port, "/secure");
     assert!(!resp.contains("tls backend saw"), "{resp}");
 }

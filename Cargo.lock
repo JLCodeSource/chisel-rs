@@ -387,6 +387,7 @@ dependencies = [
  "chisel-rs-server",
  "chisel-test-keys",
  "clap",
+ "rcgen",
  "rustls",
  "rustls-pki-types",
  "serde",
