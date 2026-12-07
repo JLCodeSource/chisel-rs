@@ -493,20 +493,19 @@ def start_wireguard(env):
     for side in ("server", "client"):
         private = run("wg", "genkey").stdout.strip()
         public = run("wg", "pubkey", input=private + "\n").stdout.strip()
-        path = env.work / f"wg-{side}.key"
-        path.write_text(private + "\n")
-        keys[side] = (path, public)
+        keys[side] = (private, public)
     addrs = {"server": "10.100.0.1", "client": "10.100.0.2"}
     for side, ns, other in (("server", NS_SERVER, "client"), ("client", NS_CLIENT, "server")):
         run("ip", "-n", ns, "link", "add", "wg0", "type", "wireguard")
         # The interface's options come first: after `peer KEY` every word is a peer option.
-        settings = ["wg", "set", "wg0", "private-key", str(keys[side][0])]
+        # The private key goes in on stdin: wg got "fopen: Permission denied" on a key file.
+        settings = ["wg", "set", "wg0", "private-key", "/dev/stdin"]
         if side == "server":
             settings += ["listen-port", "51820"]
         settings += ["peer", keys[other][1], "allowed-ips", f"{addrs[other]}/32"]
         if side == "client":
             settings += ["endpoint", f"{SERVER_IP}:51820"]
-        run(*ns_argv(ns, settings))
+        run(*ns_argv(ns, settings), input=keys[side][0] + "\n")
         run("ip", "-n", ns, "addr", "add", f"{addrs[side]}/24", "dev", "wg0")
         run("ip", "-n", ns, "link", "set", "wg0", "mtu", "1420", "up")
     return Tunnel(("direct", None), ("10.100.0.1", PEER_PORT), time.time())
