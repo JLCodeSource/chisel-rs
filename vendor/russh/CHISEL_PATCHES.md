@@ -166,6 +166,15 @@ attempt: on hosted runners the refusal took 1.10 ms against Go's 0.04 ms (crs-by
 sleeps only while the deadline is ahead. Test: chisel-rs-server
 `session::tests::go_clients_opening_none_attempt_is_refused_without_delay`.
 
+### 17. Server hook for the agreed key exchange (`src/server/mod.rs`)
+The client already has `client::Handler::kex_done(shared_secret, names, session)`; the server had
+nothing, so a chisel server could not say which key exchange a session negotiated. New
+`server::Handler::kex_done(names, session)` (default: nothing) runs after each completed key
+exchange, the initial one and every rekey, with the agreed `Names`; the shared secret is left out,
+as no server code needs it. chisel logs the agreed exchange at connect (`--require-pq`, crs-nuc5).
+Unreleased: it goes out with the next `chisel-rs-russh` republish. Test:
+`tests/test_server_kex_done.rs`.
+
 ## Running the suite
 
 `cargo test` in `vendor/russh` runs in CI (`.github/workflows/rust.yml`, job `russh`). The agent
