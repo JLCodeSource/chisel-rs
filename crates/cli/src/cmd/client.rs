@@ -114,35 +114,20 @@ impl ClientArgs {
     /// The extension flags given, as `--name` (decision 0005 §1): each is valid only with
     /// `--extended`. Each extension adds its own.
     pub fn extension_flags(&self) -> Vec<&'static str> {
-        let mut used = Vec::new();
-        if self.extension_domain.is_some() {
-            used.push("--extension-domain");
-        }
-        if self.chain.is_some() {
-            used.push("--chain");
-        }
-        if self.identity.is_some() {
-            used.push("--identity");
-        }
-        if self.vpn_socks.is_some() {
-            used.push("--vpn-socks");
-        }
-        if self.vpn_http.is_some() {
-            used.push("--vpn-http");
-        }
-        if !self.vpn_route.is_empty() {
-            used.push("--vpn-route");
-        }
-        if self.vpn_tun_fd.is_some() {
-            used.push("--vpn-tun-fd");
-        }
-        if !self.vpn_offer.is_empty() {
-            used.push("--vpn-offer");
-        }
-        if self.control.is_some() {
-            used.push("--control");
-        }
-        used
+        [
+            (self.extension_domain.is_some(), "--extension-domain"),
+            (self.chain.is_some(), "--chain"),
+            (self.identity.is_some(), "--identity"),
+            (self.vpn_socks.is_some(), "--vpn-socks"),
+            (self.vpn_http.is_some(), "--vpn-http"),
+            (!self.vpn_route.is_empty(), "--vpn-route"),
+            (self.vpn_tun_fd.is_some(), "--vpn-tun-fd"),
+            (!self.vpn_offer.is_empty(), "--vpn-offer"),
+            (self.control.is_some(), "--control"),
+        ]
+        .into_iter()
+        .filter_map(|(given, flag)| given.then_some(flag))
+        .collect()
     }
 
     /// Whether the offers are all this client was asked to do: no remote, proxy or control
