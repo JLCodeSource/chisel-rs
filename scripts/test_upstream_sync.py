@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from workflow_jobs import WORKFLOWS
+from workflow_jobs import WORKFLOWS, job
 
 SCRIPT = Path(__file__).resolve().parent / "upstream-sync"
 ENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
@@ -203,7 +203,7 @@ class WatchWorkflow(unittest.TestCase):
         path = WORKFLOWS / "nightly.yml"
         self.assertTrue(path.exists(), "no .github/workflows/nightly.yml")
         self.whole = path.read_text()
-        self.text = "\n  watch:\n" + self.whole.split("\n  watch:\n")[1].split("\n  vpn-bench:\n")[0]
+        self.text = job(self.whole, "watch")
 
     def test_runs_weekly_and_by_hand_in_this_repository(self):
         self.assertRegex(self.whole, r"schedule:\n(\s+- cron: .+\n)+")

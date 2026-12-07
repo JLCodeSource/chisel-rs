@@ -14,7 +14,7 @@ import urllib.error
 from pathlib import Path
 
 from script_module import load_script
-from workflow_jobs import WORKFLOWS
+from workflow_jobs import WORKFLOWS, job
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "yanked-check"
@@ -250,7 +250,7 @@ class Scheduled(unittest.TestCase):
     def setUp(self):
         self.assertTrue(SCHEDULED.is_file(), "no .github/workflows/nightly.yml")
         self.whole = SCHEDULED.read_text()
-        self.text = "\n  yanked-check:\n" + self.whole.split("\n  yanked-check:\n")[1].split("\n  watch:\n")[0]
+        self.text = job(self.whole, "yanked-check")
 
     def test_runs_weekly(self):
         # The job names its own cron; the workflow lists it.
