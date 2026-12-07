@@ -720,7 +720,7 @@ mod tests {
             let port = u16::from_be_bytes([reply[8], reply[9]]);
             (ctl, std::net::SocketAddr::from(([127, 0, 0, 1], port)))
         };
-        let (_bob, bob_relay) = associate_as("bob", "hunter2").await;
+        let (bob, bob_relay) = associate_as("bob", "hunter2").await;
         app.send_to(&udp_packet("10.8.0.7:80", b"x"), bob_relay)
             .await
             .unwrap();
@@ -731,6 +731,9 @@ mod tests {
             "a datagram outside the consumer's rules was relayed"
         );
         assert!(fake.opened.lock().unwrap().is_empty());
+        // The relay routes by the app's address, so bob's association must end first.
+        drop(bob);
+        tokio::time::sleep(Duration::from_millis(200)).await;
         let (_cy, cy_relay) = associate_as("cy", "pw").await;
         app.send_to(&udp_packet("10.8.0.7:80", b"y"), cy_relay)
             .await
