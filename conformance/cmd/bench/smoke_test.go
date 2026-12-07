@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/jpillora/chisel/conformance/harness"
+	"github.com/jpillora/chisel/conformance/matrix"
 )
 
 // rustBin returns the Rust chisel if one is available, else "".
@@ -16,13 +17,12 @@ func rustBin() string {
 	if p := os.Getenv("CHISEL_RUST_BIN"); p != "" {
 		return p
 	}
-	p, err := filepath.Abs("../../../target/release/chisel")
-	if err == nil {
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			return p
-		}
+	root, err := filepath.Abs("../../..")
+	if err != nil {
+		return ""
 	}
-	return ""
+	p, _ := matrix.RustBinary(root)
+	return p
 }
 
 // TestSmokeQuick runs the harness in quick mode and checks the report shape.

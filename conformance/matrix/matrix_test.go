@@ -138,18 +138,49 @@ func TestFailingRunIsRecordedNotFatal(t *testing.T) {
 	}
 }
 
-func TestRustBinaryDiscovery(t *testing.T) {
-	root := t.TempDir()
-	if p, ok := matrix.RustBinary(root); ok {
-		t.Fatalf("found %q in empty tree", p)
-	}
-	bin := filepath.Join(root, "target", "release", "chisel")
+// writeBin makes a stand-in executable at bin, creating its directory.
+func writeBin(t *testing.T, bin string) {
+	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(bin, []byte("x"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// The build output may be outside the repo: CARGO_TARGET_DIR says where (crs-1uzo).
+func TestTargetDirFollowsCargoTargetDir(t *testing.T) {
+	root := t.TempDir()
+	out := t.TempDir()
+	t.Setenv("CARGO_TARGET_DIR", out)
+	if got := matrix.TargetDir(root); got != out {
+		t.Fatalf("TargetDir = %q, want %q", got, out)
+	}
+	bin := filepath.Join(out, "release", "chisel")
+	writeBin(t, bin)
+	if p, ok := matrix.RustBinary(root); !ok || p != bin {
+		t.Fatalf("RustBinary = %q, %v; want %q", p, ok, bin)
+	}
+}
+
+// With no CARGO_TARGET_DIR and no workspace to ask, the default is root/target.
+func TestTargetDirDefaultsToTargetUnderRoot(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("CARGO_TARGET_DIR", "")
+	if got, want := matrix.TargetDir(root), filepath.Join(root, "target"); got != want {
+		t.Fatalf("TargetDir = %q, want %q", got, want)
+	}
+}
+
+func TestRustBinaryDiscovery(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("CARGO_TARGET_DIR", "")
+	if p, ok := matrix.RustBinary(root); ok {
+		t.Fatalf("found %q in empty tree", p)
+	}
+	bin := filepath.Join(matrix.TargetDir(root), "release", "chisel")
+	writeBin(t, bin)
 	if p, ok := matrix.RustBinary(root); !ok || p != bin {
 		t.Fatalf("RustBinary = %q, %v; want %q", p, ok, bin)
 	}

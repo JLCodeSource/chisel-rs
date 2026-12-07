@@ -16,7 +16,7 @@ tunnel address) or through a SOCKS5 proxy. It needs root: the Bench-VPN workflow
 without root the script re-runs itself in a user and network namespace of its own, where the
 chisel contenders work and the kernel ones (WireGuard, OpenVPN, sshd) may not.
 
-    scripts/vpn_bench.py run --chisel-rs target/release/chisel --chisel-go /path/chisel-go \
+    scripts/vpn_bench.py run --chisel-rs <target dir>/release/chisel --chisel-go /path/chisel-go \
         --json vpn.json --md vpn.md
     scripts/vpn_bench.py doc --json vpn.json --doc docs/bench/vpn-compare.md
 """
