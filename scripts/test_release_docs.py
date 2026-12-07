@@ -78,5 +78,60 @@ class ReleaseDocs(unittest.TestCase):
             self.assertIn(needle, text)
 
 
+def workspace_version():
+    return re.search(r'(?m)^version = "([^"]+)"', read("Cargo.toml")).group(1)
+
+
+def changelog_section(version):
+    text = read("CHANGELOG.md")
+    m = re.search(rf"(?ms)^## \[{re.escape(version)}\].*?(?=^## \[|\Z)", text)
+    return m.group(0) if m else ""
+
+
+class ReleaseNotes(unittest.TestCase):
+    """The v0.3.0 release notes (crs-jx96): the section exists, is grouped, and links its PRs."""
+
+    def test_the_changelog_has_a_section_for_the_workspace_version(self):
+        version = workspace_version()
+        entries = re.findall(r"(?m)^## \[(\d+\.\d+\.\d+)\]", read("CHANGELOG.md"))
+        self.assertEqual(entries[0], version, "the newest changelog section is the workspace version")
+
+    def test_nothing_waits_under_unreleased_once_the_section_exists(self):
+        text = read("CHANGELOG.md")
+        m = re.search(r"(?ms)^## \[Unreleased\](.*?)(?=^## \[)", text)
+        body = m.group(1) if m else ""
+        self.assertNotRegex(body, r"(?m)^- ", "entries under [Unreleased] belong in the release section")
+
+    def test_the_section_is_grouped_and_names_the_features(self):
+        section = changelog_section(workspace_version())
+        self.assertGreaterEqual(len(re.findall(r"(?m)^### ", section)), 6)
+        for needle in ("--control", "named pipe", "VPN", "TUN", "chain", "throttl", "SBOM", "deny"):
+            self.assertIn(needle, section)
+
+    def test_the_section_links_pull_requests_in_full(self):
+        section = changelog_section(workspace_version())
+        links = re.findall(r"\[#(\d+)\]\(https://github\.com/JLCodeSource/chisel-rs/pull/(\d+)\)", section)
+        self.assertGreaterEqual(len(links), 40)
+        self.assertTrue(all(a == b for a, b in links), "a link's text and number differ")
+        self.assertNotRegex(re.sub(r"\[#\d+\]\([^)]*\)", "", section), r"#\d{3}\b")
+
+    def test_the_readme_embedding_snippet_names_the_current_minor(self):
+        minor = ".".join(workspace_version().split(".")[:2])
+        self.assertIn(f'chisel-rs = {{ version = "{minor}"', read("README.md"))
+
+    def test_the_security_policy_supports_the_current_minor(self):
+        minor = ".".join(workspace_version().split(".")[:2])
+        self.assertRegex(read("SECURITY.md"), rf"(?m)^\| {re.escape(minor)}\.x\s+\| yes \|")
+
+    def test_no_shipped_feature_is_described_as_planned(self):
+        self.assertNotIn("is planned", read("docs/vpn.md"))
+        self.assertNotIn("implementation in progress", read("docs/decisions/0011-dynamic-mappings.md"))
+
+    def test_the_readme_lists_the_extensions_that_shipped(self):
+        section = read("README.md").split("### Extensions (chisel-rs only)")[1].split("\n## ")[0]
+        for needle in ("--control", "named pipe", "reverse", "TUN", "deny"):
+            self.assertIn(needle, section)
+
+
 if __name__ == "__main__":
     unittest.main()
