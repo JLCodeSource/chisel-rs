@@ -30,8 +30,11 @@ func loadIndex(t *testing.T, cfg, name string) *UserIndex {
 	return index
 }
 
+// watchWait is how long the tests wait for the watcher, or for Windows to let go of a file.
+const watchWait = 3 * time.Second
+
 func waitUser(index *UserIndex, name string) bool {
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(watchWait)
 	for time.Now().Before(deadline) {
 		if _, found := index.Get(name); found {
 			return true
@@ -58,7 +61,7 @@ func TestWatchWriteInPlace(t *testing.T) {
 // rename that is wrong.
 func renameOver(t *testing.T, tmp, dst string) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(watchWait)
 	for {
 		err := os.Rename(tmp, dst)
 		if err == nil {
