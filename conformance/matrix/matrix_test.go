@@ -138,6 +138,17 @@ func TestFailingRunIsRecordedNotFatal(t *testing.T) {
 	}
 }
 
+// writeBin makes a stand-in executable at bin, creating its directory.
+func writeBin(t *testing.T, bin string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bin, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // The build output may be outside the repo: CARGO_TARGET_DIR says where (crs-1uzo).
 func TestTargetDirFollowsCargoTargetDir(t *testing.T) {
 	root := t.TempDir()
@@ -147,12 +158,7 @@ func TestTargetDirFollowsCargoTargetDir(t *testing.T) {
 		t.Fatalf("TargetDir = %q, want %q", got, out)
 	}
 	bin := filepath.Join(out, "release", "chisel")
-	if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(bin, []byte("x"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeBin(t, bin)
 	if p, ok := matrix.RustBinary(root); !ok || p != bin {
 		t.Fatalf("RustBinary = %q, %v; want %q", p, ok, bin)
 	}
@@ -174,12 +180,7 @@ func TestRustBinaryDiscovery(t *testing.T) {
 		t.Fatalf("found %q in empty tree", p)
 	}
 	bin := filepath.Join(matrix.TargetDir(root), "release", "chisel")
-	if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(bin, []byte("x"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeBin(t, bin)
 	if p, ok := matrix.RustBinary(root); !ok || p != bin {
 		t.Fatalf("RustBinary = %q, %v; want %q", p, ok, bin)
 	}
