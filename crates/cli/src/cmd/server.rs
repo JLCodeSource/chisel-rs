@@ -98,6 +98,25 @@ pub struct ServerArgs {
     /// (decision 0013 §10), reloaded with the identities; requires --identities.
     #[arg(long)]
     pub vpn_policy: Option<String>,
+    /// Accept network offers from VPN clients (decision 0013); requires --vpn.
+    #[arg(long)]
+    pub vpn_offer: bool,
+    /// Serve a SOCKS5 proxy into the offered networks on `[ADDR:]PORT`; requires --vpn-offer.
+    #[arg(long)]
+    pub vpn_offer_socks: Option<String>,
+    /// Serve an HTTP CONNECT proxy into the offered networks on `[ADDR:]PORT`; requires
+    /// --vpn-offer.
+    #[arg(long)]
+    pub vpn_offer_http: Option<String>,
+    /// What the proxies may reach, as `TO[:PORTS][/PROTO]` (repeatable); requires --vpn-offer.
+    #[arg(long)]
+    pub vpn_offer_local: Vec<String>,
+    /// Concurrent TCP flows per offering identity; requires --vpn-offer.
+    #[arg(long)]
+    pub vpn_offer_max_flows: Option<usize>,
+    /// How long an offer is held after its owner leaves, e.g. `10m`; requires --vpn-offer.
+    #[arg(long)]
+    pub vpn_offer_hold: Option<String>,
 }
 
 impl ServerArgs {
@@ -135,6 +154,7 @@ impl ServerArgs {
         if self.vpn_policy.is_some() {
             used.push("--vpn-policy");
         }
+        used.extend(self.offer_flags());
         used
     }
 
@@ -154,6 +174,7 @@ impl ServerArgs {
         if self.vpn {
             used.push("--vpn");
         }
+        used.extend(self.offer_flags());
         used
     }
 
@@ -172,11 +193,44 @@ impl ServerArgs {
         .map_err(|m| format!("flag {m}"))
     }
 
+    /// The `--vpn-offer-hold` duration, when given.
+    pub fn offer_hold(&self) -> Result<Option<std::time::Duration>, String> {
+        self.vpn_offer_hold
+            .as_deref()
+            .map(chisel_core::duration::parse_duration)
+            .transpose()
+            .map_err(|e| format!("invalid value for flag --vpn-offer-hold: {e}"))
+    }
+
+    /// The offer flags given (decision 0013), as `--name`, `--vpn-offer` first.
+    fn offer_flags(&self) -> Vec<&'static str> {
+        [
+            (self.vpn_offer, "--vpn-offer"),
+            (self.vpn_offer_socks.is_some(), "--vpn-offer-socks"),
+            (self.vpn_offer_http.is_some(), "--vpn-offer-http"),
+            (!self.vpn_offer_local.is_empty(), "--vpn-offer-local"),
+            (self.vpn_offer_max_flows.is_some(), "--vpn-offer-max-flows"),
+            (self.vpn_offer_hold.is_some(), "--vpn-offer-hold"),
+        ]
+        .into_iter()
+        .filter_map(|(given, flag)| given.then_some(flag))
+        .collect()
+    }
+
+    /// The `--vpn-offer-*` flags without `--vpn-offer`: a usage error naming the first.
+    pub fn offer_flags_need_offer(&self) -> Result<(), String> {
+        match self.offer_flags().iter().find(|f| **f != "--vpn-offer") {
+            Some(flag) if !self.vpn_offer => Err(format!("flag {flag} requires --vpn-offer")),
+            _ => Ok(()),
+        }
+    }
+
     /// `--vpn-pool` and `--vpn-dns` without `--vpn`: a usage error naming the first.
     pub fn vpn_flags_need_vpn(&self) -> Result<(), String> {
         let given = [
             (!self.vpn_pool.is_empty(), "--vpn-pool"),
             (!self.vpn_dns.is_empty(), "--vpn-dns"),
+            (self.vpn_offer, "--vpn-offer"),
         ];
         match given.iter().find(|(set, _)| *set) {
             Some((_, flag)) if !self.vpn => Err(format!("flag {flag} requires --vpn")),
@@ -238,6 +292,13 @@ fn config(
     config.vpn_pool = args.vpn_pool.clone();
     config.vpn_dns = args.vpn_dns.clone();
     config.vpn_policy = args.vpn_policy.clone().unwrap_or_default();
+    config.vpn_offer = args.vpn_offer;
+    config.vpn_offer_socks = args.vpn_offer_socks.clone().unwrap_or_default();
+    config.vpn_offer_http = args.vpn_offer_http.clone().unwrap_or_default();
+    config.vpn_offer_local = args.vpn_offer_local.clone();
+    if let Some(max) = args.vpn_offer_max_flows {
+        config.vpn_offer_max_flows = max;
+    }
     config
 }
 
@@ -265,8 +326,11 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
     super::warnings::warn_server(&args);
     let keepalive = chisel_core::duration::parse_duration(&args.keepalive)
         .map_err(|e| format!("invalid value for flag --keepalive: {e}"))?;
-    let server = Server::new(config(&args, keepalive, &|k| std::env::var(k).ok()))
-        .map_err(|e| e.to_string())?;
+    let mut config = config(&args, keepalive, &|k| std::env::var(k).ok());
+    if let Some(hold) = args.offer_hold()? {
+        config.vpn_offer_hold = hold;
+    }
+    let server = Server::new(config).map_err(|e| e.to_string())?;
     let (host, port) = listen_addr(&args);
     if args.pid {
         chisel_core::pid::write_pid_file()?;
@@ -343,6 +407,75 @@ mod tests {
         assert_eq!(args.extension_flags(), ["--identities", "--vpn-policy"]);
         assert_eq!(config_of(&args).vpn_policy, "policy.json");
         assert_eq!(config_of(&ServerArgs::default()).vpn_policy, "");
+    }
+
+    /// Decision 0013 §5, §8: `--vpn-offer` and its settings are extension flags that reach the
+    /// config, and the settings need `--vpn-offer`.
+    #[test]
+    fn vpn_offer_flags_reach_the_config_and_need_vpn_offer() {
+        let args = ServerArgs {
+            extended: true,
+            vpn: true,
+            vpn_offer: true,
+            vpn_offer_socks: Some("127.0.0.1:1080".into()),
+            vpn_offer_http: Some("8080".into()),
+            vpn_offer_local: vec!["192.168.1.0/24:22/tcp".into()],
+            vpn_offer_max_flows: Some(5),
+            vpn_offer_hold: Some("2m".into()),
+            ..ServerArgs::default()
+        };
+        assert_eq!(
+            args.extension_flags(),
+            [
+                "--vpn",
+                "--vpn-offer",
+                "--vpn-offer-socks",
+                "--vpn-offer-http",
+                "--vpn-offer-local",
+                "--vpn-offer-max-flows",
+                "--vpn-offer-hold"
+            ]
+        );
+        assert_eq!(args.offer_flags_need_offer(), Ok(()));
+        let config = config_of(&args);
+        assert!(config.vpn_offer);
+        assert_eq!(config.vpn_offer_socks, "127.0.0.1:1080");
+        assert_eq!(config.vpn_offer_http, "8080");
+        assert_eq!(config.vpn_offer_local, ["192.168.1.0/24:22/tcp"]);
+        assert_eq!(config.vpn_offer_max_flows, 5);
+        assert_eq!(
+            args.offer_hold(),
+            Ok(Some(std::time::Duration::from_secs(120)))
+        );
+        let without = ServerArgs {
+            vpn_offer: false,
+            ..args
+        };
+        assert_eq!(
+            without.offer_flags_need_offer(),
+            Err("flag --vpn-offer-socks requires --vpn-offer".to_string())
+        );
+        let bad = ServerArgs {
+            vpn_offer_hold: Some("soon".into()),
+            ..ServerArgs::default()
+        };
+        assert!(bad.offer_hold().unwrap_err().contains("--vpn-offer-hold"));
+    }
+
+    /// Decision 0013: the offer flags are on the server's extension screen.
+    #[test]
+    fn server_extension_help_lists_the_vpn_offer_flags() {
+        let help = include_str!("../help/server-extensions.txt");
+        for flag in [
+            "--vpn-offer ",
+            "--vpn-offer-socks",
+            "--vpn-offer-http",
+            "--vpn-offer-local",
+            "--vpn-offer-max-flows",
+            "--vpn-offer-hold",
+        ] {
+            assert!(help.contains(flag), "{flag} is not in the help");
+        }
     }
 
     /// Decision 0005 §4: `--vpn` has wire names, so it needs `--extension-domain`; a usage

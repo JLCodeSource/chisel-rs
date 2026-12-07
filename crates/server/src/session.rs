@@ -733,6 +733,8 @@ impl ChiselHandler {
 struct OfferingSession {
     offers: Arc<crate::vpn::Offers>,
     identity: String,
+    /// This session serves the proxies' new flows into its offers, until it ends.
+    _attached: crate::offer_flows::Attachment,
 }
 
 impl Drop for OfferingSession {
@@ -744,7 +746,7 @@ impl Drop for OfferingSession {
 impl ChiselHandler {
     /// `vpn-offer@D` (0013 §2): this identity's offers, each judged on its own, or the reason
     /// the request fails.
-    fn vpn_offer(&mut self, payload: &[u8]) -> GlobalRequestReply {
+    fn vpn_offer(&mut self, payload: &[u8], handle: server::Handle) -> GlobalRequestReply {
         let (id, who) = (self.id, self.who());
         let (Some(offers), Some(principal)) =
             (self.options.vpn_offers.clone(), self.identity.clone())
@@ -753,7 +755,12 @@ impl ChiselHandler {
         };
         if self.offering.is_none() {
             offers.connect(&principal.name);
+            let opener = crate::offer_flows::HandleOpener {
+                handle,
+                domain: self.agreed.domain().unwrap_or_default().to_owned(),
+            };
             self.offering = Some(OfferingSession {
+                _attached: offers.attach(&principal.name, id, Arc::new(opener)),
                 offers: offers.clone(),
                 identity: principal.name.clone(),
             });
@@ -924,6 +931,22 @@ impl ChiselHandler {
                 "session#{id}: vpn: Denied {proto} flow to {dst} for {who} (policy): {why}"
             );
             return Err(prohibited(&format!("vpn flow to {dst} not allowed")));
+        }
+        // 0013 §8: an offered or offerable prefix is never reached through the server's own
+        // network. Hub routing to the owner is crs-10g.25's.
+        if self
+            .options
+            .vpn_offers
+            .as_ref()
+            .is_some_and(|offers| offers.is_offered(dst.ip()))
+        {
+            info!(
+                self.options.log,
+                "session#{id}: vpn: Denied {proto} flow to {dst} for {who} (offered network)"
+            );
+            return Err(prohibited(&format!(
+                "vpn flow to {dst} not allowed: in an offered network"
+            )));
         }
         Ok(dst)
     }
@@ -1388,7 +1411,7 @@ impl Handler for ChiselHandler {
             return Ok(self.vpn_setup(data));
         }
         if self.phase == Phase::Configured && self.vpn_offer_wire_name().as_deref() == Some(name) {
-            return Ok(self.vpn_offer(data));
+            return Ok(self.vpn_offer(data, session.handle()));
         }
         Ok(match (self.phase, name) {
             (Phase::Configured, "ping") => GlobalRequestReply::Success(b"pong".to_vec()),
@@ -3130,6 +3153,42 @@ pub(crate) mod tests {
             );
             let lines = lines.lock().unwrap().clone();
             assert!(lines.iter().any(|l| l.contains(&want)), "{lines:#?}");
+        }
+
+        /// 0013 §8: a flow into a prefix some identity may offer never reaches the server's own
+        /// network: it is refused at once, owned or not, and a prefix outside the offers still is
+        /// dialled as before.
+        #[tokio::test]
+        async fn a_tcp_flow_into_an_offerable_prefix_is_not_dialled() {
+            let target = echo_server().await;
+            let (_file, ids) = alice_may_reach("tcp-offered", &["127.0.0.1/32"]);
+            let (log, lines) = captured();
+            let (mut options, _egress) = vpn_server(&ids, log);
+            let offers = Arc::new(crate::vpn::Offers::new(
+                std::time::Duration::from_secs(600),
+                chisel_core::offers::Limits::default(),
+            ));
+            offers.set_reserved(vec!["127.0.0.1/32".parse().unwrap()]);
+            options.vpn_offers = Some(offers);
+            let (handle, _stop) = set_up(options).await;
+            let opened = handle
+                .channel_open_custom(tcp_channel(), &flow_bytes(target))
+                .await;
+            assert_eq!(
+                refusal(opened),
+                (
+                    1,
+                    format!("vpn flow to {target} not allowed: in an offered network")
+                )
+            );
+            let lines = lines.lock().unwrap().clone();
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains(&format!("Denied tcp flow to {target}"))
+                        && l.contains("offered network")),
+                "{lines:#?}"
+            );
         }
 
         /// §7, crs-10g.7: loopback and link-local (cloud metadata) are refused under

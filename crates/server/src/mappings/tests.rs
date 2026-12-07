@@ -1370,8 +1370,13 @@ async fn a_reload_without_the_permission_tears_everything_down() {
 
 // --- races (§5) ------------------------------------------------------------------------------
 
-/// Connects to `addr` in a loop until `stop` is set and returns the connections it keeps.
-/// A connection reset before its read timeout is set (macOS answers EINVAL) is closed, a
+/// How many of its latest connections a racer keeps: they are the ones nearest the remove, and
+/// keeping them all held thousands of descriptors, so that with macOS's 256 the other tests
+/// of the process failed to open theirs.
+const KEPT: usize = 8;
+
+/// Connects to `addr` in a loop until `stop` is set and returns the latest [`KEPT`]
+/// connections. A connection reset before its read timeout is set (macOS answers EINVAL) is closed, a
 /// valid outcome of racing a remove, so it is dropped.
 fn connect_until_stopped(
     addr: &str,
@@ -1379,9 +1384,15 @@ fn connect_until_stopped(
 ) -> Vec<std::net::TcpStream> {
     let mut conns = Vec::new();
     while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+        // Unthrottled, the racers outpace the server's closing of what they drop, and the
+        // descriptors in flight reach the thousands.
+        std::thread::sleep(Duration::from_millis(1));
         if let Ok(conn) = std::net::TcpStream::connect(addr)
             && conn.set_read_timeout(Some(Duration::from_secs(5))).is_ok()
         {
+            if conns.len() == KEPT {
+                conns.remove(0);
+            }
             conns.push(conn);
         }
     }

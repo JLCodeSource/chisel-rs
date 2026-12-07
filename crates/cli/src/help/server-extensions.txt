@@ -28,4 +28,23 @@
                  "address6" in its "vpn" entry fix them.
   --vpn-dns      A resolver to offer VPN clients, repeatable. A client gets the ones its
                  identity's "allow" reaches, unless its "vpn" entry lists its own "dns".
+  --vpn-offer    Accept networks that VPN clients offer to the server (requires --vpn).
+                 Only identities with an "offer" entry may offer, and only within it.
+                 Nothing in an offered network, or in a prefix an identity may offer, is
+                 ever reached through the server's own network.
+  --vpn-offer-socks [ADDR:]PORT
+                 Serve a SOCKS5 proxy into the offered networks (requires --vpn-offer).
+                 IP addresses only, no names. ADDR defaults to 127.0.0.1: anyone who can
+                 reach the port is "@local", so any other address is warned about.
+  --vpn-offer-http [ADDR:]PORT
+                 Serve an HTTP CONNECT proxy into the offered networks, as above.
+  --vpn-offer-local TO[:PORTS][/PROTO]
+                 What the proxies may reach, repeatable, for example
+                 192.168.1.0/24:22,443/tcp. None given: the proxies reach nothing.
+  --vpn-offer-max-flows N
+                 Concurrent TCP flows per offering identity (default 1024). Beyond it a
+                 flow is refused.
+  --vpn-offer-hold DURATION
+                 How long an offer stays owned after its client's last session ends
+                 (default 10m). Its flows fail at once meanwhile.
 

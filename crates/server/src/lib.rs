@@ -15,6 +15,8 @@ mod icmp;
 mod identities;
 mod log;
 mod mappings;
+mod offer_flows;
+mod offer_proxy;
 mod reverse;
 mod session;
 mod stamp;
