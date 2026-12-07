@@ -614,7 +614,7 @@ mod tests {
             ("10.0.0.1/8", "bits set beyond"),
             ("@nobody -> 10.0.0.0/8", "unknown source"),
             ("-> 10.0.0.0/8", "no source"),
-            ("example.com", "not an address"),
+            ("not a host", "expected a CIDR, an address or a host name"),
         ] {
             let err = bad.parse::<Rule>().unwrap_err();
             assert!(
