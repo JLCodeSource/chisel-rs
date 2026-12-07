@@ -601,6 +601,10 @@ mod tests {
         assert!(err.to_string().contains("sudo"), "{err}");
     }
 
+    /// The real device can be attached once at a time (`TUNSETIFF` answers busy to a second
+    /// open), and tests run in parallel: the tests that open it hold this.
+    static REAL_TUN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// A real device, as a launcher would pass it down (`--vpn-tun-fd`): its name and MTU
     /// come from the kernel. Needs `CHISEL_TEST_TUN`, as the test below; skips without it.
     #[tokio::test]
@@ -609,6 +613,7 @@ mod tests {
             eprintln!("skipped: CHISEL_TEST_TUN is not set");
             return;
         };
+        let _only = REAL_TUN.lock().await;
         let opened = Tun::open(&name).unwrap();
         let inherited = Tun::from_inherited_fd(opened.fd.as_raw_fd()).unwrap();
         assert_eq!(
@@ -629,6 +634,7 @@ mod tests {
             );
             return;
         };
+        let _only = REAL_TUN.lock().await;
         let tun = Tun::open(&name).unwrap();
         assert!(tun.mtu() >= 576, "{}", tun.mtu());
         let (device, end) = packet_device(16);
