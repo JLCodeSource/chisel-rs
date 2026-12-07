@@ -38,3 +38,10 @@ paths = [
   '''^crates/core/src/identities\.rs$''',
   '''^fuzz/src/lib\.rs$''',
 ]
+
+[[allowlists]]
+description = "e2e/vpn_test.go writes the OPENSSH key header for a client key the test generates at run time: the header is a literal in the source, but no key is committed. Scoped to the private-key rule and this one file (scripts/test_secret_scan.py lists it with its reason)."
+targetRules = ["private-key"]
+paths = [
+  '''^e2e/vpn_test\.go$''',
+]
