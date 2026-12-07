@@ -89,15 +89,15 @@ fn assert_connected(who: &str, client: &Proc) {
     panic!("{who} never connected:\n{}", client.logs());
 }
 
-fn server(port: u16, extra: &[&str]) -> Proc {
+fn server(port: u16, extra: &[&str]) -> Result<Proc, StartError> {
     let mut args = vec!["-v"];
     args.extend_from_slice(extra);
-    Proc::start_server_on(CHISEL, port, &args, &[]).unwrap_or_else(|e| panic!("{e:?}"))
+    Proc::start_server_on(CHISEL, port, &args, &[])
 }
 
-/// Starts a client with `args` and a remote that listens on a port from `pick`; if the client says it cannot
-/// listen on that port (another process took it between the pick and the bind), starts it again
-/// on the next pick, at most 10 times (crs-yiyw).
+/// Starts a client with `args` and a remote that listens on a port from `pick`; if the client
+/// says it cannot listen on that port (another process took it between the pick and the bind),
+/// starts it again on the next pick, at most 10 times (crs-yiyw).
 fn client_on(mut pick: impl FnMut() -> u16, args: &[&str], env: &[(&str, &str)]) -> Proc {
     for _ in 0..10 {
         let remote = format!("{}:127.0.0.1:9", pick());
@@ -122,8 +122,7 @@ fn client_on(mut pick: impl FnMut() -> u16, args: &[&str], env: &[(&str, &str)])
 
 #[test]
 fn a_client_whose_port_is_taken_starts_again_on_another() {
-    let (main, [main_port]) =
-        common::with_free_ports(|[p]| Proc::start_server_on(CHISEL, p, &["-v"], &[]));
+    let (main, [main_port]) = common::with_free_ports(|[port]| server(port, &[]));
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let taken_port = taken.local_addr().unwrap().port();
     let mut ports = vec![taken_port, free_port()].into_iter();
@@ -160,22 +159,24 @@ fn no_secret_reaches_a_log() {
         &serde_json::json!({format!("hop:{HOP_PW}"): [""]}).to_string(),
     );
 
-    let (main_port, hop_port) = (free_port(), free_port());
-    let main = server(
-        main_port,
-        &[
-            "--extended",
-            "--authfile",
-            authfile.path(),
-            "--auth",
-            &format!("srv:{SERVER_FLAG_PW}"),
-            "--identities",
-            identities.path(),
-            "--key",
-            SERVER_KEY_SEED,
-        ],
-    );
-    let hop = server(hop_port, &["--authfile", hop_authfile.path()]);
+    let ((main, hop), [main_port, hop_port]) = common::with_free_ports(|[main_port, hop_port]| {
+        let main = server(
+            main_port,
+            &[
+                "--extended",
+                "--authfile",
+                authfile.path(),
+                "--auth",
+                &format!("srv:{SERVER_FLAG_PW}"),
+                "--identities",
+                identities.path(),
+                "--key",
+                SERVER_KEY_SEED,
+            ],
+        )?;
+        let hop = server(hop_port, &["--authfile", hop_authfile.path()])?;
+        Ok((main, hop))
+    });
     let main_url = format!("http://127.0.0.1:{main_port}");
     let hop_url = format!("http://127.0.0.1:{hop_port}");
     let proxy = proxy();
