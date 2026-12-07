@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,7 +15,9 @@ use chisel_core::mappings::Proto;
 use chisel_core::offers::Route;
 use chisel_core::policy::{self, Consumer, Lists, Rule};
 use chisel_core::prefix::Prefix;
+use chisel_core::vpn::VpnPolicy;
 use chisel_tunnel::socks;
+use russh::ChannelOpenFailure;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::vpn::Offers;
@@ -33,7 +35,19 @@ pub type OpenFuture<'a> =
 
 /// A session's way to open `vpn-tcp@D` / `vpn-udp@D` channels towards its client.
 pub trait Opener: Send + Sync {
-    fn open(&self, proto: Proto, dst: SocketAddr) -> OpenFuture<'_>;
+    /// Open a flow to `dst`; `origin` is the VPN client it is for, when the server routes it
+    /// between clients (0013 §6), and none for the server's own proxies.
+    fn open(&self, proto: Proto, dst: SocketAddr, origin: Option<Origin>) -> OpenFuture<'_>;
+}
+
+/// The consumer of a flow routed between VPN clients (0013 §6): what the offerer is told,
+/// never the consumer's real network address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    /// The consumer's identity.
+    pub via: String,
+    /// The consumer's pool address, of the family of the destination.
+    pub address: Option<IpAddr>,
 }
 
 /// A session's channels towards its client: `vpn-tcp@D` and `vpn-udp@D`, opened with the
@@ -45,14 +59,21 @@ pub struct HandleOpener {
 }
 
 impl Opener for HandleOpener {
-    fn open(&self, proto: Proto, dst: SocketAddr) -> OpenFuture<'_> {
+    fn open(&self, proto: Proto, dst: SocketAddr, origin: Option<Origin>) -> OpenFuture<'_> {
         Box::pin(async move {
             let name = match proto {
                 Proto::Tcp => chisel_core::vpn::TCP,
                 Proto::Udp => chisel_core::vpn::UDP,
             };
-            let data = serde_json::to_vec(&chisel_core::vpn::FlowOpen { dst, src: None })
-                .expect("serialises");
+            let data = serde_json::to_vec(&chisel_core::vpn::FlowOpen {
+                dst,
+                src: origin
+                    .as_ref()
+                    .and_then(|o| o.address)
+                    .map(|ip| SocketAddr::new(ip, 0).to_string()),
+                via: origin.map(|o| o.via),
+            })
+            .expect("serialises");
             let channel = self
                 .handle
                 .channel_open_custom(&chisel_core::vpn::wire_name(name, &self.domain), &data)
@@ -105,6 +126,8 @@ pub enum FlowError {
 /// An open flow: the channel, and its place among its owner's flows while it lives.
 pub struct Flow {
     pub stream: OfferStream,
+    /// The identity serving it.
+    pub owner: String,
     _slot: Slot,
 }
 
@@ -157,28 +180,9 @@ impl Offers {
         self.registry.lock().unwrap().set_reserved(reserved);
     }
 
-    /// Whether `ip` is in an offer, owned now or not, or in a prefix some identity may offer:
-    /// such a destination is never reached through the server's own network (0013 §8).
-    pub fn is_offered(&self, ip: std::net::IpAddr) -> bool {
-        !matches!(
-            self.registry.lock().unwrap().route(ip, Instant::now()),
-            Route::Unoffered
-        )
-    }
-
     /// Open a `proto` flow to `dst` for `@local`.
     pub async fn open(&self, dst: SocketAddr, proto: Proto) -> Result<Flow, FlowError> {
-        let route = self
-            .registry
-            .lock()
-            .unwrap()
-            .route(dst.ip(), Instant::now());
-        let owner = match route {
-            Route::Owned { owner, .. } => owner,
-            Route::Offline { .. } => return Err(FlowError::Offline),
-            Route::Reserved => return Err(FlowError::Reserved),
-            Route::Unoffered => return Err(FlowError::NotOffered),
-        };
+        let owner = self.owner_of(dst)?;
         let config = &self.flows.config;
         let flow = policy::Flow {
             consumer: Consumer::Local,
@@ -187,12 +191,68 @@ impl Offers {
         };
         policy::evaluate(&config.local, &config.local_deny, &Lists::default(), &flow)
             .map_err(|denial| FlowError::Denied(denial.to_string()))?;
+        self.open_to(&owner, dst, proto, None).await
+    }
+
+    /// Open a `proto` flow to `dst` for the VPN client `origin`, whose policy is `policy`
+    /// (0013 §6): the destination must lie in an owned offer, the client must have a `reach`
+    /// rule for its owner, and the owner is never the client itself. Anything else fails, and
+    /// is never sent to the server's own egress; [`FlowError::NotOffered`] is the caller's cue
+    /// that the flow is an ordinary one.
+    pub async fn open_hub(
+        &self,
+        policy: &VpnPolicy,
+        origin: &Origin,
+        dst: SocketAddr,
+        proto: Proto,
+    ) -> Result<Flow, FlowError> {
+        let owner = self.owner_of(dst)?;
+        if owner == origin.via {
+            return Err(FlowError::Denied("it is the client's own offer".into()));
+        }
+        // A reach rule's `from` names the offerer, as a source rule's names the consumer.
+        let flow = policy::Flow {
+            consumer: Consumer::Identity {
+                name: &owner,
+                address: None,
+            },
+            dst,
+            proto,
+        };
+        policy::evaluate(&policy.reach, &policy.deny, &Lists::default(), &flow)
+            .map_err(|denial| FlowError::Denied(denial.to_string()))?;
+        self.open_to(&owner, dst, proto, Some(origin.clone())).await
+    }
+
+    /// The identity that owns the offer holding `dst`, or why nobody serves it.
+    fn owner_of(&self, dst: SocketAddr) -> Result<String, FlowError> {
+        match self
+            .registry
+            .lock()
+            .unwrap()
+            .route(dst.ip(), Instant::now())
+        {
+            Route::Owned { owner, .. } => Ok(owner),
+            Route::Offline { .. } => Err(FlowError::Offline),
+            Route::Reserved => Err(FlowError::Reserved),
+            Route::Unoffered => Err(FlowError::NotOffered),
+        }
+    }
+
+    /// Open the flow through `owner`'s newest session, within its flow limit.
+    async fn open_to(
+        &self,
+        owner: &str,
+        dst: SocketAddr,
+        proto: Proto,
+        origin: Option<Origin>,
+    ) -> Result<Flow, FlowError> {
         let opener = self
             .flows
             .peers
             .lock()
             .unwrap()
-            .get(&owner)
+            .get(owner)
             .and_then(|sessions| sessions.last())
             .map(|(_, opener)| opener.clone())
             .ok_or(FlowError::Offline)?;
@@ -201,16 +261,20 @@ impl Offers {
             .counts
             .lock()
             .unwrap()
-            .entry(owner)
+            .entry(owner.to_owned())
             .or_default()
             .clone();
         let slot = Slot(count.clone());
-        if count.fetch_add(1, Ordering::AcqRel) >= config.max_flows {
+        if count.fetch_add(1, Ordering::AcqRel) >= self.flows.config.max_flows {
             return Err(FlowError::Limit);
         }
-        let stream = opener.open(proto, dst).await.map_err(FlowError::from)?;
+        let stream = opener
+            .open(proto, dst, origin)
+            .await
+            .map_err(FlowError::from)?;
         Ok(Flow {
             stream,
+            owner: owner.to_owned(),
             _slot: slot,
         })
     }
@@ -276,6 +340,46 @@ impl FlowError {
     }
 }
 
+impl FlowError {
+    /// Why a client's flow to `dst` was not routed to an owner, for the log, and the
+    /// channel-open refusal for the client (0013 §6). Not for [`FlowError::NotOffered`]: such
+    /// a flow is an ordinary one.
+    pub fn hub_refusal(&self, dst: SocketAddr) -> (&'static str, String, ChannelOpenFailure) {
+        use chisel_tunnel::ssh::prohibited;
+        match self {
+            FlowError::Denied(why) => (
+                "policy",
+                why.clone(),
+                prohibited(&format!("vpn flow to {dst} not allowed")),
+            ),
+            FlowError::NotOffered | FlowError::Offline | FlowError::Reserved => (
+                "offered network",
+                String::new(),
+                prohibited(&format!(
+                    "vpn flow to {dst} not allowed: in an offered network"
+                )),
+            ),
+            FlowError::Limit => (
+                "owner at its flow limit",
+                String::new(),
+                ChannelOpenFailure::Other {
+                    code: 4,
+                    reason: format!("too many vpn flows to the client that offers {dst}"),
+                },
+            ),
+            FlowError::Refused(text) => ("refused", text.clone(), prohibited(text)),
+            FlowError::Failed(text) => (
+                "failed",
+                text.clone(),
+                ChannelOpenFailure::Other {
+                    code: 2,
+                    reason: text.clone(),
+                },
+            ),
+        }
+    }
+}
+
 impl std::fmt::Display for FlowError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -302,14 +406,16 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct Fake {
         pub(crate) opened: Mutex<Vec<(Proto, SocketAddr)>>,
+        pub(crate) origins: Mutex<Vec<Option<Origin>>>,
         pub(crate) far: Mutex<Vec<tokio::io::DuplexStream>>,
         pub(crate) fail: Mutex<Option<ChannelOpenFailure>>,
     }
 
     impl Opener for Fake {
-        fn open(&self, proto: Proto, dst: SocketAddr) -> OpenFuture<'_> {
+        fn open(&self, proto: Proto, dst: SocketAddr, origin: Option<Origin>) -> OpenFuture<'_> {
             Box::pin(async move {
                 self.opened.lock().unwrap().push((proto, dst));
+                self.origins.lock().unwrap().push(origin);
                 if let Some(f) = self.fail.lock().unwrap().clone() {
                     return Err(russh::Error::ChannelOpenFailure(f));
                 }
@@ -411,6 +517,126 @@ pub(crate) mod tests {
         assert!(matches!(e, Some(FlowError::Denied(_))), "{e:?}");
         assert!(fake.opened.lock().unwrap().is_empty());
         assert_eq!(fake2.opened.lock().unwrap().len(), 1);
+    }
+
+    /// A consumer VPN client `who`, at pool address `10.99.0.7`, whose `reach` rules are `reach`.
+    fn consumer(who: &str, reach: &[&str]) -> (Origin, VpnPolicy) {
+        let origin = Origin {
+            via: who.into(),
+            address: Some("10.99.0.7".parse().unwrap()),
+        };
+        let policy = VpnPolicy {
+            reach: rules(reach),
+            ..VpnPolicy::default()
+        };
+        (origin, policy)
+    }
+
+    /// 0013 §6: a client with a `reach` rule for the offerer reaches the offer through the
+    /// server, and the offerer is told whose flow it is: its pool address and identity.
+    #[tokio::test]
+    async fn a_hub_flow_with_a_reach_rule_reaches_the_owner_and_names_its_consumer() {
+        let (offers, fake, _a) = offering(&[], 4);
+        let (origin, policy) = consumer("bob", &["lab -> 10.8.0.0/16:22/tcp"]);
+        let mut flow = offers
+            .open_hub(&policy, &origin, sock("10.8.1.5:22"), Proto::Tcp)
+            .await
+            .unwrap();
+        assert_eq!(
+            *fake.opened.lock().unwrap(),
+            [(Proto::Tcp, sock("10.8.1.5:22"))]
+        );
+        assert_eq!(*fake.origins.lock().unwrap(), [Some(origin)]);
+        let mut far = fake.far.lock().unwrap().pop().unwrap();
+        flow.stream.write_all(b"hi").await.unwrap();
+        let mut got = [0u8; 2];
+        far.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"hi");
+    }
+
+    /// 0013 §6: no `reach` rule for that offerer, destination, port or protocol: refused,
+    /// and the owner is never asked. The consumer's `deny` wins over its `reach`.
+    #[tokio::test]
+    async fn a_hub_flow_needs_a_reach_rule_that_covers_it() {
+        let (offers, fake, _a) = offering(&[], 4);
+        let dst = sock("10.8.1.5:22");
+        for (reach, deny, flow_dst, proto) in [
+            (vec![], vec![], dst, Proto::Tcp),
+            (vec!["other -> 10.8.0.0/16"], vec![], dst, Proto::Tcp),
+            (vec!["lab -> 10.9.0.0/16"], vec![], dst, Proto::Tcp),
+            (vec!["lab -> 10.8.0.0/16:22/tcp"], vec![], dst, Proto::Udp),
+            (
+                vec!["lab -> 10.8.0.0/16:22/tcp"],
+                vec![],
+                sock("10.8.1.5:23"),
+                Proto::Tcp,
+            ),
+            (
+                vec!["lab -> 10.8.0.0/16"],
+                vec!["* -> 10.8.1.5"],
+                dst,
+                Proto::Tcp,
+            ),
+        ] {
+            let (origin, mut policy) = consumer("bob", &reach);
+            policy.deny = rules(&deny);
+            let e = offers
+                .open_hub(&policy, &origin, flow_dst, proto)
+                .await
+                .err();
+            assert!(matches!(e, Some(FlowError::Denied(_))), "{reach:?} {e:?}");
+        }
+        assert!(fake.opened.lock().unwrap().is_empty());
+    }
+
+    /// 0013 §6: a client reaching its own offer through the server is refused, not hairpinned.
+    #[tokio::test]
+    async fn a_hub_flow_to_the_consumers_own_offer_is_refused() {
+        let (offers, fake, _a) = offering(&[], 4);
+        let (origin, policy) = consumer("lab", &["lab -> 10.8.0.0/16"]);
+        let e = offers
+            .open_hub(&policy, &origin, sock("10.8.1.5:22"), Proto::Tcp)
+            .await
+            .err();
+        assert!(matches!(e, Some(FlowError::Denied(_))), "{e:?}");
+        assert!(fake.opened.lock().unwrap().is_empty());
+    }
+
+    /// 0013 §6, §8: a hub flow to an offer whose owner is away, or to a reserved prefix, fails
+    /// at once, and one outside the offers is for the caller's egress.
+    #[tokio::test]
+    async fn a_hub_flow_fails_at_once_when_the_owner_is_away_and_leaves_other_flows_alone() {
+        let (offers, fake, attached) = offering(&[], 4);
+        offers.set_reserved(vec!["192.168.0.0/16".parse().unwrap()]);
+        let (origin, policy) = consumer("bob", &["* -> *"]);
+        let open = |dst: &'static str| offers.open_hub(&policy, &origin, sock(dst), Proto::Tcp);
+        assert_eq!(open("8.8.8.8:53").await.err(), Some(FlowError::NotOffered));
+        assert_eq!(
+            open("192.168.1.1:22").await.err(),
+            Some(FlowError::Reserved)
+        );
+        drop(attached);
+        offers.disconnect("lab");
+        assert_eq!(open("10.8.0.9:22").await.err(), Some(FlowError::Offline));
+        assert!(fake.opened.lock().unwrap().is_empty());
+    }
+
+    /// 0013 §5, §6: hub flows count against the owner's flow limit with the proxies' flows.
+    #[tokio::test]
+    async fn hub_flows_share_the_owners_flow_limit() {
+        let (offers, _fake, _a) = offering(&["@local -> 10.8.0.0/16"], 1);
+        let (origin, policy) = consumer("bob", &["lab -> 10.8.0.0/16"]);
+        let first = offers
+            .open_hub(&policy, &origin, sock("10.8.0.1:22"), Proto::Tcp)
+            .await
+            .unwrap();
+        let e = offers
+            .open_hub(&policy, &origin, sock("10.8.0.2:22"), Proto::Tcp)
+            .await
+            .err();
+        assert_eq!(e, Some(FlowError::Limit));
+        drop(first);
+        assert!(offers.open(sock("10.8.0.2:22"), Proto::Tcp).await.is_ok());
     }
 
     /// 0013 §5: beyond `--vpn-offer-max-flows` a new flow is refused, and a closed one

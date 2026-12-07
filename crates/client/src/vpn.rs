@@ -673,7 +673,12 @@ impl Vpn {
                 format!("no VPN route to {dst}"),
             ));
         }
-        let open = serde_json::to_vec(&FlowOpen { dst, src: None }).expect("serialises");
+        let open = serde_json::to_vec(&FlowOpen {
+            dst,
+            src: None,
+            via: None,
+        })
+        .expect("serialises");
         let channel = flows
             .session
             .channel_open_custom(wire_name(kind, &flows.domain), &open[..])

@@ -1,6 +1,6 @@
 //! One client connection: WebSocket upgrade, SSH server, `config` handshake, `chisel` channels.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -33,6 +33,7 @@ use crate::handshake::{channel_allowed, check_config, version_mismatch};
 use crate::http::{Backend, Head, RequestLog, Route, reject, serve_plain};
 use crate::identities::{Identities, Principal, VpnGrant};
 use crate::log::{debug, info};
+use crate::offer_flows::{Flow as HubFlow, FlowError, Origin as HubOrigin};
 use crate::reverse::bind_reverse;
 use crate::users::Users;
 use crate::vpn::{Egress, LivePolicy, serve_packets, serve_udp_flow};
@@ -910,10 +911,24 @@ impl ChiselHandler {
     }
 }
 
+/// Where a VPN flow goes (0013 §6).
+enum VpnTarget {
+    /// Dialled from the server's own network.
+    Egress(SocketAddr),
+    /// Into an offer, through its owner's client.
+    Hub(SocketAddr, HubFlow),
+}
+
 impl ChiselHandler {
-    /// The destination of a `vpn-<kind>@D` open with extra data `data`, after setup and
-    /// within the identity's live policy (0007 §2.3, §7); otherwise the refusal, logged.
-    fn vpn_flow_dst(&self, proto: Proto, data: &[u8]) -> Result<SocketAddr, ChannelOpenFailure> {
+    /// Where a flow of this session goes (0013 §6): into an owned offer, to its owner, when the
+    /// client has a `reach` rule for it, and otherwise by the server's egress under `allow`. An
+    /// owned offer wins over egress, and a flow into an offer that nobody serves is refused,
+    /// never dialled from the server's own network (§8).
+    async fn vpn_flow_target(
+        &self,
+        proto: Proto,
+        data: &[u8],
+    ) -> Result<VpnTarget, ChannelOpenFailure> {
         let (id, who) = (self.id, self.who());
         if self.vpn_mtu.is_none() {
             debug!(
@@ -925,30 +940,44 @@ impl ChiselHandler {
         let dst = serde_json::from_slice::<vpn::FlowOpen>(data)
             .map_err(|e| prohibited(&format!("invalid vpn flow: {e}")))?
             .dst;
-        if let Err(why) = self.vpn_decide(dst, proto) {
+        let grant = self.vpn_grant();
+        let denied = |label: &str, why: &str| {
+            let why = if why.is_empty() {
+                String::new()
+            } else {
+                format!(": {why}")
+            };
             info!(
                 self.options.log,
-                "session#{id}: vpn: Denied {proto} flow to {dst} for {who} (policy): {why}"
+                "session#{id}: vpn: Denied {proto} flow to {dst} for {who} ({label}){why}"
             );
+        };
+        if let (Some(offers), Some(grant), Some(identity)) =
+            (&self.options.vpn_offers, &grant, &self.identity)
+        {
+            let origin = HubOrigin {
+                via: identity.name.clone(),
+                address: grant.addresses.map(|a| match dst.ip() {
+                    IpAddr::V4(_) => IpAddr::V4(a.v4),
+                    IpAddr::V6(_) => IpAddr::V6(a.v6),
+                }),
+            };
+            match offers.open_hub(&grant.policy, &origin, dst, proto).await {
+                Ok(flow) => return Ok(VpnTarget::Hub(dst, flow)),
+                // Not an offered network: an ordinary flow, below.
+                Err(FlowError::NotOffered) => {}
+                Err(e) => {
+                    let (label, why, refusal) = e.hub_refusal(dst);
+                    denied(label, &why);
+                    return Err(refusal);
+                }
+            }
+        }
+        if let Err(why) = self.vpn_decide(dst, proto) {
+            denied("policy", &why);
             return Err(prohibited(&format!("vpn flow to {dst} not allowed")));
         }
-        // 0013 §8: an offered or offerable prefix is never reached through the server's own
-        // network. Hub routing to the owner is crs-10g.25's.
-        if self
-            .options
-            .vpn_offers
-            .as_ref()
-            .is_some_and(|offers| offers.is_offered(dst.ip()))
-        {
-            info!(
-                self.options.log,
-                "session#{id}: vpn: Denied {proto} flow to {dst} for {who} (offered network)"
-            );
-            return Err(prohibited(&format!(
-                "vpn flow to {dst} not allowed: in an offered network"
-            )));
-        }
-        Ok(dst)
+        Ok(VpnTarget::Egress(dst))
     }
 
     /// `vpn-tcp@D` (0007 §2.3, §4, §7): after setup, dial a destination the identity's live
@@ -959,8 +988,13 @@ impl ChiselHandler {
         data: &[u8],
         reply: server::ChannelOpenHandle,
     ) {
-        let dst = match self.vpn_flow_dst(Proto::Tcp, data) {
-            Ok(dst) => dst,
+        let dst = match self.vpn_flow_target(Proto::Tcp, data).await {
+            Ok(VpnTarget::Egress(dst)) => dst,
+            Ok(VpnTarget::Hub(dst, flow)) => {
+                return self
+                    .pipe_hub_flow(channel, reply, Proto::Tcp, dst, flow)
+                    .await;
+            }
             Err(refusal) => return reply.reject(refusal).await,
         };
         if self
@@ -991,8 +1025,13 @@ impl ChiselHandler {
         data: &[u8],
         reply: server::ChannelOpenHandle,
     ) {
-        let dst = match self.vpn_flow_dst(Proto::Udp, data) {
-            Ok(dst) => dst,
+        let dst = match self.vpn_flow_target(Proto::Udp, data).await {
+            Ok(VpnTarget::Egress(dst)) => dst,
+            Ok(VpnTarget::Hub(dst, flow)) => {
+                return self
+                    .pipe_hub_flow(channel, reply, Proto::Udp, dst, flow)
+                    .await;
+            }
             Err(refusal) => return reply.reject(refusal).await,
         };
         let limits = self.options.udp;
@@ -1038,6 +1077,33 @@ impl ChiselHandler {
                 counts.received,
                 counts.dropped
             );
+        });
+    }
+
+    /// Pipe `channel`, a client's flow, to `flow`, the same flow towards the client that
+    /// offers `dst` (0013 §6). Both ends carry the same framing, so the bytes pass as they are.
+    async fn pipe_hub_flow(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: server::ChannelOpenHandle,
+        proto: Proto,
+        dst: SocketAddr,
+        flow: HubFlow,
+    ) {
+        let (id, log) = (self.id, self.options.log.clone());
+        debug!(
+            log,
+            "session#{id}: vpn: {proto} flow to {dst} for {} via {}",
+            self.who(),
+            flow.owner
+        );
+        reply.accept().await;
+        let conns = self.conns.clone();
+        self.spawn(async move {
+            let mut flow = flow;
+            let mut channel = channel.into_stream();
+            let report = |l: String| debug!(log, "session#{id}: vpn: {l}");
+            counted_pipe(&conns, &mut channel, &mut flow.stream, report).await;
         });
     }
 
@@ -3189,6 +3255,121 @@ pub(crate) mod tests {
                         && l.contains("offered network")),
                 "{lines:#?}"
             );
+        }
+
+        /// Alice may reach `allow` by the server's egress and `reach` (offerer, prefix) through
+        /// the offers; `lab` offers 10.8.0.0/16 through the returned opener.
+        fn alice_reaches_labs_offer(
+            tag: &str,
+            allow: &[&str],
+            reach: &[serde_json::Value],
+        ) -> (
+            File,
+            Arc<Identities>,
+            Arc<crate::vpn::Offers>,
+            Arc<crate::offer_flows::tests::Fake>,
+        ) {
+            let file = File::new(
+                &format!("session-vpn-{tag}"),
+                &serde_json::json!({"alice": {
+                    "keys": [alice().line], "vpn": {"allow": allow, "reach": reach}}}),
+            );
+            let ids = file.load();
+            let (offers, fake, attached) = crate::offer_flows::tests::offering(&[], 8);
+            std::mem::forget(attached);
+            (file, ids, Arc::new(offers), fake)
+        }
+
+        /// 0013 §6: a client with a `reach` rule for the offerer reaches an owned offer through
+        /// the server: the flow goes to the owner, tagged with the client's identity, and the
+        /// two channels are piped, TCP or UDP.
+        #[tokio::test]
+        async fn a_vpn_flow_into_an_owned_offer_goes_to_its_owner() {
+            let (_file, ids, offers, fake) = alice_reaches_labs_offer(
+                "hub",
+                &["10.0.0.0/8"],
+                &[serde_json::json!({"from": "lab", "to": "10.8.0.0/16"})],
+            );
+            let (log, lines) = captured();
+            let (mut options, _egress) = vpn_server(&ids, log);
+            options.vpn_offers = Some(offers);
+            let (handle, _stop) = set_up(options).await;
+            let channel = handle
+                .channel_open_custom(tcp_channel(), &flow("10.8.1.5:22"))
+                .await
+                .unwrap();
+            let mut stream = channel.into_stream();
+            stream.write_all(b"to the owner").await.unwrap();
+            let mut far = loop {
+                if let Some(far) = fake.far.lock().unwrap().pop() {
+                    break far;
+                }
+                tokio::task::yield_now().await;
+            };
+            let mut got = [0u8; 12];
+            far.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"to the owner");
+            far.write_all(b"and back").await.unwrap();
+            let mut back = [0u8; 8];
+            stream.read_exact(&mut back).await.unwrap();
+            assert_eq!(&back, b"and back");
+            assert_eq!(
+                *fake.opened.lock().unwrap(),
+                [(
+                    chisel_core::mappings::Proto::Tcp,
+                    "10.8.1.5:22".parse().unwrap()
+                )]
+            );
+            let via: Vec<_> = fake
+                .origins
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|o| o.as_ref().map(|o| o.via.clone()))
+                .collect();
+            assert_eq!(via, [Some("alice".to_string())]);
+            let udp = handle
+                .channel_open_custom(vpn::wire_name(vpn::UDP, DOMAIN), &flow("10.8.1.6:53"))
+                .await;
+            assert!(udp.is_ok(), "{udp:?}");
+            let lines = lines.lock().unwrap().clone();
+            assert!(
+                lines.iter().any(|l| l.contains("tcp flow to 10.8.1.5:22")
+                    && l.contains("alice")
+                    && l.contains("lab")),
+                "{lines:#?}"
+            );
+        }
+
+        /// 0013 §6: an owned offer wins over egress: without a `reach` rule the flow is
+        /// refused `prohibited`, even where `allow` covers it, and the owner is never asked.
+        #[tokio::test]
+        async fn an_owned_offer_wins_over_the_clients_own_egress_allow() {
+            for (tag, reach) in [
+                ("hub-none", vec![]),
+                (
+                    "hub-other",
+                    vec![serde_json::json!({"from": "other", "to": "10.8.0.0/16"})],
+                ),
+            ] {
+                let (_file, ids, offers, fake) =
+                    alice_reaches_labs_offer(tag, &["10.0.0.0/8"], &reach);
+                let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+                let options = Options {
+                    vpn_offers: Some(offers),
+                    ..options
+                };
+                let (handle, _stop) = set_up(options).await;
+                let opened = handle
+                    .channel_open_custom(tcp_channel(), &flow("10.8.1.5:22"))
+                    .await;
+                assert_eq!(
+                    refusal(opened),
+                    (1, "vpn flow to 10.8.1.5:22 not allowed".into()),
+                    "{tag}"
+                );
+                assert!(fake.opened.lock().unwrap().is_empty(), "{tag}");
+            }
         }
 
         /// §7, crs-10g.7: loopback and link-local (cloud metadata) are refused under

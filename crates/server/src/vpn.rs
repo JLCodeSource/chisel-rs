@@ -307,7 +307,7 @@ pub fn setup(
     payload: &[u8],
 ) -> Result<SetupReply, String> {
     let policy = policy
-        .filter(|p| !p.allow.is_empty())
+        .filter(|p| p.has_vpn())
         .ok_or("vpn not allowed for this user")?;
     let request: SetupRequest =
         serde_json::from_slice(payload).map_err(|e| format!("invalid vpn-setup request: {e}"))?;
@@ -319,7 +319,7 @@ pub fn setup(
     Ok(SetupReply {
         address4: addresses.map(|a| Prefix::host(a.v4.into())),
         address6: addresses.map(|a| Prefix::host(a.v6.into())),
-        routes: grant(&request.routes, &policy.prefixes()),
+        routes: grant(&request.routes, &policy.routable_prefixes()),
         mtu: granted_mtu(request.mtu),
         dns,
     })
@@ -533,6 +533,29 @@ pub(crate) mod tests {
         let all = setup(Some(&allow), None, &[], b"{}").unwrap();
         assert_eq!(all.routes, prefixes(&["10.0.0.0/8", "fd00::/8"]));
         assert_eq!(all.mtu, 1400);
+    }
+
+    /// 0013 §6: `reach` prefixes are granted as routes beside `allow`, from the identities
+    /// file, and an identity that only reaches still gets a setup.
+    #[test]
+    fn setup_grants_reach_prefixes_as_routes() {
+        let mut both = policy(&["10.0.0.0/8"]);
+        both.reach = vec!["* -> 192.168.50.0/24".parse().unwrap()];
+        let reply = setup(Some(&both), None, &[], b"{}").unwrap();
+        assert_eq!(reply.routes, prefixes(&["10.0.0.0/8", "192.168.50.0/24"]));
+        let reply = setup(Some(&both), None, &[], br#"{"Routes":["192.168.0.0/16"]}"#).unwrap();
+        assert_eq!(reply.routes, prefixes(&["192.168.50.0/24"]));
+        let only = VpnPolicy {
+            reach: both.reach.clone(),
+            ..VpnPolicy::default()
+        };
+        let reply = setup(Some(&only), None, &[], b"{}").unwrap();
+        assert_eq!(reply.routes, prefixes(&["192.168.50.0/24"]));
+        let offers_only = VpnPolicy {
+            offer: both.reach.clone(),
+            ..VpnPolicy::default()
+        };
+        assert!(setup(Some(&offers_only), None, &[], b"{}").is_err());
     }
 
     /// 0007 §3: the identity's addresses as host prefixes, and resolvers: the identity's own,
