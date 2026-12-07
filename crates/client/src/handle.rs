@@ -347,18 +347,29 @@ struct Endpoint {
     keepalive: Duration,
 }
 
+/// The settings `Config` and `Hop` share for reaching one server, besides its URL and TLS.
+struct Link {
+    auth: String,
+    fingerprint: String,
+    headers: Vec<(String, String)>,
+    keepalive: Duration,
+}
+
 impl Endpoint {
     /// Checks the credentials, then loads the TLS files for an `https` server (Go's order).
     fn new(
         server: ServerUrl,
-        auth: String,
-        fingerprint: String,
-        headers: Vec<(String, String)>,
+        link: Link,
         tls: &TlsConfig,
-        keepalive: Duration,
         require_pq: bool,
         log: Logger,
     ) -> Result<Endpoint, Error> {
+        let Link {
+            auth,
+            fingerprint,
+            headers,
+            keepalive,
+        } = link;
         if non_empty(&auth).is_some_and(|a| parse_auth(a).0.is_empty()) {
             return Err(Error::Auth(
                 "invalid auth string, expected <user>:<pass>".into(),
@@ -479,11 +490,13 @@ impl Client {
             .map(|v| Arc::new(crate::vpn::Vpn::new(v, log.clone())));
         let mut last = Endpoint::new(
             server,
-            config.auth,
-            config.fingerprint,
-            config.headers,
+            Link {
+                auth: config.auth,
+                fingerprint: config.fingerprint,
+                headers: config.headers,
+                keepalive: config.keepalive,
+            },
             &config.tls,
-            config.keepalive,
             config.require_pq,
             log.clone(),
         )?;
@@ -499,11 +512,13 @@ impl Client {
                         let hop_log = log.fork(format_args!("hop#{}({})", i + 1, server.host_port));
                         Endpoint::new(
                             server,
-                            hop.auth,
-                            hop.fingerprint,
-                            hop.headers,
+                            Link {
+                                auth: hop.auth,
+                                fingerprint: hop.fingerprint,
+                                headers: hop.headers,
+                                keepalive: hop.keepalive,
+                            },
                             &hop.tls,
-                            hop.keepalive,
                             config.require_pq,
                             hop_log,
                         )
