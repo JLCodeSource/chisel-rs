@@ -1955,6 +1955,11 @@ pub(crate) mod tests {
             format!("secret-{}", std::process::id())
         }
 
+        /// A password that is not alice's, made at run time like `secret()`.
+        fn wrong() -> String {
+            format!("not-{}", secret())
+        }
+
         fn alice_only() -> Arc<Users> {
             let users = Arc::new(Users::default());
             users.upsert(User::allow_all("alice", &secret()));
@@ -1998,10 +2003,10 @@ pub(crate) mod tests {
         async fn failures_delay_the_next_attempt() {
             let options = options(Some(Throttle::new(2, 0)), crate::log::stderr());
             for _ in 0..3 {
-                let (ok, took) = login(&options, client_ip(), "alice", "wrong").await;
+                let (ok, took) = login(&options, client_ip(), "alice", &wrong()).await;
                 assert!(!ok && took < Duration::from_millis(500), "{took:?}");
             }
-            let (ok, took) = login(&options, client_ip(), "alice", "wrong").await;
+            let (ok, took) = login(&options, client_ip(), "alice", &wrong()).await;
             assert!(!ok);
             assert!(
                 took >= Duration::from_millis(900),
@@ -2014,11 +2019,11 @@ pub(crate) mod tests {
         async fn a_success_resets_the_backoff() {
             let options = options(Some(Throttle::new(2, 0)), crate::log::stderr());
             for _ in 0..3 {
-                login(&options, client_ip(), "alice", "wrong").await;
+                login(&options, client_ip(), "alice", &wrong()).await;
             }
             let (ok, took) = login(&options, client_ip(), "alice", &secret()).await;
             assert!(ok && took >= Duration::from_millis(900), "{ok} {took:?}");
-            let (ok, took) = login(&options, client_ip(), "alice", "wrong").await;
+            let (ok, took) = login(&options, client_ip(), "alice", &wrong()).await;
             assert!(
                 !ok && took < Duration::from_millis(500),
                 "count not reset: {took:?}"
@@ -2031,7 +2036,7 @@ pub(crate) mod tests {
         async fn no_throttle_means_no_delay() {
             let options = options(None, crate::log::stderr());
             for _ in 0..8 {
-                let (ok, took) = login(&options, client_ip(), "alice", "wrong").await;
+                let (ok, took) = login(&options, client_ip(), "alice", &wrong()).await;
                 assert!(!ok && took < Duration::from_millis(500), "{took:?}");
             }
         }
@@ -2078,7 +2083,7 @@ pub(crate) mod tests {
             let (log, lines) = captured();
             let options = options(Some(Throttle::new(1, 0)), log);
             for _ in 0..3 {
-                login(&options, client_ip(), "alice", "wrong").await;
+                login(&options, client_ip(), "alice", &wrong()).await;
             }
             let lines = lines.lock().unwrap().clone();
             assert!(
