@@ -20,6 +20,6 @@ merged, then any `amended by`. `scripts/decisions-index` checks this table again
 | [0008](0008-quic-data-path.md) | A QUIC data path, set up through the chisel session (v0.3) | proposed | Bulk and UDP traffic over QUIC, negotiated inside the SSH session, compared with MASQUE. |
 | [0009](0009-masque.md) | HTTP/3 MASQUE transport (CONNECT-UDP, CONNECT-IP) as an extension (v0.3) | proposed | MASQUE as another transport; compared with 0008. |
 | [0010](0010-gui.md) | A cross-platform GUI on the embedding API (v0.3) | proposed | A GUI for links and port mappings, built on the library, not on the CLI. |
-| [0011](0011-dynamic-mappings.md) | Dynamic port mappings at run time, with a server-side allowlist | accepted | A client adds and removes mappings in a live session, within a per-identity allowlist. In progress. |
+| [0011](0011-dynamic-mappings.md) | Dynamic port mappings at run time, with a server-side allowlist | accepted and implemented | A client adds and removes mappings in a live session, within a per-identity allowlist. In progress. |
 | [0012](0012-one-command-chains.md) | One-command chains (`--chain`), like `ssh -J` | accepted and implemented | `--chain hop1,hop2` runs the whole jump chain from one command; each hop is an ordinary chisel channel. |
 | [0013](0013-reverse-vpn.md) | Reverse VPN, a client offers its own network | proposed | A client offers a network; the server's proxies and other VPN clients reach it. Allow and deny lists, and server-side options beyond proxies. Design merged, implementation not started. |

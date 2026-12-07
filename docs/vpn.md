@@ -33,8 +33,9 @@ The client side has two modes today:
   no privileges.
 - **Packet device.** The client builds with the additive `vpn` cargo feature, which brings a
   userspace TCP/IP stack (smoltcp) that turns packets into flows. It is off by default and used by
-  the embedding API (`Client::vpn_connect`). A user-owned TUN adapter built on it is planned
-  (crs-10g.4); until it lands there is no `--vpn-tun` flag.
+  the embedding API (`Client::vpn_connect`). On Linux a user-owned TUN adapter, or one
+  a helper owns, can be that device ([vpn-tun](vpn-tun.md), [vpn-helper](vpn-helper.md)); the CLI
+  has no `--vpn-tun` flag yet.
 
 ## 2. Server setup
 

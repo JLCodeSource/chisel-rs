@@ -105,7 +105,7 @@ The crate is `chisel-rs` (the name `chisel` on crates.io belongs to an unrelated
 `chisel-rs` is also a library. `chisel_rs::server` and `chisel_rs::client` mirror Go's `server` and `client` packages (`Server::new`, `start`, `wait`, `close`, `fingerprint`, `add_user`; `Client::new`, `start`, `ready`, `wait`, `close`) on your own tokio runtime, with typed errors. The `chisel` binary is built on the same API. To embed one side without the CLI:
 
 ```toml
-chisel-rs = { version = "0.2", default-features = false, features = ["client"] }
+chisel-rs = { version = "0.3", default-features = false, features = ["client"] }
 ```
 
 A VPN over a packet device (a TUN adapter you write) needs the `vpn` feature, which adds a userspace TCP/IP stack: `features = ["client", "vpn"]`. Userspace mode needs no feature.
@@ -130,7 +130,10 @@ The Go original builds from its own module: `cd upstream/chisel && go build`.
 With `--extended` on both sides, chisel-rs adds features that Go chisel does not have. Each is negotiated, so a Go peer, or a chisel-rs peer without `--extended`, still gets plain chisel:
 
 - **Client keys:** sign in with an ed25519 key from `ssh-keygen` instead of a password, with live revocation. See [docs/client-keys.md](docs/client-keys.md).
+- **Dynamic mappings:** add and remove port mappings in a live session, within a per-identity allowlist on the server. `chisel client --control <path>` serves them on a Unix socket (a named pipe on Windows, owner-only) and `chisel mapping --control <path> add|remove|list` drives it. See [decision 0011](docs/decisions/0011-dynamic-mappings.md).
 - **VPN mode:** reach a private network through the server, per-identity policy, with no TUN and no root. See [docs/vpn.md](docs/vpn.md).
+- **Reverse VPN:** a client offers its own network, which the server's proxies and other VPN clients reach, under allow and deny lists on one policy. See [decision 0013](docs/decisions/0013-reverse-vpn.md).
+- **A TUN device (Linux):** the VPN can run over a user-owned TUN, or one a privileged helper owns. See [docs/vpn-tun.md](docs/vpn-tun.md) and [docs/vpn-helper.md](docs/vpn-helper.md).
 - **One-command chains:** `chisel client --chain hop1,hop2 …` reaches a server through jump hops, like `ssh -J`. See [docs/chaining.md](docs/chaining.md#one-command-for-a-whole-chain).
 
 How the pieces fit together is in [docs/architecture.md](docs/architecture.md); every design decision, with its status, is indexed in [docs/decisions/README.md](docs/decisions/README.md).
