@@ -114,7 +114,8 @@ class Workflows(unittest.TestCase):
                          "fuzz-gate", "changes", "gate"},
             "conformance.yml": {"changes", "gate", "coverage", "platforms-changes", "platform"},
             "checks.yml": {"commit-lint", "scripts-tests", "codespell", "gitleaks", "secrets-gate",
-                           "deny-changes", "deny-gate"},
+                           "deny-changes", "deny-gate", "analyze", "govulncheck-changes",
+                           "govulncheck-conformance", "govulncheck-upstream", "govulncheck-gate"},
         }
         for name, listed in apart.items():
             parts = set().union(*(real for f, _, _, _, real in PARTS if f == name))

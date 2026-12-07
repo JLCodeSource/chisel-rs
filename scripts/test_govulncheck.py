@@ -75,7 +75,7 @@ class ConformanceToolchain(unittest.TestCase):
 
 
 UPSTREAM_SCRIPT = ROOT / "scripts" / "govulncheck-upstream"
-WORKFLOW = WORKFLOWS / "govulncheck.yml"
+WORKFLOW = WORKFLOWS / "checks.yml"
 
 
 class UpstreamScript(unittest.TestCase):
@@ -112,21 +112,25 @@ class Workflow(unittest.TestCase):
         head = self.text.split("jobs:")[0]
         for trigger in ("pull_request:", "push:", "schedule:", "workflow_dispatch:"):
             self.assertIn(trigger, head)
-        self.assertIn("**/*.go", head)
-        self.assertIn("go.sum", head)
+        # Its own cron and path filter are in its jobs now (crs-n0pf); a push is filtered from `before`.
+        changes = job(self.text, "govulncheck-changes")
+        self.assertIn("github.event.schedule == '41 4 * * 1'", changes)
+        self.assertIn("**/*.go", changes)
+        self.assertIn("go.sum", changes)
+        self.assertIn("BEFORE: ${{ github.event.before }}", changes)
 
     def test_conformance_is_gated_and_upstream_is_report_only(self):
-        self.assertIn("run: scripts/govulncheck-conformance", job(self.text, "conformance"))
-        upstream = job(self.text, "upstream")
+        self.assertIn("run: scripts/govulncheck-conformance", job(self.text, "govulncheck-conformance"))
+        upstream = job(self.text, "govulncheck-upstream")
         self.assertIn("run: scripts/govulncheck-upstream", upstream)
         self.assertIn("continue-on-error: true", upstream)
 
     def test_the_gate_always_runs_and_waits_for_conformance_not_upstream(self):
-        gate = job(self.text, "gate")
-        self.assertEqual(sorted(needs(gate)), ["changes", "conformance"])
+        gate = job(self.text, "govulncheck-gate")
+        self.assertEqual(sorted(needs(gate)), ["govulncheck-changes", "govulncheck-conformance"])
         self.assertEqual(condition(gate), "always()")
         self.assertIn("ci-gate verdict", gate)
-        self.assertIn("ci-gate changes", job(self.text, "changes"))
+        self.assertIn("ci-gate changes", job(self.text, "govulncheck-changes"))
 
     def test_it_runs_in_the_merge_queue(self):
         self.assertRegex(self.text, r"(?m)^  merge_group:")
