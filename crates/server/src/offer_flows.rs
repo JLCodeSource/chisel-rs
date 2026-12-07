@@ -88,10 +88,9 @@ impl Opener for HandleOpener {
 pub struct FlowConfig {
     /// Concurrent TCP flows per offering identity (`--vpn-offer-max-flows`).
     pub max_flows: usize,
-    /// The allow rules for `@local`, the server's proxies (0013 §5): none, no access.
+    /// The allow rules for `@local`, the server's proxies (0013 §5), from `--vpn-offer-local`;
+    /// the global policy file's own `@local` rules join them (0013 §10). None: no access.
     pub local: Vec<Rule>,
-    /// The deny rules for `@local`.
-    pub local_deny: Vec<Rule>,
 }
 
 impl Default for FlowConfig {
@@ -99,7 +98,6 @@ impl Default for FlowConfig {
         FlowConfig {
             max_flows: 1024,
             local: Vec::new(),
-            local_deny: Vec::new(),
         }
     }
 }
@@ -147,6 +145,8 @@ type Peers = Arc<Mutex<HashMap<String, Vec<(u32, Arc<dyn Opener>)>>>>;
 #[derive(Default)]
 pub(crate) struct FlowState {
     config: FlowConfig,
+    /// The global policy file's lists, as of the last reload.
+    global: std::sync::RwLock<Arc<Lists>>,
     peers: Peers,
     counts: Mutex<HashMap<String, Arc<AtomicUsize>>>,
 }
@@ -182,19 +182,46 @@ impl Offers {
 
     /// The global policy file's lists (0013 §10), as of the last reload: `@local`'s own rules
     /// in them join `--vpn-offer-local`'s, and a deny that names `@local` refuses a flow.
-    pub fn set_global(&self, _global: Arc<Lists>) {}
+    pub fn set_global(&self, global: Arc<Lists>) {
+        *self.flows.global.write().unwrap() = global;
+    }
+
+    /// `@local`'s policy (0013 §5, §10): its allow rules are the flag's and the global file's
+    /// that name it, and the global file's deny rules that name it win. The file's allow list
+    /// is `@local`'s own and does not cut it off from the flag's rules.
+    fn screen_local(&self, flow: &policy::Flow<'_>) -> Result<(), FlowError> {
+        let global = self.flows.global.read().unwrap().clone();
+        let file_allow = global
+            .allow
+            .iter()
+            .flatten()
+            .filter(|rule| rule.from.matches(&Consumer::Local))
+            .cloned();
+        let grant: Vec<Rule> = self
+            .flows
+            .config
+            .local
+            .iter()
+            .cloned()
+            .chain(file_allow)
+            .collect();
+        let denies = Lists {
+            allow: None,
+            deny: global.deny.clone(),
+        };
+        policy::evaluate(&grant, &[], &denies, flow)
+            .map_err(|denial| FlowError::Denied(denial.to_string()))
+    }
 
     /// Open a `proto` flow to `dst` for `@local`.
     pub async fn open(&self, dst: SocketAddr, proto: Proto) -> Result<Flow, FlowError> {
         let owner = self.owner_of(dst)?;
-        let config = &self.flows.config;
         let flow = policy::Flow {
             consumer: Consumer::Local,
             dst,
             proto,
         };
-        policy::evaluate(&config.local, &config.local_deny, &Lists::default(), &flow)
-            .map_err(|denial| FlowError::Denied(denial.to_string()))?;
+        self.screen_local(&flow)?;
         self.open_to(&owner, dst, proto, None).await
     }
 
@@ -444,7 +471,6 @@ pub(crate) mod tests {
             Offers::new(Duration::from_secs(600), Limits::default()).with_flows(FlowConfig {
                 max_flows,
                 local: rules(allow),
-                local_deny: Vec::new(),
             });
         offers.connect("lab");
         let policy: VpnPolicy = VpnPolicy {

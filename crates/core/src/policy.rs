@@ -30,7 +30,7 @@ impl Source {
         Source::Identity("*".into())
     }
 
-    fn matches(&self, consumer: &Consumer<'_>) -> bool {
+    pub fn matches(&self, consumer: &Consumer<'_>) -> bool {
         match (self, consumer) {
             (Source::Any, _) => true,
             (Source::Local, Consumer::Local) => true,
