@@ -73,6 +73,16 @@ async fn configured_server(
     vpn: serde_json::Value,
     configure: impl FnOnce(&mut chisel_server::Config),
 ) -> (chisel_server::Server, Lines, TempFile) {
+    configured_server_at("127.0.0.1", key, vpn, configure).await
+}
+
+/// [`configured_server`], listening on `host`.
+async fn configured_server_at(
+    host: &str,
+    key: &test_keys::PrivateKey,
+    vpn: serde_json::Value,
+    configure: impl FnOnce(&mut chisel_server::Config),
+) -> (chisel_server::Server, Lines, TempFile) {
     let line = key.public_key().to_openssh().unwrap();
     let mut alice = serde_json::json!({"keys": [line], "remotes": ["*"]});
     if !vpn.is_null() {
@@ -92,7 +102,7 @@ async fn configured_server(
     config.log = Some(log);
     configure(&mut config);
     let server = chisel_server::Server::new(config).unwrap();
-    server.start("127.0.0.1", "0").await.unwrap();
+    server.start(host, "0").await.unwrap();
     (server, lines, file)
 }
 
@@ -136,7 +146,11 @@ async fn started(
     log: LogSink,
 ) -> Client {
     vpn.routes = routes.iter().map(|r| r.parse().unwrap()).collect();
-    let addr = server.local_addr().unwrap();
+    let mut addr = server.local_addr().unwrap();
+    if addr.ip().is_unspecified() {
+        // A server listening on every address is reached through loopback.
+        addr.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
+    }
     let mut config = vpn_client_config(addr, server.fingerprint(), key, vpn);
     config.max_retry_count = Some(0);
     config.log = Some(log);
@@ -1776,14 +1790,16 @@ fn offers_without_extended_are_an_extension_error() {
 
 /// An extended server with VPN mode that accepts offers, whose proxies listen on free
 /// loopback ports and reach `local` as `@local`, and whose identity `alice` may offer
-/// `127.0.0.2/32` (a loopback address that is not the server's own).
+/// `127.0.0.1/32`. The server listens on every address, so that loopback is not its own
+/// (0013 §3) and the tests need no second loopback address, which macOS lacks.
 async fn proxy_server(
     key: &test_keys::PrivateKey,
     local: &[&str],
 ) -> (chisel_server::Server, Lines, TempFile) {
-    configured_server(
+    configured_server_at(
+        "0.0.0.0",
         key,
-        serde_json::json!({"offer": [{"to": "127.0.0.2/32"}]}),
+        serde_json::json!({"offer": [{"to": "127.0.0.1/32"}]}),
         |config| {
             config.vpn = true;
             config.vpn_offer = true;
@@ -1800,9 +1816,9 @@ async fn proxy_server(
 #[tokio::test]
 async fn the_server_proxies_reach_a_clients_offered_network() {
     let key = test_keys::ed25519();
-    let (server, _, _file) = proxy_server(&key, &["127.0.0.2/32"]).await;
-    let echo = common::echo_at("127.0.0.2").await;
-    let offer = format!("127.0.0.2/32:{}/tcp", echo.port());
+    let (server, _, _file) = proxy_server(&key, &["127.0.0.1/32"]).await;
+    let echo = common::echo_at("127.0.0.1").await;
+    let offer = format!("127.0.0.1/32:{}/tcp", echo.port());
     let (client, _) = offering_client(&server, &key, &[&offer]).await;
     offer_outcome(&client).await.unwrap();
     let socks = server.offer_socks_addr().expect("the SOCKS5 proxy listens");
@@ -1822,9 +1838,10 @@ async fn the_server_proxies_reach_a_clients_offered_network() {
 async fn the_server_proxies_fail_at_once_outside_the_offers_and_for_an_absent_owner() {
     let key = test_keys::ed25519();
     let (server, _, _file) = proxy_server(&key, &["127.0.0.0/8"]).await;
-    let echo = common::echo_at("127.0.0.2").await;
-    let elsewhere = common::echo_at("127.0.0.3").await;
-    let offer = format!("127.0.0.2/32:{}/tcp", echo.port());
+    let echo = common::echo_at("127.0.0.1").await;
+    // Never dialled: it fails at once, so nothing needs to listen there.
+    let elsewhere = SocketAddr::from(([127, 0, 0, 9], 80));
+    let offer = format!("127.0.0.1/32:{}/tcp", echo.port());
     let (client, _) = offering_client(&server, &key, &[&offer]).await;
     offer_outcome(&client).await.unwrap();
     let socks = server.offer_socks_addr().expect("the SOCKS5 proxy listens");
@@ -1848,8 +1865,8 @@ async fn the_server_proxies_fail_at_once_outside_the_offers_and_for_an_absent_ow
 async fn the_server_proxies_need_a_local_rule() {
     let key = test_keys::ed25519();
     let (server, _, _file) = proxy_server(&key, &[]).await;
-    let echo = common::echo_at("127.0.0.2").await;
-    let offer = format!("127.0.0.2/32:{}/tcp", echo.port());
+    let echo = common::echo_at("127.0.0.1").await;
+    let offer = format!("127.0.0.1/32:{}/tcp", echo.port());
     let (client, _) = offering_client(&server, &key, &[&offer]).await;
     offer_outcome(&client).await.unwrap();
     let socks = server.offer_socks_addr().expect("the SOCKS5 proxy listens");
