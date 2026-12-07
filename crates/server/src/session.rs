@@ -316,16 +316,25 @@ where
     // Tunnels are hijacked connections in Go: shutdown stops waiting for them at once, and
     // only plain requests are drained. The SSH session runs in a task of its own, so it lives
     // on, as Go's does, until its client or the network ends it.
-    let ended = tokio::select! {
-        ended = tunnel_session(config, stream, &key, options, id, peer) => ended,
-        () = stopped(&mut stop) => Ok(()),
-    };
     // Go logs a hijacked request once its handler returns, i.e. when the session ends, and
-    // as a 200 with no body: the upgrade never went through `WriteHeader` or `Write`.
-    if let Some(request) = request {
-        request.finish(200, 0);
+    // as a 200 with no body: the upgrade never went through `WriteHeader` or `Write`. The
+    // guard goes with the session, so a session that outlives the server logs it then.
+    let hijacked = Hijacked(request);
+    tokio::select! {
+        ended = tunnel_session(config, stream, &key, options, id, peer, hijacked) => ended,
+        () = stopped(&mut stop) => Ok(()),
     }
-    ended
+}
+
+/// A hijacked request's log line, written when the guard is dropped: with the handler's end.
+struct Hijacked(Option<RequestLog>);
+
+impl Drop for Hijacked {
+    fn drop(&mut self) {
+        if let Some(request) = &self.0 {
+            request.finish(200, 0);
+        }
+    }
 }
 
 /// Receives shutdown: the flag turns true when `serve` stops.
@@ -343,6 +352,7 @@ async fn tunnel_session<S>(
     options: Options,
     id: u32,
     peer: String,
+    hijacked: Hijacked,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -382,28 +392,35 @@ where
     )
     .await
     .map_err(|e| e.to_string())?;
-    tokio::pin!(running);
-    let ended = tokio::select! {
-        ended = &mut running => ended.map_err(|e| e.to_string()),
-        () = config_deadline(config_timeout, &authenticated, &first_request) => {
-            debug!(log, "session#{id}: Timeout waiting for configuration");
-            // The SSH task runs on its own; dropping `running` would leave it open.
-            hang_up(&running.handle()).await;
-            Ok(())
+    // The SSH task outlives a server that stops (Go's hijacked connections do), and so must
+    // the code that logs its end: it runs in a task of its own, which a dropped
+    // `tunnel_session` leaves running.
+    let finish = tokio::spawn(async move {
+        let _hijacked = hijacked;
+        tokio::pin!(running);
+        let ended = tokio::select! {
+            ended = &mut running => ended.map_err(|e| e.to_string()),
+            () = config_deadline(config_timeout, &authenticated, &first_request) => {
+                debug!(log, "session#{id}: Timeout waiting for configuration");
+                // The SSH task runs on its own; dropping `running` would leave it open.
+                hang_up(&running.handle()).await;
+                Ok(())
+            }
+        };
+        if let Some(opened) = opened.lock().unwrap().take() {
+            debug!(log, "session#{id}: tun: SSH disconnected");
+            if opened.bound {
+                debug!(log, "session#{id}: tun: Unbound proxies");
+            }
+            info!(
+                log,
+                "session#{id}: {}",
+                opened.close_line(ended.as_ref().err())
+            );
         }
-    };
-    if let Some(opened) = opened.lock().unwrap().take() {
-        debug!(log, "session#{id}: tun: SSH disconnected");
-        if opened.bound {
-            debug!(log, "session#{id}: tun: Unbound proxies");
-        }
-        info!(
-            log,
-            "session#{id}: {}",
-            opened.close_line(ended.as_ref().err())
-        );
-    }
-    ended
+        ended
+    });
+    finish.await.unwrap_or_else(|e| Err(e.to_string()))
 }
 
 /// Resolves `timeout` after the client authenticated, unless its first request has arrived by
