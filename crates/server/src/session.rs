@@ -86,6 +86,17 @@ const FAILED_LOGIN_WAIT: Duration = Duration::from_millis(10);
 /// 1 ms tick (crs-byw4).
 const PROBE_REFUSAL_WAIT: Duration = Duration::ZERO;
 
+/// The auth methods the server lists: `password` (Go's only one), and `publickey` too while
+/// identity keys are configured (decision 0006 §4). One place, so the first offer after `none`
+/// and every refusal agree.
+fn advertised_methods(keys: bool) -> russh::MethodSet {
+    let mut methods = vec![russh::MethodKind::Password];
+    if keys {
+        methods.push(russh::MethodKind::PublicKey);
+    }
+    russh::MethodSet::from(&methods[..])
+}
+
 /// The SSH server settings: chisel's banner and the chisel host key.
 fn ssh_config(key: &HostKey) -> Result<server::Config, String> {
     Ok(server::Config {
@@ -93,9 +104,9 @@ fn ssh_config(key: &HostKey) -> Result<server::Config, String> {
             format!("SSH-{}-server", chisel_tunnel::PROTOCOL_VERSION).into(),
         ),
         keys: vec![key.ssh_key().clone()],
-        // Go's server has only a PasswordCallback (server/server.go:118), so a failed attempt
-        // lists `password` alone; russh's default would also offer publickey and the rest.
-        methods: russh::MethodSet::from(&[russh::MethodKind::Password][..]),
+        // Go's server has only a PasswordCallback (server/server.go:118), so it lists
+        // `password` alone; russh's default would also offer publickey and the rest.
+        methods: advertised_methods(false),
         auth_rejection_time: FAILED_LOGIN_WAIT,
         auth_rejection_time_initial: Some(PROBE_REFUSAL_WAIT),
         preferred: chisel_tunnel::ssh::preferred(),
@@ -1072,12 +1083,8 @@ impl ChiselHandler {
     /// every failure (russh would otherwise drop a refused method from the set); with a
     /// non-empty identities index, `publickey` too (decision 0006 §4).
     fn refusal(&self) -> Auth {
-        let mut methods = vec![russh::MethodKind::Password];
-        if self.keys_configured() {
-            methods.push(russh::MethodKind::PublicKey);
-        }
         Auth::Reject {
-            proceed_with_methods: Some(russh::MethodSet::from(&methods[..])),
+            proceed_with_methods: Some(advertised_methods(self.keys_configured())),
             partial_success: false,
         }
     }
