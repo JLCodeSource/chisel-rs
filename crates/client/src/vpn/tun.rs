@@ -319,6 +319,7 @@ impl Tun {
         }
         .map_err(|e| e.into_parts().1)?;
         let fd = Arc::new(fd);
+        let held = fd.clone();
         let DeviceEnd {
             to_tunnel,
             mut from_tunnel,
@@ -344,7 +345,11 @@ impl Tun {
                 }
             }
         });
-        Ok(TunTasks { reader, writer })
+        Ok(TunTasks {
+            reader,
+            writer,
+            held,
+        })
     }
 }
 
@@ -353,12 +358,29 @@ impl Tun {
 pub struct TunTasks {
     reader: JoinHandle<()>,
     writer: JoinHandle<()>,
+    /// Keeps the descriptor number ours until this is dropped, so `drop` can release the
+    /// device through it however the tasks have fared.
+    held: Arc<AsyncFd<OwnedFd>>,
 }
 
 impl Drop for TunTasks {
+    /// Stop the tasks and release the device now. An abort only takes effect when the runtime
+    /// next runs the tasks, and until then they keep the descriptor, so a reopen of the same
+    /// device would answer busy. Pointing the descriptor number at `/dev/null` closes the TUN
+    /// itself here and then; the tasks, which `held` keeps clear of a reused number, fail on
+    /// their next call, or are gone.
     fn drop(&mut self) {
         self.reader.abort();
         self.writer.abort();
+        // SAFETY: a plain `open`; the result is checked, and `dup2` replaces the descriptor
+        // number of an `OwnedFd` that `held` keeps open and that nothing else closes.
+        unsafe {
+            let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+            if null >= 0 {
+                libc::dup2(null, self.held.as_raw_fd());
+                libc::close(null);
+            }
+        }
     }
 }
 
