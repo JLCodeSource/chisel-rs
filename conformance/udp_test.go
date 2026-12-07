@@ -191,6 +191,9 @@ func TestUDPConnCapRecovery(t *testing.T) {
 		// flow 1's slot must be free again before retrying
 		time.Sleep(1200 * time.Millisecond)
 	}
+	// A loaded machine can delay flow 2 (a scheduling stall between the two flows): the cap
+	// must still hold, since flow 1's slot is only freed by its own idle deadline.
+	time.Sleep(600 * time.Millisecond)
 	if got, err := echo("two"); err == nil {
 		t.Fatalf("flow 2 got a reply (%q) despite the conn cap", got)
 	}
