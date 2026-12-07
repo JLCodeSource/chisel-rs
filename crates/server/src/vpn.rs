@@ -171,8 +171,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Killable<S> {
 /// The owned offers of every session of the server (0013 §2, §3), and what an offer must not
 /// collide with.
 pub struct Offers {
-    registry: std::sync::Mutex<OfferRegistry>,
+    pub(crate) registry: std::sync::Mutex<OfferRegistry>,
     limits: OfferLimits,
+    /// The proxies' flows into the offers (0013 §5).
+    pub(crate) flows: crate::offer_flows::FlowState,
 }
 
 /// What a session's offers amount to once judged.
@@ -192,6 +194,7 @@ impl Offers {
         Offers {
             registry: std::sync::Mutex::new(OfferRegistry::new(hold)),
             limits,
+            flows: Default::default(),
         }
     }
 

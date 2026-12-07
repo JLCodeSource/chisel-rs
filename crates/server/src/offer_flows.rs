@@ -3,14 +3,22 @@
 //! the server opens towards that client. A destination nobody owns, or whose owner is away,
 //! fails at once and never reaches the server's own egress.
 
+// Wired to the session and the proxies by the commits that follow.
+#![allow(dead_code)]
+
+use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use chisel_core::mappings::Proto;
-use chisel_core::policy::Rule;
+use chisel_core::offers::Route;
+use chisel_core::policy::{self, Consumer, Lists, Rule};
+use chisel_core::prefix::Prefix;
+use chisel_tunnel::socks;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::vpn::Offers;
@@ -77,47 +85,175 @@ pub struct Flow {
     _slot: Slot,
 }
 
+/// One place among an identity's concurrent flows, given back on drop.
 struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+type Peers = Arc<Mutex<HashMap<String, Vec<(u32, Arc<dyn Opener>)>>>>;
+
+/// The proxies' side of [`Offers`]: who serves each identity's flows, how many are open, and
+/// what `@local` may reach.
+#[derive(Default)]
+pub(crate) struct FlowState {
+    config: FlowConfig,
+    peers: Peers,
+    counts: Mutex<HashMap<String, Arc<AtomicUsize>>>,
+}
 
 impl Offers {
     /// The limits and `@local` rules of the proxies' flows.
-    pub fn with_flows(self, config: FlowConfig) -> Offers {
-        let _ = config;
-        todo!()
+    pub fn with_flows(mut self, config: FlowConfig) -> Offers {
+        self.flows.config = config;
+        self
     }
 
     /// Session `session` of `identity` serves new flows from now on, in place of the older
     /// ones (0013 §8: the newest serves, the others finish theirs); until the guard drops.
     pub fn attach(&self, identity: &str, session: u32, opener: Arc<dyn Opener>) -> Attachment {
-        let _ = (identity, session, opener);
-        todo!()
+        self.flows
+            .peers
+            .lock()
+            .unwrap()
+            .entry(identity.to_owned())
+            .or_default()
+            .push((session, opener));
+        Attachment {
+            peers: self.flows.peers.clone(),
+            identity: identity.to_owned(),
+            session,
+        }
     }
 
     /// The prefixes some identity may offer, reserved while unowned (0013 §8).
-    pub fn set_reserved(&self, reserved: Vec<chisel_core::prefix::Prefix>) {
-        let _ = reserved;
-        todo!()
+    pub fn set_reserved(&self, reserved: Vec<Prefix>) {
+        self.registry.lock().unwrap().set_reserved(reserved);
     }
 
     /// Open a `proto` flow to `dst` for `@local`.
     pub async fn open(&self, dst: SocketAddr, proto: Proto) -> Result<Flow, FlowError> {
-        let _ = (dst, proto);
-        todo!()
+        let route = self
+            .registry
+            .lock()
+            .unwrap()
+            .route(dst.ip(), Instant::now());
+        let owner = match route {
+            Route::Owned { owner, .. } => owner,
+            Route::Offline { .. } => return Err(FlowError::Offline),
+            Route::Reserved => return Err(FlowError::Reserved),
+            Route::Unoffered => return Err(FlowError::NotOffered),
+        };
+        let config = &self.flows.config;
+        let flow = policy::Flow {
+            consumer: Consumer::Local,
+            dst,
+            proto,
+        };
+        policy::evaluate(&config.local, &config.local_deny, &Lists::default(), &flow)
+            .map_err(|denial| FlowError::Denied(denial.to_string()))?;
+        let opener = self
+            .flows
+            .peers
+            .lock()
+            .unwrap()
+            .get(&owner)
+            .and_then(|sessions| sessions.last())
+            .map(|(_, opener)| opener.clone())
+            .ok_or(FlowError::Offline)?;
+        let count = self
+            .flows
+            .counts
+            .lock()
+            .unwrap()
+            .entry(owner)
+            .or_default()
+            .clone();
+        let slot = Slot(count.clone());
+        if count.fetch_add(1, Ordering::AcqRel) >= config.max_flows {
+            return Err(FlowError::Limit);
+        }
+        let stream = opener.open(proto, dst).await.map_err(FlowError::from)?;
+        Ok(Flow {
+            stream,
+            _slot: slot,
+        })
     }
 }
 
 /// A session's place among the openers of its identity.
-pub struct Attachment;
+pub struct Attachment {
+    peers: Peers,
+    identity: String,
+    session: u32,
+}
+
+impl Drop for Attachment {
+    fn drop(&mut self) {
+        let mut peers = self.peers.lock().unwrap();
+        if let Some(sessions) = peers.get_mut(&self.identity) {
+            sessions.retain(|(id, _)| *id != self.session);
+            if sessions.is_empty() {
+                peers.remove(&self.identity);
+            }
+        }
+    }
+}
+
+impl From<russh::Error> for FlowError {
+    /// A channel the client refused or could not dial keeps its text (0013 §5).
+    fn from(e: russh::Error) -> FlowError {
+        match &e {
+            russh::Error::ChannelOpenFailure(failure) => {
+                let text = match failure {
+                    russh::ChannelOpenFailure::Other { reason, .. } => reason.clone(),
+                    _ => chisel_tunnel::open_error_text(&e),
+                };
+                if failure.code() == 1 {
+                    FlowError::Refused(text)
+                } else {
+                    FlowError::Failed(text)
+                }
+            }
+            _ => FlowError::Failed(e.to_string()),
+        }
+    }
+}
 
 impl FlowError {
     /// The SOCKS5 reply code for it (0013 §5).
     pub fn socks_code(&self) -> u8 {
-        todo!()
+        match self {
+            FlowError::NotOffered | FlowError::Reserved => socks::NETWORK_UNREACHABLE,
+            FlowError::Offline | FlowError::Failed(_) => socks::HOST_UNREACHABLE,
+            FlowError::Denied(_) | FlowError::Refused(_) => socks::NOT_ALLOWED,
+            FlowError::Limit => socks::GENERAL_FAILURE,
+        }
     }
 
     /// The HTTP status of it (0013 §5).
     pub fn http_status(&self) -> u16 {
-        todo!()
+        match self {
+            FlowError::Denied(_) | FlowError::Refused(_) => 403,
+            FlowError::Limit => 503,
+            _ => 502,
+        }
+    }
+}
+
+impl std::fmt::Display for FlowError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FlowError::NotOffered => f.write_str("not in an offered network"),
+            FlowError::Reserved => f.write_str("in a network no client offers now"),
+            FlowError::Offline => f.write_str("its client is not connected"),
+            FlowError::Denied(why) => write!(f, "not allowed for @local: {why}"),
+            FlowError::Limit => f.write_str("too many flows to this client"),
+            FlowError::Refused(text) | FlowError::Failed(text) => f.write_str(text),
+        }
     }
 }
 
@@ -127,7 +263,6 @@ mod tests {
     use chisel_core::offers::Limits;
     use chisel_core::vpn::VpnPolicy;
     use russh::ChannelOpenFailure;
-    use std::sync::Mutex;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
