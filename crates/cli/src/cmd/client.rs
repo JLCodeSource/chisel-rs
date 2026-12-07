@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use chisel_core::duration::parse_duration;
-use chisel_rs::client::vpn::{RouteError, VpnConfig};
+use chisel_rs::client::vpn::{Route, RouteError, VpnConfig};
 use chisel_rs::client::{Client, Config};
 use clap::Args;
 
@@ -151,6 +151,17 @@ impl ClientArgs {
     }
 }
 
+/// The networks of `--vpn-route`, each a usage error naming the flag when it is not one.
+fn routes(args: &ClientArgs) -> Result<Vec<Route>, String> {
+    args.vpn_route
+        .iter()
+        .map(|r| {
+            r.parse()
+                .map_err(|e: RouteError| format!("invalid value for flag --vpn-route: {e}"))
+        })
+        .collect()
+}
+
 /// The VPN of `--vpn-socks` and `--vpn-route`, or `None` without them. (`--vpn-tun-fd`'s is
 /// made by [`tun_vpn`], which needs the runtime.)
 fn vpn_config(args: &ClientArgs) -> Result<Option<VpnConfig>, String> {
@@ -173,14 +184,7 @@ fn vpn_config(args: &ClientArgs) -> Result<Option<VpnConfig>, String> {
     let mut vpn = VpnConfig::default();
     vpn.socks = listen("--vpn-socks", &args.vpn_socks)?;
     vpn.http = listen("--vpn-http", &args.vpn_http)?;
-    vpn.routes = args
-        .vpn_route
-        .iter()
-        .map(|r| {
-            r.parse()
-                .map_err(|e: RouteError| invalid("--vpn-route", e.to_string()))
-        })
-        .collect::<Result<_, _>>()?;
+    vpn.routes = routes(args)?;
     Ok(Some(vpn))
 }
 
@@ -260,14 +264,7 @@ fn tun_vpn(
         .into_device(256)
         .map_err(|e| format!("TUN fd {fd}: {e}"))?;
     let mut vpn = VpnConfig::new(device);
-    vpn.routes = args
-        .vpn_route
-        .iter()
-        .map(|r| {
-            r.parse()
-                .map_err(|e: RouteError| format!("invalid value for flag --vpn-route: {e}"))
-        })
-        .collect::<Result<_, _>>()?;
+    vpn.routes = routes(args)?;
     Ok(Some((vpn, tasks)))
 }
 
