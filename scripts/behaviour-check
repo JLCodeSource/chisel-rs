@@ -10,10 +10,11 @@ conformance/*_test.go (and conformance/ext/*_test.go) that no row references.
 
   --write  regenerate the block between <!-- SUMMARY:START --> and
            <!-- SUMMARY:END --> in docs/behaviour.md.
-  --check  exit 1 if the committed summary is stale or a row names a test
+  --check  exit 1 if the committed summary is stale, a row names a test
            that does not exist as a Test function in conformance/*_test.go or
-           conformance/ext/*_test.go, or an extension test is in no
-           conformance/expectations/ext/<combo>.txt.
+           conformance/ext/*_test.go, an extension test is in no
+           conformance/expectations/ext/<combo>.txt, or two rows have the same
+           text (a renumbering leftover).
 
 Reading the Conformance cell of a row:
   * `TestName` tokens in backticks are tests. `…Suffix` shorthand is ignored.
@@ -86,6 +87,17 @@ def parse_catalogue(text):
             cell = cells[conf_idx] if conf_idx < len(cells) else ""
             rows.append(Row(cells[0], area, cells[1], cell))
     return rows
+
+
+def duplicate_rows(text):
+    """Groups of row ids whose text, every cell after the id, is the same: one row that
+    renumbering left under two numbers. Each group lists its ids in file order."""
+    seen = {}
+    for line in text.split(START)[0].splitlines():
+        cells = [c.strip() for c in split_row(line)]
+        if cells and re.fullmatch(r"B-\d+", cells[0]):
+            seen.setdefault(tuple(cells[1:]), []).append(cells[0])
+    return [ids for ids in seen.values() if len(ids) > 1]
 
 
 def read_names(path):
@@ -248,6 +260,10 @@ def main():
     if args.check:
         problems = [f"{i}: test {t} not found in conformance/*_test.go or conformance/ext" for i, t in unknown]
         problems += [f"{i}: extension test {t} is in no conformance/expectations/ext/<combo>.txt" for i, t in unlisted]
+        problems += [
+            f"{' and '.join(ids)} have the same text: keep the number others cite, drop the rest"
+            for ids in duplicate_rows(text)
+        ]
         if START not in text or END not in text:
             problems.append("docs/behaviour.md has no SUMMARY block")
         elif replace_summary(text, body) != text:

@@ -77,6 +77,12 @@ class BehaviourCheck(unittest.TestCase):
     def tree(self, **kw):
         return make_tree(self.tmp, **kw)
 
+    def check_with_row(self, row):
+        """`--check` over the catalogue with `row` added to the first area."""
+        root = self.tree(doc=DOC.replace("| B-005 |", f"{row}\n| B-005 |"))
+        run(root, "--write")
+        return run(root, "--check")
+
     def summary(self, root):
         text = (root / "docs" / "behaviour.md").read_text()
         return text.split(START)[1].split(END)[0]
@@ -144,6 +150,18 @@ class BehaviourCheck(unittest.TestCase):
         root = self.tree()
         run(root, "--write")
         self.assertNotIn("Suffix", run(root, "--check").stderr)
+
+    def test_check_fails_on_two_rows_with_the_same_text(self):
+        # A renumbering leftover: the same row under two numbers (crs-uh0f).
+        r = self.check_with_row("| B-006 | covered everywhere | `a.go:1` | `TestAlpha` | ✅ |")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("B-001", r.stderr)
+        self.assertIn("B-006", r.stderr)
+        self.assertIn("same text", r.stderr)
+
+    def test_check_accepts_rows_that_differ_in_any_cell(self):
+        r = self.check_with_row("| B-006 | covered everywhere | `a.go:99` | `TestAlpha` | ✅ |")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_report_lists_per_item_combo_status_and_orphan_tests(self):
         root = self.tree(expectations={"go-rust": ["TestAlpha", "TestGamma", "TestOrphan"]})
