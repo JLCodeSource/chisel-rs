@@ -113,6 +113,19 @@ class Config(unittest.TestCase):
                 ]
                 self.assertEqual(len(scoped), 1, f"{path} needs a private-key-only allowlist entry")
 
+    def test_the_tls_group_name_is_allowed_for_the_generic_api_key_rule_alone(self):
+        # `key exchange group: X25519MLKEM768` reads to the rule as `key` + a high-entropy
+        # token (crs-nuc5). The entry matches that name only, for that rule only.
+        blocks = re.split(r"(?m)^\[\[allowlists\]\]", self.text)[1:]
+        scoped = [
+            b
+            for b in blocks
+            if re.search(r'(?m)^targetRules\s*=\s*\["generic-api-key"\]\s*$', b)
+            and "X25519MLKEM768" in b
+            and re.search(r"(?m)^regexes\s*=", b)
+        ]
+        self.assertEqual(len(scoped), 1)
+
     def test_every_allowed_path_or_pattern_has_a_reason(self):
         for block in re.split(r"(?m)^\[\[allowlists\]\]", self.text)[1:]:
             self.assertRegex(block, r'(?m)^description\s*=\s*"[^"]{20,}"')
