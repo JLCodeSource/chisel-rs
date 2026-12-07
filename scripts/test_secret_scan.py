@@ -29,7 +29,6 @@ PUBLIC_TEST_KEYS = {
     "fixtures/": "golden keys derived from fixed seeds (keys.json is generated, fixtures/README.md)",
     "upstream/chisel/share/ccrypto/testdata/": "upstream chisel's own key-format test data",
     "vendor/russh/": "the patched russh's key-format tests (vendor/russh/CHISEL_PATCHES.md)",
-    "crates/cli/tests/fixtures/backend.key": "the TLS backend of the CLI's proxy test, with backend.pem",
     "crates/server/src/acme.rs": "an account key written by Go, to prove the PEM round trip",
 }
 
