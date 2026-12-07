@@ -1438,4 +1438,19 @@ mod tests {
             Route::Unoffered
         );
     }
+
+    /// 0013 §15.1: suffixes are compared lower case, so a claim in capitals is the same suffix.
+    #[test]
+    fn a_claimed_suffix_is_compared_in_lower_case() {
+        let mut reg = Registry::new(HOLD);
+        let got = declare_named(
+            &mut reg,
+            "home",
+            vec![named_offer("192.168.1.0/24", &[], &["Home.LAN"])],
+            &[named_rule("192.168.1.0/24", &["home.lan"], &[])],
+            Instant::now(),
+        );
+        assert!(got.refused.is_empty(), "{got:?}");
+        assert_eq!(got.accepted[0].domains(), ["home.lan"]);
+    }
 }
