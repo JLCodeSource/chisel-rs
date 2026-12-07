@@ -101,6 +101,30 @@ fn free_port() -> u16 {
     }
 }
 
+/// The first port the OS may hand to a `bind(0)`: Linux reads its configured range, the
+/// others use the IANA one.
+fn ephemeral_start() -> u16 {
+    std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|range| range.split_whitespace().next()?.parse().ok())
+        .unwrap_or(49152)
+}
+
+/// crs-k0bj: a port a test frees and then expects to rebind must not be one an unrelated
+/// `bind(0)` (an echo server, a relay) can draw in between, so `free_port` stays out of the
+/// OS's ephemeral range.
+#[test]
+fn a_test_port_is_never_one_the_os_hands_out() {
+    let start = ephemeral_start();
+    for _ in 0..50 {
+        let port = free_port();
+        assert!(
+            port < start,
+            "{port} is inside the ephemeral range {start}.."
+        );
+    }
+}
+
 /// A TCP echo server on loopback; its address.
 fn echo() -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
