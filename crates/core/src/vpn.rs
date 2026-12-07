@@ -223,6 +223,20 @@ fn by_address(rules: &[Rule]) -> Result<(), String> {
     }
 }
 
+/// `domains` and `resolvers` are for an `offer` rule alone (0013 §15.1).
+fn offer_only_names(rules: &[Rule], place: &str) -> Result<(), String> {
+    match rules
+        .iter()
+        .find(|r| !r.domains.is_empty() || !r.resolvers.is_empty())
+    {
+        Some(r) => Err(format!(
+            "invalid rule {:?}: domains and resolvers are for an offer rule, not {place}",
+            r.to.to_string()
+        )),
+        None => Ok(()),
+    }
+}
+
 /// An identity's `vpn` entry in the identities file (0007 §7, 0006 §8): the prefixes it may
 /// reach, each optionally limited to ports and a protocol. Absent, or with an empty `allow`, the identity has no VPN.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -271,6 +285,8 @@ impl TryFrom<RawPolicy> for VpnPolicy {
         }
         let reach = raw.reach.unwrap_or_default();
         by_address(&reach)?;
+        offer_only_names(&reach, "reach")?;
+        offer_only_names(&raw.deny, "deny")?;
         Ok(VpnPolicy {
             allow: raw.allow.unwrap_or_default(),
             offer: raw.offer.unwrap_or_default(),
