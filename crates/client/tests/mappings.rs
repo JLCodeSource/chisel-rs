@@ -802,3 +802,73 @@ async fn the_periodic_list_finds_a_mapping_the_server_removed() {
     })
     .await;
 }
+
+/// crs-vsmm: a host-name deny refuses a forward by the name it asked for, where the same
+/// destination as an address is not covered by it.
+#[tokio::test]
+async fn a_host_name_deny_refuses_the_forward_by_name() {
+    let target = echo();
+    let port = target.rsplit(':').next().unwrap().to_owned();
+    let s = setup(Some(serde_json::json!({
+        "max": 8,
+        "forward": [{"to": "127.0.0.0/8", "ports": "1024-65535"}, {"to": "localhost", "ports": "1024-65535"}],
+        "deny": ["localhost", "*.blocked.example"]
+    })))
+    .await;
+    let by_name = format!("127.0.0.1:{}:localhost:{port}", free_port());
+    match mapping_error(s.client.add_mapping(Mapping::new("web", by_name)).await) {
+        MappingError::Denied(text) => assert!(text.contains("not allowed: deny[0]"), "{text}"),
+        other => panic!("{other:?}"),
+    }
+    let by_address = format!("127.0.0.1:{}:{target}", free_port());
+    s.client
+        .add_mapping(Mapping::new("web", by_address))
+        .await
+        .unwrap();
+}
+
+/// crs-vsmm: a source-CIDR deny matches the pool address of an identity that has one, so a
+/// mapping of that identity is refused by it; a CIDR that does not hold the address does not.
+#[tokio::test]
+async fn a_source_cidr_deny_matches_the_identitys_pool_address() {
+    for (from, refused) in [("100.99.0.0/16", true), ("100.98.0.0/16", false)] {
+        let key = test_keys::ed25519();
+        let file = TempFile::new(
+            "identities.json",
+            &serde_json::json!({"alice": {
+                "keys": [key.public_key().to_openssh().unwrap()],
+                "vpn": {"allow": ["10.0.0.0/8"]},
+                "mappings": {
+                    "max": 8,
+                    "forward": [{"to": "127.0.0.0/8", "ports": "1024-65535"}],
+                    "deny": [format!("{from} -> 127.0.0.1")]
+                }
+            }})
+            .to_string(),
+        );
+        let mut config = chisel_server::Config::default();
+        config.key_seed = "client-mappings-test".into();
+        config.extended = true;
+        config.extension_domain = DOMAIN.into();
+        config.identities = file.path().to_owned();
+        config.vpn = true;
+        config.vpn_pool = vec!["100.99.0.0/16".into(), "fd00:99::/48".into()];
+        let server = chisel_server::Server::new(config).unwrap();
+        server.start("127.0.0.1", "0").await.unwrap();
+        let client = client(&server, &key);
+        client.start().await.unwrap();
+        assert!(timeout(LONG, client.ready()).await.expect("connects"));
+        let remote = format!("127.0.0.1:{}:{}", free_port(), echo());
+        let added = client.add_mapping(Mapping::new("web", remote)).await;
+        if refused {
+            match mapping_error(added) {
+                MappingError::Denied(text) => {
+                    assert!(text.contains("not allowed: deny[0]"), "{from}: {text}")
+                }
+                other => panic!("{from}: {other:?}"),
+            }
+        } else {
+            added.unwrap_or_else(|e| panic!("{from}: {e}"));
+        }
+    }
+}

@@ -228,6 +228,7 @@ impl Offers {
         let flow = policy::Flow {
             consumer: Consumer::Local,
             dst,
+            host: None,
             proto,
         };
         self.screen_local(&flow)?;
@@ -257,6 +258,7 @@ impl Offers {
                 address: None,
             },
             dst,
+            host: None,
             proto,
         };
         policy::evaluate(&policy.reach, &policy.deny, &Lists::default(), &flow)

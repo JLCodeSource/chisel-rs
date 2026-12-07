@@ -5,7 +5,7 @@ use std::sync::{Arc, RwLock};
 
 use chisel_core::identities::{Identity, fingerprint, parse_identities};
 use chisel_core::log::Logger;
-use chisel_core::policy::{Lists, parse_lists};
+use chisel_core::policy::{Consumer, Lists, parse_lists};
 use chisel_core::vpn::VpnPolicy;
 use chisel_core::vpn::pool::{Addresses, Pool, Wanted};
 use russh::keys::PublicKey;
@@ -40,6 +40,16 @@ pub struct VpnGrant {
     pub addresses: Option<Addresses>,
     /// The global lists (0013 §10) of the same reload.
     pub global: Arc<Lists>,
+}
+
+impl VpnGrant {
+    /// The consumer of `name`'s flows, matched by its identity and pool address.
+    pub fn consumer<'a>(&self, name: &'a str) -> Consumer<'a> {
+        Consumer::Identity {
+            name,
+            address: self.addresses.map(|a| std::net::IpAddr::V4(a.v4)),
+        }
+    }
 }
 
 /// The live identities index, swapped whole by [`Identities::reload`].
@@ -234,12 +244,22 @@ impl Identities {
             .flat_map(|vpn| &vpn.offer)
             .filter_map(|rule| match rule.to {
                 chisel_core::policy::Dest::Net(net) => Some(net),
-                chisel_core::policy::Dest::Any => None,
+                chisel_core::policy::Dest::Any | chisel_core::policy::Dest::Host(_) => None,
             })
             .collect();
         nets.sort();
         nets.dedup();
         nets
+    }
+
+    /// The identity's VPN pool IPv4 address, which a source CIDR of a rule matches; only an
+    /// identity with a `vpn` entry has one, on a server with a pool.
+    pub fn pool_address(&self, name: &str) -> Option<std::net::IpAddr> {
+        let snapshot = self.read();
+        snapshot
+            .addresses
+            .get(name)
+            .map(|a| std::net::IpAddr::V4(a.v4))
     }
 
     /// Changes whenever a reload succeeds.
@@ -574,6 +594,30 @@ pub(crate) mod tests {
         Pool::derived("identities-test")
             .with(&["100.99.0.0/16".into(), "fd00:99::/48".into()])
             .unwrap()
+    }
+
+    /// crs-vsmm: a mapping's consumer is matched by the identity's pool address, which only
+    /// an identity with a `vpn` entry has, on a server with a pool.
+    #[test]
+    fn the_pool_address_is_the_identitys_ipv4_address() {
+        let file = File::new(
+            "pool-address",
+            &serde_json::json!({
+                "alice": {"keys": [alice().line], "vpn": {"allow": ["10.0.0.0/8"]}},
+                "bob": {"keys": [phone().line]},
+            }),
+        );
+        let ids = Identities::load(
+            file.path(),
+            Arc::default(),
+            crate::log::stderr(),
+            Some(vpn_pool()),
+        )
+        .unwrap();
+        let alice = ids.pool_address("alice").expect("alice has a vpn entry");
+        assert_eq!(Some(alice), addresses(&ids, "alice").map(|a| a.v4.into()));
+        assert_eq!(ids.pool_address("bob"), None, "no vpn entry");
+        assert_eq!(ids.pool_address("nobody"), None);
     }
 
     /// crs-wwxa.22: an identity's `vpn` policy and its addresses come from one snapshot, so

@@ -7,7 +7,7 @@
 
 use std::future::Future;
 use std::io::{self, ErrorKind};
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -18,7 +18,6 @@ use chisel_core::mappings::Proto;
 use chisel_core::offers::{
     Limits as OfferLimits, Offer, OfferReply, OfferRequest, Registry as OfferRegistry,
 };
-use chisel_core::policy::Consumer;
 use chisel_core::vpn::pool::Addresses;
 use chisel_core::vpn::{Prefix, SetupReply, SetupRequest, VpnPolicy, grant, granted_mtu, inspect};
 use chisel_tunnel::packets;
@@ -86,12 +85,8 @@ impl LiveFlows {
         let mut closed = Vec::new();
         for flow in self.0.lock().unwrap().open.values_mut() {
             let allowed = grant.is_some_and(|g| {
-                let consumer = Consumer::Identity {
-                    name,
-                    address: g.addresses.map(|a| IpAddr::V4(a.v4)),
-                };
                 g.policy
-                    .decide(&consumer, &g.global, flow.dst, flow.proto)
+                    .decide(&g.consumer(name), &g.global, flow.dst, flow.proto)
                     .is_ok()
             });
             if let (false, Some(kill)) = (allowed, flow.kill.take()) {
@@ -298,12 +293,14 @@ pub fn addresses_note(reply: &SetupReply) -> String {
 }
 
 /// The reply to `vpn-setup@D` with `payload` from a session whose policy is `policy` and
-/// whose identity has `addresses`, with the server's resolvers `dns`; or the refusal text
+/// whose identity has `addresses`, with the server's resolvers `dns`, of which the client
+/// is granted those that pass `screen` (the deny lists); or the refusal text
 /// (0007 §2.1, §3).
 pub fn setup(
     policy: Option<&VpnPolicy>,
     addresses: Option<Addresses>,
     dns: &[std::net::IpAddr],
+    screen: impl Fn(std::net::IpAddr) -> bool,
     payload: &[u8],
 ) -> Result<SetupReply, String> {
     let policy = policy
@@ -316,6 +313,7 @@ pub fn setup(
     } else {
         policy.dns.clone()
     };
+    let dns = dns.into_iter().filter(|r| screen(*r)).collect();
     Ok(SetupReply {
         address4: addresses.map(|a| Prefix::host(a.v4.into())),
         address6: addresses.map(|a| Prefix::host(a.v6.into())),
@@ -368,13 +366,9 @@ impl LivePolicy {
         let Some(grant) = &self.current else {
             return false;
         };
-        let consumer = Consumer::Identity {
-            name: &self.name,
-            address: grant.addresses.map(|a| IpAddr::V4(a.v4)),
-        };
         grant
             .policy
-            .decide_host(&consumer, &grant.global, info.dst)
+            .decide_host(&grant.consumer(&self.name), &grant.global, info.dst)
             .is_ok()
     }
 }
@@ -519,6 +513,7 @@ pub(crate) mod tests {
             Some(&allow),
             None,
             &[],
+            |_| true,
             br#"{"Routes":["10.1.0.0/16","172.16.0.0/12"],"Mtu":1500}"#,
         )
         .unwrap();
@@ -530,7 +525,7 @@ pub(crate) mod tests {
                 ..SetupReply::default()
             }
         );
-        let all = setup(Some(&allow), None, &[], b"{}").unwrap();
+        let all = setup(Some(&allow), None, &[], |_| true, b"{}").unwrap();
         assert_eq!(all.routes, prefixes(&["10.0.0.0/8", "fd00::/8"]));
         assert_eq!(all.mtu, 1400);
     }
@@ -541,21 +536,28 @@ pub(crate) mod tests {
     fn setup_grants_reach_prefixes_as_routes() {
         let mut both = policy(&["10.0.0.0/8"]);
         both.reach = vec!["* -> 192.168.50.0/24".parse().unwrap()];
-        let reply = setup(Some(&both), None, &[], b"{}").unwrap();
+        let reply = setup(Some(&both), None, &[], |_| true, b"{}").unwrap();
         assert_eq!(reply.routes, prefixes(&["10.0.0.0/8", "192.168.50.0/24"]));
-        let reply = setup(Some(&both), None, &[], br#"{"Routes":["192.168.0.0/16"]}"#).unwrap();
+        let reply = setup(
+            Some(&both),
+            None,
+            &[],
+            |_| true,
+            br#"{"Routes":["192.168.0.0/16"]}"#,
+        )
+        .unwrap();
         assert_eq!(reply.routes, prefixes(&["192.168.50.0/24"]));
         let only = VpnPolicy {
             reach: both.reach.clone(),
             ..VpnPolicy::default()
         };
-        let reply = setup(Some(&only), None, &[], b"{}").unwrap();
+        let reply = setup(Some(&only), None, &[], |_| true, b"{}").unwrap();
         assert_eq!(reply.routes, prefixes(&["192.168.50.0/24"]));
         let offers_only = VpnPolicy {
             offer: both.reach.clone(),
             ..VpnPolicy::default()
         };
-        assert!(setup(Some(&offers_only), None, &[], b"{}").is_err());
+        assert!(setup(Some(&offers_only), None, &[], |_| true, b"{}").is_err());
     }
 
     /// 0007 §3: the identity's addresses as host prefixes, and resolvers: the identity's own,
@@ -571,7 +573,7 @@ pub(crate) mod tests {
             list.iter().map(|a| a.parse().unwrap()).collect()
         };
         let server_dns = ips(&["10.0.0.53", "8.8.8.8", "fd00::53"]);
-        let reply = setup(Some(&allow), Some(addresses), &server_dns, b"{}").unwrap();
+        let reply = setup(Some(&allow), Some(addresses), &server_dns, |_| true, b"{}").unwrap();
         assert_eq!(reply.address4, Some(prefixes(&["100.70.0.5/32"])[0]));
         assert_eq!(reply.address6, Some(prefixes(&["fd7a:1::5/128"])[0]));
         assert_eq!(
@@ -583,15 +585,35 @@ pub(crate) mod tests {
             dns: ips(&["10.1.1.1"]),
             ..allow.clone()
         };
-        let reply = setup(Some(&own), Some(addresses), &server_dns, b"{}").unwrap();
+        let reply = setup(Some(&own), Some(addresses), &server_dns, |_| true, b"{}").unwrap();
         assert_eq!(
             reply.dns,
             ips(&["10.1.1.1"]),
             "the identity's own replace the server's"
         );
-        let none = setup(Some(&allow), None, &[], b"{}").unwrap();
+        let none = setup(Some(&allow), None, &[], |_| true, b"{}").unwrap();
         assert_eq!((none.address4, none.address6), (None, None));
         assert!(none.dns.is_empty());
+    }
+
+    /// crs-vsmm: the resolvers a setup grants, the server's and the identity's own, pass the
+    /// caller's screen (the deny lists), so a resolver a deny covers is never handed out.
+    #[test]
+    fn setup_grants_only_the_resolvers_the_screen_passes() {
+        let ips = |list: &[&str]| -> Vec<std::net::IpAddr> {
+            list.iter().map(|a| a.parse().unwrap()).collect()
+        };
+        let not_53 = |ip: std::net::IpAddr| ip != "10.0.0.53".parse::<std::net::IpAddr>().unwrap();
+        let allow = policy(&["10.0.0.0/8"]);
+        let server_dns = ips(&["10.0.0.53", "10.0.0.54"]);
+        let reply = setup(Some(&allow), None, &server_dns, not_53, b"{}").unwrap();
+        assert_eq!(reply.dns, ips(&["10.0.0.54"]), "the server's resolvers");
+        let own = VpnPolicy {
+            dns: ips(&["10.0.0.53", "10.0.0.55"]),
+            ..allow
+        };
+        let reply = setup(Some(&own), None, &server_dns, not_53, b"{}").unwrap();
+        assert_eq!(reply.dns, ips(&["10.0.0.55"]), "the identity's own");
     }
 
     /// 0007 §7: no `vpn` entry, or an empty `allow`, is no VPN.
@@ -599,7 +621,7 @@ pub(crate) mod tests {
     fn setup_is_refused_without_a_policy() {
         for p in [None, Some(&policy(&[]))] {
             assert_eq!(
-                setup(p, None, &[], b"{}"),
+                setup(p, None, &[], |_| true, b"{}"),
                 Err("vpn not allowed for this user".into())
             );
         }
@@ -609,7 +631,7 @@ pub(crate) mod tests {
     fn a_malformed_setup_request_is_refused() {
         let allow = policy(&["10.0.0.0/8"]);
         for payload in [&b"nope"[..], br#"{"Routes":["10.0.0.1/8"]}"#, b""] {
-            let err = setup(Some(&allow), None, &[], payload).unwrap_err();
+            let err = setup(Some(&allow), None, &[], |_| true, payload).unwrap_err();
             assert!(err.starts_with("invalid vpn-setup request: "), "{err}");
         }
     }

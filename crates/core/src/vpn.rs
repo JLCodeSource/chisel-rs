@@ -202,6 +202,25 @@ impl<'de> Deserialize<'de> for AllowEntry {
     }
 }
 
+/// A `deny` list of a VPN entry: the shared rules, but by address. A host name (mappings only)
+/// would never match a packet, so it fails the load instead.
+fn address_rules<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Rule>, D::Error> {
+    let rules = Vec::<Rule>::deserialize(d)?;
+    by_address(&rules).map_err(serde::de::Error::custom)?;
+    Ok(rules)
+}
+
+/// `Err` names the first rule of `rules` whose destination is a host name.
+fn by_address(rules: &[Rule]) -> Result<(), String> {
+    match rules.iter().find(|r| r.to.is_host()) {
+        Some(r) => Err(format!(
+            "invalid rule {:?}: host names are for mappings; a VPN rule is by address",
+            r.to.to_string()
+        )),
+        None => Ok(()),
+    }
+}
+
 /// An identity's `vpn` entry in the identities file (0007 §7, 0006 §8): the prefixes it may
 /// reach, each optionally limited to ports and a protocol. Absent, or with an empty `allow`, the identity has no VPN.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -231,7 +250,7 @@ struct RawPolicy {
     allow: Option<Vec<AllowEntry>>,
     offer: Option<Vec<Rule>>,
     reach: Option<Vec<Rule>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "address_rules")]
     deny: Vec<Rule>,
     #[serde(default)]
     address4: Option<Ipv4Addr>,
@@ -248,10 +267,12 @@ impl TryFrom<RawPolicy> for VpnPolicy {
         if raw.allow.is_none() && raw.offer.is_none() && raw.reach.is_none() {
             return Err("missing field `allow`".into());
         }
+        let reach = raw.reach.unwrap_or_default();
+        by_address(&reach)?;
         Ok(VpnPolicy {
             allow: raw.allow.unwrap_or_default(),
             offer: raw.offer.unwrap_or_default(),
-            reach: raw.reach.unwrap_or_default(),
+            reach,
             deny: raw.deny,
             address4: raw.address4,
             address6: raw.address6,
@@ -273,7 +294,7 @@ impl VpnPolicy {
     pub fn routable_prefixes(&self) -> Vec<Prefix> {
         let reach = self.reach.iter().filter_map(|r| match r.to {
             Dest::Net(net) => Some(net),
-            Dest::Any => None,
+            Dest::Any | Dest::Host(_) => None,
         });
         let mut all: Vec<Prefix> = self.prefixes().into_iter().chain(reach).collect();
         all.sort();
@@ -317,8 +338,15 @@ impl VpnPolicy {
             consumer: *consumer,
             dst,
             proto,
+            host: None,
         };
         policy::evaluate(&self.grant(), &self.deny, global, &flow)
+    }
+
+    /// Whether the deny lists (the global ones, then this entry's) and the global allow list
+    /// leave a resolver at `ip` to the client: what a setup may grant, after its own `allow`.
+    pub fn screen_host(&self, consumer: &Consumer<'_>, global: &Lists, ip: IpAddr) -> bool {
+        policy::screen_host(&self.deny, global, *consumer, ip).is_ok()
     }
 
     /// [`decide`](Self::decide) for traffic with no port, a packet, an echo or a resolver,
@@ -1050,6 +1078,34 @@ mod tests {
             Ok(()),
             "alice is not an ops-* identity"
         );
+    }
+
+    /// 0013 §10: VPN flows carry addresses, so a host-name rule (mapping-only) in a VPN
+    /// entry's `deny` fails the load, where it would silently never match.
+    #[test]
+    fn a_vpn_deny_refuses_host_names() {
+        for rule in ["db.internal", "*.corp.example"] {
+            let e = serde_json::from_value::<VpnPolicy>(serde_json::json!({
+                "allow": ["10.0.0.0/8"], "deny": [rule]
+            }))
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains("host names"), "{rule}: {e}");
+        }
+    }
+
+    /// 0013 §6, §10: a `reach` rule names an offered network, which is by address; a host name
+    /// in it fails the load, as in `deny`, where it would never match and add no route.
+    #[test]
+    fn a_vpn_reach_refuses_host_names() {
+        for rule in ["db.internal", "*.corp.example"] {
+            let e = serde_json::from_value::<VpnPolicy>(serde_json::json!({
+                "reach": [{"from": "lab", "to": rule}]
+            }))
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains("host names"), "{rule}: {e}");
+        }
     }
 
     /// A policy without `deny`, which is every file written before it existed, reads and

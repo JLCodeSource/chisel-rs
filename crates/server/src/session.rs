@@ -11,7 +11,6 @@ use chisel_core::extensions::{Answer, Capability, Extensions, Negotiation, Offer
 use chisel_core::identities;
 use chisel_core::mappings::Proto;
 use chisel_core::mappings::wire as mappings_wire;
-use chisel_core::policy::Consumer;
 use chisel_core::remote::{Remote, l4_proto};
 use chisel_core::users::User;
 use chisel_core::vpn;
@@ -874,13 +873,9 @@ impl ChiselHandler {
         let (Some(principal), Some(grant)) = (&self.identity, self.vpn_grant()) else {
             return Err("no allow rule".into());
         };
-        let consumer = Consumer::Identity {
-            name: &principal.name,
-            address: grant.addresses.map(|a| std::net::IpAddr::V4(a.v4)),
-        };
         grant
             .policy
-            .decide(&consumer, &grant.global, dst, proto)
+            .decide(&grant.consumer(&principal.name), &grant.global, dst, proto)
             .map_err(|d| d.to_string())
     }
 
@@ -888,10 +883,17 @@ impl ChiselHandler {
     fn vpn_setup(&mut self, payload: &[u8]) -> GlobalRequestReply {
         let (id, who) = (self.id, self.who());
         let grant = self.vpn_grant();
+        let name = self.identity.as_ref().map_or("", |p| p.name.as_str());
+        let screen = |ip| {
+            grant
+                .as_ref()
+                .is_some_and(|g| g.policy.screen_host(&g.consumer(name), &g.global, ip))
+        };
         match crate::vpn::setup(
             grant.as_ref().map(|g| &g.policy),
             grant.as_ref().and_then(|g| g.addresses),
             &self.options.vpn_dns,
+            screen,
             payload,
         ) {
             Ok(reply) => {

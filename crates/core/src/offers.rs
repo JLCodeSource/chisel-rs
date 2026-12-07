@@ -44,9 +44,10 @@ impl Offer {
     /// its ports and protocol are a subset of the rule's (0013 §3). Internal blocks are
     /// authorised only by a rule that names a network, never by `*`.
     fn authorised_by(&self, rule: &Rule) -> bool {
-        let net = match rule.to {
+        let net = match &rule.to {
             Dest::Net(net) => net.covers(&self.net),
             Dest::Any => !self.net.within_internal(),
+            Dest::Host(_) => false,
         };
         net && self.ports_within(rule.ports.as_ref()) && self.proto_within(rule.proto)
     }
@@ -81,6 +82,7 @@ impl FromStr for Offer {
         match Rule::parse_target(s.trim()).map_err(|why| invalid(&why))? {
             (Dest::Net(net), ports, proto) => Ok(Offer { net, ports, proto }),
             (Dest::Any, ..) => Err(invalid("expected a network, not *")),
+            (Dest::Host(_), ..) => Err(invalid("expected a network, not a host name")),
         }
     }
 }

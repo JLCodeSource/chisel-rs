@@ -260,13 +260,14 @@ impl MappingPolicy {
 
 impl MappingPolicy {
     /// What the deny lists and the global allow list leave of `addrs`, the checked
-    /// addresses of a forward mapping to `host:port` for `consumer` (0013 §10): a deny wins
-    /// over the rule that allowed the address. Denied addresses are dropped, and all of them
+    /// addresses of a forward mapping to `host:port` for `consumer` (0013 §10): a deny, by
+    /// address or by the `host` name asked for, wins over the rule that allowed the address. Denied addresses are dropped, and all of them
     /// denied is the first one's denial.
     pub fn screen_forward(
         &self,
         consumer: &Consumer<'_>,
         global: &Lists,
+        host: &str,
         addrs: &[IpAddr],
         port: u16,
         proto: Proto,
@@ -274,7 +275,13 @@ impl MappingPolicy {
         let mut kept = Vec::new();
         let mut first = None;
         for &ip in addrs {
-            match self.screen(consumer, global, SocketAddr::new(ip, port), proto) {
+            match self.screen(
+                consumer,
+                global,
+                Some(host),
+                SocketAddr::new(ip, port),
+                proto,
+            ) {
                 Ok(()) => kept.push(ip),
                 Err(why) => {
                     first.get_or_insert((ip, why));
@@ -302,7 +309,7 @@ impl MappingPolicy {
         let Ok(ip) = bind.parse::<IpAddr>() else {
             return Ok(());
         };
-        self.screen(consumer, global, SocketAddr::new(ip, port), proto)
+        self.screen(consumer, global, None, SocketAddr::new(ip, port), proto)
             .map_err(|why| {
                 Denial(format!(
                     "reverse bind {} not allowed: {why}",
@@ -315,6 +322,7 @@ impl MappingPolicy {
         &self,
         consumer: &Consumer<'_>,
         global: &Lists,
+        host: Option<&str>,
         dst: SocketAddr,
         proto: Proto,
     ) -> Result<(), policy::Denial> {
@@ -322,6 +330,7 @@ impl MappingPolicy {
             consumer: *consumer,
             dst,
             proto,
+            host,
         };
         policy::screen(&self.deny, global, &flow)
     }
@@ -374,7 +383,7 @@ impl MappingPolicy {
 }
 
 impl Target {
-    fn parse(s: &str) -> Result<Target, String> {
+    pub(crate) fn parse(s: &str) -> Result<Target, String> {
         if s.contains('/') || s.parse::<IpAddr>().is_ok() {
             return Prefix::parse(s).map(Target::Cidr);
         }
@@ -390,7 +399,7 @@ impl Target {
     }
 
     /// This name rule matches the lowercase host name `name`.
-    fn names(&self, name: &str) -> bool {
+    pub(crate) fn names(&self, name: &str) -> bool {
         match self {
             Target::Cidr(_) => false,
             Target::Name(n) => n == name,

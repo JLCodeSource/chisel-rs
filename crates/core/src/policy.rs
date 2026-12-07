@@ -9,7 +9,7 @@ use std::str::FromStr;
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
-use crate::mappings::{Ports, Proto};
+use crate::mappings::{Ports, Proto, Target};
 use crate::prefix::Prefix;
 
 /// Who a rule speaks for (0013 §10).
@@ -73,12 +73,16 @@ impl fmt::Display for Source {
     }
 }
 
-/// What a rule covers, by address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a rule covers: by address, or (mappings only, 0011 §3) by the host name a forward
+/// asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dest {
     /// `*`: any address (internal ones never, see [`evaluate`]).
     Any,
     Net(Prefix),
+    /// A host name or `*.suffix` wildcard: covers a flow whose [`Flow::host`] it names,
+    /// whatever the name resolved to. VPN flows carry no name, so it never covers one.
+    Host(Target),
 }
 
 impl Dest {
@@ -87,7 +91,23 @@ impl Dest {
         match self {
             Dest::Any => true,
             Dest::Net(net) => net.contains(ip),
+            Dest::Host(_) => false,
         }
+    }
+
+    /// Whether the rule names the host the flow asked for, case aside.
+    fn names(&self, host: Option<&str>) -> bool {
+        match (self, host) {
+            (Dest::Host(rule), Some(host)) => {
+                rule.names(host.trim_end_matches('.').to_ascii_lowercase().as_str())
+            }
+            _ => false,
+        }
+    }
+
+    /// A host-name rule: only mappings carry names.
+    pub fn is_host(&self) -> bool {
+        matches!(self, Dest::Host(_))
     }
 
     /// Whether an allow reaches `ip`: as [`Prefix::reaches`], and `*` never reaches an
@@ -96,6 +116,7 @@ impl Dest {
         match self {
             Dest::Any => !crate::prefix::internal(ip),
             Dest::Net(net) => net.reaches(ip),
+            Dest::Host(_) => false,
         }
     }
 
@@ -106,6 +127,11 @@ impl Dest {
         }
         if s == "*" {
             return Ok(Dest::Any);
+        }
+        // A name has a letter, which no address, prefix or octet wildcard has.
+        let named = s.bytes().any(|b| b.is_ascii_alphabetic()) && !s.contains(['/', ':']);
+        if named && (!s.contains('*') || s.starts_with("*.")) {
+            return Target::parse(s).map(Dest::Host);
         }
         if !s.contains('*') {
             return Prefix::parse(s).map(Dest::Net);
@@ -137,6 +163,9 @@ impl fmt::Display for Dest {
         match self {
             Dest::Any => f.write_str("*"),
             Dest::Net(net) => write!(f, "{net}"),
+            Dest::Host(Target::Name(name)) => f.write_str(name),
+            Dest::Host(Target::Wildcard(suffix)) => write!(f, "*.{suffix}"),
+            Dest::Host(Target::Cidr(net)) => write!(f, "{net}"),
         }
     }
 }
@@ -213,7 +242,8 @@ impl Rule {
     /// A `portless` flow (a packet, an echo, a resolver) is covered only by a rule that
     /// limits neither ports nor protocol.
     fn denies(&self, flow: &Flow<'_>, portless: bool) -> bool {
-        self.to.contains(flow.dst.ip()) && self.port_proto(flow, portless)
+        (self.to.contains(flow.dst.ip()) || self.to.names(flow.host))
+            && self.port_proto(flow, portless)
     }
 
     fn port_proto(&self, flow: &Flow<'_>, portless: bool) -> bool {
@@ -336,6 +366,9 @@ pub struct Flow<'a> {
     pub consumer: Consumer<'a>,
     pub dst: SocketAddr,
     pub proto: Proto,
+    /// The host name a forward mapping asked for, which `dst` is one answer of; `None` for a
+    /// flow that has only an address.
+    pub host: Option<&'a str>,
 }
 
 /// Why a flow was refused; `Display` is the reason of the audit line (0013 §10).
@@ -401,6 +434,7 @@ pub fn evaluate_host(
         consumer,
         dst: SocketAddr::new(ip, 0),
         proto: Proto::Tcp,
+        host: None,
     };
     decide(grant, deny, global, &flow, true)
 }
@@ -411,6 +445,24 @@ pub fn evaluate_host(
 pub fn screen(deny: &[Rule], global: &Lists, flow: &Flow<'_>) -> Result<(), Denial> {
     denied(deny, global, flow, false)?;
     global_permits(global, flow, false)
+}
+
+/// [`screen`] for traffic that has no port: only a rule that limits neither ports nor
+/// protocol covers it.
+pub fn screen_host(
+    deny: &[Rule],
+    global: &Lists,
+    consumer: Consumer<'_>,
+    ip: IpAddr,
+) -> Result<(), Denial> {
+    let flow = Flow {
+        consumer,
+        dst: SocketAddr::new(ip, 0),
+        proto: Proto::Tcp,
+        host: None,
+    };
+    denied(deny, global, &flow, true)?;
+    global_permits(global, &flow, true)
 }
 
 fn decide(
@@ -451,7 +503,9 @@ fn permits(rules: &[Rule], flow: &Flow<'_>, portless: bool) -> Result<(), Denial
     let ip = flow.dst.ip();
     let mut seen = false;
     for r in rules {
-        if r.from.matches(&flow.consumer) && r.to.reaches(ip) {
+        if r.from.matches(&flow.consumer)
+            && (r.to.reaches(ip) || (r.to.names(flow.host) && !crate::prefix::internal(ip)))
+        {
             if r.port_proto(flow, portless) {
                 return Ok(());
             }
@@ -533,6 +587,7 @@ mod tests {
             consumer,
             dst: dst.parse::<SocketAddr>().unwrap(),
             proto,
+            host: None,
         }
     }
 
@@ -614,7 +669,7 @@ mod tests {
             ("10.0.0.1/8", "bits set beyond"),
             ("@nobody -> 10.0.0.0/8", "unknown source"),
             ("-> 10.0.0.0/8", "no source"),
-            ("example.com", "not an address"),
+            ("not a host", "expected a CIDR, an address or a host name"),
         ] {
             let err = bad.parse::<Rule>().unwrap_err();
             assert!(
