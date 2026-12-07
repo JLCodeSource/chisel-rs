@@ -52,10 +52,9 @@ FUNC_RE = re.compile(r"^func (Test\w+)\(", re.M)
 
 
 class Row:
-    def __init__(self, id_, area, behaviour, cell, line=0, table=0):
+    def __init__(self, id_, area, behaviour, cell, line=0):
         self.id = id_
         self.line = line
-        self.table = table
         self.area = area
         self.behaviour = behaviour
         self.tests = list(dict.fromkeys(TEST_RE.findall(cell)))
@@ -75,7 +74,7 @@ def split_row(line):
 def parse_catalogue(text):
     """Rows in order, each tagged with its `## ` area; summary block skipped."""
     text = text.split(START)[0]
-    rows, area, conf_idx, table = [], None, None, 0
+    rows, area, conf_idx = [], None, None
     for number, line in enumerate(text.splitlines(), 1):
         m = AREA_RE.match(line)
         if m and not line.startswith("###"):
@@ -86,10 +85,9 @@ def parse_catalogue(text):
         cells = [c.strip() for c in split_row(line)]
         if cells[:1] == ["ID"] and "Conformance" in cells:
             conf_idx = cells.index("Conformance")
-            table += 1
         elif cells and re.fullmatch(r"B-\d+", cells[0]) and conf_idx is not None:
             cell = cells[conf_idx] if conf_idx < len(cells) else ""
-            rows.append(Row(cells[0], area, cells[1], cell, number, table))
+            rows.append(Row(cells[0], area, cells[1], cell, number))
     return rows
 
 
