@@ -50,6 +50,12 @@
                  192.168.1.0/24:22,443/tcp. None given, and none in the --vpn-policy
                  file's "@local" rules: the proxies reach nothing. A "deny" there that
                  names "@local" (or "@any") wins over both.
+  --vpn-offer-consumers FILE
+                 Tell the proxies' users apart: a JSON file {"name": {"password": "...",
+                 "allow": ["TO[:PORTS][/PROTO]"], "deny": [...]}}. Each request then logs
+                 in (SOCKS5 username and password, HTTP Proxy-Authorization: Basic) and
+                 reaches what its consumer's rules allow. Replaces --vpn-offer-local and the
+                 policy file's "@local" allow rules; the file's denies still apply.
   --vpn-offer-max-flows N
                  Concurrent TCP flows per offering identity (default 1024). Beyond it a
                  flow is refused.

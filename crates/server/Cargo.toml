@@ -24,6 +24,7 @@ fuzzing = []
 [dependencies]
 chisel-core.workspace = true
 chisel-tunnel.workspace = true
+base64 = "0.22"
 instant-acme = "0.8.5"
 jiff = "1.1.0"
 rcgen = "0.14.10"

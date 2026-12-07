@@ -91,6 +91,17 @@ pub struct FlowConfig {
     /// The allow rules for `@local`, the server's proxies (0013 §5), from `--vpn-offer-local`;
     /// the global policy file's own `@local` rules join them (0013 §10). None: no access.
     pub local: Vec<Rule>,
+    /// Named consumers of the proxies, each with its own rules (crs-wwxa.19). `Some`: every
+    /// request must authenticate as one of them, and the `@local` rules above are not used.
+    pub consumers: Option<HashMap<String, ConsumerEntry>>,
+}
+
+/// One named consumer of the server's proxies: its password and what it may reach.
+#[derive(Debug, Clone, Default)]
+pub struct ConsumerEntry {
+    pub password: String,
+    pub allow: Vec<Rule>,
+    pub deny: Vec<Rule>,
 }
 
 impl Default for FlowConfig {
@@ -98,6 +109,7 @@ impl Default for FlowConfig {
         FlowConfig {
             max_flows: 1024,
             local: Vec::new(),
+            consumers: None,
         }
     }
 }
@@ -268,8 +280,33 @@ impl Offers {
         })
     }
 
-    /// Open a `proto` flow to `dst` for `@local`.
-    pub async fn open(&self, dst: SocketAddr, proto: Proto) -> Result<Flow, FlowError> {
+    /// Whether the proxies serve named consumers, so every request must log in.
+    pub fn has_consumers(&self) -> bool {
+        self.flows.config.consumers.is_some()
+    }
+
+    /// The consumer `user` and `pass` are the credentials of. Every consumer is compared, so
+    /// the time taken does not say which names exist.
+    pub fn authenticate(&self, user: &[u8], pass: &[u8]) -> Option<String> {
+        let mut found = None;
+        for (name, entry) in self.flows.config.consumers.iter().flatten() {
+            let named = crate::users::constant_time_eq(name.as_bytes(), user);
+            let right = crate::users::constant_time_eq(entry.password.as_bytes(), pass);
+            if named & right {
+                found = Some(name.clone());
+            }
+        }
+        found
+    }
+
+    /// Open a `proto` flow to `dst` for the consumer `who`: with named consumers set, the
+    /// consumer's own rules decide, and `None` reaches nothing; without, `@local`'s do.
+    pub async fn open_as(
+        &self,
+        who: Option<&str>,
+        dst: SocketAddr,
+        proto: Proto,
+    ) -> Result<Flow, FlowError> {
         let owner = self.owner_of(dst)?;
         let flow = policy::Flow {
             consumer: Consumer::Local,
@@ -277,7 +314,20 @@ impl Offers {
             host: None,
             proto,
         };
-        self.screen_local(&flow)?;
+        match (&self.flows.config.consumers, who) {
+            (None, _) => self.screen_local(&flow)?,
+            (Some(named), Some(name)) => match named.get(name) {
+                // The global file's deny lists still apply to a named consumer; its allow
+                // rules are `@local`'s own, which a consumer's replace (crs-wwxa.19).
+                Some(entry) => {
+                    let global = self.flows.local.read().unwrap().clone();
+                    policy::evaluate(&entry.allow, &entry.deny, &global.denies, &flow)
+                        .map_err(|denial| FlowError::Denied(denial.to_string()))?;
+                }
+                None => return Err(FlowError::Denied(format!("no consumer {name:?}"))),
+            },
+            (Some(_), None) => return Err(FlowError::Denied("authentication required".into())),
+        }
         self.open_to(&owner, dst, proto, None).await
     }
 
@@ -524,11 +574,36 @@ pub(crate) mod tests {
 
     /// Offers where `lab` offers `10.8.0.0/16` through `fake`, and `@local` may reach `allow`.
     pub(crate) fn offering(allow: &[&str], max_flows: usize) -> (Offers, Arc<Fake>, Attachment) {
-        let offers =
-            Offers::new(Duration::from_secs(600), Limits::default()).with_flows(FlowConfig {
-                max_flows,
-                local: rules(allow),
-            });
+        offering_with(FlowConfig {
+            max_flows,
+            local: rules(allow),
+            ..FlowConfig::default()
+        })
+    }
+
+    /// Named consumers `(name, password, allow)`, each with its own allow rules.
+    pub(crate) fn consumers(list: &[(&str, &str, &[&str])]) -> FlowConfig {
+        FlowConfig {
+            max_flows: 8,
+            consumers: Some(
+                list.iter()
+                    .map(|(name, password, allow)| {
+                        let entry = ConsumerEntry {
+                            password: (*password).into(),
+                            allow: rules(allow),
+                            deny: Vec::new(),
+                        };
+                        ((*name).into(), entry)
+                    })
+                    .collect(),
+            ),
+            ..FlowConfig::default()
+        }
+    }
+
+    /// [`offering`] over any flow configuration.
+    pub(crate) fn offering_with(config: FlowConfig) -> (Offers, Arc<Fake>, Attachment) {
+        let offers = Offers::new(Duration::from_secs(600), Limits::default()).with_flows(config);
         offers.connect("lab");
         let policy: VpnPolicy = VpnPolicy {
             offer: rules(&["10.8.0.0/16"]),
@@ -551,7 +626,10 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_flow_into_an_offer_is_a_channel_to_its_owner() {
         let (offers, fake, _a) = offering(&["@local -> 10.8.0.0/16"], 4);
-        let mut flow = offers.open(sock("10.8.1.5:22"), Proto::Tcp).await.unwrap();
+        let mut flow = offers
+            .open_as(None, sock("10.8.1.5:22"), Proto::Tcp)
+            .await
+            .unwrap();
         assert_eq!(
             *fake.opened.lock().unwrap(),
             [(Proto::Tcp, sock("10.8.1.5:22"))]
@@ -571,11 +649,13 @@ pub(crate) mod tests {
         offers.set_reserved(vec!["192.168.0.0/16".parse().unwrap()]);
         let err = |r: Result<Flow, FlowError>| r.err().unwrap();
         assert_eq!(
-            err(offers.open(sock("8.8.8.8:53"), Proto::Tcp).await),
+            err(offers.open_as(None, sock("8.8.8.8:53"), Proto::Tcp).await),
             FlowError::NotOffered
         );
         assert_eq!(
-            err(offers.open(sock("192.168.1.1:22"), Proto::Tcp).await),
+            err(offers
+                .open_as(None, sock("192.168.1.1:22"), Proto::Tcp)
+                .await),
             FlowError::Reserved
         );
         assert!(fake.opened.lock().unwrap().is_empty());
@@ -587,7 +667,10 @@ pub(crate) mod tests {
         let (offers, fake, attached) = offering(&["@local -> 10.8.0.0/16"], 4);
         drop(attached);
         offers.disconnect("lab");
-        let e = offers.open(sock("10.8.0.9:22"), Proto::Tcp).await.err();
+        let e = offers
+            .open_as(None, sock("10.8.0.9:22"), Proto::Tcp)
+            .await
+            .err();
         assert_eq!(e, Some(FlowError::Offline));
         assert!(fake.opened.lock().unwrap().is_empty());
     }
@@ -596,11 +679,22 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_local_policy_decides_what_the_proxies_reach() {
         let (offers, fake, _a) = offering(&[], 4);
-        let e = offers.open(sock("10.8.0.9:22"), Proto::Tcp).await.err();
+        let e = offers
+            .open_as(None, sock("10.8.0.9:22"), Proto::Tcp)
+            .await
+            .err();
         assert!(matches!(e, Some(FlowError::Denied(_))), "{e:?}");
         let (offers, fake2, _b) = offering(&["@local -> 10.8.0.0/16:22/tcp"], 4);
-        assert!(offers.open(sock("10.8.0.9:22"), Proto::Tcp).await.is_ok());
-        let e = offers.open(sock("10.8.0.9:23"), Proto::Tcp).await.err();
+        assert!(
+            offers
+                .open_as(None, sock("10.8.0.9:22"), Proto::Tcp)
+                .await
+                .is_ok()
+        );
+        let e = offers
+            .open_as(None, sock("10.8.0.9:23"), Proto::Tcp)
+            .await
+            .err();
         assert!(matches!(e, Some(FlowError::Denied(_))), "{e:?}");
         assert!(fake.opened.lock().unwrap().is_empty());
         assert_eq!(fake2.opened.lock().unwrap().len(), 1);
@@ -723,7 +817,12 @@ pub(crate) mod tests {
             .err();
         assert_eq!(e, Some(FlowError::Limit));
         drop(first);
-        assert!(offers.open(sock("10.8.0.2:22"), Proto::Tcp).await.is_ok());
+        assert!(
+            offers
+                .open_as(None, sock("10.8.0.2:22"), Proto::Tcp)
+                .await
+                .is_ok()
+        );
     }
 
     fn lists(json: &str) -> Arc<Lists> {
@@ -731,7 +830,7 @@ pub(crate) mod tests {
     }
 
     async fn opens(offers: &Offers, dst: &str) -> bool {
-        offers.open(sock(dst), Proto::Tcp).await.is_ok()
+        offers.open_as(None, sock(dst), Proto::Tcp).await.is_ok()
     }
 
     /// 0013 §10: `@local`'s allow rules may come from the global policy file, with no flag.
@@ -788,11 +887,22 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn flows_beyond_the_limit_are_refused_not_queued() {
         let (offers, _fake, _a) = offering(&["@local -> 10.8.0.0/16"], 1);
-        let first = offers.open(sock("10.8.0.1:22"), Proto::Tcp).await.unwrap();
-        let e = offers.open(sock("10.8.0.2:22"), Proto::Tcp).await.err();
+        let first = offers
+            .open_as(None, sock("10.8.0.1:22"), Proto::Tcp)
+            .await
+            .unwrap();
+        let e = offers
+            .open_as(None, sock("10.8.0.2:22"), Proto::Tcp)
+            .await
+            .err();
         assert_eq!(e, Some(FlowError::Limit));
         drop(first);
-        assert!(offers.open(sock("10.8.0.2:22"), Proto::Tcp).await.is_ok());
+        assert!(
+            offers
+                .open_as(None, sock("10.8.0.2:22"), Proto::Tcp)
+                .await
+                .is_ok()
+        );
     }
 
     /// 0013 §8: with two sessions of one identity the newest serves new flows, and the older
@@ -802,7 +912,10 @@ pub(crate) mod tests {
         let (offers, first, _a) = offering(&["@local -> 10.8.0.0/16"], 4);
         let second = Arc::new(Fake::default());
         let attached = offers.attach("lab", 2, second.clone());
-        offers.open(sock("10.8.0.1:22"), Proto::Tcp).await.unwrap();
+        offers
+            .open_as(None, sock("10.8.0.1:22"), Proto::Tcp)
+            .await
+            .unwrap();
         assert_eq!(
             (
                 first.opened.lock().unwrap().len(),
@@ -811,7 +924,10 @@ pub(crate) mod tests {
             (0, 1)
         );
         drop(attached);
-        offers.open(sock("10.8.0.1:22"), Proto::Tcp).await.unwrap();
+        offers
+            .open_as(None, sock("10.8.0.1:22"), Proto::Tcp)
+            .await
+            .unwrap();
         assert_eq!(first.opened.lock().unwrap().len(), 1);
     }
 
@@ -825,7 +941,7 @@ pub(crate) mod tests {
             reason: "vpn flow not allowed".into(),
         });
         let e = offers
-            .open(sock("10.8.0.1:22"), Proto::Tcp)
+            .open_as(None, sock("10.8.0.1:22"), Proto::Tcp)
             .await
             .err()
             .unwrap();
@@ -835,7 +951,7 @@ pub(crate) mod tests {
             reason: "dial tcp 10.8.0.1:22: connect: connection refused".into(),
         });
         let e = offers
-            .open(sock("10.8.0.1:22"), Proto::Tcp)
+            .open_as(None, sock("10.8.0.1:22"), Proto::Tcp)
             .await
             .err()
             .unwrap();
@@ -856,5 +972,71 @@ pub(crate) mod tests {
                 "{error:?}"
             );
         }
+    }
+
+    /// crs-wwxa.19: with named consumers, credentials pick the consumer, each has its own
+    /// rules, and a request that is not one of them reaches nothing.
+    #[tokio::test]
+    async fn named_consumers_have_their_own_rules_and_nobody_else_reaches_anything() {
+        let (offers, fake, _a) = offering_with(consumers(&[
+            ("ann", "s3cret", &["@local -> 10.8.0.0/16:22/tcp"]),
+            ("bob", "hunter2", &["@local -> 10.8.0.0/16:80/tcp"]),
+        ]));
+        assert_eq!(
+            offers.authenticate(b"ann", b"s3cret").as_deref(),
+            Some("ann")
+        );
+        assert_eq!(
+            offers.authenticate(b"bob", b"hunter2").as_deref(),
+            Some("bob")
+        );
+        assert_eq!(offers.authenticate(b"ann", b"hunter2"), None);
+        assert_eq!(offers.authenticate(b"eve", b"s3cret"), None);
+        let open = |who: Option<&'static str>, dst: &'static str| {
+            let offers = &offers;
+            async move { offers.open_as(who, sock(dst), Proto::Tcp).await.err() }
+        };
+        assert!(open(Some("ann"), "10.8.0.9:22").await.is_none());
+        assert!(matches!(
+            open(Some("ann"), "10.8.0.9:80").await,
+            Some(FlowError::Denied(_))
+        ));
+        assert!(matches!(
+            open(Some("bob"), "10.8.0.9:22").await,
+            Some(FlowError::Denied(_))
+        ));
+        assert!(matches!(
+            open(None, "10.8.0.9:22").await,
+            Some(FlowError::Denied(_))
+        ));
+        assert_eq!(fake.opened.lock().unwrap().len(), 1);
+    }
+
+    /// crs-wwxa.19 with crs-pj0a: the policy file's `@local` allow rules are replaced by a
+    /// consumer's own, and its deny rules that name `@local` still refuse a consumer.
+    #[tokio::test]
+    async fn the_global_file_does_not_grant_named_consumers_but_still_denies_them() {
+        let (offers, _fake, _a) = offering_with(consumers(&[(
+            "ann",
+            "s3cret",
+            &["@local -> 10.8.0.0/16:22/tcp"],
+        )]));
+        let opens = |dst: &'static str| {
+            let offers = &offers;
+            async move {
+                offers
+                    .open_as(Some("ann"), sock(dst), Proto::Tcp)
+                    .await
+                    .is_ok()
+            }
+        };
+        offers.set_global(lists(
+            r#"{"allow": [{"from": "@local", "to": "10.8.0.0/16"}]}"#,
+        ));
+        assert!(opens("10.8.0.9:22").await, "her own rule");
+        assert!(!opens("10.8.0.9:80").await, "the file's allow is not hers");
+        offers.set_global(lists(r#"{"deny": [{"from": "@local", "to": "10.8.0.9"}]}"#));
+        assert!(!opens("10.8.0.9:22").await, "the file's deny wins");
+        assert!(opens("10.8.0.10:22").await, "and only where it names");
     }
 }

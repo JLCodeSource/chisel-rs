@@ -119,6 +119,10 @@ pub struct ServerArgs {
     /// What the proxies may reach, as `TO[:PORTS][/PROTO]` (repeatable); requires --vpn-offer.
     #[arg(long)]
     pub vpn_offer_local: Vec<String>,
+    /// A JSON file of named proxy consumers, each with a password and its own rules; requires
+    /// --vpn-offer.
+    #[arg(long)]
+    pub vpn_offer_consumers: Option<String>,
     /// Concurrent TCP flows per offering identity; requires --vpn-offer.
     #[arg(long)]
     pub vpn_offer_max_flows: Option<usize>,
@@ -223,6 +227,7 @@ impl ServerArgs {
             (self.vpn_offer_socks.is_some(), "--vpn-offer-socks"),
             (self.vpn_offer_http.is_some(), "--vpn-offer-http"),
             (!self.vpn_offer_local.is_empty(), "--vpn-offer-local"),
+            (self.vpn_offer_consumers.is_some(), "--vpn-offer-consumers"),
             (self.vpn_offer_max_flows.is_some(), "--vpn-offer-max-flows"),
             (self.vpn_offer_hold.is_some(), "--vpn-offer-hold"),
         ]
@@ -316,6 +321,7 @@ fn config(
     config.vpn_offer_socks = args.vpn_offer_socks.clone().unwrap_or_default();
     config.vpn_offer_http = args.vpn_offer_http.clone().unwrap_or_default();
     config.vpn_offer_local = args.vpn_offer_local.clone();
+    config.vpn_offer_consumers = args.vpn_offer_consumers.clone().unwrap_or_default();
     if let Some(max) = args.vpn_offer_max_flows {
         config.vpn_offer_max_flows = max;
     }
@@ -440,6 +446,7 @@ mod tests {
             vpn_offer_socks: Some("127.0.0.1:1080".into()),
             vpn_offer_http: Some("8080".into()),
             vpn_offer_local: vec!["192.168.1.0/24:22/tcp".into()],
+            vpn_offer_consumers: Some("consumers.json".into()),
             vpn_offer_max_flows: Some(5),
             vpn_offer_hold: Some("2m".into()),
             ..ServerArgs::default()
@@ -452,6 +459,7 @@ mod tests {
                 "--vpn-offer-socks",
                 "--vpn-offer-http",
                 "--vpn-offer-local",
+                "--vpn-offer-consumers",
                 "--vpn-offer-max-flows",
                 "--vpn-offer-hold"
             ]
@@ -462,6 +470,7 @@ mod tests {
         assert_eq!(config.vpn_offer_socks, "127.0.0.1:1080");
         assert_eq!(config.vpn_offer_http, "8080");
         assert_eq!(config.vpn_offer_local, ["192.168.1.0/24:22/tcp"]);
+        assert_eq!(config.vpn_offer_consumers, "consumers.json");
         assert_eq!(config.vpn_offer_max_flows, 5);
         assert_eq!(
             args.offer_hold(),
@@ -491,6 +500,7 @@ mod tests {
             "--vpn-offer-socks",
             "--vpn-offer-http",
             "--vpn-offer-local",
+            "--vpn-offer-consumers",
             "--vpn-offer-max-flows",
             "--vpn-offer-hold",
         ] {

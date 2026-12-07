@@ -243,7 +243,7 @@ fn read_authfile(path: &str, log: &Logger) -> Result<Vec<User>, String> {
 }
 
 /// Go's `subtle.ConstantTimeCompare`: no early exit on the first differing byte.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
