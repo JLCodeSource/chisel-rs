@@ -469,6 +469,13 @@ extended-but-alone lane (0005 §5) must stay green with `vpn-offer` compiled in.
    checked yet.
 4. **Client CLI and embedding API:** `--vpn-offer`, refusal reporting, exit rule; the ext suite
    for the proxies.
+   *Done (crs-10g.24), with these choices:* the embedding API was already there from step 2
+   (`VpnConfig::offers`, `Client::offers()`), so this step is the CLI: `--vpn-offer`
+   (B-280) and the report and exit rule (B-281). The refusal is logged as `VPN: server refused
+   offer NET: CODE (reason)` with the server's own reason text, not the parenthetical of §7's
+   example. The exit rule polls `Client::offers()`; it ends the client for every outcome
+   with no accepted offer (all refused, the request refused, not negotiated), not only
+   all-refused.
 5. **Hub routing:** `reach`, routes in `vpn-setup@D`, the owned-offer-wins rule, tests.
    *Done (crs-10g.25), with these choices:* `Offers::open_hub` (`offer_flows.rs`) is the one
    hub router, beside `Offers::open`: it picks the owner, refuses self, and evaluates the
