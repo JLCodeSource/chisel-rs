@@ -3,25 +3,140 @@
 //! a flow to the client that owns it ([`Offers::open`]) and pipes the two. Names are not
 //! resolved, and nothing outside the offers is reached.
 
+use std::io;
+use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chisel_core::log::Logger;
-use tokio::net::TcpListener;
+use chisel_core::mappings::Proto;
+use chisel_tunnel::Prefixed;
+use chisel_tunnel::http_connect::{BAD_REQUEST, MAX_HEAD, Status, parse_connect, respond};
+use chisel_tunnel::socks::{self, Target};
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 
+use crate::log::debug;
+use crate::offer_flows::FlowError;
 use crate::vpn::Offers;
 
 /// Serve SOCKS5 `CONNECT`s on `listener` until it fails; dropping the future ends every
 /// connection.
 pub async fn serve_socks(listener: TcpListener, offers: Arc<Offers>, log: Logger) {
-    let _ = (listener, offers, log);
-    todo!()
+    serve(listener, offers, log, |conn, offers| async move {
+        socks_session(conn, &offers).await
+    })
+    .await;
 }
 
 /// Serve HTTP `CONNECT`s on `listener` until it fails; dropping the future ends every
 /// connection.
 pub async fn serve_http(listener: TcpListener, offers: Arc<Offers>, log: Logger) {
-    let _ = (listener, offers, log);
-    todo!()
+    serve(listener, offers, log, |conn, offers| async move {
+        http_session(conn, &offers).await
+    })
+    .await;
+}
+
+/// Accept connections and run `session` on each, in a task of its own.
+async fn serve<F, Fut>(listener: TcpListener, offers: Arc<Offers>, log: Logger, session: F)
+where
+    F: Fn(TcpStream, Arc<Offers>) -> Fut,
+    Fut: std::future::Future<Output = io::Result<()>> + Send + 'static,
+{
+    let mut conns = JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = chisel_tunnel::tcp::accept(&listener) => match accepted {
+                Ok(conn) => {
+                    let log = log.clone();
+                    let served = session(conn, offers.clone());
+                    conns.spawn(async move {
+                        if let Err(e) = served.await {
+                            debug!(log, "vpn: offer proxy: {e}");
+                        }
+                    });
+                }
+                Err(e) => {
+                    debug!(log, "vpn: offer proxy accept: {e}");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            },
+            Some(_) = conns.join_next() => {}
+        }
+    }
+}
+
+/// An IP literal's destination, or `None` for a name (not resolved, 0013 §5).
+fn literal(host: &str, port: u16) -> Option<std::net::SocketAddr> {
+    host.parse::<IpAddr>()
+        .ok()
+        .map(|ip| std::net::SocketAddr::new(ip, port))
+}
+
+async fn socks_session(mut conn: TcpStream, offers: &Offers) -> io::Result<()> {
+    let dst = match socks::accept(&mut conn).await? {
+        Target::Ip(dst) => dst,
+        Target::Domain(name, port) => match literal(&name, port) {
+            Some(dst) => dst,
+            None => {
+                socks::reply(&mut conn, socks::ADDRESS_NOT_SUPPORTED, None).await?;
+                return Err(io::Error::other(format!("{name}: names are not resolved")));
+            }
+        },
+    };
+    let mut flow = match offers.open(dst, Proto::Tcp).await {
+        Ok(flow) => flow,
+        Err(e) => {
+            socks::reply(&mut conn, e.socks_code(), None).await?;
+            return Err(failed(dst, &e));
+        }
+    };
+    socks::reply(&mut conn, socks::SUCCESS, None).await?;
+    chisel_tunnel::stats::copy_both(&mut conn, &mut flow.stream).await?;
+    Ok(())
+}
+
+async fn http_session(conn: TcpStream, offers: &Offers) -> io::Result<()> {
+    let mut conn = Prefixed::new(conn);
+    let head = match conn.read_head(MAX_HEAD).await {
+        Ok(head) => head,
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            return respond(&mut conn, BAD_REQUEST).await;
+        }
+        Err(e) => return Err(e),
+    };
+    let (host, port) = match parse_connect(&head) {
+        Ok(target) => target,
+        Err(status) => return respond(&mut conn, status).await,
+    };
+    let Some(dst) = literal(&host, port) else {
+        return respond(&mut conn, BAD_REQUEST).await;
+    };
+    let mut flow = match offers.open(dst, Proto::Tcp).await {
+        Ok(flow) => flow,
+        Err(e) => {
+            respond(&mut conn, status_of(&e)).await?;
+            return Err(failed(dst, &e));
+        }
+    };
+    conn.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        .await?;
+    chisel_tunnel::stats::copy_both(&mut conn, &mut flow.stream).await?;
+    Ok(())
+}
+
+fn status_of(e: &FlowError) -> Status {
+    match e.http_status() {
+        403 => Status(403, "Forbidden"),
+        503 => Status(503, "Service Unavailable"),
+        _ => Status(502, "Bad Gateway"),
+    }
+}
+
+fn failed(dst: std::net::SocketAddr, e: &FlowError) -> io::Error {
+    io::Error::other(format!("CONNECT {dst}: {e}"))
 }
 
 #[cfg(test)]
@@ -74,7 +189,10 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
         });
-        struct Guard(tokio::task::JoinHandle<()>, crate::offer_flows::Attachment);
+        struct Guard(
+            tokio::task::JoinHandle<()>,
+            #[allow(dead_code)] crate::offer_flows::Attachment,
+        );
         impl Drop for Guard {
             fn drop(&mut self) {
                 self.0.abort();
