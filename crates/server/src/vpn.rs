@@ -536,21 +536,21 @@ pub(crate) mod tests {
     fn setup_grants_reach_prefixes_as_routes() {
         let mut both = policy(&["10.0.0.0/8"]);
         both.reach = vec!["* -> 192.168.50.0/24".parse().unwrap()];
-        let reply = setup(Some(&both), None, &[], b"{}").unwrap();
+        let reply = setup(Some(&both), None, &[], |_| true, b"{}").unwrap();
         assert_eq!(reply.routes, prefixes(&["10.0.0.0/8", "192.168.50.0/24"]));
-        let reply = setup(Some(&both), None, &[], br#"{"Routes":["192.168.0.0/16"]}"#).unwrap();
+        let reply = setup(Some(&both), None, &[], |_| true, br#"{"Routes":["192.168.0.0/16"]}"#).unwrap();
         assert_eq!(reply.routes, prefixes(&["192.168.50.0/24"]));
         let only = VpnPolicy {
             reach: both.reach.clone(),
             ..VpnPolicy::default()
         };
-        let reply = setup(Some(&only), None, &[], b"{}").unwrap();
+        let reply = setup(Some(&only), None, &[], |_| true, b"{}").unwrap();
         assert_eq!(reply.routes, prefixes(&["192.168.50.0/24"]));
         let offers_only = VpnPolicy {
             offer: both.reach.clone(),
             ..VpnPolicy::default()
         };
-        assert!(setup(Some(&offers_only), None, &[], b"{}").is_err());
+        assert!(setup(Some(&offers_only), None, &[], |_| true, b"{}").is_err());
     }
 
     /// 0007 §3: the identity's addresses as host prefixes, and resolvers: the identity's own,

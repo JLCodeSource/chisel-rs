@@ -286,7 +286,7 @@ impl VpnPolicy {
     pub fn routable_prefixes(&self) -> Vec<Prefix> {
         let reach = self.reach.iter().filter_map(|r| match r.to {
             Dest::Net(net) => Some(net),
-            Dest::Any => None,
+            Dest::Any | Dest::Host(_) => None,
         });
         let mut all: Vec<Prefix> = self.prefixes().into_iter().chain(reach).collect();
         all.sort();

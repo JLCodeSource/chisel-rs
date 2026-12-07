@@ -218,6 +218,7 @@ impl Offers {
                 address: None,
             },
             dst,
+            host: None,
             proto,
         };
         policy::evaluate(&policy.reach, &policy.deny, &Lists::default(), &flow)
