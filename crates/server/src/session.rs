@@ -1068,15 +1068,16 @@ impl ChiselHandler {
         })
     }
 
-    /// The methods a refused attempt lists: `None` keeps russh's (and so Go's) `password`;
-    /// with a non-empty identities index, `publickey` too (decision 0006 §4).
+    /// What a refused attempt lists: `password`, as Go's server rebuilds it from its callbacks on
+    /// every failure (russh would otherwise drop a refused method from the set); with a
+    /// non-empty identities index, `publickey` too (decision 0006 §4).
     fn refusal(&self) -> Auth {
+        let mut methods = vec![russh::MethodKind::Password];
+        if self.keys_configured() {
+            methods.push(russh::MethodKind::PublicKey);
+        }
         Auth::Reject {
-            proceed_with_methods: self.keys_configured().then(|| {
-                russh::MethodSet::from(
-                    &[russh::MethodKind::Password, russh::MethodKind::PublicKey][..],
-                )
-            }),
+            proceed_with_methods: Some(russh::MethodSet::from(&methods[..])),
             partial_success: false,
         }
     }
