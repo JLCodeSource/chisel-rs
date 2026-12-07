@@ -16,7 +16,7 @@ members = ["."]
 [dependencies]
 libfuzzer-sys = "0.4"
 regex = "1"
-serde_json = "1"
+serde_json = "1.0.157"
 chisel-core = { package = "chisel-rs-core", path = "../crates/core", features = ["fuzzing"] }
 chisel-tunnel = { package = "chisel-rs-tunnel", path = "../crates/tunnel" }
 chisel-server = { package = "chisel-rs-server", path = "../crates/server", features = ["fuzzing"] }
