@@ -34,12 +34,27 @@ MERGED = {
         "upstream-watch.yml",
         "sanitizers.yml",
         "vpn-bench.yml",
+        # slice 2: the fuzz long run (its PR replay and gate are in rust.yml) and the KEX cost
+        "fuzz.yml",
+        "kex-cost.yml",
     ),
+    "rust.yml": ("ci.yml", "semver.yml", "tun-helper.yml"),
+    "conformance.yml": ("conformance-platforms.yml",),
     "checks.yml": ("commit-lint.yml", "spelling.yml", "secrets.yml", "deny.yml"),
 }
 
-# The files still to merge are a ratchet: this count only goes down, to about seven.
-MAX_WORKFLOWS = 16
+# Where a required check's job now lives (the gates of the merged Rust workflow).
+LIVES_IN = {
+    "CI gate": "rust.yml",
+    "Semver gate": "rust.yml",
+    "Crates gate": "rust.yml",
+    "Fuzz gate": "rust.yml",
+    "Rust gate": "rust.yml",
+}
+
+# This count only goes down. Left apart on purpose: codeql, e2e, govulncheck, crates (the
+# publish job), release (publish safety) and bench (a job that writes a branch, a tag trigger).
+MAX_WORKFLOWS = 10
 
 
 def job_names():
@@ -63,6 +78,19 @@ class WorkflowLayout(unittest.TestCase):
         names = job_names()
         for check in REQUIRED_CHECKS:
             self.assertEqual(names.count(check), 1, f"{check!r}: {names.count(check)} jobs")
+
+    def test_the_gates_of_the_merged_rust_workflow_are_in_it(self):
+        for check, name in LIVES_IN.items():
+            names = [m for body in jobs(workflow(name)).values() for m in re.findall(r"(?m)^    name: (.+)$", body)]
+            self.assertIn(check, names, f"{check!r} is not in {name}")
+
+    def test_crates_yml_keeps_only_the_publish_job(self):
+        self.assertEqual(list(jobs(workflow("crates.yml"))), ["publish"])
+
+    def test_the_nightly_workflow_runs_the_fuzz_long_run_and_the_kex_cost(self):
+        text = workflow("nightly.yml")
+        for job_id, which in (("fuzz", "fuzz"), ("kex-cost", "kex-cost")):
+            self.assertIn(f"inputs.job == '{which}'", jobs(text)[job_id])
 
     def test_the_workflow_count_only_goes_down(self):
         self.assertLessEqual(len(all_workflows()), MAX_WORKFLOWS)
