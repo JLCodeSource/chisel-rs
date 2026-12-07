@@ -8,7 +8,7 @@ images, upstream credentials) and must only ever create a DRAFT release.
 import re
 import unittest
 
-from workflow_jobs import all_workflows, job, workflow
+from workflow_jobs import all_workflows, job, needs, workflow
 
 
 # (cargo target, archive os_arch label)
@@ -66,6 +66,62 @@ class ReleaseWorkflow(unittest.TestCase):
         lowered = self.text.lower()
         for forbidden in ("docker", "goreleaser", "jpillora", "ghcr.io"):
             self.assertNotIn(forbidden, lowered)
+
+
+class SupplyChain(unittest.TestCase):
+    """crs-wwxa.14: every release carries an SBOM, build provenance attestations and signed
+    checksums, all made inside the release workflow. Nothing here publishes: the maintainer
+    tags and publishes the draft."""
+
+    def setUp(self):
+        self.text = workflow("release.yml")
+        self.sbom = job(self.text, "sbom")
+        self.checksums = job(self.text, "checksums")
+        self.release = job(self.text, "release")
+
+    def test_an_sbom_job_makes_a_cyclonedx_bom_on_every_run_including_the_dry_run(self):
+        self.assertIsNotNone(self.sbom, "release.yml has no `sbom` job")
+        self.assertRegex(self.sbom, r"cargo install cargo-cyclonedx --version \d+\.\d+\.\d+ --locked")
+        self.assertIn("cargo cyclonedx", self.sbom)
+        self.assertIn("--format json", self.sbom)
+        self.assertNotRegex(self.sbom, r"(?m)^    if:", "the dry run must build the SBOM too")
+        self.assertRegex(self.sbom, r"upload-artifact@\S+ # v\d+")
+
+    def test_the_sbom_names_the_release_and_lists_the_binarys_dependencies(self):
+        self.assertIn("chisel-rs_${VERSION}_sbom.cdx.json", self.sbom)
+        self.assertIn("crates/cli", self.sbom)  # the chisel-rs crate: the shipped binary
+
+    def test_the_sbom_is_checksummed_and_attached_to_the_draft_release(self):
+        self.assertIn("sbom", needs(self.checksums))
+        self.assertIn("sbom.cdx.json", self.checksums)
+        # The release job downloads every artifact and uploads them all.
+        self.assertIn("assets/*", self.release)
+
+    def test_provenance_is_attested_for_the_archives_the_sbom_and_the_checksums(self):
+        step = re.search(r"(?s)- uses: actions/attest-build-provenance@.*?(?=\n      - |\Z)", self.checksums)
+        self.assertIsNotNone(step, "the checksums job has no attest-build-provenance step")
+        for subject in ("chisel-rs_*", "SHA256SUMS"):
+            self.assertIn(subject, step.group(0))
+
+    def test_attestations_are_made_only_for_a_tag_push_in_this_repository(self):
+        step = re.search(r"(?s)- uses: actions/attest-build-provenance@.*?(?=\n      - |\Z)", self.checksums)
+        self.assertIsNotNone(step)
+        self.assertIn("github.event_name == 'push'", step.group(0))
+        self.assertIn("startsWith(github.ref, 'refs/tags/v')", step.group(0))
+        self.assertIn("github.repository == 'JLCodeSource/chisel-rs'", step.group(0))
+
+    def test_only_the_checksums_job_may_attest_and_the_top_level_stays_read_only(self):
+        self.assertRegex(self.text, r"(?m)^permissions:\n  contents: read\n")
+        self.assertEqual(self.text.count("id-token: write"), 1)
+        self.assertEqual(self.text.count("attestations: write"), 1)
+        for needed in ("id-token: write", "attestations: write"):
+            self.assertIn(needed, self.checksums)
+        self.assertNotIn("contents: write", self.checksums)
+
+    def test_nothing_in_the_new_jobs_publishes(self):
+        for name, text in (("sbom", self.sbom), ("checksums", self.checksums)):
+            for forbidden in ("gh release", "cargo publish", "cargo login", "CARGO_REGISTRY_TOKEN"):
+                self.assertNotIn(forbidden, text or "", name)
 
 
 class NoUpstreamPublishing(unittest.TestCase):

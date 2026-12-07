@@ -66,6 +66,17 @@ class ReleaseDocs(unittest.TestCase):
         self.assertEqual(recorded["run"]["id"], BENCH_RUN)
         self.assertIn("| Metric | Better | go-go | rust-go | go-rust | rust-rust |", read("README.md"))
 
+    def test_readme_explains_how_to_verify_a_release(self):
+        """crs-wwxa.14: checksums, build provenance attestations and the SBOM."""
+        text = read("README.md")
+        for needle in ("gh attestation verify", "--repo JLCodeSource/chisel-rs", "sbom.cdx.json", "SHA256SUMS"):
+            self.assertIn(needle, text)
+
+    def test_publishing_doc_says_the_release_workflow_makes_them_and_never_publishes(self):
+        text = read("docs/publishing.md")
+        for needle in ("SBOM", "attestation", "SHA256SUMS", "dry run", "draft"):
+            self.assertIn(needle, text)
+
 
 if __name__ == "__main__":
     unittest.main()
