@@ -294,21 +294,37 @@ pub fn check_flow(offers: &[Offer], dst: SocketAddr, proto: Proto) -> Result<(),
 
 /// The accepted offer that answers for `name` (0013 §15.2): the one whose suffix is the
 /// longest that matches it. A name outside every accepted offer's domains is never resolved.
-pub fn check_name<'a>(offers: &'a [Offer], _name: &str) -> Result<&'a Offer, FlowRefusal> {
-    let _ = offers;
-    Err(FlowRefusal::NameNotOffered)
+pub fn check_name<'a>(offers: &'a [Offer], name: &str) -> Result<&'a Offer, FlowRefusal> {
+    let name = normal(name);
+    offers
+        .iter()
+        .filter_map(|o| {
+            let longest = o
+                .domains
+                .iter()
+                .filter(|d| within(&name, d))
+                .map(String::len);
+            Some((longest.max()?, o))
+        })
+        .max_by_key(|(len, _)| *len)
+        .map(|(_, o)| o)
+        .ok_or(FlowRefusal::NameNotOffered)
 }
 
 /// The addresses of `addrs` a flow to `port` over `proto` may dial: each must pass
 /// [`check_flow`], so an answer outside the accepted offers is discarded (the DNS-rebinding
 /// defence of 0013 §15.2). Order is the resolver's.
 pub fn screen_resolved(
-    _offers: &[Offer],
+    offers: &[Offer],
     addrs: &[IpAddr],
     port: u16,
-    _proto: Proto,
+    proto: Proto,
 ) -> Vec<SocketAddr> {
-    addrs.iter().map(|ip| SocketAddr::new(*ip, port)).collect()
+    addrs
+        .iter()
+        .map(|ip| SocketAddr::new(*ip, port))
+        .filter(|dst| check_flow(offers, *dst, proto).is_ok())
+        .collect()
 }
 
 /// One offer on the wire (0013 §2): `{"Net":"192.168.1.0/24","Ports":"22,443","Proto":"tcp"}`.
