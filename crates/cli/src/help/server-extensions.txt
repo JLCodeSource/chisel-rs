@@ -47,7 +47,9 @@
                  Serve an HTTP CONNECT proxy into the offered networks, as above.
   --vpn-offer-local TO[:PORTS][/PROTO]
                  What the proxies may reach, repeatable, for example
-                 192.168.1.0/24:22,443/tcp. None given: the proxies reach nothing.
+                 192.168.1.0/24:22,443/tcp. None given, and none in the --vpn-policy
+                 file's "@local" rules: the proxies reach nothing. A "deny" there that
+                 names "@local" (or "@any") wins over both.
   --vpn-offer-max-flows N
                  Concurrent TCP flows per offering identity (default 1024). Beyond it a
                  flow is refused.

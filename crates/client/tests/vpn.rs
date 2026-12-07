@@ -1877,3 +1877,57 @@ async fn the_server_proxies_need_a_local_rule() {
     );
     client.close();
 }
+
+/// [`proxy_server`] whose `@local` rules are the global policy file `policy` and the flag
+/// rules `local`.
+async fn proxy_server_with_policy(
+    key: &test_keys::PrivateKey,
+    local: &[&str],
+    policy: &TempFile,
+) -> (chisel_server::Server, Lines, TempFile) {
+    configured_server_at(
+        "0.0.0.0",
+        key,
+        serde_json::json!({"offer": [{"to": "127.0.0.1/32"}]}),
+        |config| {
+            config.vpn = true;
+            config.vpn_offer = true;
+            config.vpn_offer_socks = "127.0.0.1:0".into();
+            config.vpn_policy = policy.path().to_owned();
+            config.vpn_offer_local = local.iter().map(|r| (*r).into()).collect();
+        },
+    )
+    .await
+}
+
+/// 0013 §10: `@local`'s allow rules come from the global policy file, with no
+/// `--vpn-offer-local`; a deny in the file that names `@local` refuses what the flag allows.
+#[tokio::test]
+async fn the_global_policy_file_decides_what_the_server_proxies_reach() {
+    let key = test_keys::ed25519();
+    let echo = common::echo_at("127.0.0.1").await;
+    let offer = format!("127.0.0.1/32:{}/tcp", echo.port());
+    let allow = TempFile::new(
+        "vpn-policy.json",
+        r#"{"allow": [{"from": "@local", "to": "127.0.0.1/32"}]}"#,
+    );
+    let (server, _, _file) = proxy_server_with_policy(&key, &[], &allow).await;
+    let (client, _) = offering_client(&server, &key, &[&offer]).await;
+    offer_outcome(&client).await.unwrap();
+    let socks = server.offer_socks_addr().expect("the SOCKS5 proxy listens");
+    let (mut conn, code) = socks_connect(socks, &socks_v4(echo)).await;
+    assert_eq!(code, 0, "the file's rule allows it");
+    echoes(&mut conn).await;
+    client.close();
+
+    let deny = TempFile::new(
+        "vpn-policy.json",
+        r#"{"deny": [{"from": "@local", "to": "127.0.0.1/32"}]}"#,
+    );
+    let (server, _, _file) = proxy_server_with_policy(&key, &["127.0.0.1/32"], &deny).await;
+    let (client, _) = offering_client(&server, &key, &[&offer]).await;
+    offer_outcome(&client).await.unwrap();
+    let socks = server.offer_socks_addr().expect("the SOCKS5 proxy listens");
+    assert_eq!(socks_connect(socks, &socks_v4(echo)).await.1, 2, "denied");
+    client.close();
+}

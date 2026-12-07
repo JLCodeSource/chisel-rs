@@ -676,7 +676,6 @@ impl Server {
                     .with_flows(crate::offer_flows::FlowConfig {
                         max_flows: self.config.vpn_offer_max_flows,
                         local: self.offer_local.clone(),
-                        local_deny: Vec::new(),
                     }),
                 )
             });
@@ -750,18 +749,21 @@ impl Server {
     }
 
     /// Keep the registry's reserved prefixes (0013 §8) those the identities' `offer` rules name
-    /// now, after every reload; the task that does it, if there are identities.
+    /// now, and the proxies' view of the global policy file (0013 §10), after every reload; the
+    /// task that does it, if there are identities.
     fn follow_offerable_prefixes(
         &self,
         offers: &Arc<crate::vpn::Offers>,
     ) -> Option<tokio::task::JoinHandle<()>> {
         let ids = self.identities.clone()?;
         offers.set_reserved(ids.offerable());
+        offers.set_global(ids.global());
         let offers = offers.clone();
         let mut changed = ids.subscribe();
         Some(tokio::spawn(async move {
             while changed.changed().await.is_ok() {
                 offers.set_reserved(ids.offerable());
+                offers.set_global(ids.global());
             }
         }))
     }

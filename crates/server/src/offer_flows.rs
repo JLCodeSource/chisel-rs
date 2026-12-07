@@ -88,10 +88,9 @@ impl Opener for HandleOpener {
 pub struct FlowConfig {
     /// Concurrent TCP flows per offering identity (`--vpn-offer-max-flows`).
     pub max_flows: usize,
-    /// The allow rules for `@local`, the server's proxies (0013 §5): none, no access.
+    /// The allow rules for `@local`, the server's proxies (0013 §5), from `--vpn-offer-local`;
+    /// the global policy file's own `@local` rules join them (0013 §10). None: no access.
     pub local: Vec<Rule>,
-    /// The deny rules for `@local`.
-    pub local_deny: Vec<Rule>,
 }
 
 impl Default for FlowConfig {
@@ -99,7 +98,6 @@ impl Default for FlowConfig {
         FlowConfig {
             max_flows: 1024,
             local: Vec::new(),
-            local_deny: Vec::new(),
         }
     }
 }
@@ -142,11 +140,39 @@ impl Drop for Slot {
 
 type Peers = Arc<Mutex<HashMap<String, Vec<(u32, Arc<dyn Opener>)>>>>;
 
+/// `@local`'s policy (0013 §5, §10), as `evaluate` takes it. Its allow rules are
+/// `--vpn-offer-local`'s and the global file's that name `@local`; the file's deny rules that
+/// name it win. The file's allow list is `@local`'s own, so it does not cut off the flag's rules.
+#[derive(Default)]
+struct LocalPolicy {
+    grant: Vec<Rule>,
+    denies: Lists,
+}
+
+impl LocalPolicy {
+    fn new(flag: &[Rule], global: &Lists) -> LocalPolicy {
+        let from_file = global
+            .allow
+            .iter()
+            .flatten()
+            .filter(|rule| rule.from.matches(&Consumer::Local));
+        LocalPolicy {
+            grant: flag.iter().chain(from_file).cloned().collect(),
+            denies: Lists {
+                allow: None,
+                deny: global.deny.clone(),
+            },
+        }
+    }
+}
+
 /// The proxies' side of [`Offers`]: who serves each identity's flows, how many are open, and
 /// what `@local` may reach.
 #[derive(Default)]
 pub(crate) struct FlowState {
     config: FlowConfig,
+    /// What `@local` is allowed and denied now: the flag's rules and the global file's.
+    local: std::sync::RwLock<Arc<LocalPolicy>>,
     peers: Peers,
     counts: Mutex<HashMap<String, Arc<AtomicUsize>>>,
 }
@@ -154,6 +180,8 @@ pub(crate) struct FlowState {
 impl Offers {
     /// The limits and `@local` rules of the proxies' flows.
     pub fn with_flows(mut self, config: FlowConfig) -> Offers {
+        self.flows.local =
+            std::sync::RwLock::new(Arc::new(LocalPolicy::new(&config.local, &Lists::default())));
         self.flows.config = config;
         self
     }
@@ -180,17 +208,29 @@ impl Offers {
         self.registry.lock().unwrap().set_reserved(reserved);
     }
 
+    /// The global policy file's lists (0013 §10), as of the last reload: `@local`'s own rules
+    /// in them join `--vpn-offer-local`'s, and a deny that names `@local` refuses a flow.
+    pub fn set_global(&self, global: Arc<Lists>) {
+        let local = LocalPolicy::new(&self.flows.config.local, &global);
+        *self.flows.local.write().unwrap() = Arc::new(local);
+    }
+
+    /// `@local`'s policy refuses the flow, or lets it through.
+    fn screen_local(&self, flow: &policy::Flow<'_>) -> Result<(), FlowError> {
+        let local = self.flows.local.read().unwrap().clone();
+        policy::evaluate(&local.grant, &[], &local.denies, flow)
+            .map_err(|denial| FlowError::Denied(denial.to_string()))
+    }
+
     /// Open a `proto` flow to `dst` for `@local`.
     pub async fn open(&self, dst: SocketAddr, proto: Proto) -> Result<Flow, FlowError> {
         let owner = self.owner_of(dst)?;
-        let config = &self.flows.config;
         let flow = policy::Flow {
             consumer: Consumer::Local,
             dst,
             proto,
         };
-        policy::evaluate(&config.local, &config.local_deny, &Lists::default(), &flow)
-            .map_err(|denial| FlowError::Denied(denial.to_string()))?;
+        self.screen_local(&flow)?;
         self.open_to(&owner, dst, proto, None).await
     }
 
@@ -440,7 +480,6 @@ pub(crate) mod tests {
             Offers::new(Duration::from_secs(600), Limits::default()).with_flows(FlowConfig {
                 max_flows,
                 local: rules(allow),
-                local_deny: Vec::new(),
             });
         offers.connect("lab");
         let policy: VpnPolicy = VpnPolicy {
@@ -637,6 +676,63 @@ pub(crate) mod tests {
         assert_eq!(e, Some(FlowError::Limit));
         drop(first);
         assert!(offers.open(sock("10.8.0.2:22"), Proto::Tcp).await.is_ok());
+    }
+
+    fn lists(json: &str) -> Arc<Lists> {
+        Arc::new(policy::parse_lists(json).unwrap())
+    }
+
+    async fn opens(offers: &Offers, dst: &str) -> bool {
+        offers.open(sock(dst), Proto::Tcp).await.is_ok()
+    }
+
+    /// 0013 §10: `@local`'s allow rules may come from the global policy file, with no flag.
+    #[tokio::test]
+    async fn the_global_file_allows_the_proxies_without_the_flag() {
+        let (offers, _fake, _a) = offering(&[], 4);
+        assert!(!opens(&offers, "10.8.0.9:22").await);
+        offers.set_global(lists(
+            r#"{"allow": [{"from": "@local", "to": "10.8.0.0/16", "ports": "22"}]}"#,
+        ));
+        assert!(opens(&offers, "10.8.0.9:22").await);
+        assert!(!opens(&offers, "10.8.0.9:23").await, "its ports hold");
+    }
+
+    /// 0013 §10: a rule for an identity, or a deny that does not name `@local`, is not
+    /// `@local`'s; a deny that names it, or `@any`, wins over the flag's allow.
+    #[tokio::test]
+    async fn only_the_global_rules_that_name_local_are_the_proxies() {
+        let (offers, _fake, _a) = offering(&["@local -> 10.8.0.0/16"], 8);
+        offers.set_global(lists(
+            r#"{"allow": [{"from": "ops", "to": "10.8.0.0/16"}]}"#,
+        ));
+        assert!(
+            opens(&offers, "10.8.0.9:22").await,
+            "an allow list for ops does not cut @local off"
+        );
+        offers.set_global(lists(r#"{"deny": [{"to": "10.8.0.9"}]}"#));
+        assert!(
+            opens(&offers, "10.8.0.9:22").await,
+            "a deny from `*` is for identities"
+        );
+        offers.set_global(lists(r#"{"deny": [{"from": "@local", "to": "10.8.0.9"}]}"#));
+        assert!(!opens(&offers, "10.8.0.9:22").await);
+        assert!(opens(&offers, "10.8.0.10:22").await);
+        offers.set_global(lists(
+            r#"{"deny": [{"from": "@any", "to": "10.8.0.0/24"}]}"#,
+        ));
+        assert!(!opens(&offers, "10.8.0.10:22").await);
+    }
+
+    /// 0013 §10: a reload changes what the proxies reach at once, without a restart.
+    #[tokio::test]
+    async fn a_reload_of_the_global_file_changes_the_proxies_reach() {
+        let (offers, _fake, _a) = offering(&[], 8);
+        let allow = lists(r#"{"allow": [{"from": "@local", "to": "10.8.0.0/16"}]}"#);
+        offers.set_global(allow);
+        assert!(opens(&offers, "10.8.0.9:22").await);
+        offers.set_global(lists("{}"));
+        assert!(!opens(&offers, "10.8.0.9:22").await, "the allow is gone");
     }
 
     /// 0013 §5: beyond `--vpn-offer-max-flows` a new flow is refused, and a closed one
