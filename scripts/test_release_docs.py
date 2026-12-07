@@ -78,6 +78,24 @@ class ReleaseDocs(unittest.TestCase):
             self.assertIn(needle, text)
 
 
+class PublishingTrigger(unittest.TestCase):
+    """crs-5vip: v0.3.0's `release: published` run did start, and waited for approval."""
+
+    def test_crates_workflow_still_starts_on_a_published_release(self):
+        self.assertRegex(read(".github/workflows/crates.yml"), r"release:\n\s+types: \[published\]")
+
+    def test_the_release_run_waits_for_the_crates_io_approval_and_both_docs_say_so(self):
+        for name in ("docs/publishing.md", "docs/orchestration.md"):
+            text = read(name).lower()
+            for needle in ("waiting", "crates-io", "approve"):
+                self.assertIn(needle, text, f"{name} does not mention {needle!r}")
+
+    def test_publishing_doc_says_a_manual_run_leaves_the_waiting_run_to_cancel(self):
+        text = read("docs/publishing.md").lower()
+        self.assertIn("cancel", text)
+        self.assertIn("workflow_dispatch", text)
+
+
 def workspace_version():
     return re.search(r'(?m)^version = "([^"]+)"', read("Cargo.toml")).group(1)
 
