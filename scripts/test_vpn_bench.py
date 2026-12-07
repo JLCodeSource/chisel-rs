@@ -174,9 +174,11 @@ class WireGuard(unittest.TestCase):
         from unittest import mock
 
         calls = []
+        self.inputs = {}
 
         def fake_run(*argv, **kw):
             calls.append(list(argv))
+            self.inputs[tuple(argv)] = kw.get("input")
             return SimpleNamespace(stdout="key\n", stderr="", returncode=0)
 
         with tempfile.TemporaryDirectory() as work, mock.patch.object(vb, "run", fake_run):
@@ -194,6 +196,13 @@ class WireGuard(unittest.TestCase):
             for option in ("private-key", "listen-port"):
                 if option in argv:
                     self.assertLess(argv.index(option), peer, argv)
+
+    def test_the_private_key_goes_in_on_stdin_not_by_path(self):
+        # The second Bench-VPN run got `fopen: Permission denied` from wg on the key file in
+        # the work directory (crs-ysxe); standard input has no path to be refused.
+        for argv in self.wg_set_calls():
+            self.assertEqual(argv[argv.index("private-key") + 1], "/dev/stdin", argv)
+            self.assertEqual(self.inputs[tuple(argv)], "key\n")
 
 
 class Commands(unittest.TestCase):
