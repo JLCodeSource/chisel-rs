@@ -59,7 +59,7 @@ class Workflow(unittest.TestCase):
                     self.assertIn(name, line)
 
     def test_no_sanitizer_job_gates_a_pull_request(self):
-        self.assertEqual(list(jobs(self.text)), ["asan", "miri", "slow", "yanked-check", "watch", "vpn-bench", "fuzz-long", "kex-cost"])
+        self.assertEqual(list(jobs(self.text)), ["asan", "miri", "slow", "yanked-check", "watch", "vpn-bench", "fuzz-long", "kex-cost", "bench", "record"])
 
 
 class Pinning(unittest.TestCase):
@@ -76,6 +76,8 @@ class Pinning(unittest.TestCase):
 
     def test_checkout_does_not_persist_credentials(self):
         for name, text in jobs(self.text).items():
+            if name == "record":
+                continue  # pushes the bench-results branch with the checkout's token, on purpose
             with self.subTest(job=name):
                 for block in re.split(r"(?m)^      - ", text)[1:]:
                     if "actions/checkout@" in block:

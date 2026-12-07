@@ -1,6 +1,6 @@
 name: Nightly
-# Everything that runs on a timer or by hand, one workflow (crs-n0pf). It never runs for a pull
-# request and never gates one: nothing here is a required check. Each job names the cron that
+# Everything that runs on a timer, by hand or for a version tag, one workflow (crs-n0pf). It never
+# runs for a pull request and never gates one: nothing here is a required check. Each job names the cron that
 # starts it (a schedule trigger carries `github.event.schedule`) and the `job` input that
 # starts it by hand, so a manual run does one job, not all of them.
 #
@@ -11,6 +11,8 @@ name: Nightly
 #   yanked          Thu 05:53       no lockfile pins a yanked crates.io version
 #   fuzz            Wed 04:41       10 minutes of libFuzzer per target (`seconds`)
 #   kex-cost        by hand         ML-KEM-768 + X25519 server cost, Rust against Go
+#   bench           Mon 03:17, v* tags, by hand   Rust vs Go benchmark; `record` appends it to the
+#                   bench-results branch (docs/perf.md), the only job here that may write
 on:
   schedule:
     - cron: "23 2 * * *"
@@ -19,13 +21,17 @@ on:
     - cron: "41 4 * * 2"
     - cron: "53 5 * * 4"
     - cron: "41 4 * * 3"
+    - cron: "17 3 * * 1"
+  # A version tag runs the benchmark and records it (`bench`, `record`).
+  push:
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       job:
         description: "Which job to run"
         type: choice
         required: true
-        options: [sanitizers, slow-lane, vpn-bench, upstream-watch, yanked, fuzz, kex-cost]
+        options: [sanitizers, slow-lane, vpn-bench, upstream-watch, yanked, fuzz, kex-cost, bench]
       profiles:
         description: "vpn-bench: link profiles (lan, wan, lossy), comma-separated"
         default: "lan,wan,lossy"
@@ -35,6 +41,20 @@ on:
       seconds:
         description: "fuzz: seconds of libFuzzer per target"
         default: "600"
+      iterations:
+        description: "bench: iterations (rounds of all four combos)"
+        default: "7"
+      threshold:
+        description: "bench: flag Rust/Go regressions beyond this fraction (0 = off)"
+        default: "0.25"
+      chain:
+        description: "bench: measure chain overhead instead: rust-rust over 1, 2 and 3 chained SOCKS hops, ratios against 1 hop (not recorded in the history)"
+        type: boolean
+        default: false
+      profile:
+        description: "bench: also profile the Go client (perf) and server write sizes (strace) in go-go and go-rust"
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -324,3 +344,140 @@ jobs:
             done
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # Benchmarks only ever run on a GitHub-hosted runner (an unloaded, standard box), never on a
+  # developer machine and never on pull requests.
+  bench:
+    name: Rust vs Go benchmark
+    if: github.event.schedule == '17 3 * * 1' || inputs.job == 'bench' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7  # zizmor: ignore[cache-poisoning] benchmark numbers only, no release artifact is built here
+        with:
+          go-version: stable
+          check-latest: true
+          cache-dependency-path: upstream/chisel/go.sum
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2  # zizmor: ignore[cache-poisoning] benchmark numbers only, no release artifact is built here
+      - name: Build Go and Rust binaries
+        run: |
+          (cd upstream/chisel && go build -trimpath -ldflags "-s -w" -o "$RUNNER_TEMP/chisel-go" .)
+          cargo build --release
+      - name: Run benchmark (~10 min budget)
+        if: ${{ !inputs.chain }}
+        env:
+          ITERATIONS: ${{ inputs.iterations || '7' }}
+          THRESHOLD: ${{ inputs.threshold || '0.25' }}
+        run: |
+          cd conformance
+          go run ./cmd/bench -n "$ITERATIONS" -budget 8m -threshold "$THRESHOLD" \
+            -go "$RUNNER_TEMP/chisel-go" -rust "$GITHUB_WORKSPACE/target/release/chisel" \
+            -json "$GITHUB_WORKSPACE/bench.json" -md "$GITHUB_WORKSPACE/bench.md"
+      - name: Run chain overhead benchmark (~10 min budget)
+        if: ${{ inputs.chain }}
+        env:
+          ITERATIONS: ${{ inputs.iterations || '7' }}
+        run: |
+          cd conformance
+          go run ./cmd/bench -n "$ITERATIONS" -budget 8m -chain 1,2,3 \
+            -rust "$GITHUB_WORKSPACE/target/release/chisel" \
+            -json "$GITHUB_WORKSPACE/bench.json" -md "$GITHUB_WORKSPACE/bench.md"
+      - name: Profile go-go and go-rust (opt-in)
+        if: ${{ inputs.profile }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq strace linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -qq strace linux-tools-generic
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 kernel.yama.ptrace_scope=0
+          (cd upstream/chisel && go build -trimpath -o "$RUNNER_TEMP/chisel-go-sym" .)
+          mkdir -p profile
+          printf '{"Replace":{"%s":"%s"}}' "$GITHUB_WORKSPACE/upstream/chisel/pprof_hook.go" "$GITHUB_WORKSPACE/scripts/pprof_hook.go.txt" > "$RUNNER_TEMP/overlay.json"
+          (cd upstream/chisel && go build -trimpath -overlay "$RUNNER_TEMP/overlay.json" -o "$RUNNER_TEMP/chisel-go-pprof" .)
+          for combo in go-go go-rust; do
+            server="$RUNNER_TEMP/chisel-go-sym"
+            [ "$combo" = go-rust ] && server="$GITHUB_WORKSPACE/target/release/chisel"
+            sudo env "PATH=$PATH" python3 scripts/bench_profile.py --name "$combo" \
+              --pprof-client "$RUNNER_TEMP/chisel-go-pprof" --client "$RUNNER_TEMP/chisel-go-sym" --server "$server" --out profile | tee "profile/$combo.log"
+          done
+          sudo chown -R "$USER" profile
+          {
+            echo "## Profile (go client, 100 MB x3)"
+            for combo in go-go go-rust; do echo "### $combo"; echo '```'; echo server:; cat "profile/$combo.server.sizes.txt"; echo client:; cat "profile/$combo.client.sizes.txt"; echo '```'; done
+            for combo in go-go go-rust; do echo "### $combo context switches"; cat "profile/$combo.ctxt.txt"; done
+            for combo in go-go go-rust; do echo "### $combo client allocations (top)"; echo '```'; go tool pprof -top -sample_index=alloc_space -nodecount=15 "$RUNNER_TEMP/chisel-go-pprof" "profile/$combo.allocs.pprof" 2>&1 | head -25; echo '```'; done
+            for combo in go-go go-rust; do echo "### $combo client perf (top)"; echo '```'; grep -v '^#' "profile/$combo.perf.txt" | grep '%' | head -25; echo '```'; done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload profile
+        if: ${{ inputs.profile }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bench-profile
+          path: profile/
+      - name: Job summary
+        if: always()
+        run: test -f bench.md && cat bench.md >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bench-results
+          path: |
+            bench.json
+            bench.md
+
+  # Keeps every run on main or a v* tag: appends it to history.jsonl on the bench-results branch
+  # and shows the trend (scripts/bench-history, docs/perf.md "Trend"). Artifacts expire after 90
+  # days at most, so they cannot hold a history across releases. This is the only job that can
+  # write; it runs only the workflow's own script and pushes nothing but bench-results.
+  # Pushes made with the job's GITHUB_TOKEN start no other workflows.
+  record:
+    name: Record in the bench-results history
+    needs: bench
+    if: github.repository == 'JLCodeSource/chisel-rs' && !inputs.chain && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency:
+      group: bench-results
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7  # zizmor: ignore[artipacked] record pushes bench-results with this credential, on purpose
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: bench-results
+          path: ${{ runner.temp }}/results
+      - name: Append this run to history.jsonl
+        env:
+          RUN_ID: ${{ github.run_id }}
+          SHA: ${{ github.sha }}
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          data="$RUNNER_TEMP/bench-data"
+          if git ls-remote --exit-code --heads origin bench-results >/dev/null; then
+            git fetch --no-tags --depth=1 origin bench-results
+            git worktree add --detach "$data" FETCH_HEAD
+          else
+            git worktree add --orphan -b bench-results "$data"
+          fi
+          python3 "$GITHUB_WORKSPACE/scripts/bench-history" append --history "$data/history.jsonl" \
+            --bench "$RUNNER_TEMP/results/bench.json" --id "$RUN_ID" --sha "$SHA" \
+            --event "$EVENT" --branch "$REF_NAME" --date "$(date -u +%F)"
+          cd "$data"
+          git add history.jsonl
+          if git diff --cached --quiet; then
+            echo "run $RUN_ID is already in the history"
+          else
+            git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -qm "chore: record Bench run $RUN_ID ($REF_NAME)"
+            git push origin HEAD:refs/heads/bench-results
+          fi
+          python3 "$GITHUB_WORKSPACE/scripts/bench-history" trend --history history.jsonl --last 12 \
+            >> "$GITHUB_STEP_SUMMARY"

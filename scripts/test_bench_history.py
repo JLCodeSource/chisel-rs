@@ -19,7 +19,7 @@ from workflow_jobs import WORKFLOWS, condition, jobs, needs, top
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "bench-history"
-WORKFLOW = WORKFLOWS / "bench.yml"
+WORKFLOW = WORKFLOWS / "nightly.yml"
 
 
 def summary(median):
@@ -171,13 +171,13 @@ class Trend(Fixture):
 
 
 class RecordJob(unittest.TestCase):
-    """The Bench workflow appends every run on main or a v* tag to the bench-results branch."""
+    """The `record` job of nightly.yml appends every run on main or a v* tag to the bench-results branch."""
 
     def setUp(self):
         text = WORKFLOW.read_text()
         by_id = jobs(text)
         self.top = top(text)
-        self.assertIn("record", by_id, "bench.yml has no `record` job")
+        self.assertIn("record", by_id, "nightly.yml has no `record` job")
         self.record = by_id["record"]
         self.bench = by_id["bench"]
 

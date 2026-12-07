@@ -103,9 +103,9 @@ class WorkflowLayout(unittest.TestCase):
             self.assertRegex(top(text), r"(?m)^permissions:\n  contents: read\n")
             self.assertNotIn("write", top(text).split("permissions:")[1].split("concurrency:")[0])
         self.assertIn("contents: write", jobs(nightly)["record"])
-        self.assertEqual(nightly.count("contents: write"), 1)
+        self.assertEqual(len(re.findall(r"(?m)^\s+contents: write", nightly)), 1)
         self.assertIn("security-events: write", jobs(checks)["analyze"])
-        self.assertEqual(checks.count("security-events: write"), 1)
+        self.assertEqual(len(re.findall(r"(?m)^\s+security-events: write", checks)), 1)
 
     def test_the_workflow_count_only_goes_down(self):
         self.assertLessEqual(len(all_workflows()), MAX_WORKFLOWS)
