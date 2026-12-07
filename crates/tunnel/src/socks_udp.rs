@@ -178,6 +178,41 @@ pub fn parse_datagram(b: &[u8]) -> io::Result<(Address, &[u8])> {
     Ok((addr, &rest[total..]))
 }
 
+/// Each datagram of a `vpn-udp@D` flow to `dst` (read from `from_flow`, `u16`-length framed), back
+/// to the SOCKS5 entry as a frame with a UDP header naming `dst`. Shared by the exits that
+/// serve an association over such flows: userspace VPN mode (to the server) and the server's
+/// offer proxy (to a client). Returns when the flow or the entry ends.
+pub async fn relay_replies<R, W>(
+    mut from_flow: R,
+    dst: SocketAddr,
+    to_entry: Arc<tokio::sync::Mutex<W>>,
+    max: usize,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut reader = chisel_core::vpn::DatagramReader::new(max);
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        while let Some(datagram) = reader.next_datagram() {
+            let chisel_core::vpn::Datagram::Data(payload) = datagram else {
+                continue;
+            };
+            let mut packet = vec![0, 0, 0];
+            packet.extend(ip_port(dst.ip(), dst.port()));
+            packet.extend_from_slice(&payload);
+            let mut sink = to_entry.lock().await;
+            if write_frame(&mut *sink, &packet, max).await.is_err() {
+                return;
+            }
+        }
+        match from_flow.read(&mut buf).await {
+            Ok(n @ 1..) => reader.push(&buf[..n]),
+            _ => return,
+        }
+    }
+}
+
 /// Read one length-prefixed frame (Go `socksUDPStream.readPacket`).
 pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R, max: usize) -> io::Result<Vec<u8>> {
     let n = r.read_u32().await? as usize;

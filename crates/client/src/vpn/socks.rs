@@ -9,12 +9,12 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use chisel_core::vpn::{Datagram, DatagramReader, encode_datagram};
+use chisel_core::vpn::encode_datagram;
 use chisel_tunnel::socks::{self, Target};
 use chisel_tunnel::socks_relay::{self, OpenFailure};
-use chisel_tunnel::socks_udp::{self, READY, UDP_DESTINATION, ip_port, parse_datagram};
+use chisel_tunnel::socks_udp::{self, READY, UDP_DESTINATION, parse_datagram};
 use chisel_tunnel::udp::Limits;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, WriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream, WriteHalf};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
@@ -148,45 +148,16 @@ async fn associate(stream: DuplexStream, vpn: &Vpn, limits: Limits) -> io::Resul
             continue;
         }
         flows.insert(dst, to_flow);
-        readers.spawn(replies(from_flow, dst, to_entry.clone(), limits.max_size));
+        readers.spawn(socks_udp::relay_replies(
+            from_flow,
+            dst,
+            to_entry.clone(),
+            limits.max_size,
+        ));
     }
 }
 
 type FlowStream = russh::ChannelStream<russh::client::Msg>;
-
-/// Each datagram of a flow to `dst`, back to the entry with a SOCKS5 UDP header naming `dst`.
-async fn replies<R>(
-    mut from_flow: R,
-    dst: SocketAddr,
-    to_entry: Arc<Mutex<WriteHalf<DuplexStream>>>,
-    max: usize,
-) where
-    R: AsyncRead + Unpin,
-{
-    let mut reader = DatagramReader::new(max);
-    let mut buf = vec![0u8; 16 * 1024];
-    loop {
-        while let Some(datagram) = reader.next_datagram() {
-            let Datagram::Data(payload) = datagram else {
-                continue;
-            };
-            let mut packet = vec![0, 0, 0];
-            packet.extend(ip_port(dst.ip(), dst.port()));
-            packet.extend_from_slice(&payload);
-            let mut sink = to_entry.lock().await;
-            if socks_udp::write_frame(&mut *sink, &packet, max)
-                .await
-                .is_err()
-            {
-                return;
-            }
-        }
-        match from_flow.read(&mut buf).await {
-            Ok(n @ 1..) => reader.push(&buf[..n]),
-            _ => return,
-        }
-    }
-}
 
 /// The SOCKS5 reply that names why a flow did not open.
 fn reply_code(e: &io::Error) -> u8 {
