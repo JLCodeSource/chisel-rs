@@ -23,6 +23,26 @@ is missing or not yours, or `/dev/net/tun` is not accessible, the error says wha
 `PacketDevice` for `VpnConfig::new`; the client then carries the device's packets over the
 tunnel.
 
+## A descriptor from a launcher or the TUN helper (Linux)
+
+Someone else may open the TUN and hand the client its descriptor: the
+[TUN helper](vpn-helper.md) (`chisel-tun-helper`, which holds `CAP_NET_ADMIN` so the client does
+not) or a launcher such as systemd or a small script. The descriptor must be a TUN created
+without packet information (the helper's and `ip tuntap` devices are).
+
+- The command line: `chisel client --extended --identity K --vpn-tun-fd 3 <server>`, with
+  descriptor 3 open and inherited. No remote is needed. `--vpn-route` narrows the networks
+  asked for; `--vpn-socks` and `--vpn-http` cannot be combined with it (a device and the
+  userspace proxies are two ways to carry the VPN). It is an extension flag (`--extended`), and
+  needs Linux and a build with the `vpn` cargo feature: `cargo build --release --features vpn`.
+  Anything else is refused at start-up, before connecting, with the descriptor named.
+- Embedders: `Tun::from_fd(name, mtu, fd)` takes an `OwnedFd` (what the helper's `open_tun`
+  returns), and `Tun::from_inherited_fd(raw)` adopts a number a launcher passed down, asking the
+  kernel for the name and MTU (`TUNGETIFF`); it works on a duplicate, so the original stays
+  the caller's.
+- Addresses, routes and the MTU are not the client's to apply: the helper's `add-addr` and
+  `route-add` commands, or the `ip` lines of `Tun::setup_commands`, do it.
+
 ## Addresses, routes and MTU
 
 The server grants the client's addresses, routes and MTU (`VpnSetup`) on every connection;
@@ -64,5 +84,5 @@ one on a GitHub runner and runs it unprivileged.
 
 ## Not yet
 
-macOS (`utun`) and Windows (`wintun`) adapters are follow-on beads; so is the CLI flag that
-opens a TUN by name.
+macOS (`utun`) and Windows (`wintun`) adapters are follow-on beads; so is a CLI flag that
+opens a TUN by name (`--vpn-tun-fd` takes a descriptor).

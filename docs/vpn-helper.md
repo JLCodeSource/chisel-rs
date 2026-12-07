@@ -77,9 +77,14 @@ helper.add_route("chisel0", "10.0.0.0/8".parse()?)?;
 // `fd` is the packet device: hand it to the VPN engine.
 ```
 
-Handing that descriptor to the client's packet-device engine goes through the client's own TUN
-intake (crs-10g.4 opens an administrator-created TUN by name; the helper's descriptor needs the
-same intake from a raw fd). That wiring is a follow-on bead.
+Handing that descriptor to the client's packet-device engine is `Tun::from_fd(name, mtu, fd)`
+(the name and MTU asked of `open_tun`), then `into_device` for `VpnConfig::new`. The `chisel`
+binary does it for a descriptor passed down by a launcher: `chisel client --extended
+--vpn-tun-fd N` (Linux, a build with the `vpn` feature; see [vpn-tun.md](vpn-tun.md)). A
+launcher that asks this helper for the TUN and routes (`Helper::open_tun`, `add_route`) and then
+starts the client with the descriptor open is the unprivileged client with no `CAP_NET_ADMIN`.
+Whether to publish this crate so such launchers can depend on it is the maintainer's open
+question (it is `publish = false` today).
 
 ## Not yet
 

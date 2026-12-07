@@ -5,11 +5,11 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use chisel_core::duration::parse_duration;
-use chisel_rs::client::vpn::{RouteError, VpnConfig};
+use chisel_rs::client::vpn::{Route, RouteError, VpnConfig};
 use chisel_rs::client::{Client, Config};
 use clap::Args;
 
-use super::{block_on, chain, headers, wait_or_interrupt};
+use super::{chain, headers, wait_or_interrupt};
 
 /// Run chisel in client mode.
 #[derive(Args, Debug, Clone)]
@@ -19,7 +19,7 @@ pub struct ClientArgs {
     #[arg(value_name = "server")]
     pub server: String,
     /// Remotes tunneled through the server, e.g. 3000, 3000:google.com:80, R:2222:localhost:22.
-    #[arg(value_name = "remote", required_unless_present_any = ["vpn_socks", "vpn_http", "control"])]
+    #[arg(value_name = "remote", required_unless_present_any = ["vpn_socks", "vpn_http", "vpn_tun_fd", "control"])]
     pub remotes: Vec<String>,
     /// Fingerprint of the server's public key for host-key validation.
     #[arg(long)]
@@ -94,6 +94,11 @@ pub struct ClientArgs {
     /// Needs `--vpn-socks` or `--vpn-http`.
     #[arg(long)]
     pub vpn_route: Vec<String>,
+    /// VPN over a TUN device: the descriptor of an open TUN (without packet information) that
+    /// a launcher or the TUN helper's client passed down. Linux, built with the `vpn`
+    /// feature. Needs `--extended`.
+    #[arg(long)]
+    pub vpn_tun_fd: Option<i32>,
     /// Serve the mapping operations on this Unix socket (decision 0011 §8), for
     /// `chisel mapping`; needs `--extended`.
     #[arg(long)]
@@ -123,22 +128,42 @@ impl ClientArgs {
         if !self.vpn_route.is_empty() {
             used.push("--vpn-route");
         }
+        if self.vpn_tun_fd.is_some() {
+            used.push("--vpn-tun-fd");
+        }
         if self.control.is_some() {
             used.push("--control");
         }
         used
     }
 
-    /// `--vpn-route` without a proxy (`--vpn-socks` or `--vpn-http`): a usage error.
+    /// `--vpn-route` without a way to carry the VPN (`--vpn-socks`, `--vpn-http` or
+    /// `--vpn-tun-fd`), and `--vpn-tun-fd` beside the proxies: usage errors.
     pub fn vpn_flags_need_vpn_socks(&self) -> Result<(), String> {
-        if !self.vpn_route.is_empty() && self.vpn_socks.is_none() && self.vpn_http.is_none() {
+        let proxies = self.vpn_socks.is_some() || self.vpn_http.is_some();
+        if self.vpn_tun_fd.is_some() && proxies {
+            return Err("flag --vpn-tun-fd cannot be used with --vpn-socks or --vpn-http".into());
+        }
+        if !self.vpn_route.is_empty() && !proxies && self.vpn_tun_fd.is_none() {
             return Err("flag --vpn-route requires --vpn-socks or --vpn-http".into());
         }
         Ok(())
     }
 }
 
-/// The VPN of `--vpn-socks` and `--vpn-route`, or `None` without them.
+/// The networks of `--vpn-route`, each a usage error naming the flag when it is not one.
+fn routes(args: &ClientArgs) -> Result<Vec<Route>, String> {
+    args.vpn_route
+        .iter()
+        .map(|r| {
+            r.parse()
+                .map_err(|e: RouteError| format!("invalid value for flag --vpn-route: {e}"))
+        })
+        .collect()
+}
+
+/// The VPN of `--vpn-socks` and `--vpn-route`, or `None` without them. (`--vpn-tun-fd`'s is
+/// made by [`tun_vpn`], which needs the runtime.)
 fn vpn_config(args: &ClientArgs) -> Result<Option<VpnConfig>, String> {
     if args.vpn_socks.is_none() && args.vpn_http.is_none() {
         return Ok(None);
@@ -159,14 +184,7 @@ fn vpn_config(args: &ClientArgs) -> Result<Option<VpnConfig>, String> {
     let mut vpn = VpnConfig::default();
     vpn.socks = listen("--vpn-socks", &args.vpn_socks)?;
     vpn.http = listen("--vpn-http", &args.vpn_http)?;
-    vpn.routes = args
-        .vpn_route
-        .iter()
-        .map(|r| {
-            r.parse()
-                .map_err(|e: RouteError| invalid("--vpn-route", e.to_string()))
-        })
-        .collect::<Result<_, _>>()?;
+    vpn.routes = routes(args)?;
     Ok(Some(vpn))
 }
 
@@ -177,7 +195,16 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
         .map_err(|e| format!("invalid value for flag --keepalive: {e}"))?;
     let min_retry_interval = parse_interval(&args.min_retry_interval)?;
     let max_retry_interval = parse_interval(&args.max_retry_interval)?;
-    let vpn = vpn_config(&args)?;
+    // Inside the runtime, which the TUN's packet tasks need.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let _entered = runtime.enter();
+    let (vpn, _tun) = match tun_vpn(&args)? {
+        Some((vpn, tasks)) => (Some(vpn), Some(tasks)),
+        None => (vpn_config(&args)?, None),
+    };
     super::warnings::warn_client(&args);
     let mut headers = headers::parse_headers(&args.header)?;
     let server_name =
@@ -216,7 +243,40 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
     if args.pid {
         chisel_core::pid::write_pid_file()?;
     }
-    block_on(serve(client, args.control))
+    // Held to here: the packet tasks of `--vpn-tun-fd` stop when it ends.
+    runtime
+        .block_on(serve(client, args.control))
+        .map_err(|e| e.to_string())
+}
+
+/// The VPN of `--vpn-tun-fd`, with the tasks that carry the descriptor's packets, or `None`
+/// without the flag. Its `--vpn-route`s are the networks asked for.
+#[cfg(all(feature = "vpn", target_os = "linux"))]
+fn tun_vpn(
+    args: &ClientArgs,
+) -> Result<Option<(VpnConfig, chisel_rs::client::vpn::TunTasks)>, String> {
+    use chisel_rs::client::vpn::Tun;
+    let Some(fd) = args.vpn_tun_fd else {
+        return Ok(None);
+    };
+    let tun = Tun::from_inherited_fd(fd).map_err(|e| e.to_string())?;
+    let (device, tasks) = tun
+        .into_device(256)
+        .map_err(|e| format!("TUN fd {fd}: {e}"))?;
+    let mut vpn = VpnConfig::new(device);
+    vpn.routes = routes(args)?;
+    Ok(Some((vpn, tasks)))
+}
+
+/// `--vpn-tun-fd` needs Linux and a build with the `vpn` feature.
+#[cfg(not(all(feature = "vpn", target_os = "linux")))]
+fn tun_vpn(args: &ClientArgs) -> Result<Option<(VpnConfig, ())>, String> {
+    match args.vpn_tun_fd {
+        Some(_) => {
+            Err("flag --vpn-tun-fd needs Linux and a chisel built with the vpn feature".into())
+        }
+        None => Ok(None),
+    }
 }
 
 /// Start `client` (and its `--control` socket), then run until it ends or is interrupted.
