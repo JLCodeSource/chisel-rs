@@ -140,13 +140,39 @@ impl Drop for Slot {
 
 type Peers = Arc<Mutex<HashMap<String, Vec<(u32, Arc<dyn Opener>)>>>>;
 
+/// `@local`'s policy (0013 §5, §10), as `evaluate` takes it. Its allow rules are
+/// `--vpn-offer-local`'s and the global file's that name `@local`; the file's deny rules that
+/// name it win. The file's allow list is `@local`'s own, so it does not cut off the flag's rules.
+#[derive(Default)]
+struct LocalPolicy {
+    grant: Vec<Rule>,
+    denies: Lists,
+}
+
+impl LocalPolicy {
+    fn new(flag: &[Rule], global: &Lists) -> LocalPolicy {
+        let from_file = global
+            .allow
+            .iter()
+            .flatten()
+            .filter(|rule| rule.from.matches(&Consumer::Local));
+        LocalPolicy {
+            grant: flag.iter().chain(from_file).cloned().collect(),
+            denies: Lists {
+                allow: None,
+                deny: global.deny.clone(),
+            },
+        }
+    }
+}
+
 /// The proxies' side of [`Offers`]: who serves each identity's flows, how many are open, and
 /// what `@local` may reach.
 #[derive(Default)]
 pub(crate) struct FlowState {
     config: FlowConfig,
-    /// The global policy file's lists, as of the last reload.
-    global: std::sync::RwLock<Arc<Lists>>,
+    /// What `@local` is allowed and denied now: the flag's rules and the global file's.
+    local: std::sync::RwLock<Arc<LocalPolicy>>,
     peers: Peers,
     counts: Mutex<HashMap<String, Arc<AtomicUsize>>>,
 }
@@ -154,6 +180,8 @@ pub(crate) struct FlowState {
 impl Offers {
     /// The limits and `@local` rules of the proxies' flows.
     pub fn with_flows(mut self, config: FlowConfig) -> Offers {
+        self.flows.local =
+            std::sync::RwLock::new(Arc::new(LocalPolicy::new(&config.local, &Lists::default())));
         self.flows.config = config;
         self
     }
@@ -183,33 +211,14 @@ impl Offers {
     /// The global policy file's lists (0013 §10), as of the last reload: `@local`'s own rules
     /// in them join `--vpn-offer-local`'s, and a deny that names `@local` refuses a flow.
     pub fn set_global(&self, global: Arc<Lists>) {
-        *self.flows.global.write().unwrap() = global;
+        let local = LocalPolicy::new(&self.flows.config.local, &global);
+        *self.flows.local.write().unwrap() = Arc::new(local);
     }
 
-    /// `@local`'s policy (0013 §5, §10): its allow rules are the flag's and the global file's
-    /// that name it, and the global file's deny rules that name it win. The file's allow list
-    /// is `@local`'s own and does not cut it off from the flag's rules.
+    /// `@local`'s policy refuses the flow, or lets it through.
     fn screen_local(&self, flow: &policy::Flow<'_>) -> Result<(), FlowError> {
-        let global = self.flows.global.read().unwrap().clone();
-        let file_allow = global
-            .allow
-            .iter()
-            .flatten()
-            .filter(|rule| rule.from.matches(&Consumer::Local))
-            .cloned();
-        let grant: Vec<Rule> = self
-            .flows
-            .config
-            .local
-            .iter()
-            .cloned()
-            .chain(file_allow)
-            .collect();
-        let denies = Lists {
-            allow: None,
-            deny: global.deny.clone(),
-        };
-        policy::evaluate(&grant, &[], &denies, flow)
+        let local = self.flows.local.read().unwrap().clone();
+        policy::evaluate(&local.grant, &[], &local.denies, flow)
             .map_err(|denial| FlowError::Denied(denial.to_string()))
     }
 
