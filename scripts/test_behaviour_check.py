@@ -216,8 +216,9 @@ EXT_DOC = DOC.replace(
 ## 2. Second area""",
 )
 EXT_GO = "package ext\n\n" + "".join(
-    f"func {n}(t *testing.T) {{}}\n" for n in ("TestExtOne", "TestExtTwo", "TestExtLoose")
+    f"func {n}(t *testing.T) {{}}\n" for n in ("TestExtOne", "TestExtTwo")
 )
+EXT_LOOSE = EXT_GO + "func TestExtLoose(t *testing.T) {}\n"
 
 
 def add_ext(root, expectations=None, go=EXT_GO):
@@ -226,7 +227,7 @@ def add_ext(root, expectations=None, go=EXT_GO):
     (root / "conformance" / "ext").mkdir()
     (root / "conformance" / "ext" / "a_test.go").write_text(go)
     (root / "conformance" / "expectations" / "ext").mkdir()
-    expectations = expectations or {"rust-rust": ["TestExtOne", "TestExtTwo", "TestExtLoose"]}
+    expectations = expectations or {"rust-rust": ["TestExtOne", "TestExtTwo"]}
     for combo in COMBOS:
         names = expectations.get(combo, [])
         (root / "conformance" / "expectations" / "ext" / f"{combo}.txt").write_text(
@@ -267,7 +268,7 @@ class ExtensionSuite(unittest.TestCase):
         self.assertIn("TestExtTwo", r.stderr)
 
     def test_check_fails_on_an_extension_test_no_ext_expectations_file_lists(self):
-        root = self.tree(expectations={"rust-rust": ["TestExtOne", "TestExtLoose"]})
+        root = self.tree(expectations={"rust-rust": ["TestExtOne"]})
         run(root, "--write")
         r = run(root, "--check")
         self.assertNotEqual(r.returncode, 0)
@@ -282,9 +283,29 @@ class ExtensionSuite(unittest.TestCase):
         self.assertIn("| Extensions (chisel-rs only) | 1 | 0 | 0 | 1 |", s)
         self.assertNotIn("B-020:", s)
 
+    def test_check_fails_on_an_extension_test_no_row_references(self):
+        """Every extension test is documented: a new one needs a row in section 14."""
+        root = self.tree(
+            expectations={"rust-rust": ["TestExtOne", "TestExtTwo", "TestExtLoose"]},
+            ext_go=EXT_LOOSE,
+        )
+        run(root, "--write")
+        r = run(root, "--check")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("TestExtLoose", r.stderr)
+        self.assertIn("no row", r.stderr)
+        self.assertNotIn("TestExtOne", r.stderr)
+
+    def test_parity_tests_need_no_row(self):
+        """Only the extension suite is held to one row per test: parity tests may be orphans."""
+        root = self.tree()
+        run(root, "--write")
+        self.assertEqual(run(root, "--check").returncode, 0)
+
     def test_report_names_the_combos_that_run_an_extension_test_and_orphans(self):
         root = self.tree(
-            expectations={"rust-rust": ["TestExtOne", "TestExtTwo", "TestExtLoose"], "rust-go": ["TestExtOne"]}
+            expectations={"rust-rust": ["TestExtOne", "TestExtTwo", "TestExtLoose"], "rust-go": ["TestExtOne"]},
+            ext_go=EXT_LOOSE,
         )
         r = run(root)
         self.assertEqual(r.returncode, 0, r.stderr)
