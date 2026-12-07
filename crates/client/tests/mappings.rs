@@ -82,19 +82,29 @@ async fn setup(mappings: Option<serde_json::Value>) -> Setup {
     }
 }
 
-/// A port that is free on TCP and UDP, and that no other call of this test process has been
-/// given. Windows hands a just-closed ephemeral port out again at once, so two parallel tests
-/// asking for one got the same number and the second bind failed.
+/// A port that is free on TCP and UDP, that no other call of this test process has been
+/// given, and that lies below the OS's ephemeral range. Windows hands a just-closed
+/// ephemeral port out again at once, so two parallel tests asking for one got the same
+/// number; and a test that frees its port and rebinds it later (a reconnect) lost it to
+/// another test's `bind(0)`. Nothing draws from below that range but this function.
 fn free_port() -> u16 {
+    const LOWEST: u16 = 10_000;
     static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+    let span = ephemeral_start() - LOWEST;
     loop {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
+        // The OS's own random port, folded into the range, spreads the tests of other
+        // processes apart too.
+        let seed = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap()
             .port();
+        let port = LOWEST + seed % span;
         let mut given = GIVEN.lock().unwrap();
-        if !given.contains(&port) && udp_free(&format!("127.0.0.1:{port}")) {
+        if !given.contains(&port)
+            && free(&format!("127.0.0.1:{port}"))
+            && udp_free(&format!("127.0.0.1:{port}"))
+        {
             given.push(port);
             return port;
         }
