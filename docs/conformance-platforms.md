@@ -2,7 +2,7 @@
 
 The four-combo conformance matrix (conformance/, `make ratchet`) gates pull requests on **Linux**.
 It also runs on GitHub-hosted **macos-latest** and **windows-latest** (bead crs-82p), each with
-its own ratchet, in `.github/workflows/conformance-platforms.yml`.
+its own ratchet, in `.github/workflows/conformance.yml` (jobs `platforms-changes` and `platform`).
 
 ## How the lanes work
 
