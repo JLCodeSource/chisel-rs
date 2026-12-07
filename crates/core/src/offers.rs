@@ -1236,17 +1236,17 @@ mod tests {
     #[test]
     fn suffixes_never_overlap_across_identities() {
         let now = Instant::now();
-        let wild = |net| [named_rule(net, &["*.example"], &[])];
+        let wild = |net| [named_rule(net, &["*.corp.example"], &[])];
         let mut reg = Registry::new(HOLD);
         let a = declare_named(
             &mut reg,
             "office",
-            vec![named_offer("192.168.1.0/24", &[], &["corp.example"])],
+            vec![named_offer("192.168.1.0/24", &[], &["a.corp.example"])],
             &wild("192.168.1.0/24"),
             now,
         );
         assert!(a.refused.is_empty(), "{a:?}");
-        for claimed in ["corp.example", "sub.corp.example", "example"] {
+        for claimed in ["a.corp.example", "x.a.corp.example", "corp.example"] {
             let got = declare_named(
                 &mut reg,
                 "home",
@@ -1266,7 +1266,7 @@ mod tests {
         let again = declare_named(
             &mut reg,
             "office",
-            vec![named_offer("192.168.1.0/24", &[], &["corp.example"])],
+            vec![named_offer("192.168.1.0/24", &[], &["a.corp.example"])],
             &wild("192.168.1.0/24"),
             now,
         );
@@ -1274,7 +1274,7 @@ mod tests {
         let sibling = declare_named(
             &mut reg,
             "home",
-            vec![named_offer("10.9.0.0/16", &[], &["other.example"])],
+            vec![named_offer("10.9.0.0/16", &[], &["b.corp.example"])],
             &wild("10.9.0.0/16"),
             now,
         );
