@@ -408,15 +408,7 @@ where
             }
         };
         if let Some(opened) = opened.lock().unwrap().take() {
-            debug!(log, "session#{id}: tun: SSH disconnected");
-            if opened.bound {
-                debug!(log, "session#{id}: tun: Unbound proxies");
-            }
-            info!(
-                log,
-                "session#{id}: {}",
-                opened.close_line(ended.as_ref().err())
-            );
+            opened.log_end(&log, id, ended.as_ref().err());
         }
         ended
     });
@@ -468,6 +460,16 @@ impl Opened {
             user: user.map(|u| u.name.clone()),
             addr: addr.to_string(),
         }
+    }
+
+    /// What Go logs as a configured session ends: the tunnel's disconnect and, if it bound
+    /// reverse listeners, their unbinding (debug), then the `Close` line.
+    fn log_end(&self, log: &Logger, id: u32, error: Option<&String>) {
+        debug!(log, "session#{id}: tun: SSH disconnected");
+        if self.bound {
+            debug!(log, "session#{id}: tun: Unbound proxies");
+        }
+        info!(log, "session#{id}: {}", self.close_line(error));
     }
 
     /// Go's `Close (user=... addr=... duration=...)[ (error ...)]` line (`server_handler.go:197`);
