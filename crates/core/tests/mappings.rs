@@ -842,7 +842,11 @@ fn deny_accepts_host_names_and_wildcards() {
     let shown: Vec<String> = p.deny.iter().map(ToString::to_string).collect();
     assert_eq!(
         shown,
-        ["db.internal", "*.corp.example:22/tcp", "*.metrics.example"]
+        [
+            "db.internal",
+            "ops -> *.corp.example:22/tcp",
+            "*.metrics.example"
+        ]
     );
     for bad in ["a b.example", "*.", "10.1.2", "*.*.example"] {
         let e = error(json!({"max": 1, "deny": [bad]}));
