@@ -388,6 +388,38 @@ mod tests {
         );
     }
 
+    /// Decision 0013 §3: `--vpn-offer` is repeatable, makes the client's VPN (offers need
+    /// one) and needs no remote, a proxy or a route.
+    #[test]
+    fn vpn_offer_is_a_vpn_with_offers_and_needs_no_remote() {
+        let args = parse(&[
+            "--extended",
+            "--vpn-offer",
+            "192.168.1.0/24:22,443/tcp",
+            "--vpn-offer",
+            "10.9.0.0/16",
+            "http://x",
+        ])
+        .unwrap();
+        let vpn = vpn_config(&args).unwrap().expect("a VPN");
+        let offers: Vec<String> = vpn.offers.iter().map(|o| o.to_string()).collect();
+        assert_eq!(offers, ["192.168.1.0/24:22,443/tcp", "10.9.0.0/16"]);
+        assert_eq!((vpn.socks, vpn.http), (None, None));
+        assert_eq!(args.extension_flags(), ["--vpn-offer"]);
+        assert_eq!(args.vpn_flags_need_vpn_socks(), Ok(()));
+    }
+
+    /// An offer that does not parse names its flag.
+    #[test]
+    fn a_bad_vpn_offer_names_its_flag() {
+        let args = parse(&["--vpn-offer", "192.168.1.5/24", "http://x"]).unwrap();
+        let err = vpn_config(&args).unwrap_err();
+        assert!(
+            err.starts_with("invalid value for flag --vpn-offer: "),
+            "{err}"
+        );
+    }
+
     /// A VPN needs no remotes; without one, a remote is still required (Go).
     #[test]
     fn vpn_socks_needs_no_remote() {
