@@ -1,7 +1,7 @@
 # Benchmarking chisel against VPNs
 
 `scripts/vpn_bench.py` compares the chisel modes with popular VPNs on one emulated link. The
-[Bench-VPN workflow](../.github/workflows/vpn-bench.yml) runs it on a GitHub-hosted runner, by hand
+[Bench-VPN workflow](../.github/workflows/nightly.yml) runs it on a GitHub-hosted runner, by hand
 and weekly (never on pull requests), and the result table is in
 [bench/vpn-compare.md](bench/vpn-compare.md). The Rust and Go chisel to chisel comparison is the
 other benchmark, [perf.md](perf.md).

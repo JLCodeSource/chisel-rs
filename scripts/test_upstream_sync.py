@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from workflow_jobs import WORKFLOWS
+from workflow_jobs import WORKFLOWS, job
 
 SCRIPT = Path(__file__).resolve().parent / "upstream-sync"
 ENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
@@ -197,22 +197,26 @@ class Check(Repos):
 
 
 class WatchWorkflow(unittest.TestCase):
-    """.github/workflows/upstream-watch.yml: weekly, opens an issue for a new release, never more."""
+    """.github/workflows/nightly.yml's `watch` job: weekly, opens an issue for a new release, never more."""
 
     def setUp(self):
-        path = WORKFLOWS / "upstream-watch.yml"
-        self.assertTrue(path.exists(), "no .github/workflows/upstream-watch.yml")
-        self.text = path.read_text()
+        path = WORKFLOWS / "nightly.yml"
+        self.assertTrue(path.exists(), "no .github/workflows/nightly.yml")
+        self.whole = path.read_text()
+        self.text = job(self.whole, "watch")
 
     def test_runs_weekly_and_by_hand_in_this_repository(self):
-        self.assertRegex(self.text, r"schedule:\n\s+- cron: ")
-        self.assertIn("workflow_dispatch:", self.text)
+        self.assertRegex(self.whole, r"schedule:\n(\s+- cron: .+\n)+")
+        self.assertIn("workflow_dispatch:", self.whole)
+        self.assertIn("github.event.schedule == '41 4 * * 2'", self.text)
         self.assertIn("github.repository == 'JLCodeSource/chisel-rs'", self.text)
 
     def test_can_only_read_code_and_write_issues(self):
         perms = set(re.findall(r"^\s+(contents|issues|pull-requests|actions|packages): (\w+)$",
                                self.text, re.M))
         self.assertEqual(perms, {("contents", "read"), ("issues", "write")})
+        # And nothing else in the workflow may write: the top level is read-only.
+        self.assertRegex(self.whole, r"(?m)^permissions:\n  contents: read\n")
 
     def test_checks_and_opens_one_issue_per_release(self):
         self.assertIn("scripts/upstream-sync --check", self.text)

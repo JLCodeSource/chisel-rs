@@ -5,7 +5,7 @@
   - sources: crates.io's index only (the vendored russh is a path dependency, which is not a
     source), and no git dependencies;
   - an advisory ignore carries a reason that names the bead that removes it;
-- `.github/workflows/deny.yml` runs it on pull requests and daily, on the root workspace and
+- the `deny` job of `.github/workflows/checks.yml` runs it on pull requests and daily, on the root workspace and
   on `fuzz/` (its own workspace), with a pinned cargo-deny, behind an always-running gate
   (the crs-rgax pattern; scripts/test_ci_gate.py checks the gate's shape).
 """
@@ -14,9 +14,9 @@ import re
 import tomllib
 import unittest
 
-from workflow_jobs import ROOT, WORKFLOWS, job, jobs, top
+from workflow_jobs import ROOT, WORKFLOWS, job, jobs, needs, top
 
-WORKFLOW = WORKFLOWS / "deny.yml"
+WORKFLOW = WORKFLOWS / "checks.yml"
 COPYLEFT = re.compile(r"GPL|MPL|EPL|CDDL|OSL|EUPL|SSPL")
 
 
@@ -61,7 +61,8 @@ class DenyWorkflow(unittest.TestCase):
     def test_runs_on_pull_requests_and_daily(self):
         triggers = top(self.text)
         self.assertRegex(triggers, r"(?m)^  pull_request:")
-        self.assertRegex(triggers, r"(?m)^  schedule:\n    - cron: \"[^\"]+\" # daily")
+        self.assertIn('    - cron: "17 6 * * *"', triggers)
+        self.assertIn("github.event_name != 'push'", job(self.text, "deny-changes"))
         # Pull requests filter in a job (crs-rgax), so the trigger carries no paths.
         self.assertNotRegex(triggers, r"paths(-ignore)?:")
 
@@ -72,12 +73,13 @@ class DenyWorkflow(unittest.TestCase):
         self.assertIn("cargo deny --manifest-path fuzz/Cargo.toml check", body)
 
     def test_the_filter_covers_manifests_locks_and_the_config(self):
-        paths = re.search(r"PATHS: '(\[.+\])'", job(self.text, "changes")).group(1)
-        for needed in ("**/Cargo.toml", "**/Cargo.lock", "deny.toml", ".github/workflows/deny.yml"):
+        paths = re.search(r"PATHS: '(\[.+\])'", job(self.text, "deny-changes")).group(1)
+        for needed in ("**/Cargo.toml", "**/Cargo.lock", "deny.toml", ".github/workflows/checks.yml"):
             self.assertIn(f'"{needed}"', paths)
 
     def test_has_a_filter_check_and_gate(self):
-        self.assertEqual(list(jobs(self.text)), ["changes", "deny", "gate"])
+        self.assertEqual(needs(job(self.text, "deny")), ["deny-changes"])
+        self.assertEqual(sorted(needs(job(self.text, "deny-gate"))), ["deny", "deny-changes"])
 
 
 if __name__ == "__main__":
