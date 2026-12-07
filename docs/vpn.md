@@ -35,7 +35,7 @@ The client side has two modes today:
   userspace TCP/IP stack (smoltcp) that turns packets into flows. It is off by default and used by
   the embedding API (`Client::vpn_connect`). On Linux a user-owned TUN adapter, or one
   a helper owns, can be that device ([vpn-tun](vpn-tun.md), [vpn-helper](vpn-helper.md)); the CLI
-  has no `--vpn-tun` flag yet.
+  takes such a device as a descriptor, `--vpn-tun-fd N`, and has no flag that names a device.
 
 ## 2. Server setup
 
