@@ -63,14 +63,23 @@ does not answer, and 3 is a host outside the granted routes.
 | `TestVpnAnExplicitLoopbackAllowOpensTheServersLoopback` | Naming `127.0.0.1/32:7000/tcp` opens that one port of the loopback, and nothing else of it. |
 | `TestVpnThroughAChainOfHops` | The VPN of a `--chain`'s last hop, `hop3`, two hops from the client, under that hop's policy. |
 
+The dynamic-mapping scenarios (`e2e/mappings_test.go`, [decision 0011](decisions/0011-dynamic-mappings.md))
+run a client with `--control` and no static remote against a server on `gw` whose identities file
+gives its key a `mappings` policy, and add and remove mappings with `chisel mapping` while it
+runs. Refusals are asserted by code, as the CLI prints them.
+
+| Test | What it proves |
+|---|---|
+| `TestMappingsForwardTCPAndUDPToAnInternalTarget` | Forward mappings (TCP, and UDP with `/udp`) added at run time reach `target-c`; `list` shows them active; `remove` closes one and leaves the other. |
+| `TestMappingsReverseReachesTheClientFromTheInternalNetwork` | Reverse mappings, TCP and UDP, bind on the gateway's internal address and reach the edge client's service from `target-c`; `remove` closes the bind. |
+| `TestMappingsPolicyRefusals` | A destination, port or bind outside the policy is `denied`; an id in use is `duplicate`, an unknown one `not found`, one past `max` is `limit`; none opens anything, and `--replace` changes a mapping in place. |
+| `TestMappingsThroughAChainOfHops` | The same, to the last hop of a `--chain` two hops away, under that server's policy. |
+
 Not covered here, and why:
 
 - **Ping through the packet channel.** The client binary opens no packet device yet (a TUN fd is
   crs-10g.4's), and a userspace-mode client has no ICMP, so only a hand-written peer can drive
   the channel; `conformance/ext/vpn_test.go` does, on loopback.
-- **Dynamic mappings** (decision 0011). They are added and removed through the embedding API
-  only: the CLI has no control socket (`chisel client --control`, 0011 §8) to drive them from
-  outside a process. They are tested in process (`crates/client/tests/mappings.rs`).
 
 The negative control is also checked itself: `make e2e-flat` runs it with `compose.flat.yaml`,
 which puts every container on one network, and requires it to fail.
