@@ -7,7 +7,7 @@
 
 use std::future::Future;
 use std::io::{self, ErrorKind};
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -18,7 +18,6 @@ use chisel_core::mappings::Proto;
 use chisel_core::offers::{
     Limits as OfferLimits, Offer, OfferReply, OfferRequest, Registry as OfferRegistry,
 };
-use chisel_core::policy::Consumer;
 use chisel_core::vpn::pool::Addresses;
 use chisel_core::vpn::{Prefix, SetupReply, SetupRequest, VpnPolicy, grant, granted_mtu, inspect};
 use chisel_tunnel::packets;
@@ -86,12 +85,8 @@ impl LiveFlows {
         let mut closed = Vec::new();
         for flow in self.0.lock().unwrap().open.values_mut() {
             let allowed = grant.is_some_and(|g| {
-                let consumer = Consumer::Identity {
-                    name,
-                    address: g.addresses.map(|a| IpAddr::V4(a.v4)),
-                };
                 g.policy
-                    .decide(&consumer, &g.global, flow.dst, flow.proto)
+                    .decide(&g.consumer(name), &g.global, flow.dst, flow.proto)
                     .is_ok()
             });
             if let (false, Some(kill)) = (allowed, flow.kill.take()) {
@@ -371,13 +366,9 @@ impl LivePolicy {
         let Some(grant) = &self.current else {
             return false;
         };
-        let consumer = Consumer::Identity {
-            name: &self.name,
-            address: grant.addresses.map(|a| IpAddr::V4(a.v4)),
-        };
         grant
             .policy
-            .decide_host(&consumer, &grant.global, info.dst)
+            .decide_host(&grant.consumer(&self.name), &grant.global, info.dst)
             .is_ok()
     }
 }

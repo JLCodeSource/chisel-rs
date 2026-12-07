@@ -5,7 +5,7 @@ use std::sync::{Arc, RwLock};
 
 use chisel_core::identities::{Identity, fingerprint, parse_identities};
 use chisel_core::log::Logger;
-use chisel_core::policy::{Lists, parse_lists};
+use chisel_core::policy::{Consumer, Lists, parse_lists};
 use chisel_core::vpn::VpnPolicy;
 use chisel_core::vpn::pool::{Addresses, Pool, Wanted};
 use russh::keys::PublicKey;
@@ -40,6 +40,16 @@ pub struct VpnGrant {
     pub addresses: Option<Addresses>,
     /// The global lists (0013 §10) of the same reload.
     pub global: Arc<Lists>,
+}
+
+impl VpnGrant {
+    /// The consumer of `name`'s flows, matched by its identity and pool address.
+    pub fn consumer<'a>(&self, name: &'a str) -> Consumer<'a> {
+        Consumer::Identity {
+            name,
+            address: self.addresses.map(|a| std::net::IpAddr::V4(a.v4)),
+        }
+    }
 }
 
 /// The live identities index, swapped whole by [`Identities::reload`].
