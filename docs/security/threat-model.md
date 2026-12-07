@@ -178,7 +178,8 @@ and each should land with the named test.
 A new trust boundary: **the server's LAN segment**. A client with `vpn.l2` is a bridge port on it, so the
 client and every host on the segment are one broadcast domain. Nothing is built: each mitigation is a
 requirement on the implementation beads of 0014, with the named test, and the mode is off unless the server
-runs `--vpn-l2`, the identity has an `l2` entry and the client asks.
+runs `--vpn-l2`, the identity has an `l2` entry and the client asks. Having the TAP pool on the box is never
+enough: 0014 §11 (crs-o4mp) makes the pool the service user's alone and L2 a key-identity grant (T-L2-10 to 14).
 
 | Id | Threat | Mitigation (design) |
 |---|---|---|
@@ -191,6 +192,11 @@ runs `--vpn-l2`, the identity has an `l2` entry and the client asks.
 | T-L2-7 | **T**: malformed frames, oversize frames, 802.1Q tags | length-checked framing closes the channel; a tagged frame is dropped (VLANs are the bridge port's PVID); fuzzing: crs-wwxa.6 |
 | T-L2-8 | **I**: a client sees the LAN's broadcast, multicast and ARP traffic | inherent to being on the segment; the broadcast budget and the optional `strict` mode (0014 §10) reduce it, they do not remove it. Accepted when the identity is granted L2 |
 | T-L2-9 | **R**: no trail of what a client did on the LAN | per-reason drop counters in `stats`, rate-limited logs naming identity and MAC (0014 §7); LAN-side evidence is the bridge's own |
+| T-L2-10 | **E**: another local user attaches to a pool TAP, or a TAP is shared or already open | pool TAPs are persistent, owned by the chisel service user and group only, in the one named bridge; chisel checks owner, group, flags, master and `EBUSY` at start and at each claim, refuses and logs the cause, never repairs (0014 §11.1); test: a second local user cannot open a pool TAP |
+| T-L2-11 | **E**: a local process or `@local` consumer reaches the LAN through the server | there is no local proxy, listener or control-socket path into L2; frames reach a TAP only through an authorised session (0014 §11.1) |
+| T-L2-12 | **S/E**: a password user, the shared `--auth` user or an unauthorised identity gets L2 | `l2` is a key-identity grant only: an `l2` entry on a password user fails the load, a password session is refused with the reason; optional `require-pq` (crs-nuc5) and `require-client-cert` (crs-d222) per identity or server (0014 §11.2) |
+| T-L2-13 | **E**: a revoked or expired identity keeps the LAN | grants may expire (`not-after`); removal, key change or expiry closes the channel and session before the next frame, the pump re-checks the identity generation per frame, and no frame is written to the TAP after revocation (0014 §11.2) |
+| T-L2-14 | **R/E**: two identities share a TAP, or an attach leaves no trace | one TAP per session, never shared, MAC pinned for the claim; `l2 attach`, `l2 detach` and `l2 refused` audit lines with identity, key fingerprint, TAP, MAC, peer and cause, rate-limited (0014 §11.3) |
 
 ### 4.9 Fleet admin (0015, as designed, proposed)
 
