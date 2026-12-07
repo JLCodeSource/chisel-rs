@@ -1,6 +1,6 @@
 //! One client connection: WebSocket upgrade, SSH server, `config` handshake, `chisel` channels.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -33,6 +33,7 @@ use crate::handshake::{channel_allowed, check_config, version_mismatch};
 use crate::http::{Backend, Head, RequestLog, Route, reject, serve_plain};
 use crate::identities::{Identities, Principal, VpnGrant};
 use crate::log::{debug, info};
+use crate::offer_flows::{Flow as HubFlow, FlowError, Origin as HubOrigin};
 use crate::reverse::bind_reverse;
 use crate::users::Users;
 use crate::vpn::{Egress, LivePolicy, serve_packets, serve_udp_flow};
@@ -910,10 +911,24 @@ impl ChiselHandler {
     }
 }
 
+/// Where a VPN flow goes (0013 §6).
+enum VpnTarget {
+    /// Dialled from the server's own network.
+    Egress(SocketAddr),
+    /// Into an offer, through its owner's client.
+    Hub(SocketAddr, HubFlow),
+}
+
 impl ChiselHandler {
-    /// The destination of a `vpn-<kind>@D` open with extra data `data`, after setup and
-    /// within the identity's live policy (0007 §2.3, §7); otherwise the refusal, logged.
-    fn vpn_flow_dst(&self, proto: Proto, data: &[u8]) -> Result<SocketAddr, ChannelOpenFailure> {
+    /// Where a flow of this session goes (0013 §6): into an owned offer, to its owner, when the
+    /// client has a `reach` rule for it, and otherwise by the server's egress under `allow`. An
+    /// owned offer wins over egress, and a flow into an offer that nobody serves is refused,
+    /// never dialled from the server's own network (§8).
+    async fn vpn_flow_target(
+        &self,
+        proto: Proto,
+        data: &[u8],
+    ) -> Result<VpnTarget, ChannelOpenFailure> {
         let (id, who) = (self.id, self.who());
         if self.vpn_mtu.is_none() {
             debug!(
@@ -925,30 +940,63 @@ impl ChiselHandler {
         let dst = serde_json::from_slice::<vpn::FlowOpen>(data)
             .map_err(|e| prohibited(&format!("invalid vpn flow: {e}")))?
             .dst;
-        if let Err(why) = self.vpn_decide(dst, proto) {
+        let grant = self.vpn_grant();
+        let denied = |label: &str, why: &str| {
+            let why = if why.is_empty() {
+                String::new()
+            } else {
+                format!(": {why}")
+            };
             info!(
                 self.options.log,
-                "session#{id}: vpn: Denied {proto} flow to {dst} for {who} (policy): {why}"
+                "session#{id}: vpn: Denied {proto} flow to {dst} for {who} ({label}){why}"
             );
+        };
+        if let (Some(offers), Some(grant), Some(identity)) =
+            (&self.options.vpn_offers, &grant, &self.identity)
+        {
+            let origin = HubOrigin {
+                via: identity.name.clone(),
+                address: grant.addresses.map(|a| match dst.ip() {
+                    IpAddr::V4(_) => IpAddr::V4(a.v4),
+                    IpAddr::V6(_) => IpAddr::V6(a.v6),
+                }),
+            };
+            match offers.open_hub(&grant.policy, &origin, dst, proto).await {
+                Ok(flow) => return Ok(VpnTarget::Hub(dst, flow)),
+                // Not an offered network: an ordinary flow, below.
+                Err(FlowError::NotOffered) => {}
+                Err(FlowError::Denied(why)) => {
+                    denied("policy", &why);
+                    return Err(prohibited(&format!("vpn flow to {dst} not allowed")));
+                }
+                Err(FlowError::Offline | FlowError::Reserved) => {
+                    denied("offered network", "");
+                    return Err(prohibited(&format!(
+                        "vpn flow to {dst} not allowed: in an offered network"
+                    )));
+                }
+                Err(FlowError::Limit) => {
+                    denied("owner at its flow limit", "");
+                    return Err(ChannelOpenFailure::Other {
+                        code: 4,
+                        reason: format!("too many vpn flows to the client that offers {dst}"),
+                    });
+                }
+                Err(FlowError::Refused(text)) => return Err(prohibited(&text)),
+                Err(FlowError::Failed(text)) => {
+                    return Err(ChannelOpenFailure::Other {
+                        code: 2,
+                        reason: text,
+                    });
+                }
+            }
+        }
+        if let Err(why) = self.vpn_decide(dst, proto) {
+            denied("policy", &why);
             return Err(prohibited(&format!("vpn flow to {dst} not allowed")));
         }
-        // 0013 §8: an offered or offerable prefix is never reached through the server's own
-        // network. Hub routing to the owner is crs-10g.25's.
-        if self
-            .options
-            .vpn_offers
-            .as_ref()
-            .is_some_and(|offers| offers.is_offered(dst.ip()))
-        {
-            info!(
-                self.options.log,
-                "session#{id}: vpn: Denied {proto} flow to {dst} for {who} (offered network)"
-            );
-            return Err(prohibited(&format!(
-                "vpn flow to {dst} not allowed: in an offered network"
-            )));
-        }
-        Ok(dst)
+        Ok(VpnTarget::Egress(dst))
     }
 
     /// `vpn-tcp@D` (0007 §2.3, §4, §7): after setup, dial a destination the identity's live
@@ -959,8 +1007,13 @@ impl ChiselHandler {
         data: &[u8],
         reply: server::ChannelOpenHandle,
     ) {
-        let dst = match self.vpn_flow_dst(Proto::Tcp, data) {
-            Ok(dst) => dst,
+        let dst = match self.vpn_flow_target(Proto::Tcp, data).await {
+            Ok(VpnTarget::Egress(dst)) => dst,
+            Ok(VpnTarget::Hub(dst, flow)) => {
+                return self
+                    .pipe_hub_flow(channel, reply, Proto::Tcp, dst, flow)
+                    .await;
+            }
             Err(refusal) => return reply.reject(refusal).await,
         };
         if self
@@ -991,8 +1044,13 @@ impl ChiselHandler {
         data: &[u8],
         reply: server::ChannelOpenHandle,
     ) {
-        let dst = match self.vpn_flow_dst(Proto::Udp, data) {
-            Ok(dst) => dst,
+        let dst = match self.vpn_flow_target(Proto::Udp, data).await {
+            Ok(VpnTarget::Egress(dst)) => dst,
+            Ok(VpnTarget::Hub(dst, flow)) => {
+                return self
+                    .pipe_hub_flow(channel, reply, Proto::Udp, dst, flow)
+                    .await;
+            }
             Err(refusal) => return reply.reject(refusal).await,
         };
         let limits = self.options.udp;
@@ -1038,6 +1096,33 @@ impl ChiselHandler {
                 counts.received,
                 counts.dropped
             );
+        });
+    }
+
+    /// Pipe `channel`, a client's flow, to `flow`, the same flow towards the client that
+    /// offers `dst` (0013 §6). Both ends carry the same framing, so the bytes pass as they are.
+    async fn pipe_hub_flow(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: server::ChannelOpenHandle,
+        proto: Proto,
+        dst: SocketAddr,
+        flow: HubFlow,
+    ) {
+        let (id, log) = (self.id, self.options.log.clone());
+        debug!(
+            log,
+            "session#{id}: vpn: {proto} flow to {dst} for {} via {}",
+            self.who(),
+            flow.owner
+        );
+        reply.accept().await;
+        let conns = self.conns.clone();
+        self.spawn(async move {
+            let mut flow = flow;
+            let mut channel = channel.into_stream();
+            let report = |l: String| debug!(log, "session#{id}: vpn: {l}");
+            counted_pipe(&conns, &mut channel, &mut flow.stream, report).await;
         });
     }
 

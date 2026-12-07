@@ -125,6 +125,8 @@ pub enum FlowError {
 /// An open flow: the channel, and its place among its owner's flows while it lives.
 pub struct Flow {
     pub stream: OfferStream,
+    /// The identity serving it.
+    pub owner: String,
     _slot: Slot,
 }
 
@@ -280,6 +282,7 @@ impl Offers {
             .map_err(FlowError::from)?;
         Ok(Flow {
             stream,
+            owner: owner.to_owned(),
             _slot: slot,
         })
     }
