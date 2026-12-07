@@ -3,7 +3,7 @@
 
 mod chain;
 pub mod client;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod control;
 mod headers;
 pub mod server;
