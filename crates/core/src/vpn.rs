@@ -668,6 +668,32 @@ mod tests {
         }
     }
 
+    /// 0013 §15.1: `domains` and `resolvers` belong to an `offer` rule alone; on `reach` or
+    /// `deny` they fail the load, and on `offer` they load.
+    #[test]
+    fn domains_and_resolvers_load_only_on_an_offer_rule() {
+        let named = |field: &str| {
+            serde_json::json!([{"to": "192.168.1.0/24", field: if field == "domains" {
+                serde_json::json!(["home.lan"])
+            } else {
+                serde_json::json!(["192.168.1.1"])
+            }}])
+        };
+        for field in ["domains", "resolvers"] {
+            let offer = policy_json(serde_json::json!({"offer": named(field)}));
+            assert!(offer.is_ok(), "{field} on offer: {offer:?}");
+            for place in ["reach", "deny"] {
+                let mut policy = serde_json::json!({"allow": ["10.0.0.0/8"]});
+                policy[place] = named(field);
+                let err = policy_json(policy).unwrap_err();
+                assert!(
+                    err.contains(field) && err.contains("offer"),
+                    "{place}: {err}"
+                );
+            }
+        }
+    }
+
     /// 0007 §2: `vpn`, version 1, with wire names of its own.
     #[test]
     fn the_vpn_capability_is_version_1_with_wire_names() {
