@@ -79,7 +79,7 @@ A release is a merge of `dev` into `main`, then a tag on that merge commit.
 1. **On `dev`, through a bead PR as usual:** bump the crate versions and write the CHANGELOG section, then run the pre-release checks (`docs/publishing.md`).
 2. **Release PR:** open a PR from `dev` into `main` (`gh api repos/JLCodeSource/chisel-rs/pulls -f title='Release vX.Y.Z' -f head=dev -f base=main -f body=...`). Wait for its checks: every required one, gates included (see "Branch protection").
 3. **Merge with a merge commit** (`merge_method=merge`). Never squash or rebase: `main`'s first-parent history is then one merge per release, and every commit on `dev` keeps its SHA. `main`'s tree after the merge is exactly `dev`'s.
-4. **Tag `main`:** `git fetch origin && git tag -a vX.Y.Z -m 'chisel-rs vX.Y.Z' origin/main && git push origin vX.Y.Z`. `release.yml` drafts the GitHub release; publishing it publishes the crates (`docs/publishing.md`).
+4. **Tag `main`:** `git fetch origin && git tag -a vX.Y.Z -m 'chisel-rs vX.Y.Z' origin/main && git push origin vX.Y.Z`. `release.yml` drafts the GitHub release; publishing it starts `Publish crates`, whose publish job **waits** for the maintainer to approve the `crates-io` environment (the user approves it; `docs/publishing.md`).
 5. **Nothing flows back.** `dev` is an ancestor of `main` after the merge, so the next release merge is conflict-free and `dev` needs no back-merge. (The binary's version comes from `Cargo.toml`, not from `git describe`, so `dev` not seeing the tag changes nothing.)
 
 The user approves each release; the orchestrator prepares the release PR and hands it over (merges need the user, see AGENTS.md).

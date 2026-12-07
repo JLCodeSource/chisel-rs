@@ -30,8 +30,13 @@ run `cargo publish` or `cargo login`, and never handle a crates.io token.
    the `vX.Y.Z` tag on that merge commit. `release.yml` builds the archives and drafts the
    GitHub release.
 2. Review the draft and publish it.
-3. The `release: published` event starts `Publish crates`. If the `crates-io` environment
-   requires approval, approve the run. The crates follow.
+3. The `release: published` event starts `Publish crates`. The `crates-io` environment
+   requires the maintainer's approval, so the publish job sits **waiting** (Actions → the
+   `Publish crates` run for the release, titled with the release name → Review deployments)
+   until it is approved. The crates follow. The event does fire for a draft that
+   `release.yml` created with `GITHUB_TOKEN` and a person then published (v0.3.0's run,
+   crs-5vip); a run that shows only the path filter and the gate and waits is that run, not a
+   missing trigger.
 
 The job, which only runs in `JLCodeSource/chisel-rs` (never from a fork):
 
@@ -53,7 +58,10 @@ brand-new crate names) is retried with a doubling backoff capped at 10 minutes, 
 all. After each upload it waits until the API shows the crate before publishing the next.
 
 To publish an existing release tag, or to resume a failed run, start the workflow by hand
-(Actions → Publish crates → Run workflow) with the tag, e.g. `v0.1.0`.
+(Actions → Publish crates → Run workflow) with the tag, e.g. `v0.1.0`. A `workflow_dispatch`
+run is no substitute for approving the release run, it is a second run: cancel the release
+run that is still waiting (or approve it too: it skips the crates already on crates.io), so
+no stale run stays pending.
 
 ### Which credential runs when
 
