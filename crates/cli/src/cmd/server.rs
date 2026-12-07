@@ -154,6 +154,7 @@ impl ServerArgs {
         if self.vpn_policy.is_some() {
             used.push("--vpn-policy");
         }
+        used.extend(self.offer_flags());
         used
     }
 
@@ -173,6 +174,7 @@ impl ServerArgs {
         if self.vpn {
             used.push("--vpn");
         }
+        used.extend(self.offer_flags());
         used
     }
 
@@ -200,9 +202,27 @@ impl ServerArgs {
             .map_err(|e| format!("invalid value for flag --vpn-offer-hold: {e}"))
     }
 
+    /// The offer flags given (decision 0013), as `--name`, `--vpn-offer` first.
+    fn offer_flags(&self) -> Vec<&'static str> {
+        [
+            (self.vpn_offer, "--vpn-offer"),
+            (self.vpn_offer_socks.is_some(), "--vpn-offer-socks"),
+            (self.vpn_offer_http.is_some(), "--vpn-offer-http"),
+            (!self.vpn_offer_local.is_empty(), "--vpn-offer-local"),
+            (self.vpn_offer_max_flows.is_some(), "--vpn-offer-max-flows"),
+            (self.vpn_offer_hold.is_some(), "--vpn-offer-hold"),
+        ]
+        .into_iter()
+        .filter_map(|(given, flag)| given.then_some(flag))
+        .collect()
+    }
+
     /// The `--vpn-offer-*` flags without `--vpn-offer`: a usage error naming the first.
     pub fn offer_flags_need_offer(&self) -> Result<(), String> {
-        todo!()
+        match self.offer_flags().iter().find(|f| **f != "--vpn-offer") {
+            Some(flag) if !self.vpn_offer => Err(format!("flag {flag} requires --vpn-offer")),
+            _ => Ok(()),
+        }
     }
 
     /// `--vpn-pool` and `--vpn-dns` without `--vpn`: a usage error naming the first.
@@ -210,6 +230,7 @@ impl ServerArgs {
         let given = [
             (!self.vpn_pool.is_empty(), "--vpn-pool"),
             (!self.vpn_dns.is_empty(), "--vpn-dns"),
+            (self.vpn_offer, "--vpn-offer"),
         ];
         match given.iter().find(|(set, _)| *set) {
             Some((_, flag)) if !self.vpn => Err(format!("flag {flag} requires --vpn")),
@@ -271,6 +292,13 @@ fn config(
     config.vpn_pool = args.vpn_pool.clone();
     config.vpn_dns = args.vpn_dns.clone();
     config.vpn_policy = args.vpn_policy.clone().unwrap_or_default();
+    config.vpn_offer = args.vpn_offer;
+    config.vpn_offer_socks = args.vpn_offer_socks.clone().unwrap_or_default();
+    config.vpn_offer_http = args.vpn_offer_http.clone().unwrap_or_default();
+    config.vpn_offer_local = args.vpn_offer_local.clone();
+    if let Some(max) = args.vpn_offer_max_flows {
+        config.vpn_offer_max_flows = max;
+    }
     config
 }
 
@@ -298,8 +326,11 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
     super::warnings::warn_server(&args);
     let keepalive = chisel_core::duration::parse_duration(&args.keepalive)
         .map_err(|e| format!("invalid value for flag --keepalive: {e}"))?;
-    let server = Server::new(config(&args, keepalive, &|k| std::env::var(k).ok()))
-        .map_err(|e| e.to_string())?;
+    let mut config = config(&args, keepalive, &|k| std::env::var(k).ok());
+    if let Some(hold) = args.offer_hold()? {
+        config.vpn_offer_hold = hold;
+    }
+    let server = Server::new(config).map_err(|e| e.to_string())?;
     let (host, port) = listen_addr(&args);
     if args.pid {
         chisel_core::pid::write_pid_file()?;
@@ -406,7 +437,7 @@ mod tests {
             ]
         );
         assert_eq!(args.offer_flags_need_offer(), Ok(()));
-        let mut config = config_of(&args);
+        let config = config_of(&args);
         assert!(config.vpn_offer);
         assert_eq!(config.vpn_offer_socks, "127.0.0.1:1080");
         assert_eq!(config.vpn_offer_http, "8080");
@@ -416,7 +447,6 @@ mod tests {
             args.offer_hold(),
             Ok(Some(std::time::Duration::from_secs(120)))
         );
-        config.vpn_offer = false;
         let without = ServerArgs {
             vpn_offer: false,
             ..args
