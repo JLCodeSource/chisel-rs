@@ -97,20 +97,37 @@ func ip(t *testing.T, svc string) string {
 	return ipsOf(t, svc)[0]
 }
 
-// identityServer starts a chisel-rs server on svc (port 8081, as `name`, with the extra flags)
-// whose identity alice has a fresh key and the given permissions (the identities file's other
-// fields), and puts the key in the client's container at /tmp/id_ed25519. It returns once the
-// server listens.
-func identityServer(t *testing.T, svc, name, flags string, permissions map[string]any) {
+// user is an identity of a test server: the container its client runs in, and the identities
+// file's fields for it other than its key.
+type user struct {
+	home        string
+	permissions map[string]any
+}
+
+// identitiesServer starts a chisel-rs server on svc (port 8081, as `name`, with the extra
+// flags) with one identity for each of users, each with a fresh key, and puts every key in its
+// user's home container at /tmp/id_ed25519. It returns once the server listens.
+func identitiesServer(t *testing.T, svc, name, flags string, users map[string]user) {
 	t.Helper()
-	private, public := newKey(t)
-	permissions["keys"] = []string{public}
-	ids, _ := json.Marshal(map[string]any{"alice": permissions})
-	put(t, "client", "/tmp/id_ed25519", private)
-	put(t, svc, "/tmp/identities.json", string(ids))
+	ids := map[string]any{}
+	for who, u := range users {
+		private, public := newKey(t)
+		u.permissions["keys"] = []string{public}
+		ids[who] = u.permissions
+		put(t, u.home, "/tmp/id_ed25519", private)
+	}
+	file, _ := json.Marshal(ids)
+	put(t, svc, "/tmp/identities.json", string(file))
 	process(t, svc, name, "chisel-rs server --port 8081 --extended --extension-domain "+domain+
 		" --identities /tmp/identities.json "+flags)
 	waitLog(t, svc, name, "Listening")
+}
+
+// identityServer is identitiesServer for one identity, alice, whose client runs in the
+// client's container, with the given permissions.
+func identityServer(t *testing.T, svc, name, flags string, permissions map[string]any) {
+	t.Helper()
+	identitiesServer(t, svc, name, flags, map[string]user{"alice": {"client", permissions}})
 }
 
 // vpn starts a chisel-rs server with --vpn on container svc (port 8080 is the hop servers'
@@ -133,14 +150,22 @@ func socksAnswers(t *testing.T, proto, expect, addr string) {
 	must(t, "client", "probe", "socks-"+proto, "-expect", expect, vpnSocksAddr, addr)
 }
 
-// socksRefuses checks that the proxy's answer to a TCP connect to addr is SOCKS5 reply code.
+// socksRefuses checks that the VPN's proxy's answer to a TCP connect to addr is SOCKS5 reply
+// code.
 func socksRefuses(t *testing.T, code int, addr string) {
 	t.Helper()
-	out, err := run("client", "probe", "socks-tcp", "-wait", "1s", vpnSocksAddr, addr)
+	socksRefusesFrom(t, "client", vpnSocksAddr, code, addr)
+}
+
+// socksRefusesFrom checks that the SOCKS5 proxy at `proxy`, asked from container `from` to
+// connect to addr over TCP, answers with reply code.
+func socksRefusesFrom(t *testing.T, from, proxy string, code int, addr string) {
+	t.Helper()
+	out, err := run(from, "probe", "socks-tcp", "-wait", "1s", proxy, addr)
 	if err == nil {
-		t.Errorf("the VPN reached %s, which it must not:\n%s", addr, out)
+		t.Errorf("%s reached %s through %s, which it must not:\n%s", from, addr, proxy, out)
 	} else if want := fmt.Sprintf("socks reply code %d", code); !strings.Contains(out, want) {
-		t.Errorf("the VPN's answer for %s is not %q:\n%s", addr, want, out)
+		t.Errorf("the answer of %s for %s is not %q:\n%s", proxy, addr, want, out)
 	}
 }
 

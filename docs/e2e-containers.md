@@ -75,6 +75,18 @@ runs. Refusals are asserted by code, as the CLI prints them.
 | `TestMappingsPolicyRefusals` | A destination, port or bind outside the policy is `denied`; an id in use is `duplicate`, an unknown one `not found`, one past `max` is `limit`; none opens anything, and `--replace` changes a mapping in place. |
 | `TestMappingsThroughAChainOfHops` | The same, to the last hop of a `--chain` two hops away, under that server's policy. |
 
+The reverse-VPN scenarios (`e2e/reverse_vpn_test.go`, [decision 0013](decisions/0013-reverse-vpn.md))
+turn the VPN round: `lab`, a client on `hop1` (which is on `transit-a`), offers `target-a`'s
+address to a server on `gw`, which has no way to `transit-a`. The server serves the offer proxies
+on its loopback and lets them (`@local`) reach that address. No new container is needed: the
+offering clients run in `hop1` and `client`, beside what is already there.
+
+| Test | What it proves |
+|---|---|
+| `TestReverseVpnServerSideAppReachesTheClientsNetwork` | An app on `gw` reaches `target-a` through the SOCKS5 and HTTP offer proxies, which neither it nor the server can reach directly. `target-c`, on `gw`'s own network, is not in the offer: SOCKS5 reply 3 and HTTP 502, at once, never egressed. A port the client does not offer is refused (reply 2). Once the offering client is gone its offer is host unreachable (reply 4). |
+| `TestReverseVpnHubRoutesBetweenClientsUnderAReachRule` | A VPN client (`bob`, on the edge) reaches `target-a` through the server under a `reach` rule that names `lab`, port 7000 over TCP; the server logs the flow `via lab`. The same address's other port and UDP are refused by the policy (reply 2 and no reply) though `bob`'s `allow` covers the address: the offer wins, and nothing is sent through the server's network. A destination outside the routes is unreachable (reply 3). |
+| `TestReverseVpnOverlapIsReportedToTheCLI` | A second client offering an address `lab` owns is refused `overlap`, its CLI says `server refused offer ...`, and `lab`'s offer keeps working. |
+
 Not covered here, and why:
 
 - **Ping through the packet channel.** The client binary opens no packet device yet (a TUN fd is
