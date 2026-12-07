@@ -108,6 +108,9 @@ pub struct ClientArgs {
     /// `chisel mapping`; needs `--extended`.
     #[arg(long)]
     pub control: Option<String>,
+    /// Offer only hybrid post-quantum key exchange, in SSH and in TLS; needs `--extended`.
+    #[arg(long)]
+    pub require_pq: bool,
 }
 
 impl ClientArgs {
@@ -124,6 +127,7 @@ impl ClientArgs {
             (self.vpn_tun_fd.is_some(), "--vpn-tun-fd"),
             (!self.vpn_offer.is_empty(), "--vpn-offer"),
             (self.control.is_some(), "--control"),
+            (self.require_pq, "--require-pq"),
         ]
         .into_iter()
         .filter_map(|(given, flag)| given.then_some(flag))
@@ -256,6 +260,7 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
     }
     config.identity = args.identity.unwrap_or_default();
     config.vpn = vpn;
+    config.require_pq = args.require_pq;
     let client = std::sync::Arc::new(Client::new(config).map_err(|e| e.to_string())?);
     // Go writes it after building the client, before connecting (main.go:356).
     if args.pid {
@@ -533,6 +538,17 @@ mod tests {
             "invalid value for flag --vpn-route: invalid prefix \"10.0.0.1/8\": address has \
              bits set beyond the prefix length"
         );
+    }
+
+    /// crs-nuc5: `--require-pq` is an extension flag and reaches the config.
+    #[test]
+    fn require_pq_is_an_extension_flag_passed_to_the_config() {
+        let args = parse(&["--extended", "--require-pq", "http://x", "1"]).unwrap();
+        assert_eq!(args.extension_flags(), ["--require-pq"]);
+        assert!(args.require_pq);
+        let args = parse(&["http://x", "1"]).unwrap();
+        assert!(!args.require_pq);
+        assert!(args.extension_flags().is_empty());
     }
 
     /// The VPN flags are extension flags, and routes need the proxy.

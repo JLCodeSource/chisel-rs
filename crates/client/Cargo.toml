@@ -37,3 +37,4 @@ smoltcp = { version = "0.12", default-features = false, features = ["std", "medi
 chisel-server.workspace = true
 # Unpublished, and with no version, so `cargo package` drops it (crs-3cx5).
 chisel-test-keys = { path = "../test-keys" }
+rcgen = "0.14.10"

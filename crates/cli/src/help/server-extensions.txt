@@ -63,3 +63,9 @@
                  How long an offer stays owned after its client's last session ends
                  (default 10m). Its flows fail at once meanwhile.
 
+  --require-pq   Offer only hybrid post-quantum key exchange: in SSH
+                 mlkem768x25519-sha256, in TLS (--tls-key, --tls-cert, --tls-domain)
+                 X25519MLKEM768 or secp256r1MLKEM768. A client that cannot do it fails the
+                 handshake instead of falling back to a classical exchange, so older
+                 clients (a Go chisel built on an old x/crypto, any TLS stack without
+                 ML-KEM) are refused. Off by default. Requires --extended.

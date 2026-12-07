@@ -76,6 +76,12 @@ pub struct Config {
     /// the server removed, for instance after a policy change (decision 0011 §5); they then
     /// show as [`MappingState::Failed`](crate::MappingState::Failed). Default 30 s.
     pub mappings_list_interval: Duration,
+    /// Offer only hybrid post-quantum key exchange, in SSH (`mlkem768x25519-sha256`) and in
+    /// TLS (`X25519MLKEM768`, `secp256r1MLKEM768`), on every hop: a server that cannot do it
+    /// fails the handshake instead of the connection falling back to a classical exchange.
+    /// Off by default, because it refuses older peers. A local restriction of what the client
+    /// offers, so it is not an extension and works with or without `extended`.
+    pub require_pq: bool,
 }
 
 /// A jump hop of a chain (decision 0012 §4): its server and the per-connection settings of
@@ -148,6 +154,7 @@ impl std::fmt::Debug for Config {
             .field("identity", &Secret(&self.identity))
             .field("vpn", &self.vpn)
             .field("mappings_list_interval", &self.mappings_list_interval)
+            .field("require_pq", &self.require_pq)
             .finish()
     }
 }
@@ -174,6 +181,7 @@ impl Default for Config {
             identity: String::new(),
             vpn: None,
             mappings_list_interval: crate::mappings::LIST_EVERY,
+            require_pq: false,
         }
     }
 }
@@ -339,17 +347,29 @@ struct Endpoint {
     keepalive: Duration,
 }
 
+/// The settings `Config` and `Hop` share for reaching one server, besides its URL and TLS.
+struct Link {
+    auth: String,
+    fingerprint: String,
+    headers: Vec<(String, String)>,
+    keepalive: Duration,
+}
+
 impl Endpoint {
     /// Checks the credentials, then loads the TLS files for an `https` server (Go's order).
     fn new(
         server: ServerUrl,
-        auth: String,
-        fingerprint: String,
-        headers: Vec<(String, String)>,
+        link: Link,
         tls: &TlsConfig,
-        keepalive: Duration,
+        require_pq: bool,
         log: Logger,
     ) -> Result<Endpoint, Error> {
+        let Link {
+            auth,
+            fingerprint,
+            headers,
+            keepalive,
+        } = link;
         if non_empty(&auth).is_some_and(|a| parse_auth(a).0.is_empty()) {
             return Err(Error::Auth(
                 "invalid auth string, expected <user>:<pass>".into(),
@@ -364,6 +384,7 @@ impl Endpoint {
                         ca: non_empty(&tls.ca),
                         cert: non_empty(&tls.cert),
                         key: non_empty(&tls.key),
+                        require_pq,
                     },
                     &log,
                 )
@@ -415,6 +436,10 @@ struct Prepared {
     extensions: Option<Negotiation>,
     /// The current connection's agreed extensions, for [`Client::extensions`].
     agreed: Agreed,
+    /// [`Config::require_pq`], for the SSH settings of every connection.
+    require_pq: bool,
+    /// The current connection's key exchanges, for [`Client::negotiated`].
+    negotiated: connect::Agreement,
     /// VPN mode (decision 0007): `Some` with [`Config::vpn`].
     vpn: Option<Arc<crate::vpn::Vpn>>,
     /// The dynamic mappings (decision 0011 §8, §9).
@@ -465,11 +490,14 @@ impl Client {
             .map(|v| Arc::new(crate::vpn::Vpn::new(v, log.clone())));
         let mut last = Endpoint::new(
             server,
-            config.auth,
-            config.fingerprint,
-            config.headers,
+            Link {
+                auth: config.auth,
+                fingerprint: config.fingerprint,
+                headers: config.headers,
+                keepalive: config.keepalive,
+            },
             &config.tls,
-            config.keepalive,
+            config.require_pq,
             log.clone(),
         )?;
         last.identity = identity;
@@ -484,11 +512,14 @@ impl Client {
                         let hop_log = log.fork(format_args!("hop#{}({})", i + 1, server.host_port));
                         Endpoint::new(
                             server,
-                            hop.auth,
-                            hop.fingerprint,
-                            hop.headers,
+                            Link {
+                                auth: hop.auth,
+                                fingerprint: hop.fingerprint,
+                                headers: hop.headers,
+                                keepalive: hop.keepalive,
+                            },
                             &hop.tls,
-                            hop.keepalive,
+                            config.require_pq,
                             hop_log,
                         )
                     })
@@ -517,6 +548,8 @@ impl Client {
                 retry,
                 extensions,
                 agreed: Agreed::default(),
+                require_pq: config.require_pq,
+                negotiated: connect::Agreement::default(),
                 vpn,
                 mappings: Arc::new(crate::mappings::Mappings::new(
                     log.clone(),
@@ -567,6 +600,8 @@ impl Client {
                 ws_timeout: Some(env_duration(&env, "WS_TIMEOUT", Duration::from_secs(45))),
                 extensions: p.extensions.as_ref(),
                 agreed: Some(&p.agreed),
+                negotiated: Some(&p.negotiated),
+                require_pq: p.require_pq,
                 vpn: p.vpn.as_ref(),
                 mappings: Some(&p.mappings),
                 ..connect::Options::default()
@@ -580,6 +615,7 @@ impl Client {
                     // Each hop offers extensions; `Client::extensions` reports the last hop's.
                     opts: connect::Options {
                         agreed: None,
+                        negotiated: None,
                         vpn: None,
                         mappings: None,
                         ..hop.options(base)
@@ -637,6 +673,17 @@ impl Client {
     pub fn extensions(&self) -> Option<Extensions> {
         self.prepared
             .agreed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The key exchanges the current connection agreed (crs-nuc5): the SSH exchange, and the
+    /// TLS group of a `wss://` connection. `None` while not connected. A chain reports its last
+    /// hop's. See [`crate::Negotiated::post_quantum`] and [`Config::require_pq`].
+    pub fn negotiated(&self) -> Option<crate::Negotiated> {
+        self.prepared
+            .negotiated
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()

@@ -45,3 +45,10 @@ targetRules = ["private-key"]
 paths = [
   '''^e2e/vpn_test\.go$''',
 ]
+
+[[allowlists]]
+description = "The name of the TLS key-exchange group X25519MLKEM768 (a public algorithm name), which the generic-api-key rule reads as a key next to the words 'key exchange' (crs-nuc5). Matches that name only, for that rule only (scripts/test_secret_scan.py)."
+targetRules = ["generic-api-key"]
+regexes = [
+  '''X25519MLKEM768''',
+]

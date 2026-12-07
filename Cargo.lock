@@ -406,6 +406,7 @@ dependencies = [
  "chisel-rs-tunnel",
  "chisel-test-keys",
  "libc",
+ "rcgen",
  "rustls",
  "serde",
  "serde_json",
@@ -553,6 +554,7 @@ name = "chisel-test-keys"
 version = "0.0.0"
 dependencies = [
  "chisel-rs-russh",
+ "rustls",
 ]
 
 [[package]]

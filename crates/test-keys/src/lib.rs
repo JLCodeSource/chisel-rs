@@ -105,3 +105,41 @@ fn random_bytes() -> [u8; 32] {
     }
     bytes
 }
+
+/// A whole TLS handshake between `client` and `server`, in memory: the key-exchange group
+/// agreed, or the first error either side reported. The server name is `localhost`.
+pub fn tls_handshake(
+    client: std::sync::Arc<rustls::ClientConfig>,
+    server: std::sync::Arc<rustls::ServerConfig>,
+) -> Result<rustls::NamedGroup, String> {
+    let name = rustls::pki_types::ServerName::try_from("localhost").expect("a valid name");
+    let mut client = rustls::ClientConnection::new(client, name).expect("a client connection");
+    let mut server = rustls::ServerConnection::new(server).expect("a server connection");
+    for _ in 0..20 {
+        let mut buf = Vec::new();
+        while client.wants_write() {
+            client.write_tls(&mut buf).expect("writes to memory");
+        }
+        let mut input = &buf[..];
+        while !input.is_empty() {
+            server.read_tls(&mut input).expect("reads from memory");
+            server.process_new_packets().map_err(|e| e.to_string())?;
+        }
+        let mut buf = Vec::new();
+        while server.wants_write() {
+            server.write_tls(&mut buf).expect("writes to memory");
+        }
+        let mut input = &buf[..];
+        while !input.is_empty() {
+            client.read_tls(&mut input).expect("reads from memory");
+            client.process_new_packets().map_err(|e| e.to_string())?;
+        }
+        if !client.is_handshaking() && !server.is_handshaking() {
+            return Ok(client
+                .negotiated_key_exchange_group()
+                .expect("a group")
+                .name());
+        }
+    }
+    Err("the handshake did not finish".into())
+}

@@ -22,11 +22,19 @@ pub struct TlsOptions<'a> {
     pub cert: Option<&'a str>,
     /// `--tls-key`: PEM private key for `cert`.
     pub key: Option<&'a str>,
+    /// `--require-pq`: offer only the hybrid post-quantum key-exchange groups.
+    pub require_pq: bool,
 }
 
 /// Go's `tls.Config` assembly in `NewClient`, with its log lines and error texts.
 pub fn client_config(opts: TlsOptions<'_>, log: &Logger) -> Result<Arc<ClientConfig>, String> {
-    let builder = ClientConfig::builder();
+    let builder = if opts.require_pq {
+        ClientConfig::builder_with_provider(chisel_core::tls::pq_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("tls: {e}"))?
+    } else {
+        ClientConfig::builder()
+    };
     let builder = if opts.skip_verify {
         info!(log, "TLS verification disabled");
         builder
@@ -182,5 +190,101 @@ mod tests {
             .crypto_provider(),
         );
         assert_eq!(strict, skipping);
+    }
+
+    // ---- --require-pq (crs-nuc5) ----------------------------------------------------------
+
+    use chisel_test_keys::TempFile;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::{NamedGroup, ServerConfig};
+
+    fn self_signed() -> (TempFile, CertificateDer<'static>, PrivateKeyDer<'static>) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        (
+            TempFile::new("ca.pem", &cert.pem()),
+            cert.der().clone(),
+            PrivateKeyDer::from_pem_slice(key.serialize_pem().as_bytes()).unwrap(),
+        )
+    }
+
+    /// A server that offers only `groups`.
+    fn server_offering(
+        groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+        cert: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+    ) -> Arc<ServerConfig> {
+        let provider = CryptoProvider {
+            kx_groups: groups,
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        };
+        Arc::new(
+            ServerConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .unwrap(),
+        )
+    }
+
+    use chisel_test_keys::tls_handshake as handshake;
+
+    #[test]
+    fn require_pq_offers_only_the_hybrid_groups() {
+        let groups = |require_pq| {
+            let config = config(TlsOptions {
+                require_pq,
+                ..TlsOptions::default()
+            });
+            config
+                .crypto_provider()
+                .kx_groups
+                .iter()
+                .map(|g| g.name())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            groups(true),
+            [NamedGroup::X25519MLKEM768, NamedGroup::secp256r1MLKEM768]
+        );
+        // Off, rustls' defaults: the hybrid first, then the classical groups.
+        assert_eq!(groups(false)[0], NamedGroup::X25519MLKEM768);
+        assert!(groups(false).contains(&NamedGroup::X25519));
+    }
+
+    /// A client that requires PQ completes a handshake with a server that offers the hybrid,
+    /// and refuses one that offers only X25519; without the switch it takes the fallback.
+    #[test]
+    fn require_pq_refuses_a_classical_server() {
+        use rustls::crypto::aws_lc_rs::kx_group;
+        let (ca, cert, key) = self_signed();
+        let classical = || server_offering(vec![kx_group::X25519], cert.clone(), key.clone_key());
+        let hybrid = || {
+            server_offering(
+                vec![kx_group::X25519MLKEM768],
+                cert.clone(),
+                key.clone_key(),
+            )
+        };
+        let client = |require_pq| {
+            config(TlsOptions {
+                ca: Some(ca.path()),
+                require_pq,
+                ..TlsOptions::default()
+            })
+        };
+        assert_eq!(
+            handshake(client(true), hybrid()),
+            Ok(NamedGroup::X25519MLKEM768)
+        );
+        assert!(handshake(client(true), classical()).is_err());
+        assert_eq!(
+            handshake(client(false), classical()),
+            Ok(NamedGroup::X25519)
+        );
     }
 }

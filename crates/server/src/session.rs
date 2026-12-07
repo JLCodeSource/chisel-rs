@@ -51,7 +51,7 @@ pub async fn serve(
     options: Options,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), String> {
-    let config = Arc::new(ssh_config(key)?);
+    let config = Arc::new(ssh_config(key, options.require_pq)?);
     let mut sessions = JoinSet::new();
     let mut count = 0;
     let (stop, stopped) = tokio::sync::watch::channel(false);
@@ -99,7 +99,7 @@ fn advertised_methods(keys: bool) -> russh::MethodSet {
 }
 
 /// The SSH server settings: chisel's banner and the chisel host key.
-fn ssh_config(key: &HostKey) -> Result<server::Config, String> {
+fn ssh_config(key: &HostKey, require_pq: bool) -> Result<server::Config, String> {
     Ok(server::Config {
         server_id: russh::SshId::Standard(
             format!("SSH-{}-server", chisel_tunnel::PROTOCOL_VERSION).into(),
@@ -110,7 +110,7 @@ fn ssh_config(key: &HostKey) -> Result<server::Config, String> {
         methods: advertised_methods(false),
         auth_rejection_time: FAILED_LOGIN_WAIT,
         auth_rejection_time_initial: Some(PROBE_REFUSAL_WAIT),
-        preferred: chisel_tunnel::ssh::preferred(),
+        preferred: chisel_tunnel::ssh::preferred_for(require_pq),
         host_key_signer: Some(key.signer()),
         ..Default::default()
     })
@@ -139,6 +139,8 @@ pub struct Options {
     pub reverse: bool,
     /// `--socks5`: serve the built-in SOCKS5 proxy on `socks` channels.
     pub socks5: bool,
+    /// `--require-pq`: offer only the hybrid post-quantum SSH key exchange.
+    pub require_pq: bool,
     /// `--extended`: what this server negotiates; `None` answers no offer (decision 0005).
     pub extensions: Option<Negotiation>,
     /// Who may connect; empty means everybody.
@@ -209,6 +211,7 @@ impl Default for Options {
             ws_buff_size: 0,
             reverse: false,
             socks5: false,
+            require_pq: false,
             extensions: None,
             users: Arc::default(),
             identities: None,
@@ -233,6 +236,14 @@ struct Origin {
     /// The address's slot among its unauthenticated connections (B-204), until it logs in.
     pending: Option<crate::throttle::Pending>,
     stop: Stop,
+    /// The TLS key-exchange group the connection negotiated; `None` without TLS.
+    tls_group: Option<String>,
+}
+
+/// The name of the TLS key-exchange group `conn` negotiated, as `X25519MLKEM768`.
+fn tls_group(conn: &tokio_rustls::rustls::ServerConnection) -> Option<String> {
+    conn.negotiated_key_exchange_group()
+        .map(|g| chisel_core::tls::group_label(g.name()).to_owned())
 }
 
 async fn connection(
@@ -268,6 +279,7 @@ async fn connection(
         ip,
         pending,
         stop,
+        tls_group: None,
     };
     match options.tls.clone() {
         Some(Tls::Static(acceptor)) => {
@@ -278,6 +290,10 @@ async fn connection(
             )
             .await?
             .map_err(|e| e.to_string())?;
+            let origin = Origin {
+                tls_group: tls_group(tls.get_ref().1),
+                ..origin
+            };
             session(config, tls, options, origin).await
         }
         Some(Tls::Acme(manager)) => match manager.accept(tcp).await.inspect_err(|e| {
@@ -286,7 +302,13 @@ async fn connection(
                 .log
                 .unprefixed(format_args!("http: TLS handshake error from {peer}: {e}"));
         })? {
-            Some(tls) => session(config, tls, options, origin).await,
+            Some(tls) => {
+                let origin = Origin {
+                    tls_group: tls_group(tls.get_ref().1),
+                    ..origin
+                };
+                session(config, tls, options, origin).await
+            }
             None => Ok(()),
         },
         None => session(config, tcp, options, origin).await,
@@ -320,6 +342,7 @@ where
         ip,
         pending,
         mut stop,
+        tls_group,
     } = origin;
     let mut stream = Prefixed::new(stream);
     let head = tokio::select! {
@@ -357,7 +380,7 @@ where
     // guard goes with the session, so a session that outlives the server logs it then.
     let hijacked = Hijacked(request);
     tokio::select! {
-        ended = tunnel_session(config, stream, &key, options, id, Source { peer, ip, pending }, hijacked) => ended,
+        ended = tunnel_session(config, stream, &key, options, id, Source { peer, ip, pending, tls_group }, hijacked) => ended,
         () = stopped(&mut stop) => Ok(()),
     }
 }
@@ -386,6 +409,7 @@ struct Source {
     peer: String,
     ip: Option<std::net::IpAddr>,
     pending: Option<crate::throttle::Pending>,
+    tls_group: Option<String>,
 }
 
 /// One chisel WebSocket session, from the upgrade to the SSH connection closing.
@@ -395,7 +419,12 @@ async fn tunnel_session<S>(
     key: &str,
     options: Options,
     id: u32,
-    Source { peer, ip, pending }: Source,
+    Source {
+        peer,
+        ip,
+        pending,
+        tls_group,
+    }: Source,
     hijacked: Hijacked,
 ) -> Result<(), String>
 where
@@ -405,6 +434,14 @@ where
         .await
         .map_err(|e| e.to_string())?;
     let log = options.log.clone();
+    if let Some(group) = tls_group {
+        // Extension mode may say more than Go's server; plain mode keeps its output.
+        if options.extensions.is_some() {
+            info!(log, "session#{id}: TLS key exchange group: {group}");
+        } else {
+            debug!(log, "session#{id}: TLS key exchange group: {group}");
+        }
+    }
     debug!(log, "session#{id}: Handshaking with {peer}...");
     let config_timeout = options.config_timeout;
     let first_request = Arc::new(AtomicBool::new(false));
@@ -434,6 +471,7 @@ where
             conns: Arc::default(),
             tasks: JoinSet::new(),
             mappings: None,
+            kex_logged: false,
         },
     )
     .await
@@ -545,6 +583,8 @@ enum Phase {
 }
 
 struct ChiselHandler {
+    /// Whether the session's key exchange has been logged (the initial one only).
+    kex_logged: bool,
     options: Options,
     /// Go's `session#N` counter, for log lines.
     id: u32,
@@ -1421,6 +1461,25 @@ fn revoked(principal: &Principal) -> String {
 impl Handler for ChiselHandler {
     type Error = russh::Error;
 
+    /// Logs the SSH key exchange the session agreed (crs-nuc5): an info line in extension
+    /// mode, a debug line in plain mode, and for the initial exchange only.
+    async fn kex_done(
+        &mut self,
+        names: &russh::Names,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if !self.kex_logged {
+            self.kex_logged = true;
+            let (log, id, kex) = (&self.options.log, self.id, names.kex.as_ref());
+            if self.options.extensions.is_some() {
+                info!(log, "session#{id}: SSH key exchange: {kex}");
+            } else {
+                debug!(log, "session#{id}: SSH key exchange: {kex}");
+            }
+        }
+        Ok(())
+    }
+
     /// Go checks for a removed user straight after the SSH handshake, before it waits for `config`.
     /// Then, like Go (`server_handler.go:82`), it logs `Verifying configuration` before any request.
     async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
@@ -1698,7 +1757,7 @@ pub(crate) mod tests {
     #[test]
     fn ssh_uses_the_shared_preferences() {
         let key = chisel_core::keys::PrivateKey::from_seed(b"cipher").host_key();
-        let config = ssh_config(&key).unwrap();
+        let config = ssh_config(&key, false).unwrap();
         assert_eq!(
             format!("{:?}", config.preferred),
             format!("{:?}", chisel_tunnel::ssh::preferred())
@@ -1885,7 +1944,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn key_exchange_signs_through_the_host_key_signer() {
         let key = chisel_core::keys::PrivateKey::from_seed(b"signer").host_key();
-        let mut config = ssh_config(&key).unwrap();
+        let mut config = ssh_config(&key, false).unwrap();
         let signer = config.host_key_signer.take().expect("a host key signer");
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = calls.clone();
@@ -1993,7 +2052,7 @@ pub(crate) mod tests {
         ip: Option<std::net::IpAddr>,
     ) -> (client::Handle<Client>, tokio::sync::watch::Sender<bool>) {
         let key = chisel_core::keys::PrivateKey::from_seed(b"in-memory").host_key();
-        let config = Arc::new(ssh_config(&key).unwrap());
+        let config = Arc::new(ssh_config(&key, false).unwrap());
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
         let (stop_tx, stop) = tokio::sync::watch::channel(false);
         let origin = Origin {
@@ -2002,6 +2061,7 @@ pub(crate) mod tests {
             ip,
             pending: None,
             stop,
+            tls_group: None,
         };
         tokio::spawn(async move {
             let _ = session(config, server_io, options, origin).await;

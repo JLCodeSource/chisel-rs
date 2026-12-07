@@ -18,7 +18,9 @@ use chisel_tunnel::stats::{
     ConnCount, Counted, Unopened, copy_one_way, pipe_remote, pipe_remote_with,
 };
 use chisel_tunnel::tcp::OpErrors;
-use chisel_tunnel::{ws_upgrade, ws_upgrade_tls};
+use chisel_tunnel::{ws_upgrade, ws_upgrade_tls_with};
+
+use crate::negotiated::Negotiated;
 use russh::client::{self, ChannelOpenHandle, Handle, Msg};
 use russh::keys::PublicKeyOrCertificate;
 use russh::{Channel, ChannelStream, GlobalRequestReply};
@@ -47,8 +49,30 @@ type Rejection = Arc<Mutex<Option<String>>>;
 /// Why the session ended, when it was not a clean close; set by russh's `disconnected` callback.
 type Cause = Arc<Mutex<Option<String>>>;
 
-/// Resolves when the session ends, with the reason if it was not a clean close.
-type Ended = (oneshot::Receiver<()>, Cause);
+/// Resolves when the session ends, with the reason if it was not a clean close; and the key
+/// exchanges the connection agreed.
+type Ended = (oneshot::Receiver<()>, Cause, Negotiated);
+
+/// The SSH key exchange the handshake agreed, set by russh's `kex_done` callback.
+type Kex = Arc<Mutex<Option<String>>>;
+
+/// The current connection's key exchanges: `None` while (re)connecting.
+pub(crate) type Agreement = Mutex<Option<Negotiated>>;
+
+/// Why a handshake failed, for the report: russh's own text, and with `--require-pq` a note
+/// when no common key exchange is the reason, since that is the switch doing its job.
+fn refusal_text(error: &russh::Error, require_pq: bool) -> String {
+    let text = error.to_string();
+    match error {
+        russh::Error::NoCommonAlgo {
+            kind: russh::AlgorithmKind::Kex,
+            ..
+        } if require_pq => {
+            format!("{text} (--require-pq: the server offers no post-quantum key exchange)")
+        }
+        _ => text,
+    }
+}
 
 /// Go's `ssh.NewClientConn` failure text (`client_connect.go:108-120`).
 fn handshake_failed(cause: impl std::fmt::Display) -> String {
@@ -108,6 +132,10 @@ pub(crate) struct Handler {
     socks: bool,
     /// Why the session ended, for the retry loop's `Connection error` line.
     cause: Cause,
+    /// The key exchange the handshake agreed, read once the session is up.
+    kex: Kex,
+    /// Whether the key exchange is logged as an info line (extension mode) or a debug one.
+    announce: bool,
     /// The client handle's logger; the handler runs on russh's own task.
     log: Logger,
     /// Dropped with the handler, i.e. when russh's session task ends, however it ends.
@@ -141,6 +169,26 @@ impl client::Handler for Handler {
                 Ok(false)
             }
         }
+    }
+
+    async fn kex_done(
+        &mut self,
+        _shared_secret: Option<&[u8]>,
+        names: &russh::Names,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        // The initial exchange only: a rekey keeps the connection's first record.
+        let mut slot = self.kex.lock().unwrap();
+        if slot.is_none() {
+            let name = names.kex.as_ref().to_owned();
+            if self.announce {
+                info!(self.log, "SSH key exchange: {name}");
+            } else {
+                debug!(self.log, "SSH key exchange: {name}");
+            }
+            *slot = Some(name);
+        }
+        Ok(())
     }
 
     async fn disconnected(
@@ -318,6 +366,10 @@ pub struct Options<'a> {
     pub extensions: Option<&'a Negotiation>,
     /// Where each connection's agreed extensions go, for [`crate::Client::extensions`].
     pub agreed: Option<&'a Agreed>,
+    /// Where each connection's agreed key exchanges go, for [`crate::Client::negotiated`].
+    pub negotiated: Option<&'a Agreement>,
+    /// `--require-pq`: offer only the hybrid post-quantum SSH key exchange.
+    pub require_pq: bool,
     /// VPN mode (decision 0007); `None` on a jump hop.
     pub vpn: Option<&'a Arc<Vpn>>,
     /// The client's dynamic mappings (decision 0011); `None` on a jump hop.
@@ -343,6 +395,8 @@ impl Default for Options<'_> {
             ping_timeout: None,
             extensions: None,
             agreed: None,
+            negotiated: None,
+            require_pq: false,
             vpn: None,
             mappings: None,
         }
@@ -600,7 +654,7 @@ async fn run_session(
         None => connect_session(server, opts, serves, dial_tcp(server, opts)).await,
         Some(c) => connect_session(server, opts, serves, c.dial(&server.host_port)).await,
     };
-    let (session, (mut closed, cause)) = match connected {
+    let (session, (mut closed, cause, negotiated)) = match connected {
         Ok(s) => s,
         Err(e) => return fail(e),
     };
@@ -632,6 +686,11 @@ async fn run_session(
         m.connected(&agreed);
     }
     set_agreed(Some(agreed));
+    // Cleared however this function ends, a shutdown that drops it included.
+    let _negotiated = opts.negotiated.map(|slot| {
+        *slot.lock().unwrap() = Some(negotiated);
+        ClearOnDrop(slot)
+    });
     info!(log, "Connected (Latency {:?})", t0.elapsed());
     debug!(log, "tun: SSH connected");
     // Dynamic mappings come back before the connection is announced (decision 0011 §9).
@@ -928,12 +987,13 @@ where
 {
     match opts.tls {
         Some(config) => {
+            let group = Mutex::new(None);
             let ws = within(opts.ws_timeout, async {
                 let stream = dial.await?;
                 let name =
                     ServerName::try_from(opts.server_name.unwrap_or(server.host()).to_string())
                         .map_err(|e| e.to_string())?;
-                ws_upgrade_tls(
+                ws_upgrade_tls_with(
                     stream,
                     &server.host_port,
                     name,
@@ -941,12 +1001,21 @@ where
                     &server.path,
                     opts.headers,
                     opts.ws_buff_size,
+                    |tls| {
+                        *group.lock().unwrap() = tls
+                            .negotiated_key_exchange_group()
+                            .map(|g| chisel_core::tls::group_label(g.name()).to_owned());
+                    },
                 )
                 .await
                 .map_err(|e| e.to_string())
             })
             .await?;
-            ssh_session(ws, opts, serves).await
+            let group = group.into_inner().unwrap();
+            if let Some(group) = &group {
+                announce(opts, format_args!("TLS key exchange group: {group}"));
+            }
+            ssh_session(ws, opts, serves, group).await
         }
         None => {
             let ws = within(opts.ws_timeout, async {
@@ -962,8 +1031,27 @@ where
                 .map_err(|e| e.to_string())
             })
             .await?;
-            ssh_session(ws, opts, serves).await
+            ssh_session(ws, opts, serves, None).await
         }
+    }
+}
+
+/// Empties the connection's [`Agreement`] when dropped.
+struct ClearOnDrop<'a>(&'a Agreement);
+
+impl Drop for ClearOnDrop<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// Logs what a connection negotiated: an info line in extension mode, where the client may
+/// say more than Go's, and a debug line in plain mode, which stays Go's output byte for byte.
+fn announce(opts: Options<'_>, line: std::fmt::Arguments<'_>) {
+    if opts.extensions.is_some() {
+        info!(opts.log, "{line}");
+    } else {
+        debug!(opts.log, "{line}");
     }
 }
 
@@ -1002,6 +1090,7 @@ async fn ssh_session<S>(
     ws: S,
     opts: Options<'_>,
     serves: Serves,
+    tls_group: Option<String>,
 ) -> Result<(Handle<Handler>, Ended), String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1011,9 +1100,12 @@ where
     let rejection = Rejection::default();
     let (closed_tx, closed) = oneshot::channel();
     let cause = Cause::default();
+    let kex = Kex::default();
     let handler = Handler {
         log: log.clone(),
         cause: cause.clone(),
+        kex: kex.clone(),
+        announce: opts.extensions.is_some(),
         fingerprint: opts.fingerprint.to_string(),
         rejection: rejection.clone(),
         outbound: serves.outbound,
@@ -1023,7 +1115,7 @@ where
         vpn: opts.vpn.cloned(),
         _closed: closed_tx,
     };
-    let mut session = client::connect_stream(Arc::new(ssh_config()), ws, handler)
+    let mut session = client::connect_stream(Arc::new(ssh_config(opts.require_pq)), ws, handler)
         .await
         .map_err(|e| {
             log_handshake_failed(
@@ -1032,11 +1124,15 @@ where
                     .lock()
                     .unwrap()
                     .take()
-                    .unwrap_or_else(|| e.to_string()),
+                    .unwrap_or_else(|| refusal_text(&e, opts.require_pq)),
             )
         })?;
     authenticate(&mut session, opts).await?;
-    Ok((session, (closed, cause)))
+    let negotiated = Negotiated {
+        ssh_kex: kex.lock().unwrap().take().unwrap_or_default(),
+        tls_group,
+    };
+    Ok((session, (closed, cause, negotiated)))
 }
 
 /// Whether a refused client key may fall back to the `--auth` password, or why not. Only a
@@ -1350,10 +1446,11 @@ async fn open_channel(
         .map_err(|e| Unopened::Refused(chisel_tunnel::open_error_text(&e)))
 }
 
-/// The SSH client settings: Go's cipher order (see [`chisel_tunnel::ssh::preferred`]).
-fn ssh_config() -> client::Config {
+/// The SSH client settings: Go's cipher order (see [`chisel_tunnel::ssh::preferred`]), and
+/// with `require_pq` only the hybrid post-quantum key exchange.
+fn ssh_config(require_pq: bool) -> client::Config {
     client::Config {
-        preferred: chisel_tunnel::ssh::preferred(),
+        preferred: chisel_tunnel::ssh::preferred_for(require_pq),
         ..Default::default()
     }
 }
@@ -1368,8 +1465,12 @@ mod tests {
     #[test]
     fn ssh_client_uses_the_shared_preferences() {
         assert_eq!(
-            format!("{:?}", ssh_config().preferred),
+            format!("{:?}", ssh_config(false).preferred),
             format!("{:?}", chisel_tunnel::ssh::preferred())
+        );
+        assert_eq!(
+            format!("{:?}", ssh_config(true).preferred),
+            format!("{:?}", chisel_tunnel::ssh::preferred_pq())
         );
     }
 

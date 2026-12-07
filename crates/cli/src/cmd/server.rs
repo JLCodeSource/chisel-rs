@@ -129,6 +129,9 @@ pub struct ServerArgs {
     /// How long an offer is held after its owner leaves, e.g. `10m`; requires --vpn-offer.
     #[arg(long)]
     pub vpn_offer_hold: Option<String>,
+    /// Offer only hybrid post-quantum key exchange, in SSH and in TLS; requires --extended.
+    #[arg(long)]
+    pub require_pq: bool,
 }
 
 impl ServerArgs {
@@ -171,6 +174,9 @@ impl ServerArgs {
         }
         if self.vpn_policy.is_some() {
             used.push("--vpn-policy");
+        }
+        if self.require_pq {
+            used.push("--require-pq");
         }
         used.extend(self.offer_flags());
         used
@@ -314,6 +320,7 @@ fn config(
         config.max_unauthenticated = n;
     }
     config.vpn = args.vpn;
+    config.require_pq = args.require_pq;
     config.vpn_pool = args.vpn_pool.clone();
     config.vpn_dns = args.vpn_dns.clone();
     config.vpn_policy = args.vpn_policy.clone().unwrap_or_default();
@@ -585,6 +592,20 @@ mod tests {
             (default.login_throttle, default.max_unauthenticated),
             (5, 32)
         );
+    }
+
+    /// crs-nuc5: `--require-pq` is an extension flag (decision 0005 §1: it has no Go
+    /// counterpart) and reaches the config; the library field itself needs no `extended`.
+    #[test]
+    fn require_pq_is_an_extension_flag_passed_to_the_config() {
+        let args = ServerArgs {
+            extended: true,
+            require_pq: true,
+            ..ServerArgs::default()
+        };
+        assert_eq!(args.extension_flags(), ["--require-pq"]);
+        assert!(config_of(&args).require_pq);
+        assert!(!config_of(&ServerArgs::default()).require_pq);
     }
 
     fn config_of(args: &ServerArgs) -> Config {

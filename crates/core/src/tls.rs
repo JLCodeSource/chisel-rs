@@ -3,6 +3,8 @@
 use std::io;
 use std::sync::Arc;
 
+use rustls::crypto::CryptoProvider;
+use rustls::crypto::aws_lc_rs::{self, kx_group};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
@@ -13,11 +15,52 @@ pub fn go_io_error(op: &str, path: &str, err: &io::Error) -> String {
     format!("{op} {path}: {}", crate::errno::go_errno_text(err))
 }
 
+/// The crypto provider of `--require-pq` (crs-nuc5): rustls' aws-lc-rs defaults with only the
+/// hybrid ML-KEM key-exchange groups, `X25519MLKEM768` first. The hybrids are TLS 1.3 only, so
+/// a peer that offers neither fails the handshake rather than falling back to a classical
+/// group or to TLS 1.2. Pure ML-KEM is left out: the hybrids keep the classical exchange as
+/// well, so a flaw in the new algorithm alone does not expose a session.
+pub fn pq_provider() -> Arc<CryptoProvider> {
+    Arc::new(CryptoProvider {
+        kx_groups: vec![kx_group::X25519MLKEM768, kx_group::SECP256R1MLKEM768],
+        ..aws_lc_rs::default_provider()
+    })
+}
+
+/// The name of a TLS key-exchange group, from a fixed table. The log lines name the group
+/// this way, not by formatting what the connection returned, so no value derived from the
+/// connection (which holds certificates) reaches a log (CodeQL `rust/cleartext-logging`).
+pub fn group_label(group: rustls::NamedGroup) -> &'static str {
+    use rustls::NamedGroup as G;
+    match group {
+        G::X25519MLKEM768 => "X25519MLKEM768",
+        G::secp256r1MLKEM768 => "secp256r1MLKEM768",
+        G::X25519 => "X25519",
+        G::X448 => "X448",
+        G::secp256r1 => "secp256r1",
+        G::secp384r1 => "secp384r1",
+        G::secp521r1 => "secp521r1",
+        _ => "other",
+    }
+}
+
 /// Go's `tls.LoadX509KeyPair(cert, key)` plus `addCA`, as a rustls server config
 /// (`server/server_listen.go:89-106`). With `ca`, clients must present a certificate it signed.
-pub fn server_config(key: &str, cert: &str, ca: Option<&str>) -> Result<Arc<ServerConfig>, String> {
+/// With `require_pq`, only the hybrid post-quantum groups are offered ([`pq_provider`]).
+pub fn server_config(
+    key: &str,
+    cert: &str,
+    ca: Option<&str>,
+    require_pq: bool,
+) -> Result<Arc<ServerConfig>, String> {
     let (chain, key) = load_key_pair(cert, key)?;
-    let builder = ServerConfig::builder();
+    let builder = if require_pq {
+        ServerConfig::builder_with_provider(pq_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("tls: {e}"))?
+    } else {
+        ServerConfig::builder()
+    };
     let builder = match ca {
         Some(ca) => {
             let roots = Arc::new(load_ca_pool(ca)?);
@@ -97,6 +140,32 @@ fn load_ca_pool(ca: &str) -> Result<RootCertStore, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--require-pq` (crs-nuc5): the hybrid groups and nothing else, in this order, so a peer
+    /// without one fails the handshake instead of falling back to X25519 or P-256. The
+    /// hybrids are TLS 1.3 only, so no TLS 1.2 handshake can succeed either.
+    #[test]
+    fn group_label_names_the_groups_from_a_fixed_table() {
+        use rustls::NamedGroup;
+        assert_eq!(group_label(NamedGroup::X25519MLKEM768), "X25519MLKEM768");
+        assert_eq!(
+            group_label(NamedGroup::secp256r1MLKEM768),
+            "secp256r1MLKEM768"
+        );
+        assert_eq!(group_label(NamedGroup::X25519), "X25519");
+        assert_eq!(group_label(NamedGroup::secp256r1), "secp256r1");
+        assert_eq!(group_label(NamedGroup::from(0x7777)), "other");
+    }
+
+    #[test]
+    fn require_pq_groups_are_pinned() {
+        use rustls::NamedGroup;
+        let names: Vec<NamedGroup> = pq_provider().kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(
+            names,
+            [NamedGroup::X25519MLKEM768, NamedGroup::secp256r1MLKEM768]
+        );
+    }
 
     // POSIX wording; Go and Windows say "The system cannot find the path specified.".
     #[cfg(unix)]
