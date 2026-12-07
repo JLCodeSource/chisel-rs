@@ -76,6 +76,12 @@ pub struct Config {
     /// the server removed, for instance after a policy change (decision 0011 §5); they then
     /// show as [`MappingState::Failed`](crate::MappingState::Failed). Default 30 s.
     pub mappings_list_interval: Duration,
+    /// Offer only hybrid post-quantum key exchange, in SSH (`mlkem768x25519-sha256`) and in
+    /// TLS (`X25519MLKEM768`, `secp256r1MLKEM768`), on every hop: a server that cannot do it
+    /// fails the handshake instead of the connection falling back to a classical exchange.
+    /// Off by default, because it refuses older peers. A local restriction of what the client
+    /// offers, so it is not an extension and works with or without `extended`.
+    pub require_pq: bool,
 }
 
 /// A jump hop of a chain (decision 0012 §4): its server and the per-connection settings of
@@ -148,6 +154,7 @@ impl std::fmt::Debug for Config {
             .field("identity", &Secret(&self.identity))
             .field("vpn", &self.vpn)
             .field("mappings_list_interval", &self.mappings_list_interval)
+            .field("require_pq", &self.require_pq)
             .finish()
     }
 }
@@ -174,6 +181,7 @@ impl Default for Config {
             identity: String::new(),
             vpn: None,
             mappings_list_interval: crate::mappings::LIST_EVERY,
+            require_pq: false,
         }
     }
 }
@@ -348,6 +356,7 @@ impl Endpoint {
         headers: Vec<(String, String)>,
         tls: &TlsConfig,
         keepalive: Duration,
+        require_pq: bool,
         log: Logger,
     ) -> Result<Endpoint, Error> {
         if non_empty(&auth).is_some_and(|a| parse_auth(a).0.is_empty()) {
@@ -364,6 +373,7 @@ impl Endpoint {
                         ca: non_empty(&tls.ca),
                         cert: non_empty(&tls.cert),
                         key: non_empty(&tls.key),
+                        require_pq,
                     },
                     &log,
                 )
@@ -415,6 +425,8 @@ struct Prepared {
     extensions: Option<Negotiation>,
     /// The current connection's agreed extensions, for [`Client::extensions`].
     agreed: Agreed,
+    /// [`Config::require_pq`], for the SSH settings of every connection.
+    require_pq: bool,
     /// VPN mode (decision 0007): `Some` with [`Config::vpn`].
     vpn: Option<Arc<crate::vpn::Vpn>>,
     /// The dynamic mappings (decision 0011 §8, §9).
@@ -470,6 +482,7 @@ impl Client {
             config.headers,
             &config.tls,
             config.keepalive,
+            config.require_pq,
             log.clone(),
         )?;
         last.identity = identity;
@@ -489,6 +502,7 @@ impl Client {
                             hop.headers,
                             &hop.tls,
                             hop.keepalive,
+                            config.require_pq,
                             hop_log,
                         )
                     })
@@ -517,6 +531,7 @@ impl Client {
                 retry,
                 extensions,
                 agreed: Agreed::default(),
+                require_pq: config.require_pq,
                 vpn,
                 mappings: Arc::new(crate::mappings::Mappings::new(
                     log.clone(),
@@ -567,6 +582,7 @@ impl Client {
                 ws_timeout: Some(env_duration(&env, "WS_TIMEOUT", Duration::from_secs(45))),
                 extensions: p.extensions.as_ref(),
                 agreed: Some(&p.agreed),
+                require_pq: p.require_pq,
                 vpn: p.vpn.as_ref(),
                 mappings: Some(&p.mappings),
                 ..connect::Options::default()

@@ -22,11 +22,19 @@ pub struct TlsOptions<'a> {
     pub cert: Option<&'a str>,
     /// `--tls-key`: PEM private key for `cert`.
     pub key: Option<&'a str>,
+    /// `--require-pq`: offer only the hybrid post-quantum key-exchange groups.
+    pub require_pq: bool,
 }
 
 /// Go's `tls.Config` assembly in `NewClient`, with its log lines and error texts.
 pub fn client_config(opts: TlsOptions<'_>, log: &Logger) -> Result<Arc<ClientConfig>, String> {
-    let builder = ClientConfig::builder();
+    let builder = if opts.require_pq {
+        ClientConfig::builder_with_provider(chisel_core::tls::pq_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("tls: {e}"))?
+    } else {
+        ClientConfig::builder()
+    };
     let builder = if opts.skip_verify {
         info!(log, "TLS verification disabled");
         builder

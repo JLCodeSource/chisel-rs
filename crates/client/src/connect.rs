@@ -318,6 +318,8 @@ pub struct Options<'a> {
     pub extensions: Option<&'a Negotiation>,
     /// Where each connection's agreed extensions go, for [`crate::Client::extensions`].
     pub agreed: Option<&'a Agreed>,
+    /// `--require-pq`: offer only the hybrid post-quantum SSH key exchange.
+    pub require_pq: bool,
     /// VPN mode (decision 0007); `None` on a jump hop.
     pub vpn: Option<&'a Arc<Vpn>>,
     /// The client's dynamic mappings (decision 0011); `None` on a jump hop.
@@ -343,6 +345,7 @@ impl Default for Options<'_> {
             ping_timeout: None,
             extensions: None,
             agreed: None,
+            require_pq: false,
             vpn: None,
             mappings: None,
         }
@@ -1023,7 +1026,7 @@ where
         vpn: opts.vpn.cloned(),
         _closed: closed_tx,
     };
-    let mut session = client::connect_stream(Arc::new(ssh_config()), ws, handler)
+    let mut session = client::connect_stream(Arc::new(ssh_config(opts.require_pq)), ws, handler)
         .await
         .map_err(|e| {
             log_handshake_failed(
@@ -1350,10 +1353,11 @@ async fn open_channel(
         .map_err(|e| Unopened::Refused(chisel_tunnel::open_error_text(&e)))
 }
 
-/// The SSH client settings: Go's cipher order (see [`chisel_tunnel::ssh::preferred`]).
-fn ssh_config() -> client::Config {
+/// The SSH client settings: Go's cipher order (see [`chisel_tunnel::ssh::preferred`]), and
+/// with `require_pq` only the hybrid post-quantum key exchange.
+fn ssh_config(require_pq: bool) -> client::Config {
     client::Config {
-        preferred: chisel_tunnel::ssh::preferred(),
+        preferred: chisel_tunnel::ssh::preferred_for(require_pq),
         ..Default::default()
     }
 }
@@ -1368,8 +1372,12 @@ mod tests {
     #[test]
     fn ssh_client_uses_the_shared_preferences() {
         assert_eq!(
-            format!("{:?}", ssh_config().preferred),
+            format!("{:?}", ssh_config(false).preferred),
             format!("{:?}", chisel_tunnel::ssh::preferred())
+        );
+        assert_eq!(
+            format!("{:?}", ssh_config(true).preferred),
+            format!("{:?}", chisel_tunnel::ssh::preferred_pq())
         );
     }
 

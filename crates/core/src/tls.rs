@@ -3,6 +3,8 @@
 use std::io;
 use std::sync::Arc;
 
+use rustls::crypto::CryptoProvider;
+use rustls::crypto::aws_lc_rs::{self, kx_group};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
@@ -13,11 +15,35 @@ pub fn go_io_error(op: &str, path: &str, err: &io::Error) -> String {
     format!("{op} {path}: {}", crate::errno::go_errno_text(err))
 }
 
+/// The crypto provider of `--require-pq` (crs-nuc5): rustls' aws-lc-rs defaults with only the
+/// hybrid ML-KEM key-exchange groups, `X25519MLKEM768` first. The hybrids are TLS 1.3 only, so
+/// a peer that offers neither fails the handshake rather than falling back to a classical
+/// group or to TLS 1.2. Pure ML-KEM is left out: the hybrids keep the classical exchange as
+/// well, so a flaw in the new algorithm alone does not expose a session.
+pub fn pq_provider() -> Arc<CryptoProvider> {
+    Arc::new(CryptoProvider {
+        kx_groups: vec![kx_group::X25519MLKEM768, kx_group::SECP256R1MLKEM768],
+        ..aws_lc_rs::default_provider()
+    })
+}
+
 /// Go's `tls.LoadX509KeyPair(cert, key)` plus `addCA`, as a rustls server config
 /// (`server/server_listen.go:89-106`). With `ca`, clients must present a certificate it signed.
-pub fn server_config(key: &str, cert: &str, ca: Option<&str>) -> Result<Arc<ServerConfig>, String> {
+/// With `require_pq`, only the hybrid post-quantum groups are offered ([`pq_provider`]).
+pub fn server_config(
+    key: &str,
+    cert: &str,
+    ca: Option<&str>,
+    require_pq: bool,
+) -> Result<Arc<ServerConfig>, String> {
     let (chain, key) = load_key_pair(cert, key)?;
-    let builder = ServerConfig::builder();
+    let builder = if require_pq {
+        ServerConfig::builder_with_provider(pq_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("tls: {e}"))?
+    } else {
+        ServerConfig::builder()
+    };
     let builder = match ca {
         Some(ca) => {
             let roots = Arc::new(load_ca_pool(ca)?);

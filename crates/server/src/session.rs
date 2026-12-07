@@ -51,7 +51,7 @@ pub async fn serve(
     options: Options,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), String> {
-    let config = Arc::new(ssh_config(key)?);
+    let config = Arc::new(ssh_config(key, options.require_pq)?);
     let mut sessions = JoinSet::new();
     let mut count = 0;
     let (stop, stopped) = tokio::sync::watch::channel(false);
@@ -99,7 +99,7 @@ fn advertised_methods(keys: bool) -> russh::MethodSet {
 }
 
 /// The SSH server settings: chisel's banner and the chisel host key.
-fn ssh_config(key: &HostKey) -> Result<server::Config, String> {
+fn ssh_config(key: &HostKey, require_pq: bool) -> Result<server::Config, String> {
     Ok(server::Config {
         server_id: russh::SshId::Standard(
             format!("SSH-{}-server", chisel_tunnel::PROTOCOL_VERSION).into(),
@@ -110,7 +110,7 @@ fn ssh_config(key: &HostKey) -> Result<server::Config, String> {
         methods: advertised_methods(false),
         auth_rejection_time: FAILED_LOGIN_WAIT,
         auth_rejection_time_initial: Some(PROBE_REFUSAL_WAIT),
-        preferred: chisel_tunnel::ssh::preferred(),
+        preferred: chisel_tunnel::ssh::preferred_for(require_pq),
         host_key_signer: Some(key.signer()),
         ..Default::default()
     })
@@ -139,6 +139,8 @@ pub struct Options {
     pub reverse: bool,
     /// `--socks5`: serve the built-in SOCKS5 proxy on `socks` channels.
     pub socks5: bool,
+    /// `--require-pq`: offer only the hybrid post-quantum SSH key exchange.
+    pub require_pq: bool,
     /// `--extended`: what this server negotiates; `None` answers no offer (decision 0005).
     pub extensions: Option<Negotiation>,
     /// Who may connect; empty means everybody.
@@ -209,6 +211,7 @@ impl Default for Options {
             ws_buff_size: 0,
             reverse: false,
             socks5: false,
+            require_pq: false,
             extensions: None,
             users: Arc::default(),
             identities: None,
@@ -1698,7 +1701,7 @@ pub(crate) mod tests {
     #[test]
     fn ssh_uses_the_shared_preferences() {
         let key = chisel_core::keys::PrivateKey::from_seed(b"cipher").host_key();
-        let config = ssh_config(&key).unwrap();
+        let config = ssh_config(&key, false).unwrap();
         assert_eq!(
             format!("{:?}", config.preferred),
             format!("{:?}", chisel_tunnel::ssh::preferred())
@@ -1885,7 +1888,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn key_exchange_signs_through_the_host_key_signer() {
         let key = chisel_core::keys::PrivateKey::from_seed(b"signer").host_key();
-        let mut config = ssh_config(&key).unwrap();
+        let mut config = ssh_config(&key, false).unwrap();
         let signer = config.host_key_signer.take().expect("a host key signer");
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = calls.clone();
@@ -1993,7 +1996,7 @@ pub(crate) mod tests {
         ip: Option<std::net::IpAddr>,
     ) -> (client::Handle<Client>, tokio::sync::watch::Sender<bool>) {
         let key = chisel_core::keys::PrivateKey::from_seed(b"in-memory").host_key();
-        let config = Arc::new(ssh_config(&key).unwrap());
+        let config = Arc::new(ssh_config(&key, false).unwrap());
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
         let (stop_tx, stop) = tokio::sync::watch::channel(false);
         let origin = Origin {

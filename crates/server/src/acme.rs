@@ -304,6 +304,10 @@ pub struct Manager {
     domains: Vec<String>,
     settings: Settings,
     log: Logger,
+    /// `--require-pq`: the served certificates' configs offer only the hybrid TLS groups. The
+    /// `tls-alpn-01` challenge certificate does not: the CA's validator is a classical TLS
+    /// client, and refusing it would stop every issuance.
+    require_pq: bool,
     account: tokio::sync::OnceCell<Account>,
     /// Serialises ordering and cache reads so concurrent handshakes order a host once.
     ordering: tokio::sync::Mutex<()>,
@@ -318,7 +322,12 @@ pub struct Manager {
 
 impl Manager {
     /// Logs the cache directory like `tlsLetsEncrypt` (`server_listen.go:77-80`).
-    pub fn new(domains: Vec<String>, settings: Settings, log: Logger) -> Arc<Self> {
+    pub fn new(
+        domains: Vec<String>,
+        settings: Settings,
+        require_pq: bool,
+        log: Logger,
+    ) -> Arc<Self> {
         if let Some(cache) = &settings.cache {
             info!(log, "LetsEncrypt cache directory {}", cache.display());
         }
@@ -326,6 +335,7 @@ impl Manager {
             domains,
             settings,
             log,
+            require_pq,
             me: me.clone(),
             account: tokio::sync::OnceCell::new(),
             ordering: tokio::sync::Mutex::new(()),
@@ -447,7 +457,7 @@ impl Manager {
 
     fn load_cached(&self, host: &str) -> Option<Arc<Issued>> {
         let pem = std::fs::read(self.settings.cache.as_ref()?.join(host)).ok()?;
-        issued_from_pem(&pem).ok().map(Arc::new)
+        issued_from_pem(&pem, self.require_pq).ok().map(Arc::new)
     }
 
     /// The ACME account: the cached key's account, else a new one (accepting the TOS).
@@ -527,7 +537,7 @@ impl Manager {
         lock(&self.challenges).remove(host);
         let (key_pem, chain_pem) = outcome?;
         let pem = format!("{key_pem}{chain_pem}");
-        let issued = Arc::new(issued_from_pem(pem.as_bytes())?);
+        let issued = Arc::new(issued_from_pem(pem.as_bytes(), self.require_pq)?);
         self.write_cache(host, pem.as_bytes())?;
         lock(&self.certs).insert(host.to_string(), issued.clone());
         self.start_renewal(host, &issued);
@@ -604,7 +614,7 @@ fn now() -> i64 {
 }
 
 /// A cache entry (private key PEM, then the certificate chain PEM, like `DirCache`).
-fn issued_from_pem(pem: &[u8]) -> Result<Issued, String> {
+fn issued_from_pem(pem: &[u8], require_pq: bool) -> Result<Issued, String> {
     let key = PrivateKeyDer::from_pem_slice(pem).map_err(|e| e.to_string())?;
     let chain = CertificateDer::pem_slice_iter(pem)
         .collect::<Result<Vec<_>, _>>()
@@ -615,7 +625,14 @@ fn issued_from_pem(pem: &[u8]) -> Result<Issued, String> {
     let (_, parsed) = x509_parser::parse_x509_certificate(leaf).map_err(|e| e.to_string())?;
     let not_before = parsed.validity().not_before.timestamp();
     let not_after = parsed.validity().not_after.timestamp();
-    let config = ServerConfig::builder()
+    let builder = if require_pq {
+        ServerConfig::builder_with_provider(chisel_core::tls::pq_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("tls: {e}"))?
+    } else {
+        ServerConfig::builder()
+    };
+    let config = builder
         .with_no_client_auth()
         .with_single_cert(chain, key)
         .map_err(|e| format!("tls: {e}"))?;
@@ -799,7 +816,12 @@ AwEHoUQDQgAERTKi72IsUeWF7I5uEFq5LxvVQFfo1mr5VxYwnLd5j7ZkKfYfPU3e
             cache: Some(dir.clone()),
             ..Settings::from_env(&env(&[]), &|| None)
         };
-        let manager = Manager::new(domains(&["a.example"]), settings, crate::log::stderr());
+        let manager = Manager::new(
+            domains(&["a.example"]),
+            settings,
+            false,
+            crate::log::stderr(),
+        );
         manager.config_for("a.example").await.unwrap();
         assert_eq!(
             manager.renewing_hosts(),

@@ -109,6 +109,13 @@ pub struct Config {
     /// How long an offer is held after its owner's last session ends (0013 §8). Default ten
     /// minutes.
     pub vpn_offer_hold: Duration,
+    /// Offer only hybrid post-quantum key exchange, in SSH (`mlkem768x25519-sha256`) and in
+    /// TLS (`X25519MLKEM768`, `secp256r1MLKEM768`), for both `--tls-key` and ACME
+    /// certificates: a client that cannot do it fails the handshake instead of falling back
+    /// to a classical exchange. Off by default, because it refuses older peers. A local
+    /// restriction of what the server offers, so it is not an extension and works with or
+    /// without `extended`.
+    pub require_pq: bool,
 }
 
 impl std::fmt::Debug for Config {
@@ -136,6 +143,7 @@ impl std::fmt::Debug for Config {
             .field("vpn", &self.vpn)
             .field("vpn_pool", &self.vpn_pool)
             .field("vpn_dns", &self.vpn_dns)
+            .field("require_pq", &self.require_pq)
             .finish()
     }
 }
@@ -174,6 +182,7 @@ impl Default for Config {
             vpn_offer_consumers: String::new(),
             vpn_offer_max_flows: DEFAULT_MAX_FLOWS,
             vpn_offer_hold: OFFER_HOLD,
+            require_pq: false,
         }
     }
 }
@@ -642,7 +651,7 @@ impl Server {
             non_empty(&config.tls.cert),
         )
         .map_err(Error::Tls)?;
-        let tls = tls_acceptor(&config.tls, &log)
+        let tls = tls_acceptor(&config.tls, config.require_pq, &log)
             .map_err(Error::Tls)?
             .map(session::Tls::Static);
         Ok(Server {
@@ -709,7 +718,13 @@ impl Server {
         if self.backend.is_some() {
             info!(self.log, "Reverse proxy enabled");
         }
-        let (tls, extra) = with_acme(&self.config.tls.domains, self.tls.clone(), port, &self.log);
+        let (tls, extra) = with_acme(
+            &self.config.tls.domains,
+            self.tls.clone(),
+            port,
+            self.config.require_pq,
+            &self.log,
+        );
         let listener = match bind(host, port).await {
             Ok(listener) => listener,
             Err(e) => {
@@ -770,6 +785,7 @@ impl Server {
             keepalive: self.config.keepalive,
             reverse: self.config.reverse,
             socks5: self.config.socks5,
+            require_pq: self.config.require_pq,
             users: self.users.clone(),
             identities: self.identities.clone(),
             vpn: self
@@ -1077,13 +1093,14 @@ async fn offer_proxy_listener(
 /// TLS is on when both the key and the cert are set (`server/server_listen.go:26`).
 fn tls_acceptor(
     tls: &TlsConfig,
+    require_pq: bool,
     log: &Logger,
 ) -> Result<Option<tokio_rustls::TlsAcceptor>, String> {
     let (Some(key), Some(cert)) = (non_empty(&tls.key), non_empty(&tls.cert)) else {
         return Ok(None);
     };
     let ca = non_empty(&tls.ca);
-    let config = chisel_core::tls::server_config(key, cert, ca)?;
+    let config = chisel_core::tls::server_config(key, cert, ca, require_pq)?;
     if let Some(ca) = ca {
         info!(log, "Loaded CA path: {ca}");
     }
@@ -1097,13 +1114,14 @@ fn with_acme(
     domains: &[String],
     tls: Option<session::Tls>,
     port: &str,
+    require_pq: bool,
     log: &Logger,
 ) -> (Option<session::Tls>, &'static str) {
     if tls.is_some() || domains.is_empty() {
         return (tls, "");
     }
     let settings = acme::Settings::from_env(&|k| std::env::var(k).ok(), &acme::os_user_home);
-    let manager = acme::Manager::new(domains.to_vec(), settings, log.clone());
+    let manager = acme::Manager::new(domains.to_vec(), settings, require_pq, log.clone());
     (Some(session::Tls::Acme(manager)), acme::port_warning(port))
 }
 
