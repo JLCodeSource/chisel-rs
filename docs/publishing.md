@@ -192,8 +192,8 @@ and cut a patch release if chisel-rs is affected.
 ## API compatibility
 
 The `chisel_rs` library API follows semver from 0.2: within 0.2.x, changes are additive
-(decision 0004, section 6). The `Semver` workflow
-([`.github/workflows/semver.yml`](../.github/workflows/semver.yml)) runs, on every pull
+(decision 0004, section 6). The `semver-checks` job of the `Rust` workflow
+([`.github/workflows/rust.yml`](../.github/workflows/rust.yml)) runs, on every pull
 request to and push to `dev` or `main` that touches Rust code or manifests:
 
 ```sh

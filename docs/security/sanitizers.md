@@ -14,7 +14,7 @@ One job per fuzz target (`remote`, `config`, `udp_frames`, `http_head`, `authfil
 builds it with `cargo fuzz run -s address` and replays its seeds (`fixtures/`, written by
 `cargo run --example seed`) and its saved findings (`fuzz/regressions/<target>/`) once, with
 `-runs=0`. The inputs are fixed, so the result is the same every time; random exploration stays in
-`fuzz.yml`. A new file in `fuzz/fuzz_targets/` must be added to the matrix, and
+`rust.yml` and `nightly.yml`. A new file in `fuzz/fuzz_targets/` must be added to the matrix, and
 `scripts/test_sanitizers.py` fails until it is.
 
 Most of the code is safe Rust, so ASan mainly watches the unsafe corners: the vendored russh,

@@ -1,11 +1,15 @@
 name: Conformance
+# Linux conformance (gate: Conformance gate) and the macOS and Windows lanes (crs-n0pf).
 on:
   # GitHub's merge queue tests queued PRs combined with dev (crs-mergequeue).
   merge_group:
   pull_request:
   push:
     branches: [main, dev, master]
-    paths-ignore: ["docs/**", "**/*.md"]
+  # The macOS and Windows lanes (below) also run nightly and by hand.
+  schedule:
+    - cron: "23 2 * * *" # nightly, 02:23 UTC
+  workflow_dispatch: {}
 permissions:
   contents: read
 concurrency:
@@ -19,10 +23,12 @@ concurrency:
 # extension mode (EXTENDED=1, gated by "ratchet" against the same expectations),
 # and "ext" runs and gates the extension suite, conformance/ext (EXT=1).
 jobs:
-  # Pull requests are filtered here, not on the trigger, so the workflow always starts and
-  # the gate below always reports (crs-rgax). Pushes keep the filter on the trigger.
+  # Pull requests and pushes are filtered here, not on the trigger, so the workflow always
+  # starts and the gate below always reports (crs-rgax, crs-n0pf). The nightly and manual runs
+  # are for the macOS and Windows lanes only.
   changes:
     name: Path filter
+    if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     outputs:
       run: ${{ steps.filter.outputs.run }}
@@ -34,6 +40,7 @@ jobs:
       - id: filter
         env:
           EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
           PATHS_IGNORE: '["docs/**", "**/*.md"]'
         run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
 
@@ -294,3 +301,88 @@ jobs:
       - env:
           NEEDS: ${{ toJSON(needs) }}
         run: python3 scripts/ci-gate verdict
+
+  # The four-combo conformance matrix on macos-latest and windows-latest (crs-82p), each with its
+  # own ratchet (CONFORMANCE_OS: conformance/expectations/<os>/). Linux, above, stays the gate
+  # for pull requests; these lanes run nightly, on pushes to main and dev, by hand, and on pull
+  # requests that change this workflow or a platform's expectations. docs/conformance-platforms.md.
+  platforms-changes:
+    name: Path filter (macOS and Windows)
+    if: github.event_name != 'merge_group'
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          PATHS: '[".github/workflows/conformance.yml", "conformance/expectations/macos/**", "conformance/expectations/windows/**"]'
+          PUSH_PATHS_IGNORE: '["docs/**", "**/*.md"]'
+        run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
+
+  platform:
+    name: Conformance (${{ matrix.lane }})
+    needs: platforms-changes
+    if: needs.platforms-changes.outputs.run == 'true' && (github.event_name != 'push' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            lane: macos
+            exe: ""
+          - os: windows-latest
+            lane: windows
+            exe: ".exe"
+    defaults:
+      run:
+        shell: bash
+    env:
+      CONFORMANCE_OS: ${{ matrix.lane }}
+      CHISEL_GO_BIN: ${{ github.workspace }}/bins/chisel-go${{ matrix.exe }}
+      CHISEL_RUST_BIN: ${{ github.workspace }}/target/release/chisel${{ matrix.exe }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: stable
+          check-latest: true
+          cache-dependency-path: |
+            conformance/go.sum
+            upstream/chisel/go.sum
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build the Go and Rust binaries
+        run: |
+          mkdir -p bins
+          (cd upstream/chisel && go build -o "$CHISEL_GO_BIN" .)
+          cargo build --release
+          "$CHISEL_GO_BIN" --version && "$CHISEL_RUST_BIN" --version
+      # Every test runs twice (COUNT=2) so the ratchet can tell a flaky test from a failing one.
+      # A failing go-go run is not fatal here: the platform's ratchet below is the gate.
+      - name: Run the four combos
+        env:
+          COUNT: 2
+        run: cd conformance && { go run ./cmd/matrix || echo "::notice::matrix reported failures; the ratchet decides"; }
+      - name: Failing tests
+        if: always()
+        run: cd conformance && go run ./cmd/summary
+      - name: Platform ratchet (conformance/expectations/${{ matrix.lane }})
+        run: cd conformance && go run ./cmd/ratchet
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: platform-results-${{ matrix.lane }}
+          path: conformance/results/${{ matrix.lane }}/
+          retention-days: 14
