@@ -605,6 +605,21 @@ mod tests {
     /// open), and tests run in parallel: the tests that open it hold this.
     static REAL_TUN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    /// Open the real device, waiting for it to be free. A finished test's pump may still hold
+    /// the descriptor for a moment: its reader thread is blocked in `read` until a packet comes,
+    /// so the next open answers busy until then.
+    async fn open_when_free(name: &str) -> Tun {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match Tun::open(name) {
+                Err(TunError::Busy { .. }) if std::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                opened => return opened.unwrap(),
+            }
+        }
+    }
+
     /// A real device, as a launcher would pass it down (`--vpn-tun-fd`): its name and MTU
     /// come from the kernel. Needs `CHISEL_TEST_TUN`, as the test below; skips without it.
     #[tokio::test]
@@ -614,7 +629,7 @@ mod tests {
             return;
         };
         let _only = REAL_TUN.lock().await;
-        let opened = Tun::open(&name).unwrap();
+        let opened = open_when_free(&name).await;
         let inherited = Tun::from_inherited_fd(opened.fd.as_raw_fd()).unwrap();
         assert_eq!(
             (inherited.name(), inherited.mtu()),
@@ -635,7 +650,7 @@ mod tests {
             return;
         };
         let _only = REAL_TUN.lock().await;
-        let tun = Tun::open(&name).unwrap();
+        let tun = open_when_free(&name).await;
         assert!(tun.mtu() >= 576, "{}", tun.mtu());
         let (device, end) = packet_device(16);
         let _tasks = tun.pump(end).unwrap();
