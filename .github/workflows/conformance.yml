@@ -383,6 +383,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
-          name: conformance-results-${{ matrix.lane }}
+          name: platform-results-${{ matrix.lane }}
           path: conformance/results/${{ matrix.lane }}/
           retention-days: 14

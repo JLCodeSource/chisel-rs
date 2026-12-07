@@ -98,5 +98,5 @@ changed here.
 
 A lane needs its OS: on a Mac, `CONFORMANCE_OS=macos make ratchet`. On Windows, run the same
 from Git Bash with Go and Rust installed. On Linux, `CONFORMANCE_OS` would hold Linux results to
-another platform's exclusions, so don't use it there. The CI artifacts (`conformance-results-<os>`, kept 14 days)
+another platform's exclusions, so don't use it there. The CI artifacts (`platform-results-<os>`, kept 14 days)
 hold every run's JSON results.
