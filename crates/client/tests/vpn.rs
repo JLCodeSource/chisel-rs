@@ -1714,7 +1714,13 @@ async fn the_client_learns_which_offers_were_accepted() {
     assert_eq!(status.refused[0].offer.to_string(), "172.16.0.0/12");
     assert_eq!(status.refused[0].code, "not-authorised");
     logged(&lines, "VPN: offering 192.168.1.0/24:22/tcp, 10.9.0.0/16").await;
-    logged(&lines, "VPN: offer 172.16.0.0/12 refused: not-authorised").await;
+    // 0013 §7: each refusal is reported as the CLI shows it, each accepted offer as offered.
+    logged(
+        &lines,
+        "VPN: server refused offer 172.16.0.0/12: not-authorised (",
+    )
+    .await;
+    logged(&lines, "VPN: offer 10.9.0.0/16 accepted").await;
     logged(&server_lines, "vpn: accepted offer 10.9.0.0/16 from alice").await;
 }
 
