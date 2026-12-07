@@ -387,3 +387,68 @@ async fn close_keeps_live_sessions_as_go_does() {
 async fn shutdown_keeps_live_sessions_as_go_does() {
     a_stopped_server_keeps_the_live_session(chisel_server::Server::shutdown).await;
 }
+
+/// An embedded server whose log lines are collected, and a connected client of it.
+async fn logged_session() -> (
+    chisel_server::Server,
+    Client,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = lines.clone();
+    let mut server_config = chisel_server::Config::default();
+    server_config.key_seed = "client-handle-test".into();
+    server_config.log = Some(chisel_core::log::LogSink::new(move |r| {
+        sink.lock().unwrap().push(r.line())
+    }));
+    let server = chisel_server::Server::new(server_config).unwrap();
+    server.start("127.0.0.1", "0").await.unwrap();
+    let client = Client::new(config(&server, free_port())).unwrap();
+    client.start().await.unwrap();
+    assert!(timeout(LONG, client.ready()).await.expect("connects"));
+    (server, client, lines)
+}
+
+/// The server logs `Close (user=...)` within `within`.
+async fn server_logs_close(lines: &std::sync::Mutex<Vec<String>>, within: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + within;
+    while tokio::time::Instant::now() < deadline {
+        if lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("Close (user="))
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+/// Go's `Client.Close` cancels the connection's context, and `connectionOnce`'s
+/// `defer sshConn.Close()` ends the SSH session: the server sees it end and logs `Close`
+/// (`client/client_connect.go:121`, `server/server_handler.go:197`).
+#[tokio::test]
+async fn closing_the_client_ends_its_session_on_the_server() {
+    let (_server, client, lines) = logged_session().await;
+    client.close();
+    timeout(LONG, client.wait()).await.unwrap().unwrap();
+    assert!(
+        server_logs_close(&lines, Duration::from_secs(3)).await,
+        "the server's session outlived Client::close: {:?}",
+        lines.lock()
+    );
+}
+
+/// Dropping a client stops it, which must end its session on the server the same way.
+#[tokio::test]
+async fn dropping_the_client_ends_its_session_on_the_server() {
+    let (_server, client, lines) = logged_session().await;
+    drop(client);
+    assert!(
+        server_logs_close(&lines, Duration::from_secs(3)).await,
+        "the server's session outlived the dropped Client: {:?}",
+        lines.lock()
+    );
+}
