@@ -46,8 +46,10 @@ pub fn parse_server_url(server: &str) -> Result<ServerUrl, String> {
     let tls = scheme.replacen("http", "ws", 1) == "wss";
     let split = rest.find(['/', '?']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(split);
-    let userinfo = authority.contains('@');
-    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (userinfo, host) = match authority.rsplit_once('@') {
+        Some((_, host)) => (true, host),
+        None => (false, authority),
+    };
     if host.is_empty() {
         return Err(format!("invalid server URL: {server}"));
     }
