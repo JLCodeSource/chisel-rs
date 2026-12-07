@@ -65,14 +65,6 @@ func pings(t *testing.T, addr string, n int) bool {
 	return err == nil
 }
 
-// stopClient ends the client `name` and waits until it is gone, so the server closes its
-// packet channel and logs the counts.
-func stopClient(t *testing.T, name string) {
-	t.Helper()
-	must(t, "client", "sh", "-c", "p=$(cat /tmp/"+name+".pid); kill $p; "+
-		"for i in $(seq 100); do kill -0 $p 2>/dev/null || exit 0; sleep 0.05; done; exit 1")
-}
-
 var closingCounts = regexp.MustCompile(`packet channel closed \(sent (\d+), received (\d+), dropped (\d+)\)`)
 
 // counts waits for the server's closing line of the packet channel in the log of process name
@@ -110,7 +102,7 @@ func TestVpnTunPingReachesAnAllowedAddressInAnotherNetwork(t *testing.T) {
 	if !pings(t, c, 4) {
 		t.Fatalf("no answer to a ping of %s through the VPN", c)
 	}
-	stopClient(t, "vpnclient")
+	stopProcess(t, "client", "vpnclient")
 	if sent, received, _ := counts(t, "gw", "vpnserver"); sent < 1 || received != sent {
 		t.Errorf("the server sent %d echoes and got %d back, want some, all answered", sent, received)
 	}
@@ -130,7 +122,7 @@ func TestVpnTunPingOutsideTheAllowIsDropped(t *testing.T) {
 	if pings(t, other, 3) {
 		t.Fatalf("a ping of %s, outside the allow, was answered", other)
 	}
-	stopClient(t, "vpnclient")
+	stopProcess(t, "client", "vpnclient")
 	if sent, received, dropped := counts(t, "gw", "vpnserver"); sent != 0 || received != 0 || dropped < 3 {
 		t.Errorf("counts sent %d, received %d, dropped %d: want none sent, the 3 echoes dropped", sent, received, dropped)
 	}
@@ -149,7 +141,7 @@ func TestVpnTunPingIntoAnOfferedPrefixIsRefused(t *testing.T) {
 	if pings(t, a, 3) {
 		t.Fatalf("a ping of the offered %s was answered", a)
 	}
-	stopClient(t, "bobclient")
+	stopProcess(t, "client", "bobclient")
 	if sent, received, dropped := counts(t, "gw", "revserver"); sent != 0 || received != 0 || dropped < 3 {
 		t.Errorf("counts sent %d, received %d, dropped %d: want none sent, the 3 echoes dropped", sent, received, dropped)
 	}
