@@ -1011,4 +1011,32 @@ pub(crate) mod tests {
         ));
         assert_eq!(fake.opened.lock().unwrap().len(), 1);
     }
+
+    /// crs-wwxa.19 with crs-pj0a: the policy file's `@local` allow rules are replaced by a
+    /// consumer's own, and its deny rules that name `@local` still refuse a consumer.
+    #[tokio::test]
+    async fn the_global_file_does_not_grant_named_consumers_but_still_denies_them() {
+        let (offers, _fake, _a) = offering_with(consumers(&[(
+            "ann",
+            "s3cret",
+            &["@local -> 10.8.0.0/16:22/tcp"],
+        )]));
+        let opens = |dst: &'static str| {
+            let offers = &offers;
+            async move {
+                offers
+                    .open_as(Some("ann"), sock(dst), Proto::Tcp)
+                    .await
+                    .is_ok()
+            }
+        };
+        offers.set_global(lists(
+            r#"{"allow": [{"from": "@local", "to": "10.8.0.0/16"}]}"#,
+        ));
+        assert!(opens("10.8.0.9:22").await, "her own rule");
+        assert!(!opens("10.8.0.9:80").await, "the file's allow is not hers");
+        offers.set_global(lists(r#"{"deny": [{"from": "@local", "to": "10.8.0.9"}]}"#));
+        assert!(!opens("10.8.0.9:22").await, "the file's deny wins");
+        assert!(opens("10.8.0.10:22").await, "and only where it names");
+    }
 }
