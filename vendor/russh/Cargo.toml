@@ -95,6 +95,10 @@ name = "test_host_key_signer"
 path = "tests/test_host_key_signer.rs"
 
 [[test]]
+name = "test_server_kex_done"
+path = "tests/test_server_kex_done.rs"
+
+[[test]]
 name = "test_keepalive_before_auth"
 path = "tests/test_keepalive_before_auth.rs"
 
