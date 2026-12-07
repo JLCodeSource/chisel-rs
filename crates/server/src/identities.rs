@@ -576,6 +576,30 @@ pub(crate) mod tests {
             .unwrap()
     }
 
+    /// crs-vsmm: a mapping's consumer is matched by the identity's pool address, which only
+    /// an identity with a `vpn` entry has, on a server with a pool.
+    #[test]
+    fn the_pool_address_is_the_identitys_ipv4_address() {
+        let file = File::new(
+            "pool-address",
+            &serde_json::json!({
+                "alice": {"keys": [alice().line], "vpn": {"allow": ["10.0.0.0/8"]}},
+                "bob": {"keys": [phone().line]},
+            }),
+        );
+        let ids = Identities::load(
+            file.path(),
+            Arc::default(),
+            crate::log::stderr(),
+            Some(vpn_pool()),
+        )
+        .unwrap();
+        let alice = ids.pool_address("alice").expect("alice has a vpn entry");
+        assert_eq!(Some(alice), addresses(&ids, "alice").map(|a| a.v4.into()));
+        assert_eq!(ids.pool_address("bob"), None, "no vpn entry");
+        assert_eq!(ids.pool_address("nobody"), None);
+    }
+
     /// crs-wwxa.22: an identity's `vpn` policy and its addresses come from one snapshot, so
     /// a reload that adds or removes its `vpn` entry never shows one without the other.
     /// (The torn state cannot be provoked on demand with the old two-call API: it needs a

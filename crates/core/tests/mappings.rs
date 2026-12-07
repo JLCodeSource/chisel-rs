@@ -732,7 +732,7 @@ fn a_deny_removes_the_addresses_it_covers_from_a_forward() {
     }));
     let none = Lists::default();
     let screened = |addrs: &[&str], port, global: &Lists| {
-        p.screen_forward(&ci(), global, &ips(addrs), port, Proto::Tcp)
+        p.screen_forward(&ci(), global, "db.internal", &ips(addrs), port, Proto::Tcp)
             .map_err(|d| d.to_string())
     };
     assert_eq!(screened(&["10.1.0.1"], 22, &none), Ok(ips(&["10.1.0.1"])));
@@ -763,12 +763,26 @@ fn the_global_lists_screen_forwards_and_binds() {
     let global =
         lists(r#"{"allow": ["10.0.0.0/8:22", "127.0.0.1:20000-20099"], "deny": ["10.6.0.0/16"]}"#);
     assert_eq!(
-        p.screen_forward(&ci(), &global, &ips(&["10.1.0.1"]), 22, Proto::Tcp),
+        p.screen_forward(
+            &ci(),
+            &global,
+            "db.internal",
+            &ips(&["10.1.0.1"]),
+            22,
+            Proto::Tcp
+        ),
         Ok(ips(&["10.1.0.1"]))
     );
     assert_eq!(
-        p.screen_forward(&ci(), &global, &ips(&["10.1.0.1"]), 443, Proto::Tcp)
-            .map_err(|d| d.to_string()),
+        p.screen_forward(
+            &ci(),
+            &global,
+            "db.internal",
+            &ips(&["10.1.0.1"]),
+            443,
+            Proto::Tcp
+        )
+        .map_err(|d| d.to_string()),
         Err("forward 10.1.0.1:443 not allowed: global allow list".into())
     );
     assert_eq!(
@@ -813,4 +827,117 @@ fn without_lists_a_screen_is_a_pass() {
         p.screen_reverse(&ci(), &none, "127.0.0.1", 20080, Proto::Tcp),
         Ok(())
     );
+}
+
+// --- host-name deny rules and a source CIDR (crs-vsmm) ---------------------------------------
+
+/// A mapping's deny list takes host names and `*.` wildcards as well as addresses, in the
+/// compact and the object forms, and prints them back as written.
+#[test]
+fn deny_accepts_host_names_and_wildcards() {
+    let p = policy(json!({
+        "max": 1,
+        "deny": ["db.internal", "ops -> *.corp.example:22/tcp", {"to": "*.Metrics.example"}]
+    }));
+    let shown: Vec<String> = p.deny.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        shown,
+        ["db.internal", "*.corp.example:22/tcp", "*.metrics.example"]
+    );
+    for bad in ["a b.example", "*.", "10.1.2", "*.*.example"] {
+        let e = error(json!({"max": 1, "deny": [bad]}));
+        assert!(e.starts_with("deny rule 1: "), "{bad}: {e}");
+    }
+}
+
+/// A host-name deny covers the forward by the name it asked for, whatever the name resolved
+/// to, in either case, with ports and protocol as for an address rule; a wildcard is one label.
+#[test]
+fn a_host_name_deny_refuses_a_forward_by_the_name_asked_for() {
+    let p = policy(json!({
+        "max": 1,
+        "forward": [{"to": "*.example.com", "ports": "22,443"}, {"to": "10.0.0.0/8", "ports": "22"}],
+        "deny": ["db.example.com", "*.corp.example.com:22"]
+    }));
+    let none = Lists::default();
+    let screened = |host: &str, port, global: &Lists| {
+        p.screen_forward(
+            &ci(),
+            global,
+            host,
+            &ips(&["93.184.216.34"]),
+            port,
+            Proto::Tcp,
+        )
+        .map_err(|d| d.to_string())
+    };
+    let denied = |n: usize| Err(format!("forward 93.184.216.34:22 not allowed: deny[{n}]"));
+    assert_eq!(screened("db.example.com", 22, &none), denied(0));
+    assert_eq!(screened("DB.Example.COM", 22, &none), denied(0), "case");
+    assert_eq!(screened("a.corp.example.com", 22, &none), denied(1));
+    assert!(
+        screened("a.corp.example.com", 443, &none).is_ok(),
+        "the port"
+    );
+    assert!(
+        screened("corp.example.com", 22, &none).is_ok(),
+        "not the bare suffix"
+    );
+    assert!(
+        screened("a.b.corp.example.com", 22, &none).is_ok(),
+        "one label"
+    );
+    assert!(screened("web.example.com", 22, &none).is_ok());
+    // An address written as the host is not a name: a host rule never covers it.
+    assert!(
+        p.screen_forward(
+            &ci(),
+            &none,
+            "10.1.0.1",
+            &ips(&["10.1.0.1"]),
+            22,
+            Proto::Tcp
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        screened(
+            "web.example.com",
+            22,
+            &lists(r#"{"deny": ["web.example.com"]}"#)
+        ),
+        Err("forward 93.184.216.34:22 not allowed: global deny[0]".into())
+    );
+}
+
+/// A source CIDR in a deny rule is matched against the consumer's pool address, as the
+/// VPN's is; a mapping consumer with no pool address matches no source CIDR.
+#[test]
+fn a_source_cidr_matches_the_consumers_pool_address() {
+    let p = policy(json!({
+        "max": 1,
+        "forward": [{"to": "10.0.0.0/8", "ports": "22"}],
+        "deny": ["100.70.0.0/16 -> 10.9.0.0/16"]
+    }));
+    let at = |address: Option<&str>| Consumer::Identity {
+        name: "ci",
+        address: address.map(|a| a.parse().unwrap()),
+    };
+    let screened = |address| {
+        p.screen_forward(
+            &at(address),
+            &Lists::default(),
+            "10.9.0.1",
+            &ips(&["10.9.0.1"]),
+            22,
+            Proto::Tcp,
+        )
+        .map_err(|d| d.to_string())
+    };
+    assert_eq!(
+        screened(Some("100.70.1.2")),
+        Err("forward 10.9.0.1:22 not allowed: deny[0]".into())
+    );
+    assert!(screened(Some("100.71.1.2")).is_ok());
+    assert!(screened(None).is_ok());
 }

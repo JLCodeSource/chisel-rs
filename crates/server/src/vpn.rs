@@ -519,6 +519,7 @@ pub(crate) mod tests {
             Some(&allow),
             None,
             &[],
+            |_| true,
             br#"{"Routes":["10.1.0.0/16","172.16.0.0/12"],"Mtu":1500}"#,
         )
         .unwrap();
@@ -530,7 +531,7 @@ pub(crate) mod tests {
                 ..SetupReply::default()
             }
         );
-        let all = setup(Some(&allow), None, &[], b"{}").unwrap();
+        let all = setup(Some(&allow), None, &[], |_| true, b"{}").unwrap();
         assert_eq!(all.routes, prefixes(&["10.0.0.0/8", "fd00::/8"]));
         assert_eq!(all.mtu, 1400);
     }
@@ -571,7 +572,7 @@ pub(crate) mod tests {
             list.iter().map(|a| a.parse().unwrap()).collect()
         };
         let server_dns = ips(&["10.0.0.53", "8.8.8.8", "fd00::53"]);
-        let reply = setup(Some(&allow), Some(addresses), &server_dns, b"{}").unwrap();
+        let reply = setup(Some(&allow), Some(addresses), &server_dns, |_| true, b"{}").unwrap();
         assert_eq!(reply.address4, Some(prefixes(&["100.70.0.5/32"])[0]));
         assert_eq!(reply.address6, Some(prefixes(&["fd7a:1::5/128"])[0]));
         assert_eq!(
@@ -583,15 +584,35 @@ pub(crate) mod tests {
             dns: ips(&["10.1.1.1"]),
             ..allow.clone()
         };
-        let reply = setup(Some(&own), Some(addresses), &server_dns, b"{}").unwrap();
+        let reply = setup(Some(&own), Some(addresses), &server_dns, |_| true, b"{}").unwrap();
         assert_eq!(
             reply.dns,
             ips(&["10.1.1.1"]),
             "the identity's own replace the server's"
         );
-        let none = setup(Some(&allow), None, &[], b"{}").unwrap();
+        let none = setup(Some(&allow), None, &[], |_| true, b"{}").unwrap();
         assert_eq!((none.address4, none.address6), (None, None));
         assert!(none.dns.is_empty());
+    }
+
+    /// crs-vsmm: the resolvers a setup grants, the server's and the identity's own, pass the
+    /// caller's screen (the deny lists), so a resolver a deny covers is never handed out.
+    #[test]
+    fn setup_grants_only_the_resolvers_the_screen_passes() {
+        let ips = |list: &[&str]| -> Vec<std::net::IpAddr> {
+            list.iter().map(|a| a.parse().unwrap()).collect()
+        };
+        let not_53 = |ip: std::net::IpAddr| ip != "10.0.0.53".parse::<std::net::IpAddr>().unwrap();
+        let allow = policy(&["10.0.0.0/8"]);
+        let server_dns = ips(&["10.0.0.53", "10.0.0.54"]);
+        let reply = setup(Some(&allow), None, &server_dns, not_53, b"{}").unwrap();
+        assert_eq!(reply.dns, ips(&["10.0.0.54"]), "the server's resolvers");
+        let own = VpnPolicy {
+            dns: ips(&["10.0.0.53", "10.0.0.55"]),
+            ..allow
+        };
+        let reply = setup(Some(&own), None, &server_dns, not_53, b"{}").unwrap();
+        assert_eq!(reply.dns, ips(&["10.0.0.55"]), "the identity's own");
     }
 
     /// 0007 §7: no `vpn` entry, or an empty `allow`, is no VPN.
@@ -599,7 +620,7 @@ pub(crate) mod tests {
     fn setup_is_refused_without_a_policy() {
         for p in [None, Some(&policy(&[]))] {
             assert_eq!(
-                setup(p, None, &[], b"{}"),
+                setup(p, None, &[], |_| true, b"{}"),
                 Err("vpn not allowed for this user".into())
             );
         }
@@ -609,7 +630,7 @@ pub(crate) mod tests {
     fn a_malformed_setup_request_is_refused() {
         let allow = policy(&["10.0.0.0/8"]);
         for payload in [&b"nope"[..], br#"{"Routes":["10.0.0.1/8"]}"#, b""] {
-            let err = setup(Some(&allow), None, &[], payload).unwrap_err();
+            let err = setup(Some(&allow), None, &[], |_| true, payload).unwrap_err();
             assert!(err.starts_with("invalid vpn-setup request: "), "{err}");
         }
     }

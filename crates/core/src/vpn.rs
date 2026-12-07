@@ -1052,6 +1052,20 @@ mod tests {
         );
     }
 
+    /// 0013 §10: VPN flows carry addresses, so a host-name rule (mapping-only) in a VPN
+    /// entry's `deny` fails the load, where it would silently never match.
+    #[test]
+    fn a_vpn_deny_refuses_host_names() {
+        for rule in ["db.internal", "*.corp.example"] {
+            let e = serde_json::from_value::<VpnPolicy>(serde_json::json!({
+                "allow": ["10.0.0.0/8"], "deny": [rule]
+            }))
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains("host names"), "{rule}: {e}");
+        }
+    }
+
     /// A policy without `deny`, which is every file written before it existed, reads and
     /// decides as it did.
     #[test]
