@@ -461,7 +461,7 @@ extended-but-alone lane (0005 §5) must stay green with `vpn-offer` compiled in.
    is the one router; the proxies are `offer_proxy.rs` over it, and share the HTTP `CONNECT`
    head parser with userspace mode (`chisel_tunnel::http_connect`). There is no policy file
    yet (§10 is crs-10g.19's), so `@local`'s allow list is `--vpn-offer-local`, repeatable,
-   written without its source; the file will replace it. SOCKS5 `UDP ASSOCIATE` is not served
+   written without its source; the file will replace it. *Done (crs-pj0a):* the file's `@local` allow rules join the flag's, its `@local`/`@any` deny rules win, and a reload applies at once; the flag stays as sugar. SOCKS5 `UDP ASSOCIATE` is not served
    (it answers `command not supported`): file it as its own bead. A VPN client's own flow into
    an offered or offerable prefix is refused now rather than egressed (B-254), and step 5
    replaces the refusal by routing to the owner. ICMP through the VPN to those prefixes is not
