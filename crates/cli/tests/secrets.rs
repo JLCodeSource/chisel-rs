@@ -101,6 +101,44 @@ fn client(args: &[&str], env: &[(&str, &str)]) -> Proc {
     Proc::start(CHISEL, &all, env)
 }
 
+/// Starts a client whose arguments hold a local port from `pick`.
+fn client_on(
+    mut pick: impl FnMut() -> u16,
+    args: impl Fn(u16) -> Vec<String>,
+    env: &[(&str, &str)],
+) -> Proc {
+    let port = pick();
+    let args = args(port);
+    let mut all = vec!["client", "-v"];
+    all.extend(args.iter().map(String::as_str));
+    // "Connecting to" comes after the client has checked it can listen on its remotes.
+    Proc::start_ready(
+        CHISEL,
+        &all,
+        env,
+        |c| c.logs().contains("Connecting to"),
+        |_| false,
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+#[test]
+fn a_client_whose_port_is_taken_starts_again_on_another() {
+    let (main, [main_port]) =
+        common::with_free_ports(|[p]| Proc::start_server_on(CHISEL, p, &["-v"], &[]));
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken_port = taken.local_addr().unwrap().port();
+    let mut ports = vec![taken_port, free_port()].into_iter();
+    let url = format!("http://127.0.0.1:{main_port}");
+    let started = client_on(
+        || ports.next().unwrap(),
+        |port| vec![url.clone(), format!("{port}:127.0.0.1:9")],
+        &[],
+    );
+    assert_connected("the retried client", &started);
+    drop(main);
+}
+
 #[test]
 fn no_secret_reaches_a_log() {
     let key = ed25519();
