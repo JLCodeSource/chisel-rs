@@ -166,15 +166,8 @@ class BehaviourCheck(unittest.TestCase):
         self.assertEqual(r.stderr.count("B-001"), 2, r.stderr)
         self.assertIn("line", r.stderr)
 
-    def test_check_fails_on_numbers_out_of_order_in_a_table(self):
-        swapped = DOC.replace("| B-003 |", "| B-9003 |")
-        r = self.checked(swapped)
-        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("B-004", r.stderr)
-        self.assertIn("after B-9003", r.stderr)
-
-    def test_check_allows_a_lower_number_in_another_table_and_gaps(self):
-        # Tables are by topic: a row's number is only ordered within its own table.
+    def test_check_allows_numbers_out_of_order_and_gaps(self):
+        # Order is not checked: dev's tables are by topic and not sorted.
         other = DOC.replace("| B-010 | `X`", "| B-110 | `X`").replace("| B-011 | `Y`", "| B-111 | `Y`")
         gaps = other.replace("| B-005 |", "| B-050 |")
         self.assertEqual(self.checked(gaps).returncode, 0)
