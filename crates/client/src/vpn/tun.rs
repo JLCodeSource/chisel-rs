@@ -348,7 +348,7 @@ impl Tun {
         Ok(TunTasks {
             reader,
             writer,
-            held,
+            held: std::panic::AssertUnwindSafe(held),
         })
     }
 }
@@ -359,8 +359,9 @@ pub struct TunTasks {
     reader: JoinHandle<()>,
     writer: JoinHandle<()>,
     /// Keeps the descriptor number ours until this is dropped, so `drop` can release the
-    /// device through it however the tasks have fared.
-    held: Arc<AsyncFd<OwnedFd>>,
+    /// device through it however the tasks have fared. Only its number is used, so an unwind
+    /// cannot leave it half-changed: `AssertUnwindSafe` keeps the type `UnwindSafe`.
+    held: std::panic::AssertUnwindSafe<Arc<AsyncFd<OwnedFd>>>,
 }
 
 impl Drop for TunTasks {
