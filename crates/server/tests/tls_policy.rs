@@ -4,6 +4,7 @@
 
 use chisel_core::tls::server_config;
 use chisel_test_keys::TempFile;
+use chisel_test_keys::tls_handshake as handshake;
 use rcgen::{CertificateParams, KeyPair};
 
 fn self_signed() -> (TempFile, TempFile) {
@@ -44,10 +45,8 @@ fn every_offered_suite_is_forward_secret_and_authenticated() {
 use std::sync::Arc;
 
 use tokio_rustls::rustls::crypto::{CryptoProvider, aws_lc_rs};
-use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
-use tokio_rustls::rustls::{
-    ClientConfig, ClientConnection, NamedGroup, RootCertStore, ServerConfig, ServerConnection,
-};
+use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
+use tokio_rustls::rustls::{ClientConfig, NamedGroup, RootCertStore};
 
 /// A client that trusts `cert` and offers only `groups`.
 fn client_offering(
@@ -70,37 +69,6 @@ fn client_offering(
             .with_root_certificates(roots)
             .with_no_client_auth(),
     )
-}
-
-/// A whole TLS handshake in memory: the group agreed, or the first error.
-fn handshake(server: Arc<ServerConfig>, client: Arc<ClientConfig>) -> Result<NamedGroup, String> {
-    let mut server = ServerConnection::new(server).unwrap();
-    let name = ServerName::try_from("localhost").unwrap();
-    let mut client = ClientConnection::new(client, name).unwrap();
-    for _ in 0..20 {
-        let mut buf = Vec::new();
-        while client.wants_write() {
-            client.write_tls(&mut buf).unwrap();
-        }
-        let mut input = &buf[..];
-        while !input.is_empty() {
-            server.read_tls(&mut input).unwrap();
-            server.process_new_packets().map_err(|e| e.to_string())?;
-        }
-        let mut buf = Vec::new();
-        while server.wants_write() {
-            server.write_tls(&mut buf).unwrap();
-        }
-        let mut input = &buf[..];
-        while !input.is_empty() {
-            client.read_tls(&mut input).unwrap();
-            client.process_new_packets().map_err(|e| e.to_string())?;
-        }
-        if !client.is_handshaking() && !server.is_handshaking() {
-            return Ok(client.negotiated_key_exchange_group().unwrap().name());
-        }
-    }
-    Err("the handshake did not finish".into())
 }
 
 #[test]
@@ -135,13 +103,13 @@ fn require_pq_refuses_a_classical_client() {
     let strict = server_config(key.path(), cert.path(), None, true).unwrap();
     let lax = server_config(key.path(), cert.path(), None, false).unwrap();
     assert_eq!(
-        handshake(strict.clone(), hybrid()),
+        handshake(hybrid(), strict.clone()),
         Ok(NamedGroup::X25519MLKEM768)
     );
-    assert!(handshake(strict, classical()).is_err());
+    assert!(handshake(classical(), strict).is_err());
     assert_eq!(
-        handshake(lax.clone(), hybrid()),
+        handshake(hybrid(), lax.clone()),
         Ok(NamedGroup::X25519MLKEM768)
     );
-    assert_eq!(handshake(lax, classical()), Ok(NamedGroup::X25519));
+    assert_eq!(handshake(classical(), lax), Ok(NamedGroup::X25519));
 }

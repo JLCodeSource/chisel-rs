@@ -196,7 +196,7 @@ mod tests {
 
     use chisel_test_keys::TempFile;
     use rustls::pki_types::pem::PemObject;
-    use rustls::{ClientConnection, NamedGroup, ServerConfig, ServerConnection};
+    use rustls::{NamedGroup, ServerConfig};
 
     fn self_signed() -> (TempFile, CertificateDer<'static>, PrivateKeyDer<'static>) {
         let key = rcgen::KeyPair::generate().unwrap();
@@ -231,39 +231,7 @@ mod tests {
         )
     }
 
-    /// A whole handshake in memory: the group agreed, or the first error.
-    fn handshake(
-        client: Arc<ClientConfig>,
-        server: Arc<ServerConfig>,
-    ) -> Result<NamedGroup, String> {
-        let mut client =
-            ClientConnection::new(client, ServerName::try_from("localhost").unwrap()).unwrap();
-        let mut server = ServerConnection::new(server).unwrap();
-        for _ in 0..20 {
-            let mut buf = Vec::new();
-            while client.wants_write() {
-                client.write_tls(&mut buf).unwrap();
-            }
-            let mut input = &buf[..];
-            while !input.is_empty() {
-                server.read_tls(&mut input).unwrap();
-                server.process_new_packets().map_err(|e| e.to_string())?;
-            }
-            let mut buf = Vec::new();
-            while server.wants_write() {
-                server.write_tls(&mut buf).unwrap();
-            }
-            let mut input = &buf[..];
-            while !input.is_empty() {
-                client.read_tls(&mut input).unwrap();
-                client.process_new_packets().map_err(|e| e.to_string())?;
-            }
-            if !client.is_handshaking() && !server.is_handshaking() {
-                return Ok(client.negotiated_key_exchange_group().unwrap().name());
-            }
-        }
-        Err("the handshake did not finish".into())
-    }
+    use chisel_test_keys::tls_handshake as handshake;
 
     #[test]
     fn require_pq_offers_only_the_hybrid_groups() {
