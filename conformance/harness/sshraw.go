@@ -38,36 +38,39 @@ func SSHAuthFailures(t testing.TB, port int, user string, passwords ...string) [
 	if err := p.handshake(); err != nil {
 		t.Fatalf("raw ssh handshake: %v", err)
 	}
-	var lists [][]string
-	request := func(method string, extra ...[]byte) {
-		msg := []byte{msgUserauthRequest}
-		msg = appendString(msg, []byte(user))
-		msg = appendString(msg, []byte("ssh-connection"))
-		msg = appendString(msg, []byte(method))
-		for _, e := range extra {
-			msg = append(msg, e...)
-		}
-		if err := p.write(msg); err != nil {
-			t.Fatalf("raw ssh: %v", err)
-		}
-		reply, err := p.read()
-		if err != nil {
-			t.Fatalf("raw ssh: reading the reply to %q: %v", method, err)
-		}
-		if reply[0] != msgUserauthFailure {
-			t.Fatalf("raw ssh: the reply to %q is message %d, not a failure", method, reply[0])
-		}
-		names, _, err := readString(reply[1:])
-		if err != nil {
-			t.Fatalf("raw ssh: %v", err)
-		}
-		lists = append(lists, strings.Split(string(names), ","))
-	}
-	request("none")
+	lists := [][]string{p.userauth(t, user, "none")}
 	for _, pw := range passwords {
-		request("password", []byte{0}, appendString(nil, []byte(pw)))
+		lists = append(lists, p.userauth(t, user, "password", []byte{0}, appendString(nil, []byte(pw))))
 	}
 	return lists
+}
+
+// userauth sends one SSH_MSG_USERAUTH_REQUEST for method (with its extra fields) and returns the
+// method list of the failure the server answers with; any other answer fails the test.
+func (p *rawSSH) userauth(t testing.TB, user, method string, extra ...[]byte) []string {
+	t.Helper()
+	msg := []byte{msgUserauthRequest}
+	msg = appendString(msg, []byte(user))
+	msg = appendString(msg, []byte("ssh-connection"))
+	msg = appendString(msg, []byte(method))
+	for _, e := range extra {
+		msg = append(msg, e...)
+	}
+	if err := p.write(msg); err != nil {
+		t.Fatalf("raw ssh: %v", err)
+	}
+	reply, err := p.read()
+	if err != nil {
+		t.Fatalf("raw ssh: reading the reply to %q: %v", method, err)
+	}
+	if reply[0] != msgUserauthFailure {
+		t.Fatalf("raw ssh: the reply to %q is message %d, not a failure", method, reply[0])
+	}
+	names, _, err := readString(reply[1:])
+	if err != nil {
+		t.Fatalf("raw ssh: %v", err)
+	}
+	return strings.Split(string(names), ",")
 }
 
 const (
