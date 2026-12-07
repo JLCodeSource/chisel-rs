@@ -52,6 +52,25 @@ func TestWatchWriteInPlace(t *testing.T) {
 	}
 }
 
+// renameOver renames tmp over dst. On Windows a rename onto a file fails with
+// "Access is denied" while the watcher's reload still has dst open, so a failure
+// is retried for a moment: it is the sharing violation that passes, not the
+// rename that is wrong.
+func renameOver(t *testing.T, tmp, dst string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		err := os.Rename(tmp, dst)
+		if err == nil {
+			return
+		}
+		if runtime.GOOS != "windows" || time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // TestWatchRenameOver covers editors which write a temp file and rename
 // it over the original (vim), replacing the inode.
 func TestWatchRenameOver(t *testing.T) {
@@ -61,9 +80,7 @@ func TestWatchRenameOver(t *testing.T) {
 	index := loadIndex(t, cfg, "alice")
 	tmp := filepath.Join(dir, "users.json.tmp")
 	writeUser(t, tmp, "bob")
-	if err := os.Rename(tmp, cfg); err != nil {
-		t.Fatal(err)
-	}
+	renameOver(t, tmp, cfg)
 	if !waitUser(index, "bob") {
 		t.Fatal("rename-over update not detected")
 	}

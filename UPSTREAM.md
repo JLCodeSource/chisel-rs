@@ -61,6 +61,8 @@ Upstream has no file at these paths. Merges stay clean because upstream never to
 These can conflict on a sync. Re-apply the change on conflict.
 
 - `test/e2e/setup_test.go`, `test/e2e/socks_udp_test.go`: a race-free SOCKS UDP disconnect test (pf-pln).
+- `share/settings/users_watch_test.go`: `TestWatchRenameOver` renames through `renameOver`, which retries on
+  Windows while the watcher's reload still holds the target open ("Access is denied", crs-p4j3).
 - `share/tunnel/socks_test.go`: `newSocksTestProxy` takes its port from `socksTestPort` (pf-qh3k).
 - `client/client_test.go`: `TestCustomHeaders` takes its remote's port from `freeTestPort` instead of 9000,
   waits for the header with a timeout rather than an unbounded `WaitGroup`, and
