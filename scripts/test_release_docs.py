@@ -97,6 +97,20 @@ class PublishingTrigger(unittest.TestCase):
         self.assertIn("workflow_dispatch", text)
 
 
+class VpnHelperInstall(unittest.TestCase):
+    """crs-lpu4: the helper ships in the Linux release archives."""
+
+    def test_the_install_steps_start_from_the_release_archive_and_name_no_build_dir(self):
+        text = read("docs/vpn-helper.md")
+        install = text.split("## Install (Linux, systemd)")[1].split("\n## ")[0]
+        self.assertIn("chisel-rs_", install)
+        self.assertIn("SHA256SUMS", install)
+        self.assertIn("chisel-tun-helper.service", install)
+        # Building from source is the alternative, and says where cargo puts the binary.
+        self.assertIn("cargo build --release -p chisel-rs-tun-helper", install)
+        self.assertNotIn("install -m 0755 target/release/chisel-tun-helper", install)
+
+
 def workspace_version():
     return re.search(r'(?m)^version = "([^"]+)"', read("Cargo.toml")).group(1)
 
