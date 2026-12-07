@@ -219,6 +219,14 @@ towards the server's own egress.
   source `@local` in policy (§10), and a proxy reaches an offer only when the server's policy
   file (§10) has an allow rule with `from: "@local"` for it. No rule, no access. This is
   deliberately a server-operator decision, not something an offerer can grant.
+  **Named consumers (crs-wwxa.19, B-320).** `--vpn-offer-consumers FILE` replaces the single
+  `@local` with named consumers: SOCKS5 username and password, or HTTP `Proxy-Authorization:
+  Basic`, select one, and its own `allow` and `deny` rules decide what it reaches; an
+  unauthenticated request is refused. Options weighed: one shared proxy password (tells nobody
+  apart); the identities file (key identities only, 0006 keeps passwords out of it); a Unix socket
+  with peer credentials (strongest on a shared host, but a second listener type and Unix only:
+  a follow-on). Passwords are plaintext in the file, as in the authfile, so the file must be
+  mode `0600`; it is not reloaded.
 - **Binding.** Defaults to `127.0.0.1`. Any other address is allowed only explicitly, and logs a
   warning that anyone who can reach the port is `@local`.
 - **Errors reach the app in its own protocol:** policy refusal is SOCKS5 `connection not allowed`
@@ -518,8 +526,8 @@ extended-but-alone lane (0005 §5) must stay green with `vpn-offer` compiled in.
    split-horizon names work.
 4. **Who is `@local`.** One reserved source for every app on the server host. Should SOCKS5
    username/password select a named consumer so one proxy can serve differently trusted apps?
-   *Recommend no in v1*: bind to loopback and let a second listener with its own policy serve a
-   second trust level if needed.
+   *Recommended no in v1*, then **answered yes, optionally, by crs-wwxa.19** (§5, B-320): without
+   `--vpn-offer-consumers` it is still one `@local`; with it, logins select named consumers.
 5. **ICMP in a reverse VPN** (ping an offered host). *Recommend a reverse packet channel in
    version 2 of the capability*, behind the same policy.
 6. **Per-identity flow limit default** (`--vpn-offer-max-flows`, 1024). *Recommend keeping it*, and

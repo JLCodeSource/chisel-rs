@@ -55,7 +55,7 @@ flowchart LR
 | Client to server (the SSH session) | `config`, channels, extension requests | the server trusts a client only as far as its user or identity; the client trusts the server **only if it pinned the fingerprint** (B-065) |
 | WebSocket and HTTP proxy path | bytes: TLS if used, then WebSocket, then SSH | none: everything on it is the network attacker's. Integrity and secrecy come from SSH (and TLS); the HTTP proxy only relays |
 | Server to its destinations | dials from the server's network position | destinations trust the server host |
-| Server-side proxy consumers (0013 §5) | SOCKS5 or HTTP `CONNECT` on the server host | **all** local processes are one consumer, `@local` |
+| Server-side proxy consumers (0013 §5) | SOCKS5 or HTTP `CONNECT` on the server host | **all** local processes are one consumer, `@local`, unless `--vpn-offer-consumers` names consumers that log in |
 | Client to its offered networks (0013) | reverse flows dialled by the client's forwarder | the client trusts the server only for what it **offered** (0013 §4) |
 | The control socket (0011 §8, not built) | add, remove and list mappings | the client's own OS user only |
 | The identities and policy files | permissions on a running server | whoever can write them is an administrator |
@@ -160,7 +160,7 @@ and each should land with the named test.
 |---|---|---|
 | T-RVPN-1 | **E**: a client offers a network it does not own (captures others' traffic) | both sides must agree: the identity needs a matching `vpn.offer` rule, containment not intersection; refusals `not-authorised`, `invalid` (0013 §3); password users never offer |
 | T-RVPN-2 | **E**: a compromised server makes a client dial anywhere in its LAN, or loopback | the client re-checks every incoming flow: inside an accepted offer, the internal-address rule, offer ports and protocol, its own lists (0013 §4); IP literals only, no resolution on the client |
-| T-RVPN-3 | **E**: a **local user** on the server host uses the proxies | the proxy reaches an offer only with a server policy rule for `@local`; no rule, no access; loopback bind by default (0013 §5). All local processes are still one consumer: gap, crs-wwxa.19 |
+| T-RVPN-3 | **E**: a **local user** on the server host uses the proxies | the proxy reaches an offer only with a server policy rule for `@local`; no rule, no access; loopback bind by default (0013 §5). Without a consumers file all local processes are one consumer. With `--vpn-offer-consumers` (crs-wwxa.19, B-320, B-321) each request logs in as a named consumer (SOCKS5 user/password, HTTP Basic), is refused otherwise, and reaches only its own rules; residual: plaintext passwords in a `0600` file, no throttling of guesses (crs-wwxa.17 covers SSH only), no reload, and no Unix-socket peer credentials yet |
 | T-RVPN-4 | **S**: an offering client cannot verify who the consumer is | accepted risk: `Via` is the server's assertion (0013 §10); a source list protects against an honest server asking for the wrong people, not a compromised one. The client's destination limits do not depend on it |
 | T-RVPN-5 | **E/T**: overlap hijack, a second client claims a range already used | the second offer is refused, claims outlive the session for a hold time, and a prefix any identity may offer is reserved against server egress (0013 §7, §8); tests in the plan (0013 §13) |
 | T-RVPN-6 | **I**: an overlap reply discloses who owns a range | the reply carries a code and never names the other identity; the server log names both (0013 §2) |
@@ -176,7 +176,7 @@ and each should land with the named test.
 | crs-wwxa.16 | P2 | T-ID-2: key refused, password sent to an impostor |
 | crs-wwxa.17 | P2 | T-AUTH-1: no throttling of failed logins |
 | crs-wwxa.18 | P3 | T-AUTH-2, T-AUTH-3, T-NET-1, T-PLAIN-5: extended-mode warnings (open server, unpinned client, half-configured TLS, argv secrets) |
-| crs-wwxa.19 | P2 | T-RVPN-3: authenticate local consumers of the server proxies |
+| crs-wwxa.19 | P2 | T-RVPN-3: authenticate local consumers of the server proxies (done: named consumers, B-320; follow-ons: Unix socket with peer credentials, reload, login throttling) |
 
 Already tracked, linked above: crs-wwxa.6 (fuzzing), .8 (identity and policy review), .9 (limits), .10
 (crypto and TLS), .11 (file and socket permissions), .12 (log hygiene), .15 (sanitizers). SECURITY.md and the
