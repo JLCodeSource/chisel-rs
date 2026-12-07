@@ -28,6 +28,35 @@ pub fn preferred() -> Preferred {
     }
 }
 
+/// The key exchange of `--require-pq` (crs-nuc5): the hybrid ML-KEM exchange alone. A peer
+/// that cannot do it fails the handshake instead of falling back to a classical exchange.
+/// ext-info (RFC 8308) and OpenSSH's strict kex are not algorithms and stay, so the Terrapin
+/// protection does not depend on which exchange runs.
+const KEX_PQ: &[russh::kex::Name] = &[
+    russh::kex::MLKEM768X25519_SHA256,
+    russh::kex::EXTENSION_SUPPORT_AS_CLIENT,
+    russh::kex::EXTENSION_SUPPORT_AS_SERVER,
+    russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+    russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+];
+
+/// [`preferred`] with only the hybrid post-quantum key exchange.
+pub fn preferred_pq() -> Preferred {
+    Preferred {
+        kex: Cow::Borrowed(KEX_PQ),
+        ..preferred()
+    }
+}
+
+/// [`preferred_pq`] when `require_pq`, else [`preferred`].
+pub fn preferred_for(require_pq: bool) -> Preferred {
+    if require_pq {
+        preferred_pq()
+    } else {
+        preferred()
+    }
+}
+
 /// `ssh.Prohibited` with Go's reject message, as Go's tunnel rejects channels
 /// (`tunnel_out_ssh.go:36-62`). russh's `AdministrativelyProhibited` would send its own
 /// description, "Administratively prohibited", instead.
