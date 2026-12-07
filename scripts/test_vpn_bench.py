@@ -166,6 +166,44 @@ class Contenders(unittest.TestCase):
         self.assertEqual(ids["bench"]["vpn"]["allow"], ["10.99.0.1/32"])
 
 
+class WireGuard(unittest.TestCase):
+    def wg_set_calls(self):
+        """The `wg set` argument lists start_wireguard runs, with `run` recorded, not executed."""
+        import tempfile
+        from types import SimpleNamespace
+        from unittest import mock
+
+        calls = []
+
+        def fake_run(*argv, **kw):
+            calls.append(list(argv))
+            return SimpleNamespace(stdout="key\n", stderr="", returncode=0)
+
+        with tempfile.TemporaryDirectory() as work, mock.patch.object(vb, "run", fake_run):
+            vb.start_wireguard(SimpleNamespace(work=Path(work)))
+        return [c for c in calls if c[:3] == ["ip", "netns", "exec"] and c[4:6] == ["wg", "set"]]
+
+    def test_the_interface_options_come_before_the_peer(self):
+        # `wg set` takes the interface's own options (listen-port, private-key) first; after
+        # `peer KEY` every word is a peer option, and listen-port there is an error (crs-ysxe:
+        # the first Bench-VPN run failed every wireguard row on it).
+        calls = self.wg_set_calls()
+        self.assertEqual(len(calls), 2)
+        for argv in calls:
+            peer = argv.index("peer")
+            for option in ("private-key", "listen-port"):
+                if option in argv:
+                    self.assertLess(argv.index(option), peer, argv)
+
+
+class Commands(unittest.TestCase):
+    def test_a_failed_command_says_why_in_the_error_that_reaches_the_report(self):
+        # The wireguard rows said "returned non-zero exit status 1" and nothing else.
+        with self.assertRaises(Exception) as caught:
+            vb.run("sh", "-c", "echo bad-$((6 * 7)) >&2; exit 3")  # the argv never spells it
+        self.assertIn("bad-42", str(caught.exception))
+
+
 class Report(unittest.TestCase):
     RESULTS = {
         "lan": {
