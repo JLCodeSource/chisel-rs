@@ -590,6 +590,11 @@ async fn run_session(
         stable: false,
         error: Some(error),
     };
+    // Go's dial of a URL with credentials fails before it connects (gorilla/websocket's
+    // errMalformedURL), on every attempt, so the retry loop runs out as it does there.
+    if server.userinfo {
+        return fail("malformed ws or wss URL".to_string());
+    }
     let serves = Serves::of(remotes);
     let connected = match via {
         None => connect_session(server, opts, serves, dial_tcp(server, opts)).await,
