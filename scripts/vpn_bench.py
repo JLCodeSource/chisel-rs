@@ -319,7 +319,12 @@ def ssh_key(path):
 
 
 def run(*argv, check=True, **kw):
-    return subprocess.run(list(argv), check=check, capture_output=True, text=True, **kw)
+    try:
+        return subprocess.run(list(argv), check=check, capture_output=True, text=True, **kw)
+    except subprocess.CalledProcessError as e:
+        # The report shows only this text, so it carries the command's own complaint.
+        why = (e.stderr or "").strip()
+        raise RuntimeError(f"{e}{': ' + why if why else ''}") from e
 
 
 def ns_argv(ns, argv):
@@ -494,13 +499,12 @@ def start_wireguard(env):
     addrs = {"server": "10.100.0.1", "client": "10.100.0.2"}
     for side, ns, other in (("server", NS_SERVER, "client"), ("client", NS_CLIENT, "server")):
         run("ip", "-n", ns, "link", "add", "wg0", "type", "wireguard")
-        settings = [
-            "wg", "set", "wg0", "private-key", str(keys[side][0]),
-            "peer", keys[other][1], "allowed-ips", f"{addrs[other]}/32",
-        ]
+        # The interface's options come first: after `peer KEY` every word is a peer option.
+        settings = ["wg", "set", "wg0", "private-key", str(keys[side][0])]
         if side == "server":
             settings += ["listen-port", "51820"]
-        else:
+        settings += ["peer", keys[other][1], "allowed-ips", f"{addrs[other]}/32"]
+        if side == "client":
             settings += ["endpoint", f"{SERVER_IP}:51820"]
         run(*ns_argv(ns, settings))
         run("ip", "-n", ns, "addr", "add", f"{addrs[side]}/24", "dev", "wg0")
