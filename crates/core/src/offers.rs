@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::mappings::{Ports, Proto};
-use crate::policy::{Dest, Rule, parse_ports, parse_proto};
+use crate::policy::{Dest, Rule, parse_domain_claim, parse_ports, parse_proto};
 use crate::prefix::Prefix;
 
 /// One offered network: a prefix, and optionally the ports and protocol offered of it
@@ -172,6 +172,33 @@ impl Refusal {
             owner: None,
         }
     }
+}
+
+/// Whether a rule's `domains` entry lets an identity claim `claimed` (a plain suffix): an
+/// entry is that suffix alone, `*.x` is `x` and everything under it (0013 §15.1).
+fn entry_covers(entry: &str, claimed: &str) -> bool {
+    match entry.strip_prefix("*.") {
+        Some(base) => within(claimed, base),
+        None => entry == claimed,
+    }
+}
+
+/// Whether `name` is `suffix` or lies under it, label by label.
+fn within(name: &str, suffix: &str) -> bool {
+    name == suffix
+        || name
+            .strip_suffix(suffix)
+            .is_some_and(|head| head.ends_with('.'))
+}
+
+/// Two suffixes clash when they are equal or one lies under the other.
+fn nested(a: &str, b: &str) -> bool {
+    within(a, b) || within(b, a)
+}
+
+/// A name as compared: lower case, no trailing dot.
+fn normal(name: &str) -> String {
+    name.trim_end_matches('.').to_ascii_lowercase()
 }
 
 /// What the server knows about itself that an offer must not collide with.
@@ -458,6 +485,12 @@ impl Registry {
             match refusal {
                 Some(refusal) => declared.refused.push((offer, refusal)),
                 None => {
+                    let mut offer = offer;
+                    if let Some(refusal) = self.name_refusal(identity, &offer, authorised) {
+                        // Refused names do not refuse the prefix: it is accepted IP-only.
+                        declared.refused.push((offer.clone(), refusal));
+                        offer = offer.with_names(Vec::new(), Vec::new());
+                    }
                     declared.accepted.push(offer.clone());
                     self.claims.push(Claim {
                         owner: identity.into(),
@@ -469,10 +502,92 @@ impl Registry {
         declared
     }
 
+    /// Why `offer`'s resolvers and suffixes are refused, if they are (0013 §15.1): a resolver
+    /// outside the offer or the rule's list, a suffix the rules do not let `identity` claim,
+    /// or one another identity holds, equal or nested.
+    fn name_refusal(&self, identity: &str, offer: &Offer, authorised: &[Rule]) -> Option<Refusal> {
+        let rules: Vec<&Rule> = authorised
+            .iter()
+            .filter(|r| offer.authorised_by(r))
+            .collect();
+        let named: Vec<IpAddr> = rules.iter().flat_map(|r| r.resolvers.clone()).collect();
+        let resolver_ok =
+            |ip: &IpAddr| offer.net.contains(*ip) && (named.is_empty() || named.contains(ip));
+        if !offer.resolvers.iter().all(resolver_ok) {
+            return Some(Refusal::new(
+                Code::ResolverOutsideOffer,
+                "a resolver is outside the offered network or not one the server allows",
+            ));
+        }
+        for domain in &offer.domains {
+            if parse_domain_claim(domain).is_err_and(|_| true) || domain.starts_with("*.") {
+                return Some(Refusal::new(
+                    Code::Invalid,
+                    "not a DNS suffix of two or more labels",
+                ));
+            }
+            if !rules
+                .iter()
+                .any(|r| r.domains.iter().any(|e| entry_covers(e, domain)))
+            {
+                return Some(Refusal::new(
+                    Code::DomainNotAuthorised,
+                    "not authorised to claim this domain",
+                ));
+            }
+            let holder = self
+                .claims
+                .iter()
+                .find(|c| c.owner != identity && c.offer.domains.iter().any(|d| nested(d, domain)));
+            if let Some(c) = holder {
+                return Some(Refusal {
+                    code: Code::DomainOverlap,
+                    reason: "overlaps a domain claimed by another identity".into(),
+                    owner: Some(c.owner.clone()),
+                });
+            }
+        }
+        None
+    }
+
     /// Where a flow to the name `name` goes at `now` (0013 §15.2): the owner of the offer with
-    /// the longest suffix matching it.
-    pub fn route_name(&self, _name: &str, _now: Instant) -> Route {
-        Route::Unoffered
+    /// the longest suffix matching it, else unoffered (never the server's own egress).
+    pub fn route_name(&self, name: &str, now: Instant) -> Route {
+        let name = normal(name);
+        let claim = self
+            .claims
+            .iter()
+            .filter(|c| self.held(&c.owner, now))
+            .filter_map(|c| {
+                let longest = c
+                    .offer
+                    .domains
+                    .iter()
+                    .filter(|d| within(&name, d))
+                    .map(String::len)
+                    .max()?;
+                Some((longest, c))
+            })
+            .max_by_key(|(len, _)| *len)
+            .map(|(_, c)| c);
+        match claim {
+            Some(c) => self.owner_route(c),
+            None => Route::Unoffered,
+        }
+    }
+
+    /// The route to `claim`'s owner: owned when it is connected or not yet offline.
+    fn owner_route(&self, c: &Claim) -> Route {
+        if self.sessions.contains_key(&c.owner) || !self.offline_since.contains_key(&c.owner) {
+            Route::Owned {
+                owner: c.owner.clone(),
+                offer: c.offer.clone(),
+            }
+        } else {
+            Route::Offline {
+                owner: c.owner.clone(),
+            }
+        }
     }
 
     /// Where a flow to `ip` goes at `now`: the owner of the narrowest offer holding it,
@@ -484,18 +599,7 @@ impl Registry {
             .filter(|c| c.offer.net.contains(ip) && self.held(&c.owner, now))
             .max_by_key(|c| c.offer.net.len());
         match owner {
-            Some(c)
-                if self.sessions.contains_key(&c.owner)
-                    || !self.offline_since.contains_key(&c.owner) =>
-            {
-                Route::Owned {
-                    owner: c.owner.clone(),
-                    offer: c.offer.clone(),
-                }
-            }
-            Some(c) => Route::Offline {
-                owner: c.owner.clone(),
-            },
+            Some(c) => self.owner_route(c),
             None if self.reserved.iter().any(|r| r.contains(ip)) => Route::Reserved,
             None => Route::Unoffered,
         }

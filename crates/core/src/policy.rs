@@ -200,6 +200,21 @@ pub(crate) fn parse_ports(s: &str) -> Result<Ports, String> {
     })
 }
 
+/// A suffix an `offer` rule may let an identity claim (0013 §15.1): at least two labels,
+/// lower case, and optionally `*.` in front, meaning the suffix and everything under it.
+pub(crate) fn parse_domain_claim(s: &str) -> Result<String, String> {
+    let name = s.to_ascii_lowercase();
+    let base = name.strip_prefix("*.").unwrap_or(&name);
+    let valid = base.contains('.') && crate::extensions::validate_domain(base).is_ok();
+    if valid {
+        Ok(name)
+    } else {
+        Err(format!(
+            "domain {s:?}: expected a DNS suffix of two or more labels, such as home.lan or *.home.lan"
+        ))
+    }
+}
+
 impl Rule {
     /// The destination part of the compact form: `TO[:PORTS][/PROTO]`.
     pub(crate) fn parse_target(s: &str) -> Result<(Dest, Option<Ports>, Option<Proto>), String> {
@@ -242,7 +257,10 @@ impl Rule {
             to: Dest::parse(to)?,
             ports: ports.map(parse_ports).transpose()?,
             proto: proto.map(parse_proto).transpose()?,
-            domains: domains.to_vec(),
+            domains: domains
+                .iter()
+                .map(|d| parse_domain_claim(d))
+                .collect::<Result<_, _>>()?,
             resolvers: resolvers
                 .iter()
                 .map(|r| {
