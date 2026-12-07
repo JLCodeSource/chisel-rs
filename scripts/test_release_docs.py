@@ -82,6 +82,10 @@ def workspace_version():
     return re.search(r'(?m)^version = "([^"]+)"', read("Cargo.toml")).group(1)
 
 
+def workspace_minor():
+    return ".".join(workspace_version().split(".")[:2])
+
+
 def changelog_section(version):
     text = read("CHANGELOG.md")
     m = re.search(rf"(?ms)^## \[{re.escape(version)}\].*?(?=^## \[|\Z)", text)
@@ -116,11 +120,11 @@ class ReleaseNotes(unittest.TestCase):
         self.assertNotRegex(re.sub(r"\[#\d+\]\([^)]*\)", "", section), r"#\d{3}\b")
 
     def test_the_readme_embedding_snippet_names_the_current_minor(self):
-        minor = ".".join(workspace_version().split(".")[:2])
+        minor = workspace_minor()
         self.assertIn(f'chisel-rs = {{ version = "{minor}"', read("README.md"))
 
     def test_the_security_policy_supports_the_current_minor(self):
-        minor = ".".join(workspace_version().split(".")[:2])
+        minor = workspace_minor()
         self.assertRegex(read("SECURITY.md"), rf"(?m)^\| {re.escape(minor)}\.x\s+\| yes \|")
 
     def test_no_shipped_feature_is_described_as_planned(self):
