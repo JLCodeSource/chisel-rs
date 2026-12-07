@@ -1943,18 +1943,19 @@ async fn the_global_policy_file_decides_what_the_server_proxies_reach() {
 #[tokio::test]
 async fn the_server_proxies_serve_named_consumers_from_a_file() {
     let key = test_keys::ed25519();
-    let echo = common::echo_at("127.0.0.2").await;
+    let echo = common::echo_at("127.0.0.1").await;
     let consumers =
         std::env::temp_dir().join(format!("chisel-consumers-{}.json", std::process::id()));
     std::fs::write(
         &consumers,
-        serde_json::json!({"ann": {"password": "s3cret", "allow": ["127.0.0.2/32"]}}).to_string(),
+        serde_json::json!({"ann": {"password": "s3cret", "allow": ["127.0.0.1/32"]}}).to_string(),
     )
     .unwrap();
     let path = consumers.to_str().unwrap().to_owned();
-    let (server, _, _file) = configured_server(
+    let (server, _, _file) = configured_server_at(
+        "0.0.0.0",
         &key,
-        serde_json::json!({"offer": [{"to": "127.0.0.2/32"}]}),
+        serde_json::json!({"offer": [{"to": "127.0.0.1/32"}]}),
         move |config| {
             config.vpn = true;
             config.vpn_offer = true;
@@ -1963,7 +1964,7 @@ async fn the_server_proxies_serve_named_consumers_from_a_file() {
         },
     )
     .await;
-    let offer = format!("127.0.0.2/32:{}/tcp", echo.port());
+    let offer = format!("127.0.0.1/32:{}/tcp", echo.port());
     let (client, _) = offering_client(&server, &key, &[&offer]).await;
     offer_outcome(&client).await.unwrap();
     let socks = server.offer_socks_addr().expect("the SOCKS5 proxy listens");
