@@ -1086,6 +1086,20 @@ mod tests {
         }
     }
 
+    /// 0013 §6, §10: a `reach` rule names an offered network, which is by address; a host name
+    /// in it fails the load, as in `deny`, where it would never match and add no route.
+    #[test]
+    fn a_vpn_reach_refuses_host_names() {
+        for rule in ["db.internal", "*.corp.example"] {
+            let e = serde_json::from_value::<VpnPolicy>(serde_json::json!({
+                "reach": [{"from": "lab", "to": rule}]
+            }))
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains("host names"), "{rule}: {e}");
+        }
+    }
+
     /// A policy without `deny`, which is every file written before it existed, reads and
     /// decides as it did.
     #[test]
