@@ -63,17 +63,21 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             label: linux_x86_64
+            linux: true
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             label: linux_aarch64
+            linux: true
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
             label: linux_x86_64_musl
             musl: true
+            linux: true
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             label: linux_aarch64_musl
             musl: true
+            linux: true
           - target: x86_64-apple-darwin
             os: macos-15-intel
             label: darwin_x86_64
@@ -106,16 +110,29 @@ jobs:
         env:
           CHISEL_BUILD_VERSION: ${{ env.VERSION }}
         run: cargo build --release --locked -p chisel-rs --target ${{ matrix.target }}
+      # Linux only (crs-lpu4): the privileged TUN helper (docs/vpn-helper.md) travels in the
+      # same archive as the binary, so SHA256SUMS and the attestations, which name the
+      # archives, cover it. It is `publish = false`: this is its only distribution.
+      - name: Build the TUN helper
+        if: matrix.linux
+        run: cargo build --release --locked -p chisel-rs-tun-helper --target ${{ matrix.target }}
       - name: Package
+        env:
+          WINDOWS: ${{ matrix.windows }}
+          LINUX: ${{ matrix.linux }}
         run: |
           name="chisel-rs_${VERSION}_${{ matrix.label }}"
           bin=chisel
-          if [ "${{ matrix.windows }}" = true ]; then bin=chisel.exe; fi
+          if [ "$WINDOWS" = true ]; then bin=chisel.exe; fi
           echo "BIN=$bin" >> "$GITHUB_ENV"
           mkdir -p "dist/$name"
           cp "target/${{ matrix.target }}/release/$bin" LICENSE README.md "dist/$name/"
+          if [ "$LINUX" = true ]; then
+            cp "target/${{ matrix.target }}/release/chisel-tun-helper" \
+              crates/tun-helper/systemd/chisel-tun-helper.service "dist/$name/"
+          fi
           cd dist
-          if [ "${{ matrix.windows }}" = true ]; then
+          if [ "$WINDOWS" = true ]; then
             7z a -tzip "$name.zip" "$name" >/dev/null
             echo "ARCHIVE=$name.zip" >> "$GITHUB_ENV"
           else
@@ -125,6 +142,8 @@ jobs:
           echo "NAME=$name" >> "$GITHUB_ENV"
       - name: Verify the archive unpacks and the binary reports the version
         working-directory: dist
+        env:
+          LINUX: ${{ matrix.linux }}
         run: |
           rm -rf "$NAME"
           mkdir unpack
@@ -137,6 +156,10 @@ jobs:
           got="$("unpack/$NAME/$BIN" --version | tr -d '\r')"
           echo "chisel --version: $got"
           test "$got" = "$VERSION"
+          if [ "$LINUX" = true ]; then
+            test -s "unpack/$NAME/chisel-tun-helper.service"
+            "unpack/$NAME/chisel-tun-helper" --help | grep -q '^usage: chisel-tun-helper'
+          fi
           rm -rf unpack
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

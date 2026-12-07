@@ -8,7 +8,7 @@ images, upstream credentials) and must only ever create a DRAFT release.
 import re
 import unittest
 
-from workflow_jobs import all_workflows, job, needs, workflow
+from workflow_jobs import ROOT, all_workflows, job, needs, workflow
 from workflow_steps import steps
 
 
@@ -44,6 +44,24 @@ class ReleaseWorkflow(unittest.TestCase):
     def test_archives_hold_binary_license_and_readme(self):
         for name in ("LICENSE", "README.md"):
             self.assertIn(name, self.text)
+
+    def test_linux_archives_also_hold_the_tun_helper_and_its_systemd_unit(self):
+        """crs-lpu4: built with the binary, packed in the same archive, so SHA256SUMS and
+        the attestations (which name the archives) cover it with no extra asset."""
+        linux = re.findall(r"- target: (\S+-linux-\S+)\n(?:\s+\S.*\n)*?\s+linux: true", self.text)
+        self.assertEqual(len(linux), 4, "each of the four Linux targets sets `linux: true`")
+        self.assertIn("cargo build --release --locked -p chisel-rs-tun-helper", self.text)
+        self.assertIn("crates/tun-helper/systemd/chisel-tun-helper.service", self.text)
+        self.assertRegex(self.text, r"if: matrix\.linux")
+        # The verify step unpacks the archive and checks both files and that the helper runs.
+        self.assertRegex(self.text, r"unpack/\$NAME/chisel-tun-helper\" --help")
+        self.assertRegex(self.text, r"test -s \"unpack/\$NAME/chisel-tun-helper.service\"")
+
+    def test_the_tun_helper_is_not_a_separate_asset_and_stays_off_crates_io(self):
+        self.assertIn("Seven archives and the SBOM", self.text)
+        self.assertIn('-eq 8', self.text)
+        manifest = (ROOT / "crates" / "tun-helper" / "Cargo.toml").read_text()
+        self.assertIn("publish = false", manifest)
 
     def test_binary_reports_the_release_version(self):
         self.assertIn("CHISEL_BUILD_VERSION", self.text)
