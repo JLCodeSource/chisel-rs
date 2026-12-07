@@ -13,11 +13,9 @@
 
 import re
 import unittest
-from pathlib import Path
 
-from workflow_jobs import workflow
+from workflow_jobs import ROOT, workflow
 
-ROOT = Path(__file__).resolve().parent.parent
 
 # Go's library API (server/server.go, client/client.go, share/settings/users.go) and the
 # chisel_rs method each row must name.

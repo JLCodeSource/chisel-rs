@@ -9,11 +9,9 @@
 
 import tomllib
 import unittest
-from pathlib import Path
 
-from workflow_jobs import workflow
+from workflow_jobs import ROOT, workflow
 
-ROOT = Path(__file__).resolve().parent.parent
 DOC_CMD = "RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --workspace --all-features"
 
 

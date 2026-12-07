@@ -24,8 +24,9 @@ Rules:
 - Expectations files are kept sorted (`LC_ALL=C sort`, enforced by a test): insert a new test name in its sorted position, never append at EOF. A `merge=union` gitattribute is deliberately not used: it silently drops deletions.
 - Never remove a line from an expectations file unless the bead explicitly allows it. Regressions are bugs: file a bead.
 - Conformance tests must pass against the Go binary (`go-go`). If one fails against Go, the test is wrong.
+- **Behaviour-row numbers (`docs/behaviour.md`, B-nnn) are handed out by the orchestrator:** a new row takes the block of numbers your bead was given. Without one, take the next number above everything on `dev` and in open PRs. Never reuse a number. If two PRs clash, the one that lands second renumbers its rows on rebase (the row, and every comment or test that names it).
 - Before every push: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test` at the repo root, `go test ./...` in `conformance/` (and in `upstream/chisel/` if Go was touched), and the matrix ratchet once it exists.
-- Also before every push: `python3 -m unittest discover -s scripts -p 'test_*.py'`, and `python3 scripts/commit-lint origin/dev HEAD` (CI runs the same over each push: bad subjects, empty commits and whitespace-only `refactor:` commits fail; red/green-order findings are warnings).
+- Also before every push: `python3 -m unittest discover -s scripts -p 'test_*.py'`, `python3 scripts/readme-status --check` and `scripts/behaviour-check --check` (the README's status block and the behaviour catalogue go stale as soon as a test list or a row changes; CI fails the push), and `python3 scripts/commit-lint origin/dev HEAD` (CI runs the same over each push: bad subjects, empty commits and whitespace-only `refactor:` commits fail; red/green-order findings are warnings).
 
 ## Branches and pull requests
 Two long-lived branches: **`dev`** takes the work, **`main`** takes only releases.

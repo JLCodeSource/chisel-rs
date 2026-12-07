@@ -13,11 +13,9 @@ workflow when run alone).
 
 import re
 import unittest
-from pathlib import Path
 
-from workflow_jobs import WORKFLOWS, job, jobs, top
+from workflow_jobs import ROOT, WORKFLOWS, job, jobs, top
 
-ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = WORKFLOWS / "sanitizers.yml"
 DOC = ROOT / "docs" / "security" / "sanitizers.md"
 TARGETS = sorted(p.stem for p in (ROOT / "fuzz" / "fuzz_targets").glob("*.rs"))
