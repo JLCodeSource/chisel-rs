@@ -2,8 +2,9 @@
 
 Status: v0.3, written for crs-wwxa.7 (security epic crs-wwxa). It covers the Go-compatible core and the
 `--extended` features of [0005](../decisions/0005-extension-mode.md) to
-[0013](../decisions/0013-reverse-vpn.md), and the layer-2 VPN of [0014](../decisions/0014-layer-2-vpn.md). The
-reverse VPN and the layer-2 VPN are **as designed**, not built; their rows say "design" where the control is
+[0013](../decisions/0013-reverse-vpn.md), the layer-2 VPN of [0014](../decisions/0014-layer-2-vpn.md) and the fleet admin of
+[0015](../decisions/0015-fleet-admin.md). The
+reverse VPN, the layer-2 VPN and the fleet admin are **as designed**, not built; their rows say "design" where the control is
 not in code yet. How the pieces fit is in [architecture.md](../architecture.md);
 behaviour rows (B-nnn) are in [behaviour.md](../behaviour.md).
 
@@ -24,6 +25,7 @@ Each threat has an id. A threat is **mitigated** (control, with where it lives a
 | Networks reachable from a server, and networks a client offers (reverse VPN) | the real prize: an internal LAN behind either end |
 | Server and client availability | a tunnel is often the only way in |
 | Logs and the audit trail | evidence; must hold no secrets |
+| Admin keys and signing keys (0015) | one key approved on many nodes changes policy fleet-wide; the highest-value credential |
 | The binary and its supply chain | covered by crs-wwxa.1 to .5 and .14, not here |
 
 ## 2. Trust boundaries
@@ -60,6 +62,7 @@ flowchart LR
 | Client to its offered networks (0013) | reverse flows dialled by the client's forwarder | the client trusts the server only for what it **offered** (0013 §4) |
 | The control socket (0011 §8, not built) | add, remove and list mappings | the client's own OS user only |
 | The identities and policy files | permissions on a running server | whoever can write them is an administrator |
+| Fleet admin (0015, design) | `admin@D` channel: describe, plan, apply of signed bundles | a node trusts an admin only for its grant's scopes, inside the node's own `admin-limits`; the admin trusts a node only for what it pinned |
 | Chain hops (0012) | session inside a channel of the previous hop | each hop is trusted independently, authenticated and pinned on its own |
 
 ## 3. Attackers
@@ -189,6 +192,24 @@ runs `--vpn-l2`, the identity has an `l2` entry and the client asks.
 | T-L2-8 | **I**: a client sees the LAN's broadcast, multicast and ARP traffic | inherent to being on the segment; the broadcast budget and the optional `strict` mode (0014 §10) reduce it, they do not remove it. Accepted when the identity is granted L2 |
 | T-L2-9 | **R**: no trail of what a client did on the LAN | per-reason drop counters in `stats`, rate-limited logs naming identity and MAC (0014 §7); LAN-side evidence is the bridge's own |
 
+### 4.9 Fleet admin (0015, as designed, proposed)
+
+Design only. One identity approved as admin on several nodes pushes signed, versioned config bundles;
+each node bounds and audits them.
+
+| Id | Threat | Mitigation |
+|---|---|---|
+| T-FLEET-1 | **E**: a stolen admin key (login and signing) changes policy on every node it has a grant on | accepted, bounded: grants expire (`not_after`, `max_grant_days`), signing can be a separate hardware key, `approvals` of 2 or more, node ceilings and default scopes without `identities`, per-op rate limits, waves, local `freeze` and `revoke`, audit and `watch`, `--require-pq` on admin sessions (0015 §10). It cannot read a secret, change a listener, add an admin, lift a ceiling or edit the audit |
+| T-FLEET-2 | **S**: an impostor node receives bundles or a rogue admin session is accepted | the admin pins each node's host key (fleet file); a node accepts only key identities with an unexpired `admin` grant; no password admins (0015 §2, §3) |
+| T-FLEET-3 | **T**: a bundle is altered or redirected in transit or by a hop | bundles are signed (SSHSIG, namespace `chisel-fleet-bundle@D`) and checked by the target node itself; `target` is the node id, so a bundle for one node is refused by another; hops only relay (0015 §4, §5) |
+| T-FLEET-4 | **T**: replay of an old bundle, or a stale queued one | monotonic `seq`, `prev` chain, `not_after` (default 15 minutes): `Stale` or `Conflict` (0015 §5, §11) |
+| T-FLEET-5 | **E**: an admin escalates through the push: adds admins, lifts a ceiling, creates an identity with an `admin` field, pushes a secret or a listen address | those are local-only; a bundle containing any is `Invalid`; ceilings are checked on the merged result so small pushes cannot add up past them (0015 §6, §7) |
+| T-FLEET-6 | **D**: a bad bundle cuts the admin off or breaks a node | `plan` dry run, strict loader on a throwaway index, atomic generation swap, confirm window with automatic rollback, last K generations, rollback on crash at start (0015 §8) |
+| T-FLEET-7 | **D**: admin floods or concurrent applies | token bucket per session, one apply at a time, 1 MiB cap, one `watch` per session (0015 §4) |
+| T-FLEET-8 | **R**: an admin denies or hides a change | each node's own append-only admin audit (identity, fingerprint, bundle hash, signers, diff paths, verdict), not pushable and not editable through the API; optional syslog forwarding (0015 §9) |
+| T-FLEET-9 | **I**: the topology or a config view leaks secrets or other identities' keys | `config.get` and `describe` never contain secrets; clients are shown by identity name, not key; `reader` is a separate, weaker role (0015 §3, §4) |
+| T-FLEET-10 | **E**: an admin tool or GUI holds the private key | the GUI signs through an agent or token behind a `Signer` trait and never holds keys (0015 §12) |
+
 ## 5. Gaps filed as beads
 
 | Bead | Priority | Covers |
@@ -215,4 +236,4 @@ reporting process are crs-wwxa.13.
 
 When a decision changes a trust boundary, a feature or its policy, update the row. When a gap bead closes,
 move its row to mitigated with the test. The reverse-VPN rows turn from "design" to code references as
-crs-10g.21 to .26 land; the layer-2 rows (4.8) when the beads of 0014 are cut and land.
+crs-10g.21 to .26 land; the layer-2 rows (4.8) when the beads of 0014 are cut and land; the fleet-admin rows (4.9) when the child beads of crs-rdqf land.
