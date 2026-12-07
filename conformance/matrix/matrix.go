@@ -3,9 +3,11 @@
 package matrix
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"slices"
@@ -167,8 +169,24 @@ func (c Config) binFor(impl string) string {
 	return p
 }
 
-// TargetDir is where cargo puts the build output of the workspace at root. (Stub: crs-1uzo.)
+// TargetDir is where cargo puts the build output of the workspace at root: CARGO_TARGET_DIR
+// if set, else the target_directory `cargo metadata` reports there, else root/target (no
+// workspace to ask). The output may live outside the repo (a shared cache), so nothing may
+// assume root/target.
 func TargetDir(root string) string {
+	if dir := os.Getenv("CARGO_TARGET_DIR"); dir != "" {
+		return dir
+	}
+	cmd := exec.Command("cargo", "metadata", "--format-version", "1", "--no-deps")
+	cmd.Dir = root
+	if out, err := cmd.Output(); err == nil {
+		var meta struct {
+			TargetDirectory string `json:"target_directory"`
+		}
+		if json.Unmarshal(out, &meta) == nil && meta.TargetDirectory != "" {
+			return meta.TargetDirectory
+		}
+	}
 	return filepath.Join(root, "target")
 }
 

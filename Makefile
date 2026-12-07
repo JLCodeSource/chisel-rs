@@ -109,11 +109,14 @@ doc:
 # The container topology suite (e2e/, docs/e2e-containers.md): chisel across isolated Docker
 # networks. E2E_BASE_IMAGE picks the containers' base (default ubuntu:24.04, as CI's runner);
 # use the release of your own host if its glibc is newer.
+# The cargo output directory: CARGO_TARGET_DIR may put it outside the repo, so ask cargo.
+TARGET_DIR = $(shell cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+
 .PHONY: e2e-build
 e2e-build:
 	mkdir -p e2e/bin
 	cargo build --release
-	cp target/release/chisel e2e/bin/chisel-rs
+	cp $(TARGET_DIR)/release/chisel e2e/bin/chisel-rs
 	cd upstream/chisel && CGO_ENABLED=0 go build -o ../../e2e/bin/chisel-go .
 	cd e2e && CGO_ENABLED=0 go build -o bin/probe ./probe
 

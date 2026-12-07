@@ -49,10 +49,10 @@ row that says why; the others are still measured.
 
 ## Running it
 
-In CI, run the **Bench-VPN** workflow. Locally, with the binaries built:
+In CI, run the **Bench-VPN** workflow. Locally, with the binaries built (`<target dir>` is cargo's: `target`, or `CARGO_TARGET_DIR`):
 
 ```sh
-scripts/vpn_bench.py run --chisel-rs target/release/chisel --chisel-go /path/to/chisel-go \
+scripts/vpn_bench.py run --chisel-rs <target dir>/release/chisel --chisel-go /path/to/chisel-go \
     --profiles lan,wan --duration 5 --json vpn.json --md vpn.md
 ```
 
