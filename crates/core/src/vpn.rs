@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::extensions::Capability;
 use crate::mappings::{Ports, Proto};
+use crate::policy::Rule;
 pub use crate::prefix::Prefix;
 
 pub mod icmp;
@@ -22,6 +23,16 @@ pub const CAPABILITY: Capability = Capability {
     versions: &[1],
     wire_names: true,
 };
+
+/// The `vpn-offer` extension (0013 §2): version 1, with wire names of its own.
+pub const OFFER_CAPABILITY: Capability = Capability {
+    name: "vpn-offer",
+    versions: &[1],
+    wire_names: true,
+};
+
+/// The request that declares the offered networks (0013 §2), before its `@<domain>`.
+pub const OFFER: &str = "vpn-offer";
 
 /// The global request that sets the VPN up (0007 §2.1), before its `@<domain>`.
 pub const SETUP: &str = "vpn-setup";
@@ -195,19 +206,59 @@ impl<'de> Deserialize<'de> for AllowEntry {
 /// An identity's `vpn` entry in the identities file (0007 §7, 0006 §8): the prefixes it may
 /// reach, each optionally limited to ports and a protocol. Absent, or with an empty `allow`, the identity has no VPN.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawPolicy")]
 pub struct VpnPolicy {
     pub allow: Vec<AllowEntry>,
+    /// The networks this identity may offer to the server (0013 §3); empty: none.
+    pub offer: Vec<Rule>,
+    /// The offered networks this identity may reach as a consumer (0013 §6).
+    pub reach: Vec<Rule>,
+    /// Rules that win over every allow-type entry, in both directions (0013 §10).
+    pub deny: Vec<Rule>,
     /// A static IPv4 address from the server's pool (§3); `None`: derived from the name.
-    #[serde(default)]
     pub address4: Option<Ipv4Addr>,
     /// A static IPv6 address from the server's pool (§3); `None`: derived from the name.
-    #[serde(default)]
     pub address6: Option<Ipv6Addr>,
     /// Resolvers granted to the client, in place of the server's `--vpn-dns`; each must be
     /// inside `allow`.
-    #[serde(default)]
     pub dns: Vec<IpAddr>,
+}
+
+/// An identity's `vpn` entry as written: `allow` may be absent when the entry offers or
+/// reaches (0013 §3), but an entry with none of the three is not a VPN entry.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPolicy {
+    allow: Option<Vec<AllowEntry>>,
+    offer: Option<Vec<Rule>>,
+    reach: Option<Vec<Rule>>,
+    #[serde(default)]
+    deny: Vec<Rule>,
+    #[serde(default)]
+    address4: Option<Ipv4Addr>,
+    #[serde(default)]
+    address6: Option<Ipv6Addr>,
+    #[serde(default)]
+    dns: Vec<IpAddr>,
+}
+
+impl TryFrom<RawPolicy> for VpnPolicy {
+    type Error = String;
+
+    fn try_from(raw: RawPolicy) -> Result<VpnPolicy, String> {
+        if raw.allow.is_none() && raw.offer.is_none() && raw.reach.is_none() {
+            return Err("missing field `allow`".into());
+        }
+        Ok(VpnPolicy {
+            allow: raw.allow.unwrap_or_default(),
+            offer: raw.offer.unwrap_or_default(),
+            reach: raw.reach.unwrap_or_default(),
+            deny: raw.deny,
+            address4: raw.address4,
+            address6: raw.address6,
+            dns: raw.dns,
+        })
+    }
 }
 
 impl VpnPolicy {
@@ -463,6 +514,64 @@ mod tests {
 
     fn entries(list: &[&str]) -> Vec<AllowEntry> {
         list.iter().map(|s| s.parse().unwrap()).collect()
+    }
+
+    /// 0013 §2: `vpn-offer`, version 1, with wire names of its own.
+    #[test]
+    fn the_vpn_offer_capability_is_version_1_with_wire_names() {
+        assert_eq!(OFFER_CAPABILITY.name, "vpn-offer");
+        assert_eq!(OFFER_CAPABILITY.versions, &[1]);
+        const { assert!(OFFER_CAPABILITY.wire_names) };
+        assert_eq!(
+            wire_name(OFFER, "jlcodesource.github.io"),
+            "vpn-offer@jlcodesource.github.io"
+        );
+    }
+
+    fn policy_json(value: serde_json::Value) -> Result<VpnPolicy, String> {
+        serde_json::from_value(value).map_err(|e| e.to_string())
+    }
+
+    /// 0013 §3: `offer`, `reach` and `deny` are rule objects, and a policy that offers or
+    /// reaches needs no `allow`.
+    #[test]
+    fn a_policy_reads_offer_reach_and_deny_rules() {
+        let policy = policy_json(serde_json::json!({
+            "offer": [
+                {"to": "192.168.1.0/24", "ports": "22,443", "proto": "tcp"},
+                {"to": "10.9.0.0/16"}
+            ],
+            "reach": [{"from": "home-*", "to": "192.168.50.0/24"}],
+            "deny": [{"to": "192.168.1.1/32"}]
+        }))
+        .unwrap();
+        assert!(policy.allow.is_empty());
+        let rules = |list: &[Rule]| list.iter().map(|r| r.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            rules(&policy.offer),
+            ["192.168.1.0/24:22,443/tcp", "10.9.0.0/16"]
+        );
+        assert_eq!(rules(&policy.reach), ["home-* -> 192.168.50.0/24"]);
+        assert_eq!(rules(&policy.deny), ["192.168.1.1/32"]);
+        let both = policy_json(serde_json::json!({"allow": ["10.0.0.0/8"], "offer": []})).unwrap();
+        assert_eq!(both.allow.len(), 1);
+    }
+
+    /// An entry with none of `allow`, `offer` and `reach` keeps failing the load, and unknown
+    /// fields and invalid rules fail it too (0006 §2).
+    #[test]
+    fn a_policy_needs_allow_offer_or_reach_and_valid_rules() {
+        let err = policy_json(serde_json::json!({})).unwrap_err();
+        assert!(err.contains("missing field `allow`"), "{err}");
+        let err = policy_json(serde_json::json!({"deny": [{"to": "10.0.0.0/8"}]})).unwrap_err();
+        assert!(err.contains("missing field `allow`"), "{err}");
+        for bad in [
+            serde_json::json!({"offer": [{"to": "10.0.0.1/8"}]}),
+            serde_json::json!({"offer": [{"to": "10.0.0.0/8", "nope": 1}]}),
+            serde_json::json!({"offer": [], "extra": 1}),
+        ] {
+            assert!(policy_json(bad.clone()).is_err(), "{bad}");
+        }
     }
 
     /// 0007 §2: `vpn`, version 1, with wire names of its own.

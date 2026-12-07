@@ -74,11 +74,5 @@ async fn connected_udp(target: &str) -> std::io::Result<tokio::net::UdpSocket> {
         .await?
         .next()
         .ok_or_else(|| std::io::Error::other("no addresses"))?;
-    let any: std::net::IpAddr = match addr {
-        std::net::SocketAddr::V4(_) => std::net::Ipv4Addr::UNSPECIFIED.into(),
-        std::net::SocketAddr::V6(_) => std::net::Ipv6Addr::UNSPECIFIED.into(),
-    };
-    let socket = chisel_tunnel::udp::bind(std::net::SocketAddr::new(any, 0)).await?;
-    socket.connect(addr).await?;
-    Ok(socket)
+    chisel_tunnel::udp::connected(addr).await
 }

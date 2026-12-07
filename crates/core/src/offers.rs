@@ -4,12 +4,14 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 use crate::mappings::{Ports, Proto};
-use crate::policy::{Dest, Rule};
+use crate::policy::{Dest, Rule, parse_ports, parse_proto};
 use crate::prefix::Prefix;
 
 /// One offered network: a prefix, and optionally the ports and protocol offered of it
@@ -30,6 +32,14 @@ impl Offer {
             && self.proto.is_none_or(|p| p == proto)
     }
 
+    /// Whether `other` covers this offer: it lies wholly inside `other`'s network, and its
+    /// ports and protocol are a subset of `other`'s.
+    pub fn covered_by(&self, other: &Offer) -> bool {
+        other.net.covers(&self.net)
+            && self.ports_within(other.ports.as_ref())
+            && self.proto_within(other.proto)
+    }
+
     /// Whether `rule` authorises this offer: it lies wholly inside the rule's network, and
     /// its ports and protocol are a subset of the rule's (0013 §3). Internal blocks are
     /// authorised only by a rule that names a network, never by `*`.
@@ -38,20 +48,28 @@ impl Offer {
             Dest::Net(net) => net.covers(&self.net),
             Dest::Any => !self.net.within_internal(),
         };
-        let ports = match (&self.ports, &rule.ports) {
+        net && self.ports_within(rule.ports.as_ref()) && self.proto_within(rule.proto)
+    }
+
+    /// Whether every port this offer carries is one of `limit`'s (`None`: all ports).
+    fn ports_within(&self, limit: Option<&Ports>) -> bool {
+        match (&self.ports, limit) {
             (_, None) => true,
             (None, Some(_)) => false,
             (Some(mine), Some(theirs)) => mine
                 .ranges()
                 .iter()
                 .all(|&(a, b)| (a..=b).all(|port| theirs.allows(port, true))),
-        };
-        let proto = match (self.proto, rule.proto) {
+        }
+    }
+
+    /// Whether this offer's protocol is `limit` (`None`: both).
+    fn proto_within(&self, limit: Option<Proto>) -> bool {
+        match (self.proto, limit) {
             (_, None) => true,
             (None, Some(_)) => false,
             (Some(mine), Some(theirs)) => mine == theirs,
-        };
-        net && ports && proto
+        }
     }
 }
 
@@ -150,6 +168,123 @@ impl Limits {
 pub struct Declared {
     pub accepted: Vec<Offer>,
     pub refused: Vec<(Offer, Refusal)>,
+}
+
+/// Why a flow the server opened is outside what this client offered (0013 §4, steps 2 to 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlowRefusal {
+    /// No accepted offer holds the address.
+    NotOffered,
+    /// A loopback, link-local or unspecified address that no offer names (crs-t6dx).
+    InternalAddress,
+    /// An offer holds the address, but not this port or protocol (crs-0q7l).
+    PortProto,
+}
+
+impl fmt::Display for FlowRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            FlowRefusal::NotOffered => "not inside an accepted offer",
+            FlowRefusal::InternalAddress => "an internal address no accepted offer names",
+            FlowRefusal::PortProto => "the port or protocol is not offered",
+        })
+    }
+}
+
+/// The checks of 0013 §4 an incoming flow passes before it is dialled: `dst` is inside an
+/// accepted offer, an internal address only when an offer's prefix lies wholly inside its
+/// block, and the port and protocol are the offer's. The client's own lists (§10) are not here.
+pub fn check_flow(offers: &[Offer], dst: SocketAddr, proto: Proto) -> Result<(), FlowRefusal> {
+    let ip = dst.ip();
+    let holding: Vec<&Offer> = offers.iter().filter(|o| o.net.contains(ip)).collect();
+    if holding.is_empty() {
+        return Err(FlowRefusal::NotOffered);
+    }
+    let reaching: Vec<&Offer> = holding.into_iter().filter(|o| o.net.reaches(ip)).collect();
+    if reaching.is_empty() {
+        return Err(FlowRefusal::InternalAddress);
+    }
+    if reaching.iter().any(|o| o.allows(dst.port(), proto)) {
+        Ok(())
+    } else {
+        Err(FlowRefusal::PortProto)
+    }
+}
+
+/// One offer on the wire (0013 §2): `{"Net":"192.168.1.0/24","Ports":"22,443","Proto":"tcp"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireOffer {
+    #[serde(rename = "Net")]
+    pub net: Prefix,
+    #[serde(rename = "Ports", default, skip_serializing_if = "Option::is_none")]
+    pub ports: Option<String>,
+    #[serde(rename = "Proto", default, skip_serializing_if = "Option::is_none")]
+    pub proto: Option<String>,
+}
+
+impl Offer {
+    /// The offer as sent in a `vpn-offer@D` request.
+    pub fn to_wire(&self) -> WireOffer {
+        WireOffer {
+            net: self.net,
+            ports: self.ports.as_ref().map(ToString::to_string),
+            proto: self.proto.map(|p| p.to_string()),
+        }
+    }
+
+    /// An offer from the wire; `Err` says what is invalid about it.
+    pub fn from_wire(wire: &WireOffer) -> Result<Offer, String> {
+        Ok(Offer {
+            net: wire.net,
+            ports: wire.ports.as_deref().map(parse_ports).transpose()?,
+            proto: wire.proto.as_deref().map(parse_proto).transpose()?,
+        })
+    }
+}
+
+/// The `vpn-offer@D` request (0013 §2): the whole set of offers, replacing any earlier one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfferRequest {
+    #[serde(rename = "Offers")]
+    pub offers: Vec<WireOffer>,
+}
+
+/// One refused offer in the reply: the offer, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusedOffer {
+    #[serde(flatten)]
+    pub offer: WireOffer,
+    #[serde(rename = "Code")]
+    pub code: String,
+    #[serde(rename = "Reason")]
+    pub reason: String,
+}
+
+/// The `vpn-offer@D` reply: each offer judged on its own, so a partial success is a success.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfferReply {
+    #[serde(rename = "Accepted")]
+    pub accepted: Vec<WireOffer>,
+    #[serde(rename = "Refused")]
+    pub refused: Vec<RefusedOffer>,
+}
+
+impl OfferReply {
+    /// The reply for `declared`; an overlap never names the other identity.
+    pub fn from_declared(declared: &Declared) -> OfferReply {
+        OfferReply {
+            accepted: declared.accepted.iter().map(Offer::to_wire).collect(),
+            refused: declared
+                .refused
+                .iter()
+                .map(|(offer, refusal)| RefusedOffer {
+                    offer: offer.to_wire(),
+                    code: refusal.code.as_str().into(),
+                    reason: refusal.reason.clone(),
+                })
+                .collect(),
+        }
+    }
 }
 
 /// Where a destination goes (0013 §6, §8).
@@ -373,6 +508,179 @@ mod tests {
             .iter()
             .map(|(o, r)| (o.to_string(), r.code.as_str()))
             .collect()
+    }
+
+    fn dst(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    /// 0013 §4 steps 2 to 4, in that order: inside an accepted offer, the internal-address
+    /// rule, then ports and protocol.
+    #[test]
+    fn an_incoming_flow_must_be_inside_an_accepted_offer() {
+        let accepted = offers(&["192.168.1.0/24:22,443/tcp", "10.9.0.0/16"]);
+        let check = |d: &str, p| check_flow(&accepted, dst(d), p);
+        assert_eq!(check("192.168.1.5:22", Proto::Tcp), Ok(()));
+        assert_eq!(check("10.9.4.4:53", Proto::Udp), Ok(()));
+        assert_eq!(
+            check("8.8.8.8:53", Proto::Udp),
+            Err(FlowRefusal::NotOffered)
+        );
+        assert_eq!(
+            check("192.168.2.5:22", Proto::Tcp),
+            Err(FlowRefusal::NotOffered)
+        );
+        assert_eq!(
+            check("192.168.1.5:80", Proto::Tcp),
+            Err(FlowRefusal::PortProto)
+        );
+        assert_eq!(
+            check("192.168.1.5:22", Proto::Udp),
+            Err(FlowRefusal::PortProto)
+        );
+        assert_eq!(check("1.1.1.1:1", Proto::Tcp), Err(FlowRefusal::NotOffered));
+        assert_eq!(
+            check_flow(&[], dst("10.9.4.4:53"), Proto::Udp),
+            Err(FlowRefusal::NotOffered)
+        );
+    }
+
+    /// crs-t6dx: an offer of a wide network never reaches loopback or link-local; one that
+    /// names the block does, for that address alone.
+    #[test]
+    fn an_incoming_flow_reaches_an_internal_address_only_when_an_offer_names_its_block() {
+        let wide = offers(&["0.0.0.0/1", "169.254.0.0/15", "::/1", "fe80::/9"]);
+        for d in [
+            "127.0.0.1:80",
+            "169.254.169.254:80",
+            "[::1]:80",
+            "[fe80::1]:80",
+        ] {
+            assert_eq!(
+                check_flow(&wide, dst(d), Proto::Tcp),
+                Err(FlowRefusal::InternalAddress),
+                "{d}"
+            );
+        }
+        let named = offers(&["127.0.0.1/32:8080/tcp"]);
+        assert_eq!(
+            check_flow(&named, dst("127.0.0.1:8080"), Proto::Tcp),
+            Ok(())
+        );
+        assert_eq!(
+            check_flow(&named, dst("127.0.0.1:9090"), Proto::Tcp),
+            Err(FlowRefusal::PortProto)
+        );
+        assert_eq!(
+            check_flow(&named, dst("127.0.0.2:8080"), Proto::Tcp),
+            Err(FlowRefusal::NotOffered)
+        );
+    }
+
+    /// A client keeps only what the server accepted of what it offered: an entry is covered
+    /// when it lies inside an offer of the client's, ports and protocol included.
+    #[test]
+    fn an_offer_is_covered_only_by_a_wider_one() {
+        let mine = offer("192.168.1.0/24:22,443/tcp");
+        for covered in [
+            "192.168.1.0/24:22/tcp",
+            "192.168.1.0/25:443/tcp",
+            "192.168.1.0/24:22,443/tcp",
+        ] {
+            assert!(offer(covered).covered_by(&mine), "{covered}");
+        }
+        for not in [
+            "127.0.0.0/8",
+            "10.0.0.0/8",
+            "192.168.0.0/16:22/tcp",
+            "192.168.1.0/24",
+            "192.168.1.0/24:22/udp",
+            "192.168.1.0/24:80/tcp",
+        ] {
+            assert!(!offer(not).covered_by(&mine), "{not}");
+        }
+        assert!(offer("10.9.1.0/24:22").covered_by(&offer("10.9.0.0/16")));
+    }
+
+    #[test]
+    fn a_flow_refusal_reads_as_its_reason() {
+        assert_eq!(
+            FlowRefusal::NotOffered.to_string(),
+            "not inside an accepted offer"
+        );
+        assert_eq!(
+            FlowRefusal::InternalAddress.to_string(),
+            "an internal address no accepted offer names"
+        );
+        assert_eq!(
+            FlowRefusal::PortProto.to_string(),
+            "the port or protocol is not offered"
+        );
+    }
+
+    /// 0013 §2: the request and reply are the JSON of the decision, and the reply never names
+    /// the identity that owns an overlapping range.
+    #[test]
+    fn the_offer_request_and_reply_are_the_wire_json() {
+        let request: OfferRequest = serde_json::from_str(
+            r#"{"Offers":[{"Net":"192.168.1.0/24","Ports":"22,443","Proto":"tcp"},{"Net":"10.9.0.0/16"}]}"#,
+        )
+        .unwrap();
+        let parsed: Vec<Offer> = request
+            .offers
+            .iter()
+            .map(|w| Offer::from_wire(w).unwrap())
+            .collect();
+        assert_eq!(
+            parsed,
+            offers(&["192.168.1.0/24:22,443/tcp", "10.9.0.0/16"])
+        );
+        assert_eq!(
+            serde_json::to_value(OfferRequest {
+                offers: parsed.iter().map(Offer::to_wire).collect()
+            })
+            .unwrap(),
+            serde_json::to_value(&request).unwrap()
+        );
+        let mut reg = Registry::new(HOLD);
+        let now = Instant::now();
+        reg.connect("a", now);
+        reg.connect("b", now);
+        declare(&mut reg, "a", &["10.9.0.0/16"], &["10.0.0.0/8"], now);
+        let d = declare(
+            &mut reg,
+            "b",
+            &["10.9.1.0/24", "10.1.0.0/16:80/tcp"],
+            &["10.0.0.0/8"],
+            now,
+        );
+        assert_eq!(
+            serde_json::to_value(OfferReply::from_declared(&d)).unwrap(),
+            serde_json::json!({
+                "Accepted": [{"Net": "10.1.0.0/16", "Ports": "80", "Proto": "tcp"}],
+                "Refused": [{
+                    "Net": "10.9.1.0/24",
+                    "Code": "overlap",
+                    "Reason": "overlaps an offer by another identity"
+                }]
+            })
+        );
+    }
+
+    #[test]
+    fn a_wire_offer_with_bad_ports_or_protocol_is_invalid() {
+        let wire = |ports: Option<&str>, proto: Option<&str>| WireOffer {
+            net: net("10.0.0.0/8"),
+            ports: ports.map(Into::into),
+            proto: proto.map(Into::into),
+        };
+        assert!(Offer::from_wire(&wire(Some("0"), None)).is_err());
+        assert!(Offer::from_wire(&wire(Some("22,"), None)).is_err());
+        assert!(Offer::from_wire(&wire(None, Some("icmp"))).is_err());
+        assert_eq!(
+            Offer::from_wire(&wire(Some("22"), Some("udp"))).unwrap(),
+            offer("10.0.0.0/8:22/udp")
+        );
     }
 
     /// 0013 §2: `NET[:PORTS][/PROTO]`, a canonical prefix, no source.

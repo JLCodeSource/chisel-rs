@@ -76,6 +76,9 @@ pub struct Config {
     /// Resolvers granted to VPN clients whose identity names none and whose policy reaches
     /// them (0007 §3). Needs `vpn`.
     pub vpn_dns: Vec<String>,
+    /// Accept `vpn-offer@D` from VPN clients (decision 0013 §2): identities offer networks
+    /// they may reach to the server. An extension setting that needs `vpn`.
+    pub vpn_offer: bool,
 }
 
 impl std::fmt::Debug for Config {
@@ -131,6 +134,7 @@ impl Default for Config {
             vpn: false,
             vpn_pool: Vec::new(),
             vpn_dns: Vec::new(),
+            vpn_offer: false,
         }
     }
 }
@@ -271,6 +275,9 @@ impl std::error::Error for Error {
     }
 }
 
+/// How long an offer is held after its owner's last session ends (0013 §8, step 3 sets it).
+const OFFER_HOLD: Duration = Duration::from_secs(600);
+
 /// The extensions this server implements (decision 0005 §4). Each extension adds its
 /// [`Capability`] here, subject to its own settings and policy.
 fn capabilities(config: &Config) -> Vec<Capability> {
@@ -286,6 +293,10 @@ fn capabilities(config: &Config) -> Vec<Capability> {
     // Decision 0007 §2.4: only a server started with VPN mode.
     if config.vpn {
         capabilities.push(chisel_core::vpn::CAPABILITY);
+        // Decision 0013 §2: offers need `vpn`, whose identities and pool they build on.
+        if config.vpn_offer {
+            capabilities.push(chisel_core::vpn::OFFER_CAPABILITY);
+        }
     }
     capabilities
 }
@@ -297,6 +308,9 @@ fn domain_settings(config: &Config) -> Vec<&'static str> {
     let mut set = Vec::new();
     if config.vpn {
         set.push("vpn");
+    }
+    if config.vpn_offer {
+        set.push("vpn_offer");
     }
     set
 }
@@ -332,6 +346,9 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
     if !config.vpn_dns.is_empty() {
         set.push("vpn_dns");
     }
+    if config.vpn_offer {
+        set.push("vpn_offer");
+    }
     set
 }
 
@@ -341,6 +358,7 @@ fn vpn_addressing(config: &Config, fingerprint: &str) -> Result<Option<VpnAddres
     for (set, name) in [
         (!config.vpn_pool.is_empty(), "vpn_pool"),
         (!config.vpn_dns.is_empty(), "vpn_dns"),
+        (config.vpn_offer, "vpn_offer"),
     ] {
         if set && !config.vpn {
             return Err(Error::Extension(format!("{name} requires vpn")));
@@ -537,6 +555,22 @@ impl Server {
                 .vpn
                 .then(|| crate::icmp::egress(self.log.clone())),
             vpn_dns: self.vpn.as_ref().map(|v| v.dns.clone()).unwrap_or_default(),
+            vpn_offers: self
+                .vpn
+                .as_ref()
+                .filter(|_| self.config.vpn_offer)
+                .map(|v| {
+                    Arc::new(crate::vpn::Offers::new(
+                        OFFER_HOLD,
+                        chisel_core::offers::Limits {
+                            pool: vec![v.pool.v4, v.pool.v6],
+                            local: Some(addr.ip())
+                                .filter(|ip| !ip.is_unspecified())
+                                .into_iter()
+                                .collect(),
+                        },
+                    ))
+                }),
             tls,
             backend: self.backend.clone(),
             extensions: self.extensions.clone(),
@@ -909,6 +943,37 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(capabilities(&vpn), [chisel_core::vpn::CAPABILITY]);
+    }
+
+    /// Decision 0013 §2: `vpn-offer` is a capability only of a server started with `vpn` and
+    /// `vpn_offer`, and the setting needs both `vpn` and the extension domain.
+    #[test]
+    fn vpn_offer_is_a_capability_only_with_vpn_and_vpn_offer_set() {
+        let config = |vpn: bool, vpn_offer: bool| Config {
+            vpn,
+            vpn_offer,
+            ..vpn_config(&[], &[])
+        };
+        assert_eq!(
+            capabilities(&config(true, true)),
+            [
+                chisel_core::vpn::CAPABILITY,
+                chisel_core::vpn::OFFER_CAPABILITY
+            ]
+        );
+        assert_eq!(
+            capabilities(&config(true, false)),
+            [chisel_core::vpn::CAPABILITY]
+        );
+        assert_eq!(
+            extension_error(config(false, true)),
+            "vpn_offer requires vpn"
+        );
+        assert!(super::domain_settings(&config(true, true)).contains(&"vpn_offer"));
+        assert!(
+            super::extension_settings(&config(true, true)).contains(&"vpn_offer"),
+            "an extension setting needs `extended`"
+        );
     }
 
     fn vpn_config(pool: &[&str], dns: &[&str]) -> Config {
