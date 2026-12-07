@@ -129,6 +129,9 @@ pub struct ServerArgs {
     /// How long an offer is held after its owner leaves, e.g. `10m`; requires --vpn-offer.
     #[arg(long)]
     pub vpn_offer_hold: Option<String>,
+    /// Offer only hybrid post-quantum key exchange, in SSH and in TLS; requires --extended.
+    #[arg(long)]
+    pub require_pq: bool,
 }
 
 impl ServerArgs {
@@ -171,6 +174,9 @@ impl ServerArgs {
         }
         if self.vpn_policy.is_some() {
             used.push("--vpn-policy");
+        }
+        if self.require_pq {
+            used.push("--require-pq");
         }
         used.extend(self.offer_flags());
         used
@@ -314,6 +320,7 @@ fn config(
         config.max_unauthenticated = n;
     }
     config.vpn = args.vpn;
+    config.require_pq = args.require_pq;
     config.vpn_pool = args.vpn_pool.clone();
     config.vpn_dns = args.vpn_dns.clone();
     config.vpn_policy = args.vpn_policy.clone().unwrap_or_default();

@@ -29,3 +29,9 @@
                  client carries the device's packets and needs no privileges; addresses and
                  routes are the helper's or yours to apply (see docs/vpn-tun.md). With it,
                  no remote is needed; not with --vpn-socks or --vpn-http.
+  --require-pq   Offer only hybrid post-quantum key exchange: in SSH
+                 mlkem768x25519-sha256, in TLS X25519MLKEM768 or secp256r1MLKEM768, on
+                 every hop. A server that cannot do it fails the handshake ("--require-pq:
+                 the server offers no post-quantum key exchange") instead of the
+                 connection falling back to a classical exchange. Off by default.
+                 Needs --extended.

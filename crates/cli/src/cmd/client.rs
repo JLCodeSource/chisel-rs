@@ -108,6 +108,9 @@ pub struct ClientArgs {
     /// `chisel mapping`; needs `--extended`.
     #[arg(long)]
     pub control: Option<String>,
+    /// Offer only hybrid post-quantum key exchange, in SSH and in TLS; needs `--extended`.
+    #[arg(long)]
+    pub require_pq: bool,
 }
 
 impl ClientArgs {
@@ -124,6 +127,7 @@ impl ClientArgs {
             (self.vpn_tun_fd.is_some(), "--vpn-tun-fd"),
             (!self.vpn_offer.is_empty(), "--vpn-offer"),
             (self.control.is_some(), "--control"),
+            (self.require_pq, "--require-pq"),
         ]
         .into_iter()
         .filter_map(|(given, flag)| given.then_some(flag))
@@ -256,6 +260,7 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
     }
     config.identity = args.identity.unwrap_or_default();
     config.vpn = vpn;
+    config.require_pq = args.require_pq;
     let client = std::sync::Arc::new(Client::new(config).map_err(|e| e.to_string())?);
     // Go writes it after building the client, before connecting (main.go:356).
     if args.pid {
