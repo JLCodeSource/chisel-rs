@@ -851,6 +851,7 @@ async fn a_source_cidr_deny_matches_the_identitys_pool_address() {
         config.extended = true;
         config.extension_domain = DOMAIN.into();
         config.identities = file.path().to_owned();
+        config.vpn = true;
         config.vpn_pool = vec!["100.99.0.0/16".into(), "fd00:99::/48".into()];
         let server = chisel_server::Server::new(config).unwrap();
         server.start("127.0.0.1", "0").await.unwrap();
