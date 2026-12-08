@@ -27,7 +27,12 @@ fn a_principal_is_who_authenticated_and_what_they_were_granted() {
 
 #[test]
 fn a_principal_has_no_grants_until_given_some() {
-    let p = Principal::new("bob", "SHA256:def", "ecdsa-sha2-nistp256", AuthMethod::Password);
+    let p = Principal::new(
+        "bob",
+        "SHA256:def",
+        "ecdsa-sha2-nistp256",
+        AuthMethod::Password,
+    );
     assert_eq!(p.auth_method(), AuthMethod::Password);
     assert!(!p.has_remotes() && !p.has_vpn() && !p.has_mappings());
 }
@@ -63,7 +68,10 @@ fn a_refusal_carries_a_code_and_a_short_peer_message() {
 
 #[test]
 fn the_peer_message_is_capped_and_stripped_of_control_characters() {
-    let r = Refusal::new(RefusalCode::Invalid, format!("a\nb\u{7}{}", "é".repeat(200)));
+    let r = Refusal::new(
+        RefusalCode::Invalid,
+        format!("a\nb\u{7}{}", "é".repeat(200)),
+    );
     let m = r.peer_message();
     assert!(m.len() <= 200, "{} bytes", m.len());
     assert!(m.starts_with("ab") && !m.chars().any(char::is_control));
@@ -74,7 +82,10 @@ fn the_peer_message_is_capped_and_stripped_of_control_characters() {
 fn a_refusal_displays_its_code_and_peer_message_but_not_its_detail() {
     let r = Refusal::new(RefusalCode::Unavailable, "try later").with_detail("secret-ish");
     let text = r.to_string();
-    assert!(text.contains("try later") && !text.contains("secret-ish"), "{text}");
+    assert!(
+        text.contains("try later") && !text.contains("secret-ish"),
+        "{text}"
+    );
 }
 
 #[test]

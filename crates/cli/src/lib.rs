@@ -100,6 +100,26 @@ pub mod log {
     pub use chisel_core::log::{Level, LogSink, Record};
 }
 
+/// The extension API (decision 0016): the types out-of-tree extensions share with the core.
+/// **Experimental**: until two extensions are built on it, a minor release may break it, with
+/// a changelog entry and a bumped [`API_LEVEL`](ext::API_LEVEL). Needs the `ext` feature (off
+/// by default).
+#[cfg(feature = "ext")]
+pub mod ext {
+    pub use chisel_core::ext::{
+        API_LEVEL, AuthMethod, Error, Principal, Refusal, RefusalCode, Reply, SessionFacts,
+    };
+}
+
+// With the `ext` feature off the module does not exist; this fails to compile unless so.
+#[cfg_attr(
+    not(feature = "ext"),
+    doc = "```compile_fail,E0432
+use chisel_rs::ext::Principal;
+```"
+)]
+mod ext_is_off_by_default {}
+
 /// A chisel server: Go's `server` package. Needs the `server` feature (on by default).
 #[cfg(feature = "server")]
 pub mod server {
