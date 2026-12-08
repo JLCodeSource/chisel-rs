@@ -266,8 +266,17 @@ impl VpnSetup {
     /// The resolvers to ask for `host`: those of the longest `split` suffix it is at or under,
     /// else `dns`.
     pub fn resolvers_for(&self, host: &str) -> &[IpAddr] {
-        let _ = host;
-        &self.dns
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        self.split
+            .iter()
+            .filter(|(domain, _)| {
+                host == *domain
+                    || host
+                        .strip_suffix(domain.as_str())
+                        .is_some_and(|rest| rest.ends_with('.'))
+            })
+            .max_by_key(|(domain, _)| domain.len())
+            .map_or(&self.dns[..], |(_, resolvers)| &resolvers[..])
     }
 
     fn from_reply(reply: SetupReply) -> VpnSetup {
@@ -614,14 +623,15 @@ impl Vpn {
     }
 
     /// `host:port` as an address to reach through the VPN (0007 §3): asked of the granted
-    /// resolvers over `vpn-udp@D` flows, or of the OS resolver when none was granted. Of its
+    /// resolvers (the split ones for an offered suffix, 0013 §15.3) over `vpn-udp@D` flows, or of
+    /// the OS resolver when none was granted. Of its
     /// addresses, the first inside the granted routes, else the first.
     pub(crate) async fn resolve(&self, host: &str, port: u16) -> io::Result<SocketAddr> {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(SocketAddr::new(ip, port));
         }
         let resolvers = match self.state() {
-            Some(Ok(setup)) => setup.dns,
+            Some(Ok(setup)) => setup.resolvers_for(host).to_vec(),
             _ => Vec::new(),
         };
         let found: Vec<IpAddr> = if resolvers.is_empty() {
