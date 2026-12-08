@@ -257,7 +257,52 @@ ask for less.
 - **Revocation.** Remove the key (or its `vpn` entry) from the identities file and reload. Sessions
   of a removed key close at once; a narrower `allow` applies to the next flow.
 
-## 8. Where it is tested
+## 8. Names in offered networks
+
+A client can offer a network **with its names**: `nas.home.lan` resolves on the offering client,
+with the resolver inside the offered network, never on the server. The server only sees the name.
+
+```
+chisel client --extended --vpn-offer 192.168.1.0/24@192.168.1.1+home.lan  <server>
+```
+
+The form is `NET[:PORTS][/PROTO]@RESOLVER[,..]+DOMAIN[,..]`; `@` and `+` are each optional. A
+suffix has two or more labels. Without `@`, the owner's own resolver is used.
+
+The server authorises the suffixes with `domains` on the identity's `offer` rule. A resolver bound
+to them in the file (`resolvers`) is what other clients are granted for split DNS:
+
+```json
+{
+  "lab": {
+    "keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA… lab"],
+    "vpn": {"offer": [{"to": "192.168.1.0/24", "domains": ["home.lan"], "resolvers": ["192.168.1.1"]}]}
+  },
+  "alice": {
+    "keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA… alice"],
+    "vpn": {"reach": [{"from": "lab", "to": "192.168.1.0/24"}]}
+  }
+}
+```
+
+- **The server's proxies** (`--vpn-offer-socks`, `--vpn-offer-http`) pass a name under an offered
+  suffix to its owner, which resolves it and dials; a name no offer answers for is refused
+  (SOCKS5 "address type not supported", HTTP 400). `@local` rules judge a name on the host rule, or
+  on a rule that covers the whole offered network; a `deny` that could cover any address of the
+  offer refuses it. `UDP ASSOCIATE` datagrams to a name are dropped.
+- **The owner's checks.** It resolves only names under the suffixes it offered, and drops every
+  answer outside its accepted offers, so a name cannot lead out of them.
+- **VPN clients** get a `Split` list in the setup reply: the suffixes of the offerers their `reach`
+  rules name, with the resolvers the file binds to them, when `reach` covers each resolver on udp
+  and tcp 53 and no `deny` stops it. Their engine asks those resolvers, longest suffix first, for a
+  name under it, through the VPN; other names use the granted `Dns`.
+- **Refusals** have their own codes in the offer reply: `domain-not-authorised`, `domain-overlap`
+  (the same or a nested suffix is held by another identity) and `resolver-outside-offer`. The
+  network is still accepted, without names.
+
+Library users call `Offer::with_names(resolvers, domains)`. Design: decision 0013 §15.
+
+## 9. Where it is tested
 
 - **Engine and flows:** `crates/client/tests/vpn.rs` (TCP, UDP, ICMP, closed ports, MTU, IPv4 and
   IPv6, bulk transfer, idle expiry) against a real server.
@@ -265,4 +310,4 @@ ask for less.
   `crates/core/tests/vpn_guide.rs` (this guide's JSON).
 - **Server:** `crates/server/tests/handle.rs` (the domain rule) and the server's own VPN tests.
 - **Binaries:** the `conformance/ext` suite, run with `EXT=1 make ratchet`.
-- **Behaviour rows:** B-190 to B-197 in [behaviour.md](behaviour.md).
+- **Behaviour rows:** B-190 to B-197 and B-370 to B-374 in [behaviour.md](behaviour.md).
