@@ -76,8 +76,6 @@ class Pinning(unittest.TestCase):
 
     def test_checkout_does_not_persist_credentials(self):
         for name, text in jobs(self.text).items():
-            if name == "record":
-                continue  # pushes the bench-results branch with the checkout's token, on purpose
             with self.subTest(job=name):
                 for block in re.split(r"(?m)^      - ", text)[1:]:
                     if "actions/checkout@" in block:
