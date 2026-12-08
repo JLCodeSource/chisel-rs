@@ -8,7 +8,7 @@ Decision 0016 §2 (crs-nqit): `chisel_rs::ext` holds `Principal`, `SessionFacts`
   need them), and `chisel_rs` re-exports them, marked experimental;
 - the default build proves the module is absent (a `compile_fail` doctest in `lib.rs`);
 - CI builds, lints and tests it on (`rust.yml`), and semver-checks the API with all features on
-  (the `Semver` workflow, checked in test_semver_checks.py), which covers `ext`.
+  (the `semver-checks` job of `rust.yml`, checked in test_semver_checks.py), which covers `ext`.
 """
 
 import re
@@ -61,10 +61,10 @@ class ExtFeature(unittest.TestCase):
                     self.assertIn(f"      - run: {command}\n", job(ci, name))
 
     def test_semver_checks_it_through_all_features(self):
-        semver = text(".github", "workflows", "semver.yml")
+        semver = job(workflow("rust.yml"), "semver-checks")
         self.assertRegex(semver, r"run: cargo semver-checks --all-features --package chisel-rs ")
+        self.assertRegex(semver, r"(?m)^\s+# .*`ext` feature")
         self.assertIn("`ext`", text("docs", "publishing.md"))
-        self.assertRegex(semver, r"(?m)^# .*\bext\b")
 
 
 if __name__ == "__main__":
