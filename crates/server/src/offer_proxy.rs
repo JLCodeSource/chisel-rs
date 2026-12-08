@@ -458,23 +458,35 @@ mod tests {
         (addr, fake, Guard(task, attached))
     }
 
-    /// A SOCKS5 `CONNECT` to an IPv4 destination: the reply code, and the stream.
-    async fn socks_connect(proxy: std::net::SocketAddr, dst: &str) -> (u8, TcpStream) {
-        let dst = sock(dst);
+    /// A SOCKS5 `CONNECT` whose address field is `atyp_addr` (the type byte, then the address)
+    /// and port `port`: the reply code, and the stream.
+    async fn socks_request(
+        proxy: std::net::SocketAddr,
+        atyp_addr: &[u8],
+        port: u16,
+    ) -> (u8, TcpStream) {
         let mut conn = TcpStream::connect(proxy).await.unwrap();
         conn.write_all(&[5, 1, 0]).await.unwrap();
         let mut method = [0u8; 2];
         conn.read_exact(&mut method).await.unwrap();
-        let std::net::IpAddr::V4(ip) = dst.ip() else {
-            panic!("v4 only")
-        };
-        let mut req = vec![5, 1, 0, 1];
-        req.extend(ip.octets());
-        req.extend(dst.port().to_be_bytes());
+        let mut req = vec![5, 1, 0];
+        req.extend(atyp_addr);
+        req.extend(port.to_be_bytes());
         conn.write_all(&req).await.unwrap();
         let mut reply = [0u8; 10];
         conn.read_exact(&mut reply).await.unwrap();
         (reply[1], conn)
+    }
+
+    /// A SOCKS5 `CONNECT` to an IPv4 destination: the reply code, and the stream.
+    async fn socks_connect(proxy: std::net::SocketAddr, dst: &str) -> (u8, TcpStream) {
+        let dst = sock(dst);
+        let std::net::IpAddr::V4(ip) = dst.ip() else {
+            panic!("v4 only")
+        };
+        let mut addr = vec![1];
+        addr.extend(ip.octets());
+        socks_request(proxy, &addr, dst.port()).await
     }
 
     /// A SOCKS5 `CONNECT` to a host name: the reply code, and the stream.
@@ -483,17 +495,9 @@ mod tests {
         name: &str,
         port: u16,
     ) -> (u8, TcpStream) {
-        let mut conn = TcpStream::connect(proxy).await.unwrap();
-        conn.write_all(&[5, 1, 0]).await.unwrap();
-        let mut method = [0u8; 2];
-        conn.read_exact(&mut method).await.unwrap();
-        let mut req = vec![5, 1, 0, 3, u8::try_from(name.len()).unwrap()];
-        req.extend(name.as_bytes());
-        req.extend(port.to_be_bytes());
-        conn.write_all(&req).await.unwrap();
-        let mut reply = [0u8; 10];
-        conn.read_exact(&mut reply).await.unwrap();
-        (reply[1], conn)
+        let mut addr = vec![3, u8::try_from(name.len()).unwrap()];
+        addr.extend(name.as_bytes());
+        socks_request(proxy, &addr, port).await
     }
 
     /// 0013 §15.2: a SOCKS5 `CONNECT` to a name under an offered domain is resolved by the
