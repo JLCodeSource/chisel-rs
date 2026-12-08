@@ -242,6 +242,25 @@ is built.
 | T-MTLS-7 | **I**: certificate details in logs | the `Open` line carries the matched fingerprint and URI or DNS name only, never the certificate (0006 §11.5) |
 | T-MTLS-8 | **E**: a quantum break of RSA or ECC forges a client certificate | live impersonation only, not decryption of recorded sessions when `--require-pq` or the hybrid was negotiated; fingerprint binding narrows the CA's part; ML-DSA certificates when CAs issue them (crypto.md §5) |
 
+### 4.11 The extension API (0016, as designed, proposed)
+
+A new trust boundary: **third-party code inside the chisel process.** An extension is linked in by whoever
+builds the binary, enabled by the operator and granted per identity. It is trusted code with the process's full
+privileges; the API narrows what a well-behaved one can touch but does not sandbox a hostile one (0016 §9).
+
+| Id | Threat | Mitigation (design) |
+|---|---|---|
+| T-API-1 | **E**: a hostile or compromised extension crate | accepted risk, stated in 0016 §9: in-process, no sandbox. Nothing loads at run time (no `dlopen`, plugin directory or auto-registration); the stock binary registers none; the binary's author, the operator (`--extension`), the identity grant and the peer's offer are four separate decisions |
+| T-API-2 | **I**: an extension reads keys, passwords or other identities | the API exposes the principal's name and key fingerprint and its own sections only; no host key, no passwords, no other extension's section, no raw SSH handle (0016 §4); `Debug` impls redact |
+| T-API-3 | **E**: an extension changes an authentication result or a built-in grant | no API for it; sections are opaque to the core's grants, and password users cannot hold one (0016 §6.4) |
+| T-API-4 | **S/R**: an extension forges another identity's audit line | identity and fingerprint are filled in by the core, never the extension (0016 §7) |
+| T-API-5 | **E**: a peer reaches an extension it did not negotiate | the core's dispatch gate refuses an un-negotiated request or channel as unknown (0016 §3, T-EXT-2) |
+| T-API-6 | **E**: a grant is silently ignored, so an older server grants less or more than intended | a section nobody registered, or whose extension is not enabled, fails the load; the last good snapshot stays (0016 §6) |
+| T-API-7 | **D**: a slow, hung, panicking or flooding extension harms other sessions | per-request deadline, per-session and global channel and payload caps, a grace-period abort, panic containment with a breaker, no unbounded queue in the core (0016 §5); residual: a blocking call on the runtime, or `panic = "abort"` builds |
+| T-API-8 | **E**: a runtime path turns a privileged extension on | there is no `enable_extension` after start; disabling is allowed, enabling is a restart (0016 §8) |
+| T-API-9 | **T**: a name collision with a built-in or Go's names | registration checks refuse duplicates and the reserved names; local names are composed with the session domain by the core (0016 §3) |
+| T-API-10 | **T**: an extension section pushed by the fleet admin | not pushable in v1; a section opts in with `pushable`, default false (0016 §12) |
+
 ## 5. Gaps filed as beads
 
 | Bead | Priority | Covers |
@@ -268,4 +287,4 @@ reporting process are crs-wwxa.13.
 
 When a decision changes a trust boundary, a feature or its policy, update the row. When a gap bead closes,
 move its row to mitigated with the test. The reverse-VPN rows turn from "design" to code references as
-crs-10g.21 to .26 land; the mTLS-binding rows (4.10) when 0006 §11 is accepted and built; the layer-2 rows (4.8) when the beads of 0014 are cut and land; the fleet-admin rows (4.9) when the child beads of crs-rdqf land.
+crs-10g.21 to .26 land; the mTLS-binding rows (4.10) when 0006 §11 is accepted and built; the layer-2 rows (4.8) when the beads of 0014 are cut and land; the fleet-admin rows (4.9) when the child beads of crs-rdqf land; the extension-API rows (4.11) when 0016 is accepted and built.
