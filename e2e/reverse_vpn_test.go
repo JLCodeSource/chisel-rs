@@ -41,13 +41,6 @@ func reverseVPN(t *testing.T, users map[string]user) string {
 	return a
 }
 
-// stopLab ends lab's client and waits until it is gone.
-func stopLab(t *testing.T) {
-	t.Helper()
-	must(t, "hop1", "sh", "-c", "p=$(cat /tmp/labclient.pid); kill $p; "+
-		"for i in $(seq 100); do kill -0 $p 2>/dev/null || exit 0; sleep 0.05; done; exit 1")
-}
-
 // An app on the server's side reaches the client's offered network through the server's SOCKS5
 // and HTTP proxies, though neither it nor the server can reach that network; what is outside
 // the offer fails at once and is never sent to the server's own network, which would reach it;
@@ -74,7 +67,7 @@ func TestReverseVpnServerSideAppReachesTheClientsNetwork(t *testing.T) {
 	socksRefusesFrom(t, "gw", offerSocks, socksDenied, a+":7002")
 
 	// The owner leaves: its flows fail at once, as host unreachable, and never egress.
-	stopLab(t)
+	stopProcess(t, "hop1", "labclient")
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		out, err := run("gw", "probe", "socks-tcp", "-wait", "1s", offerSocks, a+":7000")

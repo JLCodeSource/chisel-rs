@@ -4,5 +4,7 @@
 # E2E_BASE_IMAGE for a newer host.
 ARG BASE_IMAGE=ubuntu:24.04
 FROM ${BASE_IMAGE}
+# iproute2: the TUN tests give the client's device its address and routes (crs-33o6).
+RUN apt-get update && apt-get install -y --no-install-recommends iproute2 && rm -rf /var/lib/apt/lists/*
 COPY bin/chisel-rs bin/chisel-go bin/probe /usr/local/bin/
 CMD ["sleep", "infinity"]

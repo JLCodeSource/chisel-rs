@@ -23,9 +23,13 @@ x-hop: &hop
   command: chisel-rs server --port 8080 --reverse --socks5 --extended --extension-domain ${E2E_DOMAIN:?set by the test run}
 
 services:
+  # The client has a TUN device for the packet-channel tests (`probe with-tun`, --vpn-tun-fd):
+  # NET_ADMIN to create and address it, /dev/net/tun to open it.
   client:
     <<: *node
     networks: [edge]
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
 
   # Hop servers (x-hop above).
   hop1:
@@ -49,6 +53,9 @@ services:
   gw:
     <<: *node
     networks: [edge, internal]
+    # The server answers ping through unprivileged ICMP sockets (decision 0007 §4).
+    sysctls:
+      net.ipv4.ping_group_range: "0 2147483647"
 
   target-a:
     <<: *node
