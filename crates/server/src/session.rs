@@ -3495,6 +3495,47 @@ pub(crate) mod tests {
             assert!(lines.iter().any(|l| l.contains(&want)), "{lines:#?}");
         }
 
+        /// 0013 §15.3: the setup reply carries `Split`, built from the identities file: the
+        /// suffixes of the offerers the client reaches, with the resolvers the file binds to
+        /// them; and a reload that removes the `reach` rule takes it away from the next setup.
+        #[tokio::test]
+        async fn setup_grants_the_split_resolvers_of_the_offerers_the_client_reaches() {
+            let doc = |reach: serde_json::Value| {
+                serde_json::json!({
+                    "alice": {"keys": [alice().line], "vpn": {"reach": reach}},
+                    "ci": {"keys": [ci().line], "vpn": {"offer": [{
+                        "to": "192.168.0.0/16",
+                        "domains": ["home.lan"],
+                        "resolvers": ["192.168.1.1"],
+                    }]}},
+                })
+            };
+            let reaching = serde_json::json!([{"from": "ci", "to": "192.168.0.0/16"}]);
+            let file = File::new("session-vpn-split", &doc(reaching));
+            let ids = file.load();
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let (handle, _, _stop) = configured(options, alice(), BOTH).await;
+            let setup = || async {
+                let reply = handle
+                    .global_request(&setup_request(), b"{}")
+                    .await
+                    .unwrap();
+                let GlobalRequestReply::Success(payload) = reply else {
+                    panic!("setup refused: {reply:?}");
+                };
+                serde_json::from_slice::<serde_json::Value>(&payload).unwrap()
+            };
+            assert_eq!(
+                setup().await["Split"],
+                serde_json::json!([{"Domain": "home.lan", "Resolvers": ["192.168.1.1"]}])
+            );
+            file.rewrite(
+                &doc(serde_json::json!([{"from": "ci", "to": "10.9.0.0/16"}])).to_string(),
+            );
+            ids.reload().unwrap();
+            assert!(setup().await.get("Split").is_none());
+        }
+
         /// 0006 §8: with a VPN pool, the grant line names the addresses the client holds, so
         /// a server log maps a VPN address back to the identity and key.
         #[tokio::test]
