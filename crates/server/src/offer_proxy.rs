@@ -2,8 +2,9 @@
 //! the server host connects to one of them for an IP literal inside an offer; the proxy opens
 //! a flow to the client that owns it ([`Offers::open`]) and pipes the two. The SOCKS5 proxy
 //! also serves `UDP ASSOCIATE`: each destination of an association is a `vpn-udp@D` flow to
-//! its owner. Names are not resolved, and nothing outside the offers is reached, never
-//! through the server's own network (§8).
+//! its owner. A host name goes to the owner of the offer whose domains answer for it, which
+//! resolves it (§15.2); this server resolves nothing, and nothing outside the offers is
+//! reached, never through the server's own network (§8).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -157,32 +158,60 @@ where
     }
 }
 
-/// An IP literal's destination, or `None` for a name (not resolved, 0013 §5).
-fn literal(host: &str, port: u16) -> Option<std::net::SocketAddr> {
-    host.parse::<IpAddr>()
-        .ok()
-        .map(|ip| std::net::SocketAddr::new(ip, port))
+/// Where a proxy request asks to go: an address, or a host name the owner of an offer
+/// resolves (0013 §15.2); this server resolves nothing.
+enum Wanted {
+    Addr(SocketAddr),
+    Name(String, u16),
+}
+
+impl Wanted {
+    fn new(host: &str, port: u16) -> Wanted {
+        match host.parse::<IpAddr>() {
+            Ok(ip) => Wanted::Addr(SocketAddr::new(ip, port)),
+            Err(_) => Wanted::Name(host.to_owned(), port),
+        }
+    }
+
+    /// Open a TCP flow to it for `who`.
+    async fn open(&self, offers: &Offers, who: Option<&str>) -> Result<Flow, FlowError> {
+        match self {
+            Wanted::Addr(dst) => offers.open_as(who, *dst, Proto::Tcp).await,
+            Wanted::Name(name, port) => offers.open_name_as(who, name, *port, Proto::Tcp).await,
+        }
+    }
+}
+
+impl std::fmt::Display for Wanted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Wanted::Addr(dst) => write!(f, "{dst}"),
+            Wanted::Name(name, port) => write!(f, "{name}:{port}"),
+        }
+    }
+}
+
+/// An IP literal's destination, or `None` for a name: a datagram to a name is dropped.
+fn literal(host: &str, port: u16) -> Option<SocketAddr> {
+    match Wanted::new(host, port) {
+        Wanted::Addr(dst) => Some(dst),
+        Wanted::Name(..) => None,
+    }
 }
 
 async fn socks_session<S>(conn: &mut S, who: Option<&str>, offers: &Offers) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let dst = match socks::accept(conn).await? {
-        Target::Ip(dst) => dst,
-        Target::Domain(name, port) => match literal(&name, port) {
-            Some(dst) => dst,
-            None => {
-                socks::reply(conn, socks::ADDRESS_NOT_SUPPORTED, None).await?;
-                return Err(io::Error::other(format!("{name}: names are not resolved")));
-            }
-        },
+    let wanted = match socks::accept(conn).await? {
+        Target::Ip(dst) => Wanted::Addr(dst),
+        Target::Domain(name, port) => Wanted::new(&name, port),
     };
-    let mut flow = match offers.open_as(who, dst, Proto::Tcp).await {
+    let mut flow = match wanted.open(offers, who).await {
         Ok(flow) => flow,
         Err(e) => {
             socks::reply(conn, e.socks_code(), None).await?;
-            return Err(failed(dst, &e));
+            return Err(failed(&wanted, &e));
         }
     };
     socks::reply(conn, socks::SUCCESS, None).await?;
@@ -280,14 +309,12 @@ async fn http_session(conn: TcpStream, offers: &Offers) -> io::Result<()> {
         None
     };
     let revoked = revoked(offers, who.as_deref());
-    let Some(dst) = literal(&host, port) else {
-        return respond(&mut conn, BAD_REQUEST).await;
-    };
-    let mut flow = match offers.open_as(who.as_deref(), dst, Proto::Tcp).await {
+    let wanted = Wanted::new(&host, port);
+    let mut flow = match wanted.open(offers, who.as_deref()).await {
         Ok(flow) => flow,
         Err(e) => {
             respond(&mut conn, status_of(&e)).await?;
-            return Err(failed(dst, &e));
+            return Err(failed(&wanted, &e));
         }
     };
     conn.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
@@ -329,14 +356,15 @@ fn proxy_login(head: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
 
 fn status_of(e: &FlowError) -> Status {
     match e.http_status() {
+        400 => BAD_REQUEST,
         403 => Status(403, "Forbidden"),
         503 => Status(503, "Service Unavailable"),
         _ => Status(502, "Bad Gateway"),
     }
 }
 
-fn failed(dst: std::net::SocketAddr, e: &FlowError) -> io::Error {
-    io::Error::other(format!("CONNECT {dst}: {e}"))
+fn failed(wanted: &Wanted, e: &FlowError) -> io::Error {
+    io::Error::other(format!("CONNECT {wanted}: {e}"))
 }
 
 #[cfg(test)]
