@@ -100,13 +100,49 @@ impl FromStr for Offer {
 
     fn from_str(s: &str) -> Result<Offer, String> {
         let invalid = |why: &str| format!("invalid offer {s:?}: {why}");
-        match Rule::parse_target(s.trim()).map_err(|why| invalid(&why))? {
+        // `NET[:PORTS][/PROTO]`, then `@RESOLVER[,..]`, then `+DOMAIN[,..]`; the last two are
+        // each optional (0013 §15.1).
+        let (rest, domains) = match s.trim().split_once('+') {
+            Some((rest, list)) => (rest, Some(list)),
+            None => (s.trim(), None),
+        };
+        let (target, resolvers) = match rest.split_once('@') {
+            Some((target, list)) => (target, Some(list)),
+            None => (rest, None),
+        };
+        let resolvers = resolvers
+            .map(|list| {
+                list.split(',')
+                    .map(|r| {
+                        r.parse::<IpAddr>()
+                            .map_err(|_| invalid(&format!("resolver {r:?} is not an address")))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let domains = domains
+            .map(|list| {
+                list.split(',')
+                    .map(|d| {
+                        let claim =
+                            crate::policy::parse_domain_claim(d).map_err(|why| invalid(&why))?;
+                        match claim.strip_prefix("*.") {
+                            Some(_) => Err(invalid("an offer names a suffix, not a wildcard")),
+                            None => Ok(claim),
+                        }
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
+        match Rule::parse_target(target.trim()).map_err(|why| invalid(&why))? {
             (Dest::Net(net), ports, proto) => Ok(Offer {
                 net,
                 ports,
                 proto,
-                resolvers: Vec::new(),
-                domains: Vec::new(),
+                resolvers,
+                domains,
             }),
             (Dest::Any, ..) => Err(invalid("expected a network, not *")),
             (Dest::Host(_), ..) => Err(invalid("expected a network, not a host name")),
@@ -122,6 +158,14 @@ impl fmt::Display for Offer {
         }
         if let Some(proto) = self.proto {
             write!(f, "/{proto}")?;
+        }
+        let join = |list: &[String]| list.join(",");
+        if !self.resolvers.is_empty() {
+            let resolvers: Vec<String> = self.resolvers.iter().map(ToString::to_string).collect();
+            write!(f, "@{}", join(&resolvers))?;
+        }
+        if !self.domains.is_empty() {
+            write!(f, "+{}", join(&self.domains))?;
         }
         Ok(())
     }
