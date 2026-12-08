@@ -57,7 +57,7 @@ class AgentsMd(unittest.TestCase):
         rule = [line for line in self.text.splitlines() if "one session per bead" in line.lower()]
         self.assertTrue(rule, "AGENTS.md does not say a worker session lives for one bead")
         said = " ".join(rule).lower()
-        for needle in ("approv", "suggest", "archiv", "new session", "second bead"):
+        for needle in ("approv", "suggest", "archive", "new session", "second bead"):
             with self.subTest(needle=needle):
                 self.assertIn(needle, said)
 
