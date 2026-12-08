@@ -1,15 +1,16 @@
 """Guards for AGENTS.md, the one set of instructions every agent works from (crs-exl0).
 
-Two rules were learned the hard way and must not be dropped from it: the checks CI runs over the
-README status block and the behaviour catalogue are part of the pre-push list, and new behaviour
-rows take numbers from one place, so open PRs do not take the same ones.
+Three rules were learned the hard way and must not be dropped from it: the checks CI runs over the
+README status block and the behaviour catalogue are part of the pre-push list; new behaviour rows
+take numbers from one place, so open PRs do not take the same ones; and a worker session lives for
+one bead (crs-yg7i).
 """
 
 import re
 import unittest
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+from workflow_jobs import ROOT
+
 AGENTS = ROOT / "AGENTS.md"
 
 # CI runs both over every push (checks.yml, the scripts-tests job); each needs `--check`.
