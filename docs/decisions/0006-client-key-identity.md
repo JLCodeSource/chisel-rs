@@ -3,8 +3,8 @@
 Status: accepted and implemented (design bead crs-10g.6.1, parent crs-10g.6; built in
 crs-10g.6.2 server, crs-10g.6.3 client and crs-10g.6.4 tests and docs; see
 [client-keys.md](../client-keys.md)). §10 and §11 (crs-d222) are an addition: §10 compares mutual TLS
-with key identities (reference, no change of behaviour); **§11 is proposed, not accepted, and
-nothing in it is built**.
+with key identities (reference, no change of behaviour); **§11 is accepted (the maintainer's
+decisions are recorded in it) and is built in v0.5**.
 
 Builds on [0005](0005-extension-mode.md) (extension mode), §2 "Authentication-time
 extensions". Go source references are relative to `upstream/chisel/`. The extension flag is
@@ -331,11 +331,16 @@ CA, use identities alone, over `wss://` with `--fingerprint` pinned. Do not put 
 proxy in front of a server that relies on mTLS; either use a TCP-level (layer 4) passthrough, or
 drop the gate and rely on identities. §11 explores letting the certificate carry the identity too.
 
-### 11. Binding an identity to a verified client certificate (proposed, crs-d222)
+### 11. Binding an identity to a verified client certificate (accepted, crs-d222; built in v0.5)
 
-**Status of this section: proposed.** Nothing here is built, the file format below is not
-accepted, and an implementation waits for the maintainer to accept it. Each question has a
-recommendation; the beads that follow once it is accepted are listed at the end.
+**Status of this section: accepted.** The maintainer decided every question below on 2026-12-08;
+the implementation is v0.5, so v0.4 can ship first. Nothing here is built yet.
+
+**Governing principle: reasonable defaults, easy to override for more function or more
+security.** Every default below is the conservative, simple choice that works with no extra flag.
+Each has a named override for an operator who wants more function (system roots, pinned
+self-signed certificates, a forwarded-certificate header) or more security (CRLs, requiring both
+factors). §11.6 lists each default beside its override.
 
 The idea: an organisation that already issues client certificates (a private CA, SPIFFE/SPIRE,
 cert-manager, an internal ACME) should be able to drive authorisation from them, instead of
@@ -343,7 +348,7 @@ keeping a second credential (an ed25519 key) per client. A verified certificate 
 identity in the identities file, and the rest of §8 (permissions, audit, live revocation) applies
 unchanged.
 
-#### 11.1 What identifies the client (recommendation: URI SAN, exact; or the fingerprint)
+#### 11.1 What identifies the client (decided: exact URI SAN, DNS SAN, or a fingerprint)
 
 | Attribute | For | Against |
 |---|---|---|
@@ -353,11 +358,11 @@ unchanged.
 | **DNS or e-mail SAN** | common in existing PKI | with a broad CA, any holder of a name under it may be issued it; wildcard and case rules are easy to get wrong |
 | **Subject DN or CN** | familiar | free text, ordering and encoding vary, and CN is deprecated for names; the usual source of mismatches |
 
-**Recommendation:** v1 binds by **exact match** on one of: a URI SAN (the SPIFFE ID), a DNS SAN,
+**Decision (accepted):** v1 binds by **exact match** on one of: a URI SAN (the SPIFFE ID), a DNS SAN,
 the certificate fingerprint, or the SPKI fingerprint. No subject DN or CN, no wildcards, no
 patterns, no prefixes. Matching is on the parsed certificate (rustls and `x509-parser`), never on
-a string made from it. A SAN match is only as good as the CA's issuing rules, so the server never
-uses the system roots for this: only the operator's `--tls-ca`. A match must be unique: two
+a string made from it. A SAN match is only as good as the CA's issuing rules, so by default the
+server trusts only the operator's `--tls-ca` (the system roots are an opt-in override, §11.6a). A match must be unique: two
 identities that match the same certificate fail the file load.
 
 The identities file gains one optional field (unknown fields still fail the load, §8):
@@ -377,14 +382,15 @@ The identities file gains one optional field (unknown fields still fail the load
 A cert entry has exactly one of `uri`, `dns`, `fingerprint` or `spki`. `certs` is a list, so a
 renewal can list the old and new fingerprint together.
 
-#### 11.2 What a certificate alone proves (recommendation: authenticate by it, as a separate method)
+#### 11.2 What a certificate alone proves (decided: authenticate by it, with the SSH `none` method)
 
 Today SSH authenticates the user after TLS, and the certificate is not read. For a cert-bound
 identity:
 
 - The server reads the verified peer certificate from the TLS session (it passed `--tls-ca`'s
   chain check, as B-083 requires), and finds the identity whose `certs` match.
-- The client signs in as that identity's name, or the empty name, with the SSH `none` method.
+- The client signs in as that identity's name, or the empty name, with the SSH `none` method
+  (explained next).
   The server accepts `none` **only** for a connection that has a bound certificate, and only for
   the matching name. Everywhere else the method set is what 0006 §4 and crs-lzf set: `password`
   in plain mode, plus `publickey` in extended mode. Go's `x/crypto` client sends `none` first
@@ -397,21 +403,34 @@ identity:
   meaning). Version 1 is kept: a client that offers 1 behaves exactly as above. The answer's
   `Data` gains `"Cert":"SHA256:…"` for a cert-bound session.
 
-**Both required, or either?** An identity may list `keys` and `certs`. Recommendation: **both
+**What "SSH `none`" means, plainly.** An SSH sign-in is a sequence of attempts. The first one a
+client makes is almost always `none`: it carries no secret at all, and means "I claim to be user
+*X*; tell me which methods I may use". Normally the server says no and lists `password` or
+`publickey`, and the client tries those. Go's `x/crypto` client does exactly this. So `none` is
+not "no authentication": it is the SSH way of saying "authenticate me by whatever the transport
+already proved". Today chisel always answers no to it. The change is narrow: for a connection
+whose TLS handshake produced a **verified, bound** client certificate, and only when the user name
+is that certificate's identity (or empty), the server answers yes. The proof is the certificate
+(a valid chain and a signature over the handshake with its private key), not anything in SSH.
+Every other connection (no certificate, an unbound certificate, a different name) still gets a
+no and the usual method list. The decision (2026-12-08) accepts this over a custom extension
+request, because it needs no new wire name and a Go client already sends `none` first.
+
+**Both required, or either?** An identity may list `keys` and `certs`. Decision: **both
 are required** by default (the client proves a certificate and signs with the key), with the
 per-identity field `"require": "any"` to accept either. Listing both is then two factors without
 a new feature, and "any" is the migration path from keys to certificates. An identity with only
 `certs` needs only the certificate, and one with only `keys` is §4 unchanged.
 
-**No `--tls-ca`, no binding.** When the identities file has any `certs` and the server has no
-`--tls-ca`, the server refuses to start (`identities file lists certificates but --tls-ca is not
-set`). It never silently treats those identities as having no credentials, and never accepts a
-certificate the TLS layer did not verify. mTLS stays what Go made it: all or nothing per server,
-every client needs a certificate. An optional mode (certificate-bound clients beside key-only
-ones on one port) is left out of v1: it needs a TLS verifier that accepts an absent certificate,
-which turns the outer gate into a soft one. Revisit if asked.
+**No `--tls-ca`, no SAN binding.** When the identities file has any `uri` or `dns` entry in `certs`
+and the server has neither `--tls-ca` nor `--tls-client-roots system`, the server refuses to start (`identities file binds certificates by SAN but no CA is configured (--tls-ca)`). It never silently
+treats those identities as having no credentials, and never accepts a certificate the TLS layer
+did not verify. The one exception, which needs no CA, is a **fingerprint pin** (§11.6b). mTLS stays
+what Go made it: all or nothing per server, every client needs a certificate. An optional mode
+(certificate-bound clients beside key-only ones on one port) is **not in v1** (decided): it needs
+a TLS verifier that accepts an absent certificate, which turns the outer gate into a soft one.
 
-#### 11.3 Revocation (recommendation: unbind first, short-lived certificates, CRL as an option; no OCSP)
+#### 11.3 Revocation (decided: unbind and expiry by default, `--tls-crl` as an override; no OCSP)
 
 mTLS in Go has no revocation. Binding adds the first real lever, because the identity file is
 chisel's:
@@ -424,7 +443,7 @@ chisel's:
    cert-manager do), bind by URI SAN, and let expiry do the revoking. TLS checks validity only
    at the handshake, so the server **closes a session at its certificate's `notAfter`**; the client
    reconnects with its renewed certificate. Without this a connection outlives its certificate.
-3. **CRL (optional, for an existing PKI).** `--tls-crl <file or dir>` (an extension flag) gives
+3. **CRL (override, for an existing PKI; decided: wanted, off by default).** `--tls-crl <file or dir>` (an extension flag, beside `--tls-ca`) gives
    rustls' `WebPkiClientVerifier` the CRLs, so a revoked certificate fails the handshake. CRLs
    are reloaded with the identities watcher; on a reload, sessions whose certificate serial is
    now listed are closed. An out-of-date CRL is an error, not a pass (`--tls-crl-max-age`).
@@ -433,7 +452,7 @@ chisel's:
    outage that locks everyone out, the CA learning who connects), and client certificates are
    not stapled in practice. Short-lived certificates give what OCSP is for.
 
-#### 11.4 Behind a TLS-terminating proxy (recommendation: refuse, fail closed)
+#### 11.4 Behind a TLS-terminating proxy (decided: refuse, fail closed; a trusted header is an override for later)
 
 A proxy that terminates TLS holds the client's session, so chisel sees only the proxy. Then there
 is no verified client certificate to bind, and:
@@ -442,8 +461,8 @@ is no verified client certificate to bind, and:
   `identity "alice" needs a client certificate but this connection has none (a TLS-terminating
   proxy?)`, and refuses. Key and password identities still work through the proxy, and a
   layer-4 (TCP or SNI passthrough) proxy leaves mTLS intact. The docs say so.
-- **Not recommended: trusting a forwarded certificate** (`X-Forwarded-Client-Cert`,
-  `X-SSL-Client-*`). A header is only as trustworthy as the leg that carried it, so it would need
+- **Override, later (not in v0.5): trusting a forwarded certificate** (`X-Forwarded-Client-Cert`,
+  `X-SSL-Client-*`). The maintainer left it as a later decision, with the default closed. A header is only as trustworthy as the leg that carried it, so it would need
   an authenticated proxy (`--tls-trusted-proxy`, with the proxy's own client certificate under
   `--tls-ca`), a fixed header name, and the proxy stripping any client-supplied copy. That is a
   separate decision with its own threats; it is out of scope here, and the default stays closed.
@@ -470,43 +489,103 @@ is no verified client certificate to bind, and:
   verifies and binds its own client certificate (`--chain @file` already carries a `tls.cert` and
   `key` per hop).
 
-#### 11.6 Recommendations, in one table
+#### 11.6 Defaults and overrides
 
-| Question | Recommendation |
-|---|---|
-| What names an identity | exact URI SAN (SPIFFE ID), DNS SAN, certificate or SPKI fingerprint; no subject DN, no patterns |
-| Where the trust comes from | only `--tls-ca`; never the system roots; unique match or the load fails |
-| Authentication method | SSH `none`, accepted only for a bound, verified certificate and its identity's name; `identity` capability v2 |
-| Keys and certs together | both required by default; `"require": "any"` for migration |
-| Without `--tls-ca` | refuse to start if any identity lists `certs` |
-| Optional mTLS | not in v1 |
-| Revocation | unbind (immediate), short-lived certificates with a close at `notAfter`, optional `--tls-crl`; no OCSP |
-| TLS-terminating proxy | refuse cert-bound identities, log why; forwarded-certificate headers are a separate decision |
-| `--require-pq` | composes as is; the certificate signature stays classical (crypto.md §5) |
+| Question | Default | Override |
+|---|---|---|
+| What names an identity | exact URI SAN (SPIFFE ID), DNS SAN, certificate or SPKI fingerprint; no subject DN, no patterns | none: exactness is not weakened |
+| Where the trust comes from | only the operator's `--tls-ca`; a unique match or the load fails | `--tls-client-roots system` (§11.6a), opt-in and warned |
+| Authentication method | SSH `none`, only for a bound, verified certificate and its identity's name; `identity` capability v2 | none |
+| Keys and certs together | both required when both are listed | `"require": "any"` per identity (migration) |
+| Without a CA | SAN bindings refuse to start | fingerprint or SPKI pins need no CA (§11.6b) |
+| Optional mTLS | not in v1 | none yet |
+| Revocation | unbind (immediate), close at `notAfter` | `--tls-crl` (and `--tls-crl-max-age`); no OCSP |
+| TLS-terminating proxy | refuse cert-bound identities, log why | a trusted forwarded-certificate header, a later decision (§11.4) |
+| `--require-pq` | composes as is; the certificate signature stays classical (crypto.md §5) | none |
 
-#### 11.7 Test plan and beads after acceptance
+##### 11.6a `--tls-client-roots system` (more function, opt-in)
+
+By default the server never consults the operating system's trust store for client certificates.
+`--tls-client-roots system` (a server flag in the `--tls-*` family, extension mode) makes it trust
+the system roots **instead of** requiring `--tls-ca`, for operators whose clients hold certificates
+from a public CA. Because that trust is wide, the override is narrowed and loud:
+
+- **A startup warning**, every start: `--tls-client-roots system: any certificate chaining to a
+  public CA is verified; only identities with an exact URI or DNS SAN can match`.
+- **Exact URI or DNS SAN matches only.** A `fingerprint` or `spki` entry still works (it names one
+  certificate), but no wildcard, no subject, nothing looser, as in §11.1.
+- **The certificate must carry the `clientAuth` extended key usage.** A certificate without it (a
+  plain server certificate) is refused at the handshake.
+- It cannot be combined with an empty identities file: no identity binds, so the server says so.
+
+Why it is not the default: a public CA issues a certificate to anyone who proves control of a
+name, not to a client you chose, so a DNS SAN under a public CA authenticates "someone who controls
+that name", which is rarely what an operator means by a client identity. Public CAs are also
+dropping `clientAuth` certificates (the major root programmes are removing the usage from public
+TLS certificates), so the override works for fewer issuers each year. A private `--tls-ca` stays
+the recommended trust.
+
+##### 11.6b Fingerprint-pinned certificates need no CA (more function, no flag beyond the file)
+
+A pin is an SSH-style trust: the operator lists the certificate (or its public key), and that
+listing is the trust, with no CA to run. When the identities file has **only fingerprint or SPKI
+`certs` entries** (no `uri` or `dns`) and the server has no `--tls-ca`:
+
+- The server requests a client certificate in the TLS handshake and accepts **any** certificate
+  the client presents, including a **self-signed** one, because it does not chain to a CA.
+- It still checks **proof of possession**: the TLS 1.3 `CertificateVerify` signature, so a client
+  must hold the private key of the certificate it sends (a copied certificate alone fails).
+- It then accepts the connection **only if** the certificate's fingerprint (or SPKI fingerprint)
+  is listed in the identities file. An unlisted certificate fails the handshake, so the outer gate
+  holds and its trust is the list, as `known_hosts` is for hosts. The list is reloaded with the
+  identities watcher, so unbinding a pin refuses new connections and closes live ones (§11.3).
+- **What the server sends in its TLS `CertificateRequest`:** the request has an empty
+  `certificate_authorities` list (no distinguished names), so a client is not steered to a CA it
+  lacks, plus the signature schemes the server's crypto provider supports. Under `--tls-ca` it
+  would carry that CA's subject instead.
+
+**How this composes with Go's all-or-nothing mTLS (B-083).** Go's `--tls-ca` makes every client
+present a certificate chaining to the CA, per server. Pin mode keeps that shape: the server asks
+every client for a certificate and refuses a handshake without a pinned one, so it is also all or
+nothing, with "pinned" in place of "chains to the CA". A Go client with `--tls-cert` and `--tls-key`
+(a self-signed pair, say) connects to a chisel-rs server in pin mode, and the unchanged Go `--auth`
+password path still applies afterwards for an authfile user. With **both** `--tls-ca` and pins
+listed, the CA rule wins: every certificate must chain to `--tls-ca`, and the entries are matchers
+on those verified certificates (a chain-less certificate is not accepted beside a CA in v1).
+**SAN bindings without `--tls-ca` (or `system` roots) still refuse to start**, because a SAN on a
+self-signed certificate is self-asserted, and trusting it would let any client claim any name.
+
+#### 11.7 Test plan and beads (implementation: v0.5)
 
 Tests, per piece: the matcher unit tests (each attribute, case, a near miss, two identities for
 one certificate); the verified-peer plumbing (a server session sees the leaf of the chain
 `--tls-ca` checked, and none for `ws://`); the `none` method only for a bound certificate;
 `conformance/ext/` tests for a chisel-rs client with `--tls-cert`, `--tls-key` and no key, and for
 a Go client with a certificate and a password (rust-go and go-rust, unchanged behaviour); a
-revocation test per lever (unbind, expiry close, CRL); the proxy refusal; `--require-pq` together
+revocation test per lever (unbind, expiry close, CRL); the proxy refusal; pin mode (a
+self-signed pinned certificate accepted, an unpinned one refused at the handshake, a certificate
+without the key refused, the CertificateRequest has no CA names); `--tls-client-roots system` (the
+warning, `clientAuth` required, SAN-exact only); `--require-pq` together
 with a certificate identity; and a fuzz target for the matcher input (an attacker-supplied
 certificate).
 
-Beads to cut when accepted: the `certs` field and matcher (core); the peer-certificate plumbing
-and the `none` method (server, russh method set); `identity` v2 and the client side; the
-close-at-expiry and unbind-on-reload paths; `--tls-crl`; docs and behaviour rows; the threat
-model rows T-MTLS-* (4.10, already drafted) move from design to code.
+Beads to cut now it is accepted (all labelled v0.5, so v0.4 can ship): the `certs` field and
+matcher (core); the peer-certificate plumbing and the `none` method (server, russh method set);
+`identity` v2 and the client side; the close-at-expiry and unbind-on-reload paths; pin mode
+(§11.6b, a rustls client-certificate verifier that checks proof of possession and the pin list);
+`--tls-client-roots system` (§11.6a); `--tls-crl` and `--tls-crl-max-age`; docs and behaviour
+rows; the threat model rows T-MTLS-* (4.10) move from design to code.
 
-**Questions for review**
+**Questions, as decided (2026-12-08):**
 
-1. Accept the file format of §11.1 (exact matchers, `certs`, `require`)?
-2. Accept `none` as the SSH method for a bound certificate (§11.2), or prefer a custom
-   extension request after a `none` authentication?
-3. Is "refuse behind a TLS-terminating proxy" (§11.4) acceptable for v1?
-4. Is a CRL option wanted at all, given unbind and short-lived certificates?
+1. The file format of §11.1 (exact matchers, `certs`, `require`): accepted.
+2. `none` as the SSH method for a bound certificate (§11.2): accepted, with the plain explanation
+   added.
+3. Refuse behind a TLS-terminating proxy (§11.4): accepted for v1; a trusted header is later.
+4. A CRL option: wanted, as the override `--tls-crl` (§11.3). No OCSP.
+5. Trust source: `--tls-ca` by default; `--tls-client-roots system` as an opt-in override (§11.6a).
+6. SAN bindings without a CA refuse to start; fingerprint pins need no CA (§11.6b).
+7. Optional mTLS: not in v1. `--require-pq`: composes as is.
 
 ## Consequences
 
