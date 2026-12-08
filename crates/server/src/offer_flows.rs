@@ -38,6 +38,22 @@ pub trait Opener: Send + Sync {
     /// Open a flow to `dst`; `origin` is the VPN client it is for, when the server routes it
     /// between clients (0013 §6), and none for the server's own proxies.
     fn open(&self, proto: Proto, dst: SocketAddr, origin: Option<Origin>) -> OpenFuture<'_>;
+
+    /// Open a flow to the name `name`, which the client resolves itself (0013 §15.2). A
+    /// session that cannot says so.
+    fn open_name(
+        &self,
+        _proto: Proto,
+        _name: &str,
+        _port: u16,
+        _origin: Option<Origin>,
+    ) -> OpenFuture<'_> {
+        Box::pin(async {
+            Err(russh::Error::ChannelOpenFailure(
+                chisel_tunnel::ssh::prohibited("names are not supported"),
+            ))
+        })
+    }
 }
 
 /// The consumer of a flow routed between VPN clients (0013 §6): what the offerer is told,
@@ -131,6 +147,9 @@ pub enum FlowError {
     Refused(String),
     /// The client could not reach it, with its text.
     Failed(String),
+    /// No accepted offer answers for this name (0013 §15.2): the proxy says so in its own
+    /// protocol, and the server resolves nothing.
+    NameNotOffered,
 }
 
 /// An open flow: the channel, and its place among its owner's flows while it lives.
@@ -370,6 +389,18 @@ impl Offers {
         self.open_to(&owner, dst, proto, None).await
     }
 
+    /// Open a `proto` flow to the name `name` for the consumer `who` (0013 §15.2): the owner of
+    /// the offer with the longest matching suffix resolves it, never this server.
+    pub async fn open_name_as(
+        &self,
+        _who: Option<&str>,
+        _name: &str,
+        _port: u16,
+        _proto: Proto,
+    ) -> Result<Flow, FlowError> {
+        Err(FlowError::NameNotOffered)
+    }
+
     /// Open a `proto` flow to `dst` for the VPN client `origin`, whose policy is `policy`
     /// (0013 §6): the destination must lie in an owned offer, the client must have a `reach`
     /// rule for its owner, and the owner is never the client itself. Anything else fails, and
@@ -504,6 +535,7 @@ impl FlowError {
             FlowError::Offline | FlowError::Failed(_) => socks::HOST_UNREACHABLE,
             FlowError::Denied(_) | FlowError::Refused(_) => socks::NOT_ALLOWED,
             FlowError::Limit => socks::GENERAL_FAILURE,
+            FlowError::NameNotOffered => socks::ADDRESS_NOT_SUPPORTED,
         }
     }
 
@@ -512,6 +544,7 @@ impl FlowError {
         match self {
             FlowError::Denied(_) | FlowError::Refused(_) => 403,
             FlowError::Limit => 503,
+            FlowError::NameNotOffered => 400,
             _ => 502,
         }
     }
@@ -529,7 +562,10 @@ impl FlowError {
                 why.clone(),
                 prohibited(&format!("vpn flow to {dst} not allowed")),
             ),
-            FlowError::NotOffered | FlowError::Offline | FlowError::Reserved => (
+            FlowError::NotOffered
+            | FlowError::Offline
+            | FlowError::Reserved
+            | FlowError::NameNotOffered => (
                 "offered network",
                 String::new(),
                 prohibited(&format!(
@@ -566,6 +602,7 @@ impl std::fmt::Display for FlowError {
             FlowError::Denied(why) => write!(f, "not allowed for @local: {why}"),
             FlowError::Limit => f.write_str("too many flows to this client"),
             FlowError::Refused(text) | FlowError::Failed(text) => f.write_str(text),
+            FlowError::NameNotOffered => f.write_str("no offer answers for this name"),
         }
     }
 }
@@ -583,6 +620,7 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct Fake {
         pub(crate) opened: Mutex<Vec<(Proto, SocketAddr)>>,
+        pub(crate) names: Mutex<Vec<(Proto, String, u16)>>,
         pub(crate) origins: Mutex<Vec<Option<Origin>>>,
         pub(crate) far: Mutex<Vec<tokio::io::DuplexStream>>,
         pub(crate) fail: Mutex<Option<ChannelOpenFailure>>,
@@ -596,6 +634,22 @@ pub(crate) mod tests {
                 if let Some(f) = self.fail.lock().unwrap().clone() {
                     return Err(russh::Error::ChannelOpenFailure(f));
                 }
+                let (near, far) = tokio::io::duplex(1024);
+                self.far.lock().unwrap().push(far);
+                Ok(Box::new(near) as OfferStream)
+            })
+        }
+
+        fn open_name(
+            &self,
+            proto: Proto,
+            name: &str,
+            port: u16,
+            _origin: Option<Origin>,
+        ) -> OpenFuture<'_> {
+            let name = name.to_owned();
+            Box::pin(async move {
+                self.names.lock().unwrap().push((proto, name, port));
                 let (near, far) = tokio::io::duplex(1024);
                 self.far.lock().unwrap().push(far);
                 Ok(Box::new(near) as OfferStream)
@@ -659,6 +713,127 @@ pub(crate) mod tests {
         let fake = Arc::new(Fake::default());
         let attached = offers.attach("lab", 1, fake.clone());
         (offers, fake, attached)
+    }
+
+    /// `lab` offers `10.8.0.0/16` with the names under `home.lan`, and `allow` is `@local`'s.
+    fn offering_named(allow: &[&str]) -> (Offers, Arc<Fake>, Attachment) {
+        let offers =
+            Offers::new(Duration::from_secs(600), Limits::default()).with_flows(FlowConfig {
+                max_flows: 4,
+                local: rules(allow),
+                ..FlowConfig::default()
+            });
+        offers.connect("lab");
+        let policy: VpnPolicy = VpnPolicy {
+            offer: vec![
+                serde_json::from_value(
+                    serde_json::json!({"to": "10.8.0.0/16", "domains": ["home.lan"]}),
+                )
+                .unwrap(),
+            ],
+            ..VpnPolicy::default()
+        };
+        let judged = offers
+            .declare(
+                "lab",
+                Some(&policy),
+                br#"{"Offers":[{"Net":"10.8.0.0/16","Domains":["home.lan"]}]}"#,
+            )
+            .unwrap();
+        assert_eq!(judged.accepted, ["10.8.0.0/16"]);
+        let fake = Arc::new(Fake::default());
+        let attached = offers.attach("lab", 1, fake.clone());
+        (offers, fake, attached)
+    }
+
+    /// 0013 §15.2: a name under an offered domain goes to the owner as a name; this server
+    /// resolves nothing and never opens an address flow for it.
+    #[tokio::test]
+    async fn a_name_under_an_offered_domain_is_opened_on_the_owner_by_name() {
+        let (offers, fake, _a) = offering_named(&["@local -> *.home.lan"]);
+        let mut flow = offers
+            .open_name_as(None, "NAS.Home.LAN", 22, Proto::Tcp)
+            .await
+            .unwrap();
+        assert_eq!(
+            *fake.names.lock().unwrap(),
+            [(Proto::Tcp, "nas.home.lan".to_owned(), 22)]
+        );
+        assert!(fake.opened.lock().unwrap().is_empty());
+        let mut far = fake.far.lock().unwrap().pop().unwrap();
+        flow.stream.write_all(b"ping").await.unwrap();
+        let mut got = [0u8; 4];
+        far.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"ping");
+    }
+
+    #[tokio::test]
+    async fn a_name_no_offer_answers_for_is_refused_and_asks_no_client() {
+        let (offers, fake, _a) = offering_named(&["@local -> *"]);
+        for name in ["example.com", "home.lan.evil.test", "other.lan"] {
+            let e = offers.open_name_as(None, name, 443, Proto::Tcp).await.err();
+            assert_eq!(e, Some(FlowError::NameNotOffered), "{name}");
+        }
+        // An offer without domains answers for no name.
+        let (plain, plain_fake, _b) = offering(&["@local -> *"], 4);
+        let e = plain
+            .open_name_as(None, "nas.home.lan", 22, Proto::Tcp)
+            .await
+            .err();
+        assert_eq!(e, Some(FlowError::NameNotOffered));
+        assert!(fake.names.lock().unwrap().is_empty());
+        assert!(plain_fake.names.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_local_policy_judges_a_name_flow_on_the_name_and_the_offer() {
+        let (offers, fake, _a) = offering_named(&["@local -> *.other.lan"]);
+        let e = offers
+            .open_name_as(None, "nas.home.lan", 22, Proto::Tcp)
+            .await
+            .err();
+        assert!(matches!(e, Some(FlowError::Denied(_))), "{e:?}");
+        assert!(fake.names.lock().unwrap().is_empty());
+        // A rule for the whole offer grants it.
+        let (offers, fake, _b) = offering_named(&["@local -> 10.8.0.0/16"]);
+        offers
+            .open_name_as(None, "nas.home.lan", 22, Proto::Tcp)
+            .await
+            .unwrap();
+        assert_eq!(fake.names.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_offline_owner_fails_a_name_flow_at_once() {
+        let (offers, fake, attached) = offering_named(&["@local -> *"]);
+        drop(attached);
+        offers.disconnect("lab");
+        let e = offers
+            .open_name_as(None, "nas.home.lan", 22, Proto::Tcp)
+            .await
+            .err();
+        assert_eq!(e, Some(FlowError::Offline));
+        assert!(fake.names.lock().unwrap().is_empty());
+    }
+
+    /// 0013 §15.2: the flow limit counts name flows too.
+    #[tokio::test]
+    async fn name_flows_count_against_the_flow_limit() {
+        let (offers, _fake, _a) = offering_named(&["@local -> *"]);
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(
+                offers
+                    .open_name_as(None, "nas.home.lan", 22, Proto::Tcp)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let e = offers
+            .open_name_as(None, "nas.home.lan", 22, Proto::Tcp)
+            .await
+            .err();
+        assert_eq!(e, Some(FlowError::Limit));
     }
 
     /// 0013 §5: a flow to an owned, allowed destination is a channel to its owner.

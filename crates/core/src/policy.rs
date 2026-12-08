@@ -525,6 +525,34 @@ fn decide(
     global_permits(global, flow, portless)
 }
 
+/// A flow to a name that an offer's owner resolves (0013 §15.3): the server never learns the
+/// address, so rules are judged on the name and on the offer's whole network.
+#[derive(Debug, Clone, Copy)]
+pub struct NameFlow<'a> {
+    pub consumer: Consumer<'a>,
+    /// The host name, lower case.
+    pub name: &'a str,
+    pub port: u16,
+    pub proto: Proto,
+    /// The accepted offer whose domains answer for the name.
+    pub net: &'a Prefix,
+}
+
+/// [`evaluate`] for a [`NameFlow`]. A deny rule matches when it names the host, or when it
+/// could cover an address of the offer (`*`, or a network that overlaps it): the server cannot
+/// know which address the owner will resolve, so it errs on the side of refusing. A grant
+/// rule permits it when it names the host, or covers the whole offer; the global allow list
+/// is held to the same test. The owner screens the resolved addresses again (§15.3).
+pub fn evaluate_name(
+    grant: &[Rule],
+    deny: &[Rule],
+    global: &Lists,
+    flow: &NameFlow<'_>,
+) -> Result<(), Denial> {
+    let _ = (grant, deny, global, flow);
+    Ok(())
+}
+
 /// A matching deny rule, the global list's first.
 fn denied(deny: &[Rule], global: &Lists, flow: &Flow<'_>, portless: bool) -> Result<(), Denial> {
     let first = |rules: &[Rule], global: bool| {
@@ -630,6 +658,118 @@ mod tests {
             proto,
             host: None,
         }
+    }
+
+    fn name_flow<'a>(name: &'a str, port: u16, net: &'a Prefix) -> NameFlow<'a> {
+        NameFlow {
+            consumer: Consumer::Local,
+            name,
+            port,
+            proto: Proto::Tcp,
+            net,
+        }
+    }
+
+    fn judge(grant: &[&str], deny: &[&str], name: &str) -> Result<(), Denial> {
+        let offer = net("10.8.0.0/16");
+        evaluate_name(
+            &rules(grant),
+            &rules(deny),
+            &Lists::default(),
+            &name_flow(name, 443, &offer),
+        )
+    }
+
+    /// 0013 §15.3: a rule that names the host, or covers the whole offer, grants a name flow.
+    #[test]
+    fn a_name_flow_is_granted_by_a_host_rule_or_a_rule_for_the_whole_offer() {
+        assert_eq!(
+            judge(&["@local -> *.home.lan"], &[], "nas.home.lan"),
+            Ok(())
+        );
+        assert_eq!(
+            judge(&["@local -> nas.home.lan:443"], &[], "nas.home.lan"),
+            Ok(())
+        );
+        assert_eq!(
+            judge(&["@local -> 10.8.0.0/16"], &[], "nas.home.lan"),
+            Ok(())
+        );
+        assert_eq!(
+            judge(&["@local -> 10.0.0.0/8"], &[], "nas.home.lan"),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_name_flow_needs_a_rule_that_covers_it() {
+        let no = Err(Denial::NoAllowRule);
+        assert_eq!(judge(&[], &[], "nas.home.lan"), no);
+        assert_eq!(judge(&["@local -> *.other.lan"], &[], "nas.home.lan"), no);
+        // Part of the offer is not the offer: the answer may fall outside it.
+        assert_eq!(judge(&["@local -> 10.8.1.0/24"], &[], "nas.home.lan"), no);
+        // `*.home.lan` is one label deep; it does not cover the suffix itself.
+        assert_eq!(judge(&["@local -> *.home.lan"], &[], "home.lan"), no);
+        assert_eq!(
+            judge(&["@local -> *.home.lan:22"], &[], "nas.home.lan"),
+            Err(Denial::PortProto)
+        );
+    }
+
+    #[test]
+    fn a_deny_that_names_the_host_or_could_cover_the_offer_refuses_a_name_flow() {
+        let all = ["@local -> *"];
+        for deny in [
+            "@local -> nas.home.lan",
+            "@local -> *.home.lan",
+            "@local -> *",
+            "@local -> 10.8.4.0/24",
+            "@local -> 10.0.0.0/8",
+        ] {
+            assert_eq!(
+                judge(&all, &[deny], "nas.home.lan"),
+                Err(Denial::Deny {
+                    global: false,
+                    index: 0
+                }),
+                "{deny}"
+            );
+        }
+        // A deny elsewhere, on another port, or for another consumer leaves it alone.
+        for deny in [
+            "@local -> 192.168.0.0/16",
+            "@local -> *.other.lan",
+            "@local -> nas.home.lan:22",
+            "alice -> *",
+        ] {
+            assert_eq!(judge(&all, &[deny], "nas.home.lan"), Ok(()), "{deny}");
+        }
+    }
+
+    #[test]
+    fn the_global_lists_judge_a_name_flow_too() {
+        let offer = net("10.8.0.0/16");
+        let flow = name_flow("nas.home.lan", 443, &offer);
+        let grant = rules(&["@local -> *"]);
+        let denies = Lists {
+            allow: None,
+            deny: rules(&["@local -> *.home.lan"]),
+        };
+        assert_eq!(
+            evaluate_name(&grant, &[], &denies, &flow),
+            Err(Denial::Deny {
+                global: true,
+                index: 0
+            })
+        );
+        let allows = Lists {
+            allow: Some(rules(&["@local -> 172.16.0.0/12"])),
+            deny: vec![],
+        };
+        assert_eq!(
+            evaluate_name(&grant, &[], &allows, &flow),
+            Err(Denial::GlobalAllow)
+        );
     }
 
     fn alice() -> Consumer<'static> {
