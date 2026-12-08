@@ -105,6 +105,26 @@ impl Dest {
         }
     }
 
+    /// Whether a deny with this address could cover a flow to `name`, which the offer `net`'s
+    /// owner will resolve: it names the host, or may cover an address of `net`.
+    fn may_name(&self, name: &str, net: &Prefix) -> bool {
+        match self {
+            Dest::Any => true,
+            Dest::Net(rule) => rule.overlaps(net),
+            Dest::Host(_) => self.names(Some(name)),
+        }
+    }
+
+    /// Whether an allow with this address covers a flow to `name` whatever it resolves to
+    /// inside `net`: it names the host, or covers all of `net`.
+    fn grants_name(&self, name: &str, net: &Prefix) -> bool {
+        match self {
+            Dest::Any => !net.within_internal(),
+            Dest::Net(rule) => rule.covers(net),
+            Dest::Host(_) => self.names(Some(name)),
+        }
+    }
+
     /// A host-name rule: only mappings carry names.
     pub fn is_host(&self) -> bool {
         matches!(self, Dest::Host(_))
@@ -549,8 +569,47 @@ pub fn evaluate_name(
     global: &Lists,
     flow: &NameFlow<'_>,
 ) -> Result<(), Denial> {
-    let _ = (grant, deny, global, flow);
-    Ok(())
+    // Only the port and protocol of the flow matter to a rule; there is no address yet.
+    let port = Flow {
+        consumer: flow.consumer,
+        dst: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), flow.port),
+        proto: flow.proto,
+        host: Some(flow.name),
+    };
+    let first = |rules: &[Rule], global: bool| {
+        rules
+            .iter()
+            .position(|r| {
+                r.from.matches(&flow.consumer)
+                    && r.to.may_name(flow.name, flow.net)
+                    && r.port_proto(&port, false)
+            })
+            .map(|index| Denial::Deny { global, index })
+    };
+    if let Some(denial) = first(&global.deny, true).or_else(|| first(deny, false)) {
+        return Err(denial);
+    }
+    let permits = |rules: &[Rule]| {
+        let mut seen = false;
+        for r in rules {
+            if r.from.matches(&flow.consumer) && r.to.grants_name(flow.name, flow.net) {
+                if r.port_proto(&port, false) {
+                    return Ok(());
+                }
+                seen = true;
+            }
+        }
+        Err(if seen {
+            Denial::PortProto
+        } else {
+            Denial::NoAllowRule
+        })
+    };
+    permits(grant)?;
+    match &global.allow {
+        Some(allow) => permits(allow).map_err(|_| Denial::GlobalAllow),
+        None => Ok(()),
+    }
 }
 
 /// A matching deny rule, the global list's first.
