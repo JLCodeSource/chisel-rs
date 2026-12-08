@@ -1042,13 +1042,29 @@ impl ChiselHandler {
                 .as_ref()
                 .is_some_and(|g| g.policy.screen_host(&g.consumer(name), &g.global, ip))
         };
+        // Built from the file, like the routes: a hostile offerer's own say changes nothing.
+        let split = |g: &VpnGrant| {
+            let offerers = self
+                .options
+                .identities
+                .as_ref()
+                .map(|ids| ids.offerers())
+                .unwrap_or_default();
+            let offerers: Vec<(&str, &vpn::VpnPolicy)> =
+                offerers.iter().map(|(n, p)| (n.as_str(), p)).collect();
+            g.policy.split_dns(&offerers, &g.global)
+        };
         match crate::vpn::setup(
             grant.as_ref().map(|g| &g.policy),
             grant.as_ref().and_then(|g| g.addresses),
             &self.options.vpn_dns,
             screen,
             payload,
-        ) {
+        )
+        .map(|mut reply| {
+            reply.split = grant.as_ref().map(split).unwrap_or_default();
+            reply
+        }) {
             Ok(reply) => {
                 info!(
                     self.options.log,

@@ -368,6 +368,17 @@ impl Identities {
         })
     }
 
+    /// The identities that may offer networks, with their `vpn` policy, from one snapshot:
+    /// whose resolvers and suffixes a client's split DNS is built from (0013 §15.3).
+    pub fn offerers(&self) -> Vec<(String, VpnPolicy)> {
+        self.read()
+            .identities
+            .iter()
+            .filter_map(|i| Some((i.name.clone(), i.vpn.clone()?)))
+            .filter(|(_, vpn)| !vpn.offer.is_empty())
+            .collect()
+    }
+
     /// The prefixes some identity's `offer` rules name: reserved while nobody owns them
     /// (decision 0013 §8). A `*` rule names no prefix.
     pub fn offerable(&self) -> Vec<chisel_core::prefix::Prefix> {
