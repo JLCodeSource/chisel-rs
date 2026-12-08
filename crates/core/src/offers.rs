@@ -1219,6 +1219,46 @@ mod tests {
 
     // ---- names in offers (0013 §15, crs-8q30) ----
 
+    /// 0013 §15.1: `NET[:PORTS][/PROTO]@RESOLVER[,..]+DOMAIN[,..]`, as `--vpn-offer` writes
+    /// it; each of `@` and `+` is optional, and Display writes it back.
+    #[test]
+    fn an_offer_reads_and_writes_its_resolvers_and_domains() {
+        let o = offer("10.8.0.0/16:53,443/tcp@10.8.0.2,10.8.0.3+Home.Lan,corp.example");
+        assert_eq!(
+            (o.resolvers(), o.domains()),
+            (
+                &[ip("10.8.0.2"), ip("10.8.0.3")][..],
+                &["home.lan".to_owned(), "corp.example".to_owned()][..]
+            )
+        );
+        assert_eq!(
+            o.to_string(),
+            "10.8.0.0/16:53,443/tcp@10.8.0.2,10.8.0.3+home.lan,corp.example"
+        );
+        let bare = offer("10.8.0.0/16+home.lan");
+        assert!(bare.resolvers().is_empty());
+        assert_eq!(bare.to_string(), "10.8.0.0/16+home.lan");
+        assert_eq!(offer("10.8.0.0/16").to_string(), "10.8.0.0/16");
+    }
+
+    #[test]
+    fn a_bad_resolver_or_domain_is_an_invalid_offer() {
+        for bad in [
+            "10.8.0.0/16@nas+home.lan",
+            "10.8.0.0/16@+home.lan",
+            "10.8.0.0/16@10.8.0.2+",
+            "10.8.0.0/16+lan",
+            "10.8.0.0/16+home.lan,",
+            "10.8.0.0/16+*.home.lan",
+        ] {
+            let e = bad.parse::<Offer>().unwrap_err();
+            assert!(
+                e.starts_with(&format!("invalid offer {bad:?}: ")),
+                "{bad}: {e}"
+            );
+        }
+    }
+
     /// An `offer` rule in its object form, with the suffixes and resolvers it may claim.
     fn named_rule(to: &str, domains: &[&str], resolvers: &[&str]) -> Rule {
         serde_json::from_value(serde_json::json!({
