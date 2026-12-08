@@ -111,30 +111,14 @@ impl FromStr for Offer {
             None => (rest, None),
         };
         let resolvers = resolvers
-            .map(|list| {
-                list.split(',')
-                    .map(|r| {
-                        r.parse::<IpAddr>()
-                            .map_err(|_| invalid(&format!("resolver {r:?} is not an address")))
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .transpose()?
+            .map(|list| parse_list(list, parse_resolver))
+            .transpose()
+            .map_err(|why| invalid(&why))?
             .unwrap_or_default();
         let domains = domains
-            .map(|list| {
-                list.split(',')
-                    .map(|d| {
-                        let claim =
-                            crate::policy::parse_domain_claim(d).map_err(|why| invalid(&why))?;
-                        match claim.strip_prefix("*.") {
-                            Some(_) => Err(invalid("an offer names a suffix, not a wildcard")),
-                            None => Ok(claim),
-                        }
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .transpose()?
+            .map(|list| parse_list(list, parse_suffix))
+            .transpose()
+            .map_err(|why| invalid(&why))?
             .unwrap_or_default();
         match Rule::parse_target(target.trim()).map_err(|why| invalid(&why))? {
             (Dest::Net(net), ports, proto) => Ok(Offer {
@@ -147,6 +131,25 @@ impl FromStr for Offer {
             (Dest::Any, ..) => Err(invalid("expected a network, not *")),
             (Dest::Host(_), ..) => Err(invalid("expected a network, not a host name")),
         }
+    }
+}
+
+/// Each comma-separated item of `list`, read by `parse`.
+fn parse_list<T>(list: &str, parse: impl Fn(&str) -> Result<T, String>) -> Result<Vec<T>, String> {
+    list.split(',').map(parse).collect()
+}
+
+fn parse_resolver(s: &str) -> Result<IpAddr, String> {
+    s.parse()
+        .map_err(|_| format!("resolver {s:?} is not an address"))
+}
+
+/// A DNS suffix an offer answers for: two or more labels, never a wildcard.
+fn parse_suffix(s: &str) -> Result<String, String> {
+    let claim = crate::policy::parse_domain_claim(s)?;
+    match claim.strip_prefix("*.") {
+        Some(_) => Err("an offer names a suffix, not a wildcard".into()),
+        None => Ok(claim),
     }
 }
 
