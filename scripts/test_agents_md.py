@@ -50,6 +50,16 @@ class AgentsMd(unittest.TestCase):
         self.assertTrue(rule, "AGENTS.md does not say who hands out behaviour-row numbers")
         self.assertRegex(" ".join(rule), r"renumber")
 
+    def test_a_worker_session_lives_for_one_bead(self):
+        """crs-yg7i: a worker ends at the orchestrator's approval, after handing over new-bead
+        suggestions, and the next bead gets a fresh session."""
+        rule = [line for line in self.text.splitlines() if "one session per bead" in line.lower()]
+        self.assertTrue(rule, "AGENTS.md does not say a worker session lives for one bead")
+        said = " ".join(rule).lower()
+        for needle in ("approv", "suggest", "archiv", "new session", "second bead"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, said)
+
 
 if __name__ == "__main__":
     unittest.main()
