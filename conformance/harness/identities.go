@@ -69,6 +69,8 @@ type OfferRule struct {
 	To    string `json:"to"`
 	Ports string `json:"ports,omitempty"`
 	Proto string `json:"proto,omitempty"`
+	// Domains are the DNS suffixes the identity may claim for the offer (0013 §15.1).
+	Domains []string `json:"domains,omitempty"`
 }
 
 // IdentitiesFile is a server's --identities file.
