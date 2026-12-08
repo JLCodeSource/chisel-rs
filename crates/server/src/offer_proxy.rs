@@ -342,7 +342,7 @@ fn failed(dst: std::net::SocketAddr, e: &FlowError) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::offer_flows::tests::{consumers, offering, offering_with, sock};
+    use crate::offer_flows::tests::{consumers, offering, offering_named, offering_with, sock};
     use chisel_core::log::Logger;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -447,6 +447,84 @@ mod tests {
         let mut reply = [0u8; 10];
         conn.read_exact(&mut reply).await.unwrap();
         (reply[1], conn)
+    }
+
+    /// A SOCKS5 `CONNECT` to a host name: the reply code, and the stream.
+    async fn socks_connect_name(
+        proxy: std::net::SocketAddr,
+        name: &str,
+        port: u16,
+    ) -> (u8, TcpStream) {
+        let mut conn = TcpStream::connect(proxy).await.unwrap();
+        conn.write_all(&[5, 1, 0]).await.unwrap();
+        let mut method = [0u8; 2];
+        conn.read_exact(&mut method).await.unwrap();
+        let mut req = vec![5, 1, 0, 3, u8::try_from(name.len()).unwrap()];
+        req.extend(name.as_bytes());
+        req.extend(port.to_be_bytes());
+        conn.write_all(&req).await.unwrap();
+        let mut reply = [0u8; 10];
+        conn.read_exact(&mut reply).await.unwrap();
+        (reply[1], conn)
+    }
+
+    /// 0013 §15.2: a SOCKS5 `CONNECT` to a name under an offered domain is resolved by the
+    /// owner, so the server sends the name, never an address.
+    #[tokio::test]
+    async fn socks_connects_to_a_name_the_owner_resolves() {
+        let (addr, fake, _g) = proxy_over(true, offering_named(&["@local -> *.home.lan"])).await;
+        let (code, mut conn) = socks_connect_name(addr, "nas.home.lan", 22).await;
+        assert_eq!(code, socks::SUCCESS);
+        conn.write_all(b"hello").await.unwrap();
+        let mut got = [0u8; 5];
+        conn.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"hello");
+        assert_eq!(
+            *fake.names.lock().unwrap(),
+            [(Proto::Tcp, "nas.home.lan".to_owned(), 22)]
+        );
+        assert!(fake.opened.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn socks_refuses_a_name_no_offer_answers_for_or_policy_denies() {
+        let (addr, fake, _g) = proxy_over(true, offering_named(&["@local -> *.home.lan"])).await;
+        assert_eq!(
+            socks_connect_name(addr, "example.com", 443).await.0,
+            socks::ADDRESS_NOT_SUPPORTED
+        );
+        let (addr2, fake2, _g2) =
+            proxy_over(true, offering_named(&["@local -> *.other.lan"])).await;
+        assert_eq!(
+            socks_connect_name(addr2, "nas.home.lan", 22).await.0,
+            socks::NOT_ALLOWED
+        );
+        assert!(fake.names.lock().unwrap().is_empty());
+        assert!(fake2.names.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn http_connects_to_a_name_the_owner_resolves_and_answers_failures_by_status() {
+        let (addr, fake, _g) = proxy_over(false, offering_named(&["@local -> *.home.lan"])).await;
+        let (status, mut conn) = http_connect(addr, "nas.home.lan:22").await;
+        assert_eq!(status, "HTTP/1.1 200 Connection established");
+        conn.write_all(b"hello").await.unwrap();
+        let mut got = [0u8; 5];
+        conn.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"hello");
+        assert_eq!(
+            *fake.names.lock().unwrap(),
+            [(Proto::Tcp, "nas.home.lan".to_owned(), 22)]
+        );
+        assert_eq!(
+            http_connect(addr, "example.com:443").await.0,
+            "HTTP/1.1 400 Bad Request"
+        );
+        let (addr2, _f, _g2) = proxy_over(false, offering_named(&["@local -> *.other.lan"])).await;
+        assert_eq!(
+            http_connect(addr2, "nas.home.lan:22").await.0,
+            "HTTP/1.1 403 Forbidden"
+        );
     }
 
     /// 0013 §5: a SOCKS5 `CONNECT` into an offer reaches its owner.

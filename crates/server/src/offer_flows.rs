@@ -781,7 +781,7 @@ pub(crate) mod tests {
     }
 
     /// `lab` offers `10.8.0.0/16` with the names under `home.lan`, and `allow` is `@local`'s.
-    fn offering_named(allow: &[&str]) -> (Offers, Arc<Fake>, Attachment) {
+    pub(crate) fn offering_named(allow: &[&str]) -> (Offers, Arc<Fake>, Attachment) {
         let offers =
             Offers::new(Duration::from_secs(600), Limits::default()).with_flows(FlowConfig {
                 max_flows: 4,
