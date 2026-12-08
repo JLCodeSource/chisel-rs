@@ -448,6 +448,7 @@ mod tests {
             ],
             mtu,
             dns: vec![],
+            split: vec![],
         }
     }
 
