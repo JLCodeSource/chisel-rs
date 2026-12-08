@@ -372,8 +372,47 @@ impl VpnPolicy {
     /// of its `offer` rules that are bound to `resolvers`, when this client's `reach` covers
     /// each resolver on udp and tcp 53 and no deny stops it.
     pub fn split_dns(&self, offerers: &[(&str, &VpnPolicy)], global: &Lists) -> Vec<SplitEntry> {
-        let _ = (offerers, global);
-        Vec::new()
+        let mut granted: Vec<SplitEntry> = Vec::new();
+        for (offerer, policy) in offerers {
+            let consumer = Consumer::Identity {
+                name: offerer,
+                address: None,
+            };
+            // Reaching a resolver is a `reach` rule's call, as for any flow (0013 §6).
+            let reaches = |ip: IpAddr| {
+                [Proto::Udp, Proto::Tcp].into_iter().all(|proto| {
+                    let flow = Flow {
+                        consumer,
+                        dst: SocketAddr::new(ip, 53),
+                        proto,
+                        host: None,
+                    };
+                    policy::evaluate(&self.reach, &self.deny, global, &flow).is_ok()
+                })
+            };
+            for rule in &policy.offer {
+                let resolvers: Vec<IpAddr> = rule
+                    .resolvers
+                    .iter()
+                    .copied()
+                    .filter(|ip| reaches(*ip))
+                    .collect();
+                if resolvers.is_empty() {
+                    continue;
+                }
+                for domain in &rule.domains {
+                    // `*.x` claims `x` and everything under it, which is what a suffix is.
+                    let domain = domain.strip_prefix("*.").unwrap_or(domain);
+                    if !granted.iter().any(|e| e.domain == domain) {
+                        granted.push(SplitEntry {
+                            domain: domain.to_owned(),
+                            resolvers: resolvers.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        granted
     }
 
     /// [`decide`](Self::decide) for traffic with no port, a packet, an echo or a resolver,
