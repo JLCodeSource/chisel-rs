@@ -31,6 +31,16 @@ use crate::log::{debug, info};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offer(pub(crate) chisel_core::offers::Offer);
 
+impl Offer {
+    /// The offer answering for the DNS suffixes `domains` (such as `home.lan`), whose names
+    /// the client resolves with `resolvers`, addresses inside the offered network; with no
+    /// resolver it uses the OS's. The server must authorise the suffixes (0013 §15.1).
+    #[must_use]
+    pub fn with_names(self, resolvers: Vec<IpAddr>, domains: Vec<String>) -> Offer {
+        Offer(self.0.with_names(resolvers, domains))
+    }
+}
+
 impl FromStr for Offer {
     type Err = String;
 
