@@ -80,7 +80,9 @@
 //! # Features
 //!
 //! `server` and `client` gate the [`server`] and [`client`] modules; `cli` builds the `chisel` binary and pulls in
-//! clap. All three are on by default. To embed one side only:
+//! clap. All three are on by default. Two additive features are off by default: `vpn` (the
+//! client's packet-device engine, [`client::vpn`]) and `ext` (the experimental extension API, `ext`).
+//! To embed one side only:
 //!
 //! ```toml
 //! chisel-rs = { version = "0.2", default-features = false, features = ["client"] }
