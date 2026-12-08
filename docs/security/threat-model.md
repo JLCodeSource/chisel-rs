@@ -215,6 +215,11 @@ each node bounds and audits them.
 | T-FLEET-8 | **R**: an admin denies or hides a change | each node's own append-only admin audit (identity, fingerprint, bundle hash, signers, diff paths, verdict), not pushable and not editable through the API; optional syslog forwarding (0015 §9) |
 | T-FLEET-9 | **I**: the topology or a config view leaks secrets or other identities' keys | `config.get` and `describe` never contain secrets; clients are shown by identity name, not key; `reader` is a separate, weaker role (0015 §3, §4) |
 | T-FLEET-10 | **E**: an admin tool or GUI holds the private key | the GUI signs through an agent or token behind a `Signer` trait and never holds keys (0015 §12) |
+| T-FLEET-11 | **S/E**: a stolen or leaked one-time enrolment token enrols a rogue node, or a guessed token is tried | single use (consumed atomically), 15-minute default and 24-hour maximum life, 256 random bits stored only as a hash, bound to a node name, revocable, `--max-nodes`, source CIDR and `confirm`; admin-side auto-join is **off by default**; a used or expired token is refused and audited (0015 §14.3, §14.6) |
+| T-FLEET-12 | **E**: a stolen fleet CA key mints admin login certificates or fake node certificates | a certificate gives a login, never a bundle signature (signers are separate keys, `approvals` floor); the node clamps a join to `join_role` (never `owner`), `join_max_days`, §7 scopes and ceilings; short validity, an offline or hardware CA, a KRL, local `freeze` and `revoke` (0015 §14.6) |
+| T-FLEET-13 | **E**: a join grants more than the node's owner meant | a join only creates a clamped grant in a local file the admin cannot write; it never changes limits, adds a second admin or raises a ceiling; it needs the node's own `--fleet-join` and trust anchor (0015 §14.1, §14.4, §14.8) |
+| T-FLEET-14 | **S**: an impostor admin answers a node's enrolment or pull | the node verifies the admin against its trust anchor before it creates a grant, and verifies every pulled bundle's signatures and `target` exactly as a pushed one (0015 §11, §14.3) |
+| T-FLEET-15 | **E**: a replicated admin service (consensus) is thought to contain a stolen key | it does not: consensus agrees on a valid writer's commands. Mitigated by M-of-N signing checked by each node (`approvals`), not by replication (0015 §10, layer 9) |
 
 ## 5. Gaps filed as beads
 

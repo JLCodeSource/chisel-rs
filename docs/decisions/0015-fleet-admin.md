@@ -2,8 +2,10 @@
 
 Status: proposed (bead crs-rdqf, epic; it blocks crs-10g.8, the GUI). Design only: no code until the
 orchestrator and the maintainer have reviewed it and the child beads of "Implementation order" are
-cut. Every open question has a recommendation ("Open questions"); the maintainer's answers turn them into
-decisions.
+cut. The maintainer has answered eight of the ten open questions ("Open questions and the
+maintainer's decisions"; recorded in crs-rdqf-decisions), which added §14 (auto-join), the per-node
+overrides of §5, the node-side pull of §11 and the consensus note of §10. **Questions 4 and 5 are
+still open**, so the status stays proposed until the maintainer answers them.
 
 Builds on [0005](0005-extension-mode.md) (`--extended`, capabilities, `name@domain` wire names),
 [0006](0006-client-key-identity.md) (key identities, the per-identity ACL model),
@@ -221,6 +223,19 @@ A **bundle** is one JSON document, signed:
   (`Invalid`). `"*"` is allowed only as a *template* the admin tool expands into one signed bundle
   per node; a node never accepts `"*"`. (Per-node bundles also mean a per-node difference is just a
   different `config`.)
+- **One bundle with per-node overrides (decision, question 10).** Both forms are supported. A bundle may
+  carry a shared `config` and an `overrides` object keyed by node id:
+  `"overrides": {"SHA256:…": {…the pushable config of §6, as a patch…}}`. The signature covers the
+  whole document, including every override, so no node can be given a different override from the
+  one the signers saw. A node accepts it only if `target` is `"fleet"` (or its own id), reads its
+  own entry, ignores the others, and applies `config` merged with that entry; **the merged result**
+  goes through every check of §8 and the node's ceilings, and the plan the node returns shows the
+  merged diff. The cost is that each node sees the other nodes' ids and overrides (no secrets: §6
+  keeps those out of bundles, but the topology is visible), so the per-node form above stays the
+  choice where nodes must not learn of each other. The admin tool can always expand an overrides
+  bundle into per-node ones.
+- **Signed bytes.** What is signed is the canonical JSON above, whatever encoding a later version
+  carries it in (question 7).
 - **Versioned.** `seq` is monotonic per node and `prev` chains to what the node last applied, so a
   replayed old bundle is `Stale` and a bundle built on a different base is `Conflict` ("the node
   moved since you planned: re-plan"). `not_after` (default 15 minutes) stops a bundle queued while a
@@ -413,12 +428,24 @@ from cheapest to strongest, with what each costs:
 8. **Detection (v1).** Audit on every node (§9), the `watch` stream, and a log line at warning
    level for any admin session from an address not seen before.
 
+9. **M-of-N signing, not consensus.** A stolen key is a *valid* signer, so making a group of
+   replicas agree does not help: with Raft (or Paxos) a client that presents the stolen key gets its
+   command committed and every replica applies it, because consensus protects against **failed or
+   partitioned replicas**, not against a **properly authorised but malicious writer**. It would also
+   add a quorum of admin servers to run, a new availability dependency and a second place where
+   policy lives, none of which the nodes' own ceilings need. What does help is requiring
+   **independent** keys: `approvals: N` (layer 4) needs N distinct signers on one bundle, so one stolen
+   key changes nothing on a node whose floor is 2. The signers should be on separate devices and,
+   where the owner wants it, held by separate people. It is a signature threshold each node checks
+   itself, with no coordination between nodes.
+
 **What a stolen key still does** (accepted; see threat-model T-FLEET-1): with a valid login *and*
 signing key, inside its scopes and each node's ceiling, until `not_after` or a local revoke, it can
 change policy on every node it has a grant on. It **cannot**: read a secret, change a listener,
 add or promote an admin, lift a node's ceiling, edit the audit, or act on a node it has no grant
-on. The single most important mitigation is therefore that **different nodes carry different
-grants and ceilings**: a fleet-wide admin is a choice, not the default, and the GUI shows
+on. A stolen **enrolment token** or **fleet CA key** (§14) adds two doors, bounded the same way;
+§14.6 lists what each is worth. The single most important mitigation is therefore that
+**different nodes carry different grants and ceilings**: a fleet-wide admin is a choice, not the default, and the GUI shows
 "this key is admin on N nodes" as a risk figure (open question 2).
 
 ### 11. Unreachable nodes, and pushing to many
@@ -438,8 +465,17 @@ grants and ceilings**: a fleet-wide admin is a choice, not the default, and the 
   pushed. A node whose config was changed locally shows **drifted**; the admin chooses to re-push
   or to adopt the node's config as the new base (`config.get` becomes the next `plan`'s `prev`).
   The admin never silently overwrites local changes: the `prev` check of §5 says so.
-- **No node-side pull in v1.** A node never contacts an admin on its own, so a node never needs to
-  know where the admin is, and there is no new outbound trust. (open question 6.)
+- **Node-side pull, a per-node setting (decision, question 6).** Push stays the default. A node
+  whose operator wants it may *also* fetch its bundle: `pull` in `admin-limits` (local, never
+  pushable) names the admin endpoint (a chisel server address and its pinned host key), the
+  interval (default 5 minutes, at least 30 seconds) and the fleet id. The node dials out as an
+  ordinary client, authenticates with its own node key, and asks the admin side for the newest
+  bundle for its id. It treats the result **exactly like a pushed one**: the same signatures,
+  `target`, `seq`, `prev`, `not_after`, scopes, ceilings, `local-approval` and confirm window of
+  §8. The channel proves nothing about the content: a hostile or stolen admin endpoint can
+  withhold a bundle or serve an old one (`Stale`), never a forged one. A pulling node needs no
+  inbound path, which is its use (nodes behind NAT); a node without `pull` never contacts an
+  admin. The audit records `via: pull`.
 
 ### 12. What the GUI needs from the API
 
@@ -495,8 +531,95 @@ loopback test.
 | Limits | rate limit, one apply at a time, 1 MiB cap, `freeze`, `revoke`, `local-approval` pending then `accept` |
 | Audit | every op and refusal has an entry with identity and fingerprint, none with a secret (a log-hygiene test as for crs-wwxa.12) |
 | Fleet | an unreachable node queues and expires; waves stop at a failed canary; the push order through `via` is computed; drift is detected |
+| Per-node overrides | a bundle with `overrides` applies only the node's own entry, the signature covers the others, the merged result meets the ceilings, and a tampered override fails the signature |
+| Pull | a pulling node applies a fetched bundle only under the same checks as a push; a hostile endpoint serving an old or forged bundle is `Stale` or `Invalid`; a node without `pull` never dials out |
+| Auto-join | no `--fleet-join` or admin-side `accept auto-join` off: refused; a token works once, expires, is bound to its node name and is revocable; a CA certificate is checked for principal, validity and KRL; the grant is clamped by `join_role`, `join_max_days` and the ceilings and never `owner`; both audits record the join and the refusals; no secret in a log |
 | Go parity | a Go chisel client or server is unaffected; no `admin` offer in a non-`--extended` session (0005 §5) |
 | Conformance | rows for the rust-rust combo only, added to the expectations file in sorted order |
+
+### 14. Auto-join: a node enrols itself in a fleet (decision, question 2)
+
+Per-node grants (§2) stay the rule, and **nothing makes a fleet-wide grant the default**. Auto-join
+removes the manual step of editing each node's identities file: the node's operator opts in
+locally, and the admin side, if it has chosen to, enrols the node. It is two opt-ins, one on each
+side, plus a credential.
+
+**14.1 The node's opt-in (local).** The node's operator starts it with
+`--fleet-join <fleet-id>` and a **trust anchor**, `--fleet-anchor <file>`: the fleet admin's
+public key, or a **fleet CA** public key (an SSH CA, as in question 3's v2). Env:
+`CHISEL_FLEET_JOIN`. `--fleet-join` is the node's local consent, like `--admin` (§2), and implies
+it; without it a node never joins, whatever a credential says. Further local settings, in the same
+file as `admin-limits` and never pushable:
+
+- `join_role`: the most the node grants a joined admin: `reader` (default) or `operator`. Never
+  `owner`, in any version, however question 5 is answered.
+- `join_max_days`: the longest grant a join may create; the smaller of this and `max_grant_days`
+  applies (default 7).
+- `join_scopes`: intersected with `scopes` of §7; by default the §7 defaults.
+
+**14.2 The admin side's opt-in (off by default).** The admin tool has a setting
+`fleet accept auto-join` (a field of the fleet file, `chisel admin fleet accept auto-join on|off`).
+Off, a join attempt is refused and logged. On, the admin tool listens for enrolments, which are
+ordinary authenticated sessions of a new kind (`fleet-join@D`), and enrols a node that presents
+valid join credentials. It can be limited: `--max-nodes N`, a source CIDR, the credential types
+accepted, and `confirm` (hold each new node as *pending* until a person accepts it in the CLI or GUI).
+
+**14.3 Join credentials: one of two.**
+
+1. **A one-time enrolment token.** The admin mints it (`chisel admin fleet token create --fleet
+   home --node-name gw-b --ttl 15m`): 256 random bits, shown once. The admin side stores only its
+   hash, its expiry, the optional node name it is bound to and its state. It is **single use**: the
+   first valid presentation consumes it atomically, and a second is refused and audited. Its
+   lifetime defaults to 15 minutes, with a maximum of 24 hours (a longer `--ttl` is refused). It
+   travels only inside the authenticated, encrypted session, is read by the node from a file or
+   standard input (never argv, never logged), and can be revoked early (`token revoke`).
+2. **A node key signed by the fleet CA.** The node has a host key; the CA signs an SSH certificate
+   for it with the principal `<fleet-id>/<node-name>` and a validity of days at most. The node
+   presents the certificate and proves the key, so the admin side keeps **no per-node state** and
+   needs no token. Revocation is by expiry or by the CA's revocation list (a KRL file the admin side
+   loads); there is no OCSP (the argument of 0006 §11.3 applies).
+
+The node authenticates the admin by the trust anchor: the admin's key signs the enrolment answer
+(or presents a certificate from the CA). A node never joins an admin it cannot verify.
+
+**14.4 What a join gives.** On success the node writes a grant for the **fleet admin identity** (the
+anchor's key, or the CA principal) into a **local** file it owns (`fleet-joined.json`, mode `0600`,
+loaded like the identities file, marked `source: join`). Its role is `join_role`, its scopes are
+`join_scopes` ∩ §7, its `not_after` is now + `join_max_days` (never later than `max_grant_days`), its
+`signers` the anchor's key, and `approvals` the floor of §7. **A join never raises a limit, adds a
+second admin, changes `admin-limits`, or grants more than the node's own settings allow**: the
+ceilings of §7, the local-only list of §6 and question 5's answer, whatever it is, are untouched by
+it. The grant expires by itself; the admin renews it by enrolling again (a new token or certificate).
+
+**14.5 Revocation.** On the node: `chisel admin revoke <identity>` (a joined grant is an identity
+like any other), `freeze`, removing `--fleet-join` (the joined grants are dropped at the next start
+or reload), or expiry. On the admin side: `fleet remove <node>`, `token revoke`, a KRL entry or
+retiring the CA. Revoking the admin on a node is local and immediate, whoever joined it.
+
+**14.6 What a theft is worth.**
+
+| Stolen | What an attacker gets | Bounded by |
+|---|---|---|
+| An unused enrolment token | enrols a node of its own, if the admin side accepts auto-join: the fleet sees a fake node, and the bundles for it (its own config, no secrets) go to the attacker | single use, a 15-minute default life, the bound node name, `--max-nodes`, a source CIDR, `confirm` for a human check, and the admin tool pinning the node's key after the join (T-FLEET-2) |
+| A used or expired token | nothing | consumed or expired; replays are refused and audited |
+| The **fleet CA key** | login certificates for the fleet admin principal on every node that anchors that CA, and node certificates for fake nodes | the node's `join_role` and `join_max_days`, §7 ceilings and default scopes, `approvals` (a certificate gives a login, not a bundle signature: signers stay separate keys), a short certificate validity, an offline or hardware-held CA, a KRL, local `freeze` and `revoke` |
+| The admin's anchor key (no CA) | what a stolen admin key is worth (§10) | the layers of §10 |
+
+That is why the CA is **never** the key that signs bundles.
+
+**14.7 Audit, both sides.** The admin side logs each enrolment (credential type and id, never the
+secret; the token's hash prefix; the node id and address; the result) and each refusal in its own
+append-only audit. The node logs, in the audit of §9, `join` (fleet id, anchor fingerprint,
+credential type, role, scopes, `not_after`), each refusal with its reason, and the later admin
+sessions as for any admin, with `source: join`. A joined grant shows in the node's startup lines
+like any other admin grant, so a person reading the log sees who may administer it and until when.
+
+**14.8 With the node's local ceilings (question 5).** Auto-join creates a grant and nothing else.
+The ceilings, limits, `local-approval`, `freeze` and `revoke` of §7 are local files a join cannot
+write, so a node that joined is as protected as one with a hand-written grant: an admin can push only
+what the node's ceiling accepts, and the owner's last word stays local. If the maintainer later
+lets an owner change limits remotely (question 5), the join grant still cannot be `owner`, and the
+change still needs two-person approval and the node's own floor.
 
 ## Consequences
 
@@ -514,41 +637,43 @@ loopback test.
 - **Cost.** A bundle signature path (including `sk-ssh-ed25519`), a generation store with
   crash-safe swap, and a fleet client with waves are real work, in the order below.
 
-## Open questions, with a recommendation each
+## Open questions and the maintainer's decisions
 
-1. **Which nodes can be admin targets: servers only, or clients too?** *Recommendation:* servers
-   first (`--admin` on `chisel server`); a client node is administered through its **control
-   socket** (0011 §8), made reachable by a server it is connected to as a reverse mapping the
-   operator opts in to. A direct `--admin-listen` on clients is a later bead if the maintainer
-   runs client-only nodes.
-2. **Fleet-wide admin as the default, or per-node grants?** *Recommendation:* per-node, with the
-   GUI showing "admin on N nodes" as a risk; nothing in the design makes a fleet-wide grant a
-   shortcut, and the node ceilings differ by node.
-3. **Short-lived grants: `not_after` per identity (v1), or an SSH certificate authority (v2)?**
-   *Recommendation:* `not_after` in v1, since it needs no new format; certificates in v2, the
-   better answer for hours-long grants, if russh's certificate support is enough. A bead is filed
-   when v1 lands.
-4. **Is `ed25519-sk` bundle signing in v1?** *Recommendation:* yes, as a verify-only path; the
-   admin tool signs through an SSH agent or token, so the node needs no device support. If the
-   vendored russh cannot verify `sk` signatures, the first child bead adds it.
-5. **May an `owner` admin change a node's `admin-limits` or the admin set remotely?**
-   *Recommendation:* no, in v1: they are local-only (§6). Remote admin management is the classic
-   escalation path; revisit after a release of real use, with two-person approval mandatory.
-6. **Node-side pull (a node fetches its desired config) as well as push?** *Recommendation:* not
-   in v1: push keeps all trust directions the same as today and needs no new outbound
-   connection. If unreachable-node handling proves painful, a node-initiated *reverse* session to
-   the admin (a reverse offer of 0013) gives push through NAT without a pull protocol.
-7. **Bundle encoding: canonical JSON, or a binary format?** *Recommendation:* canonical JSON (sorted
-   keys, no whitespace, UTF-8, integers only), with golden fixtures; the identities file is JSON
-   already and the GUI prints it.
-8. **`confirm_secs` default?** *Recommendation:* 60 seconds when the bundle can cut the admin off,
+Eight are decided (crs-rdqf-decisions); **4 and 5 are open**, with their recommendations kept.
+
+1. **Which nodes can be admin targets: servers only, or clients too?** **Decided: servers and
+   clients.** `--admin` on `chisel server`, and `--admin-listen` on a client (a node that is mainly a
+   client), so a client-only node is administered directly as well as through its control socket
+   (0011 §8). The same grant, limits and audit apply to both; a client node has fewer pushable
+   scopes (§6), since it has no identities or VPN policy of its own to change.
+2. **Fleet-wide admin as the default, or per-node grants?** **Decided: per-node grants, never
+   fleet-wide by default, plus auto-join** (§14): a node enrols itself when its own operator passed
+   `--fleet-join` and the admin side has `fleet accept auto-join` on. The GUI still shows "admin on N
+   nodes" as a risk figure.
+3. **Short-lived grants: `not_after` (v1), or an SSH certificate authority (v2)?** **Decided: phased.**
+   `not_after` in v1; certificates signed by a fleet CA in v2 (they also serve auto-join's second
+   credential, §14.3). The CA is never the bundle-signing key.
+4. **Is `ed25519-sk` bundle signing in v1?** **Open: pending the maintainer.** *Recommendation:*
+   yes, as a verify-only path; the admin tool signs through an SSH agent or token, so the node needs
+   no device support. Note for the decision: verify-only `ed25519-sk` support is cheap, and **optional
+   to use**: a node accepts `sk` signatures but never requires them unless its own limits say so. If
+   the vendored russh cannot verify `sk` signatures, the first child bead adds it.
+5. **May an `owner` admin change a node's `admin-limits` or the admin set remotely?** **Open: pending
+   the maintainer.** *Recommendation:* no, in v1: they are local-only (§6). Remote admin management
+   is the classic escalation path; revisit after a release of real use, with two-person approval
+   mandatory. Whatever is decided, a joined grant (§14) can never be `owner`.
+6. **Node-side pull as well as push?** **Decided: yes, as a per-node setting** (§11): `pull` in the
+   node's local `admin-limits`. A pulled bundle gets every check a pushed one does.
+7. **Bundle encoding.** **Decided: canonical JSON for now** (sorted keys, no whitespace, UTF-8,
+   integers only, golden fixtures). **Protobuf is a possible later encoding**; the signed bytes stay
+   the canonical JSON, so a binary carrier could be added without changing any signature (§5).
+8. **`confirm_secs` default.** **Decided: 60 seconds** when the bundle can cut the admin off,
    otherwise none; settable by the admin up to 10 minutes.
-9. **`--require-pq` (crs-nuc5) mandatory for admin?** *Recommendation:* offered, not forced: a node
-   opts in with `--require-pq`; the default stays compatible, with the §9 audit recording whether
-   each admin session was PQ.
-10. **Should a bundle carry per-node overrides, or one bundle per node?** *Recommendation:* one signed
-    bundle per node (§5), produced by the admin tool from a shared template; the node only ever
-    reasons about its own.
+9. **`--require-pq` (crs-nuc5) mandatory for admin?** **Decided: offered, not mandatory.** A node
+   opts in with `--require-pq`; the default stays compatible, and the §9 audit records whether each
+   admin session was PQ.
+10. **One bundle per node, or one with per-node overrides?** **Decided: both** (§5): one signed
+    bundle per node, **and** one signed bundle with per-node overrides.
 
 ## Implementation order (after acceptance)
 
@@ -572,6 +697,10 @@ refactor cycle, and the GUI bead is crs-10g.8's:
 7. **GUI views** (`crs-rdqf.7`, under crs-10g.8). Map, node config, edit and push, risk; after 6.
 8. **Short-lived certificates and remote limits** (`crs-rdqf.8`, optional, v2). SSH certificate
    logins for admin and, if wanted, remote admin management with mandatory two-person approval.
+9. **Auto-join, node-side pull and client targets** (`crs-rdqf.9`, after 4 and 6). `--fleet-join`
+   and the anchor, `fleet-joined.json`, enrolment tokens and CA certificates, `fleet accept
+   auto-join`, the node's `pull`, the `--admin-listen` of a client node, and the overrides form of
+   a bundle; the audit on both sides and the theft tests of §14.6.
 
 Items 2 and 3 can run in parallel with 1. Documentation (`docs/fleet.md`) and the conformance rows
 ride with the bead that makes them true.
