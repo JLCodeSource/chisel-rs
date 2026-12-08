@@ -40,15 +40,16 @@ class ExtFeature(unittest.TestCase):
 
     def test_the_modules_are_gated_on_it(self):
         self.assertRegex(text("crates", "core", "src", "lib.rs"), r'#\[cfg\(feature = "ext"\)\]\npub mod ext;')
-        self.assertRegex(text("crates", "cli", "src", "lib.rs"), r'#\[cfg\(feature = "ext"\)\]\n(?:///.*\n)+pub mod ext \{')
+        self.assertRegex(text("crates", "cli", "src", "lib.rs"), r'(?:///.*\n)+#\[cfg\(feature = "ext"\)\]\npub mod ext \{')
 
     def test_the_module_is_marked_experimental(self):
         lib = text("crates", "cli", "src", "lib.rs")
-        self.assertRegex(lib, r"(?s)(///[^\n]*\n)*///[^\n]*[Ee]xperimental[^\n]*\n(?:///[^\n]*\n)*pub mod ext \{")
+        docs = re.search(r'((?:///.*\n)+)#\[cfg\(feature = "ext"\)\]\npub mod ext \{', lib).group(1)
+        self.assertIn("**Experimental**", docs)
 
     def test_the_default_build_proves_it_is_absent(self):
         lib = text("crates", "cli", "src", "lib.rs")
-        self.assertIn('cfg_attr(not(feature = "ext"), doc = "```compile_fail,E0432', lib)
+        self.assertRegex(lib, r'cfg_attr\(\s*not\(feature = "ext"\),\s*doc = "```compile_fail,E0432')
 
     def test_ci_builds_lints_and_tests_it_on(self):
         ci = workflow("rust.yml")
