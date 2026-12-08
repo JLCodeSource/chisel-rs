@@ -216,6 +216,27 @@ each node bounds and audits them.
 | T-FLEET-9 | **I**: the topology or a config view leaks secrets or other identities' keys | `config.get` and `describe` never contain secrets; clients are shown by identity name, not key; `reader` is a separate, weaker role (0015 §3, §4) |
 | T-FLEET-10 | **E**: an admin tool or GUI holds the private key | the GUI signs through an agent or token behind a `Signer` trait and never holds keys (0015 §12) |
 
+### 4.10 mTLS beside identities (0006 §10, §11, as designed, proposed)
+
+What each layer decides (the comparison is in 0006 §10): mTLS (`--tls-ca`, Go's) is an **outer gate** at
+the TLS layer, before chisel's HTTP, WebSocket or SSH code runs, with no per-client policy and no
+revocation; key identities (0006) are **authorisation** inside SSH, with per-identity policy and immediate
+revocation. They answer different questions and the recommended use is both: mTLS as the gate, identities
+for policy. A TLS-terminating proxy defeats the gate (it holds the client's session), and `ws://` has none.
+The rows below are the proposed binding of an identity to a verified client certificate (0006 §11); nothing
+is built.
+
+| Id | Threat | Mitigation |
+|---|---|---|
+| T-MTLS-1 | **S**: a certificate from a broad or public CA is matched to an identity | the server trusts only `--tls-ca`, never the system roots; matchers are exact (URI SAN, DNS SAN, certificate or SPKI fingerprint), no subject DN, no patterns; a certificate matching two identities fails the load (0006 §11.1) |
+| T-MTLS-2 | **S**: an unverified certificate is bound | binding reads only the leaf of a chain the TLS layer verified; without `--tls-ca` a file with `certs` refuses to start; no certificate (a `ws://` or proxied connection) never binds (0006 §11.2) |
+| T-MTLS-3 | **E**: the SSH `none` method becomes a way in | accepted only for a connection with a bound certificate and that identity's name; the method set elsewhere stays `password` (plain) or `password` and `publickey` (extended); identity and authfile names may not collide (0006 §11.2) |
+| T-MTLS-4 | **S/E**: a revoked or expired certificate keeps a live session | unbind-by-reload closes sessions at once; the session closes at the certificate's `notAfter`; optional CRLs close sessions whose serial is listed; no OCSP, by design (0006 §11.3) |
+| T-MTLS-5 | **S**: a forwarded-certificate header from a TLS-terminating proxy is forged | not trusted: cert-bound identities refuse such connections and the server says why; trusting a header is a separate decision needing an authenticated proxy (0006 §11.4) |
+| T-MTLS-6 | **E**: a stolen certificate alone is enough | an identity listing `keys` and `certs` requires both unless it says `"require": "any"` (0006 §11.2); a stolen **private** key is the holder's to rotate, as for T-ID-1 |
+| T-MTLS-7 | **I**: certificate details in logs | the `Open` line carries the matched fingerprint and URI or DNS name only, never the certificate (0006 §11.5) |
+| T-MTLS-8 | **E**: a quantum break of RSA or ECC forges a client certificate | live impersonation only, not decryption of recorded sessions when `--require-pq` or the hybrid was negotiated; fingerprint binding narrows the CA's part; ML-DSA certificates when CAs issue them (crypto.md §5) |
+
 ## 5. Gaps filed as beads
 
 | Bead | Priority | Covers |
@@ -242,4 +263,4 @@ reporting process are crs-wwxa.13.
 
 When a decision changes a trust boundary, a feature or its policy, update the row. When a gap bead closes,
 move its row to mitigated with the test. The reverse-VPN rows turn from "design" to code references as
-crs-10g.21 to .26 land; the layer-2 rows (4.8) when the beads of 0014 are cut and land; the fleet-admin rows (4.9) when the child beads of crs-rdqf land.
+crs-10g.21 to .26 land; the mTLS-binding rows (4.10) when 0006 §11 is accepted and built; the layer-2 rows (4.8) when the beads of 0014 are cut and land; the fleet-admin rows (4.9) when the child beads of crs-rdqf land.
