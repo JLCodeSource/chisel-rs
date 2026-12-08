@@ -805,7 +805,7 @@ pub(crate) mod tests {
                 br#"{"Offers":[{"Net":"10.8.0.0/16","Domains":["home.lan"]}]}"#,
             )
             .unwrap();
-        assert_eq!(judged.accepted, ["10.8.0.0/16"]);
+        assert_eq!(judged.accepted, ["10.8.0.0/16+home.lan"]);
         let fake = Arc::new(Fake::default());
         let attached = offers.attach("lab", 1, fake.clone());
         (offers, fake, attached)
