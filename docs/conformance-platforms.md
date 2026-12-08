@@ -21,7 +21,7 @@ its own ratchet, in `.github/workflows/conformance.yml` (jobs `platforms-changes
   that each exclusion names a test the Linux list expects, and that it is named in this document
   under its platform. `make ratchet-update` does not apply to a platform lane (it refuses); edit
   the `.exclude` file instead.
-- Benchmarks are unaffected (they stay Linux-only, in bench.yml).
+- Benchmarks are unaffected (they stay Linux-only, in nightly.yml).
 
 ## When they run, and why they don't gate every pull request
 

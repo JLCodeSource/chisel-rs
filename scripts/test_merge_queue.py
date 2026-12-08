@@ -12,9 +12,7 @@ from workflow_jobs import top, workflow
 # tests, spelling and CodeQL's Analyze jobs), plus the cargo-deny, e2e and gitleaks gates.
 REQUIRED = [
     "checks.yml",
-    "codeql.yml",
     "conformance.yml",
-    "e2e.yml",
     "rust.yml",
 ]
 

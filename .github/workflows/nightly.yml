@@ -1,16 +1,18 @@
 name: Nightly
-# Everything that runs on a timer or by hand, one workflow (crs-n0pf). It never runs for a pull
-# request and never gates one: nothing here is a required check. Each job names the cron that
-# starts it (a schedule trigger carries `github.event.schedule`) and the `job` input that
-# starts it by hand, so a manual run does one job, not all of them.
+# Everything that runs on a timer or by hand, one workflow (crs-n0pf). It never
+# runs for a pull request and never gates one: nothing here is a required check. Each job names
+# the cron that starts it (a schedule trigger carries `github.event.schedule`) and the `job` input
+# that starts it by hand, so a manual run does one job, not all of them.
 #
-#   sanitizers      nightly 02:23   asan replay of every fuzz target, and Miri (docs/security/sanitizers.md)
-#   slow-lane       nightly 03:17   `make ratchet-slow` (docs/slow-lane.md)
-#   vpn-bench       Tue 03:43       chisel vs other VPNs (docs/vpn-bench.md)
-#   upstream-watch  Tue 04:41       opens an issue for a new jpillora/chisel release
-#   yanked          Thu 05:53       no lockfile pins a yanked crates.io version
-#   fuzz            Wed 04:41       10 minutes of libFuzzer per target (`seconds`)
-#   kex-cost        by hand         ML-KEM-768 + X25519 server cost, Rust against Go
+#   job             starts                       does
+#   sanitizers      nightly 02:23                asan replay of every fuzz target, and Miri
+#                                                (docs/security/sanitizers.md)
+#   slow-lane       nightly 03:17                `make ratchet-slow` (docs/slow-lane.md)
+#   vpn-bench       Tue 03:43                    chisel vs other VPNs (docs/vpn-bench.md)
+#   upstream-watch  Tue 04:41                    opens an issue for a new jpillora/chisel release
+#   yanked          Thu 05:53                    no lockfile pins a yanked crates.io version
+#   fuzz            Wed 04:41                    10 minutes of libFuzzer per target (`seconds`)
+#   kex-cost        by hand                      ML-KEM-768 + X25519 server cost, Rust against Go
 on:
   schedule:
     - cron: "23 2 * * *"

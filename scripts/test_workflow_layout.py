@@ -10,7 +10,7 @@ protection", the two rulesets) is still the name of one job.
 import re
 import unittest
 
-from workflow_jobs import WORKFLOWS, all_workflows, jobs, workflow
+from workflow_jobs import WORKFLOWS, all_workflows, jobs, top, workflow
 
 # The contexts the `dev` and `main` rulesets require, exactly as written there.
 REQUIRED_CHECKS = (
@@ -39,8 +39,10 @@ MERGED = {
         "kex-cost.yml",
     ),
     "rust.yml": ("ci.yml", "semver.yml", "tun-helper.yml"),
-    "conformance.yml": ("conformance-platforms.yml",),
-    "checks.yml": ("commit-lint.yml", "spelling.yml", "secrets.yml", "deny.yml"),
+    "conformance.yml": ("conformance-platforms.yml", "e2e.yml"),
+    "checks.yml": ("commit-lint.yml", "spelling.yml", "secrets.yml", "deny.yml",
+                   # slice 3
+                   "codeql.yml", "govulncheck.yml"),
 }
 
 # Where a required check's job now lives (the gates of the merged Rust workflow).
@@ -49,12 +51,16 @@ LIVES_IN = {
     "Semver gate": "rust.yml",
     "Crates gate": "rust.yml",
     "Fuzz gate": "rust.yml",
+    "E2E gate": "conformance.yml",
+    "Govulncheck gate": "checks.yml",
     "Rust gate": "rust.yml",
 }
 
-# This count only goes down. Left apart on purpose: codeql, e2e, govulncheck, crates (the
-# publish job), release (publish safety) and bench (a job that writes a branch, a tag trigger).
-MAX_WORKFLOWS = 10
+# This count only goes down: checks, rust, conformance, nightly, release, crates and bench. Release
+# and crates keep the publish safety (tag gates, the crates-io environment) in files of their own.
+# Bench stays apart because it starts on a v* tag: zizmor flags every cache in a workflow a tag
+# starts (cache-poisoning), so folding it into nightly.yml put nine findings on nightly's caches.
+MAX_WORKFLOWS = 7
 
 
 def job_names():
@@ -91,6 +97,17 @@ class WorkflowLayout(unittest.TestCase):
         text = workflow("nightly.yml")
         for job_id, which in (("fuzz-long", "fuzz"), ("kex-cost", "kex-cost")):
             self.assertIn(f"inputs.job == '{which}'", jobs(text)[job_id])
+
+    def test_the_bench_record_job_alone_may_write_and_codeql_alone_writes_security_events(self):
+        nightly, bench, checks = workflow("nightly.yml"), workflow("bench.yml"), workflow("checks.yml")
+        for text in (nightly, bench, checks):
+            self.assertRegex(top(text), r"(?m)^permissions:\n  contents: read$")
+            self.assertNotIn("write", top(text).split("permissions:")[1].split("concurrency:")[0])
+        self.assertIn("contents: write", jobs(bench)["record"])
+        self.assertEqual(len(re.findall(r"(?m)^\s+contents: write", bench)), 1)
+        self.assertNotIn("contents: write", nightly)
+        self.assertIn("security-events: write", jobs(checks)["analyze"])
+        self.assertEqual(len(re.findall(r"(?m)^\s+security-events: write", checks)), 1)
 
     def test_the_workflow_count_only_goes_down(self):
         self.assertLessEqual(len(all_workflows()), MAX_WORKFLOWS)

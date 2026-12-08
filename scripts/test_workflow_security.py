@@ -5,6 +5,10 @@
 - Every workflow sets `permissions:` at the top (read-only), and widens them per job only.
 - No `pull_request_target` (it runs with secrets, so it must never meet a PR's code).
 - Checkouts do not persist the token, unless the job pushes (the allowlist below).
+- A workflow a version-tag push starts restores no cache unless each cache step carries its own
+  `zizmor: ignore[cache-poisoning]` with the reason (a cache a tag run restores could be one a pull
+  request poisoned, and a release-like run would use it), and only the release and the benchmark
+  workflows have a tag trigger (crs-n0pf: the benchmark stays out of nightly.yml for this).
 - No untrusted context (`github.event.*`, `github.head_ref`, `inputs.*`) is interpolated into a
   `run:` script: it goes through `env:`.
 
@@ -28,7 +32,28 @@ def workflows():
     return {p.name: p.read_text() for p in sorted(WORKFLOWS.glob("*.yml"))}
 
 
+TAG_TRIGGERED = {"release.yml", "bench.yml"}
+# A step that restores a cache: rust-cache, actions/cache, or setup-go (which caches by default).
+CACHING = re.compile(r"(?m)^ *(?:- )?uses: *(?:Swatinem/rust-cache|actions/cache|actions/setup-go)@.*$")
+IGNORED = re.compile(r"zizmor: ignore\[cache-poisoning\] \S")
+
+
+def starts_on_a_tag(text):
+    return re.search(r"(?m)^  push:\n(?:    .*\n|  #.*\n)*?    tags:", top(text)) is not None
+
+
 class WorkflowSecurity(unittest.TestCase):
+    def test_only_the_release_and_bench_workflows_start_on_a_tag(self):
+        found = {n for n, t in workflows().items() if starts_on_a_tag(t)}
+        self.assertEqual(found, TAG_TRIGGERED)
+
+    def test_a_cache_in_a_tag_triggered_workflow_says_why_it_is_safe(self):
+        bad = []
+        for name, text in workflows().items():
+            if starts_on_a_tag(text):
+                bad += [f"{name}: {line.strip()}" for line in CACHING.findall(text) if not IGNORED.search(line)]
+        self.assertEqual(bad, [], "no cache in a job a tag can start, or a narrow ignore with its reason")
+
     def test_every_action_is_pinned_by_full_sha_with_its_version_in_a_comment(self):
         bad = []
         for name, text in workflows().items():
