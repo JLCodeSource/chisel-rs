@@ -179,6 +179,11 @@ pub struct Rule {
     pub ports: Option<Ports>,
     /// `None`: both protocols.
     pub proto: Option<Proto>,
+    /// Only on an identity's `offer` rule (0013 §15.1): the DNS suffixes it may claim, lower
+    /// case; `*.home.lan` is that suffix and everything under it.
+    pub domains: Vec<String>,
+    /// Only on an `offer` rule with `domains` (0013 §15.4): the resolvers its offers may name.
+    pub resolvers: Vec<IpAddr>,
 }
 
 pub(crate) fn parse_proto(s: &str) -> Result<Proto, String> {
@@ -193,6 +198,21 @@ pub(crate) fn parse_ports(s: &str) -> Result<Ports, String> {
     Ports::parse(s).ok_or_else(|| {
         format!("ports {s:?}: expected ports and ranges from 1 to 65535, such as 22,8000-8099")
     })
+}
+
+/// A suffix an `offer` rule may let an identity claim (0013 §15.1): at least two labels,
+/// lower case, and optionally `*.` in front, meaning the suffix and everything under it.
+pub(crate) fn parse_domain_claim(s: &str) -> Result<String, String> {
+    let name = s.to_ascii_lowercase();
+    let base = name.strip_prefix("*.").unwrap_or(&name);
+    let valid = base.contains('.') && crate::extensions::validate_domain(base).is_ok();
+    if valid {
+        Ok(name)
+    } else {
+        Err(format!(
+            "domain {s:?}: expected a DNS suffix of two or more labels, such as home.lan or *.home.lan"
+        ))
+    }
 }
 
 impl Rule {
@@ -228,6 +248,8 @@ impl Rule {
         to: &str,
         ports: Option<&str>,
         proto: Option<&str>,
+        domains: &[String],
+        resolvers: &[String],
     ) -> Result<Rule, String> {
         let from = from.map_or_else(|| Ok(Source::default_source()), Source::parse)?;
         Ok(Rule {
@@ -235,6 +257,17 @@ impl Rule {
             to: Dest::parse(to)?,
             ports: ports.map(parse_ports).transpose()?,
             proto: proto.map(parse_proto).transpose()?,
+            domains: domains
+                .iter()
+                .map(|d| parse_domain_claim(d))
+                .collect::<Result<_, _>>()?,
+            resolvers: resolvers
+                .iter()
+                .map(|r| {
+                    r.parse()
+                        .map_err(|_| format!("resolver {r:?} is not an IP address"))
+                })
+                .collect::<Result<_, _>>()?,
         })
     }
 
@@ -273,6 +306,8 @@ impl FromStr for Rule {
             to,
             ports,
             proto,
+            domains: Vec::new(),
+            resolvers: Vec::new(),
         })
     }
 }
@@ -306,6 +341,10 @@ impl<'de> Deserialize<'de> for Rule {
             to: String,
             ports: Option<String>,
             proto: Option<String>,
+            #[serde(default)]
+            domains: Vec<String>,
+            #[serde(default)]
+            resolvers: Vec<String>,
         }
 
         impl<'de> Visitor<'de> for Form {
@@ -326,6 +365,8 @@ impl<'de> Deserialize<'de> for Rule {
                     &raw.to,
                     raw.ports.as_deref(),
                     raw.proto.as_deref(),
+                    &raw.domains,
+                    &raw.resolvers,
                 )
                 .map_err(|why| {
                     serde::de::Error::custom(format!("invalid rule {:?}: {why}", raw.to))

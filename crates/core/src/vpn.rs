@@ -131,6 +131,8 @@ impl AllowEntry {
             to: Dest::Net(self.prefix),
             ports: self.ports.clone(),
             proto: self.proto,
+            domains: Vec::new(),
+            resolvers: Vec::new(),
         }
     }
 }
@@ -221,6 +223,20 @@ fn by_address(rules: &[Rule]) -> Result<(), String> {
     }
 }
 
+/// `domains` and `resolvers` are for an `offer` rule alone (0013 §15.1).
+fn offer_only_names(rules: &[Rule], place: &str) -> Result<(), String> {
+    match rules
+        .iter()
+        .find(|r| !r.domains.is_empty() || !r.resolvers.is_empty())
+    {
+        Some(r) => Err(format!(
+            "invalid rule {:?}: domains and resolvers are for an offer rule, not {place}",
+            r.to.to_string()
+        )),
+        None => Ok(()),
+    }
+}
+
 /// An identity's `vpn` entry in the identities file (0007 §7, 0006 §8): the prefixes it may
 /// reach, each optionally limited to ports and a protocol. Absent, or with an empty `allow`, the identity has no VPN.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -269,6 +285,8 @@ impl TryFrom<RawPolicy> for VpnPolicy {
         }
         let reach = raw.reach.unwrap_or_default();
         by_address(&reach)?;
+        offer_only_names(&reach, "reach")?;
+        offer_only_names(&raw.deny, "deny")?;
         Ok(VpnPolicy {
             allow: raw.allow.unwrap_or_default(),
             offer: raw.offer.unwrap_or_default(),
@@ -663,6 +681,32 @@ mod tests {
             serde_json::json!({"offer": [], "extra": 1}),
         ] {
             assert!(policy_json(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    /// 0013 §15.1: `domains` and `resolvers` belong to an `offer` rule alone; on `reach` or
+    /// `deny` they fail the load, and on `offer` they load.
+    #[test]
+    fn domains_and_resolvers_load_only_on_an_offer_rule() {
+        let named = |field: &str| {
+            serde_json::json!([{"to": "192.168.1.0/24", field: if field == "domains" {
+                serde_json::json!(["home.lan"])
+            } else {
+                serde_json::json!(["192.168.1.1"])
+            }}])
+        };
+        for field in ["domains", "resolvers"] {
+            let offer = policy_json(serde_json::json!({"offer": named(field)}));
+            assert!(offer.is_ok(), "{field} on offer: {offer:?}");
+            for place in ["reach", "deny"] {
+                let mut policy = serde_json::json!({"allow": ["10.0.0.0/8"]});
+                policy[place] = named(field);
+                let err = policy_json(policy).unwrap_err();
+                assert!(
+                    err.contains(field) && err.contains("offer"),
+                    "{place}: {err}"
+                );
+            }
         }
     }
 
