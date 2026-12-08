@@ -37,7 +37,6 @@ MERGED = {
         # slice 2: the fuzz long run (its PR replay and gate are in rust.yml) and the KEX cost
         "fuzz.yml",
         "kex-cost.yml",
-        "bench.yml",  # slice 3
     ),
     "rust.yml": ("ci.yml", "semver.yml", "tun-helper.yml"),
     "conformance.yml": ("conformance-platforms.yml", "e2e.yml"),
@@ -57,9 +56,11 @@ LIVES_IN = {
     "Rust gate": "rust.yml",
 }
 
-# This count only goes down: checks, rust, conformance, nightly, release and crates. Release and
-# crates keep the publish safety (tag gates, the crates-io environment) in files of their own.
-MAX_WORKFLOWS = 6
+# This count only goes down: checks, rust, conformance, nightly, release, crates and bench. Release
+# and crates keep the publish safety (tag gates, the crates-io environment) in files of their own.
+# Bench stays apart because it starts on a v* tag: zizmor flags every cache in a workflow a tag
+# starts (cache-poisoning), so folding it into nightly.yml put nine findings on nightly's caches.
+MAX_WORKFLOWS = 7
 
 
 def job_names():
@@ -98,12 +99,13 @@ class WorkflowLayout(unittest.TestCase):
             self.assertIn(f"inputs.job == '{which}'", jobs(text)[job_id])
 
     def test_the_bench_record_job_alone_may_write_and_codeql_alone_writes_security_events(self):
-        nightly, checks = workflow("nightly.yml"), workflow("checks.yml")
-        for text in (nightly, checks):
-            self.assertRegex(top(text), r"(?m)^permissions:\n  contents: read\n")
+        nightly, bench, checks = workflow("nightly.yml"), workflow("bench.yml"), workflow("checks.yml")
+        for text in (nightly, bench, checks):
+            self.assertRegex(top(text), r"(?m)^permissions:\n  contents: read$")
             self.assertNotIn("write", top(text).split("permissions:")[1].split("concurrency:")[0])
-        self.assertIn("contents: write", jobs(nightly)["record"])
-        self.assertEqual(len(re.findall(r"(?m)^\s+contents: write", nightly)), 1)
+        self.assertIn("contents: write", jobs(bench)["record"])
+        self.assertEqual(len(re.findall(r"(?m)^\s+contents: write", bench)), 1)
+        self.assertNotIn("contents: write", nightly)
         self.assertIn("security-events: write", jobs(checks)["analyze"])
         self.assertEqual(len(re.findall(r"(?m)^\s+security-events: write", checks)), 1)
 

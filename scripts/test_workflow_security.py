@@ -22,7 +22,7 @@ from workflow_jobs import WORKFLOWS, jobs, top
 from workflow_steps import run_blocks, steps
 
 # Jobs that push with the checkout's token, so their checkout keeps it: (workflow, job).
-PUSHING = {("nightly.yml", "record")}
+PUSHING = {("bench.yml", "record")}
 PINNED = re.compile(r"^[\w.-]+/[\w./-]+@[0-9a-f]{40}$")
 UNTRUSTED = re.compile(r"\$\{\{[^}]*\b(?:github\.event\.|github\.head_ref|inputs\.)")
 USES = re.compile(r"(?m)^ *(?:- )?uses: *(\S+)(?: *#(.*))?$")

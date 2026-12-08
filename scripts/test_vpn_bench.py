@@ -253,8 +253,7 @@ class Workflow(unittest.TestCase):
         self.assertIn("workflow_dispatch:", head)
         self.assertIn("schedule:", head)
         self.assertNotIn("pull_request", head)
-        # The v* tag trigger is the benchmark's (crs-n0pf); this job has no push event of its own.
-        self.assertNotIn("push", self.TEXT.split("steps:")[0])
+        self.assertNotIn("push:", head)
 
     def test_it_runs_as_root_on_a_hosted_runner_and_keeps_the_results(self):
         self.assertIn("runs-on: ubuntu-latest", self.TEXT)

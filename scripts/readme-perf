@@ -4,8 +4,7 @@
 usage: readme-perf [--root DIR] [--write | --check | --import RUN_ID]
 
 The numbers come from docs/bench/latest.json: the `bench.json` that conformance/cmd/bench wrote
-in a run of the Bench job of nightly.yml, plus a `run` object (id, sha, event, branch, date)
-naming that run.
+in a run of the Bench workflow, plus a `run` object (id, sha, event, branch, date) naming that run.
 
   --import RUN_ID  download that run's bench-results artifact with `gh` and record it as
                    docs/bench/latest.json (then run --write).
@@ -82,11 +81,6 @@ def span(values):
     return f"{lo:.2f}x" if f"{lo:.2f}" == f"{hi:.2f}" else f"{lo:.2f}x to {hi:.2f}x"
 
 
-# The workflow that holds the Bench job, relative to the repository root (README.md links it
-# as is; docs/perf.md, one directory down, from "../").
-BENCH_JOB = ".github/workflows/nightly.yml"
-
-
 def run_link(run, text="run"):
     return f"[{text} {run['id']}](https://github.com/{REPO}/actions/runs/{run['id']})"
 
@@ -113,7 +107,7 @@ def readme_block(data):
             headline = (f" In this run rust-rust moves {span(rr)} go-go's throughput, "
                         f"and go-rust reaches {span(gr)} of it.")
     return (
-        f"From one run of the [Bench job]({BENCH_JOB}) on a GitHub-hosted runner "
+        f"From one run of the [Bench workflow](.github/workflows/bench.yml) on a GitHub-hosted runner "
         f"({run_link(run)}, `{run['branch']}` at `{run['sha'][:7]}`, {run['date']}; "
         f"median of {data['meta']['iterations']} iterations; p95 and per-iteration spread in "
         f"[docs/perf.md](docs/perf.md)). **Indicative only**: a single run on a shared hosted runner.\n\n"
@@ -145,7 +139,7 @@ def perf_block(data):
         if None not in (mid, lo, hi):
             spread.append(f"| {m['name']} | {mid:.2f} ({lo:.2f}-{hi:.2f}) |")
     return (
-        f"{run_link(run, 'Run')}, a `{run['event']}` run of the [Bench job](../{BENCH_JOB}) on `{run['branch']}` "
+        f"{run_link(run, 'Run')}, a `{run['event']}` run of the Bench workflow on `{run['branch']}` "
         f"at commit `{run['sha'][:7]}`, {run['date']}: {data['meta']['iterations']} iterations, "
         "cells are median (p95). The ratio columns are each combo's median over go-go's. "
         "**Better** says which way is better: ↑ higher for throughput, ↓ lower for everything else. "
