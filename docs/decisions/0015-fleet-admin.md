@@ -1,11 +1,10 @@
 # 0015: Fleet admin, one identity administering many chisel nodes
 
-Status: proposed (bead crs-rdqf, epic; it blocks crs-10g.8, the GUI). Design only: no code until the
-orchestrator and the maintainer have reviewed it and the child beads of "Implementation order" are
-cut. The maintainer has answered eight of the ten open questions ("Open questions and the
-maintainer's decisions"; recorded in crs-rdqf-decisions), which added §14 (auto-join), the per-node
-overrides of §5, the node-side pull of §11 and the consensus note of §10. **Questions 4 and 5 are
-still open**, so the status stays proposed until the maintainer answers them.
+Status: accepted (bead crs-rdqf, epic; it blocks crs-10g.8, the GUI). Design only: no code until
+the child beads of "Implementation order" are cut. The maintainer answered all ten open questions
+("Open questions and the maintainer's decisions"); the answers added §14 (auto-join), the per-node
+overrides of §5, the node-side pull of §11, the consensus note of §10, the pushable listen
+addresses of §6 and the "Names" table of §15.
 
 Builds on [0005](0005-extension-mode.md) (`--extended`, capabilities, `name@domain` wire names),
 [0006](0006-client-key-identity.md) (key identities, the per-identity ACL model),
@@ -265,29 +264,33 @@ node's limits both name):
 
 | Scope | Content | Defined in |
 |---|---|---|
-| `identities` | identity names, public keys, per-identity policy fields (below) | 0006 |
+| `identities` | the policy fields of identities that already exist on the node, by name (below); **never their keys** | 0006 |
 | `identities.remotes` | the Go-compatible `remotes` allowlist per identity | 0006, Go |
 | `identities.mappings` | the `mappings` allowlist, `max`, `rate` | 0011 §3 |
 | `identities.vpn` | `vpn.allow`, `vpn.offer`, `reach`, `deny` | 0007, 0013 §3, §10 |
 | `vpn` | the node-wide VPN allow and deny, pool-independent options | 0007, 0013 §10 |
 | `policy` | the contents of the policy file (0013 §3) | 0013 |
 | `extensions` | which extensions the node offers (a subset of what it was started with) | 0005 |
+| `listen` | where the node listens: its own `--host` and `--port`, the SOCKS5 and offer-proxy binds (`--socks5`, `--vpn-offer-socks`, `--vpn-offer-http`), within `ceiling.listen_within` (§7) | 0011 §3, 0013 §5 |
+| `forwards` | where things go: the node's fixed remotes and reverse binds, mapping destinations and the upstream it dials, within the ceiling | 0011 §3 |
 | `limits.session` | per-session limits that exist as run-time knobs (`--mappings-max`, the token bucket) | 0011 §7 |
 
 **Local only** (a bundle containing any of these is `Invalid`, not silently trimmed: a pushed secret
 is a bug in the admin's tool):
 
-- **Keys and secrets**: the host key, TLS keys and certificates, `--auth` and authfile
-  **passwords**, chain-file credentials, the admin's own key. A node's own secrets never leave it,
+- **Keys and secrets, all of them** (question 5: remote admins never change keys): the node's host
+  key, **every identity's keys** (an identity's login and signing keys are set locally; a bundle
+  can neither add nor change one, so a new user is a local edit), the **fleet trust anchor**
+  (`--fleet-trust`) and signing keys (the grants' `signers`), TLS keys and certificates, `--auth`
+  and authfile **passwords**, chain-file credentials, the admin's own key. A node's own secrets never leave it,
   and the admin never holds them.
-- **Listen and network placement**: `--host`, `--port`, `--tls-*`, `--socks5`, proxy and upstream
-  settings, paths, the TUN device and helper settings, the L2 bridge (0014 §3). Changing where a
-  node listens over a channel that rides on that listener is how a node gets lost; it stays a
-  local act.
+- **Files, devices and TLS material**: `--tls-*` (key, certificate, CA paths), paths, the TUN device
+  and helper settings, the L2 bridge (0014 §3). (Where a node *listens* and where things *go* are
+  pushable now: the scopes `listen` and `forwards` above, decision of question 5.)
 - **The admin set itself**: `--admin`, every identity's `admin` field and the node's `admin-limits`
-  (§7). An admin cannot add, remove or promote admins, itself included (open question 5). A *key
-  identity's* login keys and policy are pushable; the `admin` field of that identity is **not**,
-  and a bundle that creates an identity cannot give it an `admin` field.
+  (§7, the ceiling included). An admin cannot add, remove or promote admins, itself included, and
+  cannot lift a ceiling: **local-only in v1** (question 5; the maintainer may correct this reading).
+  An identity's policy fields are pushable; the `admin` field of that identity is **not**.
 - **Extension feature flags that grant a privilege class**: `--vpn` and `--vpn-l2` as such. The
   admin may *narrow* what the node offers, but starting a privileged feature is local.
 
@@ -296,12 +299,22 @@ local ceiling would have accepted from its own files, and can never produce one 
 reload from disk.** To make this true by construction, the apply writes the new config as the same
 files the node loads today (§8) and runs the same strict loader.
 
+**Listen addresses and the confirm window.** A push may change a listen address the admin session
+itself rides on (the node's `--host` or `--port`), which is how a node gets lost. So an apply whose
+diff touches the `listen` scope, or removes or narrows the identity the session logged in as, **must**
+carry a confirm window (§8): `confirm_secs` is then at least 60 whatever the request says, the node
+keeps the previous generation, and it rolls back unless a `confirm` arrives **on a session over
+the new address**. The confirm is thus the proof that the admin can still reach the node where it
+now listens. The node also checks that a pushed address lies within `ceiling.listen_within` (§7),
+and a refused bind (in use, privileged without the ceiling's say) fails the apply with nothing changed.
+
 **Merging with local config.** The node's pushable config is split from local config by file: the
 pushed material lives in a node-managed `fleet.d/` (`identities.fleet.json`, `policy.fleet`). Local
-edits in the node's own identities file and policy file keep working; identities from `fleet.d/`
-**add to** them and, on a name clash, the **local** entry wins and the bundle is refused for that
-name (`Conflict`, naming it). So a node can always hold back an identity from the fleet by writing
-it locally.
+edits in the node's own identities file and policy file keep working. Because keys are local, an
+entry in `identities.fleet.json` is a **policy overlay for an identity that exists locally**, by name;
+a name with no local entry is refused (`Conflict`, naming it), and where a policy field is in both,
+the **local** one wins. So a node can always hold back an identity's policy from the fleet by
+writing it locally.
 
 ### 7. Per-node consent and limits
 
@@ -313,6 +326,8 @@ admin cannot push (`--admin-limits <file>`, same loader and `0600` rule as the i
   "scopes": ["identities.vpn", "identities.mappings", "policy"],
   "ceiling": {
     "vpn_allow_within": ["10.0.0.0/8", "192.168.0.0/16"],
+    "listen_within": ["10.0.0.0/8", "127.0.0.0/8"],
+    "listen_ports": "1024-65535",
     "mappings_max": 20,
     "never_internal": true
   },
@@ -324,10 +339,10 @@ admin cannot push (`--admin-limits <file>`, same loader and `0600` rule as the i
 
 - **`scopes`**: the most the node will let any admin change. An admin grant's scopes are
   intersected with this. Default when the file is absent but `--admin` is set: `["identities.vpn",
-  "identities.mappings", "policy"]`, *not* `identities` (adding keys is the escalation path of
-  §10) and not `identities.remotes`.
+  "identities.mappings", "policy"]`, *not* `identities.remotes`, `listen` or `forwards` (an admin
+  gets those only by the node's explicit `scopes`).
 - **`ceiling`**: bounds on what the pushed policy may grant: which CIDRs a pushed `vpn.allow` must
-  lie within, a cap on `mappings.max`, whether the internal-address refusal of 0011 can be lifted.
+  lie within, a cap on `mappings.max`, which addresses and ports a pushed `listen` may bind (`listen_within`, `listen_ports`), whether the internal-address refusal of 0011 can be lifted.
   Checked on the **result** of the merge, not the diff, so two small pushes cannot add up past it.
 - **`approvals`**: a floor for the number of distinct signers, raising whatever the grant asked.
 - **`apply`**: `"auto"` (apply when verified) or `"local-approval"`: the node **holds** a verified
@@ -441,8 +456,8 @@ from cheapest to strongest, with what each costs:
 
 **What a stolen key still does** (accepted; see threat-model T-FLEET-1): with a valid login *and*
 signing key, inside its scopes and each node's ceiling, until `not_after` or a local revoke, it can
-change policy on every node it has a grant on. It **cannot**: read a secret, change a listener,
-add or promote an admin, lift a node's ceiling, edit the audit, or act on a node it has no grant
+change policy on every node it has a grant on. It **cannot**: read a secret, change a key (host, identity, trust anchor), bind a listener
+outside the node's `listen_within`, add or promote an admin, lift a node's ceiling, edit the audit, or act on a node it has no grant
 on. A stolen **enrolment token** or **fleet CA key** (§14) adds two doors, bounded the same way;
 §14.6 lists what each is worth. The single most important mitigation is therefore that
 **different nodes carry different grants and ceilings**: a fleet-wide admin is a choice, not the default, and the GUI shows
@@ -533,7 +548,7 @@ loopback test.
 | Fleet | an unreachable node queues and expires; waves stop at a failed canary; the push order through `via` is computed; drift is detected |
 | Per-node overrides | a bundle with `overrides` applies only the node's own entry, the signature covers the others, the merged result meets the ceilings, and a tampered override fails the signature |
 | Pull | a pulling node applies a fetched bundle only under the same checks as a push; a hostile endpoint serving an old or forged bundle is `Stale` or `Invalid`; a node without `pull` never dials out |
-| Auto-join | no `--fleet-join` or admin-side `accept auto-join` off: refused; a token works once, expires, is bound to its node name and is revocable; a CA certificate is checked for principal, validity and KRL; the grant is clamped by `join_role`, `join_max_days` and the ceilings and never `owner`; both audits record the join and the refusals; no secret in a log |
+| Auto-join | no `--fleet-join` or admin-side `--fleet-accept-auto-join` off: refused; a token works once, expires, is bound to its node name and is revocable; a CA certificate is checked for principal, validity and KRL; the grant is clamped by `join_role`, `join_max_days` and the ceilings and never `owner`; both audits record the join and the refusals; no secret in a log |
 | Go parity | a Go chisel client or server is unaffected; no `admin` offer in a non-`--extended` session (0005 §5) |
 | Conformance | rows for the rust-rust combo only, added to the expectations file in sorted order |
 
@@ -545,9 +560,9 @@ locally, and the admin side, if it has chosen to, enrols the node. It is two opt
 side, plus a credential.
 
 **14.1 The node's opt-in (local).** The node's operator starts it with
-`--fleet-join <fleet-id>` and a **trust anchor**, `--fleet-anchor <file>`: the fleet admin's
+`--fleet-join <fleet-id>` and a **trust anchor**, `--fleet-trust <file>`: the fleet admin's
 public key, or a **fleet CA** public key (an SSH CA, as in question 3's v2). Env:
-`CHISEL_FLEET_JOIN`. `--fleet-join` is the node's local consent, like `--admin` (§2), and implies
+`CHISEL_FLEET_JOIN` and `CHISEL_FLEET_TRUST`. `--fleet-join` is the node's local consent, like `--admin` (§2), and implies
 it; without it a node never joins, whatever a credential says. Further local settings, in the same
 file as `admin-limits` and never pushable:
 
@@ -557,20 +572,23 @@ file as `admin-limits` and never pushable:
   applies (default 7).
 - `join_scopes`: intersected with `scopes` of §7; by default the §7 defaults.
 
-**14.2 The admin side's opt-in (off by default).** The admin tool has a setting
-`fleet accept auto-join` (a field of the fleet file, `chisel admin fleet accept auto-join on|off`).
-Off, a join attempt is refused and logged. On, the admin tool listens for enrolments, which are
-ordinary authenticated sessions of a new kind (`fleet-join@D`), and enrols a node that presents
-valid join credentials. It can be limited: `--max-nodes N`, a source CIDR, the credential types
-accepted, and `confirm` (hold each new node as *pending* until a person accepts it in the CLI or GUI).
+**14.2 The admin side's opt-in (off by default).** The process that serves the fleet (the admin
+tool in service mode) takes `--fleet-accept-auto-join`, beside the node's `--fleet-join` and
+`--fleet-trust`; the fleet file keeps it as `accept_auto_join` (default `false`). Without it, a join
+attempt is refused and logged. With it, the admin side listens for enrolments, which are ordinary
+authenticated sessions of a new kind (`fleet-join@D`), and enrols a node that presents valid join
+credentials. It can be limited: `--fleet-max-nodes N`, `--fleet-join-from <cidr>` (a source
+address range), `--fleet-join-credentials token,cert` (the credential types accepted), and
+`--fleet-join-confirm` (hold each new node as *pending* until a person accepts it in the CLI or
+GUI). The fleet file keys are `max_nodes`, `join_from`, `join_credentials` and `join_confirm`.
 
 **14.3 Join credentials: one of two.**
 
-1. **A one-time enrolment token.** The admin mints it (`chisel admin fleet token create --fleet
+1. **A one-time enrolment token.** The admin mints it (`chisel admin token create --fleet
    home --node-name gw-b --ttl 15m`): 256 random bits, shown once. The admin side stores only its
    hash, its expiry, the optional node name it is bound to and its state. It is **single use**: the
    first valid presentation consumes it atomically, and a second is refused and audited. Its
-   lifetime defaults to 15 minutes, with a maximum of 24 hours (a longer `--ttl` is refused). It
+   lifetime defaults to 15 minutes, with a maximum of 24 hours (a longer `--ttl` is refused; the subcommand's options are not prefixed, like `chisel mapping add --replace`). It
    travels only inside the authenticated, encrypted session, is read by the node from a file or
    standard input (never argv, never logged), and can be revoked early (`token revoke`).
 2. **A node key signed by the fleet CA.** The node has a host key; the CA signs an SSH certificate
@@ -583,7 +601,7 @@ The node authenticates the admin by the trust anchor: the admin's key signs the 
 (or presents a certificate from the CA). A node never joins an admin it cannot verify.
 
 **14.4 What a join gives.** On success the node writes a grant for the **fleet admin identity** (the
-anchor's key, or the CA principal) into a **local** file it owns (`fleet-joined.json`, mode `0600`,
+anchor's key, or the CA principal) into a **local** file it owns (`joined.fleet.json`, mode `0600`,
 loaded like the identities file, marked `source: join`). Its role is `join_role`, its scopes are
 `join_scopes` ∩ §7, its `not_after` is now + `join_max_days` (never later than `max_grant_days`), its
 `signers` the anchor's key, and `approvals` the floor of §7. **A join never raises a limit, adds a
@@ -593,14 +611,14 @@ it. The grant expires by itself; the admin renews it by enrolling again (a new t
 
 **14.5 Revocation.** On the node: `chisel admin revoke <identity>` (a joined grant is an identity
 like any other), `freeze`, removing `--fleet-join` (the joined grants are dropped at the next start
-or reload), or expiry. On the admin side: `fleet remove <node>`, `token revoke`, a KRL entry or
+or reload), or expiry. On the admin side: `chisel admin remove <node>`, `chisel admin token revoke`, a KRL entry or
 retiring the CA. Revoking the admin on a node is local and immediate, whoever joined it.
 
 **14.6 What a theft is worth.**
 
 | Stolen | What an attacker gets | Bounded by |
 |---|---|---|
-| An unused enrolment token | enrols a node of its own, if the admin side accepts auto-join: the fleet sees a fake node, and the bundles for it (its own config, no secrets) go to the attacker | single use, a 15-minute default life, the bound node name, `--max-nodes`, a source CIDR, `confirm` for a human check, and the admin tool pinning the node's key after the join (T-FLEET-2) |
+| An unused enrolment token | enrols a node of its own, if the admin side accepts auto-join: the fleet sees a fake node, and the bundles for it (its own config, no secrets) go to the attacker | single use, a 15-minute default life, the bound node name, `--fleet-max-nodes`, `--fleet-join-from`, `confirm` for a human check, and the admin tool pinning the node's key after the join (T-FLEET-2) |
 | A used or expired token | nothing | consumed or expired; replays are refused and audited |
 | The **fleet CA key** | login certificates for the fleet admin principal on every node that anchors that CA, and node certificates for fake nodes | the node's `join_role` and `join_max_days`, §7 ceilings and default scopes, `approvals` (a certificate gives a login, not a bundle signature: signers stay separate keys), a short certificate validity, an offline or hardware-held CA, a KRL, local `freeze` and `revoke` |
 | The admin's anchor key (no CA) | what a stolen admin key is worth (§10) | the layers of §10 |
@@ -621,6 +639,41 @@ what the node's ceiling accepts, and the owner's last word stays local. If the m
 lets an owner change limits remotely (question 5), the join grant still cannot be `owner`, and the
 change still needs two-person approval and the node's own floor.
 
+### 15. Names
+
+Every new flag and key follows what exists: **flags** are kebab-case long options grouped by a
+prefix (`--vpn-offer-consumers`, `--extension-domain`, `--require-pq`), here `--admin-*` and
+`--fleet-*`; **environment variables** are `CHISEL_` plus the flag in capitals; **JSON keys** are
+lowercase words, with `snake_case` for more than one (`skip_verify`, `auth_env`, as in the chain
+file), and the key of a flag's setting in a file is the flag without its prefix, with
+underscores; **files** a node manages are `<what>.fleet.<ext>` in `fleet.d/` (as `identities.fleet.json`
+and `policy.fleet`); **wire names** are `name@D` (0005 §4).
+
+| Name | Kind | Where | Meaning |
+|---|---|---|---|
+| `--admin` | flag | server | the node's opt-in (§2); env `CHISEL_ADMIN` |
+| `--admin-listen` | flag | client | the same, for a node that is mainly a client (question 1) |
+| `--admin-limits <file>` | flag | node | the local limits file (§7) |
+| `--admin-max-grant <days>` | flag | node | longest `not_after` accepted (default 30); file key `max_grant_days` |
+| `--admin-freeze-file <path>` | flag | node | a file whose presence freezes every apply (§7) |
+| `--admin-audit <file>` | flag | node | the admin audit file (§9) |
+| `--admin-name <label>` | flag | node | a display label in `describe` (§3) |
+| `--fleet-join <fleet-id>` | flag | node | the node's opt-in to auto-join (§14.1); env `CHISEL_FLEET_JOIN` |
+| `--fleet-trust <file>` | flag | node | the trust anchor: the admin's public key or a fleet CA; env `CHISEL_FLEET_TRUST` |
+| `--fleet-accept-auto-join` | flag | admin side | accept enrolments (§14.2), off by default; file key `accept_auto_join` |
+| `--fleet-max-nodes <n>` | flag | admin side | at most n joined nodes; file key `max_nodes` |
+| `--fleet-join-from <cidr>` | flag | admin side | accept enrolments only from these addresses; file key `join_from` |
+| `--fleet-join-credentials <list>` | flag | admin side | `token`, `cert` or both; file key `join_credentials` |
+| `--fleet-join-confirm` | flag | admin side | hold each new node as pending; file key `join_confirm` |
+| `chisel admin <sub>` | subcommands | any | `plan`, `apply`, `accept`, `freeze`, `revoke`, `remove`, `token create`, `token revoke`, `rollback`; their options are unprefixed, like `chisel mapping add --replace` |
+| identity `admin` | key | identities file | `role`, `scopes`, `not_after`, `signers`, `approvals` (§2) |
+| limits file | keys | `admin-limits` | `scopes`, `ceiling` (`vpn_allow_within`, `listen_within`, `listen_ports`, `mappings_max`, `never_internal`), `approvals`, `apply`, `max_grant_days`, `pull` (`endpoint`, `every`, `fleet`), `join_role`, `join_max_days`, `join_scopes` (§7, §11, §14) |
+| bundle | keys | signed JSON | `format`, `fleet`, `target`, `seq`, `prev`, `issued`, `not_after`, `config`, `overrides`, `signatures` (`key`, `sig`) (§5) |
+| scopes | strings | grants, limits | `identities`, `identities.remotes`, `identities.mappings`, `identities.vpn`, `vpn`, `policy`, `extensions`, `listen`, `forwards`, `limits.session` (§6) |
+| `fleet.d/` | directory | node | `identities.fleet.json`, `policy.fleet`, `joined.fleet.json`, `gen-<seq>/`, `current` (§6, §8, §14) |
+| `admin@D`, `fleet-join@D` | wire names | SSH | the admin channel and the enrolment session |
+| `chisel-fleet-bundle@D` | namespace | SSHSIG | the bundle signature namespace (§5) |
+
 ## Consequences
 
 - **One more way in.** Admin is a new privileged surface on every node that turns it on. The design
@@ -639,7 +692,7 @@ change still needs two-person approval and the node's own floor.
 
 ## Open questions and the maintainer's decisions
 
-Eight are decided (crs-rdqf-decisions); **4 and 5 are open**, with their recommendations kept.
+All ten are decided (crs-rdqf-decisions).
 
 1. **Which nodes can be admin targets: servers only, or clients too?** **Decided: servers and
    clients.** `--admin` on `chisel server`, and `--admin-listen` on a client (a node that is mainly a
@@ -648,20 +701,24 @@ Eight are decided (crs-rdqf-decisions); **4 and 5 are open**, with their recomme
    scopes (§6), since it has no identities or VPN policy of its own to change.
 2. **Fleet-wide admin as the default, or per-node grants?** **Decided: per-node grants, never
    fleet-wide by default, plus auto-join** (§14): a node enrols itself when its own operator passed
-   `--fleet-join` and the admin side has `fleet accept auto-join` on. The GUI still shows "admin on N
+   `--fleet-join` and the admin side runs with `--fleet-accept-auto-join`. The GUI still shows "admin on N
    nodes" as a risk figure.
 3. **Short-lived grants: `not_after` (v1), or an SSH certificate authority (v2)?** **Decided: phased.**
    `not_after` in v1; certificates signed by a fleet CA in v2 (they also serve auto-join's second
    credential, §14.3). The CA is never the bundle-signing key.
-4. **Is `ed25519-sk` bundle signing in v1?** **Open: pending the maintainer.** *Recommendation:*
-   yes, as a verify-only path; the admin tool signs through an SSH agent or token, so the node needs
-   no device support. Note for the decision: verify-only `ed25519-sk` support is cheap, and **optional
-   to use**: a node accepts `sk` signatures but never requires them unless its own limits say so. If
-   the vendored russh cannot verify `sk` signatures, the first child bead adds it.
-5. **May an `owner` admin change a node's `admin-limits` or the admin set remotely?** **Open: pending
-   the maintainer.** *Recommendation:* no, in v1: they are local-only (§6). Remote admin management
-   is the classic escalation path; revisit after a release of real use, with two-person approval
-   mandatory. Whatever is decided, a joined grant (§14) can never be `owner`.
+4. **Is `ed25519-sk` bundle signing in v1?** **Decided: yes, verify-only, optional to use.** The
+   admin tool signs through an SSH agent or token, so the node needs no device support. Verify-only
+   support is cheap, and a node accepts `sk` signatures but never requires them unless its own limits
+   say so. If the vendored russh cannot verify `sk` signatures, the first child bead adds it.
+5. **May an `owner` admin change a node's limits, listeners or keys remotely?** **Decided (the
+   orchestrator's reading of the maintainer's answer; the maintainer may correct it):** a remote admin
+   **may change listen addresses and redirects**, that is where the node's remotes, mappings and
+   forwards listen and go, within the node's own ceiling (§6: the `listen` and `forwards` scopes,
+   `ceiling.listen_within`); it **never changes keys**: the node's host key, the identities' keys,
+   the fleet trust anchor and the signing keys, which are one class and stay local. The node's
+   `admin-limits` ceiling and its **admin set stay local-only in v1**. An apply that changes the
+   listen address the admin session itself depends on must use the confirm window (§6, §8), so a
+   bad push rolls back. A joined grant (§14) can never be `owner`.
 6. **Node-side pull as well as push?** **Decided: yes, as a per-node setting** (§11): `pull` in the
    node's local `admin-limits`. A pulled bundle gets every check a pushed one does.
 7. **Bundle encoding.** **Decided: canonical JSON for now** (sorted keys, no whitespace, UTF-8,
@@ -698,8 +755,7 @@ refactor cycle, and the GUI bead is crs-10g.8's:
 8. **Short-lived certificates and remote limits** (`crs-rdqf.8`, optional, v2). SSH certificate
    logins for admin and, if wanted, remote admin management with mandatory two-person approval.
 9. **Auto-join, node-side pull and client targets** (`crs-rdqf.9`, after 4 and 6). `--fleet-join`
-   and the anchor, `fleet-joined.json`, enrolment tokens and CA certificates, `fleet accept
-   auto-join`, the node's `pull`, the `--admin-listen` of a client node, and the overrides form of
+   and `--fleet-trust`, `joined.fleet.json`, enrolment tokens and CA certificates, `--fleet-accept-auto-join`, the node's `pull`, the `--admin-listen` of a client node, and the overrides form of
    a bundle; the audit on both sides and the theft tests of §14.6.
 
 Items 2 and 3 can run in parallel with 1. Documentation (`docs/fleet.md`) and the conformance rows
