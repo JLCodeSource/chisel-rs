@@ -8,7 +8,7 @@ use chisel_core::log::Logger;
 use tokio_rustls::TlsAcceptor;
 
 use crate::log::info;
-use crate::users::watch_file;
+use crate::watch::watch_file;
 
 /// The acceptor for `--tls-cert`/`--tls-key`, swapped whole by [`LiveTls::reload`].
 pub struct LiveTls {

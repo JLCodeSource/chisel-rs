@@ -982,7 +982,7 @@ impl Server {
         let path = non_empty(&self.config.vpn_offer_consumers)?.to_owned();
         let (offers, log) = (offers.clone(), self.log.clone());
         let watching =
-            crate::users::watch_file(path.clone(), move || match read_consumers(&path) {
+            crate::watch::watch_file(path.clone(), move || match read_consumers(&path) {
                 Ok(consumers) => {
                     info!(log, "{} consumers reloaded from: {path}", consumers.len());
                     offers.set_consumers(consumers);

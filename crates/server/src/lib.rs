@@ -25,6 +25,7 @@ mod stamp;
 mod throttle;
 mod users;
 mod vpn;
+mod watch;
 
 pub use handle::{Config, Error, Server, TlsConfig, User};
 
