@@ -343,23 +343,27 @@ async fn serve(
     let run =
         async { Ok(wait_or_interrupt(interrupt, || client.wait(), || client.close()).await?) };
     if ends_when.offers_only {
-        tokio::select! {
-            result = run => result,
-            why = no_offer_stands(&client) => {
-                client.close();
-                Err(Error::Offers(why))
-            }
-        }
+        end_with(&client, run, no_offer_stands(&client), Error::Offers).await
     } else if ends_when.vpn_only {
-        tokio::select! {
-            result = run => result,
-            why = vpn_unavailable(&client) => {
-                client.close();
-                Err(Error::Vpn(why))
-            }
-        }
+        end_with(&client, run, vpn_unavailable(&client), Error::Vpn).await
     } else {
         run.await
+    }
+}
+
+/// Runs `run`, but closes `client` and ends with `error(why)` if `why` resolves first.
+async fn end_with(
+    client: &Client,
+    run: impl std::future::Future<Output = Result<(), Error>>,
+    why: impl std::future::Future<Output = String>,
+    error: fn(String) -> Error,
+) -> Result<(), Error> {
+    tokio::select! {
+        result = run => result,
+        why = why => {
+            client.close();
+            Err(error(why))
+        }
     }
 }
 
@@ -455,6 +459,24 @@ mod tests {
         }
         <Cli as clap::Parser>::try_parse_from(std::iter::once("client").chain(args.iter().copied()))
             .map(|c| c.args)
+    }
+
+    /// crs-ovga: the VPN is all the client was asked to do only with a proxy or a TUN and no
+    /// remote, control socket or offer; anything else keeps it running when the VPN fails.
+    #[test]
+    fn the_vpn_is_all_that_was_asked_only_without_anything_else() {
+        let only = |flags: &[&str]| {
+            let mut args = vec!["--extended", "http://x"];
+            args.extend_from_slice(flags);
+            parse(&args).unwrap().vpn_only()
+        };
+        assert!(only(&["--vpn-socks", "1080"]));
+        assert!(only(&["--vpn-http", "8080"]));
+        assert!(only(&["--vpn-tun-fd", "3"]));
+        assert!(!only(&["3000"]));
+        assert!(!only(&["--vpn-socks", "1080", "3000"]));
+        assert!(!only(&["--vpn-socks", "1080", "--control", "/tmp/c"]));
+        assert!(!only(&["--vpn-socks", "1080", "--vpn-offer", "10.0.0.0/8"]));
     }
 
     /// crs-10g.3: `--vpn-socks` is userspace mode; a bare port listens on loopback.
