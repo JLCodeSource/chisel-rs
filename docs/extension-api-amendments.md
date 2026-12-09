@@ -1,6 +1,6 @@
-# 0016 amendments: decisions the implementation steps took
+# Extension API (0016): amendments the implementation steps took
 
-Amends [0016](0016-extension-api.md) (the file lands with PR for crs-3kjg; fold these into it when both are on
+Amends [0016](decisions/0016-extension-api.md) (the file lands with PR for crs-3kjg; fold these into it when both are on
 `dev`). Each entry names the step that took it, and is easy to change: it is the maintainer's principle of a
 sensible default with an easy override.
 
