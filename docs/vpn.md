@@ -8,7 +8,7 @@ VPN mode.
 > **How this guide was checked.** The flags are spelled as `chisel server --help` and
 > `chisel client --help` print them. Every JSON example below is loaded by the identities parser in
 > a unit test (`crates/core/tests/vpn_guide.rs`). The flows in the worked examples are the ones the
-> engine and conformance tests exercise (see [Where it is tested](#8-where-it-is-tested)). The
+> engine and conformance tests exercise (see [Where it is tested](#10-where-it-is-tested)). The
 > command lines were not run by hand for this guide.
 
 ## 1. What it is
@@ -302,7 +302,52 @@ to them in the file (`resolvers`) is what other clients are granted for split DN
 
 Library users call `Offer::with_names(resolvers, domains)`. Design: decision 0013 §15.
 
-## 9. Where it is tested
+## 9. Discovery of an offered LAN (mDNS and SSDP)
+
+Printers, casting targets, NAS boxes and Home Assistant announce themselves by multicast, which does
+not cross a routed VPN. An offering client can **relay** those announcements, without layer 2:
+
+```
+chisel client --extended --vpn-offer 192.168.1.0/24~mdns=_ipp._tcp;_airplay._tcp  <server>
+```
+
+The form is `NET[:PORTS][/PROTO]@RESOLVER+DOMAIN~KIND[,KIND][=TYPE;TYPE]`, with every part after
+the network optional. `KIND` is `mdns` or `ssdp`; `TYPE`s are mDNS service types (`_ipp._tcp`), SSDP
+`ST`/`NT` values (`upnp:rootdevice`) or `*`. With no types the **built-in list** applies: printers and
+scanners, casting (Chromecast, AirPlay), Home Assistant and web UIs. File sharing and remote login
+(`_smb`, `_ssh`, …) are never built in.
+
+**It is off unless the server says so.** The identity's `offer` rule allows it:
+
+```json
+{
+  "lab": {
+    "keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA… lab"],
+    "vpn": {"offer": [{"to": "192.168.1.0/24", "discovery": ["mdns"], "services": ["_ipp._tcp", "_airplay._tcp"]}]}
+  }
+}
+```
+
+`discovery` lists the kinds; `services` is the ceiling of types (absent: the built-in list). A request
+beyond the rule is refused **whole** with `discovery-not-authorised`; the network stays accepted
+without discovery.
+
+- **What crosses.** Only datagrams from hosts inside the offer, for allowlisted types, carrying only
+  addresses inside the offer (so a link-local-only answer is dropped), at most 20 a second per kind,
+  with repeats within 2 seconds collapsed. Nothing is rewritten.
+- **What goes back.** Only queries from VPN clients, sent from ports of the relay's own so answers
+  return by unicast and never loop; an answer from the VPN is never put on the LAN.
+- **What cannot work this way:** non-IP protocols, Wake-on-LAN, services that insist on being
+  on-link, DHCP, and a device that must appear on the LAN with its own MAC. These are layer 2
+  (decision 0014).
+- **Today it is a dry run.** The relay runs and logs `VPN: discovery: relaying _ipp._tcp.local from
+  192.168.1.20` once per type, so an operator can see what would cross; delivering the frames to VPN
+  clients (`reach` with `discovery`) is a follow-on. IPv4 only for now (the IPv6 groups need an
+  interface index).
+
+Library users call `Offer::with_discovery`. Design: decision 0013 §16.
+
+## 10. Where it is tested
 
 - **Engine and flows:** `crates/client/tests/vpn.rs` (TCP, UDP, ICMP, closed ports, MTU, IPv4 and
   IPv6, bulk transfer, idle expiry) against a real server.

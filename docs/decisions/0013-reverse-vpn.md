@@ -720,8 +720,10 @@ Nothing is relayed unless all three agree; each is explicit, and each defaults t
    a consumer sees nothing it did not ask to see, and a deny rule that covers an address hides the
    host it names.
 
-The accepted offer carries the **intersection** of what was asked and what the rule allows: kinds
-in both, and the services both list (the rule's list being a ceiling, never a default).
+The accepted offer carries **exactly what was asked** or nothing: a request that exceeds the rule
+(a kind it does not list, a service type beyond its list, `*` without `*` in the list) is refused
+whole, never narrowed silently, as `Net` is (§3). A rule with no `services` has the built-in list as
+its ceiling. The client keeps discovery on an accepted offer only when it equals what it asked for.
 
 #### 16.3 Which service types are relayed
 
@@ -795,11 +797,13 @@ reflection across more than one hop.
 
 1. **Information disclosure.** Announcements name hosts and services of the LAN. The three switches
    and the allowlist bound it, and only identities the operator gave `reach` see it.
-2. **The relay parses untrusted packets.** The parser is bounded, allocation-free past the
-   datagram, and fuzzed (`docs/fuzzing.md`); it never panics on a malformed name or a compression
-   loop.
-3. **Multicast joins need the right interface** on a multi-homed offerer; v1 binds the interface that
-   holds the offer's range and logs when none does.
+2. **The relay parses untrusted packets.** The parser is bounded (at most 128 records, 16
+   compression jumps, 255-byte names, one datagram) and tested against truncation and a pointer
+   loop; a fuzz target is a follow-on.
+3. **Multicast joins need the right interface** on a multi-homed offerer; v1 uses the interface the
+   system routes to the offer from, binds the wildcard address (the only one Linux delivers multicast
+   to) and relies on the source check to keep other interfaces out. **IPv4 groups only**: `ff02::fb`
+   needs an interface index and is a follow-on.
 
 #### 16.8 Implementation order
 
@@ -807,13 +811,14 @@ reflection across more than one hop.
    limiter and the duplicate window, with the offer field `Discovery`, its text form, its wire form and
    the rule's `discovery` authorisation (`discovery-not-authorised`).
 2. **The offering client's relay** (`vpn/discovery`): the sockets, the filters, the log lines, a stream of
-   relayed frames out and a sink for queries in. (crs-pn4y)
+   relayed frames out and a sink for queries in. (crs-pn4y; until step 3 the frames are counted and
+   dropped, a dry run that shows which types would cross.)
 3. **Delivery** (follow-on): a `vpn-disc@D` frame channel through the server's hub (`reach` with
    `discovery`, deny rules applied to the addresses in a frame), and the consumer's emitter on its TUN or
    userspace interface.
 4. **Docs and an ext-suite row** with the channel.
 
-Rows B-380 upward belong to this section.
+Rows B-380 to B-383 belong to this section (steps 1 and 2).
 
 ## Consequences
 
