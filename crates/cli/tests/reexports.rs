@@ -78,12 +78,19 @@ pin_fns!(
 
 pins!(
     #[cfg(feature = "ext")]
-    chisel_rs_ext_keeps_its_names: chisel_rs::ext => AuthMethod, Capability, Error, Principal, Refusal, RefusalCode, Reply, SessionFacts
+    chisel_rs_ext_keeps_its_names: chisel_rs::ext => AuthMethod, Capability, Decision, Error, ExtChannel, Principal, Refusal, RefusalCode, Reply, SessionCtx, SessionFacts
 );
+
+/// A generic alias, so `pins!` cannot name it bare.
+#[cfg(feature = "ext")]
+#[test]
+fn chisel_rs_ext_keeps_its_future_alias() {
+    let _: Option<chisel_rs::ext::BoxFuture<'static, ()>> = None;
+}
 
 pin_fns!(
     #[cfg(feature = "ext")]
-    chisel_rs_ext_keeps_its_constants: chisel_rs::ext => API_LEVEL
+    chisel_rs_ext_keeps_its_constants: chisel_rs::ext => API_LEVEL, MAX_CHANNELS, MAX_PAYLOAD
 );
 
 pin_traits!(
