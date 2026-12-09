@@ -182,28 +182,29 @@ async fn the_quic_connection_ends_with_its_session() {
     );
 }
 
+/// The message of a refused setting: `new` must have failed.
+fn refusal<T>(result: Result<T, impl std::fmt::Display>) -> String {
+    match result {
+        Ok(_) => panic!("the setting was accepted"),
+        Err(e) => e.to_string(),
+    }
+}
+
 #[tokio::test]
 async fn quic_is_an_extension_setting_that_needs_the_extension_domain() {
     let mut config = Config::default();
     config.server = "http://127.0.0.1:1".into();
     config.quic = true;
-    let err = Client::new(config).err().expect("refused").to_string();
-    assert!(err.contains("quic requires extended"), "{err}");
+    assert!(refusal(Client::new(config)).contains("quic requires extended"));
 
     let mut sconfig = chisel_server::Config::default();
     sconfig.quic = true;
-    let err = chisel_server::Server::new(sconfig)
-        .err()
-        .expect("refused")
-        .to_string();
-    assert!(err.contains("quic requires extended"), "{err}");
+    assert!(refusal(chisel_server::Server::new(sconfig)).contains("quic requires extended"));
 
     let mut sconfig = chisel_server::Config::default();
     sconfig.extended = true;
     sconfig.quic = true;
-    let err = chisel_server::Server::new(sconfig)
-        .err()
-        .expect("refused")
-        .to_string();
-    assert!(err.contains("quic requires extension_domain"), "{err}");
+    assert!(
+        refusal(chisel_server::Server::new(sconfig)).contains("quic requires extension_domain")
+    );
 }
