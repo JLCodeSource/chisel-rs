@@ -2,7 +2,7 @@
 //! offered LAN may cross the offer. Pure functions over bytes, with no sockets, so the
 //! client's relay and its tests share them. chisel-rs only; nothing here touches the wire.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -606,7 +606,7 @@ pub struct Gate {
     own: Vec<SocketAddr>,
     kind: Bucket,
     sources: HashMap<IpAddr, Bucket>,
-    seen: Vec<(u64, Instant)>,
+    seen: VecDeque<(u64, Instant)>,
 }
 
 impl Gate {
@@ -616,7 +616,7 @@ impl Gate {
             own,
             kind: Bucket::new(KIND_RATE, KIND_BURST, now),
             sources: HashMap::new(),
-            seen: Vec::new(),
+            seen: VecDeque::new(),
         }
     }
 
@@ -635,8 +635,14 @@ impl Gate {
             (src, packet).hash(&mut h);
             h.finish()
         };
-        self.seen
-            .retain(|&(_, at)| now.saturating_duration_since(at) < DUPLICATE_WINDOW);
+        // Entries are in time order, so the expired ones are all at the front.
+        while self
+            .seen
+            .front()
+            .is_some_and(|&(_, at)| now.saturating_duration_since(at) >= DUPLICATE_WINDOW)
+        {
+            self.seen.pop_front();
+        }
         if self.seen.iter().any(|&(d, _)| d == digest) {
             return Err(Dropped::Duplicate);
         }
@@ -651,9 +657,9 @@ impl Gate {
             return Err(Dropped::RateLimited);
         }
         if self.seen.len() >= MAX_SEEN {
-            self.seen.remove(0);
+            self.seen.pop_front();
         }
-        self.seen.push((digest, now));
+        self.seen.push_back((digest, now));
         Ok(())
     }
 }
