@@ -1,7 +1,8 @@
 # 0008: A QUIC data path, set up through the chisel session (v0.3)
 
 Status: proposed (bead crs-10g.10, epic crs-10g). Design only; the orchestrator reviews it before
-any spike or implementation. It builds on [0005](0005-extension-mode.md) (extension mode and
+any spike or implementation. **Amendment 1 (v0.5)** at the end of this file revises §2 (crypto
+provider), §3 and §9 (roles, `--require-pq`, certificate rotation) and the implementation order. It builds on [0005](0005-extension-mode.md) (extension mode and
 capability negotiation) and on client key identity (0006, crs-10g.6, under review), and it is
 compared throughout with the HTTP/3 MASQUE idea (crs-10g.13).
 
@@ -402,3 +403,195 @@ existing Bench compares combos within a run:
    defaults from them.
 5. VPN over QUIC (with crs-10g.2.2), then re-attach (v2), then MASQUE (crs-10g.13) as a second
    transport if it is pursued.
+
+## Amendment 1 (v0.5): the maintainer's rules, applied
+
+Added 2026-12-09 (bead crs-10g.10, v0.5). 0008 predates five maintainer rules and one sibling design;
+this section checks the decision against each and changes it where it must. Where it says nothing, the
+text above stands. Related: [0017](0017-role-symmetry.md) (role symmetry, proposed), crs-agsy (the direct
+peer-to-peer path), [crypto.md](../security/crypto.md) §5 and behaviour rows B-360 to B-362 (`--require-pq`).
+
+### A1. Always encrypted and authenticated (checked, no change)
+
+There is no plaintext path, and no way to configure one:
+
+- Every QUIC connection is TLS 1.3 (RFC 9001). QUIC has no null cipher and no "TLS off" mode, and the
+  quinn configs the code builds contain no knob for either. The attach stream, every tunnel stream and
+  every datagram are protected by the connection's keys.
+- The **only** certificate verifier is the pinning one of §4. There is no `--quic-insecure`, no
+  CA-store mode and no "accept any certificate" option, unlike `--tls-skip-verify` on the websocket path.
+  An unpinned or mismatching certificate is a failed handshake, not a downgrade.
+- **No new trust root.** Everything the QUIC path trusts arrived inside the authenticated SSH session:
+  the endpoint, the certificate hash and the single-use, session-bound token (§3). The certificate is
+  self-signed and ephemeral; its hash, not a CA, is what is trusted, and the hash is only as trusted as
+  the host key the client pinned with `--fingerprint`.
+- The one thing that is not encrypted by QUIC is what no TLS 1.3 connection hides: the ClientHello (ALPN
+  `chisel-rs/1`, §8) and QUIC's connection-ID and packet-number framing. Nothing secret is in them: the
+  token is sent only on the attach stream, after the handshake.
+- A peer that cannot do QUIC, or a network that blocks it, gets the websocket path, which is also encrypted
+  and authenticated. "Falls back" never means "falls back to something weaker".
+
+**Question A1.1: should the attach proof be bound to the TLS session** (an HMAC of the token under a TLS
+exporter secret, RFC 9266 style, instead of sending the token itself)? **Recommendation: no.** The
+client has already verified the server's pinned certificate before it sends the token, so the token goes
+only to the server whose key the SSH session named. An exporter-bound proof adds code on both sides to
+defend against an attacker who already holds the certificate's private key, who could do worse anyway.
+
+### A2. `--require-pq` applies to QUIC's TLS, which changes the crypto provider (revises §2)
+
+0008 §2 chose ring as quinn's provider, to avoid the CPU cost of aws-lc's one-time entropy seeding
+(crs-mle). **ring has no ML-KEM groups**; the hybrid groups come only from aws-lc-rs, which is the
+provider the websocket TLS already uses for them (B-360). So ring cannot honour `--require-pq`, and
+would also make QUIC classical by default where the websocket path prefers a hybrid (crypto.md §5).
+
+**Decision: quinn runs on the aws-lc-rs provider.** Specifically:
+
+- The QUIC TLS configs (server and client) are built from the same group policy as the websocket ones
+  (`chisel_core::tls`): hybrids first (`X25519MLKEM768`, `secp256r1MLKEM768`), classical groups after,
+  TLS 1.3 only, and with `--require-pq` **only** the two hybrids, so a peer without ML-KEM fails the
+  QUIC handshake. The QUIC path then falls back to the websocket path and says why
+  (`QUIC unavailable (…): using the websocket path`); a `--require-pq` side that cannot get a PQ QUIC
+  handshake never uses a classical one, and the websocket path it falls back to is itself held to
+  `--require-pq` by B-360.
+- This **supersedes the ring choice** in §2. The crs-mle cost is a fixed 25 to 50 ms of CPU, once per
+  process, and only a process that enables `--quic` pays it, and only if it had not already (a TLS
+  server, or any aws-lc user in the process, already has). The Bench plan's provider check (§11) stays,
+  now measuring the ring/aws-lc difference as a cost of the PQ default, not as a way to choose.
+- The negotiated group is logged like B-362 (`QUIC key exchange group: <group>`, info with `--extended`)
+  when quinn exposes it. If it does not, the line says what was configured (`hybrids only` or
+  `hybrids preferred`), and the unit test pins the config, as B-360's tests do.
+
+**Question A2.1: ring for the default and aws-lc only with `--require-pq`?** **Recommendation: no.** Two
+providers in one process make two behaviours to test, and the default would be classical for QUIC where
+it is hybrid for everything else. One provider, one policy.
+
+### A3. Role symmetry: either peer can offer the QUIC endpoint (revises §3)
+
+0008 wrote "the server offers, the client connects". Under [0017](0017-role-symmetry.md) the transport
+roles (dialer, acceptor) and the session roles (peer) are separate, and a client may accept and a server
+may dial. The QUIC mechanism is defined on **session peers**, not on SSH roles:
+
+- The **requester** sends `quic-endpoint@<domain>`; the **offerer** replies with the endpoint, hash and
+  token. The requester is the peer that will open the QUIC connection (it runs the quinn client); the
+  offerer is the peer that holds the UDP listener (it runs the quinn server). Either peer may be either.
+  Today, and in the first slice, the SSH dialer is the requester and the SSH acceptor the offerer, which
+  is every session that exists until 0017's dial and accept flags land.
+- **A peer is an offerer only when it listens**: a node with `--quic` has a UDP listener and offers; a
+  node without one answers a request with a failure ("not now", §3). A NAT'd node simply never offers.
+  When both peers can offer, the SSH dialer requests first and the acceptor's request while one is
+  pending or attached is answered with a failure: one QUIC connection per session.
+- `Addr` when the offerer sets none: **the host the requester used to reach it**, when the requester
+  dialled (§3, unchanged). When the requester is the SSH acceptor it did not dial and knows only the
+  other end's TCP source address: it uses that IP with the QUIC port. Behind NAT or a UDP load balancer
+  the offerer sets `--quic-advertise`, as in §2.
+- **The performer's policy decides** (0017 §2): the offerer's own policy governs who may attach to its
+  listener and what streams may do; the exit decision procedure of §5 runs on the peer that performs the
+  action, with that peer's files. QUIC adds no policy of its own.
+- The code is written peer-neutral (a `QuicLink` that is told its role), so 0017's B5 makes a dialing
+  server and an accepting client work without touching the QUIC code.
+
+**Question A3.1: does the requester have to be the SSH dialer?** **Recommendation: no, but the first slice
+implements only that case**, and tests the neutral parts (token store, codec, verifier) in isolation, so
+nothing built now has to change when the other direction is wired.
+
+### A4. Defaults off, with easy overrides (checked, with one decision)
+
+- **Off by default at every level**: nothing listens and nothing is offered without `--extended` **and**
+  `--quic`; `--quic` without `--extended` is an error (`flag --quic requires --extended`, the 0005 §1
+  rule), and without an extension domain too (wire names, 0005 §4). `Config.quic` (library) is `false`.
+- **Easy to raise**: `--quic` alone is enough: it binds UDP on the TCP port (§2), advertises the host the
+  peer dialled, and uses a generated certificate. The other flags (`--quic-listen`, `--quic-advertise`,
+  `--quic-retry`, `--quic-congestion`) are all optional refinements.
+- **Easy to tighten**: `--quic` is the node-wide switch, and leaving it off is the tightening. A
+  per-identity switch comes with the identities file work, not before.
+
+**Question A4.1: is `quic` a per-identity permission** (§9 says "one more permission next to the
+others")? **Recommendation: a node-level switch for v0.5, with an optional per-identity `"quic": false`
+deny later.** QUIC is a transport, not a feature: every stream and flow still passes the identity's own
+ACL, so QUIC grants no reach. A default-deny permission would make `--quic` useless for password users
+for no gain in safety; a per-identity deny covers the operator who wants to exclude an identity. The
+identities file rejects unknown fields, so the field lands with its own bead, not the first slice.
+
+### A5. Live reload for what QUIC adds
+
+QUIC adds **no file**. The things it adds reload as follows:
+
+- **The certificate** rotates: a fresh one every 24 hours (and on `--quic` start), installed with
+  quinn's `Endpoint::set_server_config`, so new handshakes use the new certificate while attached
+  connections keep running. The advertised hash is always the current certificate's; a token issued
+  against the previous certificate stays valid for its 30 seconds, so the server keeps the previous
+  certificate for one token lifetime (a client that fetched the hash just before a rotation still
+  connects).
+- **Revocation** is the existing one: a removed or changed identity closes its sessions (0006 §5), and
+  closing a session closes its attached QUIC connection (§6). No QUIC-specific revocation exists, so none
+  can lag.
+- **Settings** (`--quic-advertise`, `--quic-retry`, limits) are flags. They follow the flag-reload story
+  of crs-3j2z when flags reload; QUIC invents no mechanism of its own. The listen address changes only
+  with a restart, like the TCP one.
+
+**Question A5.1: rotation period.** **Recommendation: 24 hours,** with the previous certificate kept for
+one token lifetime. It is short enough that a leaked certificate key (memory disclosure) expires on its
+own, long enough that nobody sees churn.
+
+### A6. The direct peer-to-peer path (crs-agsy) is a later extension of the same mechanism
+
+The direct path is the same exchange between two non-server nodes, with the chisel session as the
+introducer. The first slice reserves what it needs and builds none of it:
+
+- **Same primitives.** A node that can be reached (IPv6, an open port, hole-punched) is an offerer; the
+  node that wants to reach it is a requester. The endpoint, the certificate hash and the token are
+  minted by the offerer and **relayed** by the server between two authenticated sessions
+  (`quic-introduce`, version 2 of `quic`). The transport is the same QUIC, the same pinning verifier,
+  the same attach stream, and the same aws-lc provider and `--require-pq` rule: a direct path is exactly
+  as encrypted and as post-quantum as the relayed one.
+- **Reserved now, so v2 is not a break**: the endpoint JSON ignores unknown fields; the attach stream
+  begins with a **version byte (`1`) and a purpose byte (`0` = attach to this session)**, where a later
+  purpose is "attach to an introduced peer"; the status reply is one byte with codes reserved for
+  "refused" and "busy".
+- **Policy stays on a party the operator trusts.** Once packets go node to node the server no longer sees
+  them, so per-flow checks cannot run there. The design keeps the control where it can be: the introduction
+  is a request to the server, checked against the requester's grant (who may reach whom, the same lists as
+  0013 §10), audited, revocable (revoking the session ends the introduction's validity), and the offerer
+  applies its own policy to what arrives. A grant that allows nothing introduces nothing. That is crs-agsy's
+  record to write; this one only keeps the door open.
+- **Hole punching** (simultaneous open through each node's server-reflexive address) needs a second
+  datagram-level exchange and is out of scope here; nothing in the attach design prevents it.
+
+**Question A6.1: does the first slice include any introduction code?** **Recommendation: no, only the
+reserved bytes and the neutral `QuicLink`.**
+
+### A7. The questions of 0008 that this amendment answers
+
+1. The domain for `quic-endpoint@<domain>`: the runtime domain of 0005 §4 (`--extension-domain`), like
+   every other wire name. Settled by the implementation of 0005.
+2. Default port: **the same number as the TCP listener**, as recommended.
+3. Re-attach across an SSH reconnect: **still v2**.
+4. Retry: **only under load**, as recommended; `--quic-retry` forces it.
+5. The VPN: **an optimisation**, with the MTU rule of §8, as recommended.
+
+### A8. Implementation order, revised
+
+1. **Slice 1 (bead crs-10g.10, this amendment's first code)**: the `quic` capability (version 1, wire
+   names), the `quic-endpoint` global request and its reply, the token store, the pinning verifier, the
+   server's QUIC listener with attach-before-use, the client's connect and attach, on quinn with the
+   aws-lc provider and the `--require-pq` policy. Streams carry **nothing** yet: the attach stream is the
+   only stream, and any other stream or datagram is refused (§4.4). Rows B-410 upward.
+2. **Slice 2**: data streams (§5): header, exit decision procedure, status byte, `pipe_remote`; tunnels use
+   QUIC once attached, fall back on loss (§6).
+3. **Slice 3**: datagrams, flow setup, the MTU policy (§8), UDP remotes and `udpsocks` over QUIC.
+4. **Slice 4**: certificate rotation (A5), `--quic-retry`, limits, the extension-lane suite's fallback and
+   attach-security tests; the Bench `transport` input and the netem runs (§11).
+5. 0008's steps 5 onwards: VPN over QUIC, re-attach (v2), then the direct path (crs-agsy, A6) and MASQUE
+   (crs-10g.13).
+
+### A9. Threat model
+
+New rows for `docs/security/threat-model.md` (§4.2 gets a "QUIC data path" subsection with slice 1):
+
+| ID | Threat | Mitigation |
+|---|---|---|
+| T-QUIC-1 | **S**: an impersonated QUIC server | pinned certificate hash from the SSH session (§4, A1); no other verifier exists |
+| T-QUIC-2 | **E**: a connection uses the QUIC path without a session | attach-before-use; a wrong, used, expired or absent token closes it; 5 s attach deadline (§4) |
+| T-QUIC-3 | **I**: a classical handshake where PQ was required | `--require-pq` restricts the QUIC TLS groups to the hybrids (A2); no fallback to a classical QUIC |
+| T-QUIC-4 | **D**: unauthenticated UDP floods | the unattached-connection cap and anti-amplification (§9); Retry under load |
+| T-QUIC-5 | **T**: token replay or theft | single-use, 30 s, session-bound, one outstanding per session (§3) |
