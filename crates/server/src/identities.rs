@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
-use chisel_core::identities::{Identity, fingerprint, parse_identities};
+use chisel_core::identities::{Identity, PeerCert, fingerprint, parse_identities};
 use chisel_core::log::Logger;
 use chisel_core::policy::{Consumer, Lists, parse_lists};
 use chisel_core::vpn::VpnPolicy;
@@ -19,6 +19,41 @@ use crate::users::{Users, unanchored, watch_file};
 pub struct Principal {
     pub name: String,
     pub fingerprint: String,
+}
+
+/// Who a verified client certificate authenticated as (decision 0006 §11.2).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "wired into the SSH none sign-in by crs-d222 slice 3"
+    )
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertPrincipal {
+    pub name: String,
+    /// The `certs` entry that matched, as `uri spiffe://…`, for the `Open` log line.
+    pub binding: String,
+    /// The certificate's `SHA256:` fingerprint.
+    pub fingerprint: String,
+}
+
+/// What a verified client certificate binds to.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "wired into the SSH none sign-in by crs-d222 slice 3"
+    )
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CertLookup {
+    Bound(CertPrincipal),
+    /// No identity lists it.
+    Unbound,
+    /// Several identities match it, through different attributes: refused, never guessed
+    /// (§11.1 wants a unique match). The names, sorted.
+    Ambiguous(Vec<String>),
 }
 
 /// What one reload produces, swapped in whole so that no reader sees a new index with the
@@ -196,6 +231,34 @@ impl Identities {
         let fingerprint = fingerprint(key);
         self.owner(&fingerprint)
             .map(|name| Principal { name, fingerprint })
+    }
+
+    /// The identity whose `certs` match `cert`, a leaf the TLS layer verified (§11.1).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired into the SSH none sign-in by crs-d222 slice 3"
+        )
+    )]
+    pub fn find_cert(&self, cert: &PeerCert) -> CertLookup {
+        let snapshot = self.read();
+        let mut matches = snapshot.identities.iter().filter_map(|i| {
+            let binding = i.certs.iter().find(|b| b.matches(cert))?;
+            Some((i.name.clone(), binding.to_string()))
+        });
+        let Some((name, binding)) = matches.next() else {
+            return CertLookup::Unbound;
+        };
+        let rest: Vec<String> = matches.map(|(n, _)| n).collect();
+        if rest.is_empty() {
+            return CertLookup::Bound(CertPrincipal {
+                name,
+                binding,
+                fingerprint: cert.fingerprint.clone(),
+            });
+        }
+        CertLookup::Ambiguous(std::iter::once(name).chain(rest).collect())
     }
 
     /// The name of the identity the key with `fingerprint` belongs to now.
