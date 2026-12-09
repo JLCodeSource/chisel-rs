@@ -311,7 +311,7 @@ so that an operator picks the right one, and so that §11 has a base to build on
 | `ws://` | not available: no TLS | works: SSH authenticates the client over any transport |
 | `wss://` | needs the server's own `--tls-key`/`--tls-cert` or ACME, and a CA for clients | works, and is independent of the server's TLS certificate |
 | PKI cost | a CA, an issuing process, certificate lifetimes, a way to revoke. The chisel server has no CRL or OCSP check, so a revoked certificate is accepted until it expires or the CA bundle changes | `ssh-keygen` and one line in a file; revocation is deleting the line, and takes effect at once, closing live sessions (§5) |
-| Revocation | by expiry, or by editing `--tls-ca` and restarting (a bundle change is not reloaded; sessions stay up) | immediate, by reload |
+| Revocation | by expiry, or by editing `--tls-ca`: the bundle is reloaded live (B-391, [reload.md](../reload.md)) and applies to new handshakes; sessions stay up | immediate, by reload |
 | TLS-terminating proxy (a CDN, a load balancer, an ingress) | **breaks**: the proxy holds the client's TLS session and chisel sees the proxy. Either the proxy checks client certificates (and chisel has nothing to check), or the check is lost | works: SSH runs end to end through the proxy, which relays the WebSocket |
 | Go interop | Go and chisel-rs clients and servers interoperate in every pairing; B-083 and B-084 are the same on both | key identities need `--extended` on both ends; a Go client cannot use them, and a Go server cannot read the identities file (§2) |
 | Post-quantum (`--require-pq`) | the key exchange is hybrid; the certificate signatures are classical | the SSH key exchange is hybrid; the key signature is classical (crypto.md §5) |

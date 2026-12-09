@@ -130,6 +130,7 @@ The Go original builds from its own module: `cd upstream/chisel && go build`.
 With `--extended` on both sides, chisel-rs adds features that Go chisel does not have. Each is negotiated, so a Go peer, or a chisel-rs peer without `--extended`, still gets plain chisel:
 
 - **Client keys:** sign in with an ed25519 key from `ssh-keygen` instead of a password, with live revocation. See [docs/client-keys.md](docs/client-keys.md).
+- **Live reload:** the authfile, identities, policy, consumers and TLS files reload while the server runs, and a client re-reads its key and TLS files on every reconnect; a bad file keeps the previous one. See [docs/reload.md](docs/reload.md).
 - **Dynamic mappings:** add and remove port mappings in a live session, within a per-identity allowlist on the server. `chisel client --control <path>` serves them on a Unix socket (a named pipe on Windows, owner-only) and `chisel mapping --control <path> add|remove|list` drives it. See [decision 0011](docs/decisions/0011-dynamic-mappings.md).
 - **VPN mode:** reach a private network through the server, per-identity policy, with no TUN and no root. See [docs/vpn.md](docs/vpn.md).
 - **Reverse VPN:** a client offers its own network, which the server's proxies and other VPN clients reach, under allow and deny lists on one policy. See [decision 0013](docs/decisions/0013-reverse-vpn.md).
