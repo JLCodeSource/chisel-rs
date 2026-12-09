@@ -1,6 +1,7 @@
 //! The client's QUIC data path (decision 0008, amendment 1): ask for the endpoint over the
 //! SSH session, connect with the pinned certificate and the token, and say where it stands.
-//! Slice 1 attaches only; no tunnel uses the connection yet.
+//! Once attached, the connection is published through the [`Link`] and new tunnels use it
+//! (decision 0008 §5); while it is not, or when it fails, they use SSH channels.
 
 use std::sync::Arc;
 use std::time::Duration;
