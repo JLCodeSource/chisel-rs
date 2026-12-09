@@ -338,6 +338,9 @@ pub struct Options<'a> {
     pub auth: Option<&'a str>,
     /// `--identity`: the client key, tried before the password (decision 0006 §4).
     pub identity: Option<&'a crate::reload::Reloaded<russh::keys::PrivateKey>>,
+    /// `--tls-cert` is set: try SSH `none` first, which a server that binds the certificate to
+    /// an identity accepts (decision 0006 §11.2).
+    pub cert_login: bool,
     /// `--fingerprint`; empty accepts any host key.
     pub fingerprint: &'a str,
     /// The handshake settings for `wss://` servers.
@@ -386,6 +389,7 @@ impl Default for Options<'_> {
             log: crate::log::stderr(),
             auth: None,
             identity: None,
+            cert_login: false,
             fingerprint: "",
             tls: None,
             headers: &[],
@@ -1180,6 +1184,19 @@ fn password_fallback(opts: &Options<'_>) -> Result<(), &'static str> {
 async fn authenticate(session: &mut Handle<Handler>, opts: Options<'_>) -> Result<(), String> {
     let log = opts.log;
     let (user, pass) = credentials(opts.auth);
+    if opts.cert_login {
+        // The certificate is already proven by TLS; a server that binds it says yes to `none`.
+        // Otherwise (Go, or a certificate no identity lists) this is the refusal a Go client's
+        // first attempt gets, and the key and password below proceed as before. A partial
+        // success asks for the key too.
+        let result = session
+            .authenticate_none(user.clone())
+            .await
+            .map_err(|e| log_handshake_failed(log, e))?;
+        if result.success() {
+            return Ok(());
+        }
+    }
     if let Some(key) = opts.identity {
         let key = russh::keys::PrivateKeyWithHashAlg::new(key.current(), None);
         let result = session
@@ -1211,6 +1228,18 @@ async fn authenticate(session: &mut Handle<Handler>, opts: Options<'_>) -> Resul
         return Err(text);
     }
     Ok(())
+}
+
+/// What bound a session, for the `Authenticated as identity` line: `key SHA256:…`,
+/// `certificate SHA256:…`, or both.
+fn credentials_text(identity: &chisel_core::identities::IdentityData) -> String {
+    let key = (!identity.key.is_empty()).then(|| format!("key {}", identity.key));
+    let cert = identity.cert.as_ref().map(|c| format!("certificate {c}"));
+    [key, cert]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The chisel `config` handshake, with the extension offer when `extensions` is set; the
@@ -1288,7 +1317,9 @@ fn read_reply(
     if let Some(identity) = agreed.identity() {
         info!(
             log,
-            "Authenticated as identity {} (key {})", identity.name, identity.key
+            "Authenticated as identity {} ({})",
+            identity.name,
+            credentials_text(&identity)
         );
     }
     Ok(agreed)

@@ -303,7 +303,7 @@ impl From<Failure> for Error {
 /// which a server only grants an identity (decision 0011 §2).
 fn capabilities(config: &Config) -> Vec<Capability> {
     let mut offered = Vec::new();
-    if !config.identity.is_empty() {
+    if !config.identity.is_empty() || !config.tls.cert.is_empty() {
         offered.push(chisel_core::identities::CAPABILITY);
         offered.push(chisel_core::mappings::wire::CAPABILITY);
     }
@@ -353,6 +353,8 @@ struct Endpoint {
     /// The client key (decision 0006), for the last hop only: `Config.identity` names the
     /// key for `Config.server`.
     identity: Option<crate::reload::Reloaded<russh::keys::PrivateKey>>,
+    /// A TLS client certificate is configured for this server: sign in by it when it is bound.
+    cert_login: bool,
     fingerprint: String,
     tls: Option<crate::reload::Reloaded<rustls::ClientConfig>>,
     headers: Vec<(String, String)>,
@@ -430,6 +432,7 @@ impl Endpoint {
             log,
             auth,
             identity: None,
+            cert_login: client_tls.is_some() && non_empty(&tls.cert).is_some(),
             fingerprint,
             tls: client_tls,
             headers,
@@ -444,6 +447,7 @@ impl Endpoint {
             log: &self.log,
             auth: non_empty(&self.auth),
             identity: self.identity.as_ref(),
+            cert_login: self.cert_login,
             fingerprint: &self.fingerprint,
             tls: self.tls.as_ref(),
             headers: &self.headers,
