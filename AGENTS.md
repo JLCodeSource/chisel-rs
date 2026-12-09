@@ -12,6 +12,9 @@ A Rust port of [jpillora/chisel](https://github.com/jpillora/chisel), wire-compa
 - `fixtures/`: language-neutral golden data generated from Go (keys, remotes, users, UDP frames).
 - `docs/`: protocol.md (the wire), behaviour.md (every observable behaviour), decisions/ (design records), security/threat-model.md (the v0.3 threat model, update it when a trust boundary or a feature policy changes), orchestration.md.
 
+## Designs follow role symmetry
+Anything one role (client or server) can do, the other can do too, unless the design states the reason; the base Go protocol is unchanged and symmetry is an extended-mode property (decision `docs/decisions/0017-role-symmetry.md`).
+
 ## Non-negotiable: red, green, refactor
 Every change to behaviour goes through all three steps, as **separate commits**:
 1. **Red**: `test: <what>`. Add a failing test (unit, fixture-driven, or by adding a conformance test to an expectations file). Run it and **show it failing** for the right reason. Paste the failure summary into the commit body.
