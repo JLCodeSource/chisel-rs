@@ -658,6 +658,20 @@ mod tests {
         assert!(!off.quic && off.quic_advertise.is_empty());
     }
 
+    /// crs-d222 (decision 0006 §11.6a): `--tls-client-roots` is an extension flag, with no Go
+    /// counterpart, that reaches the TLS config; the only value is `system`.
+    #[test]
+    fn tls_client_roots_is_an_extension_flag_passed_to_the_config() {
+        let args = ServerArgs {
+            extended: true,
+            tls_client_roots: Some("system".into()),
+            ..ServerArgs::default()
+        };
+        assert_eq!(args.extension_flags(), ["--tls-client-roots"]);
+        assert_eq!(config_of(&args).tls.client_roots, "system");
+        assert_eq!(config_of(&ServerArgs::default()).tls.client_roots, "");
+    }
+
     fn config_of(args: &ServerArgs) -> Config {
         config(args, std::time::Duration::ZERO, &|_| None)
     }
