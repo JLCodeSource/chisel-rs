@@ -99,7 +99,8 @@ replies **success** with a JSON payload:
 {"Addr":"203.0.113.7:443","CertSha256":"<64 hex>","Token":"<base64url, 32 random bytes>","Expires":30}
 ```
 
-- `Addr` is `--quic-advertise` if set. Otherwise it is empty, which means: **the host the client
+- `Addr` is `--quic-advertise` if set. Otherwise it is `:<port>` (the UDP port, never empty: the
+  client cannot know it otherwise), which means: **the host the client
   already used to reach the server, with the QUIC port**. The server cannot know its own public
   address behind NAT, a reverse proxy or a load balancer, but the client always knows which name
   it dialled. Defaulting to it is right for the common case (one host, one IP) and never leaks
