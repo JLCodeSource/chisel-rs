@@ -43,6 +43,8 @@ pub mod log;
 #[doc(hidden)]
 pub mod mappings;
 #[doc(hidden)]
+pub mod discovery;
+#[doc(hidden)]
 pub mod offers;
 #[doc(hidden)]
 pub mod pid;
