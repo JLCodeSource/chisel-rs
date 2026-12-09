@@ -185,3 +185,84 @@ async fn the_servers_client_ca_reloads_live() {
     );
     one.unwrap().close();
 }
+
+/// B-392: the client's `--tls-ca` is read again for every connection attempt: a client that
+/// cannot trust the server yet connects on its retry once the file holds the right CA.
+#[tokio::test]
+async fn the_clients_tls_files_are_re_read_for_each_connection() {
+    let (cert_s, key_s) = self_signed();
+    let (cert_other, _) = self_signed();
+    let (cert, key) = (
+        TempFile::new("cert.pem", &cert_s),
+        TempFile::new("key.pem", &key_s),
+    );
+    let (config, _) = server_with(&cert, &key, None);
+    let server = chisel_server::Server::new(config).unwrap();
+    server.start("127.0.0.1", "0").await.unwrap();
+    let trust = TempFile::new("trust.pem", &cert_other);
+    let (sink, lines) = capture();
+    let mut config = Config::default();
+    config.server = format!("https://localhost:{}", server.local_addr().unwrap().port());
+    config.extended = true;
+    config.min_retry_interval = Duration::from_millis(100);
+    config.max_retry_interval = Duration::from_millis(200);
+    config.fingerprint = server.fingerprint().to_owned();
+    config.tls.ca = trust.path().into();
+    config.log = Some(sink);
+    let client = Client::new(config).unwrap();
+    client.start().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(client.extensions().is_none(), "the wrong CA is not trusted");
+    std::fs::write(trust.path(), &cert_s).unwrap();
+    assert!(
+        timeout(LONG, client.ready()).await.unwrap(),
+        "the next attempt trusts the new CA; the client said: {:?}",
+        lines.lock().unwrap()
+    );
+    client.close();
+}
+
+/// B-392: the client's `--identity` key file is read again when it reconnects: after the file
+/// holds another identity's key, a dropped session comes back as that identity.
+#[tokio::test]
+async fn the_clients_identity_key_is_re_read_when_it_reconnects() {
+    use chisel_test_keys as test_keys;
+    let (key_a, key_b) = (test_keys::ed25519(), test_keys::ed25519());
+    let line = |k: &test_keys::PrivateKey| k.public_key().to_openssh().unwrap();
+    let identities = |with_alice: bool| {
+        let mut all = serde_json::json!({"bob": {"keys": [line(&key_b)], "remotes": ["*"]}});
+        if with_alice {
+            all["alice"] = serde_json::json!({"keys": [line(&key_a)], "remotes": ["*"]});
+        }
+        all.to_string()
+    };
+    let file = TempFile::new("identities.json", &identities(true));
+    let (server_sink, _) = capture();
+    let mut sconfig = chisel_server::Config::default();
+    sconfig.key_seed = "reload-identity".into();
+    sconfig.extended = true;
+    sconfig.identities = file.path().into();
+    sconfig.log = Some(server_sink);
+    let server = chisel_server::Server::new(sconfig).unwrap();
+    server.start("127.0.0.1", "0").await.unwrap();
+    let key_file = TempFile::new("id_ed25519", &test_keys::openssh(&key_a));
+    let (sink, lines) = capture();
+    let mut config = Config::default();
+    config.server = format!("http://127.0.0.1:{}", server.local_addr().unwrap().port());
+    config.extended = true;
+    config.identity = key_file.path().into();
+    config.min_retry_interval = Duration::from_millis(100);
+    config.max_retry_interval = Duration::from_millis(200);
+    config.fingerprint = server.fingerprint().to_owned();
+    config.log = Some(sink);
+    let client = Client::new(config).unwrap();
+    client.start().await.unwrap();
+    assert!(timeout(LONG, client.ready()).await.unwrap());
+    let said = |text: &str| lines.lock().unwrap().iter().any(|l| l.contains(text));
+    assert!(said("Authenticated as identity alice"));
+    // The key file now holds bob's; alice is revoked, so the server ends her session.
+    std::fs::write(key_file.path(), test_keys::openssh(&key_b)).unwrap();
+    std::fs::write(file.path(), identities(false)).unwrap();
+    eventually(|| async { said("Authenticated as identity bob") }).await;
+    client.close();
+}
