@@ -219,6 +219,11 @@ pub(crate) struct FlowState {
     config: FlowConfig,
     /// What `@local` is allowed and denied now: the flag's rules and the global file's.
     local: std::sync::RwLock<Arc<LocalPolicy>>,
+    /// The named consumers now (crs-3j2z): `config.consumers` at start, then what the last
+    /// reload of the consumers file left. `None` without `--vpn-offer-consumers`.
+    named: std::sync::RwLock<Option<Arc<HashMap<String, ConsumerEntry>>>>,
+    /// Woken after each swap of `named`, so live sessions re-check their consumer.
+    named_changed: tokio::sync::Notify,
     peers: Peers,
     counts: Mutex<HashMap<String, Arc<AtomicUsize>>>,
 }
@@ -228,8 +233,41 @@ impl Offers {
     pub fn with_flows(mut self, config: FlowConfig) -> Offers {
         self.flows.local =
             std::sync::RwLock::new(Arc::new(LocalPolicy::new(&config.local, &Lists::default())));
+        self.flows.named = std::sync::RwLock::new(config.consumers.clone().map(Arc::new));
         self.flows.config = config;
         self
+    }
+
+    /// The consumers file as just reloaded (crs-3j2z): logins and rules change for the next
+    /// request, and sessions of a consumer that is gone or has another password end.
+    pub fn set_consumers(&self, consumers: HashMap<String, ConsumerEntry>) {
+        *self.flows.named.write().unwrap() = Some(Arc::new(consumers));
+        self.flows.named_changed.notify_waiters();
+    }
+
+    fn consumers(&self) -> Option<Arc<HashMap<String, ConsumerEntry>>> {
+        self.flows.named.read().unwrap().clone()
+    }
+
+    /// Completes once `name`, as it is now, is no longer a consumer: removed, or with another
+    /// password. Race it against the session of a consumer that logged in (crs-3j2z).
+    pub fn watch_consumer(&self, name: &str) -> impl Future<Output = ()> + '_ {
+        let password_of = |all: Option<Arc<HashMap<String, ConsumerEntry>>>, name: &str| {
+            all.and_then(|all| all.get(name).map(|e| e.password.clone()))
+        };
+        let name = name.to_owned();
+        let logged_in = password_of(self.consumers(), &name);
+        async move {
+            loop {
+                let changed = self.flows.named_changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if logged_in.is_none() || password_of(self.consumers(), &name) != logged_in {
+                    return;
+                }
+                changed.await;
+            }
+        }
     }
 
     /// Session `session` of `identity` serves new flows from now on, in place of the older
@@ -289,7 +327,8 @@ impl Offers {
     /// the time taken does not say which names exist.
     pub fn authenticate(&self, user: &[u8], pass: &[u8]) -> Option<String> {
         let mut found = None;
-        for (name, entry) in self.flows.config.consumers.iter().flatten() {
+        let consumers = self.consumers();
+        for (name, entry) in consumers.iter().flat_map(|c| c.iter()) {
             let named = crate::users::constant_time_eq(name.as_bytes(), user);
             let right = crate::users::constant_time_eq(entry.password.as_bytes(), pass);
             if named & right {
@@ -314,7 +353,7 @@ impl Offers {
             host: None,
             proto,
         };
-        match (&self.flows.config.consumers, who) {
+        match (self.consumers(), who) {
             (None, _) => self.screen_local(&flow)?,
             (Some(named), Some(name)) => match named.get(name) {
                 // The global file's deny lists still apply to a named consumer; its allow
@@ -1094,12 +1133,11 @@ pub(crate) mod tests {
             ("bob", "hunter2", &["@local -> 10.8.0.0/16"]),
             ("cy", "pw", &["@local -> 10.8.0.0/16"]),
         ]));
-        let (ann, bob, cy) = (
-            offers.watch_consumer("ann"),
-            offers.watch_consumer("bob"),
-            offers.watch_consumer("cy"),
+        let (mut ann, mut bob, mut cy) = (
+            Box::pin(offers.watch_consumer("ann")),
+            Box::pin(offers.watch_consumer("bob")),
+            Box::pin(offers.watch_consumer("cy")),
         );
-        tokio::pin!(ann, bob, cy);
         offers.set_consumers(HashMap::from([
             (
                 "ann".to_owned(),
@@ -1107,16 +1145,16 @@ pub(crate) mod tests {
             ),
             ("cy".to_owned(), entry("pw", &["@local -> 10.8.0.0/16:22"])),
         ]));
-        let ended = |f: std::pin::Pin<&mut _>| {
-            let f: std::pin::Pin<&mut dyn std::future::Future<Output = ()>> = f;
-            async move {
-                tokio::time::timeout(Duration::from_millis(200), f)
-                    .await
-                    .is_ok()
-            }
-        };
-        assert!(ended(ann).await, "a new password ends the session");
-        assert!(ended(bob).await, "a removed consumer's session ends");
-        assert!(!ended(cy).await, "a rules change leaves the session up");
+        async fn ended(f: &mut (impl Future<Output = ()> + Unpin)) -> bool {
+            tokio::time::timeout(Duration::from_millis(200), f)
+                .await
+                .is_ok()
+        }
+        assert!(ended(&mut ann).await, "a new password ends the session");
+        assert!(ended(&mut bob).await, "a removed consumer's session ends");
+        assert!(
+            !ended(&mut cy).await,
+            "a rules change leaves the session up"
+        );
     }
 }

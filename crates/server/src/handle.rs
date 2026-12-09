@@ -848,6 +848,10 @@ impl Server {
                 .lock()
                 .unwrap()
                 .extend(self.follow_offerable_prefixes(offers));
+            offer_tasks
+                .lock()
+                .unwrap()
+                .extend(self.follow_consumers_file(offers));
             match self.start_offer_proxies(offers).await {
                 Ok((addrs, tasks)) => {
                     offer_proxies = addrs;
@@ -954,6 +958,26 @@ impl Server {
                 offers.set_global(ids.global());
             }
         }))
+    }
+
+    /// Reload the consumers file (crs-3j2z) into the proxies whenever it changes, keeping the
+    /// consumers they have when it does not load; the task that does it, if there is a file.
+    fn follow_consumers_file(
+        &self,
+        offers: &Arc<crate::vpn::Offers>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let path = non_empty(&self.config.vpn_offer_consumers)?.to_owned();
+        let (offers, log) = (offers.clone(), self.log.clone());
+        let watching =
+            crate::users::watch_file(path.clone(), move || match load_consumers(&path, &[]) {
+                Ok(Some(consumers)) => {
+                    info!(log, "{} consumers reloaded from: {path}", consumers.len());
+                    offers.set_consumers(consumers);
+                }
+                Ok(None) => {}
+                Err(e) => info!(log, "Failed to reload the consumers file: {e}"),
+            });
+        Some(tokio::spawn(watching))
     }
 
     /// Bind and serve the offer proxies (0013 §5) that are set: their addresses (SOCKS5, HTTP)

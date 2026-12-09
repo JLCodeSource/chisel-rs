@@ -6,6 +6,7 @@
 //! through the server's own network (§8).
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -80,16 +81,42 @@ fn exit(
     let udp = destination == UDP_DESTINATION;
     tokio::spawn(async move {
         let mut theirs = theirs;
-        let served = if udp {
-            associate(theirs, who.as_deref(), &offers, limits, &log).await
-        } else {
-            socks_session(&mut theirs, who.as_deref(), &offers).await
+        let revoked = revoked(&offers, who.as_deref());
+        let session = async {
+            if udp {
+                associate(theirs, who.as_deref(), &offers, limits, &log).await
+            } else {
+                socks_session(&mut theirs, who.as_deref(), &offers).await
+            }
         };
-        if let Err(e) = served {
+        if let Err(e) = until_revoked(session, revoked).await {
             debug!(log, "vpn: offer proxy: {e}");
         }
     });
     ours
+}
+
+/// Completes when the consumer that logged in as `who` is gone or has another password after
+/// a reload of the consumers file (crs-3j2z); never without a consumer.
+fn revoked(offers: &Offers, who: Option<&str>) -> impl Future<Output = ()> {
+    let watch = who.map(|name| offers.watch_consumer(name));
+    async move {
+        match watch {
+            Some(watch) => watch.await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+/// `session`, ended with an error when `revoked` completes first.
+async fn until_revoked(
+    session: impl Future<Output = io::Result<()>>,
+    revoked: impl Future<Output = ()>,
+) -> io::Result<()> {
+    tokio::select! {
+        served = session => served,
+        () = revoked => Err(io::Error::other("the consumer's login was revoked")),
+    }
 }
 
 /// Serve HTTP `CONNECT`s on `listener` until it fails; dropping the future ends every
@@ -252,6 +279,7 @@ async fn http_session(conn: TcpStream, offers: &Offers) -> io::Result<()> {
     } else {
         None
     };
+    let revoked = revoked(offers, who.as_deref());
     let Some(dst) = literal(&host, port) else {
         return respond(&mut conn, BAD_REQUEST).await;
     };
@@ -264,8 +292,14 @@ async fn http_session(conn: TcpStream, offers: &Offers) -> io::Result<()> {
     };
     conn.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
         .await?;
-    chisel_tunnel::stats::copy_both(&mut conn, &mut flow.stream).await?;
-    Ok(())
+    until_revoked(
+        async {
+            chisel_tunnel::stats::copy_both(&mut conn, &mut flow.stream).await?;
+            Ok(())
+        },
+        revoked,
+    )
+    .await
 }
 
 /// The answer to a `CONNECT` with no good login (RFC 7235 §3.2).
