@@ -1472,6 +1472,16 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
 /// The attached QUIC connection, if any (decision 0008 §5).
 pub(crate) type QuicSlot = watch::Receiver<Option<chisel_tunnel::quic::Path>>;
 
+/// What a failed QUIC open means for the tunnel: an exit side that refused is final, as it is
+/// over SSH (`Err`); QUIC itself failing (a closed connection, a reset stream) lets the caller
+/// use an SSH channel (`Ok`).
+fn quic_failed(e: chisel_tunnel::quic::OpenError) -> Result<(), Unopened> {
+    match e {
+        chisel_tunnel::quic::OpenError::Refused(text) => Err(Unopened::Refused(text)),
+        chisel_tunnel::quic::OpenError::Transport(_) => Ok(()),
+    }
+}
+
 /// A new tunnel to `dest`: a stream on the attached QUIC connection when there is one, else a
 /// `chisel` channel. An exit side that refuses is final, as it is over SSH; QUIC itself
 /// failing (a closed connection, a reset stream) falls back to SSH for this tunnel.
@@ -1485,10 +1495,7 @@ async fn open_tunnel(
     if let Some(path) = path {
         match path.open_tunnel(dest).await {
             Ok(stream) => return Ok(Box::new(stream)),
-            Err(chisel_tunnel::quic::OpenError::Refused(text)) => {
-                return Err(Unopened::Refused(text));
-            }
-            Err(chisel_tunnel::quic::OpenError::Transport(_)) => {}
+            Err(e) => quic_failed(e)?,
         }
     }
     Ok(Box::new(
@@ -1509,10 +1516,7 @@ async fn open_flow(
     if let Some(path) = path {
         match path.open_flow(dest).await {
             Ok(flow) => return Ok(Box::new(flow)),
-            Err(chisel_tunnel::quic::OpenError::Refused(text)) => {
-                return Err(Unopened::Refused(text));
-            }
-            Err(chisel_tunnel::quic::OpenError::Transport(_)) => {}
+            Err(e) => quic_failed(e)?,
         }
     }
     Ok(Box::new(
