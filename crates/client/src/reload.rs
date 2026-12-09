@@ -113,7 +113,7 @@ mod tests {
         move || {
             let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
             match text.as_str() {
-                "bad" => Err("it is bad".into()),
+                "bad file" => Err("it is bad".into()),
                 _ => Ok(Arc::new(text)),
             }
         }
@@ -151,7 +151,7 @@ mod tests {
             text_of(file.path()),
         )
         .unwrap();
-        std::fs::write(file.path(), "bad").unwrap();
+        std::fs::write(file.path(), "bad file").unwrap();
         assert_eq!(*live.current(), "one");
         assert_eq!(*live.current(), "one");
         let said = lines.lock().unwrap().clone();
@@ -162,7 +162,7 @@ mod tests {
     /// crs-3j2z: a bad file at start is the caller's error, not a value.
     #[test]
     fn a_bad_file_at_start_is_an_error() {
-        let file = chisel_test_keys::TempFile::new("material", "bad");
+        let file = chisel_test_keys::TempFile::new("material", "bad file");
         let (log, _) = recording();
         let started = Reloaded::new(
             "material",
