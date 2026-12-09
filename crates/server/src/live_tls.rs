@@ -17,7 +17,6 @@ pub struct LiveTls {
     current: RwLock<TlsAcceptor>,
     key: String,
     cert: String,
-    ca: Option<String>,
     trust: Trust,
     require_pq: bool,
     log: Logger,
@@ -28,21 +27,19 @@ impl LiveTls {
     pub fn load(
         key: &str,
         cert: &str,
-        ca: Option<&str>,
         trust: Trust,
         require_pq: bool,
         log: &Logger,
     ) -> Result<LiveTls, String> {
         let live = LiveTls {
-            current: RwLock::new(acceptor(key, cert, ca, &trust, require_pq)?),
+            current: RwLock::new(acceptor(key, cert, &trust, require_pq)?),
             key: key.to_owned(),
             cert: cert.to_owned(),
-            ca: ca.map(str::to_owned),
             trust,
             require_pq,
             log: log.clone(),
         };
-        if let Some(ca) = ca {
+        if let Trust::Ca(ca) = &live.trust {
             info!(log, "Loaded CA path: {ca}");
         }
         Ok(live)
@@ -58,13 +55,7 @@ impl LiveTls {
 
     /// Re-read the files. On error the previous acceptor stays.
     pub fn reload(&self) -> Result<(), String> {
-        let next = acceptor(
-            &self.key,
-            &self.cert,
-            self.ca.as_deref(),
-            &self.trust,
-            self.require_pq,
-        )?;
+        let next = acceptor(&self.key, &self.cert, &self.trust, self.require_pq)?;
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = next;
         Ok(())
     }
@@ -81,7 +72,10 @@ impl LiveTls {
             })
         };
         let (cert, key) = (watching(self.cert.clone()), watching(self.key.clone()));
-        let ca = self.ca.clone().map(watching);
+        let ca = match &self.trust {
+            Trust::Ca(ca) => Some(watching(ca.clone())),
+            _ => None,
+        };
         async move {
             tokio::join!(cert, key, async {
                 match ca {
@@ -93,21 +87,15 @@ impl LiveTls {
     }
 }
 
-fn acceptor(
-    key: &str,
-    cert: &str,
-    ca: Option<&str>,
-    trust: &Trust,
-    require_pq: bool,
-) -> Result<TlsAcceptor, String> {
-    let trust = match (trust, ca) {
-        (Trust::Ca, Some(ca)) => ClientTrust::Ca(ca),
-        (Trust::System, _) => ClientTrust::system(),
-        (Trust::Pins(identities), _) => {
+fn acceptor(key: &str, cert: &str, trust: &Trust, require_pq: bool) -> Result<TlsAcceptor, String> {
+    let trust = match trust {
+        Trust::Ca(ca) => ClientTrust::Ca(ca),
+        Trust::System => ClientTrust::system(),
+        Trust::Pins(identities) => {
             let identities = identities.clone();
             ClientTrust::Pins(Arc::new(move |cert| identities.pinned(cert)))
         }
-        _ => ClientTrust::None,
+        Trust::None => ClientTrust::None,
     };
     chisel_core::tls::server_config_trust(key, cert, trust, require_pq).map(TlsAcceptor::from)
 }

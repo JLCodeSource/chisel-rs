@@ -1270,8 +1270,8 @@ async fn offer_proxy_listener(
 pub(crate) enum Trust {
     /// No client certificate is asked for.
     None,
-    /// `--tls-ca`: Go's rule.
-    Ca,
+    /// `--tls-ca`: Go's rule, with this path.
+    Ca(String),
     /// `--tls-client-roots system`.
     System,
     /// Fingerprint or SPKI pins in the identities file, no CA.
@@ -1308,8 +1308,8 @@ fn client_trust(
         );
         return Ok(Trust::System);
     }
-    if non_empty(&tls.ca).is_some() {
-        return Ok(Trust::Ca);
+    if let Some(ca) = non_empty(&tls.ca) {
+        return Ok(Trust::Ca(ca.to_owned()));
     }
     if identities.is_some_and(|i| i.binds_san()) {
         return Err(
@@ -1332,7 +1332,7 @@ fn tls_acceptor(
     let (Some(key), Some(cert)) = (non_empty(&tls.key), non_empty(&tls.cert)) else {
         return Ok(None);
     };
-    crate::live_tls::LiveTls::load(key, cert, non_empty(&tls.ca), trust, require_pq, log)
+    crate::live_tls::LiveTls::load(key, cert, trust, require_pq, log)
         .map(|live| Some(Arc::new(live)))
 }
 
