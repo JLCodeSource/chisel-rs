@@ -1560,6 +1560,11 @@ impl ChiselHandler {
             .is_some_and(|ids| !ids.is_empty())
     }
 
+    /// A copy of the identity named `name` in the current index.
+    fn identity_named(&self, name: &str) -> Option<identities::Identity> {
+        self.options.identities.as_ref()?.get(name)
+    }
+
     /// What this connection's client certificate binds to; `None` without one, or without
     /// identities.
     fn bound_peer(&self) -> Option<CertLookup> {
@@ -1575,10 +1580,7 @@ impl ChiselHandler {
             return;
         }
         let binds = self
-            .options
-            .identities
-            .as_ref()
-            .and_then(|ids| ids.get(name))
+            .identity_named(name)
             .is_some_and(|i| !i.certs.is_empty());
         if binds {
             self.proxy_noted = true;
@@ -1594,11 +1596,7 @@ impl ChiselHandler {
     /// certificates needs the connection's certificate to bind it too, unless `require` is
     /// `any`; when it does bind it, the session records that. The refusal otherwise.
     fn cert_factor(&mut self, user: &str, principal: &Principal) -> Result<(), Auth> {
-        let identity = self
-            .options
-            .identities
-            .as_ref()
-            .and_then(|ids| ids.get(&principal.name));
+        let identity = self.identity_named(&principal.name);
         let Some(identity) = identity.filter(|i| !i.certs.is_empty()) else {
             return Ok(());
         };
@@ -1844,11 +1842,7 @@ impl Handler for ChiselHandler {
             }
             CertLookup::Unbound => return Ok(self.refusal()),
         };
-        let identity = self
-            .options
-            .identities
-            .as_ref()
-            .and_then(|ids| ids.get(&bound.name));
+        let identity = self.identity_named(&bound.name);
         let Some(identity) = identity else {
             return Ok(self.refusal());
         };
