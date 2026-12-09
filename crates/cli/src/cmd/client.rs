@@ -145,6 +145,16 @@ impl ClientArgs {
             && self.control.is_none()
     }
 
+    /// Whether the VPN is all this client was asked to do: a proxy or a TUN descriptor, and no
+    /// remote, control socket or offer. Then a VPN that cannot be set up leaves it nothing to
+    /// do (decision 0007 §10, answer 4).
+    fn vpn_only(&self) -> bool {
+        (self.vpn_socks.is_some() || self.vpn_http.is_some() || self.vpn_tun_fd.is_some())
+            && self.remotes.is_empty()
+            && self.vpn_offer.is_empty()
+            && self.control.is_none()
+    }
+
     /// `--vpn-route` without a way to carry the VPN (`--vpn-socks`, `--vpn-http` or
     /// `--vpn-tun-fd`), and `--vpn-tun-fd` beside the proxies: usage errors.
     pub fn vpn_flags_need_vpn_socks(&self) -> Result<(), String> {
@@ -226,7 +236,10 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
         Some((vpn, tasks)) => (Some(vpn), Some(tasks)),
         None => (vpn_config(&args)?, None),
     };
-    let offers_only = args.offers_only();
+    let ends_when = EndsWhen {
+        offers_only: args.offers_only(),
+        vpn_only: args.vpn_only(),
+    };
     super::warnings::warn_client(&args);
     let mut headers = headers::parse_headers(&args.header)?;
     let server_name =
@@ -268,7 +281,7 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
     }
     // Held to here: the packet tasks of `--vpn-tun-fd` stop when it ends.
     runtime
-        .block_on(serve(client, args.control, offers_only))
+        .block_on(serve(client, args.control, ends_when))
         .map_err(|e| e.to_string())
 }
 
@@ -303,13 +316,22 @@ fn tun_vpn(args: &ClientArgs) -> Result<Option<(VpnConfig, ())>, String> {
     }
 }
 
+/// What a client was asked to do beyond keeping its connection, which decides when failing at
+/// it ends the command.
+struct EndsWhen {
+    /// Only offers: the command ends once no offer stands.
+    offers_only: bool,
+    /// Only the VPN: the command ends once the VPN cannot be set up.
+    vpn_only: bool,
+}
+
 /// Start `client` (and its `--control` socket), then run until it ends or is interrupted.
 /// With `offers_only`, it ends with an error as soon as the server's answer leaves no offer
-/// standing.
+/// standing; with `vpn_only`, as soon as the VPN cannot be set up.
 async fn serve(
     client: std::sync::Arc<Client>,
     control_path: Option<String>,
-    offers_only: bool,
+    ends_when: EndsWhen,
 ) -> Result<(), Error> {
     let interrupt = chisel_core::signal::install();
     // Bound before connecting, so a bad path fails at start-up; removed at exit.
@@ -320,15 +342,39 @@ async fn serve(
     client.start().await?;
     let run =
         async { Ok(wait_or_interrupt(interrupt, || client.wait(), || client.close()).await?) };
-    if !offers_only {
-        return run.await;
+    if ends_when.offers_only {
+        end_with(&client, run, no_offer_stands(&client), Error::Offers).await
+    } else if ends_when.vpn_only {
+        end_with(&client, run, vpn_unavailable(&client), Error::Vpn).await
+    } else {
+        run.await
     }
+}
+
+/// Runs `run`, but closes `client` and ends with `error(why)` if `why` resolves first.
+async fn end_with(
+    client: &Client,
+    run: impl std::future::Future<Output = Result<(), Error>>,
+    why: impl std::future::Future<Output = String>,
+    error: fn(String) -> Error,
+) -> Result<(), Error> {
     tokio::select! {
         result = run => result,
-        why = no_offer_stands(&client) => {
+        why = why => {
             client.close();
-            Err(Error::Offers(why))
+            Err(error(why))
         }
+    }
+}
+
+/// Resolves, with the reason, once the server has answered this client's VPN request with
+/// a refusal or no VPN: it is in the log already.
+async fn vpn_unavailable(client: &Client) -> String {
+    loop {
+        if let Some(Err(e)) = client.vpn() {
+            return format!("VPN: {e}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -377,6 +423,7 @@ enum Error {
     Client(chisel_rs::client::Error),
     Control(String),
     Offers(String),
+    Vpn(String),
 }
 
 impl From<chisel_rs::client::Error> for Error {
@@ -389,7 +436,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Client(e) => e.fmt(f),
-            Error::Control(m) | Error::Offers(m) => f.write_str(m),
+            Error::Control(m) | Error::Offers(m) | Error::Vpn(m) => f.write_str(m),
         }
     }
 }
@@ -412,6 +459,24 @@ mod tests {
         }
         <Cli as clap::Parser>::try_parse_from(std::iter::once("client").chain(args.iter().copied()))
             .map(|c| c.args)
+    }
+
+    /// crs-ovga: the VPN is all the client was asked to do only with a proxy or a TUN and no
+    /// remote, control socket or offer; anything else keeps it running when the VPN fails.
+    #[test]
+    fn the_vpn_is_all_that_was_asked_only_without_anything_else() {
+        let only = |flags: &[&str]| {
+            let mut args = vec!["--extended", "http://x"];
+            args.extend_from_slice(flags);
+            parse(&args).unwrap().vpn_only()
+        };
+        assert!(only(&["--vpn-socks", "1080"]));
+        assert!(only(&["--vpn-http", "8080"]));
+        assert!(only(&["--vpn-tun-fd", "3"]));
+        assert!(!only(&["3000"]));
+        assert!(!only(&["--vpn-socks", "1080", "3000"]));
+        assert!(!only(&["--vpn-socks", "1080", "--control", "/tmp/c"]));
+        assert!(!only(&["--vpn-socks", "1080", "--vpn-offer", "10.0.0.0/8"]));
     }
 
     /// crs-10g.3: `--vpn-socks` is userspace mode; a bare port listens on loopback.
