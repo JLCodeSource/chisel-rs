@@ -25,6 +25,7 @@ from workflow_steps import run_blocks, steps
 PUSHING = {("bench.yml", "record")}
 PINNED = re.compile(r"^[\w.-]+/[\w./-]+@[0-9a-f]{40}$")
 UNTRUSTED = re.compile(r"\$\{\{[^}]*\b(?:github\.event\.|github\.head_ref|inputs\.)")
+FLOATING_MAJOR = re.compile(r"^v?\d+$")
 USES = re.compile(r"(?m)^ *(?:- )?uses: *(\S+)(?: *#(.*))?$")
 
 
@@ -63,6 +64,15 @@ class WorkflowSecurity(unittest.TestCase):
                 if not PINNED.match(ref) or not (comment or "").strip():
                     bad.append(f"{name}: {ref}{' # ' + comment.strip() if comment else ''}")
         self.assertEqual(bad, [], "pin each by SHA with `# vX` after it")
+
+    def test_no_pin_comment_is_a_floating_major_version(self):
+        # A floating tag (`# v2`) moves, and zizmor's ref-version-mismatch then fails every PR.
+        bad = []
+        for name, text in workflows().items():
+            for ref, comment in USES.findall(text):
+                if FLOATING_MAJOR.match(comment.strip()):
+                    bad.append(f"{name}: {ref} # {comment.strip()}")
+        self.assertEqual(bad, [], "name the exact tag the SHA points to (`# v2.90.16`), not a major")
 
     def test_every_workflow_sets_permissions_at_the_top(self):
         missing = [n for n, t in workflows().items() if not re.search(r"(?m)^permissions:", top(t))]
