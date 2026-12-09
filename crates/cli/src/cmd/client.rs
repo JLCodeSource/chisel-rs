@@ -105,6 +105,11 @@ pub struct ClientArgs {
     /// rule allows it. Needs `--extended`.
     #[arg(long)]
     pub vpn_offer: Vec<String>,
+    /// Consume discovery: the IPv4 address of the local interface to put the offering clients'
+    /// mDNS and SSDP answers on, and to hear local queries on (decision 0013 §16). Needs a VPN
+    /// (`--vpn-socks`, `--vpn-http` or `--vpn-tun-fd`) and a `reach` rule with `discovery`.
+    #[arg(long, value_name = "ADDR")]
+    pub vpn_discover: Option<String>,
     /// Serve the mapping operations on this Unix socket (decision 0011 §8), for
     /// `chisel mapping`; needs `--extended`.
     #[arg(long)]
@@ -557,6 +562,51 @@ mod tests {
         let err = vpn_config(&args).unwrap_err();
         assert!(
             err.starts_with("invalid value for flag --vpn-offer: "),
+            "{err}"
+        );
+    }
+
+    /// 0013 §16: `--vpn-discover` takes the address of an interface, and needs a VPN to carry
+    /// the frames and `--extended`.
+    #[test]
+    fn vpn_discover_names_an_interface_and_needs_a_vpn() {
+        let args = parse(&[
+            "--extended",
+            "--vpn-socks",
+            "1080",
+            "--vpn-discover",
+            "192.168.1.5",
+            "http://x",
+        ])
+        .unwrap();
+        let vpn = vpn_config(&args).unwrap().expect("a VPN");
+        assert_eq!(vpn.discover, Some("192.168.1.5".parse().unwrap()));
+        assert_eq!(args.extension_flags(), ["--vpn-socks", "--vpn-discover"]);
+        assert_eq!(args.vpn_flags_need_vpn_socks(), Ok(()));
+        let args = parse(&[
+            "--extended",
+            "--vpn-discover",
+            "192.168.1.5",
+            "http://x",
+            "1",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.vpn_flags_need_vpn_socks(),
+            Err("flag --vpn-discover requires --vpn-socks, --vpn-http or --vpn-tun-fd".into())
+        );
+        let args = parse(&[
+            "--extended",
+            "--vpn-socks",
+            "1080",
+            "--vpn-discover",
+            "fe80::1",
+            "http://x",
+        ])
+        .unwrap();
+        let err = vpn_config(&args).unwrap_err();
+        assert!(
+            err.starts_with("invalid value for flag --vpn-discover: "),
             "{err}"
         );
     }
