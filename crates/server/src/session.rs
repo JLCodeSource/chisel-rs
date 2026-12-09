@@ -1993,8 +1993,26 @@ pub(crate) mod tests {
             decode_remote("R:4000:5000").unwrap(),
         ];
         assert_eq!(
-            open_line(None, None, "10.0.0.1:5555", &remotes),
+            open_line(None, None, None, "10.0.0.1:5555", &remotes),
             "Open (user=- addr=10.0.0.1:5555 remotes=127.0.0.1:2000:127.0.0.1:3000,R:0.0.0.0:4000:127.0.0.1:5000)"
+        );
+    }
+
+    /// Decision 0006 §11.5: a certificate session adds `cert=SHA256:…` after `key=`.
+    #[test]
+    fn open_line_names_the_key_and_the_certificate() {
+        let line = |key, cert| open_line(None, key, cert, "a:1", &[]);
+        assert_eq!(
+            line(Some("SHA256:k"), None),
+            "Open (user=- key=SHA256:k addr=a:1 remotes=)"
+        );
+        assert_eq!(
+            line(None, Some("SHA256:c")),
+            "Open (user=- cert=SHA256:c addr=a:1 remotes=)"
+        );
+        assert_eq!(
+            line(Some("SHA256:k"), Some("SHA256:c")),
+            "Open (user=- key=SHA256:k cert=SHA256:c addr=a:1 remotes=)"
         );
     }
 
