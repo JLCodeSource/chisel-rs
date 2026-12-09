@@ -29,6 +29,7 @@ socket2 = "0.6.5"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 rustls.workspace = true
 rcgen = "0.14.10"
+bytes = "1"
 
 # Go turns off ICMP-unreachable reporting on every Windows UDP socket (udp::bind).
 [target.'cfg(windows)'.dependencies]
