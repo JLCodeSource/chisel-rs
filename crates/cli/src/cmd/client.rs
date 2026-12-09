@@ -135,6 +135,7 @@ impl ClientArgs {
             (!self.vpn_route.is_empty(), "--vpn-route"),
             (self.vpn_tun_fd.is_some(), "--vpn-tun-fd"),
             (!self.vpn_offer.is_empty(), "--vpn-offer"),
+            (self.vpn_discover.is_some(), "--vpn-discover"),
             (self.control.is_some(), "--control"),
             (self.require_pq, "--require-pq"),
             (self.quic, "--quic"),
@@ -172,6 +173,11 @@ impl ClientArgs {
         if self.vpn_tun_fd.is_some() && proxies {
             return Err("flag --vpn-tun-fd cannot be used with --vpn-socks or --vpn-http".into());
         }
+        if self.vpn_discover.is_some() && !proxies && self.vpn_tun_fd.is_none() {
+            return Err(
+                "flag --vpn-discover requires --vpn-socks, --vpn-http or --vpn-tun-fd".into(),
+            );
+        }
         if !self.vpn_route.is_empty() && !proxies && self.vpn_tun_fd.is_none() {
             return Err("flag --vpn-route requires --vpn-socks or --vpn-http".into());
         }
@@ -201,6 +207,19 @@ fn offers(args: &ClientArgs) -> Result<Vec<Offer>, String> {
         .collect()
 }
 
+/// The interface of `--vpn-discover`, a usage error naming the flag when it is not an IPv4
+/// address.
+fn discover(args: &ClientArgs) -> Result<Option<std::net::Ipv4Addr>, String> {
+    args.vpn_discover
+        .as_deref()
+        .map(|a| {
+            a.parse().map_err(|_| {
+                format!("invalid value for flag --vpn-discover: {a:?}: not an IPv4 address")
+            })
+        })
+        .transpose()
+}
+
 /// The VPN of `--vpn-socks`, `--vpn-route` and `--vpn-offer`, or `None` without a proxy or an
 /// offer. (`--vpn-tun-fd`'s is
 /// made by [`tun_vpn`], which needs the runtime.)
@@ -226,6 +245,7 @@ fn vpn_config(args: &ClientArgs) -> Result<Option<VpnConfig>, String> {
     vpn.http = listen("--vpn-http", &args.vpn_http)?;
     vpn.routes = routes(args)?;
     vpn.offers = offers(args)?;
+    vpn.discover = discover(args)?;
     Ok(Some(vpn))
 }
 
@@ -312,6 +332,7 @@ fn tun_vpn(
         .map_err(|e| format!("TUN fd {fd}: {e}"))?;
     let mut vpn = VpnConfig::new(device);
     vpn.routes = routes(args)?;
+    vpn.discover = discover(args)?;
     vpn.offers = offers(args)?;
     Ok(Some((vpn, tasks)))
 }
