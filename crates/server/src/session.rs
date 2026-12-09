@@ -143,6 +143,9 @@ pub struct Options {
     pub require_pq: bool,
     /// `--extended`: what this server negotiates; `None` answers no offer (decision 0005).
     pub extensions: Option<Negotiation>,
+    /// The enabled extensions of the extension API (decision 0016); `None`: none.
+    #[cfg(feature = "ext")]
+    pub ext: Option<Arc<crate::ext::Host>>,
     /// Who may connect; empty means everybody.
     pub users: Arc<Users>,
     /// Key identities (decision 0006): `Some` only in extension mode with `--identities`.
@@ -215,6 +218,8 @@ impl Default for Options {
             socks5: false,
             require_pq: false,
             extensions: None,
+            #[cfg(feature = "ext")]
+            ext: None,
             users: Arc::default(),
             identities: None,
             mappings: None,
@@ -475,6 +480,8 @@ where
             conns: Arc::default(),
             tasks: JoinSet::new(),
             mappings: None,
+            #[cfg(feature = "ext")]
+            ext: None,
             kex_logged: false,
         },
     )
@@ -630,6 +637,9 @@ struct ChiselHandler {
     tasks: JoinSet<()>,
     /// Dynamic mappings, once agreed (decision 0011); dropped with the session.
     mappings: Option<crate::mappings::SessionMappings>,
+    /// The extensions this session agreed, once `config` is answered (decision 0016).
+    #[cfg(feature = "ext")]
+    ext: Option<crate::ext::Session>,
 }
 
 impl ChiselHandler {
@@ -647,11 +657,15 @@ impl ChiselHandler {
     }
 
     /// The `config` request: validate it, start the reverse listeners, reply.
-    fn handle_config(&mut self, payload: &[u8], session: &Session) -> GlobalRequestReply {
+    async fn handle_config(
+        &mut self,
+        payload: &[u8],
+        handle: server::Handle,
+    ) -> GlobalRequestReply {
         let id = self.id;
         if self.identity.is_some() && !negotiates_identity(payload) {
             // Decision 0006 §4: a key session must agree on `identity`; close it.
-            let handle = session.handle();
+            let handle = handle.clone();
             self.spawn(async move { hang_up(&handle).await });
             return self.refuse_config("identity extension not negotiated".into());
         }
@@ -682,7 +696,7 @@ impl ChiselHandler {
         for remote in cfg.remotes.into_iter().filter(|r| r.reverse) {
             self.spawn(bind_reverse(
                 self.options.log.clone(),
-                session.handle(),
+                handle.clone(),
                 remote,
                 self.options.udp,
                 format!("session#{id}: tun"),
@@ -695,22 +709,22 @@ impl ChiselHandler {
         if !self.options.keepalive.is_zero() {
             self.spawn(keep_alive(
                 self.options.log.clone(),
-                session.handle(),
+                handle.clone(),
                 self.id,
                 self.options.keepalive,
                 self.options.ping_timeout.unwrap_or(self.options.keepalive),
             ));
         }
-        let (reply, agreed) = self.answer(payload);
+        let (reply, agreed) = self.answer(payload).await;
         self.agreed = agreed.clone();
         if agreed.version(mappings_wire::CAPABILITY.name).is_some() {
-            self.start_mappings(session);
+            self.start_mappings(handle);
         }
         GlobalRequestReply::Success(reply)
     }
 
     /// Decision 0011: `mappings` was agreed, so this session serves mapping requests.
-    fn start_mappings(&mut self, session: &Session) {
+    fn start_mappings(&mut self, handle: server::Handle) {
         let (Some(hub), Some(ids), Some(principal), Some(domain)) = (
             self.options.mappings.clone(),
             self.options.identities.clone(),
@@ -729,7 +743,7 @@ impl ChiselHandler {
             crate::mappings::Link {
                 session: self.id,
                 log: self.options.log.clone(),
-                handle: session.handle(),
+                handle,
                 domain,
                 dial_timeout: self.options.dial_timeout,
             },
@@ -738,9 +752,9 @@ impl ChiselHandler {
 
     /// Decision 0005 §2-§3: an extended server answers an offer, and only an offer, so a Go
     /// client never sees a payload.
-    fn answer(&self, payload: &[u8]) -> (Vec<u8>, Extensions) {
-        let (id, log) = (self.id, &self.options.log);
-        let Some(ours) = &self.options.extensions else {
+    async fn answer(&mut self, payload: &[u8]) -> (Vec<u8>, Extensions) {
+        let (id, log) = (self.id, self.options.log.clone());
+        let Some(ours) = self.options.extensions.clone() else {
             return (Vec::new(), Extensions::default());
         };
         let Some(offer) = Offer::from_config(payload) else {
@@ -750,9 +764,12 @@ impl ChiselHandler {
             );
             return (Vec::new(), Extensions::default());
         };
-        let mut answer = Answer::select(&offer, &self.capabilities(ours), ours.domain.as_deref());
+        let mut answer = Answer::select(&offer, &self.capabilities(&ours), ours.domain.as_deref());
         self.add_identity_data(&mut answer);
         self.add_mappings_data(&mut answer);
+        #[cfg(feature = "ext")]
+        self.negotiate_extensions(&offer, ours.domain.as_deref(), &mut answer)
+            .await;
         let agreed = answer.agreed();
         if agreed.is_empty() {
             debug!(log, "session#{id}: compatible mode (no extensions agreed)");
@@ -773,8 +790,61 @@ impl ChiselHandler {
             .filter(|c| c.name != mappings_wire::CAPABILITY.name || self.mapping_policy().is_some())
             .filter(|c| c.name != vpn::OFFER_CAPABILITY.name || self.options.vpn_offers.is_some())
             .filter(|c| c.name != chisel_core::quic::CAPABILITY.name || self.options.quic.is_some())
+            // An extension of the extension API agrees through its own `accept`.
+            .filter(|c| !self.is_extension(c.name))
             .copied()
             .collect()
+    }
+
+    /// Whether `name` is an enabled extension of the extension API.
+    #[cfg(feature = "ext")]
+    fn is_extension(&self, name: &str) -> bool {
+        self.options
+            .ext
+            .as_ref()
+            .is_some_and(|host| host.owns(name))
+    }
+
+    #[cfg(not(feature = "ext"))]
+    fn is_extension(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// Decision 0016 §3: ask the enabled extensions that were offered to `accept`, and keep
+    /// what they agreed for the session.
+    #[cfg(feature = "ext")]
+    async fn negotiate_extensions(
+        &mut self,
+        offer: &Offer,
+        domain: Option<&str>,
+        answer: &mut Answer,
+    ) {
+        let Some(host) = self.options.ext.clone() else {
+            return;
+        };
+        let principal = self.identity.as_ref().map(|p| {
+            chisel_core::ext::Principal::new(
+                &p.name,
+                &p.fingerprint,
+                "ssh-ed25519",
+                chisel_core::ext::AuthMethod::Key,
+            )
+            .with_grants(
+                self.acl().is_some_and(|u| !u.addrs.is_empty()),
+                self.vpn_grant().is_some(),
+                self.mapping_policy().is_some(),
+            )
+        });
+        let who = crate::ext::Who {
+            id: self.id,
+            principal,
+            peer: self.peer.parse().ok(),
+            post_quantum: self.options.require_pq,
+        };
+        self.ext = Some(
+            host.negotiate(&who, offer, domain, answer, &self.options.log)
+                .await,
+        );
     }
 
     /// The session's mapping permission: a key identity's `mappings`, on a server with
@@ -1624,7 +1694,7 @@ impl Handler for ChiselHandler {
                 return Ok(GlobalRequestReply::Failure(Vec::new()));
             }
             let reply = if name == "config" {
-                self.handle_config(data, session)
+                self.handle_config(data, session.handle()).await
             } else {
                 self.refuse_config("server: expecting config request".into())
             };
@@ -1646,6 +1716,13 @@ impl Handler for ChiselHandler {
             && self.vpn_wire_name(vpn::SETUP).as_deref() == Some(name)
         {
             return Ok(self.vpn_setup(data));
+        }
+        #[cfg(feature = "ext")]
+        if self.phase == Phase::Configured
+            && let Some(ext) = &self.ext
+            && let Some(reply) = ext.request(name, data).await
+        {
+            return Ok(reply);
         }
         if self.phase == Phase::Configured && self.vpn_offer_wire_name().as_deref() == Some(name) {
             return Ok(self.vpn_offer(data, session.handle()));
@@ -1693,6 +1770,15 @@ impl Handler for ChiselHandler {
         }
         if self.vpn_wire_name(vpn::UDP).as_deref() == Some(typ) {
             self.open_udp_flow(channel, data, reply).await;
+            return Ok(());
+        }
+        #[cfg(feature = "ext")]
+        if let Some(ext) = &self.ext
+            && ext.owns(typ)
+        {
+            if let Some(job) = ext.open(channel, typ, data, reply).await {
+                self.spawn(job);
+            }
             return Ok(());
         }
         if typ != "chisel" {
