@@ -7,9 +7,18 @@ use std::sync::{Arc, Mutex};
 
 use chisel_core::log::Logger;
 use chisel_core::quic::{Endpoint, TOKEN_LIFETIME, encode_token};
-use chisel_tunnel::quic::{Attached, Event, Listener, Settings};
+use chisel_tunnel::quic::{Attached, Event, Incoming, Listener, Settings, TunnelHandler};
 
 use crate::log::{debug, info};
+
+/// What serves one session's tunnels: its exit-side procedure (decision 0008 §5).
+pub(crate) type Serve = Arc<dyn Fn(Incoming) + Send + Sync>;
+
+/// A session that was told the endpoint: its QUIC connection once attached.
+struct Entry {
+    conn: Option<chisel_tunnel::quic::Connection>,
+    serve: Serve,
+}
 
 /// One server's QUIC state, shared by its sessions.
 pub(crate) struct Quic {
@@ -18,7 +27,7 @@ pub(crate) struct Quic {
     advertise: String,
     log: Logger,
     /// The sessions that were told the endpoint, with their QUIC connection once attached.
-    sessions: Mutex<HashMap<u32, Option<chisel_tunnel::quic::Connection>>>,
+    sessions: Arc<Mutex<HashMap<u32, Entry>>>,
 }
 
 impl Quic {
@@ -29,18 +38,35 @@ impl Quic {
         require_pq: bool,
         log: Logger,
     ) -> Result<Arc<Quic>, String> {
-        let (listener, mut events) = Listener::bind(
+        let sessions: Arc<Mutex<HashMap<u32, Entry>>> = Arc::default();
+        // A tunnel is served by the exit side of the session its connection attached to.
+        let by_session = sessions.clone();
+        let tunnels: TunnelHandler = Arc::new(move |session, incoming| {
+            let serve = by_session
+                .lock()
+                .unwrap()
+                .get(&session)
+                .map(|entry| entry.serve.clone());
+            match serve {
+                Some(serve) => serve(incoming),
+                None => {
+                    tokio::spawn(async move { incoming.refuse("session ended").await });
+                }
+            }
+        });
+        let (listener, mut events) = Listener::bind_with(
             addr,
             Settings {
                 require_pq,
                 ..Settings::default()
             },
+            Some(tunnels),
         )?;
         let quic = Arc::new(Quic {
             listener,
             advertise,
             log,
-            sessions: Mutex::default(),
+            sessions,
         });
         let follower = quic.clone();
         tokio::spawn(async move {
@@ -64,9 +90,9 @@ impl Quic {
             }) => {
                 let mut sessions = self.sessions.lock().unwrap();
                 match sessions.get_mut(&session) {
-                    Some(slot) => {
+                    Some(entry) => {
                         info!(self.log, "session#{session}: QUIC attached from {remote}");
-                        *slot = Some(conn);
+                        entry.conn = Some(conn);
                     }
                     // The session ended between the token and the attach.
                     None => conn.close(1u32.into(), b"session ended"),
@@ -79,8 +105,11 @@ impl Quic {
     }
 
     /// What to tell `session` (0008 §3): a fresh token, the certificate hash, the address.
-    pub(crate) fn endpoint(&self, session: u32) -> Endpoint {
-        self.sessions.lock().unwrap().insert(session, None);
+    pub(crate) fn endpoint(&self, session: u32, serve: Serve) -> Endpoint {
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(session, Entry { conn: None, serve });
         let addr = if self.advertise.is_empty() {
             format!(":{}", self.local_addr().port())
         } else {
@@ -97,7 +126,10 @@ impl Quic {
     /// `session` has ended: its token is void and its QUIC connection closes.
     pub(crate) fn end(&self, session: u32) {
         self.listener.forget(session);
-        if let Some(Some(conn)) = self.sessions.lock().unwrap().remove(&session) {
+        if let Some(Entry {
+            conn: Some(conn), ..
+        }) = self.sessions.lock().unwrap().remove(&session)
+        {
             conn.close(0u32.into(), b"session ended");
             debug!(
                 self.log,

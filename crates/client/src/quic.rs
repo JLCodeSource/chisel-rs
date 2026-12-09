@@ -18,11 +18,17 @@ use crate::log::info;
 /// How long the QUIC handshake and attach may take before the websocket path is used (0008 §6).
 const DEADLINE: Duration = Duration::from_secs(3);
 
-/// Closes the QUIC connection when the session's task ends.
-struct CloseOnDrop(chisel_tunnel::quic::Connection);
+/// The attached QUIC connection, if any: new tunnels use it (decision 0008 §5).
+pub(crate) type Link = tokio::sync::watch::Sender<Option<chisel_tunnel::quic::Connection>>;
 
-impl Drop for CloseOnDrop {
+/// Closes the QUIC connection and takes it out of the link when the session's task ends.
+struct CloseOnDrop<'a>(chisel_tunnel::quic::Connection, Option<&'a Link>);
+
+impl Drop for CloseOnDrop<'_> {
     fn drop(&mut self) {
+        if let Some(link) = self.1 {
+            link.send_replace(None);
+        }
         self.0.close(0u32.into(), b"session ended");
     }
 }
@@ -35,6 +41,7 @@ pub(crate) async fn run(
     host: String,
     require_pq: bool,
     log: Logger,
+    link: Option<Link>,
 ) {
     let Some(domain) = agreed.version(CAPABILITY.name).and(agreed.domain()) else {
         return;
@@ -73,7 +80,10 @@ pub(crate) async fn run(
         Ok(Err(why)) => return unavailable(why),
         Err(_) => return unavailable(format!("timeout after {}s", DEADLINE.as_secs())),
     };
-    let conn = CloseOnDrop(conn);
+    let conn = CloseOnDrop(conn, link.as_ref());
+    if let Some(link) = &link {
+        link.send_replace(Some(conn.0.clone()));
+    }
     info!(log, "QUIC data path: connected to {target}");
     let lost = conn.0.closed().await;
     info!(

@@ -910,7 +910,17 @@ impl ChiselHandler {
         if self.quic.is_some() {
             return GlobalRequestReply::Failure(b"quic: busy".to_vec());
         }
-        let reply = quic.endpoint(self.id).encode();
+        let exit = QuicExit {
+            options: self.options.clone(),
+            id: self.id,
+            identity: self.identity.clone(),
+            user: self.user.clone(),
+            conns: self.conns.clone(),
+        };
+        let serve: crate::quic::Serve = Arc::new(move |incoming| {
+            tokio::spawn(serve_quic_stream(exit.clone(), incoming));
+        });
+        let reply = quic.endpoint(self.id, serve).encode();
         self.quic = Some(crate::quic::QuicSession::new(quic, self.id));
         GlobalRequestReply::Success(reply)
     }
@@ -1364,21 +1374,7 @@ impl ChiselHandler {
     /// `remotes` looked up by name (decision 0006 §5); `None` when authentication is off.
     /// A vanished identity allows nothing.
     fn acl(&self) -> Option<User> {
-        let Some(principal) = &self.identity else {
-            return self.user.clone();
-        };
-        let remotes = self
-            .options
-            .identities
-            .as_ref()
-            .and_then(|ids| ids.get(&principal.name))
-            .map(|i| i.remotes)
-            .unwrap_or_default();
-        Some(User {
-            name: principal.name.clone(),
-            pass: String::new(),
-            addrs: remotes,
-        })
+        acl_for(&self.options, &self.identity, &self.user)
     }
 
     /// Wait out the backoff of this source and username before judging an attempt (B-204).
@@ -1700,62 +1696,166 @@ impl Handler for ChiselHandler {
             return Ok(());
         }
         // The channel's extra data is the raw destination "host:port".
-        let mut dest = String::from_utf8_lossy(data).into_owned();
-        let socks_udp = dest == chisel_tunnel::SOCKS_UDP_DESTINATION;
-        if socks_udp {
-            // UDP associations use the same capability and ACL token as TCP SOCKS.
-            dest = chisel_tunnel::SOCKS_DESTINATION.to_string();
-        }
-        let (addr, proto) = l4_proto(&dest);
-        let socks = addr == chisel_tunnel::SOCKS_DESTINATION;
-        if socks && !self.options.socks5 {
-            debug!(
-                self.options.log,
-                "session#{}: tun: Denied socks request, please enable socks", self.id
-            );
-            reply.reject(prohibited("SOCKS5 is not enabled")).await;
-            return Ok(());
-        }
-        // Re-resolve the user per channel, so authfile reloads reach connected clients
-        // (`server_handler.go:167-176`).
-        let allowed = if self.identity.is_some() {
-            channel_allowed(self.acl().as_ref(), &dest)
-        } else {
-            self.user.as_ref().is_none_or(|u| {
-                let live = self.options.users.get(&u.name);
-                live.is_some_and(|live| channel_allowed(Some(&live), &dest))
-            })
+        let dest = String::from_utf8_lossy(data).into_owned();
+        let exit = match judge(&self.options, self.id, &self.identity, &self.user, &dest) {
+            Ok(exit) => exit,
+            Err(text) => {
+                reply.reject(prohibited(text)).await;
+                return Ok(());
+            }
         };
-        if !allowed {
-            info!(self.options.log, "Denied connection to {addr} (ACL)");
-            reply.reject(prohibited("access denied")).await;
-            return Ok(());
+        match exit {
+            Exit::Socks { udp } => {
+                reply.accept().await;
+                let limits = chisel_tunnel::socks_udp_limits(&|k| std::env::var(k).ok());
+                self.spawn(async move {
+                    let stream = channel.into_stream();
+                    let _ = if udp {
+                        chisel_tunnel::serve_socks_udp(stream, limits).await
+                    } else {
+                        chisel_tunnel::serve_socks(stream).await
+                    };
+                });
+                return Ok(());
+            }
+            Exit::Udp(addr) => {
+                // No dial: the target is a datagram endpoint, reached per flow.
+                reply.accept().await;
+                let limits = self.options.udp;
+                self.spawn(async move {
+                    let _ = chisel_tunnel::udp::handle(channel.into_stream(), &addr, limits).await;
+                });
+                return Ok(());
+            }
+            Exit::Dial(dest) => {
+                self.dial_and_pipe(channel, reply, &dest, "tun", None).await;
+            }
         }
-        if socks {
-            reply.accept().await;
-            let limits = chisel_tunnel::socks_udp_limits(&|k| std::env::var(k).ok());
-            self.spawn(async move {
-                let stream = channel.into_stream();
-                let _ = if socks_udp {
-                    chisel_tunnel::serve_socks_udp(stream, limits).await
-                } else {
-                    chisel_tunnel::serve_socks(stream).await
-                };
-            });
-            return Ok(());
-        }
-        if proto == "udp" {
-            // No dial: the target is a datagram endpoint, reached per flow.
-            reply.accept().await;
-            let limits = self.options.udp;
-            self.spawn(async move {
-                let _ = chisel_tunnel::udp::handle(channel.into_stream(), &addr, limits).await;
-            });
-            return Ok(());
-        }
-        self.dial_and_pipe(channel, reply, &dest, "tun", None).await;
         Ok(())
     }
+}
+
+/// What an exit-side request for a destination turned out to be (decision 0008 §5 runs the
+/// same procedure for a QUIC stream as for a `chisel` channel).
+enum Exit {
+    /// The built-in SOCKS5 server; `udp` for an association.
+    Socks { udp: bool },
+    /// A UDP endpoint, reached per flow (no dial).
+    Udp(String),
+    /// A TCP destination to dial.
+    Dial(String),
+}
+
+/// The exit side's decision for `dest`: SOCKS enabled, then the live ACL of the session's user
+/// or identity (re-resolved on every request, so authfile reloads reach connected clients,
+/// `server_handler.go:167-176`). `Err` is the text the entry side is refused with.
+fn judge(
+    options: &Options,
+    id: u32,
+    identity: &Option<Principal>,
+    user: &Option<User>,
+    dest: &str,
+) -> Result<Exit, &'static str> {
+    let mut dest = dest.to_owned();
+    let socks_udp = dest == chisel_tunnel::SOCKS_UDP_DESTINATION;
+    if socks_udp {
+        // UDP associations use the same capability and ACL token as TCP SOCKS.
+        dest = chisel_tunnel::SOCKS_DESTINATION.to_string();
+    }
+    let (addr, proto) = l4_proto(&dest);
+    let socks = addr == chisel_tunnel::SOCKS_DESTINATION;
+    if socks && !options.socks5 {
+        debug!(
+            options.log,
+            "session#{id}: tun: Denied socks request, please enable socks"
+        );
+        return Err("SOCKS5 is not enabled");
+    }
+    let allowed = if identity.is_some() {
+        channel_allowed(acl_for(options, identity, user).as_ref(), &dest)
+    } else {
+        user.as_ref().is_none_or(|u| {
+            let live = options.users.get(&u.name);
+            live.is_some_and(|live| channel_allowed(Some(&live), &dest))
+        })
+    };
+    if !allowed {
+        info!(options.log, "Denied connection to {addr} (ACL)");
+        return Err("access denied");
+    }
+    Ok(if socks {
+        Exit::Socks { udp: socks_udp }
+    } else if proto == "udp" {
+        Exit::Udp(addr)
+    } else {
+        Exit::Dial(dest)
+    })
+}
+
+/// A session's address ACL: `remotes` of its key identity looked up by name (decision 0006
+/// §5; a vanished identity allows nothing), or its password user; `None` without authentication.
+fn acl_for(options: &Options, identity: &Option<Principal>, user: &Option<User>) -> Option<User> {
+    let Some(principal) = identity else {
+        return user.clone();
+    };
+    let remotes = options
+        .identities
+        .as_ref()
+        .and_then(|ids| ids.get(&principal.name))
+        .map(|i| i.remotes)
+        .unwrap_or_default();
+    Some(User {
+        name: principal.name.clone(),
+        pass: String::new(),
+        addrs: remotes,
+    })
+}
+
+/// The exit side of one QUIC stream (decision 0008 §5): the same decision as a channel, with
+/// the answer going back as the stream's status byte. Only TCP and SOCKS CONNECT travel as
+/// streams; UDP stays on SSH until datagrams exist.
+async fn serve_quic_stream(exit: QuicExit, incoming: chisel_tunnel::quic::Incoming) {
+    let (options, id) = (&exit.options, exit.id);
+    let dest = incoming.dest.clone();
+    debug!(options.log, "session#{id}: QUIC stream to {dest}");
+    match judge(options, id, &exit.identity, &exit.user, &dest) {
+        Err(text) => incoming.refuse(text).await,
+        Ok(Exit::Udp(_) | Exit::Socks { udp: true }) => {
+            incoming.refuse("not available over quic").await;
+        }
+        Ok(Exit::Socks { udp: false }) => {
+            if let Ok(stream) = incoming.accept().await {
+                let _ = chisel_tunnel::serve_socks(stream).await;
+            }
+        }
+        Ok(Exit::Dial(dest)) => {
+            match chisel_tunnel::tcp::connect_within(&dest, options.dial_timeout).await {
+                Err(e) => {
+                    debug!(options.log, "session#{id}: tun: Failed to dial {dest}: {e}");
+                    incoming
+                        .refuse(&chisel_tunnel::tcp::dial_error_text(&dest, &e))
+                        .await;
+                }
+                Ok(mut conn) => {
+                    let Ok(mut stream) = incoming.accept().await else {
+                        return;
+                    };
+                    let report = |l: String| debug!(options.log, "session#{id}: tun: {l}");
+                    counted_pipe(&exit.conns, &mut stream, &mut conn, report).await;
+                }
+            }
+        }
+    }
+}
+
+/// What a session's QUIC streams need to be served as its channels are.
+#[derive(Clone)]
+struct QuicExit {
+    options: Options,
+    id: u32,
+    identity: Option<Principal>,
+    user: Option<User>,
+    conns: Arc<ConnCount>,
 }
 
 #[cfg(test)]
