@@ -8,6 +8,8 @@
 mod acme;
 mod audit;
 mod env;
+#[cfg(feature = "ext")]
+mod ext;
 mod handle;
 mod handshake;
 mod http;

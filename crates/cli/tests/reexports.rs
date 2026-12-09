@@ -42,6 +42,18 @@ macro_rules! pin_traits {
     };
 }
 
+/// Like `pins!`, for the boxed-future alias, which takes parameters and so cannot be named bare.
+macro_rules! pin_future_aliases {
+    ($(#[$attr:meta])* $test:ident: $($module:ident)::+ => $($name:ident),+) => {
+        $(#[$attr])*
+        #[test]
+        fn $test() {
+            use $($module)::+::{$($name),+};
+            $(let _: Option<$name<'static, ()>> = None;)+
+        }
+    };
+}
+
 #[test]
 fn the_crate_root_keeps_its_names() {
     use chisel_rs::VERSION;
@@ -78,12 +90,17 @@ pin_fns!(
 
 pins!(
     #[cfg(feature = "ext")]
-    chisel_rs_ext_keeps_its_names: chisel_rs::ext => AuthMethod, Capability, Error, Principal, Refusal, RefusalCode, Reply, SessionFacts
+    chisel_rs_ext_keeps_its_names: chisel_rs::ext => AuthMethod, Capability, Decision, Error, ExtChannel, Principal, Refusal, RefusalCode, Reply, SessionCtx, SessionFacts
+);
+
+pin_future_aliases!(
+    #[cfg(feature = "ext")]
+    chisel_rs_ext_keeps_its_future_alias: chisel_rs::ext => BoxFuture
 );
 
 pin_fns!(
     #[cfg(feature = "ext")]
-    chisel_rs_ext_keeps_its_constants: chisel_rs::ext => API_LEVEL
+    chisel_rs_ext_keeps_its_constants: chisel_rs::ext => API_LEVEL, MAX_CHANNELS, MAX_PAYLOAD
 );
 
 pin_traits!(

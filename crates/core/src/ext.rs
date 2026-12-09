@@ -6,12 +6,27 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
+
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, ReadHalf, WriteHalf};
 
 /// Bumped on every breaking change of the extension API (0016 §2). Independent of the
 /// capability versions an extension negotiates on the wire.
 pub const API_LEVEL: u32 = 1;
+
+/// The most bytes of a request or channel-open payload the core hands an extension (0016 §5);
+/// an extension may lower it for itself, never raise it.
+pub const MAX_PAYLOAD: usize = 64 * 1024;
+
+/// The most channels one session may hold for one extension (0016 §5); lowerable likewise.
+pub const MAX_CHANNELS: usize = 8;
+
+/// The future of a trait method: boxed, because the traits are used as `dyn` objects.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// How a session authenticated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,6 +288,8 @@ pub struct Capability {
     name: String,
     versions: Vec<u32>,
     wire_names: Vec<String>,
+    max_payload: usize,
+    max_channels: usize,
 }
 
 impl Capability {
@@ -282,6 +299,8 @@ impl Capability {
             name: name.to_owned(),
             versions: versions.to_vec(),
             wire_names: Vec::new(),
+            max_payload: MAX_PAYLOAD,
+            max_channels: MAX_CHANNELS,
         }
     }
 
@@ -294,6 +313,30 @@ impl Capability {
     {
         self.wire_names = names.into_iter().map(Into::into).collect();
         self
+    }
+
+    /// Lower the payload cap for this extension, to `bytes` at most [`MAX_PAYLOAD`].
+    #[must_use]
+    pub fn with_max_payload(mut self, bytes: usize) -> Capability {
+        self.max_payload = bytes.min(MAX_PAYLOAD);
+        self
+    }
+
+    /// Lower the channels one session may hold, to `n` at most [`MAX_CHANNELS`].
+    #[must_use]
+    pub fn with_max_channels(mut self, n: usize) -> Capability {
+        self.max_channels = n.min(MAX_CHANNELS);
+        self
+    }
+
+    /// The most payload bytes of a request or channel open this extension is given.
+    pub fn max_payload(&self) -> usize {
+        self.max_payload
+    }
+
+    /// The most channels a session may hold for this extension.
+    pub fn max_channels(&self) -> usize {
+        self.max_channels
     }
 
     pub fn name(&self) -> &str {
@@ -309,9 +352,142 @@ impl Capability {
     }
 }
 
+/// What an extension answers when a session offers its capability (0016 §3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Decision {
+    /// Agree `version`, with optional data for the answer's `Data` (0006 §6).
+    Accept {
+        version: u32,
+        data: Option<serde_json::Value>,
+    },
+    /// Leave the capability out of the answer; the reason goes to the log (0005 §3).
+    Decline(String),
+}
+
+impl Decision {
+    /// Agree `version`.
+    pub fn accept(version: u32) -> Decision {
+        Decision::Accept {
+            version,
+            data: None,
+        }
+    }
+
+    /// With `data` in the answer; no effect on a decline.
+    #[must_use]
+    pub fn with_data(self, data: serde_json::Value) -> Decision {
+        match self {
+            Decision::Accept { version, .. } => Decision::Accept {
+                version,
+                data: Some(data),
+            },
+            declined => declined,
+        }
+    }
+
+    /// Decline, for `reason`.
+    pub fn decline(reason: impl Into<String>) -> Decision {
+        Decision::Decline(reason.into())
+    }
+}
+
+/// One session, as an extension sees it: a cheap handle, cloned per call (0016 §4).
+#[derive(Debug, Clone)]
+pub struct SessionCtx {
+    id: u32,
+    principal: Option<Principal>,
+    facts: Arc<SessionFacts>,
+}
+
+impl SessionCtx {
+    #[doc(hidden)]
+    pub fn new(id: u32, principal: Option<Principal>, facts: SessionFacts) -> SessionCtx {
+        SessionCtx {
+            id,
+            principal,
+            facts: Arc::new(facts),
+        }
+    }
+
+    /// The session number of the log lines, `session#N`.
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// Who authenticated by key; `None` for a password session.
+    pub fn principal(&self) -> Option<&Principal> {
+        self.principal.as_ref()
+    }
+
+    /// What the server saw of the session.
+    pub fn facts(&self) -> &SessionFacts {
+        &self.facts
+    }
+}
+
+/// What an [`ExtChannel`] wraps: any duplex byte stream.
+trait Duplex: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Duplex for T {}
+
+/// An extension's channel: a byte stream. A write completes only when SSH has window for it,
+/// so a slow reader makes the peer wait; there is no queue in the core (0016 §5). Dropping it
+/// closes the channel.
+pub struct ExtChannel {
+    io: Box<dyn Duplex>,
+}
+
+impl ExtChannel {
+    #[doc(hidden)]
+    pub fn new<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(stream: S) -> ExtChannel {
+        ExtChannel {
+            io: Box::new(stream),
+        }
+    }
+
+    /// Read and write halves, to use from two tasks.
+    pub fn split(self) -> (ReadHalf<ExtChannel>, WriteHalf<ExtChannel>) {
+        tokio::io::split(self)
+    }
+}
+
+impl fmt::Debug for ExtChannel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ExtChannel")
+    }
+}
+
+impl AsyncRead for ExtChannel {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.io).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ExtChannel {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut *self.io).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.io).poll_shutdown(cx)
+    }
+}
+
 /// The server half of an extension (0016 §3). Registered with `server::Config::extensions`
-/// and run only if also named in `enabled_extensions`. Step 2 of the API: registration only;
-/// negotiation and traffic come with later steps, as defaulted methods.
+/// and run only if also named in `enabled_extensions`. Everything after `init` has a default,
+/// so later steps of the API add methods without breaking an extension (0016 §2).
 pub trait ServerExtension: Send + Sync + 'static {
     /// The capability: name, versions implemented, local wire names.
     fn capability(&self) -> Capability;
@@ -329,6 +505,71 @@ pub trait ServerExtension: Send + Sync + 'static {
     /// Called once at `Server::new` if the extension is enabled, with its settings object
     /// (`{}` when none were given). An error refuses the start.
     fn init(&self, settings: &serde_json::Value) -> Result<(), Error>;
+
+    /// Called per session when its client offered this capability and shares a version with
+    /// it, after authentication: agree one of `offered` (the versions both sides implement,
+    /// never empty) with optional answer data, or decline with a reason (0016 §3). Past the
+    /// request deadline it is a decline. The default agrees the highest.
+    fn accept<'a>(&'a self, ctx: &'a SessionCtx, offered: &'a [u32]) -> BoxFuture<'a, Decision> {
+        let _ = ctx;
+        Box::pin(async move {
+            match offered.iter().max() {
+                Some(v) => Decision::accept(*v),
+                None => Decision::decline("no common version"),
+            }
+        })
+    }
+
+    /// A global request `<local>@<domain>`, only for the local names this extension declared
+    /// and only in a session that agreed it. Awaited in order; past the request deadline the
+    /// reply is a failure. The default refuses.
+    fn global_request<'a>(
+        &'a self,
+        ctx: &'a SessionCtx,
+        local: &'a str,
+        payload: &'a [u8],
+    ) -> BoxFuture<'a, Result<Reply, Refusal>> {
+        let _ = (ctx, local, payload);
+        Box::pin(async { Err(Refusal::new(RefusalCode::Unavailable, "not supported")) })
+    }
+
+    /// A channel of a declared type, already confirmed; the extension owns it until this
+    /// returns (the channel then closes). An `Err` is logged: the open cannot be refused any
+    /// more (amendment A3). The default closes it.
+    fn channel<'a>(
+        &'a self,
+        ctx: &'a SessionCtx,
+        local: &'a str,
+        payload: &'a [u8],
+        channel: ExtChannel,
+    ) -> BoxFuture<'a, Result<(), Refusal>> {
+        let _ = (ctx, local, payload, channel);
+        Box::pin(async { Err(Refusal::new(RefusalCode::Unavailable, "not supported")) })
+    }
+}
+
+/// `cap` as the negotiation lists it (`extensions::Capability` holds `'static` names). The
+/// names are interned, so a process that builds many servers leaks each distinct capability
+/// once, not once per server.
+#[doc(hidden)]
+pub fn negotiation_capability(cap: &Capability) -> crate::extensions::Capability {
+    type Interned = (&'static str, &'static [u32]);
+    static CACHE: Mutex<BTreeMap<(String, Vec<u32>), Interned>> = Mutex::new(BTreeMap::new());
+    let (name, versions) = *CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry((cap.name.clone(), cap.versions.clone()))
+        .or_insert_with(|| {
+            (
+                Box::leak(cap.name.clone().into_boxed_str()),
+                Box::leak(cap.versions.clone().into_boxed_slice()),
+            )
+        });
+    crate::extensions::Capability {
+        name,
+        versions,
+        wire_names: !cap.wire_names.is_empty(),
+    }
 }
 
 /// The capability names of the built-in extensions and the planned ones: an extension may not
@@ -468,13 +709,15 @@ fn resolve_enabled<'a>(
 /// have what it `requires` (a built-in in `active_built_ins`, or another enabled
 /// extension) and accept its settings in `init`. Returns the enabled extensions in the
 /// order enabled. Nothing is `init`ed unless every check passes. A registered but not
-/// enabled extension is checked and otherwise left alone.
+/// enabled extension is checked and otherwise left alone. An enabled extension with wire
+/// names needs `has_domain` (0016 amendment A1).
 #[doc(hidden)]
 pub fn plan_registration(
     registered: &[Arc<dyn ServerExtension>],
     enabled: &[String],
     settings: &BTreeMap<String, serde_json::Value>,
     active_built_ins: &[&str],
+    has_domain: bool,
 ) -> Result<Vec<Arc<dyn ServerExtension>>, Error> {
     let by_name = check_all_registered(registered)?;
     if let Some(name) = settings.keys().find(|k| !by_name.contains_key(*k)) {
@@ -495,6 +738,16 @@ pub fn plan_registration(
                 format!("requires {missing}, which this server does not run"),
             ));
         }
+    }
+    if !has_domain
+        && let Some((name, _)) = run
+            .iter()
+            .find(|(_, ext)| !ext.capability().wire_names().is_empty())
+    {
+        return Err(config_error(
+            name,
+            "it has wire names, which need extension_domain",
+        ));
     }
     let empty = serde_json::json!({});
     for (name, ext) in &run {

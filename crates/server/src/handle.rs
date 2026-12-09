@@ -135,6 +135,14 @@ pub struct Config {
     /// The `host:port` to tell clients to use for QUIC, for a server whose UDP is published
     /// elsewhere. Empty: the host the client used, with the UDP port. Needs `quic`.
     pub quic_advertise: String,
+    /// How long an extension's `accept` or global request handler may take before the core
+    /// answers failure (0016 §5). Default 30 s.
+    #[cfg(feature = "ext")]
+    pub extension_request_timeout: Duration,
+    /// The most channels extensions may hold open across the whole server (0016 §5). Default
+    /// 1024.
+    #[cfg(feature = "ext")]
+    pub extension_max_channels: usize,
 }
 
 impl std::fmt::Debug for Config {
@@ -222,6 +230,10 @@ impl Default for Config {
             extension_settings: std::collections::BTreeMap::new(),
             quic: false,
             quic_advertise: String::new(),
+            #[cfg(feature = "ext")]
+            extension_request_timeout: Duration::from_secs(30),
+            #[cfg(feature = "ext")]
+            extension_max_channels: 1024,
         }
     }
 }
@@ -632,8 +644,7 @@ pub struct Server {
     extensions: Option<Negotiation>,
     /// The registered extensions that are enabled, initialised at `Server::new` (0016 §8).
     #[cfg(feature = "ext")]
-    #[allow(dead_code)] // read by the negotiation step
-    enabled_extensions: Vec<std::sync::Arc<dyn chisel_core::ext::ServerExtension>>,
+    ext_host: Arc<crate::ext::Host>,
     /// Dynamic mappings: `Some` in extension mode unless `no_mappings`.
     mappings: Option<Arc<crate::mappings::Hub>>,
     /// The VPN address pool and resolvers: `Some` with `vpn`.
@@ -668,23 +679,29 @@ impl Server {
             "extension_domain",
         )
         .map_err(Error::Extension)?;
-        let extensions = Negotiation::from_config(
-            config.extended,
-            &config.extension_domain,
-            capabilities(&config),
-        )
-        .map_err(Error::Extension)?;
+        #[cfg_attr(not(feature = "ext"), allow(unused_mut))]
+        let mut capabilities = capabilities(&config);
         #[cfg(feature = "ext")]
-        let enabled_extensions = chisel_core::ext::plan_registration(
-            &config.extensions,
-            &config.enabled_extensions,
-            &config.extension_settings,
-            &capabilities(&config)
-                .iter()
-                .map(|c| c.name)
-                .collect::<Vec<_>>(),
-        )
-        .map_err(|e| Error::Extension(e.to_string()))?;
+        let ext_host = {
+            let enabled = chisel_core::ext::plan_registration(
+                &config.extensions,
+                &config.enabled_extensions,
+                &config.extension_settings,
+                &capabilities.iter().map(|c| c.name).collect::<Vec<_>>(),
+                !config.extension_domain.is_empty(),
+            )
+            .map_err(|e| Error::Extension(e.to_string()))?;
+            let host = crate::ext::Host::new(
+                &enabled,
+                config.extension_request_timeout,
+                config.extension_max_channels,
+            );
+            capabilities.extend(host.capabilities());
+            Arc::new(host)
+        };
+        let extensions =
+            Negotiation::from_config(config.extended, &config.extension_domain, capabilities)
+                .map_err(Error::Extension)?;
         let log = Logger::new("server", config.verbose, config.log.clone());
         let pinned = pinned_users(non_empty(&config.auth)).map_err(Error::Auth)?;
         let users = Users::load(pinned, non_empty(&config.auth_file), log.clone())
@@ -740,7 +757,7 @@ impl Server {
             tls,
             extensions,
             #[cfg(feature = "ext")]
-            enabled_extensions,
+            ext_host,
             mappings,
             vpn,
             offer_local: offer_local(&config.vpn_offer_local)?,
@@ -896,6 +913,8 @@ impl Server {
             tls,
             backend: self.backend.clone(),
             extensions: self.extensions.clone(),
+            #[cfg(feature = "ext")]
+            ext: Some(self.ext_host.clone()),
             mappings: self.mappings.clone(),
             throttle: self.config.extended.then(|| {
                 crate::throttle::Throttle::new(

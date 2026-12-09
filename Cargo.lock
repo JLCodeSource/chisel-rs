@@ -442,6 +442,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "chisel-rs-ext-example"
+version = "0.0.0"
+dependencies = [
+ "chisel-rs-core",
+ "chisel-rs-russh",
+ "chisel-rs-server",
+ "chisel-rs-tunnel",
+ "chisel-test-keys",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "chisel-rs-russh"
 version = "0.65.5"
 dependencies = [

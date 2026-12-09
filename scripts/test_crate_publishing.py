@@ -34,8 +34,9 @@ LIBRARIES = ("core", "tunnel", "client", "server")
 # that use them as a path-only dev-dependency, which `cargo package` drops (crs-3cx5).
 DEV_ONLY = ("test-keys",)
 # Workspace binaries that are built and shipped by their own means, not published to crates.io
-# (crs-10g.5: the privileged TUN helper, installed by hand or by a package).
-UNPUBLISHED = ("tun-helper",)
+# (crs-10g.5: the privileged TUN helper, installed by hand or by a package; crs-6thm: the in-tree
+# example of the extension API, a test fixture).
+UNPUBLISHED = ("tun-helper", "ext-example")
 RUSSH = ROOT / "vendor" / "russh"
 
 
