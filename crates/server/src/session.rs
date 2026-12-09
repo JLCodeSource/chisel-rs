@@ -480,6 +480,7 @@ where
             identity: None,
             conn_cert: peer_cert,
             cert_login: None,
+            proxy_noted: false,
             phase: Phase::AwaitingConfig,
             agreed: Extensions::default(),
             vpn_mtu: None,
@@ -634,6 +635,8 @@ struct ChiselHandler {
     conn_cert: Option<PeerCert>,
     /// What the certificate bound this session to, once it signed in by it.
     cert_login: Option<CertPrincipal>,
+    /// Whether the missing-certificate line (decision 0006 §11.4) was logged for this connection.
+    proxy_noted: bool,
     phase: Phase,
     /// The extensions agreed in `config` (decision 0005); empty in compatible mode.
     agreed: Extensions,
@@ -1564,6 +1567,29 @@ impl ChiselHandler {
         Some(ids.find_cert(cert))
     }
 
+    /// Decision 0006 §11.4: `name` is an identity that signs in by certificate, and this
+    /// connection has none, as behind a TLS-terminating proxy or over `ws://`. Said once per
+    /// connection; a name that is no such identity says nothing.
+    fn note_missing_certificate(&mut self, name: &str) {
+        if self.proxy_noted {
+            return;
+        }
+        let binds = self
+            .options
+            .identities
+            .as_ref()
+            .and_then(|ids| ids.get(name))
+            .is_some_and(|i| !i.certs.is_empty());
+        if binds {
+            self.proxy_noted = true;
+            info!(
+                self.options.log,
+                "identity {name:?} needs a client certificate but this connection has none \
+                 (a TLS-terminating proxy?)"
+            );
+        }
+    }
+
     /// The second factor of a key login (decision 0006 §11.2): an identity that lists
     /// certificates needs the connection's certificate to bind it too, unless `require` is
     /// `any`; when it does bind it, the session records that. The refusal otherwise.
@@ -1581,13 +1607,17 @@ impl ChiselHandler {
             _ => None,
         };
         if bound.is_none() && !identity.require_any {
-            info!(
-                self.options.log,
-                "Login failed for key {} as identity {}: it also needs its client certificate ({})",
-                principal.fingerprint,
-                principal.name,
-                self.peer
-            );
+            if self.conn_cert.is_none() {
+                self.note_missing_certificate(&principal.name);
+            } else {
+                info!(
+                    self.options.log,
+                    "Login failed for key {} as identity {}: its client certificate does not bind it ({})",
+                    principal.fingerprint,
+                    principal.name,
+                    self.peer
+                );
+            }
             return Err(self.login_refused(user));
         }
         self.cert_login = bound;
@@ -1786,6 +1816,9 @@ impl Handler for ChiselHandler {
     /// ever, which is what Go's client expects of its first attempt.
     async fn auth_none(&mut self, user: &str) -> Result<Auth, Self::Error> {
         let Some(found) = self.bound_peer() else {
+            if self.conn_cert.is_none() {
+                self.note_missing_certificate(user);
+            }
             return Ok(self.refusal());
         };
         let bound = match found {
