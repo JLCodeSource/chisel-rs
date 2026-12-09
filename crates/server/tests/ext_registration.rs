@@ -54,6 +54,8 @@ impl ServerExtension for Fake {
 fn config(registered: Vec<Arc<Fake>>, enabled: &[&str]) -> Config {
     let mut c = Config::default();
     c.extended = true;
+    // The fakes have wire names, which an enabled extension needs a domain for (0016 A1).
+    c.extension_domain = "example.org".into();
     c.extensions = registered
         .into_iter()
         .map(|f| f as Arc<dyn ServerExtension>)
@@ -235,4 +237,31 @@ fn two_extensions_may_not_claim_the_same_wire_name() {
     b.capability = Capability::new("two", &[1]).with_wire_names(["shared"]);
     let m = refused(config(vec![Arc::new(a), Arc::new(b)], &[]));
     assert!(m.contains("two") && m.contains("wire name"));
+}
+
+#[test]
+fn enabling_an_extension_with_wire_names_needs_extension_domain() {
+    let mut c = config(vec![Arc::new(Fake::new("demo"))], &["demo"]);
+    c.extension_domain.clear();
+    let m = refused(c);
+    assert!(
+        m.contains("demo") && m.contains("wire names") && m.contains("extension_domain"),
+        "{m}"
+    );
+}
+
+#[test]
+fn an_extension_without_wire_names_needs_no_domain() {
+    let mut f = Fake::new("demo");
+    f.capability = Capability::new("demo", &[1]);
+    let mut c = config(vec![Arc::new(f)], &["demo"]);
+    c.extension_domain.clear();
+    Server::new(c).expect("starts");
+}
+
+#[test]
+fn a_registered_but_not_enabled_extension_needs_no_domain() {
+    let mut c = config(vec![Arc::new(Fake::new("demo"))], &[]);
+    c.extension_domain.clear();
+    Server::new(c).expect("starts");
 }
