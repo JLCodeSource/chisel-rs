@@ -262,6 +262,23 @@ privileges; the API narrows what a well-behaved one can touch but does not sandb
 | T-API-9 | **T**: a name collision with a built-in or Go's names | registration checks refuse duplicates and the reserved names; local names are composed with the session domain by the core (0016 §3) |
 | T-API-10 | **T**: an extension section pushed by the fleet admin | not pushable in v1; a section opts in with `pushable`, default false (0016 §12) |
 
+### 4.12 Role symmetry (0017, as designed, proposed)
+
+A new trust boundary: **a node accepts requests from a peer it dialed, and a client can accept connections.**
+Until now only a server performed what a peer asked (binding, dialing, forwarding); with 0017 a client, or a
+dialing server, may too, under the **peers file** (the client-side mirror of the identities file). Go peers
+never see any of it: every symmetric feature is extended-mode and negotiated (0005 §2, 0017 §1).
+
+| Id | Threat | Mitigation (design) |
+|---|---|---|
+| T-SYM-1 | **S/E**: a man-in-the-middle, or an unpinned server, makes a client bind or dial things | in extended mode a peers entry needs a pinned host key; **an unpinned session has no grants** and never reaches a peer feature (0017 §3.5, §6); nothing in the file is granted to a password or an anonymous server |
+| T-SYM-2 | **E**: a compromised or rogue server abuses what the client granted | deny by default (an absent peers file grants nothing); grants are the performer's, narrowed by the same rule objects, internal-address rule and deny-wins evaluator as the server side (0011 §3, 0013 §4, §10); live reload and revocation close the session (0017 §4) |
+| T-SYM-3 | **E**: confused deputy, a node relays one peer's grant to another | grants never compose: a grant is the performer's, for this session's principal only; relaying exists only through the hub of 0013 §6 and chains (0012), each with its own check (0017 §2) |
+| T-SYM-4 | **D/I**: an accepting client is a listener on the internet | opt-in (`--accept`, off by default, a Cargo feature, 0017 open question 6); the same throttle, unauthenticated cap, TLS and strict loader as the server (0017 §3.1); no password peers, so nothing weak is reachable |
+| T-SYM-5 | **E**: a downgrade or role confusion pulls a Go peer into a symmetric feature | the capability exchange decides and silence means plain chisel; SSH roles follow the dial direction, the handshake strings stay Go's (0017 §1, §2) |
+| T-SYM-6 | **T/E**: a local process reconfigures a server through its new control socket | a Unix socket, mode 0600, peer-credential checked, off by default, never TCP, no key material in any reply (0011 §8, 0017 §3.7); the same boundary as the client's today |
+| T-SYM-7 | **R**: a performing client's actions are unattributed | the performer logs what its peer asked, in the audit format of the server (0011 §7), with the peer's name and fingerprint from the file, never from the wire (0017 §3.4) |
+
 ## 5. Gaps filed as beads
 
 | Bead | Priority | Covers |
