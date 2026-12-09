@@ -3150,6 +3150,396 @@ pub(crate) mod tests {
         }
     }
 
+    mod cert_login {
+        //! Decision 0006 §11.2: a verified, bound client certificate signs in by SSH `none`,
+        //! with `identity` v2 and, when keys are listed too, both factors. Every session
+        //! here is a real TLS connection to the server, so the certificate is the one the
+        //! handshake verified.
+        use super::identity::{answer, offering, with_key};
+        use super::*;
+        use crate::identities::test_keys::*;
+        use crate::identities::tests::File;
+        use chisel_core::tls::{ClientTrust, server_config_trust};
+        use chisel_test_keys::TempFile;
+        use rcgen::{
+            BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+        };
+        use russh::MethodKind;
+        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+        use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+
+        struct Leaf {
+            der: CertificateDer<'static>,
+            key: KeyPair,
+        }
+
+        impl Leaf {
+            fn fingerprint(&self) -> String {
+                chisel_core::identities::PeerCert::from_der(&self.der)
+                    .unwrap()
+                    .fingerprint
+            }
+        }
+
+        fn pem(der: &CertificateDer<'_>) -> String {
+            use base64::Engine;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(der.as_ref());
+            let lines: Vec<&str> = b64
+                .as_bytes()
+                .chunks(64)
+                .map(|c| std::str::from_utf8(c).unwrap())
+                .collect();
+            format!(
+                "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+                lines.join("\n")
+            )
+        }
+
+        /// A CA, the server's certificate, and what a TLS client needs to trust the server.
+        struct Rig {
+            ca_file: TempFile,
+            issuer: Issuer<'static, KeyPair>,
+            server_cert: TempFile,
+            server_key: TempFile,
+            server_der: CertificateDer<'static>,
+        }
+
+        impl Rig {
+            fn new() -> Rig {
+                let key = KeyPair::generate().unwrap();
+                let mut p = CertificateParams::new(vec![]).unwrap();
+                p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+                let ca_der = p.self_signed(&key).unwrap().der().clone();
+                let issuer = Issuer::new(p, key);
+                let mut sp = CertificateParams::new(vec!["localhost".into()]).unwrap();
+                sp.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+                let skey = KeyPair::generate().unwrap();
+                let server_der = sp.self_signed(&skey).unwrap().der().clone();
+                Rig {
+                    ca_file: TempFile::new("cl-ca.pem", &pem(&ca_der)),
+                    issuer,
+                    server_cert: TempFile::new("cl-server.pem", &pem(&server_der)),
+                    server_key: TempFile::new("cl-server-key.pem", &skey.serialize_pem()),
+                    server_der,
+                }
+            }
+
+            /// A client certificate from the CA, with this DNS SAN.
+            fn leaf(&self, dns: &str) -> Leaf {
+                let mut p = CertificateParams::new(vec![dns.into()]).unwrap();
+                p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+                let key = KeyPair::generate().unwrap();
+                let der = p.signed_by(&key, &self.issuer).unwrap().der().clone();
+                Leaf { der, key }
+            }
+
+            /// `base` with TLS on, trusting the CA, and `identity` offered.
+            fn options(&self, ids: &Arc<Identities>) -> Options {
+                let config = server_config_trust(
+                    self.server_key.path(),
+                    self.server_cert.path(),
+                    ClientTrust::Ca(self.ca_file.path()),
+                    false,
+                )
+                .unwrap();
+                Options {
+                    identities: Some(ids.clone()),
+                    extensions: Some(Negotiation {
+                        capabilities: vec![chisel_core::identities::CAPABILITY],
+                        domain: None,
+                    }),
+                    tls: Some(Tls::Static(TlsAcceptor::from(config))),
+                    ..Options::default()
+                }
+            }
+
+            /// An SSH client over TLS presenting `leaf`.
+            async fn connect(
+                &self,
+                options: Options,
+                leaf: &Leaf,
+            ) -> (client::Handle<Client>, tokio::sync::oneshot::Sender<()>) {
+                let mut roots = RootCertStore::empty();
+                roots.add(self.server_der.clone()).unwrap();
+                let key = PrivateKeyDer::try_from(leaf.key.serialize_der()).unwrap();
+                let config = Arc::new(
+                    ClientConfig::builder()
+                        .with_root_certificates(roots)
+                        .with_client_auth_cert(vec![leaf.der.clone()], key)
+                        .unwrap(),
+                );
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let host = chisel_core::keys::PrivateKey::from_seed(b"cert-login").host_key();
+                let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+                tokio::spawn(async move {
+                    let _ = serve(listener, &host, options, async {
+                        let _ = stopped.await;
+                    })
+                    .await;
+                });
+                let tcp = TcpStream::connect(addr).await.unwrap();
+                let ws = chisel_tunnel::ws_upgrade_tls(
+                    tcp,
+                    &addr.to_string(),
+                    ServerName::try_from("localhost").unwrap(),
+                    config,
+                    "/",
+                    &[],
+                    0,
+                )
+                .await
+                .unwrap();
+                let handle =
+                    client::connect_stream(Arc::new(client::Config::default()), ws, Client)
+                        .await
+                        .unwrap();
+                (handle, stop)
+            }
+        }
+
+        fn ids(tag: &str, json: serde_json::Value) -> (File, Arc<Identities>) {
+            let file = File::new(&format!("session-cert-{tag}"), &json);
+            let ids = file.load();
+            (file, ids)
+        }
+
+        fn methods(result: &russh::client::AuthResult) -> (Vec<MethodKind>, bool) {
+            match result {
+                russh::client::AuthResult::Success => panic!("authenticated"),
+                russh::client::AuthResult::Failure {
+                    remaining_methods,
+                    partial_success,
+                } => (
+                    remaining_methods.iter().copied().collect(),
+                    *partial_success,
+                ),
+            }
+        }
+
+        const DNS: &str = "alice.example.org";
+
+        fn cert_only() -> serde_json::Value {
+            serde_json::json!({"alice": {"certs": [{"dns": DNS}], "remotes": ["*"]}})
+        }
+
+        /// The meaning of a bound certificate: `none` under its identity's name, or the empty
+        /// one, signs in; another name does not.
+        #[tokio::test]
+        async fn a_bound_certificate_signs_in_by_none() {
+            let rig = Rig::new();
+            let (_f, ids) = ids("none", cert_only());
+            let leaf = rig.leaf(DNS);
+            for user in ["", "alice"] {
+                let (mut handle, _stop) = rig.connect(rig.options(&ids), &leaf).await;
+                assert!(
+                    handle.authenticate_none(user).await.unwrap().success(),
+                    "{user:?}"
+                );
+            }
+            let (mut handle, _stop) = rig.connect(rig.options(&ids), &leaf).await;
+            let refused = handle.authenticate_none("bob").await.unwrap();
+            assert!(!refused.success());
+        }
+
+        /// A valid certificate no identity lists gets the usual refusal and the usual methods.
+        #[tokio::test]
+        async fn an_unbound_certificate_is_refused_none() {
+            let rig = Rig::new();
+            let (_f, ids) = ids("unbound", cert_only());
+            let (mut handle, _stop) = rig
+                .connect(rig.options(&ids), &rig.leaf("mallory.example.org"))
+                .await;
+            let none = handle.authenticate_none("").await.unwrap();
+            let (mut listed, partial) = methods(&none);
+            listed.sort_by_key(|m| format!("{m:?}"));
+            assert_eq!(
+                (listed, partial),
+                (vec![MethodKind::Password, MethodKind::PublicKey], false)
+            );
+        }
+
+        /// A certificate that matches two identities through different attributes binds none.
+        #[tokio::test]
+        async fn an_ambiguous_certificate_is_refused() {
+            let rig = Rig::new();
+            let leaf = rig.leaf(DNS);
+            let (_f, ids) = ids(
+                "ambiguous",
+                serde_json::json!({
+                    "alice": {"certs": [{"dns": DNS}]},
+                    "bob": {"certs": [{"fingerprint": leaf.fingerprint()}]},
+                }),
+            );
+            let (mut handle, _stop) = rig.connect(rig.options(&ids), &leaf).await;
+            assert!(!handle.authenticate_none("").await.unwrap().success());
+        }
+
+        /// `none` is accepted only for a bound certificate: without TLS, as behind a
+        /// terminating proxy, it is refused as before.
+        #[tokio::test]
+        async fn none_without_a_certificate_is_refused() {
+            let (_f, ids) = ids("plain", cert_only());
+            let options = Options {
+                identities: Some(ids.clone()),
+                ..Options::default()
+            };
+            let (mut handle, _stop) = connect_ssh(options).await;
+            assert!(!handle.authenticate_none("alice").await.unwrap().success());
+        }
+
+        /// §11.2: the session agrees `identity` v2, whose data names the certificate and, with
+        /// no key, no key; a client that offers only v1 is refused, as a key session without it.
+        #[tokio::test]
+        async fn a_certificate_session_agrees_identity_v2_with_the_cert_fingerprint() {
+            let rig = Rig::new();
+            let (_f, ids) = ids("v2", cert_only());
+            let leaf = rig.leaf(DNS);
+            let (mut handle, _stop) = rig.connect(rig.options(&ids), &leaf).await;
+            assert!(handle.authenticate_none("").await.unwrap().success());
+            let reply = handle
+                .global_request("config", &offering(r#"{"identity":[1,2]}"#))
+                .await
+                .unwrap();
+            assert_eq!(
+                answer(reply),
+                serde_json::json!({
+                    "V": 1,
+                    "Accept": {"identity": 2},
+                    "Data": {"identity": {"Name": "alice", "Cert": leaf.fingerprint()}},
+                })
+            );
+            let (mut v1, _stop) = rig.connect(rig.options(&ids), &leaf).await;
+            assert!(v1.authenticate_none("").await.unwrap().success());
+            let reply = v1
+                .global_request("config", &offering(r#"{"identity":[1]}"#))
+                .await
+                .unwrap();
+            assert_eq!(
+                reply,
+                GlobalRequestReply::Failure(b"identity extension not negotiated".to_vec())
+            );
+        }
+
+        fn both() -> serde_json::Value {
+            serde_json::json!({
+                "alice": {"keys": [alice().line], "certs": [{"dns": DNS}], "remotes": ["*"]},
+                "ci": {"keys": [ci().line], "remotes": ["*"]},
+            })
+        }
+
+        /// §11.2: with keys and certs listed, both are required: `none` is a partial success
+        /// that leaves `publickey`, and the key then completes the sign-in.
+        #[tokio::test]
+        async fn both_factors_are_required_by_default() {
+            let rig = Rig::new();
+            let (_f, ids) = ids("both", both());
+            let leaf = rig.leaf(DNS);
+            let (mut handle, _stop) = rig.connect(rig.options(&ids), &leaf).await;
+            let none = handle.authenticate_none("").await.unwrap();
+            assert_eq!(methods(&none), (vec![MethodKind::PublicKey], true));
+            assert!(with_key(&mut handle, "", alice()).await.success());
+            // The answer names both.
+            let reply = handle
+                .global_request("config", &offering(r#"{"identity":[1,2]}"#))
+                .await
+                .unwrap();
+            assert_eq!(
+                answer(reply)["Data"]["identity"],
+                serde_json::json!({
+                    "Name": "alice", "Key": alice().fingerprint, "Cert": leaf.fingerprint()
+                })
+            );
+        }
+
+        /// The key alone is not enough for an identity that needs both, nor is another
+        /// identity's key under this certificate.
+        #[tokio::test]
+        async fn a_key_without_its_certificate_is_refused() {
+            let rig = Rig::new();
+            let (_f, ids) = ids("keyonly", both());
+            // No certificate at all (plain connection).
+            let options = Options {
+                identities: Some(ids.clone()),
+                ..Options::default()
+            };
+            let (mut handle, _stop) = connect_ssh(options).await;
+            assert!(!with_key(&mut handle, "", alice()).await.success());
+            // A certificate that binds nothing.
+            let (mut handle, _stop) = rig
+                .connect(rig.options(&ids), &rig.leaf("mallory.example.org"))
+                .await;
+            assert!(!with_key(&mut handle, "", alice()).await.success());
+            // Alice's certificate with ci's key (ci needs no certificate, so it signs in as ci).
+            let (mut handle, _stop) = rig.connect(rig.options(&ids), &rig.leaf(DNS)).await;
+            assert!(with_key(&mut handle, "ci", ci()).await.success());
+        }
+
+        /// `"require": "any"` is the migration path: the key alone, or the certificate alone.
+        #[tokio::test]
+        async fn require_any_accepts_either_factor() {
+            let rig = Rig::new();
+            let mut json = both();
+            json["alice"]["require"] = "any".into();
+            let (_f, ids) = ids("any", json);
+            let (mut handle, _stop) = rig.connect(rig.options(&ids), &rig.leaf(DNS)).await;
+            assert!(handle.authenticate_none("").await.unwrap().success());
+            let options = Options {
+                identities: Some(ids.clone()),
+                ..Options::default()
+            };
+            let (mut handle, _stop) = connect_ssh(options).await;
+            assert!(with_key(&mut handle, "", alice()).await.success());
+        }
+
+        /// A key-only identity is unchanged by a certificate on the connection.
+        #[tokio::test]
+        async fn a_key_identity_ignores_the_connections_certificate() {
+            let rig = Rig::new();
+            let (_f, ids) = ids("keyid", both());
+            let (mut handle, _stop) = rig.connect(rig.options(&ids), &rig.leaf("x.example")).await;
+            let none = handle.authenticate_none("ci").await.unwrap();
+            assert!(!none.success());
+            assert!(with_key(&mut handle, "", ci()).await.success());
+        }
+
+        /// §11.3: unbinding the certificate and reloading closes the live session with the line
+        /// §5 defines for keys.
+        #[tokio::test]
+        async fn removing_the_binding_closes_the_session() {
+            let rig = Rig::new();
+            let (file, ids) = ids("unbind", cert_only());
+            let leaf = rig.leaf(DNS);
+            let (log, lines) = captured();
+            let options = Options {
+                log,
+                ..rig.options(&ids)
+            };
+            let (mut handle, _stop) = rig.connect(options, &leaf).await;
+            assert!(handle.authenticate_none("").await.unwrap().success());
+            let reply = handle
+                .global_request("config", &offering(r#"{"identity":[2]}"#))
+                .await
+                .unwrap();
+            answer(reply);
+            file.rewrite(
+                &serde_json::json!({"alice": {"certs": [{"dns": "other.example.org"}]}})
+                    .to_string(),
+            );
+            ids.reload().unwrap();
+            wait_closed(&handle).await;
+            let want = format!(
+                "certificate {} for identity alice was revoked; closing",
+                leaf.fingerprint()
+            );
+            assert!(
+                lines.lock().unwrap().iter().any(|l| l.contains(&want)),
+                "{:?}",
+                lines.lock().unwrap()
+            );
+        }
+    }
+
     mod vpn {
         //! Decision 0007 §2.1, §2.2, §2.4, §7: `vpn-setup@D` and `vpn-packets@D`.
 
