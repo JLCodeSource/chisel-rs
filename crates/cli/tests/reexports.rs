@@ -63,3 +63,13 @@ pin_fns!(
     #[cfg(feature = "client")]
     chisel_rs_client_vpn_keeps_its_functions: chisel_rs::client::vpn => packet_device
 );
+
+pins!(
+    #[cfg(feature = "ext")]
+    chisel_rs_ext_keeps_its_names: chisel_rs::ext => AuthMethod, Error, Principal, Refusal, RefusalCode, Reply, SessionFacts
+);
+
+pin_fns!(
+    #[cfg(feature = "ext")]
+    chisel_rs_ext_keeps_its_constants: chisel_rs::ext => API_LEVEL
+);

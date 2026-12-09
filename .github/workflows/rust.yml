@@ -80,6 +80,9 @@ jobs:
       - run: cargo test -p chisel-rs-client --features vpn
       - run: cargo clippy -p chisel-rs --all-targets --features vpn -- -D warnings
       - run: cargo test -p chisel-rs --features vpn --test tun_fd
+      # The additive, experimental `ext` feature (decision 0016) is off above: build and test it on too.
+      - run: cargo clippy -p chisel-rs --all-targets --features ext -- -D warnings
+      - run: cargo test -p chisel-rs --features ext
       # The embedding example (decision 0004) must keep running, not just compiling.
       - run: cargo run -p chisel-rs --example embed
       - name: Release binary is where the conformance matrix looks
@@ -156,6 +159,9 @@ jobs:
       - run: cargo test -p chisel-rs-client --features vpn
       - run: cargo clippy -p chisel-rs --all-targets --features vpn -- -D warnings
       - run: cargo test -p chisel-rs --features vpn --test tun_fd
+      # The additive, experimental `ext` feature, on (decision 0016).
+      - run: cargo clippy -p chisel-rs --all-targets --features ext -- -D warnings
+      - run: cargo test -p chisel-rs --features ext
       - run: cargo build --release
 
   tun:
@@ -287,7 +293,8 @@ jobs:
           tool: cargo-semver-checks@0.52.0
       - run: cargo semver-checks --package chisel-rs --package chisel-rs-server --package chisel-rs-client --package chisel-rs-core
       # The additive `vpn` feature (crs-10g.3) is off above. A feature the baseline lacks is
-      # ignored there, so this checks the API with it on against the same release.
+      # ignored there, so this checks the API with it on against the same release. The same run
+      # covers the additive, experimental `ext` feature (decision 0016).
       - run: cargo semver-checks --all-features --package chisel-rs --package chisel-rs-server --package chisel-rs-client --package chisel-rs-core
 
   semver-gate:

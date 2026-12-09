@@ -30,6 +30,8 @@ pub mod config;
 pub mod duration;
 #[doc(hidden)]
 pub mod errno;
+#[cfg(feature = "ext")]
+pub mod ext;
 pub mod extensions;
 #[doc(hidden)]
 pub mod keepalive;

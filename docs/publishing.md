@@ -218,6 +218,11 @@ narrow the check. `scripts/test_semver_checks.py` keeps `chisel_core::log` showi
 the items `chisel_rs::log` re-exports. `chisel-rs-tunnel` and `chisel-rs-russh` are not
 checked, as `chisel_rs` re-exports nothing of theirs.
 
+The same all-features run covers the experimental `ext` feature (decision 0016): its types
+live in `chisel-rs-core`'s `ext` module, visible only with the feature on, and the baseline
+release has neither, so the check starts guarding them from the first release that has them.
+`API_LEVEL` is the promise of record while `ext` is experimental.
+
 One gap remains: the check cannot see a name dropped from the `pub use` lists in
 `crates/cli/src/lib.rs` (crs-t7mm).
 

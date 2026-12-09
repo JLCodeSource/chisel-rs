@@ -1,0 +1,105 @@
+//! The shared types of the extension API (decision 0016 §2, §4; crs-nqit): they exist behind
+//! the `ext` feature, with the documented shape. Experimental in 0.5: the shape may change in
+//! a minor release, with a bumped `API_LEVEL`.
+#![cfg(feature = "ext")]
+
+use chisel_rs::ext::{
+    API_LEVEL, AuthMethod, Error, Principal, Refusal, RefusalCode, Reply, SessionFacts,
+};
+
+#[test]
+fn the_api_level_starts_at_one() {
+    assert_eq!(API_LEVEL, 1);
+}
+
+#[test]
+fn a_principal_is_who_authenticated_and_what_they_were_granted() {
+    let p = Principal::new("alice", "SHA256:abc", "ssh-ed25519", AuthMethod::Key)
+        .with_grants(true, false, true);
+    assert_eq!(p.identity(), "alice");
+    assert_eq!(p.fingerprint(), "SHA256:abc");
+    assert_eq!(p.algorithm(), "ssh-ed25519");
+    assert_eq!(p.auth_method(), AuthMethod::Key);
+    assert!(p.has_remotes());
+    assert!(!p.has_vpn());
+    assert!(p.has_mappings());
+}
+
+#[test]
+fn a_principal_has_no_grants_until_given_some() {
+    let p = Principal::new(
+        "bob",
+        "SHA256:def",
+        "ecdsa-sha2-nistp256",
+        AuthMethod::Password,
+    );
+    assert_eq!(p.auth_method(), AuthMethod::Password);
+    assert!(!p.has_remotes() && !p.has_vpn() && !p.has_mappings());
+}
+
+#[test]
+fn session_facts_hold_what_the_server_saw() {
+    let peer = "192.0.2.7:4000".parse().unwrap();
+    let f = SessionFacts::new(Some(peer), 2)
+        .with_post_quantum(true)
+        .with_mtls_identity("client.example");
+    assert_eq!(f.peer_addr(), Some(peer));
+    assert!(f.post_quantum());
+    assert_eq!(f.mtls_identity(), Some("client.example"));
+    assert_eq!(f.version(), 2);
+}
+
+#[test]
+fn session_facts_default_to_nothing_verified() {
+    let f = SessionFacts::new(None, 1);
+    assert_eq!(f.peer_addr(), None);
+    assert!(!f.post_quantum());
+    assert_eq!(f.mtls_identity(), None);
+}
+
+#[test]
+fn a_refusal_carries_a_code_and_a_short_peer_message() {
+    let r = Refusal::new(RefusalCode::Denied, "no grant").with_detail("alice lacks vpn.l2");
+    assert_eq!(r.code(), RefusalCode::Denied);
+    assert_eq!(r.peer_message(), "no grant");
+    assert_eq!(r.detail(), Some("alice lacks vpn.l2"));
+    assert_eq!(Refusal::new(RefusalCode::Limit, "full").detail(), None);
+}
+
+#[test]
+fn the_peer_message_is_capped_and_stripped_of_control_characters() {
+    let r = Refusal::new(
+        RefusalCode::Invalid,
+        format!("a\nb\u{7}{}", "é".repeat(200)),
+    );
+    let m = r.peer_message();
+    assert!(m.len() <= 200, "{} bytes", m.len());
+    assert!(m.starts_with("ab") && !m.chars().any(char::is_control));
+    assert!(m.is_char_boundary(m.len()));
+}
+
+#[test]
+fn a_refusal_displays_its_code_and_peer_message_but_not_its_detail() {
+    let r = Refusal::new(RefusalCode::Unavailable, "try later").with_detail("secret-ish");
+    let text = r.to_string();
+    assert!(
+        text.contains("try later") && !text.contains("secret-ish"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_reply_is_a_payload() {
+    let r = Reply::new(vec![1, 2, 3]);
+    assert_eq!(r.payload(), &[1, 2, 3]);
+    assert_eq!(r.into_payload(), vec![1, 2, 3]);
+    assert!(Reply::default().payload().is_empty());
+}
+
+#[test]
+fn an_error_names_what_went_wrong() {
+    let e = Error::Config("bad mtu".into());
+    assert!(e.to_string().contains("bad mtu"), "{e}");
+    let boxed: Box<dyn std::error::Error + Send + Sync> = Box::new(Error::Failed("boom".into()));
+    assert!(boxed.to_string().contains("boom"));
+}
