@@ -3,9 +3,13 @@
 //! client's relay and its tests share them. chisel-rs only; nothing here touches the wire.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
 use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 
 use crate::prefix::Prefix;
 
@@ -51,7 +55,8 @@ const MAX_SOURCES: usize = 1024;
 const MAX_SEEN: usize = 512;
 
 /// Which protocol a datagram belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Kind {
     Mdns,
     Ssdp,
@@ -420,6 +425,44 @@ pub fn ssdp_query(packet: &[u8], services: &Services) -> Result<String, Dropped>
         Ok(st.to_string())
     } else {
         Err(Dropped::NotAllowed)
+    }
+}
+
+/// What an offer asks the relay to carry (0013 §16.2): the kinds, and the service types
+/// (empty: the built-in list). Text form `KIND[,KIND][=TYPE;TYPE]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Discovery {
+    #[serde(rename = "Kinds")]
+    kinds: Vec<Kind>,
+    #[serde(rename = "Services", default, skip_serializing_if = "Vec::is_empty")]
+    services: Vec<String>,
+}
+
+impl Discovery {
+    pub fn new(kinds: Vec<Kind>, services: Vec<String>) -> Discovery {
+        Discovery { kinds, services }
+    }
+
+    pub fn kinds(&self) -> &[Kind] {
+        &self.kinds
+    }
+
+    pub fn services(&self) -> &[String] {
+        &self.services
+    }
+}
+
+impl FromStr for Discovery {
+    type Err = String;
+
+    fn from_str(_s: &str) -> Result<Discovery, String> {
+        todo!()
+    }
+}
+
+impl fmt::Display for Discovery {
+    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        todo!()
     }
 }
 
@@ -866,6 +909,45 @@ mod tests {
         assert_eq!(
             g.admit("192.168.1.9".parse().unwrap(), &big, t0),
             Err(Dropped::TooBig)
+        );
+    }
+
+    #[test]
+    fn discovery_reads_and_writes_its_kinds_and_services() {
+        let d: Discovery = "mdns,ssdp=_IPP._tcp;upnp:rootdevice".parse().unwrap();
+        assert_eq!(d.kinds(), [Kind::Mdns, Kind::Ssdp]);
+        assert_eq!(d.services(), ["_ipp._tcp", "upnp:rootdevice"]);
+        assert_eq!(d.to_string(), "mdns,ssdp=_ipp._tcp;upnp:rootdevice");
+        let bare: Discovery = "mdns".parse().unwrap();
+        assert!(bare.services().is_empty());
+        assert_eq!(bare.to_string(), "mdns");
+    }
+
+    #[test]
+    fn a_bad_discovery_is_an_error_not_a_default() {
+        for bad in [
+            "",
+            "dns",
+            "mdns,mdns",
+            "mdns=",
+            "=_ipp._tcp",
+            "mdns=_ipp._tcp;;x",
+            "mdns,",
+        ] {
+            assert!(bad.parse::<Discovery>().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn discovery_round_trips_the_wire() {
+        let d: Discovery = "ssdp=upnp:rootdevice".parse().unwrap();
+        let json = serde_json::to_string(&d).unwrap();
+        assert_eq!(json, r#"{"Kinds":["ssdp"],"Services":["upnp:rootdevice"]}"#);
+        assert_eq!(serde_json::from_str::<Discovery>(&json).unwrap(), d);
+        let bare: Discovery = "mdns".parse().unwrap();
+        assert_eq!(
+            serde_json::to_string(&bare).unwrap(),
+            r#"{"Kinds":["mdns"]}"#
         );
     }
 }

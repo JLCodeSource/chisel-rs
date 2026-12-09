@@ -204,6 +204,9 @@ pub struct Rule {
     pub domains: Vec<String>,
     /// Only on an `offer` rule with `domains` (0013 §15.4): the resolvers its offers may name.
     pub resolvers: Vec<IpAddr>,
+    /// Only on an `offer` rule (0013 §16.2): the discovery relay kinds and service types it
+    /// lets an offer ask for; `None`: no discovery.
+    pub discovery: Option<crate::discovery::Discovery>,
 }
 
 pub(crate) fn parse_proto(s: &str) -> Result<Proto, String> {
@@ -288,6 +291,7 @@ impl Rule {
                         .map_err(|_| format!("resolver {r:?} is not an IP address"))
                 })
                 .collect::<Result<_, _>>()?,
+            discovery: None,
         })
     }
 
@@ -328,6 +332,7 @@ impl FromStr for Rule {
             proto,
             domains: Vec::new(),
             resolvers: Vec::new(),
+            discovery: None,
         })
     }
 }

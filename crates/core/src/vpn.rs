@@ -133,6 +133,7 @@ impl AllowEntry {
             proto: self.proto,
             domains: Vec::new(),
             resolvers: Vec::new(),
+            discovery: None,
         }
     }
 }
@@ -784,6 +785,22 @@ mod tests {
                     "{place}: {err}"
                 );
             }
+        }
+    }
+
+    /// 0013 §16.2: `discovery` belongs to an `offer` rule alone.
+    #[test]
+    fn discovery_loads_only_on_an_offer_rule() {
+        let rule = serde_json::json!([{"to": "192.168.1.0/24", "discovery": ["mdns"]}]);
+        assert!(policy_json(serde_json::json!({"offer": rule.clone()})).is_ok());
+        for place in ["reach", "deny"] {
+            let mut policy = serde_json::json!({"allow": ["10.0.0.0/8"]});
+            policy[place] = rule.clone();
+            let err = policy_json(policy).unwrap_err();
+            assert!(
+                err.contains("discovery") && err.contains("offer"),
+                "{place}: {err}"
+            );
         }
     }
 
