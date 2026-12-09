@@ -109,7 +109,8 @@ pub mod log {
 #[cfg(feature = "ext")]
 pub mod ext {
     pub use chisel_core::ext::{
-        API_LEVEL, AuthMethod, Error, Principal, Refusal, RefusalCode, Reply, SessionFacts,
+        API_LEVEL, AuthMethod, Capability, Error, Principal, Refusal, RefusalCode, Reply,
+        ServerExtension, SessionFacts,
     };
 }
 
