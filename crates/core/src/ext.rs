@@ -408,6 +408,7 @@ fn check_registered(ext: &dyn ServerExtension) -> Result<Capability, Error> {
 }
 
 type Registered<'a> = BTreeMap<String, &'a Arc<dyn ServerExtension>>;
+type Enabled<'a> = Vec<(&'a str, &'a Arc<dyn ServerExtension>)>;
 
 /// Check every registered extension, whether enabled or not, and index them by name.
 fn check_all_registered(registered: &[Arc<dyn ServerExtension>]) -> Result<Registered<'_>, Error> {
@@ -449,8 +450,8 @@ fn check_all_registered(registered: &[Arc<dyn ServerExtension>]) -> Result<Regis
 fn resolve_enabled<'a>(
     by_name: &Registered<'a>,
     enabled: &'a [String],
-) -> Result<Vec<(&'a str, &'a Arc<dyn ServerExtension>)>, Error> {
-    let mut run: Vec<(&str, &Arc<dyn ServerExtension>)> = Vec::new();
+) -> Result<Enabled<'a>, Error> {
+    let mut run = Enabled::new();
     for name in enabled {
         let ext = by_name
             .get(name)
