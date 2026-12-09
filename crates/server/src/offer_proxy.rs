@@ -2,8 +2,9 @@
 //! the server host connects to one of them for an IP literal inside an offer; the proxy opens
 //! a flow to the client that owns it ([`Offers::open`]) and pipes the two. The SOCKS5 proxy
 //! also serves `UDP ASSOCIATE`: each destination of an association is a `vpn-udp@D` flow to
-//! its owner. Names are not resolved, and nothing outside the offers is reached, never
-//! through the server's own network (§8).
+//! its owner. A host name goes to the owner of the offer whose domains answer for it, which
+//! resolves it (§15.2); this server resolves nothing, and nothing outside the offers is
+//! reached, never through the server's own network (§8).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -157,32 +158,60 @@ where
     }
 }
 
-/// An IP literal's destination, or `None` for a name (not resolved, 0013 §5).
-fn literal(host: &str, port: u16) -> Option<std::net::SocketAddr> {
-    host.parse::<IpAddr>()
-        .ok()
-        .map(|ip| std::net::SocketAddr::new(ip, port))
+/// Where a proxy request asks to go: an address, or a host name the owner of an offer
+/// resolves (0013 §15.2); this server resolves nothing.
+enum Wanted {
+    Addr(SocketAddr),
+    Name(String, u16),
+}
+
+impl Wanted {
+    fn new(host: &str, port: u16) -> Wanted {
+        match host.parse::<IpAddr>() {
+            Ok(ip) => Wanted::Addr(SocketAddr::new(ip, port)),
+            Err(_) => Wanted::Name(host.to_owned(), port),
+        }
+    }
+
+    /// Open a TCP flow to it for `who`.
+    async fn open(&self, offers: &Offers, who: Option<&str>) -> Result<Flow, FlowError> {
+        match self {
+            Wanted::Addr(dst) => offers.open_as(who, *dst, Proto::Tcp).await,
+            Wanted::Name(name, port) => offers.open_name_as(who, name, *port, Proto::Tcp).await,
+        }
+    }
+}
+
+impl std::fmt::Display for Wanted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Wanted::Addr(dst) => write!(f, "{dst}"),
+            Wanted::Name(name, port) => write!(f, "{name}:{port}"),
+        }
+    }
+}
+
+/// An IP literal's destination, or `None` for a name: a datagram to a name is dropped.
+fn literal(host: &str, port: u16) -> Option<SocketAddr> {
+    match Wanted::new(host, port) {
+        Wanted::Addr(dst) => Some(dst),
+        Wanted::Name(..) => None,
+    }
 }
 
 async fn socks_session<S>(conn: &mut S, who: Option<&str>, offers: &Offers) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let dst = match socks::accept(conn).await? {
-        Target::Ip(dst) => dst,
-        Target::Domain(name, port) => match literal(&name, port) {
-            Some(dst) => dst,
-            None => {
-                socks::reply(conn, socks::ADDRESS_NOT_SUPPORTED, None).await?;
-                return Err(io::Error::other(format!("{name}: names are not resolved")));
-            }
-        },
+    let wanted = match socks::accept(conn).await? {
+        Target::Ip(dst) => Wanted::Addr(dst),
+        Target::Domain(name, port) => Wanted::new(&name, port),
     };
-    let mut flow = match offers.open_as(who, dst, Proto::Tcp).await {
+    let mut flow = match wanted.open(offers, who).await {
         Ok(flow) => flow,
         Err(e) => {
             socks::reply(conn, e.socks_code(), None).await?;
-            return Err(failed(dst, &e));
+            return Err(failed(&wanted, &e));
         }
     };
     socks::reply(conn, socks::SUCCESS, None).await?;
@@ -280,14 +309,12 @@ async fn http_session(conn: TcpStream, offers: &Offers) -> io::Result<()> {
         None
     };
     let revoked = revoked(offers, who.as_deref());
-    let Some(dst) = literal(&host, port) else {
-        return respond(&mut conn, BAD_REQUEST).await;
-    };
-    let mut flow = match offers.open_as(who.as_deref(), dst, Proto::Tcp).await {
+    let wanted = Wanted::new(&host, port);
+    let mut flow = match wanted.open(offers, who.as_deref()).await {
         Ok(flow) => flow,
         Err(e) => {
             respond(&mut conn, status_of(&e)).await?;
-            return Err(failed(dst, &e));
+            return Err(failed(&wanted, &e));
         }
     };
     conn.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
@@ -329,20 +356,21 @@ fn proxy_login(head: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
 
 fn status_of(e: &FlowError) -> Status {
     match e.http_status() {
+        400 => BAD_REQUEST,
         403 => Status(403, "Forbidden"),
         503 => Status(503, "Service Unavailable"),
         _ => Status(502, "Bad Gateway"),
     }
 }
 
-fn failed(dst: std::net::SocketAddr, e: &FlowError) -> io::Error {
-    io::Error::other(format!("CONNECT {dst}: {e}"))
+fn failed(wanted: &Wanted, e: &FlowError) -> io::Error {
+    io::Error::other(format!("CONNECT {wanted}: {e}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::offer_flows::tests::{consumers, offering, offering_with, sock};
+    use crate::offer_flows::tests::{consumers, offering, offering_named, offering_with, sock};
     use chisel_core::log::Logger;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -430,23 +458,105 @@ mod tests {
         (addr, fake, Guard(task, attached))
     }
 
-    /// A SOCKS5 `CONNECT` to an IPv4 destination: the reply code, and the stream.
-    async fn socks_connect(proxy: std::net::SocketAddr, dst: &str) -> (u8, TcpStream) {
-        let dst = sock(dst);
+    /// A SOCKS5 `CONNECT` whose address field is `atyp_addr` (the type byte, then the address)
+    /// and port `port`: the reply code, and the stream.
+    async fn socks_request(
+        proxy: std::net::SocketAddr,
+        atyp_addr: &[u8],
+        port: u16,
+    ) -> (u8, TcpStream) {
         let mut conn = TcpStream::connect(proxy).await.unwrap();
         conn.write_all(&[5, 1, 0]).await.unwrap();
         let mut method = [0u8; 2];
         conn.read_exact(&mut method).await.unwrap();
-        let std::net::IpAddr::V4(ip) = dst.ip() else {
-            panic!("v4 only")
-        };
-        let mut req = vec![5, 1, 0, 1];
-        req.extend(ip.octets());
-        req.extend(dst.port().to_be_bytes());
+        let mut req = vec![5, 1, 0];
+        req.extend(atyp_addr);
+        req.extend(port.to_be_bytes());
         conn.write_all(&req).await.unwrap();
         let mut reply = [0u8; 10];
         conn.read_exact(&mut reply).await.unwrap();
         (reply[1], conn)
+    }
+
+    /// A SOCKS5 `CONNECT` to an IPv4 destination: the reply code, and the stream.
+    async fn socks_connect(proxy: std::net::SocketAddr, dst: &str) -> (u8, TcpStream) {
+        let dst = sock(dst);
+        let std::net::IpAddr::V4(ip) = dst.ip() else {
+            panic!("v4 only")
+        };
+        let mut addr = vec![1];
+        addr.extend(ip.octets());
+        socks_request(proxy, &addr, dst.port()).await
+    }
+
+    /// A SOCKS5 `CONNECT` to a host name: the reply code, and the stream.
+    async fn socks_connect_name(
+        proxy: std::net::SocketAddr,
+        name: &str,
+        port: u16,
+    ) -> (u8, TcpStream) {
+        let mut addr = vec![3, u8::try_from(name.len()).unwrap()];
+        addr.extend(name.as_bytes());
+        socks_request(proxy, &addr, port).await
+    }
+
+    /// 0013 §15.2: a SOCKS5 `CONNECT` to a name under an offered domain is resolved by the
+    /// owner, so the server sends the name, never an address.
+    #[tokio::test]
+    async fn socks_connects_to_a_name_the_owner_resolves() {
+        let (addr, fake, _g) = proxy_over(true, offering_named(&["@local -> *.home.lan"])).await;
+        let (code, mut conn) = socks_connect_name(addr, "nas.home.lan", 22).await;
+        assert_eq!(code, socks::SUCCESS);
+        conn.write_all(b"hello").await.unwrap();
+        let mut got = [0u8; 5];
+        conn.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"hello");
+        assert_eq!(
+            *fake.names.lock().unwrap(),
+            [(Proto::Tcp, "nas.home.lan".to_owned(), 22)]
+        );
+        assert!(fake.opened.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn socks_refuses_a_name_no_offer_answers_for_or_policy_denies() {
+        let (addr, fake, _g) = proxy_over(true, offering_named(&["@local -> *.home.lan"])).await;
+        assert_eq!(
+            socks_connect_name(addr, "example.com", 443).await.0,
+            socks::ADDRESS_NOT_SUPPORTED
+        );
+        let (addr2, fake2, _g2) =
+            proxy_over(true, offering_named(&["@local -> *.other.lan"])).await;
+        assert_eq!(
+            socks_connect_name(addr2, "nas.home.lan", 22).await.0,
+            socks::NOT_ALLOWED
+        );
+        assert!(fake.names.lock().unwrap().is_empty());
+        assert!(fake2.names.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn http_connects_to_a_name_the_owner_resolves_and_answers_failures_by_status() {
+        let (addr, fake, _g) = proxy_over(false, offering_named(&["@local -> *.home.lan"])).await;
+        let (status, mut conn) = http_connect(addr, "nas.home.lan:22").await;
+        assert_eq!(status, "HTTP/1.1 200 Connection established");
+        conn.write_all(b"hello").await.unwrap();
+        let mut got = [0u8; 5];
+        conn.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"hello");
+        assert_eq!(
+            *fake.names.lock().unwrap(),
+            [(Proto::Tcp, "nas.home.lan".to_owned(), 22)]
+        );
+        assert_eq!(
+            http_connect(addr, "example.com:443").await.0,
+            "HTTP/1.1 400 Bad Request"
+        );
+        let (addr2, _f, _g2) = proxy_over(false, offering_named(&["@local -> *.other.lan"])).await;
+        assert_eq!(
+            http_connect(addr2, "nas.home.lan:22").await.0,
+            "HTTP/1.1 403 Forbidden"
+        );
     }
 
     /// 0013 §5: a SOCKS5 `CONNECT` into an offer reaches its owner.
