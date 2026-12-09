@@ -207,6 +207,9 @@ pub struct Rule {
     /// Only on an `offer` rule (0013 §16.2): the discovery relay kinds and service types it
     /// lets an offer ask for; `None`: no discovery.
     pub discovery: Option<crate::discovery::Discovery>,
+    /// Only on a `reach` rule (0013 §16.2): the consumer opts in to the offerer's discovery
+    /// frames for the hosts the rule covers.
+    pub discover: bool,
 }
 
 pub(crate) fn parse_proto(s: &str) -> Result<Proto, String> {
@@ -309,6 +312,7 @@ impl Rule {
                 })
                 .collect::<Result<_, _>>()?,
             discovery: None,
+            discover: false,
         })
     }
 
@@ -350,6 +354,7 @@ impl FromStr for Rule {
             domains: Vec::new(),
             resolvers: Vec::new(),
             discovery: None,
+            discover: false,
         })
     }
 }

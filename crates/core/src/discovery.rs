@@ -566,6 +566,23 @@ impl fmt::Display for Discovery {
     }
 }
 
+/// Every address a datagram carries: A and AAAA records, or the `LOCATION` family of headers.
+/// Empty for anything that does not parse.
+pub fn addresses(_kind: Kind, _packet: &[u8]) -> Vec<IpAddr> {
+    todo!()
+}
+
+/// A frame of the `vpn-disc@D` channel (0013 §16.8): the kind and the datagram, as the body of
+/// a length-prefixed message (the length is the channel's).
+pub fn encode_frame(_kind: Kind, _payload: &[u8]) -> Vec<u8> {
+    todo!()
+}
+
+/// The kind and datagram of a frame body; `None` for an unknown kind or an empty body.
+pub fn decode_frame(_body: &[u8]) -> Option<(Kind, &[u8])> {
+    todo!()
+}
+
 /// A token bucket.
 #[derive(Debug, Clone)]
 pub struct Bucket {
@@ -1065,5 +1082,42 @@ mod tests {
             serde_json::to_string(&bare).unwrap(),
             r#"{"Kinds":["mdns"]}"#
         );
+    }
+
+    #[test]
+    fn the_addresses_of_a_datagram_are_listed() {
+        let (n, t, d) = a("192.168.1.20");
+        let ll: std::net::Ipv6Addr = "fe80::1".parse().unwrap();
+        let recs = vec![
+            ptr("_ipp._tcp.local", "Office._ipp._tcp.local"),
+            (n.into(), t, d),
+            ("printer.local".into(), 28, ll.octets().to_vec()),
+        ];
+        assert_eq!(
+            addresses(Kind::Mdns, &answer(recs)),
+            ["192.168.1.20".parse::<IpAddr>().unwrap(), ll.into()]
+        );
+        let p = ssdp(
+            "NOTIFY * HTTP/1.1",
+            &[
+                ("NT", "upnp:rootdevice"),
+                ("LOCATION", "http://192.168.1.9:80/d.xml"),
+            ],
+        );
+        assert_eq!(
+            addresses(Kind::Ssdp, &p),
+            ["192.168.1.9".parse::<IpAddr>().unwrap()]
+        );
+        assert!(addresses(Kind::Mdns, b"junk").is_empty());
+    }
+
+    #[test]
+    fn a_frame_round_trips_and_a_bad_one_is_none() {
+        for kind in [Kind::Mdns, Kind::Ssdp] {
+            let body = encode_frame(kind, b"payload");
+            assert_eq!(decode_frame(&body), Some((kind, &b"payload"[..])));
+        }
+        assert_eq!(decode_frame(&[]), None);
+        assert_eq!(decode_frame(&[9, 1, 2]), None);
     }
 }

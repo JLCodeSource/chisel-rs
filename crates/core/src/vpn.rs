@@ -134,6 +134,7 @@ impl AllowEntry {
             domains: Vec::new(),
             resolvers: Vec::new(),
             discovery: None,
+            discover: false,
         }
     }
 }
@@ -319,6 +320,13 @@ impl VpnPolicy {
         all.sort();
         all.dedup();
         all
+    }
+
+    /// Whether this identity, as a consumer, may see discovery of `ip` that `offerer` relays
+    /// (0013 §16.2): a `reach` rule that opts in with `discovery: true` names the offerer and
+    /// covers the host, and no `deny` does. A host rule only: ports and protocol play no part.
+    pub fn sees(&self, _offerer: &str, _ip: IpAddr) -> bool {
+        todo!()
     }
 
     /// Whether the identity has a VPN at all: it reaches through the server's egress, or it
@@ -802,6 +810,68 @@ mod tests {
                 "{place}: {err}"
             );
         }
+    }
+
+    fn reach_policy(rule: serde_json::Value, deny: serde_json::Value) -> VpnPolicy {
+        policy_json(serde_json::json!({"reach": [rule], "deny": deny})).unwrap()
+    }
+
+    /// 0013 §16.2: a `reach` rule opts in to discovery with `"discovery": true`; on any other
+    /// rule that value is refused, and a list of kinds stays an `offer` rule's.
+    #[test]
+    fn discovery_true_opts_a_reach_rule_in_and_only_a_reach_rule() {
+        let on = reach_policy(
+            serde_json::json!({"from": "lab", "to": "192.168.1.0/24", "discovery": true}),
+            serde_json::json!([]),
+        );
+        assert!(on.reach[0].discover);
+        let off = reach_policy(
+            serde_json::json!({"to": "192.168.1.0/24", "discovery": false}),
+            serde_json::json!([]),
+        );
+        assert!(!off.reach[0].discover);
+        let kinds = policy_json(
+            serde_json::json!({"reach": [{"to": "192.168.1.0/24", "discovery": ["mdns"]}]}),
+        );
+        assert!(kinds.unwrap_err().contains("discovery"));
+        for place in ["offer", "deny"] {
+            let mut policy = serde_json::json!({"allow": ["10.0.0.0/8"]});
+            policy[place] = serde_json::json!([{"to": "192.168.1.0/24", "discovery": true}]);
+            let err = policy_json(policy).unwrap_err();
+            assert!(
+                err.contains("discovery") && err.contains("reach"),
+                "{place}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_consumer_sees_a_hosts_discovery_only_through_an_opted_in_reach_rule() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let opted = reach_policy(
+            serde_json::json!({"from": "lab-*", "to": "192.168.1.0/24", "discovery": true}),
+            serde_json::json!([{"to": "192.168.1.66/32"}]),
+        );
+        assert!(opted.sees("lab-1", ip("192.168.1.9")));
+        assert!(!opted.sees("home", ip("192.168.1.9")), "another offerer");
+        assert!(!opted.sees("lab-1", ip("192.168.2.9")), "outside the rule");
+        assert!(!opted.sees("lab-1", ip("192.168.1.66")), "denied");
+        let plain = reach_policy(
+            serde_json::json!({"to": "192.168.1.0/24"}),
+            serde_json::json!([]),
+        );
+        assert!(
+            !plain.sees("lab-1", ip("192.168.1.9")),
+            "no opt-in, no discovery"
+        );
+        let ported = reach_policy(
+            serde_json::json!({"to": "192.168.1.0/24", "ports": "22", "discovery": true}),
+            serde_json::json!([]),
+        );
+        assert!(
+            !ported.sees("lab-1", ip("192.168.1.9")),
+            "a rule with ports covers no host"
+        );
     }
 
     /// 0007 §2: `vpn`, version 1, with wire names of its own.
