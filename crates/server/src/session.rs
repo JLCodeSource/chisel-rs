@@ -155,6 +155,8 @@ pub struct Options {
     pub vpn_dns: Vec<std::net::IpAddr>,
     /// `--vpn-offer` (decision 0013): the networks clients offer. `None`: no offers.
     pub vpn_offers: Option<Arc<crate::vpn::Offers>>,
+    /// `--quic` (decision 0008, amendment 1): the QUIC listener. `None`: no QUIC path.
+    pub quic: Option<Arc<crate::quic::Quic>>,
     /// `CHISEL_UDP_MAX_SIZE`, `_MAX_CONNS` and `_DEADLINE`: the limits of UDP forwarding on
     /// `chisel` channels, reverse UDP listeners and VPN UDP flows, read once at start.
     pub udp: Limits,
@@ -219,6 +221,7 @@ impl Default for Options {
             vpn: None,
             vpn_dns: Vec::new(),
             vpn_offers: None,
+            quic: None,
             udp: Limits::default(),
             tls: None,
             backend: None,
@@ -465,6 +468,7 @@ where
             udp_flows: Arc::default(),
             live_flows: Default::default(),
             offering: None,
+            quic: None,
             first_request: first_request.clone(),
             authenticated: authenticated.clone(),
             opened: opened.clone(),
@@ -611,6 +615,8 @@ struct ChiselHandler {
     live_flows: crate::vpn::LiveFlows,
     /// Set once this session has offered (0013 §2): the registry learns when it ends.
     offering: Option<OfferingSession>,
+    /// Set once this session asked for the QUIC endpoint (0008): the path ends with it.
+    quic: Option<crate::quic::QuicSession>,
     /// Set once the first request has arrived, to stop the config deadline.
     first_request: Arc<AtomicBool>,
     /// Notified once the client has authenticated: the config deadline starts then.
@@ -766,6 +772,7 @@ impl ChiselHandler {
             .filter(|c| c.name != identities::CAPABILITY.name || self.identity.is_some())
             .filter(|c| c.name != mappings_wire::CAPABILITY.name || self.mapping_policy().is_some())
             .filter(|c| c.name != vpn::OFFER_CAPABILITY.name || self.options.vpn_offers.is_some())
+            .filter(|c| c.name != chisel_core::quic::CAPABILITY.name || self.options.quic.is_some())
             .copied()
             .collect()
     }
@@ -879,6 +886,33 @@ impl ChiselHandler {
         self.options.vpn_offers.as_ref()?;
         self.agreed.version(vpn::OFFER_CAPABILITY.name)?;
         self.vpn_wire_name(vpn::OFFER)
+    }
+}
+
+impl ChiselHandler {
+    /// `quic-endpoint@<domain>` for this session, when it agreed `quic` with a server that
+    /// listens for it: otherwise the request is unknown to it.
+    fn quic_wire_name(&self) -> Option<String> {
+        self.options.quic.as_ref()?;
+        self.agreed.version(chisel_core::quic::CAPABILITY.name)?;
+        Some(vpn::wire_name(
+            chisel_core::quic::ENDPOINT,
+            self.agreed.domain()?,
+        ))
+    }
+
+    /// `quic-endpoint@D` (0008 §3): the endpoint, the certificate hash and a single-use token
+    /// bound to this session. One QUIC connection per session: a second request is refused.
+    fn quic_endpoint(&mut self) -> GlobalRequestReply {
+        let Some(quic) = self.options.quic.clone() else {
+            return GlobalRequestReply::Failure(Vec::new());
+        };
+        if self.quic.is_some() {
+            return GlobalRequestReply::Failure(b"quic: busy".to_vec());
+        }
+        let reply = quic.endpoint(self.id).encode();
+        self.quic = Some(crate::quic::QuicSession::new(quic, self.id));
+        GlobalRequestReply::Success(reply)
     }
 }
 
@@ -1615,6 +1649,9 @@ impl Handler for ChiselHandler {
         }
         if self.phase == Phase::Configured && self.vpn_offer_wire_name().as_deref() == Some(name) {
             return Ok(self.vpn_offer(data, session.handle()));
+        }
+        if self.phase == Phase::Configured && self.quic_wire_name().as_deref() == Some(name) {
+            return Ok(self.quic_endpoint());
         }
         Ok(match (self.phase, name) {
             (Phase::Configured, "ping") => GlobalRequestReply::Success(b"pong".to_vec()),

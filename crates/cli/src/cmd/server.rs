@@ -132,9 +132,28 @@ pub struct ServerArgs {
     /// Offer only hybrid post-quantum key exchange, in SSH and in TLS; requires --extended.
     #[arg(long)]
     pub require_pq: bool,
+    /// Serve a QUIC data path on the UDP port with the TCP port's number; requires --extended
+    /// and --extension-domain.
+    #[arg(long)]
+    pub quic: bool,
+    /// The host:port clients should use for QUIC when the UDP port is published elsewhere;
+    /// requires --quic.
+    #[arg(long)]
+    pub quic_advertise: Option<String>,
 }
 
 impl ServerArgs {
+    /// The QUIC flags given (decision 0008, amendment 1): extension flags with wire names.
+    fn quic_flags(&self) -> Vec<&'static str> {
+        [
+            (self.quic, "--quic"),
+            (self.quic_advertise.is_some(), "--quic-advertise"),
+        ]
+        .into_iter()
+        .filter_map(|(given, flag)| given.then_some(flag))
+        .collect()
+    }
+
     /// The extension flags given, as `--name` (decision 0005 §1): each is valid only with
     /// `--extended`. Each extension adds its own.
     pub fn extension_flags(&self) -> Vec<&'static str> {
@@ -178,6 +197,7 @@ impl ServerArgs {
         if self.require_pq {
             used.push("--require-pq");
         }
+        used.extend(self.quic_flags());
         used.extend(self.offer_flags());
         used
     }
@@ -199,6 +219,7 @@ impl ServerArgs {
             used.push("--vpn");
         }
         used.extend(self.offer_flags());
+        used.extend(self.quic_flags());
         used
     }
 
@@ -321,6 +342,8 @@ fn config(
     }
     config.vpn = args.vpn;
     config.require_pq = args.require_pq;
+    config.quic = args.quic;
+    config.quic_advertise = args.quic_advertise.clone().unwrap_or_default();
     config.vpn_pool = args.vpn_pool.clone();
     config.vpn_dns = args.vpn_dns.clone();
     config.vpn_policy = args.vpn_policy.clone().unwrap_or_default();
@@ -606,6 +629,33 @@ mod tests {
         assert_eq!(args.extension_flags(), ["--require-pq"]);
         assert!(config_of(&args).require_pq);
         assert!(!config_of(&ServerArgs::default()).require_pq);
+    }
+
+    /// crs-10g.10: `--quic` and `--quic-advertise` are extension flags with wire names, so
+    /// they need `--extension-domain`, and reach the config.
+    #[test]
+    fn quic_flags_are_extension_flags_that_need_the_domain() {
+        let args = ServerArgs {
+            extended: true,
+            quic: true,
+            quic_advertise: Some("example.org:443".into()),
+            ..ServerArgs::default()
+        };
+        assert_eq!(args.extension_flags(), ["--quic", "--quic-advertise"]);
+        assert_eq!(
+            args.flags_need_domain().unwrap_err(),
+            "flag --quic requires --extension-domain"
+        );
+        let args = ServerArgs {
+            extension_domain: Some("example.org".into()),
+            ..args
+        };
+        assert!(args.flags_need_domain().is_ok());
+        let config = config_of(&args);
+        assert!(config.quic);
+        assert_eq!(config.quic_advertise, "example.org:443");
+        let off = config_of(&ServerArgs::default());
+        assert!(!off.quic && off.quic_advertise.is_empty());
     }
 
     fn config_of(args: &ServerArgs) -> Config {

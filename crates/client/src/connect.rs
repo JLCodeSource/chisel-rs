@@ -370,6 +370,8 @@ pub struct Options<'a> {
     pub negotiated: Option<&'a Agreement>,
     /// `--require-pq`: offer only the hybrid post-quantum SSH key exchange.
     pub require_pq: bool,
+    /// `--quic`: ask for the QUIC data path (decision 0008, amendment 1).
+    pub quic: bool,
     /// VPN mode (decision 0007); `None` on a jump hop.
     pub vpn: Option<&'a Arc<Vpn>>,
     /// The client's dynamic mappings (decision 0011); `None` on a jump hop.
@@ -397,6 +399,7 @@ impl Default for Options<'_> {
             agreed: None,
             negotiated: None,
             require_pq: false,
+            quic: false,
             vpn: None,
             mappings: None,
         }
@@ -682,6 +685,18 @@ async fn run_session(
         .vpn
         .map(|v| tokio::spawn(v.clone().run(session.clone(), agreed.clone())));
     ending.tasks.extend(vpn.as_ref().map(|t| t.abort_handle()));
+    // Decision 0008, amendment 1: the QUIC data path, asked for once `quic` is agreed.
+    let quic =
+        (opts.quic && agreed.version(chisel_core::quic::CAPABILITY.name).is_some()).then(|| {
+            tokio::spawn(crate::quic::run(
+                session.clone(),
+                agreed.clone(),
+                server.host().to_owned(),
+                opts.require_pq,
+                log.clone(),
+            ))
+        });
+    ending.tasks.extend(quic.as_ref().map(|t| t.abort_handle()));
     if let Some(m) = opts.mappings {
         m.connected(&agreed);
     }

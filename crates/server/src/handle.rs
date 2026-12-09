@@ -127,6 +127,14 @@ pub struct Config {
     /// Each extension's settings object, by name; `{}` when absent.
     #[cfg(feature = "ext")]
     pub extension_settings: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Serve a QUIC data path next to the TCP listener, on the same port number (decision
+    /// 0008, amendment 1): clients that ask get an endpoint, a pinned certificate and a
+    /// single-use token over their SSH session. An extension setting: needs `extended` and
+    /// `extension_domain`. Off by default.
+    pub quic: bool,
+    /// The `host:port` to tell clients to use for QUIC, for a server whose UDP is published
+    /// elsewhere. Empty: the host the client used, with the UDP port. Needs `quic`.
+    pub quic_advertise: String,
 }
 
 impl std::fmt::Debug for Config {
@@ -154,7 +162,9 @@ impl std::fmt::Debug for Config {
             .field("vpn", &self.vpn)
             .field("vpn_pool", &self.vpn_pool)
             .field("vpn_dns", &self.vpn_dns)
-            .field("require_pq", &self.require_pq);
+            .field("require_pq", &self.require_pq)
+            .field("quic", &self.quic)
+            .field("quic_advertise", &self.quic_advertise);
         #[cfg(feature = "ext")]
         d.field(
             "extensions",
@@ -210,6 +220,8 @@ impl Default for Config {
             enabled_extensions: Vec::new(),
             #[cfg(feature = "ext")]
             extension_settings: std::collections::BTreeMap::new(),
+            quic: false,
+            quic_advertise: String::new(),
         }
     }
 }
@@ -427,6 +439,10 @@ fn load_consumers(
 /// [`Capability`] here, subject to its own settings and policy.
 fn capabilities(config: &Config) -> Vec<Capability> {
     let mut capabilities = Vec::new();
+    // Decision 0008, amendment 1: only a server with a QUIC listener.
+    if config.quic {
+        capabilities.push(chisel_core::quic::CAPABILITY);
+    }
     // Decision 0006 §6: only a server with key identities can bind one.
     if !config.identities.is_empty() {
         capabilities.push(chisel_core::identities::CAPABILITY);
@@ -458,7 +474,20 @@ fn domain_settings(config: &Config) -> Vec<&'static str> {
         set.push("vpn_offer");
     }
     set.extend(offer_settings(config));
+    set.extend(quic_settings(config));
     set
+}
+
+/// The QUIC settings of `config` that are set, by field name (decision 0008, amendment 1):
+/// `quic` has wire names, and its advertised address needs `quic`.
+fn quic_settings(config: &Config) -> Vec<&'static str> {
+    [
+        (config.quic, "quic"),
+        (!config.quic_advertise.is_empty(), "quic_advertise"),
+    ]
+    .into_iter()
+    .filter_map(|(set, name)| set.then_some(name))
+    .collect()
 }
 
 /// The settings of the offers (decision 0013) that are set apart from `vpn_offer` itself, by
@@ -539,6 +568,7 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
         set.push("vpn_policy");
     }
     set.extend(offer_settings(config));
+    set.extend(quic_settings(config));
     set
 }
 
@@ -829,7 +859,28 @@ impl Server {
                 }
             }
         }
+        let quic = if self.config.quic {
+            let udp = SocketAddr::new(addr.ip(), addr.port());
+            match crate::quic::Quic::start(
+                udp,
+                self.config.quic_advertise.clone(),
+                self.config.require_pq,
+                self.log.clone(),
+            ) {
+                Ok(quic) => {
+                    info!(self.log, "QUIC listening on udp://{}", quic.local_addr());
+                    Some(quic)
+                }
+                Err(e) => {
+                    stop_watchers();
+                    return Err(Error::Listen(std::io::Error::other(e)));
+                }
+            }
+        } else {
+            None
+        };
         let options = session::Options {
+            quic: quic.clone(),
             keepalive: self.config.keepalive,
             reverse: self.config.reverse,
             socks5: self.config.socks5,
@@ -867,6 +918,9 @@ impl Server {
                 result = session::serve(listener, &key, options, shutdown) => result,
                 _ = killed.wait_for(|k| *k) => Ok(()),
             };
+            if let Some(quic) = &quic {
+                quic.close();
+            }
             // The serve future, with the listener, is dropped by now, so nothing listens once
             // `wait` returns. Established SSH sessions run in tasks of their own and live on,
             // like Go's hijacked connections.

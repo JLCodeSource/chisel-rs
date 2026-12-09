@@ -51,6 +51,8 @@ pub mod policy;
 #[doc(hidden)]
 pub mod prefix;
 #[doc(hidden)]
+pub mod quic;
+#[doc(hidden)]
 pub mod redact;
 #[doc(hidden)]
 pub mod remote;

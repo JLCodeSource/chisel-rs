@@ -10,6 +10,7 @@ use chisel_client::{Client, Config, Error, Hop};
 use chisel_core::log::{LogSink, Record};
 use tokio::time::timeout;
 
+#[allow(dead_code)]
 mod common;
 use common::{LONG, echo, free_port, round_trips};
 

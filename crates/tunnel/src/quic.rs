@@ -1,0 +1,582 @@
+//! The QUIC data path's transport (decision 0008, amendment 1): a self-signed listener whose
+//! certificate the peer pins by hash, and the attach stream that ties a QUIC connection to
+//! the SSH session whose token it presents. Slice 1: no tunnel data flows yet; every stream
+//! after the attach stream and every datagram is refused.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use chisel_core::quic::{
+    ALPN, Refusal, STATUS_ATTACHED, STATUS_REFUSED, TOKEN_LEN, TokenStore, cert_sha256,
+    decode_attach,
+};
+use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, aws_lc_rs};
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::{CertificateError, DigitallySignedStruct, SignatureScheme};
+use tokio::sync::{Semaphore, mpsc};
+
+/// The QUIC connection type, for the crates that hold one.
+pub use quinn::Connection;
+
+/// The server name sent in the handshake. Trust comes from the pin, not the name.
+const SERVER_NAME: &str = "chisel";
+
+/// Application error codes on a closed connection or stream.
+const CODE_REFUSED: u32 = 1;
+
+/// How many connections may be mid-handshake or unattached at once (0008 §9).
+const MAX_UNATTACHED: usize = 64;
+
+/// quinn's keepalive and idle timeout (0008 §6): NAT mappings stay open, a dead path is noticed.
+const KEEP_ALIVE: Duration = Duration::from_secs(15);
+const MAX_IDLE: Duration = Duration::from_secs(60);
+
+/// What a [`Listener`] is told to do.
+#[derive(Debug, Clone, Copy)]
+pub struct Settings {
+    /// `--require-pq`: only the hybrid post-quantum TLS groups (amendment 1, A2).
+    pub require_pq: bool,
+    /// How long a connection may take to attach after its handshake (0008 §4).
+    pub attach_deadline: Duration,
+    /// How long a token stays valid (0008 §3).
+    pub token_lifetime: Duration,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            require_pq: false,
+            attach_deadline: chisel_core::quic::ATTACH_DEADLINE,
+            token_lifetime: chisel_core::quic::TOKEN_LIFETIME,
+        }
+    }
+}
+
+/// A QUIC connection tied to an SSH session.
+#[derive(Debug)]
+pub struct Attached {
+    /// The session the token was issued for.
+    pub session: u32,
+    /// The peer's address.
+    pub remote: SocketAddr,
+    /// The connection; closing it ends the QUIC path.
+    pub conn: quinn::Connection,
+}
+
+/// What happened on the listener.
+#[derive(Debug)]
+pub enum Event {
+    /// A connection presented a valid token.
+    Attached(Attached),
+    /// A connection was refused: a wrong, used or expired token, a bad attach, or no attach in time.
+    Refused { remote: SocketAddr, why: String },
+}
+
+/// The UDP listener of one server.
+pub struct Listener {
+    endpoint: quinn::Endpoint,
+    cert_sha256: String,
+    tokens: Arc<Mutex<TokenStore>>,
+    accepting: tokio::task::AbortHandle,
+}
+
+impl Listener {
+    /// Binds `addr` and serves in the background; attaches and refusals come back as events.
+    pub fn bind(
+        addr: SocketAddr,
+        settings: Settings,
+    ) -> Result<(Listener, mpsc::UnboundedReceiver<Event>), String> {
+        let key = rcgen::KeyPair::generate().map_err(|e| format!("quic: certificate: {e}"))?;
+        let cert = rcgen::CertificateParams::new(vec![SERVER_NAME.to_owned()])
+            .and_then(|params| params.self_signed(&key))
+            .map_err(|e| format!("quic: certificate: {e}"))?;
+        let der = cert.der().clone();
+        let hash = cert_sha256(der.as_ref());
+        let mut crypto = rustls::ServerConfig::builder_with_provider(provider(settings.require_pq))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| format!("quic: tls: {e}"))?
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![der],
+                PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )
+            .map_err(|e| format!("quic: tls: {e}"))?;
+        crypto.alpn_protocols = vec![ALPN.to_vec()];
+        let crypto = QuicServerConfig::try_from(crypto).map_err(|e| format!("quic: tls: {e}"))?;
+        let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+        config.transport_config(transport());
+        let endpoint = quinn::Endpoint::server(config, addr).map_err(|e| format!("quic: {e}"))?;
+        let tokens = Arc::new(Mutex::new(TokenStore::new(settings.token_lifetime)));
+        let (events, rx) = mpsc::unbounded_channel();
+        let accepting = tokio::spawn(accept_loop(
+            endpoint.clone(),
+            tokens.clone(),
+            settings.attach_deadline,
+            events,
+        ))
+        .abort_handle();
+        let listener = Listener {
+            endpoint,
+            cert_sha256: hash,
+            tokens,
+            accepting,
+        };
+        Ok((listener, rx))
+    }
+
+    /// The bound address.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.endpoint
+            .local_addr()
+            .expect("a bound endpoint has an address")
+    }
+
+    /// The SHA-256 of the certificate the listener presents, as hex.
+    pub fn cert_sha256(&self) -> String {
+        self.cert_sha256.clone()
+    }
+
+    /// A fresh single-use token for `session`.
+    pub fn issue(&self, session: u32) -> [u8; TOKEN_LEN] {
+        self.tokens.lock().unwrap().issue(session, Instant::now())
+    }
+
+    /// Forgets the token `session` still holds, when it ends.
+    pub fn forget(&self, session: u32) {
+        self.tokens.lock().unwrap().forget(session);
+    }
+
+    /// Stops listening and closes every connection.
+    pub fn close(&self) {
+        self.accepting.abort();
+        self.endpoint.close(0u32.into(), b"closing");
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// The TLS provider: aws-lc-rs, which has the hybrid post-quantum groups. With `require_pq`
+/// only the hybrids (amendment 1, A2); otherwise the default order, hybrid first.
+fn provider(require_pq: bool) -> Arc<CryptoProvider> {
+    if require_pq {
+        chisel_core::tls::pq_provider()
+    } else {
+        Arc::new(aws_lc_rs::default_provider())
+    }
+}
+
+fn transport() -> Arc<quinn::TransportConfig> {
+    let mut transport = quinn::TransportConfig::default();
+    transport
+        .datagram_receive_buffer_size(None)
+        .max_concurrent_bidi_streams(8u32.into())
+        .max_concurrent_uni_streams(0u32.into())
+        .keep_alive_interval(Some(KEEP_ALIVE))
+        .max_idle_timeout(Some(MAX_IDLE.try_into().expect("a valid idle timeout")));
+    Arc::new(transport)
+}
+
+async fn accept_loop(
+    endpoint: quinn::Endpoint,
+    tokens: Arc<Mutex<TokenStore>>,
+    deadline: Duration,
+    events: mpsc::UnboundedSender<Event>,
+) {
+    let unattached = Arc::new(Semaphore::new(MAX_UNATTACHED));
+    while let Some(incoming) = endpoint.accept().await {
+        let Ok(permit) = unattached.clone().try_acquire_owned() else {
+            incoming.refuse();
+            continue;
+        };
+        let (tokens, events) = (tokens.clone(), events.clone());
+        tokio::spawn(async move {
+            let remote = incoming.remote_address();
+            let Ok(conn) = incoming.await else {
+                return;
+            };
+            let attached = tokio::time::timeout(deadline, attach(&conn, &tokens)).await;
+            let outcome = match attached {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    conn.close(CODE_REFUSED.into(), b"attach timeout");
+                    Err("no attach within the deadline".to_owned())
+                }
+            };
+            drop(permit);
+            match outcome {
+                Ok((session, control)) => {
+                    let _ = events.send(Event::Attached(Attached {
+                        session,
+                        remote,
+                        conn: conn.clone(),
+                    }));
+                    refuse_further_streams(conn, control).await;
+                }
+                Err(why) => {
+                    let _ = events.send(Event::Refused { remote, why });
+                }
+            }
+        });
+    }
+}
+
+/// The attach stream's two halves, kept open as the connection's control stream.
+type Control = (quinn::SendStream, quinn::RecvStream);
+
+/// Reads the attach stream, redeems its token and answers with the status byte. A refused
+/// connection is closed; the reason is returned for the event.
+async fn attach(
+    conn: &quinn::Connection,
+    tokens: &Mutex<TokenStore>,
+) -> Result<(u32, Control), String> {
+    let (mut send, mut recv) = conn.accept_bi().await.map_err(|e| format!("attach: {e}"))?;
+    let mut bytes = [0u8; 2 + TOKEN_LEN];
+    let checked = match recv.read_exact(&mut bytes).await {
+        Ok(()) => decode_attach(&bytes).and_then(|token| {
+            tokens
+                .lock()
+                .unwrap()
+                .redeem(&token, Instant::now())
+                .map_err(|why| match why {
+                    Refusal::Unknown => "token unknown, used or replaced".to_owned(),
+                    Refusal::Expired => "token expired".to_owned(),
+                })
+        }),
+        Err(e) => Err(format!("attach: {e}")),
+    };
+    match checked {
+        Ok(session) => {
+            send.write_all(&[STATUS_ATTACHED])
+                .await
+                .map_err(|e| format!("attach: {e}"))?;
+            Ok((session, (send, recv)))
+        }
+        Err(why) => {
+            let _ = send.write_all(&[STATUS_REFUSED]).await;
+            let _ = send.finish();
+            // Let the status byte reach the peer before the close overtakes it.
+            let _ = tokio::time::timeout(Duration::from_secs(1), send.stopped()).await;
+            conn.close(CODE_REFUSED.into(), b"refused");
+            Err(why)
+        }
+    }
+}
+
+/// Slice 1 carries no tunnel data: every stream after the attach stream is reset. The control
+/// stream stays open until the connection ends.
+async fn refuse_further_streams(conn: quinn::Connection, _control: Control) {
+    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+        let _ = send.reset(CODE_REFUSED.into());
+        let _ = recv.stop(CODE_REFUSED.into());
+    }
+}
+
+/// Connects to `addr`, pinning the certificate whose SHA-256 is `cert_sha256`, and attaches
+/// with `token`. The connection is ready for the session's data once this returns.
+pub async fn connect(
+    addr: SocketAddr,
+    cert_sha256: &str,
+    token: &[u8; TOKEN_LEN],
+    require_pq: bool,
+) -> Result<quinn::Connection, String> {
+    let conn = handshake(addr, cert_sha256, provider(require_pq)).await?;
+    let (mut send, mut recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| format!("quic attach: {e}"))?;
+    send.write_all(&chisel_core::quic::encode_attach(token))
+        .await
+        .map_err(|e| format!("quic attach: {e}"))?;
+    let mut status = [0u8; 1];
+    recv.read_exact(&mut status)
+        .await
+        .map_err(|e| format!("quic attach refused: {e}"))?;
+    if status[0] != STATUS_ATTACHED {
+        return Err(format!("quic attach refused (status {})", status[0]));
+    }
+    // The control stream stays open for the life of the connection.
+    let ended = conn.clone();
+    tokio::spawn(async move {
+        let _keep = (send, recv);
+        ended.closed().await;
+    });
+    Ok(conn)
+}
+
+/// The handshake alone, pinning `cert_sha256`, with `provider`'s TLS groups.
+async fn handshake(
+    addr: SocketAddr,
+    cert_sha256: &str,
+    provider: Arc<CryptoProvider>,
+) -> Result<quinn::Connection, String> {
+    let verifier = Arc::new(Pin {
+        sha256: cert_sha256.to_owned(),
+        provider: provider.clone(),
+    });
+    let mut crypto = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| format!("quic: tls: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    crypto.alpn_protocols = vec![ALPN.to_vec()];
+    let crypto = QuicClientConfig::try_from(crypto).map_err(|e| format!("quic: tls: {e}"))?;
+    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+    config.transport_config(transport());
+    let bind: SocketAddr = if addr.is_ipv6() {
+        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+    } else {
+        (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
+    };
+    let mut endpoint = quinn::Endpoint::client(bind).map_err(|e| format!("quic: {e}"))?;
+    endpoint.set_default_client_config(config);
+    endpoint
+        .connect(addr, SERVER_NAME)
+        .map_err(|e| format!("quic: {e}"))?
+        .await
+        .map_err(|e| format!("quic: {e}"))
+}
+
+/// Accepts exactly one certificate: the one whose SHA-256 the SSH session announced. There is
+/// no CA store, no name check and no expiry check (0008 §4); the signatures are verified as
+/// usual against the pinned certificate's key. This is the only verifier the QUIC path has.
+#[derive(Debug)]
+struct Pin {
+    sha256: String,
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for Pin {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        if intermediates.is_empty() && cert_sha256(end_entity.as_ref()) == self.sha256 {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chisel_core::quic::TOKEN_LEN;
+
+    const LOOPBACK: &str = "127.0.0.1:0";
+
+    fn bind(settings: Settings) -> (Listener, mpsc::UnboundedReceiver<Event>) {
+        Listener::bind(LOOPBACK.parse().unwrap(), settings).unwrap()
+    }
+
+    async fn event(rx: &mut mpsc::UnboundedReceiver<Event>) -> Event {
+        tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("an event in time")
+            .expect("the listener is open")
+    }
+
+    #[tokio::test]
+    async fn a_valid_token_attaches_the_connection_to_its_session() {
+        let (l, mut rx) = bind(Settings::default());
+        let token = l.issue(5);
+        let conn = connect(l.local_addr(), &l.cert_sha256(), &token, false)
+            .await
+            .unwrap();
+        match event(&mut rx).await {
+            Event::Attached(a) => {
+                assert_eq!(a.session, 5);
+                assert_eq!(a.remote.ip(), conn.remote_address().ip());
+                assert!(a.remote.port() != 0);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wrong_token_is_refused_and_reported() {
+        let (l, mut rx) = bind(Settings::default());
+        l.issue(1);
+        let err = connect(l.local_addr(), &l.cert_sha256(), &[0; TOKEN_LEN], false)
+            .await
+            .unwrap_err();
+        assert!(err.contains("refused"), "{err}");
+        assert!(matches!(event(&mut rx).await, Event::Refused { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_token_works_once() {
+        let (l, mut rx) = bind(Settings::default());
+        let token = l.issue(2);
+        connect(l.local_addr(), &l.cert_sha256(), &token, false)
+            .await
+            .unwrap();
+        assert!(matches!(event(&mut rx).await, Event::Attached(_)));
+        let err = connect(l.local_addr(), &l.cert_sha256(), &token, false)
+            .await
+            .unwrap_err();
+        assert!(err.contains("refused"), "{err}");
+        assert!(matches!(event(&mut rx).await, Event::Refused { .. }));
+    }
+
+    #[tokio::test]
+    async fn an_expired_token_is_refused() {
+        let (l, mut rx) = bind(Settings {
+            token_lifetime: Duration::from_millis(50),
+            ..Settings::default()
+        });
+        let token = l.issue(3);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let err = connect(l.local_addr(), &l.cert_sha256(), &token, false)
+            .await
+            .unwrap_err();
+        assert!(err.contains("refused"), "{err}");
+        assert!(matches!(event(&mut rx).await, Event::Refused { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_certificate_that_does_not_match_the_pin_fails_the_handshake() {
+        let (l, mut rx) = bind(Settings::default());
+        let token = l.issue(4);
+        let err = connect(l.local_addr(), &"00".repeat(32), &token, false)
+            .await
+            .unwrap_err();
+        assert!(!err.is_empty());
+        // The token was never presented, so it still works with the right pin.
+        connect(l.local_addr(), &l.cert_sha256(), &token, false)
+            .await
+            .unwrap();
+        assert!(matches!(event(&mut rx).await, Event::Attached(_)));
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_does_not_attach_in_time_is_closed() {
+        let (l, mut rx) = bind(Settings {
+            attach_deadline: Duration::from_millis(200),
+            ..Settings::default()
+        });
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let conn = handshake(l.local_addr(), &l.cert_sha256(), provider)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), conn.closed())
+            .await
+            .expect("closed by the server");
+        match event(&mut rx).await {
+            Event::Refused { why, .. } => assert!(why.contains("attach"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_first_stream_that_is_not_an_attach_is_refused() {
+        let (l, mut rx) = bind(Settings::default());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let conn = handshake(l.local_addr(), &l.cert_sha256(), provider)
+            .await
+            .unwrap();
+        let (mut send, _recv) = conn.open_bi().await.unwrap();
+        let _ = send.write_all(b"GET / HTTP/1.1\r\n\r\n").await;
+        let _ = send.finish();
+        tokio::time::timeout(Duration::from_secs(5), conn.closed())
+            .await
+            .expect("closed by the server");
+        assert!(matches!(event(&mut rx).await, Event::Refused { .. }));
+    }
+
+    #[tokio::test]
+    async fn once_attached_further_streams_and_datagrams_are_refused() {
+        let (l, mut rx) = bind(Settings::default());
+        let token = l.issue(6);
+        let conn = connect(l.local_addr(), &l.cert_sha256(), &token, false)
+            .await
+            .unwrap();
+        assert!(matches!(event(&mut rx).await, Event::Attached(_)));
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let _ = send.write_all(b"hello").await;
+        let _ = send.finish();
+        let read = tokio::time::timeout(Duration::from_secs(5), recv.read_to_end(16))
+            .await
+            .expect("the server answers");
+        assert!(read.is_err(), "the stream is reset, not served: {read:?}");
+        assert_eq!(conn.max_datagram_size(), None, "datagrams are off");
+    }
+
+    #[tokio::test]
+    async fn require_pq_refuses_a_client_without_the_hybrid_groups() {
+        let (l, _rx) = bind(Settings {
+            require_pq: true,
+            ..Settings::default()
+        });
+        let classical = Arc::new(rustls::crypto::CryptoProvider {
+            kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        });
+        assert!(
+            handshake(l.local_addr(), &l.cert_sha256(), classical)
+                .await
+                .is_err()
+        );
+        let token = l.issue(8);
+        connect(l.local_addr(), &l.cert_sha256(), &token, true)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_require_pq_client_connects_to_a_default_server() {
+        let (l, _rx) = bind(Settings::default());
+        let token = l.issue(9);
+        connect(l.local_addr(), &l.cert_sha256(), &token, true)
+            .await
+            .unwrap();
+    }
+}

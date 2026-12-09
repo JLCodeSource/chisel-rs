@@ -17,6 +17,7 @@ mod log;
 mod mappings;
 mod offer_flows;
 mod offer_proxy;
+mod quic;
 mod reverse;
 mod session;
 mod stamp;
