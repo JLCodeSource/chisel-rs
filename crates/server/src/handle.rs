@@ -683,6 +683,7 @@ impl Server {
                 .iter()
                 .map(|c| c.name)
                 .collect::<Vec<_>>(),
+            !config.extension_domain.is_empty(),
         )
         .map_err(|e| Error::Extension(e.to_string()))?;
         let log = Logger::new("server", config.verbose, config.log.clone());

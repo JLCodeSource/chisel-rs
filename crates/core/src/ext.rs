@@ -468,13 +468,15 @@ fn resolve_enabled<'a>(
 /// have what it `requires` (a built-in in `active_built_ins`, or another enabled
 /// extension) and accept its settings in `init`. Returns the enabled extensions in the
 /// order enabled. Nothing is `init`ed unless every check passes. A registered but not
-/// enabled extension is checked and otherwise left alone.
+/// enabled extension is checked and otherwise left alone. An enabled extension with wire
+/// names needs `has_domain` (0016 amendment A1).
 #[doc(hidden)]
 pub fn plan_registration(
     registered: &[Arc<dyn ServerExtension>],
     enabled: &[String],
     settings: &BTreeMap<String, serde_json::Value>,
     active_built_ins: &[&str],
+    has_domain: bool,
 ) -> Result<Vec<Arc<dyn ServerExtension>>, Error> {
     let by_name = check_all_registered(registered)?;
     if let Some(name) = settings.keys().find(|k| !by_name.contains_key(*k)) {
@@ -495,6 +497,16 @@ pub fn plan_registration(
                 format!("requires {missing}, which this server does not run"),
             ));
         }
+    }
+    if !has_domain
+        && let Some((name, _)) = run
+            .iter()
+            .find(|(_, ext)| !ext.capability().wire_names().is_empty())
+    {
+        return Err(config_error(
+            name,
+            "it has wire names, which need extension_domain",
+        ));
     }
     let empty = serde_json::json!({});
     for (name, ext) in &run {
