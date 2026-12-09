@@ -1039,4 +1039,84 @@ pub(crate) mod tests {
         assert!(!opens("10.8.0.9:22").await, "the file's deny wins");
         assert!(opens("10.8.0.10:22").await, "and only where it names");
     }
+
+    fn entry(password: &str, allow: &[&str]) -> ConsumerEntry {
+        ConsumerEntry {
+            password: password.into(),
+            allow: rules(allow),
+            deny: Vec::new(),
+        }
+    }
+
+    /// crs-3j2z, B-390: a swapped consumer set decides the next login and the next flow.
+    #[tokio::test]
+    async fn swapping_the_consumers_changes_logins_and_rules_for_the_next_request() {
+        let (offers, _fake, _a) = offering_with(consumers(&[(
+            "ann",
+            "s3cret",
+            &["@local -> 10.8.0.0/16:22/tcp"],
+        )]));
+        offers.set_consumers(HashMap::from([
+            (
+                "ann".to_owned(),
+                entry("n3w", &["@local -> 10.8.0.0/16:80/tcp"]),
+            ),
+            (
+                "bob".to_owned(),
+                entry("hunter2", &["@local -> 10.8.0.0/16"]),
+            ),
+        ]));
+        assert_eq!(offers.authenticate(b"ann", b"s3cret"), None);
+        assert_eq!(offers.authenticate(b"ann", b"n3w").as_deref(), Some("ann"));
+        assert_eq!(
+            offers.authenticate(b"bob", b"hunter2").as_deref(),
+            Some("bob")
+        );
+        let opens = |dst: &'static str| {
+            let offers = &offers;
+            async move {
+                offers
+                    .open_as(Some("ann"), sock(dst), Proto::Tcp)
+                    .await
+                    .is_ok()
+            }
+        };
+        assert!(!opens("10.8.0.9:22").await, "her old rule is gone");
+        assert!(opens("10.8.0.9:80").await, "her new rule");
+    }
+
+    /// crs-3j2z, B-390: a consumer's live sessions end when it is removed or its password
+    /// changes, and survive a change to anything else.
+    #[tokio::test]
+    async fn a_removed_or_re_passworded_consumer_is_revoked_and_the_others_are_not() {
+        let (offers, _fake, _a) = offering_with(consumers(&[
+            ("ann", "s3cret", &["@local -> 10.8.0.0/16"]),
+            ("bob", "hunter2", &["@local -> 10.8.0.0/16"]),
+            ("cy", "pw", &["@local -> 10.8.0.0/16"]),
+        ]));
+        let (ann, bob, cy) = (
+            offers.watch_consumer("ann"),
+            offers.watch_consumer("bob"),
+            offers.watch_consumer("cy"),
+        );
+        tokio::pin!(ann, bob, cy);
+        offers.set_consumers(HashMap::from([
+            (
+                "ann".to_owned(),
+                entry("changed", &["@local -> 10.8.0.0/16"]),
+            ),
+            ("cy".to_owned(), entry("pw", &["@local -> 10.8.0.0/16:22"])),
+        ]));
+        let ended = |f: std::pin::Pin<&mut _>| {
+            let f: std::pin::Pin<&mut dyn std::future::Future<Output = ()>> = f;
+            async move {
+                tokio::time::timeout(Duration::from_millis(200), f)
+                    .await
+                    .is_ok()
+            }
+        };
+        assert!(ended(ann).await, "a new password ends the session");
+        assert!(ended(bob).await, "a removed consumer's session ends");
+        assert!(!ended(cy).await, "a rules change leaves the session up");
+    }
 }
