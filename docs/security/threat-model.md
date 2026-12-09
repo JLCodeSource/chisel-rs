@@ -236,7 +236,12 @@ revocation. They answer different questions and the recommended use is both: mTL
 for policy. A TLS-terminating proxy defeats the gate (it holds the client's session), and `ws://` has none.
 The rows below are the binding of an identity to a verified client certificate (0006 §11, accepted
 2026-12-08 under the principle "reasonable defaults, easy to override for more function or more security");
-they are design until v0.5 lands.
+they are design until v0.5 lands. **Built so far (crs-d222):** the matchers and the file format
+(T-MTLS-1), the trust sources and the refuse-to-start rules (T-MTLS-1, -2), the SSH `none` sign-in with
+both factors and `identity` v2 (T-MTLS-3, -6), the unbind-by-reload close (T-MTLS-4) and the proxy
+refusal with its log line (T-MTLS-5). **Not yet built:** closing a session at the certificate's `notAfter`
+and `--tls-crl` (T-MTLS-4); the `Open` line carries the certificate fingerprint only, not the matched
+URI or DNS name (T-MTLS-7).
 
 | Id | Threat | Mitigation |
 |---|---|---|
