@@ -337,11 +337,11 @@ pub struct Options<'a> {
     /// `--auth` / `$AUTH` as `user:pass`.
     pub auth: Option<&'a str>,
     /// `--identity`: the client key, tried before the password (decision 0006 §4).
-    pub identity: Option<&'a Arc<russh::keys::PrivateKey>>,
+    pub identity: Option<&'a crate::reload::Reloaded<russh::keys::PrivateKey>>,
     /// `--fingerprint`; empty accepts any host key.
     pub fingerprint: &'a str,
     /// The handshake settings for `wss://` servers.
-    pub tls: Option<&'a Arc<rustls::ClientConfig>>,
+    pub tls: Option<&'a crate::reload::Reloaded<rustls::ClientConfig>>,
     /// `--header` values sent on the WebSocket upgrade request.
     pub headers: &'a [(String, String)],
     /// TLS server name from `--sni` / `--hostname`; defaults to the server's host.
@@ -1000,7 +1000,7 @@ async fn connect_session<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    match opts.tls {
+    match opts.tls.map(|live| live.current()) {
         Some(config) => {
             let group = Mutex::new(None);
             let ws = within(opts.ws_timeout, async {
@@ -1172,7 +1172,7 @@ async fn authenticate(session: &mut Handle<Handler>, opts: Options<'_>) -> Resul
     let log = opts.log;
     let (user, pass) = credentials(opts.auth);
     if let Some(key) = opts.identity {
-        let key = russh::keys::PrivateKeyWithHashAlg::new(key.clone(), None);
+        let key = russh::keys::PrivateKeyWithHashAlg::new(key.current(), None);
         let result = session
             .authenticate_publickey(user.clone(), key)
             .await
@@ -2010,8 +2010,9 @@ mod tests {
     }
 
     /// The test-only ed25519 client key.
-    fn test_identity() -> Arc<russh::keys::PrivateKey> {
-        Arc::new(chisel_test_keys::ed25519())
+    fn test_identity() -> crate::reload::Reloaded<russh::keys::PrivateKey> {
+        let log = Logger::new("client", false, None);
+        crate::reload::Reloaded::fixed("identity key", Arc::new(chisel_test_keys::ed25519()), log)
     }
 
     /// `alice:<a password made up for this test>`.

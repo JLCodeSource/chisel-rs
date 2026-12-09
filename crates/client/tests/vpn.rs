@@ -3,7 +3,6 @@
 
 use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chisel_client::vpn::{
@@ -27,17 +26,7 @@ use relay::Relay;
 const LONG: Duration = Duration::from_secs(10);
 const DOMAIN: &str = "jlcodesource.github.io";
 
-/// Log lines, collected.
-type Lines = Arc<Mutex<Vec<String>>>;
-
-fn sink() -> (LogSink, Lines) {
-    let lines = Lines::default();
-    let to = lines.clone();
-    (
-        LogSink::new(move |r| to.lock().unwrap().push(r.line())),
-        lines,
-    )
-}
+use common::{Lines, capture as sink};
 
 /// Waits until a line containing `want` has been logged.
 async fn logged(lines: &Lines, want: &str) {
@@ -1987,6 +1976,95 @@ async fn the_server_proxies_serve_named_consumers_from_a_file() {
     ann.read_exact(&mut reply).await.unwrap();
     assert_eq!(reply[1], 0, "succeeded");
     echoes(&mut ann).await;
+    client.close();
+    let _ = std::fs::remove_file(consumers);
+}
+
+/// Log in to the SOCKS5 proxy at `socks` as `user`; the stream when the server accepts it.
+async fn socks_login(socks: SocketAddr, user: &str, pass: &str) -> Option<TcpStream> {
+    let mut conn = TcpStream::connect(socks).await.unwrap();
+    conn.write_all(&[5, 1, 2]).await.unwrap();
+    let mut chosen = [0u8; 2];
+    conn.read_exact(&mut chosen).await.unwrap();
+    assert_eq!(chosen, [5, 2]);
+    let mut login = vec![1, u8::try_from(user.len()).unwrap()];
+    login.extend_from_slice(user.as_bytes());
+    login.push(u8::try_from(pass.len()).unwrap());
+    login.extend_from_slice(pass.as_bytes());
+    conn.write_all(&login).await.unwrap();
+    conn.read_exact(&mut chosen).await.unwrap();
+    (chosen == [1, 0]).then_some(conn)
+}
+
+/// crs-3j2z, B-390: the consumers file reloads live. A new consumer logs in, a changed
+/// password locks the old one out and ends its open session, and a file that does not parse
+/// keeps the consumers the proxies had.
+#[tokio::test]
+async fn the_consumers_file_reloads_live() {
+    let key = test_keys::ed25519();
+    let echo = common::echo_at("127.0.0.1").await;
+    let consumers = std::env::temp_dir().join(format!("chisel-reload-{}.json", std::process::id()));
+    let write = |entries: serde_json::Value| std::fs::write(&consumers, entries.to_string());
+    write(serde_json::json!({"ann": {"password": "s3cret", "allow": ["127.0.0.1/32"]}})).unwrap();
+    let path = consumers.to_str().unwrap().to_owned();
+    let (server, _, _file) = configured_server_at(
+        "0.0.0.0",
+        &key,
+        serde_json::json!({"offer": [{"to": "127.0.0.1/32"}]}),
+        move |config| {
+            config.vpn = true;
+            config.vpn_offer = true;
+            config.vpn_offer_socks = "127.0.0.1:0".into();
+            config.vpn_offer_consumers = path.clone();
+        },
+    )
+    .await;
+    let offer = format!("127.0.0.1/32:{}/tcp", echo.port());
+    let (client, _) = offering_client(&server, &key, &[&offer]).await;
+    offer_outcome(&client).await.unwrap();
+    let socks = server.offer_socks_addr().expect("the SOCKS5 proxy listens");
+    // ann has a session open through the proxy.
+    let mut ann = socks_login(socks, "ann", "s3cret")
+        .await
+        .expect("logged in");
+    let mut request = vec![5, 1, 0];
+    request.extend_from_slice(&socks_v4(echo));
+    ann.write_all(&request).await.unwrap();
+    let mut reply = [0u8; 10];
+    ann.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[1], 0, "succeeded");
+    echoes(&mut ann).await;
+    // A file that does not parse changes nothing.
+    std::fs::write(&consumers, "{ not json").unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(socks_login(socks, "ann", "s3cret").await.is_some(), "kept");
+    // ann's password changes and bob joins.
+    write(serde_json::json!({
+        "ann": {"password": "n3w", "allow": ["127.0.0.1/32"]},
+        "bob": {"password": "hunter2", "allow": ["127.0.0.1/32"]},
+    }))
+    .unwrap();
+    timeout(LONG, async {
+        while socks_login(socks, "bob", "hunter2").await.is_none() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("bob can log in once the file is reloaded");
+    assert!(
+        socks_login(socks, "ann", "s3cret").await.is_none(),
+        "old password"
+    );
+    assert!(
+        socks_login(socks, "ann", "n3w").await.is_some(),
+        "new password"
+    );
+    // The session that logged in with the old password ends.
+    let mut rest = Vec::new();
+    timeout(LONG, ann.read_to_end(&mut rest))
+        .await
+        .expect("the old session is closed")
+        .ok();
     client.close();
     let _ = std::fs::remove_file(consumers);
 }

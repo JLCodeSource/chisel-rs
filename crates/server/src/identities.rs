@@ -12,7 +12,8 @@ use russh::keys::PublicKey;
 use tokio::sync::watch;
 
 use crate::log::{debug, info};
-use crate::users::{Users, unanchored, watch_file};
+use crate::users::{Users, unanchored};
+use crate::watch::watch_file;
 
 /// Who a key session authenticated as: the identity's name and the key's fingerprint.
 #[derive(Debug, Clone, PartialEq, Eq)]

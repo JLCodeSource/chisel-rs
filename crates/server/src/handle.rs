@@ -392,8 +392,8 @@ fn offer_local(entries: &[String]) -> Result<Vec<chisel_core::policy::Rule>, Err
         .collect()
 }
 
-/// The named consumers of the proxies in `path` (crs-wwxa.19): each a password and rules
-/// written as `TO[:PORTS][/PROTO]`, for `@local`-style flows of its own. None for no file.
+/// The named consumers at start (crs-wwxa.19): `None` for no file, and an error for a file
+/// that does not load or for one given with `vpn_offer_local`, which it replaces.
 fn load_consumers(
     path: &str,
     local: &[String],
@@ -401,12 +401,19 @@ fn load_consumers(
     if path.is_empty() {
         return Ok(None);
     }
-    let fail = |why: String| Error::Extension(format!("vpn_offer_consumers: {why}"));
     if !local.is_empty() {
         return Err(Error::Extension(
             "vpn_offer_consumers replaces vpn_offer_local: give one".into(),
         ));
     }
+    read_consumers(path).map(Some)
+}
+
+/// The named consumers in the file at `path` (crs-wwxa.19), read at start and on every reload
+/// (crs-3j2z): each a password and rules written as `TO[:PORTS][/PROTO]`, for `@local`-style
+/// flows of its own.
+fn read_consumers(path: &str) -> Result<HashMap<String, crate::offer_flows::ConsumerEntry>, Error> {
+    let fail = |why: String| Error::Extension(format!("vpn_offer_consumers: {why}"));
     let text = std::fs::read_to_string(path).map_err(|e| fail(format!("{path}: {e}")))?;
     let entries: HashMap<String, serde_json::Map<String, serde_json::Value>> =
         serde_json::from_str(&text).map_err(|e| fail(format!("{path}: {e}")))?;
@@ -443,8 +450,7 @@ fn load_consumers(
             };
             Ok((name, consumer))
         })
-        .collect::<Result<_, _>>()
-        .map(Some)
+        .collect()
 }
 
 /// The extensions this server implements (decision 0005 §4). Each extension adds its
@@ -789,8 +795,15 @@ impl Server {
     async fn serve(&self, host: &str, port: &str) -> Result<(), Error> {
         let watcher = tokio::spawn(self.users.clone().watch());
         let identities_watcher = self.identities.clone().map(|i| tokio::spawn(i.watch()));
-        // The offers' tasks: the proxies and the reserved prefixes' feed, added below.
+        // The tasks that stop with the server besides the watchers above: the TLS files' watcher,
+        // and the offers' proxies and reserved prefixes' feed, added below.
         let offer_tasks = Arc::new(Mutex::new(Vec::<tokio::task::JoinHandle<()>>::new()));
+        if let Some(session::Tls::Static(live)) = &self.tls {
+            offer_tasks
+                .lock()
+                .unwrap()
+                .push(tokio::spawn(live.clone().watch()));
+        }
         let stop_watchers = {
             let offer_tasks = offer_tasks.clone();
             move || {
@@ -865,6 +878,10 @@ impl Server {
                 .lock()
                 .unwrap()
                 .extend(self.follow_offerable_prefixes(offers));
+            offer_tasks
+                .lock()
+                .unwrap()
+                .extend(self.follow_consumers_file(offers));
             match self.start_offer_proxies(offers).await {
                 Ok((addrs, tasks)) => {
                     offer_proxies = addrs;
@@ -973,6 +990,25 @@ impl Server {
                 offers.set_global(ids.global());
             }
         }))
+    }
+
+    /// Reload the consumers file (crs-3j2z) into the proxies whenever it changes, keeping the
+    /// consumers they have when it does not load; the task that does it, if there is a file.
+    fn follow_consumers_file(
+        &self,
+        offers: &Arc<crate::vpn::Offers>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let path = non_empty(&self.config.vpn_offer_consumers)?.to_owned();
+        let (offers, log) = (offers.clone(), self.log.clone());
+        let watching =
+            crate::watch::watch_file(path.clone(), move || match read_consumers(&path) {
+                Ok(consumers) => {
+                    info!(log, "{} consumers reloaded from: {path}", consumers.len());
+                    offers.set_consumers(consumers);
+                }
+                Err(e) => info!(log, "Failed to reload the consumers file: {e}"),
+            });
+        Some(tokio::spawn(watching))
     }
 
     /// Bind and serve the offer proxies (0013 §5) that are set: their addresses (SOCKS5, HTTP)
@@ -1216,16 +1252,12 @@ fn tls_acceptor(
     tls: &TlsConfig,
     require_pq: bool,
     log: &Logger,
-) -> Result<Option<tokio_rustls::TlsAcceptor>, String> {
+) -> Result<Option<Arc<crate::live_tls::LiveTls>>, String> {
     let (Some(key), Some(cert)) = (non_empty(&tls.key), non_empty(&tls.cert)) else {
         return Ok(None);
     };
-    let ca = non_empty(&tls.ca);
-    let config = chisel_core::tls::server_config(key, cert, ca, require_pq)?;
-    if let Some(ca) = ca {
-        info!(log, "Loaded CA path: {ca}");
-    }
-    Ok(Some(tokio_rustls::TlsAcceptor::from(config)))
+    crate::live_tls::LiveTls::load(key, cert, non_empty(&tls.ca), require_pq, log)
+        .map(|live| Some(Arc::new(live)))
 }
 
 /// Adds the ACME manager for `domains` when no key/cert pair is set

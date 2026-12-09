@@ -1,14 +1,10 @@
 //! The server's user index: `--auth` plus `--authfile` (`server.go:60-77`, `users.go`).
 
 use crate::log::{debug, info};
+use crate::watch::watch_file;
 use chisel_core::log::Logger;
 use chisel_core::users::{User, parse_auth, parse_authfile};
-use std::path::{Path, PathBuf};
 use std::sync::RwLock;
-use std::time::{Duration, SystemTime};
-
-/// Events closer together than this are collapsed into one reload (`users.go:126`).
-const DEBOUNCE: Duration = Duration::from_millis(100);
 
 /// Who may connect. Empty means authentication is off and everybody may.
 /// The authfile's users are swapped in place by [`Users::reload`].
@@ -153,39 +149,6 @@ impl Users {
     }
 }
 
-/// Call `reload` whenever the file at `path` changes, until the task is dropped: the watcher of
-/// the authfile and of the identities file.
-///
-/// Go watches the parent directory with fsnotify and reconciles the resolved symlink
-/// every second (`users.go:111-198`). Polling the resolved path's identity every
-/// [`DEBOUNCE`] sees the same changes (in-place writes, rename-over, symlink swaps)
-/// with no platform watcher, and a reload follows once the file has stopped changing.
-///
-/// The baseline is read here, when the watcher is made, not on the task's first poll: the
-/// server makes it before logging `Listening`, so a change made after that is never taken
-/// for the baseline (crs-ocy4).
-pub(crate) fn watch_file(
-    path: String,
-    reload: impl Fn() + Send + 'static,
-) -> impl Future<Output = ()> + Send + 'static {
-    let mut seen = file_identity(Path::new(&path));
-    async move {
-        let mut pending = false;
-        let mut tick = tokio::time::interval(DEBOUNCE);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tick.tick().await;
-            let now = file_identity(Path::new(&path));
-            if now != seen {
-                seen = now;
-                pending = true;
-            } else if std::mem::take(&mut pending) {
-                reload();
-            }
-        }
-    }
-}
-
 /// A non-empty pattern not anchored with `^…$`, which the loaders warn about.
 pub(crate) fn unanchored(pattern: &str) -> bool {
     !pattern.is_empty() && !(pattern.starts_with('^') && pattern.ends_with('$'))
@@ -202,20 +165,6 @@ pub fn pinned_users(auth: Option<&str>) -> Result<Vec<User>, String> {
         return Err("server: invalid auth string, expected <user>:<pass>".into());
     }
     Ok(vec![User::allow_all(&name, &pass)])
-}
-
-/// What identifies the file's current content: its resolved path (a retargeted symlink
-/// changes it), inode, size and modification time. `None` when it cannot be read.
-type Identity = (PathBuf, u64, u64, Option<SystemTime>);
-
-fn file_identity(path: &Path) -> Option<Identity> {
-    let real = std::fs::canonicalize(path).ok()?;
-    let meta = std::fs::metadata(&real).ok()?;
-    #[cfg(unix)]
-    let inode = std::os::unix::fs::MetadataExt::ino(&meta);
-    #[cfg(not(unix))]
-    let inode = 0;
-    Some((real, inode, meta.len(), meta.modified().ok()))
 }
 
 /// Read and parse the authfile, logging a notice for each unanchored pattern
@@ -250,6 +199,7 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::watch::DEBOUNCE;
 
     /// `--auth` and `--authfile` as the server passes them.
     fn load(auth: Option<&str>, authfile: Option<&str>) -> Result<Users, String> {
@@ -272,7 +222,6 @@ mod tests {
     /// A throwaway directory, removed on drop (no extra dev-dependency).
     mod tempdir {
         use std::path::{Path, PathBuf};
-
         pub struct Guard(PathBuf);
 
         impl Guard {

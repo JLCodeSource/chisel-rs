@@ -3,10 +3,23 @@
 
 use std::sync::Arc;
 
+use chisel_core::log::Logger;
 use russh::keys::ssh_key::{Algorithm, PrivateKey};
+
+use crate::reload::Reloaded;
 
 /// How an inline key starts; anything else is a path (decision 0006 §3).
 const INLINE_HEADER: &str = "-----BEGIN OPENSSH PRIVATE KEY-----";
+
+/// The client key in `value`, read again when its file changes (crs-3j2z): an inline key has
+/// no file and never changes.
+pub(crate) fn reloaded(value: &str, log: Logger) -> Result<Reloaded<PrivateKey>, String> {
+    if value.starts_with(INLINE_HEADER) {
+        return load(value).map(|key| Reloaded::fixed("identity key", key, log));
+    }
+    let path = value.to_owned();
+    Reloaded::new("identity key", vec![path.clone()], log, move || load(&path))
+}
 
 /// The client key in `value`: the key itself when it starts with the OpenSSH header,
 /// otherwise the path of a file holding it. Only unencrypted ed25519 keys are supported.
