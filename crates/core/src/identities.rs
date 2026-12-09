@@ -166,53 +166,48 @@ struct RawCert {
 impl RawCert {
     fn into_binding(self) -> Result<CertBinding, String> {
         const ONE_OF: &str = "one of uri, dns, fingerprint or spki";
-        let set = [&self.uri, &self.dns, &self.fingerprint, &self.spki]
-            .iter()
-            .filter(|v| v.is_some())
-            .count();
-        match set {
-            0 => return Err(format!("a certs entry needs {ONE_OF}")),
-            1 => {}
-            _ => return Err(format!("a certs entry needs exactly {ONE_OF}")),
+        match (self.uri, self.dns, self.fingerprint, self.spki) {
+            (None, None, None, None) => Err(format!("a certs entry needs {ONE_OF}")),
+            (Some(v), None, None, None) => uri_binding(v),
+            (None, Some(v), None, None) => exact("dns", v).map(CertBinding::Dns),
+            (None, None, Some(v), None) => digest("fingerprint", v).map(CertBinding::Fingerprint),
+            (None, None, None, Some(v)) => digest("spki", v).map(CertBinding::Spki),
+            _ => Err(format!("a certs entry needs exactly {ONE_OF}")),
         }
-        let exact = |kind: &str, v: &str| {
-            if v.is_empty() || v.contains('*') {
-                Err(format!(
-                    "certs {kind} {v:?} must be an exact value (no wildcard)"
-                ))
-            } else {
-                Ok(())
-            }
-        };
-        if let Some(v) = self.uri {
-            exact("uri", &v)?;
-            let scheme = v.split_once(':').map_or("", |(s, _)| s);
-            let valid = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-                && scheme
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
-            if !valid {
-                return Err(format!("certs uri {v:?} is not a URI with a scheme"));
-            }
-            Ok(CertBinding::Uri(v))
-        } else if let Some(v) = self.dns {
-            exact("dns", &v)?;
-            Ok(CertBinding::Dns(v))
-        } else {
-            let (kind, v) = match (self.fingerprint, self.spki) {
-                (Some(v), _) => ("fingerprint", v),
-                (_, Some(v)) => ("spki", v),
-                _ => unreachable!("one attribute is set"),
-            };
-            if v.strip_prefix("SHA256:").is_none_or(str::is_empty) {
-                return Err(format!("certs {kind} {v:?} must be SHA256:<base64>"));
-            }
-            Ok(if kind == "spki" {
-                CertBinding::Spki(v)
-            } else {
-                CertBinding::Fingerprint(v)
-            })
-        }
+    }
+}
+
+/// `value` unchanged if it is a non-empty literal: no wildcard, which no binding may carry.
+fn exact(kind: &str, value: String) -> Result<String, String> {
+    if value.is_empty() || value.contains('*') {
+        Err(format!(
+            "certs {kind} {value:?} must be an exact value (no wildcard)"
+        ))
+    } else {
+        Ok(value)
+    }
+}
+
+fn uri_binding(value: String) -> Result<CertBinding, String> {
+    let value = exact("uri", value)?;
+    let scheme = value.split_once(':').map_or("", |(s, _)| s);
+    let valid = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
+    if valid {
+        Ok(CertBinding::Uri(value))
+    } else {
+        Err(format!("certs uri {value:?} is not a URI with a scheme"))
+    }
+}
+
+/// A `SHA256:<base64>` digest.
+fn digest(kind: &str, value: String) -> Result<String, String> {
+    if value.strip_prefix("SHA256:").is_none_or(str::is_empty) {
+        Err(format!("certs {kind} {value:?} must be SHA256:<base64>"))
+    } else {
+        Ok(value)
     }
 }
 
