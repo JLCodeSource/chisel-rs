@@ -3,12 +3,18 @@
 use std::io;
 use std::sync::Arc;
 
+use rustls::client::danger::HandshakeSignatureValid;
 use rustls::crypto::CryptoProvider;
 use rustls::crypto::aws_lc_rs::{self, kx_group};
+use rustls::pki_types::UnixTime;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::NoClientAuth;
 use rustls::server::WebPkiClientVerifier;
-use rustls::{RootCertStore, ServerConfig};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig};
+
+use crate::identities::PeerCert;
 
 /// Go's text for a failed file operation: `open <path>: no such file or directory`.
 pub fn go_io_error(op: &str, path: &str, err: &io::Error) -> String {
@@ -53,6 +59,43 @@ pub fn server_config(
     ca: Option<&str>,
     require_pq: bool,
 ) -> Result<Arc<ServerConfig>, String> {
+    let trust = ca.map_or(ClientTrust::None, ClientTrust::Ca);
+    server_config_trust(key, cert, trust, require_pq)
+}
+
+/// Whether a verified client certificate is one an identity lists (the pins of §11.6b); read at
+/// every handshake, so an identities reload applies to the next connection.
+pub type PinCheck = Arc<dyn Fn(&PeerCert) -> bool + Send + Sync>;
+
+/// Who may present a client certificate to the server (decision 0006 §11.2, §11.6).
+pub enum ClientTrust<'a> {
+    /// No client certificate is asked for.
+    None,
+    /// The operator's `--tls-ca` (a file or directory): a certificate must chain to it, as in
+    /// Go (B-083). The default.
+    Ca(&'a str),
+    /// These roots, and the `clientAuth` extended key usage is required: `--tls-client-roots
+    /// system` passes the operating system's ([`ClientTrust::system`]).
+    Roots(RootCertStore),
+    /// No CA: every client must present a certificate, self-signed included, that the check
+    /// accepts, and must prove it holds the key (§11.6b).
+    Pins(PinCheck),
+}
+
+impl ClientTrust<'static> {
+    /// The operating system's roots (`--tls-client-roots system`).
+    pub fn system() -> Self {
+        Self::Roots(system_roots())
+    }
+}
+
+/// [`server_config`] with any [`ClientTrust`].
+pub fn server_config_trust(
+    key: &str,
+    cert: &str,
+    trust: ClientTrust<'_>,
+    require_pq: bool,
+) -> Result<Arc<ServerConfig>, String> {
     let (chain, key) = load_key_pair(cert, key)?;
     let builder = if require_pq {
         ServerConfig::builder_with_provider(pq_provider())
@@ -61,20 +104,162 @@ pub fn server_config(
     } else {
         ServerConfig::builder()
     };
-    let builder = match ca {
-        Some(ca) => {
-            let roots = Arc::new(load_ca_pool(ca)?);
-            let verifier = WebPkiClientVerifier::builder(roots)
-                .build()
-                .map_err(|e| format!("tls: {e}"))?;
-            builder.with_client_cert_verifier(verifier)
-        }
-        None => builder.with_no_client_auth(),
-    };
     let config = builder
+        .with_client_cert_verifier(client_verifier(trust)?)
         .with_single_cert(chain, key)
         .map_err(|e| format!("tls: {e}"))?;
     Ok(Arc::new(config))
+}
+
+/// The verifier for `trust`.
+pub fn client_verifier(trust: ClientTrust<'_>) -> Result<Arc<dyn ClientCertVerifier>, String> {
+    let webpki = |roots: RootCertStore| {
+        WebPkiClientVerifier::builder(Arc::new(roots))
+            .build()
+            .map_err(|e| format!("tls: {e}"))
+    };
+    Ok(match trust {
+        ClientTrust::None => Arc::new(NoClientAuth),
+        ClientTrust::Ca(ca) => webpki(load_ca_pool(ca)?)?,
+        ClientTrust::Roots(roots) => Arc::new(RequireClientAuthUsage(webpki(roots)?)),
+        ClientTrust::Pins(pinned) => Arc::new(PinVerifier {
+            pinned,
+            algorithms: aws_lc_rs::default_provider().signature_verification_algorithms,
+        }),
+    })
+}
+
+/// Why a client certificate was refused, as rustls reports it.
+fn refusal(why: &'static str) -> rustls::Error {
+    #[derive(Debug)]
+    struct Why(&'static str);
+    impl std::fmt::Display for Why {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+    impl std::error::Error for Why {}
+    rustls::Error::InvalidCertificate(rustls::CertificateError::Other(rustls::OtherError(
+        Arc::new(Why(why)),
+    )))
+}
+
+/// A chain verifier that also insists on the `clientAuth` extended key usage: a certificate
+/// with no such usage (an ordinary server certificate) is refused (§11.6a).
+#[derive(Debug)]
+struct RequireClientAuthUsage(Arc<dyn ClientCertVerifier>);
+
+impl ClientCertVerifier for RequireClientAuthUsage {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        self.0.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        let (_, cert) = x509_parser::parse_x509_certificate(end_entity).map_err(|_| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+        })?;
+        let usages = cert.extended_key_usage().ok().flatten();
+        if !usages.is_some_and(|u| u.value.client_auth) {
+            return Err(refusal(
+                "certificate lacks the client auth extended key usage",
+            ));
+        }
+        self.0.verify_client_cert(end_entity, intermediates, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.supported_verify_schemes()
+    }
+}
+
+/// Trust by listing (§11.6b): no chain, so a self-signed certificate is fine, but it must be
+/// current, listed, and its holder must sign the handshake with the key.
+struct PinVerifier {
+    pinned: PinCheck,
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl std::fmt::Debug for PinVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PinVerifier")
+    }
+}
+
+impl ClientCertVerifier for PinVerifier {
+    /// Empty: no distinguished names, so a client is not steered to a CA it lacks.
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        let bad = || rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding);
+        let (_, cert) = x509_parser::parse_x509_certificate(end_entity).map_err(|_| bad())?;
+        let at = i64::try_from(now.as_secs())
+            .ok()
+            .and_then(|t| x509_parser::time::ASN1Time::from_timestamp(t).ok())
+            .ok_or_else(bad)?;
+        if !cert.validity().is_valid_at(at) {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::Expired,
+            ));
+        }
+        let peer = PeerCert::from_der(end_entity).map_err(|_| bad())?;
+        if (self.pinned)(&peer) {
+            Ok(ClientCertVerified::assertion())
+        } else {
+            Err(refusal("certificate is not pinned by any identity"))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
 }
 
 /// Go's `tls.LoadX509KeyPair(cert, key)`: a PEM certificate chain and its private key.
