@@ -421,6 +421,8 @@ pub(crate) struct Vpn {
     offered: watch::Sender<Option<Result<OfferStatus, OfferError>>>,
     /// The flows the server may open on the current connection.
     incoming: offer::Incoming,
+    /// The discovery relays of the accepted offers (0013 §16).
+    relays: discovery::Relays,
     /// The current connection's outcome: `None` while (re)connecting.
     state: watch::Sender<Option<Result<VpnSetup, VpnError>>>,
     /// Where flows open while the VPN is up: `None` otherwise.
@@ -459,6 +461,7 @@ impl Vpn {
             offers: config.offers.iter().map(|o| o.0.clone()).collect(),
             offered: watch::Sender::new(None),
             incoming: offer::Incoming::default(),
+            relays: discovery::Relays::default(),
             state: watch::Sender::new(None),
             flows: watch::Sender::new(None),
             log,

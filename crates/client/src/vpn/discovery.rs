@@ -3,7 +3,9 @@
 //! through as [`Frame`]s, and sends the VPN's queries onto the LAN from ports of its own.
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use chisel_core::discovery::{Bucket, Dropped, Gate, Kind, Services};
@@ -80,6 +82,45 @@ pub(crate) struct Lan {
     pub ssdp_send: UdpSocket,
     pub mdns_group: SocketAddr,
     pub ssdp_group: SocketAddr,
+}
+
+impl Lan {
+    /// The relay's own sockets, to keep out of what it listens to.
+    pub(crate) fn own(&self) -> io::Result<Vec<SocketAddr>> {
+        todo!()
+    }
+
+    /// Sockets for a relay on the interface `iface`, listening on `ports` (mDNS, SSDP); with
+    /// `join`, also in the multicast groups.
+    pub(crate) fn bind(_iface: Ipv4Addr, _ports: (u16, u16), _join: bool) -> io::Result<Lan> {
+        todo!()
+    }
+}
+
+/// The address of the interface that holds `net`: the one the system routes to it from.
+pub(crate) fn interface_for(_net: &Prefix) -> io::Result<Ipv4Addr> {
+    todo!()
+}
+
+/// The running relays of the current connection's accepted offers.
+#[derive(Debug, Default)]
+pub(crate) struct Relays(Mutex<Vec<tokio::task::JoinHandle<()>>>);
+
+impl Relays {
+    /// Stops the relays running, and starts one for each of `offers` that asks for discovery.
+    pub(crate) fn restart(&self, _offers: &[Offer], _log: &Logger) {
+        todo!()
+    }
+
+    /// Stops every relay.
+    pub(crate) fn stop(&self) {
+        todo!()
+    }
+
+    /// How many relays run.
+    pub(crate) fn running(&self) -> usize {
+        todo!()
+    }
 }
 
 /// Runs `relay` over `lan` until `queries` closes: LAN datagrams go out as frames, queries go
@@ -322,6 +363,62 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), f)
             .await
             .expect("in time")
+    }
+
+    #[test]
+    fn the_interface_of_an_offer_is_the_one_routed_to_it() {
+        let net = |s: &str| s.parse::<Offer>().unwrap().net;
+        assert_eq!(
+            interface_for(&net("127.0.0.0/8")).unwrap(),
+            Ipv4Addr::LOCALHOST
+        );
+        assert!(
+            interface_for(&net("fd00::/64")).is_err(),
+            "IPv4 only for now"
+        );
+    }
+
+    #[tokio::test]
+    async fn bound_sockets_sit_on_the_interface_with_senders_of_their_own() {
+        let lan = Lan::bind(Ipv4Addr::LOCALHOST, (0, 0), false).unwrap();
+        let (listen, send) = (
+            lan.mdns.local_addr().unwrap(),
+            lan.mdns_send.local_addr().unwrap(),
+        );
+        assert_eq!(listen.ip(), std::net::IpAddr::from(Ipv4Addr::LOCALHOST));
+        assert_ne!(listen.port(), send.port());
+        assert_eq!(lan.own().unwrap().len(), 2);
+        assert_eq!(
+            lan.mdns_group,
+            "224.0.0.251:5353".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            lan.ssdp_group,
+            "239.255.255.250:1900".parse::<SocketAddr>().unwrap()
+        );
+    }
+
+    /// Another mDNS responder on the host (avahi) holds port 5353; the relay shares it.
+    #[tokio::test]
+    async fn the_listening_port_is_shared_with_other_responders() {
+        let first = Lan::bind(Ipv4Addr::LOCALHOST, (0, 0), false).unwrap();
+        let port = first.mdns.local_addr().unwrap().port();
+        assert!(Lan::bind(Ipv4Addr::LOCALHOST, (port, 0), false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn offers_without_discovery_start_nothing_and_an_ipv6_one_says_why() {
+        let (log, lines) = capture();
+        let relays = Relays::default();
+        relays.restart(&["192.168.1.0/24".parse().unwrap()], &log);
+        assert_eq!(relays.running(), 0);
+        relays.restart(&["fd00::/64~mdns".parse().unwrap()], &log);
+        assert_eq!(relays.running(), 0);
+        let logged = lines.lock().unwrap().join("\n");
+        assert!(
+            logged.contains("discovery") && logged.contains("fd00::/64"),
+            "{logged}"
+        );
     }
 
     #[tokio::test]

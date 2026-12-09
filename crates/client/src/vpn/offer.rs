@@ -250,6 +250,7 @@ impl Vpn {
             info!(self.log, "VPN: offer {offer} accepted");
         }
         self.set_offered(domain, accepted.clone());
+        self.relays.restart(&accepted, &self.log);
         Ok(OfferStatus {
             accepted: accepted.into_iter().map(Offer).collect(),
             refused,
@@ -265,6 +266,7 @@ impl Vpn {
     /// server may open with it.
     pub(super) fn clear_offered(&self) {
         self.offered.send_replace(None);
+        self.relays.stop();
         *self.incoming.0.lock().unwrap() = None;
     }
 
