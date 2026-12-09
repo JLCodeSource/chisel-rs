@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chisel_core::discovery::{
@@ -19,6 +19,7 @@ use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
+use super::Session;
 use crate::log::info;
 
 /// One datagram that crossed the filters, on its way to the VPN clients that may see it.
@@ -223,16 +224,49 @@ pub(crate) fn interface_for(net: &Prefix) -> io::Result<Ipv4Addr> {
     }
 }
 
+/// The connection a relay or an emitter talks to the server over.
+#[derive(Clone)]
+pub(crate) struct Link {
+    pub session: Arc<Session>,
+    /// The extension domain the session agreed.
+    pub domain: String,
+}
+
+/// Which end of the hub a set of sockets serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// An offering client's relay, on its LAN.
+    Owner,
+    /// A consumer's emitter, on its local interface.
+    Consumer,
+}
+
+/// A test's own sockets in place of the LAN's.
+#[cfg(test)]
+pub(crate) type TestLan = std::sync::Arc<dyn Fn(Role) -> io::Result<Lan> + Send + Sync>;
+#[cfg(test)]
+pub(crate) static TEST_LAN: Mutex<Option<TestLan>> = Mutex::new(None);
+
+/// The sockets for `role` on `iface`.
+fn lan_for(role: Role, iface: Ipv4Addr) -> io::Result<Lan> {
+    #[cfg(test)]
+    if let Some(lan) = TEST_LAN.lock().unwrap().clone() {
+        return lan(role);
+    }
+    let _ = role;
+    Lan::bind(iface, (5353, 1900), true)
+}
+
 /// The running relays of the current connection's accepted offers.
 #[derive(Debug, Default)]
 pub(crate) struct Relays(Mutex<Vec<tokio::task::JoinHandle<()>>>);
 
 impl Relays {
     /// Stops the relays running, and starts one for each of `offers` that asks for discovery.
-    pub(crate) fn restart(&self, offers: &[Offer], log: &Logger) {
+    pub(crate) fn restart(&self, offers: &[Offer], log: &Logger, link: Option<Link>) {
         self.stop();
         for offer in offers.iter().filter(|o| o.discovery().is_some()) {
-            match start(offer, log) {
+            match start(offer, log, link.clone()) {
                 Ok(task) => self.0.lock().unwrap().push(task),
                 Err(e) => info!(log, "VPN: discovery for {} unavailable: {e}", offer.net),
             }
@@ -262,9 +296,13 @@ impl Drop for Relays {
 /// Starts the relay of `offer` on its LAN. Frames are counted and logged by type, and are not
 /// yet delivered to VPN clients (0013 §16.8 step 3): until then this is a dry run that shows
 /// an operator which types would cross.
-fn start(offer: &Offer, log: &Logger) -> io::Result<tokio::task::JoinHandle<()>> {
+fn start(
+    offer: &Offer,
+    log: &Logger,
+    _link: Option<Link>,
+) -> io::Result<tokio::task::JoinHandle<()>> {
     let iface = interface_for(&offer.net)?;
-    let lan = Lan::bind(iface, (5353, 1900), true)?;
+    let lan = lan_for(Role::Owner, iface)?;
     let relay = Relay::new(offer, lan.own()?, log.clone(), Instant::now())
         .ok_or_else(|| io::Error::other("the offer asks for no discovery"))?;
     info!(log, "VPN: discovery relay for {} on {iface}", offer.net);
@@ -317,6 +355,9 @@ pub(crate) async fn run(
         }
     }
 }
+
+#[cfg(test)]
+mod e2e;
 
 #[cfg(test)]
 mod tests {
@@ -594,9 +635,9 @@ mod tests {
     async fn offers_without_discovery_start_nothing_and_an_ipv6_one_says_why() {
         let (log, lines) = capture();
         let relays = Relays::default();
-        relays.restart(&["192.168.1.0/24".parse().unwrap()], &log);
+        relays.restart(&["192.168.1.0/24".parse().unwrap()], &log, None);
         assert_eq!(relays.running(), 0);
-        relays.restart(&["fd00::/64~mdns".parse().unwrap()], &log);
+        relays.restart(&["fd00::/64~mdns".parse().unwrap()], &log, None);
         assert_eq!(relays.running(), 0);
         let logged = lines.lock().unwrap().join("\n");
         assert!(

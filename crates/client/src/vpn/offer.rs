@@ -5,7 +5,7 @@
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chisel_core::extensions::Extensions;
@@ -21,7 +21,7 @@ use chisel_tunnel::udp_flows::serve_connected;
 use russh::client::{ChannelOpenHandle, Msg};
 use russh::{Channel, GlobalRequestReply};
 
-use super::{Session, Vpn};
+use super::{Session, Vpn, discovery};
 use crate::connect::CONNS;
 use crate::log::{debug, info};
 
@@ -178,7 +178,7 @@ impl Vpn {
 impl Vpn {
     /// `vpn-offer@D` (0013 §2): declare the configured offers on a connection that agreed
     /// `agreed`, and keep the accepted ones for the flows the server opens.
-    pub(super) async fn offer(&self, session: &Session, agreed: &Extensions) {
+    pub(super) async fn offer(&self, session: &Arc<Session>, agreed: &Extensions) {
         if self.offers.is_empty() {
             return;
         }
@@ -191,7 +191,7 @@ impl Vpn {
 
     async fn declare(
         &self,
-        session: &Session,
+        session: &Arc<Session>,
         agreed: &Extensions,
     ) -> Result<OfferStatus, OfferError> {
         let domain = agreed
@@ -250,7 +250,11 @@ impl Vpn {
             info!(self.log, "VPN: offer {offer} accepted");
         }
         self.set_offered(domain, accepted.clone());
-        self.relays.restart(&accepted, &self.log);
+        let link = discovery::Link {
+            session: session.clone(),
+            domain: domain.to_owned(),
+        };
+        self.relays.restart(&accepted, &self.log, Some(link));
         Ok(OfferStatus {
             accepted: accepted.into_iter().map(Offer).collect(),
             refused,
