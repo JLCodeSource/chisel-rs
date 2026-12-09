@@ -208,7 +208,9 @@ impl Extensions {
     /// for a session authenticated by password, or without `identity` agreed.
     pub fn identity(&self) -> Option<IdentityData> {
         let data = self.data(crate::identities::CAPABILITY.name)?;
-        serde_json::from_value(data.clone()).ok()
+        let data: IdentityData = serde_json::from_value(data.clone()).ok()?;
+        // A bound identity names the key or the certificate that bound it.
+        (!data.key.is_empty() || data.cert.is_some()).then_some(data)
     }
 
     /// The agreed version of extension `name`; `None` when it was not agreed.
@@ -239,16 +241,21 @@ pub struct IdentityData {
     /// The identity's name, from the server's identities file.
     #[serde(rename = "Name")]
     pub name: String,
-    /// The key's fingerprint, `SHA256:…` as `ssh-keygen -lf` prints it.
-    #[serde(rename = "Key")]
+    /// The key's fingerprint, `SHA256:…` as `ssh-keygen -lf` prints it; empty, and left out,
+    /// for a session that signed in by certificate alone (decision 0006 §11.2).
+    #[serde(rename = "Key", default, skip_serializing_if = "String::is_empty")]
     pub key: String,
+    /// The `SHA256:` fingerprint of the client certificate a session was bound by; absent for a
+    /// key session (`identity` v2, decision 0006 §11.2).
+    #[serde(rename = "Cert", default, skip_serializing_if = "Option::is_none")]
+    pub cert: Option<String>,
 }
 
 impl IdentityData {
     /// The value for the answer's `Data` map, under the `identity` capability's name.
     #[doc(hidden)]
     pub fn to_value(&self) -> serde_json::Value {
-        serde_json::to_value(self).expect("two strings serialise")
+        serde_json::to_value(self).expect("strings serialise")
     }
 }
 

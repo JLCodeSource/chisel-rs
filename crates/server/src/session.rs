@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use chisel_core::BUILD_VERSION;
 use chisel_core::duration::{env_duration, format_duration};
 use chisel_core::extensions::{Answer, Capability, Extensions, Negotiation, Offer};
-use chisel_core::identities;
+use chisel_core::identities::{self, PeerCert};
 use chisel_core::mappings::Proto;
 use chisel_core::mappings::wire as mappings_wire;
 use chisel_core::remote::{Remote, l4_proto};
@@ -29,7 +29,7 @@ use crate::acme::Manager;
 use crate::env;
 use crate::handshake::{channel_allowed, check_config, version_mismatch};
 use crate::http::{Backend, Head, RequestLog, Route, reject, serve_plain};
-use crate::identities::{Identities, Principal, VpnGrant};
+use crate::identities::{CertLookup, CertPrincipal, Identities, Principal, VpnGrant};
 use crate::log::{debug, info};
 use crate::offer_flows::{Flow as HubFlow, FlowError, Origin as HubOrigin};
 use crate::reverse::bind_reverse;
@@ -245,6 +245,13 @@ struct Origin {
     stop: Stop,
     /// The TLS key-exchange group the connection negotiated; `None` without TLS.
     tls_group: Option<String>,
+    /// The leaf of the client certificate the TLS layer verified; `None` without one.
+    peer_cert: Option<PeerCert>,
+}
+
+/// The client certificate `conn` verified, if the client presented one (decision 0006 §11.2).
+fn peer_cert(conn: &tokio_rustls::rustls::ServerConnection) -> Option<PeerCert> {
+    PeerCert::from_der(conn.peer_certificates()?.first()?).ok()
 }
 
 /// The name of the TLS key-exchange group `conn` negotiated, as `X25519MLKEM768`.
@@ -287,6 +294,7 @@ async fn connection(
         pending,
         stop,
         tls_group: None,
+        peer_cert: None,
     };
     match options.tls.clone() {
         Some(Tls::Static(live)) => {
@@ -299,6 +307,7 @@ async fn connection(
             .map_err(|e| e.to_string())?;
             let origin = Origin {
                 tls_group: tls_group(tls.get_ref().1),
+                peer_cert: peer_cert(tls.get_ref().1),
                 ..origin
             };
             session(config, tls, options, origin).await
@@ -312,6 +321,7 @@ async fn connection(
             Some(tls) => {
                 let origin = Origin {
                     tls_group: tls_group(tls.get_ref().1),
+                    peer_cert: peer_cert(tls.get_ref().1),
                     ..origin
                 };
                 session(config, tls, options, origin).await
@@ -350,6 +360,7 @@ where
         pending,
         mut stop,
         tls_group,
+        peer_cert,
     } = origin;
     let mut stream = Prefixed::new(stream);
     let head = tokio::select! {
@@ -387,7 +398,7 @@ where
     // guard goes with the session, so a session that outlives the server logs it then.
     let hijacked = Hijacked(request);
     tokio::select! {
-        ended = tunnel_session(config, stream, &key, options, id, Source { peer, ip, pending, tls_group }, hijacked) => ended,
+        ended = tunnel_session(config, stream, &key, options, id, Source { peer, ip, pending, tls_group, peer_cert }, hijacked) => ended,
         () = stopped(&mut stop) => Ok(()),
     }
 }
@@ -417,6 +428,7 @@ struct Source {
     ip: Option<std::net::IpAddr>,
     pending: Option<crate::throttle::Pending>,
     tls_group: Option<String>,
+    peer_cert: Option<PeerCert>,
 }
 
 /// One chisel WebSocket session, from the upgrade to the SSH connection closing.
@@ -431,6 +443,7 @@ async fn tunnel_session<S>(
         ip,
         pending,
         tls_group,
+        peer_cert,
     }: Source,
     hijacked: Hijacked,
 ) -> Result<(), String>
@@ -465,6 +478,8 @@ where
             pending,
             user: None,
             identity: None,
+            conn_cert: peer_cert,
+            cert_login: None,
             phase: Phase::AwaitingConfig,
             agreed: Extensions::default(),
             vpn_mtu: None,
@@ -527,12 +542,19 @@ async fn config_deadline(
 
 /// Go's `Open (user=... addr=... remotes=...)` line, logged once a config is accepted. A key
 /// session adds `key=<fingerprint>` after the user (decision 0006 §5).
-fn open_line(user: Option<&User>, key: Option<&str>, addr: &str, remotes: &[Remote]) -> String {
+fn open_line(
+    user: Option<&User>,
+    key: Option<&str>,
+    cert: Option<&str>,
+    addr: &str,
+    remotes: &[Remote],
+) -> String {
     let user = user.map_or("-", |u| u.name.as_str());
     let key = key.map_or(String::new(), |k| format!(" key={k}"));
+    let cert = cert.map_or(String::new(), |c| format!(" cert={c}"));
     let remotes: Vec<_> = remotes.iter().map(Remote::encode).collect();
     format!(
-        "Open (user={user}{key} addr={addr} remotes={})",
+        "Open (user={user}{key}{cert} addr={addr} remotes={})",
         remotes.join(",")
     )
 }
@@ -608,6 +630,10 @@ struct ChiselHandler {
     user: Option<User>,
     /// The key identity, for a session authenticated by key (decision 0006 §4).
     identity: Option<Principal>,
+    /// The client certificate the TLS layer verified on this connection (decision 0006 §11.2).
+    conn_cert: Option<PeerCert>,
+    /// What the certificate bound this session to, once it signed in by it.
+    cert_login: Option<CertPrincipal>,
     phase: Phase,
     /// The extensions agreed in `config` (decision 0005); empty in compatible mode.
     agreed: Extensions,
@@ -662,7 +688,7 @@ impl ChiselHandler {
         handle: server::Handle,
     ) -> GlobalRequestReply {
         let id = self.id;
-        if self.identity.is_some() && !negotiates_identity(payload) {
+        if self.identity.is_some() && !negotiates_identity(payload, self.identity_capability()) {
             // Decision 0006 §4: a key session must agree on `identity`; close it.
             let handle = handle.clone();
             self.spawn(async move { hang_up(&handle).await });
@@ -684,7 +710,11 @@ impl ChiselHandler {
             "session#{id}: {}",
             open_line(
                 acl.as_ref(),
-                self.identity.as_ref().map(|p| p.fingerprint.as_str()),
+                self.identity
+                    .as_ref()
+                    .map(|p| p.fingerprint.as_str())
+                    .filter(|k| !k.is_empty()),
+                self.cert_login.as_ref().map(|c| c.fingerprint.as_str()),
                 &self.peer,
                 &cfg.remotes
             )
@@ -786,12 +816,15 @@ impl ChiselHandler {
         ours.capabilities
             .iter()
             .filter(|c| c.name != identities::CAPABILITY.name || self.identity.is_some())
+            .map(|c| match c.name == identities::CAPABILITY.name {
+                true => self.identity_capability(),
+                false => *c,
+            })
             .filter(|c| c.name != mappings_wire::CAPABILITY.name || self.mapping_policy().is_some())
             .filter(|c| c.name != vpn::OFFER_CAPABILITY.name || self.options.vpn_offers.is_some())
             .filter(|c| c.name != chisel_core::quic::CAPABILITY.name || self.options.quic.is_some())
             // An extension of the extension API agrees through its own `accept`.
             .filter(|c| !self.is_extension(c.name))
-            .copied()
             .collect()
     }
 
@@ -846,6 +879,20 @@ impl ChiselHandler {
         );
     }
 
+    /// The version of `identity` this session may agree: 2 once a client certificate bound it
+    /// (a change of meaning), else 1, so a key session behaves as it always did (§11.2).
+    fn identity_capability(&self) -> Capability {
+        let versions: &'static [u32] = if self.cert_login.is_some() {
+            &[2]
+        } else {
+            &[1]
+        };
+        Capability {
+            versions,
+            ..identities::CAPABILITY
+        }
+    }
+
     /// The session's mapping permission: a key identity's `mappings`, on a server with
     /// mappings on (decision 0011 §2, §6).
     fn mapping_policy(&self) -> Option<chisel_core::mappings::MappingPolicy> {
@@ -877,6 +924,7 @@ impl ChiselHandler {
             let data = identities::IdentityData {
                 name: principal.name.clone(),
                 key: principal.fingerprint.clone(),
+                cert: self.cert_login.as_ref().map(|c| c.fingerprint.clone()),
             };
             answer.data.insert(name.to_owned(), data.to_value());
         }
@@ -1007,6 +1055,7 @@ impl ChiselHandler {
     /// Who this session is, for audit lines (decision 0006 §8).
     fn who(&self) -> String {
         match (&self.identity, &self.user) {
+            (Some(p), _) if p.fingerprint.is_empty() => format!("{} (certificate)", p.name),
             (Some(p), _) => format!("{} (key {})", p.name, p.fingerprint),
             (None, Some(u)) => format!("user {}", u.name),
             (None, None) => "anonymous".into(),
@@ -1347,9 +1396,9 @@ impl ChiselHandler {
 
 /// Whether `payload`, a `config` request, agrees on `identity`: by the same selection as the
 /// answer, so the two cannot disagree.
-fn negotiates_identity(payload: &[u8]) -> bool {
+fn negotiates_identity(payload: &[u8], capability: Capability) -> bool {
     Offer::from_config(payload).is_some_and(|offer| {
-        Answer::select(&offer, &[identities::CAPABILITY], None)
+        Answer::select(&offer, &[capability], None)
             .accept
             .contains_key(identities::CAPABILITY.name)
     })
@@ -1387,16 +1436,18 @@ impl ChiselHandler {
     /// An authfile reload may remove the user after it authenticated. Go closes such a session
     /// (`server_handler.go:72-80`); returns whether this one was closed.
     fn close_if_user_removed(&self, session: &mut Session) -> Result<bool, russh::Error> {
-        if let Some(principal) = &self.identity {
-            if self.still_owns(principal) {
+        if let Some(held) = self.held() {
+            let line = self
+                .options
+                .identities
+                .as_ref()
+                .map_or(Some("the identities index is gone".to_owned()), |ids| {
+                    held.revoked(ids)
+                });
+            let Some(line) = line else {
                 return Ok(false);
-            }
-            info!(
-                self.options.log,
-                "session#{}: {}",
-                self.id,
-                revoked(principal)
-            );
+            };
+            info!(self.options.log, "session#{}: {line}", self.id);
             session.disconnect(russh::Disconnect::ByApplication, "", "en")?;
             return Ok(true);
         }
@@ -1432,11 +1483,41 @@ impl ChiselHandler {
             .is_some_and(|ids| !ids.is_empty())
     }
 
-    /// Whether the key of `principal` still belongs to its identity (decision 0006 §5).
-    fn still_owns(&self, principal: &Principal) -> bool {
-        self.options.identities.as_ref().is_some_and(|ids| {
-            ids.owner(&principal.fingerprint).as_deref() == Some(principal.name.as_str())
-        })
+    /// What this connection's client certificate binds to; `None` without one, or without
+    /// identities.
+    fn cert_lookup(&self) -> Option<CertLookup> {
+        let (cert, ids) = (self.conn_cert.as_ref()?, self.options.identities.as_ref()?);
+        Some(ids.find_cert(cert))
+    }
+
+    /// The second factor of a key login (decision 0006 §11.2): an identity that lists
+    /// certificates needs the connection's certificate to bind it too, unless `require` is
+    /// `any`; when it does bind it, the session records that. The refusal otherwise.
+    fn cert_factor(&mut self, user: &str, principal: &Principal) -> Result<(), Auth> {
+        let identity = self
+            .options
+            .identities
+            .as_ref()
+            .and_then(|ids| ids.get(&principal.name));
+        let Some(identity) = identity.filter(|i| !i.certs.is_empty()) else {
+            return Ok(());
+        };
+        let bound = match self.cert_lookup() {
+            Some(CertLookup::Bound(p)) if p.name == principal.name => Some(p),
+            _ => None,
+        };
+        if bound.is_none() && !identity.require_any {
+            info!(
+                self.options.log,
+                "Login failed for key {} as identity {}: it also needs its client certificate ({})",
+                principal.fingerprint,
+                principal.name,
+                self.peer
+            );
+            return Err(self.login_refused(user));
+        }
+        self.cert_login = bound;
+        Ok(())
     }
 
     /// The live ACL this session is checked against: the password user's, or the identity's
@@ -1493,27 +1574,23 @@ impl ChiselHandler {
     /// reload from now on; `None` for a session with no identity.
     fn identity_changes(
         &self,
-    ) -> Option<(
-        Principal,
-        Arc<Identities>,
-        tokio::sync::watch::Receiver<u64>,
-    )> {
-        let (principal, ids) = (self.identity.clone()?, self.options.identities.clone()?);
+    ) -> Option<(Held, Arc<Identities>, tokio::sync::watch::Receiver<u64>)> {
+        let (held, ids) = (self.held()?, self.options.identities.clone()?);
         let mut changed = ids.subscribe();
         changed.mark_unchanged();
-        Some((principal, ids, changed))
+        Some((held, ids, changed))
     }
 
     /// Close the session as soon as a reload takes its key away (decision 0006 §5).
     fn watch_revocation(&mut self, session: &Session) {
-        let Some((principal, ids, mut changed)) = self.identity_changes() else {
+        let Some((held, ids, mut changed)) = self.identity_changes() else {
             return;
         };
         let (handle, log, id) = (session.handle(), self.options.log.clone(), self.id);
         self.spawn(async move {
             while changed.changed().await.is_ok() {
-                if ids.owner(&principal.fingerprint).as_deref() != Some(principal.name.as_str()) {
-                    info!(log, "session#{id}: {}", revoked(&principal));
+                if let Some(line) = held.revoked(&ids) {
+                    info!(log, "session#{id}: {line}");
                     hang_up(&handle).await;
                     return;
                 }
@@ -1526,9 +1603,10 @@ impl ChiselHandler {
     /// On every identities reload, close the VPN flows the identity's new policy no longer
     /// allows (crs-wwxa.21); a removed identity has none, and is hung up by `watch_revocation`.
     fn watch_flows(&mut self) {
-        let Some((principal, ids, mut changed)) = self.identity_changes() else {
+        let Some((held, ids, mut changed)) = self.identity_changes() else {
             return;
         };
+        let principal = held.principal;
         let (flows, log, id, who) = (
             self.live_flows.clone(),
             self.options.log.clone(),
@@ -1549,12 +1627,42 @@ impl ChiselHandler {
     }
 }
 
-/// The log line for a session whose key was revoked.
-fn revoked(principal: &Principal) -> String {
-    format!(
-        "key {} for identity {} was revoked; closing",
-        principal.fingerprint, principal.name
-    )
+/// What a session signed in with: its identity, and the client certificate when that bound it.
+/// A reload can take either away (decision 0006 §5, §11.3).
+#[derive(Clone)]
+struct Held {
+    principal: Principal,
+    cert: Option<PeerCert>,
+}
+
+impl Held {
+    /// The log line that closes the session if `ids` no longer grants what it signed in with.
+    fn revoked(&self, ids: &Identities) -> Option<String> {
+        let Principal { name, fingerprint } = &self.principal;
+        if !fingerprint.is_empty() && ids.owner(fingerprint).as_deref() != Some(name.as_str()) {
+            return Some(format!(
+                "key {fingerprint} for identity {name} was revoked; closing"
+            ));
+        }
+        let cert = self.cert.as_ref()?;
+        match ids.find_cert(cert) {
+            CertLookup::Bound(p) if p.name == *name => None,
+            _ => Some(format!(
+                "certificate {} for identity {name} was revoked; closing",
+                cert.fingerprint
+            )),
+        }
+    }
+}
+
+impl ChiselHandler {
+    /// What this session signed in with, if it has an identity.
+    fn held(&self) -> Option<Held> {
+        Some(Held {
+            principal: self.identity.clone()?,
+            cert: self.cert_login.as_ref().and(self.conn_cert.clone()),
+        })
+    }
 }
 
 impl Handler for ChiselHandler {
@@ -1597,8 +1705,60 @@ impl Handler for ChiselHandler {
         Ok(())
     }
 
-    async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
-        Ok(self.refusal())
+    /// `none` is the SSH way of asking to be authenticated by what the transport proved
+    /// (decision 0006 §11.2): accepted only for a verified client certificate that binds an
+    /// identity, under that identity's name or the empty one. Everything else is refused as
+    /// ever, which is what Go's client expects of its first attempt.
+    async fn auth_none(&mut self, user: &str) -> Result<Auth, Self::Error> {
+        let Some(found) = self.cert_lookup() else {
+            return Ok(self.refusal());
+        };
+        let bound = match found {
+            CertLookup::Bound(p) if user.is_empty() || user == p.name => p,
+            CertLookup::Bound(p) => {
+                info!(
+                    self.options.log,
+                    "Login failed for certificate {} as {user:?}: certificate belongs to {:?} ({})",
+                    p.fingerprint,
+                    p.name,
+                    self.peer
+                );
+                return Ok(self.login_refused(user));
+            }
+            CertLookup::Ambiguous(names) => {
+                info!(
+                    self.options.log,
+                    "Login failed for certificate: it matches more than one identity ({}) ({})",
+                    names.join(", "),
+                    self.peer
+                );
+                return Ok(self.login_refused(user));
+            }
+            CertLookup::Unbound => return Ok(self.refusal()),
+        };
+        let identity = self
+            .options
+            .identities
+            .as_ref()
+            .and_then(|ids| ids.get(&bound.name));
+        let Some(identity) = identity else {
+            return Ok(self.refusal());
+        };
+        if !identity.keys.is_empty() && !identity.require_any {
+            // Both factors: the certificate is the first, the key completes it.
+            return Ok(Auth::Reject {
+                proceed_with_methods: Some(russh::MethodSet::from(
+                    &[russh::MethodKind::PublicKey][..],
+                )),
+                partial_success: true,
+            });
+        }
+        self.identity = Some(Principal {
+            name: bound.name.clone(),
+            fingerprint: String::new(),
+        });
+        self.cert_login = Some(bound);
+        Ok(self.login_accepted(user))
     }
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
@@ -1672,6 +1832,9 @@ impl Handler for ChiselHandler {
                 self.peer
             );
             return Ok(self.login_refused(user));
+        }
+        if let Err(refusal) = self.cert_factor(user, &principal) {
+            return Ok(refusal);
         }
         self.identity = Some(principal);
         Ok(self.login_accepted(user))
@@ -2302,6 +2465,7 @@ pub(crate) mod tests {
             pending: None,
             stop,
             tls_group: None,
+            peer_cert: None,
         };
         tokio::spawn(async move {
             let _ = session(config, server_io, options, origin).await;

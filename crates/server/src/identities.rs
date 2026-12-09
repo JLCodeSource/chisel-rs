@@ -47,13 +47,6 @@ pub struct Principal {
 }
 
 /// Who a verified client certificate authenticated as (decision 0006 §11.2).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired into the SSH none sign-in by crs-d222 slice 3"
-    )
-)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CertPrincipal {
     pub name: String,
@@ -64,13 +57,6 @@ pub struct CertPrincipal {
 }
 
 /// What a verified client certificate binds to.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired into the SSH none sign-in by crs-d222 slice 3"
-    )
-)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CertLookup {
     Bound(CertPrincipal),
@@ -306,13 +292,6 @@ impl Identities {
     }
 
     /// The identity whose `certs` match `cert`, a leaf the TLS layer verified (§11.1).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired into the SSH none sign-in by crs-d222 slice 3"
-        )
-    )]
     pub fn find_cert(&self, cert: &PeerCert) -> CertLookup {
         let snapshot = self.read();
         let mut matches = snapshot.identities.iter().filter_map(|i| {

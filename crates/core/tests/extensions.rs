@@ -275,6 +275,7 @@ fn the_client_reads_the_bound_identity() {
         Some(IdentityData {
             name: "alice".into(),
             key: "SHA256:abc".into(),
+            cert: None,
         })
     );
 }

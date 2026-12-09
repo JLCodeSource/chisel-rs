@@ -11,11 +11,12 @@ use crate::mappings::{MappingPolicy, parse_policy};
 use crate::users::{AddrPattern, AuthfileError};
 use crate::vpn::VpnPolicy;
 
-/// The `identity` extension (decision 0006 §6): version 1. It uses SSH's own `publickey`
-/// method and the `config` exchange, so it needs no wire names.
+/// The `identity` extension (decision 0006 §6, §11.2): version 1 for a session signed in by
+/// key, 2 for one bound to a client certificate (a change of meaning). It uses SSH's own
+/// `publickey` and `none` methods and the `config` exchange, so it needs no wire names.
 pub const CAPABILITY: Capability = Capability {
     name: "identity",
-    versions: &[1],
+    versions: &[1, 2],
     wire_names: false,
 };
 
