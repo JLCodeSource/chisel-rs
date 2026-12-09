@@ -136,6 +136,18 @@ impl Services {
             })
     }
 
+    /// Whether this list permits `entry`, an mDNS type, an SSDP type or `*`: what a rule's
+    /// list lets an offer ask for (0013 §16.2).
+    pub fn permits(&self, entry: &str) -> bool {
+        if entry == "*" {
+            self.all
+        } else if entry.starts_with('_') {
+            self.allows_mdns(entry)
+        } else {
+            self.allows_ssdp(entry)
+        }
+    }
+
     /// Whether the SSDP type `st` (an `ST` or `NT` value) is listed.
     pub fn allows_ssdp(&self, st: &str) -> bool {
         self.all || self.ssdp.iter().any(|t| t.eq_ignore_ascii_case(st.trim()))
@@ -455,14 +467,102 @@ impl Discovery {
 impl FromStr for Discovery {
     type Err = String;
 
-    fn from_str(_s: &str) -> Result<Discovery, String> {
-        todo!()
+    fn from_str(s: &str) -> Result<Discovery, String> {
+        let (kinds, services) = match s.split_once('=') {
+            Some((kinds, services)) => (kinds, Some(services)),
+            None => (s, None),
+        };
+        let kinds = kinds
+            .split(',')
+            .map(|k| match k.trim() {
+                "mdns" => Ok(Kind::Mdns),
+                "ssdp" => Ok(Kind::Ssdp),
+                other => Err(format!("discovery kind {other:?} must be mdns or ssdp")),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let services = match services {
+            Some(list) => list
+                .split(';')
+                .map(|t| service_entry(t.trim()))
+                .collect::<Result<Vec<_>, _>>()?,
+            None => Vec::new(),
+        };
+        Discovery::new(kinds, services).checked()
     }
 }
 
+/// One service entry as kept: lower case, no spaces.
+fn service_entry(entry: &str) -> Result<String, String> {
+    if entry.is_empty()
+        || entry.len() > 253
+        || entry.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!("discovery service {entry:?} is not a service type"));
+    }
+    Ok(entry.to_ascii_lowercase())
+}
+
+impl Discovery {
+    /// `self` when it names at least one kind, once each, and valid services.
+    pub fn checked(self) -> Result<Discovery, String> {
+        if self.kinds.is_empty() {
+            return Err("discovery names no kind".into());
+        }
+        if self
+            .kinds
+            .iter()
+            .enumerate()
+            .any(|(i, k)| self.kinds[..i].contains(k))
+        {
+            return Err("discovery names a kind twice".into());
+        }
+        self.services
+            .iter()
+            .try_for_each(|t| service_entry(t).map(drop))?;
+        Ok(self)
+    }
+
+    /// Whether everything this asks for lies inside what `rule` allows (0013 §16.2): its kinds
+    /// are the rule's, and each of its service types (the built-in ones when it names none) is
+    /// permitted by the rule's list (the built-in list when the rule names none).
+    pub fn within(&self, rule: &Discovery) -> bool {
+        let ceiling = Services::new(&rule.services);
+        let wanted: Vec<String> = if self.services.is_empty() {
+            built_in_for(&self.kinds)
+        } else {
+            self.services.clone()
+        };
+        self.kinds.iter().all(|k| rule.kinds.contains(k))
+            && wanted.iter().all(|entry| ceiling.permits(entry))
+    }
+}
+
+/// The built-in service types of `kinds`.
+fn built_in_for(kinds: &[Kind]) -> Vec<String> {
+    let mdns = kinds.contains(&Kind::Mdns).then_some(BUILT_IN_MDNS);
+    let ssdp = kinds.contains(&Kind::Ssdp).then_some(BUILT_IN_SSDP);
+    mdns.into_iter()
+        .chain(ssdp)
+        .flatten()
+        .map(ToString::to_string)
+        .collect()
+}
+
 impl fmt::Display for Discovery {
-    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!()
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kinds: Vec<&str> = self
+            .kinds
+            .iter()
+            .map(|k| match k {
+                Kind::Mdns => "mdns",
+                Kind::Ssdp => "ssdp",
+            })
+            .collect();
+        write!(f, "{}", kinds.join(","))?;
+        if !self.services.is_empty() {
+            write!(f, "={}", self.services.join(";"))?;
+        }
+        Ok(())
     }
 }
 

@@ -224,14 +224,14 @@ fn by_address(rules: &[Rule]) -> Result<(), String> {
     }
 }
 
-/// `domains` and `resolvers` are for an `offer` rule alone (0013 §15.1).
+/// `domains`, `resolvers` and `discovery` are for an `offer` rule alone (0013 §15.1, §16.2).
 fn offer_only_names(rules: &[Rule], place: &str) -> Result<(), String> {
     match rules
         .iter()
-        .find(|r| !r.domains.is_empty() || !r.resolvers.is_empty())
+        .find(|r| !r.domains.is_empty() || !r.resolvers.is_empty() || r.discovery.is_some())
     {
         Some(r) => Err(format!(
-            "invalid rule {:?}: domains and resolvers are for an offer rule, not {place}",
+            "invalid rule {:?}: domains, resolvers and discovery are for an offer rule, not {place}",
             r.to.to_string()
         )),
         None => Ok(()),

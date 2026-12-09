@@ -238,6 +238,23 @@ pub(crate) fn parse_domain_claim(s: &str) -> Result<String, String> {
     }
 }
 
+/// An `offer` rule's `discovery` kinds and `services` as one value (0013 §16.2).
+fn rule_discovery(
+    kinds: Option<&[String]>,
+    services: &[String],
+) -> Result<Option<crate::discovery::Discovery>, String> {
+    let Some(kinds) = kinds else {
+        return match services.is_empty() {
+            true => Ok(None),
+            false => Err("services need a discovery list".into()),
+        };
+    };
+    format!("{}={}", kinds.join(","), services.join(";"))
+        .trim_end_matches('=')
+        .parse()
+        .map(Some)
+}
+
 impl Rule {
     /// The destination part of the compact form: `TO[:PORTS][/PROTO]`.
     pub(crate) fn parse_target(s: &str) -> Result<(Dest, Option<Ports>, Option<Proto>), String> {
@@ -370,6 +387,9 @@ impl<'de> Deserialize<'de> for Rule {
             domains: Vec<String>,
             #[serde(default)]
             resolvers: Vec<String>,
+            discovery: Option<Vec<String>>,
+            #[serde(default)]
+            services: Vec<String>,
         }
 
         impl<'de> Visitor<'de> for Form {
@@ -393,6 +413,12 @@ impl<'de> Deserialize<'de> for Rule {
                     &raw.domains,
                     &raw.resolvers,
                 )
+                .and_then(|rule| {
+                    Ok(Rule {
+                        discovery: rule_discovery(raw.discovery.as_deref(), &raw.services)?,
+                        ..rule
+                    })
+                })
                 .map_err(|why| {
                     serde::de::Error::custom(format!("invalid rule {:?}: {why}", raw.to))
                 })

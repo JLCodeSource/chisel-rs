@@ -41,13 +41,14 @@ impl Offer {
     }
 
     /// The offer asking the discovery relay to carry `discovery` (0013 §16.2).
-    pub fn with_discovery(self, _discovery: Discovery) -> Offer {
-        todo!()
+    pub fn with_discovery(mut self, discovery: Discovery) -> Offer {
+        self.discovery = Some(discovery);
+        self
     }
 
     /// What the discovery relay carries for this offer.
     pub fn discovery(&self) -> Option<&Discovery> {
-        None
+        self.discovery.as_ref()
     }
 
     /// The resolvers this offer names.
@@ -113,11 +114,19 @@ impl FromStr for Offer {
 
     fn from_str(s: &str) -> Result<Offer, String> {
         let invalid = |why: &str| format!("invalid offer {s:?}: {why}");
-        // `NET[:PORTS][/PROTO]`, then `@RESOLVER[,..]`, then `+DOMAIN[,..]`; the last two are
-        // each optional (0013 §15.1).
-        let (rest, domains) = match s.trim().split_once('+') {
-            Some((rest, list)) => (rest, Some(list)),
+        // `NET[:PORTS][/PROTO]`, then `@RESOLVER[,..]`, `+DOMAIN[,..]` and `~DISCOVERY`, each
+        // optional (0013 §15.1, §16.2).
+        let (rest, discovery) = match s.trim().split_once('~') {
+            Some((rest, text)) => (rest, Some(text)),
             None => (s.trim(), None),
+        };
+        let discovery = discovery
+            .map(|text| text.parse::<Discovery>())
+            .transpose()
+            .map_err(|why| invalid(&why))?;
+        let (rest, domains) = match rest.split_once('+') {
+            Some((rest, list)) => (rest, Some(list)),
+            None => (rest, None),
         };
         let (target, resolvers) = match rest.split_once('@') {
             Some((target, list)) => (target, Some(list)),
@@ -140,7 +149,7 @@ impl FromStr for Offer {
                 proto,
                 resolvers,
                 domains,
-                discovery: None,
+                discovery,
             }),
             (Dest::Any, ..) => Err(invalid("expected a network, not *")),
             (Dest::Host(_), ..) => Err(invalid("expected a network, not a host name")),
@@ -183,6 +192,9 @@ impl fmt::Display for Offer {
         }
         if !self.domains.is_empty() {
             write!(f, "+{}", join(&self.domains))?;
+        }
+        if let Some(discovery) = &self.discovery {
+            write!(f, "~{discovery}")?;
         }
         Ok(())
     }
@@ -263,6 +275,23 @@ fn nested(a: &str, b: &str) -> bool {
 /// A name as compared: lower case, no trailing dot.
 fn normal(name: &str) -> String {
     name.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Why an offer's discovery is refused: some rule that authorises the offer must allow all of
+/// it, never part of it (0013 §16.2).
+fn discovery_refusal(offer: &Offer, rules: &[Rule]) -> Option<Refusal> {
+    let asked = offer.discovery.as_ref()?;
+    let allowed = rules
+        .iter()
+        .filter(|r| offer.authorised_by(r))
+        .filter_map(|r| r.discovery.as_ref())
+        .any(|rule| asked.within(rule));
+    (!allowed).then(|| {
+        Refusal::new(
+            Code::DiscoveryNotAuthorised,
+            "not authorised to relay this discovery",
+        )
+    })
 }
 
 /// Why an offer's resolvers are refused: each lies inside the offer, and inside the rules'
@@ -404,6 +433,8 @@ pub struct WireOffer {
     pub resolvers: Vec<IpAddr>,
     #[serde(rename = "Domains", default, skip_serializing_if = "Vec::is_empty")]
     pub domains: Vec<String>,
+    #[serde(rename = "Discovery", default, skip_serializing_if = "Option::is_none")]
+    pub discovery: Option<Discovery>,
 }
 
 impl Offer {
@@ -415,6 +446,7 @@ impl Offer {
             proto: self.proto.map(|p| p.to_string()),
             resolvers: self.resolvers.clone(),
             domains: self.domains.clone(),
+            discovery: self.discovery.clone(),
         }
     }
 
@@ -426,7 +458,7 @@ impl Offer {
             proto: wire.proto.as_deref().map(parse_proto).transpose()?,
             resolvers: wire.resolvers.clone(),
             domains: wire.domains.clone(),
-            discovery: None,
+            discovery: wire.discovery.clone().map(Discovery::checked).transpose()?,
         })
     }
 }
@@ -610,6 +642,11 @@ impl Registry {
                         // Refused names do not refuse the prefix: it is accepted IP-only.
                         declared.refused.push((offer.clone(), refusal));
                         offer = offer.with_names(Vec::new(), Vec::new());
+                    }
+                    if let Some(refusal) = discovery_refusal(&offer, authorised) {
+                        // Likewise discovery: the prefix is accepted without it (0013 §16.2).
+                        declared.refused.push((offer.clone(), refusal));
+                        offer.discovery = None;
                     }
                     declared.accepted.push(offer.clone());
                     self.claims.push(Claim {
@@ -946,6 +983,7 @@ mod tests {
             proto: proto.map(Into::into),
             resolvers: Vec::new(),
             domains: Vec::new(),
+            discovery: None,
         };
         assert!(Offer::from_wire(&wire(Some("0"), None)).is_err());
         assert!(Offer::from_wire(&wire(Some("22,"), None)).is_err());
@@ -1662,7 +1700,7 @@ mod tests {
             &mut reg,
             "office",
             vec![self::offer(offer)],
-            &[rule.clone()],
+            std::slice::from_ref(rule),
             Instant::now(),
         )
     }
