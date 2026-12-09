@@ -3,14 +3,17 @@
 //! server opens into them.
 
 use std::fmt;
+use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use chisel_core::extensions::Extensions;
 use chisel_core::mappings::Proto;
-use chisel_core::offers::{OfferReply, OfferRequest, check_flow};
-use chisel_core::vpn::{FlowOpen, OFFER, OFFER_CAPABILITY, TCP, UDP, list, wire_name};
+use chisel_core::offers::{OfferReply, OfferRequest, check_flow, check_name, screen_resolved};
+use chisel_core::vpn::{
+    FlowOpen, NameFlowOpen, OFFER, OFFER_CAPABILITY, TCP, UDP, list, wire_name,
+};
 use chisel_tunnel::ssh::prohibited;
 use chisel_tunnel::stats::counted_pipe;
 use chisel_tunnel::udp::Limits;
@@ -92,7 +95,75 @@ impl std::error::Error for OfferError {}
 /// What a connection's server may open flows into: the connection's domain, and the offers it
 /// accepted.
 #[derive(Debug, Default)]
-pub(super) struct Incoming(Mutex<Option<(String, Vec<chisel_core::offers::Offer>)>>);
+pub(super) struct Incoming(
+    Mutex<Option<(String, Vec<chisel_core::offers::Offer>)>>,
+    /// The port the offered resolvers answer on: 0 is 53, anything else is a test's.
+    std::sync::atomic::AtomicU16,
+);
+
+impl Vpn {
+    /// The port the offered resolvers answer on, 53 but for tests (0013 §15.2).
+    #[cfg(test)]
+    pub(super) fn set_dns_port(&self, port: u16) {
+        self.incoming
+            .1
+            .store(port, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn dns_port(&self) -> u16 {
+        match self.incoming.1.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => 53,
+            port => port,
+        }
+    }
+
+    /// The address a name flow dials (0013 §15.2): the name must be one an accepted offer
+    /// answers for, and of the addresses this client resolves it to, the first inside the
+    /// accepted offers.
+    async fn resolved(
+        &self,
+        offers: &[chisel_core::offers::Offer],
+        proto: Proto,
+        open: &NameFlowOpen,
+        wait: Duration,
+    ) -> Result<SocketAddr, String> {
+        let offer = check_name(offers, &open.name).map_err(|why| why.to_string())?;
+        let found = self.resolve_name(offer, &open.name, open.port, wait).await;
+        screen_resolved(offers, &found, open.port, proto)
+            .first()
+            .copied()
+            .ok_or_else(|| "it resolves to nothing inside the accepted offers".to_owned())
+    }
+
+    /// The addresses the owner finds for `name` (0013 §15.2): its offer's resolvers in order,
+    /// else the OS resolver of this host.
+    async fn resolve_name(
+        &self,
+        offer: &chisel_core::offers::Offer,
+        name: &str,
+        port: u16,
+        wait: Duration,
+    ) -> Vec<IpAddr> {
+        if offer.resolvers().is_empty() {
+            return match tokio::net::lookup_host((name, port)).await {
+                Ok(found) => found.map(|a| a.ip()).collect(),
+                Err(e) => {
+                    debug!(self.log, "VPN: lookup {name}: {e}");
+                    Vec::new()
+                }
+            };
+        }
+        for resolver in offer.resolvers() {
+            let at = SocketAddr::new(*resolver, self.dns_port());
+            match super::dns::lookup_udp(at, name, wait).await {
+                Ok(found) if !found.is_empty() => return found,
+                Ok(_) => {}
+                Err(e) => debug!(self.log, "VPN: lookup {name} at {resolver}: {e}"),
+            }
+        }
+        Vec::new()
+    }
+}
 
 impl Vpn {
     /// `vpn-offer@D` (0013 §2): declare the configured offers on a connection that agreed
@@ -222,12 +293,28 @@ impl Vpn {
         };
         let dst = match serde_json::from_slice::<FlowOpen>(data) {
             Ok(open) => open.dst,
-            Err(e) => {
-                reply
-                    .reject(prohibited(&format!("invalid vpn flow: {e}")))
-                    .await;
-                return;
-            }
+            Err(address_err) => match serde_json::from_slice::<NameFlowOpen>(data) {
+                // A name: this client resolves it (0013 §15.2).
+                Ok(open) => match self.resolved(&offers, proto, &open, dial_timeout).await {
+                    Ok(dst) => dst,
+                    Err(why) => {
+                        info!(log, "VPN: Denied {proto} flow to {}: {why}", open.name);
+                        reply
+                            .reject(prohibited(&format!(
+                                "vpn flow to {} not allowed: {why}",
+                                open.name
+                            )))
+                            .await;
+                        return;
+                    }
+                },
+                Err(_) => {
+                    reply
+                        .reject(prohibited(&format!("invalid vpn flow: {address_err}")))
+                        .await;
+                    return;
+                }
+            },
         };
         if let Err(why) = check_flow(&offers, dst, proto) {
             info!(log, "VPN: Denied {proto} flow to {dst}: {why}");
@@ -277,15 +364,22 @@ impl Vpn {
     ) -> Vec<chisel_core::offers::Offer> {
         accepted
             .into_iter()
-            .filter(|a| {
-                let own = self.offers.iter().any(|o| a.covered_by(o));
-                if !own {
+            .filter_map(|a| {
+                let own = self.offers.iter().find(|o| a.covered_by(o));
+                let Some(own) = own else {
                     info!(
                         self.log,
                         "VPN: ignoring offer {a} the server accepted: not one of ours"
                     );
-                }
-                own
+                    return None;
+                };
+                // The names too: the server never widens what this client answers for.
+                let resolvers = a.resolvers().iter().filter(|r| own.resolvers().contains(r));
+                let domains = a.domains().iter().filter(|d| own.domains().contains(d));
+                Some(
+                    a.clone()
+                        .with_names(resolvers.copied().collect(), domains.cloned().collect()),
+                )
             })
             .collect()
     }
@@ -305,7 +399,7 @@ mod tests {
     use russh::client;
     use russh::keys::PublicKeyOrCertificate;
     use russh::server::{self, Auth};
-    use std::net::SocketAddr;
+    use std::net::{IpAddr, SocketAddr};
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, UdpSocket};
@@ -641,5 +735,128 @@ mod tests {
         let (code, text) = refusal(handle.channel_open_custom(tcp(), &flow(target)).await);
         assert_eq!(code, 1);
         assert!(text.contains("port or protocol"), "{text}");
+    }
+
+    // ---- names: the owner resolves (0013 §15.2, crs-8q30) ----
+
+    fn name_flow(name: &str, port: u16) -> Vec<u8> {
+        serde_json::to_vec(&chisel_core::vpn::NameFlowOpen {
+            name: name.into(),
+            port,
+            src: Some("100.64.3.9:0".into()),
+            via: Some("proxy".into()),
+        })
+        .unwrap()
+    }
+
+    /// A resolver on a free loopback port that answers every `A` question with `answer` and
+    /// every other type with nothing, and counts the questions it was asked.
+    async fn fake_resolver(answer: IpAddr) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+                count.fetch_add(1, Ordering::SeqCst);
+                let question = &buf[12..n];
+                let qtype = u16::from_be_bytes([
+                    question[question.len() - 4],
+                    question[question.len() - 3],
+                ]);
+                let mut reply = buf[..n].to_vec();
+                reply[2] = 0x81;
+                reply[3] = 0x80;
+                let a = qtype == 1;
+                reply[7] = u8::from(a);
+                if let (true, IpAddr::V4(v4)) = (a, answer) {
+                    reply.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+                    reply.extend_from_slice(&v4.octets());
+                }
+                let _ = socket.send_to(&reply, from).await;
+            }
+        });
+        (port, asked)
+    }
+
+    /// A client that accepted an offer of `net` answering for home.lan through the resolver
+    /// on loopback `dns_port`.
+    async fn named(net: &str, dns_port: u16) -> (server::Handle, Arc<Vpn>, Lines) {
+        let (handle, vpn, lines) = connected(None).await;
+        let offer: chisel_core::offers::Offer = net.parse().unwrap();
+        let offer = offer.with_names(vec!["127.0.0.1".parse().unwrap()], vec!["home.lan".into()]);
+        vpn.set_offered(DOMAIN, vec![offer]);
+        vpn.set_dns_port(dns_port);
+        (handle, vpn, lines)
+    }
+
+    /// 0013 §15.2: the owner resolves the name with the offer's resolver and dials an address
+    /// inside the offer; the server never sees it.
+    #[tokio::test]
+    async fn a_name_flow_is_resolved_by_the_owner_and_dialled() {
+        let target = echo_server().await;
+        let (dns, _) = fake_resolver("127.0.0.1".parse().unwrap()).await;
+        let (handle, _vpn, _lines) =
+            named(&format!("127.0.0.1/32:{}/tcp", target.port()), dns).await;
+        let channel = handle
+            .channel_open_custom(tcp(), &name_flow("nas.home.lan", target.port()))
+            .await
+            .expect("accepted");
+        let mut stream = channel.into_stream();
+        stream.write_all(b"by name").await.unwrap();
+        let mut got = vec![0u8; 7];
+        tokio::time::timeout(TIMEOUT, stream.read_exact(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, b"by name");
+    }
+
+    /// 0013 §15.2: an answer outside the accepted offers is discarded, and with none left the
+    /// flow is refused `prohibited` and logged with the name.
+    #[tokio::test]
+    async fn an_answer_outside_the_offers_is_discarded_and_the_flow_refused() {
+        let (dns, _) = fake_resolver("8.8.8.8".parse().unwrap()).await;
+        let (handle, _vpn, lines) = named("127.0.0.1/32", dns).await;
+        let opened = handle
+            .channel_open_custom(tcp(), &name_flow("nas.home.lan", 22))
+            .await;
+        let (code, text) = refusal(opened);
+        assert_eq!(code, 1, "prohibited");
+        assert!(text.contains("nas.home.lan"), "{text}");
+        logged(&lines, "nas.home.lan").await;
+    }
+
+    /// 0013 §15.2: a name outside every accepted offer's domains is refused without asking
+    /// any resolver.
+    #[tokio::test]
+    async fn a_name_outside_the_offered_domains_is_never_resolved() {
+        let (dns, asked) = fake_resolver("127.0.0.1".parse().unwrap()).await;
+        let (handle, _vpn, _lines) = named("127.0.0.1/32", dns).await;
+        let opened = handle
+            .channel_open_custom(tcp(), &name_flow("example.org", 22))
+            .await;
+        assert_eq!(refusal(opened).0, 1);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// 0013 §4, §15.1: the server's accepted list never widens what the client answers for:
+    /// a suffix the client did not offer is dropped from the accepted offer.
+    #[test]
+    fn an_accepted_offer_keeps_only_the_domains_the_client_offered() {
+        let (log, _) = capture();
+        let own: chisel_core::offers::Offer = "192.168.1.0/24".parse().unwrap();
+        let config = VpnConfig {
+            offers: vec![Offer(
+                own.clone().with_names(Vec::new(), vec!["home.lan".into()]),
+            )],
+            ..VpnConfig::default()
+        };
+        let vpn = Vpn::new(&config, log);
+        let said = own.with_names(Vec::new(), vec!["home.lan".into(), "evil.example".into()]);
+        let kept = vpn.within_configured(vec![said]);
+        assert_eq!(kept[0].domains(), ["home.lan"]);
     }
 }

@@ -405,6 +405,22 @@ pub struct FlowOpen {
     pub via: Option<String>,
 }
 
+/// The extra data of a flow channel open that names its destination (0013 §15.2): the owner
+/// resolves `name` itself. A version 1 peer, which wants a `Dst`, refuses it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NameFlowOpen {
+    #[serde(rename = "DstName")]
+    pub name: String,
+    #[serde(rename = "DstPort")]
+    pub port: u16,
+    /// As [`FlowOpen::src`].
+    #[serde(rename = "Src", default, skip_serializing_if = "Option::is_none")]
+    pub src: Option<String>,
+    /// As [`FlowOpen::via`].
+    #[serde(rename = "Via", default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+}
+
 /// The `vpn-setup@D` request payload (0007 §2.1).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetupRequest {

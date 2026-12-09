@@ -146,6 +146,51 @@ where
     Ok(found.into_iter().flatten().flatten().collect())
 }
 
+/// `name`'s addresses, asked of the resolver at `resolver` over plain UDP within `wait`: its
+/// `A` and `AAAA` answers, IPv4 first. For the owner of an offer, which resolves with its own
+/// network's resolver (0013 §15.2), not through a VPN flow.
+pub(crate) async fn lookup_udp(
+    resolver: std::net::SocketAddr,
+    name: &str,
+    wait: Duration,
+) -> io::Result<Vec<IpAddr>> {
+    let bind = if resolver.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let socket = tokio::net::UdpSocket::bind(bind).await?;
+    socket.connect(resolver).await?;
+    let id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos() as u16);
+    let questions = [(id, A), (id.wrapping_add(1), AAAA)];
+    for (id, qtype) in questions {
+        socket.send(&query(id, name, qtype)?).await?;
+    }
+    let mut found: [Option<Vec<IpAddr>>; 2] = [None, None];
+    let gather = async {
+        let mut buf = vec![0u8; MAX_RESPONSE];
+        while found.iter().any(Option::is_none) {
+            let n = socket.recv(&mut buf).await?;
+            for (slot, (id, qtype)) in found.iter_mut().zip(questions) {
+                if slot.is_none() {
+                    *slot = answers(&buf[..n], id, qtype);
+                }
+            }
+        }
+        Ok::<_, io::Error>(())
+    };
+    let ended = tokio::time::timeout(wait, gather).await;
+    if found.iter().all(Option::is_none) {
+        return Err(match ended {
+            Ok(Err(e)) => e,
+            _ => io::Error::new(io::ErrorKind::TimedOut, format!("lookup {name}: no answer")),
+        });
+    }
+    Ok(found.into_iter().flatten().flatten().collect())
+}
+
 /// The largest DNS response over UDP this lookup reads (EDNS's usual buffer).
 const MAX_RESPONSE: usize = 4096;
 
