@@ -3341,7 +3341,6 @@ pub(crate) mod tests {
         use super::*;
         use crate::identities::test_keys::*;
         use crate::identities::tests::File;
-        use chisel_core::tls::{ClientTrust, server_config_trust};
         use chisel_test_keys::TempFile;
         use rcgen::{
             BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
@@ -3406,11 +3405,12 @@ pub(crate) mod tests {
 
             /// `base` with TLS on, trusting the CA, and `identity` offered.
             fn options(&self, ids: &Arc<Identities>) -> Options {
-                let config = server_config_trust(
+                let tls = crate::live_tls::LiveTls::load(
                     self.server_key.path(),
                     self.server_cert.path(),
-                    ClientTrust::Ca(self.ca_file.path()),
+                    crate::handle::Trust::Ca(self.ca_file.path().to_owned()),
                     false,
+                    &Options::default().log,
                 )
                 .unwrap();
                 Options {
@@ -3419,7 +3419,7 @@ pub(crate) mod tests {
                         capabilities: vec![chisel_core::identities::CAPABILITY],
                         domain: None,
                     }),
-                    tls: Some(Tls::Static(TlsAcceptor::from(config))),
+                    tls: Some(Tls::Static(Arc::new(tls))),
                     ..Options::default()
                 }
             }
