@@ -140,6 +140,10 @@ pub struct ServerArgs {
     /// requires --quic.
     #[arg(long)]
     pub quic_advertise: Option<String>,
+    /// Trust the system roots for client certificates instead of --tls-ca (`system`); requires
+    /// --extended.
+    #[arg(long)]
+    pub tls_client_roots: Option<String>,
 }
 
 impl ServerArgs {
@@ -198,6 +202,9 @@ impl ServerArgs {
             used.push("--require-pq");
         }
         used.extend(self.quic_flags());
+        if self.tls_client_roots.is_some() {
+            used.push("--tls-client-roots");
+        }
         used.extend(self.offer_flags());
         used
     }
@@ -324,6 +331,7 @@ fn config(
     config.tls.cert = args.tls_cert.clone().unwrap_or_default();
     config.tls.domains = args.tls_domain.clone();
     config.tls.ca = args.tls_ca.clone().unwrap_or_default();
+    config.tls.client_roots = args.tls_client_roots.clone().unwrap_or_default();
     config.verbose = args.verbose;
     config.extended = args.extended;
     config.extension_domain = args.extension_domain.clone().unwrap_or_default();
