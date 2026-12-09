@@ -407,6 +407,61 @@ fn check_registered(ext: &dyn ServerExtension) -> Result<Capability, Error> {
     Ok(cap)
 }
 
+type Registered<'a> = BTreeMap<String, &'a Arc<dyn ServerExtension>>;
+
+/// Check every registered extension, whether enabled or not, and index them by name.
+fn check_all_registered(registered: &[Arc<dyn ServerExtension>]) -> Result<Registered<'_>, Error> {
+    let mut by_name = BTreeMap::new();
+    let mut local_names = BTreeSet::new();
+    for ext in registered {
+        let cap = check_registered(ext.as_ref())?;
+        if by_name.insert(cap.name().to_owned(), ext).is_some() {
+            return Err(config_error(cap.name(), "registered twice"));
+        }
+        if let Some(local) = cap
+            .wire_names()
+            .iter()
+            .find(|l| !local_names.insert((*l).clone()))
+        {
+            return Err(config_error(
+                cap.name(),
+                format!("wire name {local:?} is another extension's"),
+            ));
+        }
+    }
+    for (name, ext) in &by_name {
+        if let Some(missing) = ext
+            .requires()
+            .into_iter()
+            .find(|r| !RESERVED_NAMES.contains(r) && !by_name.contains_key(*r))
+        {
+            return Err(config_error(
+                name,
+                format!("requires {missing}, which does not exist"),
+            ));
+        }
+    }
+    Ok(by_name)
+}
+
+/// The enabled extensions, each once, in the order named; one that is not registered is an
+/// error (§8).
+fn resolve_enabled<'a>(
+    by_name: &Registered<'a>,
+    enabled: &'a [String],
+) -> Result<Vec<(&'a str, &'a Arc<dyn ServerExtension>)>, Error> {
+    let mut run: Vec<(&str, &Arc<dyn ServerExtension>)> = Vec::new();
+    for name in enabled {
+        let ext = by_name
+            .get(name)
+            .ok_or_else(|| config_error(name, "no such extension compiled into this binary"))?;
+        if !run.iter().any(|(n, _)| n == name) {
+            run.push((name, ext));
+        }
+    }
+    Ok(run)
+}
+
 /// Registration and enabling (0016 §3, §8), before anything starts: every registered
 /// extension is checked, whether enabled or not; every enabled one must be registered,
 /// have what it `requires` (a built-in in `active_built_ins`, or another enabled
@@ -420,43 +475,14 @@ pub fn plan_registration(
     settings: &BTreeMap<String, serde_json::Value>,
     active_built_ins: &[&str],
 ) -> Result<Vec<Arc<dyn ServerExtension>>, Error> {
-    let mut by_name = BTreeMap::new();
-    let mut local_names = BTreeSet::new();
-    for ext in registered {
-        let cap = check_registered(ext.as_ref())?;
-        if by_name.insert(cap.name().to_owned(), ext).is_some() {
-            return Err(config_error(cap.name(), "registered twice"));
-        }
-        for local in cap.wire_names() {
-            if !local_names.insert(local.clone()) {
-                return Err(config_error(
-                    cap.name(),
-                    format!("wire name {local:?} is another extension's"),
-                ));
-            }
-        }
-    }
-    for (name, ext) in &by_name {
-        if let Some(missing) = ext
-            .requires()
-            .into_iter()
-            .find(|r| !RESERVED_NAMES.contains(r) && !by_name.contains_key(*r))
-        {
-            return Err(config_error(name, format!("requires {missing}, which does not exist")));
-        }
-    }
+    let by_name = check_all_registered(registered)?;
     if let Some(name) = settings.keys().find(|k| !by_name.contains_key(*k)) {
-        return Err(config_error(name, "settings for an extension that is not registered"));
+        return Err(config_error(
+            name,
+            "settings for an extension that is not registered",
+        ));
     }
-    let mut run: Vec<(&str, &Arc<dyn ServerExtension>)> = Vec::new();
-    for name in enabled {
-        let ext = by_name.get(name).ok_or_else(|| {
-            config_error(name, "no such extension compiled into this binary")
-        })?;
-        if !run.iter().any(|(n, _)| n == name) {
-            run.push((name, ext));
-        }
-    }
+    let run = resolve_enabled(&by_name, enabled)?;
     for (name, ext) in &run {
         if let Some(missing) = ext
             .requires()

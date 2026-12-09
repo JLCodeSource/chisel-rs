@@ -649,7 +649,10 @@ impl Server {
             &config.extensions,
             &config.enabled_extensions,
             &config.extension_settings,
-            &capabilities(&config).iter().map(|c| c.name).collect::<Vec<_>>(),
+            &capabilities(&config)
+                .iter()
+                .map(|c| c.name)
+                .collect::<Vec<_>>(),
         )
         .map_err(|e| Error::Extension(e.to_string()))?;
         let log = Logger::new("server", config.verbose, config.log.clone());

@@ -174,7 +174,14 @@ fn names_are_checked_at_registration_even_when_not_enabled() {
         let m = refused(config(vec![Arc::new(Fake::new(built_in))], &[]));
         assert!(m.contains(built_in), "{built_in}: {m}");
     }
-    for bad in ["", "Demo", "has space", "under_score", "-lead", &"x".repeat(33)] {
+    for bad in [
+        "",
+        "Demo",
+        "has space",
+        "under_score",
+        "-lead",
+        &"x".repeat(33),
+    ] {
         let m = refused(config(vec![Arc::new(Fake::new(bad))], &[]));
         assert!(m.contains("name"), "{bad:?}: {m}");
     }
@@ -194,7 +201,10 @@ fn local_wire_names_may_not_shadow_the_protocol_or_a_built_in() {
         let mut f = Fake::new("demo");
         f.capability = Capability::new("demo", &[1]).with_wire_names([local]);
         let m = refused(config(vec![Arc::new(f)], &[]));
-        assert!(m.contains("demo") && m.contains("wire name"), "{local:?}: {m}");
+        assert!(
+            m.contains("demo") && m.contains("wire name"),
+            "{local:?}: {m}"
+        );
     }
 }
 
