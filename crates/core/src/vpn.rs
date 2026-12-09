@@ -42,6 +42,13 @@ pub const PACKETS: &str = "vpn-packets";
 pub const TCP: &str = "vpn-tcp";
 /// A UDP flow's channel (0007 §2.3), before its `@<domain>`.
 pub const UDP: &str = "vpn-udp";
+/// The discovery channel (0013 §16.8), before its `@<domain>`: its data says which end opens
+/// it, [`DISC_OFFER`] or [`DISC_CONSUME`].
+pub const DISC: &str = "vpn-disc";
+/// The discovery channel of an offering client's relay.
+pub const DISC_OFFER: &[u8] = b"offer";
+/// The discovery channel of a consumer.
+pub const DISC_CONSUME: &[u8] = b"consume";
 
 /// `<name>@<domain>`, the wire name of `name` in a session whose domain is `domain`.
 pub fn wire_name(name: &str, domain: &str) -> String {

@@ -4,9 +4,6 @@
 //! relays gets nothing across, and it never routes an answer to an owner or a query to a
 //! consumer: one hop, by construction.
 
-// The session wires the hub in the next commit.
-#![allow(dead_code)]
-
 use std::sync::{Arc, Mutex};
 
 use chisel_core::discovery::{

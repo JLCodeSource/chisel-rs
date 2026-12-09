@@ -579,7 +579,17 @@ impl Vpn {
     }
 
     /// A consumer of discovery (0013 §16): puts what the offerers relay on the local interface.
-    fn consume_discovery(&self, _session: &Arc<Session>, _domain: &str, _setup: &VpnSetup) {}
+    fn consume_discovery(&self, session: &Arc<Session>, domain: &str, setup: &VpnSetup) {
+        let Some(iface) = self.discover else {
+            return;
+        };
+        let link = discovery::Link {
+            session: session.clone(),
+            domain: domain.to_owned(),
+        };
+        let routes = setup.routes.iter().map(|r| r.0).collect();
+        self.relays.consume(iface, routes, link, &self.log);
+    }
 
     /// Bind userspace mode's proxies, SOCKS5 and HTTP, and give what serves them until it is
     /// dropped; `None` without either.

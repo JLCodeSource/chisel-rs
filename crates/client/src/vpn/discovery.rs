@@ -9,12 +9,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chisel_core::discovery::{
-    Bucket, Dropped, Gate, KIND_BURST, KIND_RATE, Kind, MAX_DATAGRAM, Services, mdns_answer,
-    mdns_query, ssdp_answer, ssdp_query,
+    Bucket, Dropped, Gate, KIND_BURST, KIND_RATE, Kind, MAX_DATAGRAM, Services, addresses,
+    decode_frame, encode_frame, mdns_answer, mdns_query, ssdp_answer, ssdp_query,
 };
 use chisel_core::log::Logger;
 use chisel_core::offers::Offer;
 use chisel_core::prefix::Prefix;
+use chisel_core::vpn;
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -259,23 +260,46 @@ fn lan_for(role: Role, iface: Ipv4Addr) -> io::Result<Lan> {
 
 /// The running relays of the current connection's accepted offers.
 #[derive(Debug, Default)]
-pub(crate) struct Relays(Mutex<Vec<tokio::task::JoinHandle<()>>>);
+pub(crate) struct Relays {
+    relays: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// The consumer's emitter, when it is one.
+    emitter: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
 
 impl Relays {
     /// Stops the relays running, and starts one for each of `offers` that asks for discovery.
     pub(crate) fn restart(&self, offers: &[Offer], log: &Logger, link: Option<Link>) {
-        self.stop();
+        self.stop_relays();
         for offer in offers.iter().filter(|o| o.discovery().is_some()) {
             match start(offer, log, link.clone()) {
-                Ok(task) => self.0.lock().unwrap().push(task),
+                Ok(task) => self.relays.lock().unwrap().push(task),
                 Err(e) => info!(log, "VPN: discovery for {} unavailable: {e}", offer.net),
             }
         }
     }
 
-    /// Stops every relay.
+    /// Starts the consumer's emitter on `iface`, in place of one running (0013 §16.8).
+    pub(crate) fn consume(&self, iface: Ipv4Addr, routes: Vec<Prefix>, link: Link, log: &Logger) {
+        match emit(iface, routes, link, log.clone()) {
+            Ok(task) => {
+                if let Some(old) = self.emitter.lock().unwrap().replace(task) {
+                    old.abort();
+                }
+            }
+            Err(e) => info!(log, "VPN: discovery on {iface} unavailable: {e}"),
+        }
+    }
+
+    fn stop_relays(&self) {
+        for task in self.relays.lock().unwrap().drain(..) {
+            task.abort();
+        }
+    }
+
+    /// Stops every relay and the emitter.
     pub(crate) fn stop(&self) {
-        for task in self.0.lock().unwrap().drain(..) {
+        self.stop_relays();
+        if let Some(task) = self.emitter.lock().unwrap().take() {
             task.abort();
         }
     }
@@ -283,7 +307,7 @@ impl Relays {
     /// How many relays run.
     #[cfg(test)]
     pub(crate) fn running(&self) -> usize {
-        self.0.lock().unwrap().len()
+        self.relays.lock().unwrap().len()
     }
 }
 
@@ -293,13 +317,13 @@ impl Drop for Relays {
     }
 }
 
-/// Starts the relay of `offer` on its LAN. Frames are counted and logged by type, and are not
-/// yet delivered to VPN clients (0013 §16.8 step 3): until then this is a dry run that shows
-/// an operator which types would cross.
+/// Starts the relay of `offer` on its LAN. With a `link` its frames go to the server's hub and
+/// its queries come from it (0013 §16.8); without one this is a dry run that shows an operator
+/// which types would cross.
 fn start(
     offer: &Offer,
     log: &Logger,
-    _link: Option<Link>,
+    link: Option<Link>,
 ) -> io::Result<tokio::task::JoinHandle<()>> {
     let iface = interface_for(&offer.net)?;
     let lan = lan_for(Role::Owner, iface)?;
@@ -308,12 +332,141 @@ fn start(
     info!(log, "VPN: discovery relay for {} on {iface}", offer.net);
     let (out, mut frames) = mpsc::channel(64);
     let (queries, inbox) = mpsc::channel(64);
+    let log = log.clone();
     Ok(tokio::spawn(async move {
-        // Held, so the relay keeps running until it is aborted.
-        let _queries = queries;
-        tokio::join!(run(relay, lan, out, inbox), async {
-            while frames.recv().await.is_some() {}
-        });
+        let hub = async {
+            let Some(link) = link else {
+                // Held, so the relay keeps running until it is aborted.
+                let _queries = queries;
+                while frames.recv().await.is_some() {}
+                return;
+            };
+            let wire = |frame: Frame| encode_frame(frame.kind, &frame.payload);
+            let toward = |body: Vec<u8>| {
+                decode_frame(&body).is_some_and(|(kind, payload)| {
+                    queries.try_send((kind, payload.to_vec())).is_ok()
+                })
+            };
+            if let Err(e) = bridge(&link, vpn::DISC_OFFER, &mut frames, wire, toward).await {
+                info!(log, "VPN: discovery channel: {e}");
+            }
+        };
+        tokio::join!(run(relay, lan, out, inbox), hub);
+    }))
+}
+
+/// Opens the discovery channel as `role`, writing what `frames` yields (as `wire` encodes it)
+/// and handing each frame the server sends to `toward`, until the channel ends.
+async fn bridge<T>(
+    link: &Link,
+    role: &[u8],
+    frames: &mut mpsc::Receiver<T>,
+    wire: impl Fn(T) -> Vec<u8>,
+    toward: impl FnMut(Vec<u8>) -> bool,
+) -> Result<(), String> {
+    let channel = link
+        .session
+        .channel_open_custom(vpn::wire_name(vpn::DISC, &link.domain), role)
+        .await
+        .map_err(|e| e.to_string())?;
+    let (out, mut outgoing) = mpsc::channel::<Vec<u8>>(64);
+    let feed = async {
+        while let Some(frame) = frames.recv().await {
+            if out.send(wire(frame)).await.is_err() {
+                return;
+            }
+        }
+        // Held, so the channel stays open for the server to send.
+        std::future::pending::<()>().await;
+    };
+    let pumped = chisel_tunnel::packets::pump(channel.into_stream(), 1500, &mut outgoing, toward);
+    tokio::select! {
+        _ = feed => {}
+        _ = pumped => {}
+    }
+    Ok(())
+}
+
+/// A consumer's emitter (0013 §16.8): what the hub sends goes onto the network of `iface`
+/// untouched, but only when every address it names is in a granted route, and no faster than
+/// the relay's own rate; the queries local hosts send go to the hub. Neither follows a loop:
+/// the emitter's own sockets are not listened to.
+fn emit(
+    iface: Ipv4Addr,
+    routes: Vec<Prefix>,
+    link: Link,
+    log: Logger,
+) -> io::Result<tokio::task::JoinHandle<()>> {
+    let lan = Arc::new(lan_for(Role::Consumer, iface)?);
+    let own = lan.own()?;
+    info!(log, "VPN: discovery consumer on {iface}");
+    Ok(tokio::spawn(async move {
+        let (queries, mut asked) = mpsc::channel::<(Kind, Vec<u8>)>(64);
+        let now = Instant::now();
+        let mut answers: HashMap<Kind, Bucket> = [Kind::Mdns, Kind::Ssdp]
+            .map(|k| (k, Bucket::new(KIND_RATE, KIND_BURST, now)))
+            .into();
+        let sending = lan.clone();
+        let toward = move |body: Vec<u8>| {
+            let Some((kind, payload)) = decode_frame(&body) else {
+                return false;
+            };
+            let inside = addresses(kind, payload)
+                .iter()
+                .all(|ip| routes.iter().any(|r| r.contains(*ip)));
+            if payload.len() > MAX_DATAGRAM
+                || !inside
+                || !answers
+                    .get_mut(&kind)
+                    .is_some_and(|b| b.take(Instant::now()))
+            {
+                return false;
+            }
+            let (socket, group) = match kind {
+                Kind::Mdns => (&sending.mdns_send, sending.mdns_group),
+                Kind::Ssdp => (&sending.ssdp_send, sending.ssdp_group),
+            };
+            socket.try_send_to(payload, group).is_ok()
+        };
+        let listen = async {
+            let services = Services::new(&[]);
+            let mut limits: HashMap<Kind, Bucket> = [Kind::Mdns, Kind::Ssdp]
+                .map(|k| (k, Bucket::new(KIND_RATE, KIND_BURST, Instant::now())))
+                .into();
+            let (mut a, mut b) = ([0u8; 2048], [0u8; 2048]);
+            loop {
+                let (kind, received, buf) = tokio::select! {
+                    r = lan.mdns.recv_from(&mut a) => (Kind::Mdns, r, &a),
+                    r = lan.ssdp.recv_from(&mut b) => (Kind::Ssdp, r, &b),
+                };
+                let Ok((n, src)) = received else {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                };
+                let payload = &buf[..n];
+                let valid = match kind {
+                    Kind::Mdns => mdns_query(payload, &services).is_ok(),
+                    Kind::Ssdp => ssdp_query(payload, &services).is_ok(),
+                };
+                if !own.contains(&src)
+                    && valid
+                    && limits
+                        .get_mut(&kind)
+                        .is_some_and(|b| b.take(Instant::now()))
+                {
+                    let _ = queries.try_send((kind, payload.to_vec()));
+                }
+            }
+        };
+        let wire = |(kind, payload): (Kind, Vec<u8>)| encode_frame(kind, &payload);
+        tokio::select! {
+            _ = listen => {}
+            r = bridge(&link, vpn::DISC_CONSUME, &mut asked, wire, toward) => {
+                if let Err(e) = r {
+                    info!(log, "VPN: discovery channel: {e}");
+                }
+            }
+        }
     }))
 }
 

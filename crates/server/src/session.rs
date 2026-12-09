@@ -1084,6 +1084,62 @@ impl ChiselHandler {
         }
     }
 
+    /// `vpn-disc@D` (0013 §16.8): an offering client's relay (`offer`) sends the answers it let
+    /// through and takes the queries; a consumer (`consume`) takes the answers it may see and
+    /// sends its queries. The hub re-checks every frame against the live offers and policy.
+    async fn open_discovery(
+        &mut self,
+        channel: Channel<Msg>,
+        data: &[u8],
+        reply: server::ChannelOpenHandle,
+    ) {
+        let (Some(offers), Some(principal), Some(ids)) = (
+            self.options.vpn_offers.clone(),
+            self.identity.clone(),
+            self.options.identities.clone(),
+        ) else {
+            reply.reject(prohibited("discovery not available")).await;
+            return;
+        };
+        let owner = data == vpn::DISC_OFFER;
+        if !owner && data != vpn::DISC_CONSUME {
+            reply.reject(prohibited("unknown discovery role")).await;
+            return;
+        }
+        let name = principal.name;
+        let (frames, mut inbox) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let attached = if owner {
+            offers.hub.attach_owner(&name, frames)
+        } else {
+            let (ids, who) = (ids.clone(), name.clone());
+            offers.hub.attach_consumer(
+                &name,
+                Arc::new(move || ids.vpn_grant(&who).map(|g| g.policy)),
+                frames,
+            )
+        };
+        reply.accept().await;
+        let (log, id) = (self.options.log.clone(), self.id);
+        self.spawn(async move {
+            let _attached = attached;
+            let hub = offers.hub.clone();
+            let held = |who: &str| offers.registry.lock().unwrap().offers_of(who);
+            let deliver = |body: Vec<u8>| {
+                let sent = if owner {
+                    hub.relay_answer(&name, &held(&name), &body)
+                } else {
+                    hub.relay_query(&name, &held, &body)
+                };
+                if let Some(why) = sent.dropped {
+                    debug!(log, "session#{id}: vpn: discovery frame dropped: {why:?}");
+                }
+                sent.to > 0
+            };
+            let _ = chisel_tunnel::packets::pump(channel.into_stream(), 1500, &mut inbox, deliver)
+                .await;
+        });
+    }
+
     /// `vpn-packets@D` (0007 §2.2): one per session, after a successful setup.
     async fn open_packets(&mut self, channel: Channel<Msg>, reply: server::ChannelOpenHandle) {
         let ready = (
@@ -1781,6 +1837,12 @@ impl Handler for ChiselHandler {
         }
         if self.vpn_wire_name(vpn::UDP).as_deref() == Some(typ) {
             self.open_udp_flow(channel, data, reply).await;
+            return Ok(());
+        }
+        if self.options.vpn_offers.is_some()
+            && self.vpn_wire_name(vpn::DISC).as_deref() == Some(typ)
+        {
+            self.open_discovery(channel, data, reply).await;
             return Ok(());
         }
         #[cfg(feature = "ext")]

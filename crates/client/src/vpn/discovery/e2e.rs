@@ -61,14 +61,16 @@ async fn client(
     key: &test_keys::PrivateKey,
     vpn: VpnConfig,
 ) -> Client {
-    let mut config = Config::default();
-    config.server = format!("http://{}", server.local_addr().unwrap());
-    config.fingerprint = server.fingerprint().into();
-    config.extended = true;
-    config.identity = test_keys::openssh(key);
-    config.vpn = Some(vpn);
-    config.max_retry_count = Some(0);
-    config.log = Some(sink());
+    let config = Config {
+        server: format!("http://{}", server.local_addr().unwrap()),
+        fingerprint: server.fingerprint().into(),
+        extended: true,
+        identity: test_keys::openssh(key),
+        vpn: Some(vpn),
+        max_retry_count: Some(0),
+        log: Some(sink()),
+        ..Config::default()
+    };
     let client = Client::new(config).unwrap();
     client.start().await.unwrap();
     assert!(
@@ -81,6 +83,8 @@ async fn client(
 
 /// An allowed answer from the offerer's LAN arrives on the consumer's network; one for a
 /// service type the offer did not ask for, and one that names a host outside the offer, do not.
+// Linux only: the rest of 127.0.0.0/8 is not bound on macOS.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_answer_crosses_to_a_consumer_that_opted_in_and_the_rest_are_dropped() {
     let (lab_key, alice_key) = (test_keys::ed25519(), test_keys::ed25519());
@@ -125,11 +129,15 @@ async fn an_answer_crosses_to_a_consumer_that_opted_in_and_the_rest_are_dropped(
     });
     *TEST_LAN.lock().unwrap() = Some(factory);
 
-    let mut offering = VpnConfig::default();
-    offering.offers = vec!["127.0.0.7/32~mdns".parse().unwrap()];
+    let offering = VpnConfig {
+        offers: vec!["127.0.0.7/32~mdns".parse().unwrap()],
+        ..VpnConfig::default()
+    };
     let _lab = client(&server, &lab_key, offering).await;
-    let mut consuming = VpnConfig::default();
-    consuming.discover = Some("127.0.0.1".parse().unwrap());
+    let consuming = VpnConfig {
+        discover: Some("127.0.0.1".parse().unwrap()),
+        ..VpnConfig::default()
+    };
     let _alice = client(&server, &alice_key, consuming).await;
 
     let hosts = timeout(Duration::from_secs(10), async {
@@ -144,7 +152,8 @@ async fn an_answer_crosses_to_a_consumer_that_opted_in_and_the_rest_are_dropped(
     })
     .await
     .expect("both ends start");
-    let lan_host = socket();
+    // The LAN host is inside the offer, so it is a loopback address of its own.
+    let lan_host = UdpSocket::bind("127.0.0.7:0").await.unwrap();
     let ip: std::net::IpAddr = "127.0.0.7".parse().unwrap();
     let outside: std::net::IpAddr = "10.1.1.1".parse().unwrap();
     for bad in [
@@ -169,4 +178,21 @@ async fn an_answer_crosses_to_a_consumer_that_opted_in_and_the_rest_are_dropped(
     .await
     .expect("the allowed answer arrives");
     assert_eq!(got, good);
+
+    // A query on the consumer's network goes back to the offerer's LAN; one for a service the
+    // offer does not allow does not.
+    let local = socket();
+    let heard = sockets.consumer.lock().unwrap().unwrap().0;
+    let query = samples::mdns_query("_ipp._tcp.local");
+    local
+        .send_to(&samples::mdns_query("_smb._tcp.local"), heard)
+        .await
+        .unwrap();
+    local.send_to(&query, heard).await.unwrap();
+    let n = timeout(Duration::from_secs(10), lan_group.recv_from(&mut buf))
+        .await
+        .expect("the query reaches the LAN")
+        .unwrap()
+        .0;
+    assert_eq!(&buf[..n], &query[..]);
 }
