@@ -14,7 +14,7 @@ use chisel_core::redact::{self, Secret};
 use chisel_core::vpn::pool::Pool;
 use tokio::sync::{oneshot, watch};
 
-use crate::identities::Identities;
+use crate::identities::{ExtPolicy, Identities};
 use crate::log::info;
 use crate::users::{Users, pinned_users};
 use crate::{acme, http, session};
@@ -688,6 +688,10 @@ impl Server {
         #[cfg_attr(not(feature = "ext"), allow(unused_mut))]
         let mut capabilities = capabilities(&config);
         #[cfg(feature = "ext")]
+        let ext_policy;
+        #[cfg(not(feature = "ext"))]
+        let ext_policy = ExtPolicy;
+        #[cfg(feature = "ext")]
         let ext_host = {
             let enabled = chisel_core::ext::plan_registration(
                 &config.extensions,
@@ -697,11 +701,13 @@ impl Server {
                 !config.extension_domain.is_empty(),
             )
             .map_err(|e| Error::Extension(e.to_string()))?;
+            ext_policy = chisel_core::ext::ExtPolicy::new(&config.extensions, &enabled);
             let host = crate::ext::Host::new(
                 &enabled,
                 config.extension_request_timeout,
                 config.extension_max_channels,
-            );
+            )
+            .with_policy(ext_policy.store());
             capabilities.extend(host.capabilities());
             Arc::new(host)
         };
@@ -727,7 +733,13 @@ impl Server {
         // Go's `server.Errorf` (server/server.go:99,107,111) prefixes `server: `.
         .map_err(|e| Error::Key(format!("server: {e}")))?;
         let vpn = vpn_addressing(&config, &key.fingerprint())?;
-        let identities = load_identities(&config, &users, &log, vpn.as_ref().map(|v| v.pool))?;
+        let identities = load_identities(
+            &config,
+            &users,
+            &log,
+            vpn.as_ref().map(|v| v.pool),
+            ext_policy,
+        )?;
         // Identity-only servers are valid, so no error; but mappings need wire names (0005 §4).
         if config.extension_domain.is_empty()
             && !config.no_mappings
@@ -1185,6 +1197,7 @@ fn load_identities(
     users: &Arc<Users>,
     log: &Logger,
     vpn_pool: Option<Pool>,
+    ext: ExtPolicy,
 ) -> Result<Option<Arc<Identities>>, Error> {
     let Some(path) = non_empty(&config.identities) else {
         if !config.vpn_policy.is_empty() {
@@ -1192,12 +1205,13 @@ fn load_identities(
         }
         return Ok(None);
     };
-    Identities::load_with(
+    Identities::load_ext(
         path,
         users.clone(),
         log.clone(),
         vpn_pool,
         non_empty(&config.vpn_policy),
+        ext,
     )
     .map(|i| Some(Arc::new(i)))
     .map_err(Error::Identities)

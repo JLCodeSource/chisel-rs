@@ -36,3 +36,26 @@ The core confirms an extension channel (`channel-open-confirmation`) before it r
 handler owns a live channel. A `Refusal` the handler returns is logged and the channel closed; it cannot become
 an open failure. Refusals the core can decide first (not agreed, payload over the cap, a channel limit reached)
 are open failures: `UnknownChannelType` for a name the session did not agree, `ResourceShortage` for a limit.
+
+## A4. Policy sections: what step 4 settled (crs-37p1, step 4)
+
+- **`parse_section` is given the `SectionSpec`, and returns a `Section`.** 0016 §6.3 sketches
+  `parse_section(owner, raw) -> Result<T, String>`; the trait is used as `dyn`, so it returns the type-erased
+  `Section::new(value)`, and an extension with several sections learns which one it is parsing from the spec.
+  `ctx.section::<T>()` hands the value back as `Arc<T>`; a section of another type is `None`.
+- **A section path is checked at registration.** `["<capability name>"]` (not `keys`, `remotes`, `mappings` or
+  `vpn`) or `["vpn", "<key>"]` (a lowercase identifier that is not one of vpn's own keys); another shape, a path
+  declared twice, or one extension taking another's path is a start error, as for every registration check.
+- **A `vpn` object that holds only extension sections is no VPN grant.** `"vpn": {"l2": {…}}` loads with
+  `vpn: None` for the built-in, so an extension that needs no L3 grant does not have to invent one.
+- **The password-user check lives on the session, not in the file.** The identities file holds key identities
+  only, so there is no load-time "section on a password user" to find; the rule of 0006 §8 is kept where a
+  password user can appear: a password session has no principal, and `ctx.section`, `ctx.section_of` return `None`
+  for it even when a key identity of the same name has a section.
+- **`section_of` is on the context** (and on `PolicyView`), not on a `host` object: there is no host handle yet.
+  It reads only the calling extension's own sections.
+- **`validate_all` and `policy_changed` take a `PolicyView`** (own sections, and the load's generation), the type
+  step 5 grows the evaluator on. `validate_all` sees the generation the load will have; `policy_changed` runs
+  after the sections are live, for an extension that declares sections, also after the first load.
+- **Deferred:** the global policy file's `"ext": {"<capability>": {…}}` object and `ctx.close_session(reason)`
+  (§6.7) are not in step 4; both are filed as follow-ons.

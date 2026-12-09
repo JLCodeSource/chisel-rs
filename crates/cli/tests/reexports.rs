@@ -90,7 +90,7 @@ pin_fns!(
 
 pins!(
     #[cfg(feature = "ext")]
-    chisel_rs_ext_keeps_its_names: chisel_rs::ext => AuthMethod, Capability, Decision, Error, ExtChannel, Principal, Refusal, RefusalCode, Reply, SessionCtx, SessionFacts
+    chisel_rs_ext_keeps_its_names: chisel_rs::ext => AuthMethod, Capability, Decision, Error, ExtChannel, Principal, Refusal, RefusalCode, Reply, SessionCtx, SessionFacts, PolicyView, Section, SectionSpec
 );
 
 pin_future_aliases!(

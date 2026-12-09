@@ -4,6 +4,7 @@
 //! These are plain data: no registration, negotiation or traffic yet (later steps). The
 //! constructors the core calls are `#[doc(hidden)]`, so embedders only read values.
 
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
@@ -12,7 +13,12 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 
+use serde_json::{Map, Value};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, ReadHalf, WriteHalf};
+
+mod policy;
+use policy::Sections;
+pub use policy::{ExtPolicy, PolicyHandle, PolicyStore, Staged};
 
 /// Bumped on every breaking change of the extension API (0016 §2). Independent of the
 /// capability versions an extension negotiates on the wire.
@@ -392,12 +398,143 @@ impl Decision {
     }
 }
 
+/// The identity fields the core owns: no extension may take one for a section.
+const BUILT_IN_FIELDS: [&str; 4] = ["keys", "remotes", "mappings", "vpn"];
+
+/// The keys of an identity's `vpn` object that the core owns.
+const VPN_KEYS: [&str; 7] = [
+    "allow", "offer", "reach", "deny", "address4", "address6", "dns",
+];
+
+/// Where an extension's section sits in an identity (0016 §6): `["vpn", "l2"]` is a sub-key of
+/// the `vpn` object, the one built-in that reserves slots for extensions; `["<name>"]` is an
+/// identity-level field named after the extension's capability.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SectionSpec {
+    path: Vec<String>,
+}
+
+impl SectionSpec {
+    /// A section at `path`. Registration checks it (0016 §3): a path of another shape is a start
+    /// error, not a panic here.
+    pub fn new(path: &[&str]) -> SectionSpec {
+        SectionSpec {
+            path: path.iter().map(|p| (*p).to_owned()).collect(),
+        }
+    }
+
+    /// The path, outermost key first.
+    pub fn path(&self) -> &[String] {
+        &self.path
+    }
+
+    /// Whether this is a legal place for a section of the extension `capability`.
+    pub(super) fn check(&self, capability: &str) -> Result<(), String> {
+        let shown = self.to_string();
+        match self.path.as_slice() {
+            [name] if name != capability => Err(format!(
+                "section \"{shown}\" must be named after the extension"
+            )),
+            [name] if BUILT_IN_FIELDS.contains(&name.as_str()) => {
+                Err(format!("section \"{shown}\" is a built-in identity field"))
+            }
+            [_] => Ok(()),
+            [parent, _] if parent != "vpn" => {
+                Err(format!("section \"{shown}\": only vpn has extension slots"))
+            }
+            [_, key] if VPN_KEYS.contains(&key.as_str()) => Err(format!(
+                "section \"{shown}\": \"{key}\" is a built-in key of vpn"
+            )),
+            [_, key] if !is_identifier(key) => {
+                Err(format!("section \"{shown}\": \"{key}\" is not a valid key"))
+            }
+            [_, _] => Ok(()),
+            _ => Err(format!(
+                "section \"{shown}\": a section path has one or two parts"
+            )),
+        }
+    }
+
+    /// Take this section out of an identity's object, if it is there. A `vpn` object that held
+    /// nothing else goes with it: it is then no VPN grant, not an empty one.
+    fn take(&self, entry: &mut Map<String, Value>) -> Option<Value> {
+        match self.path.as_slice() {
+            [name] => entry.remove(name),
+            [parent, key] => {
+                let object = entry.get_mut(parent)?.as_object_mut()?;
+                let raw = object.remove(key)?;
+                if object.is_empty() {
+                    entry.remove(parent);
+                }
+                Some(raw)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for SectionSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.path.join("."))
+    }
+}
+
+/// A section as the extension validated it: its own type, behind a cheap handle. The core
+/// stores it and never looks inside.
+#[derive(Clone)]
+pub struct Section(Arc<dyn Any + Send + Sync>);
+
+impl Section {
+    /// Wrap the extension's validated `value`.
+    pub fn new<T: Send + Sync + 'static>(value: T) -> Section {
+        Section(Arc::new(value))
+    }
+
+    fn downcast<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.0.clone().downcast::<T>().ok()
+    }
+}
+
+impl fmt::Debug for Section {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Section")
+    }
+}
+
+/// What an extension is shown of the policy: its own sections of one load, and that load's
+/// generation (0016 §6.5, §6.6). Handed to `validate_all` before a reload publishes, and to
+/// `policy_changed` after.
+#[derive(Debug, Clone)]
+pub struct PolicyView {
+    sections: Arc<Sections>,
+    extension: Arc<str>,
+    generation: u64,
+}
+
+impl PolicyView {
+    /// The load's generation: it grows with every successful reload.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// `identity`'s section of this extension, if it has one of type `T`.
+    pub fn section_of<T: Send + Sync + 'static>(&self, identity: &str) -> Option<Arc<T>> {
+        self.sections.of(&self.extension, identity)
+    }
+
+    /// Every identity's section of type `T` of this extension, in identity-name order.
+    pub fn sections<T: Send + Sync + 'static>(&self) -> Vec<(String, Arc<T>)> {
+        self.sections.all(&self.extension)
+    }
+}
+
 /// One session, as an extension sees it: a cheap handle, cloned per call (0016 §4).
 #[derive(Debug, Clone)]
 pub struct SessionCtx {
     id: u32,
     principal: Option<Principal>,
     facts: Arc<SessionFacts>,
+    policy: Option<PolicyHandle>,
 }
 
 impl SessionCtx {
@@ -407,7 +544,16 @@ impl SessionCtx {
             id,
             principal,
             facts: Arc::new(facts),
+            policy: None,
         }
+    }
+
+    /// Read sections through `policy`: where the loader publishes this extension's.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_policy(mut self, policy: PolicyHandle) -> SessionCtx {
+        self.policy = Some(policy);
+        self
     }
 
     /// The session number of the log lines, `session#N`.
@@ -423,6 +569,27 @@ impl SessionCtx {
     /// What the server saw of the session.
     pub fn facts(&self) -> &SessionFacts {
         &self.facts
+    }
+
+    /// This extension's section of the session's principal, from the live policy; `None` is no
+    /// grant (deny by default, 0006 §8). A password session has no principal and so no section.
+    pub fn section<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.section_of(self.principal.as_ref()?.identity())
+    }
+
+    /// This extension's section of another identity, for an extension that must look at several
+    /// (an address pool, say). Only its own sections, and never keys (0016 §6).
+    pub fn section_of<T: Send + Sync + 'static>(&self, identity: &str) -> Option<Arc<T>> {
+        self.policy
+            .as_ref()?
+            .section_of(self.principal.as_ref(), identity)
+    }
+
+    /// How many policy loads have been published: it moves with every successful reload, so an
+    /// extension holding live state compares it with one relaxed load and re-reads its section
+    /// only when it changed. 0 before the first load, or without an identities file.
+    pub fn generation(&self) -> u64 {
+        self.policy.as_ref().map_or(0, PolicyHandle::generation)
     }
 }
 
@@ -518,6 +685,40 @@ pub trait ServerExtension: Send + Sync + 'static {
                 None => Decision::decline("no common version"),
             }
         })
+    }
+
+    /// The places in an identity where this extension keeps a policy section (0016 §6). Checked
+    /// at registration; a section of an extension that is not enabled fails the identities
+    /// load, as one nobody registered does.
+    fn sections(&self) -> Vec<SectionSpec> {
+        Vec::new()
+    }
+
+    /// Validate `identity`'s raw JSON at `section` into the extension's own type, wrapped in a
+    /// [`Section`]. An `Err` fails the whole load or reload and is logged with the extension's
+    /// name. Called only for a key identity, and only for a section it declared.
+    fn parse_section(
+        &self,
+        identity: &str,
+        section: &SectionSpec,
+        raw: &serde_json::Value,
+    ) -> Result<Section, String> {
+        let _ = (identity, raw);
+        Err(format!("section {section} is not supported"))
+    }
+
+    /// A check across every identity's sections, after each parsed (such as: no two identities
+    /// share a static address). An `Err` fails the load or reload like `parse_section`.
+    fn validate_all(&self, view: &PolicyView) -> Result<(), String> {
+        let _ = view;
+        Ok(())
+    }
+
+    /// Called after a load or reload of the identities has been published, only for an
+    /// extension that declares sections. A section that changed or vanished for a live principal
+    /// is the extension's to act on.
+    fn policy_changed(&self, view: &PolicyView) {
+        let _ = view;
     }
 
     /// A global request `<local>@<domain>`, only for the local names this extension declared
@@ -637,6 +838,17 @@ fn check_registered(ext: &dyn ServerExtension) -> Result<Capability, Error> {
             ),
         ));
     }
+    let mut declared = Vec::new();
+    for spec in ext.sections() {
+        spec.check(&name).map_err(|m| config_error(&name, m))?;
+        if declared.contains(&spec) {
+            return Err(config_error(
+                &name,
+                format!("section \"{spec}\" is declared twice"),
+            ));
+        }
+        declared.push(spec);
+    }
     for local in cap.wire_names() {
         if !is_identifier(local) || RESERVED_WIRE_NAMES.contains(&local.as_str()) {
             return Err(config_error(
@@ -655,10 +867,22 @@ type Enabled<'a> = Vec<(&'a str, &'a Arc<dyn ServerExtension>)>;
 fn check_all_registered(registered: &[Arc<dyn ServerExtension>]) -> Result<Registered<'_>, Error> {
     let mut by_name = BTreeMap::new();
     let mut local_names = BTreeSet::new();
+    let mut section_owners = BTreeMap::new();
     for ext in registered {
         let cap = check_registered(ext.as_ref())?;
         if by_name.insert(cap.name().to_owned(), ext).is_some() {
             return Err(config_error(cap.name(), "registered twice"));
+        }
+        for spec in ext.sections() {
+            if section_owners
+                .insert(spec.to_string(), cap.name().to_owned())
+                .is_some_and(|owner| owner != cap.name())
+            {
+                return Err(config_error(
+                    cap.name(),
+                    format!("section \"{spec}\" is another extension's"),
+                ));
+            }
         }
         if let Some(local) = cap
             .wire_names()
