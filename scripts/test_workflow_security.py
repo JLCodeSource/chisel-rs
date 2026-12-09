@@ -33,6 +33,16 @@ def workflows():
     return {p.name: p.read_text() for p in sorted(WORKFLOWS.glob("*.yml"))}
 
 
+def pins():
+    """Every `uses:` in every workflow as (file, ref, comment), local `./` actions left out."""
+    return [
+        (name, ref, (comment or "").strip())
+        for name, text in workflows().items()
+        for ref, comment in USES.findall(text)
+        if not ref.startswith("./")
+    ]
+
+
 TAG_TRIGGERED = {"release.yml", "bench.yml"}
 # A step that restores a cache: rust-cache, actions/cache, or setup-go (which caches by default).
 CACHING = re.compile(r"(?m)^ *(?:- )?uses: *(?:Swatinem/rust-cache|actions/cache|actions/setup-go)@.*$")
@@ -56,22 +66,16 @@ class WorkflowSecurity(unittest.TestCase):
         self.assertEqual(bad, [], "no cache in a job a tag can start, or a narrow ignore with its reason")
 
     def test_every_action_is_pinned_by_full_sha_with_its_version_in_a_comment(self):
-        bad = []
-        for name, text in workflows().items():
-            for ref, comment in USES.findall(text):
-                if ref.startswith("./"):
-                    continue
-                if not PINNED.match(ref) or not (comment or "").strip():
-                    bad.append(f"{name}: {ref}{' # ' + comment.strip() if comment else ''}")
+        bad = [
+            f"{name}: {ref}{' # ' + comment if comment else ''}"
+            for name, ref, comment in pins()
+            if not PINNED.match(ref) or not comment
+        ]
         self.assertEqual(bad, [], "pin each by SHA with `# vX` after it")
 
     def test_no_pin_comment_is_a_floating_major_version(self):
         # A floating tag (`# v2`) moves, and zizmor's ref-version-mismatch then fails every PR.
-        bad = []
-        for name, text in workflows().items():
-            for ref, comment in USES.findall(text):
-                if FLOATING_MAJOR.match(comment.strip()):
-                    bad.append(f"{name}: {ref} # {comment.strip()}")
+        bad = [f"{name}: {ref} # {comment}" for name, ref, comment in pins() if FLOATING_MAJOR.match(comment)]
         self.assertEqual(bad, [], "name the exact tag the SHA points to (`# v2.90.16`), not a major")
 
     def test_every_workflow_sets_permissions_at_the_top(self):
