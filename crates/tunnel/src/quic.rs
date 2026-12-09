@@ -1,7 +1,7 @@
 //! The QUIC data path's transport (decision 0008, amendment 1): a self-signed listener whose
 //! certificate the peer pins by hash, and the attach stream that ties a QUIC connection to
-//! the SSH session whose token it presents. Slice 1: no tunnel data flows yet; every stream
-//! after the attach stream and every datagram is refused.
+//! the SSH session whose token it presents, then tunnels as streams (0008 §5): a header with
+//! the destination, the exit side's answer byte, then raw bytes. Datagrams are off.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -82,19 +82,42 @@ pub type TunnelStream = tokio::io::Join<quinn::RecvStream, quinn::SendStream>;
 pub struct Incoming {
     /// The destination, as the `chisel` channel's extra data carries it.
     pub dest: String,
-    _send: quinn::SendStream,
-    _recv: quinn::RecvStream,
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
 }
+
+/// The tunnel header's size limit: a destination is a short `host:port[/udp]` string.
+const MAX_DEST: usize = 2048;
+
+/// How long the peer may take to send a tunnel header.
+const HEADER_DEADLINE: Duration = Duration::from_secs(10);
+
+/// The exit side's answer byte after the header: yes, or no followed by the reason.
+const TUNNEL_OK: u8 = 0;
+const TUNNEL_REFUSED: u8 = 1;
+
+/// The longest refusal text sent back.
+const MAX_REASON: usize = 1024;
 
 impl Incoming {
     /// Answers yes: the stream is then a plain byte pipe.
-    pub async fn accept(self) -> Result<TunnelStream, String> {
-        unimplemented!()
+    pub async fn accept(mut self) -> Result<TunnelStream, String> {
+        self.send
+            .write_all(&[TUNNEL_OK])
+            .await
+            .map_err(|e| format!("quic tunnel: {e}"))?;
+        Ok(tokio::io::join(self.recv, self.send))
     }
 
     /// Answers no, with the text the entry side logs as `Stream error: <text>`.
-    pub async fn refuse(self, _text: &str) {
-        unimplemented!()
+    pub async fn refuse(mut self, text: &str) {
+        let text = &text.as_bytes()[..text.len().min(MAX_REASON)];
+        let mut answer = vec![TUNNEL_REFUSED];
+        answer.extend_from_slice(&(text.len() as u16).to_be_bytes());
+        answer.extend_from_slice(text);
+        let _ = self.send.write_all(&answer).await;
+        let _ = self.send.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(1), self.send.stopped()).await;
     }
 }
 
@@ -111,11 +134,55 @@ pub enum OpenError {
 }
 
 /// Opens a tunnel to `dest` over an attached connection and waits for the exit side's answer.
-pub async fn open_tunnel(
-    _conn: &quinn::Connection,
-    _dest: &str,
-) -> Result<TunnelStream, OpenError> {
-    unimplemented!()
+pub async fn open_tunnel(conn: &quinn::Connection, dest: &str) -> Result<TunnelStream, OpenError> {
+    let transport = |e: &dyn std::fmt::Display| OpenError::Transport(e.to_string());
+    let (mut send, mut recv) = conn.open_bi().await.map_err(|e| transport(&e))?;
+    let mut header = (dest.len() as u16).to_be_bytes().to_vec();
+    header.extend_from_slice(dest.as_bytes());
+    send.write_all(&header).await.map_err(|e| transport(&e))?;
+    let mut status = [0u8; 1];
+    recv.read_exact(&mut status)
+        .await
+        .map_err(|e| transport(&e))?;
+    if status[0] == TUNNEL_OK {
+        return Ok(tokio::io::join(recv, send));
+    }
+    let mut len = [0u8; 2];
+    recv.read_exact(&mut len).await.map_err(|e| transport(&e))?;
+    let mut text = vec![0u8; usize::from(u16::from_be_bytes(len)).min(MAX_REASON)];
+    recv.read_exact(&mut text)
+        .await
+        .map_err(|e| transport(&e))?;
+    Err(OpenError::Refused(
+        String::from_utf8_lossy(&text).into_owned(),
+    ))
+}
+
+/// Reads the next tunnel header off `conn`; a stream with a bad or late header is reset.
+async fn next_tunnel(conn: &quinn::Connection) -> Option<Incoming> {
+    loop {
+        let (send, mut recv) = conn.accept_bi().await.ok()?;
+        let header = tokio::time::timeout(HEADER_DEADLINE, async {
+            let mut len = [0u8; 2];
+            recv.read_exact(&mut len).await.ok()?;
+            let len = usize::from(u16::from_be_bytes(len));
+            if len == 0 || len > MAX_DEST {
+                return None;
+            }
+            let mut dest = vec![0u8; len];
+            recv.read_exact(&mut dest).await.ok()?;
+            String::from_utf8(dest).ok()
+        })
+        .await;
+        match header {
+            Ok(Some(dest)) => return Some(Incoming { dest, send, recv }),
+            _ => {
+                let (mut send, mut recv) = (send, recv);
+                let _ = send.reset(CODE_REFUSED.into());
+                let _ = recv.stop(CODE_REFUSED.into());
+            }
+        }
+    }
 }
 
 /// The UDP listener of one server.
@@ -142,7 +209,6 @@ impl Listener {
         settings: Settings,
         tunnels: Option<TunnelHandler>,
     ) -> Result<(Listener, mpsc::UnboundedReceiver<Event>), String> {
-        let _ = &tunnels;
         let key = rcgen::KeyPair::generate().map_err(|e| format!("quic: certificate: {e}"))?;
         let cert = rcgen::CertificateParams::new(vec![SERVER_NAME.to_owned()])
             .and_then(|params| params.self_signed(&key))
@@ -170,6 +236,7 @@ impl Listener {
             tokens.clone(),
             settings.attach_deadline,
             events,
+            tunnels,
         ))
         .abort_handle();
         let listener = Listener {
@@ -242,6 +309,7 @@ async fn accept_loop(
     tokens: Arc<Mutex<TokenStore>>,
     deadline: Duration,
     events: mpsc::UnboundedSender<Event>,
+    tunnels: Option<TunnelHandler>,
 ) {
     let unattached = Arc::new(Semaphore::new(MAX_UNATTACHED));
     while let Some(incoming) = endpoint.accept().await {
@@ -249,7 +317,7 @@ async fn accept_loop(
             incoming.refuse();
             continue;
         };
-        let (tokens, events) = (tokens.clone(), events.clone());
+        let (tokens, events, tunnels) = (tokens.clone(), events.clone(), tunnels.clone());
         tokio::spawn(async move {
             let remote = incoming.remote_address();
             let Ok(conn) = incoming.await else {
@@ -271,7 +339,7 @@ async fn accept_loop(
                         remote,
                         conn: conn.clone(),
                     }));
-                    refuse_further_streams(conn, control).await;
+                    serve_tunnels(conn, control, session, tunnels).await;
                 }
                 Err(why) => {
                     let _ = events.send(Event::Refused { remote, why });
@@ -323,12 +391,21 @@ async fn attach(
     }
 }
 
-/// Slice 1 carries no tunnel data: every stream after the attach stream is reset. The control
-/// stream stays open until the connection ends.
-async fn refuse_further_streams(conn: quinn::Connection, _control: Control) {
-    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
-        let _ = send.reset(CODE_REFUSED.into());
-        let _ = recv.stop(CODE_REFUSED.into());
+/// Serves the tunnels `conn` opens through `tunnels`, or refuses them when nothing serves.
+/// The control stream stays open until the connection ends.
+async fn serve_tunnels(
+    conn: quinn::Connection,
+    _control: Control,
+    session: u32,
+    tunnels: Option<TunnelHandler>,
+) {
+    while let Some(incoming) = next_tunnel(&conn).await {
+        match &tunnels {
+            Some(serve) => serve(session, incoming),
+            None => {
+                tokio::spawn(incoming.refuse("quic: tunnels are not served"));
+            }
+        }
     }
 }
 
