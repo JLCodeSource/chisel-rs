@@ -12,21 +12,6 @@ use tokio::time::timeout;
 /// How long a test waits for something that should happen at once.
 pub const LONG: Duration = Duration::from_secs(10);
 
-/// The lines a client or server logged, collected by [`capture`].
-#[allow(dead_code)]
-pub type Lines = Arc<Mutex<Vec<String>>>;
-
-/// A log sink for a test, and the lines it collects.
-#[allow(dead_code)]
-pub fn capture() -> (LogSink, Lines) {
-    let lines = Lines::default();
-    let to = lines.clone();
-    (
-        LogSink::new(move |r| to.lock().unwrap().push(r.line())),
-        lines,
-    )
-}
-
 pub fn free_port() -> u16 {
     free_port_at("127.0.0.1")
 }
