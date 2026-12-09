@@ -127,6 +127,14 @@ pub struct Config {
     /// Each extension's settings object, by name; `{}` when absent.
     #[cfg(feature = "ext")]
     pub extension_settings: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Serve a QUIC data path next to the TCP listener, on the same port number (decision
+    /// 0008, amendment 1): clients that ask get an endpoint, a pinned certificate and a
+    /// single-use token over their SSH session. An extension setting: needs `extended` and
+    /// `extension_domain`. Off by default.
+    pub quic: bool,
+    /// The `host:port` to tell clients to use for QUIC, for a server whose UDP is published
+    /// elsewhere. Empty: the host the client used, with the UDP port. Needs `quic`.
+    pub quic_advertise: String,
 }
 
 impl std::fmt::Debug for Config {
@@ -154,7 +162,9 @@ impl std::fmt::Debug for Config {
             .field("vpn", &self.vpn)
             .field("vpn_pool", &self.vpn_pool)
             .field("vpn_dns", &self.vpn_dns)
-            .field("require_pq", &self.require_pq);
+            .field("require_pq", &self.require_pq)
+            .field("quic", &self.quic)
+            .field("quic_advertise", &self.quic_advertise);
         #[cfg(feature = "ext")]
         d.field(
             "extensions",
@@ -210,6 +220,8 @@ impl Default for Config {
             enabled_extensions: Vec::new(),
             #[cfg(feature = "ext")]
             extension_settings: std::collections::BTreeMap::new(),
+            quic: false,
+            quic_advertise: String::new(),
         }
     }
 }
