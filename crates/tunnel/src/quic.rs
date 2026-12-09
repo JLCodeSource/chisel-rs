@@ -158,6 +158,31 @@ pub async fn open_tunnel(conn: &quinn::Connection, dest: &str) -> Result<TunnelS
     Ok(tokio::io::join(recv, send))
 }
 
+/// An attached connection with its datagram router: what an entry side opens tunnels over.
+#[derive(Clone, Debug)]
+pub struct Path {
+    pub conn: quinn::Connection,
+    mux: crate::quic_flows::FlowMux,
+}
+
+impl Path {
+    /// Starts routing the connection's datagrams.
+    pub fn new(conn: quinn::Connection) -> Path {
+        let mux = crate::quic_flows::FlowMux::start(conn.clone());
+        Path { conn, mux }
+    }
+
+    /// A TCP-like tunnel to `dest` (see [`open_tunnel`]).
+    pub async fn open_tunnel(&self, dest: &str) -> Result<TunnelStream, OpenError> {
+        open_tunnel(&self.conn, dest).await
+    }
+
+    /// A UDP flow to `dest`, which ends in `/udp` (see [`open_flow`]).
+    pub async fn open_flow(&self, dest: &str) -> Result<crate::quic_flows::FlowStream, OpenError> {
+        open_flow(&self.conn, &self.mux, dest).await
+    }
+}
+
 /// Opens a stream and sends the tunnel header for `dest`.
 async fn open_request(
     conn: &quinn::Connection,
