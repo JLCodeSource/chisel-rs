@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
-use chisel_core::identities::{Identity, fingerprint, parse_identities};
+use chisel_core::identities::{Identity, PeerCert, fingerprint, parse_identities};
 use chisel_core::log::Logger;
 use chisel_core::policy::{Consumer, Lists, parse_lists};
 use chisel_core::vpn::VpnPolicy;
@@ -19,6 +19,41 @@ use crate::users::{Users, unanchored, watch_file};
 pub struct Principal {
     pub name: String,
     pub fingerprint: String,
+}
+
+/// Who a verified client certificate authenticated as (decision 0006 §11.2).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "wired into the SSH none sign-in by crs-d222 slice 3"
+    )
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertPrincipal {
+    pub name: String,
+    /// The `certs` entry that matched, as `uri spiffe://…`, for the `Open` log line.
+    pub binding: String,
+    /// The certificate's `SHA256:` fingerprint.
+    pub fingerprint: String,
+}
+
+/// What a verified client certificate binds to.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "wired into the SSH none sign-in by crs-d222 slice 3"
+    )
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CertLookup {
+    Bound(CertPrincipal),
+    /// No identity lists it.
+    Unbound,
+    /// Several identities match it, through different attributes: refused, never guessed
+    /// (§11.1 wants a unique match). The names, sorted.
+    Ambiguous(Vec<String>),
 }
 
 /// What one reload produces, swapped in whole so that no reader sees a new index with the
@@ -196,6 +231,34 @@ impl Identities {
         let fingerprint = fingerprint(key);
         self.owner(&fingerprint)
             .map(|name| Principal { name, fingerprint })
+    }
+
+    /// The identity whose `certs` match `cert`, a leaf the TLS layer verified (§11.1).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired into the SSH none sign-in by crs-d222 slice 3"
+        )
+    )]
+    pub fn find_cert(&self, cert: &PeerCert) -> CertLookup {
+        let snapshot = self.read();
+        let mut matches = snapshot.identities.iter().filter_map(|i| {
+            let binding = i.certs.iter().find(|b| b.matches(cert))?;
+            Some((i.name.clone(), binding.to_string()))
+        });
+        let Some((name, binding)) = matches.next() else {
+            return CertLookup::Unbound;
+        };
+        let rest: Vec<String> = matches.map(|(n, _)| n).collect();
+        if rest.is_empty() {
+            return CertLookup::Bound(CertPrincipal {
+                name,
+                binding,
+                fingerprint: cert.fingerprint.clone(),
+            });
+        }
+        CertLookup::Ambiguous(std::iter::once(name).chain(rest).collect())
     }
 
     /// The name of the identity the key with `fingerprint` belongs to now.
@@ -754,6 +817,99 @@ pub(crate) mod tests {
         assert_eq!(ids.owner(&ci().fingerprint).as_deref(), Some("ci"));
         assert!(ids.get("alice").unwrap().has_access("0.0.0.0:3000"));
         assert!(ids.get("bob").is_none());
+    }
+
+    /// A certificate (made at run time) with the given SANs, as the TLS layer would hand over.
+    fn peer(uris: &[&str], dns: &[&str]) -> chisel_core::identities::PeerCert {
+        use rcgen::{CertificateParams, KeyPair, SanType};
+        let mut params = CertificateParams::new(vec![]).unwrap();
+        for u in uris {
+            params
+                .subject_alt_names
+                .push(SanType::URI((*u).try_into().unwrap()));
+        }
+        for d in dns {
+            params
+                .subject_alt_names
+                .push(SanType::DnsName((*d).try_into().unwrap()));
+        }
+        let der = params.self_signed(&KeyPair::generate().unwrap()).unwrap();
+        chisel_core::identities::PeerCert::from_der(der.der()).unwrap()
+    }
+
+    /// Decision 0006 §11.1: a verified certificate resolves to the identity whose `certs`
+    /// entry matches it; the answer names the entry that matched, for the `Open` log line.
+    #[test]
+    fn a_certificate_resolves_to_its_identity() {
+        let cert = peer(&["spiffe://example.org/alice"], &["a.example"]);
+        let file = File::new(
+            "certfind",
+            &serde_json::json!({
+                "alice": {"certs": [{"uri": "spiffe://example.org/alice"}]},
+                "bob": {"certs": [{"fingerprint": "SHA256:nope"}], "keys": [alice().line]},
+            }),
+        );
+        let ids = file.load();
+        assert_eq!(
+            ids.find_cert(&cert),
+            CertLookup::Bound(CertPrincipal {
+                name: "alice".into(),
+                binding: "uri spiffe://example.org/alice".into(),
+                fingerprint: cert.fingerprint.clone(),
+            })
+        );
+        assert_eq!(
+            ids.find_cert(&peer(&[], &["other.example"])),
+            CertLookup::Unbound
+        );
+    }
+
+    /// A certificate that matches two identities through different attributes is refused,
+    /// naming both, never resolved to whichever sorts first (§11.1: a match must be unique).
+    #[test]
+    fn a_certificate_matching_two_identities_is_ambiguous() {
+        let cert = peer(&["spiffe://example.org/x"], &["x.example"]);
+        let file = File::new(
+            "certamb",
+            &serde_json::json!({
+                "alice": {"certs": [{"uri": "spiffe://example.org/x"}]},
+                "bob": {"certs": [{"fingerprint": cert.fingerprint}]},
+            }),
+        );
+        assert_eq!(
+            file.load().find_cert(&cert),
+            CertLookup::Ambiguous(vec!["alice".into(), "bob".into()])
+        );
+    }
+
+    /// §5: the identities file is live. A cert entry added or removed takes effect on reload.
+    #[test]
+    fn certs_follow_a_reload() {
+        let cert = peer(&[], &["a.example"]);
+        let file = File::new(
+            "certreload",
+            &serde_json::json!({"alice": {"keys": [alice().line]}}),
+        );
+        let ids = file.load();
+        assert_eq!(ids.find_cert(&cert), CertLookup::Unbound);
+        file.rewrite(&serde_json::json!({"alice": {"certs": [{"dns": "a.example"}]}}).to_string());
+        ids.reload().unwrap();
+        assert!(matches!(ids.find_cert(&cert), CertLookup::Bound(p) if p.name == "alice"));
+        file.rewrite(&serde_json::json!({"alice": {"keys": [alice().line]}}).to_string());
+        ids.reload().unwrap();
+        assert_eq!(ids.find_cert(&cert), CertLookup::Unbound);
+    }
+
+    /// An identity with only certs has no key, so no key finds it.
+    #[test]
+    fn a_certs_only_identity_has_no_key() {
+        let file = File::new(
+            "certonly",
+            &serde_json::json!({"alice": {"certs": [{"dns": "a.example"}]}}),
+        );
+        let ids = file.load();
+        assert_eq!(ids.find(alice().public()), None);
+        assert!(!ids.is_empty());
     }
 
     #[test]

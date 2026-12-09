@@ -427,6 +427,7 @@ dependencies = [
  "ml-kem",
  "p256",
  "rand 0.10.4",
+ "rcgen",
  "regex",
  "regex-syntax",
  "ring",
@@ -437,6 +438,7 @@ dependencies = [
  "sha2",
  "tokio",
  "windows-sys 0.61.2",
+ "x509-parser",
 ]
 
 [[package]]
