@@ -29,13 +29,10 @@ socket2 = "0.6.5"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 rustls.workspace = true
 rcgen = "0.14.10"
-sha2 = "0.11"
-serde_json.workspace = true
 
 # Go turns off ICMP-unreachable reporting on every Windows UDP socket (udp::bind).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Networking_WinSock", "Win32_System_IO"] }
 
 [dev-dependencies]
-rcgen = "0.14.10"
 serde_json = "1.0.154"
