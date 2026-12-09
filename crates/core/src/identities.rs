@@ -28,6 +28,11 @@ pub use crate::extensions::IdentityData;
 pub struct Identity {
     pub name: String,
     pub keys: Vec<IdentityKey>,
+    /// Verified client certificates that authenticate as this identity (decision 0006 §11.1).
+    pub certs: Vec<CertBinding>,
+    /// `"require": "any"`: a key or a certificate suffices; the default needs both when both
+    /// are listed (§11.2).
+    pub require_any: bool,
     /// Address regexes, with the authfile's semantics (`""`/`"*"` allow all); empty allows
     /// nothing.
     pub remotes: Vec<AddrPattern>,
@@ -41,6 +46,173 @@ impl Identity {
     /// Like an authfile user's `HasAccess`: any pattern matches anywhere in `addr`.
     pub fn has_access(&self, addr: &str) -> bool {
         self.remotes.iter().any(|p| p.is_match(addr))
+    }
+}
+
+/// What names a client certificate in an identity's `certs` (decision 0006 §11.1): one exact
+/// attribute. Never a subject DN, CN, wildcard or prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CertBinding {
+    /// A URI SAN, such as a SPIFFE ID; compared byte for byte.
+    Uri(String),
+    /// A DNS SAN; compared ignoring ASCII case, as DNS does.
+    Dns(String),
+    /// `SHA256:<base64>` of the certificate's DER.
+    Fingerprint(String),
+    /// `SHA256:<base64>` of the certificate's SubjectPublicKeyInfo DER.
+    Spki(String),
+}
+
+impl CertBinding {
+    /// Whether `cert` carries exactly this attribute.
+    pub fn matches(&self, cert: &PeerCert) -> bool {
+        match self {
+            Self::Uri(u) => cert.uris.iter().any(|c| c == u),
+            Self::Dns(d) => cert.dns.iter().any(|c| c.eq_ignore_ascii_case(d)),
+            Self::Fingerprint(f) => cert.fingerprint == *f,
+            Self::Spki(f) => cert.spki == *f,
+        }
+    }
+
+    /// A SAN binding: only as trustworthy as the CA that issued the certificate (§11.2), so a
+    /// server needs a CA to use one. Fingerprint and SPKI pins need none (§11.6b).
+    pub fn is_san(&self) -> bool {
+        matches!(self, Self::Uri(_) | Self::Dns(_))
+    }
+
+    /// The key two bindings clash on: the kind and the value, DNS lower-cased.
+    fn clash_key(&self) -> String {
+        match self {
+            Self::Dns(d) => format!("dns {}", d.to_ascii_lowercase()),
+            other => other.to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for CertBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (kind, value) = match self {
+            Self::Uri(v) => ("uri", v),
+            Self::Dns(v) => ("dns", v),
+            Self::Fingerprint(v) => ("fingerprint", v),
+            Self::Spki(v) => ("spki", v),
+        };
+        write!(f, "{kind} {value}")
+    }
+}
+
+/// The parts of a verified client certificate an identity can bind to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerCert {
+    /// `SHA256:<base64>` of the DER.
+    pub fingerprint: String,
+    /// `SHA256:<base64>` of the SubjectPublicKeyInfo DER.
+    pub spki: String,
+    /// The URI SANs.
+    pub uris: Vec<String>,
+    /// The DNS SANs.
+    pub dns: Vec<String>,
+}
+
+impl PeerCert {
+    /// Read `der` (the leaf of a chain the TLS layer verified).
+    pub fn from_der(der: &[u8]) -> Result<Self, String> {
+        use x509_parser::extensions::GeneralName;
+        let (rest, cert) = x509_parser::parse_x509_certificate(der)
+            .map_err(|e| format!("invalid certificate: {e}"))?;
+        if !rest.is_empty() {
+            return Err("invalid certificate: trailing data".into());
+        }
+        let (mut uris, mut dns) = (Vec::new(), Vec::new());
+        let san = cert
+            .subject_alternative_name()
+            .map_err(|e| format!("invalid certificate: {e}"))?;
+        for name in san.iter().flat_map(|san| &san.value.general_names) {
+            match name {
+                GeneralName::URI(u) => uris.push((*u).to_string()),
+                GeneralName::DNSName(d) => dns.push((*d).to_string()),
+                _ => {}
+            }
+        }
+        Ok(Self {
+            fingerprint: sha256_label(der),
+            spki: sha256_label(cert.public_key().raw),
+            uris,
+            dns,
+        })
+    }
+}
+
+/// `SHA256:<base64 without padding>` of `data`, the form OpenSSH prints for a key.
+fn sha256_label(data: &[u8]) -> String {
+    use base64::Engine;
+    use sha2::Digest;
+    format!(
+        "SHA256:{}",
+        base64::engine::general_purpose::STANDARD_NO_PAD.encode(sha2::Sha256::digest(data))
+    )
+}
+
+/// One `certs` entry as written: exactly one attribute.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCert {
+    uri: Option<String>,
+    dns: Option<String>,
+    fingerprint: Option<String>,
+    spki: Option<String>,
+}
+
+impl RawCert {
+    fn into_binding(self) -> Result<CertBinding, String> {
+        const ONE_OF: &str = "one of uri, dns, fingerprint or spki";
+        let set = [&self.uri, &self.dns, &self.fingerprint, &self.spki]
+            .iter()
+            .filter(|v| v.is_some())
+            .count();
+        match set {
+            0 => return Err(format!("a certs entry needs {ONE_OF}")),
+            1 => {}
+            _ => return Err(format!("a certs entry needs exactly {ONE_OF}")),
+        }
+        let exact = |kind: &str, v: &str| {
+            if v.is_empty() || v.contains('*') {
+                Err(format!(
+                    "certs {kind} {v:?} must be an exact value (no wildcard)"
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        if let Some(v) = self.uri {
+            exact("uri", &v)?;
+            let scheme = v.split_once(':').map_or("", |(s, _)| s);
+            let valid = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
+            if !valid {
+                return Err(format!("certs uri {v:?} is not a URI with a scheme"));
+            }
+            Ok(CertBinding::Uri(v))
+        } else if let Some(v) = self.dns {
+            exact("dns", &v)?;
+            Ok(CertBinding::Dns(v))
+        } else {
+            let (kind, v) = match (self.fingerprint, self.spki) {
+                (Some(v), _) => ("fingerprint", v),
+                (_, Some(v)) => ("spki", v),
+                _ => unreachable!("one attribute is set"),
+            };
+            if v.strip_prefix("SHA256:").is_none_or(str::is_empty) {
+                return Err(format!("certs {kind} {v:?} must be SHA256:<base64>"));
+            }
+            Ok(if kind == "spki" {
+                CertBinding::Spki(v)
+            } else {
+                CertBinding::Fingerprint(v)
+            })
+        }
     }
 }
 
@@ -74,7 +246,11 @@ impl std::error::Error for IdentitiesError {}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawIdentity {
+    #[serde(default)]
     keys: Vec<String>,
+    #[serde(default)]
+    certs: Vec<RawCert>,
+    require: Option<String>,
     #[serde(default)]
     remotes: Vec<String>,
     mappings: Option<serde_json::Value>,
@@ -87,6 +263,7 @@ pub fn parse_identities(content: &str) -> Result<Vec<Identity>, IdentitiesError>
     let raw: BTreeMap<String, RawIdentity> =
         serde_json::from_str(content).map_err(|e| err(e.to_string()))?;
     let mut owners: BTreeMap<String, String> = BTreeMap::new();
+    let mut cert_owners: BTreeMap<String, String> = BTreeMap::new();
     let mut identities = Vec::with_capacity(raw.len());
     for (name, raw) in raw {
         if name.is_empty() {
@@ -95,8 +272,32 @@ pub fn parse_identities(content: &str) -> Result<Vec<Identity>, IdentitiesError>
         if name.contains(':') {
             return Err(err(format!("identity name {name:?} contains ':'")));
         }
-        if raw.keys.is_empty() {
-            return Err(err(format!("identity {name:?} has no keys")));
+        if raw.keys.is_empty() && raw.certs.is_empty() {
+            return Err(err(format!("identity {name:?} has no keys or certs")));
+        }
+        let require_any = match raw.require.as_deref() {
+            None | Some("all") => false,
+            Some("any") => true,
+            Some(other) => {
+                return Err(err(format!(
+                    "identity {name:?}: require is {other:?}, not \"all\" or \"any\""
+                )));
+            }
+        };
+        let certs = raw
+            .certs
+            .into_iter()
+            .map(|c| {
+                c.into_binding()
+                    .map_err(|e| err(format!("identity {name:?}: {e}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for cert in &certs {
+            if let Some(owner) = cert_owners.insert(cert.clash_key(), name.clone()) {
+                return Err(err(format!(
+                    "certificate {cert} appears under both {owner:?} and {name:?}"
+                )));
+            }
         }
         let keys = raw
             .keys
@@ -136,6 +337,8 @@ pub fn parse_identities(content: &str) -> Result<Vec<Identity>, IdentitiesError>
         identities.push(Identity {
             name,
             keys,
+            certs,
+            require_any,
             remotes,
             mappings,
             vpn: raw.vpn,

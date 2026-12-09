@@ -41,6 +41,8 @@ rustls.workspace = true
 rustls-native-certs = "0.8.5"
 russh.workspace = true
 jiff = "1.1.0"
+# Reads the SANs and public key of a verified client certificate (identities `certs`).
+x509-parser = "0.18.1"
 
 # Go's US-English OS error text on Windows (errno).
 [target.'cfg(windows)'.dependencies]
