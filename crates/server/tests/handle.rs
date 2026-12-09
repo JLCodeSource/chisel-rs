@@ -373,3 +373,122 @@ async fn dropping_a_running_server_closes_its_listener() {
         .await
         .expect("the listener outlived the dropped server");
 }
+
+// ---- client certificates bound to identities: where the trust comes from (crs-d222) --------
+
+/// A server certificate and key as files, and an identities file with the given `certs`.
+struct CertServer {
+    cert: chisel_test_keys::TempFile,
+    key: chisel_test_keys::TempFile,
+    ca: chisel_test_keys::TempFile,
+    ids: chisel_test_keys::TempFile,
+}
+
+impl CertServer {
+    fn new(tag: &str, certs: serde_json::Value) -> CertServer {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        CertServer {
+            cert: chisel_test_keys::TempFile::new(&format!("{tag}-cert.pem"), &cert.pem()),
+            key: chisel_test_keys::TempFile::new(&format!("{tag}-key.pem"), &key.serialize_pem()),
+            // Any certificate does as a CA bundle for these start-up checks.
+            ca: chisel_test_keys::TempFile::new(&format!("{tag}-ca.pem"), &cert.pem()),
+            ids: chisel_test_keys::TempFile::new(
+                &format!("{tag}-ids.json"),
+                &serde_json::json!({"alice": {"certs": certs}}).to_string(),
+            ),
+        }
+    }
+
+    fn config(&self) -> Config {
+        let mut config = config();
+        config.extended = true;
+        config.identities = self.ids.path().into();
+        config.tls.key = self.key.path().into();
+        config.tls.cert = self.cert.path().into();
+        config
+    }
+}
+
+const SAN: &str = r#"[{"uri": "spiffe://example.org/alice"}]"#;
+const PIN: &str = r#"[{"fingerprint": "SHA256:abc"}]"#;
+
+fn certs(json: &str) -> serde_json::Value {
+    serde_json::from_str(json).unwrap()
+}
+
+/// §11.2: SAN bindings with no CA refuse to start, naming the flag that fixes it.
+#[test]
+fn san_bindings_without_a_ca_refuse_to_start() {
+    let s = CertServer::new("san-noca", certs(SAN));
+    let err = Server::new(s.config()).unwrap_err();
+    assert!(matches!(err, Error::Tls(_)), "{err:?}");
+    assert_eq!(
+        err.to_string(),
+        "identities file binds certificates by SAN but no CA is configured (--tls-ca)"
+    );
+    // No TLS at all is the same refusal: a SAN is never trusted unverified.
+    let mut config = s.config();
+    config.tls = Default::default();
+    assert!(Server::new(config).is_err());
+}
+
+#[test]
+fn san_bindings_start_with_a_ca() {
+    let s = CertServer::new("san-ca", certs(SAN));
+    let mut config = s.config();
+    config.tls.ca = s.ca.path().into();
+    assert!(Server::new(config).is_ok());
+}
+
+/// §11.6b: a fingerprint pin needs no CA.
+#[test]
+fn pinned_certificates_start_without_a_ca() {
+    let s = CertServer::new("pin", certs(PIN));
+    assert!(Server::new(s.config()).is_ok());
+}
+
+/// §11.6a: `--tls-client-roots system` is the opt-in; it warns on every start.
+#[test]
+fn system_client_roots_stand_in_for_the_ca_and_warn() {
+    let s = CertServer::new("system", certs(SAN));
+    let mut config = s.config();
+    config.tls.client_roots = "system".into();
+    let lines = load_lines(config);
+    assert!(
+        lines.iter().any(|l| l
+            == "server: --tls-client-roots system: any certificate chaining to a public CA is \
+                verified; only identities with an exact URI or DNS SAN can match"),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn client_roots_rules() {
+    let s = CertServer::new("roots-rules", certs(SAN));
+    let tls_err = |mut config: Config, roots: &str| {
+        config.tls.client_roots = roots.into();
+        Server::new(config).unwrap_err().to_string()
+    };
+    assert_eq!(
+        tls_err(s.config(), "bundle"),
+        "--tls-client-roots must be system, not \"bundle\""
+    );
+    let mut with_ca = s.config();
+    with_ca.tls.ca = s.ca.path().into();
+    assert_eq!(
+        tls_err(with_ca, "system"),
+        "--tls-client-roots system cannot be combined with --tls-ca"
+    );
+    // No identity binds a certificate: nothing could ever match.
+    let keys_only = identities_file("roots-keys", false);
+    let mut config = s.config();
+    config.identities = keys_only.path().into();
+    assert_eq!(
+        tls_err(config, "system"),
+        "--tls-client-roots system: no identity in the identities file binds a certificate"
+    );
+}
