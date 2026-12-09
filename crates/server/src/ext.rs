@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use chisel_core::ext::{
-    BoxFuture, Capability, Decision, ExtChannel, Principal, ServerExtension, SessionCtx,
-    SessionFacts,
+    BoxFuture, Capability, Decision, ExtChannel, PolicyStore, Principal, ServerExtension,
+    SessionCtx, SessionFacts,
 };
 use chisel_core::extensions::{Answer, Offer};
 use chisel_core::log::Logger;
@@ -34,6 +34,8 @@ pub(crate) struct Host {
     /// Extension channels open across the server, against `max_channels`.
     channels: Arc<AtomicUsize>,
     max_channels: usize,
+    /// Where the identities publish the extensions' policy sections (0016 §6).
+    policy: Arc<PolicyStore>,
 }
 
 impl Host {
@@ -53,7 +55,26 @@ impl Host {
             request_timeout,
             channels: Arc::default(),
             max_channels,
+            policy: Arc::default(),
         }
+    }
+
+    /// Hand every session's context the live sections in `policy`.
+    #[must_use]
+    pub(crate) fn with_policy(mut self, policy: Arc<PolicyStore>) -> Host {
+        self.policy = policy;
+        self
+    }
+
+    /// The context of `who`'s session for the extension `name` agreed at `version` (0 before
+    /// then), reading `name`'s sections.
+    pub(crate) fn context(&self, who: &Who, name: &str, version: u32) -> SessionCtx {
+        SessionCtx::new(
+            who.id,
+            who.principal.clone(),
+            SessionFacts::new(who.peer, version).with_post_quantum(who.post_quantum),
+        )
+        .with_policy(self.policy.handle(name))
     }
 
     /// The enabled extensions' capabilities, as the negotiation lists them.
@@ -100,7 +121,7 @@ impl Host {
             let Some(common) = common_versions(entry, offer) else {
                 continue;
             };
-            let asked = who.ctx(0);
+            let asked = self.context(who, name, 0);
             let decision =
                 tokio::time::timeout(self.request_timeout, entry.ext.accept(&asked, &common))
                     .await
@@ -114,7 +135,7 @@ impl Host {
                     agreed.push(Agreed {
                         ext: entry.ext.clone(),
                         cap: entry.cap.clone(),
-                        ctx: who.ctx(version),
+                        ctx: self.context(who, name, version),
                         channels: Arc::default(),
                     });
                 }
@@ -163,15 +184,6 @@ pub(crate) struct Who {
 }
 
 impl Who {
-    /// The context of this session for an extension agreed at `version` (0 before then).
-    fn ctx(&self, version: u32) -> SessionCtx {
-        SessionCtx::new(
-            self.id,
-            self.principal.clone(),
-            SessionFacts::new(self.peer, version).with_post_quantum(self.post_quantum),
-        )
-    }
-
     /// Log that extension `name` is not agreed for this session, with the identity and key as
     /// the other audit lines show them.
     fn declined(&self, log: &Logger, name: &str, reason: &str) {

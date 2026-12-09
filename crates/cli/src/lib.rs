@@ -110,8 +110,8 @@ pub mod log {
 pub mod ext {
     pub use chisel_core::ext::{
         API_LEVEL, AuthMethod, BoxFuture, Capability, Decision, Error, ExtChannel, MAX_CHANNELS,
-        MAX_PAYLOAD, Principal, Refusal, RefusalCode, Reply, ServerExtension, SessionCtx,
-        SessionFacts,
+        MAX_PAYLOAD, PolicyView, Principal, Refusal, RefusalCode, Reply, Section, SectionSpec,
+        ServerExtension, SessionCtx, SessionFacts,
     };
 }
 

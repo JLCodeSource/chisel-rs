@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
-use chisel_core::identities::{Identity, PeerCert, fingerprint, parse_identities};
+use chisel_core::identities::{Identity, PeerCert, fingerprint};
 use chisel_core::log::Logger;
 use chisel_core::policy::{Consumer, Lists, parse_lists};
 use chisel_core::vpn::VpnPolicy;
@@ -14,6 +14,30 @@ use tokio::sync::watch;
 use crate::log::{debug, info};
 use crate::users::{Users, unanchored};
 use crate::watch::watch_file;
+
+/// What the extension API adds to a load (decision 0016 §6); nothing without the `ext`
+/// feature, so `reload` reads the same either way.
+#[cfg(feature = "ext")]
+pub(crate) use chisel_core::ext::ExtPolicy;
+
+#[cfg(not(feature = "ext"))]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ExtPolicy;
+
+#[cfg(not(feature = "ext"))]
+pub(crate) struct Staged;
+
+#[cfg(not(feature = "ext"))]
+impl ExtPolicy {
+    fn parse(
+        &self,
+        content: &str,
+    ) -> Result<(Vec<Identity>, Staged), chisel_core::identities::IdentitiesError> {
+        chisel_core::identities::parse_identities(content).map(|identities| (identities, Staged))
+    }
+
+    fn publish(&self, _: Staged) {}
+}
 
 /// Who a key session authenticated as: the identity's name and the key's fingerprint.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +126,8 @@ pub struct Identities {
     vpn_pool: Option<Pool>,
     /// `--vpn-policy`: the global allow and deny lists (0013 §10), read with the identities.
     policy_path: Option<String>,
+    /// The extensions' policy sections, read and published with the identities (0016 §6).
+    ext: ExtPolicy,
 }
 
 impl Identities {
@@ -119,12 +145,26 @@ impl Identities {
 
     /// [`load`](Identities::load) with the global policy file `policy` (0013 §10), which is
     /// read and reloaded with the identities.
+    #[cfg(test)]
     pub fn load_with(
         path: &str,
         users: Arc<Users>,
         log: Logger,
         vpn_pool: Option<Pool>,
         policy: Option<&str>,
+    ) -> Result<Identities, String> {
+        Identities::load_ext(path, users, log, vpn_pool, policy, Default::default())
+    }
+
+    /// [`load_with`](Identities::load_with) with the sections of the extensions in `ext`, which
+    /// every load and reload parses, checks and publishes (decision 0016 §6).
+    pub(crate) fn load_ext(
+        path: &str,
+        users: Arc<Users>,
+        log: Logger,
+        vpn_pool: Option<Pool>,
+        policy: Option<&str>,
+        ext: ExtPolicy,
     ) -> Result<Identities, String> {
         info!(log, "Loading identities file {path}");
         let file = "identities file";
@@ -147,6 +187,7 @@ impl Identities {
             generation: watch::Sender::new(0),
             vpn_pool,
             policy_path: policy.map(str::to_owned),
+            ext,
         };
         identities.reload()?;
         Ok(identities)
@@ -157,7 +198,7 @@ impl Identities {
     pub fn reload(&self) -> Result<(), String> {
         let content = std::fs::read_to_string(&self.path)
             .map_err(|e| format!("Failed to read identities file: {}, error: {e}", self.path))?;
-        let identities = parse_identities(&content).map_err(|e| e.to_string())?;
+        let (identities, staged) = self.ext.parse(&content).map_err(|e| e.to_string())?;
         let global = self.read_policy()?;
         let addresses = match &self.vpn_pool {
             Some(pool) => pool
@@ -189,6 +230,7 @@ impl Identities {
             addresses,
             global: Arc::new(global.unwrap_or_default()),
         };
+        self.ext.publish(staged);
         self.generation.send_modify(|g| *g += 1);
         Ok(())
     }
@@ -1135,8 +1177,7 @@ pub(crate) mod tests {
                 false,
                 crate::log::stderr(),
             )
-            .err()
-            .expect("refused");
+            .expect_err("refused");
             assert_eq!(
                 err,
                 "Invalid identities file: identity \"alice\": section \"fleet-x\" belongs to \

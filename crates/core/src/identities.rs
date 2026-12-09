@@ -238,6 +238,14 @@ impl std::fmt::Display for IdentitiesError {
 
 impl std::error::Error for IdentitiesError {}
 
+impl IdentitiesError {
+    /// A refusal with `message`, which `Display` prefixes.
+    #[cfg(feature = "ext")]
+    pub(crate) fn new(message: String) -> IdentitiesError {
+        IdentitiesError(message)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawIdentity {
@@ -254,9 +262,33 @@ struct RawIdentity {
 
 /// Parse the content of an `--identities` file. Identities are returned sorted by name.
 pub fn parse_identities(content: &str) -> Result<Vec<Identity>, IdentitiesError> {
+    let raw = serde_json::from_str(content).map_err(|e| IdentitiesError(e.to_string()))?;
+    build(raw)
+}
+
+/// [`parse_identities`] after `extract` has taken the extensions' sections out of each
+/// identity's object (decision 0016 §6): what stays is parsed as strictly as ever, so an unknown
+/// field nobody took still fails the load. `extract`'s error is reported under the identity.
+#[cfg(feature = "ext")]
+pub(crate) fn parse_extracting(
+    content: &str,
+    mut extract: impl FnMut(&str, &mut serde_json::Map<String, serde_json::Value>) -> Result<(), String>,
+) -> Result<Vec<Identity>, IdentitiesError> {
+    let mut entries: BTreeMap<String, serde_json::Value> =
+        serde_json::from_str(content).map_err(|e| IdentitiesError(e.to_string()))?;
+    for (name, entry) in &mut entries {
+        if let Some(object) = entry.as_object_mut() {
+            extract(name, object)
+                .map_err(|e| IdentitiesError(format!("identity {name:?}: {e}")))?;
+        }
+    }
+    let raw = serde_json::from_value(serde_json::Value::Object(entries.into_iter().collect()))
+        .map_err(|e| IdentitiesError(e.to_string()))?;
+    build(raw)
+}
+
+fn build(raw: BTreeMap<String, RawIdentity>) -> Result<Vec<Identity>, IdentitiesError> {
     let err = |m: String| IdentitiesError(m);
-    let raw: BTreeMap<String, RawIdentity> =
-        serde_json::from_str(content).map_err(|e| err(e.to_string()))?;
     let mut owners: BTreeMap<String, String> = BTreeMap::new();
     let mut cert_owners: BTreeMap<String, String> = BTreeMap::new();
     let mut identities = Vec::with_capacity(raw.len());
