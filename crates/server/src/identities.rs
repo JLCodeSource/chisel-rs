@@ -1239,7 +1239,8 @@ pub(crate) mod tests {
             let (ids, policy) = open(&file, &Arc::default(), true, log).unwrap();
             let watcher = tokio::spawn(ids.clone().watch());
             file.rewrite(
-                &json!({"alice": {"keys": [alice().line], "fleet-x": {"pool": "!"}}}).to_string(),
+                &json!({"alice": {"keys": [alice().line], "fleet-x": {"pool": "!unusable"}}})
+                    .to_string(),
             );
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             watcher.abort();
