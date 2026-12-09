@@ -25,6 +25,12 @@ futures-util.workspace = true
 tokio-rustls.workspace = true
 russh.workspace = true
 socket2 = "0.6.5"
+# The QUIC data path (decision 0008): aws-lc-rs for the hybrid post-quantum groups.
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rustls.workspace = true
+rcgen = "0.14.10"
+sha2 = "0.11"
+serde_json.workspace = true
 
 # Go turns off ICMP-unreachable reporting on every Windows UDP socket (udp::bind).
 [target.'cfg(windows)'.dependencies]
