@@ -712,6 +712,71 @@ impl Gate {
     }
 }
 
+/// Datagrams to test with: what a printer, a client and a TV send (0013 §16). For tests of this
+/// crate and the ones above it; nothing in the product calls it.
+#[doc(hidden)]
+pub mod samples {
+    use std::net::IpAddr;
+
+    fn name(n: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        for label in n.split('.') {
+            out.push(label.len() as u8);
+            out.extend(label.as_bytes());
+        }
+        out.push(0);
+        out
+    }
+
+    fn message(response: bool, questions: &[&str], records: &[(String, u16, Vec<u8>)]) -> Vec<u8> {
+        let mut out = vec![0, 0, if response { 0x84 } else { 0 }, 0];
+        out.extend((questions.len() as u16).to_be_bytes());
+        out.extend((records.len() as u16).to_be_bytes());
+        out.extend([0, 0, 0, 0]);
+        for q in questions {
+            out.extend(name(q));
+            out.extend([0, 12, 0, 1]);
+        }
+        for (owner, typ, rdata) in records {
+            out.extend(name(owner));
+            out.extend(typ.to_be_bytes());
+            out.extend([0x80, 1, 0, 0, 0, 120]);
+            out.extend((rdata.len() as u16).to_be_bytes());
+            out.extend(rdata);
+        }
+        out
+    }
+
+    /// An mDNS answer announcing `service` (`_ipp._tcp.local`), with an address record for each of
+    /// `ips`.
+    pub fn mdns_answer(service: &str, ips: &[IpAddr]) -> Vec<u8> {
+        let mut records = vec![(service.to_string(), 12, name(&format!("Office.{service}")))];
+        for ip in ips {
+            let (typ, data) = match ip {
+                IpAddr::V4(v4) => (1, v4.octets().to_vec()),
+                IpAddr::V6(v6) => (28, v6.octets().to_vec()),
+            };
+            records.push(("printer.local".to_string(), typ, data));
+        }
+        message(true, &[], &records)
+    }
+
+    /// An mDNS query for `service`.
+    pub fn mdns_query(service: &str) -> Vec<u8> {
+        message(false, &[service], &[])
+    }
+
+    /// An SSDP `NOTIFY` of type `nt` located at `location`.
+    pub fn ssdp_notify(nt: &str, location: &str) -> Vec<u8> {
+        format!("NOTIFY * HTTP/1.1\r\nNT: {nt}\r\nLOCATION: {location}\r\n\r\n").into_bytes()
+    }
+
+    /// An SSDP `M-SEARCH` for `st`.
+    pub fn ssdp_search(st: &str) -> Vec<u8> {
+        format!("M-SEARCH * HTTP/1.1\r\nMAN: \"ssdp:discover\"\r\nST: {st}\r\n\r\n").into_bytes()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

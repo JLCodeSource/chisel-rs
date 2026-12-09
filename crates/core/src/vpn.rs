@@ -347,6 +347,13 @@ impl VpnPolicy {
         policy::evaluate_host(&opted, &self.deny, &Lists::default(), consumer, ip).is_ok()
     }
 
+    /// Whether this identity, as a consumer, opted in to the discovery `offerer` relays for the
+    /// offered network `net`: a `reach` rule with `discovery: true` names the offerer and covers
+    /// some of the network (0013 §16.2).
+    pub fn discovers(&self, _offerer: &str, _net: &Prefix) -> bool {
+        todo!()
+    }
+
     /// Whether the identity has a VPN at all: it reaches through the server's egress, or it
     /// reaches other clients' offers.
     pub fn has_vpn(&self) -> bool {
@@ -890,6 +897,26 @@ mod tests {
             !ported.sees("lab-1", ip("192.168.1.9")),
             "a rule with ports covers no host"
         );
+    }
+
+    #[test]
+    fn a_consumer_discovers_an_offer_its_opted_in_rule_overlaps() {
+        let net = |s: &str| Prefix::parse(s).unwrap();
+        let p = reach_policy(
+            serde_json::json!({"from": "lab", "to": "192.168.1.0/25", "discovery": true}),
+            serde_json::json!([]),
+        );
+        assert!(
+            p.discovers("lab", &net("192.168.1.0/24")),
+            "the rule covers part of it"
+        );
+        assert!(!p.discovers("lab", &net("10.0.0.0/8")));
+        assert!(!p.discovers("home", &net("192.168.1.0/24")));
+        let plain = reach_policy(
+            serde_json::json!({"from": "lab", "to": "192.168.1.0/24"}),
+            serde_json::json!([]),
+        );
+        assert!(!plain.discovers("lab", &net("192.168.1.0/24")));
     }
 
     /// 0007 §2: `vpn`, version 1, with wire names of its own.
