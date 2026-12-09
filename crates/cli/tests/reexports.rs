@@ -66,7 +66,7 @@ pin_fns!(
 
 pins!(
     #[cfg(feature = "ext")]
-    chisel_rs_ext_keeps_its_names: chisel_rs::ext => AuthMethod, Error, Principal, Refusal, RefusalCode, Reply, SessionFacts
+    chisel_rs_ext_keeps_its_names: chisel_rs::ext => AuthMethod, Capability, Error, Principal, Refusal, RefusalCode, Reply, ServerExtension, SessionFacts
 );
 
 pin_fns!(
