@@ -103,3 +103,30 @@ fn an_error_names_what_went_wrong() {
     let boxed: Box<dyn std::error::Error + Send + Sync> = Box::new(Error::Failed("boom".into()));
     assert!(boxed.to_string().contains("boom"));
 }
+
+/// Registration is reachable from the facade (crs-6uur): the trait and capability from
+/// `chisel_rs::ext`, the fields on `chisel_rs::server::Config`.
+#[cfg(feature = "server")]
+#[test]
+fn an_extension_registers_through_the_facade() {
+    use chisel_rs::ext::{Capability, ServerExtension};
+    use std::sync::Arc;
+
+    struct Demo;
+    impl ServerExtension for Demo {
+        fn capability(&self) -> Capability {
+            Capability::new("demo", &[1])
+        }
+        fn init(&self, _: &serde_json::Value) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+    let mut config = chisel_rs::server::Config::default();
+    config.extended = true;
+    config.extensions = vec![Arc::new(Demo)];
+    config.enabled_extensions = vec!["demo".into()];
+    config
+        .extension_settings
+        .insert("demo".into(), serde_json::json!({}));
+    chisel_rs::server::Server::new(config).expect("starts");
+}

@@ -20,6 +20,8 @@ name = "chisel_server"
 [features]
 # Hidden entry points for the fuzz/ crate (docs/fuzzing.md); not an API.
 fuzzing = []
+# The extension API (decision 0016), experimental: registration in `Config`.
+ext = ["chisel-core/ext"]
 
 [dependencies]
 chisel-core.workspace = true
