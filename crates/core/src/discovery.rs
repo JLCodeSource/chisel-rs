@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
@@ -603,14 +603,14 @@ impl Bucket {
 #[derive(Debug)]
 pub struct Gate {
     net: Prefix,
-    own: Vec<IpAddr>,
+    own: Vec<SocketAddr>,
     kind: Bucket,
     sources: HashMap<IpAddr, Bucket>,
     seen: Vec<(u64, Instant)>,
 }
 
 impl Gate {
-    pub fn new(net: Prefix, own: Vec<IpAddr>, now: Instant) -> Gate {
+    pub fn new(net: Prefix, own: Vec<SocketAddr>, now: Instant) -> Gate {
         Gate {
             net,
             own,
@@ -621,11 +621,12 @@ impl Gate {
     }
 
     /// Whether the datagram from `src` may be relayed at `now`.
-    pub fn admit(&mut self, src: IpAddr, packet: &[u8], now: Instant) -> Result<(), Dropped> {
+    pub fn admit(&mut self, src: SocketAddr, packet: &[u8], now: Instant) -> Result<(), Dropped> {
         if packet.len() > MAX_DATAGRAM {
             return Err(Dropped::TooBig);
         }
-        if !self.net.contains(src) || self.own.contains(&src) {
+        // Stub: the host, not the socket (the relay's own sockets are told by address and port).
+        if !self.net.contains(src.ip()) || self.own.iter().any(|o| o.ip() == src.ip()) {
             return Err(Dropped::SourceOutsideOffer);
         }
         let digest = {
@@ -643,7 +644,7 @@ impl Gate {
         }
         let source = self
             .sources
-            .entry(src)
+            .entry(src.ip())
             .or_insert_with(|| Bucket::new(SOURCE_RATE, SOURCE_RATE, now));
         if !source.take(now) || !self.kind.take(now) {
             return Err(Dropped::RateLimited);
@@ -953,29 +954,40 @@ mod tests {
     }
 
     fn gate(t0: Instant) -> Gate {
-        Gate::new(net(), vec!["192.168.1.2".parse().unwrap()], t0)
+        Gate::new(net(), vec!["192.168.1.2:40000".parse().unwrap()], t0)
+    }
+
+    fn sock(ip: &str) -> SocketAddr {
+        SocketAddr::new(ip.parse().unwrap(), 5353)
     }
 
     #[test]
-    fn the_gate_refuses_a_source_outside_the_offer_and_its_own_address() {
+    fn the_gate_refuses_a_source_outside_the_offer_and_its_own_socket() {
         let t0 = Instant::now();
         let mut g = gate(t0);
         assert_eq!(
-            g.admit("10.0.0.1".parse().unwrap(), b"x", t0),
+            g.admit(sock("10.0.0.1"), b"x", t0),
             Err(Dropped::SourceOutsideOffer)
         );
-        assert_eq!(
-            g.admit("192.168.1.2".parse().unwrap(), b"x", t0),
-            Err(Dropped::SourceOutsideOffer)
-        );
-        assert_eq!(g.admit("192.168.1.9".parse().unwrap(), b"x", t0), Ok(()));
+        let own = "192.168.1.2:40000".parse().unwrap();
+        assert_eq!(g.admit(own, b"x", t0), Err(Dropped::SourceOutsideOffer));
+        assert_eq!(g.admit(sock("192.168.1.9"), b"x", t0), Ok(()));
+    }
+
+    /// The offering host is itself on the LAN: its other sockets (a printer, a cast
+    /// receiver) are hosts like any other; only the relay's own sockets are refused.
+    #[test]
+    fn the_offerers_other_ports_are_lan_hosts() {
+        let t0 = Instant::now();
+        let mut g = gate(t0);
+        assert_eq!(g.admit(sock("192.168.1.2"), b"x", t0), Ok(()));
     }
 
     #[test]
     fn the_gate_drops_a_repeat_within_two_seconds_and_not_after() {
         let t0 = Instant::now();
         let mut g = gate(t0);
-        let src = "192.168.1.9".parse().unwrap();
+        let src = sock("192.168.1.9");
         assert_eq!(g.admit(src, b"same", t0), Ok(()));
         assert_eq!(
             g.admit(src, b"same", t0 + Duration::from_secs(1)),
@@ -988,8 +1000,8 @@ mod tests {
     fn one_chatty_source_is_limited_without_taking_the_others_share() {
         let t0 = Instant::now();
         let mut g = gate(t0);
-        let chatty: IpAddr = "192.168.1.9".parse().unwrap();
-        let quiet: IpAddr = "192.168.1.10".parse().unwrap();
+        let chatty = sock("192.168.1.9");
+        let quiet = sock("192.168.1.10");
         let sent = (0..30u8)
             .filter(|i| g.admit(chatty, &[*i], t0).is_ok())
             .count();
@@ -1006,10 +1018,7 @@ mod tests {
         let t0 = Instant::now();
         let mut g = gate(t0);
         let big = vec![0u8; MAX_DATAGRAM + 1];
-        assert_eq!(
-            g.admit("192.168.1.9".parse().unwrap(), &big, t0),
-            Err(Dropped::TooBig)
-        );
+        assert_eq!(g.admit(sock("192.168.1.9"), &big, t0), Err(Dropped::TooBig));
     }
 
     #[test]

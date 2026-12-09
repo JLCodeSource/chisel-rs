@@ -79,6 +79,7 @@ use crate::log::{debug, info};
 
 use crate::connect::Handler;
 
+mod discovery;
 mod dns;
 #[cfg(feature = "vpn")]
 mod engine;
