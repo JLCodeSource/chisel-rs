@@ -29,20 +29,6 @@ fn said(lines: &Lines, text: &str) -> bool {
     lines.lock().unwrap().iter().any(|l| l.contains(text))
 }
 
-fn pem(der: &[u8]) -> String {
-    use base64::Engine;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
-    let body: Vec<&str> = b64
-        .as_bytes()
-        .chunks(64)
-        .map(|c| std::str::from_utf8(c).unwrap())
-        .collect();
-    format!(
-        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
-        body.join("\n")
-    )
-}
-
 /// A CA, a server certificate for `localhost`, and client certificates the CA issues.
 struct Pki {
     ca: TempFile,
@@ -70,7 +56,7 @@ impl Pki {
             .self_signed(&skey)
             .unwrap();
         Pki {
-            ca: TempFile::new("cl-pki-ca.pem", &pem(&ca)),
+            ca: TempFile::new("cl-pki-ca.pem", &chisel_test_keys::cert_pem(&ca)),
             issuer,
             server_cert: TempFile::new("cl-pki-server.pem", &server.pem()),
             server_key: TempFile::new("cl-pki-server-key.pem", &skey.serialize_pem()),
@@ -84,7 +70,7 @@ impl Pki {
         let der = p.signed_by(&key, &self.issuer).unwrap().der().clone();
         Leaf {
             fingerprint: PeerCert::from_der(&der).unwrap().fingerprint,
-            cert: TempFile::new("cl-leaf.pem", &pem(&der)),
+            cert: TempFile::new("cl-leaf.pem", &chisel_test_keys::cert_pem(&der)),
             key: TempFile::new("cl-leaf-key.pem", &key.serialize_pem()),
         }
     }

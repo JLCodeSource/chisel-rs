@@ -81,22 +81,8 @@ impl Ca {
     }
 
     fn pem_file(&self) -> TempFile {
-        TempFile::new("ca.pem", &pem(&self.cert.der))
+        TempFile::new("ca.pem", &chisel_test_keys::cert_pem(&self.cert.der))
     }
-}
-
-fn pem(der: &CertificateDer<'_>) -> String {
-    use base64::Engine;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(der.as_ref());
-    let lines: Vec<&str> = b64
-        .as_bytes()
-        .chunks(64)
-        .map(|c| std::str::from_utf8(c).unwrap())
-        .collect();
-    format!(
-        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
-        lines.join("\n")
-    )
 }
 
 /// The server's own certificate, as files, and the root a client trusts it by.
@@ -110,7 +96,7 @@ impl Server {
     fn new() -> Server {
         let c = self_signed("localhost", &[ExtendedKeyUsagePurpose::ServerAuth]);
         Server {
-            cert: TempFile::new("server.pem", &pem(&c.der)),
+            cert: TempFile::new("server.pem", &chisel_test_keys::cert_pem(&c.der)),
             key: TempFile::new("server-key.pem", &c.key.serialize_pem()),
             der: c.der,
         }

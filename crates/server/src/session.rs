@@ -3363,20 +3363,6 @@ pub(crate) mod tests {
             }
         }
 
-        fn pem(der: &CertificateDer<'_>) -> String {
-            use base64::Engine;
-            let b64 = base64::engine::general_purpose::STANDARD.encode(der.as_ref());
-            let lines: Vec<&str> = b64
-                .as_bytes()
-                .chunks(64)
-                .map(|c| std::str::from_utf8(c).unwrap())
-                .collect();
-            format!(
-                "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
-                lines.join("\n")
-            )
-        }
-
         /// A CA, the server's certificate, and what a TLS client needs to trust the server.
         struct Rig {
             ca_file: TempFile,
@@ -3398,9 +3384,12 @@ pub(crate) mod tests {
                 let skey = KeyPair::generate().unwrap();
                 let server_der = sp.self_signed(&skey).unwrap().der().clone();
                 Rig {
-                    ca_file: TempFile::new("cl-ca.pem", &pem(&ca_der)),
+                    ca_file: TempFile::new("cl-ca.pem", &chisel_test_keys::cert_pem(&ca_der)),
                     issuer,
-                    server_cert: TempFile::new("cl-server.pem", &pem(&server_der)),
+                    server_cert: TempFile::new(
+                        "cl-server.pem",
+                        &chisel_test_keys::cert_pem(&server_der),
+                    ),
                     server_key: TempFile::new("cl-server-key.pem", &skey.serialize_pem()),
                     server_der,
                 }
