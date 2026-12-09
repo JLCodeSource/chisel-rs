@@ -4,8 +4,10 @@
 //! These are plain data: no registration, negotiation or traffic yet (later steps). The
 //! constructors the core calls are `#[doc(hidden)]`, so embedders only read values.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 /// Bumped on every breaking change of the extension API (0016 §2). Independent of the
 /// capability versions an extension negotiates on the wire.
@@ -262,4 +264,215 @@ impl Reply {
     pub fn into_payload(self) -> Vec<u8> {
         self.payload
     }
+}
+
+/// What an extension agrees on the wire: its name, the versions it implements, and the local
+/// names of the SSH requests and channel types it owns (0016 §3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Capability {
+    name: String,
+    versions: Vec<u32>,
+    wire_names: Vec<String>,
+}
+
+impl Capability {
+    /// A capability with no wire names of its own.
+    pub fn new(name: &str, versions: &[u32]) -> Capability {
+        Capability {
+            name: name.to_owned(),
+            versions: versions.to_vec(),
+            wire_names: Vec::new(),
+        }
+    }
+
+    /// The local names of its requests and channels; the core composes `<local>@<domain>`.
+    #[must_use]
+    pub fn with_wire_names<I, S>(mut self, names: I) -> Capability
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.wire_names = names.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn versions(&self) -> &[u32] {
+        &self.versions
+    }
+
+    pub fn wire_names(&self) -> &[String] {
+        &self.wire_names
+    }
+}
+
+/// The server half of an extension (0016 §3). Registered with `server::Config::extensions`
+/// and run only if also named in `enabled_extensions`. Step 2 of the API: registration only;
+/// negotiation and traffic come with later steps, as defaulted methods.
+pub trait ServerExtension: Send + Sync + 'static {
+    /// The capability: name, versions implemented, local wire names.
+    fn capability(&self) -> Capability;
+
+    /// The API level this extension was written against; the library refuses another.
+    fn api_level(&self) -> u32 {
+        API_LEVEL
+    }
+
+    /// Other capabilities that must also be available, such as `identity`.
+    fn requires(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
+
+    /// Called once at `Server::new` if the extension is enabled, with its settings object
+    /// (`{}` when none were given). An error refuses the start.
+    fn init(&self, settings: &serde_json::Value) -> Result<(), Error>;
+}
+
+/// The capability names of the built-in extensions and the planned ones: an extension may not
+/// take them (0016 §3).
+const RESERVED_NAMES: [&str; 7] = [
+    "identity",
+    "vpn",
+    "vpn-offer",
+    "mappings",
+    "quic",
+    "masque",
+    "admin",
+];
+
+/// The SSH names the core already uses; no extension's local name may equal one.
+const RESERVED_WIRE_NAMES: [&str; 12] = [
+    "config",
+    "ping",
+    "chisel",
+    "mapping-add",
+    "mapping-remove",
+    "mapping-list",
+    "mapping-conn",
+    "vpn-offer",
+    "vpn-setup",
+    "vpn-packets",
+    "vpn-tcp",
+    "vpn-udp",
+];
+
+/// A short lowercase identifier (0005 §4): `a-z`, digits and `-`, starting with a letter.
+fn is_identifier(s: &str) -> bool {
+    s.len() <= 32
+        && s.starts_with(|c: char| c.is_ascii_lowercase())
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+fn config_error(extension: &str, message: impl fmt::Display) -> Error {
+    Error::Config(format!("extension \"{extension}\": {message}"))
+}
+
+/// Check one registered extension on its own (§3).
+fn check_registered(ext: &dyn ServerExtension) -> Result<Capability, Error> {
+    let cap = ext.capability();
+    let name = cap.name().to_owned();
+    if !is_identifier(&name) {
+        return Err(config_error(
+            &name,
+            "invalid capability name (1 to 32 of a-z, 0-9, -, starting with a letter)",
+        ));
+    }
+    if RESERVED_NAMES.contains(&name.as_str()) {
+        return Err(config_error(&name, "the capability name is a built-in's"));
+    }
+    if cap.versions().is_empty() {
+        return Err(config_error(&name, "it implements no version"));
+    }
+    if ext.api_level() != API_LEVEL {
+        return Err(config_error(
+            &name,
+            format!(
+                "declares API level {}, but this library supports {API_LEVEL}",
+                ext.api_level()
+            ),
+        ));
+    }
+    for local in cap.wire_names() {
+        if !is_identifier(local) || RESERVED_WIRE_NAMES.contains(&local.as_str()) {
+            return Err(config_error(
+                &name,
+                format!("invalid or reserved wire name {local:?}"),
+            ));
+        }
+    }
+    Ok(cap)
+}
+
+/// Registration and enabling (0016 §3, §8), before anything starts: every registered
+/// extension is checked, whether enabled or not; every enabled one must be registered,
+/// have what it `requires` (a built-in in `active_built_ins`, or another enabled
+/// extension) and accept its settings in `init`. Returns the enabled extensions in the
+/// order enabled. Nothing is `init`ed unless every check passes. A registered but not
+/// enabled extension is checked and otherwise left alone.
+#[doc(hidden)]
+pub fn plan_registration(
+    registered: &[Arc<dyn ServerExtension>],
+    enabled: &[String],
+    settings: &BTreeMap<String, serde_json::Value>,
+    active_built_ins: &[&str],
+) -> Result<Vec<Arc<dyn ServerExtension>>, Error> {
+    let mut by_name = BTreeMap::new();
+    let mut local_names = BTreeSet::new();
+    for ext in registered {
+        let cap = check_registered(ext.as_ref())?;
+        if by_name.insert(cap.name().to_owned(), ext).is_some() {
+            return Err(config_error(cap.name(), "registered twice"));
+        }
+        for local in cap.wire_names() {
+            if !local_names.insert(local.clone()) {
+                return Err(config_error(
+                    cap.name(),
+                    format!("wire name {local:?} is another extension's"),
+                ));
+            }
+        }
+    }
+    for (name, ext) in &by_name {
+        if let Some(missing) = ext
+            .requires()
+            .into_iter()
+            .find(|r| !RESERVED_NAMES.contains(r) && !by_name.contains_key(*r))
+        {
+            return Err(config_error(name, format!("requires {missing}, which does not exist")));
+        }
+    }
+    if let Some(name) = settings.keys().find(|k| !by_name.contains_key(*k)) {
+        return Err(config_error(name, "settings for an extension that is not registered"));
+    }
+    let mut run: Vec<(&str, &Arc<dyn ServerExtension>)> = Vec::new();
+    for name in enabled {
+        let ext = by_name.get(name).ok_or_else(|| {
+            config_error(name, "no such extension compiled into this binary")
+        })?;
+        if !run.iter().any(|(n, _)| n == name) {
+            run.push((name, ext));
+        }
+    }
+    for (name, ext) in &run {
+        if let Some(missing) = ext
+            .requires()
+            .into_iter()
+            .find(|r| !active_built_ins.contains(r) && !run.iter().any(|(n, _)| n == r))
+        {
+            return Err(config_error(
+                name,
+                format!("requires {missing}, which this server does not run"),
+            ));
+        }
+    }
+    let empty = serde_json::json!({});
+    for (name, ext) in &run {
+        ext.init(settings.get(*name).unwrap_or(&empty))
+            .map_err(|e| config_error(name, format!("init failed: {e}")))?;
+    }
+    Ok(run.into_iter().map(|(_, ext)| Arc::clone(ext)).collect())
 }

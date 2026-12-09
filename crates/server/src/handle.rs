@@ -116,13 +116,24 @@ pub struct Config {
     /// restriction of what the server offers, so it is not an extension and works with or
     /// without `extended`.
     pub require_pq: bool,
+    /// The extensions this binary registers (decision 0016 §3). Registered ones are checked;
+    /// only those named in `enabled_extensions` run. Needs the `ext` feature.
+    #[cfg(feature = "ext")]
+    pub extensions: Vec<std::sync::Arc<dyn chisel_core::ext::ServerExtension>>,
+    /// The registered extensions to run, by name; needs `extended`. Fixed at `Server::new`:
+    /// nothing can be enabled once the server is running (0016 §8).
+    #[cfg(feature = "ext")]
+    pub enabled_extensions: Vec<String>,
+    /// Each extension's settings object, by name; `{}` when absent.
+    #[cfg(feature = "ext")]
+    pub extension_settings: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl std::fmt::Debug for Config {
     /// Everything but the credentials: the key seed, an inline key, `auth` and the TLS key.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Config")
-            .field("key_seed", &Secret(&self.key_seed))
+        let mut d = f.debug_struct("Config");
+        d.field("key_seed", &Secret(&self.key_seed))
             .field("key_file", &Secret(&self.key_file))
             .field("auth_file", &self.auth_file)
             .field("auth", &Secret(&self.auth))
@@ -143,8 +154,18 @@ impl std::fmt::Debug for Config {
             .field("vpn", &self.vpn)
             .field("vpn_pool", &self.vpn_pool)
             .field("vpn_dns", &self.vpn_dns)
-            .field("require_pq", &self.require_pq)
-            .finish()
+            .field("require_pq", &self.require_pq);
+        #[cfg(feature = "ext")]
+        d.field(
+            "extensions",
+            &self
+                .extensions
+                .iter()
+                .map(|e| e.capability().name().to_owned())
+                .collect::<Vec<_>>(),
+        )
+        .field("enabled_extensions", &self.enabled_extensions);
+        d.finish()
     }
 }
 
@@ -183,6 +204,12 @@ impl Default for Config {
             vpn_offer_max_flows: DEFAULT_MAX_FLOWS,
             vpn_offer_hold: OFFER_HOLD,
             require_pq: false,
+            #[cfg(feature = "ext")]
+            extensions: Vec::new(),
+            #[cfg(feature = "ext")]
+            enabled_extensions: Vec::new(),
+            #[cfg(feature = "ext")]
+            extension_settings: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -479,6 +506,10 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
     if !config.extension_domain.is_empty() {
         set.push("extension_domain");
     }
+    #[cfg(feature = "ext")]
+    if !config.enabled_extensions.is_empty() {
+        set.push("enabled_extensions");
+    }
     if !config.identities.is_empty() {
         set.push("identities");
     }
@@ -569,6 +600,10 @@ pub struct Server {
     backend: Option<http::Backend>,
     tls: Option<session::Tls>,
     extensions: Option<Negotiation>,
+    /// The registered extensions that are enabled, initialised at `Server::new` (0016 §8).
+    #[cfg(feature = "ext")]
+    #[allow(dead_code)] // read by the negotiation step
+    enabled_extensions: Vec<std::sync::Arc<dyn chisel_core::ext::ServerExtension>>,
     /// Dynamic mappings: `Some` in extension mode unless `no_mappings`.
     mappings: Option<Arc<crate::mappings::Hub>>,
     /// The VPN address pool and resolvers: `Some` with `vpn`.
@@ -609,6 +644,14 @@ impl Server {
             capabilities(&config),
         )
         .map_err(Error::Extension)?;
+        #[cfg(feature = "ext")]
+        let enabled_extensions = chisel_core::ext::plan_registration(
+            &config.extensions,
+            &config.enabled_extensions,
+            &config.extension_settings,
+            &capabilities(&config).iter().map(|c| c.name).collect::<Vec<_>>(),
+        )
+        .map_err(|e| Error::Extension(e.to_string()))?;
         let log = Logger::new("server", config.verbose, config.log.clone());
         let pinned = pinned_users(non_empty(&config.auth)).map_err(Error::Auth)?;
         let users = Users::load(pinned, non_empty(&config.auth_file), log.clone())
@@ -663,6 +706,8 @@ impl Server {
             backend,
             tls,
             extensions,
+            #[cfg(feature = "ext")]
+            enabled_extensions,
             mappings,
             vpn,
             offer_local: offer_local(&config.vpn_offer_local)?,
