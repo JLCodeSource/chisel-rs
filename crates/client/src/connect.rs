@@ -1581,6 +1581,33 @@ mod tests {
             .expect("serve loop kept spinning after an accept error");
     }
 
+    /// Decision 0008 §5: when QUIC itself fails (the connection is closed), the tunnel is
+    /// opened over SSH instead: here there is no SSH session either, so the fall-through shows
+    /// as "no tunnel" and not as a refusal.
+    #[tokio::test]
+    async fn a_tunnel_falls_back_to_ssh_when_the_quic_connection_is_closed() {
+        let (listener, mut events) = chisel_tunnel::quic::Listener::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            chisel_tunnel::quic::Settings::default(),
+        )
+        .unwrap();
+        let token = listener.issue(1);
+        let conn = chisel_tunnel::quic::connect(
+            listener.local_addr(),
+            &listener.cert_sha256(),
+            &token,
+            false,
+        )
+        .await
+        .unwrap();
+        let _attached = events.recv().await;
+        conn.close(0u32.into(), b"gone");
+        let (_quic_tx, quic) = watch::channel(Some(conn));
+        let (_live, mut slot) = watch::channel(None);
+        let opened = open_tunnel(&mut slot, &quic, Duration::ZERO, "x:1").await;
+        assert!(matches!(opened, Err(Unopened::NoTunnel)));
+    }
+
     /// Go's `runStdio` starts another pass whenever one ends, so a stdio remote outlives
     /// a closed channel (or no tunnel in time).
     #[tokio::test]
