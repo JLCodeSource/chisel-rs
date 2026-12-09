@@ -3,7 +3,8 @@
 //! client's relay and its tests share them. chisel-rs only; nothing here touches the wire.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::hash::{Hash, Hasher};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 use crate::prefix::Prefix;
@@ -11,8 +12,43 @@ use crate::prefix::Prefix;
 /// The largest datagram relayed: no fragments (0013 §16.4).
 pub const MAX_DATAGRAM: usize = 1472;
 
-/// The service types relayed when an offer asks for discovery and names none (0013 §16.3).
-pub const BUILT_IN: &[&str] = &[];
+/// The mDNS service types relayed when an offer asks for discovery and names none
+/// (0013 §16.3): printers, casting, Home Assistant and web UIs. File sharing and remote login
+/// are never here.
+const BUILT_IN_MDNS: &[&str] = &[
+    "_ipp._tcp",
+    "_ipps._tcp",
+    "_printer._tcp",
+    "_scanner._tcp",
+    "_googlecast._tcp",
+    "_airplay._tcp",
+    "_raop._tcp",
+    "_home-assistant._tcp",
+    "_http._tcp",
+    "_https._tcp",
+];
+
+/// The SSDP types relayed by default.
+const BUILT_IN_SSDP: &[&str] = &[
+    "upnp:rootdevice",
+    "urn:schemas-upnp-org:device:mediarenderer:1",
+    "urn:schemas-upnp-org:device:mediaserver:1",
+];
+
+/// How many records a message may hold before it is called malformed.
+const MAX_RECORDS: usize = 128;
+/// How many compression pointers one name may follow.
+const MAX_JUMPS: usize = 16;
+/// Datagrams a source may send at once, and per second.
+const SOURCE_RATE: u32 = 5;
+/// The offer's rate and burst for one kind (0013 §16.4).
+const KIND_RATE: u32 = 20;
+const KIND_BURST: u32 = 40;
+/// How long an identical datagram is held back.
+const DUPLICATE_WINDOW: Duration = Duration::from_secs(2);
+/// Bounds on what the gate remembers.
+const MAX_SOURCES: usize = 1024;
+const MAX_SEEN: usize = 512;
 
 /// Which protocol a datagram belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -34,7 +70,7 @@ pub enum Drop {
     NotAllowed,
     /// Carries an address outside the offer.
     OutsideOffer,
-    /// The source address is outside the offer.
+    /// The source address is outside the offer, or is the relay's own.
     SourceOutsideOffer,
     RateLimited,
     Duplicate,
@@ -42,83 +78,436 @@ pub enum Drop {
 
 /// An allowlist of service types: mDNS names such as `_ipp._tcp`, SSDP `ST`/`NT` values, or `*`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Services(Vec<String>);
+pub struct Services {
+    mdns: Vec<String>,
+    ssdp: Vec<String>,
+    all: bool,
+}
 
 impl Services {
-    /// The allowlist `list`; an empty list is the built-in one.
-    pub fn new(_list: &[String]) -> Services {
-        todo!()
+    /// The allowlist `list`; an empty list is the built-in one. Entries starting with `_` are
+    /// mDNS types (with or without `.local`), `*` is everything, the rest are SSDP types.
+    pub fn new(list: &[String]) -> Services {
+        let mut services = Services {
+            mdns: Vec::new(),
+            ssdp: Vec::new(),
+            all: false,
+        };
+        let built_in = || {
+            BUILT_IN_MDNS
+                .iter()
+                .chain(BUILT_IN_SSDP)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        let list = if list.is_empty() {
+            built_in()
+        } else {
+            list.to_vec()
+        };
+        for entry in list {
+            let entry = entry.trim().to_ascii_lowercase();
+            if entry == "*" {
+                services.all = true;
+            } else if entry.starts_with('_') {
+                services.mdns.push(strip_local(&entry).to_string());
+            } else {
+                services.ssdp.push(entry);
+            }
+        }
+        services
     }
 
     /// Whether the mDNS name `name` is a listed service type, or an instance of one.
-    pub fn allows_mdns(&self, _name: &str) -> bool {
-        todo!()
+    pub fn allows_mdns(&self, name: &str) -> bool {
+        let name = name.to_ascii_lowercase();
+        let name = strip_local(&name);
+        self.all
+            || self.mdns.iter().any(|t| {
+                name == t
+                    || name
+                        .strip_suffix(t.as_str())
+                        .is_some_and(|h| h.ends_with('.'))
+            })
     }
 
     /// Whether the SSDP type `st` (an `ST` or `NT` value) is listed.
-    pub fn allows_ssdp(&self, _st: &str) -> bool {
-        todo!()
+    pub fn allows_ssdp(&self, st: &str) -> bool {
+        self.all || self.ssdp.iter().any(|t| t.eq_ignore_ascii_case(st.trim()))
     }
+}
+
+/// `name` without a trailing dot and a trailing `.local`.
+fn strip_local(name: &str) -> &str {
+    let name = name.trim_end_matches('.');
+    name.strip_suffix(".local").unwrap_or(name)
+}
+
+/// The DNS message `packet`, read as far as the checks need.
+struct Message<'a> {
+    packet: &'a [u8],
+    response: bool,
+    questions: Vec<String>,
+    records: Vec<Record>,
+}
+
+struct Record {
+    owner: String,
+    typ: u16,
+    /// The address in an A or AAAA record.
+    address: Option<IpAddr>,
+    /// The name in a PTR record's data.
+    target: Option<String>,
+}
+
+impl<'a> Message<'a> {
+    fn parse(packet: &'a [u8]) -> Result<Message<'a>, Drop> {
+        if packet.len() < 12 {
+            return Err(Drop::Malformed);
+        }
+        let count = |at: usize| usize::from(u16::from_be_bytes([packet[at], packet[at + 1]]));
+        let (qd, rest) = (count(4), count(6) + count(8) + count(10));
+        if qd > MAX_RECORDS || rest > MAX_RECORDS {
+            return Err(Drop::Malformed);
+        }
+        let mut msg = Message {
+            packet,
+            response: packet[2] & 0x80 != 0,
+            questions: Vec::new(),
+            records: Vec::new(),
+        };
+        let mut at = 12;
+        for _ in 0..qd {
+            let (name, next) = msg.name(at)?;
+            msg.questions.push(name);
+            at = next
+                .checked_add(4)
+                .filter(|&n| n <= packet.len())
+                .ok_or(Drop::Malformed)?;
+        }
+        for _ in 0..rest {
+            at = msg.record(at)?;
+        }
+        Ok(msg)
+    }
+
+    /// The record at `at`; its end.
+    fn record(&mut self, at: usize) -> Result<usize, Drop> {
+        let (owner, at) = self.name(at)?;
+        let fixed = self.packet.get(at..at + 10).ok_or(Drop::Malformed)?;
+        let typ = u16::from_be_bytes([fixed[0], fixed[1]]);
+        let len = usize::from(u16::from_be_bytes([fixed[8], fixed[9]]));
+        let (start, end) = (at + 10, at + 10 + len);
+        let data = self.packet.get(start..end).ok_or(Drop::Malformed)?;
+        let address = match (typ, data.len()) {
+            (1, 4) => Some(IpAddr::V4(Ipv4Addr::new(
+                data[0], data[1], data[2], data[3],
+            ))),
+            (28, 16) => Some(IpAddr::V6(Ipv6Addr::from(
+                <[u8; 16]>::try_from(data).unwrap(),
+            ))),
+            (1 | 28, _) => return Err(Drop::Malformed),
+            _ => None,
+        };
+        let target = (typ == 12)
+            .then(|| self.name(start))
+            .transpose()?
+            .map(|(n, _)| n);
+        self.records.push(Record {
+            owner,
+            typ,
+            address,
+            target,
+        });
+        Ok(end)
+    }
+
+    /// The name at `at`, lower case and dotted, following compression pointers; where the name
+    /// ends in place.
+    fn name(&self, at: usize) -> Result<(String, usize), Drop> {
+        let (mut pos, mut end, mut jumps) = (at, None, 0);
+        let mut name = String::new();
+        loop {
+            let len = *self.packet.get(pos).ok_or(Drop::Malformed)?;
+            match len {
+                0 => {
+                    return Ok((name, end.unwrap_or(pos + 1)));
+                }
+                l if l & 0xC0 == 0xC0 => {
+                    let low = *self.packet.get(pos + 1).ok_or(Drop::Malformed)?;
+                    end.get_or_insert(pos + 2);
+                    jumps += 1;
+                    if jumps > MAX_JUMPS {
+                        return Err(Drop::Malformed);
+                    }
+                    pos = usize::from(l & 0x3F) << 8 | usize::from(low);
+                }
+                l if l & 0xC0 == 0 => {
+                    let label = self
+                        .packet
+                        .get(pos + 1..pos + 1 + usize::from(l))
+                        .ok_or(Drop::Malformed)?;
+                    if !name.is_empty() {
+                        name.push('.');
+                    }
+                    name.push_str(&String::from_utf8_lossy(label).to_ascii_lowercase());
+                    if name.len() > 255 {
+                        return Err(Drop::Malformed);
+                    }
+                    pos += 1 + usize::from(l);
+                }
+                _ => return Err(Drop::Malformed),
+            }
+        }
+    }
+}
+
+/// The service type inside `name`: from its first `_` label on, `.local` kept.
+fn service_type(name: &str) -> Option<String> {
+    let at = name
+        .split('.')
+        .scan(0, |off, label| {
+            let here = *off;
+            *off += label.len() + 1;
+            Some((here, label))
+        })
+        .find(|(_, label)| label.starts_with('_'))?
+        .0;
+    Some(name[at..].to_string())
+}
+
+/// Each name, if it is allowed: its service types, or why not.
+fn types_of<'n>(
+    names: impl Iterator<Item = &'n String>,
+    services: &Services,
+) -> Result<Vec<String>, Drop> {
+    let mut types = Vec::new();
+    for name in names {
+        if !services.allows_mdns(name) {
+            return Err(Drop::NotAllowed);
+        }
+        let typ = service_type(name).unwrap_or_else(|| name.clone());
+        if !types.contains(&typ) {
+            types.push(typ);
+        }
+    }
+    Ok(types)
 }
 
 /// A multicast DNS answer from the LAN: the service types it carries, when every service it
 /// names is allowed and every address it holds lies inside `net` (0013 §16.1, §16.4).
-pub fn mdns_answer(_packet: &[u8], _net: &Prefix, _services: &Services) -> Result<Vec<String>, Drop> {
-    todo!()
+pub fn mdns_answer(packet: &[u8], net: &Prefix, services: &Services) -> Result<Vec<String>, Drop> {
+    let msg = Message::parse(packet)?;
+    if !msg.response {
+        return Err(Drop::WrongDirection);
+    }
+    // Service records name their service; PTR data names an instance of one.
+    let owners = msg
+        .records
+        .iter()
+        .filter(|r| matches!(r.typ, 12 | 16 | 33))
+        .map(|r| &r.owner)
+        .chain(msg.records.iter().filter_map(|r| r.target.as_ref()));
+    let types = types_of(owners, services)?;
+    if msg
+        .records
+        .iter()
+        .filter_map(|r| r.address)
+        .any(|ip| !net.contains(ip))
+    {
+        return Err(Drop::OutsideOffer);
+    }
+    if types.is_empty() {
+        return Err(Drop::NoService);
+    }
+    Ok(types)
 }
 
 /// A multicast DNS query from a VPN client: the service types it asks for, when each is allowed.
-pub fn mdns_query(_packet: &[u8], _services: &Services) -> Result<Vec<String>, Drop> {
-    todo!()
+pub fn mdns_query(packet: &[u8], services: &Services) -> Result<Vec<String>, Drop> {
+    let msg = Message::parse(packet)?;
+    if msg.response {
+        return Err(Drop::WrongDirection);
+    }
+    let types = types_of(msg.questions.iter(), services)?;
+    if types.is_empty() {
+        return Err(Drop::NoService);
+    }
+    Ok(types)
+}
+
+/// An SSDP message's headers: lower-case name, trimmed value.
+type Headers<'a> = Vec<(String, &'a str)>;
+
+/// The SSDP message `packet`: its start line and headers (names lower case).
+fn ssdp_message(packet: &[u8]) -> Result<(&str, Headers<'_>), Drop> {
+    let text = std::str::from_utf8(packet).map_err(|_| Drop::Malformed)?;
+    let mut lines = text.split("\r\n");
+    let start = lines
+        .next()
+        .filter(|l| !l.is_empty())
+        .ok_or(Drop::Malformed)?;
+    let headers = lines
+        .take_while(|l| !l.is_empty())
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim()))
+        .collect();
+    Ok((start, headers))
+}
+
+fn header<'m>(headers: &'m [(String, &'m str)], name: &str) -> Option<&'m str> {
+    headers.iter().find(|(k, _)| k == name).map(|&(_, v)| v)
+}
+
+/// Whether `url` names an address inside `net` (a host name is not an address).
+fn url_inside(url: &str, net: &Prefix) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => authority.split(':').next().unwrap_or(""),
+    };
+    host.parse::<IpAddr>().is_ok_and(|ip| net.contains(ip))
 }
 
 /// An SSDP `NOTIFY` or search response from the LAN: its `NT` or `ST`, when it is allowed and
 /// its `LOCATION` is an address inside `net`.
-pub fn ssdp_answer(_packet: &[u8], _net: &Prefix, _services: &Services) -> Result<String, Drop> {
-    todo!()
+pub fn ssdp_answer(packet: &[u8], net: &Prefix, services: &Services) -> Result<String, Drop> {
+    let (start, headers) = ssdp_message(packet)?;
+    let typ = if start.starts_with("NOTIFY ") {
+        header(&headers, "nt")
+    } else if start.starts_with("HTTP/1.1 200") {
+        header(&headers, "st")
+    } else if start.starts_with("M-SEARCH ") {
+        return Err(Drop::WrongDirection);
+    } else {
+        return Err(Drop::Malformed);
+    };
+    let typ = typ.ok_or(Drop::NoService)?;
+    if !services.allows_ssdp(typ) {
+        return Err(Drop::NotAllowed);
+    }
+    let goodbye = header(&headers, "nts") == Some("ssdp:byebye");
+    let urls = ["location", "securelocation.upnp.org", "al"];
+    let mut found = headers
+        .iter()
+        .filter(|(k, _)| urls.contains(&k.as_str()))
+        .peekable();
+    if found.peek().is_none() && !goodbye {
+        return Err(Drop::OutsideOffer);
+    }
+    if found.any(|(_, url)| !url_inside(url, net)) {
+        return Err(Drop::OutsideOffer);
+    }
+    Ok(typ.to_string())
 }
 
 /// An SSDP `M-SEARCH` from a VPN client: its `ST`, when it is allowed (`ssdp:all` always is).
-pub fn ssdp_query(_packet: &[u8], _services: &Services) -> Result<String, Drop> {
-    todo!()
+pub fn ssdp_query(packet: &[u8], services: &Services) -> Result<String, Drop> {
+    let (start, headers) = ssdp_message(packet)?;
+    if start.starts_with("NOTIFY ") || start.starts_with("HTTP/") {
+        return Err(Drop::WrongDirection);
+    }
+    if !start.starts_with("M-SEARCH ") {
+        return Err(Drop::Malformed);
+    }
+    let st = header(&headers, "st").ok_or(Drop::NoService)?;
+    if st.eq_ignore_ascii_case("ssdp:all") || services.allows_ssdp(st) {
+        Ok(st.to_string())
+    } else {
+        Err(Drop::NotAllowed)
+    }
 }
 
 /// A token bucket.
 #[derive(Debug, Clone)]
 pub struct Bucket {
-    _private: (),
+    per_second: f64,
+    burst: f64,
+    tokens: f64,
+    last: Instant,
 }
 
 impl Bucket {
-    pub fn new(_per_second: u32, _burst: u32, _now: Instant) -> Bucket {
-        todo!()
+    pub fn new(per_second: u32, burst: u32, now: Instant) -> Bucket {
+        Bucket {
+            per_second: f64::from(per_second),
+            burst: f64::from(burst),
+            tokens: f64::from(burst),
+            last: now,
+        }
     }
 
-    pub fn take(&mut self, _now: Instant) -> bool {
-        todo!()
+    /// Takes a token if there is one.
+    pub fn take(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = now.max(self.last);
+        self.tokens = (self.tokens + elapsed * self.per_second).min(self.burst);
+        let ok = self.tokens >= 1.0;
+        if ok {
+            self.tokens -= 1.0;
+        }
+        ok
     }
 }
 
-/// The rate, source and duplicate checks of one offer and kind (0013 §16.4 steps 2, 5 and 6).
+/// The size, source, rate and duplicate checks of one offer and kind (0013 §16.4 steps 1, 2,
+/// 5 and 6).
 #[derive(Debug)]
 pub struct Gate {
-    _sources: HashMap<IpAddr, Bucket>,
-    _seen: Vec<(u64, Instant)>,
+    net: Prefix,
+    own: Vec<IpAddr>,
+    kind: Bucket,
+    sources: HashMap<IpAddr, Bucket>,
+    seen: Vec<(u64, Instant)>,
 }
 
 impl Gate {
-    pub fn new(_net: Prefix, _own: Vec<IpAddr>, _now: Instant) -> Gate {
-        todo!()
+    pub fn new(net: Prefix, own: Vec<IpAddr>, now: Instant) -> Gate {
+        Gate {
+            net,
+            own,
+            kind: Bucket::new(KIND_RATE, KIND_BURST, now),
+            sources: HashMap::new(),
+            seen: Vec::new(),
+        }
     }
 
     /// Whether the datagram from `src` may be relayed at `now`.
-    pub fn admit(&mut self, _src: IpAddr, _packet: &[u8], _now: Instant) -> Result<(), Drop> {
-        todo!()
+    pub fn admit(&mut self, src: IpAddr, packet: &[u8], now: Instant) -> Result<(), Drop> {
+        if packet.len() > MAX_DATAGRAM {
+            return Err(Drop::TooBig);
+        }
+        if !self.net.contains(src) || self.own.contains(&src) {
+            return Err(Drop::SourceOutsideOffer);
+        }
+        let digest = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (src, packet).hash(&mut h);
+            h.finish()
+        };
+        self.seen
+            .retain(|&(_, at)| now.saturating_duration_since(at) < DUPLICATE_WINDOW);
+        if self.seen.iter().any(|&(d, _)| d == digest) {
+            return Err(Drop::Duplicate);
+        }
+        if self.sources.len() >= MAX_SOURCES {
+            self.sources.clear();
+        }
+        let source = self
+            .sources
+            .entry(src)
+            .or_insert_with(|| Bucket::new(SOURCE_RATE, SOURCE_RATE, now));
+        if !source.take(now) || !self.kind.take(now) {
+            return Err(Drop::RateLimited);
+        }
+        if self.seen.len() >= MAX_SEEN {
+            self.seen.remove(0);
+        }
+        self.seen.push((digest, now));
+        Ok(())
     }
 }
-
-#[allow(dead_code)]
-const DUPLICATE_WINDOW: Duration = Duration::from_secs(2);
 
 #[cfg(test)]
 mod tests {
@@ -172,8 +561,10 @@ mod tests {
     }
 
     fn answer(records: Vec<(String, u16, Vec<u8>)>) -> Vec<u8> {
-        let records: Vec<(&str, u16, Vec<u8>)> =
-            records.iter().map(|(n, t, d)| (n.as_str(), *t, d.clone())).collect();
+        let records: Vec<(&str, u16, Vec<u8>)> = records
+            .iter()
+            .map(|(n, t, d)| (n.as_str(), *t, d.clone()))
+            .collect();
         dns(true, &[], &records)
     }
 
@@ -216,7 +607,10 @@ mod tests {
     #[test]
     fn an_answer_with_an_address_outside_the_offer_is_dropped() {
         let (n, t, d) = a("10.0.0.5");
-        let recs = vec![ptr("_ipp._tcp.local", "Office._ipp._tcp.local"), (n.into(), t, d)];
+        let recs = vec![
+            ptr("_ipp._tcp.local", "Office._ipp._tcp.local"),
+            (n.into(), t, d),
+        ];
         assert_eq!(
             mdns_answer(&answer(recs), &net(), &services(&[])),
             Err(Drop::OutsideOffer)
@@ -260,15 +654,24 @@ mod tests {
     #[test]
     fn a_query_is_not_an_answer_and_an_answer_is_not_a_query() {
         let q = dns(false, &["_ipp._tcp.local"], &[]);
-        assert_eq!(mdns_answer(&q, &net(), &services(&[])), Err(Drop::WrongDirection));
+        assert_eq!(
+            mdns_answer(&q, &net(), &services(&[])),
+            Err(Drop::WrongDirection)
+        );
         let recs = vec![ptr("_ipp._tcp.local", "Office._ipp._tcp.local")];
-        assert_eq!(mdns_query(&answer(recs), &services(&[])), Err(Drop::WrongDirection));
+        assert_eq!(
+            mdns_query(&answer(recs), &services(&[])),
+            Err(Drop::WrongDirection)
+        );
     }
 
     #[test]
     fn a_query_for_an_allowed_service_is_relayed_and_for_another_is_not() {
         let q = dns(false, &["_ipp._tcp.local"], &[]);
-        assert_eq!(mdns_query(&q, &services(&[])), Ok(vec!["_ipp._tcp.local".to_string()]));
+        assert_eq!(
+            mdns_query(&q, &services(&[])),
+            Ok(vec!["_ipp._tcp.local".to_string()])
+        );
         let q = dns(false, &["_ipp._tcp.local", "_smb._tcp.local"], &[]);
         assert_eq!(mdns_query(&q, &services(&[])), Err(Drop::NotAllowed));
     }
@@ -278,8 +681,14 @@ mod tests {
         // A name that points at itself.
         let mut looped = vec![0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0];
         looped.extend([0xC0, 12, 0, 12, 0, 1, 0, 0, 0, 1, 0, 0]);
-        assert_eq!(mdns_answer(&looped, &net(), &services(&[])), Err(Drop::Malformed));
-        assert_eq!(mdns_answer(&[0, 1, 2], &net(), &services(&[])), Err(Drop::Malformed));
+        assert_eq!(
+            mdns_answer(&looped, &net(), &services(&[])),
+            Err(Drop::Malformed)
+        );
+        assert_eq!(
+            mdns_answer(&[0, 1, 2], &net(), &services(&[])),
+            Err(Drop::Malformed)
+        );
         let whole = answer(vec![ptr("_ipp._tcp.local", "Office._ipp._tcp.local")]);
         for end in 0..whole.len() {
             let _ = mdns_answer(&whole[..end], &net(), &services(&[]));
@@ -313,7 +722,10 @@ mod tests {
     fn an_ssdp_notify_for_an_allowed_type_with_a_location_inside_the_offer_is_relayed() {
         let p = ssdp(
             "NOTIFY * HTTP/1.1",
-            &[("NT", "upnp:rootdevice"), ("LOCATION", "http://192.168.1.9:49152/d.xml")],
+            &[
+                ("NT", "upnp:rootdevice"),
+                ("LOCATION", "http://192.168.1.9:49152/d.xml"),
+            ],
         );
         assert_eq!(
             ssdp_answer(&p, &net(), &services(&[])),
@@ -325,14 +737,26 @@ mod tests {
     fn an_ssdp_location_outside_the_offer_or_a_host_name_is_dropped() {
         let out = ssdp(
             "NOTIFY * HTTP/1.1",
-            &[("NT", "upnp:rootdevice"), ("LOCATION", "http://10.1.1.1/d.xml")],
+            &[
+                ("NT", "upnp:rootdevice"),
+                ("LOCATION", "http://10.1.1.1/d.xml"),
+            ],
         );
-        assert_eq!(ssdp_answer(&out, &net(), &services(&[])), Err(Drop::OutsideOffer));
+        assert_eq!(
+            ssdp_answer(&out, &net(), &services(&[])),
+            Err(Drop::OutsideOffer)
+        );
         let named = ssdp(
             "NOTIFY * HTTP/1.1",
-            &[("NT", "upnp:rootdevice"), ("LOCATION", "http://tv.local/d.xml")],
+            &[
+                ("NT", "upnp:rootdevice"),
+                ("LOCATION", "http://tv.local/d.xml"),
+            ],
         );
-        assert_eq!(ssdp_answer(&named, &net(), &services(&[])), Err(Drop::OutsideOffer));
+        assert_eq!(
+            ssdp_answer(&named, &net(), &services(&[])),
+            Err(Drop::OutsideOffer)
+        );
     }
 
     #[test]
@@ -344,19 +768,31 @@ mod tests {
                 ("LOCATION", "http://192.168.1.1/d.xml"),
             ],
         );
-        assert_eq!(ssdp_answer(&p, &net(), &services(&[])), Err(Drop::NotAllowed));
+        assert_eq!(
+            ssdp_answer(&p, &net(), &services(&[])),
+            Err(Drop::NotAllowed)
+        );
     }
 
     #[test]
     fn an_ssdp_search_is_relayed_for_an_allowed_type_and_ssdp_all() {
-        let ok = ssdp("M-SEARCH * HTTP/1.1", &[("MAN", "\"ssdp:discover\""), ("ST", "upnp:rootdevice")]);
-        assert_eq!(ssdp_query(&ok, &services(&[])), Ok("upnp:rootdevice".to_string()));
+        let ok = ssdp(
+            "M-SEARCH * HTTP/1.1",
+            &[("MAN", "\"ssdp:discover\""), ("ST", "upnp:rootdevice")],
+        );
+        assert_eq!(
+            ssdp_query(&ok, &services(&[])),
+            Ok("upnp:rootdevice".to_string())
+        );
         let all = ssdp("M-SEARCH * HTTP/1.1", &[("ST", "ssdp:all")]);
         assert_eq!(ssdp_query(&all, &services(&[])), Ok("ssdp:all".to_string()));
         let other = ssdp("M-SEARCH * HTTP/1.1", &[("ST", "urn:x:device:Y:1")]);
         assert_eq!(ssdp_query(&other, &services(&[])), Err(Drop::NotAllowed));
         let notify = ssdp("NOTIFY * HTTP/1.1", &[("NT", "upnp:rootdevice")]);
-        assert_eq!(ssdp_query(&notify, &services(&[])), Err(Drop::WrongDirection));
+        assert_eq!(
+            ssdp_query(&notify, &services(&[])),
+            Err(Drop::WrongDirection)
+        );
     }
 
     #[test]
@@ -377,8 +813,14 @@ mod tests {
     fn the_gate_refuses_a_source_outside_the_offer_and_its_own_address() {
         let t0 = Instant::now();
         let mut g = gate(t0);
-        assert_eq!(g.admit("10.0.0.1".parse().unwrap(), b"x", t0), Err(Drop::SourceOutsideOffer));
-        assert_eq!(g.admit("192.168.1.2".parse().unwrap(), b"x", t0), Err(Drop::SourceOutsideOffer));
+        assert_eq!(
+            g.admit("10.0.0.1".parse().unwrap(), b"x", t0),
+            Err(Drop::SourceOutsideOffer)
+        );
+        assert_eq!(
+            g.admit("192.168.1.2".parse().unwrap(), b"x", t0),
+            Err(Drop::SourceOutsideOffer)
+        );
         assert_eq!(g.admit("192.168.1.9".parse().unwrap(), b"x", t0), Ok(()));
     }
 
@@ -388,7 +830,10 @@ mod tests {
         let mut g = gate(t0);
         let src = "192.168.1.9".parse().unwrap();
         assert_eq!(g.admit(src, b"same", t0), Ok(()));
-        assert_eq!(g.admit(src, b"same", t0 + Duration::from_secs(1)), Err(Drop::Duplicate));
+        assert_eq!(
+            g.admit(src, b"same", t0 + Duration::from_secs(1)),
+            Err(Drop::Duplicate)
+        );
         assert_eq!(g.admit(src, b"same", t0 + Duration::from_secs(3)), Ok(()));
     }
 
@@ -401,7 +846,10 @@ mod tests {
         let sent = (0..30u8)
             .filter(|i| g.admit(chatty, &[*i], t0).is_ok())
             .count();
-        assert!((5..=10).contains(&sent), "the per-source burst bounds it: {sent}");
+        assert!(
+            (5..=10).contains(&sent),
+            "the per-source burst bounds it: {sent}"
+        );
         assert_eq!(g.admit(chatty, b"more", t0), Err(Drop::RateLimited));
         assert_eq!(g.admit(quiet, b"hello", t0), Ok(()));
     }
@@ -411,6 +859,9 @@ mod tests {
         let t0 = Instant::now();
         let mut g = gate(t0);
         let big = vec![0u8; MAX_DATAGRAM + 1];
-        assert_eq!(g.admit("192.168.1.9".parse().unwrap(), &big, t0), Err(Drop::TooBig));
+        assert_eq!(
+            g.admit("192.168.1.9".parse().unwrap(), &big, t0),
+            Err(Drop::TooBig)
+        );
     }
 }
