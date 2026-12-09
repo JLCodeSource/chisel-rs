@@ -982,12 +982,11 @@ impl Server {
         let path = non_empty(&self.config.vpn_offer_consumers)?.to_owned();
         let (offers, log) = (offers.clone(), self.log.clone());
         let watching =
-            crate::users::watch_file(path.clone(), move || match load_consumers(&path, &[]) {
-                Ok(Some(consumers)) => {
+            crate::users::watch_file(path.clone(), move || match read_consumers(&path) {
+                Ok(consumers) => {
                     info!(log, "{} consumers reloaded from: {path}", consumers.len());
                     offers.set_consumers(consumers);
                 }
-                Ok(None) => {}
                 Err(e) => info!(log, "Failed to reload the consumers file: {e}"),
             });
         Some(tokio::spawn(watching))
