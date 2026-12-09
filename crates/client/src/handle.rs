@@ -315,6 +315,10 @@ fn capabilities(config: &Config) -> Vec<Capability> {
             offered.push(chisel_core::vpn::OFFER_CAPABILITY);
         }
     }
+    // Decision 0008, amendment 1: the QUIC data path is asked for, and used once attached.
+    if config.quic {
+        offered.push(chisel_core::quic::CAPABILITY);
+    }
     offered
 }
 
@@ -333,6 +337,9 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
     }
     if config.vpn.is_some() {
         set.push("vpn");
+    }
+    if config.quic {
+        set.push("quic");
     }
     set
 }
@@ -444,6 +451,8 @@ struct Prepared {
     agreed: Agreed,
     /// [`Config::require_pq`], for the SSH settings of every connection.
     require_pq: bool,
+    /// [`Config::quic`]: ask for the QUIC data path on every connection.
+    quic: bool,
     /// The current connection's key exchanges, for [`Client::negotiated`].
     negotiated: connect::Agreement,
     /// VPN mode (decision 0007): `Some` with [`Config::vpn`].
@@ -555,6 +564,7 @@ impl Client {
                 extensions,
                 agreed: Agreed::default(),
                 require_pq: config.require_pq,
+                quic: config.quic,
                 negotiated: connect::Agreement::default(),
                 vpn,
                 mappings: Arc::new(crate::mappings::Mappings::new(
@@ -608,6 +618,7 @@ impl Client {
                 agreed: Some(&p.agreed),
                 negotiated: Some(&p.negotiated),
                 require_pq: p.require_pq,
+                quic: p.quic,
                 vpn: p.vpn.as_ref(),
                 mappings: Some(&p.mappings),
                 ..connect::Options::default()

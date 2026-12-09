@@ -18,6 +18,9 @@ use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime
 use rustls::{CertificateError, DigitallySignedStruct, SignatureScheme};
 use tokio::sync::{Semaphore, mpsc};
 
+/// The QUIC connection type, for the crates that hold one.
+pub use quinn::Connection;
+
 /// The server name sent in the handshake. Trust comes from the pin, not the name.
 const SERVER_NAME: &str = "chisel";
 
@@ -299,9 +302,10 @@ pub async fn connect(
         return Err(format!("quic attach refused (status {})", status[0]));
     }
     // The control stream stays open for the life of the connection.
+    let ended = conn.clone();
     tokio::spawn(async move {
         let _keep = (send, recv);
-        std::future::pending::<()>().await;
+        ended.closed().await;
     });
     Ok(conn)
 }
