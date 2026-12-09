@@ -380,8 +380,8 @@ fn offer_local(entries: &[String]) -> Result<Vec<chisel_core::policy::Rule>, Err
         .collect()
 }
 
-/// The named consumers of the proxies in `path` (crs-wwxa.19): each a password and rules
-/// written as `TO[:PORTS][/PROTO]`, for `@local`-style flows of its own. None for no file.
+/// The named consumers at start (crs-wwxa.19): `None` for no file, and an error for a file
+/// that does not load or for one given with `vpn_offer_local`, which it replaces.
 fn load_consumers(
     path: &str,
     local: &[String],
@@ -389,12 +389,19 @@ fn load_consumers(
     if path.is_empty() {
         return Ok(None);
     }
-    let fail = |why: String| Error::Extension(format!("vpn_offer_consumers: {why}"));
     if !local.is_empty() {
         return Err(Error::Extension(
             "vpn_offer_consumers replaces vpn_offer_local: give one".into(),
         ));
     }
+    read_consumers(path).map(Some)
+}
+
+/// The named consumers in the file at `path` (crs-wwxa.19), read at start and on every reload
+/// (crs-3j2z): each a password and rules written as `TO[:PORTS][/PROTO]`, for `@local`-style
+/// flows of its own.
+fn read_consumers(path: &str) -> Result<HashMap<String, crate::offer_flows::ConsumerEntry>, Error> {
+    let fail = |why: String| Error::Extension(format!("vpn_offer_consumers: {why}"));
     let text = std::fs::read_to_string(path).map_err(|e| fail(format!("{path}: {e}")))?;
     let entries: HashMap<String, serde_json::Map<String, serde_json::Value>> =
         serde_json::from_str(&text).map_err(|e| fail(format!("{path}: {e}")))?;
@@ -431,8 +438,7 @@ fn load_consumers(
             };
             Ok((name, consumer))
         })
-        .collect::<Result<_, _>>()
-        .map(Some)
+        .collect()
 }
 
 /// The extensions this server implements (decision 0005 §4). Each extension adds its
