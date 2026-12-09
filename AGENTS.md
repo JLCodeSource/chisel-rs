@@ -52,6 +52,11 @@ All sessions (orchestrator and workers) run as **local Claude Code sessions on t
 - Each worker gets its own git worktree at `~/code/JLCodeSource/chisel-rs-wt/<bead-id>` on branch `bead/<bead-id>`. Workers never touch the main clone or another worker's worktree.
 - At most five workers run at once: the builds and `make ratchet` run on the laptop too.
 - **One session per bead.** A worker session lives for exactly one bead: until the orchestrator has reviewed and approved that bead's PR (if it is rejected, the same session fixes it and the orchestrator reviews it again). Then the worker hands over its suggestions for new beads (filed with `--deps discovered-from:<id>` and listed in its final report), runs `bd sync`, and the orchestrator archives it and starts a new session for the next bead. A finished worker is never handed a second bead: a fresh session starts from the brief, not from a long history.
+- **Unattended runs (exception to one session per bead).** When the orchestrator works unattended (overnight, or from
+  its own scheduled turns), it cannot start new sessions, so a worker that has finished a bead may be given its next
+  bead in the same session. At the end of every bead that session is cleared (`/clear`), not archived, so each bead
+  still starts from a fresh context. Workers meant for this are started with Remote Control off, because a session
+  serving Remote Control cannot be cleared. The orchestrator still reviews, approves and records each bead separately.
 
 ## Beads (issue tracking)
 Beads (`bd`) is the source of truth for work. The local database is `~/beads-chisel/.beads`. It syncs through its Dolt remote to **this repo's `refs/dolt/data` ref**. That ref is not a branch: it isn't checked out, isn't in a normal clone, and doesn't trigger CI. No branch or commit ever carries bead changes (`.beads/` is gitignored).
