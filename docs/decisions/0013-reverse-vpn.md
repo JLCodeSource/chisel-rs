@@ -681,6 +681,140 @@ Written first, red before green; each is a unit, in-process or conformance-style
 
 Rows (B-370 upward) are taken with the code bead; this section adds none.
 
+### 16. Discovery relay for offered LANs (addendum, crs-pn4y)
+
+Status of this section: **proposed**, treated as accepted under the standing rule "assume agree,
+discuss after". It answers the discovery half of 0014 §6: routed access (§6, §15) plus an optional
+mDNS and SSDP relay covers the common need without layer 2. Capability `vpn-offer` stays at
+version 2; the new `Discovery` field of an offer is ignored by a peer that does not know it.
+
+#### 16.1 What it is
+
+The offering client runs **one relay per offer that asks for one**. It listens on its LAN for mDNS
+(`224.0.0.251` and `ff02::fb`, port 5353) and SSDP (`239.255.255.250`, port 1900) and passes what
+survives the filters of §16.4 to VPN clients that may see it; it sends their queries onto the LAN.
+It is a **filtering reflector**, in the spirit of avahi's reflector, with three differences: it
+reflects only across the offer (never LAN to LAN), only the service types on an allowlist, and
+only to identities the server named.
+
+**No address is rewritten.** In the routed design the consumer reaches `192.168.1.20` through the
+offer (§6), so an address inside the offer is reachable as it stands. The relay therefore *checks*
+rather than rewrites: a record or header that names an address **outside the offer's `Net`**
+(link-local `fe80::`, `169.254/16`, another subnet, a public address) is not reachable through it,
+and the whole datagram is dropped. A relay that edits packets is a relay that forges them; this one
+never emits a byte the LAN did not. (A NAT'd offer, where the consumer sees translated addresses,
+is not supported: the offered prefix is the real one, §3.)
+
+#### 16.2 Off by default, and three switches
+
+Nothing is relayed unless all three agree; each is explicit, and each defaults to off:
+
+1. **The offerer asks, per offer:** `--vpn-offer NET…~mdns,ssdp[=SERVICE;SERVICE]` (a suffix after
+   `+DOMAIN`; `~` and the list are optional). The embedding API's `Offer::with_discovery(Discovery)`
+   says the same. `~mdns` with no `=` list means the **built-in list** (§16.3).
+2. **The server authorises, per identity:** the identity's `offer` rule gains `discovery`, the
+   kinds it may relay (`["mdns","ssdp"]`), and optional `services`, the ceiling of service types.
+   No `discovery`, none. A request outside the rule is refused `discovery-not-authorised`; as for
+   names (§15.1) **the prefix stays accepted without discovery**.
+3. **The consumer's `reach` rule opts in** (`"discovery": true` on the rule, a follow-on, §16.8):
+   a consumer sees nothing it did not ask to see, and a deny rule that covers an address hides the
+   host it names.
+
+The accepted offer carries the **intersection** of what was asked and what the rule allows: kinds
+in both, and the services both list (the rule's list being a ceiling, never a default).
+
+#### 16.3 Which service types are relayed
+
+An **allowlist, never a denylist.** A type is matched case-insensitively against:
+- mDNS: the service name of a PTR, SRV or TXT record, `_ipp._tcp.local`, and its instances
+  (`Office._ipp._tcp.local` belongs to `_ipp._tcp.local`);
+- SSDP: the `ST` of an `M-SEARCH` or response and the `NT` or `USN` of a `NOTIFY`
+  (`urn:schemas-upnp-org:device:MediaRenderer:1`, `upnp:rootdevice`).
+
+The **built-in list** is printers and scanners (`_ipp._tcp`, `_ipps._tcp`, `_printer._tcp`,
+`_scanner._tcp`), casting (`_googlecast._tcp`, `_airplay._tcp`, `_raop._tcp`), Home Assistant
+(`_home-assistant._tcp`) and web UIs (`_http._tcp`, `_https._tcp`), and for SSDP `upnp:rootdevice` and
+the MediaRenderer and MediaServer devices. `*` as a service means "everything", and has to be
+written on purpose. File-sharing and remote-login types (`_smb`, `_afpovertcp`, `_ssh`, `_sftp-ssh`,
+`_rfb`, `_workstation`) are never in the built-in list; they are relayed only when named. The server
+log records, **once per type per session**, `discovery: relaying <type> from <host>` (and a count
+on close), so an operator sees which types actually crossed.
+
+#### 16.4 Rate limits, sizes and the checks every datagram passes
+
+In order, cheapest first; a failure drops the datagram and counts it (logged at most once a minute):
+1. **Size**: at most 1472 bytes (no fragments); a bigger one is dropped.
+2. **Source**: from the LAN, a datagram's source address must lie **inside the offer's `Net`** and
+   not be the relay's own address (§16.5).
+3. **Kind**: the kind (mDNS or SSDP) is one the accepted offer carries.
+4. **Allowlist**: some name or `ST`/`NT` in it matches (§16.3); every address it carries is inside
+   `Net` (§16.1).
+5. **Rate**: a token bucket per offer and kind, **20 datagrams a second, burst 40** by default, and a
+   per-source bucket of 5 a second so one chatty host cannot take the whole budget. The numbers are
+   constants in v1; an operator asks for other values with a bead, not a flag.
+6. **Duplicate**: the same bytes within 2 seconds are sent once (mDNS announcements repeat).
+
+A relayed answer is also never held: there is no cache and no replay, so a client that joins late
+sees the next announcement, as it would on the LAN.
+
+#### 16.5 Loop prevention
+
+- **The relay never re-emits what it relayed.** Queries it sends onto the LAN leave from an
+  **ephemeral source port, not 5353 or 1900**, so responders answer by unicast (mDNS "legacy
+  unicast", RFC 6762 §6.7; SSDP replies to the sender); the relay reads those unicast answers on
+  that socket and never sees its own query on the multicast socket as an answer.
+- **Own packets are dropped** by source (the relay's sockets' addresses) and by the duplicate window
+  (§16.4 step 6).
+- **One hop.** A frame carries a hop count; a frame received from the VPN is never forwarded to the
+  VPN again, and the consumer's emitter (§16.8) marks what it injects locally the same way. Two
+  relays on one LAN (a second offerer of the same range is refused `overlap`, §7) and a
+  consumer that is itself an offerer (its own LAN reflecting into its own offer) therefore cannot
+  chase each other.
+- **Direction is fixed.** LAN to VPN carries announcements and answers; VPN to LAN carries
+  **queries only** (an answer arriving from the VPN is dropped), so a consumer cannot announce
+  a fake printer on the owner's LAN.
+
+#### 16.6 What cannot work this way
+
+- **Non-IP protocols** (raw Ethernet, NetBIOS over non-IP, LLDP, AppleTalk): there is no layer 2.
+- **Wake-on-LAN** and anything that needs a broadcast or a magic packet on the segment.
+- **Apps that insist on link-local**: an mDNS answer with only `fe80::` addresses, a service that
+  checks the peer is on-link (TTL 255), a client that binds to the interface of the LAN. The
+  relay drops link-local addresses (§16.1), so such a service is invisible, by design.
+- **DHCP** and **a device that must appear on the LAN** with its own MAC. These stay with layer 2
+  (0014).
+- **mDNS and SSDP of the consumer's own LAN** are separate: the relay joins two networks only along the offer.
+- **Unicast DNS-SD** across the offer already works through §15 (names and resolvers); the relay
+  adds the multicast half.
+
+Compared with avahi-reflector: it needs no shared segment and no root on the consumer, and it
+filters by type and by address, which a reflector does not; it gives up caching and
+reflection across more than one hop.
+
+#### 16.7 Trade-offs logged
+
+1. **Information disclosure.** Announcements name hosts and services of the LAN. The three switches
+   and the allowlist bound it, and only identities the operator gave `reach` see it.
+2. **The relay parses untrusted packets.** The parser is bounded, allocation-free past the
+   datagram, and fuzzed (`docs/fuzzing.md`); it never panics on a malformed name or a compression
+   loop.
+3. **Multicast joins need the right interface** on a multi-homed offerer; v1 binds the interface that
+   holds the offer's range and logs when none does.
+
+#### 16.8 Implementation order
+
+1. **Core** (`chisel_core::discovery`): kinds, the allowlist, the DNS-message and SSDP checks, the rate
+   limiter and the duplicate window, with the offer field `Discovery`, its text form, its wire form and
+   the rule's `discovery` authorisation (`discovery-not-authorised`).
+2. **The offering client's relay** (`vpn/discovery`): the sockets, the filters, the log lines, a stream of
+   relayed frames out and a sink for queries in. (crs-pn4y)
+3. **Delivery** (follow-on): a `vpn-disc@D` frame channel through the server's hub (`reach` with
+   `discovery`, deny rules applied to the addresses in a frame), and the consumer's emitter on its TUN or
+   userspace interface.
+4. **Docs and an ext-suite row** with the channel.
+
+Rows B-380 upward belong to this section.
+
 ## Consequences
 
 - 0007's "destinations cannot reach clients" is superseded (and amended there): in extended mode
