@@ -8,6 +8,7 @@ use chisel_client::{Client, Config, Error};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
+#[allow(dead_code)]
 mod common;
 use common::{LONG, echo, free_port, round_trips};
 

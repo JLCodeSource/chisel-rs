@@ -3,33 +3,20 @@
 //! logged at connect and shown by `Client::negotiated`, and a peer without post-quantum key
 //! exchange is refused with a clear error when the switch is on.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chisel_client::{Client, Config};
-use chisel_core::log::LogSink;
 use chisel_test_keys::TempFile;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::time::timeout;
 
-const LONG: Duration = Duration::from_secs(10);
+#[allow(dead_code)]
+mod common;
+use common::{LONG, Lines, capture, said};
+
 const HYBRID: &str = "mlkem768x25519-sha256";
-
-type Lines = Arc<Mutex<Vec<String>>>;
-
-fn capture() -> (LogSink, Lines) {
-    let lines: Lines = Arc::default();
-    let to = lines.clone();
-    (
-        LogSink::new(move |r| to.lock().unwrap().push(r.line())),
-        lines,
-    )
-}
-
-fn said(lines: &Lines, text: &str) -> bool {
-    lines.lock().unwrap().iter().any(|l| l.contains(text))
-}
 
 /// A certificate for `localhost`: its PEM files, for the server and for the client's CA.
 fn self_signed() -> (TempFile, TempFile) {

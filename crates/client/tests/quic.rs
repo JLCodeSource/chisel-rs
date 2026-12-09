@@ -2,30 +2,16 @@
 //! with `quic` on attaches a QUIC connection to the SSH session through the `quic-endpoint`
 //! request, and anything short of that stays on the websocket path.
 
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chisel_client::{Client, Config};
-use chisel_core::log::LogSink;
 use tokio::time::{sleep, timeout};
 
-const LONG: Duration = Duration::from_secs(10);
+#[allow(dead_code)]
+mod common;
+use common::{LONG, Lines, capture, said};
+
 const DOMAIN: &str = "chisel.test";
-
-type Lines = Arc<Mutex<Vec<String>>>;
-
-fn capture() -> (LogSink, Lines) {
-    let lines: Lines = Arc::default();
-    let to = lines.clone();
-    (
-        LogSink::new(move |r| to.lock().unwrap().push(r.line())),
-        lines,
-    )
-}
-
-fn said(lines: &Lines, text: &str) -> bool {
-    lines.lock().unwrap().iter().any(|l| l.contains(text))
-}
 
 /// Waits for a log line to appear.
 async fn hears(lines: &Lines, text: &str) -> bool {
