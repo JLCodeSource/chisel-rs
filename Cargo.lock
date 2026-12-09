@@ -400,6 +400,7 @@ dependencies = [
 name = "chisel-rs-client"
 version = "0.3.0"
 dependencies = [
+ "base64 0.22.1",
  "chisel-rs-core",
  "chisel-rs-russh",
  "chisel-rs-server",
