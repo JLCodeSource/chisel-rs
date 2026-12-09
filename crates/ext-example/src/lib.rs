@@ -9,6 +9,7 @@
 //! Its settings object (`extension_settings["example"]`) switches deliberate misbehaviour on
 //! for tests: `{"decline": "reason"}` declines every session, `{"hang": true}` never answers a
 //! request.
+#![forbid(unsafe_code)]
 #![cfg(feature = "ext")]
 
 use std::sync::atomic::{AtomicBool, Ordering};
