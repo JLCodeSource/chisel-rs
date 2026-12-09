@@ -4,8 +4,15 @@
 //! relays gets nothing across, and it never routes an answer to an owner or a query to a
 //! consumer: one hop, by construction.
 
+// The session wires the hub in the next commit.
+#![allow(dead_code)]
+
 use std::sync::{Arc, Mutex};
 
+use chisel_core::discovery::{
+    Dropped, Kind, Services, addresses, decode_frame, mdns_answer, mdns_query, ssdp_answer,
+    ssdp_query,
+};
 use chisel_core::offers::Offer;
 use chisel_core::vpn::VpnPolicy;
 use tokio::sync::mpsc;
@@ -19,7 +26,7 @@ pub(crate) struct Delivered {
     /// How many peers it was sent to.
     pub to: usize,
     /// Why it went nowhere, when it did not.
-    pub dropped: Option<chisel_core::discovery::Dropped>,
+    pub dropped: Option<Dropped>,
 }
 
 #[derive(Default)]
@@ -59,44 +66,181 @@ impl Hub {
     /// `identity` as the owner of offers: queries for it arrive on `queries`.
     pub(crate) fn attach_owner(
         self: &Arc<Hub>,
-        _identity: &str,
-        _queries: mpsc::Sender<Vec<u8>>,
+        identity: &str,
+        queries: mpsc::Sender<Vec<u8>>,
     ) -> Attached {
-        todo!()
+        let mut state = self.state.lock().unwrap();
+        state.next += 1;
+        let id = state.next;
+        state.owners.push(Peer {
+            id,
+            identity: identity.to_owned(),
+            frames: queries,
+            extra: (),
+        });
+        Attached {
+            hub: self.clone(),
+            id,
+        }
     }
 
     /// `identity` as a consumer under `policy`: the answers it may see arrive on `frames`.
     pub(crate) fn attach_consumer(
         self: &Arc<Hub>,
-        _identity: &str,
-        _policy: PolicyView,
-        _frames: mpsc::Sender<Vec<u8>>,
+        identity: &str,
+        policy: PolicyView,
+        frames: mpsc::Sender<Vec<u8>>,
     ) -> Attached {
-        todo!()
+        let mut state = self.state.lock().unwrap();
+        state.next += 1;
+        let id = state.next;
+        state.consumers.push(Peer {
+            id,
+            identity: identity.to_owned(),
+            frames,
+            extra: policy,
+        });
+        Attached {
+            hub: self.clone(),
+            id,
+        }
     }
 
     /// A frame body from the owner `identity`, whose accepted offers are `offers`: sent to every
     /// consumer whose policy lets it see the frame's hosts.
-    pub(crate) fn from_owner(&self, _identity: &str, _offers: &[Offer], _body: &[u8]) -> Delivered {
-        todo!()
+    pub(crate) fn relay_answer(&self, identity: &str, offers: &[Offer], body: &[u8]) -> Delivered {
+        let Some((kind, payload)) = decode_frame(body) else {
+            return Delivered::dropped(Dropped::Malformed);
+        };
+        let offer = match answer_within(kind, payload, offers) {
+            Ok(offer) => offer,
+            Err(why) => return Delivered::dropped(why),
+        };
+        let hosts = addresses(kind, payload);
+        let consumers: Vec<(mpsc::Sender<Vec<u8>>, PolicyView)> = self
+            .state
+            .lock()
+            .unwrap()
+            .consumers
+            .iter()
+            .filter(|c| c.identity != identity)
+            .map(|c| (c.frames.clone(), c.extra.clone()))
+            .collect();
+        let to = consumers
+            .iter()
+            .filter(|(_, view)| {
+                view().is_some_and(|policy| {
+                    policy.discovers(identity, &offer.net)
+                        && hosts.iter().all(|ip| policy.sees(identity, *ip))
+                })
+            })
+            .filter(|(frames, _)| frames.try_send(body.to_vec()).is_ok())
+            .count();
+        Delivered { to, dropped: None }
     }
 
     /// A frame body from the consumer `identity`: a query, sent to the owners it discovers and
     /// whose offers allow it. `offers` gives an owner's accepted offers.
-    pub(crate) fn from_consumer(
+    pub(crate) fn relay_query(
         &self,
-        _identity: &str,
-        _offers: &dyn Fn(&str) -> Vec<Offer>,
-        _body: &[u8],
+        identity: &str,
+        offers: &dyn Fn(&str) -> Vec<Offer>,
+        body: &[u8],
     ) -> Delivered {
-        todo!()
+        let Some((kind, payload)) = decode_frame(body) else {
+            return Delivered::dropped(Dropped::Malformed);
+        };
+        let (view, owners) = {
+            let state = self.state.lock().unwrap();
+            let Some(me) = state.consumers.iter().find(|c| c.identity == identity) else {
+                return Delivered::default();
+            };
+            let owners: Vec<(String, mpsc::Sender<Vec<u8>>)> = state
+                .owners
+                .iter()
+                .filter(|o| o.identity != identity)
+                .map(|o| (o.identity.clone(), o.frames.clone()))
+                .collect();
+            (me.extra.clone(), owners)
+        };
+        let Some(policy) = view() else {
+            return Delivered::default();
+        };
+        let mut sent = Delivered::default();
+        for (owner, queries) in owners {
+            let held = offers(&owner);
+            let verdict = query_within(kind, payload, &held).and_then(|offer| {
+                policy
+                    .discovers(&owner, &offer.net)
+                    .then_some(())
+                    .ok_or(Dropped::NotAllowed)
+            });
+            match verdict {
+                Ok(()) if queries.try_send(body.to_vec()).is_ok() => sent.to += 1,
+                Ok(()) => {}
+                Err(why) => sent.dropped = Some(why),
+            }
+        }
+        if sent.to > 0 {
+            sent.dropped = None;
+        }
+        sent
     }
+}
+
+impl Delivered {
+    fn dropped(why: Dropped) -> Delivered {
+        Delivered {
+            to: 0,
+            dropped: Some(why),
+        }
+    }
+}
+
+/// The first of `offers` that asked for `kind` and whose checks `check` passes, or why the
+/// last one did not (`NotAllowed` when none asked for the kind).
+fn first_offer(
+    kind: Kind,
+    offers: &[Offer],
+    check: impl Fn(&Offer, &Services) -> Result<(), Dropped>,
+) -> Result<&Offer, Dropped> {
+    let mut last = Dropped::NotAllowed;
+    for offer in offers {
+        let Some(asked) = offer.discovery().filter(|d| d.kinds().contains(&kind)) else {
+            continue;
+        };
+        match check(offer, &Services::new(asked.services())) {
+            Ok(()) => return Ok(offer),
+            Err(why) => last = why,
+        }
+    }
+    Err(last)
+}
+
+/// The offer an answer of `kind` is within: the owner's own checks, run again here.
+fn answer_within<'a>(
+    kind: Kind,
+    payload: &[u8],
+    offers: &'a [Offer],
+) -> Result<&'a Offer, Dropped> {
+    first_offer(kind, offers, |offer, services| match kind {
+        Kind::Mdns => mdns_answer(payload, &offer.net, services).map(drop),
+        Kind::Ssdp => ssdp_answer(payload, &offer.net, services).map(drop),
+    })
+}
+
+/// The offer a query of `kind` may be sent to.
+fn query_within<'a>(kind: Kind, payload: &[u8], offers: &'a [Offer]) -> Result<&'a Offer, Dropped> {
+    first_offer(kind, offers, |_, services| match kind {
+        Kind::Mdns => mdns_query(payload, services).map(drop),
+        Kind::Ssdp => ssdp_query(payload, services).map(drop),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chisel_core::discovery::{Dropped, Kind, encode_frame, samples};
+    use chisel_core::discovery::{encode_frame, samples};
 
     fn ip(s: &str) -> std::net::IpAddr {
         s.parse().unwrap()
@@ -164,7 +308,7 @@ mod tests {
     fn an_allowed_answer_reaches_the_consumers_that_opted_in_and_no_one_else() {
         let mut w = wire();
         let frame = answer("_ipp._tcp.local", "192.168.1.20");
-        let sent = w.hub.from_owner("lab", &lab_offers(), &frame);
+        let sent = w.hub.relay_answer("lab", &lab_offers(), &frame);
         assert_eq!(
             sent,
             Delivered {
@@ -180,7 +324,7 @@ mod tests {
     #[test]
     fn a_service_type_the_offer_does_not_allow_is_dropped() {
         let mut w = wire();
-        let sent = w.hub.from_owner(
+        let sent = w.hub.relay_answer(
             "lab",
             &lab_offers(),
             &answer("_smb._tcp.local", "192.168.1.20"),
@@ -200,7 +344,7 @@ mod tests {
         let mut w = wire();
         let sent = w
             .hub
-            .from_owner("lab", &lab_offers(), &answer("_ipp._tcp.local", "10.0.0.5"));
+            .relay_answer("lab", &lab_offers(), &answer("_ipp._tcp.local", "10.0.0.5"));
         assert_eq!(
             sent,
             Delivered {
@@ -215,7 +359,7 @@ mod tests {
     fn a_denied_host_is_hidden_from_the_consumer_whose_deny_covers_it() {
         let mut w = wire();
         let frame = answer("_ipp._tcp.local", "192.168.1.66");
-        let sent = w.hub.from_owner("lab", &lab_offers(), &frame);
+        let sent = w.hub.relay_answer("lab", &lab_offers(), &frame);
         assert_eq!(sent.to, 1);
         assert_eq!(got(&mut w, "alice"), Some(frame));
         assert_eq!(got(&mut w, "carol"), None);
@@ -226,13 +370,13 @@ mod tests {
         let mut w = wire();
         let frame = answer("_ipp._tcp.local", "192.168.1.20");
         let plain = [offer("192.168.1.0/24")];
-        assert_eq!(w.hub.from_owner("lab", &plain, &frame).to, 0);
+        assert_eq!(w.hub.relay_answer("lab", &plain, &frame).to, 0);
         let mdns_only = [offer("192.168.1.0/24~mdns")];
         let notify = encode_frame(
             Kind::Ssdp,
             &samples::ssdp_notify("upnp:rootdevice", "http://192.168.1.9/d.xml"),
         );
-        assert_eq!(w.hub.from_owner("lab", &mdns_only, &notify).to, 0);
+        assert_eq!(w.hub.relay_answer("lab", &mdns_only, &notify).to, 0);
         assert_eq!(got(&mut w, "alice"), None);
     }
 
@@ -242,9 +386,9 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let _own = hub.attach_consumer("lab", viewing(true, &[]), tx);
         let frame = answer("_ipp._tcp.local", "192.168.1.20");
-        assert_eq!(hub.from_owner("lab", &lab_offers(), &frame).to, 0);
+        assert_eq!(hub.relay_answer("lab", &lab_offers(), &frame).to, 0);
         assert!(rx.try_recv().is_err());
-        assert_eq!(hub.from_owner("lab", &lab_offers(), &[9, 9]).to, 0);
+        assert_eq!(hub.relay_answer("lab", &lab_offers(), &[9, 9]).to, 0);
     }
 
     fn offers_of(who: &str) -> Vec<Offer> {
@@ -259,15 +403,15 @@ mod tests {
     fn a_query_reaches_the_owner_the_consumer_discovers_and_only_a_query_does() {
         let mut w = wire();
         let q = encode_frame(Kind::Mdns, &samples::mdns_query("_ipp._tcp.local"));
-        assert_eq!(w.hub.from_consumer("alice", &offers_of, &q).to, 1);
+        assert_eq!(w.hub.relay_query("alice", &offers_of, &q).to, 1);
         assert_eq!(w.queries.try_recv().ok(), Some(q.clone()));
         assert_eq!(
-            w.hub.from_consumer("bob", &offers_of, &q).to,
+            w.hub.relay_query("bob", &offers_of, &q).to,
             0,
             "not opted in"
         );
         let fake = answer("_ipp._tcp.local", "192.168.1.20");
-        let sent = w.hub.from_consumer("alice", &offers_of, &fake);
+        let sent = w.hub.relay_query("alice", &offers_of, &fake);
         assert_eq!(
             sent,
             Delivered {
@@ -276,7 +420,7 @@ mod tests {
             }
         );
         let smb = encode_frame(Kind::Mdns, &samples::mdns_query("_smb._tcp.local"));
-        assert_eq!(w.hub.from_consumer("alice", &offers_of, &smb).to, 0);
+        assert_eq!(w.hub.relay_query("alice", &offers_of, &smb).to, 0);
         assert!(w.queries.try_recv().is_err());
     }
 
@@ -285,6 +429,6 @@ mod tests {
         let mut w = wire();
         w._held.clear();
         let frame = answer("_ipp._tcp.local", "192.168.1.20");
-        assert_eq!(w.hub.from_owner("lab", &lab_offers(), &frame).to, 0);
+        assert_eq!(w.hub.relay_answer("lab", &lab_offers(), &frame).to, 0);
     }
 }

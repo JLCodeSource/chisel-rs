@@ -709,8 +709,12 @@ impl Registry {
     }
 
     /// The offers `identity` holds, as accepted.
-    pub fn offers_of(&self, _identity: &str) -> Vec<Offer> {
-        todo!()
+    pub fn offers_of(&self, identity: &str) -> Vec<Offer> {
+        self.claims
+            .iter()
+            .filter(|c| c.owner == identity)
+            .map(|c| c.offer.clone())
+            .collect()
     }
 
     /// Where a flow to the name `name` goes at `now` (0013 §15.2): the owner of the offer with

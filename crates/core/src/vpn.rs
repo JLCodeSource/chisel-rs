@@ -350,8 +350,19 @@ impl VpnPolicy {
     /// Whether this identity, as a consumer, opted in to the discovery `offerer` relays for the
     /// offered network `net`: a `reach` rule with `discovery: true` names the offerer and covers
     /// some of the network (0013 §16.2).
-    pub fn discovers(&self, _offerer: &str, _net: &Prefix) -> bool {
-        todo!()
+    pub fn discovers(&self, offerer: &str, net: &Prefix) -> bool {
+        let consumer = Consumer::Identity {
+            name: offerer,
+            address: None,
+        };
+        self.reach
+            .iter()
+            .filter(|r| r.discover && r.from.matches(&consumer))
+            .any(|r| match &r.to {
+                Dest::Net(n) => n.overlaps(net),
+                Dest::Any => true,
+                Dest::Host(_) => false,
+            })
     }
 
     /// Whether the identity has a VPN at all: it reaches through the server's egress, or it
