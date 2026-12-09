@@ -3,7 +3,6 @@
 
 use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chisel_client::vpn::{
@@ -27,17 +26,7 @@ use relay::Relay;
 const LONG: Duration = Duration::from_secs(10);
 const DOMAIN: &str = "jlcodesource.github.io";
 
-/// Log lines, collected.
-type Lines = Arc<Mutex<Vec<String>>>;
-
-fn sink() -> (LogSink, Lines) {
-    let lines = Lines::default();
-    let to = lines.clone();
-    (
-        LogSink::new(move |r| to.lock().unwrap().push(r.line())),
-        lines,
-    )
-}
+use common::{Lines, capture as sink};
 
 /// Waits until a line containing `want` has been logged.
 async fn logged(lines: &Lines, want: &str) {

@@ -2,26 +2,15 @@
 //! (`--tls-cert`, `--tls-key`, `--tls-ca`) is re-read on change, new handshakes use it, and
 //! sessions that are already up carry on.
 
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chisel_client::{Client, Config};
-use chisel_core::log::LogSink;
 use chisel_test_keys::TempFile;
 use tokio::time::timeout;
 
-const LONG: Duration = Duration::from_secs(10);
-
-type Lines = Arc<Mutex<Vec<String>>>;
-
-fn capture() -> (LogSink, Lines) {
-    let lines: Lines = Arc::default();
-    let to = lines.clone();
-    (
-        LogSink::new(move |r| to.lock().unwrap().push(r.line())),
-        lines,
-    )
-}
+#[allow(dead_code)]
+mod common;
+use common::{LONG, Lines, capture};
 
 /// A self-signed certificate for `localhost`: its PEM, and its key's.
 fn self_signed() -> (String, String) {
