@@ -199,7 +199,8 @@ async fn a_channel_for_an_extension_that_was_not_agreed_is_rejected_as_unknown()
         .channel_open_custom("example-stream@example.org", b"")
         .await
     {
-        Err(russh::Error::ChannelOpenFailure(ChannelOpenFailure::UnknownChannelType)) => {}
+        // RFC 4254 §5.1: 3 is unknown channel type.
+        Err(russh::Error::ChannelOpenFailure(ChannelOpenFailure::Other { code: 3, .. })) => {}
         other => panic!("{:?}", other.map(|_| ())),
     }
 }
@@ -241,7 +242,8 @@ async fn a_session_may_hold_eight_channels_per_extension_and_the_ninth_is_refuse
         .channel_open_custom("example-stream@example.org", b"")
         .await
     {
-        Err(russh::Error::ChannelOpenFailure(ChannelOpenFailure::ResourceShortage)) => {}
+        // RFC 4254 §5.1: 4 is resource shortage.
+        Err(russh::Error::ChannelOpenFailure(ChannelOpenFailure::Other { code: 4, .. })) => {}
         other => panic!("{:?}", other.map(|_| ())),
     }
     // A slot frees when a channel closes.
@@ -307,4 +309,37 @@ async fn a_request_that_outlasts_the_deadline_fails_and_the_session_carries_on()
         GlobalRequestReply::Success(p) => assert_eq!(p, b"pong"),
         other => panic!("{other:?}"),
     }
+}
+
+// --- requirements (§3) ----------------------------------------------------------------------
+
+/// An extension that needs the example agreed first, and has nothing else to say.
+struct Needy;
+
+impl chisel_core::ext::ServerExtension for Needy {
+    fn capability(&self) -> chisel_core::ext::Capability {
+        chisel_core::ext::Capability::new("needy", &[1])
+    }
+    fn requires(&self) -> Vec<&'static str> {
+        vec!["example"]
+    }
+    fn init(&self, _: &Value) -> Result<(), chisel_core::ext::Error> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn an_extension_is_agreed_only_with_what_it_requires() {
+    let server = serve(true, json!({}), |c| {
+        c.extensions.push(Arc::new(Needy));
+        // Named first: it still waits for the example.
+        c.enabled_extensions.insert(0, "needy".into());
+    })
+    .await;
+    let both = connect(&server).await;
+    let answer = configure(&both, json!({"example": [1], "needy": [1]})).await;
+    assert_eq!(answer["Accept"], json!({"example": 1, "needy": 1}));
+    let alone = connect(&server).await;
+    let answer = configure(&alone, json!({"needy": [1]})).await;
+    assert_eq!(answer["Accept"], json!({}));
 }
