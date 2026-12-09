@@ -20,6 +20,20 @@ PUSH_CHECKS = [
 ]
 
 
+def bullet(text, phrase):
+    """The whole bullet (with its wrapped continuation lines) whose first line holds `phrase`."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith("- ") and phrase in line.lower():
+            block = [line]
+            for more in lines[i + 1 :]:
+                if not more.startswith("  "):
+                    break
+                block.append(more)
+            return " ".join(part.strip() for part in block)
+    return ""
+
+
 def push_rules(text):
     """The bullets that say what to run before every push."""
     return [
@@ -58,6 +72,15 @@ class AgentsMd(unittest.TestCase):
         self.assertTrue(rule, "AGENTS.md does not say a worker session lives for one bead")
         said = " ".join(rule).lower()
         for needle in ("approv", "suggest", "archive", "new session", "second bead"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, said)
+
+    def test_unattended_runs_reuse_a_worker_and_clear_it(self):
+        """crs-yg7i: unattended, a finished worker takes its next bead in the same session and is
+        cleared (not archived) after each bead; such workers start with Remote Control off."""
+        said = bullet(self.text, "unattended runs").lower()
+        self.assertTrue(said, "AGENTS.md does not say how unattended runs handle worker sessions")
+        for needle in ("same session", "clear", "not archived", "remote control off"):
             with self.subTest(needle=needle):
                 self.assertIn(needle, said)
 
