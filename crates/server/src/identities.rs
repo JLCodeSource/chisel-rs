@@ -756,6 +756,99 @@ pub(crate) mod tests {
         assert!(ids.get("bob").is_none());
     }
 
+    /// A certificate (made at run time) with the given SANs, as the TLS layer would hand over.
+    fn peer(uris: &[&str], dns: &[&str]) -> chisel_core::identities::PeerCert {
+        use rcgen::{CertificateParams, KeyPair, SanType};
+        let mut params = CertificateParams::new(vec![]).unwrap();
+        for u in uris {
+            params
+                .subject_alt_names
+                .push(SanType::URI((*u).try_into().unwrap()));
+        }
+        for d in dns {
+            params
+                .subject_alt_names
+                .push(SanType::DnsName((*d).try_into().unwrap()));
+        }
+        let der = params.self_signed(&KeyPair::generate().unwrap()).unwrap();
+        chisel_core::identities::PeerCert::from_der(der.der()).unwrap()
+    }
+
+    /// Decision 0006 §11.1: a verified certificate resolves to the identity whose `certs`
+    /// entry matches it; the answer names the entry that matched, for the `Open` log line.
+    #[test]
+    fn a_certificate_resolves_to_its_identity() {
+        let cert = peer(&["spiffe://example.org/alice"], &["a.example"]);
+        let file = File::new(
+            "certfind",
+            &serde_json::json!({
+                "alice": {"certs": [{"uri": "spiffe://example.org/alice"}]},
+                "bob": {"certs": [{"fingerprint": "SHA256:nope"}], "keys": [alice().line]},
+            }),
+        );
+        let ids = file.load();
+        assert_eq!(
+            ids.find_cert(&cert),
+            CertLookup::Bound(CertPrincipal {
+                name: "alice".into(),
+                binding: "uri spiffe://example.org/alice".into(),
+                fingerprint: cert.fingerprint.clone(),
+            })
+        );
+        assert_eq!(
+            ids.find_cert(&peer(&[], &["other.example"])),
+            CertLookup::Unbound
+        );
+    }
+
+    /// A certificate that matches two identities through different attributes is refused,
+    /// naming both, never resolved to whichever sorts first (§11.1: a match must be unique).
+    #[test]
+    fn a_certificate_matching_two_identities_is_ambiguous() {
+        let cert = peer(&["spiffe://example.org/x"], &["x.example"]);
+        let file = File::new(
+            "certamb",
+            &serde_json::json!({
+                "alice": {"certs": [{"uri": "spiffe://example.org/x"}]},
+                "bob": {"certs": [{"fingerprint": cert.fingerprint}]},
+            }),
+        );
+        assert_eq!(
+            file.load().find_cert(&cert),
+            CertLookup::Ambiguous(vec!["alice".into(), "bob".into()])
+        );
+    }
+
+    /// §5: the identities file is live. A cert entry added or removed takes effect on reload.
+    #[test]
+    fn certs_follow_a_reload() {
+        let cert = peer(&[], &["a.example"]);
+        let file = File::new(
+            "certreload",
+            &serde_json::json!({"alice": {"keys": [alice().line]}}),
+        );
+        let ids = file.load();
+        assert_eq!(ids.find_cert(&cert), CertLookup::Unbound);
+        file.rewrite(&serde_json::json!({"alice": {"certs": [{"dns": "a.example"}]}}).to_string());
+        ids.reload().unwrap();
+        assert!(matches!(ids.find_cert(&cert), CertLookup::Bound(p) if p.name == "alice"));
+        file.rewrite(&serde_json::json!({"alice": {"keys": [alice().line]}}).to_string());
+        ids.reload().unwrap();
+        assert_eq!(ids.find_cert(&cert), CertLookup::Unbound);
+    }
+
+    /// An identity with only certs has no key, so no key finds it.
+    #[test]
+    fn a_certs_only_identity_has_no_key() {
+        let file = File::new(
+            "certonly",
+            &serde_json::json!({"alice": {"certs": [{"dns": "a.example"}]}}),
+        );
+        let ids = file.load();
+        assert_eq!(ids.find(alice().public()), None);
+        assert!(!ids.is_empty());
+    }
+
     #[test]
     fn an_empty_file_is_an_empty_index() {
         let file = File::new("empty", &serde_json::json!({}));
