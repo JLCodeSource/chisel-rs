@@ -515,6 +515,7 @@ mod e2e;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chisel_core::discovery::samples;
     use chisel_core::log::{LogSink, Logger};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -543,42 +544,8 @@ mod tests {
         )
     }
 
-    fn name(n: &str) -> Vec<u8> {
-        let mut out = Vec::new();
-        for label in n.split('.') {
-            out.push(label.len() as u8);
-            out.extend(label.as_bytes());
-        }
-        out.push(0);
-        out
-    }
-
-    /// A DNS message: `questions`, and `(owner, type, rdata)` records.
-    fn dns(response: bool, questions: &[&str], records: &[(&str, u16, Vec<u8>)]) -> Vec<u8> {
-        let mut out = vec![0, 0, if response { 0x84 } else { 0 }, 0];
-        out.extend((questions.len() as u16).to_be_bytes());
-        out.extend((records.len() as u16).to_be_bytes());
-        out.extend([0, 0, 0, 0]);
-        for q in questions {
-            out.extend(name(q));
-            out.extend([0, 12, 0, 1]);
-        }
-        for (owner, typ, rdata) in records {
-            out.extend(name(owner));
-            out.extend(typ.to_be_bytes());
-            out.extend([0x80, 1, 0, 0, 0, 120]);
-            out.extend((rdata.len() as u16).to_be_bytes());
-            out.extend(rdata);
-        }
-        out
-    }
-
     fn printer(service: &str) -> Vec<u8> {
-        dns(
-            true,
-            &[],
-            &[(service, 12, name(&format!("Office.{service}")))],
-        )
+        samples::mdns_answer(service, &[])
     }
 
     fn host(ip: &str) -> SocketAddr {
@@ -602,11 +569,8 @@ mod tests {
             .unwrap();
         assert_eq!(frame.payload, pkt);
         assert_eq!(frame.src, host("192.168.1.9"));
-        let again = dns(
-            true,
-            &[],
-            &[("_ipp._tcp.local", 12, name("Two._ipp._tcp.local"))],
-        );
+        // Another datagram of the same type: not logged again.
+        let again = samples::mdns_answer("_ipp._tcp.local", &["192.168.1.9".parse().unwrap()]);
         r.on_lan(Kind::Mdns, host("192.168.1.9"), &again, now)
             .unwrap();
         let logged: Vec<String> = lines
@@ -672,7 +636,7 @@ mod tests {
     fn a_vpn_query_for_an_allowed_type_goes_to_the_lan_and_an_answer_never_does() {
         let (mut r, _) = relay("192.168.1.0/24~mdns,ssdp");
         let now = Instant::now();
-        let q = dns(false, &["_ipp._tcp.local"], &[]);
+        let q = samples::mdns_query("_ipp._tcp.local");
         assert_eq!(r.on_vpn(Kind::Mdns, &q, now), Ok(q.clone()));
         // An answer from the VPN would announce a fake printer on the LAN.
         let fake = printer("_ipp._tcp.local");
@@ -682,7 +646,7 @@ mod tests {
         );
         let search = b"M-SEARCH * HTTP/1.1\r\nST: upnp:rootdevice\r\n\r\n".to_vec();
         assert_eq!(r.on_vpn(Kind::Ssdp, &search, now), Ok(search.clone()));
-        let smb = dns(false, &["_smb._tcp.local"], &[]);
+        let smb = samples::mdns_query("_smb._tcp.local");
         assert_eq!(r.on_vpn(Kind::Mdns, &smb, now), Err(Dropped::NotAllowed));
     }
 
@@ -690,7 +654,7 @@ mod tests {
     fn vpn_queries_are_rate_limited() {
         let (mut r, _) = relay("192.168.1.0/24~mdns");
         let now = Instant::now();
-        let q = dns(false, &["_ipp._tcp.local"], &[]);
+        let q = samples::mdns_query("_ipp._tcp.local");
         let sent = (0..100)
             .filter(|_| r.on_vpn(Kind::Mdns, &q, now).is_ok())
             .count();
@@ -817,7 +781,7 @@ mod tests {
     #[tokio::test]
     async fn a_vpn_query_leaves_from_a_port_of_its_own_and_unicast_answers_return() {
         let (peer, mdns, _, mut frames, queries) = looped().await;
-        let q = dns(false, &["_ipp._tcp.local"], &[]);
+        let q = samples::mdns_query("_ipp._tcp.local");
         queries.send((Kind::Mdns, q.clone())).await.unwrap();
         let mut buf = [0u8; 2048];
         let (n, from) = within(peer.recv_from(&mut buf)).await.unwrap();
