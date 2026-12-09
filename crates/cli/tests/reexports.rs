@@ -30,6 +30,18 @@ macro_rules! pin_fns {
     };
 }
 
+/// Like `pins!`, for traits, which are named as `dyn` types.
+macro_rules! pin_traits {
+    ($(#[$attr:meta])* $test:ident: $($module:ident)::+ => $($name:ident),+) => {
+        $(#[$attr])*
+        #[test]
+        fn $test() {
+            use $($module)::+::{$($name),+};
+            $(let _: Option<&dyn $name> = None;)+
+        }
+    };
+}
+
 #[test]
 fn the_crate_root_keeps_its_names() {
     use chisel_rs::VERSION;
@@ -66,10 +78,15 @@ pin_fns!(
 
 pins!(
     #[cfg(feature = "ext")]
-    chisel_rs_ext_keeps_its_names: chisel_rs::ext => AuthMethod, Capability, Error, Principal, Refusal, RefusalCode, Reply, ServerExtension, SessionFacts
+    chisel_rs_ext_keeps_its_names: chisel_rs::ext => AuthMethod, Capability, Error, Principal, Refusal, RefusalCode, Reply, SessionFacts
 );
 
 pin_fns!(
     #[cfg(feature = "ext")]
     chisel_rs_ext_keeps_its_constants: chisel_rs::ext => API_LEVEL
+);
+
+pin_traits!(
+    #[cfg(feature = "ext")]
+    chisel_rs_ext_keeps_its_traits: chisel_rs::ext => ServerExtension
 );
