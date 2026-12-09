@@ -352,9 +352,9 @@ struct Endpoint {
     auth: String,
     /// The client key (decision 0006), for the last hop only: `Config.identity` names the
     /// key for `Config.server`.
-    identity: Option<Arc<russh::keys::PrivateKey>>,
+    identity: Option<crate::reload::Reloaded<russh::keys::PrivateKey>>,
     fingerprint: String,
-    tls: Option<Arc<rustls::ClientConfig>>,
+    tls: Option<crate::reload::Reloaded<rustls::ClientConfig>>,
     headers: Vec<(String, String)>,
     server_name: String,
     keepalive: Duration,
@@ -366,6 +366,38 @@ struct Link {
     fingerprint: String,
     headers: Vec<(String, String)>,
     keepalive: Duration,
+}
+
+/// The TLS config of `tls`, built again by every connection attempt after one of its files
+/// (`ca`, `cert`, `key`) changed (crs-3j2z).
+fn client_tls(
+    tls: &TlsConfig,
+    require_pq: bool,
+    log: &Logger,
+) -> Result<crate::reload::Reloaded<rustls::ClientConfig>, String> {
+    let files = [&tls.ca, &tls.cert, &tls.key]
+        .into_iter()
+        .filter_map(|f| non_empty(f).map(str::to_owned))
+        .collect();
+    let (skip_verify, ca, cert, key) = (
+        tls.skip_verify,
+        tls.ca.clone(),
+        tls.cert.clone(),
+        tls.key.clone(),
+    );
+    let load_log = log.clone();
+    crate::reload::Reloaded::new("TLS files", files, log.clone(), move || {
+        tls::client_config(
+            tls::TlsOptions {
+                skip_verify,
+                ca: non_empty(&ca),
+                cert: non_empty(&cert),
+                key: non_empty(&key),
+                require_pq,
+            },
+            &load_log,
+        )
+    })
 }
 
 impl Endpoint {
@@ -390,18 +422,7 @@ impl Endpoint {
         }
         let client_tls = server
             .tls
-            .then(|| {
-                tls::client_config(
-                    tls::TlsOptions {
-                        skip_verify: tls.skip_verify,
-                        ca: non_empty(&tls.ca),
-                        cert: non_empty(&tls.cert),
-                        key: non_empty(&tls.key),
-                        require_pq,
-                    },
-                    &log,
-                )
-            })
+            .then(|| client_tls(tls, require_pq, &log))
             .transpose()
             .map_err(Error::Tls)?;
         Ok(Endpoint {
@@ -494,11 +515,11 @@ impl Client {
             capabilities(&config),
         )
         .map_err(Error::Extension)?;
+        let log = Logger::new("client", config.verbose, config.log.clone());
         let identity = non_empty(&config.identity)
-            .map(crate::identity::load)
+            .map(|value| crate::identity::reloaded(value, log.clone()))
             .transpose()
             .map_err(Error::Identity)?;
-        let log = Logger::new("client", config.verbose, config.log.clone());
         let vpn = config
             .vpn
             .as_ref()

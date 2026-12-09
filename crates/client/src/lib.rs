@@ -13,6 +13,7 @@ mod mappings;
 mod negotiated;
 mod proxy;
 mod quic;
+mod reload;
 mod retry;
 mod reverse;
 mod server_url;
