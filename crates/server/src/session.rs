@@ -3761,6 +3761,79 @@ pub(crate) mod tests {
             assert!(with_key(&mut handle, "", ci()).await.success());
         }
 
+        const PROXY: &str = "identity \"alice\" needs a client certificate but this connection \
+                             has none (a TLS-terminating proxy?)";
+
+        fn plain(ids: &Arc<Identities>, log: Logger) -> Options {
+            Options {
+                identities: Some(ids.clone()),
+                log,
+                ..Options::default()
+            }
+        }
+
+        fn proxy_lines(lines: &Arc<Mutex<Vec<String>>>) -> usize {
+            lines
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.contains(PROXY))
+                .count()
+        }
+
+        /// §11.4: behind a TLS-terminating proxy there is no certificate to bind, so a cert-bound
+        /// identity cannot sign in, and the server says why, once per connection.
+        #[tokio::test]
+        async fn none_under_a_cert_identitys_name_without_a_certificate_logs_why_once() {
+            let (_f, ids) = ids("proxy-none", cert_only());
+            let (log, lines) = captured();
+            let (mut handle, _stop) = connect_ssh(plain(&ids, log)).await;
+            for _ in 0..2 {
+                assert!(!handle.authenticate_none("alice").await.unwrap().success());
+            }
+            assert_eq!(proxy_lines(&lines), 1, "{:?}", lines.lock().unwrap());
+        }
+
+        /// The same for a key login of an identity that needs both factors.
+        #[tokio::test]
+        async fn a_key_of_a_both_factor_identity_without_a_certificate_logs_why() {
+            let (_f, ids) = ids("proxy-key", both());
+            let (log, lines) = captured();
+            let (mut handle, _stop) = connect_ssh(plain(&ids, log)).await;
+            assert!(!with_key(&mut handle, "", alice()).await.success());
+            assert_eq!(proxy_lines(&lines), 1, "{:?}", lines.lock().unwrap());
+        }
+
+        /// Key and password identities still work through the proxy, and say nothing about it.
+        #[tokio::test]
+        async fn key_identities_and_require_any_work_through_a_proxy_without_the_line() {
+            let (_f, keys) = ids("proxy-quiet", both());
+            let (log, lines) = captured();
+            let (mut handle, _stop) = connect_ssh(plain(&keys, log.clone())).await;
+            assert!(with_key(&mut handle, "", ci()).await.success());
+            let mut json = both();
+            json["alice"]["require"] = "any".into();
+            let (_f2, any) = ids("proxy-any", json);
+            let (mut handle, _stop) = connect_ssh(plain(&any, log)).await;
+            assert!(with_key(&mut handle, "", alice()).await.success());
+            assert_eq!(proxy_lines(&lines), 0, "{:?}", lines.lock().unwrap());
+        }
+
+        /// A certificate that binds nothing is a different failure: no proxy hint.
+        #[tokio::test]
+        async fn an_unbound_certificate_does_not_blame_a_proxy() {
+            let rig = Rig::new();
+            let (_f, ids) = ids("proxy-unbound", cert_only());
+            let (log, lines) = captured();
+            let options = Options {
+                log,
+                ..rig.options(&ids)
+            };
+            let (mut handle, _stop) = rig.connect(options, &rig.leaf("mallory.example.org")).await;
+            assert!(!handle.authenticate_none("alice").await.unwrap().success());
+            assert_eq!(proxy_lines(&lines), 0, "{:?}", lines.lock().unwrap());
+        }
+
         /// §11.3: unbinding the certificate and reloading closes the live session with the line
         /// §5 defines for keys.
         #[tokio::test]
