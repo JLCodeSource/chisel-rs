@@ -80,3 +80,11 @@
                  The address to tell clients to use for QUIC, for a server whose UDP port
                  is published elsewhere (default: the host the client used, with the UDP
                  port). Requires --quic.
+
+  --tls-client-roots system
+                 Trust the operating system's roots for client certificates instead of
+                 --tls-ca (not both), for clients whose certificates come from a public CA.
+                 Only identities-file certs entries with an exact uri or dns SAN (or a
+                 fingerprint or spki pin) can match, and a certificate must carry the
+                 clientAuth extended key usage. Warned at every start: any certificate
+                 chaining to a public CA is verified. Needs --identities. Requires --extended.

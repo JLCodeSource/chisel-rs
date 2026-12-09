@@ -250,6 +250,9 @@ pub struct TlsConfig {
     pub domains: Vec<String>,
     /// PEM CA bundle (file or directory) that client certificates must chain to (mutual TLS).
     pub ca: String,
+    /// `"system"` trusts the operating system's roots for client certificates instead of
+    /// `ca` (decision 0006 §11.6a); empty is the default, `ca` or no client certificates.
+    pub client_roots: String,
 }
 
 impl std::fmt::Debug for TlsConfig {
@@ -259,6 +262,7 @@ impl std::fmt::Debug for TlsConfig {
             .field("cert", &self.cert)
             .field("domains", &self.domains)
             .field("ca", &self.ca)
+            .field("client_roots", &self.client_roots)
             .finish()
     }
 }
@@ -762,7 +766,8 @@ impl Server {
             non_empty(&config.tls.cert),
         )
         .map_err(Error::Tls)?;
-        let tls = tls_acceptor(&config.tls, config.require_pq, &log)
+        let trust = client_trust(&config.tls, identities.as_ref(), &log).map_err(Error::Tls)?;
+        let tls = tls_acceptor(&config.tls, config.require_pq, trust, &log)
             .map_err(Error::Tls)?
             .map(session::Tls::Static);
         Ok(Server {
@@ -1261,16 +1266,73 @@ async fn offer_proxy_listener(
     Ok(listener)
 }
 
+/// Where a server takes client certificates from (decision 0006 §11.2, §11.6).
+pub(crate) enum Trust {
+    /// No client certificate is asked for.
+    None,
+    /// `--tls-ca`: Go's rule, with this path.
+    Ca(String),
+    /// `--tls-client-roots system`.
+    System,
+    /// Fingerprint or SPKI pins in the identities file, no CA.
+    Pins(Arc<Identities>),
+}
+
+/// Decide the trust from the flags and the identities file, or refuse to start: a certificate
+/// bound by SAN is only as good as the CA that issued it, so with no CA it never starts.
+fn client_trust(
+    tls: &TlsConfig,
+    identities: Option<&Arc<Identities>>,
+    log: &Logger,
+) -> Result<Trust, String> {
+    let system = match tls.client_roots.as_str() {
+        "" => false,
+        "system" => true,
+        other => return Err(format!("--tls-client-roots must be system, not {other:?}")),
+    };
+    let binds = identities.is_some_and(|i| i.binds_certs());
+    if system {
+        if non_empty(&tls.ca).is_some() {
+            return Err("--tls-client-roots system cannot be combined with --tls-ca".into());
+        }
+        if !binds {
+            return Err(
+                "--tls-client-roots system: no identity in the identities file binds a certificate"
+                    .into(),
+            );
+        }
+        info!(
+            log,
+            "--tls-client-roots system: any certificate chaining to a public CA is verified; \
+             only identities with an exact URI or DNS SAN can match"
+        );
+        return Ok(Trust::System);
+    }
+    if let Some(ca) = non_empty(&tls.ca) {
+        return Ok(Trust::Ca(ca.to_owned()));
+    }
+    if identities.is_some_and(|i| i.binds_san()) {
+        return Err(
+            "identities file binds certificates by SAN but no CA is configured (--tls-ca)".into(),
+        );
+    }
+    Ok(match identities.filter(|_| binds) {
+        Some(identities) => Trust::Pins(identities.clone()),
+        None => Trust::None,
+    })
+}
+
 /// TLS is on when both the key and the cert are set (`server/server_listen.go:26`).
 fn tls_acceptor(
     tls: &TlsConfig,
     require_pq: bool,
+    trust: Trust,
     log: &Logger,
 ) -> Result<Option<Arc<crate::live_tls::LiveTls>>, String> {
     let (Some(key), Some(cert)) = (non_empty(&tls.key), non_empty(&tls.cert)) else {
         return Ok(None);
     };
-    crate::live_tls::LiveTls::load(key, cert, non_empty(&tls.ca), require_pq, log)
+    crate::live_tls::LiveTls::load(key, cert, trust, require_pq, log)
         .map(|live| Some(Arc::new(live)))
 }
 

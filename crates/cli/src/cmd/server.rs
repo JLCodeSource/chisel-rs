@@ -140,6 +140,10 @@ pub struct ServerArgs {
     /// requires --quic.
     #[arg(long)]
     pub quic_advertise: Option<String>,
+    /// Trust the system roots for client certificates instead of --tls-ca (`system`); requires
+    /// --extended.
+    #[arg(long)]
+    pub tls_client_roots: Option<String>,
 }
 
 impl ServerArgs {
@@ -198,6 +202,9 @@ impl ServerArgs {
             used.push("--require-pq");
         }
         used.extend(self.quic_flags());
+        if self.tls_client_roots.is_some() {
+            used.push("--tls-client-roots");
+        }
         used.extend(self.offer_flags());
         used
     }
@@ -324,6 +331,7 @@ fn config(
     config.tls.cert = args.tls_cert.clone().unwrap_or_default();
     config.tls.domains = args.tls_domain.clone();
     config.tls.ca = args.tls_ca.clone().unwrap_or_default();
+    config.tls.client_roots = args.tls_client_roots.clone().unwrap_or_default();
     config.verbose = args.verbose;
     config.extended = args.extended;
     config.extension_domain = args.extension_domain.clone().unwrap_or_default();
@@ -656,6 +664,20 @@ mod tests {
         assert_eq!(config.quic_advertise, "example.org:443");
         let off = config_of(&ServerArgs::default());
         assert!(!off.quic && off.quic_advertise.is_empty());
+    }
+
+    /// crs-d222 (decision 0006 §11.6a): `--tls-client-roots` is an extension flag, with no Go
+    /// counterpart, that reaches the TLS config; the only value is `system`.
+    #[test]
+    fn tls_client_roots_is_an_extension_flag_passed_to_the_config() {
+        let args = ServerArgs {
+            extended: true,
+            tls_client_roots: Some("system".into()),
+            ..ServerArgs::default()
+        };
+        assert_eq!(args.extension_flags(), ["--tls-client-roots"]);
+        assert_eq!(config_of(&args).tls.client_roots, "system");
+        assert_eq!(config_of(&ServerArgs::default()).tls.client_roots, "");
     }
 
     fn config_of(args: &ServerArgs) -> Config {

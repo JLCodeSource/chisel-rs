@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
-use chisel_core::identities::{Identity, PeerCert, fingerprint};
+use chisel_core::identities::{CertBinding, Identity, PeerCert, fingerprint};
 use chisel_core::log::Logger;
 use chisel_core::policy::{Consumer, Lists, parse_lists};
 use chisel_core::vpn::VpnPolicy;
@@ -274,6 +274,35 @@ impl Identities {
         let fingerprint = fingerprint(key);
         self.owner(&fingerprint)
             .map(|name| Principal { name, fingerprint })
+    }
+
+    /// Whether any identity binds a certificate by SAN (§11.2): such a binding needs a CA.
+    pub fn binds_san(&self) -> bool {
+        self.binds(CertBinding::is_san)
+    }
+
+    /// Whether any identity lists a certificate at all.
+    pub fn binds_certs(&self) -> bool {
+        self.binds(|_| true)
+    }
+
+    fn binds(&self, which: impl Fn(&CertBinding) -> bool) -> bool {
+        let snapshot = self.read();
+        let mut all = snapshot.identities.iter().flat_map(|i| &i.certs);
+        all.any(which)
+    }
+
+    /// Whether `cert` is one an identity pins by fingerprint or SPKI: what a server with no CA
+    /// trusts (§11.6b). A SAN is never enough here, being self-asserted on a self-signed
+    /// certificate.
+    pub fn pinned(&self, cert: &PeerCert) -> bool {
+        let snapshot = self.read();
+        let mut pins = snapshot
+            .identities
+            .iter()
+            .flat_map(|i| &i.certs)
+            .filter(|b| !b.is_san());
+        pins.any(|b| b.matches(cert))
     }
 
     /// The identity whose `certs` match `cert`, a leaf the TLS layer verified (§11.1).
