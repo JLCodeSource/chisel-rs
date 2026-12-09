@@ -3,6 +3,7 @@
 //! the SSH session whose token it presents, then tunnels as streams (0008 §5): a header with
 //! the destination, the exit side's answer byte, then raw bytes. Datagrams are off.
 
+use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -113,8 +114,16 @@ impl Incoming {
 
     /// Answers yes to a UDP flow: the answer carries the flow's id, and the flow's packets
     /// then travel as datagrams on this connection (0008 §5).
-    pub async fn accept_flow(self) -> Result<crate::quic_flows::FlowStream, String> {
-        unimplemented!()
+    pub async fn accept_flow(mut self) -> Result<crate::quic_flows::FlowStream, String> {
+        let (id, mut flow) = self.mux.register_new();
+        let mut answer = vec![TUNNEL_OK];
+        answer.extend_from_slice(&id.to_be_bytes());
+        self.send
+            .write_all(&answer)
+            .await
+            .map_err(|e| format!("quic tunnel: {e}"))?;
+        flow.bind_setup(self.send, self.recv);
+        Ok(flow)
     }
 
     /// Answers no, with the text the entry side logs as `Stream error: <text>`.
@@ -144,16 +153,32 @@ pub enum OpenError {
 /// Opens a tunnel to `dest` over an attached connection and waits for the exit side's answer.
 pub async fn open_tunnel(conn: &quinn::Connection, dest: &str) -> Result<TunnelStream, OpenError> {
     let transport = |e: &dyn std::fmt::Display| OpenError::Transport(e.to_string());
-    let (mut send, mut recv) = conn.open_bi().await.map_err(|e| transport(&e))?;
+    let (send, mut recv) = open_request(conn, dest).await.map_err(|e| transport(&e))?;
+    read_answer(&mut recv).await?;
+    Ok(tokio::io::join(recv, send))
+}
+
+/// Opens a stream and sends the tunnel header for `dest`.
+async fn open_request(
+    conn: &quinn::Connection,
+    dest: &str,
+) -> Result<(quinn::SendStream, quinn::RecvStream), io::Error> {
+    let (mut send, recv) = conn.open_bi().await.map_err(io::Error::other)?;
     let mut header = (dest.len() as u16).to_be_bytes().to_vec();
     header.extend_from_slice(dest.as_bytes());
-    send.write_all(&header).await.map_err(|e| transport(&e))?;
+    send.write_all(&header).await.map_err(io::Error::other)?;
+    Ok((send, recv))
+}
+
+/// Reads the exit side's answer: `Ok` on yes, `Refused` with its text on no.
+async fn read_answer(recv: &mut quinn::RecvStream) -> Result<(), OpenError> {
+    let transport = |e: &dyn std::fmt::Display| OpenError::Transport(e.to_string());
     let mut status = [0u8; 1];
     recv.read_exact(&mut status)
         .await
         .map_err(|e| transport(&e))?;
     if status[0] == TUNNEL_OK {
-        return Ok(tokio::io::join(recv, send));
+        return Ok(());
     }
     let mut len = [0u8; 2];
     recv.read_exact(&mut len).await.map_err(|e| transport(&e))?;
@@ -169,11 +194,21 @@ pub async fn open_tunnel(conn: &quinn::Connection, dest: &str) -> Result<TunnelS
 /// Opens a UDP flow to `dest` (ending in `/udp`) over an attached connection: the exit side's
 /// answer, then datagrams through `mux`. `Transport` also when the path carries no datagrams.
 pub async fn open_flow(
-    _conn: &quinn::Connection,
-    _mux: &crate::quic_flows::FlowMux,
-    _dest: &str,
+    conn: &quinn::Connection,
+    mux: &crate::quic_flows::FlowMux,
+    dest: &str,
 ) -> Result<crate::quic_flows::FlowStream, OpenError> {
-    unimplemented!()
+    let transport = |e: &dyn std::fmt::Display| OpenError::Transport(e.to_string());
+    if conn.max_datagram_size().is_none() {
+        return Err(OpenError::Transport("datagrams are not available".into()));
+    }
+    let (send, mut recv) = open_request(conn, dest).await.map_err(|e| transport(&e))?;
+    read_answer(&mut recv).await?;
+    let mut id = [0u8; crate::quic_flows::ID_LEN];
+    recv.read_exact(&mut id).await.map_err(|e| transport(&e))?;
+    let mut flow = mux.register(u32::from_be_bytes(id));
+    flow.bind_setup(send, recv);
+    Ok(flow)
 }
 
 /// Reads the next tunnel header off `conn`; a stream with a bad or late header is reset.
@@ -324,7 +359,6 @@ fn provider(require_pq: bool) -> Arc<CryptoProvider> {
 fn transport() -> Arc<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
     transport
-        .datagram_receive_buffer_size(None)
         .max_concurrent_bidi_streams(8u32.into())
         .max_concurrent_uni_streams(0u32.into())
         .keep_alive_interval(Some(KEEP_ALIVE))
