@@ -581,20 +581,22 @@ mod tests {
         );
     }
 
-    /// Decision 0006 §6: the `identity` capability, version 1, with no wire names of its own.
+    /// Decision 0006 §6, §11.2: the `identity` capability is version 1 (a key) and 2 (a
+    /// certificate), with no wire names of its own.
     #[test]
-    fn the_identity_capability_is_version_1_without_wire_names() {
+    fn the_identity_capability_is_versions_1_and_2_without_wire_names() {
         assert_eq!(CAPABILITY.name, "identity");
-        assert_eq!(CAPABILITY.versions, &[1]);
+        assert_eq!(CAPABILITY.versions, &[1, 2]);
         const { assert!(!CAPABILITY.wire_names) };
     }
 
-    /// §6: the answer's `Data.identity` object is `{"Name":…,"Key":…}`, and reads back.
+    /// §6: a key session's answer `Data.identity` is `{"Name":…,"Key":…}`, and reads back.
     #[test]
     fn identity_data_is_name_and_key() {
         let data = IdentityData {
             name: "alice".into(),
             key: "SHA256:abc".into(),
+            cert: None,
         };
         let value = serde_json::to_value(&data).unwrap();
         assert_eq!(
@@ -602,6 +604,35 @@ mod tests {
             serde_json::json!({"Name": "alice", "Key": "SHA256:abc"})
         );
         assert_eq!(serde_json::from_value::<IdentityData>(value).unwrap(), data);
+    }
+
+    /// §11.2: a certificate session adds `"Cert":"SHA256:…"`; a certificate-only one has no key,
+    /// so no `Key` at all, and both read back.
+    #[test]
+    fn identity_data_may_carry_the_certificate() {
+        let both = IdentityData {
+            name: "alice".into(),
+            key: "SHA256:k".into(),
+            cert: Some("SHA256:c".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&both).unwrap(),
+            serde_json::json!({"Name": "alice", "Key": "SHA256:k", "Cert": "SHA256:c"})
+        );
+        let cert_only = IdentityData {
+            name: "alice".into(),
+            key: String::new(),
+            cert: Some("SHA256:c".into()),
+        };
+        let value = serde_json::to_value(&cert_only).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"Name": "alice", "Cert": "SHA256:c"})
+        );
+        assert_eq!(
+            serde_json::from_value::<IdentityData>(value).unwrap(),
+            cert_only
+        );
     }
 
     /// Decision 0011 §3: `mappings` is the identity's dynamic-mapping permission; absent
