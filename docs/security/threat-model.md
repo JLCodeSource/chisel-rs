@@ -107,7 +107,7 @@ or suite.
 | T-EXT-4 | **D/T**: oversized or malformed extension payloads | JSON payloads are size-capped (0011 §7: 4 KiB for mappings; frame length checks for VPN, B-190); fuzz targets: crs-wwxa.6 |
 | T-EXT-5 | **I**: a Go server reveals that the client is chisel-rs | accepted: the offer is a JSON key Go ignores; it is sent only with `--extended` |
 | T-QUIC-1 | **S**: an impersonated QUIC server | the certificate hash arrives over the SSH session; the only verifier is the pinning one, with no CA, name or skip mode (0008 amendment 1, A1; B-412, `a_certificate_that_does_not_match_the_pin_fails_the_handshake`) |
-| T-QUIC-2 | **E**: a QUIC connection acts without a session | attach-before-use: a valid single-use, session-bound token within 5 s, or the connection is closed; no tunnel data flows in slice 1 (B-413) |
+| T-QUIC-2 | **E**: a QUIC connection acts without a session | attach-before-use: a valid single-use, session-bound token within 5 s, or the connection is closed; only an attached connection may open tunnels, and each runs the exit side's ACL as a channel does (B-413, B-415, B-416) |
 | T-QUIC-3 | **I**: a classical TLS handshake where post-quantum was required | `--require-pq` restricts the QUIC TLS groups to the two hybrids, on aws-lc-rs (B-412) |
 | T-QUIC-4 | **D**: unauthenticated UDP floods | at most 64 unattached connections, quinn's anti-amplification limit; Retry under load and per-source limits are slice 4 |
 | T-QUIC-5 | **T**: token theft or replay | single use, 30 s, one outstanding per session, travels only inside SSH and the pinned TLS connection (B-411) |

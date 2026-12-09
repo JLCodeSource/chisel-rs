@@ -474,6 +474,8 @@ struct Prepared {
     require_pq: bool,
     /// [`Config::quic`]: ask for the QUIC data path on every connection.
     quic: bool,
+    /// The attached QUIC connection of the last hop, for new tunnels.
+    quic_link: crate::quic::Link,
     /// The current connection's key exchanges, for [`Client::negotiated`].
     negotiated: connect::Agreement,
     /// VPN mode (decision 0007): `Some` with [`Config::vpn`].
@@ -586,6 +588,7 @@ impl Client {
                 agreed: Agreed::default(),
                 require_pq: config.require_pq,
                 quic: config.quic,
+                quic_link: tokio::sync::watch::channel(None).0,
                 negotiated: connect::Agreement::default(),
                 vpn,
                 mappings: Arc::new(crate::mappings::Mappings::new(
@@ -654,13 +657,17 @@ impl Client {
                     opts: connect::Options {
                         agreed: None,
                         negotiated: None,
+                        quic: false,
                         vpn: None,
                         mappings: None,
                         ..hop.options(base)
                     },
                 })
                 .collect();
-            let mut opts = p.last.options(base);
+            let mut opts = p.last.options(connect::Options {
+                quic_link: Some(&p.quic_link),
+                ..base
+            });
             match chain.first_mut() {
                 Some(first) => first.opts.proxy = p.proxy.as_ref(),
                 None => opts.proxy = p.proxy.as_ref(),

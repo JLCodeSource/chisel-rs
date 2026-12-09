@@ -38,6 +38,6 @@
                  Needs --extended.
   --quic         Ask the server for a QUIC data path over UDP, set up through the SSH
                  session (a pinned certificate and a single-use token): encrypted and
-                 authenticated like the rest. Tunnels keep using the websocket path in
-                 this release; if UDP is blocked the client says so and carries on. Off
+                 authenticated like the rest. TCP tunnels then use it; if UDP is blocked
+                 the client says so and carries on over the websocket path. Off
                  by default. Needs --extended and a server started with --quic.

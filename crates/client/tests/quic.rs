@@ -9,7 +9,7 @@ use tokio::time::{sleep, timeout};
 
 #[allow(dead_code)]
 mod common;
-use common::{LONG, Lines, capture, said};
+use common::{LONG, Lines, capture, echo, free_port, round_trips, said};
 
 const DOMAIN: &str = "chisel.test";
 
@@ -25,6 +25,7 @@ async fn hears(lines: &Lines, text: &str) -> bool {
 }
 
 struct Pair {
+    _authfile: Option<chisel_test_keys::TempFile>,
     client: Client,
     client_log: Lines,
     server_log: Lines,
@@ -36,6 +37,10 @@ struct Setup {
     client_quic: bool,
     require_pq: bool,
     advertise: &'static str,
+    /// The client's remotes.
+    remotes: Vec<String>,
+    /// An authfile's contents (`{"user:pass": ["address regex"]}`), with the client logging in.
+    authfile: Option<&'static str>,
 }
 
 impl Default for Setup {
@@ -45,6 +50,8 @@ impl Default for Setup {
             client_quic: true,
             require_pq: false,
             advertise: "",
+            remotes: Vec::new(),
+            authfile: None,
         }
     }
 }
@@ -60,6 +67,12 @@ async fn connected(setup: Setup) -> Pair {
     sconfig.quic_advertise = setup.advertise.into();
     sconfig.require_pq = setup.require_pq;
     sconfig.verbose = true;
+    let authfile = setup
+        .authfile
+        .map(|json| chisel_test_keys::TempFile::new("users.json", json));
+    if let Some(file) = &authfile {
+        sconfig.auth_file = file.path().into();
+    }
     sconfig.log = Some(server_sink);
     let server = chisel_server::Server::new(sconfig).unwrap();
     server.start("127.0.0.1", "0").await.unwrap();
@@ -71,11 +84,16 @@ async fn connected(setup: Setup) -> Pair {
     config.require_pq = setup.require_pq;
     config.log = Some(client_sink);
     config.max_retry_count = Some(0);
+    config.remotes = setup.remotes;
+    if setup.authfile.is_some() {
+        config.auth = "user:pass".into();
+    }
     config.fingerprint = server.fingerprint().to_owned();
     let client = Client::new(config).unwrap();
     client.start().await.unwrap();
     assert!(timeout(LONG, client.ready()).await.unwrap());
     Pair {
+        _authfile: authfile,
         client,
         client_log,
         server_log,
@@ -192,5 +210,94 @@ async fn quic_is_an_extension_setting_that_needs_the_extension_domain() {
     sconfig.quic = true;
     assert!(
         refusal(chisel_server::Server::new(sconfig)).contains("quic requires extension_domain")
+    );
+}
+
+/// Waits until both sides say the QUIC connection is attached.
+async fn attached(p: &Pair) {
+    assert!(hears(&p.server_log, "QUIC attached from").await);
+    assert!(hears(&p.client_log, "QUIC data path: connected to").await);
+}
+
+#[tokio::test]
+async fn a_forward_tunnel_goes_over_quic_once_attached() {
+    let (target, local) = (echo().await, free_port());
+    let p = connected(Setup {
+        remotes: vec![format!("127.0.0.1:{local}:127.0.0.1:{target}")],
+        ..Setup::default()
+    })
+    .await;
+    attached(&p).await;
+    assert!(round_trips(local).await);
+    assert!(
+        hears(&p.server_log, &format!("QUIC stream to 127.0.0.1:{target}")).await,
+        "{:?}",
+        p.server_log.lock().unwrap()
+    );
+    assert!(
+        hears(&p.client_log, "tun: proxy#127.0.0.1").await,
+        "the entry side logs as it does over SSH"
+    );
+}
+
+#[tokio::test]
+async fn a_tunnel_goes_over_the_websocket_path_when_quic_is_unavailable() {
+    let (target, local) = (echo().await, free_port());
+    let p = connected(Setup {
+        advertise: "127.0.0.1:9",
+        remotes: vec![format!("127.0.0.1:{local}:127.0.0.1:{target}")],
+        ..Setup::default()
+    })
+    .await;
+    assert!(hears(&p.client_log, "QUIC unavailable (").await);
+    assert!(round_trips(local).await);
+    assert!(!said(&p.server_log, "QUIC stream to"));
+}
+
+#[tokio::test]
+async fn a_tunnel_over_quic_works_with_require_pq() {
+    let (target, local) = (echo().await, free_port());
+    let p = connected(Setup {
+        require_pq: true,
+        remotes: vec![format!("127.0.0.1:{local}:127.0.0.1:{target}")],
+        ..Setup::default()
+    })
+    .await;
+    attached(&p).await;
+    assert!(round_trips(local).await);
+    assert!(said(&p.server_log, "QUIC stream to"));
+}
+
+#[tokio::test]
+async fn the_acl_refuses_a_tunnel_over_quic_as_it_does_over_ssh() {
+    let (target, local) = (echo().await, free_port());
+    let allowed =
+        Box::leak(format!(r#"{{"user:pass": ["^127\\.0\\.0\\.1:{target}$"]}}"#).into_boxed_str());
+    let p = connected(Setup {
+        remotes: vec![format!("127.0.0.1:{local}:127.0.0.1:{target}")],
+        authfile: Some(allowed),
+        ..Setup::default()
+    })
+    .await;
+    attached(&p).await;
+    assert!(round_trips(local).await, "allowed at first");
+    // The ACL is re-read for every tunnel, so a reload applies to a connected client.
+    std::fs::write(
+        p._authfile.as_ref().unwrap().path(),
+        r#"{"user:pass": ["^127\\.0\\.0\\.1:1$"]}"#,
+    )
+    .unwrap();
+    let refused = timeout(LONG, async {
+        while round_trips(local).await {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(refused.is_ok(), "the reload never took effect");
+    assert!(hears(&p.server_log, "Denied connection to").await);
+    assert!(hears(&p.client_log, "Stream error: access denied").await);
+    assert!(
+        hears(&p.server_log, "QUIC stream to").await,
+        "the refusal came over QUIC"
     );
 }
