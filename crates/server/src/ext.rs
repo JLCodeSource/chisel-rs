@@ -225,6 +225,11 @@ impl Session {
         Some((agreed, local))
     }
 
+    /// One log line about `ext`'s `local` name in this session.
+    fn note(&self, ext: &str, local: &str, what: &str) {
+        note(&self.log, self.id, ext, local, what);
+    }
+
     /// Whether an agreed extension owns the channel type `typ`.
     pub(crate) fn owns(&self, typ: &str) -> bool {
         self.route(typ).is_some()
@@ -234,13 +239,10 @@ impl Session {
     /// owns `name`. Over-sized payloads and replies fail; so does a handler past the deadline.
     pub(crate) async fn request(&self, name: &str, payload: &[u8]) -> Option<GlobalRequestReply> {
         let (agreed, local) = self.route(name)?;
-        let (ext, id) = (agreed.cap.name(), self.id);
+        let ext = agreed.cap.name();
         let fail = |text: &str| Some(GlobalRequestReply::Failure(text.as_bytes().to_vec()));
         if payload.len() > agreed.cap.max_payload() {
-            info!(
-                self.log,
-                "session#{id}: extension {ext}: {local}: payload over the limit"
-            );
+            self.note(ext, local, "payload over the limit");
             return fail("payload too large");
         }
         let handled = tokio::time::timeout(
@@ -250,25 +252,16 @@ impl Session {
         .await;
         match handled {
             Err(_) => {
-                info!(
-                    self.log,
-                    "session#{id}: extension {ext}: {local}: timed out"
-                );
+                self.note(ext, local, "timed out");
                 fail("request timed out")
             }
             Ok(Err(refusal)) => {
                 let detail = refusal.detail().unwrap_or(refusal.peer_message());
-                info!(
-                    self.log,
-                    "session#{id}: extension {ext}: {local}: refused: {detail}"
-                );
+                self.note(ext, local, &format!("refused: {detail}"));
                 fail(refusal.peer_message())
             }
             Ok(Ok(reply)) if reply.payload().len() > agreed.cap.max_payload() => {
-                info!(
-                    self.log,
-                    "session#{id}: extension {ext}: {local}: reply over the limit"
-                );
+                self.note(ext, local, "reply over the limit");
                 fail("reply too large")
             }
             Ok(Ok(reply)) => Some(GlobalRequestReply::Success(reply.into_payload())),
@@ -286,35 +279,34 @@ impl Session {
         reply: ChannelOpenHandle,
     ) -> Option<BoxFuture<'static, ()>> {
         let (agreed, local) = self.route(typ)?;
-        let (ext, id) = (agreed.cap.name().to_owned(), self.id);
+        let ext = agreed.cap.name().to_owned();
         let slots = if payload.len() > agreed.cap.max_payload() {
             None
         } else {
             Slots::take(&agreed.channels, agreed.cap.max_channels(), &self.host)
         };
         let Some(slots) = slots else {
-            info!(
-                self.log,
-                "session#{id}: extension {ext}: {local}: channel refused (limit)"
-            );
+            self.note(&ext, local, "channel refused (limit)");
             reply.reject(ChannelOpenFailure::ResourceShortage).await;
             return None;
         };
         reply.accept().await;
         let (handler, ctx) = (agreed.ext.clone(), agreed.ctx.clone());
-        let (local, payload, log) = (local.to_owned(), payload.to_vec(), self.log.clone());
+        let (local, payload) = (local.to_owned(), payload.to_vec());
+        let (log, id) = (self.log.clone(), self.id);
         Some(Box::pin(async move {
             let _slots = slots;
             let stream = ExtChannel::new(channel.into_stream());
             if let Err(refusal) = handler.channel(&ctx, &local, &payload, stream).await {
                 let detail = refusal.detail().unwrap_or(refusal.peer_message());
-                info!(
-                    log,
-                    "session#{id}: extension {ext}: {local}: channel ended: {detail}"
-                );
+                note(&log, id, &ext, &local, &format!("channel ended: {detail}"));
             }
         }))
     }
+}
+
+fn note(log: &Logger, id: u32, ext: &str, local: &str, what: &str) {
+    info!(log, "session#{id}: extension {ext}: {local}: {what}");
 }
 
 /// One counted place, given back on drop.
