@@ -69,3 +69,14 @@
                  handshake instead of falling back to a classical exchange, so older
                  clients (a Go chisel built on an old x/crypto, any TLS stack without
                  ML-KEM) are refused. Off by default. Requires --extended.
+  --quic         Serve a QUIC data path on the UDP port with the TCP port's number. A
+                 client that asks (--quic) gets, over its SSH session, the endpoint, the
+                 SHA-256 of a generated self-signed certificate it pins, and a single-use
+                 token that attaches the connection to that session; with --require-pq
+                 only the hybrid post-quantum TLS groups are accepted. Tunnels keep using
+                 the websocket path in this release. Off by default. Requires --extended
+                 and --extension-domain.
+  --quic-advertise HOST:PORT
+                 The address to tell clients to use for QUIC, for a server whose UDP port
+                 is published elsewhere (default: the host the client used, with the UDP
+                 port). Requires --quic.

@@ -131,6 +131,7 @@ impl ClientArgs {
             (!self.vpn_offer.is_empty(), "--vpn-offer"),
             (self.control.is_some(), "--control"),
             (self.require_pq, "--require-pq"),
+            (self.quic, "--quic"),
         ]
         .into_iter()
         .filter_map(|(given, flag)| given.then_some(flag))
@@ -277,6 +278,7 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
     config.identity = args.identity.unwrap_or_default();
     config.vpn = vpn;
     config.require_pq = args.require_pq;
+    config.quic = args.quic;
     let client = std::sync::Arc::new(Client::new(config).map_err(|e| e.to_string())?);
     // Go writes it after building the client, before connecting (main.go:356).
     if args.pid {

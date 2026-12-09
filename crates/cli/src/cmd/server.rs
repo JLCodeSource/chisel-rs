@@ -143,6 +143,17 @@ pub struct ServerArgs {
 }
 
 impl ServerArgs {
+    /// The QUIC flags given (decision 0008, amendment 1): extension flags with wire names.
+    fn quic_flags(&self) -> Vec<&'static str> {
+        [
+            (self.quic, "--quic"),
+            (self.quic_advertise.is_some(), "--quic-advertise"),
+        ]
+        .into_iter()
+        .filter_map(|(given, flag)| given.then_some(flag))
+        .collect()
+    }
+
     /// The extension flags given, as `--name` (decision 0005 §1): each is valid only with
     /// `--extended`. Each extension adds its own.
     pub fn extension_flags(&self) -> Vec<&'static str> {
@@ -186,6 +197,7 @@ impl ServerArgs {
         if self.require_pq {
             used.push("--require-pq");
         }
+        used.extend(self.quic_flags());
         used.extend(self.offer_flags());
         used
     }
@@ -207,6 +219,7 @@ impl ServerArgs {
             used.push("--vpn");
         }
         used.extend(self.offer_flags());
+        used.extend(self.quic_flags());
         used
     }
 
@@ -329,6 +342,8 @@ fn config(
     }
     config.vpn = args.vpn;
     config.require_pq = args.require_pq;
+    config.quic = args.quic;
+    config.quic_advertise = args.quic_advertise.clone().unwrap_or_default();
     config.vpn_pool = args.vpn_pool.clone();
     config.vpn_dns = args.vpn_dns.clone();
     config.vpn_policy = args.vpn_policy.clone().unwrap_or_default();
