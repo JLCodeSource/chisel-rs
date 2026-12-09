@@ -312,13 +312,16 @@ mod tests {
         );
     }
 
+    /// Superseded by `an_identity_needs_keys_or_certs`: an identity may now hold only `certs`
+    /// (decision 0006 §11.1), so `keys` is no longer required, but an empty list is still no
+    /// credential.
     #[test]
-    fn keys_are_required_and_non_empty() {
-        let err = error(serde_json::json!({"alice": {"remotes": ["*"]}}));
-        assert!(err.contains("missing field `keys`"), "{err}");
+    fn keys_may_be_absent_when_certs_are_listed() {
+        let ids = parse(serde_json::json!({"alice": {"certs": [{"dns": "a.example"}]}})).unwrap();
+        assert!(ids[0].keys.is_empty());
         assert_eq!(
             error(serde_json::json!({"alice": {"keys": []}})),
-            "Invalid identities file: identity \"alice\" has no keys"
+            "Invalid identities file: identity \"alice\" has no keys or certs"
         );
     }
 
