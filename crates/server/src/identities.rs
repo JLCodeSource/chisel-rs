@@ -1008,4 +1008,212 @@ pub(crate) mod tests {
         watcher.abort();
         assert_eq!(ids.owner(&alice().fingerprint).as_deref(), Some("bob"));
     }
+
+    /// Decision 0016 §6 (crs-37p1): an extension's sections ride the same load, reload and
+    /// watcher as the identities, and a reload that fails changes nothing.
+    #[cfg(feature = "ext")]
+    mod ext_sections {
+        use super::*;
+        use chisel_core::ext::{
+            AuthMethod, Capability, Error, ExtPolicy, PolicyView, Principal, Section, SectionSpec,
+            ServerExtension, SessionCtx, SessionFacts,
+        };
+        use serde_json::{Value, json};
+
+        /// The section `fleet-x` holds: its `pool`, which must not start with `!`.
+        #[derive(Debug, PartialEq)]
+        struct Pool(String);
+
+        #[derive(Default)]
+        struct Fleet {
+            changed: Mutex<Vec<u64>>,
+        }
+
+        impl ServerExtension for Fleet {
+            fn capability(&self) -> Capability {
+                Capability::new("fleet-x", &[1])
+            }
+            fn init(&self, _: &Value) -> Result<(), Error> {
+                Ok(())
+            }
+            fn sections(&self) -> Vec<SectionSpec> {
+                vec![SectionSpec::new(&["fleet-x"])]
+            }
+            fn parse_section(
+                &self,
+                owner: &str,
+                _: &SectionSpec,
+                raw: &Value,
+            ) -> Result<Section, String> {
+                match raw["pool"].as_str() {
+                    Some(p) if !p.starts_with('!') => Ok(Section::new(Pool(p.to_owned()))),
+                    _ => Err(format!("{owner} has no usable pool")),
+                }
+            }
+            fn policy_changed(&self, view: &PolicyView) {
+                self.changed.lock().unwrap().push(view.generation());
+            }
+        }
+
+        fn fleet_file(tag: &str, pool: &str) -> File {
+            File::new(
+                tag,
+                &json!({"alice": {"keys": [alice().line], "fleet-x": {"pool": pool}}}),
+            )
+        }
+
+        fn open(
+            file: &File,
+            fleet: &Arc<Fleet>,
+            enabled: bool,
+            log: Logger,
+        ) -> Result<(Arc<Identities>, ExtPolicy), String> {
+            let registered: Vec<Arc<dyn ServerExtension>> = vec![fleet.clone()];
+            let on = if enabled {
+                registered.clone()
+            } else {
+                Vec::new()
+            };
+            let policy = ExtPolicy::new(&registered, &on);
+            let ids =
+                Identities::load_ext(file.path(), Arc::default(), log, None, None, policy.clone())?;
+            Ok((Arc::new(ids), policy))
+        }
+
+        fn ctx(policy: &ExtPolicy, auth: AuthMethod) -> SessionCtx {
+            let principal =
+                Principal::new("alice", alice().fingerprint.clone(), "ssh-ed25519", auth);
+            SessionCtx::new(1, Some(principal), SessionFacts::new(None, 1))
+                .with_policy(policy.store().handle("fleet-x"))
+        }
+
+        #[test]
+        fn the_sections_are_published_by_the_load_and_by_every_reload() {
+            let file = fleet_file("ext-reload", "a");
+            let fleet = Arc::new(Fleet::default());
+            let (ids, policy) = open(&file, &fleet, true, crate::log::stderr()).unwrap();
+            let ctx = ctx(&policy, AuthMethod::Key);
+            assert_eq!(ctx.section::<Pool>().unwrap().0, "a");
+            assert_eq!(ctx.generation(), 1);
+            file.rewrite(
+                &json!({"alice": {"keys": [alice().line], "fleet-x": {"pool": "b"}}}).to_string(),
+            );
+            ids.reload().unwrap();
+            assert_eq!(ctx.section::<Pool>().unwrap().0, "b");
+            assert_eq!(ctx.generation(), 2);
+            assert_eq!(*fleet.changed.lock().unwrap(), [1, 2]);
+        }
+
+        #[test]
+        fn a_reload_the_extension_refuses_keeps_the_identities_and_the_sections() {
+            let file = fleet_file("ext-refused", "a");
+            let fleet = Arc::new(Fleet::default());
+            let (ids, policy) = open(&file, &fleet, true, crate::log::stderr()).unwrap();
+            // The file would also drop alice's key for ci's, but the extension refuses it.
+            file.rewrite(
+                &json!({"ci": {"keys": [ci().line], "fleet-x": {"pool": "!x"}}}).to_string(),
+            );
+            let err = ids.reload().unwrap_err();
+            assert_eq!(
+                err,
+                "Invalid identities file: identity \"ci\": extension \"fleet-x\": section \
+                 \"fleet-x\": ci has no usable pool"
+            );
+            assert_eq!(ids.owner(&alice().fingerprint).as_deref(), Some("alice"));
+            assert_eq!(ids.owner(&ci().fingerprint), None);
+            let ctx = ctx(&policy, AuthMethod::Key);
+            assert_eq!(ctx.section::<Pool>().unwrap().0, "a");
+            assert_eq!(ctx.generation(), 1);
+        }
+
+        #[test]
+        fn a_section_of_an_extension_that_is_not_enabled_refuses_the_start() {
+            let file = fleet_file("ext-off", "a");
+            let err = open(
+                &file,
+                &Arc::new(Fleet::default()),
+                false,
+                crate::log::stderr(),
+            )
+            .err()
+            .expect("refused");
+            assert_eq!(
+                err,
+                "Invalid identities file: identity \"alice\": section \"fleet-x\" belongs to \
+                 extension \"fleet-x\", which is not enabled"
+            );
+        }
+
+        #[test]
+        fn a_password_session_has_no_section_even_under_a_key_identitys_name() {
+            let file = fleet_file("ext-password", "a");
+            let (_ids, policy) = open(&file, &Arc::default(), true, crate::log::stderr()).unwrap();
+            assert!(
+                ctx(&policy, AuthMethod::Password)
+                    .section::<Pool>()
+                    .is_none()
+            );
+        }
+
+        /// What a session's extension is handed reads the live sections (§6): the host gives
+        /// every context the store the identities publish into.
+        #[test]
+        fn a_sessions_extension_context_reads_what_the_identities_publish() {
+            let file = fleet_file("ext-host", "a");
+            let fleet = Arc::new(Fleet::default());
+            let (ids, policy) = open(&file, &fleet, true, crate::log::stderr()).unwrap();
+            let enabled: Vec<Arc<dyn ServerExtension>> = vec![fleet];
+            let host = crate::ext::Host::new(&enabled, std::time::Duration::from_secs(30), 8)
+                .with_policy(policy.store());
+            let who = crate::ext::Who {
+                id: 7,
+                principal: Some(Principal::new(
+                    "alice",
+                    alice().fingerprint.clone(),
+                    "ssh-ed25519",
+                    AuthMethod::Key,
+                )),
+                peer: None,
+                post_quantum: false,
+            };
+            let ctx = host.context(&who, "fleet-x", 1);
+            assert_eq!(ctx.section::<Pool>().unwrap().0, "a");
+            file.rewrite(
+                &json!({"alice": {"keys": [alice().line], "fleet-x": {"pool": "b"}}}).to_string(),
+            );
+            ids.reload().unwrap();
+            assert_eq!(
+                ctx.section::<Pool>().unwrap().0,
+                "b",
+                "the same context, live"
+            );
+        }
+
+        /// The watcher reloads the file like any change; a refused one is logged with the
+        /// extension's name and changes nothing.
+        #[tokio::test(start_paused = true)]
+        async fn the_watcher_logs_a_refused_section_and_keeps_the_last_good_one() {
+            let file = fleet_file("ext-watch", "a");
+            let (log, lines) = captured();
+            let (ids, policy) = open(&file, &Arc::default(), true, log).unwrap();
+            let watcher = tokio::spawn(ids.clone().watch());
+            file.rewrite(
+                &json!({"alice": {"keys": [alice().line], "fleet-x": {"pool": "!"}}}).to_string(),
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            watcher.abort();
+            assert_eq!(
+                ctx(&policy, AuthMethod::Key).section::<Pool>().unwrap().0,
+                "a"
+            );
+            let lines = lines.lock().unwrap();
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains("Failed to reload the identities file")
+                        && l.contains("extension \"fleet-x\"")),
+                "{lines:?}"
+            );
+        }
+    }
 }
