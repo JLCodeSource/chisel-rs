@@ -25,4 +25,6 @@ tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
 chisel-tunnel.workspace = true
+# Unpublished, and with no version, so `cargo package` drops it (crs-3cx5).
+chisel-test-keys = { path = "../test-keys" }
 russh.workspace = true

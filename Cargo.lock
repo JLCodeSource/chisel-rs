@@ -449,6 +449,7 @@ dependencies = [
  "chisel-rs-russh",
  "chisel-rs-server",
  "chisel-rs-tunnel",
+ "chisel-test-keys",
  "serde_json",
  "tokio",
 ]

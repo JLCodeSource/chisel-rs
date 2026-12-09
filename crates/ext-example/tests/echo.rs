@@ -54,7 +54,7 @@ async fn connect(server: &Server) -> client::Handle<Client> {
         .unwrap();
     assert!(
         handle
-            .authenticate_password("", "")
+            .authenticate_password("", &chisel_test_keys::password())
             .await
             .unwrap()
             .success()
