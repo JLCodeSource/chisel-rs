@@ -75,6 +75,49 @@ pub enum Event {
     Refused { remote: SocketAddr, why: String },
 }
 
+/// A tunnel's byte stream over QUIC, once opened and answered.
+pub type TunnelStream = tokio::io::Join<quinn::RecvStream, quinn::SendStream>;
+
+/// A tunnel the peer asked for: its destination, not yet answered (decision 0008 §5).
+pub struct Incoming {
+    /// The destination, as the `chisel` channel's extra data carries it.
+    pub dest: String,
+    _send: quinn::SendStream,
+    _recv: quinn::RecvStream,
+}
+
+impl Incoming {
+    /// Answers yes: the stream is then a plain byte pipe.
+    pub async fn accept(self) -> Result<TunnelStream, String> {
+        unimplemented!()
+    }
+
+    /// Answers no, with the text the entry side logs as `Stream error: <text>`.
+    pub async fn refuse(self, _text: &str) {
+        unimplemented!()
+    }
+}
+
+/// Serves the tunnels an attached session's peer opens.
+pub type TunnelHandler = Arc<dyn Fn(u32, Incoming) + Send + Sync>;
+
+/// Why a tunnel could not be opened over QUIC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenError {
+    /// The exit side refused, with its text: the same refusal the SSH path would give.
+    Refused(String),
+    /// QUIC itself failed (closed connection, reset stream): the caller uses the SSH path.
+    Transport(String),
+}
+
+/// Opens a tunnel to `dest` over an attached connection and waits for the exit side's answer.
+pub async fn open_tunnel(
+    _conn: &quinn::Connection,
+    _dest: &str,
+) -> Result<TunnelStream, OpenError> {
+    unimplemented!()
+}
+
 /// The UDP listener of one server.
 pub struct Listener {
     endpoint: quinn::Endpoint,
@@ -89,6 +132,17 @@ impl Listener {
         addr: SocketAddr,
         settings: Settings,
     ) -> Result<(Listener, mpsc::UnboundedReceiver<Event>), String> {
+        Listener::bind_with(addr, settings, None)
+    }
+
+    /// [`Listener::bind`], with `tunnels` serving what attached connections open. Without it
+    /// every stream after the attach stream is refused.
+    pub fn bind_with(
+        addr: SocketAddr,
+        settings: Settings,
+        tunnels: Option<TunnelHandler>,
+    ) -> Result<(Listener, mpsc::UnboundedReceiver<Event>), String> {
+        let _ = &tunnels;
         let key = rcgen::KeyPair::generate().map_err(|e| format!("quic: certificate: {e}"))?;
         let cert = rcgen::CertificateParams::new(vec![SERVER_NAME.to_owned()])
             .and_then(|params| params.self_signed(&key))
@@ -410,6 +464,7 @@ impl ServerCertVerifier for Pin {
 mod tests {
     use super::*;
     use chisel_core::quic::TOKEN_LEN;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const LOOPBACK: &str = "127.0.0.1:0";
 
@@ -578,5 +633,100 @@ mod tests {
         connect(l.local_addr(), &l.cert_sha256(), &token, true)
             .await
             .unwrap();
+    }
+
+    /// A handler that answers every tunnel by destination: `refuse:<text>` is refused with
+    /// `<text>`, anything else is accepted and echoed.
+    fn echo_handler() -> TunnelHandler {
+        Arc::new(|session, incoming| {
+            tokio::spawn(async move {
+                assert_eq!(session, 11);
+                match incoming.dest.strip_prefix("refuse:") {
+                    Some(text) => {
+                        let text = text.to_owned();
+                        incoming.refuse(&text).await;
+                    }
+                    None => {
+                        let mut stream = incoming.accept().await.unwrap();
+                        let mut buf = [0u8; 1024];
+                        while let Ok(n) = stream.read(&mut buf).await {
+                            if n == 0 || stream.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                        let _ = stream.shutdown().await;
+                    }
+                }
+            });
+        })
+    }
+
+    async fn attached_with_handler() -> (Listener, quinn::Connection) {
+        let (l, mut rx) = Listener::bind_with(
+            "127.0.0.1:0".parse().unwrap(),
+            Settings::default(),
+            Some(echo_handler()),
+        )
+        .unwrap();
+        let token = l.issue(11);
+        let conn = connect(l.local_addr(), &l.cert_sha256(), &token, false)
+            .await
+            .unwrap();
+        assert!(matches!(event(&mut rx).await, Event::Attached(_)));
+        (l, conn)
+    }
+
+    #[tokio::test]
+    async fn an_accepted_tunnel_is_a_byte_pipe_to_the_handler() {
+        let (_l, conn) = attached_with_handler().await;
+        let mut stream = open_tunnel(&conn, "target.example:80").await.unwrap();
+        stream.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        stream.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_tunnel_carries_the_exit_sides_text() {
+        let (_l, conn) = attached_with_handler().await;
+        let err = open_tunnel(&conn, "refuse:access denied")
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err, OpenError::Refused("access denied".into()));
+    }
+
+    #[tokio::test]
+    async fn several_tunnels_share_one_connection() {
+        let (_l, conn) = attached_with_handler().await;
+        let mut a = open_tunnel(&conn, "a:1").await.unwrap();
+        let mut b = open_tunnel(&conn, "b:2").await.unwrap();
+        b.write_all(b"bb").await.unwrap();
+        a.write_all(b"a").await.unwrap();
+        let (mut x, mut y) = ([0u8; 1], [0u8; 2]);
+        a.read_exact(&mut x).await.unwrap();
+        b.read_exact(&mut y).await.unwrap();
+        assert_eq!((&x, &y), (b"a", b"bb"));
+    }
+
+    #[tokio::test]
+    async fn without_a_handler_a_valid_tunnel_request_is_refused() {
+        let (l, mut rx) = bind(Settings::default());
+        let token = l.issue(12);
+        let conn = connect(l.local_addr(), &l.cert_sha256(), &token, false)
+            .await
+            .unwrap();
+        assert!(matches!(event(&mut rx).await, Event::Attached(_)));
+        let err = open_tunnel(&conn, "x:1").await.err().unwrap();
+        assert!(matches!(err, OpenError::Refused(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_closed_connection_is_a_transport_error_not_a_refusal() {
+        let (_l, conn) = attached_with_handler().await;
+        conn.close(0u32.into(), b"bye");
+        let err = open_tunnel(&conn, "x:1").await.err().unwrap();
+        assert!(matches!(err, OpenError::Transport(_)), "{err:?}");
     }
 }
