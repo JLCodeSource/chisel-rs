@@ -380,15 +380,23 @@ fn header<'m>(headers: &'m [(String, &'m str)], name: &str) -> Option<&'m str> {
     headers.iter().find(|(k, _)| k == name).map(|&(_, v)| v)
 }
 
+/// The headers that carry a URL to a device.
+const LOCATIONS: [&str; 3] = ["location", "securelocation.upnp.org", "al"];
+
 /// Whether `url` names an address inside `net` (a host name is not an address).
 fn url_inside(url: &str, net: &Prefix) -> bool {
+    url_host(url).is_some_and(|ip| net.contains(ip))
+}
+
+/// The address `url` names; a host name is none.
+fn url_host(url: &str) -> Option<IpAddr> {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let authority = rest.split(['/', '?']).next().unwrap_or("");
     let host = match authority.strip_prefix('[') {
         Some(v6) => v6.split(']').next().unwrap_or(""),
         None => authority.split(':').next().unwrap_or(""),
     };
-    host.parse::<IpAddr>().is_ok_and(|ip| net.contains(ip))
+    host.parse().ok()
 }
 
 /// An SSDP `NOTIFY` or search response from the LAN: its `NT` or `ST`, when it is allowed and
@@ -409,10 +417,9 @@ pub fn ssdp_answer(packet: &[u8], net: &Prefix, services: &Services) -> Result<S
         return Err(Dropped::NotAllowed);
     }
     let goodbye = header(&headers, "nts") == Some("ssdp:byebye");
-    let urls = ["location", "securelocation.upnp.org", "al"];
     let mut found = headers
         .iter()
-        .filter(|(k, _)| urls.contains(&k.as_str()))
+        .filter(|(k, _)| LOCATIONS.contains(&k.as_str()))
         .peekable();
     if found.peek().is_none() && !goodbye {
         return Err(Dropped::OutsideOffer);
@@ -568,19 +575,43 @@ impl fmt::Display for Discovery {
 
 /// Every address a datagram carries: A and AAAA records, or the `LOCATION` family of headers.
 /// Empty for anything that does not parse.
-pub fn addresses(_kind: Kind, _packet: &[u8]) -> Vec<IpAddr> {
-    todo!()
+pub fn addresses(kind: Kind, packet: &[u8]) -> Vec<IpAddr> {
+    match kind {
+        Kind::Mdns => Message::parse(packet)
+            .map(|m| m.records.iter().filter_map(|r| r.address).collect())
+            .unwrap_or_default(),
+        Kind::Ssdp => ssdp_message(packet)
+            .map(|(_, headers)| {
+                headers
+                    .iter()
+                    .filter(|(k, _)| LOCATIONS.contains(&k.as_str()))
+                    .filter_map(|(_, url)| url_host(url))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
 }
 
 /// A frame of the `vpn-disc@D` channel (0013 §16.8): the kind and the datagram, as the body of
 /// a length-prefixed message (the length is the channel's).
-pub fn encode_frame(_kind: Kind, _payload: &[u8]) -> Vec<u8> {
-    todo!()
+pub fn encode_frame(kind: Kind, payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(1 + payload.len());
+    body.push(match kind {
+        Kind::Mdns => 1,
+        Kind::Ssdp => 2,
+    });
+    body.extend_from_slice(payload);
+    body
 }
 
 /// The kind and datagram of a frame body; `None` for an unknown kind or an empty body.
-pub fn decode_frame(_body: &[u8]) -> Option<(Kind, &[u8])> {
-    todo!()
+pub fn decode_frame(body: &[u8]) -> Option<(Kind, &[u8])> {
+    let (kind, payload) = body.split_first()?;
+    match kind {
+        1 => Some((Kind::Mdns, payload)),
+        2 => Some((Kind::Ssdp, payload)),
+        _ => None,
+    }
 }
 
 /// A token bucket.

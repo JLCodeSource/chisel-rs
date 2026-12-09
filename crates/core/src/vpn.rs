@@ -225,6 +225,17 @@ fn by_address(rules: &[Rule]) -> Result<(), String> {
     }
 }
 
+/// `discovery: true` is for a `reach` rule alone (0013 §16.2).
+fn reach_only_discovery(rules: &[Rule], place: &str) -> Result<(), String> {
+    match rules.iter().find(|r| r.discover) {
+        Some(r) => Err(format!(
+            "invalid rule {:?}: discovery true is for a reach rule, not {place}",
+            r.to.to_string()
+        )),
+        None => Ok(()),
+    }
+}
+
 /// `domains`, `resolvers` and `discovery` are for an `offer` rule alone (0013 §15.1, §16.2).
 fn offer_only_names(rules: &[Rule], place: &str) -> Result<(), String> {
     match rules
@@ -289,6 +300,8 @@ impl TryFrom<RawPolicy> for VpnPolicy {
         by_address(&reach)?;
         offer_only_names(&reach, "reach")?;
         offer_only_names(&raw.deny, "deny")?;
+        reach_only_discovery(&raw.deny, "deny")?;
+        reach_only_discovery(raw.offer.as_deref().unwrap_or_default(), "offer")?;
         Ok(VpnPolicy {
             allow: raw.allow.unwrap_or_default(),
             offer: raw.offer.unwrap_or_default(),
@@ -325,8 +338,13 @@ impl VpnPolicy {
     /// Whether this identity, as a consumer, may see discovery of `ip` that `offerer` relays
     /// (0013 §16.2): a `reach` rule that opts in with `discovery: true` names the offerer and
     /// covers the host, and no `deny` does. A host rule only: ports and protocol play no part.
-    pub fn sees(&self, _offerer: &str, _ip: IpAddr) -> bool {
-        todo!()
+    pub fn sees(&self, offerer: &str, ip: IpAddr) -> bool {
+        let opted: Vec<Rule> = self.reach.iter().filter(|r| r.discover).cloned().collect();
+        let consumer = Consumer::Identity {
+            name: offerer,
+            address: None,
+        };
+        policy::evaluate_host(&opted, &self.deny, &Lists::default(), consumer, ip).is_ok()
     }
 
     /// Whether the identity has a VPN at all: it reaches through the server's egress, or it

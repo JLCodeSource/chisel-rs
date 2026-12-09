@@ -392,9 +392,17 @@ impl<'de> Deserialize<'de> for Rule {
             domains: Vec<String>,
             #[serde(default)]
             resolvers: Vec<String>,
-            discovery: Option<Vec<String>>,
+            discovery: Option<DiscoveryField>,
             #[serde(default)]
             services: Vec<String>,
+        }
+
+        /// An `offer` rule's list of kinds, or a `reach` rule's opt-in.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum DiscoveryField {
+            Flag(bool),
+            Kinds(Vec<String>),
         }
 
         impl<'de> Visitor<'de> for Form {
@@ -419,8 +427,13 @@ impl<'de> Deserialize<'de> for Rule {
                     &raw.resolvers,
                 )
                 .and_then(|rule| {
+                    let kinds = match &raw.discovery {
+                        Some(DiscoveryField::Kinds(kinds)) => Some(kinds.as_slice()),
+                        _ => None,
+                    };
                     Ok(Rule {
-                        discovery: rule_discovery(raw.discovery.as_deref(), &raw.services)?,
+                        discovery: rule_discovery(kinds, &raw.services)?,
+                        discover: matches!(raw.discovery, Some(DiscoveryField::Flag(true))),
                         ..rule
                     })
                 })
