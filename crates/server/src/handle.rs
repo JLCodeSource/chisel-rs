@@ -778,8 +778,15 @@ impl Server {
     async fn serve(&self, host: &str, port: &str) -> Result<(), Error> {
         let watcher = tokio::spawn(self.users.clone().watch());
         let identities_watcher = self.identities.clone().map(|i| tokio::spawn(i.watch()));
-        // The offers' tasks: the proxies and the reserved prefixes' feed, added below.
+        // The tasks that stop with the server besides the watchers above: the TLS files' watcher,
+        // and the offers' proxies and reserved prefixes' feed, added below.
         let offer_tasks = Arc::new(Mutex::new(Vec::<tokio::task::JoinHandle<()>>::new()));
+        if let Some(session::Tls::Static(live)) = &self.tls {
+            offer_tasks
+                .lock()
+                .unwrap()
+                .push(tokio::spawn(live.clone().watch()));
+        }
         let stop_watchers = {
             let offer_tasks = offer_tasks.clone();
             move || {
@@ -1227,16 +1234,12 @@ fn tls_acceptor(
     tls: &TlsConfig,
     require_pq: bool,
     log: &Logger,
-) -> Result<Option<tokio_rustls::TlsAcceptor>, String> {
+) -> Result<Option<Arc<crate::live_tls::LiveTls>>, String> {
     let (Some(key), Some(cert)) = (non_empty(&tls.key), non_empty(&tls.cert)) else {
         return Ok(None);
     };
-    let ca = non_empty(&tls.ca);
-    let config = chisel_core::tls::server_config(key, cert, ca, require_pq)?;
-    if let Some(ca) = ca {
-        info!(log, "Loaded CA path: {ca}");
-    }
-    Ok(Some(tokio_rustls::TlsAcceptor::from(config)))
+    crate::live_tls::LiveTls::load(key, cert, non_empty(&tls.ca), require_pq, log)
+        .map(|live| Some(Arc::new(live)))
 }
 
 /// Adds the ACME manager for `domains` when no key/cert pair is set

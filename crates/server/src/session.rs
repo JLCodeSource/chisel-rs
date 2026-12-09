@@ -23,7 +23,6 @@ use russh::{Channel, ChannelOpenFailure};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
-use tokio_rustls::TlsAcceptor;
 
 use crate::acme::Manager;
 
@@ -175,8 +174,8 @@ pub struct Options {
 /// How a connection's TLS is terminated.
 #[derive(Clone)]
 pub enum Tls {
-    /// `--tls-key`/`--tls-cert`: one fixed certificate.
-    Static(TlsAcceptor),
+    /// `--tls-key`/`--tls-cert`: one certificate, reloaded when its files change (crs-3j2z).
+    Static(Arc<crate::live_tls::LiveTls>),
     /// `--tls-domain`: certificates ordered on demand from an ACME CA.
     Acme(Arc<Manager>),
 }
@@ -285,11 +284,11 @@ async fn connection(
         tls_group: None,
     };
     match options.tls.clone() {
-        Some(Tls::Static(acceptor)) => {
+        Some(Tls::Static(live)) => {
             let tls = within(
                 options.head_timeout,
                 "the TLS handshake",
-                acceptor.accept(tcp),
+                live.acceptor().accept(tcp),
             )
             .await?
             .map_err(|e| e.to_string())?;
