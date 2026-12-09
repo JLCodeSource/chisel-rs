@@ -301,3 +301,83 @@ async fn the_acl_refuses_a_tunnel_over_quic_as_it_does_over_ssh() {
         "the refusal came over QUIC"
     );
 }
+
+/// A UDP echo server on loopback; its port.
+async fn udp_echo() -> u16 {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+            let _ = socket.send_to(&buf[..n], peer).await;
+        }
+    });
+    port
+}
+
+/// Sends `payload` to the local UDP `port` and returns what comes back within [`LONG`].
+async fn udp_round_trip(port: u16, payload: &[u8]) -> Option<Vec<u8>> {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.send_to(payload, ("127.0.0.1", port)).await.unwrap();
+    let mut buf = [0u8; 2048];
+    let n = timeout(LONG, socket.recv(&mut buf)).await.ok()?.ok()?;
+    Some(buf[..n].to_vec())
+}
+
+#[tokio::test]
+async fn a_udp_tunnel_goes_over_quic_datagrams_once_attached() {
+    let (target, local) = (udp_echo().await, free_port());
+    let p = connected(Setup {
+        remotes: vec![format!("127.0.0.1:{local}:127.0.0.1:{target}/udp")],
+        ..Setup::default()
+    })
+    .await;
+    attached(&p).await;
+    assert_eq!(
+        udp_round_trip(local, b"datagram").await.as_deref(),
+        Some(&b"datagram"[..])
+    );
+    assert!(
+        hears(
+            &p.server_log,
+            &format!("QUIC flow to 127.0.0.1:{target}/udp")
+        )
+        .await,
+        "{:?}",
+        p.server_log.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_udp_tunnel_goes_over_the_websocket_path_when_quic_is_unavailable() {
+    let (target, local) = (udp_echo().await, free_port());
+    let p = connected(Setup {
+        advertise: "127.0.0.1:9",
+        remotes: vec![format!("127.0.0.1:{local}:127.0.0.1:{target}/udp")],
+        ..Setup::default()
+    })
+    .await;
+    assert!(hears(&p.client_log, "QUIC unavailable (").await);
+    assert_eq!(
+        udp_round_trip(local, b"over ssh").await.as_deref(),
+        Some(&b"over ssh"[..])
+    );
+    assert!(!said(&p.server_log, "QUIC flow to"));
+}
+
+#[tokio::test]
+async fn a_udp_tunnel_over_quic_works_with_require_pq() {
+    let (target, local) = (udp_echo().await, free_port());
+    let p = connected(Setup {
+        require_pq: true,
+        remotes: vec![format!("127.0.0.1:{local}:127.0.0.1:{target}/udp")],
+        ..Setup::default()
+    })
+    .await;
+    attached(&p).await;
+    assert_eq!(
+        udp_round_trip(local, b"pq").await.as_deref(),
+        Some(&b"pq"[..])
+    );
+    assert!(said(&p.server_log, "QUIC flow to"));
+}

@@ -957,8 +957,8 @@ mod tests {
         let mut flow = open_flow(&conn, &mux, "target:53/udp").await.unwrap();
         flow.write_all(b"x").await.unwrap();
         let mut buf = [0u8; 8];
-        flow.read(&mut buf).await.unwrap();
-        let (_id, mut other) = (0, open_flow(&conn, &mux, "t:1/udp").await.unwrap());
+        assert_eq!(flow.read(&mut buf).await.unwrap(), 1);
+        let mut other = open_flow(&conn, &mux, "t:1/udp").await.unwrap();
         drop(flow);
         // The other flow is unaffected, and a dropped one's id no longer routes.
         other.write_all(b"y").await.unwrap();
