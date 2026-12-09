@@ -154,27 +154,23 @@ impl ExtPolicy {
         registered: &[Arc<dyn ServerExtension>],
         enabled: &[Arc<dyn ServerExtension>],
     ) -> ExtPolicy {
-        let enabled: BTreeSet<_> = enabled
+        let running: BTreeSet<String> = enabled
             .iter()
             .map(|e| e.capability().name().to_owned())
             .collect();
-        let rules = registered
-            .iter()
-            .flat_map(|extension| {
-                let name = extension.capability().name().to_owned();
-                let enabled = enabled.contains(&name);
-                extension
-                    .sections()
-                    .into_iter()
-                    .map(move |spec| (spec, name.clone(), enabled, extension.clone()))
-            })
-            .map(|(spec, name, enabled, extension)| Rule {
-                spec,
-                extension,
-                name,
-                enabled,
-            })
-            .collect();
+        let mut rules = Vec::new();
+        for extension in registered {
+            let name = extension.capability().name().to_owned();
+            let enabled = running.contains(&name);
+            for spec in extension.sections() {
+                rules.push(Rule {
+                    spec,
+                    extension: extension.clone(),
+                    name: name.clone(),
+                    enabled,
+                });
+            }
+        }
         ExtPolicy {
             rules: Arc::new(rules),
             store: Arc::default(),
