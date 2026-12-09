@@ -1090,25 +1090,31 @@ pub(crate) mod tests {
     /// crs-3j2z, B-390: a swapped consumer set decides the next login and the next flow.
     #[tokio::test]
     async fn swapping_the_consumers_changes_logins_and_rules_for_the_next_request() {
+        // Made up at run time, so no password is a literal in the source (CodeQL).
+        let (old, new, bobs) = (
+            chisel_test_keys::password(),
+            chisel_test_keys::password(),
+            chisel_test_keys::password(),
+        );
         let (offers, _fake, _a) = offering_with(consumers(&[(
             "ann",
-            "s3cret",
+            &old,
             &["@local -> 10.8.0.0/16:22/tcp"],
         )]));
         offers.set_consumers(HashMap::from([
             (
                 "ann".to_owned(),
-                entry("n3w", &["@local -> 10.8.0.0/16:80/tcp"]),
+                entry(&new, &["@local -> 10.8.0.0/16:80/tcp"]),
             ),
-            (
-                "bob".to_owned(),
-                entry("hunter2", &["@local -> 10.8.0.0/16"]),
-            ),
+            ("bob".to_owned(), entry(&bobs, &["@local -> 10.8.0.0/16"])),
         ]));
-        assert_eq!(offers.authenticate(b"ann", b"s3cret"), None);
-        assert_eq!(offers.authenticate(b"ann", b"n3w").as_deref(), Some("ann"));
+        assert_eq!(offers.authenticate(b"ann", old.as_bytes()), None);
         assert_eq!(
-            offers.authenticate(b"bob", b"hunter2").as_deref(),
+            offers.authenticate(b"ann", new.as_bytes()).as_deref(),
+            Some("ann")
+        );
+        assert_eq!(
+            offers.authenticate(b"bob", bobs.as_bytes()).as_deref(),
             Some("bob")
         );
         let opens = |dst: &'static str| {
@@ -1128,10 +1134,16 @@ pub(crate) mod tests {
     /// changes, and survive a change to anything else.
     #[tokio::test]
     async fn a_removed_or_re_passworded_consumer_is_revoked_and_the_others_are_not() {
+        let (ann_pw, bob_pw, cy_pw, changed) = (
+            chisel_test_keys::password(),
+            chisel_test_keys::password(),
+            chisel_test_keys::password(),
+            chisel_test_keys::password(),
+        );
         let (offers, _fake, _a) = offering_with(consumers(&[
-            ("ann", "s3cret", &["@local -> 10.8.0.0/16"]),
-            ("bob", "hunter2", &["@local -> 10.8.0.0/16"]),
-            ("cy", "pw", &["@local -> 10.8.0.0/16"]),
+            ("ann", &ann_pw, &["@local -> 10.8.0.0/16"]),
+            ("bob", &bob_pw, &["@local -> 10.8.0.0/16"]),
+            ("cy", &cy_pw, &["@local -> 10.8.0.0/16"]),
         ]));
         let (mut ann, mut bob, mut cy) = (
             Box::pin(offers.watch_consumer("ann")),
@@ -1141,9 +1153,12 @@ pub(crate) mod tests {
         offers.set_consumers(HashMap::from([
             (
                 "ann".to_owned(),
-                entry("changed", &["@local -> 10.8.0.0/16"]),
+                entry(&changed, &["@local -> 10.8.0.0/16"]),
             ),
-            ("cy".to_owned(), entry("pw", &["@local -> 10.8.0.0/16:22"])),
+            (
+                "cy".to_owned(),
+                entry(&cy_pw, &["@local -> 10.8.0.0/16:22"]),
+            ),
         ]));
         async fn ended(f: &mut (impl Future<Output = ()> + Unpin)) -> bool {
             tokio::time::timeout(Duration::from_millis(200), f)
