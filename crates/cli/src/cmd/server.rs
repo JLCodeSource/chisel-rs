@@ -132,6 +132,14 @@ pub struct ServerArgs {
     /// Offer only hybrid post-quantum key exchange, in SSH and in TLS; requires --extended.
     #[arg(long)]
     pub require_pq: bool,
+    /// Serve a QUIC data path on the UDP port with the TCP port's number; requires --extended
+    /// and --extension-domain.
+    #[arg(long)]
+    pub quic: bool,
+    /// The host:port clients should use for QUIC when the UDP port is published elsewhere;
+    /// requires --quic.
+    #[arg(long)]
+    pub quic_advertise: Option<String>,
 }
 
 impl ServerArgs {
@@ -606,6 +614,33 @@ mod tests {
         assert_eq!(args.extension_flags(), ["--require-pq"]);
         assert!(config_of(&args).require_pq);
         assert!(!config_of(&ServerArgs::default()).require_pq);
+    }
+
+    /// crs-10g.10: `--quic` and `--quic-advertise` are extension flags with wire names, so
+    /// they need `--extension-domain`, and reach the config.
+    #[test]
+    fn quic_flags_are_extension_flags_that_need_the_domain() {
+        let args = ServerArgs {
+            extended: true,
+            quic: true,
+            quic_advertise: Some("example.org:443".into()),
+            ..ServerArgs::default()
+        };
+        assert_eq!(args.extension_flags(), ["--quic", "--quic-advertise"]);
+        assert_eq!(
+            args.flags_need_domain().unwrap_err(),
+            "flag --quic requires --extension-domain"
+        );
+        let args = ServerArgs {
+            extension_domain: Some("example.org".into()),
+            ..args
+        };
+        assert!(args.flags_need_domain().is_ok());
+        let config = config_of(&args);
+        assert!(config.quic);
+        assert_eq!(config.quic_advertise, "example.org:443");
+        let off = config_of(&ServerArgs::default());
+        assert!(!off.quic && off.quic_advertise.is_empty());
     }
 
     fn config_of(args: &ServerArgs) -> Config {

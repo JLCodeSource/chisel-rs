@@ -111,6 +111,9 @@ pub struct ClientArgs {
     /// Offer only hybrid post-quantum key exchange, in SSH and in TLS; needs `--extended`.
     #[arg(long)]
     pub require_pq: bool,
+    /// Ask the server for a QUIC data path; needs `--extended`.
+    #[arg(long)]
+    pub quic: bool,
 }
 
 impl ClientArgs {
@@ -613,6 +616,18 @@ mod tests {
         assert!(args.require_pq);
         let args = parse(&["http://x", "1"]).unwrap();
         assert!(!args.require_pq);
+        assert!(args.extension_flags().is_empty());
+    }
+
+    /// crs-10g.10: `--quic` is an extension flag (decision 0008, amendment 1: off by default)
+    /// and reaches the config.
+    #[test]
+    fn quic_is_an_extension_flag_passed_to_the_config() {
+        let args = parse(&["--extended", "--quic", "http://x", "1"]).unwrap();
+        assert_eq!(args.extension_flags(), ["--quic"]);
+        assert!(args.quic);
+        let args = parse(&["http://x", "1"]).unwrap();
+        assert!(!args.quic);
         assert!(args.extension_flags().is_empty());
     }
 
