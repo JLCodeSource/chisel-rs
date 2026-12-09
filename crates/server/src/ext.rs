@@ -323,12 +323,18 @@ struct Slot(Arc<AtomicUsize>);
 impl Slot {
     /// Count one more in `counter` if that stays within `max`.
     fn take(counter: &Arc<AtomicUsize>, max: usize) -> Option<Slot> {
-        counter
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < max).then_some(n + 1)
-            })
-            .ok()
-            .map(|_| Slot(counter.clone()))
+        // A compare-exchange loop: `fetch_update` is deprecated and `try_update` is newer than
+        // the MSRV.
+        let mut n = counter.load(Ordering::Relaxed);
+        loop {
+            if n >= max {
+                return None;
+            }
+            match counter.compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return Some(Slot(counter.clone())),
+                Err(current) => n = current,
+            }
+        }
     }
 }
 
