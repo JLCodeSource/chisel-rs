@@ -46,8 +46,8 @@ const MAX_JUMPS: usize = 16;
 /// Datagrams a source may send at once, and per second.
 const SOURCE_RATE: u32 = 5;
 /// The offer's rate and burst for one kind (0013 §16.4).
-const KIND_RATE: u32 = 20;
-const KIND_BURST: u32 = 40;
+pub const KIND_RATE: u32 = 20;
+pub const KIND_BURST: u32 = 40;
 /// How long an identical datagram is held back.
 const DUPLICATE_WINDOW: Duration = Duration::from_secs(2);
 /// Bounds on what the gate remembers.
@@ -63,7 +63,7 @@ pub enum Kind {
 }
 
 /// Why a datagram was not relayed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Dropped {
     TooBig,
     Malformed,
@@ -625,8 +625,9 @@ impl Gate {
         if packet.len() > MAX_DATAGRAM {
             return Err(Dropped::TooBig);
         }
-        // Stub: the host, not the socket (the relay's own sockets are told by address and port).
-        if !self.net.contains(src.ip()) || self.own.iter().any(|o| o.ip() == src.ip()) {
+        // The relay's own sockets are told by address and port: the offering host's other
+        // ports are LAN hosts like any other.
+        if !self.net.contains(src.ip()) || self.own.contains(&src) {
             return Err(Dropped::SourceOutsideOffer);
         }
         let digest = {

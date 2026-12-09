@@ -388,10 +388,14 @@ impl Vpn {
                 // The names too: the server never widens what this client answers for.
                 let resolvers = a.resolvers().iter().filter(|r| own.resolvers().contains(r));
                 let domains = a.domains().iter().filter(|d| own.domains().contains(d));
-                Some(
-                    a.clone()
-                        .with_names(resolvers.copied().collect(), domains.cloned().collect()),
-                )
+                let named = a
+                    .clone()
+                    .with_names(resolvers.copied().collect(), domains.cloned().collect());
+                // Nor does it switch discovery on, or widen it (0013 §16.2).
+                Some(match own.discovery().filter(|d| a.discovery() == Some(d)) {
+                    Some(discovery) => named.with_discovery(discovery.clone()),
+                    None => named.without_discovery(),
+                })
             })
             .collect()
     }

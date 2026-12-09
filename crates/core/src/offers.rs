@@ -46,6 +46,12 @@ impl Offer {
         self
     }
 
+    /// The offer without discovery.
+    pub fn without_discovery(mut self) -> Offer {
+        self.discovery = None;
+        self
+    }
+
     /// What the discovery relay carries for this offer.
     pub fn discovery(&self) -> Option<&Discovery> {
         self.discovery.as_ref()
