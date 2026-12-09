@@ -5,7 +5,10 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::extensions::Capability;
 
@@ -64,33 +67,54 @@ pub struct Endpoint {
 impl Endpoint {
     /// The JSON reply.
     pub fn encode(&self) -> Vec<u8> {
-        unimplemented!()
+        serde_json::to_vec(self).expect("an endpoint serialises")
     }
 
     /// Reads a reply, checking the hash and the token are well formed.
-    pub fn decode(_payload: &[u8]) -> Result<Endpoint, String> {
-        unimplemented!()
+    pub fn decode(payload: &[u8]) -> Result<Endpoint, String> {
+        let endpoint: Endpoint =
+            serde_json::from_slice(payload).map_err(|e| format!("endpoint: {e}"))?;
+        let hash = &endpoint.cert_sha256;
+        if hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err("endpoint: CertSha256 is not 64 lowercase hex digits".into());
+        }
+        if endpoint.addr.is_empty() {
+            return Err("endpoint: no Addr".into());
+        }
+        endpoint.token_bytes()?;
+        Ok(endpoint)
     }
 
     /// The token's bytes.
     pub fn token_bytes(&self) -> Result<[u8; TOKEN_LEN], String> {
-        unimplemented!()
+        URL_SAFE_NO_PAD
+            .decode(&self.token)
+            .ok()
+            .and_then(|bytes| <[u8; TOKEN_LEN]>::try_from(bytes).ok())
+            .ok_or_else(|| format!("endpoint: Token is not {TOKEN_LEN} base64url bytes"))
     }
 
     /// The address to connect to: `:port` takes the host the requester dialled.
-    pub fn resolve(&self, _dialled_host: &str) -> String {
-        unimplemented!()
+    pub fn resolve(&self, dialled_host: &str) -> String {
+        match self.addr.strip_prefix(':') {
+            Some(port) if dialled_host.contains(':') => format!("[{dialled_host}]:{port}"),
+            Some(port) => format!("{dialled_host}:{port}"),
+            None => self.addr.clone(),
+        }
     }
 }
 
 /// The token as it travels in the reply: base64url, no padding.
-pub fn encode_token(_token: &[u8; TOKEN_LEN]) -> String {
-    unimplemented!()
+pub fn encode_token(token: &[u8; TOKEN_LEN]) -> String {
+    URL_SAFE_NO_PAD.encode(token)
 }
 
 /// The SHA-256 of a DER certificate as lowercase hex.
-pub fn cert_sha256(_der: &[u8]) -> String {
-    unimplemented!()
+pub fn cert_sha256(der: &[u8]) -> String {
+    Sha256::digest(der)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Why a token was refused.
@@ -119,29 +143,53 @@ impl TokenStore {
     }
 
     /// A fresh token for `session`, replacing any it still holds.
-    pub fn issue(&mut self, _session: u32, _now: Instant) -> [u8; TOKEN_LEN] {
-        unimplemented!()
+    pub fn issue(&mut self, session: u32, now: Instant) -> [u8; TOKEN_LEN] {
+        self.forget(session);
+        self.tokens
+            .retain(|_, (_, at)| now.duration_since(*at) < self.lifetime);
+        let mut token = [0u8; TOKEN_LEN];
+        getrandom::fill(&mut token).expect("the system has randomness");
+        self.tokens.insert(token, (session, now));
+        token
     }
 
     /// Uses `token`: the session it was issued for, once.
-    pub fn redeem(&mut self, _token: &[u8], _now: Instant) -> Result<u32, Refusal> {
-        unimplemented!()
+    pub fn redeem(&mut self, token: &[u8], now: Instant) -> Result<u32, Refusal> {
+        let token = <[u8; TOKEN_LEN]>::try_from(token).map_err(|_| Refusal::Unknown)?;
+        let (session, issued) = self.tokens.remove(&token).ok_or(Refusal::Unknown)?;
+        if now.duration_since(issued) >= self.lifetime {
+            return Err(Refusal::Expired);
+        }
+        Ok(session)
     }
 
     /// Forgets what `session` was issued, when it ends.
-    pub fn forget(&mut self, _session: u32) {
-        unimplemented!()
+    pub fn forget(&mut self, session: u32) {
+        self.tokens.retain(|_, (s, _)| *s != session);
     }
 }
 
 /// The attach stream's opening bytes: version, purpose, token.
-pub fn encode_attach(_token: &[u8; TOKEN_LEN]) -> [u8; 2 + TOKEN_LEN] {
-    unimplemented!()
+pub fn encode_attach(token: &[u8; TOKEN_LEN]) -> [u8; 2 + TOKEN_LEN] {
+    let mut bytes = [0u8; 2 + TOKEN_LEN];
+    bytes[0] = ATTACH_VERSION;
+    bytes[1] = PURPOSE_SESSION;
+    bytes[2..].copy_from_slice(token);
+    bytes
 }
 
 /// The token in an attach stream's opening bytes.
-pub fn decode_attach(_bytes: &[u8]) -> Result<[u8; TOKEN_LEN], String> {
-    unimplemented!()
+pub fn decode_attach(bytes: &[u8]) -> Result<[u8; TOKEN_LEN], String> {
+    let [version, purpose, token @ ..] = bytes else {
+        return Err("attach: too short".into());
+    };
+    if *version != ATTACH_VERSION {
+        return Err(format!("attach: unknown version {version}"));
+    }
+    if *purpose != PURPOSE_SESSION {
+        return Err(format!("attach: unknown purpose {purpose}"));
+    }
+    <[u8; TOKEN_LEN]>::try_from(token).map_err(|_| "attach: bad token length".into())
 }
 
 #[cfg(test)]
