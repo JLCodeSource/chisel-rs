@@ -21,7 +21,7 @@ struct Fake {
 impl Fake {
     fn new(name: &str) -> Fake {
         Fake {
-            capability: Capability::new(name, &[1]).with_wire_names(["echo-request"]),
+            capability: Capability::new(name, &[1]).with_wire_names([format!("{name}-req")]),
             api_level: API_LEVEL,
             requires: Vec::new(),
             init_error: None,
@@ -215,4 +215,14 @@ fn an_extension_with_no_versions_is_refused() {
 #[test]
 fn a_server_with_no_extensions_is_unchanged() {
     Server::new(Config::default()).expect("starts");
+}
+
+#[test]
+fn two_extensions_may_not_claim_the_same_wire_name() {
+    let mut a = Fake::new("one");
+    a.capability = Capability::new("one", &[1]).with_wire_names(["shared"]);
+    let mut b = Fake::new("two");
+    b.capability = Capability::new("two", &[1]).with_wire_names(["shared"]);
+    let m = refused(config(vec![Arc::new(a), Arc::new(b)], &[]));
+    assert!(m.contains("two") && m.contains("wire name"));
 }
