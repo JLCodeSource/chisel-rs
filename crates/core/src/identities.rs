@@ -492,6 +492,237 @@ mod tests {
         );
     }
 
+    /// A self-signed certificate (DER) with the given SANs, made at run time.
+    fn cert_der(uris: &[&str], dns: &[&str]) -> Vec<u8> {
+        use rcgen::{CertificateParams, KeyPair, SanType};
+        let mut params = CertificateParams::new(vec![]).unwrap();
+        for u in uris {
+            params
+                .subject_alt_names
+                .push(SanType::URI((*u).try_into().unwrap()));
+        }
+        for d in dns {
+            params
+                .subject_alt_names
+                .push(SanType::DnsName((*d).try_into().unwrap()));
+        }
+        let key = KeyPair::generate().unwrap();
+        params.self_signed(&key).unwrap().der().to_vec()
+    }
+
+    fn peer(uris: &[&str], dns: &[&str]) -> PeerCert {
+        PeerCert::from_der(&cert_der(uris, dns)).unwrap()
+    }
+
+    /// Decision 0006 §11.1: a certificate entry has exactly one of `uri`, `dns`,
+    /// `fingerprint`, `spki`; an identity may have `certs` and no keys.
+    #[test]
+    fn certs_entries_parse_into_exact_matchers() {
+        let ids = parse(serde_json::json!({"alice": {"certs": [
+            {"uri": "spiffe://example.org/ns/prod/sa/alice"},
+            {"dns": "alice.example.org"},
+            {"fingerprint": "SHA256:abc"},
+            {"spki": "SHA256:def"},
+        ]}}))
+        .unwrap();
+        assert_eq!(
+            ids[0].certs,
+            [
+                CertBinding::Uri("spiffe://example.org/ns/prod/sa/alice".into()),
+                CertBinding::Dns("alice.example.org".into()),
+                CertBinding::Fingerprint("SHA256:abc".into()),
+                CertBinding::Spki("SHA256:def".into()),
+            ]
+        );
+        assert!(ids[0].keys.is_empty());
+    }
+
+    #[test]
+    fn a_certs_entry_needs_exactly_one_attribute() {
+        let one = |cert: serde_json::Value| error(serde_json::json!({"alice": {"certs": [cert]}}));
+        assert_eq!(
+            one(serde_json::json!({})),
+            "Invalid identities file: identity \"alice\": a certs entry needs one of \
+             uri, dns, fingerprint or spki"
+        );
+        assert_eq!(
+            one(serde_json::json!({"uri": "spiffe://a/b", "dns": "a.example"})),
+            "Invalid identities file: identity \"alice\": a certs entry needs exactly one of \
+             uri, dns, fingerprint or spki"
+        );
+        // No subject, CN or other attribute is a matcher.
+        let err = one(serde_json::json!({"cn": "alice"}));
+        assert!(err.contains("unknown field `cn`"), "{err}");
+    }
+
+    #[test]
+    fn matchers_are_exact_never_patterns() {
+        for (cert, why) in [
+            (serde_json::json!({"dns": "*.example.org"}), "wildcard"),
+            (serde_json::json!({"dns": ""}), "empty"),
+            (
+                serde_json::json!({"uri": "spiffe://example.org/*"}),
+                "pattern",
+            ),
+            (serde_json::json!({"uri": "not-a-uri"}), "no scheme"),
+            (
+                serde_json::json!({"fingerprint": "abc"}),
+                "no SHA256: prefix",
+            ),
+            (serde_json::json!({"spki": "SHA256:"}), "empty digest"),
+        ] {
+            let err = error(serde_json::json!({"alice": {"certs": [cert]}}));
+            assert!(
+                err.starts_with("Invalid identities file: identity \"alice\": "),
+                "{why}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_uri_san_matches_only_the_exact_uri() {
+        let cert = peer(&["spiffe://example.org/ns/prod/sa/alice"], &[]);
+        let uri = |u: &str| CertBinding::Uri(u.into());
+        assert!(uri("spiffe://example.org/ns/prod/sa/alice").matches(&cert));
+        for near in [
+            "spiffe://example.org/ns/prod/sa/alic",
+            "spiffe://example.org/ns/prod/sa/alice/",
+            "spiffe://example.org/ns/prod/sa/alicex",
+            "spiffe://example.org/ns/prod/sa/ALICE",
+            "SPIFFE://example.org/ns/prod/sa/alice",
+            "spiffe://example.org",
+        ] {
+            assert!(!uri(near).matches(&cert), "{near}");
+        }
+    }
+
+    #[test]
+    fn a_dns_san_matches_the_exact_name_ignoring_case_only() {
+        let cert = peer(&[], &["alice.example.org"]);
+        let dns = |d: &str| CertBinding::Dns(d.into());
+        assert!(dns("alice.example.org").matches(&cert));
+        assert!(
+            dns("Alice.Example.ORG").matches(&cert),
+            "DNS is case-insensitive"
+        );
+        for near in [
+            "example.org",
+            "bob.example.org",
+            "xalice.example.org",
+            "alice.example.org.",
+        ] {
+            assert!(!dns(near).matches(&cert), "{near}");
+        }
+    }
+
+    /// A URI binding never matches a DNS SAN of the same text, and the reverse.
+    #[test]
+    fn san_kinds_do_not_cross() {
+        let cert = peer(&["spiffe://a/b"], &["a.example"]);
+        assert!(!CertBinding::Dns("spiffe://a/b".into()).matches(&cert));
+        assert!(!CertBinding::Uri("a.example".into()).matches(&cert));
+    }
+
+    #[test]
+    fn a_wildcard_san_in_a_certificate_matches_no_binding() {
+        let cert = peer(&[], &["*.example.org"]);
+        assert!(!CertBinding::Dns("alice.example.org".into()).matches(&cert));
+    }
+
+    /// §11.1: the fingerprint is SHA-256 of the DER, the SPKI fingerprint SHA-256 of the
+    /// public key's DER, both `SHA256:<base64 without padding>`; computed here independently.
+    #[test]
+    fn fingerprint_and_spki_are_sha256_of_the_der() {
+        use base64::Engine;
+        use sha2::Digest;
+        let der = cert_der(&[], &["a.example"]);
+        let cert = PeerCert::from_der(&der).unwrap();
+        let b64 = |d: &[u8]| {
+            format!(
+                "SHA256:{}",
+                base64::engine::general_purpose::STANDARD_NO_PAD.encode(sha2::Sha256::digest(d))
+            )
+        };
+        assert_eq!(cert.fingerprint, b64(&der));
+        let (_, parsed) = x509_parser::parse_x509_certificate(&der).unwrap();
+        assert_eq!(cert.spki, b64(parsed.public_key().raw));
+        assert!(CertBinding::Fingerprint(cert.fingerprint.clone()).matches(&cert));
+        assert!(CertBinding::Spki(cert.spki.clone()).matches(&cert));
+        assert!(!CertBinding::Fingerprint(cert.spki.clone()).matches(&cert));
+        let other = peer(&[], &["a.example"]);
+        assert!(!CertBinding::Fingerprint(other.fingerprint).matches(&cert));
+        assert!(!CertBinding::Spki(other.spki).matches(&cert));
+    }
+
+    #[test]
+    fn garbage_is_not_a_certificate() {
+        assert!(PeerCert::from_der(b"not a certificate").is_err());
+        assert!(PeerCert::from_der(&[]).is_err());
+    }
+
+    /// §11.1: a match must be unique, or the load fails.
+    #[test]
+    fn a_binding_under_two_identities_fails_the_load() {
+        assert_eq!(
+            error(serde_json::json!({
+                "alice": {"certs": [{"uri": "spiffe://a/x"}]},
+                "bob": {"certs": [{"dns": "b.example"}, {"uri": "spiffe://a/x"}]},
+            })),
+            "Invalid identities file: certificate uri spiffe://a/x appears under both \
+             \"alice\" and \"bob\""
+        );
+        let err = error(serde_json::json!({"alice": {"certs": [
+            {"dns": "A.example"}, {"dns": "a.EXAMPLE"}
+        ]}}));
+        assert!(
+            err.contains("appears under both \"alice\" and \"alice\""),
+            "{err}"
+        );
+    }
+
+    /// An identity needs some credential, and `require` is `all` (default) or `any`.
+    #[test]
+    fn an_identity_needs_keys_or_certs() {
+        assert_eq!(
+            error(serde_json::json!({"alice": {"remotes": ["*"]}})),
+            "Invalid identities file: identity \"alice\" has no keys or certs"
+        );
+        assert_eq!(
+            error(serde_json::json!({"alice": {"keys": [], "certs": []}})),
+            "Invalid identities file: identity \"alice\" has no keys or certs"
+        );
+    }
+
+    #[test]
+    fn require_is_all_by_default_and_any_on_request() {
+        let both = |extra: serde_json::Value| {
+            let mut alice = serde_json::json!({
+                "keys": [generated_key("a")], "certs": [{"dns": "a.example"}]});
+            alice
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            parse(serde_json::json!({"alice": alice}))
+        };
+        assert!(!both(serde_json::json!({})).unwrap()[0].require_any);
+        assert!(!both(serde_json::json!({"require": "all"})).unwrap()[0].require_any);
+        assert!(both(serde_json::json!({"require": "any"})).unwrap()[0].require_any);
+        let err = both(serde_json::json!({"require": "either"}))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "Invalid identities file: identity \"alice\": require is \"either\", \
+             not \"all\" or \"any\""
+        );
+    }
+
+    #[test]
+    fn identities_without_certs_are_unchanged() {
+        let ids = parse(serde_json::json!({"alice": {"keys": [generated_key("a")]}})).unwrap();
+        assert!(ids[0].certs.is_empty() && !ids[0].require_any);
+    }
+
     #[test]
     fn malformed_json_fails_the_load() {
         let err = parse_identities("[").unwrap_err().to_string();

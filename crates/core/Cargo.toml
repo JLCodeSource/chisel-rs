@@ -47,6 +47,8 @@ jiff = "1.1.0"
 windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_Debug"] }
 
 [dev-dependencies]
+# Test certificates for the identities `certs` matcher.
+rcgen = "0.14.10"
 # examples/kex_cost.rs: the crates and versions russh's hybrid ML-KEM key exchange uses.
 curve25519-dalek = "5"
 ml-kem = "0.3"
