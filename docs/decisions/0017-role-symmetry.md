@@ -1,9 +1,12 @@
 # 0017: Role symmetry, client and server work interchangeably (v0.5)
 
-Status: proposed (bead crs-k24d, label design, v0.5). Design only: no code until the maintainer accepts it
-and the beads of "Implementation order" are cut. The maintainer's principle (2026-12-09): both client and
-server should be able to work basically interchangeably. Anything one role can do, the other can do too,
-unless there is a stated reason. v0.4.0 ships as it is; symmetry guides v0.5.
+Status: accepted (bead crs-k24d, label design, v0.5; the maintainer answered the open questions on
+2026-12-10, bead crs-663w). Design only: the code comes from the beads of "Implementation order". The
+maintainer's principle (2026-12-09): both client and server should be able to work basically
+interchangeably. Anything one role can do, the other can do too, unless there is a stated reason. v0.4.0
+ships as it is; symmetry guides v0.5. The answers are in the last section ("Open questions and the
+maintainer's decisions"); they added the node model of §2, trust on first use in §4 and the remote admin
+routes of §3.7 and §3.8.
 
 Go source references are relative to `upstream/chisel/`; protocol sections (§) refer to
 [protocol.md](../protocol.md). Related: [0005](0005-extension-mode.md) (`--extended`, capabilities),
@@ -58,10 +61,18 @@ property.** Specifically:
    *dialed* side of a chisel-rs server that dials out (a Go client does not listen), and never the dialer
    of a chisel-rs client that accepts (a Go server does not dial), so no new combination puts a Go
    process in a role it cannot play.
+   Plain peers keep working beside symmetric ones, because the capability exchange decides per session. A
+   node loses them only when its operator explicitly requires a symmetric feature of its peers.
 3. The four-combo conformance ratchet does not change. The new combinations are extension-lane tests
    (0005 §6).
 
 ### 2. The model: transport roles, session roles, and whose policy decides
+
+**Every process is a node.** `chisel server` and `chisel client` are two presets of one engine, not two
+kinds of program. A **server** is a node reachable on the public internet, and its extra jobs follow from
+that: **accepting** sessions, **introducing** two nodes to each other for a direct path (decision 0018,
+crs-2iw4), and **relaying** between them when no direct path works. A `chisel node` subcommand would be a
+thin addition later; it is not part of this record.
 
 Three words, used the same way in every later record.
 
@@ -86,6 +97,10 @@ The dialer authenticates the acceptor by a pin (`--fingerprint`, the TLS roots o
 then given to an authenticated principal on either side. And **grants never compose**: if node A performs
 something for peer X, and X is also reached through B, nothing A grants X lets X use B's grants. A grant
 is the performer's, for this session's principal only (threat T-SYM-3).
+
+**Relaying and direct paths.** A node relays between two peers only through grants that already name it
+(the hub of 0013 §6, the chain of 0012). A direct peer-to-peer path (0018) is preferred where one can be
+made, and the relay is the fallback. Neither adds a grant.
 
 ### 3. The audit: every asymmetry, and how it closes or why it stays
 
@@ -142,8 +157,8 @@ key, and what each may ask.
 
 | Today | Decision |
 |---|---|
-| `--fingerprint` pins exactly one host key (Go). | **Closes** (B2): the peers file lists the acceptable host keys of each named peer (a rotation window needs two). `--fingerprint` stays and means a one-entry peers file with no grants. |
-| An unpinned server (no `--fingerprint`, no CA) is accepted. | **Stays** for the base protocol (Go behaviour). In extended mode **an unpinned server has no grants**: a peers entry requires a pinned key. This is the client's counterpart of "password users hold no extension features" (0006 §8), and it is what stops a man-in-the-middle from performing anything on the client (T-SYM-1). |
+| `--fingerprint` pins exactly one host key (Go). | **Closes** (B2): the peers file pins the acceptable host keys of each peer (a rotation window needs two), or records one on first use (§4). `--fingerprint` stays and means a one-entry peers file with no grants. |
+| An unpinned server (no `--fingerprint`, no CA) is accepted. | **Stays** for the base protocol (Go behaviour). In extended mode **a server that matches no peers entry has no grants**: a peers entry grants only to a key it has pinned, from the file or recorded on first use (§4). This is the client's counterpart of "password users hold no extension features" (0006 §8), and it is what stops a man-in-the-middle from performing anything on the client (T-SYM-1). |
 | mTLS (0006 §11): the acceptor verifies the dialer's certificate. The client verifies the server's through `--tls-ca`. | **Already symmetric** at the TLS layer. With B5 an accepting client verifies a dialing server's certificate through the same §11 binding. |
 
 #### 3.6 Extension sections on each side
@@ -162,7 +177,7 @@ role-specific. **Decision:** amend 0016 §3 and §6 (B8) before crs-wqz5 is cut:
 sections that may live in either file. The extension API is still experimental until two extensions use
 it (0016), so the change is cheap now and a breaking change later.
 
-#### 3.7 The control socket on the server
+#### 3.7 The control socket on the server, and remote node admin
 
 The client has `--control PATH` (0011 §8): newline-delimited JSON on a Unix socket, mode 0600, peer-credential
 checked. The server has none; its operator uses signals (SIGHUP reload) and files.
@@ -174,14 +189,31 @@ and `session.list`. One protocol, one implementation, a `Node` with a control ha
 unless asked (defaults off), never TCP (0011 §8), and carries no key material. The GUI (0010) drives a
 server the way it drives a client.
 
+**The control socket is local only, and remote node admin is essential.** The socket stays a local Unix
+socket; nothing remote ever goes through it. An admin reaches a node remotely by the admin extension of
+0015, over any of these three routes:
+
+1. **Through the session the node already holds**, by way of its server, so a node behind NAT needs no
+   listener. 0015 does not design this route yet; B10 does, including how the node authenticates the admin
+   end to end, by the admin's own key and the node's own grant, without trusting the server's word.
+2. **Over a direct path** between the admin and the node (0018, crs-2iw4).
+3. **Opt-in, on the node's own listener** (`--admin-listen`, 0015 step 9, crs-rdqf.9).
+
+All three carry the same grant, limits and audit (§3.8), and all are off unless the node's operator turns
+admin on.
+
 #### 3.8 Fleet admin targets
 
 0015 already decided that servers **and** clients are admin targets, with the same grant, limits and audit.
 **Already symmetric** by decision. Two follow-ups:
 
 - The flags are named `--admin` (server) and `--admin-listen` (client). With an acceptor on a client
-  (B5), the client takes `--accept` and `--admin` like the server. **Closes** (B8): retire `--admin-listen`
-  before it ships (0015 child 9 is not built); amend 0015 §2 and its names table.
+  (B5), the client takes `--accept` and `--admin` like the server. `--admin-listen` **stays**: it is the
+  third remote route of §3.7, an opt-in admin listener of the node's own, for when no server or direct path
+  is available. **Closes** (B8): amend 0015 §2 and its names table to say so; its acceptor is the shared
+  module of B5.
+- Remote admin does not depend on the node being dialable: the three routes of §3.7 apply to a node of
+  either preset.
 - A node that cannot be dialed pulls (0015 §11) and auto-joins by dialing the admin (0015 §14). With
   `--dial` on a server and `--accept` on a client these are ordinary sessions in the opposite
   transport direction, not special mechanisms. The node-side pull stays a per-node setting; its transport
@@ -195,6 +227,7 @@ server the way it drives a client.
 | SSH roles follow the dial direction | the SSH library and Go's version strings; a swap would break the base protocol |
 | Go peers get no symmetric feature | the boundary of §1 |
 | A request for the other's network without an offer (§3.3) | the offer is the owner's grant |
+| The control socket is never remote (§3.7), on either role | remote admin goes through the admin extension's three routes |
 | `--proxy`, `--header`, `--hostname`, `--chain` are dial-only; the decoy `--backend` and the ACME flags are acceptor-only | they belong to the transport role, not the chisel role |
 | The layer-2 bridge on a LAN | out of tree, one extension's record (0014) |
 
@@ -202,7 +235,7 @@ server the way it drives a client.
 
 A client (or a dialing server) in extended mode reads an optional **peers file**, `--peers PATH`. It has the
 identities file's grammar and loader, with one difference: the credential is the **peer's host key** (the
-fingerprint it presents) instead of a client public key.
+fingerprint it presents) instead of a client public key, and an entry may leave the key to be learned.
 
 ```json
 {
@@ -216,9 +249,20 @@ fingerprint it presents) instead of a client public key.
 ```
 
 - **The name is the operator's label**, as an identity name is. It must be non-empty and contain no `:`.
-- **`keys`** are host-key fingerprints (`SHA256:…`) or full OpenSSH public keys, required and non-empty. A
-  key appears under one peer only. In extended mode a session to a server whose key is in no entry is
-  **an ungranted session**: ordinary tunnels, no peer features.
+- **Every entry needs a name or a fingerprint.** The object's key is either a name, or a `SHA256:…`
+  fingerprint standing alone (a name cannot contain `:`, so the two never collide).
+- **`keys`** are host-key fingerprints (`SHA256:…`) or full OpenSSH public keys. A key appears under one
+  peer only. An entry with a fingerprint is a **strict pin**: only those keys are that peer.
+- **A name with no key is trust on first use**: the node records the key the peer presents the first time
+  and requires it afterwards. A session for that peer that presents another key is refused and logged. The
+  first connection is trusted, so a man in the middle at that moment gets the entry's grants (T-SYM-1).
+- **`--peers-strict`** refuses name-only entries: the file fails to load, so every peer is pinned by the
+  operator.
+- In extended mode a session to a server that matches no entry is **an ungranted session**: ordinary
+  tunnels, no peer features.
+- B2 settles where a first-use key is recorded (recommended: a state file the node writes, never the
+  operator's file) and how a name-only entry is bound to a dialed peer (recommended: the operator names the
+  entry for the dial).
 - **The fields are the identity entry's** (`remotes`, `mappings`, `vpn`, extension sections), read from the
   performer's point of view: `mappings` is what this peer may make *this node* bind or dial; `vpn.offer` is
   the network this node offers to it. The grammar, the rule objects and the all-or-nothing errors are the
@@ -253,81 +297,87 @@ The embedding API (0004): `client::Config.peers`, `server::Config.peers` (paths)
 
 A new direction uses the existing encrypted paths and no new ones: the same SSH session, the same
 extension channels, the same TLS or QUIC data path where negotiated (0005, 0008). A role-swapped session
-is an ordinary session; nothing is negotiated in the clear. The pin in §3.5 is checked **before** any
-peer feature is used, and an unpinned session never reaches one.
+is an ordinary session; nothing is negotiated in the clear. The key is checked against the pin of §4,
+configured or recorded on first use, **before** any peer feature is used, and an ungranted session never
+reaches one.
 
 ## Implementation order
 
-Each step below is a bead cut after acceptance (`B1` to `B9`), each through red, green, refactor and its own
-pull request. Dependencies run downwards; steps at the same level can run side by side except where marked.
+Each step below is a bead (`B1` to `B10`, cut on acceptance), each through red, green, refactor and its own
+pull request (B8 and B10 are design only). Dependencies run downwards; steps at the same level can run side
+by side except where marked.
 
-1. **B1: Live reload everywhere** (crs-3j2z, already in progress): the shared reload helper becomes the
+1. **B1: Live reload everywhere** (crs-3j2z, done): the shared reload helper is the
    one every file uses. Prerequisite for everything that adds a file.
-2. **B2: Peers file and the peer principal.** Generalise the identities loader to a `PrincipalKind`
+2. **B2: Peers file and the peer principal.** [crs-0cfq] Generalise the identities loader to a `PrincipalKind`
    (identity or peer), add `--peers`, the multiple pins, revocation on reload, and the "ungranted
    session" rule. Depends on B1 and crs-37p1 (policy sections).
-3. **B3: The control socket on a server, and a node-neutral control protocol** (§3.7). Independent of B2,
+3. **B3: The control socket on a server, and a node-neutral control protocol** [crs-4x6k] (§3.7). Independent of B2,
    so it can run first; reuses 0011 §8's code.
-4. **B4: Mappings and audit in both directions** (§3.3, §3.4). Depends on B2.
-5. **B5: The acceptor on a client, the dialer on a server** (§3.1): `--accept`, `--dial`, the throttle and
+4. **B4: Mappings and audit in both directions** [crs-oaz1] (§3.3, §3.4). Depends on B2.
+5. **B5: The acceptor on a client, the dialer on a server** [crs-2zg0] (§3.1): `--accept`, `--dial`, the throttle and
    the unauthenticated cap moved to a shared acceptor module, mTLS binding on an accepting client.
    Depends on B2 (an acceptor authenticates by a file). The biggest step; split it in two beads if the
    first (the shared acceptor module) lands as a pure refactor.
-6. **B6: Offers on a dialing server; the proxies and the consumers file on an accepting client** (§3.2).
+6. **B6: Offers on a dialing server; the proxies and the consumers file on an accepting client** [crs-e2jv] (§3.2).
    Depends on B5.
-7. **B7: Consuming a peer's offer on any node** (the TUN of crs-ai52, the client's proxies, §3.3).
+7. **B7: Consuming a peer's offer on any node** [crs-x4en] (the TUN of crs-ai52, the client's proxies, §3.3).
    Depends on B6.
-8. **B8: Amend 0015 and 0016** (the flag names, role-neutral extension traits, sections in a peer entry) and
+8. **B8: Amend 0015 and 0016** [crs-olrs] (the admin flags, role-neutral extension traits, sections in a peer entry) and
    adjust the Extension API beads that are not yet cut or built (crs-wqz5, 7/9). **This one is
    documentation and bead edits, not code; do it before crs-wqz5 starts.** It can run beside B1.
-9. **B9: A role-swapped conformance lane.** The extension suite's combos gain the swapped transport
+9. **B9: A role-swapped conformance lane.** [crs-mp4v] The extension suite's combos gain the swapped transport
    roles (rust-rust with a dialing server and with an accepting client), the peers-file grants and
    revocations, and a test that a Go peer is never offered a symmetric feature. The first red test of B2
    is a lane test; this bead collects the matrix.
+10. **B10: Remote node admin through the held session** [crs-nnhn] (§3.7, route 1). A design record or an
+    amendment to 0015, with its threat model entry; it cuts the implementation beads. It can run beside the
+    others; it matters most.
 
-Not on the list, deliberately: a `chisel node` subcommand (open question 1), a unified key (question 2).
+Not on the list, deliberately: a `chisel node` subcommand (question 1), a unified key (question 2). The
+direct path is 0018's (crs-2iw4).
 
 ## Consequences
 
 - **More one-binary flexibility, more surface.** An accepting client is a listener on the internet. It
   carries the same throttle, the same TLS and the same strict file loader; it is opt-in, and absent in a
-  build that does not enable it (open question 6).
+  build that does not enable it (question 6).
 - **A new file to understand.** The peers file doubles the number of files an operator can write. The
   mitigation is that it is the same grammar, and that the commonest case, a client that trusts its one
   server and grants it nothing, needs no file at all (`--fingerprint`).
+- **Trust on first use is weaker than a pin.** It is the convenient default of a name-only entry;
+  `--peers-strict` turns it off.
 - **One more trust boundary:** a node now accepts requests from a peer it dialed. Threat model §4.12.
 - **0015 and 0016 change** (B8). Neither is built in the affected parts, so the change is wording and
   bead edits.
 - **Nothing in Go compatibility changes.** The conformance ratchet's four combos are untouched.
 
-## Open questions for review, with a recommendation each
+## Open questions and the maintainer's decisions
 
-1. **A `chisel node` subcommand, or the two existing ones?** Recommend **keep `server` and `client`** as
-   presets of one engine and let each take the other's flags in extended mode. A new subcommand would be
-   a third thing to document, and the two names are what Go users know. The embedding API gets one `Node`
-   type that both presets build, so a later `chisel node` is a thin addition if the maintainer wants one.
-2. **One node key, or a host key and an identity key?** Recommend **two flags, one file allowed**:
+All nine are decided (crs-663w, 2026-12-10).
+
+1. **A `chisel node` subcommand, or the two existing ones?** **Decided: keep `server` and `client`** as
+   presets of one engine (§2). Every process is a node; a server is a node reachable on the public
+   internet, whose extra jobs are accepting, introducing nodes for a direct path (0018) and relaying when no
+   direct path works. A `chisel node` subcommand is a later thin addition.
+2. **One node key, or a host key and an identity key?** **Decided: two flags, one file allowed.**
    `--keyfile` (the host key a node presents when it accepts) and `--identity` (the key it presents when it
-   dials) may name the same file. Separate flags keep the existing meanings and a rotation of one does
-   not force a rotation of the other.
-3. **Is the peers file keyed by fingerprint or by name?** Recommend **both, as the identities file is**:
-   the name is a label for logs and sections, the key is the credential, a key under one name only.
-4. **What may a server ask of a client by default?** Recommend **nothing**, as in §5. An operator who
-   wants a hub that opens ports on its clients writes a peers entry for the hub; the file's `mappings`
-   field names the ports. This keeps v0.4's behaviour for every existing deployment.
-5. **Does an accepting client share a listener with its control socket or admin?** Recommend **no**: the
-   control socket stays a local Unix socket (0011 §8) and the admin is an extension channel on the accepted
-   session (0015), so neither adds a port.
-6. **A build feature for the acceptor on a client?** Recommend a Cargo feature `accept` for the client, in
-   the default build of the `chisel` binary, but off in the minimal client build (0004's embedding,
-   the GUI's engine), so a client in a phone or a browser carries no listener code. The flag is off by
-   default either way.
-7. **Do symmetric features need a new capability, or the existing ones with direction?** Recommend **the
-   existing ones with a direction rule**: `mappings`, `vpn`, `vpn-offer` and the extensions' names stay at
-   their versions, and the receiving side's policy decides. A new capability name is needed only if a
-   request's frame changes. This keeps 0005's version negotiation unchanged.
-8. **Role-swapped conformance in the ratchet or the extension lane?** Recommend **the extension lane**
-   (§1, point 3): the ratchet's four combos stay Go-parity combos.
-9. **Does a node ever relay between two peers (hub behaviour)?** Recommend **only through grants that
-   already name it**: the hub of 0013 §6 (offers to other VPN clients) and the chain of 0012. No new
-   forwarding, and no grant ever composes (§2).
+   dials) may name the same file.
+3. **Is the peers file keyed by fingerprint or by name?** **Decided: an entry needs a name or a
+   fingerprint** (§4). A name only means trust on first use (record the key, require it after); a
+   fingerprint is a strict pin; `--peers-strict` refuses name-only entries.
+4. **What may a server ask of a client by default?** **Decided: nothing** (§5).
+5. **Does an accepting client share a listener with its control socket or admin?** **Decided: the control
+   socket stays a local Unix socket, and remote node admin is essential** (§3.7, §3.8). It must work
+   through the session a node already holds (via its server), over a direct path (0018), and, opt-in, on a
+   node's own listener (`--admin-listen`, 0015 step 9); never on the control socket.
+6. **A build feature for the acceptor on a client?** **Decided: a Cargo feature `accept`**, in the default
+   build of the `chisel` binary, off in the minimal client build.
+7. **Do symmetric features need a new capability, or the existing ones with direction?** **Decided: the
+   existing capabilities plus a direction rule.** Plain peers keep working (capability exchange), and are
+   lost only by an explicit operator requirement (§1).
+8. **Role-swapped conformance in the ratchet or the extension lane?** **Decided: the extension lane** (§1,
+   point 3).
+9. **Does a node ever relay between two peers (hub behaviour)?** **Decided: only through existing
+   grants.** A direct peer-to-peer path (0018) is preferred, relay is the fallback, and grants never
+   compose (§2).
