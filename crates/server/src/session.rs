@@ -480,6 +480,7 @@ where
             identity: None,
             conn_cert: peer_cert,
             cert_login: None,
+            proxy_noted: false,
             phase: Phase::AwaitingConfig,
             agreed: Extensions::default(),
             vpn_mtu: None,
@@ -634,6 +635,8 @@ struct ChiselHandler {
     conn_cert: Option<PeerCert>,
     /// What the certificate bound this session to, once it signed in by it.
     cert_login: Option<CertPrincipal>,
+    /// Whether the missing-certificate line (decision 0006 §11.4) was logged for this connection.
+    proxy_noted: bool,
     phase: Phase,
     /// The extensions agreed in `config` (decision 0005); empty in compatible mode.
     agreed: Extensions,
@@ -1557,6 +1560,11 @@ impl ChiselHandler {
             .is_some_and(|ids| !ids.is_empty())
     }
 
+    /// A copy of the identity named `name` in the current index.
+    fn identity_named(&self, name: &str) -> Option<identities::Identity> {
+        self.options.identities.as_ref()?.get(name)
+    }
+
     /// What this connection's client certificate binds to; `None` without one, or without
     /// identities.
     fn bound_peer(&self) -> Option<CertLookup> {
@@ -1564,15 +1572,31 @@ impl ChiselHandler {
         Some(ids.find_cert(cert))
     }
 
+    /// Decision 0006 §11.4: `name` is an identity that signs in by certificate, and this
+    /// connection has none, as behind a TLS-terminating proxy or over `ws://`. Said once per
+    /// connection; a name that is no such identity says nothing.
+    fn note_missing_certificate(&mut self, name: &str) {
+        if self.proxy_noted {
+            return;
+        }
+        let binds = self
+            .identity_named(name)
+            .is_some_and(|i| !i.certs.is_empty());
+        if binds {
+            self.proxy_noted = true;
+            info!(
+                self.options.log,
+                "identity {name:?} needs a client certificate but this connection has none \
+                 (a TLS-terminating proxy?)"
+            );
+        }
+    }
+
     /// The second factor of a key login (decision 0006 §11.2): an identity that lists
     /// certificates needs the connection's certificate to bind it too, unless `require` is
     /// `any`; when it does bind it, the session records that. The refusal otherwise.
     fn cert_factor(&mut self, user: &str, principal: &Principal) -> Result<(), Auth> {
-        let identity = self
-            .options
-            .identities
-            .as_ref()
-            .and_then(|ids| ids.get(&principal.name));
+        let identity = self.identity_named(&principal.name);
         let Some(identity) = identity.filter(|i| !i.certs.is_empty()) else {
             return Ok(());
         };
@@ -1581,13 +1605,17 @@ impl ChiselHandler {
             _ => None,
         };
         if bound.is_none() && !identity.require_any {
-            info!(
-                self.options.log,
-                "Login failed for key {} as identity {}: it also needs its client certificate ({})",
-                principal.fingerprint,
-                principal.name,
-                self.peer
-            );
+            if self.conn_cert.is_none() {
+                self.note_missing_certificate(&principal.name);
+            } else {
+                info!(
+                    self.options.log,
+                    "Login failed for key {} as identity {}: its client certificate does not bind it ({})",
+                    principal.fingerprint,
+                    principal.name,
+                    self.peer
+                );
+            }
             return Err(self.login_refused(user));
         }
         self.cert_login = bound;
@@ -1786,6 +1814,9 @@ impl Handler for ChiselHandler {
     /// ever, which is what Go's client expects of its first attempt.
     async fn auth_none(&mut self, user: &str) -> Result<Auth, Self::Error> {
         let Some(found) = self.bound_peer() else {
+            if self.conn_cert.is_none() {
+                self.note_missing_certificate(user);
+            }
             return Ok(self.refusal());
         };
         let bound = match found {
@@ -1811,11 +1842,7 @@ impl Handler for ChiselHandler {
             }
             CertLookup::Unbound => return Ok(self.refusal()),
         };
-        let identity = self
-            .options
-            .identities
-            .as_ref()
-            .and_then(|ids| ids.get(&bound.name));
+        let identity = self.identity_named(&bound.name);
         let Some(identity) = identity else {
             return Ok(self.refusal());
         };
@@ -3759,6 +3786,79 @@ pub(crate) mod tests {
             let none = handle.authenticate_none("ci").await.unwrap();
             assert!(!none.success());
             assert!(with_key(&mut handle, "", ci()).await.success());
+        }
+
+        const PROXY: &str = "identity \"alice\" needs a client certificate but this connection \
+                             has none (a TLS-terminating proxy?)";
+
+        fn plain(ids: &Arc<Identities>, log: Logger) -> Options {
+            Options {
+                identities: Some(ids.clone()),
+                log,
+                ..Options::default()
+            }
+        }
+
+        fn proxy_lines(lines: &Arc<Mutex<Vec<String>>>) -> usize {
+            lines
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.contains(PROXY))
+                .count()
+        }
+
+        /// §11.4: behind a TLS-terminating proxy there is no certificate to bind, so a cert-bound
+        /// identity cannot sign in, and the server says why, once per connection.
+        #[tokio::test]
+        async fn none_under_a_cert_identitys_name_without_a_certificate_logs_why_once() {
+            let (_f, ids) = ids("proxy-none", cert_only());
+            let (log, lines) = captured();
+            let (mut handle, _stop) = connect_ssh(plain(&ids, log)).await;
+            for _ in 0..2 {
+                assert!(!handle.authenticate_none("alice").await.unwrap().success());
+            }
+            assert_eq!(proxy_lines(&lines), 1, "{:?}", lines.lock().unwrap());
+        }
+
+        /// The same for a key login of an identity that needs both factors.
+        #[tokio::test]
+        async fn a_key_of_a_both_factor_identity_without_a_certificate_logs_why() {
+            let (_f, ids) = ids("proxy-key", both());
+            let (log, lines) = captured();
+            let (mut handle, _stop) = connect_ssh(plain(&ids, log)).await;
+            assert!(!with_key(&mut handle, "", alice()).await.success());
+            assert_eq!(proxy_lines(&lines), 1, "{:?}", lines.lock().unwrap());
+        }
+
+        /// Key and password identities still work through the proxy, and say nothing about it.
+        #[tokio::test]
+        async fn key_identities_and_require_any_work_through_a_proxy_without_the_line() {
+            let (_f, keys) = ids("proxy-quiet", both());
+            let (log, lines) = captured();
+            let (mut handle, _stop) = connect_ssh(plain(&keys, log.clone())).await;
+            assert!(with_key(&mut handle, "", ci()).await.success());
+            let mut json = both();
+            json["alice"]["require"] = "any".into();
+            let (_f2, any) = ids("proxy-any", json);
+            let (mut handle, _stop) = connect_ssh(plain(&any, log)).await;
+            assert!(with_key(&mut handle, "", alice()).await.success());
+            assert_eq!(proxy_lines(&lines), 0, "{:?}", lines.lock().unwrap());
+        }
+
+        /// A certificate that binds nothing is a different failure: no proxy hint.
+        #[tokio::test]
+        async fn an_unbound_certificate_does_not_blame_a_proxy() {
+            let rig = Rig::new();
+            let (_f, ids) = ids("proxy-unbound", cert_only());
+            let (log, lines) = captured();
+            let options = Options {
+                log,
+                ..rig.options(&ids)
+            };
+            let (mut handle, _stop) = rig.connect(options, &rig.leaf("mallory.example.org")).await;
+            assert!(!handle.authenticate_none("alice").await.unwrap().success());
+            assert_eq!(proxy_lines(&lines), 0, "{:?}", lines.lock().unwrap());
         }
 
         /// §11.3: unbinding the certificate and reloading closes the live session with the line
