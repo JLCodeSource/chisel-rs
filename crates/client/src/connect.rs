@@ -1232,10 +1232,10 @@ async fn authenticate(session: &mut Handle<Handler>, opts: Options<'_>) -> Resul
 
 /// What bound a session, for the `Authenticated as identity` line: `key SHA256:…`,
 /// `certificate SHA256:…`, or both.
-fn credentials_text(identity: &chisel_core::identities::IdentityData) -> String {
-    let key = (!identity.key.is_empty()).then(|| format!("key {}", identity.key));
-    let cert = identity.cert.as_ref().map(|c| format!("certificate {c}"));
-    [key, cert]
+fn credentials_text(key: &str, certificate_sha256: Option<&str>) -> String {
+    let key = (!key.is_empty()).then(|| format!("key {key}"));
+    let bound = certificate_sha256.map(|c| format!("certificate {c}"));
+    [key, bound]
         .into_iter()
         .flatten()
         .collect::<Vec<_>>()
@@ -1319,7 +1319,7 @@ fn read_reply(
             log,
             "Authenticated as identity {} ({})",
             identity.name,
-            credentials_text(&identity)
+            credentials_text(&identity.key, agreed.certificate_sha256())
         );
     }
     Ok(agreed)

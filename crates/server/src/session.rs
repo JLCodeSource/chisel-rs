@@ -924,9 +924,11 @@ impl ChiselHandler {
             let data = identities::IdentityData {
                 name: principal.name.clone(),
                 key: principal.fingerprint.clone(),
-                cert: self.cert_login.as_ref().map(|c| c.fingerprint.clone()),
             };
-            answer.data.insert(name.to_owned(), data.to_value());
+            let bound = self.cert_login.as_ref().map(|c| c.fingerprint.as_str());
+            answer
+                .data
+                .insert(name.to_owned(), data.to_value_bound(bound));
         }
     }
 }

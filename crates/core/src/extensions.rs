@@ -210,7 +210,15 @@ impl Extensions {
         let data = self.data(crate::identities::CAPABILITY.name)?;
         let data: IdentityData = serde_json::from_value(data.clone()).ok()?;
         // A bound identity names the key or the certificate that bound it.
-        (!data.key.is_empty() || data.cert.is_some()).then_some(data)
+        (!data.key.is_empty() || self.certificate_sha256().is_some()).then_some(data)
+    }
+
+    /// The `SHA256:` fingerprint of the client certificate that bound this session's identity
+    /// (`identity` v2, decision 0006 §11.2); `None` for a key session.
+    pub fn certificate_sha256(&self) -> Option<&str> {
+        self.data(crate::identities::CAPABILITY.name)?
+            .get("Cert")?
+            .as_str()
     }
 
     /// The agreed version of extension `name`; `None` when it was not agreed.
@@ -245,10 +253,6 @@ pub struct IdentityData {
     /// for a session that signed in by certificate alone (decision 0006 §11.2).
     #[serde(rename = "Key", default, skip_serializing_if = "String::is_empty")]
     pub key: String,
-    /// The `SHA256:` fingerprint of the client certificate a session was bound by; absent for a
-    /// key session (`identity` v2, decision 0006 §11.2).
-    #[serde(rename = "Cert", default, skip_serializing_if = "Option::is_none")]
-    pub cert: Option<String>,
 }
 
 impl IdentityData {
@@ -256,6 +260,17 @@ impl IdentityData {
     #[doc(hidden)]
     pub fn to_value(&self) -> serde_json::Value {
         serde_json::to_value(self).expect("strings serialise")
+    }
+
+    /// [`Self::to_value`], with `Cert` for a session its client certificate bound (decision
+    /// 0006 §11.2). `Cert` is not a field: this struct's published fields cannot grow.
+    #[doc(hidden)]
+    pub fn to_value_bound(&self, sha256: Option<&str>) -> serde_json::Value {
+        let mut value = self.to_value();
+        if let Some(sha256) = sha256 {
+            value["Cert"] = sha256.into();
+        }
+        value
     }
 }
 
