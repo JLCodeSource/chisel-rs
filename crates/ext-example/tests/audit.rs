@@ -183,6 +183,9 @@ async fn two_different_audit_files_refuse_the_start() {
     let mut config = config(&files);
     config.audit = files.audit.path().into();
     config.mappings_audit = files.identities.path().into();
-    let err = Server::new(config).err().expect("refused").to_string();
+    let Err(err) = Server::new(config) else {
+        panic!("refused");
+    };
+    let err = err.to_string();
     assert!(err.contains("audit and mappings_audit"), "{err}");
 }

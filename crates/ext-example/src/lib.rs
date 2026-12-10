@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chisel_core::ext::{
-    BoxFuture, Capability, Decision, Error, ExtChannel, Refusal, RefusalCode, Reply,
-    ServerExtension, SessionCtx,
+    AuditEvent, AuditOutcome, BoxFuture, Capability, Decision, Error, ExtChannel, Refusal,
+    RefusalCode, Reply, ServerExtension, SessionCtx,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -68,7 +68,7 @@ impl ServerExtension for Example {
 
     fn global_request<'a>(
         &'a self,
-        _ctx: &'a SessionCtx,
+        ctx: &'a SessionCtx,
         local: &'a str,
         payload: &'a [u8],
     ) -> BoxFuture<'a, Result<Reply, Refusal>> {
@@ -79,6 +79,10 @@ impl ServerExtension for Example {
             if self.hang.load(Ordering::Relaxed) {
                 std::future::pending::<()>().await;
             }
+            ctx.audit(
+                AuditEvent::new("echo", AuditOutcome::Ok)
+                    .with_detail(format!("{} bytes", payload.len())),
+            );
             Ok(Reply::new(payload.to_vec()))
         })
     }

@@ -23,7 +23,7 @@ pub struct Settings {
     /// `--mappings-allow-privileged`: rules' port ranges include ports below 1024.
     pub allow_privileged: bool,
     /// `--mappings-audit`.
-    pub audit: Option<AuditFile>,
+    pub audit: Option<std::sync::Arc<AuditFile>>,
     /// How forward mappings resolve a host name.
     pub resolve: Resolve,
 }

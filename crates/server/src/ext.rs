@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use chisel_core::ext::{
-    BoxFuture, Capability, Decision, ExtChannel, PolicyStore, Principal, ServerExtension,
-    SessionCtx, SessionFacts,
+    AuditSink, BoxFuture, Capability, Decision, ExtChannel, PolicyStore, Principal,
+    ServerExtension, SessionCtx, SessionFacts,
 };
 use chisel_core::extensions::{Answer, Offer};
 use chisel_core::log::Logger;
@@ -36,6 +36,8 @@ pub(crate) struct Host {
     max_channels: usize,
     /// Where the identities publish the extensions' policy sections (0016 §6).
     policy: Arc<PolicyStore>,
+    /// Where every context's `audit` goes (0016 §7).
+    audit: Option<Arc<dyn AuditSink>>,
 }
 
 impl Host {
@@ -56,6 +58,7 @@ impl Host {
             channels: Arc::default(),
             max_channels,
             policy: Arc::default(),
+            audit: None,
         }
     }
 
@@ -66,15 +69,26 @@ impl Host {
         self
     }
 
+    /// Hand every session's context `sink` to audit through.
+    #[must_use]
+    pub(crate) fn with_audit(mut self, sink: Arc<dyn AuditSink>) -> Host {
+        self.audit = Some(sink);
+        self
+    }
+
     /// The context of `who`'s session for the extension `name` agreed at `version` (0 before
     /// then), reading `name`'s sections.
     pub(crate) fn context(&self, who: &Who, name: &str, version: u32) -> SessionCtx {
-        SessionCtx::new(
+        let ctx = SessionCtx::new(
             who.id,
             who.principal.clone(),
             SessionFacts::new(who.peer, version).with_post_quantum(who.post_quantum),
         )
-        .with_policy(self.policy.handle(name))
+        .with_policy(self.policy.handle(name));
+        match &self.audit {
+            Some(sink) => ctx.with_audit(sink.clone(), name),
+            None => ctx,
+        }
     }
 
     /// The enabled extensions' capabilities, as the negotiation lists them.
