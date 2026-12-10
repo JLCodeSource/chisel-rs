@@ -18,7 +18,7 @@ Parsed as text, like the other workflow guards.
 import re
 import unittest
 
-from workflow_jobs import WORKFLOWS, jobs, top
+from workflow_jobs import all_workflows, jobs, top
 from workflow_steps import run_blocks, steps
 
 # Jobs that push with the checkout's token, so their checkout keeps it: (workflow, job).
@@ -30,7 +30,7 @@ USES = re.compile(r"(?m)^ *(?:- )?uses: *(\S+)(?: *#(.*))?$")
 
 
 def workflows():
-    return {p.name: p.read_text() for p in sorted(WORKFLOWS.glob("*.yml"))}
+    return {p.name: p.read_text() for p in all_workflows()}
 
 
 def pins():

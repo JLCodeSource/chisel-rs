@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import vpn_bench as vb
-from workflow_jobs import job
+from workflow_jobs import job, workflow
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -245,7 +245,7 @@ class Report(unittest.TestCase):
 
 
 class Workflow(unittest.TestCase):
-    ALL = (ROOT / ".github" / "workflows" / "nightly.yml").read_text()
+    ALL = workflow("nightly.yml")
     TEXT = job(ALL, "vpn-bench")
 
     def test_it_runs_by_hand_and_weekly_and_never_on_pull_requests(self):
