@@ -509,7 +509,8 @@ pub(crate) async fn run(
     }
 }
 
-#[cfg(test)]
+// Linux only: the rest of 127.0.0.0/8 is not bound on macOS.
+#[cfg(all(test, target_os = "linux"))]
 mod e2e;
 
 #[cfg(test)]

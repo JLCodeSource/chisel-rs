@@ -83,8 +83,6 @@ async fn client(
 
 /// An allowed answer from the offerer's LAN arrives on the consumer's network; one for a
 /// service type the offer did not ask for, and one that names a host outside the offer, do not.
-// Linux only: the rest of 127.0.0.0/8 is not bound on macOS.
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_answer_crosses_to_a_consumer_that_opted_in_and_the_rest_are_dropped() {
     let (lab_key, alice_key) = (test_keys::ed25519(), test_keys::ed25519());
