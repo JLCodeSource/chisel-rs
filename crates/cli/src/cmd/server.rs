@@ -603,6 +603,18 @@ mod tests {
         assert_eq!(default.mappings_max, 1024);
     }
 
+    /// 0016 Q3: `--audit` is the one audit file; it needs no extension domain.
+    #[test]
+    fn audit_sets_the_config_and_needs_only_extended() {
+        let args = ServerArgs {
+            audit: Some("audit.jsonl".into()),
+            ..ServerArgs::default()
+        };
+        assert_eq!(args.extension_flags(), ["--audit"]);
+        assert!(args.domain_flags().is_empty());
+        assert_eq!(config_of(&args).audit, "audit.jsonl");
+    }
+
     /// B-204: the login-throttle flags are extension flags and reach the config.
     #[test]
     fn login_throttle_flags_are_extension_flags_passed_to_the_config() {
