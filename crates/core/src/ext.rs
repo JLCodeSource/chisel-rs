@@ -211,6 +211,19 @@ pub enum RefusalCode {
     Internal,
 }
 
+/// `text` without control characters, cut to `max` bytes at a character boundary: what the
+/// core lets an extension put in front of a peer or into a log.
+fn clean(text: &str, max: usize) -> String {
+    let mut clean = String::new();
+    for c in text.chars().filter(|c| !c.is_control()) {
+        if clean.len() + c.len_utf8() > max {
+            break;
+        }
+        clean.push(c);
+    }
+    clean
+}
+
 /// The most bytes of a refusal's message that reach the peer.
 const PEER_MESSAGE_MAX: usize = 200;
 
@@ -227,16 +240,9 @@ pub struct Refusal {
 impl Refusal {
     /// A refusal; the message is stripped of control characters and cut to 200 bytes.
     pub fn new(code: RefusalCode, peer_message: impl AsRef<str>) -> Refusal {
-        let mut message = String::new();
-        for c in peer_message.as_ref().chars().filter(|c| !c.is_control()) {
-            if message.len() + c.len_utf8() > PEER_MESSAGE_MAX {
-                break;
-            }
-            message.push(c);
-        }
         Refusal {
             code,
-            peer_message: message,
+            peer_message: clean(peer_message.as_ref(), PEER_MESSAGE_MAX),
             detail: None,
         }
     }

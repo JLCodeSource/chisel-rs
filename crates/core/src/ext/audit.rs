@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use super::{Principal, RefusalCode, is_identifier};
+use super::{Principal, RefusalCode, clean, is_identifier};
 
 /// The most bytes of an event's detail or remote.
 const TEXT_MAX: usize = 200;
@@ -42,14 +42,14 @@ impl AuditEvent {
     /// Why, or what happened: stripped of control characters and cut to 200 bytes.
     #[must_use]
     pub fn with_detail(mut self, detail: impl AsRef<str>) -> AuditEvent {
-        self.detail = Some(clean(detail.as_ref()));
+        self.detail = Some(clean(detail.as_ref(), TEXT_MAX));
         self
     }
 
     /// What the operation was about, such as a destination: cleaned like the detail.
     #[must_use]
     pub fn with_remote(mut self, remote: impl AsRef<str>) -> AuditEvent {
-        self.remote = Some(clean(remote.as_ref()));
+        self.remote = Some(clean(remote.as_ref(), TEXT_MAX));
         self
     }
 
@@ -68,17 +68,6 @@ impl AuditEvent {
     pub fn remote(&self) -> Option<&str> {
         self.remote.as_deref()
     }
-}
-
-fn clean(text: &str) -> String {
-    let mut clean = String::new();
-    for c in text.chars().filter(|c| !c.is_control()) {
-        if clean.len() + c.len_utf8() > TEXT_MAX {
-            break;
-        }
-        clean.push(c);
-    }
-    clean
 }
 
 /// Where a host writes audit events.
