@@ -17,10 +17,13 @@ use serde_json::{Map, Value};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, ReadHalf, WriteHalf};
 
 mod audit;
+mod counters;
 pub mod policy;
 mod sections;
 use audit::Auditor;
 pub use audit::{AuditEvent, AuditOutcome, AuditSink};
+pub(crate) use counters::report as counter_report;
+pub use counters::{Counter, Counters};
 use sections::Sections;
 pub use sections::{ExtPolicy, PolicyHandle, PolicyStore, Staged};
 
@@ -557,6 +560,7 @@ pub struct SessionCtx {
     facts: Arc<SessionFacts>,
     policy: Option<PolicyHandle>,
     auditor: Option<Auditor>,
+    counters: Option<Arc<Counters>>,
 }
 
 impl SessionCtx {
@@ -568,6 +572,7 @@ impl SessionCtx {
             facts: Arc::new(facts),
             policy: None,
             auditor: None,
+            counters: None,
         }
     }
 
@@ -597,6 +602,24 @@ impl SessionCtx {
             auditor
                 .sink
                 .record(self.id, self.principal.as_ref(), &auditor.extension, &event);
+        }
+    }
+
+    /// Count in `counters`, the extension's own.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_counters(mut self, counters: Arc<Counters>) -> SessionCtx {
+        self.counters = Some(counters);
+        self
+    }
+
+    /// The extension's counter `name` (lowercase letters, digits and `-`), shared by its
+    /// sessions and shown with the process stats (0016 §7). Without a host, or past 32
+    /// names, one that reports nothing.
+    pub fn counter(&self, name: &str) -> Counter {
+        match &self.counters {
+            Some(counters) => counters.counter(name),
+            None => Counter::default(),
         }
     }
 

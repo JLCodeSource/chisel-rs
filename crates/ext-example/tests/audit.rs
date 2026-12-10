@@ -189,3 +189,22 @@ async fn two_different_audit_files_refuse_the_start() {
     let err = err.to_string();
     assert!(err.contains("audit and mappings_audit"), "{err}");
 }
+
+/// Q4: what the example counts shows with the process stats. Five echoes: no other test of
+/// this file does as many, and the counts are each server's own.
+#[tokio::test]
+async fn the_echoes_are_counted_for_the_stats() {
+    let key = chisel_test_keys::ed25519();
+    let files = Files::new("audit-count", &key);
+    let server = start(config(&files)).await;
+    let (first, second) = (session(&server, &key).await, session(&server, &key).await);
+    for handle in [&first, &first, &second, &second, &second] {
+        echo(handle, b"x").await;
+    }
+    let lines = chisel_core::signal::extension_stats();
+    assert!(
+        lines.contains(&"extension example: echoes=5".to_owned()),
+        "{lines:?}"
+    );
+    server.close();
+}
