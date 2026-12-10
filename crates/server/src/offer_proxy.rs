@@ -636,18 +636,7 @@ mod tests {
         assert_eq!(socks_connect(addr, "8.8.8.8:53").await.0, 3);
         let (addr2, _f, _g2) = proxy(true, &[]).await;
         assert_eq!(socks_connect(addr2, "10.8.0.7:22").await.0, 2);
-        let mut conn = TcpStream::connect(addr).await.unwrap();
-        conn.write_all(&[5, 1, 0]).await.unwrap();
-        let mut method = [0u8; 2];
-        conn.read_exact(&mut method).await.unwrap();
-        let name = b"db.internal";
-        let mut req = vec![5, 1, 0, 3, name.len() as u8];
-        req.extend(name);
-        req.extend(22u16.to_be_bytes());
-        conn.write_all(&req).await.unwrap();
-        let mut reply = [0u8; 10];
-        conn.read_exact(&mut reply).await.unwrap();
-        assert_eq!(reply[1], 8);
+        assert_eq!(socks_connect_name(addr, "db.internal", 22).await.0, 8);
         assert!(fake.opened.lock().unwrap().is_empty());
     }
 
@@ -704,6 +693,12 @@ mod tests {
         conn.write_all(&[5, 1, 0]).await.unwrap();
         let mut method = [0u8; 2];
         conn.read_exact(&mut method).await.unwrap();
+        let relay = relay_address(&mut conn).await;
+        (conn, relay)
+    }
+
+    /// A `UDP ASSOCIATE` on a greeted connection: the relay's address, from the reply.
+    async fn relay_address(conn: &mut TcpStream) -> std::net::SocketAddr {
         conn.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
             .await
             .unwrap();
@@ -711,7 +706,7 @@ mod tests {
         conn.read_exact(&mut reply).await.unwrap();
         assert_eq!(reply[1], 0, "UDP ASSOCIATE refused: {reply:?}");
         let port = u16::from_be_bytes([reply[8], reply[9]]);
-        (conn, std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+        std::net::SocketAddr::from(([127, 0, 0, 1], port))
     }
 
     /// A SOCKS5 UDP datagram to the IPv4 `dst`.
@@ -976,14 +971,8 @@ mod tests {
         let associate_as = |user: &'static str, pass: &'static str| async move {
             let mut ctl = TcpStream::connect(addr).await.unwrap();
             socks_login(&mut ctl, &[2], Some((user, pass))).await;
-            ctl.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
-                .await
-                .unwrap();
-            let mut reply = [0u8; 10];
-            ctl.read_exact(&mut reply).await.unwrap();
-            assert_eq!(reply[1], 0);
-            let port = u16::from_be_bytes([reply[8], reply[9]]);
-            (ctl, std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+            let relay = relay_address(&mut ctl).await;
+            (ctl, relay)
         };
         let (bob, bob_relay) = associate_as("bob", "hunter2").await;
         app.send_to(&udp_packet("10.8.0.7:80", b"x"), bob_relay)
