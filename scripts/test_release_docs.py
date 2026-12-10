@@ -119,19 +119,22 @@ def workspace_minor():
     return ".".join(workspace_version().split(".")[:2])
 
 
-def release_section():
-    """The changelog section of the workspace version."""
-    return changelog_section(workspace_version())
-
-
 def changelog_section(version):
     text = read("CHANGELOG.md")
     m = re.search(rf"(?ms)^## \[{re.escape(version)}\].*?(?=^## \[|\Z)", text)
     return m.group(0) if m else ""
 
 
-class ReleaseNotes(unittest.TestCase):
-    """The v0.3.0 release notes (crs-jx96): the section exists, is grouped, and links its PRs."""
+def links_in(section):
+    """The pull request numbers `section` links in full; fails on a bare or mislabelled one."""
+    links = re.findall(r"\[#(\d+)\]\(https://github\.com/JLCodeSource/chisel-rs/pull/(\d+)\)", section)
+    assert all(a == b for a, b in links), "a link's text and number differ"
+    assert not re.search(r"#\d{3}\b", re.sub(r"\[#\d+\]\([^)]*\)", "", section)), "a bare PR number"
+    return {int(a) for a, _ in links}
+
+
+class CurrentRelease(unittest.TestCase):
+    """Holds for whichever version the workspace is at."""
 
     def test_the_changelog_has_a_section_for_the_workspace_version(self):
         version = workspace_version()
@@ -143,19 +146,6 @@ class ReleaseNotes(unittest.TestCase):
         m = re.search(r"(?ms)^## \[Unreleased\](.*?)(?=^## \[)", text)
         body = m.group(1) if m else ""
         self.assertNotRegex(body, r"(?m)^- ", "entries under [Unreleased] belong in the release section")
-
-    def test_the_section_is_grouped_and_names_the_features(self):
-        section = release_section()
-        self.assertGreaterEqual(len(re.findall(r"(?m)^### ", section)), 6)
-        for needle in ("--control", "named pipe", "VPN", "TUN", "chain", "throttl", "SBOM", "deny"):
-            self.assertIn(needle, section)
-
-    def test_the_section_links_pull_requests_in_full(self):
-        section = release_section()
-        links = re.findall(r"\[#(\d+)\]\(https://github\.com/JLCodeSource/chisel-rs/pull/(\d+)\)", section)
-        self.assertGreaterEqual(len(links), 40)
-        self.assertTrue(all(a == b for a, b in links), "a link's text and number differ")
-        self.assertNotRegex(re.sub(r"\[#\d+\]\([^)]*\)", "", section), r"#\d{3}\b")
 
     def test_the_readme_embedding_snippet_names_the_current_minor(self):
         minor = workspace_minor()
@@ -174,16 +164,78 @@ class ReleaseNotes(unittest.TestCase):
         for needle in ("--control", "named pipe", "reverse", "TUN", "deny"):
             self.assertIn(needle, section)
 
+
+class ReleaseNotes030(unittest.TestCase):
+    """The v0.3.0 release notes (crs-jx96): grouped, with every PR linked."""
+
+    def setUp(self):
+        self.section = changelog_section("0.3.0")
+
+    def test_the_section_is_dated_with_the_tag(self):
+        self.assertTrue(self.section.startswith("## [0.3.0] - 2026-12-07\n"))
+
+    def test_the_section_is_grouped_and_names_the_features(self):
+        self.assertGreaterEqual(len(re.findall(r"(?m)^### ", self.section)), 6)
+        for needle in ("--control", "named pipe", "VPN", "TUN", "chain", "throttl", "SBOM", "deny"):
+            self.assertIn(needle, self.section)
+
+    def test_the_section_links_pull_requests_in_full(self):
+        self.assertGreaterEqual(len(links_in(self.section)), 40)
+
     def test_the_section_covers_the_late_prs_and_keeps_no_pending_list(self):
         """Release prep lists every PR that landed after the first draft (crs-jx96)."""
-        section = release_section()
-        self.assertNotIn("Pending when", section)
-        for pr in (308, 313, 316, 317, 318, 320, 321, 322, 325, 327, 328):
-            self.assertIn(f"/pull/{pr})", section, f"PR {pr} is missing from the release section")
+        self.assertNotIn("Pending when", self.section)
+        late = {308, 313, 316, 317, 318, 320, 321, 322, 325, 327, 328}
+        self.assertEqual(late - links_in(self.section), set())
 
     def test_the_tun_fd_flag_is_not_described_as_missing(self):
         self.assertNotIn("has no `--vpn-tun` flag", read("docs/vpn.md"))
-        self.assertIn("--vpn-tun-fd", release_section())
+        self.assertIn("--vpn-tun-fd", self.section)
+
+
+# Every pull request merged into dev after the v0.3.0 tag (crs-2o12).
+MERGED_FOR_040 = """330 331 332 333 334 335 336 337 338 339 340 341 342 343 344 345 346 347 348 349 350 351 352
+353 354 355 356 357 358 359 360 361 362 363 364 365 366 367 368 369 370 371 374 375 376"""
+
+
+class ReleaseNotes040(unittest.TestCase):
+    """The v0.4.0 release notes (crs-2o12)."""
+
+    def setUp(self):
+        self.section = changelog_section("0.4.0")
+
+    def test_the_workspace_is_at_0_4_0(self):
+        self.assertEqual(workspace_version(), "0.4.0")
+
+    def test_the_section_is_grouped_and_names_the_features(self):
+        self.assertGreaterEqual(len(re.findall(r"(?m)^### ", self.section)), 5)
+        for needle in ("--require-pq", "mTLS", "DNS", "discovery", "ping", "reload", "QUIC", "`ext`"):
+            self.assertIn(needle, self.section)
+
+    def test_every_merged_pull_request_is_linked(self):
+        wanted = {int(n) for n in MERGED_FOR_040.split()}
+        self.assertEqual(wanted - links_in(self.section), set())
+
+    def test_unfinished_work_is_listed_as_experimental_and_off(self):
+        m = re.search(r"(?ms)^### Experimental.*?(?=^### |\Z)", self.section)
+        self.assertTrue(m, "no '### Experimental' group")
+        for needle in ("off by default", "QUIC", "`ext`", "certificate"):
+            self.assertIn(needle, m.group(0))
+
+
+class ForkVersion(unittest.TestCase):
+    """crs-2o12: a published chisel-rs-russh version is never re-patched. Patch 17 landed after
+    0.65.5 was published, and publishing skips a version crates.io already has."""
+
+    def test_the_fork_version_carries_every_patch(self):
+        notes = read("vendor/russh/CHISEL_PATCHES.md")
+        version = re.search(r'(?m)^version = "([^"]+)"', read("vendor/russh/Cargo.toml")).group(1)
+        highest = max(int(n) for n in re.findall(r"(?m)^### (\d+)\. ", notes))
+        history = " ".join(notes.split("## Patches")[0].split())
+        self.assertRegex(history, rf"{re.escape(version)} \(chisel-rs [\d.]+\) adds (\d+ to )?{highest}\b")
+        self.assertNotIn("Unreleased: it goes out with", notes)
+        root = re.search(r'(?m)^russh = \{ package = "chisel-rs-russh", version = "([^"]+)"', read("Cargo.toml"))
+        self.assertEqual(root.group(1), version)
 
 
 if __name__ == "__main__":
