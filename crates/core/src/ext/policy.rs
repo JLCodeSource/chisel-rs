@@ -147,16 +147,21 @@ impl From<core::Denial> for Denial {
     }
 }
 
-impl fmt::Display for Denial {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
+impl From<Denial> for core::Denial {
+    fn from(d: Denial) -> core::Denial {
+        match d {
             Denial::InternalAddress => core::Denial::InternalAddress,
             Denial::Deny { global, index } => core::Denial::Deny { global, index },
             Denial::NoAllowRule => core::Denial::NoAllowRule,
             Denial::PortProto => core::Denial::PortProto,
             Denial::GlobalAllow => core::Denial::GlobalAllow,
         }
-        .fmt(f)
+    }
+}
+
+impl fmt::Display for Denial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        core::Denial::from(*self).fmt(f)
     }
 }
 
