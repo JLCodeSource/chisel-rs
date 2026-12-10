@@ -18,7 +18,7 @@ def read(name):
 
 class ReleaseDocs(unittest.TestCase):
     def test_workspace_version_matches_the_newest_changelog_entry(self):
-        cargo = re.search(r'(?m)^version = "([^"]+)"', read("Cargo.toml")).group(1)
+        cargo = workspace_version()
         entries = re.findall(r"(?m)^## \[(\d+\.\d+\.\d+)\]", read("CHANGELOG.md"))
         self.assertTrue(entries, "CHANGELOG.md has no '## [x.y.z]' entry")
         if cargo != entries[0]:
@@ -31,7 +31,7 @@ class ReleaseDocs(unittest.TestCase):
 
     def test_internal_crate_pins_are_the_workspace_version(self):
         text = read("Cargo.toml")
-        cargo = re.search(r'(?m)^version = "([^"]+)"', text).group(1)
+        cargo = workspace_version()
         pins = re.findall(r'(?m)^chisel-\w+ = \{ package = "chisel-rs-\w+", version = "=([^"]+)"', text)
         self.assertEqual(len(pins), 4)
         self.assertEqual(set(pins), {cargo})
