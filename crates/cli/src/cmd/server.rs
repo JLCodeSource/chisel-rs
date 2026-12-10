@@ -143,6 +143,18 @@ pub struct ServerArgs {
     /// Offer only hybrid post-quantum key exchange, in SSH and in TLS; requires --extended.
     #[arg(long)]
     pub require_pq: bool,
+    /// Serve the read-only node admin API (decision 0015); requires --extended ($CHISEL_ADMIN).
+    #[arg(long)]
+    pub admin: bool,
+    /// A display label for this node in the admin API; requires --admin.
+    #[arg(long)]
+    pub admin_name: Option<String>,
+    /// The longest an admin grant may last, in days (default 30); requires --admin.
+    #[arg(long)]
+    pub admin_max_grant: Option<u32>,
+    /// The admin audit file (default beside --identities); requires --admin.
+    #[arg(long)]
+    pub admin_audit: Option<String>,
     /// Serve a QUIC data path on the UDP port with the TCP port's number; requires --extended
     /// and --extension-domain.
     #[arg(long)]
@@ -657,6 +669,40 @@ mod tests {
             (default.login_throttle, default.max_unauthenticated),
             (5, 32)
         );
+    }
+
+    /// Decision 0015 §2, §15: `--admin` and its settings are extension flags passed to the
+    /// config, and `$CHISEL_ADMIN` turns `--admin` on.
+    #[test]
+    fn admin_flags_are_extension_flags_passed_to_the_config() {
+        let args = ServerArgs {
+            admin: true,
+            admin_name: Some("gw-a".into()),
+            admin_max_grant: Some(7),
+            admin_audit: Some("audit.jsonl".into()),
+            ..ServerArgs::default()
+        };
+        assert_eq!(
+            args.extension_flags(),
+            [
+                "--admin",
+                "--admin-name",
+                "--admin-max-grant",
+                "--admin-audit"
+            ]
+        );
+        let config = config_of(&args);
+        assert!(config.admin);
+        assert_eq!(config.admin_name, "gw-a");
+        assert_eq!(config.admin_max_grant, 7);
+        assert_eq!(config.admin_audit, "audit.jsonl");
+        let off = config_of(&ServerArgs::default());
+        assert!(!off.admin);
+        assert_eq!(off.admin_max_grant, 30);
+        let env = super::config(&ServerArgs::default(), std::time::Duration::ZERO, &|k| {
+            (k == "CHISEL_ADMIN").then(|| "1".to_owned())
+        });
+        assert!(env.admin);
     }
 
     /// crs-nuc5: `--require-pq` is an extension flag (decision 0005 §1: it has no Go

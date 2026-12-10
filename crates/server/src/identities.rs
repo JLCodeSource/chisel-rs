@@ -186,6 +186,17 @@ impl Identities {
         Ok(identities)
     }
 
+    /// [`load`](Identities::load) on a node with `--admin` and grants of at most `max_days`.
+    #[cfg(test)]
+    pub(crate) fn load_admin(
+        path: &str,
+        users: Arc<Users>,
+        log: Logger,
+        _max_days: u32,
+    ) -> Result<Identities, String> {
+        Identities::load(path, users, log, None)
+    }
+
     /// Re-read the file. On error the previous index stays (as for the authfile); on success
     /// subscribers are notified.
     pub fn reload(&self) -> Result<(), String> {
@@ -616,6 +627,55 @@ pub(crate) mod tests {
                 "server: 2 identities, 3 keys".to_string(),
             ]
         );
+    }
+
+    /// 0015 §2: without `--admin` the `admin` field is refused, never ignored.
+    #[test]
+    fn an_admin_field_is_refused_without_admin() {
+        let file = File::new(
+            "admin-off",
+            &serde_json::json!({"alice": {"keys": [alice().line], "admin": {"role": "reader"}}}),
+        );
+        let err =
+            Identities::load(file.path(), Arc::default(), crate::log::stderr(), None).unwrap_err();
+        assert_eq!(
+            err,
+            "Invalid identities file: identity \"alice\": admin is not enabled (--admin)"
+        );
+    }
+
+    /// 0015 §2, §7: a grant longer than `--admin-max-grant` fails the load; one in range, and
+    /// one already expired, load, and each admin identity is logged.
+    #[test]
+    fn admin_grants_are_bounded_and_logged() {
+        let grant = |days: i64| {
+            let not_after = jiff::Timestamp::now() + jiff::Span::new().hours(days * 24);
+            serde_json::json!({"alice": {"keys": [alice().line], "admin": {
+                "role": "operator", "scopes": ["policy"], "not_after": not_after.to_string(),
+            }}})
+        };
+        let file = File::new("admin-max", &grant(40));
+        let (log, lines) = captured();
+        let err = Identities::load_admin(file.path(), Arc::default(), log, 30).unwrap_err();
+        assert!(
+            err.contains("alice") && err.contains("more than 30 days"),
+            "{err}"
+        );
+        file.rewrite(&grant(7).to_string());
+        let (log, lines2) = captured();
+        let ids = Identities::load_admin(file.path(), Arc::default(), log, 30).unwrap();
+        assert!(ids.get("alice").unwrap().admin.is_some());
+        let logged = lines2.lock().unwrap().clone();
+        assert!(
+            logged.iter().any(|l| l.contains("admin identity alice")
+                && l.contains(&alice().fingerprint)
+                && l.contains("operator")
+                && l.contains("policy")),
+            "{logged:?}"
+        );
+        drop(lines);
+        file.rewrite(&grant(-1).to_string());
+        ids.reload().unwrap();
     }
 
     /// T-ID-4, T-MAP-5: a file anyone can write, or group or others can read, is warned

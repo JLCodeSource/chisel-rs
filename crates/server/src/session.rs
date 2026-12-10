@@ -142,6 +142,8 @@ pub struct Options {
     pub require_pq: bool,
     /// `--extended`: what this server negotiates; `None` answers no offer (decision 0005).
     pub extensions: Option<Negotiation>,
+    /// `--admin` (decision 0015): the node admin API. `None`: not offered.
+    pub admin: Option<Arc<crate::admin::Hub>>,
     /// The enabled extensions of the extension API (decision 0016); `None`: none.
     #[cfg(feature = "ext")]
     pub ext: Option<Arc<crate::ext::Host>>,
@@ -219,6 +221,7 @@ impl Default for Options {
             socks5: false,
             require_pq: false,
             extensions: None,
+            admin: None,
             #[cfg(feature = "ext")]
             ext: None,
             users: Arc::default(),

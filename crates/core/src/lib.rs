@@ -6,6 +6,9 @@
 //! through `chisel_rs::server` and `chisel_rs::client` instead.
 #![deny(unsafe_code)]
 
+/// The node admin API (decision 0015).
+#[doc(hidden)]
+pub mod admin;
 #[cfg(test)]
 mod build_version;
 /// Fleet admin (decision 0015): so far the signed config bundle, a library nothing serves yet.

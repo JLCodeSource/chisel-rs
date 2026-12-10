@@ -124,6 +124,17 @@ pub struct Config {
     /// restriction of what the server offers, so it is not an extension and works with or
     /// without `extended`.
     pub require_pq: bool,
+    /// Serve the read-only node admin API to identities with an `admin` grant (decision 0015),
+    /// on the `admin@D` channel of their own session. An extension setting: needs `extended`,
+    /// `extension_domain` and `identities`. Off by default.
+    pub admin: bool,
+    /// A display label for this node in the admin API's `describe`. Needs `admin`.
+    pub admin_name: String,
+    /// The longest an admin grant's `not_after` may be, in days. Default 30. Needs `admin`.
+    pub admin_max_grant: u32,
+    /// The admin audit file, one JSON object per line; empty: beside the identities file,
+    /// `<identities>.admin-audit.jsonl`. Needs `admin`.
+    pub admin_audit: String,
     /// The extensions this binary registers (decision 0016 §3). Registered ones are checked;
     /// only those named in `enabled_extensions` run. Needs the `ext` feature.
     #[cfg(feature = "ext")]
@@ -185,6 +196,10 @@ impl std::fmt::Debug for Config {
             .field("vpn_pool", &self.vpn_pool)
             .field("vpn_dns", &self.vpn_dns)
             .field("require_pq", &self.require_pq)
+            .field("admin", &self.admin)
+            .field("admin_name", &self.admin_name)
+            .field("admin_max_grant", &self.admin_max_grant)
+            .field("admin_audit", &self.admin_audit)
             .field("quic", &self.quic)
             .field("quic_advertise", &self.quic_advertise);
         #[cfg(feature = "ext")]
@@ -238,6 +253,10 @@ impl Default for Config {
             vpn_offer_max_flows: DEFAULT_MAX_FLOWS,
             vpn_offer_hold: OFFER_HOLD,
             require_pq: false,
+            admin: false,
+            admin_name: String::new(),
+            admin_max_grant: 30,
+            admin_audit: String::new(),
             #[cfg(feature = "ext")]
             extensions: Vec::new(),
             #[cfg(feature = "ext")]
@@ -1011,6 +1030,7 @@ impl Server {
             tls,
             backend: self.backend.clone(),
             extensions: self.extensions.clone(),
+            admin: None,
             #[cfg(feature = "ext")]
             ext: Some(self.ext_host.clone()),
             mappings: self.mappings.clone(),
@@ -1644,6 +1664,63 @@ mod tests {
             Err(super::Error::Extension(e)) => assert_eq!(e, "vpn_policy requires identities"),
             Err(e) => panic!("{e}"),
             Ok(_) => panic!("accepted without identities"),
+        }
+    }
+
+    /// 0015 §2: `--admin` is an extension setting with wire names, for key identities only,
+    /// and its own settings need it.
+    #[test]
+    fn admin_settings_need_extended_a_domain_identities_and_admin() {
+        let refused = |config: Config| match Server::new(config) {
+            Err(super::Error::Extension(e)) => e,
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("accepted"),
+        };
+        let base = Config {
+            key_seed: "admin".into(),
+            admin: true,
+            ..Config::default()
+        };
+        assert_eq!(refused(base.clone()), "admin requires extended");
+        let extended = Config {
+            extended: true,
+            ..base
+        };
+        assert_eq!(refused(extended.clone()), "admin requires extension_domain");
+        assert_eq!(
+            refused(Config {
+                extension_domain: "example.org".into(),
+                ..extended.clone()
+            }),
+            "admin requires identities"
+        );
+        for (name, config) in [
+            (
+                "admin_name",
+                Config {
+                    admin: false,
+                    admin_name: "gw".into(),
+                    ..extended.clone()
+                },
+            ),
+            (
+                "admin_max_grant",
+                Config {
+                    admin: false,
+                    admin_max_grant: 3,
+                    ..extended.clone()
+                },
+            ),
+            (
+                "admin_audit",
+                Config {
+                    admin: false,
+                    admin_audit: "a.jsonl".into(),
+                    ..extended.clone()
+                },
+            ),
+        ] {
+            assert_eq!(refused(config), format!("{name} requires admin"));
         }
     }
 
