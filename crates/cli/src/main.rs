@@ -109,3 +109,85 @@ fn run(cli: Cli) -> Result<(), String> {
         None => Err("a command is required".into()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The command lines of every topic screen, `\\` continuations joined.
+    fn examples() -> Vec<String> {
+        let topics = help::for_args(&["help".into(), "topics".into()], "v")
+            .expect("`chisel help topics` lists the topics");
+        let mut found = Vec::new();
+        for topic in topics.split_whitespace() {
+            let args = ["help".to_string(), topic.to_string()];
+            let text = help::for_args(&args, "v").expect("every listed topic has a screen");
+            let joined = text.replace(" \\\n", " ");
+            found.extend(
+                joined
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("    chisel "))
+                    .map(str::to_string),
+            );
+        }
+        found
+    }
+
+    /// crs-7s0m: an example that does not work is worse than none.
+    #[test]
+    fn every_help_example_is_a_valid_command_line() {
+        for line in examples() {
+            let args: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+            let cli = parse(&args).unwrap_or_else(|e| panic!("chisel {line}: {e}"));
+            let command = cli.command.expect("a subcommand");
+            assert_eq!(command.check_extension_flags(), Ok(()), "chisel {line}");
+        }
+    }
+
+    /// crs-7s0m: every flag Go does not have appears in some topic's example.
+    #[test]
+    fn every_extension_flag_has_an_example() {
+        let words: Vec<String> = examples()
+            .iter()
+            .flat_map(|l| l.split_whitespace().map(str::to_string))
+            .collect();
+        let root = Cli::command();
+        for name in ["server", "client", "mapping"] {
+            let Some(sub) = root.find_subcommand(name) else {
+                continue;
+            };
+            let go = help::for_args(&[name.into(), "--help".into()], "v").unwrap_or_default();
+            let go = go.split("chisel-rs extensions:").next().unwrap_or_default();
+            for flag in sub.get_arguments().filter_map(|a| a.get_long()) {
+                let flag = format!("--{flag}");
+                if name != "mapping" && go.contains(&flag) {
+                    continue;
+                }
+                assert!(
+                    flag == "--help" || words.contains(&flag),
+                    "{name} {flag} has no example in any help topic"
+                );
+            }
+        }
+    }
+
+    /// crs-7s0m: a command's `--help` lists every flag it takes.
+    #[test]
+    fn every_flag_is_in_its_commands_help() {
+        let root = Cli::command();
+        for name in ["server", "client"] {
+            let sub = root.find_subcommand(name).expect("subcommand");
+            let help = help::for_args(&[name.into(), "--help".into()], "v").expect("help");
+            let listed: Vec<&str> = help
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                .collect();
+            for flag in sub.get_arguments().filter_map(|a| a.get_long()) {
+                let flag = format!("--{flag}");
+                assert!(
+                    listed.contains(&flag.as_str()),
+                    "{name} --help does not list {flag}"
+                );
+            }
+        }
+    }
+}
