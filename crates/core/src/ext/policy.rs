@@ -37,7 +37,7 @@ impl fmt::Display for Rule {
 /// grant allows nothing, and a global list leaves the grants to decide.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
-pub struct Lists(pub(super) core::Lists);
+pub struct Lists(core::Lists);
 
 impl Lists {
     pub fn new(allow: Option<Vec<Rule>>, deny: Vec<Rule>) -> Lists {
@@ -171,6 +171,15 @@ impl std::error::Error for Denial {}
 /// internal-address rule, global deny, grant deny, grant allow and global allow, ports and
 /// protocol.
 pub fn evaluate(grant: &Lists, global: &Lists, flow: &Flow<'_>) -> Result<(), Denial> {
+    evaluate_against(grant, &global.0, flow)
+}
+
+/// [`evaluate`] against the core's own lists, as the live snapshot holds them.
+pub(super) fn evaluate_against(
+    grant: &Lists,
+    global: &core::Lists,
+    flow: &Flow<'_>,
+) -> Result<(), Denial> {
     let allow = grant.0.allow.as_deref().unwrap_or_default();
-    core::evaluate(allow, &grant.0.deny, &global.0, &flow.to_core()).map_err(Denial::from)
+    core::evaluate(allow, &grant.0.deny, global, &flow.to_core()).map_err(Denial::from)
 }

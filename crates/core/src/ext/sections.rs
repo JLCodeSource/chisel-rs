@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use super::{AuthMethod, PolicyView, Principal, Section, SectionSpec, ServerExtension};
 use crate::identities::{IdentitiesError, Identity, parse_extracting, parse_identities};
+use crate::policy::Lists;
 
 /// One identity's section of one extension.
 #[derive(Debug)]
@@ -45,12 +46,21 @@ impl Sections {
     }
 }
 
+/// The sections of one load and the global lists that go with them: one snapshot, so that no
+/// reader sees a new section next to old lists.
+#[derive(Debug, Default)]
+struct Current {
+    sections: Arc<Sections>,
+    global: Arc<Lists>,
+    generation: u64,
+}
+
 /// The live sections and their generation, shared by the loader that publishes and the
 /// sessions that read.
 #[doc(hidden)]
 #[derive(Debug, Default)]
 pub struct PolicyStore {
-    current: RwLock<(Arc<Sections>, u64)>,
+    current: RwLock<Current>,
     /// The same generation, for a read per frame without the lock.
     generation: AtomicU64,
 }
@@ -70,24 +80,25 @@ impl PolicyStore {
     }
 
     fn view(&self, extension: &Arc<str>) -> PolicyView {
-        let (sections, generation) = {
-            let current = self.current.read().unwrap_or_else(PoisonError::into_inner);
-            (current.0.clone(), current.1)
-        };
+        let current = self.current.read().unwrap_or_else(PoisonError::into_inner);
         PolicyView {
-            sections,
+            sections: current.sections.clone(),
+            global: current.global.clone(),
             extension: extension.clone(),
-            generation,
+            generation: current.generation,
         }
     }
 
-    /// Swap in `sections` and return the generation they now have.
-    fn publish(&self, sections: Arc<Sections>) -> u64 {
+    /// Swap in `staged`; the generation moves.
+    fn publish(&self, staged: Staged) {
         let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
-        let generation = current.1 + 1;
-        *current = (sections, generation);
+        let generation = current.generation + 1;
+        *current = Current {
+            sections: staged.sections,
+            global: staged.global,
+            generation,
+        };
         self.generation.store(generation, Ordering::Release);
-        generation
     }
 }
 
@@ -102,6 +113,10 @@ pub struct PolicyHandle {
 impl PolicyHandle {
     pub(super) fn generation(&self) -> u64 {
         self.store.generation()
+    }
+
+    pub(super) fn view(&self) -> PolicyView {
+        self.store.view(&self.extension)
     }
 
     /// `identity`'s section for a session authenticated as `principal`: password sessions and
@@ -145,7 +160,19 @@ impl fmt::Debug for ExtPolicy {
 
 /// A load that parsed and validated, not yet published.
 #[doc(hidden)]
-pub struct Staged(Arc<Sections>);
+pub struct Staged {
+    sections: Arc<Sections>,
+    global: Arc<Lists>,
+}
+
+impl Staged {
+    /// With the global policy file's lists that were loaded with the identities.
+    #[must_use]
+    pub fn with_global(mut self, global: Arc<Lists>) -> Staged {
+        self.global = global;
+        self
+    }
+}
 
 impl ExtPolicy {
     /// The loader for `registered` extensions, of which `enabled` run. A section of one that
@@ -208,7 +235,8 @@ impl ExtPolicy {
         };
         let sections = self.parse_sections(taken)?;
         self.validate(&sections)?;
-        Ok((identities, Staged(sections)))
+        let global = Arc::default();
+        Ok((identities, Staged { sections, global }))
     }
 
     /// Each section by its extension, in identity-name order: the first refusal fails the load.
@@ -251,9 +279,12 @@ impl ExtPolicy {
     /// Each running extension's `validate_all`, shown the generation the load will have.
     fn validate(&self, sections: &Arc<Sections>) -> Result<(), IdentitiesError> {
         let next = self.store.generation() + 1;
+        // The lists live now: those of this load are published with it.
+        let global = self.store.view(&"".into()).global;
         for (name, extension) in self.running() {
             let view = PolicyView {
                 sections: sections.clone(),
+                global: global.clone(),
                 extension: name.into(),
                 generation: next,
             };
@@ -267,7 +298,7 @@ impl ExtPolicy {
     /// Make a parsed load the live one: the generation moves, then each running extension is
     /// told with `policy_changed`.
     pub fn publish(&self, staged: Staged) {
-        self.store.publish(staged.0);
+        self.store.publish(staged);
         for (name, extension) in self.running() {
             extension.policy_changed(&self.store.view(&name.into()));
         }

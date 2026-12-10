@@ -508,11 +508,22 @@ impl fmt::Debug for Section {
 #[derive(Debug, Clone)]
 pub struct PolicyView {
     sections: Arc<Sections>,
+    global: Arc<crate::policy::Lists>,
     extension: Arc<str>,
     generation: u64,
 }
 
 impl PolicyView {
+    /// Decide `flow` for `grant` against the global lists of this view (0016 §7): the shared
+    /// order of 0013 §10, which an extension can tighten but not loosen.
+    pub fn evaluate(
+        &self,
+        grant: &policy::Lists,
+        flow: &policy::Flow<'_>,
+    ) -> Result<(), policy::Denial> {
+        policy::evaluate_against(grant, &self.global, flow)
+    }
+
     /// The load's generation: it grows with every successful reload.
     pub fn generation(&self) -> u64 {
         self.generation
@@ -584,6 +595,15 @@ impl SessionCtx {
         self.policy
             .as_ref()?
             .section_of(self.principal.as_ref(), identity)
+    }
+
+    /// The live policy: this extension's sections and the global lists, as of now. Take it
+    /// again after [`Self::generation`] moves. Without an identities file it is empty.
+    pub fn policy(&self) -> PolicyView {
+        match &self.policy {
+            Some(handle) => handle.view(),
+            None => Arc::new(PolicyStore::default()).handle("").view(),
+        }
     }
 
     /// How many policy loads have been published: it moves with every successful reload, so an
