@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chisel_core::BUILD_VERSION;
+use chisel_core::admin;
 use chisel_core::duration::{env_duration, format_duration};
 use chisel_core::extensions::{Answer, Capability, Extensions, Negotiation, Offer};
 use chisel_core::identities::{self, PeerCert};
@@ -502,6 +503,9 @@ where
             conns: Arc::default(),
             tasks: JoinSet::new(),
             mappings: None,
+            admin: None,
+            admin_presence: None,
+            post_quantum_kex: false,
             #[cfg(feature = "ext")]
             ext: None,
             kex_logged: false,
@@ -674,6 +678,12 @@ struct ChiselHandler {
     tasks: JoinSet<()>,
     /// Dynamic mappings, once agreed (decision 0011); dropped with the session.
     mappings: Option<crate::mappings::SessionMappings>,
+    /// The admin API, once agreed (decision 0015); dropped with the session.
+    admin: Option<crate::admin::Session>,
+    /// This configured session, as admin watchers see it.
+    admin_presence: Option<crate::admin::Presence>,
+    /// The key exchange was post-quantum hybrid.
+    post_quantum_kex: bool,
     /// The extensions this session agreed, once `config` is answered (decision 0016).
     #[cfg(feature = "ext")]
     ext: Option<crate::ext::Session>,
@@ -779,6 +789,7 @@ impl ChiselHandler {
         if agreed.version(mappings_wire::CAPABILITY.name).is_some() {
             self.start_mappings(handle);
         }
+        self.start_admin();
         GlobalRequestReply::Success(reply)
     }
 
@@ -826,6 +837,7 @@ impl ChiselHandler {
         let mut answer = Answer::select(&offer, &self.capabilities(&ours), ours.domain.as_deref());
         self.add_identity_data(&mut answer);
         self.add_mappings_data(&mut answer);
+        self.add_admin_data(&offer, &mut answer);
         #[cfg(feature = "ext")]
         self.negotiate_extensions(&offer, ours.domain.as_deref(), &mut answer)
             .await;
@@ -853,6 +865,7 @@ impl ChiselHandler {
             .filter(|c| c.name != mappings_wire::CAPABILITY.name || self.mapping_policy().is_some())
             .filter(|c| c.name != vpn::OFFER_CAPABILITY.name || self.options.vpn_offers.is_some())
             .filter(|c| c.name != chisel_core::quic::CAPABILITY.name || self.options.quic.is_some())
+            .filter(|c| c.name != admin::CAPABILITY.name || self.admin_grant().is_ok())
             // An extension of the extension API agrees through its own `accept`.
             .filter(|c| !self.is_extension(c.name))
             .collect()
@@ -959,6 +972,88 @@ impl ChiselHandler {
             answer
                 .data
                 .insert(name.to_owned(), data.to_value_bound(bound));
+        }
+    }
+}
+
+impl ChiselHandler {
+    /// Decision 0015 §4: the session's live admin grant, or why it may not have `admin`.
+    fn admin_grant(&self) -> Result<admin::AdminGrant, &'static str> {
+        let hub = self.options.admin.as_ref().ok_or("admin is not enabled")?;
+        if self.options.require_pq && !self.post_quantum_kex {
+            return Err("the key exchange was not post-quantum");
+        }
+        hub.grant(self.identity.as_ref())
+    }
+
+    /// 0015 §4: when `admin` was agreed, the answer carries the role and scopes; a refusal
+    /// of an offered `admin` is logged.
+    fn add_admin_data(&self, offer: &Offer, answer: &mut Answer) {
+        let name = admin::CAPABILITY.name;
+        if self.options.admin.is_none() || !offer.offer.contains_key(name) {
+            return;
+        }
+        match self.admin_grant() {
+            Ok(grant) if answer.accept.contains_key(name) => {
+                answer
+                    .data
+                    .insert(name.to_owned(), admin::grant_data(&grant));
+            }
+            Ok(_) => {}
+            Err(why) => {
+                let (id, who) = (self.id, self.who());
+                info!(
+                    self.options.log,
+                    "session#{id}: admin not agreed for {who}: {why}"
+                );
+            }
+        }
+    }
+
+    /// The configured session is shown to admin watchers, and serves `admin` if it agreed it.
+    fn start_admin(&mut self) {
+        let Some(hub) = self.options.admin.clone() else {
+            return;
+        };
+        let name = self.identity.as_ref().map(|p| p.name.as_str());
+        let name = name.or(self.user.as_ref().map(|u| u.name.as_str()));
+        self.admin_presence = Some(hub.presence(self.id, name));
+        if self.agreed.version(admin::CAPABILITY.name).is_none() {
+            return;
+        }
+        let (Ok(grant), Some(principal)) = (self.admin_grant(), self.identity.clone()) else {
+            return;
+        };
+        let offered = self.options.extensions.as_ref();
+        let peer = crate::admin::Peer {
+            session: self.id,
+            principal,
+            address: self.peer.clone(),
+            pq: self.post_quantum_kex,
+            extensions: offered
+                .map(|e| e.capabilities.iter().map(|c| c.name).collect())
+                .unwrap_or_default(),
+            log: self.options.log.clone(),
+        };
+        self.admin = Some(crate::admin::Session::new(hub, peer, &grant));
+    }
+
+    /// `admin@<domain>` for this session, when it agreed `admin`.
+    fn admin_wire_name(&self) -> Option<String> {
+        self.admin.as_ref()?;
+        Some(vpn::wire_name(admin::CHANNEL, self.agreed.domain()?))
+    }
+
+    async fn open_admin(&mut self, channel: Channel<Msg>, reply: server::ChannelOpenHandle) {
+        let Some(admitted) = self.admin.as_ref().map(|a| a.admit()) else {
+            return;
+        };
+        match admitted {
+            Ok(admitted) => {
+                reply.accept().await;
+                self.spawn(admitted.serve(channel.into_stream()));
+            }
+            Err(why) => reply.reject(prohibited(why)).await,
         }
     }
 }
@@ -1805,6 +1900,7 @@ impl Handler for ChiselHandler {
         names: &russh::Names,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        self.post_quantum_kex = names.kex.as_ref().contains("mlkem");
         if !self.kex_logged {
             self.kex_logged = true;
             let (log, id, kex) = (&self.options.log, self.id, names.kex.as_ref());
@@ -2060,6 +2156,10 @@ impl Handler for ChiselHandler {
             && mappings.is_conn(typ)
         {
             mappings.open_conn(channel, data, reply).await;
+            return Ok(());
+        }
+        if self.admin_wire_name().as_deref() == Some(typ) {
+            self.open_admin(channel, reply).await;
             return Ok(());
         }
         if self.vpn_wire_name(vpn::PACKETS).as_deref() == Some(typ) {

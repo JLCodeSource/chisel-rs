@@ -227,6 +227,18 @@ impl ServerArgs {
         if self.vpn_policy.is_some() {
             used.push("--vpn-policy");
         }
+        if self.admin {
+            used.push("--admin");
+        }
+        if self.admin_name.is_some() {
+            used.push("--admin-name");
+        }
+        if self.admin_max_grant.is_some() {
+            used.push("--admin-max-grant");
+        }
+        if self.admin_audit.is_some() {
+            used.push("--admin-audit");
+        }
         if self.require_pq {
             used.push("--require-pq");
         }
@@ -334,6 +346,11 @@ fn listen_addr(args: &ServerArgs) -> (String, String) {
     )
 }
 
+/// Whether an on/off environment variable turns its setting on.
+fn is_on(value: &str) -> bool {
+    !["", "0", "false"].contains(&value)
+}
+
 /// The library config for `args`, with `main.go`'s `$CHISEL_KEY_FILE` / `$CHISEL_KEY`
 /// fallbacks (`main.go:198-203`) read through `env`. `--proxy` is `--backend`'s alias
 /// (`server.go:121-134`).
@@ -384,6 +401,12 @@ fn config(
     }
     config.vpn = args.vpn;
     config.require_pq = args.require_pq;
+    config.admin = args.admin || env("CHISEL_ADMIN").is_some_and(|v| is_on(&v));
+    config.admin_name = args.admin_name.clone().unwrap_or_default();
+    if let Some(days) = args.admin_max_grant {
+        config.admin_max_grant = days;
+    }
+    config.admin_audit = args.admin_audit.clone().unwrap_or_default();
     config.quic = args.quic;
     config.quic_advertise = args.quic_advertise.clone().unwrap_or_default();
     config.vpn_pool = args.vpn_pool.clone();

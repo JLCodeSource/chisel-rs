@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use russh::keys::{Algorithm, HashAlg, PublicKey};
 use serde::Deserialize;
 
+use crate::admin::parse_grant;
 use crate::extensions::Capability;
 use crate::mappings::{MappingPolicy, parse_policy};
 use crate::users::{AddrPattern, AuthfileError};
@@ -365,6 +366,16 @@ fn build(raw: BTreeMap<String, RawIdentity>) -> Result<Vec<Identity>, Identities
                  so the client could not reach it"
             )));
         }
+        if raw.admin.is_some() && keys.is_empty() {
+            return Err(err(format!(
+                "identity {name:?}: admin needs a key: a certificate cannot administer a node"
+            )));
+        }
+        let admin = raw
+            .admin
+            .map(parse_grant)
+            .transpose()
+            .map_err(|e| err(format!("identity {name:?}: admin: {e}")))?;
         identities.push(Identity {
             name,
             keys,
@@ -373,14 +384,7 @@ fn build(raw: BTreeMap<String, RawIdentity>) -> Result<Vec<Identity>, Identities
             remotes,
             mappings,
             vpn: raw.vpn,
-            // Stub: accepted and not read yet.
-            admin: raw.admin.map(|_| crate::admin::AdminGrant {
-                role: None,
-                scopes: Vec::new(),
-                not_after: None,
-                signers: Vec::new(),
-                approvals: 1,
-            }),
+            admin,
         });
     }
     Ok(identities)

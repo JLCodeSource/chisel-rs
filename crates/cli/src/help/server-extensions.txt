@@ -64,6 +64,18 @@
                  How long an offer stays owned after its client's last session ends
                  (default 10m). Its flows fail at once meanwhile.
 
+  --admin        Serve the read-only node admin API to key identities with an "admin"
+                 grant in the identities file, over their own session ($CHISEL_ADMIN).
+                 Requires --identities and --extension-domain. Off by default.
+  --admin-name LABEL
+                 A label for this node in the admin API. Requires --admin.
+  --admin-max-grant DAYS
+                 The longest an admin grant's not_after may be (default 30).
+                 Requires --admin.
+  --admin-audit FILE
+                 The admin audit file, one JSON object per line (default:
+                 <identities>.admin-audit.jsonl). Requires --admin.
+
   --require-pq   Offer only hybrid post-quantum key exchange: in SSH
                  mlkem768x25519-sha256, in TLS (--tls-key, --tls-cert, --tls-domain)
                  X25519MLKEM768 or secp256r1MLKEM768. A client that cannot do it fails the

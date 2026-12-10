@@ -9,6 +9,8 @@ use chisel_core::policy::{Consumer, Lists, parse_lists};
 use chisel_core::vpn::VpnPolicy;
 use chisel_core::vpn::pool::{Addresses, Pool, Wanted};
 use russh::keys::PublicKey;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
 use crate::log::{debug, info};
@@ -83,7 +85,53 @@ struct Snapshot {
     addresses: BTreeMap<String, Addresses>,
     /// The global policy file's lists (empty without one).
     global: Arc<Lists>,
+    /// What the admin API reports; empty without `--admin`.
+    pushable: Arc<Pushable>,
 }
+
+/// The pushable config (decision 0015 §6) as the node's files say it now.
+#[derive(Debug, Default)]
+pub struct Pushable {
+    /// The identities' policy fields and the global policy: never a key, never an admin grant.
+    pub config: Value,
+    /// `sha256:<hex>` of `config` as compact JSON with sorted keys.
+    pub hash: String,
+}
+
+impl Pushable {
+    /// Take the policy fields out of the identities file's `content`, which parsed, by name:
+    /// whatever is not listed here stays on the node.
+    fn of(content: &str, policy: Option<Value>) -> Pushable {
+        let keep = |object: &Value, fields: &[&str]| -> Map<String, Value> {
+            fields
+                .iter()
+                .filter_map(|f| Some(((*f).to_owned(), object.get(f)?.clone())))
+                .collect()
+        };
+        let entries: Map<String, Value> = serde_json::from_str(content).unwrap_or_default();
+        let identities: Map<String, Value> = entries
+            .iter()
+            .map(|(name, entry)| {
+                let mut kept = keep(entry, &["remotes", "mappings", "vpn"]);
+                // Extensions keep sections of their own under `vpn`.
+                if let Some(vpn) = kept.get_mut("vpn") {
+                    *vpn = keep(vpn, &VPN_FIELDS).into();
+                }
+                (name.clone(), kept.into())
+            })
+            .collect();
+        let config = json!({"identities": identities, "policy": policy});
+        let hash = Sha256::digest(config.to_string().as_bytes())
+            .iter()
+            .fold("sha256:".to_owned(), |hex, byte| format!("{hex}{byte:02x}"));
+        Pushable { config, hash }
+    }
+}
+
+/// The core's fields of an identity's `vpn` object.
+const VPN_FIELDS: [&str; 7] = [
+    "allow", "offer", "reach", "deny", "address4", "address6", "dns",
+];
 
 /// An identity's live VPN access: its policy and its addresses, read together.
 #[derive(Debug, Clone, PartialEq)]
@@ -121,6 +169,9 @@ pub struct Identities {
     policy_path: Option<String>,
     /// The extensions' policy sections, read and published with the identities (0016 §6).
     ext: ExtPolicy,
+    /// With `--admin`, the longest an admin grant may last, in days; without it, `admin`
+    /// fields fail the load (0015 §2).
+    admin_max_days: Option<u32>,
 }
 
 impl Identities {
@@ -146,7 +197,7 @@ impl Identities {
         vpn_pool: Option<Pool>,
         policy: Option<&str>,
     ) -> Result<Identities, String> {
-        Identities::load_ext(path, users, log, vpn_pool, policy, Default::default())
+        Identities::load_ext(path, users, log, vpn_pool, policy, Default::default(), None)
     }
 
     /// [`load_with`](Identities::load_with) with the sections of the extensions in `ext`, which
@@ -158,6 +209,7 @@ impl Identities {
         vpn_pool: Option<Pool>,
         policy: Option<&str>,
         ext: ExtPolicy,
+        admin_max_days: Option<u32>,
     ) -> Result<Identities, String> {
         info!(log, "Loading identities file {path}");
         let file = "identities file";
@@ -181,6 +233,7 @@ impl Identities {
             vpn_pool,
             policy_path: policy.map(str::to_owned),
             ext,
+            admin_max_days,
         };
         identities.reload()?;
         Ok(identities)
@@ -192,9 +245,10 @@ impl Identities {
         path: &str,
         users: Arc<Users>,
         log: Logger,
-        _max_days: u32,
+        max_days: u32,
     ) -> Result<Identities, String> {
-        Identities::load(path, users, log, None)
+        let ext = Default::default();
+        Identities::load_ext(path, users, log, None, None, ext, Some(max_days))
     }
 
     /// Re-read the file. On error the previous index stays (as for the authfile); on success
@@ -203,7 +257,12 @@ impl Identities {
         let content = std::fs::read_to_string(&self.path)
             .map_err(|e| format!("Failed to read identities file: {}, error: {e}", self.path))?;
         let (identities, staged) = self.ext.parse(&content).map_err(|e| e.to_string())?;
-        let global = self.read_policy()?;
+        self.check_admins(&identities)?;
+        let (global, policy) = self.read_policy()?.unzip();
+        let pushable = self
+            .admin_max_days
+            .map(|_| Pushable::of(&content, policy))
+            .unwrap_or_default();
         let addresses = match &self.vpn_pool {
             Some(pool) => pool
                 .assign(&vpn_wants(&identities))
@@ -234,14 +293,68 @@ impl Identities {
             identities,
             addresses,
             global: global.clone(),
+            pushable: Arc::new(pushable),
         };
         self.ext.publish(staged.with_global(global));
         self.generation.send_modify(|g| *g += 1);
         Ok(())
     }
 
-    /// The global policy file now, if there is one.
-    fn read_policy(&self) -> Result<Option<Lists>, String> {
+    /// Refuse grants this node does not allow (0015 §2, §7), and log the ones it takes.
+    fn check_admins(&self, identities: &[Identity]) -> Result<(), String> {
+        let now = jiff::Timestamp::now();
+        let admins = || {
+            identities
+                .iter()
+                .filter_map(|i| Some((i, i.admin.as_ref()?)))
+        };
+        for (identity, grant) in admins() {
+            let refuse = |why: &str| {
+                Err(format!(
+                    "Invalid identities file: identity {:?}: {why}",
+                    identity.name
+                ))
+            };
+            let Some(days) = self.admin_max_days else {
+                return refuse("admin is not enabled (--admin)");
+            };
+            let longest = now + jiff::SignedDuration::from_hours(i64::from(days) * 24);
+            if grant.not_after.is_some_and(|end| end > longest) {
+                return refuse(&format!("admin not_after is more than {days} days away"));
+            }
+        }
+        for (identity, grant) in admins() {
+            let Some(role) = &grant.role else {
+                continue;
+            };
+            let keys: Vec<_> = identity
+                .keys
+                .iter()
+                .map(|k| k.fingerprint.as_str())
+                .collect();
+            let expiry = match grant.not_after {
+                Some(end) if grant.expired(now) => format!("expired {end}"),
+                Some(end) => format!("expires {end}"),
+                None => "does not expire".to_owned(),
+            };
+            info!(
+                self.log,
+                "admin identity {} ({}): role {role}, scopes [{}], {expiry}",
+                identity.name,
+                keys.join(", "),
+                grant.scopes.join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    /// The pushable config as of the last reload.
+    pub fn pushable(&self) -> Arc<Pushable> {
+        self.read().pushable.clone()
+    }
+
+    /// The global policy file now, if there is one: its lists, and the file's JSON.
+    fn read_policy(&self) -> Result<Option<(Lists, Value)>, String> {
         let Some(path) = &self.policy_path else {
             return Ok(None);
         };
@@ -257,7 +370,8 @@ impl Identities {
                 .map_or("no".to_owned(), |a| a.len().to_string()),
             lists.deny.len()
         );
-        Ok(Some(lists))
+        let written = serde_json::from_str(&content).unwrap_or_default();
+        Ok(Some((lists, written)))
     }
 
     /// The global allow and deny lists (empty without a policy file), as of the last reload.

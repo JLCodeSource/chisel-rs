@@ -255,7 +255,7 @@ impl Default for Config {
             require_pq: false,
             admin: false,
             admin_name: String::new(),
-            admin_max_grant: 30,
+            admin_max_grant: ADMIN_MAX_GRANT,
             admin_audit: String::new(),
             #[cfg(feature = "ext")]
             extensions: Vec::new(),
@@ -418,6 +418,9 @@ impl std::error::Error for Error {
 /// How long an offer is held after its owner's last session ends (0013 §8) by default.
 const OFFER_HOLD: Duration = Duration::from_secs(600);
 
+/// The longest an admin grant may last (0015 §10) by default, in days.
+const ADMIN_MAX_GRANT: u32 = 30;
+
 /// Concurrent TCP flows per offering identity (0013 §5) by default.
 const DEFAULT_MAX_FLOWS: usize = 1024;
 
@@ -518,6 +521,10 @@ fn capabilities(config: &Config) -> Vec<Capability> {
             capabilities.push(chisel_core::vpn::OFFER_CAPABILITY);
         }
     }
+    // Decision 0015 §2: only a node started with `--admin`.
+    if config.admin {
+        capabilities.push(chisel_core::admin::CAPABILITY);
+    }
     capabilities
 }
 
@@ -536,6 +543,9 @@ fn domain_settings(config: &Config) -> Vec<&'static str> {
     set.extend(quic_settings(config));
     if !config.invites.is_empty() {
         set.push("invites");
+    }
+    if config.admin {
+        set.push("admin");
     }
     set
 }
@@ -637,6 +647,10 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
     }
     set.extend(offer_settings(config));
     set.extend(quic_settings(config));
+    if config.admin {
+        set.push("admin");
+    }
+    set.extend(admin_settings(config));
     set
 }
 
@@ -705,6 +719,8 @@ pub struct Server {
     ext_host: Arc<crate::ext::Host>,
     /// Dynamic mappings: `Some` in extension mode unless `no_mappings`.
     mappings: Option<Arc<crate::mappings::Hub>>,
+    /// The node admin API: `Some` with `admin`.
+    admin: Option<Arc<crate::admin::Hub>>,
     /// The VPN address pool and resolvers: `Some` with `vpn`.
     vpn: Option<VpnAddressing>,
     /// What the offer proxies, as `@local`, may reach.
@@ -792,6 +808,13 @@ impl Server {
         // Go's `server.Errorf` (server/server.go:99,107,111) prefixes `server: `.
         .map_err(|e| Error::Key(format!("server: {e}")))?;
         let vpn = vpn_addressing(&config, &key.fingerprint())?;
+        if !config.admin {
+            if let Some(name) = admin_settings(&config).first() {
+                return Err(Error::Extension(format!("{name} requires admin")));
+            }
+        } else if config.identities.is_empty() {
+            return Err(Error::Extension("admin requires identities".into()));
+        }
         let identities = load_identities(
             &config,
             &users,
@@ -812,6 +835,7 @@ impl Server {
         }
         let mappings = mappings_hub(&config, audit.clone());
         let joins = joins(&config, identities.as_ref(), &log)?;
+        let admin = admin_hub(&config, &key, identities.as_ref())?;
         let backend = non_empty(&config.backend)
             .map(http::Backend::parse)
             .transpose()
@@ -839,6 +863,7 @@ impl Server {
             ext_host,
             mappings,
             joins,
+            admin,
             vpn,
             offer_local: offer_local(&config.vpn_offer_local)?,
             offer_consumers: load_consumers(&config.vpn_offer_consumers, &config.vpn_offer_local)?,
@@ -1030,7 +1055,7 @@ impl Server {
             tls,
             backend: self.backend.clone(),
             extensions: self.extensions.clone(),
-            admin: None,
+            admin: self.admin.clone(),
             #[cfg(feature = "ext")]
             ext: Some(self.ext_host.clone()),
             mappings: self.mappings.clone(),
@@ -1341,9 +1366,47 @@ fn load_identities(
         vpn_pool,
         non_empty(&config.vpn_policy),
         ext,
+        config.admin.then_some(config.admin_max_grant),
     )
     .map(|i| Some(Arc::new(i)))
     .map_err(Error::Identities)
+}
+
+/// The node admin API (decision 0015), with `admin`. `Server::new` has already required
+/// the identities.
+fn admin_hub(
+    config: &Config,
+    key: &HostKey,
+    identities: Option<&Arc<Identities>>,
+) -> Result<Option<Arc<crate::admin::Hub>>, Error> {
+    let Some(identities) = identities.filter(|_| config.admin) else {
+        return Ok(None);
+    };
+    let audit = match non_empty(&config.admin_audit) {
+        Some(path) => path.to_owned(),
+        None => format!("{}.admin-audit.jsonl", config.identities),
+    };
+    let settings = crate::admin::Settings {
+        node: chisel_core::identities::fingerprint(key.ssh_key().public_key()),
+        name: config.admin_name.clone(),
+        audit,
+    };
+    crate::admin::Hub::new(settings, identities.clone())
+        .map(|hub| Some(Arc::new(hub)))
+        .map_err(Error::Extension)
+}
+
+/// The admin settings of `config` that are set apart from `admin` itself, by field name: they
+/// need `admin`.
+fn admin_settings(config: &Config) -> Vec<&'static str> {
+    [
+        (!config.admin_name.is_empty(), "admin_name"),
+        (config.admin_max_grant != ADMIN_MAX_GRANT, "admin_max_grant"),
+        (!config.admin_audit.is_empty(), "admin_audit"),
+    ]
+    .into_iter()
+    .filter_map(|(set, name)| set.then_some(name))
+    .collect()
 }
 
 /// A setting that is not empty (Go treats an empty flag or env value as unset).
