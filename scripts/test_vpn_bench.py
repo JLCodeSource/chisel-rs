@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import vpn_bench as vb
-from workflow_jobs import job
+from workflow_jobs import job, workflow
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -245,7 +245,7 @@ class Report(unittest.TestCase):
 
 
 class Workflow(unittest.TestCase):
-    ALL = (ROOT / ".github" / "workflows" / "nightly.yml").read_text()
+    ALL = workflow("nightly.yml")
     TEXT = job(ALL, "vpn-bench")
 
     def test_it_runs_by_hand_and_weekly_and_never_on_pull_requests(self):
@@ -256,7 +256,7 @@ class Workflow(unittest.TestCase):
         self.assertNotIn("push:", head)
 
     def test_it_runs_as_root_on_a_hosted_runner_and_keeps_the_results(self):
-        self.assertIn("runs-on: ubuntu-latest", self.TEXT)
+        self.assertIn("runs-on: ubuntu-24.04", self.TEXT)
         self.assertIn("sudo", self.TEXT)
         self.assertIn("scripts/vpn_bench.py", self.TEXT)
         self.assertIn("upload-artifact", self.TEXT)
