@@ -109,9 +109,9 @@ pub mod log {
 #[cfg(feature = "ext")]
 pub mod ext {
     pub use chisel_core::ext::{
-        API_LEVEL, AuditEvent, AuditOutcome, AuthMethod, BoxFuture, Capability, Decision, Error,
-        ExtChannel, MAX_CHANNELS, MAX_PAYLOAD, PolicyView, Principal, Refusal, RefusalCode, Reply,
-        Section, SectionSpec, ServerExtension, SessionCtx, SessionFacts,
+        API_LEVEL, AuditEvent, AuditOutcome, AuthMethod, BoxFuture, Capability, Counter, Decision,
+        Error, ExtChannel, MAX_CHANNELS, MAX_PAYLOAD, PolicyView, Principal, Refusal, RefusalCode,
+        Reply, Section, SectionSpec, ServerExtension, SessionCtx, SessionFacts,
     };
 
     /// The shared evaluator: rules, lists and the one function that decides a flow.

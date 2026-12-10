@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use chisel_core::ext::{
-    AuditSink, BoxFuture, Capability, Decision, ExtChannel, PolicyStore, Principal,
+    AuditSink, BoxFuture, Capability, Counters, Decision, ExtChannel, PolicyStore, Principal,
     ServerExtension, SessionCtx, SessionFacts,
 };
 use chisel_core::extensions::{Answer, Offer};
@@ -24,6 +24,8 @@ use crate::log::info;
 struct Entry {
     ext: Arc<dyn ServerExtension>,
     cap: Capability,
+    /// What its sessions count, for the stats.
+    counters: Arc<Counters>,
 }
 
 /// The enabled extensions of a server and the limits that apply to all of them.
@@ -49,9 +51,13 @@ impl Host {
         Host {
             entries: extensions
                 .iter()
-                .map(|ext| Entry {
-                    cap: ext.capability(),
-                    ext: ext.clone(),
+                .map(|ext| {
+                    let cap = ext.capability();
+                    Entry {
+                        counters: Counters::register(cap.name()),
+                        cap,
+                        ext: ext.clone(),
+                    }
                 })
                 .collect(),
             request_timeout,
@@ -85,6 +91,10 @@ impl Host {
             SessionFacts::new(who.peer, version).with_post_quantum(who.post_quantum),
         )
         .with_policy(self.policy.handle(name));
+        let ctx = match self.entries.iter().find(|e| e.cap.name() == name) {
+            Some(entry) => ctx.with_counters(entry.counters.clone()),
+            None => ctx,
+        };
         match &self.audit {
             Some(sink) => ctx.with_audit(sink.clone(), name),
             None => ctx,

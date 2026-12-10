@@ -79,6 +79,7 @@ impl ServerExtension for Example {
             if self.hang.load(Ordering::Relaxed) {
                 std::future::pending::<()>().await;
             }
+            ctx.counter("echoes").add(1);
             ctx.audit(
                 AuditEvent::new("echo", AuditOutcome::Ok)
                     .with_detail(format!("{} bytes", payload.len())),
