@@ -1673,6 +1673,63 @@ mod tests {
         assert!(matches!(opened, Err(Unopened::NoTunnel)));
     }
 
+    /// An attached path to a listener whose exit side refuses every stream with `text`.
+    async fn path_refusing(
+        text: &'static str,
+    ) -> (chisel_tunnel::quic::Listener, chisel_tunnel::quic::Path) {
+        let refuse: chisel_tunnel::quic::TunnelHandler = Arc::new(move |_, incoming| {
+            tokio::spawn(incoming.refuse(text));
+        });
+        let (listener, mut events) = chisel_tunnel::quic::Listener::bind_with(
+            "127.0.0.1:0".parse().unwrap(),
+            chisel_tunnel::quic::Settings::default(),
+            Some(refuse),
+        )
+        .unwrap();
+        let token = listener.issue(1);
+        let conn = chisel_tunnel::quic::connect(
+            listener.local_addr(),
+            &listener.cert_sha256(),
+            &token,
+            false,
+        )
+        .await
+        .unwrap();
+        let _attached = events.recv().await;
+        (listener, chisel_tunnel::quic::Path::new(conn))
+    }
+
+    /// What `open_socks` gives for a QUIC refusal of `text`, with no SSH session to fall back to.
+    async fn refused_socks(dest: &str, text: &'static str) -> chisel_tunnel::OpenFailure {
+        let (_listener, path) = path_refusing(text).await;
+        let (_quic_tx, quic) = watch::channel(Some(path));
+        let (_live, mut slot) = watch::channel(None);
+        open_socks(&mut slot, &quic, Duration::ZERO, dest)
+            .await
+            .err()
+            .unwrap()
+    }
+
+    /// A v0.4.0 server takes `udp` flows over QUIC but not SOCKS associations, and says so:
+    /// that one goes to SSH. Any other refusal is final, as an SSH `Prohibited` is.
+    #[tokio::test]
+    async fn a_server_that_cannot_associate_over_quic_gets_an_ssh_channel_instead() {
+        let dest = chisel_tunnel::SOCKS_UDP_DESTINATION;
+        assert_eq!(
+            refused_socks(dest, "not available over quic").await,
+            chisel_tunnel::OpenFailure::no_tunnel()
+        );
+        for dest in [dest, chisel_tunnel::SOCKS_DESTINATION] {
+            assert_eq!(
+                refused_socks(dest, "access denied").await,
+                chisel_tunnel::OpenFailure {
+                    kind: chisel_tunnel::OpenKind::Prohibited,
+                    text: Some("access denied".into()),
+                }
+            );
+        }
+    }
+
     /// Go's `runStdio` starts another pass whenever one ends, so a stdio remote outlives
     /// a closed channel (or no tunnel in time).
     #[tokio::test]
