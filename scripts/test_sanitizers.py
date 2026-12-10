@@ -50,7 +50,7 @@ class Workflow(unittest.TestCase):
 
     def test_miri_runs_each_listed_filter(self):
         miri = job(self.text, "miri")
-        self.assertIn("components: miri", miri)
+        self.assertIn("rustup toolchain install nightly --profile minimal --no-self-update --component miri", miri)
         for crate, filters in MIRI_FILTERS.items():
             line = next((l for l in miri.splitlines() if f"-p {crate}" in l), "")
             self.assertIn("cargo miri test", line, crate)
