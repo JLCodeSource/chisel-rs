@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::discovery::Discovery;
 use crate::mappings::{Ports, Proto};
 use crate::policy::{Dest, Rule, parse_domain_claim, parse_ports, parse_proto};
 use crate::prefix::Prefix;
@@ -27,6 +28,8 @@ pub struct Offer {
     resolvers: Vec<IpAddr>,
     /// DNS suffixes this offer answers for (0013 §15.1); empty: an IP-only offer.
     domains: Vec<String>,
+    /// What the discovery relay carries for this offer (0013 §16); `None`: nothing.
+    discovery: Option<Discovery>,
 }
 
 impl Offer {
@@ -35,6 +38,23 @@ impl Offer {
         self.resolvers = resolvers;
         self.domains = domains;
         self
+    }
+
+    /// The offer asking the discovery relay to carry `discovery` (0013 §16.2).
+    pub fn with_discovery(mut self, discovery: Discovery) -> Offer {
+        self.discovery = Some(discovery);
+        self
+    }
+
+    /// The offer without discovery.
+    pub fn without_discovery(mut self) -> Offer {
+        self.discovery = None;
+        self
+    }
+
+    /// What the discovery relay carries for this offer.
+    pub fn discovery(&self) -> Option<&Discovery> {
+        self.discovery.as_ref()
     }
 
     /// The resolvers this offer names.
@@ -100,11 +120,19 @@ impl FromStr for Offer {
 
     fn from_str(s: &str) -> Result<Offer, String> {
         let invalid = |why: &str| format!("invalid offer {s:?}: {why}");
-        // `NET[:PORTS][/PROTO]`, then `@RESOLVER[,..]`, then `+DOMAIN[,..]`; the last two are
-        // each optional (0013 §15.1).
-        let (rest, domains) = match s.trim().split_once('+') {
-            Some((rest, list)) => (rest, Some(list)),
+        // `NET[:PORTS][/PROTO]`, then `@RESOLVER[,..]`, `+DOMAIN[,..]` and `~DISCOVERY`, each
+        // optional (0013 §15.1, §16.2).
+        let (rest, discovery) = match s.trim().split_once('~') {
+            Some((rest, text)) => (rest, Some(text)),
             None => (s.trim(), None),
+        };
+        let discovery = discovery
+            .map(|text| text.parse::<Discovery>())
+            .transpose()
+            .map_err(|why| invalid(&why))?;
+        let (rest, domains) = match rest.split_once('+') {
+            Some((rest, list)) => (rest, Some(list)),
+            None => (rest, None),
         };
         let (target, resolvers) = match rest.split_once('@') {
             Some((target, list)) => (target, Some(list)),
@@ -127,6 +155,7 @@ impl FromStr for Offer {
                 proto,
                 resolvers,
                 domains,
+                discovery,
             }),
             (Dest::Any, ..) => Err(invalid("expected a network, not *")),
             (Dest::Host(_), ..) => Err(invalid("expected a network, not a host name")),
@@ -170,6 +199,9 @@ impl fmt::Display for Offer {
         if !self.domains.is_empty() {
             write!(f, "+{}", join(&self.domains))?;
         }
+        if let Some(discovery) = &self.discovery {
+            write!(f, "~{discovery}")?;
+        }
         Ok(())
     }
 }
@@ -186,6 +218,8 @@ pub enum Code {
     DomainOverlap,
     /// A resolver outside the offer's network, or not one the rule names (0013 §15.1).
     ResolverOutsideOffer,
+    /// Discovery the identity's rule does not allow (0013 §16.2).
+    DiscoveryNotAuthorised,
 }
 
 impl Code {
@@ -197,6 +231,7 @@ impl Code {
             Code::DomainNotAuthorised => "domain-not-authorised",
             Code::DomainOverlap => "domain-overlap",
             Code::ResolverOutsideOffer => "resolver-outside-offer",
+            Code::DiscoveryNotAuthorised => "discovery-not-authorised",
         }
     }
 }
@@ -246,6 +281,23 @@ fn nested(a: &str, b: &str) -> bool {
 /// A name as compared: lower case, no trailing dot.
 fn normal(name: &str) -> String {
     name.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Why an offer's discovery is refused: some rule that authorises the offer must allow all of
+/// it, never part of it (0013 §16.2).
+fn discovery_refusal(offer: &Offer, rules: &[Rule]) -> Option<Refusal> {
+    let asked = offer.discovery.as_ref()?;
+    let allowed = rules
+        .iter()
+        .filter(|r| offer.authorised_by(r))
+        .filter_map(|r| r.discovery.as_ref())
+        .any(|rule| asked.within(rule));
+    (!allowed).then(|| {
+        Refusal::new(
+            Code::DiscoveryNotAuthorised,
+            "not authorised to relay this discovery",
+        )
+    })
 }
 
 /// Why an offer's resolvers are refused: each lies inside the offer, and inside the rules'
@@ -387,6 +439,8 @@ pub struct WireOffer {
     pub resolvers: Vec<IpAddr>,
     #[serde(rename = "Domains", default, skip_serializing_if = "Vec::is_empty")]
     pub domains: Vec<String>,
+    #[serde(rename = "Discovery", default, skip_serializing_if = "Option::is_none")]
+    pub discovery: Option<Discovery>,
 }
 
 impl Offer {
@@ -398,6 +452,7 @@ impl Offer {
             proto: self.proto.map(|p| p.to_string()),
             resolvers: self.resolvers.clone(),
             domains: self.domains.clone(),
+            discovery: self.discovery.clone(),
         }
     }
 
@@ -409,6 +464,7 @@ impl Offer {
             proto: wire.proto.as_deref().map(parse_proto).transpose()?,
             resolvers: wire.resolvers.clone(),
             domains: wire.domains.clone(),
+            discovery: wire.discovery.clone().map(Discovery::checked).transpose()?,
         })
     }
 }
@@ -592,6 +648,11 @@ impl Registry {
                         // Refused names do not refuse the prefix: it is accepted IP-only.
                         declared.refused.push((offer.clone(), refusal));
                         offer = offer.with_names(Vec::new(), Vec::new());
+                    }
+                    if let Some(refusal) = discovery_refusal(&offer, authorised) {
+                        // Likewise discovery: the prefix is accepted without it (0013 §16.2).
+                        declared.refused.push((offer.clone(), refusal));
+                        offer.discovery = None;
                     }
                     declared.accepted.push(offer.clone());
                     self.claims.push(Claim {
@@ -928,6 +989,7 @@ mod tests {
             proto: proto.map(Into::into),
             resolvers: Vec::new(),
             domains: Vec::new(),
+            discovery: None,
         };
         assert!(Offer::from_wire(&wire(Some("0"), None)).is_err());
         assert!(Offer::from_wire(&wire(Some("22,"), None)).is_err());
@@ -1629,5 +1691,131 @@ mod tests {
         let got = screen_resolved(&offers, &addrs, 80, Proto::Tcp);
         assert_eq!(got, [dst("10.9.0.4:80")]);
         assert!(screen_resolved(&offers, &[ip("8.8.8.8")], 22, Proto::Tcp).is_empty());
+    }
+
+    fn discovery_rule(to: &str, kinds: &[&str], services: &[&str]) -> Rule {
+        serde_json::from_value(serde_json::json!({
+            "to": to, "discovery": kinds, "services": services,
+        }))
+        .unwrap_or_else(|e| panic!("{to}: {e}"))
+    }
+
+    fn ask(rule: &Rule, offer: &str) -> Declared {
+        let mut reg = Registry::new(HOLD);
+        declare_named(
+            &mut reg,
+            "office",
+            vec![self::offer(offer)],
+            std::slice::from_ref(rule),
+            Instant::now(),
+        )
+    }
+
+    /// 0013 §16.2: `~KIND[,KIND][=TYPE;TYPE]` ends the offer's text form, after the names.
+    #[test]
+    fn an_offer_reads_and_writes_its_discovery() {
+        let o =
+            offer("192.168.1.0/24:80/tcp@192.168.1.1+home.lan~mdns,ssdp=_ipp._tcp;upnp:rootdevice");
+        let d = o.discovery().expect("discovery");
+        assert_eq!(d.to_string(), "mdns,ssdp=_ipp._tcp;upnp:rootdevice");
+        assert_eq!(o.domains(), ["home.lan".to_owned()]);
+        assert_eq!(
+            o.to_string(),
+            "192.168.1.0/24:80/tcp@192.168.1.1+home.lan~mdns,ssdp=_ipp._tcp;upnp:rootdevice"
+        );
+        assert_eq!(offer("10.0.0.0/8~mdns").to_string(), "10.0.0.0/8~mdns");
+        assert!(offer("10.0.0.0/8").discovery().is_none());
+    }
+
+    #[test]
+    fn a_bad_discovery_makes_an_invalid_offer() {
+        for bad in [
+            "10.0.0.0/8~",
+            "10.0.0.0/8~dns",
+            "10.0.0.0/8~mdns=",
+            "10.0.0.0/8~mdns~ssdp",
+        ] {
+            assert!(bad.parse::<Offer>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn discovery_round_trips_the_wire_and_a_plain_offer_is_unchanged() {
+        let o = offer("192.168.1.0/24~mdns=_ipp._tcp");
+        let json = serde_json::to_string(&o.to_wire()).unwrap();
+        assert_eq!(
+            json,
+            r#"{"Net":"192.168.1.0/24","Discovery":{"Kinds":["mdns"],"Services":["_ipp._tcp"]}}"#
+        );
+        assert_eq!(
+            Offer::from_wire(&serde_json::from_str(&json).unwrap()),
+            Ok(o)
+        );
+    }
+
+    /// 0013 §16.2: off unless the identity's rule allows it; a refusal keeps the prefix.
+    #[test]
+    fn discovery_is_refused_without_a_rule_that_allows_it_and_the_prefix_stays() {
+        let got = ask(&rules(&["192.168.1.0/24"])[0], "192.168.1.0/24~mdns");
+        assert_eq!(codes(&got), ["discovery-not-authorised"]);
+        assert_eq!(accepted(&got), ["192.168.1.0/24"]);
+        assert!(got.accepted[0].discovery().is_none());
+    }
+
+    #[test]
+    fn discovery_inside_the_rule_is_accepted_as_asked() {
+        let rule = discovery_rule("192.168.1.0/24", &["mdns"], &[]);
+        for ok in ["192.168.1.0/24~mdns", "192.168.1.0/24~mdns=_ipp._tcp"] {
+            let got = ask(&rule, ok);
+            assert!(got.refused.is_empty(), "{ok}: {got:?}");
+            assert_eq!(accepted(&got), [ok]);
+        }
+    }
+
+    #[test]
+    fn discovery_beyond_the_rule_is_refused_whole_never_narrowed() {
+        let rule = discovery_rule("192.168.1.0/24", &["mdns"], &[]);
+        for beyond in [
+            "192.168.1.0/24~mdns,ssdp",
+            "192.168.1.0/24~ssdp",
+            "192.168.1.0/24~mdns=_smb._tcp",
+            "192.168.1.0/24~mdns=*",
+        ] {
+            let got = ask(&rule, beyond);
+            assert_eq!(codes(&got), ["discovery-not-authorised"], "{beyond}");
+            assert!(got.accepted[0].discovery().is_none(), "{beyond}");
+        }
+    }
+
+    #[test]
+    fn a_rule_that_lists_services_is_the_ceiling_and_can_allow_what_the_built_in_list_does_not() {
+        let rule = discovery_rule("192.168.1.0/24", &["mdns"], &["_smb._tcp"]);
+        assert!(
+            ask(&rule, "192.168.1.0/24~mdns=_smb._tcp")
+                .refused
+                .is_empty()
+        );
+        assert_eq!(
+            codes(&ask(&rule, "192.168.1.0/24~mdns=_ipp._tcp")),
+            ["discovery-not-authorised"]
+        );
+        let star = discovery_rule("192.168.1.0/24", &["mdns"], &["*"]);
+        assert!(ask(&star, "192.168.1.0/24~mdns=*").refused.is_empty());
+    }
+
+    #[test]
+    fn a_rule_reads_discovery_kinds_and_rejects_the_rest() {
+        let rule = discovery_rule("192.168.1.0/24", &["mdns", "ssdp"], &["_ipp._tcp"]);
+        assert_eq!(rule.discovery.unwrap().to_string(), "mdns,ssdp=_ipp._tcp");
+        for bad in [
+            serde_json::json!({"to": "10.0.0.0/8", "discovery": ["dns"]}),
+            serde_json::json!({"to": "10.0.0.0/8", "services": ["_ipp._tcp"]}),
+            serde_json::json!({"to": "10.0.0.0/8", "discovery": []}),
+        ] {
+            assert!(
+                serde_json::from_value::<Rule>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
     }
 }

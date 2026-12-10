@@ -99,9 +99,10 @@ pub struct ClientArgs {
     /// feature. Needs `--extended`.
     #[arg(long)]
     pub vpn_tun_fd: Option<i32>,
-    /// A network to offer to the server, as `NET[:PORTS][/PROTO]` (repeatable): the server's
-    /// proxies and other VPN clients may then reach it through this client (decision 0013).
-    /// Needs `--extended`.
+    /// A network to offer to the server, as `NET[:PORTS][/PROTO][@RESOLVER+DOMAIN][~KIND[=TYPE]]`
+    /// (repeatable): the server's proxies and other VPN clients may then reach it through this
+    /// client (decision 0013). `~mdns,ssdp` asks for the discovery relay, off unless the server's
+    /// rule allows it. Needs `--extended`.
     #[arg(long)]
     pub vpn_offer: Vec<String>,
     /// Serve the mapping operations on this Unix socket (decision 0011 §8), for
@@ -533,6 +534,20 @@ mod tests {
         assert_eq!((vpn.socks, vpn.http), (None, None));
         assert_eq!(args.extension_flags(), ["--vpn-offer"]);
         assert_eq!(args.vpn_flags_need_vpn_socks(), Ok(()));
+    }
+
+    /// 0013 §16.2: the offer's discovery suffix reads at the command line.
+    #[test]
+    fn a_vpn_offer_can_ask_for_discovery() {
+        let args = parse(&[
+            "--extended",
+            "--vpn-offer",
+            "192.168.1.0/24~mdns=_ipp._tcp",
+            "http://x",
+        ])
+        .unwrap();
+        let offers = offers(&args).unwrap();
+        assert_eq!(offers[0].to_string(), "192.168.1.0/24~mdns=_ipp._tcp");
     }
 
     /// An offer that does not parse names its flag.

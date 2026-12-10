@@ -250,6 +250,7 @@ impl Vpn {
             info!(self.log, "VPN: offer {offer} accepted");
         }
         self.set_offered(domain, accepted.clone());
+        self.relays.restart(&accepted, &self.log);
         Ok(OfferStatus {
             accepted: accepted.into_iter().map(Offer).collect(),
             refused,
@@ -265,6 +266,7 @@ impl Vpn {
     /// server may open with it.
     pub(super) fn clear_offered(&self) {
         self.offered.send_replace(None);
+        self.relays.stop();
         *self.incoming.0.lock().unwrap() = None;
     }
 
@@ -386,10 +388,14 @@ impl Vpn {
                 // The names too: the server never widens what this client answers for.
                 let resolvers = a.resolvers().iter().filter(|r| own.resolvers().contains(r));
                 let domains = a.domains().iter().filter(|d| own.domains().contains(d));
-                Some(
-                    a.clone()
-                        .with_names(resolvers.copied().collect(), domains.cloned().collect()),
-                )
+                let named = a
+                    .clone()
+                    .with_names(resolvers.copied().collect(), domains.cloned().collect());
+                // Nor does it switch discovery on, or widen it (0013 §16.2).
+                Some(match own.discovery().filter(|d| a.discovery() == Some(d)) {
+                    Some(discovery) => named.with_discovery(discovery.clone()),
+                    None => named.without_discovery(),
+                })
             })
             .collect()
     }
@@ -881,5 +887,29 @@ mod tests {
         let said = own.with_names(Vec::new(), vec!["home.lan".into(), "evil.example".into()]);
         let kept = vpn.within_configured(vec![said]);
         assert_eq!(kept[0].domains(), ["home.lan"]);
+    }
+
+    /// 0013 §16.2: the server never turns discovery on, or widens it, for an offer: the accepted
+    /// offer keeps the client's own request or nothing.
+    #[test]
+    fn an_accepted_offer_keeps_only_the_discovery_the_client_asked_for() {
+        let (log, _) = capture();
+        let own: chisel_core::offers::Offer = "192.168.1.0/24~mdns".parse().unwrap();
+        let plain: chisel_core::offers::Offer = "10.9.0.0/16".parse().unwrap();
+        let config = VpnConfig {
+            offers: vec![Offer(own.clone()), Offer(plain.clone())],
+            ..VpnConfig::default()
+        };
+        let vpn = Vpn::new(&config, log);
+        let wider: chisel_core::offers::Offer = "192.168.1.0/24~mdns,ssdp".parse().unwrap();
+        let forced = plain.clone().with_discovery("mdns".parse().unwrap());
+        let kept = vpn.within_configured(vec![wider, forced]);
+        assert!(
+            kept[0].discovery().is_none(),
+            "wider than asked: dropped, not kept"
+        );
+        assert!(kept[1].discovery().is_none(), "never asked for: dropped");
+        let exact = vpn.within_configured(vec![own.clone()]);
+        assert_eq!(exact[0].discovery(), own.discovery());
     }
 }

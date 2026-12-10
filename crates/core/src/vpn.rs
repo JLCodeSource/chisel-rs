@@ -133,6 +133,7 @@ impl AllowEntry {
             proto: self.proto,
             domains: Vec::new(),
             resolvers: Vec::new(),
+            discovery: None,
         }
     }
 }
@@ -223,14 +224,14 @@ fn by_address(rules: &[Rule]) -> Result<(), String> {
     }
 }
 
-/// `domains` and `resolvers` are for an `offer` rule alone (0013 §15.1).
+/// `domains`, `resolvers` and `discovery` are for an `offer` rule alone (0013 §15.1, §16.2).
 fn offer_only_names(rules: &[Rule], place: &str) -> Result<(), String> {
     match rules
         .iter()
-        .find(|r| !r.domains.is_empty() || !r.resolvers.is_empty())
+        .find(|r| !r.domains.is_empty() || !r.resolvers.is_empty() || r.discovery.is_some())
     {
         Some(r) => Err(format!(
-            "invalid rule {:?}: domains and resolvers are for an offer rule, not {place}",
+            "invalid rule {:?}: domains, resolvers and discovery are for an offer rule, not {place}",
             r.to.to_string()
         )),
         None => Ok(()),
@@ -784,6 +785,22 @@ mod tests {
                     "{place}: {err}"
                 );
             }
+        }
+    }
+
+    /// 0013 §16.2: `discovery` belongs to an `offer` rule alone.
+    #[test]
+    fn discovery_loads_only_on_an_offer_rule() {
+        let rule = serde_json::json!([{"to": "192.168.1.0/24", "discovery": ["mdns"]}]);
+        assert!(policy_json(serde_json::json!({"offer": rule.clone()})).is_ok());
+        for place in ["reach", "deny"] {
+            let mut policy = serde_json::json!({"allow": ["10.0.0.0/8"]});
+            policy[place] = rule.clone();
+            let err = policy_json(policy).unwrap_err();
+            assert!(
+                err.contains("discovery") && err.contains("offer"),
+                "{place}: {err}"
+            );
         }
     }
 

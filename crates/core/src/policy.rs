@@ -204,6 +204,9 @@ pub struct Rule {
     pub domains: Vec<String>,
     /// Only on an `offer` rule with `domains` (0013 §15.4): the resolvers its offers may name.
     pub resolvers: Vec<IpAddr>,
+    /// Only on an `offer` rule (0013 §16.2): the discovery relay kinds and service types it
+    /// lets an offer ask for; `None`: no discovery.
+    pub discovery: Option<crate::discovery::Discovery>,
 }
 
 pub(crate) fn parse_proto(s: &str) -> Result<Proto, String> {
@@ -233,6 +236,23 @@ pub(crate) fn parse_domain_claim(s: &str) -> Result<String, String> {
             "domain {s:?}: expected a DNS suffix of two or more labels, such as home.lan or *.home.lan"
         ))
     }
+}
+
+/// An `offer` rule's `discovery` kinds and `services` as one value (0013 §16.2).
+fn rule_discovery(
+    kinds: Option<&[String]>,
+    services: &[String],
+) -> Result<Option<crate::discovery::Discovery>, String> {
+    let Some(kinds) = kinds else {
+        return match services.is_empty() {
+            true => Ok(None),
+            false => Err("services need a discovery list".into()),
+        };
+    };
+    format!("{}={}", kinds.join(","), services.join(";"))
+        .trim_end_matches('=')
+        .parse()
+        .map(Some)
 }
 
 impl Rule {
@@ -288,6 +308,7 @@ impl Rule {
                         .map_err(|_| format!("resolver {r:?} is not an IP address"))
                 })
                 .collect::<Result<_, _>>()?,
+            discovery: None,
         })
     }
 
@@ -328,6 +349,7 @@ impl FromStr for Rule {
             proto,
             domains: Vec::new(),
             resolvers: Vec::new(),
+            discovery: None,
         })
     }
 }
@@ -365,6 +387,9 @@ impl<'de> Deserialize<'de> for Rule {
             domains: Vec<String>,
             #[serde(default)]
             resolvers: Vec<String>,
+            discovery: Option<Vec<String>>,
+            #[serde(default)]
+            services: Vec<String>,
         }
 
         impl<'de> Visitor<'de> for Form {
@@ -388,6 +413,12 @@ impl<'de> Deserialize<'de> for Rule {
                     &raw.domains,
                     &raw.resolvers,
                 )
+                .and_then(|rule| {
+                    Ok(Rule {
+                        discovery: rule_discovery(raw.discovery.as_deref(), &raw.services)?,
+                        ..rule
+                    })
+                })
                 .map_err(|why| {
                     serde::de::Error::custom(format!("invalid rule {:?}: {why}", raw.to))
                 })
