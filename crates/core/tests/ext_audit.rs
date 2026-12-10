@@ -10,8 +10,10 @@ use chisel_core::ext::{
 };
 
 /// What reached the sink: session, identity, extension, event.
+type Entry = (u32, Option<String>, String, AuditEvent);
+
 #[derive(Debug, Default)]
-struct Recorded(Mutex<Vec<(u32, Option<String>, String, AuditEvent)>>);
+struct Recorded(Mutex<Vec<Entry>>);
 
 impl AuditSink for Recorded {
     fn record(&self, session: u32, who: Option<&Principal>, extension: &str, event: &AuditEvent) {
