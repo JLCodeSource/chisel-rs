@@ -545,16 +545,16 @@ async fn config_deadline(
 fn open_line(
     user: Option<&User>,
     key: Option<&str>,
-    cert: Option<&str>,
+    bound_sha256: Option<&str>,
     addr: &str,
     remotes: &[Remote],
 ) -> String {
     let user = user.map_or("-", |u| u.name.as_str());
     let key = key.map_or(String::new(), |k| format!(" key={k}"));
-    let cert = cert.map_or(String::new(), |c| format!(" cert={c}"));
+    let bound = bound_sha256.map_or(String::new(), |c| format!(" cert={c}"));
     let remotes: Vec<_> = remotes.iter().map(Remote::encode).collect();
     format!(
-        "Open (user={user}{key}{cert} addr={addr} remotes={})",
+        "Open (user={user}{key}{bound} addr={addr} remotes={})",
         remotes.join(",")
     )
 }
@@ -1487,7 +1487,7 @@ impl ChiselHandler {
 
     /// What this connection's client certificate binds to; `None` without one, or without
     /// identities.
-    fn cert_lookup(&self) -> Option<CertLookup> {
+    fn bound_peer(&self) -> Option<CertLookup> {
         let (cert, ids) = (self.conn_cert.as_ref()?, self.options.identities.as_ref()?);
         Some(ids.find_cert(cert))
     }
@@ -1504,7 +1504,7 @@ impl ChiselHandler {
         let Some(identity) = identity.filter(|i| !i.certs.is_empty()) else {
             return Ok(());
         };
-        let bound = match self.cert_lookup() {
+        let bound = match self.bound_peer() {
             Some(CertLookup::Bound(p)) if p.name == principal.name => Some(p),
             _ => None,
         };
@@ -1634,7 +1634,8 @@ impl ChiselHandler {
 #[derive(Clone)]
 struct Held {
     principal: Principal,
-    cert: Option<PeerCert>,
+    /// The client certificate the session signed in by, if it did.
+    peer: Option<PeerCert>,
 }
 
 impl Held {
@@ -1646,12 +1647,12 @@ impl Held {
                 "key {fingerprint} for identity {name} was revoked; closing"
             ));
         }
-        let cert = self.cert.as_ref()?;
-        match ids.find_cert(cert) {
+        let peer = self.peer.as_ref()?;
+        match ids.find_cert(peer) {
             CertLookup::Bound(p) if p.name == *name => None,
             _ => Some(format!(
                 "certificate {} for identity {name} was revoked; closing",
-                cert.fingerprint
+                peer.fingerprint
             )),
         }
     }
@@ -1662,7 +1663,7 @@ impl ChiselHandler {
     fn held(&self) -> Option<Held> {
         Some(Held {
             principal: self.identity.clone()?,
-            cert: self.cert_login.as_ref().and(self.conn_cert.clone()),
+            peer: self.cert_login.as_ref().and(self.conn_cert.clone()),
         })
     }
 }
@@ -1712,7 +1713,7 @@ impl Handler for ChiselHandler {
     /// identity, under that identity's name or the empty one. Everything else is refused as
     /// ever, which is what Go's client expects of its first attempt.
     async fn auth_none(&mut self, user: &str) -> Result<Auth, Self::Error> {
-        let Some(found) = self.cert_lookup() else {
+        let Some(found) = self.bound_peer() else {
             return Ok(self.refusal());
         };
         let bound = match found {

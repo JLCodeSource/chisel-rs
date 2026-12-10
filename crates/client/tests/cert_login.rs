@@ -38,7 +38,7 @@ struct Pki {
 }
 
 struct Leaf {
-    cert: TempFile,
+    pem: TempFile,
     key: TempFile,
     fingerprint: String,
 }
@@ -70,7 +70,7 @@ impl Pki {
         let der = p.signed_by(&key, &self.issuer).unwrap().der().clone();
         Leaf {
             fingerprint: PeerCert::from_der(&der).unwrap().fingerprint,
-            cert: TempFile::new("cl-leaf.pem", &chisel_test_keys::cert_pem(&der)),
+            pem: TempFile::new("cl-leaf.pem", &chisel_test_keys::cert_pem(&der)),
             key: TempFile::new("cl-leaf-key.pem", &key.serialize_pem()),
         }
     }
@@ -113,7 +113,7 @@ async fn connected(
     config.max_retry_count = Some(0);
     config.fingerprint = server.fingerprint().to_owned();
     config.tls.ca = pki.server_cert.path().into();
-    config.tls.cert = leaf.cert.path().into();
+    config.tls.cert = leaf.pem.path().into();
     config.tls.key = leaf.key.path().into();
     if let Some(identity) = identity {
         config.identity = identity.into();
