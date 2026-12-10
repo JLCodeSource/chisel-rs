@@ -20,7 +20,7 @@ use crate::log::info;
 const DEADLINE: Duration = Duration::from_secs(3);
 
 /// The attached QUIC connection, if any: new tunnels use it (decision 0008 §5).
-pub(crate) type Link = tokio::sync::watch::Sender<Option<chisel_tunnel::quic::Connection>>;
+pub(crate) type Link = tokio::sync::watch::Sender<Option<chisel_tunnel::quic::Path>>;
 
 /// Closes the QUIC connection and takes it out of the link when the session's task ends.
 struct CloseOnDrop<'a>(chisel_tunnel::quic::Connection, Option<&'a Link>);
@@ -83,7 +83,7 @@ pub(crate) async fn run(
     };
     let conn = CloseOnDrop(conn, link.as_ref());
     if let Some(link) = &link {
-        link.send_replace(Some(conn.0.clone()));
+        link.send_replace(Some(chisel_tunnel::quic::Path::new(conn.0.clone())));
     }
     info!(log, "QUIC data path: connected to {target}");
     let lost = conn.0.closed().await;

@@ -1914,14 +1914,20 @@ fn acl_for(options: &Options, identity: &Option<Principal>, user: &Option<User>)
 
 /// The exit side of one QUIC stream (decision 0008 §5): the same decision as a channel, with
 /// the answer going back as the stream's status byte. Only TCP and SOCKS CONNECT travel as
-/// streams; UDP stays on SSH until datagrams exist.
+/// streams; UDP flows ride datagrams; SOCKS UDP stays on SSH.
 async fn serve_quic_stream(exit: QuicExit, incoming: chisel_tunnel::quic::Incoming) {
     let (options, id) = (&exit.options, exit.id);
     let dest = incoming.dest.clone();
     debug!(options.log, "session#{id}: QUIC stream to {dest}");
     match judge(options, id, &exit.identity, &exit.user, &dest) {
         Err(text) => incoming.refuse(text).await,
-        Ok(Exit::Udp(_) | Exit::Socks { udp: true }) => {
+        Ok(Exit::Udp(addr)) => {
+            debug!(options.log, "session#{id}: QUIC flow to {dest}");
+            if let Ok(flow) = incoming.accept_flow().await {
+                let _ = chisel_tunnel::udp::handle(flow, &addr, options.udp).await;
+            }
+        }
+        Ok(Exit::Socks { udp: true }) => {
             incoming.refuse("not available over quic").await;
         }
         Ok(Exit::Socks { udp: false }) => {

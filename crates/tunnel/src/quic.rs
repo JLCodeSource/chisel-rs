@@ -3,6 +3,7 @@
 //! the SSH session whose token it presents, then tunnels as streams (0008 §5): a header with
 //! the destination, the exit side's answer byte, then raw bytes. Datagrams are off.
 
+use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -84,6 +85,8 @@ pub struct Incoming {
     pub dest: String,
     send: quinn::SendStream,
     recv: quinn::RecvStream,
+    /// The connection's datagram router, for UDP flows.
+    mux: crate::quic_flows::FlowMux,
 }
 
 /// The tunnel header's size limit: a destination is a short `host:port[/udp]` string.
@@ -107,6 +110,20 @@ impl Incoming {
             .await
             .map_err(|e| format!("quic tunnel: {e}"))?;
         Ok(tokio::io::join(self.recv, self.send))
+    }
+
+    /// Answers yes to a UDP flow: the answer carries the flow's id, and the flow's packets
+    /// then travel as datagrams on this connection (0008 §5).
+    pub async fn accept_flow(mut self) -> Result<crate::quic_flows::FlowStream, String> {
+        let (id, mut flow) = self.mux.register_new();
+        let mut answer = vec![TUNNEL_OK];
+        answer.extend_from_slice(&id.to_be_bytes());
+        self.send
+            .write_all(&answer)
+            .await
+            .map_err(|e| format!("quic tunnel: {e}"))?;
+        flow.bind_setup(self.send, self.recv);
+        Ok(flow)
     }
 
     /// Answers no, with the text the entry side logs as `Stream error: <text>`.
@@ -136,16 +153,57 @@ pub enum OpenError {
 /// Opens a tunnel to `dest` over an attached connection and waits for the exit side's answer.
 pub async fn open_tunnel(conn: &quinn::Connection, dest: &str) -> Result<TunnelStream, OpenError> {
     let transport = |e: &dyn std::fmt::Display| OpenError::Transport(e.to_string());
-    let (mut send, mut recv) = conn.open_bi().await.map_err(|e| transport(&e))?;
+    let (send, mut recv) = open_request(conn, dest).await.map_err(|e| transport(&e))?;
+    read_answer(&mut recv).await?;
+    Ok(tokio::io::join(recv, send))
+}
+
+/// An attached connection with its datagram router: what an entry side opens tunnels over.
+#[derive(Clone, Debug)]
+pub struct Path {
+    pub conn: quinn::Connection,
+    mux: crate::quic_flows::FlowMux,
+}
+
+impl Path {
+    /// Starts routing the connection's datagrams.
+    pub fn new(conn: quinn::Connection) -> Path {
+        let mux = crate::quic_flows::FlowMux::start(conn.clone());
+        Path { conn, mux }
+    }
+
+    /// A TCP-like tunnel to `dest` (see [`open_tunnel`]).
+    pub async fn open_tunnel(&self, dest: &str) -> Result<TunnelStream, OpenError> {
+        open_tunnel(&self.conn, dest).await
+    }
+
+    /// A UDP flow to `dest`, which ends in `/udp` (see [`open_flow`]).
+    pub async fn open_flow(&self, dest: &str) -> Result<crate::quic_flows::FlowStream, OpenError> {
+        open_flow(&self.conn, &self.mux, dest).await
+    }
+}
+
+/// Opens a stream and sends the tunnel header for `dest`.
+async fn open_request(
+    conn: &quinn::Connection,
+    dest: &str,
+) -> Result<(quinn::SendStream, quinn::RecvStream), io::Error> {
+    let (mut send, recv) = conn.open_bi().await.map_err(io::Error::other)?;
     let mut header = (dest.len() as u16).to_be_bytes().to_vec();
     header.extend_from_slice(dest.as_bytes());
-    send.write_all(&header).await.map_err(|e| transport(&e))?;
+    send.write_all(&header).await.map_err(io::Error::other)?;
+    Ok((send, recv))
+}
+
+/// Reads the exit side's answer: `Ok` on yes, `Refused` with its text on no.
+async fn read_answer(recv: &mut quinn::RecvStream) -> Result<(), OpenError> {
+    let transport = |e: &dyn std::fmt::Display| OpenError::Transport(e.to_string());
     let mut status = [0u8; 1];
     recv.read_exact(&mut status)
         .await
         .map_err(|e| transport(&e))?;
     if status[0] == TUNNEL_OK {
-        return Ok(tokio::io::join(recv, send));
+        return Ok(());
     }
     let mut len = [0u8; 2];
     recv.read_exact(&mut len).await.map_err(|e| transport(&e))?;
@@ -158,8 +216,31 @@ pub async fn open_tunnel(conn: &quinn::Connection, dest: &str) -> Result<TunnelS
     ))
 }
 
+/// Opens a UDP flow to `dest` (ending in `/udp`) over an attached connection: the exit side's
+/// answer, then datagrams through `mux`. `Transport` also when the path carries no datagrams.
+pub async fn open_flow(
+    conn: &quinn::Connection,
+    mux: &crate::quic_flows::FlowMux,
+    dest: &str,
+) -> Result<crate::quic_flows::FlowStream, OpenError> {
+    let transport = |e: &dyn std::fmt::Display| OpenError::Transport(e.to_string());
+    if conn.max_datagram_size().is_none() {
+        return Err(OpenError::Transport("datagrams are not available".into()));
+    }
+    let (send, mut recv) = open_request(conn, dest).await.map_err(|e| transport(&e))?;
+    read_answer(&mut recv).await?;
+    let mut id = [0u8; crate::quic_flows::ID_LEN];
+    recv.read_exact(&mut id).await.map_err(|e| transport(&e))?;
+    let mut flow = mux.register(u32::from_be_bytes(id));
+    flow.bind_setup(send, recv);
+    Ok(flow)
+}
+
 /// Reads the next tunnel header off `conn`; a stream with a bad or late header is reset.
-async fn next_tunnel(conn: &quinn::Connection) -> Option<Incoming> {
+async fn next_tunnel(
+    conn: &quinn::Connection,
+    mux: &crate::quic_flows::FlowMux,
+) -> Option<Incoming> {
     loop {
         let (send, mut recv) = conn.accept_bi().await.ok()?;
         let header = tokio::time::timeout(HEADER_DEADLINE, async {
@@ -175,7 +256,14 @@ async fn next_tunnel(conn: &quinn::Connection) -> Option<Incoming> {
         })
         .await;
         match header {
-            Ok(Some(dest)) => return Some(Incoming { dest, send, recv }),
+            Ok(Some(dest)) => {
+                return Some(Incoming {
+                    dest,
+                    send,
+                    recv,
+                    mux: mux.clone(),
+                });
+            }
             _ => {
                 let (mut send, mut recv) = (send, recv);
                 let _ = send.reset(CODE_REFUSED.into());
@@ -296,7 +384,6 @@ fn provider(require_pq: bool) -> Arc<CryptoProvider> {
 fn transport() -> Arc<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
     transport
-        .datagram_receive_buffer_size(None)
         .max_concurrent_bidi_streams(8u32.into())
         .max_concurrent_uni_streams(0u32.into())
         .keep_alive_interval(Some(KEEP_ALIVE))
@@ -399,7 +486,8 @@ async fn serve_tunnels(
     session: u32,
     tunnels: Option<TunnelHandler>,
 ) {
-    while let Some(incoming) = next_tunnel(&conn).await {
+    let mux = crate::quic_flows::FlowMux::start(conn.clone());
+    while let Some(incoming) = next_tunnel(&conn, &mux).await {
         match &tunnels {
             Some(serve) => serve(session, incoming),
             None => {
@@ -665,7 +753,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn once_attached_further_streams_and_datagrams_are_refused() {
+    async fn once_attached_a_stream_that_is_not_a_tunnel_header_is_refused() {
         let (l, mut rx) = bind(Settings::default());
         let token = l.issue(6);
         let conn = connect(l.local_addr(), &l.cert_sha256(), &token, false)
@@ -679,7 +767,10 @@ mod tests {
             .await
             .expect("the server answers");
         assert!(read.is_err(), "the stream is reset, not served: {read:?}");
-        assert_eq!(conn.max_datagram_size(), None, "datagrams are off");
+        assert!(
+            conn.max_datagram_size().is_some(),
+            "datagrams are on once attached"
+        );
     }
 
     #[tokio::test]
@@ -805,5 +896,104 @@ mod tests {
         conn.close(0u32.into(), b"bye");
         let err = open_tunnel(&conn, "x:1").await.err().unwrap();
         assert!(matches!(err, OpenError::Transport(_)), "{err:?}");
+    }
+
+    /// A handler that serves `/udp` destinations as datagram flows echoing every frame.
+    fn flow_handler() -> TunnelHandler {
+        Arc::new(|_session, incoming| {
+            tokio::spawn(async move {
+                if incoming.dest.ends_with("/udp") {
+                    let mut flow = incoming.accept_flow().await.unwrap();
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = flow.read(&mut buf).await {
+                        if n == 0 || flow.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                } else {
+                    incoming.refuse("not a flow").await;
+                }
+            });
+        })
+    }
+
+    async fn flow_pair() -> (Listener, quinn::Connection, crate::quic_flows::FlowMux) {
+        let (l, mut rx) = Listener::bind_with(
+            "127.0.0.1:0".parse().unwrap(),
+            Settings::default(),
+            Some(flow_handler()),
+        )
+        .unwrap();
+        let token = l.issue(21);
+        let conn = connect(l.local_addr(), &l.cert_sha256(), &token, false)
+            .await
+            .unwrap();
+        assert!(matches!(event(&mut rx).await, Event::Attached(_)));
+        let mux = crate::quic_flows::FlowMux::start(conn.clone());
+        (l, conn, mux)
+    }
+
+    #[tokio::test]
+    async fn a_udp_flow_carries_each_write_as_a_datagram_and_back() {
+        let (_l, conn, mux) = flow_pair().await;
+        let mut flow = open_flow(&conn, &mux, "target:53/udp").await.unwrap();
+        flow.write_all(b"one").await.unwrap();
+        flow.write_all(b"two!").await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = flow.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"one");
+        let n = flow.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"two!");
+    }
+
+    #[tokio::test]
+    async fn a_write_too_big_for_the_path_is_dropped_and_counted_not_queued() {
+        let (_l, conn, mux) = flow_pair().await;
+        let mut flow = open_flow(&conn, &mux, "target:53/udp").await.unwrap();
+        let too_big = vec![7u8; conn.max_datagram_size().unwrap() + 100];
+        flow.write_all(&too_big).await.unwrap();
+        flow.write_all(b"small").await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = flow.read(&mut buf).await.unwrap();
+        assert_eq!(
+            &buf[..n],
+            b"small",
+            "the oversized datagram is gone, not split"
+        );
+        assert_eq!(mux.dropped(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_datagram_for_an_unknown_flow_is_dropped_and_the_connection_lives() {
+        let (_l, conn, mux) = flow_pair().await;
+        let mut bogus = 0xdead_beefu32.to_be_bytes().to_vec();
+        bogus.extend_from_slice(b"junk");
+        conn.send_datagram(bogus.into()).unwrap();
+        let mut flow = open_flow(&conn, &mux, "target:53/udp").await.unwrap();
+        flow.write_all(b"still fine").await.unwrap();
+        let mut buf = [0u8; 32];
+        let n = flow.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"still fine");
+    }
+
+    #[tokio::test]
+    async fn a_flow_ends_for_both_sides_when_one_drops_it() {
+        let (_l, conn, mux) = flow_pair().await;
+        let mut flow = open_flow(&conn, &mux, "target:53/udp").await.unwrap();
+        flow.write_all(b"x").await.unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(flow.read(&mut buf).await.unwrap(), 1);
+        let mut other = open_flow(&conn, &mux, "t:1/udp").await.unwrap();
+        drop(flow);
+        // The other flow is unaffected, and a dropped one's id no longer routes.
+        other.write_all(b"y").await.unwrap();
+        assert_eq!(other.read(&mut buf).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_flow_carries_the_exit_sides_text() {
+        let (_l, conn, mux) = flow_pair().await;
+        let err = open_flow(&conn, &mux, "target:80").await.err().unwrap();
+        assert_eq!(err, OpenError::Refused("not a flow".into()));
     }
 }

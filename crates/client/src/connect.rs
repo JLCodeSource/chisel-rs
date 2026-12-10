@@ -870,6 +870,7 @@ async fn bind_remotes(
             listeners.spawn(serve_udp(
                 log.clone(),
                 slot.clone(),
+                quic.clone(),
                 wait,
                 socket,
                 remote.remote(),
@@ -1356,18 +1357,23 @@ where
 }
 
 /// Forwards local datagrams through a `chisel` channel whose destination is `dest/udp`.
-async fn serve_udp(log: Logger, slot: Slot, wait: Duration, socket: UdpSocket, dest: String) {
+async fn serve_udp(
+    log: Logger,
+    slot: Slot,
+    quic: QuicSlot,
+    wait: Duration,
+    socket: UdpSocket,
+    dest: String,
+) {
     let limits = chisel_tunnel::udp::Limits::from_env(&|k| std::env::var(k).ok());
     let dest = format!("{dest}/udp");
     let result = chisel_tunnel::udp::listen(socket, limits, || async {
-        let session = session_for(&mut slot.clone(), wait)
+        open_flow(&mut slot.clone(), &quic, wait, &dest)
             .await
-            .ok_or_else(|| std::io::Error::other("no SSH connection"))?;
-        let chan = session
-            .channel_open_custom("chisel", dest.as_bytes())
-            .await
-            .map_err(std::io::Error::other)?;
-        Ok(chan.into_stream())
+            .map_err(|e| match e {
+                Unopened::NoTunnel => std::io::Error::other("no SSH connection"),
+                Unopened::Refused(text) => std::io::Error::other(text),
+            })
     })
     .await;
     if let Err(e) = result {
@@ -1464,7 +1470,17 @@ trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
 
 /// The attached QUIC connection, if any (decision 0008 §5).
-pub(crate) type QuicSlot = watch::Receiver<Option<chisel_tunnel::quic::Connection>>;
+pub(crate) type QuicSlot = watch::Receiver<Option<chisel_tunnel::quic::Path>>;
+
+/// What a failed QUIC open means for the tunnel: an exit side that refused is final, as it is
+/// over SSH (`Err`); QUIC itself failing (a closed connection, a reset stream) lets the caller
+/// use an SSH channel (`Ok`).
+fn quic_failed(e: chisel_tunnel::quic::OpenError) -> Result<(), Unopened> {
+    match e {
+        chisel_tunnel::quic::OpenError::Refused(text) => Err(Unopened::Refused(text)),
+        chisel_tunnel::quic::OpenError::Transport(_) => Ok(()),
+    }
+}
 
 /// A new tunnel to `dest`: a stream on the attached QUIC connection when there is one, else a
 /// `chisel` channel. An exit side that refuses is final, as it is over SSH; QUIC itself
@@ -1475,14 +1491,32 @@ async fn open_tunnel(
     wait: Duration,
     dest: &str,
 ) -> Result<Box<dyn Duplex>, Unopened> {
-    let conn = quic.borrow().clone();
-    if let Some(conn) = conn {
-        match chisel_tunnel::quic::open_tunnel(&conn, dest).await {
+    let path = quic.borrow().clone();
+    if let Some(path) = path {
+        match path.open_tunnel(dest).await {
             Ok(stream) => return Ok(Box::new(stream)),
-            Err(chisel_tunnel::quic::OpenError::Refused(text)) => {
-                return Err(Unopened::Refused(text));
-            }
-            Err(chisel_tunnel::quic::OpenError::Transport(_)) => {}
+            Err(e) => quic_failed(e)?,
+        }
+    }
+    Ok(Box::new(
+        open_channel(slot, wait, dest).await?.into_stream(),
+    ))
+}
+
+/// A new UDP flow to `dest` (ending in `/udp`): datagrams on the attached QUIC connection
+/// when there is one that carries them, else a `chisel` channel. As for [`open_tunnel`], a
+/// refusal is final and a QUIC failure falls back to SSH.
+async fn open_flow(
+    slot: &mut Slot,
+    quic: &QuicSlot,
+    wait: Duration,
+    dest: &str,
+) -> Result<Box<dyn Duplex>, Unopened> {
+    let path = quic.borrow().clone();
+    if let Some(path) = path {
+        match path.open_flow(dest).await {
+            Ok(flow) => return Ok(Box::new(flow)),
+            Err(e) => quic_failed(e)?,
         }
     }
     Ok(Box::new(
@@ -1602,7 +1636,7 @@ mod tests {
         .unwrap();
         let _attached = events.recv().await;
         conn.close(0u32.into(), b"gone");
-        let (_quic_tx, quic) = watch::channel(Some(conn));
+        let (_quic_tx, quic) = watch::channel(Some(chisel_tunnel::quic::Path::new(conn)));
         let (_live, mut slot) = watch::channel(None);
         let opened = open_tunnel(&mut slot, &quic, Duration::ZERO, "x:1").await;
         assert!(matches!(opened, Err(Unopened::NoTunnel)));

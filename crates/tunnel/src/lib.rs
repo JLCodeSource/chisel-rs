@@ -21,6 +21,8 @@ mod prefixed;
 #[doc(hidden)]
 pub mod quic;
 #[doc(hidden)]
+pub mod quic_flows;
+#[doc(hidden)]
 pub mod socks;
 #[doc(hidden)]
 pub mod socks_relay;
