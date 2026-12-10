@@ -335,3 +335,70 @@ async fn bad_requests_are_invalid_and_an_oversized_frame_closes() {
     admin.0.flush().await.unwrap();
     assert_eq!(admin.next().await, None);
 }
+
+/// 0015 §3: a started server adds its listen addresses, VPN pool and offered networks, never
+/// a key.
+#[tokio::test]
+async fn describe_reports_listeners_and_networks() {
+    let node = node("networks", &people());
+    let (offers, _opener, _attached) = crate::offer_flows::tests::offering(&[], 4);
+    node.hub.serving(
+        vec!["127.0.0.1:443".into()],
+        Some(["100.99.0.0/16".into(), "fd00:99::/48".into()]),
+        Some(Arc::new(offers)),
+    );
+    let _client = node.hub.presence(9, Some("laptop"), true);
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let info = admin.call(json!({"id": 1, "op": "describe"})).await["ok"].take();
+    assert_eq!(info["listen"], json!(["127.0.0.1:443"]), "{info}");
+    assert_eq!(
+        info["networks"],
+        json!([
+            {"kind": "vpn-pool", "cidr": "100.99.0.0/16", "clients": 1},
+            {"kind": "vpn-pool", "cidr": "fd00:99::/48", "clients": 1},
+            {"kind": "offer", "cidr": "10.8.0.0/16", "by": "lab"},
+        ]),
+        "{info}"
+    );
+}
+
+/// 0015 §2: a grant that is expired, or never expires, is warned about; others are not.
+#[test]
+fn grants_without_a_live_end_are_warned_about() {
+    let node = node("warnings", &people());
+    let warnings = node.hub.grant_warnings(jiff::Timestamp::now());
+    assert_eq!(
+        warnings,
+        [
+            "admin identity alice: the grant has no not_after",
+            "admin identity phone: the grant expired at 2020-01-01T00:00:00Z",
+        ]
+    );
+}
+
+/// 0015 §10, layer 8: the first admin session from an address is called out.
+#[tokio::test]
+async fn an_admin_session_from_a_new_address_is_logged_once() {
+    let node = node("address", &people());
+    let (log, lines) = crate::session::tests::captured();
+    let mut stops = Vec::new();
+    for _ in 0..2 {
+        let options = Options {
+            log: log.clone(),
+            ..options(&node, true)
+        };
+        let (handle, _, stop) = login(options, alice()).await;
+        stops.push((handle, stop));
+    }
+    let lines = lines.lock().unwrap().clone();
+    let new: Vec<_> = lines
+        .iter()
+        .filter(|l| l.contains("admin session from an address not seen before"))
+        .collect();
+    assert_eq!(new.len(), 1, "{lines:#?}");
+    assert!(
+        new[0].contains("alice") && new[0].contains("127.0.0.1"),
+        "{new:?}"
+    );
+}

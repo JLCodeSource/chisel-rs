@@ -71,8 +71,33 @@ impl Hub {
         Ok(grant)
     }
 
+    /// What only a started server knows. Stub: not kept yet.
+    pub(crate) fn serving(
+        &self,
+        _listen: Vec<String>,
+        _pool: Option<[String; 2]>,
+        _offers: Option<Arc<crate::vpn::Offers>>,
+    ) {
+    }
+
+    /// The addresses `describe` reports. Stub.
+    #[cfg(test)]
+    pub(crate) fn listening(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The warnings due about admin grants at `now`. Stub.
+    pub(crate) fn grant_warnings(&self, _now: jiff::Timestamp) -> Vec<String> {
+        Vec::new()
+    }
+
     /// A configured session is up: watchers hear of it, and of its end when this drops.
-    pub(crate) fn presence(self: &Arc<Self>, session: u32, identity: Option<&str>) -> Presence {
+    pub(crate) fn presence(
+        self: &Arc<Self>,
+        session: u32,
+        identity: Option<&str>,
+        _vpn: bool,
+    ) -> Presence {
         let event = json!({"session": session, "identity": identity});
         self.emit("session-up", event.clone());
         Presence {

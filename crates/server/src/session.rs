@@ -1017,7 +1017,11 @@ impl ChiselHandler {
         };
         let name = self.identity.as_ref().map(|p| p.name.as_str());
         let name = name.or(self.user.as_ref().map(|u| u.name.as_str()));
-        self.admin_presence = Some(hub.presence(self.id, name));
+        self.admin_presence = Some(hub.presence(
+            self.id,
+            name,
+            self.agreed.version(vpn::CAPABILITY.name).is_some(),
+        ));
         if self.agreed.version(admin::CAPABILITY.name).is_none() {
             return;
         }

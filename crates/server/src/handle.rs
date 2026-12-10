@@ -1787,6 +1787,32 @@ mod tests {
         }
     }
 
+    /// 0015 §3: once started, the admin API knows where the server listens.
+    #[tokio::test]
+    async fn a_started_server_tells_the_admin_api_where_it_listens() {
+        let key = crate::identities::test_keys::alice();
+        let file = crate::identities::tests::File::new(
+            "admin-listen",
+            &serde_json::json!({"alice": {"keys": [key.line], "admin": {"role": "reader"}}}),
+        );
+        let audit = format!("{}.admin-audit.jsonl", file.path());
+        let server = Server::new(Config {
+            key_seed: "admin".into(),
+            extended: true,
+            extension_domain: "example.org".into(),
+            identities: file.path().into(),
+            admin: true,
+            ..Config::default()
+        })
+        .unwrap();
+        server.start("127.0.0.1", "0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let hub = server.admin.as_ref().expect("admin is on");
+        assert_eq!(hub.listening(), [addr.to_string()]);
+        server.close();
+        let _ = std::fs::remove_file(audit);
+    }
+
     /// §4: an audit file that cannot be opened stops the server from starting.
     #[test]
     fn an_audit_file_that_cannot_be_opened_is_fatal() {
