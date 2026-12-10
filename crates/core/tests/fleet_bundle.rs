@@ -469,50 +469,29 @@ fn ssh_keygen_verifies_the_fixture_signatures() {
                 text(&case["signed_bytes"]).as_bytes(),
                 text(&case["document"]["signatures"][i]["sig"]),
             )
-            .expect(text(&case["name"]));
+            .unwrap_or_else(|e| panic!("{}: {e}", text(&case["name"])));
         }
     }
 }
 
 /// A hardware key's signature without the user-presence flag means nobody touched the token:
-/// the fixture's touched signature with that one bit cleared must not count.
+/// the maths holds, and it still must not count.
 #[test]
 fn an_sk_signature_without_user_presence_is_invalid() {
     let file = fixture();
-    let case = file["bundles"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["name"] == "hardware-key")
-        .unwrap();
-    let signers: Vec<String> = fixture_signers(&file, &case["signers"])
-        .into_iter()
-        .map(|(print, _)| print)
-        .collect();
-    let bundle = Bundle::parse(case["document"].to_string().as_bytes()).unwrap();
-    let mut untouched = bundle.clone();
-    let mut sig: russh::keys::ssh_key::SshSig = untouched.signatures[0].sig.parse().unwrap();
-    let mut raw = sig.signature_bytes().to_vec();
-    let flags = raw.len() - 5;
-    raw[flags] = 0;
-    sig = russh::keys::ssh_key::SshSig::new(
-        sig.public_key().clone(),
-        sig.namespace(),
-        sig.hash_alg(),
-        russh::keys::ssh_key::Signature::new(sig.algorithm(), raw).unwrap(),
-    )
-    .unwrap();
-    untouched.signatures[0].sig = sig.to_pem(Default::default()).unwrap();
+    let untouched = &file["untouched"];
+    let public = russh::keys::PublicKey::from_openssh(text(&untouched["public_key"])).unwrap();
+    let bundle = Bundle::parse(untouched["document"].to_string().as_bytes()).unwrap();
+    let signers = [fingerprint(&public)];
     let expect = Expect {
         node: text(&file["node"]),
         domain: text(&file["domain"]),
         applied: Some(Applied {
-            seq: 41,
+            seq: bundle.body.seq - 1,
             hash: bundle.body.prev.as_deref().unwrap(),
         }),
         ..expect(&signers)
     };
-    bundle.verify(&expect).unwrap();
-    let error = refused(&untouched, &expect, "Invalid");
+    let error = refused(&bundle, &expect, "Invalid");
     assert!(error.to_string().contains("user presence"), "{error}");
 }
