@@ -768,7 +768,7 @@ impl Server {
                  without --extension-domain"
             );
         }
-        let mappings = mappings_hub(&config, audit.clone())?;
+        let mappings = mappings_hub(&config, audit.clone());
         let backend = non_empty(&config.backend)
             .map(http::Backend::parse)
             .transpose()
@@ -1211,18 +1211,18 @@ fn audit_file(config: &Config) -> Result<Option<Arc<crate::audit::AuditFile>>, E
 fn mappings_hub(
     config: &Config,
     audit: Option<Arc<crate::audit::AuditFile>>,
-) -> Result<Option<Arc<crate::mappings::Hub>>, Error> {
+) -> Option<Arc<crate::mappings::Hub>> {
     if !config.extended || config.no_mappings {
-        return Ok(None);
+        return None;
     }
-    Ok(Some(Arc::new(crate::mappings::Hub::new(
+    Some(Arc::new(crate::mappings::Hub::new(
         crate::mappings::Settings {
             max: config.mappings_max,
             allow_privileged: config.mappings_allow_privileged,
             audit,
             resolve: crate::mappings::Resolve::system(),
         },
-    ))))
+    )))
 }
 
 /// The identities index for `config.identities` (decision 0006 §3). `Server::new` has already
