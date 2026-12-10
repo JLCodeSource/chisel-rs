@@ -831,6 +831,64 @@ granted it, and rate limits what it puts on its interface; it never listens to i
 
 Rows B-380 to B-383 belong to steps 1 and 2, B-385 to B-387 to step 3.
 
+### 17. Translated offers: two sites with the same LAN (addendum, crs-vpg9)
+
+Status of this section: **proposed**, treated as accepted (the maintainer asked for the feature for
+v0.4.1). It amends §9: an offered prefix is no longer always the client's real one.
+
+#### 17.1 The problem and the shape
+
+Most home and office LANs are `192.168.0.0/24` or `192.168.1.0/24`, and §7 refuses the second site
+that offers one. A **translated offer** names a real range and a virtual range of the same size and
+family: `--vpn-offer 192.168.1.0/24=10.201.1.0/24`, then the usual `[:PORTS][/PROTO]`,
+`@RESOLVERS` and `+DOMAINS`. Address `10.201.1.20` is the site's `192.168.1.20` (the host bits are
+kept; a 1:1 network translation, as Tailscale's 4via6 subnet routers or `NETMAP` do). Without `=`
+nothing changes, so the feature is off unless asked for.
+
+#### 17.2 Where the translation happens: only in the offering client
+
+The client sends the **virtual** range as the offer's `Net`. The server, the identities file, the
+proxies and every consumer see only that, so **nothing on the wire and nothing on the server
+changes**: overlap (§7), the `offer` and `reach` rules, `vpn-setup` routes, `Reserved` and live
+reload all apply to the virtual range as they are. A server of an earlier version works.
+
+The client keeps the real range to itself and turns a virtual address into the real one just before
+it dials (TCP and UDP; replies travel back on the same flow, so they need no rewriting).
+
+- **The client's own safety checks apply to the address it dials.** The internal-address rule (§4
+  step 3) is judged on the **real** range: loopback or link-local hosts are reached only when the
+  real range lies wholly inside that block, as without translation. Note that the server operator
+  authorises the virtual range and cannot see what stands behind it: what a client exposes of its
+  own network is the client's choice either way (§1.2).
+- **The offering side's lists** (§10) are written in real addresses.
+- **One virtual address, one real address.** Within one client, two offers whose virtual ranges
+  overlap must translate the shared addresses alike (the same range offered for several port sets is
+  fine); otherwise the client refuses to start. Several virtual ranges may name one real range.
+
+#### 17.3 Names
+
+- A name flow (§15.2) is resolved by the owner, so its addresses are real: they must lie inside the
+  **real** range of an accepted offer, and are dialled as they are.
+- **Resolvers** are written as the site knows them (`@192.168.1.1`, inside the real range) and sent
+  as their virtual addresses; the identities file's `resolvers` lists virtual addresses.
+- **Split DNS** (§15.3): a consumer's query reaches the site's resolver at its virtual address, and
+  the answers carry real addresses the consumer cannot reach. On a flow to port 53 of a translated
+  offer the client rewrites every `A` and `AAAA` record whose address lies in a translated real
+  range to the virtual one, in UDP and TCP answers alike. Records are rewritten in place, so DNSSEC
+  signatures over them no longer verify. Not rewritten: addresses inside other record types
+  (`SVCB`/`HTTPS` hints, `TXT`), and reverse (`PTR`) lookups of virtual addresses find nothing.
+
+#### 17.4 Not carried
+
+- **Discovery** (§16) puts addresses inside mDNS and SSDP payloads, which this does not rewrite: a
+  translated offer with `~…` is a usage error.
+- **Ping** does not reach any offered network yet (§6, open question 5), translated or not.
+
+#### 17.5 The other role (0017)
+
+Translation is a property of an offer and of the forwarder that serves it, not of the client. When
+a dialing server can offer (0017 B6), the same `REAL=VIRTUAL` syntax and the same code serve it.
+
 ## Consequences
 
 - 0007's "destinations cannot reach clients" is superseded (and amended there): in extended mode
