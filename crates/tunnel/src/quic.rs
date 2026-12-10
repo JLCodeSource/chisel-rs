@@ -31,6 +31,10 @@ const CODE_REFUSED: u32 = 1;
 /// How many connections may be mid-handshake or unattached at once (0008 §9).
 const MAX_UNATTACHED: usize = 64;
 
+/// How many streams an attached peer may hold open: one per tunnel or UDP flow. Before the
+/// attach only the transport's few are allowed.
+const ATTACHED_STREAMS: u32 = 4096;
+
 /// quinn's keepalive and idle timeout (0008 §6): NAT mappings stay open, a dead path is noticed.
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
 const MAX_IDLE: Duration = Duration::from_secs(60);
@@ -421,6 +425,7 @@ async fn accept_loop(
             drop(permit);
             match outcome {
                 Ok((session, control)) => {
+                    conn.set_max_concurrent_bi_streams(ATTACHED_STREAMS.into());
                     let _ = events.send(Event::Attached(Attached {
                         session,
                         remote,
