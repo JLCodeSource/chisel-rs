@@ -256,7 +256,7 @@ class Workflow(unittest.TestCase):
         self.assertNotIn("push:", head)
 
     def test_it_runs_as_root_on_a_hosted_runner_and_keeps_the_results(self):
-        self.assertIn("runs-on: ubuntu-latest", self.TEXT)
+        self.assertIn("runs-on: ubuntu-24.04", self.TEXT)
         self.assertIn("sudo", self.TEXT)
         self.assertIn("scripts/vpn_bench.py", self.TEXT)
         self.assertIn("upload-artifact", self.TEXT)
