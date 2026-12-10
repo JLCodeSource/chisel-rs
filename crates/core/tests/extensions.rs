@@ -279,6 +279,27 @@ fn the_client_reads_the_bound_identity() {
     );
 }
 
+/// 0006 §11.2: a certificate-bound identity's data adds `Cert`, read beside [`IdentityData`],
+/// which keeps its published fields; a certificate-only one has no key.
+#[test]
+fn a_certificate_bound_identity_names_its_certificate() {
+    let offer = Offer::of(&[IDENTITY]);
+    let e = agreed(read_answer(
+        br#"{"ChiselRsExtensions":{"V":1,"Accept":{"identity":2},"Data":{"identity":{"Name":"alice","Cert":"SHA256:c"}}}}"#,
+        &offer,
+        &[IDENTITY],
+        None,
+    ));
+    assert_eq!(e.certificate_sha256(), Some("SHA256:c"));
+    assert_eq!(
+        e.identity(),
+        Some(IdentityData {
+            name: "alice".into(),
+            key: String::new(),
+        })
+    );
+}
+
 /// No bound identity without its data (a password session), with data that is not one, or
 /// when `identity` was not agreed.
 #[test]
