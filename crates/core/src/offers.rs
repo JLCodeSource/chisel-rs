@@ -830,6 +830,11 @@ impl Registry {
             })
     }
 
+    /// Every offered network and the identity that owns it.
+    pub fn claimed(&self) -> impl Iterator<Item = (&str, Prefix)> {
+        self.claims.iter().map(|c| (c.owner.as_str(), c.offer.net))
+    }
+
     /// The offers `identity` holds, as accepted.
     pub fn offers_of(&self, identity: &str) -> Vec<Offer> {
         self.claims

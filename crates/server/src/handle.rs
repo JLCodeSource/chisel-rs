@@ -1018,6 +1018,19 @@ impl Server {
                 }
             }
         }
+        if let Some(admin) = &self.admin {
+            let (socks, http) = offer_proxies;
+            let listen = [Some(addr), socks, http];
+            admin.serving(
+                listen.iter().flatten().map(ToString::to_string).collect(),
+                self.vpn
+                    .as_ref()
+                    .map(|v| [v.pool.v4.to_string(), v.pool.v6.to_string()]),
+                offers.clone(),
+            );
+            let warnings = tokio::spawn(admin.clone().warn_hourly(self.log.clone()));
+            offer_tasks.lock().unwrap().push(warnings);
+        }
         let quic = if self.config.quic {
             let udp = SocketAddr::new(addr.ip(), addr.port());
             match crate::quic::Quic::start(

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
+use chisel_core::admin::AdminGrant;
 use chisel_core::identities::{CertBinding, Identity, PeerCert, fingerprint};
 use chisel_core::log::Logger;
 use chisel_core::policy::{Consumer, Lists, parse_lists};
@@ -351,6 +352,16 @@ impl Identities {
     /// The pushable config as of the last reload.
     pub fn pushable(&self) -> Arc<Pushable> {
         self.read().pushable.clone()
+    }
+
+    /// The identities with an admin role, and their grants.
+    pub fn admins(&self) -> Vec<(String, AdminGrant)> {
+        self.read()
+            .identities
+            .iter()
+            .filter_map(|i| Some((i.name.clone(), i.admin.clone()?)))
+            .filter(|(_, grant)| grant.role.is_some())
+            .collect()
     }
 
     /// The global policy file now, if there is one: its lists, and the file's JSON.
