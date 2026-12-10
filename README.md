@@ -105,7 +105,7 @@ The crate is `chisel-rs` (the name `chisel` on crates.io belongs to an unrelated
 `chisel-rs` is also a library. `chisel_rs::server` and `chisel_rs::client` mirror Go's `server` and `client` packages (`Server::new`, `start`, `wait`, `close`, `fingerprint`, `add_user`; `Client::new`, `start`, `ready`, `wait`, `close`) on your own tokio runtime, with typed errors. The `chisel` binary is built on the same API. To embed one side without the CLI:
 
 ```toml
-chisel-rs = { version = "0.3", default-features = false, features = ["client"] }
+chisel-rs = { version = "0.4", default-features = false, features = ["client"] }
 ```
 
 A VPN over a packet device (a TUN adapter you write) needs the `vpn` feature, which adds a userspace TCP/IP stack: `features = ["client", "vpn"]`. Userspace mode needs no feature.
@@ -136,6 +136,9 @@ With `--extended` on both sides, chisel-rs adds features that Go chisel does not
 - **Reverse VPN:** a client offers its own network, which the server's proxies and other VPN clients reach, under allow and deny lists on one policy. See [decision 0013](docs/decisions/0013-reverse-vpn.md).
 - **A TUN device (Linux):** the VPN can run over a user-owned TUN, or one a privileged helper owns. See [docs/vpn-tun.md](docs/vpn-tun.md) and [docs/vpn-helper.md](docs/vpn-helper.md).
 - **One-command chains:** `chisel client --chain hop1,hop2 …` reaches a server through jump hops, like `ssh -J`. See [docs/chaining.md](docs/chaining.md#one-command-for-a-whole-chain).
+- **Offered-network DNS and discovery:** an offer can name resolvers and domain suffixes, and ask for an mDNS and SSDP discovery relay. See [docs/vpn.md](docs/vpn.md).
+- **Post-quantum only:** `--require-pq` refuses any key exchange that is not a hybrid post-quantum one.
+- **QUIC data path (experimental, off by default):** `--quic` on both sides carries TCP and forward UDP tunnels over QUIC, falling back to the websocket path. See [decision 0008](docs/decisions/0008-quic-data-path.md).
 
 How the pieces fit together is in [docs/architecture.md](docs/architecture.md); every design decision, with its status, is indexed in [docs/decisions/README.md](docs/decisions/README.md).
 

@@ -4,7 +4,65 @@ This is the changelog of chisel-rs, the Rust port. The history of the upstream G
 
 ## [Unreleased]
 
-## [0.3.0] - unreleased
+## [0.4.0] - unreleased
+
+chisel-rs adds opt-in post-quantum enforcement, names in offered networks and a discovery relay for offered LANs, and carries the first, experimental, pieces of v0.5: an extension API, a QUIC data path and certificates as identities. The wire protocol and the `chisel` command line are unchanged without `--extended`: a v0.4 binary without it still interoperates with Go chisel in both directions. One change applies without `--extended`: a server's TLS files are now reloaded while it runs (see Live reload).
+
+### Security
+
+- **`--require-pq`** (with `--extended`; off by default) offers only hybrid post-quantum key exchange, in SSH (`mlkem768x25519-sha256`) and TLS (`X25519MLKEM768`, `secp256r1MLKEM768`), so a peer that cannot do it fails the handshake. Both sides log the key exchange they agreed, and `docs/security/crypto.md` records where classical cryptography remains. [#342](https://github.com/JLCodeSource/chisel-rs/pull/342)
+- **mTLS documented** beside key identities: what each one decides, and when to use which ([decision 0006](docs/decisions/0006-client-key-identity.md) §10). [#347](https://github.com/JLCodeSource/chisel-rs/pull/347) [#355](https://github.com/JLCodeSource/chisel-rs/pull/355)
+- Yanked `serde` and `ecdsa` releases are replaced in both lockfiles. [#357](https://github.com/JLCodeSource/chisel-rs/pull/357) [#375](https://github.com/JLCodeSource/chisel-rs/pull/375)
+
+### DNS for offered networks
+
+- An offer can name **resolvers and domain suffixes**: `--vpn-offer NET[:PORTS][/PROTO]@RESOLVER+DOMAIN`. The identity's `offer` rule must authorise them. [#344](https://github.com/JLCodeSource/chisel-rs/pull/344) [#345](https://github.com/JLCodeSource/chisel-rs/pull/345) [#351](https://github.com/JLCodeSource/chisel-rs/pull/351)
+- The server's SOCKS5 and HTTP CONNECT proxies pass a host name to the offer's owner, which resolves it and discards answers outside its offers. The server resolves nothing itself. [#348](https://github.com/JLCodeSource/chisel-rs/pull/348) [#349](https://github.com/JLCodeSource/chisel-rs/pull/349)
+- VPN clients get split DNS in `vpn-setup`, longest suffix first, for the offerers their `reach` rules name. [#351](https://github.com/JLCodeSource/chisel-rs/pull/351)
+
+### Discovery relay
+
+- An **mDNS and SSDP relay** between an offered LAN and VPN clients, without layer 2 (decision 0013 §16), off unless the offer asks for it (`~mdns,ssdp`), the identity's rule allows it and a consumer opts in with `--vpn-discover ADDR`. Only allowlisted service types and addresses inside the offer cross, queries only travel towards the LAN, and loops are broken. [#358](https://github.com/JLCodeSource/chisel-rs/pull/358) [#360](https://github.com/JLCodeSource/chisel-rs/pull/360)
+
+### Live reload
+
+- **Every management file reloads without a restart**, except the server's host key: authfile, identities, policy, consumers, and the server's `--tls-cert`, `--tls-key` and `--tls-ca`; a client re-reads its key and TLS files at every connection attempt. A bad file keeps the previous one ([reload.md](docs/reload.md)). The TLS reload is on whenever the files are given, with or without `--extended`. [#364](https://github.com/JLCodeSource/chisel-rs/pull/364)
+
+### Fixes
+
+- A client whose only job is the VPN exits with an error when the VPN cannot be set up. [#366](https://github.com/JLCodeSource/chisel-rs/pull/366)
+- Dropping a TUN packet pump releases the device at once. [#334](https://github.com/JLCodeSource/chisel-rs/pull/334)
+- The Linux release archives carry `chisel-tun-helper` and its systemd unit. [#333](https://github.com/JLCodeSource/chisel-rs/pull/333)
+
+### Experimental
+
+Early v0.5 work. Each piece is **off by default**, unfinished, and may change.
+
+- **Extension API** (the `ext` cargo feature, off by default; [decision 0016](docs/decisions/0016-extension-api.md)): shared types, registration, negotiation, and policy sections with reload. Steps 5 to 9 are not built. [#354](https://github.com/JLCodeSource/chisel-rs/pull/354) [#356](https://github.com/JLCodeSource/chisel-rs/pull/356) [#359](https://github.com/JLCodeSource/chisel-rs/pull/359) [#361](https://github.com/JLCodeSource/chisel-rs/pull/361) [#362](https://github.com/JLCodeSource/chisel-rs/pull/362)
+- **QUIC data path** (`--quic` on both sides, with `--extended`; off by default; [decision 0008](docs/decisions/0008-quic-data-path.md)): set up over SSH with a pinned certificate and a single-use token; forward TCP, SOCKS and `/udp` tunnels use it and fall back to the websocket path. The VPN, `udpsocks`, SOCKS UDP, stdio and reverse remotes do not use it yet. [#367](https://github.com/JLCodeSource/chisel-rs/pull/367) [#369](https://github.com/JLCodeSource/chisel-rs/pull/369) [#371](https://github.com/JLCodeSource/chisel-rs/pull/371) [#374](https://github.com/JLCodeSource/chisel-rs/pull/374)
+- **Certificates as identities** (`certs` in the identities file, `--tls-client-roots system`): the file format, the matcher and where client-certificate trust comes from. **Nothing signs in by certificate yet.** Adding `certs` entries or the flag does change which client certificates the TLS listener requires. [#368](https://github.com/JLCodeSource/chisel-rs/pull/368) [#370](https://github.com/JLCodeSource/chisel-rs/pull/370)
+
+### Design records
+
+- Layer-2 VPN ([0014](docs/decisions/0014-layer-2-vpn.md), for a separate repository), fleet admin and auto-join ([0015](docs/decisions/0015-fleet-admin.md)), and role symmetry ([0017](docs/decisions/0017-role-symmetry.md), proposed). [#336](https://github.com/JLCodeSource/chisel-rs/pull/336) [#341](https://github.com/JLCodeSource/chisel-rs/pull/341) [#343](https://github.com/JLCodeSource/chisel-rs/pull/343) [#340](https://github.com/JLCodeSource/chisel-rs/pull/340) [#350](https://github.com/JLCodeSource/chisel-rs/pull/350) [#363](https://github.com/JLCodeSource/chisel-rs/pull/363)
+
+### Library and packaging
+
+- `chisel-rs-russh` is **0.65.6**: it adds patch 17, the server's hook for the agreed key exchange.
+
+### Releases, CI and testing
+
+- The workflows are consolidated from 23 files to 6, actions are repinned to exact tags, and a repinned `rust-toolchain` follows upstream. [#337](https://github.com/JLCodeSource/chisel-rs/pull/337) [#338](https://github.com/JLCodeSource/chisel-rs/pull/338) [#339](https://github.com/JLCodeSource/chisel-rs/pull/339) [#353](https://github.com/JLCodeSource/chisel-rs/pull/353) [#365](https://github.com/JLCodeSource/chisel-rs/pull/365) [#376](https://github.com/JLCodeSource/chisel-rs/pull/376)
+- An end-to-end ping through the VPN packet channel runs in the containers; the first VPN benchmark results are recorded. [#346](https://github.com/JLCodeSource/chisel-rs/pull/346) [#335](https://github.com/JLCodeSource/chisel-rs/pull/335)
+- `behaviour-check` refuses a repeated row number, a flaky mapping test is fixed, and the release and session documents are updated. [#330](https://github.com/JLCodeSource/chisel-rs/pull/330) [#332](https://github.com/JLCodeSource/chisel-rs/pull/332) [#331](https://github.com/JLCodeSource/chisel-rs/pull/331) [#352](https://github.com/JLCodeSource/chisel-rs/pull/352)
+
+### Known limits
+
+- The discovery relay is IPv4 only.
+- The TUN helper and TUN device remain Linux only.
+- Against Go chisel only plain chisel is available, and `go-rust` and `rust-rust` still differ from Go where `docs/behaviour.md` says so.
+
+## [0.3.0] - 2026-12-07
 
 chisel-rs gains an opt-in extension mode: client keys, dynamic port mappings with a control socket, a forward and a reverse VPN, a user-owned TUN, and one-command chains, plus a security review of all of it. The wire protocol and the `chisel` command line are unchanged unless `--extended` is given on both sides: a v0.3 binary without it is still a drop-in replacement for v0.2, and still interoperates with Go chisel in both directions.
 
