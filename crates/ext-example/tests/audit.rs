@@ -3,26 +3,16 @@
 //! server knows, not one the extension names.
 #![cfg(feature = "ext")]
 
+mod common;
+
 use std::sync::Arc;
 
 use chisel_server::{Config, Server};
+use common::{Client, DOMAIN, dial, start};
 use russh::client;
-use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg};
 use russh::server::GlobalRequestReply;
 use serde_json::{Value, json};
-use tokio::net::TcpStream;
-
-const DOMAIN: &str = "example.org";
-
-struct Client;
-
-impl client::Handler for Client {
-    type Error = russh::Error;
-
-    async fn check_server_key(&mut self, _: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
-        Ok(true)
-    }
-}
 
 /// An identities file naming `key` as alice, and a path for the audit file.
 struct Files {
@@ -59,22 +49,9 @@ fn config(files: &Files) -> Config {
     config
 }
 
-async fn start(config: Config) -> Server {
-    let server = Server::new(config).expect("starts");
-    server.start("127.0.0.1", "0").await.expect("listens");
-    server
-}
-
 /// A configured session of alice's, with the example agreed.
 async fn session(server: &Server, key: &PrivateKey) -> client::Handle<Client> {
-    let addr = server.local_addr().expect("listening");
-    let tcp = TcpStream::connect(addr).await.unwrap();
-    let ws = chisel_tunnel::ws_upgrade(tcp, &addr.to_string(), "/", &[], 0)
-        .await
-        .unwrap();
-    let mut handle = client::connect_stream(Arc::new(client::Config::default()), ws, Client)
-        .await
-        .unwrap();
+    let mut handle = dial(server).await;
     let key = PrivateKeyWithHashAlg::new(Arc::new(key.clone()), None);
     assert!(
         handle
