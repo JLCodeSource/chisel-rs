@@ -105,6 +105,11 @@ pub struct ClientArgs {
     /// rule allows it. Needs `--extended`.
     #[arg(long)]
     pub vpn_offer: Vec<String>,
+    /// Consume discovery: the IPv4 address of the local interface to put the offering clients'
+    /// mDNS and SSDP answers on, and to hear local queries on (decision 0013 §16). Needs a VPN
+    /// (`--vpn-socks`, `--vpn-http` or `--vpn-tun-fd`) and a `reach` rule with `discovery`.
+    #[arg(long, value_name = "ADDR")]
+    pub vpn_discover: Option<String>,
     /// Serve the mapping operations on this Unix socket (decision 0011 §8), for
     /// `chisel mapping`; needs `--extended`.
     #[arg(long)]
@@ -130,6 +135,7 @@ impl ClientArgs {
             (!self.vpn_route.is_empty(), "--vpn-route"),
             (self.vpn_tun_fd.is_some(), "--vpn-tun-fd"),
             (!self.vpn_offer.is_empty(), "--vpn-offer"),
+            (self.vpn_discover.is_some(), "--vpn-discover"),
             (self.control.is_some(), "--control"),
             (self.require_pq, "--require-pq"),
             (self.quic, "--quic"),
@@ -167,6 +173,11 @@ impl ClientArgs {
         if self.vpn_tun_fd.is_some() && proxies {
             return Err("flag --vpn-tun-fd cannot be used with --vpn-socks or --vpn-http".into());
         }
+        if self.vpn_discover.is_some() && !proxies && self.vpn_tun_fd.is_none() {
+            return Err(
+                "flag --vpn-discover requires --vpn-socks, --vpn-http or --vpn-tun-fd".into(),
+            );
+        }
         if !self.vpn_route.is_empty() && !proxies && self.vpn_tun_fd.is_none() {
             return Err("flag --vpn-route requires --vpn-socks or --vpn-http".into());
         }
@@ -196,6 +207,19 @@ fn offers(args: &ClientArgs) -> Result<Vec<Offer>, String> {
         .collect()
 }
 
+/// The interface of `--vpn-discover`, a usage error naming the flag when it is not an IPv4
+/// address.
+fn discover(args: &ClientArgs) -> Result<Option<std::net::Ipv4Addr>, String> {
+    args.vpn_discover
+        .as_deref()
+        .map(|a| {
+            a.parse().map_err(|_| {
+                format!("invalid value for flag --vpn-discover: {a:?}: not an IPv4 address")
+            })
+        })
+        .transpose()
+}
+
 /// The VPN of `--vpn-socks`, `--vpn-route` and `--vpn-offer`, or `None` without a proxy or an
 /// offer. (`--vpn-tun-fd`'s is
 /// made by [`tun_vpn`], which needs the runtime.)
@@ -221,6 +245,7 @@ fn vpn_config(args: &ClientArgs) -> Result<Option<VpnConfig>, String> {
     vpn.http = listen("--vpn-http", &args.vpn_http)?;
     vpn.routes = routes(args)?;
     vpn.offers = offers(args)?;
+    vpn.discover = discover(args)?;
     Ok(Some(vpn))
 }
 
@@ -307,6 +332,7 @@ fn tun_vpn(
         .map_err(|e| format!("TUN fd {fd}: {e}"))?;
     let mut vpn = VpnConfig::new(device);
     vpn.routes = routes(args)?;
+    vpn.discover = discover(args)?;
     vpn.offers = offers(args)?;
     Ok(Some((vpn, tasks)))
 }
@@ -557,6 +583,51 @@ mod tests {
         let err = vpn_config(&args).unwrap_err();
         assert!(
             err.starts_with("invalid value for flag --vpn-offer: "),
+            "{err}"
+        );
+    }
+
+    /// 0013 §16: `--vpn-discover` takes the address of an interface, and needs a VPN to carry
+    /// the frames and `--extended`.
+    #[test]
+    fn vpn_discover_names_an_interface_and_needs_a_vpn() {
+        let args = parse(&[
+            "--extended",
+            "--vpn-socks",
+            "1080",
+            "--vpn-discover",
+            "192.168.1.5",
+            "http://x",
+        ])
+        .unwrap();
+        let vpn = vpn_config(&args).unwrap().expect("a VPN");
+        assert_eq!(vpn.discover, Some("192.168.1.5".parse().unwrap()));
+        assert_eq!(args.extension_flags(), ["--vpn-socks", "--vpn-discover"]);
+        assert_eq!(args.vpn_flags_need_vpn_socks(), Ok(()));
+        let args = parse(&[
+            "--extended",
+            "--vpn-discover",
+            "192.168.1.5",
+            "http://x",
+            "1",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.vpn_flags_need_vpn_socks(),
+            Err("flag --vpn-discover requires --vpn-socks, --vpn-http or --vpn-tun-fd".into())
+        );
+        let args = parse(&[
+            "--extended",
+            "--vpn-socks",
+            "1080",
+            "--vpn-discover",
+            "fe80::1",
+            "http://x",
+        ])
+        .unwrap();
+        let err = vpn_config(&args).unwrap_err();
+        assert!(
+            err.starts_with("invalid value for flag --vpn-discover: "),
             "{err}"
         );
     }

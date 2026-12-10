@@ -5,20 +5,22 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chisel_core::discovery::{
-    Bucket, Dropped, Gate, KIND_BURST, KIND_RATE, Kind, MAX_DATAGRAM, Services, mdns_answer,
-    mdns_query, ssdp_answer, ssdp_query,
+    Bucket, Dropped, Gate, KIND_BURST, KIND_RATE, Kind, MAX_DATAGRAM, Services, addresses,
+    decode_frame, encode_frame, mdns_answer, mdns_query, ssdp_answer, ssdp_query,
 };
 use chisel_core::log::Logger;
 use chisel_core::offers::Offer;
 use chisel_core::prefix::Prefix;
+use chisel_core::vpn;
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
+use super::Session;
 use crate::log::info;
 
 /// One datagram that crossed the filters, on its way to the VPN clients that may see it.
@@ -223,25 +225,81 @@ pub(crate) fn interface_for(net: &Prefix) -> io::Result<Ipv4Addr> {
     }
 }
 
+/// The connection a relay or an emitter talks to the server over.
+#[derive(Clone)]
+pub(crate) struct Link {
+    pub session: Arc<Session>,
+    /// The extension domain the session agreed.
+    pub domain: String,
+}
+
+/// Which end of the hub a set of sockets serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// An offering client's relay, on its LAN.
+    Owner,
+    /// A consumer's emitter, on its local interface.
+    Consumer,
+}
+
+/// A test's own sockets in place of the LAN's.
+#[cfg(test)]
+pub(crate) type TestLan = std::sync::Arc<dyn Fn(Role) -> io::Result<Lan> + Send + Sync>;
+#[cfg(test)]
+pub(crate) static TEST_LAN: Mutex<Option<TestLan>> = Mutex::new(None);
+
+/// The sockets for `role` on `iface`.
+fn lan_for(role: Role, iface: Ipv4Addr) -> io::Result<Lan> {
+    #[cfg(test)]
+    if let Some(lan) = TEST_LAN.lock().unwrap().clone() {
+        return lan(role);
+    }
+    let _ = role;
+    Lan::bind(iface, (5353, 1900), true)
+}
+
 /// The running relays of the current connection's accepted offers.
 #[derive(Debug, Default)]
-pub(crate) struct Relays(Mutex<Vec<tokio::task::JoinHandle<()>>>);
+pub(crate) struct Relays {
+    relays: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// The consumer's emitter, when it is one.
+    emitter: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
 
 impl Relays {
     /// Stops the relays running, and starts one for each of `offers` that asks for discovery.
-    pub(crate) fn restart(&self, offers: &[Offer], log: &Logger) {
-        self.stop();
+    pub(crate) fn restart(&self, offers: &[Offer], log: &Logger, link: Option<Link>) {
+        self.stop_relays();
         for offer in offers.iter().filter(|o| o.discovery().is_some()) {
-            match start(offer, log) {
-                Ok(task) => self.0.lock().unwrap().push(task),
+            match start(offer, log, link.clone()) {
+                Ok(task) => self.relays.lock().unwrap().push(task),
                 Err(e) => info!(log, "VPN: discovery for {} unavailable: {e}", offer.net),
             }
         }
     }
 
-    /// Stops every relay.
+    /// Starts the consumer's emitter on `iface`, in place of one running (0013 §16.8).
+    pub(crate) fn consume(&self, iface: Ipv4Addr, routes: Vec<Prefix>, link: Link, log: &Logger) {
+        match emit(iface, routes, link, log.clone()) {
+            Ok(task) => {
+                if let Some(old) = self.emitter.lock().unwrap().replace(task) {
+                    old.abort();
+                }
+            }
+            Err(e) => info!(log, "VPN: discovery on {iface} unavailable: {e}"),
+        }
+    }
+
+    fn stop_relays(&self) {
+        for task in self.relays.lock().unwrap().drain(..) {
+            task.abort();
+        }
+    }
+
+    /// Stops every relay and the emitter.
     pub(crate) fn stop(&self) {
-        for task in self.0.lock().unwrap().drain(..) {
+        self.stop_relays();
+        if let Some(task) = self.emitter.lock().unwrap().take() {
             task.abort();
         }
     }
@@ -249,7 +307,7 @@ impl Relays {
     /// How many relays run.
     #[cfg(test)]
     pub(crate) fn running(&self) -> usize {
-        self.0.lock().unwrap().len()
+        self.relays.lock().unwrap().len()
     }
 }
 
@@ -259,23 +317,156 @@ impl Drop for Relays {
     }
 }
 
-/// Starts the relay of `offer` on its LAN. Frames are counted and logged by type, and are not
-/// yet delivered to VPN clients (0013 §16.8 step 3): until then this is a dry run that shows
-/// an operator which types would cross.
-fn start(offer: &Offer, log: &Logger) -> io::Result<tokio::task::JoinHandle<()>> {
+/// Starts the relay of `offer` on its LAN. With a `link` its frames go to the server's hub and
+/// its queries come from it (0013 §16.8); without one this is a dry run that shows an operator
+/// which types would cross.
+fn start(
+    offer: &Offer,
+    log: &Logger,
+    link: Option<Link>,
+) -> io::Result<tokio::task::JoinHandle<()>> {
     let iface = interface_for(&offer.net)?;
-    let lan = Lan::bind(iface, (5353, 1900), true)?;
+    let lan = lan_for(Role::Owner, iface)?;
     let relay = Relay::new(offer, lan.own()?, log.clone(), Instant::now())
         .ok_or_else(|| io::Error::other("the offer asks for no discovery"))?;
     info!(log, "VPN: discovery relay for {} on {iface}", offer.net);
     let (out, mut frames) = mpsc::channel(64);
     let (queries, inbox) = mpsc::channel(64);
+    let log = log.clone();
     Ok(tokio::spawn(async move {
-        // Held, so the relay keeps running until it is aborted.
-        let _queries = queries;
-        tokio::join!(run(relay, lan, out, inbox), async {
-            while frames.recv().await.is_some() {}
-        });
+        let hub = async {
+            let Some(link) = link else {
+                // Held, so the relay keeps running until it is aborted.
+                let _queries = queries;
+                while frames.recv().await.is_some() {}
+                return;
+            };
+            let wire = |frame: Frame| encode_frame(frame.kind, &frame.payload);
+            let toward = |body: Vec<u8>| {
+                decode_frame(&body).is_some_and(|(kind, payload)| {
+                    queries.try_send((kind, payload.to_vec())).is_ok()
+                })
+            };
+            if let Err(e) = bridge(&link, vpn::DISC_OFFER, &mut frames, wire, toward).await {
+                info!(log, "VPN: discovery channel: {e}");
+            }
+        };
+        tokio::join!(run(relay, lan, out, inbox), hub);
+    }))
+}
+
+/// Opens the discovery channel as `role`, writing what `frames` yields (as `wire` encodes it)
+/// and handing each frame the server sends to `toward`, until the channel ends.
+async fn bridge<T>(
+    link: &Link,
+    role: &[u8],
+    frames: &mut mpsc::Receiver<T>,
+    wire: impl Fn(T) -> Vec<u8>,
+    toward: impl FnMut(Vec<u8>) -> bool,
+) -> Result<(), String> {
+    let channel = link
+        .session
+        .channel_open_custom(vpn::wire_name(vpn::DISC, &link.domain), role)
+        .await
+        .map_err(|e| e.to_string())?;
+    let (out, mut outgoing) = mpsc::channel::<Vec<u8>>(64);
+    let feed = async {
+        while let Some(frame) = frames.recv().await {
+            if out.send(wire(frame)).await.is_err() {
+                return;
+            }
+        }
+        // Held, so the channel stays open for the server to send.
+        std::future::pending::<()>().await;
+    };
+    let pumped = chisel_tunnel::packets::pump(channel.into_stream(), 1500, &mut outgoing, toward);
+    tokio::select! {
+        _ = feed => {}
+        _ = pumped => {}
+    }
+    Ok(())
+}
+
+/// A consumer's emitter (0013 §16.8): what the hub sends goes onto the network of `iface`
+/// untouched, but only when every address it names is in a granted route, and no faster than
+/// the relay's own rate; the queries local hosts send go to the hub. Neither follows a loop:
+/// the emitter's own sockets are not listened to.
+fn emit(
+    iface: Ipv4Addr,
+    routes: Vec<Prefix>,
+    link: Link,
+    log: Logger,
+) -> io::Result<tokio::task::JoinHandle<()>> {
+    let lan = Arc::new(lan_for(Role::Consumer, iface)?);
+    let own = lan.own()?;
+    info!(log, "VPN: discovery consumer on {iface}");
+    Ok(tokio::spawn(async move {
+        let (queries, mut asked) = mpsc::channel::<(Kind, Vec<u8>)>(64);
+        let now = Instant::now();
+        let mut answers: HashMap<Kind, Bucket> = [Kind::Mdns, Kind::Ssdp]
+            .map(|k| (k, Bucket::new(KIND_RATE, KIND_BURST, now)))
+            .into();
+        let sending = lan.clone();
+        let toward = move |body: Vec<u8>| {
+            let Some((kind, payload)) = decode_frame(&body) else {
+                return false;
+            };
+            let inside = addresses(kind, payload)
+                .iter()
+                .all(|ip| routes.iter().any(|r| r.contains(*ip)));
+            if payload.len() > MAX_DATAGRAM
+                || !inside
+                || !answers
+                    .get_mut(&kind)
+                    .is_some_and(|b| b.take(Instant::now()))
+            {
+                return false;
+            }
+            let (socket, group) = match kind {
+                Kind::Mdns => (&sending.mdns_send, sending.mdns_group),
+                Kind::Ssdp => (&sending.ssdp_send, sending.ssdp_group),
+            };
+            socket.try_send_to(payload, group).is_ok()
+        };
+        let listen = async {
+            let services = Services::new(&[]);
+            let mut limits: HashMap<Kind, Bucket> = [Kind::Mdns, Kind::Ssdp]
+                .map(|k| (k, Bucket::new(KIND_RATE, KIND_BURST, Instant::now())))
+                .into();
+            let (mut a, mut b) = ([0u8; 2048], [0u8; 2048]);
+            loop {
+                let (kind, received, buf) = tokio::select! {
+                    r = lan.mdns.recv_from(&mut a) => (Kind::Mdns, r, &a),
+                    r = lan.ssdp.recv_from(&mut b) => (Kind::Ssdp, r, &b),
+                };
+                let Ok((n, src)) = received else {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                };
+                let payload = &buf[..n];
+                let valid = match kind {
+                    Kind::Mdns => mdns_query(payload, &services).is_ok(),
+                    Kind::Ssdp => ssdp_query(payload, &services).is_ok(),
+                };
+                if !own.contains(&src)
+                    && valid
+                    && limits
+                        .get_mut(&kind)
+                        .is_some_and(|b| b.take(Instant::now()))
+                {
+                    let _ = queries.try_send((kind, payload.to_vec()));
+                }
+            }
+        };
+        let wire = |(kind, payload): (Kind, Vec<u8>)| encode_frame(kind, &payload);
+        tokio::select! {
+            _ = listen => {}
+            r = bridge(&link, vpn::DISC_CONSUME, &mut asked, wire, toward) => {
+                if let Err(e) = r {
+                    info!(log, "VPN: discovery channel: {e}");
+                }
+            }
+        }
     }))
 }
 
@@ -318,9 +509,14 @@ pub(crate) async fn run(
     }
 }
 
+// Linux only: the rest of 127.0.0.0/8 is not bound on macOS.
+#[cfg(all(test, target_os = "linux"))]
+mod e2e;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chisel_core::discovery::samples;
     use chisel_core::log::{LogSink, Logger};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -349,42 +545,8 @@ mod tests {
         )
     }
 
-    fn name(n: &str) -> Vec<u8> {
-        let mut out = Vec::new();
-        for label in n.split('.') {
-            out.push(label.len() as u8);
-            out.extend(label.as_bytes());
-        }
-        out.push(0);
-        out
-    }
-
-    /// A DNS message: `questions`, and `(owner, type, rdata)` records.
-    fn dns(response: bool, questions: &[&str], records: &[(&str, u16, Vec<u8>)]) -> Vec<u8> {
-        let mut out = vec![0, 0, if response { 0x84 } else { 0 }, 0];
-        out.extend((questions.len() as u16).to_be_bytes());
-        out.extend((records.len() as u16).to_be_bytes());
-        out.extend([0, 0, 0, 0]);
-        for q in questions {
-            out.extend(name(q));
-            out.extend([0, 12, 0, 1]);
-        }
-        for (owner, typ, rdata) in records {
-            out.extend(name(owner));
-            out.extend(typ.to_be_bytes());
-            out.extend([0x80, 1, 0, 0, 0, 120]);
-            out.extend((rdata.len() as u16).to_be_bytes());
-            out.extend(rdata);
-        }
-        out
-    }
-
     fn printer(service: &str) -> Vec<u8> {
-        dns(
-            true,
-            &[],
-            &[(service, 12, name(&format!("Office.{service}")))],
-        )
+        samples::mdns_answer(service, &[])
     }
 
     fn host(ip: &str) -> SocketAddr {
@@ -408,11 +570,8 @@ mod tests {
             .unwrap();
         assert_eq!(frame.payload, pkt);
         assert_eq!(frame.src, host("192.168.1.9"));
-        let again = dns(
-            true,
-            &[],
-            &[("_ipp._tcp.local", 12, name("Two._ipp._tcp.local"))],
-        );
+        // Another datagram of the same type: not logged again.
+        let again = samples::mdns_answer("_ipp._tcp.local", &["192.168.1.9".parse().unwrap()]);
         r.on_lan(Kind::Mdns, host("192.168.1.9"), &again, now)
             .unwrap();
         let logged: Vec<String> = lines
@@ -478,7 +637,7 @@ mod tests {
     fn a_vpn_query_for_an_allowed_type_goes_to_the_lan_and_an_answer_never_does() {
         let (mut r, _) = relay("192.168.1.0/24~mdns,ssdp");
         let now = Instant::now();
-        let q = dns(false, &["_ipp._tcp.local"], &[]);
+        let q = samples::mdns_query("_ipp._tcp.local");
         assert_eq!(r.on_vpn(Kind::Mdns, &q, now), Ok(q.clone()));
         // An answer from the VPN would announce a fake printer on the LAN.
         let fake = printer("_ipp._tcp.local");
@@ -488,7 +647,7 @@ mod tests {
         );
         let search = b"M-SEARCH * HTTP/1.1\r\nST: upnp:rootdevice\r\n\r\n".to_vec();
         assert_eq!(r.on_vpn(Kind::Ssdp, &search, now), Ok(search.clone()));
-        let smb = dns(false, &["_smb._tcp.local"], &[]);
+        let smb = samples::mdns_query("_smb._tcp.local");
         assert_eq!(r.on_vpn(Kind::Mdns, &smb, now), Err(Dropped::NotAllowed));
     }
 
@@ -496,7 +655,7 @@ mod tests {
     fn vpn_queries_are_rate_limited() {
         let (mut r, _) = relay("192.168.1.0/24~mdns");
         let now = Instant::now();
-        let q = dns(false, &["_ipp._tcp.local"], &[]);
+        let q = samples::mdns_query("_ipp._tcp.local");
         let sent = (0..100)
             .filter(|_| r.on_vpn(Kind::Mdns, &q, now).is_ok())
             .count();
@@ -594,9 +753,9 @@ mod tests {
     async fn offers_without_discovery_start_nothing_and_an_ipv6_one_says_why() {
         let (log, lines) = capture();
         let relays = Relays::default();
-        relays.restart(&["192.168.1.0/24".parse().unwrap()], &log);
+        relays.restart(&["192.168.1.0/24".parse().unwrap()], &log, None);
         assert_eq!(relays.running(), 0);
-        relays.restart(&["fd00::/64~mdns".parse().unwrap()], &log);
+        relays.restart(&["fd00::/64~mdns".parse().unwrap()], &log, None);
         assert_eq!(relays.running(), 0);
         let logged = lines.lock().unwrap().join("\n");
         assert!(
@@ -623,7 +782,7 @@ mod tests {
     #[tokio::test]
     async fn a_vpn_query_leaves_from_a_port_of_its_own_and_unicast_answers_return() {
         let (peer, mdns, _, mut frames, queries) = looped().await;
-        let q = dns(false, &["_ipp._tcp.local"], &[]);
+        let q = samples::mdns_query("_ipp._tcp.local");
         queries.send((Kind::Mdns, q.clone())).await.unwrap();
         let mut buf = [0u8; 2048];
         let (n, from) = within(peer.recv_from(&mut buf)).await.unwrap();

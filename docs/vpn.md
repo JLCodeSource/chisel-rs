@@ -340,10 +340,13 @@ without discovery.
 - **What cannot work this way:** non-IP protocols, Wake-on-LAN, services that insist on being
   on-link, DHCP, and a device that must appear on the LAN with its own MAC. These are layer 2
   (decision 0014).
-- **Today it is a dry run.** The relay runs and logs `VPN: discovery: relaying _ipp._tcp.local from
-  192.168.1.20` once per type, so an operator can see what would cross; delivering the frames to VPN
-  clients (`reach` with `discovery`) is a follow-on. IPv4 only for now (the IPv6 groups need an
-  interface index).
+- **Who sees it.** Only a consumer whose `reach` rule for the offerer says `"discovery": true`
+  (`{"reach": [{"from": "lab", "to": "192.168.1.0/24", "discovery": true}]}`), and only for the hosts
+  that rule covers: a `deny` entry hides the host it names. The consumer runs
+  `--vpn-discover ADDR`, the address of the local interface to put the answers on and to hear local
+  queries on. The server's hub re-checks every frame, so a client that lies about what it relays gets
+  nothing across. The emitter also drops an answer naming an address outside its granted routes.
+- IPv4 only for now (the IPv6 groups need an interface index).
 
 Library users call `Offer::with_discovery`. Design: decision 0013 §16.
 
@@ -355,4 +358,4 @@ Library users call `Offer::with_discovery`. Design: decision 0013 §16.
   `crates/core/tests/vpn_guide.rs` (this guide's JSON).
 - **Server:** `crates/server/tests/handle.rs` (the domain rule) and the server's own VPN tests.
 - **Binaries:** the `conformance/ext` suite, run with `EXT=1 make ratchet`.
-- **Behaviour rows:** B-190 to B-197 and B-370 to B-374 in [behaviour.md](behaviour.md).
+- **Behaviour rows:** B-190 to B-197, B-370 to B-374 and B-380 to B-387 in [behaviour.md](behaviour.md).

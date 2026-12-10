@@ -708,6 +708,15 @@ impl Registry {
             })
     }
 
+    /// The offers `identity` holds, as accepted.
+    pub fn offers_of(&self, identity: &str) -> Vec<Offer> {
+        self.claims
+            .iter()
+            .filter(|c| c.owner == identity)
+            .map(|c| c.offer.clone())
+            .collect()
+    }
+
     /// Where a flow to the name `name` goes at `now` (0013 §15.2): the owner of the offer with
     /// the longest suffix matching it, else unoffered (never the server's own egress).
     pub fn route_name(&self, name: &str, now: Instant) -> Route {
@@ -1817,5 +1826,24 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn the_offers_an_identity_holds_are_listed_with_their_discovery() {
+        let now = Instant::now();
+        let mut reg = Registry::new(HOLD);
+        let rule = discovery_rule("192.168.1.0/24", &["mdns"], &[]);
+        let got = declare_named(
+            &mut reg,
+            "lab",
+            vec![offer("192.168.1.0/24~mdns")],
+            &[rule],
+            now,
+        );
+        assert!(got.refused.is_empty(), "{got:?}");
+        let held = reg.offers_of("lab");
+        assert_eq!(held.len(), 1);
+        assert!(held[0].discovery().is_some());
+        assert!(reg.offers_of("nobody").is_empty());
     }
 }

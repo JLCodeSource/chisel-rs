@@ -7,6 +7,7 @@
 
 mod acme;
 mod audit;
+mod discovery_hub;
 mod env;
 #[cfg(feature = "ext")]
 mod ext;

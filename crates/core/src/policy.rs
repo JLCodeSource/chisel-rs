@@ -207,6 +207,9 @@ pub struct Rule {
     /// Only on an `offer` rule (0013 §16.2): the discovery relay kinds and service types it
     /// lets an offer ask for; `None`: no discovery.
     pub discovery: Option<crate::discovery::Discovery>,
+    /// Only on a `reach` rule (0013 §16.2): the consumer opts in to the offerer's discovery
+    /// frames for the hosts the rule covers.
+    pub discover: bool,
 }
 
 pub(crate) fn parse_proto(s: &str) -> Result<Proto, String> {
@@ -309,6 +312,7 @@ impl Rule {
                 })
                 .collect::<Result<_, _>>()?,
             discovery: None,
+            discover: false,
         })
     }
 
@@ -350,6 +354,7 @@ impl FromStr for Rule {
             domains: Vec::new(),
             resolvers: Vec::new(),
             discovery: None,
+            discover: false,
         })
     }
 }
@@ -387,9 +392,17 @@ impl<'de> Deserialize<'de> for Rule {
             domains: Vec<String>,
             #[serde(default)]
             resolvers: Vec<String>,
-            discovery: Option<Vec<String>>,
+            discovery: Option<DiscoveryField>,
             #[serde(default)]
             services: Vec<String>,
+        }
+
+        /// An `offer` rule's list of kinds, or a `reach` rule's opt-in.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum DiscoveryField {
+            Flag(bool),
+            Kinds(Vec<String>),
         }
 
         impl<'de> Visitor<'de> for Form {
@@ -414,8 +427,13 @@ impl<'de> Deserialize<'de> for Rule {
                     &raw.resolvers,
                 )
                 .and_then(|rule| {
+                    let kinds = match &raw.discovery {
+                        Some(DiscoveryField::Kinds(kinds)) => Some(kinds.as_slice()),
+                        _ => None,
+                    };
                     Ok(Rule {
-                        discovery: rule_discovery(raw.discovery.as_deref(), &raw.services)?,
+                        discovery: rule_discovery(kinds, &raw.services)?,
+                        discover: matches!(raw.discovery, Some(DiscoveryField::Flag(true))),
                         ..rule
                     })
                 })

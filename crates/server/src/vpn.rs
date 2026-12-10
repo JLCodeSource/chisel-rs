@@ -170,6 +170,8 @@ pub struct Offers {
     limits: OfferLimits,
     /// The proxies' flows into the offers (0013 §5).
     pub(crate) flows: crate::offer_flows::FlowState,
+    /// The discovery frames between owners and consumers (0013 §16.8).
+    pub(crate) hub: Arc<crate::discovery_hub::Hub>,
 }
 
 /// What a session's offers amount to once judged.
@@ -190,6 +192,7 @@ impl Offers {
             registry: std::sync::Mutex::new(OfferRegistry::new(hold)),
             limits,
             flows: Default::default(),
+            hub: Default::default(),
         }
     }
 

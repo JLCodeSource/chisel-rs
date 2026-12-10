@@ -380,15 +380,23 @@ fn header<'m>(headers: &'m [(String, &'m str)], name: &str) -> Option<&'m str> {
     headers.iter().find(|(k, _)| k == name).map(|&(_, v)| v)
 }
 
+/// The headers that carry a URL to a device.
+const LOCATIONS: [&str; 3] = ["location", "securelocation.upnp.org", "al"];
+
 /// Whether `url` names an address inside `net` (a host name is not an address).
 fn url_inside(url: &str, net: &Prefix) -> bool {
+    url_host(url).is_some_and(|ip| net.contains(ip))
+}
+
+/// The address `url` names; a host name is none.
+fn url_host(url: &str) -> Option<IpAddr> {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let authority = rest.split(['/', '?']).next().unwrap_or("");
     let host = match authority.strip_prefix('[') {
         Some(v6) => v6.split(']').next().unwrap_or(""),
         None => authority.split(':').next().unwrap_or(""),
     };
-    host.parse::<IpAddr>().is_ok_and(|ip| net.contains(ip))
+    host.parse().ok()
 }
 
 /// An SSDP `NOTIFY` or search response from the LAN: its `NT` or `ST`, when it is allowed and
@@ -409,10 +417,9 @@ pub fn ssdp_answer(packet: &[u8], net: &Prefix, services: &Services) -> Result<S
         return Err(Dropped::NotAllowed);
     }
     let goodbye = header(&headers, "nts") == Some("ssdp:byebye");
-    let urls = ["location", "securelocation.upnp.org", "al"];
     let mut found = headers
         .iter()
-        .filter(|(k, _)| urls.contains(&k.as_str()))
+        .filter(|(k, _)| LOCATIONS.contains(&k.as_str()))
         .peekable();
     if found.peek().is_none() && !goodbye {
         return Err(Dropped::OutsideOffer);
@@ -566,6 +573,47 @@ impl fmt::Display for Discovery {
     }
 }
 
+/// Every address a datagram carries: A and AAAA records, or the `LOCATION` family of headers.
+/// Empty for anything that does not parse.
+pub fn addresses(kind: Kind, packet: &[u8]) -> Vec<IpAddr> {
+    match kind {
+        Kind::Mdns => Message::parse(packet)
+            .map(|m| m.records.iter().filter_map(|r| r.address).collect())
+            .unwrap_or_default(),
+        Kind::Ssdp => ssdp_message(packet)
+            .map(|(_, headers)| {
+                headers
+                    .iter()
+                    .filter(|(k, _)| LOCATIONS.contains(&k.as_str()))
+                    .filter_map(|(_, url)| url_host(url))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}
+
+/// A frame of the `vpn-disc@D` channel (0013 §16.8): the kind and the datagram, as the body of
+/// a length-prefixed message (the length is the channel's).
+pub fn encode_frame(kind: Kind, payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(1 + payload.len());
+    body.push(match kind {
+        Kind::Mdns => 1,
+        Kind::Ssdp => 2,
+    });
+    body.extend_from_slice(payload);
+    body
+}
+
+/// The kind and datagram of a frame body; `None` for an unknown kind or an empty body.
+pub fn decode_frame(body: &[u8]) -> Option<(Kind, &[u8])> {
+    let (kind, payload) = body.split_first()?;
+    match kind {
+        1 => Some((Kind::Mdns, payload)),
+        2 => Some((Kind::Ssdp, payload)),
+        _ => None,
+    }
+}
+
 /// A token bucket.
 #[derive(Debug, Clone)]
 pub struct Bucket {
@@ -661,6 +709,71 @@ impl Gate {
         }
         self.seen.push_back((digest, now));
         Ok(())
+    }
+}
+
+/// Datagrams to test with: what a printer, a client and a TV send (0013 §16). For tests of this
+/// crate and the ones above it; nothing in the product calls it.
+#[doc(hidden)]
+pub mod samples {
+    use std::net::IpAddr;
+
+    fn name(n: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        for label in n.split('.') {
+            out.push(label.len() as u8);
+            out.extend(label.as_bytes());
+        }
+        out.push(0);
+        out
+    }
+
+    fn message(response: bool, questions: &[&str], records: &[(String, u16, Vec<u8>)]) -> Vec<u8> {
+        let mut out = vec![0, 0, if response { 0x84 } else { 0 }, 0];
+        out.extend((questions.len() as u16).to_be_bytes());
+        out.extend((records.len() as u16).to_be_bytes());
+        out.extend([0, 0, 0, 0]);
+        for q in questions {
+            out.extend(name(q));
+            out.extend([0, 12, 0, 1]);
+        }
+        for (owner, typ, rdata) in records {
+            out.extend(name(owner));
+            out.extend(typ.to_be_bytes());
+            out.extend([0x80, 1, 0, 0, 0, 120]);
+            out.extend((rdata.len() as u16).to_be_bytes());
+            out.extend(rdata);
+        }
+        out
+    }
+
+    /// An mDNS answer announcing `service` (`_ipp._tcp.local`), with an address record for each of
+    /// `ips`.
+    pub fn mdns_answer(service: &str, ips: &[IpAddr]) -> Vec<u8> {
+        let mut records = vec![(service.to_string(), 12, name(&format!("Office.{service}")))];
+        for ip in ips {
+            let (typ, data) = match ip {
+                IpAddr::V4(v4) => (1, v4.octets().to_vec()),
+                IpAddr::V6(v6) => (28, v6.octets().to_vec()),
+            };
+            records.push(("printer.local".to_string(), typ, data));
+        }
+        message(true, &[], &records)
+    }
+
+    /// An mDNS query for `service`.
+    pub fn mdns_query(service: &str) -> Vec<u8> {
+        message(false, &[service], &[])
+    }
+
+    /// An SSDP `NOTIFY` of type `nt` located at `location`.
+    pub fn ssdp_notify(nt: &str, location: &str) -> Vec<u8> {
+        format!("NOTIFY * HTTP/1.1\r\nNT: {nt}\r\nLOCATION: {location}\r\n\r\n").into_bytes()
+    }
+
+    /// An SSDP `M-SEARCH` for `st`.
+    pub fn ssdp_search(st: &str) -> Vec<u8> {
+        format!("M-SEARCH * HTTP/1.1\r\nMAN: \"ssdp:discover\"\r\nST: {st}\r\n\r\n").into_bytes()
     }
 }
 
@@ -1065,5 +1178,42 @@ mod tests {
             serde_json::to_string(&bare).unwrap(),
             r#"{"Kinds":["mdns"]}"#
         );
+    }
+
+    #[test]
+    fn the_addresses_of_a_datagram_are_listed() {
+        let (n, t, d) = a("192.168.1.20");
+        let ll: std::net::Ipv6Addr = "fe80::1".parse().unwrap();
+        let recs = vec![
+            ptr("_ipp._tcp.local", "Office._ipp._tcp.local"),
+            (n.into(), t, d),
+            ("printer.local".into(), 28, ll.octets().to_vec()),
+        ];
+        assert_eq!(
+            addresses(Kind::Mdns, &answer(recs)),
+            ["192.168.1.20".parse::<IpAddr>().unwrap(), ll.into()]
+        );
+        let p = ssdp(
+            "NOTIFY * HTTP/1.1",
+            &[
+                ("NT", "upnp:rootdevice"),
+                ("LOCATION", "http://192.168.1.9:80/d.xml"),
+            ],
+        );
+        assert_eq!(
+            addresses(Kind::Ssdp, &p),
+            ["192.168.1.9".parse::<IpAddr>().unwrap()]
+        );
+        assert!(addresses(Kind::Mdns, b"junk").is_empty());
+    }
+
+    #[test]
+    fn a_frame_round_trips_and_a_bad_one_is_none() {
+        for kind in [Kind::Mdns, Kind::Ssdp] {
+            let body = encode_frame(kind, b"payload");
+            assert_eq!(decode_frame(&body), Some((kind, &b"payload"[..])));
+        }
+        assert_eq!(decode_frame(&[]), None);
+        assert_eq!(decode_frame(&[9, 1, 2]), None);
     }
 }

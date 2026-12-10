@@ -124,6 +124,10 @@ pub struct VpnConfig {
     /// flows to addresses inside them, which this client dials. Needs a server started with
     /// `--vpn-offer` and an identity allowed to offer them. Empty: none.
     pub offers: Vec<Offer>,
+    /// Consumer of discovery (decision 0013 §16): the address of the local interface to put the
+    /// offerers' mDNS and SSDP answers on, and to hear local queries on. `None`: no discovery.
+    /// The server's `reach` rule must opt in too.
+    pub discover: Option<Ipv4Addr>,
 }
 
 impl VpnConfig {
@@ -149,6 +153,7 @@ impl Default for VpnConfig {
             http: None,
             udp_deadline: None,
             offers: Vec::new(),
+            discover: None,
         }
     }
 }
@@ -423,6 +428,8 @@ pub(crate) struct Vpn {
     incoming: offer::Incoming,
     /// The discovery relays of the accepted offers (0013 §16).
     relays: discovery::Relays,
+    /// The interface a consumer of discovery emits on.
+    discover: Option<Ipv4Addr>,
     /// The current connection's outcome: `None` while (re)connecting.
     state: watch::Sender<Option<Result<VpnSetup, VpnError>>>,
     /// Where flows open while the VPN is up: `None` otherwise.
@@ -462,6 +469,7 @@ impl Vpn {
             offered: watch::Sender::new(None),
             incoming: offer::Incoming::default(),
             relays: discovery::Relays::default(),
+            discover: config.discover,
             state: watch::Sender::new(None),
             flows: watch::Sender::new(None),
             log,
@@ -550,6 +558,7 @@ impl Vpn {
             domain: domain.to_owned(),
             routes: setup.routes.iter().map(|r| r.0).collect(),
         }));
+        self.consume_discovery(&session, domain, &setup);
         self.set(Some(Ok(setup)));
         // Userspace mode has no packets to carry.
         let Some(device) = &self.device else {
@@ -567,6 +576,19 @@ impl Vpn {
             }
             Err(e) => fail(VpnError::Failed(format!("vpn-packets: {e}"))),
         }
+    }
+
+    /// A consumer of discovery (0013 §16): puts what the offerers relay on the local interface.
+    fn consume_discovery(&self, session: &Arc<Session>, domain: &str, setup: &VpnSetup) {
+        let Some(iface) = self.discover else {
+            return;
+        };
+        let link = discovery::Link {
+            session: session.clone(),
+            domain: domain.to_owned(),
+        };
+        let routes = setup.routes.iter().map(|r| r.0).collect();
+        self.relays.consume(iface, routes, link, &self.log);
     }
 
     /// Bind userspace mode's proxies, SOCKS5 and HTTP, and give what serves them until it is

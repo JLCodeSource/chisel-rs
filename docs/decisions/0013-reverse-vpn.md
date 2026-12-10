@@ -716,7 +716,7 @@ Nothing is relayed unless all three agree; each is explicit, and each defaults t
    kinds it may relay (`["mdns","ssdp"]`), and optional `services`, the ceiling of service types.
    No `discovery`, none. A request outside the rule is refused `discovery-not-authorised`; as for
    names (§15.1) **the prefix stays accepted without discovery**.
-3. **The consumer's `reach` rule opts in** (`"discovery": true` on the rule, a follow-on, §16.8):
+3. **The consumer's `reach` rule opts in** (`"discovery": true` on the rule, §16.8):
    a consumer sees nothing it did not ask to see, and a deny rule that covers an address hides the
    host it names.
 
@@ -813,12 +813,23 @@ reflection across more than one hop.
 2. **The offering client's relay** (`vpn/discovery`): the sockets, the filters, the log lines, a stream of
    relayed frames out and a sink for queries in. (crs-pn4y; until step 3 the frames are counted and
    dropped, a dry run that shows which types would cross.)
-3. **Delivery** (follow-on): a `vpn-disc@D` frame channel through the server's hub (`reach` with
-   `discovery`, deny rules applied to the addresses in a frame), and the consumer's emitter on its TUN or
-   userspace interface.
-4. **Docs and an ext-suite row** with the channel.
+3. **Delivery** (crs-rmsr): a `vpn-disc@D` frame channel through the server's hub (`reach` with
+   `discovery`, deny rules applied to the addresses in a frame), and the consumer's emitter on a local
+   interface (`--vpn-discover ADDR`).
+4. **An ext-suite row** with the channel (follow-on).
 
-Rows B-380 to B-383 belong to this section (steps 1 and 2).
+**Wire.** `vpn-disc@D` is a session channel, opened by a client, only on a server started with
+`--vpn-offer`, and carries the packet channel's framing (`u16` big-endian length, 20 to 1500 bytes).
+The channel's extra data names the end: `offer` for an offering client's relay, `consume` for a
+consumer. A frame is a kind byte (1 mDNS, 2 SSDP) and the datagram as the LAN sent it. An owner sends
+answers and receives queries; a consumer receives answers and sends queries; the hub never routes an
+answer to an owner or a query to a consumer, so a frame crosses once. The hub checks every frame again
+against the owner's accepted offers (kinds, service types, addresses inside the offer) and, for each
+consumer, its live policy (the `reach` rule opts in, and no deny rule covers an address the frame
+carries). The consumer's emitter drops an answer naming an address outside the routes the server
+granted it, and rate limits what it puts on its interface; it never listens to its own sockets.
+
+Rows B-380 to B-383 belong to steps 1 and 2, B-385 to B-387 to step 3.
 
 ## Consequences
 
