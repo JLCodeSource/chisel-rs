@@ -23,7 +23,7 @@ use chisel_tunnel::socks_relay::{self, Authenticator, OpenFailure};
 use chisel_tunnel::socks_udp::{self, READY, UDP_DESTINATION, parse_datagram};
 use chisel_tunnel::udp::Limits;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream, WriteHalf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
@@ -37,19 +37,33 @@ const PIPE: usize = 64 * 1024;
 /// Serve SOCKS5 `CONNECT`s on `listener`, and `UDP ASSOCIATE` relays on a UDP socket beside it,
 /// until the listener fails; dropping the future ends every connection.
 pub async fn serve_socks(listener: TcpListener, offers: Arc<Offers>, log: Logger) {
-    let udp = match listener.local_addr() {
-        Ok(addr) => match chisel_tunnel::listen::udp(&addr.to_string()).await {
-            Ok(udp) => Some(udp),
-            Err(e) => {
+    let udp = match udp_beside(&listener).await {
+        Ok(udp) => Some(udp),
+        Err(e) => {
+            if let Ok(addr) = listener.local_addr() {
                 info!(
                     log,
                     "vpn: offer proxy: SOCKS5 UDP unavailable on {addr}: {e}"
                 );
-                None
             }
-        },
-        Err(_) => None,
+            None
+        }
     };
+    serve_socks_over(listener, udp, offers, log).await;
+}
+
+/// The UDP socket on `listener`'s own port, for its `UDP ASSOCIATE` relays.
+async fn udp_beside(listener: &TcpListener) -> io::Result<UdpSocket> {
+    chisel_tunnel::listen::udp(&listener.local_addr()?.to_string()).await
+}
+
+/// [`serve_socks`] on sockets already bound; without `udp`, `CONNECT` only.
+async fn serve_socks_over(
+    listener: TcpListener,
+    udp: Option<UdpSocket>,
+    offers: Arc<Offers>,
+    log: Logger,
+) {
     let limits = socks_udp::limits();
     let relay_log = log.clone();
     let say: socks_relay::Log =
@@ -442,13 +456,31 @@ mod tests {
         impl Drop,
     ) {
         let offers = Arc::new(offers);
-        let listener = ports();
-        listener.set_nonblocking(true).unwrap();
-        let listener = TcpListener::from_std(listener).unwrap();
+        let mut next = || {
+            let listener = ports();
+            listener.set_nonblocking(true).unwrap();
+            TcpListener::from_std(listener).unwrap()
+        };
+        // Windows reserves port ranges per protocol, so a port TCP was given may be closed to
+        // UDP. Those passed over stay bound, so the system does not offer one again.
+        let mut passed_over = Vec::new();
+        let (listener, udp) = loop {
+            let listener = next();
+            if !socks {
+                break (listener, None);
+            }
+            match udp_beside(&listener).await {
+                Ok(udp) => break (listener, Some(udp)),
+                Err(e) => {
+                    passed_over.push(listener);
+                    assert!(passed_over.len() < 1000, "no port free for UDP too: {e}");
+                }
+            }
+        };
         let addr = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
             if socks {
-                serve_socks(listener, offers, quiet()).await
+                serve_socks_over(listener, udp, offers, quiet()).await
             } else {
                 serve_http(listener, offers, quiet()).await
             }
