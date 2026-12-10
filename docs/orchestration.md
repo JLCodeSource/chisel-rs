@@ -56,8 +56,8 @@ tmux new-window -d -n "$win" -c ~/code/JLCodeSource/chisel-rs-wt/$id \
      - If it's not ready, comment on the PR with specific feedback, add a note to the bead, and send the worker back with `tmux send-keys` (see "Launching a worker").
      - If it is ready, merge it into `dev` with a merge commit (`merge_method=merge`; never rebase-merge or squash), so the red/green/refactor commits stay visible with their original SHAs. Delete the branch, close the bead, triage the follow-ons, and `bd sync`.
    - Only after a PR has merged does the next one get rebased onto the new `dev` and tested.
-4. **Ask the user before ending workers.** List the integrated workers that are ready for archival and wait for approval. Never end a worker session without it.
-5. **Dispatch.** Fill free slots (at most five workers) from `bd ready`: no epics, highest priority first, skipping `needs-human` beads. Set the bead to in_progress with assignee `worker:<bead-id>`, `bd sync`, and launch the worker as above, adding context that names the parallel workers.
+4. **End each approved worker (one session per bead, AGENTS.md).** Once a worker's PR is approved, read its new-bead suggestions (file any it missed), check its worktree holds nothing uncommitted or unpushed, and archive the session. The maintainer approved this once for every worker; ending a worker with unfinished work still needs the user's approval.
+5. **Dispatch.** Fill free slots (at most five workers) from `bd ready`: no epics, highest priority first, skipping `needs-human` beads. Set the bead to in_progress with assignee `worker:<bead-id>`, `bd sync`, and launch a **new** worker session for it as above, adding context that names the parallel workers. Never hand a finished worker a second bead.
 6. **Wrap-up.**
    - Delete leftover merged branches, and remove worktrees of ended workers (`git worktree prune`).
    - Close epics whose children are all closed.
@@ -79,7 +79,7 @@ A release is a merge of `dev` into `main`, then a tag on that merge commit.
 1. **On `dev`, through a bead PR as usual:** bump the crate versions and write the CHANGELOG section, then run the pre-release checks (`docs/publishing.md`).
 2. **Release PR:** open a PR from `dev` into `main` (`gh api repos/JLCodeSource/chisel-rs/pulls -f title='Release vX.Y.Z' -f head=dev -f base=main -f body=...`). Wait for its checks: every required one, gates included (see "Branch protection").
 3. **Merge with a merge commit** (`merge_method=merge`). Never squash or rebase: `main`'s first-parent history is then one merge per release, and every commit on `dev` keeps its SHA. `main`'s tree after the merge is exactly `dev`'s.
-4. **Tag `main`:** `git fetch origin && git tag -a vX.Y.Z -m 'chisel-rs vX.Y.Z' origin/main && git push origin vX.Y.Z`. `release.yml` drafts the GitHub release; publishing it publishes the crates (`docs/publishing.md`).
+4. **Tag `main`:** `git fetch origin && git tag -a vX.Y.Z -m 'chisel-rs vX.Y.Z' origin/main && git push origin vX.Y.Z`. `release.yml` drafts the GitHub release; publishing it starts `Publish crates`, whose publish job **waits** for the maintainer to approve the `crates-io` environment (the user approves it; `docs/publishing.md`).
 5. **Nothing flows back.** `dev` is an ancestor of `main` after the merge, so the next release merge is conflict-free and `dev` needs no back-merge. (The binary's version comes from `Cargo.toml`, not from `git describe`, so `dev` not seeing the tag changes nothing.)
 
 The user approves each release; the orchestrator prepares the release PR and hands it over (merges need the user, see AGENTS.md).

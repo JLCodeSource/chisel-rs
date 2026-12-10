@@ -8,7 +8,7 @@ brings in smoltcp, the userspace TCP/IP stack that terminates a packet device's 
 - it only adds: with it on or off the public API is the same, and the engine is the code a
   device's channel runs through;
 - CI builds, lints and tests it on (`rust.yml`), and semver-checks the API with all features
-  on as well as the default ones (`semver.yml`, checked in test_semver_checks.py).
+  on as well as the default ones (the `Rust` workflow, checked in test_semver_checks.py).
 """
 
 import tomllib

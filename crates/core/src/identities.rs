@@ -28,6 +28,11 @@ pub use crate::extensions::IdentityData;
 pub struct Identity {
     pub name: String,
     pub keys: Vec<IdentityKey>,
+    /// Verified client certificates that authenticate as this identity (decision 0006 §11.1).
+    pub certs: Vec<CertBinding>,
+    /// `"require": "any"`: a key or a certificate suffices; the default needs both when both
+    /// are listed (§11.2).
+    pub require_any: bool,
     /// Address regexes, with the authfile's semantics (`""`/`"*"` allow all); empty allows
     /// nothing.
     pub remotes: Vec<AddrPattern>,
@@ -41,6 +46,168 @@ impl Identity {
     /// Like an authfile user's `HasAccess`: any pattern matches anywhere in `addr`.
     pub fn has_access(&self, addr: &str) -> bool {
         self.remotes.iter().any(|p| p.is_match(addr))
+    }
+}
+
+/// What names a client certificate in an identity's `certs` (decision 0006 §11.1): one exact
+/// attribute. Never a subject DN, CN, wildcard or prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CertBinding {
+    /// A URI SAN, such as a SPIFFE ID; compared byte for byte.
+    Uri(String),
+    /// A DNS SAN; compared ignoring ASCII case, as DNS does.
+    Dns(String),
+    /// `SHA256:<base64>` of the certificate's DER.
+    Fingerprint(String),
+    /// `SHA256:<base64>` of the certificate's SubjectPublicKeyInfo DER.
+    Spki(String),
+}
+
+impl CertBinding {
+    /// Whether `cert` carries exactly this attribute.
+    pub fn matches(&self, cert: &PeerCert) -> bool {
+        match self {
+            Self::Uri(u) => cert.uris.iter().any(|c| c == u),
+            Self::Dns(d) => cert.dns.iter().any(|c| c.eq_ignore_ascii_case(d)),
+            Self::Fingerprint(f) => cert.fingerprint == *f,
+            Self::Spki(f) => cert.spki == *f,
+        }
+    }
+
+    /// A SAN binding: only as trustworthy as the CA that issued the certificate (§11.2), so a
+    /// server needs a CA to use one. Fingerprint and SPKI pins need none (§11.6b).
+    pub fn is_san(&self) -> bool {
+        matches!(self, Self::Uri(_) | Self::Dns(_))
+    }
+
+    /// The key two bindings clash on: the kind and the value, DNS lower-cased.
+    fn clash_key(&self) -> String {
+        match self {
+            Self::Dns(d) => format!("dns {}", d.to_ascii_lowercase()),
+            other => other.to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for CertBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (kind, value) = match self {
+            Self::Uri(v) => ("uri", v),
+            Self::Dns(v) => ("dns", v),
+            Self::Fingerprint(v) => ("fingerprint", v),
+            Self::Spki(v) => ("spki", v),
+        };
+        write!(f, "{kind} {value}")
+    }
+}
+
+/// The parts of a verified client certificate an identity can bind to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerCert {
+    /// `SHA256:<base64>` of the DER.
+    pub fingerprint: String,
+    /// `SHA256:<base64>` of the SubjectPublicKeyInfo DER.
+    pub spki: String,
+    /// The URI SANs.
+    pub uris: Vec<String>,
+    /// The DNS SANs.
+    pub dns: Vec<String>,
+}
+
+impl PeerCert {
+    /// Read `der` (the leaf of a chain the TLS layer verified).
+    pub fn from_der(der: &[u8]) -> Result<Self, String> {
+        use x509_parser::extensions::GeneralName;
+        let (rest, cert) = x509_parser::parse_x509_certificate(der)
+            .map_err(|e| format!("invalid certificate: {e}"))?;
+        if !rest.is_empty() {
+            return Err("invalid certificate: trailing data".into());
+        }
+        let (mut uris, mut dns) = (Vec::new(), Vec::new());
+        let san = cert
+            .subject_alternative_name()
+            .map_err(|e| format!("invalid certificate: {e}"))?;
+        for name in san.iter().flat_map(|san| &san.value.general_names) {
+            match name {
+                GeneralName::URI(u) => uris.push((*u).to_string()),
+                GeneralName::DNSName(d) => dns.push((*d).to_string()),
+                _ => {}
+            }
+        }
+        Ok(Self {
+            fingerprint: sha256_label(der),
+            spki: sha256_label(cert.public_key().raw),
+            uris,
+            dns,
+        })
+    }
+}
+
+/// `SHA256:<base64 without padding>` of `data`, the form OpenSSH prints for a key.
+fn sha256_label(data: &[u8]) -> String {
+    use base64::Engine;
+    use sha2::Digest;
+    format!(
+        "SHA256:{}",
+        base64::engine::general_purpose::STANDARD_NO_PAD.encode(sha2::Sha256::digest(data))
+    )
+}
+
+/// One `certs` entry as written: exactly one attribute.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCert {
+    uri: Option<String>,
+    dns: Option<String>,
+    fingerprint: Option<String>,
+    spki: Option<String>,
+}
+
+impl RawCert {
+    fn into_binding(self) -> Result<CertBinding, String> {
+        const ONE_OF: &str = "one of uri, dns, fingerprint or spki";
+        match (self.uri, self.dns, self.fingerprint, self.spki) {
+            (None, None, None, None) => Err(format!("a certs entry needs {ONE_OF}")),
+            (Some(v), None, None, None) => uri_binding(v),
+            (None, Some(v), None, None) => exact("dns", v).map(CertBinding::Dns),
+            (None, None, Some(v), None) => digest("fingerprint", v).map(CertBinding::Fingerprint),
+            (None, None, None, Some(v)) => digest("spki", v).map(CertBinding::Spki),
+            _ => Err(format!("a certs entry needs exactly {ONE_OF}")),
+        }
+    }
+}
+
+/// `value` unchanged if it is a non-empty literal: no wildcard, which no binding may carry.
+fn exact(kind: &str, value: String) -> Result<String, String> {
+    if value.is_empty() || value.contains('*') {
+        Err(format!(
+            "certs {kind} {value:?} must be an exact value (no wildcard)"
+        ))
+    } else {
+        Ok(value)
+    }
+}
+
+fn uri_binding(value: String) -> Result<CertBinding, String> {
+    let value = exact("uri", value)?;
+    let scheme = value.split_once(':').map_or("", |(s, _)| s);
+    let valid = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
+    if valid {
+        Ok(CertBinding::Uri(value))
+    } else {
+        Err(format!("certs uri {value:?} is not a URI with a scheme"))
+    }
+}
+
+/// A `SHA256:<base64>` digest.
+fn digest(kind: &str, value: String) -> Result<String, String> {
+    if value.strip_prefix("SHA256:").is_none_or(str::is_empty) {
+        Err(format!("certs {kind} {value:?} must be SHA256:<base64>"))
+    } else {
+        Ok(value)
     }
 }
 
@@ -71,10 +238,22 @@ impl std::fmt::Display for IdentitiesError {
 
 impl std::error::Error for IdentitiesError {}
 
+impl IdentitiesError {
+    /// A refusal with `message`, which `Display` prefixes.
+    #[cfg(feature = "ext")]
+    pub(crate) fn new(message: String) -> IdentitiesError {
+        IdentitiesError(message)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawIdentity {
+    #[serde(default)]
     keys: Vec<String>,
+    #[serde(default)]
+    certs: Vec<RawCert>,
+    require: Option<String>,
     #[serde(default)]
     remotes: Vec<String>,
     mappings: Option<serde_json::Value>,
@@ -83,10 +262,35 @@ struct RawIdentity {
 
 /// Parse the content of an `--identities` file. Identities are returned sorted by name.
 pub fn parse_identities(content: &str) -> Result<Vec<Identity>, IdentitiesError> {
+    let raw = serde_json::from_str(content).map_err(|e| IdentitiesError(e.to_string()))?;
+    build(raw)
+}
+
+/// [`parse_identities`] after `extract` has taken the extensions' sections out of each
+/// identity's object (decision 0016 §6): what stays is parsed as strictly as ever, so an unknown
+/// field nobody took still fails the load. `extract`'s error is reported under the identity.
+#[cfg(feature = "ext")]
+pub(crate) fn parse_extracting(
+    content: &str,
+    mut extract: impl FnMut(&str, &mut serde_json::Map<String, serde_json::Value>) -> Result<(), String>,
+) -> Result<Vec<Identity>, IdentitiesError> {
+    let mut entries: BTreeMap<String, serde_json::Value> =
+        serde_json::from_str(content).map_err(|e| IdentitiesError(e.to_string()))?;
+    for (name, entry) in &mut entries {
+        if let Some(object) = entry.as_object_mut() {
+            extract(name, object)
+                .map_err(|e| IdentitiesError(format!("identity {name:?}: {e}")))?;
+        }
+    }
+    let raw = serde_json::from_value(serde_json::Value::Object(entries.into_iter().collect()))
+        .map_err(|e| IdentitiesError(e.to_string()))?;
+    build(raw)
+}
+
+fn build(raw: BTreeMap<String, RawIdentity>) -> Result<Vec<Identity>, IdentitiesError> {
     let err = |m: String| IdentitiesError(m);
-    let raw: BTreeMap<String, RawIdentity> =
-        serde_json::from_str(content).map_err(|e| err(e.to_string()))?;
     let mut owners: BTreeMap<String, String> = BTreeMap::new();
+    let mut cert_owners: BTreeMap<String, String> = BTreeMap::new();
     let mut identities = Vec::with_capacity(raw.len());
     for (name, raw) in raw {
         if name.is_empty() {
@@ -95,8 +299,32 @@ pub fn parse_identities(content: &str) -> Result<Vec<Identity>, IdentitiesError>
         if name.contains(':') {
             return Err(err(format!("identity name {name:?} contains ':'")));
         }
-        if raw.keys.is_empty() {
-            return Err(err(format!("identity {name:?} has no keys")));
+        if raw.keys.is_empty() && raw.certs.is_empty() {
+            return Err(err(format!("identity {name:?} has no keys or certs")));
+        }
+        let require_any = match raw.require.as_deref() {
+            None | Some("all") => false,
+            Some("any") => true,
+            Some(other) => {
+                return Err(err(format!(
+                    "identity {name:?}: require is {other:?}, not \"all\" or \"any\""
+                )));
+            }
+        };
+        let certs = raw
+            .certs
+            .into_iter()
+            .map(|c| {
+                c.into_binding()
+                    .map_err(|e| err(format!("identity {name:?}: {e}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for cert in &certs {
+            if let Some(owner) = cert_owners.insert(cert.clash_key(), name.clone()) {
+                return Err(err(format!(
+                    "certificate {cert} appears under both {owner:?} and {name:?}"
+                )));
+            }
         }
         let keys = raw
             .keys
@@ -136,6 +364,8 @@ pub fn parse_identities(content: &str) -> Result<Vec<Identity>, IdentitiesError>
         identities.push(Identity {
             name,
             keys,
+            certs,
+            require_any,
             remotes,
             mappings,
             vpn: raw.vpn,
@@ -312,13 +542,16 @@ mod tests {
         );
     }
 
+    /// Superseded by `an_identity_needs_keys_or_certs`: an identity may now hold only `certs`
+    /// (decision 0006 §11.1), so `keys` is no longer required, but an empty list is still no
+    /// credential.
     #[test]
-    fn keys_are_required_and_non_empty() {
-        let err = error(serde_json::json!({"alice": {"remotes": ["*"]}}));
-        assert!(err.contains("missing field `keys`"), "{err}");
+    fn keys_may_be_absent_when_certs_are_listed() {
+        let ids = parse(serde_json::json!({"alice": {"certs": [{"dns": "a.example"}]}})).unwrap();
+        assert!(ids[0].keys.is_empty());
         assert_eq!(
             error(serde_json::json!({"alice": {"keys": []}})),
-            "Invalid identities file: identity \"alice\" has no keys"
+            "Invalid identities file: identity \"alice\" has no keys or certs"
         );
     }
 
@@ -490,6 +723,237 @@ mod tests {
             "Invalid identities file: identity \"alice\": vpn resolver 8.8.8.8 is outside its \
              allow list, so the client could not reach it"
         );
+    }
+
+    /// A self-signed certificate (DER) with the given SANs, made at run time.
+    fn cert_der(uris: &[&str], dns: &[&str]) -> Vec<u8> {
+        use rcgen::{CertificateParams, KeyPair, SanType};
+        let mut params = CertificateParams::new(vec![]).unwrap();
+        for u in uris {
+            params
+                .subject_alt_names
+                .push(SanType::URI((*u).try_into().unwrap()));
+        }
+        for d in dns {
+            params
+                .subject_alt_names
+                .push(SanType::DnsName((*d).try_into().unwrap()));
+        }
+        let key = KeyPair::generate().unwrap();
+        params.self_signed(&key).unwrap().der().to_vec()
+    }
+
+    fn peer(uris: &[&str], dns: &[&str]) -> PeerCert {
+        PeerCert::from_der(&cert_der(uris, dns)).unwrap()
+    }
+
+    /// Decision 0006 §11.1: a certificate entry has exactly one of `uri`, `dns`,
+    /// `fingerprint`, `spki`; an identity may have `certs` and no keys.
+    #[test]
+    fn certs_entries_parse_into_exact_matchers() {
+        let ids = parse(serde_json::json!({"alice": {"certs": [
+            {"uri": "spiffe://example.org/ns/prod/sa/alice"},
+            {"dns": "alice.example.org"},
+            {"fingerprint": "SHA256:abc"},
+            {"spki": "SHA256:def"},
+        ]}}))
+        .unwrap();
+        assert_eq!(
+            ids[0].certs,
+            [
+                CertBinding::Uri("spiffe://example.org/ns/prod/sa/alice".into()),
+                CertBinding::Dns("alice.example.org".into()),
+                CertBinding::Fingerprint("SHA256:abc".into()),
+                CertBinding::Spki("SHA256:def".into()),
+            ]
+        );
+        assert!(ids[0].keys.is_empty());
+    }
+
+    #[test]
+    fn a_certs_entry_needs_exactly_one_attribute() {
+        let one = |cert: serde_json::Value| error(serde_json::json!({"alice": {"certs": [cert]}}));
+        assert_eq!(
+            one(serde_json::json!({})),
+            "Invalid identities file: identity \"alice\": a certs entry needs one of \
+             uri, dns, fingerprint or spki"
+        );
+        assert_eq!(
+            one(serde_json::json!({"uri": "spiffe://a/b", "dns": "a.example"})),
+            "Invalid identities file: identity \"alice\": a certs entry needs exactly one of \
+             uri, dns, fingerprint or spki"
+        );
+        // No subject, CN or other attribute is a matcher.
+        let err = one(serde_json::json!({"cn": "alice"}));
+        assert!(err.contains("unknown field `cn`"), "{err}");
+    }
+
+    #[test]
+    fn matchers_are_exact_never_patterns() {
+        for (cert, why) in [
+            (serde_json::json!({"dns": "*.example.org"}), "wildcard"),
+            (serde_json::json!({"dns": ""}), "empty"),
+            (
+                serde_json::json!({"uri": "spiffe://example.org/*"}),
+                "pattern",
+            ),
+            (serde_json::json!({"uri": "not-a-uri"}), "no scheme"),
+            (
+                serde_json::json!({"fingerprint": "abc"}),
+                "no SHA256: prefix",
+            ),
+            (serde_json::json!({"spki": "SHA256:"}), "empty digest"),
+        ] {
+            let err = error(serde_json::json!({"alice": {"certs": [cert]}}));
+            assert!(
+                err.starts_with("Invalid identities file: identity \"alice\": "),
+                "{why}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_uri_san_matches_only_the_exact_uri() {
+        let cert = peer(&["spiffe://example.org/ns/prod/sa/alice"], &[]);
+        let uri = |u: &str| CertBinding::Uri(u.into());
+        assert!(uri("spiffe://example.org/ns/prod/sa/alice").matches(&cert));
+        for near in [
+            "spiffe://example.org/ns/prod/sa/alic",
+            "spiffe://example.org/ns/prod/sa/alice/",
+            "spiffe://example.org/ns/prod/sa/alicex",
+            "spiffe://example.org/ns/prod/sa/ALICE",
+            "SPIFFE://example.org/ns/prod/sa/alice",
+            "spiffe://example.org",
+        ] {
+            assert!(!uri(near).matches(&cert), "{near}");
+        }
+    }
+
+    #[test]
+    fn a_dns_san_matches_the_exact_name_ignoring_case_only() {
+        let cert = peer(&[], &["alice.example.org"]);
+        let dns = |d: &str| CertBinding::Dns(d.into());
+        assert!(dns("alice.example.org").matches(&cert));
+        assert!(
+            dns("Alice.Example.ORG").matches(&cert),
+            "DNS is case-insensitive"
+        );
+        for near in [
+            "example.org",
+            "bob.example.org",
+            "xalice.example.org",
+            "alice.example.org.",
+        ] {
+            assert!(!dns(near).matches(&cert), "{near}");
+        }
+    }
+
+    /// A URI binding never matches a DNS SAN of the same text, and the reverse.
+    #[test]
+    fn san_kinds_do_not_cross() {
+        let cert = peer(&["spiffe://a/b"], &["a.example"]);
+        assert!(!CertBinding::Dns("spiffe://a/b".into()).matches(&cert));
+        assert!(!CertBinding::Uri("a.example".into()).matches(&cert));
+    }
+
+    #[test]
+    fn a_wildcard_san_in_a_certificate_matches_no_binding() {
+        let cert = peer(&[], &["*.example.org"]);
+        assert!(!CertBinding::Dns("alice.example.org".into()).matches(&cert));
+    }
+
+    /// §11.1: the fingerprint is SHA-256 of the DER, the SPKI fingerprint SHA-256 of the
+    /// public key's DER, both `SHA256:<base64 without padding>`; computed here independently.
+    #[test]
+    fn fingerprint_and_spki_are_sha256_of_the_der() {
+        use base64::Engine;
+        use sha2::Digest;
+        let der = cert_der(&[], &["a.example"]);
+        let cert = PeerCert::from_der(&der).unwrap();
+        let b64 = |d: &[u8]| {
+            format!(
+                "SHA256:{}",
+                base64::engine::general_purpose::STANDARD_NO_PAD.encode(sha2::Sha256::digest(d))
+            )
+        };
+        assert_eq!(cert.fingerprint, b64(&der));
+        let (_, parsed) = x509_parser::parse_x509_certificate(&der).unwrap();
+        assert_eq!(cert.spki, b64(parsed.public_key().raw));
+        assert!(CertBinding::Fingerprint(cert.fingerprint.clone()).matches(&cert));
+        assert!(CertBinding::Spki(cert.spki.clone()).matches(&cert));
+        assert!(!CertBinding::Fingerprint(cert.spki.clone()).matches(&cert));
+        let other = peer(&[], &["a.example"]);
+        assert!(!CertBinding::Fingerprint(other.fingerprint).matches(&cert));
+        assert!(!CertBinding::Spki(other.spki).matches(&cert));
+    }
+
+    #[test]
+    fn garbage_is_not_a_certificate() {
+        assert!(PeerCert::from_der(b"not a certificate").is_err());
+        assert!(PeerCert::from_der(&[]).is_err());
+    }
+
+    /// §11.1: a match must be unique, or the load fails.
+    #[test]
+    fn a_binding_under_two_identities_fails_the_load() {
+        assert_eq!(
+            error(serde_json::json!({
+                "alice": {"certs": [{"uri": "spiffe://a/x"}]},
+                "bob": {"certs": [{"dns": "b.example"}, {"uri": "spiffe://a/x"}]},
+            })),
+            "Invalid identities file: certificate uri spiffe://a/x appears under both \
+             \"alice\" and \"bob\""
+        );
+        let err = error(serde_json::json!({"alice": {"certs": [
+            {"dns": "A.example"}, {"dns": "a.EXAMPLE"}
+        ]}}));
+        assert!(
+            err.contains("appears under both \"alice\" and \"alice\""),
+            "{err}"
+        );
+    }
+
+    /// An identity needs some credential, and `require` is `all` (default) or `any`.
+    #[test]
+    fn an_identity_needs_keys_or_certs() {
+        assert_eq!(
+            error(serde_json::json!({"alice": {"remotes": ["*"]}})),
+            "Invalid identities file: identity \"alice\" has no keys or certs"
+        );
+        assert_eq!(
+            error(serde_json::json!({"alice": {"keys": [], "certs": []}})),
+            "Invalid identities file: identity \"alice\" has no keys or certs"
+        );
+    }
+
+    #[test]
+    fn require_is_all_by_default_and_any_on_request() {
+        let both = |extra: serde_json::Value| {
+            let mut alice = serde_json::json!({
+                "keys": [generated_key("a")], "certs": [{"dns": "a.example"}]});
+            alice
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            parse(serde_json::json!({"alice": alice}))
+        };
+        assert!(!both(serde_json::json!({})).unwrap()[0].require_any);
+        assert!(!both(serde_json::json!({"require": "all"})).unwrap()[0].require_any);
+        assert!(both(serde_json::json!({"require": "any"})).unwrap()[0].require_any);
+        let err = both(serde_json::json!({"require": "either"}))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "Invalid identities file: identity \"alice\": require is \"either\", \
+             not \"all\" or \"any\""
+        );
+    }
+
+    #[test]
+    fn identities_without_certs_are_unchanged() {
+        let ids = parse(serde_json::json!({"alice": {"keys": [generated_key("a")]}})).unwrap();
+        assert!(ids[0].certs.is_empty() && !ids[0].require_any);
     }
 
     #[test]

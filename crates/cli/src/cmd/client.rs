@@ -99,15 +99,27 @@ pub struct ClientArgs {
     /// feature. Needs `--extended`.
     #[arg(long)]
     pub vpn_tun_fd: Option<i32>,
-    /// A network to offer to the server, as `NET[:PORTS][/PROTO]` (repeatable): the server's
-    /// proxies and other VPN clients may then reach it through this client (decision 0013).
-    /// Needs `--extended`.
+    /// A network to offer to the server, as `NET[:PORTS][/PROTO][@RESOLVER+DOMAIN][~KIND[=TYPE]]`
+    /// (repeatable): the server's proxies and other VPN clients may then reach it through this
+    /// client (decision 0013). `~mdns,ssdp` asks for the discovery relay, off unless the server's
+    /// rule allows it. Needs `--extended`.
     #[arg(long)]
     pub vpn_offer: Vec<String>,
+    /// Consume discovery: the IPv4 address of the local interface to put the offering clients'
+    /// mDNS and SSDP answers on, and to hear local queries on (decision 0013 §16). Needs a VPN
+    /// (`--vpn-socks`, `--vpn-http` or `--vpn-tun-fd`) and a `reach` rule with `discovery`.
+    #[arg(long, value_name = "ADDR")]
+    pub vpn_discover: Option<String>,
     /// Serve the mapping operations on this Unix socket (decision 0011 §8), for
     /// `chisel mapping`; needs `--extended`.
     #[arg(long)]
     pub control: Option<String>,
+    /// Offer only hybrid post-quantum key exchange, in SSH and in TLS; needs `--extended`.
+    #[arg(long)]
+    pub require_pq: bool,
+    /// Ask the server for a QUIC data path; needs `--extended`.
+    #[arg(long)]
+    pub quic: bool,
 }
 
 impl ClientArgs {
@@ -123,7 +135,10 @@ impl ClientArgs {
             (!self.vpn_route.is_empty(), "--vpn-route"),
             (self.vpn_tun_fd.is_some(), "--vpn-tun-fd"),
             (!self.vpn_offer.is_empty(), "--vpn-offer"),
+            (self.vpn_discover.is_some(), "--vpn-discover"),
             (self.control.is_some(), "--control"),
+            (self.require_pq, "--require-pq"),
+            (self.quic, "--quic"),
         ]
         .into_iter()
         .filter_map(|(given, flag)| given.then_some(flag))
@@ -141,12 +156,27 @@ impl ClientArgs {
             && self.control.is_none()
     }
 
+    /// Whether the VPN is all this client was asked to do: a proxy or a TUN descriptor, and no
+    /// remote, control socket or offer. Then a VPN that cannot be set up leaves it nothing to
+    /// do (decision 0007 §10, answer 4).
+    fn vpn_only(&self) -> bool {
+        (self.vpn_socks.is_some() || self.vpn_http.is_some() || self.vpn_tun_fd.is_some())
+            && self.remotes.is_empty()
+            && self.vpn_offer.is_empty()
+            && self.control.is_none()
+    }
+
     /// `--vpn-route` without a way to carry the VPN (`--vpn-socks`, `--vpn-http` or
     /// `--vpn-tun-fd`), and `--vpn-tun-fd` beside the proxies: usage errors.
     pub fn vpn_flags_need_vpn_socks(&self) -> Result<(), String> {
         let proxies = self.vpn_socks.is_some() || self.vpn_http.is_some();
         if self.vpn_tun_fd.is_some() && proxies {
             return Err("flag --vpn-tun-fd cannot be used with --vpn-socks or --vpn-http".into());
+        }
+        if self.vpn_discover.is_some() && !proxies && self.vpn_tun_fd.is_none() {
+            return Err(
+                "flag --vpn-discover requires --vpn-socks, --vpn-http or --vpn-tun-fd".into(),
+            );
         }
         if !self.vpn_route.is_empty() && !proxies && self.vpn_tun_fd.is_none() {
             return Err("flag --vpn-route requires --vpn-socks or --vpn-http".into());
@@ -177,6 +207,19 @@ fn offers(args: &ClientArgs) -> Result<Vec<Offer>, String> {
         .collect()
 }
 
+/// The interface of `--vpn-discover`, a usage error naming the flag when it is not an IPv4
+/// address.
+fn discover(args: &ClientArgs) -> Result<Option<std::net::Ipv4Addr>, String> {
+    args.vpn_discover
+        .as_deref()
+        .map(|a| {
+            a.parse().map_err(|_| {
+                format!("invalid value for flag --vpn-discover: {a:?}: not an IPv4 address")
+            })
+        })
+        .transpose()
+}
+
 /// The VPN of `--vpn-socks`, `--vpn-route` and `--vpn-offer`, or `None` without a proxy or an
 /// offer. (`--vpn-tun-fd`'s is
 /// made by [`tun_vpn`], which needs the runtime.)
@@ -202,6 +245,7 @@ fn vpn_config(args: &ClientArgs) -> Result<Option<VpnConfig>, String> {
     vpn.http = listen("--vpn-http", &args.vpn_http)?;
     vpn.routes = routes(args)?;
     vpn.offers = offers(args)?;
+    vpn.discover = discover(args)?;
     Ok(Some(vpn))
 }
 
@@ -222,7 +266,10 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
         Some((vpn, tasks)) => (Some(vpn), Some(tasks)),
         None => (vpn_config(&args)?, None),
     };
-    let offers_only = args.offers_only();
+    let ends_when = EndsWhen {
+        offers_only: args.offers_only(),
+        vpn_only: args.vpn_only(),
+    };
     super::warnings::warn_client(&args);
     let mut headers = headers::parse_headers(&args.header)?;
     let server_name =
@@ -256,6 +303,8 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
     }
     config.identity = args.identity.unwrap_or_default();
     config.vpn = vpn;
+    config.require_pq = args.require_pq;
+    config.quic = args.quic;
     let client = std::sync::Arc::new(Client::new(config).map_err(|e| e.to_string())?);
     // Go writes it after building the client, before connecting (main.go:356).
     if args.pid {
@@ -263,7 +312,7 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
     }
     // Held to here: the packet tasks of `--vpn-tun-fd` stop when it ends.
     runtime
-        .block_on(serve(client, args.control, offers_only))
+        .block_on(serve(client, args.control, ends_when))
         .map_err(|e| e.to_string())
 }
 
@@ -283,6 +332,7 @@ fn tun_vpn(
         .map_err(|e| format!("TUN fd {fd}: {e}"))?;
     let mut vpn = VpnConfig::new(device);
     vpn.routes = routes(args)?;
+    vpn.discover = discover(args)?;
     vpn.offers = offers(args)?;
     Ok(Some((vpn, tasks)))
 }
@@ -298,13 +348,22 @@ fn tun_vpn(args: &ClientArgs) -> Result<Option<(VpnConfig, ())>, String> {
     }
 }
 
+/// What a client was asked to do beyond keeping its connection, which decides when failing at
+/// it ends the command.
+struct EndsWhen {
+    /// Only offers: the command ends once no offer stands.
+    offers_only: bool,
+    /// Only the VPN: the command ends once the VPN cannot be set up.
+    vpn_only: bool,
+}
+
 /// Start `client` (and its `--control` socket), then run until it ends or is interrupted.
 /// With `offers_only`, it ends with an error as soon as the server's answer leaves no offer
-/// standing.
+/// standing; with `vpn_only`, as soon as the VPN cannot be set up.
 async fn serve(
     client: std::sync::Arc<Client>,
     control_path: Option<String>,
-    offers_only: bool,
+    ends_when: EndsWhen,
 ) -> Result<(), Error> {
     let interrupt = chisel_core::signal::install();
     // Bound before connecting, so a bad path fails at start-up; removed at exit.
@@ -315,15 +374,39 @@ async fn serve(
     client.start().await?;
     let run =
         async { Ok(wait_or_interrupt(interrupt, || client.wait(), || client.close()).await?) };
-    if !offers_only {
-        return run.await;
+    if ends_when.offers_only {
+        end_with(&client, run, no_offer_stands(&client), Error::Offers).await
+    } else if ends_when.vpn_only {
+        end_with(&client, run, vpn_unavailable(&client), Error::Vpn).await
+    } else {
+        run.await
     }
+}
+
+/// Runs `run`, but closes `client` and ends with `error(why)` if `why` resolves first.
+async fn end_with(
+    client: &Client,
+    run: impl std::future::Future<Output = Result<(), Error>>,
+    why: impl std::future::Future<Output = String>,
+    error: fn(String) -> Error,
+) -> Result<(), Error> {
     tokio::select! {
         result = run => result,
-        why = no_offer_stands(&client) => {
+        why = why => {
             client.close();
-            Err(Error::Offers(why))
+            Err(error(why))
         }
+    }
+}
+
+/// Resolves, with the reason, once the server has answered this client's VPN request with
+/// a refusal or no VPN: it is in the log already.
+async fn vpn_unavailable(client: &Client) -> String {
+    loop {
+        if let Some(Err(e)) = client.vpn() {
+            return format!("VPN: {e}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -372,6 +455,7 @@ enum Error {
     Client(chisel_rs::client::Error),
     Control(String),
     Offers(String),
+    Vpn(String),
 }
 
 impl From<chisel_rs::client::Error> for Error {
@@ -384,7 +468,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Client(e) => e.fmt(f),
-            Error::Control(m) | Error::Offers(m) => f.write_str(m),
+            Error::Control(m) | Error::Offers(m) | Error::Vpn(m) => f.write_str(m),
         }
     }
 }
@@ -407,6 +491,24 @@ mod tests {
         }
         <Cli as clap::Parser>::try_parse_from(std::iter::once("client").chain(args.iter().copied()))
             .map(|c| c.args)
+    }
+
+    /// crs-ovga: the VPN is all the client was asked to do only with a proxy or a TUN and no
+    /// remote, control socket or offer; anything else keeps it running when the VPN fails.
+    #[test]
+    fn the_vpn_is_all_that_was_asked_only_without_anything_else() {
+        let only = |flags: &[&str]| {
+            let mut args = vec!["--extended", "http://x"];
+            args.extend_from_slice(flags);
+            parse(&args).unwrap().vpn_only()
+        };
+        assert!(only(&["--vpn-socks", "1080"]));
+        assert!(only(&["--vpn-http", "8080"]));
+        assert!(only(&["--vpn-tun-fd", "3"]));
+        assert!(!only(&["3000"]));
+        assert!(!only(&["--vpn-socks", "1080", "3000"]));
+        assert!(!only(&["--vpn-socks", "1080", "--control", "/tmp/c"]));
+        assert!(!only(&["--vpn-socks", "1080", "--vpn-offer", "10.0.0.0/8"]));
     }
 
     /// crs-10g.3: `--vpn-socks` is userspace mode; a bare port listens on loopback.
@@ -460,6 +562,20 @@ mod tests {
         assert_eq!(args.vpn_flags_need_vpn_socks(), Ok(()));
     }
 
+    /// 0013 §16.2: the offer's discovery suffix reads at the command line.
+    #[test]
+    fn a_vpn_offer_can_ask_for_discovery() {
+        let args = parse(&[
+            "--extended",
+            "--vpn-offer",
+            "192.168.1.0/24~mdns=_ipp._tcp",
+            "http://x",
+        ])
+        .unwrap();
+        let offers = offers(&args).unwrap();
+        assert_eq!(offers[0].to_string(), "192.168.1.0/24~mdns=_ipp._tcp");
+    }
+
     /// An offer that does not parse names its flag.
     #[test]
     fn a_bad_vpn_offer_names_its_flag() {
@@ -467,6 +583,51 @@ mod tests {
         let err = vpn_config(&args).unwrap_err();
         assert!(
             err.starts_with("invalid value for flag --vpn-offer: "),
+            "{err}"
+        );
+    }
+
+    /// 0013 §16: `--vpn-discover` takes the address of an interface, and needs a VPN to carry
+    /// the frames and `--extended`.
+    #[test]
+    fn vpn_discover_names_an_interface_and_needs_a_vpn() {
+        let args = parse(&[
+            "--extended",
+            "--vpn-socks",
+            "1080",
+            "--vpn-discover",
+            "192.168.1.5",
+            "http://x",
+        ])
+        .unwrap();
+        let vpn = vpn_config(&args).unwrap().expect("a VPN");
+        assert_eq!(vpn.discover, Some("192.168.1.5".parse().unwrap()));
+        assert_eq!(args.extension_flags(), ["--vpn-socks", "--vpn-discover"]);
+        assert_eq!(args.vpn_flags_need_vpn_socks(), Ok(()));
+        let args = parse(&[
+            "--extended",
+            "--vpn-discover",
+            "192.168.1.5",
+            "http://x",
+            "1",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.vpn_flags_need_vpn_socks(),
+            Err("flag --vpn-discover requires --vpn-socks, --vpn-http or --vpn-tun-fd".into())
+        );
+        let args = parse(&[
+            "--extended",
+            "--vpn-socks",
+            "1080",
+            "--vpn-discover",
+            "fe80::1",
+            "http://x",
+        ])
+        .unwrap();
+        let err = vpn_config(&args).unwrap_err();
+        assert!(
+            err.starts_with("invalid value for flag --vpn-discover: "),
             "{err}"
         );
     }
@@ -533,6 +694,29 @@ mod tests {
             "invalid value for flag --vpn-route: invalid prefix \"10.0.0.1/8\": address has \
              bits set beyond the prefix length"
         );
+    }
+
+    /// crs-nuc5: `--require-pq` is an extension flag and reaches the config.
+    #[test]
+    fn require_pq_is_an_extension_flag_passed_to_the_config() {
+        let args = parse(&["--extended", "--require-pq", "http://x", "1"]).unwrap();
+        assert_eq!(args.extension_flags(), ["--require-pq"]);
+        assert!(args.require_pq);
+        let args = parse(&["http://x", "1"]).unwrap();
+        assert!(!args.require_pq);
+        assert!(args.extension_flags().is_empty());
+    }
+
+    /// crs-10g.10: `--quic` is an extension flag (decision 0008, amendment 1: off by default)
+    /// and reaches the config.
+    #[test]
+    fn quic_is_an_extension_flag_passed_to_the_config() {
+        let args = parse(&["--extended", "--quic", "http://x", "1"]).unwrap();
+        assert_eq!(args.extension_flags(), ["--quic"]);
+        assert!(args.quic);
+        let args = parse(&["http://x", "1"]).unwrap();
+        assert!(!args.quic);
+        assert!(args.extension_flags().is_empty());
     }
 
     /// The VPN flags are extension flags, and routes need the proxy.

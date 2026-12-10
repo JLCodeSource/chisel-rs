@@ -27,6 +27,8 @@ server = ["dep:chisel-server"]
 client = ["dep:chisel-client"]
 # The client's packet-device engine (`chisel_rs::client::vpn`, decision 0007 §8); additive.
 vpn = ["client", "chisel-client/vpn"]
+# The extension API (decision 0016), experimental: `chisel_rs::ext`; additive.
+ext = ["chisel-core/ext", "chisel-server?/ext"]
 # The `chisel` binary; not needed to embed.
 cli = ["server", "client", "dep:clap", "dep:tokio", "dep:serde", "dep:serde_json"]
 

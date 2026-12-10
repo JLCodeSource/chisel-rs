@@ -105,6 +105,26 @@ impl Dest {
         }
     }
 
+    /// Whether a deny with this address could cover a flow to `name`, which the offer `net`'s
+    /// owner will resolve: it names the host, or may cover an address of `net`.
+    fn may_name(&self, name: &str, net: &Prefix) -> bool {
+        match self {
+            Dest::Any => true,
+            Dest::Net(rule) => rule.overlaps(net),
+            Dest::Host(_) => self.names(Some(name)),
+        }
+    }
+
+    /// Whether an allow with this address covers a flow to `name` whatever it resolves to
+    /// inside `net`: it names the host, or covers all of `net`.
+    fn grants_name(&self, name: &str, net: &Prefix) -> bool {
+        match self {
+            Dest::Any => !net.within_internal(),
+            Dest::Net(rule) => rule.covers(net),
+            Dest::Host(_) => self.names(Some(name)),
+        }
+    }
+
     /// A host-name rule: only mappings carry names.
     pub fn is_host(&self) -> bool {
         matches!(self, Dest::Host(_))
@@ -179,6 +199,17 @@ pub struct Rule {
     pub ports: Option<Ports>,
     /// `None`: both protocols.
     pub proto: Option<Proto>,
+    /// Only on an identity's `offer` rule (0013 §15.1): the DNS suffixes it may claim, lower
+    /// case; `*.home.lan` is that suffix and everything under it.
+    pub domains: Vec<String>,
+    /// Only on an `offer` rule with `domains` (0013 §15.4): the resolvers its offers may name.
+    pub resolvers: Vec<IpAddr>,
+    /// Only on an `offer` rule (0013 §16.2): the discovery relay kinds and service types it
+    /// lets an offer ask for; `None`: no discovery.
+    pub discovery: Option<crate::discovery::Discovery>,
+    /// Only on a `reach` rule (0013 §16.2): the consumer opts in to the offerer's discovery
+    /// frames for the hosts the rule covers.
+    pub discover: bool,
 }
 
 pub(crate) fn parse_proto(s: &str) -> Result<Proto, String> {
@@ -193,6 +224,38 @@ pub(crate) fn parse_ports(s: &str) -> Result<Ports, String> {
     Ports::parse(s).ok_or_else(|| {
         format!("ports {s:?}: expected ports and ranges from 1 to 65535, such as 22,8000-8099")
     })
+}
+
+/// A suffix an `offer` rule may let an identity claim (0013 §15.1): at least two labels,
+/// lower case, and optionally `*.` in front, meaning the suffix and everything under it.
+pub(crate) fn parse_domain_claim(s: &str) -> Result<String, String> {
+    let name = s.to_ascii_lowercase();
+    let base = name.strip_prefix("*.").unwrap_or(&name);
+    let valid = base.contains('.') && crate::extensions::validate_domain(base).is_ok();
+    if valid {
+        Ok(name)
+    } else {
+        Err(format!(
+            "domain {s:?}: expected a DNS suffix of two or more labels, such as home.lan or *.home.lan"
+        ))
+    }
+}
+
+/// An `offer` rule's `discovery` kinds and `services` as one value (0013 §16.2).
+fn rule_discovery(
+    kinds: Option<&[String]>,
+    services: &[String],
+) -> Result<Option<crate::discovery::Discovery>, String> {
+    let Some(kinds) = kinds else {
+        return match services.is_empty() {
+            true => Ok(None),
+            false => Err("services need a discovery list".into()),
+        };
+    };
+    format!("{}={}", kinds.join(","), services.join(";"))
+        .trim_end_matches('=')
+        .parse()
+        .map(Some)
 }
 
 impl Rule {
@@ -228,6 +291,8 @@ impl Rule {
         to: &str,
         ports: Option<&str>,
         proto: Option<&str>,
+        domains: &[String],
+        resolvers: &[String],
     ) -> Result<Rule, String> {
         let from = from.map_or_else(|| Ok(Source::default_source()), Source::parse)?;
         Ok(Rule {
@@ -235,6 +300,19 @@ impl Rule {
             to: Dest::parse(to)?,
             ports: ports.map(parse_ports).transpose()?,
             proto: proto.map(parse_proto).transpose()?,
+            domains: domains
+                .iter()
+                .map(|d| parse_domain_claim(d))
+                .collect::<Result<_, _>>()?,
+            resolvers: resolvers
+                .iter()
+                .map(|r| {
+                    r.parse()
+                        .map_err(|_| format!("resolver {r:?} is not an IP address"))
+                })
+                .collect::<Result<_, _>>()?,
+            discovery: None,
+            discover: false,
         })
     }
 
@@ -273,6 +351,10 @@ impl FromStr for Rule {
             to,
             ports,
             proto,
+            domains: Vec::new(),
+            resolvers: Vec::new(),
+            discovery: None,
+            discover: false,
         })
     }
 }
@@ -306,6 +388,21 @@ impl<'de> Deserialize<'de> for Rule {
             to: String,
             ports: Option<String>,
             proto: Option<String>,
+            #[serde(default)]
+            domains: Vec<String>,
+            #[serde(default)]
+            resolvers: Vec<String>,
+            discovery: Option<DiscoveryField>,
+            #[serde(default)]
+            services: Vec<String>,
+        }
+
+        /// An `offer` rule's list of kinds, or a `reach` rule's opt-in.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum DiscoveryField {
+            Flag(bool),
+            Kinds(Vec<String>),
         }
 
         impl<'de> Visitor<'de> for Form {
@@ -326,7 +423,20 @@ impl<'de> Deserialize<'de> for Rule {
                     &raw.to,
                     raw.ports.as_deref(),
                     raw.proto.as_deref(),
+                    &raw.domains,
+                    &raw.resolvers,
                 )
+                .and_then(|rule| {
+                    let kinds = match &raw.discovery {
+                        Some(DiscoveryField::Kinds(kinds)) => Some(kinds.as_slice()),
+                        _ => None,
+                    };
+                    Ok(Rule {
+                        discovery: rule_discovery(kinds, &raw.services)?,
+                        discover: matches!(raw.discovery, Some(DiscoveryField::Flag(true))),
+                        ..rule
+                    })
+                })
                 .map_err(|why| {
                     serde::de::Error::custom(format!("invalid rule {:?}: {why}", raw.to))
                 })
@@ -484,6 +594,73 @@ fn decide(
     global_permits(global, flow, portless)
 }
 
+/// A flow to a name that an offer's owner resolves (0013 §15.3): the server never learns the
+/// address, so rules are judged on the name and on the offer's whole network.
+#[derive(Debug, Clone, Copy)]
+pub struct NameFlow<'a> {
+    pub consumer: Consumer<'a>,
+    /// The host name, lower case.
+    pub name: &'a str,
+    pub port: u16,
+    pub proto: Proto,
+    /// The accepted offer whose domains answer for the name.
+    pub net: &'a Prefix,
+}
+
+/// [`evaluate`] for a [`NameFlow`]. A deny rule matches when it names the host, or when it
+/// could cover an address of the offer (`*`, or a network that overlaps it): the server cannot
+/// know which address the owner will resolve, so it errs on the side of refusing. A grant
+/// rule permits it when it names the host, or covers the whole offer; the global allow list
+/// is held to the same test. The owner screens the resolved addresses again (§15.3).
+pub fn evaluate_name(
+    grant: &[Rule],
+    deny: &[Rule],
+    global: &Lists,
+    flow: &NameFlow<'_>,
+) -> Result<(), Denial> {
+    // Only the port and protocol of the flow matter to a rule; there is no address yet.
+    let port = Flow {
+        consumer: flow.consumer,
+        dst: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), flow.port),
+        proto: flow.proto,
+        host: Some(flow.name),
+    };
+    let first = |rules: &[Rule], global: bool| {
+        rules
+            .iter()
+            .position(|r| {
+                r.from.matches(&flow.consumer)
+                    && r.to.may_name(flow.name, flow.net)
+                    && r.port_proto(&port, false)
+            })
+            .map(|index| Denial::Deny { global, index })
+    };
+    if let Some(denial) = first(&global.deny, true).or_else(|| first(deny, false)) {
+        return Err(denial);
+    }
+    let permits = |rules: &[Rule]| {
+        let mut seen = false;
+        for r in rules {
+            if r.from.matches(&flow.consumer) && r.to.grants_name(flow.name, flow.net) {
+                if r.port_proto(&port, false) {
+                    return Ok(());
+                }
+                seen = true;
+            }
+        }
+        Err(if seen {
+            Denial::PortProto
+        } else {
+            Denial::NoAllowRule
+        })
+    };
+    permits(grant)?;
+    match &global.allow {
+        Some(allow) => permits(allow).map_err(|_| Denial::GlobalAllow),
+        None => Ok(()),
+    }
+}
+
 /// A matching deny rule, the global list's first.
 fn denied(deny: &[Rule], global: &Lists, flow: &Flow<'_>, portless: bool) -> Result<(), Denial> {
     let first = |rules: &[Rule], global: bool| {
@@ -589,6 +766,118 @@ mod tests {
             proto,
             host: None,
         }
+    }
+
+    fn name_flow<'a>(name: &'a str, port: u16, net: &'a Prefix) -> NameFlow<'a> {
+        NameFlow {
+            consumer: Consumer::Local,
+            name,
+            port,
+            proto: Proto::Tcp,
+            net,
+        }
+    }
+
+    fn judge(grant: &[&str], deny: &[&str], name: &str) -> Result<(), Denial> {
+        let offer = net("10.8.0.0/16");
+        evaluate_name(
+            &rules(grant),
+            &rules(deny),
+            &Lists::default(),
+            &name_flow(name, 443, &offer),
+        )
+    }
+
+    /// 0013 §15.3: a rule that names the host, or covers the whole offer, grants a name flow.
+    #[test]
+    fn a_name_flow_is_granted_by_a_host_rule_or_a_rule_for_the_whole_offer() {
+        assert_eq!(
+            judge(&["@local -> *.home.lan"], &[], "nas.home.lan"),
+            Ok(())
+        );
+        assert_eq!(
+            judge(&["@local -> nas.home.lan:443"], &[], "nas.home.lan"),
+            Ok(())
+        );
+        assert_eq!(
+            judge(&["@local -> 10.8.0.0/16"], &[], "nas.home.lan"),
+            Ok(())
+        );
+        assert_eq!(
+            judge(&["@local -> 10.0.0.0/8"], &[], "nas.home.lan"),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_name_flow_needs_a_rule_that_covers_it() {
+        let no = Err(Denial::NoAllowRule);
+        assert_eq!(judge(&[], &[], "nas.home.lan"), no);
+        assert_eq!(judge(&["@local -> *.other.lan"], &[], "nas.home.lan"), no);
+        // Part of the offer is not the offer: the answer may fall outside it.
+        assert_eq!(judge(&["@local -> 10.8.1.0/24"], &[], "nas.home.lan"), no);
+        // `*.home.lan` is one label deep; it does not cover the suffix itself.
+        assert_eq!(judge(&["@local -> *.home.lan"], &[], "home.lan"), no);
+        assert_eq!(
+            judge(&["@local -> *.home.lan:22"], &[], "nas.home.lan"),
+            Err(Denial::PortProto)
+        );
+    }
+
+    #[test]
+    fn a_deny_that_names_the_host_or_could_cover_the_offer_refuses_a_name_flow() {
+        let all = ["@local -> *"];
+        for deny in [
+            "@local -> nas.home.lan",
+            "@local -> *.home.lan",
+            "@local -> *",
+            "@local -> 10.8.4.0/24",
+            "@local -> 10.0.0.0/8",
+        ] {
+            assert_eq!(
+                judge(&all, &[deny], "nas.home.lan"),
+                Err(Denial::Deny {
+                    global: false,
+                    index: 0
+                }),
+                "{deny}"
+            );
+        }
+        // A deny elsewhere, on another port, or for another consumer leaves it alone.
+        for deny in [
+            "@local -> 192.168.0.0/16",
+            "@local -> *.other.lan",
+            "@local -> nas.home.lan:22",
+            "alice -> *",
+        ] {
+            assert_eq!(judge(&all, &[deny], "nas.home.lan"), Ok(()), "{deny}");
+        }
+    }
+
+    #[test]
+    fn the_global_lists_judge_a_name_flow_too() {
+        let offer = net("10.8.0.0/16");
+        let flow = name_flow("nas.home.lan", 443, &offer);
+        let grant = rules(&["@local -> *"]);
+        let denies = Lists {
+            allow: None,
+            deny: rules(&["@local -> *.home.lan"]),
+        };
+        assert_eq!(
+            evaluate_name(&grant, &[], &denies, &flow),
+            Err(Denial::Deny {
+                global: true,
+                index: 0
+            })
+        );
+        let allows = Lists {
+            allow: Some(rules(&["@local -> 172.16.0.0/12"])),
+            deny: vec![],
+        };
+        assert_eq!(
+            evaluate_name(&grant, &[], &allows, &flow),
+            Err(Denial::GlobalAllow)
+        );
     }
 
     fn alice() -> Consumer<'static> {

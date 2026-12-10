@@ -124,3 +124,50 @@ func TestExtVpnReverseFallbackGoServer(t *testing.T) {
 		t.Fatalf("no named error:\n%s", c.Logs())
 	}
 }
+
+// namesServer is reverseServer where alice may claim home.lan for her offer of the loopback host.
+func namesServer(t *testing.T, key harness.ClientKey) (srv *harness.Server, socks string) {
+	t.Helper()
+	ids := map[string]harness.Identity{"alice": {
+		Keys: []string{key.Public}, Remotes: []string{"*"},
+		VPN: &harness.VPNPolicy{Offer: []harness.OfferRule{{To: "127.0.0.1/32", Domains: []string{"home.lan"}}}},
+	}}
+	socks = fmt.Sprintf("127.0.0.1:%d", harness.FreePort(t))
+	srv, _ = identityServer(t, ids, "--extension-domain", ext.Domain, "--vpn", "--vpn-offer",
+		"--vpn-offer-socks", socks, "--vpn-offer-local", "127.0.0.1/32")
+	return srv, socks
+}
+
+// 0013 §15: a SOCKS5 name under the offered suffix is handed to the owner, which resolves it
+// (here it cannot, so the flow fails after being routed); a name no offer answers for is
+// refused at the proxy as an unsupported address type, and nothing is resolved on the server.
+func TestExtVpnReverseNamesGoToTheOwnerOfTheOffer(t *testing.T) {
+	harness.RequireCombo(t, "rust", "rust")
+	key := harness.NewClientKey(t)
+	srv, socks := namesServer(t, key)
+	c := harness.SpawnClient(t, withKey(srv, key, "--vpn-offer", "127.0.0.1/32+home.lan"))
+	c.WaitLog(t, "VPN: offer 127.0.0.1/32+home.lan accepted", vpnWait)
+
+	_, err := harness.SocksConnect(socks, "example.org:80")
+	if err == nil || !strings.Contains(err.Error(), "reply code 8") {
+		t.Fatalf("a name no offer answers for: %v, want reply code 8\n%s", err, srv.Logs())
+	}
+	_, err = harness.SocksConnect(socks, "nas.home.lan:80")
+	if err == nil || strings.Contains(err.Error(), "reply code 8") {
+		t.Fatalf("a name under home.lan: %v, want a failure after it reached the owner\n%s", err, srv.Logs())
+	}
+	if !strings.Contains(c.Logs(), "nas.home.lan") {
+		t.Fatalf("the owner never saw the name:\n%s", c.Logs())
+	}
+}
+
+// A suffix the identity may not claim is refused with its own code, and the network is still
+// accepted without names.
+func TestExtVpnReverseASuffixOutsideTheRuleIsRefusedAndTheNetworkStays(t *testing.T) {
+	harness.RequireCombo(t, "rust", "rust")
+	key := harness.NewClientKey(t)
+	srv, _ := namesServer(t, key)
+	c := harness.SpawnClient(t, withKey(srv, key, "--vpn-offer", "127.0.0.1/32+other.lan"))
+	c.WaitLog(t, "domain-not-authorised", vpnWait)
+	c.WaitLog(t, "VPN: offer 127.0.0.1/32 accepted", vpnWait)
+}

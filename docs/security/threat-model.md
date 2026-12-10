@@ -2,8 +2,10 @@
 
 Status: v0.3, written for crs-wwxa.7 (security epic crs-wwxa). It covers the Go-compatible core and the
 `--extended` features of [0005](../decisions/0005-extension-mode.md) to
-[0013](../decisions/0013-reverse-vpn.md). The reverse VPN is **as designed**, not built; its rows say
-"design" where the control is not in code yet. How the pieces fit is in [architecture.md](../architecture.md);
+[0013](../decisions/0013-reverse-vpn.md), the layer-2 VPN of [0014](../decisions/0014-layer-2-vpn.md) and the fleet admin of
+[0015](../decisions/0015-fleet-admin.md). The
+reverse VPN, the layer-2 VPN and the fleet admin are **as designed**, not built; their rows say "design" where the control is
+not in code yet. How the pieces fit is in [architecture.md](../architecture.md);
 behaviour rows (B-nnn) are in [behaviour.md](../behaviour.md).
 
 Method: assets, trust boundaries and attackers first, then STRIDE (**S**poofing, **T**ampering,
@@ -23,6 +25,7 @@ Each threat has an id. A threat is **mitigated** (control, with where it lives a
 | Networks reachable from a server, and networks a client offers (reverse VPN) | the real prize: an internal LAN behind either end |
 | Server and client availability | a tunnel is often the only way in |
 | Logs and the audit trail | evidence; must hold no secrets |
+| Admin keys and signing keys (0015) | one key approved on many nodes changes policy fleet-wide; the highest-value credential |
 | The binary and its supply chain | covered by crs-wwxa.1 to .5 and .14, not here |
 
 ## 2. Trust boundaries
@@ -59,6 +62,7 @@ flowchart LR
 | Client to its offered networks (0013) | reverse flows dialled by the client's forwarder | the client trusts the server only for what it **offered** (0013 §4) |
 | The control socket (0011 §8, not built) | add, remove and list mappings | the client's own OS user only |
 | The identities and policy files | permissions on a running server | whoever can write them is an administrator |
+| Fleet admin (0015, design) | `admin@D` channel: describe, plan, apply of signed bundles | a node trusts an admin only for its grant's scopes, inside the node's own `admin-limits`; the admin trusts a node only for what it pinned |
 | Chain hops (0012) | session inside a channel of the previous hop | each hop is trusted independently, authenticated and pinned on its own |
 
 ## 3. Attackers
@@ -102,6 +106,12 @@ or suite.
 | T-EXT-3 | **S**: the runtime domain lets an attacker pick names that collide with Go's | names are `name@domain` and Go ignores unknown ones; the domain is validated (`chisel_core::extensions::validate_domain`) and never hardcoded |
 | T-EXT-4 | **D/T**: oversized or malformed extension payloads | JSON payloads are size-capped (0011 §7: 4 KiB for mappings; frame length checks for VPN, B-190); fuzz targets: crs-wwxa.6 |
 | T-EXT-5 | **I**: a Go server reveals that the client is chisel-rs | accepted: the offer is a JSON key Go ignores; it is sent only with `--extended` |
+| T-QUIC-1 | **S**: an impersonated QUIC server | the certificate hash arrives over the SSH session; the only verifier is the pinning one, with no CA, name or skip mode (0008 amendment 1, A1; B-412, `a_certificate_that_does_not_match_the_pin_fails_the_handshake`) |
+| T-QUIC-2 | **E**: a QUIC connection acts without a session | attach-before-use: a valid single-use, session-bound token within 5 s, or the connection is closed; only an attached connection may open tunnels, and each runs the exit side's ACL as a channel does (B-413, B-415, B-416) |
+| T-QUIC-3 | **I**: a classical TLS handshake where post-quantum was required | `--require-pq` restricts the QUIC TLS groups to the two hybrids, on aws-lc-rs (B-412) |
+| T-QUIC-4 | **D**: unauthenticated UDP floods | at most 64 unattached connections, quinn's anti-amplification limit; Retry under load and per-source limits are slice 4 |
+| T-QUIC-5 | **T**: token theft or replay | single use, 30 s, one outstanding per session, travels only inside SSH and the pinned TLS connection (B-411) |
+| T-QUIC-6 | **T/D**: forged or flooded datagrams | datagrams only exist on an attached, pinned TLS 1.3 connection, so an off-path attacker can neither inject nor read them; a datagram for an unknown flow, an oversized one or one for a full queue is dropped and counted, never buffered without bound (B-417, B-418) |
 
 ### 4.3 Identities and key authentication (0006)
 
@@ -160,7 +170,7 @@ and each should land with the named test.
 |---|---|---|
 | T-RVPN-1 | **E**: a client offers a network it does not own (captures others' traffic) | both sides must agree: the identity needs a matching `vpn.offer` rule, containment not intersection; refusals `not-authorised`, `invalid` (0013 §3); password users never offer |
 | T-RVPN-2 | **E**: a compromised server makes a client dial anywhere in its LAN, or loopback | the client re-checks every incoming flow: inside an accepted offer, the internal-address rule, offer ports and protocol, its own lists (0013 §4); IP literals only, no resolution on the client |
-| T-RVPN-3 | **E**: a **local user** on the server host uses the proxies | the proxy reaches an offer only with a server policy rule for `@local`; no rule, no access; loopback bind by default (0013 §5). Without a consumers file all local processes are one consumer. With `--vpn-offer-consumers` (crs-wwxa.19, B-320, B-321) each request logs in as a named consumer (SOCKS5 user/password, HTTP Basic), is refused otherwise, and reaches only its own rules; residual: plaintext passwords in a `0600` file, no throttling of guesses (crs-wwxa.17 covers SSH only), no reload, and no Unix-socket peer credentials yet |
+| T-RVPN-3 | **E**: a **local user** on the server host uses the proxies | the proxy reaches an offer only with a server policy rule for `@local`; no rule, no access; loopback bind by default (0013 §5). Without a consumers file all local processes are one consumer. With `--vpn-offer-consumers` (crs-wwxa.19, B-320, B-321) each request logs in as a named consumer (SOCKS5 user/password, HTTP Basic), is refused otherwise, and reaches only its own rules; residual: plaintext passwords in a `0600` file, no throttling of guesses (crs-wwxa.17 covers SSH only), and no Unix-socket peer credentials yet; the file reloads live and a removed or re-passworded consumer's sessions end (B-390) |
 | T-RVPN-4 | **S**: an offering client cannot verify who the consumer is | accepted risk: `Via` is the server's assertion (0013 §10); a source list protects against an honest server asking for the wrong people, not a compromised one. The client's destination limits do not depend on it |
 | T-RVPN-5 | **E/T**: overlap hijack, a second client claims a range already used | the second offer is refused, claims outlive the session for a hold time, and a prefix any identity may offer is reserved against server egress (0013 §7, §8); tests in the plan (0013 §13) |
 | T-RVPN-6 | **I**: an overlap reply discloses who owns a range | the reply carries a code and never names the other identity; the server log names both (0013 §2) |
@@ -169,6 +179,112 @@ and each should land with the named test.
 | T-RVPN-9 | **R**: no trail of who reached which network | both sides log each denial and each accepted offer with identity and fingerprint, rate-limited per (identity, destination, reason) (0013 §10, §12) |
 | T-RVPN-10 | **T**: a bad policy file widens access | strict grammar: an unknown field or a non-canonical prefix fails the load, the last good file is kept; deny wins over allow (0013 §10); fuzz targets for the grammar: crs-wwxa.6 |
 
+### 4.8 The layer-2 VPN (0014, accepted for a separate repository, as designed)
+
+A new trust boundary: **the server's LAN segment**. It lives **out of tree** (`chisel-rs-l2`, on the extension API of crs-3kjg), so the core never carries bridging code and the surface exists only where an operator loads the extension (0014 §12). A client with `vpn.l2` is a bridge port on it, so the
+client and every host on the segment are one broadcast domain. Nothing is built: each mitigation is a
+requirement on the implementation beads of 0014, with the named test, and the mode is off unless the server
+runs `--vpn-l2`, the identity has an `l2` entry and the client asks. Having the TAP pool on the box is never
+enough: 0014 §11 (crs-o4mp) makes the pool the service user's alone and L2 a key-identity grant (T-L2-10 to 14).
+
+| Id | Threat | Mitigation (design) |
+|---|---|---|
+| T-L2-1 | **E**: a client reaches hosts and ports its policy was meant to bound | accepted risk, logged in 0014 §4 and §7: L2 grants the **whole segment** unless the identity carries the optional stateless L3/L4 frame filter (0014 §4.1), a guard rail and not a firewall; stateful policy is the host's `nft` bridge family. Only identities an operator would give a cable to get an `l2` entry; absent means no L2; password users never |
+| T-L2-2 | **S**: a client uses another host's MAC (CAM poisoning, impersonation) | source MAC of every frame must be one the session was granted (`macs`, default 1; assigned from the identity name); anything else is dropped and counted (0014 §4) |
+| T-L2-3 | **S/T**: rogue DHCP server, router advertisement or ARP poisoning from the client | DHCP server messages, ICMPv6 router advertisements and redirects from the client are dropped; the ARP sender hardware address must be the session's MAC (0014 §4); on by default |
+| T-L2-4 | **D**: a loop (client bridges its TAP with a NIC on the same LAN) or a broadcast storm | a looped frame has a foreign source MAC and is dropped; STP and other BPDUs are dropped by the ethertype allowlist, so the bridge's `bpdu_guard` and port isolation are the admin's; broadcast and frame-rate budgets bound a storm; the client refuses a bridged TAP (0014 §5, §7). Residual: a misconfigured bridge |
+| T-L2-5 | **D**: the LAN's broadcast chatter, or a flood, saturates the tunnel or the server | per-session `max-broadcast-pps` and `max-pps`, bounded queues with tail drop, counters by reason (0014 §2.2, §4, §7) |
+| T-L2-6 | **E**: a compromised chisel process bridges a TAP onto an interface it should not touch | in v1 chisel holds no network privilege: the admin makes the bridge and the TAP pool and chisel only attaches (0014 §3). If the helper commands are ever built: no bridge creation, bridge named by the helper's own admin-written allowlist, never by chisel |
+| T-L2-7 | **T**: malformed frames, oversize frames, 802.1Q tags | length-checked framing closes the channel; a tagged frame is dropped (VLANs are the bridge port's PVID); fuzzing: crs-wwxa.6 |
+| T-L2-8 | **I**: a client sees the LAN's broadcast, multicast and ARP traffic | inherent to being on the segment; **strict mode is on by default** (only unicast, ARP, DHCP and ND pass; mDNS, SSDP and NetBIOS opt in per identity, 0014 §4.1) and the broadcast budget reduce it, they do not remove it. Accepted when the identity is granted L2 |
+| T-L2-9 | **R**: no trail of what a client did on the LAN | per-reason drop counters in `stats`, rate-limited logs naming identity and MAC (0014 §7); LAN-side evidence is the bridge's own |
+| T-L2-10 | **E**: another local user attaches to a pool TAP, or a TAP is shared or already open | pool TAPs are persistent, owned by the chisel service user and group only, in the one named bridge; chisel checks owner, group, flags, master and `EBUSY` at start and at each claim, refuses and logs the cause, never repairs (0014 §11.1); test: a second local user cannot open a pool TAP |
+| T-L2-11 | **E**: a local process or `@local` consumer reaches the LAN through the server | there is no local proxy, listener or control-socket path into L2; frames reach a TAP only through an authorised session (0014 §11.1) |
+| T-L2-12 | **S/E**: a password user, the shared `--auth` user or an unauthorised identity gets L2 | `l2` is a key-identity grant only: an `l2` entry on a password user fails the load, a password session is refused with the reason; optional `require-pq` (crs-nuc5) and `require-client-cert` (crs-d222) per identity or server (0014 §11.2) |
+| T-L2-13 | **E**: a revoked or expired identity keeps the LAN | grants may expire (`not-after`); removal, key change or expiry closes the channel and session before the next frame, the pump re-checks the identity generation per frame, and no frame is written to the TAP after revocation (0014 §11.2) |
+| T-L2-14 | **R/E**: two identities share a TAP, or an attach leaves no trace | one TAP per session, never shared, MAC pinned for the claim; `l2 attach`, `l2 detach` and `l2 refused` audit lines with identity, key fingerprint, TAP, MAC, peer and cause, rate-limited (0014 §11.3) |
+
+### 4.9 Fleet admin (0015, as designed, accepted)
+
+Design only. One identity approved as admin on several nodes pushes signed, versioned config bundles;
+each node bounds and audits them.
+
+| Id | Threat | Mitigation |
+|---|---|---|
+| T-FLEET-1 | **E**: a stolen admin key (login and signing) changes policy on every node it has a grant on | accepted, bounded: grants expire (`not_after`, `max_grant_days`), signing can be a separate hardware key, `approvals` of 2 or more, node ceilings and default scopes without `identities`, per-op rate limits, waves, local `freeze` and `revoke`, audit and `watch`, `--require-pq` on admin sessions (0015 §10). It cannot read a secret, change a key, bind outside the node's `listen_within`, add an admin, lift a ceiling or edit the audit |
+| T-FLEET-2 | **S**: an impostor node receives bundles or a rogue admin session is accepted | the admin pins each node's host key (fleet file); a node accepts only key identities with an unexpired `admin` grant; no password admins (0015 §2, §3) |
+| T-FLEET-3 | **T**: a bundle is altered or redirected in transit or by a hop | bundles are signed (SSHSIG, namespace `chisel-fleet-bundle@D`) and checked by the target node itself; `target` is the node id, so a bundle for one node is refused by another; hops only relay (0015 §4, §5) |
+| T-FLEET-4 | **T**: replay of an old bundle, or a stale queued one | monotonic `seq`, `prev` chain, `not_after` (default 15 minutes): `Stale` or `Conflict` (0015 §5, §11) |
+| T-FLEET-5 | **E**: an admin escalates through the push: adds admins, lifts a ceiling, creates an identity with an `admin` field, pushes a key or a secret, or binds a listener outside the ceiling | the admin set, keys and secrets are local-only, and a listen address or redirect must lie within the node's `listen_within` and ceilings, with a confirm window when the admin's own listener changes (0015 §6);  a bundle containing any is `Invalid`; ceilings are checked on the merged result so small pushes cannot add up past them (0015 §6, §7) |
+| T-FLEET-6 | **D**: a bad bundle cuts the admin off or breaks a node | `plan` dry run, strict loader on a throwaway index, atomic generation swap, confirm window with automatic rollback, last K generations, rollback on crash at start (0015 §8) |
+| T-FLEET-7 | **D**: admin floods or concurrent applies | token bucket per session, one apply at a time, 1 MiB cap, one `watch` per session (0015 §4) |
+| T-FLEET-8 | **R**: an admin denies or hides a change | each node's own append-only admin audit (identity, fingerprint, bundle hash, signers, diff paths, verdict), not pushable and not editable through the API; optional syslog forwarding (0015 §9) |
+| T-FLEET-9 | **I**: the topology or a config view leaks secrets or other identities' keys | `config.get` and `describe` never contain secrets; clients are shown by identity name, not key; `reader` is a separate, weaker role (0015 §3, §4) |
+| T-FLEET-10 | **E**: an admin tool or GUI holds the private key | the GUI signs through an agent or token behind a `Signer` trait and never holds keys (0015 §12) |
+| T-FLEET-11 | **S/E**: a stolen or leaked one-time enrolment token enrols a rogue node, or a guessed token is tried | single use (consumed atomically), 15-minute default and 24-hour maximum life, 256 random bits stored only as a hash, bound to a node name, revocable, `--fleet-max-nodes`, `--fleet-join-from` and `--fleet-join-confirm`; admin-side auto-join is **off by default**; a used or expired token is refused and audited (0015 §14.3, §14.6) |
+| T-FLEET-12 | **E**: a stolen fleet CA key mints admin login certificates or fake node certificates | a certificate gives a login, never a bundle signature (signers are separate keys, `approvals` floor); the node clamps a join to `join_role` (never `owner`), `join_max_days`, §7 scopes and ceilings; short validity, an offline or hardware CA, a KRL, local `freeze` and `revoke` (0015 §14.6) |
+| T-FLEET-13 | **E**: a join grants more than the node's owner meant | a join only creates a clamped grant in a local file the admin cannot write; it never changes limits, adds a second admin or raises a ceiling; it needs the node's own `--fleet-join` and trust anchor (0015 §14.1, §14.4, §14.8) |
+| T-FLEET-14 | **S**: an impostor admin answers a node's enrolment or pull | the node verifies the admin against its trust anchor before it creates a grant, and verifies every pulled bundle's signatures and `target` exactly as a pushed one (0015 §11, §14.3) |
+| T-FLEET-15 | **E**: a replicated admin service (consensus) is thought to contain a stolen key | it does not: consensus agrees on a valid writer's commands. Mitigated by M-of-N signing checked by each node (`approvals`), not by replication (0015 §10, layer 9) |
+
+### 4.10 mTLS beside identities (0006 §10, §11, accepted, built in v0.5)
+
+What each layer decides (the comparison is in 0006 §10): mTLS (`--tls-ca`, Go's) is an **outer gate** at
+the TLS layer, before chisel's HTTP, WebSocket or SSH code runs, with no per-client policy and no
+revocation; key identities (0006) are **authorisation** inside SSH, with per-identity policy and immediate
+revocation. They answer different questions and the recommended use is both: mTLS as the gate, identities
+for policy. A TLS-terminating proxy defeats the gate (it holds the client's session), and `ws://` has none.
+The rows below are the binding of an identity to a verified client certificate (0006 §11, accepted
+2026-12-08 under the principle "reasonable defaults, easy to override for more function or more security");
+they are design until v0.5 lands.
+
+| Id | Threat | Mitigation |
+|---|---|---|
+| T-MTLS-1 | **S**: a certificate from a broad or public CA is matched to an identity | by default the server trusts only `--tls-ca`; `--tls-client-roots system` is an opt-in override with a startup warning, exact URI or DNS SAN matches only, and the `clientAuth` EKU required; matchers are exact (URI SAN, DNS SAN, certificate or SPKI fingerprint), no subject DN, no patterns; a certificate matching two identities fails the load (0006 §11.1, §11.6a) |
+| T-MTLS-2 | **S**: an unverified certificate is bound | binding reads only the leaf of a chain the TLS layer verified; SAN bindings without `--tls-ca` (or system roots) refuse to start; a self-signed certificate binds only by a listed fingerprint or SPKI pin, after a proof-of-possession check, and an unlisted one fails the handshake; no certificate (a `ws://` or proxied connection) never binds (0006 §11.2, §11.6b) |
+| T-MTLS-3 | **E**: the SSH `none` method becomes a way in | accepted only for a connection with a bound certificate and that identity's name; the method set elsewhere stays `password` (plain) or `password` and `publickey` (extended); identity and authfile names may not collide (0006 §11.2) |
+| T-MTLS-4 | **S/E**: a revoked or expired certificate keeps a live session | unbind-by-reload closes sessions at once; the session closes at the certificate's `notAfter`; the `--tls-crl` override closes sessions whose serial is listed; no OCSP, by design (0006 §11.3) |
+| T-MTLS-5 | **S**: a forwarded-certificate header from a TLS-terminating proxy is forged | not trusted: cert-bound identities refuse such connections and the server says why; trusting a header is a later decision needing an authenticated proxy (0006 §11.4) |
+| T-MTLS-6 | **E**: a stolen certificate alone is enough | an identity listing `keys` and `certs` requires both unless it says `"require": "any"` (0006 §11.2); a stolen **private** key is the holder's to rotate, as for T-ID-1 |
+| T-MTLS-7 | **I**: certificate details in logs | the `Open` line carries the matched fingerprint and URI or DNS name only, never the certificate (0006 §11.5) |
+| T-MTLS-8 | **E**: a quantum break of RSA or ECC forges a client certificate | live impersonation only, not decryption of recorded sessions when `--require-pq` or the hybrid was negotiated; fingerprint binding narrows the CA's part; ML-DSA certificates when CAs issue them (crypto.md §5) |
+
+### 4.11 The extension API (0016, as designed, proposed)
+
+A new trust boundary: **third-party code inside the chisel process.** An extension is linked in by whoever
+builds the binary, enabled by the operator and granted per identity. It is trusted code with the process's full
+privileges; the API narrows what a well-behaved one can touch but does not sandbox a hostile one (0016 §9).
+
+| Id | Threat | Mitigation (design) |
+|---|---|---|
+| T-API-1 | **E**: a hostile or compromised extension crate | accepted risk, stated in 0016 §9: in-process, no sandbox. Nothing loads at run time (no `dlopen`, plugin directory or auto-registration); the stock binary registers none; the binary's author, the operator (`--extension`), the identity grant and the peer's offer are four separate decisions |
+| T-API-2 | **I**: an extension reads keys, passwords or other identities | the API exposes the principal's name and key fingerprint and its own sections only; no host key, no passwords, no other extension's section, no raw SSH handle (0016 §4); `Debug` impls redact |
+| T-API-3 | **E**: an extension changes an authentication result or a built-in grant | no API for it; sections are opaque to the core's grants, and password users cannot hold one (0016 §6.4) |
+| T-API-4 | **S/R**: an extension forges another identity's audit line | identity and fingerprint are filled in by the core, never the extension (0016 §7) |
+| T-API-5 | **E**: a peer reaches an extension it did not negotiate | the core's dispatch gate refuses an un-negotiated request or channel as unknown (0016 §3, T-EXT-2) |
+| T-API-6 | **E**: a grant is silently ignored, so an older server grants less or more than intended | a section nobody registered, or whose extension is not enabled, fails the load; the last good snapshot stays (0016 §6) |
+| T-API-7 | **D**: a slow, hung, panicking or flooding extension harms other sessions | per-request deadline, per-session and global channel and payload caps, a grace-period abort, panic containment with a breaker, no unbounded queue in the core (0016 §5); residual: a blocking call on the runtime, or `panic = "abort"` builds |
+| T-API-8 | **E**: a runtime path turns a privileged extension on | there is no `enable_extension` after start; disabling is allowed, enabling is a restart (0016 §8) |
+| T-API-9 | **T**: a name collision with a built-in or Go's names | registration checks refuse duplicates and the reserved names; local names are composed with the session domain by the core (0016 §3) |
+| T-API-10 | **T**: an extension section pushed by the fleet admin | not pushable in v1; a section opts in with `pushable`, default false (0016 §12) |
+
+### 4.12 Role symmetry (0017, as designed, proposed)
+
+A new trust boundary: **a node accepts requests from a peer it dialed, and a client can accept connections.**
+Until now only a server performed what a peer asked (binding, dialing, forwarding); with 0017 a client, or a
+dialing server, may too, under the **peers file** (the client-side mirror of the identities file). Go peers
+never see any of it: every symmetric feature is extended-mode and negotiated (0005 §2, 0017 §1).
+
+| Id | Threat | Mitigation (design) |
+|---|---|---|
+| T-SYM-1 | **S/E**: a man-in-the-middle, or an unpinned server, makes a client bind or dial things | in extended mode a peers entry needs a pinned host key; **an unpinned session has no grants** and never reaches a peer feature (0017 §3.5, §6); nothing in the file is granted to a password or an anonymous server |
+| T-SYM-2 | **E**: a compromised or rogue server abuses what the client granted | deny by default (an absent peers file grants nothing); grants are the performer's, narrowed by the same rule objects, internal-address rule and deny-wins evaluator as the server side (0011 §3, 0013 §4, §10); live reload and revocation close the session (0017 §4) |
+| T-SYM-3 | **E**: confused deputy, a node relays one peer's grant to another | grants never compose: a grant is the performer's, for this session's principal only; relaying exists only through the hub of 0013 §6 and chains (0012), each with its own check (0017 §2) |
+| T-SYM-4 | **D/I**: an accepting client is a listener on the internet | opt-in (`--accept`, off by default, a Cargo feature, 0017 open question 6); the same throttle, unauthenticated cap, TLS and strict loader as the server (0017 §3.1); no password peers, so nothing weak is reachable |
+| T-SYM-5 | **E**: a downgrade or role confusion pulls a Go peer into a symmetric feature | the capability exchange decides and silence means plain chisel; SSH roles follow the dial direction, the handshake strings stay Go's (0017 §1, §2) |
+| T-SYM-6 | **T/E**: a local process reconfigures a server through its new control socket | a Unix socket, mode 0600, peer-credential checked, off by default, never TCP, no key material in any reply (0011 §8, 0017 §3.7); the same boundary as the client's today |
+| T-SYM-7 | **R**: a performing client's actions are unattributed | the performer logs what its peer asked, in the audit format of the server (0011 §7), with the peer's name and fingerprint from the file, never from the wire (0017 §3.4) |
+
 ## 5. Gaps filed as beads
 
 | Bead | Priority | Covers |
@@ -176,7 +292,7 @@ and each should land with the named test.
 | crs-wwxa.16 | P2 | T-ID-2: key refused, password sent to an impostor |
 | crs-wwxa.17 | P2 | T-AUTH-1: no throttling of failed logins |
 | crs-wwxa.18 | P3 | T-AUTH-2, T-AUTH-3, T-NET-1, T-PLAIN-5: extended-mode warnings (open server, unpinned client, half-configured TLS, argv secrets) |
-| crs-wwxa.19 | P2 | T-RVPN-3: authenticate local consumers of the server proxies (done: named consumers, B-320; follow-ons: Unix socket with peer credentials, reload, login throttling) |
+| crs-wwxa.19 | P2 | T-RVPN-3: authenticate local consumers of the server proxies (done: named consumers, B-320; follow-ons: Unix socket with peer credentials, login throttling; reload done, B-390) |
 
 Already tracked, linked above: crs-wwxa.6 (fuzzing), .8 (identity and policy review), .9 (limits), .10
 (crypto and TLS), .11 (file and socket permissions), .12 (log hygiene), .15 (sanitizers). SECURITY.md and the
@@ -195,4 +311,4 @@ reporting process are crs-wwxa.13.
 
 When a decision changes a trust boundary, a feature or its policy, update the row. When a gap bead closes,
 move its row to mitigated with the test. The reverse-VPN rows turn from "design" to code references as
-crs-10g.21 to .26 land.
+crs-10g.21 to .26 land; the mTLS-binding rows (4.10) when 0006 §11 is accepted and built; the layer-2 rows (4.8) when the beads of 0014 are cut and land; the fleet-admin rows (4.9) when the child beads of crs-rdqf land; the extension-API rows (4.11) when 0016 is accepted and built.

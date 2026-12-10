@@ -87,11 +87,20 @@ offering clients run in `hop1` and `client`, beside what is already there.
 | `TestReverseVpnHubRoutesBetweenClientsUnderAReachRule` | A VPN client (`bob`, on the edge) reaches `target-a` through the server under a `reach` rule that names `lab`, port 7000 over TCP; the server logs the flow `via lab`. The same address's other port and UDP are refused by the policy (reply 2 and no reply) though `bob`'s `allow` covers the address: the offer wins, and nothing is sent through the server's network. A destination outside the routes is unreachable (reply 3). |
 | `TestReverseVpnOverlapIsReportedToTheCLI` | A second client offering an address `lab` owns is refused `overlap`, its CLI says `server refused offer ...`, and `lab`'s offer keeps working. |
 
-Not covered here, and why:
+The packet-channel scenarios (`e2e/vpn_tun_test.go`, decision 0007 §4, crs-33o6) give the
+`client` container a TUN device (`probe with-tun tun0 -- chisel-rs client ... --vpn-tun-fd 3`;
+the container has `NET_ADMIN` and `/dev/net/tun`, the image has `iproute2`, and `gw` has
+`net.ipv4.ping_group_range` open for the server's ICMP sockets). The test applies the address the
+server granted and a `/32` route, and `probe ping` sends echo requests. A refusal is told from
+silence by the server's closing line, `packet channel closed (sent N, received N, dropped N)`:
+a policy drop is counted as dropped and never sent. `make e2e` builds the client with the `vpn`
+cargo feature for this.
 
-- **Ping through the packet channel.** The client binary opens no packet device yet (a TUN fd is
-  crs-10g.4's), and a userspace-mode client has no ICMP, so only a hand-written peer can drive
-  the channel; `conformance/ext/vpn_test.go` does, on loopback.
+| Test | What it proves |
+|---|---|
+| `TestVpnTunPingReachesAnAllowedAddressInAnotherNetwork` | No ping reaches `target-c` before the TUN is routed; through it, an allowed address answers, and the server counts the echoes sent and answered. |
+| `TestVpnTunPingOutsideTheAllowIsDropped` | An address that does answer (the gateway's own, on `target-c`'s network, checked from `hop3`) gets no answer outside the identity's `allow`: nothing is sent, the echoes are dropped. |
+| `TestVpnTunPingIntoAnOfferedPrefixIsRefused` | A ping into `target-a`'s address, offered by `lab` and covered by the client's `allow`, is refused (crs-ibks): none sent through the server's own network. |
 
 The negative control is also checked itself: `make e2e-flat` runs it with `compose.flat.yaml`,
 which puts every container on one network, and requires it to fail.
@@ -115,8 +124,8 @@ make e2e-flat    # the negative control must fail on a flattened topology
 
 ## CI
 
-`.github/workflows/e2e.yml` runs on pull requests that touch the binaries or the suite, on pushes
-to `main` and `dev`, nightly and by hand. Like the other path-filtered workflows it always starts,
+the `e2e-changes`, `topology` and `e2e-gate` jobs of `.github/workflows/conformance.yml` run on pull requests that touch the binaries or the suite, on pushes
+to `main` and `dev`, nightly and by hand. Like the other path-filtered parts it always starts,
 and its `E2E gate` job always reports, so the gate can become a required check. The containers'
 logs are uploaded as `e2e-container-logs` when the run fails.
 

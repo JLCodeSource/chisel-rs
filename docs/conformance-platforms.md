@@ -2,7 +2,7 @@
 
 The four-combo conformance matrix (conformance/, `make ratchet`) gates pull requests on **Linux**.
 It also runs on GitHub-hosted **macos-latest** and **windows-latest** (bead crs-82p), each with
-its own ratchet, in `.github/workflows/conformance-platforms.yml`.
+its own ratchet, in `.github/workflows/conformance.yml` (jobs `platforms-changes` and `platform`).
 
 ## How the lanes work
 
@@ -21,7 +21,7 @@ its own ratchet, in `.github/workflows/conformance-platforms.yml`.
   that each exclusion names a test the Linux list expects, and that it is named in this document
   under its platform. `make ratchet-update` does not apply to a platform lane (it refuses); edit
   the `.exclude` file instead.
-- Benchmarks are unaffected (they stay Linux-only, in bench.yml).
+- Benchmarks are unaffected (they stay Linux-only, in nightly.yml).
 
 ## When they run, and why they don't gate every pull request
 
@@ -98,5 +98,5 @@ changed here.
 
 A lane needs its OS: on a Mac, `CONFORMANCE_OS=macos make ratchet`. On Windows, run the same
 from Git Bash with Go and Rust installed. On Linux, `CONFORMANCE_OS` would hold Linux results to
-another platform's exclusions, so don't use it there. The CI artifacts (`conformance-results-<os>`, kept 14 days)
+another platform's exclusions, so don't use it there. The CI artifacts (`platform-results-<os>`, kept 14 days)
 hold every run's JSON results.

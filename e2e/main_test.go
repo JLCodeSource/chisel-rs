@@ -127,3 +127,11 @@ func process(t *testing.T, svc, name, cmd string) {
 func rust(args string) string {
 	return "chisel-rs client --extended --extension-domain " + domain + " " + args
 }
+
+// stopProcess ends the process `name` that process started in container svc, and waits until it
+// is gone (so a server sees its client leave, and a TUN or a port is free again).
+func stopProcess(t *testing.T, svc, name string) {
+	t.Helper()
+	must(t, svc, "sh", "-c", fmt.Sprintf("p=$(cat /tmp/%s.pid); kill $p; "+
+		"for i in $(seq 100); do kill -0 $p 2>/dev/null || exit 0; sleep 0.05; done; exit 1", name))
+}

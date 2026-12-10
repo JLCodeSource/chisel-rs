@@ -366,6 +366,18 @@ pub trait Handler: Sized {
         async { Ok(Auth::reject()) }
     }
 
+    /// Called when a key exchange completes, for the initial one and for each rekey, with the
+    /// algorithms it agreed. (CHISEL PATCH 17; the client's [`client::Handler::kex_done`]
+    /// without the shared secret, which no server code needs.)
+    #[allow(unused_variables)]
+    fn kex_done(
+        &mut self,
+        names: &negotiation::Names,
+        session: &mut Session,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async { Ok(()) }
+    }
+
     /// Called when authentication succeeds for a session.
     #[allow(unused_variables)]
     fn auth_succeeded(
@@ -1303,6 +1315,7 @@ async fn reply<H: Handler + Send>(
                 }
                 KexProgress::Done { newkeys, .. } => {
                     debug!("kex impl has completed");
+                    let agreed = newkeys.names.clone();
                     session.common.strict_kex =
                         session.common.strict_kex || newkeys.names.strict_kex();
 
@@ -1348,6 +1361,9 @@ async fn reply<H: Handler + Send>(
                     }
 
                     debug!("kex done");
+
+                    // CHISEL PATCH 17
+                    handler.kex_done(&agreed, session).await?;
                 }
             }
 

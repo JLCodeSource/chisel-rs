@@ -346,7 +346,9 @@ Differences from the first sketch:
 `chisel client --extended --identity K --vpn-socks [ADDR:]PORT --vpn-http [ADDR:]PORT
 [--vpn-route NET]… <server> [remote]…` for userspace mode (crs-10g.3), with either proxy or
 both: with one, no remote is needed.
-`--vpn-tun-fd N`, for an fd from a launcher, comes with crs-10g.4.
+`--vpn-tun-fd N`, for an fd from a launcher (crs-a30v), carries the VPN over a TUN. With a proxy
+or a TUN and nothing else to do (no remote, `--control` or `--vpn-offer`), the client exits
+non-zero when the VPN cannot be set up (answer 4, B-395).
 
 **The engine as built** (crs-10g.3, `crates/client/src/vpn/engine.rs`). smoltcp runs as a
 medium-IP interface in "any IP" mode, with its own addresses (RFC 7600's `192.0.0.8`, RFC 6666's

@@ -3,25 +3,15 @@
 //! Every server here is an embedded, plain chisel server: nothing about a chain needs a
 //! chisel-rs server.
 
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chisel_client::{Client, Config, Error, Hop};
-use chisel_core::log::{LogSink, Record};
+use chisel_core::log::LogSink;
 use tokio::time::timeout;
 
+#[allow(dead_code)]
 mod common;
-use common::{LONG, echo, free_port, round_trips};
-
-/// Every line a handle logs.
-fn capture() -> (LogSink, Arc<Mutex<Vec<String>>>) {
-    let lines = Arc::new(Mutex::new(Vec::new()));
-    let sink_lines = lines.clone();
-    let sink = LogSink::new(move |record: &Record<'_>| {
-        sink_lines.lock().unwrap().push(record.line());
-    });
-    (sink, lines)
-}
+use common::{LONG, capture, echo, free_port, round_trips};
 
 /// A plain embedded server on a free port.
 async fn server(seed: &str) -> chisel_server::Server {

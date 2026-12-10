@@ -1,0 +1,328 @@
+name: Nightly
+# Everything that runs on a timer or by hand, one workflow (crs-n0pf). It never
+# runs for a pull request and never gates one: nothing here is a required check. Each job names
+# the cron that starts it (a schedule trigger carries `github.event.schedule`) and the `job` input
+# that starts it by hand, so a manual run does one job, not all of them.
+#
+#   job             starts                       does
+#   sanitizers      nightly 02:23                asan replay of every fuzz target, and Miri
+#                                                (docs/security/sanitizers.md)
+#   slow-lane       nightly 03:17                `make ratchet-slow` (docs/slow-lane.md)
+#   vpn-bench       Tue 03:43                    chisel vs other VPNs (docs/vpn-bench.md)
+#   upstream-watch  Tue 04:41                    opens an issue for a new jpillora/chisel release
+#   yanked          Thu 05:53                    no lockfile pins a yanked crates.io version
+#   fuzz            Wed 04:41                    10 minutes of libFuzzer per target (`seconds`)
+#   kex-cost        by hand                      ML-KEM-768 + X25519 server cost, Rust against Go
+on:
+  schedule:
+    - cron: "23 2 * * *"
+    - cron: "17 3 * * *"
+    - cron: "43 3 * * 2"
+    - cron: "41 4 * * 2"
+    - cron: "53 5 * * 4"
+    - cron: "41 4 * * 3"
+  workflow_dispatch:
+    inputs:
+      job:
+        description: "Which job to run"
+        type: choice
+        required: true
+        options: [sanitizers, slow-lane, vpn-bench, upstream-watch, yanked, fuzz, kex-cost]
+      profiles:
+        description: "vpn-bench: link profiles (lan, wan, lossy), comma-separated"
+        default: "lan,wan,lossy"
+      duration:
+        description: "vpn-bench: seconds of bulk data each way"
+        default: "5"
+      seconds:
+        description: "fuzz: seconds of libFuzzer per target"
+        default: "600"
+permissions:
+  contents: read
+concurrency:
+  # One group per timer, so two crons that fire close together never replace each other's
+  # pending run; a manual run has no schedule and takes the run id.
+  group: ${{ github.workflow }}-${{ github.event.schedule || github.run_id }}
+  cancel-in-progress: false
+jobs:
+  asan:
+    name: asan ${{ matrix.target }}
+    if: github.event.schedule == '23 2 * * *' || inputs.job == 'sanitizers'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [authfile, chain, config, extensions, go_regex, http_head, identities, mappings_wire, remote, udp_frames, vpn_allow, vpn_flow, vpn_packets, vpn_setup]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+          key: asan
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Seed the corpus from fixtures/
+        run: cargo run --example seed
+        working-directory: fuzz
+      - name: Replay the seeds and saved findings under AddressSanitizer
+        run: |
+          mkdir -p fuzz/regressions/${{ matrix.target }}
+          cargo fuzz run -s address ${{ matrix.target }} fuzz/corpus/${{ matrix.target }} fuzz/regressions/${{ matrix.target }} -- -runs=0
+
+  # The unit tests of the parsing and policy modules that need no socket, clock or thread,
+  # which Miri can run. What is left out, and why, is in docs/security/sanitizers.md.
+
+  miri:
+    name: miri
+    if: github.event.schedule == '23 2 * * *' || inputs.job == 'sanitizers'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: miri
+      - run: cargo miri setup
+      - run: 'cargo miri test -p chisel-rs-core --lib -- remote:: config:: identities:: vpn:: go_regex:: users:: --skip parse_authfile_matches_fixture'
+      - run: 'cargo miri test -p chisel-rs-tunnel --lib -- packets:: icmp:: udp:: --skip reset_tests'
+
+  slow:
+    name: Slow lane
+    if: github.event.schedule == '17 3 * * *' || inputs.job == 'slow-lane'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          check-latest: true
+          cache-dependency-path: conformance/go.sum
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: make ratchet-slow
+
+  yanked-check:
+    name: No lockfile pins a yanked crates.io version
+    if: github.event.schedule == '53 5 * * 4' || inputs.job == 'yanked'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/yanked-check
+
+  watch:
+    name: Check for a new jpillora/chisel release
+    if: github.repository == 'JLCodeSource/chisel-rs' && (github.event.schedule == '41 4 * * 2' || inputs.job == 'upstream-watch')
+    # Opens an issue: the only job here that may write.
+    permissions:
+      contents: read
+      issues: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare with UPSTREAM.md, open an issue for a new release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          out=$(python3 scripts/upstream-sync --check)
+          status=$?
+          set -e
+          echo "$out"
+          [ "$status" -eq 0 ] && exit 0
+          [ "$status" -eq 3 ] || exit "$status"
+          tag=$(sed -E 's/^new upstream release: (v[^ ]+) .*/\1/' <<<"$out")
+          title="Upstream jpillora/chisel $tag released"
+          if gh issue list --state open --search "\"$title\" in:title" --json title --jq '.[].title' \
+              | grep -Fxq "$title"; then
+            echo "already open: $title"
+            exit 0
+          fi
+          gh issue create --title "$title" --body "$out
+
+          A new jpillora/chisel release is available. Sync it as a bead on its own branch,
+          following [docs/upstream-sync.md](../blob/main/docs/upstream-sync.md): the dry run first,
+          then the merge, then the post-sync checklist (go-go ratchet, behaviour diff, beads for Rust
+          gaps, govulncheck). This workflow never merges anything.
+
+          Release: https://github.com/jpillora/chisel/releases/tag/$tag"
+
+  vpn-bench:
+    name: chisel vs VPNs
+    if: github.event.schedule == '43 3 * * 2' || inputs.job == 'vpn-bench'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          check-latest: true
+          cache-dependency-path: upstream/chisel/go.sum
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install the contenders
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq wireguard-tools openvpn openssh-server
+          sudo modprobe wireguard || true
+      - name: Build Go and Rust binaries
+        run: |
+          (cd upstream/chisel && go build -trimpath -ldflags "-s -w" -o "$RUNNER_TEMP/chisel-go" .)
+          cargo build --release
+      - name: Run the comparison
+        env:
+          PROFILES: ${{ inputs.profiles || 'lan,wan,lossy' }}
+          DURATION: ${{ inputs.duration || '5' }}
+        run: |
+          sudo env "PATH=$PATH" python3 scripts/vpn_bench.py run \
+            --chisel-rs "$GITHUB_WORKSPACE/target/release/chisel" --chisel-go "$RUNNER_TEMP/chisel-go" \
+            --profiles "$PROFILES" --duration "$DURATION" \
+            --logs vpn-bench-logs --json vpn-bench.json --md vpn-bench.md
+          sudo chown -R "$USER" vpn-bench-logs vpn-bench.json vpn-bench.md
+      - name: Job summary
+        if: always()
+        run: test -f vpn-bench.md && cat vpn-bench.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: vpn-bench-results
+          path: |
+            vpn-bench.json
+            vpn-bench.md
+            vpn-bench-logs/
+          retention-days: 90
+
+  # The weekly and manual long run. The pull-request replay and its short advisory run are the
+  # `fuzz` job of rust.yml (the Fuzz gate).
+  fuzz-long:
+    name: fuzz ${{ matrix.target }}
+    if: github.event.schedule == '41 4 * * 3' || inputs.job == 'fuzz'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - remote
+          - config
+          - udp_frames
+          - http_head
+          - authfile
+          - go_regex
+          - extensions
+          - vpn_setup
+          - vpn_flow
+          - vpn_packets
+          - vpn_allow
+          - identities
+          - mappings_wire
+          - chain
+    env:
+      FUZZ_SECONDS: ${{ inputs.seconds || '600' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+          key: nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Seed the corpus from fixtures/
+        run: cargo run --example seed
+        working-directory: fuzz
+      - name: Build the instrumented target
+        run: cargo fuzz build ${{ matrix.target }}
+      - name: Replay the seeds and saved findings (deterministic)
+        run: |
+          mkdir -p fuzz/regressions/${{ matrix.target }}
+          cargo fuzz run ${{ matrix.target }} fuzz/corpus/${{ matrix.target }} fuzz/regressions/${{ matrix.target }} -- -runs=0
+      - name: Fuzz for ${{ env.FUZZ_SECONDS }} s
+        id: random
+        run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=$FUZZ_SECONDS
+      - name: Report a random finding
+        if: always() && steps.random.outcome == 'failure'
+        run: |
+          echo "::warning title=fuzz ${{ matrix.target }}::random fuzzing found an input; see the fuzz-${{ matrix.target }}-crash artifact and docs/fuzzing.md"
+          {
+            echo "## fuzz ${{ matrix.target }}: random run found an input"
+            echo
+            echo "The input is in the \`fuzz-${{ matrix.target }}-crash\` artifact and its Base64 is in this job's log."
+            echo "Triage it against Go as docs/fuzzing.md describes."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the crashing input
+        if: always() && (steps.random.outcome == 'failure' || failure())
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-${{ matrix.target }}-crash
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+
+  # The required check (docs/orchestration.md, "Branch protection"): passes when every job
+  # passed or the path filter skipped it, fails when one failed or was cancelled. always(),
+  # because a skipped gate would count as passing.
+
+  # By hand only: the pull-request trigger on its own files went with the merge (crs-n0pf).
+  kex-cost:
+    name: ML-KEM-768 + X25519 server cost (Rust vs Go)
+    if: inputs.job == 'kex-cost'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          check-latest: true
+          cache-dependency-path: conformance/go.sum
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build
+        run: |
+          cargo build --release -p chisel-rs-core --example kex_cost
+          (cd conformance && go build -o "$RUNNER_TEMP/kexcost" ./cmd/kexcost)
+      - name: Measure (three alternating rounds)
+        run: |
+          {
+            echo '### Server KEX cost per handshake (µs; best and median of 15 batch means)'
+            echo
+            echo "Runner: $(nproc) CPUs, $(lscpu | sed -n 's/^Model name: *//p')"
+            echo
+            echo '```'
+            for round in 1 2 3; do
+              target/release/examples/kex_cost
+              "$RUNNER_TEMP/kexcost"
+            done
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"

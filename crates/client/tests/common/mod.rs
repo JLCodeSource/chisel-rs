@@ -1,6 +1,9 @@
 //! Helpers shared by the client's integration tests.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use chisel_core::log::LogSink;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -53,4 +56,22 @@ pub async fn round_trips(port: u16) -> bool {
     }
     let mut got = [0; SENT.len()];
     matches!(timeout(LONG, conn.read_exact(&mut got)).await, Ok(Ok(_))) && got == SENT
+}
+
+/// Log lines, collected by [`capture`].
+pub type Lines = Arc<Mutex<Vec<String>>>;
+
+/// A log sink that collects every line a handle logs.
+pub fn capture() -> (LogSink, Lines) {
+    let lines: Lines = Arc::default();
+    let to = lines.clone();
+    (
+        LogSink::new(move |r| to.lock().unwrap().push(r.line())),
+        lines,
+    )
+}
+
+/// Whether a line containing `text` has been logged.
+pub fn said(lines: &Lines, text: &str) -> bool {
+    lines.lock().unwrap().iter().any(|l| l.contains(text))
 }

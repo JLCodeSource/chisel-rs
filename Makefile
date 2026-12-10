@@ -115,7 +115,7 @@ TARGET_DIR = $(shell cargo metadata --format-version 1 --no-deps | python3 -c 'i
 .PHONY: e2e-build
 e2e-build:
 	mkdir -p e2e/bin
-	cargo build --release
+	cargo build --release --features vpn
 	cp $(TARGET_DIR)/release/chisel e2e/bin/chisel-rs
 	cd upstream/chisel && CGO_ENABLED=0 go build -o ../../e2e/bin/chisel-go .
 	cd e2e && CGO_ENABLED=0 go build -o bin/probe ./probe

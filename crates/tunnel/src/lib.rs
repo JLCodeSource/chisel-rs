@@ -19,6 +19,10 @@ pub mod listen;
 pub mod packets;
 mod prefixed;
 #[doc(hidden)]
+pub mod quic;
+#[doc(hidden)]
+pub mod quic_flows;
+#[doc(hidden)]
 pub mod socks;
 #[doc(hidden)]
 pub mod socks_relay;
@@ -48,4 +52,7 @@ pub use socks_udp::{
     serve_exit as serve_socks_udp,
 };
 #[doc(hidden)]
-pub use ws::{MAX_HEAD, PROTOCOL_VERSION, WsStream, ws_accept, ws_upgrade, ws_upgrade_tls};
+pub use ws::{
+    MAX_HEAD, PROTOCOL_VERSION, WsStream, ws_accept, ws_upgrade, ws_upgrade_tls,
+    ws_upgrade_tls_with,
+};

@@ -20,7 +20,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fail("usage: probe serve|ips|dial|tcp|udp|http|socks-tcp|socks-udp|socks-http|http-connect|http-connect-get ...")
+		fail("usage: probe serve|ips|dial|tcp|udp|http|socks-tcp|socks-udp|socks-http|http-connect|http-connect-get|with-tun|ping ...")
 	}
 	cmd, args := os.Args[1], os.Args[2:]
 	var err error
@@ -47,6 +47,10 @@ func main() {
 		err = check(args, httpConnectOnce(false))
 	case "http-connect-get":
 		err = check(args, httpConnectOnce(true))
+	case "with-tun":
+		err = withTun(args)
+	case "ping":
+		err = pingCmd(args)
 	default:
 		err = fmt.Errorf("unknown command %q", cmd)
 	}

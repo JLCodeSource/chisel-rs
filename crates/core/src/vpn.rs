@@ -42,6 +42,13 @@ pub const PACKETS: &str = "vpn-packets";
 pub const TCP: &str = "vpn-tcp";
 /// A UDP flow's channel (0007 §2.3), before its `@<domain>`.
 pub const UDP: &str = "vpn-udp";
+/// The discovery channel (0013 §16.8), before its `@<domain>`: its data says which end opens
+/// it, [`DISC_OFFER`] or [`DISC_CONSUME`].
+pub const DISC: &str = "vpn-disc";
+/// The discovery channel of an offering client's relay.
+pub const DISC_OFFER: &[u8] = b"offer";
+/// The discovery channel of a consumer.
+pub const DISC_CONSUME: &[u8] = b"consume";
 
 /// `<name>@<domain>`, the wire name of `name` in a session whose domain is `domain`.
 pub fn wire_name(name: &str, domain: &str) -> String {
@@ -131,6 +138,10 @@ impl AllowEntry {
             to: Dest::Net(self.prefix),
             ports: self.ports.clone(),
             proto: self.proto,
+            domains: Vec::new(),
+            resolvers: Vec::new(),
+            discovery: None,
+            discover: false,
         }
     }
 }
@@ -221,6 +232,31 @@ fn by_address(rules: &[Rule]) -> Result<(), String> {
     }
 }
 
+/// `discovery: true` is for a `reach` rule alone (0013 §16.2).
+fn reach_only_discovery(rules: &[Rule], place: &str) -> Result<(), String> {
+    match rules.iter().find(|r| r.discover) {
+        Some(r) => Err(format!(
+            "invalid rule {:?}: discovery true is for a reach rule, not {place}",
+            r.to.to_string()
+        )),
+        None => Ok(()),
+    }
+}
+
+/// `domains`, `resolvers` and `discovery` are for an `offer` rule alone (0013 §15.1, §16.2).
+fn offer_only_names(rules: &[Rule], place: &str) -> Result<(), String> {
+    match rules
+        .iter()
+        .find(|r| !r.domains.is_empty() || !r.resolvers.is_empty() || r.discovery.is_some())
+    {
+        Some(r) => Err(format!(
+            "invalid rule {:?}: domains, resolvers and discovery are for an offer rule, not {place}",
+            r.to.to_string()
+        )),
+        None => Ok(()),
+    }
+}
+
 /// An identity's `vpn` entry in the identities file (0007 §7, 0006 §8): the prefixes it may
 /// reach, each optionally limited to ports and a protocol. Absent, or with an empty `allow`, the identity has no VPN.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -269,6 +305,10 @@ impl TryFrom<RawPolicy> for VpnPolicy {
         }
         let reach = raw.reach.unwrap_or_default();
         by_address(&reach)?;
+        offer_only_names(&reach, "reach")?;
+        offer_only_names(&raw.deny, "deny")?;
+        reach_only_discovery(&raw.deny, "deny")?;
+        reach_only_discovery(raw.offer.as_deref().unwrap_or_default(), "offer")?;
         Ok(VpnPolicy {
             allow: raw.allow.unwrap_or_default(),
             offer: raw.offer.unwrap_or_default(),
@@ -300,6 +340,36 @@ impl VpnPolicy {
         all.sort();
         all.dedup();
         all
+    }
+
+    /// Whether this identity, as a consumer, may see discovery of `ip` that `offerer` relays
+    /// (0013 §16.2): a `reach` rule that opts in with `discovery: true` names the offerer and
+    /// covers the host, and no `deny` does. A host rule only: ports and protocol play no part.
+    pub fn sees(&self, offerer: &str, ip: IpAddr) -> bool {
+        let opted: Vec<Rule> = self.reach.iter().filter(|r| r.discover).cloned().collect();
+        let consumer = Consumer::Identity {
+            name: offerer,
+            address: None,
+        };
+        policy::evaluate_host(&opted, &self.deny, &Lists::default(), consumer, ip).is_ok()
+    }
+
+    /// Whether this identity, as a consumer, opted in to the discovery `offerer` relays for the
+    /// offered network `net`: a `reach` rule with `discovery: true` names the offerer and covers
+    /// some of the network (0013 §16.2).
+    pub fn discovers(&self, offerer: &str, net: &Prefix) -> bool {
+        let consumer = Consumer::Identity {
+            name: offerer,
+            address: None,
+        };
+        self.reach
+            .iter()
+            .filter(|r| r.discover && r.from.matches(&consumer))
+            .any(|r| match &r.to {
+                Dest::Net(n) => n.overlaps(net),
+                Dest::Any => true,
+                Dest::Host(_) => false,
+            })
     }
 
     /// Whether the identity has a VPN at all: it reaches through the server's egress, or it
@@ -349,6 +419,54 @@ impl VpnPolicy {
         policy::screen_host(&self.deny, global, *consumer, ip).is_ok()
     }
 
+    /// The per-suffix resolvers this client is granted (0013 §15.3, §15.4), from the identities
+    /// file: for each of `offerers` (name and policy) that a `reach` rule names, the `domains`
+    /// of its `offer` rules that are bound to `resolvers`, when this client's `reach` covers
+    /// each resolver on udp and tcp 53 and no deny stops it.
+    pub fn split_dns(&self, offerers: &[(&str, &VpnPolicy)], global: &Lists) -> Vec<SplitEntry> {
+        let mut granted: Vec<SplitEntry> = Vec::new();
+        for (offerer, policy) in offerers {
+            let consumer = Consumer::Identity {
+                name: offerer,
+                address: None,
+            };
+            // Reaching a resolver is a `reach` rule's call, as for any flow (0013 §6).
+            let reaches = |ip: IpAddr| {
+                [Proto::Udp, Proto::Tcp].into_iter().all(|proto| {
+                    let flow = Flow {
+                        consumer,
+                        dst: SocketAddr::new(ip, 53),
+                        proto,
+                        host: None,
+                    };
+                    policy::evaluate(&self.reach, &self.deny, global, &flow).is_ok()
+                })
+            };
+            for rule in &policy.offer {
+                let resolvers: Vec<IpAddr> = rule
+                    .resolvers
+                    .iter()
+                    .copied()
+                    .filter(|ip| reaches(*ip))
+                    .collect();
+                if resolvers.is_empty() {
+                    continue;
+                }
+                for domain in &rule.domains {
+                    // `*.x` claims `x` and everything under it, which is what a suffix is.
+                    let domain = domain.strip_prefix("*.").unwrap_or(domain);
+                    if !granted.iter().any(|e| e.domain == domain) {
+                        granted.push(SplitEntry {
+                            domain: domain.to_owned(),
+                            resolvers: resolvers.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        granted
+    }
+
     /// [`decide`](Self::decide) for traffic with no port, a packet, an echo or a resolver,
     /// to `ip`: only whole-host rules cover it.
     pub fn decide_host(
@@ -387,6 +505,22 @@ pub struct FlowOpen {
     pub via: Option<String>,
 }
 
+/// The extra data of a flow channel open that names its destination (0013 §15.2): the owner
+/// resolves `name` itself. A version 1 peer, which wants a `Dst`, refuses it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NameFlowOpen {
+    #[serde(rename = "DstName")]
+    pub name: String,
+    #[serde(rename = "DstPort")]
+    pub port: u16,
+    /// As [`FlowOpen::src`].
+    #[serde(rename = "Src", default, skip_serializing_if = "Option::is_none")]
+    pub src: Option<String>,
+    /// As [`FlowOpen::via`].
+    #[serde(rename = "Via", default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+}
+
 /// The `vpn-setup@D` request payload (0007 §2.1).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetupRequest {
@@ -412,6 +546,19 @@ pub struct SetupReply {
     pub mtu: usize,
     #[serde(rename = "Dns", default, skip_serializing_if = "Vec::is_empty")]
     pub dns: Vec<IpAddr>,
+    /// Per-suffix resolvers for offered names (0013 §15.3); a version 1 peer ignores it.
+    #[serde(rename = "Split", default, skip_serializing_if = "Vec::is_empty")]
+    pub split: Vec<SplitEntry>,
+}
+
+/// One suffix of [`SetupReply::split`]: names at or under `domain` go to `resolvers`, which
+/// the client reaches through the VPN.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitEntry {
+    #[serde(rename = "Domain")]
+    pub domain: String,
+    #[serde(rename = "Resolvers")]
+    pub resolvers: Vec<IpAddr>,
 }
 
 /// One packet as a frame of the packet channel: `uint32` big-endian length, then the packet.
@@ -664,6 +811,130 @@ mod tests {
         ] {
             assert!(policy_json(bad.clone()).is_err(), "{bad}");
         }
+    }
+
+    /// 0013 §15.1: `domains` and `resolvers` belong to an `offer` rule alone; on `reach` or
+    /// `deny` they fail the load, and on `offer` they load.
+    #[test]
+    fn domains_and_resolvers_load_only_on_an_offer_rule() {
+        let named = |field: &str| {
+            serde_json::json!([{"to": "192.168.1.0/24", field: if field == "domains" {
+                serde_json::json!(["home.lan"])
+            } else {
+                serde_json::json!(["192.168.1.1"])
+            }}])
+        };
+        for field in ["domains", "resolvers"] {
+            let offer = policy_json(serde_json::json!({"offer": named(field)}));
+            assert!(offer.is_ok(), "{field} on offer: {offer:?}");
+            for place in ["reach", "deny"] {
+                let mut policy = serde_json::json!({"allow": ["10.0.0.0/8"]});
+                policy[place] = named(field);
+                let err = policy_json(policy).unwrap_err();
+                assert!(
+                    err.contains(field) && err.contains("offer"),
+                    "{place}: {err}"
+                );
+            }
+        }
+    }
+
+    /// 0013 §16.2: `discovery` belongs to an `offer` rule alone.
+    #[test]
+    fn discovery_loads_only_on_an_offer_rule() {
+        let rule = serde_json::json!([{"to": "192.168.1.0/24", "discovery": ["mdns"]}]);
+        assert!(policy_json(serde_json::json!({"offer": rule.clone()})).is_ok());
+        for place in ["reach", "deny"] {
+            let mut policy = serde_json::json!({"allow": ["10.0.0.0/8"]});
+            policy[place] = rule.clone();
+            let err = policy_json(policy).unwrap_err();
+            assert!(
+                err.contains("discovery") && err.contains("offer"),
+                "{place}: {err}"
+            );
+        }
+    }
+
+    fn reach_policy(rule: serde_json::Value, deny: serde_json::Value) -> VpnPolicy {
+        policy_json(serde_json::json!({"reach": [rule], "deny": deny})).unwrap()
+    }
+
+    /// 0013 §16.2: a `reach` rule opts in to discovery with `"discovery": true`; on any other
+    /// rule that value is refused, and a list of kinds stays an `offer` rule's.
+    #[test]
+    fn discovery_true_opts_a_reach_rule_in_and_only_a_reach_rule() {
+        let on = reach_policy(
+            serde_json::json!({"from": "lab", "to": "192.168.1.0/24", "discovery": true}),
+            serde_json::json!([]),
+        );
+        assert!(on.reach[0].discover);
+        let off = reach_policy(
+            serde_json::json!({"to": "192.168.1.0/24", "discovery": false}),
+            serde_json::json!([]),
+        );
+        assert!(!off.reach[0].discover);
+        let kinds = policy_json(
+            serde_json::json!({"reach": [{"to": "192.168.1.0/24", "discovery": ["mdns"]}]}),
+        );
+        assert!(kinds.unwrap_err().contains("discovery"));
+        for place in ["offer", "deny"] {
+            let mut policy = serde_json::json!({"allow": ["10.0.0.0/8"]});
+            policy[place] = serde_json::json!([{"to": "192.168.1.0/24", "discovery": true}]);
+            let err = policy_json(policy).unwrap_err();
+            assert!(
+                err.contains("discovery") && err.contains("reach"),
+                "{place}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_consumer_sees_a_hosts_discovery_only_through_an_opted_in_reach_rule() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let opted = reach_policy(
+            serde_json::json!({"from": "lab-*", "to": "192.168.1.0/24", "discovery": true}),
+            serde_json::json!([{"to": "192.168.1.66/32"}]),
+        );
+        assert!(opted.sees("lab-1", ip("192.168.1.9")));
+        assert!(!opted.sees("home", ip("192.168.1.9")), "another offerer");
+        assert!(!opted.sees("lab-1", ip("192.168.2.9")), "outside the rule");
+        assert!(!opted.sees("lab-1", ip("192.168.1.66")), "denied");
+        let plain = reach_policy(
+            serde_json::json!({"to": "192.168.1.0/24"}),
+            serde_json::json!([]),
+        );
+        assert!(
+            !plain.sees("lab-1", ip("192.168.1.9")),
+            "no opt-in, no discovery"
+        );
+        let ported = reach_policy(
+            serde_json::json!({"to": "192.168.1.0/24", "ports": "22", "discovery": true}),
+            serde_json::json!([]),
+        );
+        assert!(
+            !ported.sees("lab-1", ip("192.168.1.9")),
+            "a rule with ports covers no host"
+        );
+    }
+
+    #[test]
+    fn a_consumer_discovers_an_offer_its_opted_in_rule_overlaps() {
+        let net = |s: &str| Prefix::parse(s).unwrap();
+        let p = reach_policy(
+            serde_json::json!({"from": "lab", "to": "192.168.1.0/25", "discovery": true}),
+            serde_json::json!([]),
+        );
+        assert!(
+            p.discovers("lab", &net("192.168.1.0/24")),
+            "the rule covers part of it"
+        );
+        assert!(!p.discovers("lab", &net("10.0.0.0/8")));
+        assert!(!p.discovers("home", &net("192.168.1.0/24")));
+        let plain = reach_policy(
+            serde_json::json!({"from": "lab", "to": "192.168.1.0/24"}),
+            serde_json::json!([]),
+        );
+        assert!(!plain.discovers("lab", &net("192.168.1.0/24")));
     }
 
     /// 0007 §2: `vpn`, version 1, with wire names of its own.
@@ -1299,13 +1570,130 @@ mod tests {
             routes: vec![],
             mtu: 1400,
             dns: vec!["10.0.0.53".parse().unwrap()],
+            split: vec![SplitEntry {
+                domain: "home.lan".into(),
+                resolvers: vec!["192.168.1.1".parse().unwrap()],
+            }],
         };
         let json = serde_json::to_string(&full).unwrap();
         assert_eq!(
             json,
-            r#"{"Address4":"100.64.3.7/32","Address6":"fd7a::7/128","Routes":[],"Mtu":1400,"Dns":["10.0.0.53"]}"#
+            r#"{"Address4":"100.64.3.7/32","Address6":"fd7a::7/128","Routes":[],"Mtu":1400,"Dns":["10.0.0.53"],"Split":[{"Domain":"home.lan","Resolvers":["192.168.1.1"]}]}"#
         );
         assert_eq!(serde_json::from_str::<SetupReply>(&json).unwrap(), full);
+    }
+
+    // ---- split DNS in `vpn-setup` (0013 §15.3, §15.4) ----
+
+    fn policy(json: serde_json::Value) -> VpnPolicy {
+        serde_json::from_value(json).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// An offerer whose `offer` rule binds `domains` to `resolvers` inside its network.
+    fn offerer(domains: &[&str], resolvers: &[&str]) -> VpnPolicy {
+        policy(serde_json::json!({"offer": [{
+            "to": "192.168.0.0/16", "domains": domains, "resolvers": resolvers,
+        }]}))
+    }
+
+    fn split(consumer: &VpnPolicy, offerers: &[(&str, &VpnPolicy)]) -> Vec<(String, Vec<String>)> {
+        consumer
+            .split_dns(offerers, &Lists::default())
+            .into_iter()
+            .map(|e| {
+                (
+                    e.domain,
+                    e.resolvers.iter().map(ToString::to_string).collect(),
+                )
+            })
+            .collect()
+    }
+
+    fn entry(domain: &str, resolvers: &[&str]) -> (String, Vec<String>) {
+        (
+            domain.into(),
+            resolvers.iter().map(|r| (*r).into()).collect(),
+        )
+    }
+
+    #[test]
+    fn a_client_that_reaches_the_offerer_is_granted_its_bound_suffixes() {
+        let lab = offerer(&["home.lan", "*.corp.example"], &["192.168.1.1"]);
+        let me = policy(serde_json::json!({"reach": [{"from": "lab", "to": "192.168.0.0/16"}]}));
+        assert_eq!(
+            split(&me, &[("lab", &lab)]),
+            [
+                entry("home.lan", &["192.168.1.1"]),
+                entry("corp.example", &["192.168.1.1"])
+            ]
+        );
+    }
+
+    #[test]
+    fn nothing_is_granted_without_a_reach_rule_that_covers_the_resolver_on_53() {
+        let lab = offerer(&["home.lan"], &["192.168.1.1"]);
+        let none = policy(serde_json::json!({"allow": ["10.0.0.0/8"]}));
+        let other =
+            policy(serde_json::json!({"reach": [{"from": "other", "to": "192.168.0.0/16"}]}));
+        let elsewhere =
+            policy(serde_json::json!({"reach": [{"from": "lab", "to": "192.168.2.0/24"}]}));
+        let tcp_only = policy(
+            serde_json::json!({"reach": [{"from": "lab", "to": "192.168.0.0/16", "proto": "tcp"}]}),
+        );
+        let ssh_only = policy(
+            serde_json::json!({"reach": [{"from": "lab", "to": "192.168.0.0/16", "ports": "22"}]}),
+        );
+        for me in [&none, &other, &elsewhere, &tcp_only, &ssh_only] {
+            assert_eq!(split(me, &[("lab", &lab)]), []);
+        }
+    }
+
+    #[test]
+    fn a_suffix_with_no_resolver_in_the_file_is_not_granted() {
+        let lab = offerer(&["home.lan"], &[]);
+        let me = policy(serde_json::json!({"reach": [{"from": "lab", "to": "192.168.0.0/16"}]}));
+        assert_eq!(split(&me, &[("lab", &lab)]), []);
+    }
+
+    #[test]
+    fn a_deny_that_covers_a_resolver_drops_it_and_its_suffix_when_none_is_left() {
+        let lab = offerer(&["home.lan"], &["192.168.1.1", "192.168.1.2"]);
+        let me = policy(serde_json::json!({
+            "reach": [{"from": "lab", "to": "192.168.0.0/16"}],
+            "deny": ["192.168.1.1"],
+        }));
+        assert_eq!(
+            split(&me, &[("lab", &lab)]),
+            [entry("home.lan", &["192.168.1.2"])]
+        );
+        let me = policy(serde_json::json!({
+            "reach": [{"from": "lab", "to": "192.168.0.0/16"}],
+            "deny": ["192.168.1.0/24"],
+        }));
+        assert_eq!(split(&me, &[("lab", &lab)]), []);
+        // The global deny list counts too.
+        let me = policy(serde_json::json!({"reach": [{"from": "lab", "to": "192.168.0.0/16"}]}));
+        let global = Lists {
+            allow: None,
+            deny: vec!["192.168.1.0/24".parse().unwrap()],
+        };
+        assert_eq!(me.split_dns(&[("lab", &lab)], &global), []);
+    }
+
+    /// Two offerers with the same suffix cannot both be granted: overlap is refused at offer
+    /// time, but the file alone must not hand a client two answers.
+    #[test]
+    fn each_offerer_contributes_its_own_suffixes() {
+        let lab = offerer(&["home.lan"], &["192.168.1.1"]);
+        let shop = offerer(&["shop.lan"], &["192.168.9.1"]);
+        let me = policy(serde_json::json!({"reach": [{"from": "*", "to": "192.168.0.0/16"}]}));
+        assert_eq!(
+            split(&me, &[("lab", &lab), ("shop", &shop)]),
+            [
+                entry("home.lan", &["192.168.1.1"]),
+                entry("shop.lan", &["192.168.9.1"])
+            ]
+        );
     }
 
     /// 0007 §6: default 1400, never below 1280 nor above the default.

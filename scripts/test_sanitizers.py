@@ -1,6 +1,6 @@
 """Guards for the sanitizer and Miri workflow (bead crs-wwxa.15).
 
-`sanitizers.yml` runs on a schedule and on demand, not on pull requests:
+the `asan` and `miri` jobs of `nightly.yml` (crs-n0pf) run on a schedule and on demand, not on pull requests:
 - every fuzz target's corpus and saved findings are replayed under AddressSanitizer
   (`cargo fuzz run -s address`), one matrix entry per file in fuzz/fuzz_targets, so a new
   target is covered or this test fails;
@@ -16,7 +16,7 @@ import unittest
 
 from workflow_jobs import ROOT, WORKFLOWS, job, jobs, top
 
-WORKFLOW = WORKFLOWS / "sanitizers.yml"
+WORKFLOW = WORKFLOWS / "nightly.yml"
 DOC = ROOT / "docs" / "security" / "sanitizers.md"
 TARGETS = sorted(p.stem for p in (ROOT / "fuzz" / "fuzz_targets").glob("*.rs"))
 
@@ -35,6 +35,9 @@ class Workflow(unittest.TestCase):
         trigger = top(self.text)
         self.assertIn("schedule:", trigger)
         self.assertIn("workflow_dispatch:", trigger)
+        for name in ("asan", "miri"):
+            self.assertIn("github.event.schedule == '23 2 * * *'", job(self.text, name))
+            self.assertIn("inputs.job == 'sanitizers'", job(self.text, name))
         self.assertNotIn("pull_request", trigger.replace("pull_requests", ""))
 
     def test_every_fuzz_target_is_replayed_under_asan(self):
@@ -56,7 +59,7 @@ class Workflow(unittest.TestCase):
                     self.assertIn(name, line)
 
     def test_no_sanitizer_job_gates_a_pull_request(self):
-        self.assertEqual(list(jobs(self.text)), ["asan", "miri"])
+        self.assertEqual(list(jobs(self.text)), ["asan", "miri", "slow", "yanked-check", "watch", "vpn-bench", "fuzz-long", "kex-cost"])
 
 
 class Pinning(unittest.TestCase):
@@ -84,7 +87,7 @@ class Docs(unittest.TestCase):
         self.text = DOC.read_text()
 
     def test_it_names_what_runs_and_what_is_left_out_and_why(self):
-        for needle in ("AddressSanitizer", "Miri", "sanitizers.yml", "fuzz/regressions", "Excluded"):
+        for needle in ("AddressSanitizer", "Miri", "nightly.yml", "fuzz/regressions", "Excluded"):
             with self.subTest(needle=needle):
                 self.assertIn(needle, self.text)
         for crate, filters in MIRI_FILTERS.items():

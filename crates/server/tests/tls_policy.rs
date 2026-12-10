@@ -4,6 +4,7 @@
 
 use chisel_core::tls::server_config;
 use chisel_test_keys::TempFile;
+use chisel_test_keys::tls_handshake as handshake;
 use rcgen::{CertificateParams, KeyPair};
 
 fn self_signed() -> (TempFile, TempFile) {
@@ -21,7 +22,7 @@ fn self_signed() -> (TempFile, TempFile) {
 #[test]
 fn every_offered_suite_is_forward_secret_and_authenticated() {
     let (cert, key) = self_signed();
-    let config = server_config(key.path(), cert.path(), None).unwrap();
+    let config = server_config(key.path(), cert.path(), None, false).unwrap();
     let suites: Vec<String> = config
         .crypto_provider()
         .cipher_suites
@@ -37,4 +38,78 @@ fn every_offered_suite_is_forward_secret_and_authenticated() {
             "{suite}"
         );
     }
+}
+
+// ---- --require-pq (crs-nuc5) ---------------------------------------------------------------
+
+use std::sync::Arc;
+
+use tokio_rustls::rustls::crypto::{CryptoProvider, aws_lc_rs};
+use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
+use tokio_rustls::rustls::{ClientConfig, NamedGroup, RootCertStore};
+
+/// A client that trusts `cert` and offers only `groups`.
+fn client_offering(
+    cert: &TempFile,
+    groups: Vec<&'static dyn tokio_rustls::rustls::crypto::SupportedKxGroup>,
+) -> Arc<ClientConfig> {
+    let provider = CryptoProvider {
+        kx_groups: groups,
+        ..aws_lc_rs::default_provider()
+    };
+    let mut roots = RootCertStore::empty();
+    let pem = std::fs::read(cert.path()).unwrap();
+    for der in CertificateDer::pem_slice_iter(&pem) {
+        roots.add(der.unwrap()).unwrap();
+    }
+    Arc::new(
+        ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    )
+}
+
+#[test]
+fn require_pq_server_offers_only_the_hybrid_groups() {
+    let (cert, key) = self_signed();
+    let config = server_config(key.path(), cert.path(), None, true).unwrap();
+    let names: Vec<NamedGroup> = config
+        .crypto_provider()
+        .kx_groups
+        .iter()
+        .map(|g| g.name())
+        .collect();
+    assert_eq!(
+        names,
+        [NamedGroup::X25519MLKEM768, NamedGroup::secp256r1MLKEM768]
+    );
+}
+
+/// A server that requires PQ completes a handshake with a client that offers the hybrid, and
+/// refuses one that offers only X25519 or P-256; without the switch the same classical client
+/// is served, which is the fallback the switch ends.
+#[test]
+fn require_pq_refuses_a_classical_client() {
+    let (cert, key) = self_signed();
+    let classical = || {
+        client_offering(
+            &cert,
+            vec![aws_lc_rs::kx_group::X25519, aws_lc_rs::kx_group::SECP256R1],
+        )
+    };
+    let hybrid = || client_offering(&cert, vec![aws_lc_rs::kx_group::X25519MLKEM768]);
+    let strict = server_config(key.path(), cert.path(), None, true).unwrap();
+    let lax = server_config(key.path(), cert.path(), None, false).unwrap();
+    assert_eq!(
+        handshake(hybrid(), strict.clone()),
+        Ok(NamedGroup::X25519MLKEM768)
+    );
+    assert!(handshake(classical(), strict).is_err());
+    assert_eq!(
+        handshake(hybrid(), lax.clone()),
+        Ok(NamedGroup::X25519MLKEM768)
+    );
+    assert_eq!(handshake(classical(), lax), Ok(NamedGroup::X25519));
 }

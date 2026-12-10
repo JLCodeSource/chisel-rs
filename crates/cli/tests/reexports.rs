@@ -30,6 +30,30 @@ macro_rules! pin_fns {
     };
 }
 
+/// Like `pins!`, for traits, which are named as `dyn` types.
+macro_rules! pin_traits {
+    ($(#[$attr:meta])* $test:ident: $($module:ident)::+ => $($name:ident),+) => {
+        $(#[$attr])*
+        #[test]
+        fn $test() {
+            use $($module)::+::{$($name),+};
+            $(let _: Option<&dyn $name> = None;)+
+        }
+    };
+}
+
+/// Like `pins!`, for the boxed-future alias, which takes parameters and so cannot be named bare.
+macro_rules! pin_future_aliases {
+    ($(#[$attr:meta])* $test:ident: $($module:ident)::+ => $($name:ident),+) => {
+        $(#[$attr])*
+        #[test]
+        fn $test() {
+            use $($module)::+::{$($name),+};
+            $(let _: Option<$name<'static, ()>> = None;)+
+        }
+    };
+}
+
 #[test]
 fn the_crate_root_keeps_its_names() {
     use chisel_rs::VERSION;
@@ -46,7 +70,7 @@ pins!(
 
 pins!(
     #[cfg(feature = "client")]
-    chisel_rs_client_keeps_its_names: chisel_rs::client => Client, Config, Error, Extensions, Hop, IdentityData, Mapping, MappingError, MappingLimits, MappingState, MappingStats, TlsConfig
+    chisel_rs_client_keeps_its_names: chisel_rs::client => Client, Config, Error, Extensions, Hop, IdentityData, Mapping, MappingError, MappingLimits, MappingState, MappingStats, Negotiated, TlsConfig
 );
 
 pins!(
@@ -62,4 +86,24 @@ pins!(
 pin_fns!(
     #[cfg(feature = "client")]
     chisel_rs_client_vpn_keeps_its_functions: chisel_rs::client::vpn => packet_device
+);
+
+pins!(
+    #[cfg(feature = "ext")]
+    chisel_rs_ext_keeps_its_names: chisel_rs::ext => AuthMethod, Capability, Decision, Error, ExtChannel, Principal, Refusal, RefusalCode, Reply, SessionCtx, SessionFacts, PolicyView, Section, SectionSpec
+);
+
+pin_future_aliases!(
+    #[cfg(feature = "ext")]
+    chisel_rs_ext_keeps_its_future_alias: chisel_rs::ext => BoxFuture
+);
+
+pin_fns!(
+    #[cfg(feature = "ext")]
+    chisel_rs_ext_keeps_its_constants: chisel_rs::ext => API_LEVEL, MAX_CHANNELS, MAX_PAYLOAD
+);
+
+pin_traits!(
+    #[cfg(feature = "ext")]
+    chisel_rs_ext_keeps_its_traits: chisel_rs::ext => ServerExtension
 );

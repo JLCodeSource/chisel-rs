@@ -11,3 +11,4 @@ publish = false
 
 [dependencies]
 russh.workspace = true
+rustls.workspace = true

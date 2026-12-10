@@ -7,22 +7,28 @@
 
 mod acme;
 mod audit;
+mod discovery_hub;
 mod env;
+#[cfg(feature = "ext")]
+mod ext;
 mod handle;
 mod handshake;
 mod http;
 mod icmp;
 mod identities;
+mod live_tls;
 mod log;
 mod mappings;
 mod offer_flows;
 mod offer_proxy;
+mod quic;
 mod reverse;
 mod session;
 mod stamp;
 mod throttle;
 mod users;
 mod vpn;
+mod watch;
 
 pub use handle::{Config, Error, Server, TlsConfig, User};
 

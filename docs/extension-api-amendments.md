@@ -1,0 +1,61 @@
+# Extension API (0016): amendments the implementation steps took
+
+Amends [0016](decisions/0016-extension-api.md) (the file lands with PR for crs-3kjg; fold these into it when both are on
+`dev`). Each entry names the step that took it, and is easy to change: it is the maintainer's principle of a
+sensible default with an easy override.
+
+## A1. An enabled extension with wire names needs `extension_domain` (crs-6thm, step 3)
+
+**Question** (from step 2): an extension whose `Capability` declares wire names, enabled on a server with an
+empty `extension_domain`. A start error, or simply never agreed?
+
+**Decision: a start error.** `Server::new` fails with `extension "<name>": it has wire names, which need
+extension_domain`.
+
+- It is what the built-ins do: `vpn` and `mappings` without a domain fail the start with
+  `<setting> requires extension_domain` (0005 §4; `require_domain`). One rule for every extension.
+- "Simply not agreed" fails silently: the operator enabled the extension on purpose, and every client would
+  see plain chisel with nothing in the log of why. A start error costs one line to fix and cannot be missed.
+- The override is the domain itself (`extension_domain`); an extension with **no** wire names needs none.
+- Unchanged: a registered but **not enabled** extension is never checked against the domain (0016 §3: it costs
+  nothing).
+
+The negotiation still leaves a wire-name extension out when a session has no domain (`Answer::select`'s rule),
+as a second line of defence; the start error makes that case unreachable for a server.
+
+## A2. `accept` is given the mutually supported versions (crs-6thm, step 3)
+
+`ServerExtension::accept(ctx, offered)` receives the versions that the client offered **and** the extension
+implements (never empty: a capability with no common version is not asked), so an extension picks from what can
+be agreed. A version it returns that is not among them is treated as a decline and logged. The default `accept`
+agrees the highest.
+
+## A3. A channel handler's refusal after the open is a close (crs-6thm, step 3)
+
+The core confirms an extension channel (`channel-open-confirmation`) before it runs the handler, so that the
+handler owns a live channel. A `Refusal` the handler returns is logged and the channel closed; it cannot become
+an open failure. Refusals the core can decide first (not agreed, payload over the cap, a channel limit reached)
+are open failures: `UnknownChannelType` for a name the session did not agree, `ResourceShortage` for a limit.
+
+## A4. Policy sections: what step 4 settled (crs-37p1, step 4)
+
+- **`parse_section` is given the `SectionSpec`, and returns a `Section`.** 0016 §6.3 sketches
+  `parse_section(owner, raw) -> Result<T, String>`; the trait is used as `dyn`, so it returns the type-erased
+  `Section::new(value)`, and an extension with several sections learns which one it is parsing from the spec.
+  `ctx.section::<T>()` hands the value back as `Arc<T>`; a section of another type is `None`.
+- **A section path is checked at registration.** `["<capability name>"]` (not `keys`, `remotes`, `mappings` or
+  `vpn`) or `["vpn", "<key>"]` (a lowercase identifier that is not one of vpn's own keys); another shape, a path
+  declared twice, or one extension taking another's path is a start error, as for every registration check.
+- **A `vpn` object that holds only extension sections is no VPN grant.** `"vpn": {"l2": {…}}` loads with
+  `vpn: None` for the built-in, so an extension that needs no L3 grant does not have to invent one.
+- **The password-user check lives on the session, not in the file.** The identities file holds key identities
+  only, so there is no load-time "section on a password user" to find; the rule of 0006 §8 is kept where a
+  password user can appear: a password session has no principal, and `ctx.section`, `ctx.section_of` return `None`
+  for it even when a key identity of the same name has a section.
+- **`section_of` is on the context** (and on `PolicyView`), not on a `host` object: there is no host handle yet.
+  It reads only the calling extension's own sections.
+- **`validate_all` and `policy_changed` take a `PolicyView`** (own sections, and the load's generation), the type
+  step 5 grows the evaluator on. `validate_all` sees the generation the load will have; `policy_changed` runs
+  after the sections are live, for an extension that declares sections, also after the first load.
+- **Deferred:** the global policy file's `"ext": {"<capability>": {…}}` object and `ctx.close_session(reason)`
+  (§6.7) are not in step 4; both are filed as follow-ons.

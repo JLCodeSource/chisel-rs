@@ -11,18 +11,9 @@ from workflow_jobs import top, workflow
 # The workflows behind the dev ruleset's required checks (the gates, commit lint, the scripts
 # tests, spelling and CodeQL's Analyze jobs), plus the cargo-deny, e2e and gitleaks gates.
 REQUIRED = [
-    "ci.yml",
-    "codeql.yml",
-    "commit-lint.yml",
+    "checks.yml",
     "conformance.yml",
-    "crates.yml",
-    "deny.yml",
-    "e2e.yml",
-    "fuzz.yml",
     "rust.yml",
-    "secrets.yml",
-    "semver.yml",
-    "spelling.yml",
 ]
 
 TRIGGER = re.compile(r"(?m)^  merge_group:")
@@ -36,7 +27,7 @@ class MergeQueue(unittest.TestCase):
                 self.assertRegex(top(text), TRIGGER, f"{name} has no merge_group trigger")
 
     def test_commit_lint_lints_the_merge_group_range(self):
-        text = workflow("commit-lint.yml")
+        text = workflow("checks.yml")
         self.assertIn("github.event.merge_group.base_sha", text)
         self.assertIn("github.event.merge_group.head_sha", text)
 

@@ -1,22 +1,37 @@
 """Guards for AGENTS.md, the one set of instructions every agent works from (crs-exl0).
 
-Two rules were learned the hard way and must not be dropped from it: the checks CI runs over the
-README status block and the behaviour catalogue are part of the pre-push list, and new behaviour
-rows take numbers from one place, so open PRs do not take the same ones.
+Three rules were learned the hard way and must not be dropped from it: the checks CI runs over the
+README status block and the behaviour catalogue are part of the pre-push list; new behaviour rows
+take numbers from one place, so open PRs do not take the same ones; and a worker session lives for
+one bead (crs-yg7i).
 """
 
 import re
 import unittest
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+from workflow_jobs import ROOT
+
 AGENTS = ROOT / "AGENTS.md"
 
-# CI runs both over every push (commit-lint.yml, the scripts-tests job); each needs `--check`.
+# CI runs both over every push (checks.yml, the scripts-tests job); each needs `--check`.
 PUSH_CHECKS = [
     "python3 scripts/readme-status --check",
     "scripts/behaviour-check --check",
 ]
+
+
+def bullet(text, phrase):
+    """The whole bullet (with its wrapped continuation lines) whose first line holds `phrase`."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith("- ") and phrase in line.lower():
+            block = [line]
+            for more in lines[i + 1 :]:
+                if not more.startswith("  "):
+                    break
+                block.append(more)
+            return " ".join(part.strip() for part in block)
+    return ""
 
 
 def push_rules(text):
@@ -49,6 +64,25 @@ class AgentsMd(unittest.TestCase):
         ]
         self.assertTrue(rule, "AGENTS.md does not say who hands out behaviour-row numbers")
         self.assertRegex(" ".join(rule), r"renumber")
+
+    def test_a_worker_session_lives_for_one_bead(self):
+        """crs-yg7i: a worker ends at the orchestrator's approval, after handing over new-bead
+        suggestions, and the next bead gets a fresh session."""
+        rule = [line for line in self.text.splitlines() if "one session per bead" in line.lower()]
+        self.assertTrue(rule, "AGENTS.md does not say a worker session lives for one bead")
+        said = " ".join(rule).lower()
+        for needle in ("approv", "suggest", "archive", "new session", "second bead"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, said)
+
+    def test_unattended_runs_reuse_a_worker_and_clear_it(self):
+        """crs-yg7i: unattended, a finished worker takes its next bead in the same session and is
+        cleared (not archived) after each bead; such workers start with Remote Control off."""
+        said = bullet(self.text, "unattended runs").lower()
+        self.assertTrue(said, "AGENTS.md does not say how unattended runs handle worker sessions")
+        for needle in ("same session", "clear", "not archived", "remote control off"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, said)
 
 
 if __name__ == "__main__":

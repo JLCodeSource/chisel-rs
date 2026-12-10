@@ -28,6 +28,35 @@ pub fn preferred() -> Preferred {
     }
 }
 
+/// The key exchange of `--require-pq` (crs-nuc5): the hybrid ML-KEM exchange alone. A peer
+/// that cannot do it fails the handshake instead of falling back to a classical exchange.
+/// ext-info (RFC 8308) and OpenSSH's strict kex are not algorithms and stay, so the Terrapin
+/// protection does not depend on which exchange runs.
+const KEX_PQ: &[russh::kex::Name] = &[
+    russh::kex::MLKEM768X25519_SHA256,
+    russh::kex::EXTENSION_SUPPORT_AS_CLIENT,
+    russh::kex::EXTENSION_SUPPORT_AS_SERVER,
+    russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+    russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+];
+
+/// [`preferred`] with only the hybrid post-quantum key exchange.
+pub fn preferred_pq() -> Preferred {
+    Preferred {
+        kex: Cow::Borrowed(KEX_PQ),
+        ..preferred()
+    }
+}
+
+/// [`preferred_pq`] when `require_pq`, else [`preferred`].
+pub fn preferred_for(require_pq: bool) -> Preferred {
+    if require_pq {
+        preferred_pq()
+    } else {
+        preferred()
+    }
+}
+
 /// `ssh.Prohibited` with Go's reject message, as Go's tunnel rejects channels
 /// (`tunnel_out_ssh.go:36-62`). russh's `AdministrativelyProhibited` would send its own
 /// description, "Administratively prohibited", instead.
@@ -70,6 +99,127 @@ mod tests {
                 "kex-strict-s-v00@openssh.com",
             ]
         );
+    }
+
+    /// `--require-pq` (crs-nuc5): the hybrid ML-KEM exchange and nothing else, so a peer
+    /// without it fails the handshake instead of falling back. ext-info and strict kex stay:
+    /// they are not algorithms and closing Terrapin does not depend on the exchange.
+    #[test]
+    fn require_pq_key_exchange_is_pinned() {
+        let pq = preferred_pq();
+        assert_eq!(
+            names(&pq.kex),
+            [
+                "mlkem768x25519-sha256",
+                "ext-info-c",
+                "ext-info-s",
+                "kex-strict-c-v00@openssh.com",
+                "kex-strict-s-v00@openssh.com",
+            ]
+        );
+        let all = preferred();
+        assert_eq!(names(&pq.cipher), names(&all.cipher));
+        assert_eq!(names(&pq.mac), names(&all.mac));
+        assert_eq!(names(&pq.compression), names(&all.compression));
+        assert_eq!(
+            pq.key.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            all.key.iter().map(|a| a.to_string()).collect::<Vec<_>>()
+        );
+        assert_eq!(names(&preferred_for(true).kex), names(&pq.kex));
+        assert_eq!(names(&preferred_for(false).kex), names(&all.kex));
+    }
+
+    struct Peer(std::sync::Arc<std::sync::Mutex<Option<String>>>);
+
+    impl russh::client::Handler for Peer {
+        type Error = russh::Error;
+        async fn check_server_key(
+            &mut self,
+            _: &russh::keys::PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+        async fn kex_done(
+            &mut self,
+            _: Option<&[u8]>,
+            names: &russh::Names,
+            _: &mut russh::client::Session,
+        ) -> Result<(), Self::Error> {
+            *self.0.lock().unwrap() = Some(names.kex.as_ref().to_owned());
+            Ok(())
+        }
+    }
+
+    struct Host;
+
+    impl russh::server::Handler for Host {
+        type Error = russh::Error;
+    }
+
+    /// One key exchange between a server offering `server` and a client offering `client`:
+    /// the algorithm they agreed, or the client's error.
+    async fn handshake(server: Preferred, client: Preferred) -> Result<String, russh::Error> {
+        let key = chisel_core::keys::PrivateKey::from_seed(b"ssh-pq-test").host_key();
+        let config = std::sync::Arc::new(russh::server::Config {
+            keys: vec![key.ssh_key().clone()],
+            preferred: server,
+            ..Default::default()
+        });
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            if let Ok(session) = russh::server::run_stream(config, server_io, Host).await {
+                let _ = session.await;
+            }
+        });
+        let agreed = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let config = std::sync::Arc::new(russh::client::Config {
+            preferred: client,
+            ..Default::default()
+        });
+        let _session =
+            russh::client::connect_stream(config, client_io, Peer(agreed.clone())).await?;
+        let got = agreed.lock().unwrap().clone();
+        Ok(got.expect("kex_done ran"))
+    }
+
+    fn classical() -> Preferred {
+        Preferred {
+            kex: Cow::Borrowed(&[
+                russh::kex::CURVE25519,
+                russh::kex::EXTENSION_SUPPORT_AS_CLIENT,
+                russh::kex::EXTENSION_SUPPORT_AS_SERVER,
+                russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+                russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+            ]),
+            ..preferred()
+        }
+    }
+
+    /// Both defaults and both PQ-only agree on the hybrid; a PQ-only side facing a peer that
+    /// offers no ML-KEM fails the handshake, whichever side asked for it.
+    #[tokio::test]
+    async fn require_pq_refuses_a_peer_without_mlkem() {
+        let hybrid = "mlkem768x25519-sha256";
+        assert_eq!(handshake(preferred(), preferred()).await.unwrap(), hybrid);
+        assert_eq!(
+            handshake(preferred_pq(), preferred_pq()).await.unwrap(),
+            hybrid
+        );
+        assert_eq!(
+            handshake(preferred(), preferred_pq()).await.unwrap(),
+            hybrid
+        );
+        assert_eq!(
+            handshake(preferred_pq(), preferred()).await.unwrap(),
+            hybrid
+        );
+        // Without PQ, a classical pair still works: that is the fallback `--require-pq` ends.
+        assert_eq!(
+            handshake(classical(), classical()).await.unwrap(),
+            "curve25519-sha256"
+        );
+        assert!(handshake(classical(), preferred_pq()).await.is_err());
+        assert!(handshake(preferred_pq(), classical()).await.is_err());
     }
 
     #[test]

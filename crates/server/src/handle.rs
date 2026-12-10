@@ -14,7 +14,7 @@ use chisel_core::redact::{self, Secret};
 use chisel_core::vpn::pool::Pool;
 use tokio::sync::{oneshot, watch};
 
-use crate::identities::Identities;
+use crate::identities::{ExtPolicy, Identities};
 use crate::log::info;
 use crate::users::{Users, pinned_users};
 use crate::{acme, http, session};
@@ -109,13 +109,47 @@ pub struct Config {
     /// How long an offer is held after its owner's last session ends (0013 §8). Default ten
     /// minutes.
     pub vpn_offer_hold: Duration,
+    /// Offer only hybrid post-quantum key exchange, in SSH (`mlkem768x25519-sha256`) and in
+    /// TLS (`X25519MLKEM768`, `secp256r1MLKEM768`), for both `--tls-key` and ACME
+    /// certificates: a client that cannot do it fails the handshake instead of falling back
+    /// to a classical exchange. Off by default, because it refuses older peers. A local
+    /// restriction of what the server offers, so it is not an extension and works with or
+    /// without `extended`.
+    pub require_pq: bool,
+    /// The extensions this binary registers (decision 0016 §3). Registered ones are checked;
+    /// only those named in `enabled_extensions` run. Needs the `ext` feature.
+    #[cfg(feature = "ext")]
+    pub extensions: Vec<std::sync::Arc<dyn chisel_core::ext::ServerExtension>>,
+    /// The registered extensions to run, by name; needs `extended`. Fixed at `Server::new`:
+    /// nothing can be enabled once the server is running (0016 §8).
+    #[cfg(feature = "ext")]
+    pub enabled_extensions: Vec<String>,
+    /// Each extension's settings object, by name; `{}` when absent.
+    #[cfg(feature = "ext")]
+    pub extension_settings: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Serve a QUIC data path next to the TCP listener, on the same port number (decision
+    /// 0008, amendment 1): clients that ask get an endpoint, a pinned certificate and a
+    /// single-use token over their SSH session. An extension setting: needs `extended` and
+    /// `extension_domain`. Off by default.
+    pub quic: bool,
+    /// The `host:port` to tell clients to use for QUIC, for a server whose UDP is published
+    /// elsewhere. Empty: the host the client used, with the UDP port. Needs `quic`.
+    pub quic_advertise: String,
+    /// How long an extension's `accept` or global request handler may take before the core
+    /// answers failure (0016 §5). Default 30 s.
+    #[cfg(feature = "ext")]
+    pub extension_request_timeout: Duration,
+    /// The most channels extensions may hold open across the whole server (0016 §5). Default
+    /// 1024.
+    #[cfg(feature = "ext")]
+    pub extension_max_channels: usize,
 }
 
 impl std::fmt::Debug for Config {
     /// Everything but the credentials: the key seed, an inline key, `auth` and the TLS key.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Config")
-            .field("key_seed", &Secret(&self.key_seed))
+        let mut d = f.debug_struct("Config");
+        d.field("key_seed", &Secret(&self.key_seed))
             .field("key_file", &Secret(&self.key_file))
             .field("auth_file", &self.auth_file)
             .field("auth", &Secret(&self.auth))
@@ -136,7 +170,20 @@ impl std::fmt::Debug for Config {
             .field("vpn", &self.vpn)
             .field("vpn_pool", &self.vpn_pool)
             .field("vpn_dns", &self.vpn_dns)
-            .finish()
+            .field("require_pq", &self.require_pq)
+            .field("quic", &self.quic)
+            .field("quic_advertise", &self.quic_advertise);
+        #[cfg(feature = "ext")]
+        d.field(
+            "extensions",
+            &self
+                .extensions
+                .iter()
+                .map(|e| e.capability().name().to_owned())
+                .collect::<Vec<_>>(),
+        )
+        .field("enabled_extensions", &self.enabled_extensions);
+        d.finish()
     }
 }
 
@@ -174,6 +221,19 @@ impl Default for Config {
             vpn_offer_consumers: String::new(),
             vpn_offer_max_flows: DEFAULT_MAX_FLOWS,
             vpn_offer_hold: OFFER_HOLD,
+            require_pq: false,
+            #[cfg(feature = "ext")]
+            extensions: Vec::new(),
+            #[cfg(feature = "ext")]
+            enabled_extensions: Vec::new(),
+            #[cfg(feature = "ext")]
+            extension_settings: std::collections::BTreeMap::new(),
+            quic: false,
+            quic_advertise: String::new(),
+            #[cfg(feature = "ext")]
+            extension_request_timeout: Duration::from_secs(30),
+            #[cfg(feature = "ext")]
+            extension_max_channels: 1024,
         }
     }
 }
@@ -190,6 +250,9 @@ pub struct TlsConfig {
     pub domains: Vec<String>,
     /// PEM CA bundle (file or directory) that client certificates must chain to (mutual TLS).
     pub ca: String,
+    /// `"system"` trusts the operating system's roots for client certificates instead of
+    /// `ca` (decision 0006 §11.6a); empty is the default, `ca` or no client certificates.
+    pub client_roots: String,
 }
 
 impl std::fmt::Debug for TlsConfig {
@@ -199,6 +262,7 @@ impl std::fmt::Debug for TlsConfig {
             .field("cert", &self.cert)
             .field("domains", &self.domains)
             .field("ca", &self.ca)
+            .field("client_roots", &self.client_roots)
             .finish()
     }
 }
@@ -332,8 +396,8 @@ fn offer_local(entries: &[String]) -> Result<Vec<chisel_core::policy::Rule>, Err
         .collect()
 }
 
-/// The named consumers of the proxies in `path` (crs-wwxa.19): each a password and rules
-/// written as `TO[:PORTS][/PROTO]`, for `@local`-style flows of its own. None for no file.
+/// The named consumers at start (crs-wwxa.19): `None` for no file, and an error for a file
+/// that does not load or for one given with `vpn_offer_local`, which it replaces.
 fn load_consumers(
     path: &str,
     local: &[String],
@@ -341,12 +405,19 @@ fn load_consumers(
     if path.is_empty() {
         return Ok(None);
     }
-    let fail = |why: String| Error::Extension(format!("vpn_offer_consumers: {why}"));
     if !local.is_empty() {
         return Err(Error::Extension(
             "vpn_offer_consumers replaces vpn_offer_local: give one".into(),
         ));
     }
+    read_consumers(path).map(Some)
+}
+
+/// The named consumers in the file at `path` (crs-wwxa.19), read at start and on every reload
+/// (crs-3j2z): each a password and rules written as `TO[:PORTS][/PROTO]`, for `@local`-style
+/// flows of its own.
+fn read_consumers(path: &str) -> Result<HashMap<String, crate::offer_flows::ConsumerEntry>, Error> {
+    let fail = |why: String| Error::Extension(format!("vpn_offer_consumers: {why}"));
     let text = std::fs::read_to_string(path).map_err(|e| fail(format!("{path}: {e}")))?;
     let entries: HashMap<String, serde_json::Map<String, serde_json::Value>> =
         serde_json::from_str(&text).map_err(|e| fail(format!("{path}: {e}")))?;
@@ -383,14 +454,17 @@ fn load_consumers(
             };
             Ok((name, consumer))
         })
-        .collect::<Result<_, _>>()
-        .map(Some)
+        .collect()
 }
 
 /// The extensions this server implements (decision 0005 §4). Each extension adds its
 /// [`Capability`] here, subject to its own settings and policy.
 fn capabilities(config: &Config) -> Vec<Capability> {
     let mut capabilities = Vec::new();
+    // Decision 0008, amendment 1: only a server with a QUIC listener.
+    if config.quic {
+        capabilities.push(chisel_core::quic::CAPABILITY);
+    }
     // Decision 0006 §6: only a server with key identities can bind one.
     if !config.identities.is_empty() {
         capabilities.push(chisel_core::identities::CAPABILITY);
@@ -422,7 +496,20 @@ fn domain_settings(config: &Config) -> Vec<&'static str> {
         set.push("vpn_offer");
     }
     set.extend(offer_settings(config));
+    set.extend(quic_settings(config));
     set
+}
+
+/// The QUIC settings of `config` that are set, by field name (decision 0008, amendment 1):
+/// `quic` has wire names, and its advertised address needs `quic`.
+fn quic_settings(config: &Config) -> Vec<&'static str> {
+    [
+        (config.quic, "quic"),
+        (!config.quic_advertise.is_empty(), "quic_advertise"),
+    ]
+    .into_iter()
+    .filter_map(|(set, name)| set.then_some(name))
+    .collect()
 }
 
 /// The settings of the offers (decision 0013) that are set apart from `vpn_offer` itself, by
@@ -470,6 +557,10 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
     if !config.extension_domain.is_empty() {
         set.push("extension_domain");
     }
+    #[cfg(feature = "ext")]
+    if !config.enabled_extensions.is_empty() {
+        set.push("enabled_extensions");
+    }
     if !config.identities.is_empty() {
         set.push("identities");
     }
@@ -499,6 +590,7 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
         set.push("vpn_policy");
     }
     set.extend(offer_settings(config));
+    set.extend(quic_settings(config));
     set
 }
 
@@ -560,6 +652,9 @@ pub struct Server {
     backend: Option<http::Backend>,
     tls: Option<session::Tls>,
     extensions: Option<Negotiation>,
+    /// The registered extensions that are enabled, initialised at `Server::new` (0016 §8).
+    #[cfg(feature = "ext")]
+    ext_host: Arc<crate::ext::Host>,
     /// Dynamic mappings: `Some` in extension mode unless `no_mappings`.
     mappings: Option<Arc<crate::mappings::Hub>>,
     /// The VPN address pool and resolvers: `Some` with `vpn`.
@@ -594,12 +689,35 @@ impl Server {
             "extension_domain",
         )
         .map_err(Error::Extension)?;
-        let extensions = Negotiation::from_config(
-            config.extended,
-            &config.extension_domain,
-            capabilities(&config),
-        )
-        .map_err(Error::Extension)?;
+        #[cfg_attr(not(feature = "ext"), allow(unused_mut))]
+        let mut capabilities = capabilities(&config);
+        #[cfg(feature = "ext")]
+        let ext_policy;
+        #[cfg(not(feature = "ext"))]
+        let ext_policy = ExtPolicy;
+        #[cfg(feature = "ext")]
+        let ext_host = {
+            let enabled = chisel_core::ext::plan_registration(
+                &config.extensions,
+                &config.enabled_extensions,
+                &config.extension_settings,
+                &capabilities.iter().map(|c| c.name).collect::<Vec<_>>(),
+                !config.extension_domain.is_empty(),
+            )
+            .map_err(|e| Error::Extension(e.to_string()))?;
+            ext_policy = chisel_core::ext::ExtPolicy::new(&config.extensions, &enabled);
+            let host = crate::ext::Host::new(
+                &enabled,
+                config.extension_request_timeout,
+                config.extension_max_channels,
+            )
+            .with_policy(ext_policy.store());
+            capabilities.extend(host.capabilities());
+            Arc::new(host)
+        };
+        let extensions =
+            Negotiation::from_config(config.extended, &config.extension_domain, capabilities)
+                .map_err(Error::Extension)?;
         let log = Logger::new("server", config.verbose, config.log.clone());
         let pinned = pinned_users(non_empty(&config.auth)).map_err(Error::Auth)?;
         let users = Users::load(pinned, non_empty(&config.auth_file), log.clone())
@@ -619,7 +737,13 @@ impl Server {
         // Go's `server.Errorf` (server/server.go:99,107,111) prefixes `server: `.
         .map_err(|e| Error::Key(format!("server: {e}")))?;
         let vpn = vpn_addressing(&config, &key.fingerprint())?;
-        let identities = load_identities(&config, &users, &log, vpn.as_ref().map(|v| v.pool))?;
+        let identities = load_identities(
+            &config,
+            &users,
+            &log,
+            vpn.as_ref().map(|v| v.pool),
+            ext_policy,
+        )?;
         // Identity-only servers are valid, so no error; but mappings need wire names (0005 §4).
         if config.extension_domain.is_empty()
             && !config.no_mappings
@@ -642,7 +766,8 @@ impl Server {
             non_empty(&config.tls.cert),
         )
         .map_err(Error::Tls)?;
-        let tls = tls_acceptor(&config.tls, &log)
+        let trust = client_trust(&config.tls, identities.as_ref(), &log).map_err(Error::Tls)?;
+        let tls = tls_acceptor(&config.tls, config.require_pq, trust, &log)
             .map_err(Error::Tls)?
             .map(session::Tls::Static);
         Ok(Server {
@@ -654,6 +779,8 @@ impl Server {
             backend,
             tls,
             extensions,
+            #[cfg(feature = "ext")]
+            ext_host,
             mappings,
             vpn,
             offer_local: offer_local(&config.vpn_offer_local)?,
@@ -685,8 +812,15 @@ impl Server {
     async fn serve(&self, host: &str, port: &str) -> Result<(), Error> {
         let watcher = tokio::spawn(self.users.clone().watch());
         let identities_watcher = self.identities.clone().map(|i| tokio::spawn(i.watch()));
-        // The offers' tasks: the proxies and the reserved prefixes' feed, added below.
+        // The tasks that stop with the server besides the watchers above: the TLS files' watcher,
+        // and the offers' proxies and reserved prefixes' feed, added below.
         let offer_tasks = Arc::new(Mutex::new(Vec::<tokio::task::JoinHandle<()>>::new()));
+        if let Some(session::Tls::Static(live)) = &self.tls {
+            offer_tasks
+                .lock()
+                .unwrap()
+                .push(tokio::spawn(live.clone().watch()));
+        }
         let stop_watchers = {
             let offer_tasks = offer_tasks.clone();
             move || {
@@ -709,7 +843,13 @@ impl Server {
         if self.backend.is_some() {
             info!(self.log, "Reverse proxy enabled");
         }
-        let (tls, extra) = with_acme(&self.config.tls.domains, self.tls.clone(), port, &self.log);
+        let (tls, extra) = with_acme(
+            &self.config.tls.domains,
+            self.tls.clone(),
+            port,
+            self.config.require_pq,
+            &self.log,
+        );
         let listener = match bind(host, port).await {
             Ok(listener) => listener,
             Err(e) => {
@@ -755,6 +895,10 @@ impl Server {
                 .lock()
                 .unwrap()
                 .extend(self.follow_offerable_prefixes(offers));
+            offer_tasks
+                .lock()
+                .unwrap()
+                .extend(self.follow_consumers_file(offers));
             match self.start_offer_proxies(offers).await {
                 Ok((addrs, tasks)) => {
                     offer_proxies = addrs;
@@ -766,10 +910,32 @@ impl Server {
                 }
             }
         }
+        let quic = if self.config.quic {
+            let udp = SocketAddr::new(addr.ip(), addr.port());
+            match crate::quic::Quic::start(
+                udp,
+                self.config.quic_advertise.clone(),
+                self.config.require_pq,
+                self.log.clone(),
+            ) {
+                Ok(quic) => {
+                    info!(self.log, "QUIC listening on udp://{}", quic.local_addr());
+                    Some(quic)
+                }
+                Err(e) => {
+                    stop_watchers();
+                    return Err(Error::Listen(std::io::Error::other(e)));
+                }
+            }
+        } else {
+            None
+        };
         let options = session::Options {
+            quic: quic.clone(),
             keepalive: self.config.keepalive,
             reverse: self.config.reverse,
             socks5: self.config.socks5,
+            require_pq: self.config.require_pq,
             users: self.users.clone(),
             identities: self.identities.clone(),
             vpn: self
@@ -781,6 +947,8 @@ impl Server {
             tls,
             backend: self.backend.clone(),
             extensions: self.extensions.clone(),
+            #[cfg(feature = "ext")]
+            ext: Some(self.ext_host.clone()),
             mappings: self.mappings.clone(),
             throttle: self.config.extended.then(|| {
                 crate::throttle::Throttle::new(
@@ -803,6 +971,9 @@ impl Server {
                 result = session::serve(listener, &key, options, shutdown) => result,
                 _ = killed.wait_for(|k| *k) => Ok(()),
             };
+            if let Some(quic) = &quic {
+                quic.close();
+            }
             // The serve future, with the listener, is dropped by now, so nothing listens once
             // `wait` returns. Established SSH sessions run in tasks of their own and live on,
             // like Go's hijacked connections.
@@ -836,6 +1007,25 @@ impl Server {
                 offers.set_global(ids.global());
             }
         }))
+    }
+
+    /// Reload the consumers file (crs-3j2z) into the proxies whenever it changes, keeping the
+    /// consumers they have when it does not load; the task that does it, if there is a file.
+    fn follow_consumers_file(
+        &self,
+        offers: &Arc<crate::vpn::Offers>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let path = non_empty(&self.config.vpn_offer_consumers)?.to_owned();
+        let (offers, log) = (offers.clone(), self.log.clone());
+        let watching =
+            crate::watch::watch_file(path.clone(), move || match read_consumers(&path) {
+                Ok(consumers) => {
+                    info!(log, "{} consumers reloaded from: {path}", consumers.len());
+                    offers.set_consumers(consumers);
+                }
+                Err(e) => info!(log, "Failed to reload the consumers file: {e}"),
+            });
+        Some(tokio::spawn(watching))
     }
 
     /// Bind and serve the offer proxies (0013 §5) that are set: their addresses (SOCKS5, HTTP)
@@ -1012,6 +1202,7 @@ fn load_identities(
     users: &Arc<Users>,
     log: &Logger,
     vpn_pool: Option<Pool>,
+    ext: ExtPolicy,
 ) -> Result<Option<Arc<Identities>>, Error> {
     let Some(path) = non_empty(&config.identities) else {
         if !config.vpn_policy.is_empty() {
@@ -1019,12 +1210,13 @@ fn load_identities(
         }
         return Ok(None);
     };
-    Identities::load_with(
+    Identities::load_ext(
         path,
         users.clone(),
         log.clone(),
         vpn_pool,
         non_empty(&config.vpn_policy),
+        ext,
     )
     .map(|i| Some(Arc::new(i)))
     .map_err(Error::Identities)
@@ -1074,20 +1266,74 @@ async fn offer_proxy_listener(
     Ok(listener)
 }
 
+/// Where a server takes client certificates from (decision 0006 §11.2, §11.6).
+pub(crate) enum Trust {
+    /// No client certificate is asked for.
+    None,
+    /// `--tls-ca`: Go's rule, with this path.
+    Ca(String),
+    /// `--tls-client-roots system`.
+    System,
+    /// Fingerprint or SPKI pins in the identities file, no CA.
+    Pins(Arc<Identities>),
+}
+
+/// Decide the trust from the flags and the identities file, or refuse to start: a certificate
+/// bound by SAN is only as good as the CA that issued it, so with no CA it never starts.
+fn client_trust(
+    tls: &TlsConfig,
+    identities: Option<&Arc<Identities>>,
+    log: &Logger,
+) -> Result<Trust, String> {
+    let system = match tls.client_roots.as_str() {
+        "" => false,
+        "system" => true,
+        other => return Err(format!("--tls-client-roots must be system, not {other:?}")),
+    };
+    let binds = identities.is_some_and(|i| i.binds_certs());
+    if system {
+        if non_empty(&tls.ca).is_some() {
+            return Err("--tls-client-roots system cannot be combined with --tls-ca".into());
+        }
+        if !binds {
+            return Err(
+                "--tls-client-roots system: no identity in the identities file binds a certificate"
+                    .into(),
+            );
+        }
+        info!(
+            log,
+            "--tls-client-roots system: any certificate chaining to a public CA is verified; \
+             only identities with an exact URI or DNS SAN can match"
+        );
+        return Ok(Trust::System);
+    }
+    if let Some(ca) = non_empty(&tls.ca) {
+        return Ok(Trust::Ca(ca.to_owned()));
+    }
+    if identities.is_some_and(|i| i.binds_san()) {
+        return Err(
+            "identities file binds certificates by SAN but no CA is configured (--tls-ca)".into(),
+        );
+    }
+    Ok(match identities.filter(|_| binds) {
+        Some(identities) => Trust::Pins(identities.clone()),
+        None => Trust::None,
+    })
+}
+
 /// TLS is on when both the key and the cert are set (`server/server_listen.go:26`).
 fn tls_acceptor(
     tls: &TlsConfig,
+    require_pq: bool,
+    trust: Trust,
     log: &Logger,
-) -> Result<Option<tokio_rustls::TlsAcceptor>, String> {
+) -> Result<Option<Arc<crate::live_tls::LiveTls>>, String> {
     let (Some(key), Some(cert)) = (non_empty(&tls.key), non_empty(&tls.cert)) else {
         return Ok(None);
     };
-    let ca = non_empty(&tls.ca);
-    let config = chisel_core::tls::server_config(key, cert, ca)?;
-    if let Some(ca) = ca {
-        info!(log, "Loaded CA path: {ca}");
-    }
-    Ok(Some(tokio_rustls::TlsAcceptor::from(config)))
+    crate::live_tls::LiveTls::load(key, cert, trust, require_pq, log)
+        .map(|live| Some(Arc::new(live)))
 }
 
 /// Adds the ACME manager for `domains` when no key/cert pair is set
@@ -1097,13 +1343,14 @@ fn with_acme(
     domains: &[String],
     tls: Option<session::Tls>,
     port: &str,
+    require_pq: bool,
     log: &Logger,
 ) -> (Option<session::Tls>, &'static str) {
     if tls.is_some() || domains.is_empty() {
         return (tls, "");
     }
     let settings = acme::Settings::from_env(&|k| std::env::var(k).ok(), &acme::os_user_home);
-    let manager = acme::Manager::new(domains.to_vec(), settings, log.clone());
+    let manager = acme::Manager::new(domains.to_vec(), settings, require_pq, log.clone());
     (Some(session::Tls::Acme(manager)), acme::port_warning(port))
 }
 

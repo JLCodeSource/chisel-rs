@@ -1,0 +1,285 @@
+name: Checks
+# The cheap repository-wide checks, one workflow (crs-n0pf): commit messages, the scripts tests,
+# spelling, secret scanning (gitleaks), cargo-deny, govulncheck and CodeQL. Each job keeps its name, so the required
+# checks ("Commit messages and red/green order", "scripts/ unit tests", "Spelling") still match
+# the rulesets; the two gates ("Secrets gate", "Deny gate") report whatever the path filter said.
+#
+# Triggers are the union of the five files this replaced; each job's `if:` keeps its own:
+#   * commit lint, scripts tests: every merge-queue run, pull request and push to any branch;
+#   * spelling, gitleaks: merge queue, pull requests, and pushes to main and dev;
+#   * deny: merge queue, pull requests, daily (06:17) and by hand, never a push;
+#   * gitleaks also scans the whole history weekly (Monday 04:17);
+#   * govulncheck: merge queue, pull requests, pushes to main and dev that touch Go, weekly
+#     (Monday 04:41) and by hand;
+#   * CodeQL (Analyze, one job per language): merge queue, pull requests, pushes to main and dev,
+#     and weekly (Monday 04:27); the only job with `security-events: write`.
+on:
+  # GitHub's merge queue tests queued PRs combined with dev (crs-mergequeue).
+  merge_group:
+  pull_request:
+  push:
+    branches: ["**"]
+  schedule:
+    - cron: "17 4 * * 1"
+    - cron: "17 6 * * *"
+    - cron: "27 4 * * 1"
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  # A timer gets its own group; a pull request or a push to a topic branch replaces the older run.
+  group: ${{ github.workflow }}-${{ github.event.schedule || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev') }}
+jobs:
+  commit-lint:
+    name: Commit messages and red/green order
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Lint the pushed or pull request commits
+        env:
+          BEFORE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.before }}
+          AFTER: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.sha }}
+        run: python3 scripts/commit-lint "$BEFORE" "$AFTER" --base-branch dev
+  scripts-tests:
+    name: scripts/ unit tests
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      # Full history: test_upstream_tree.py diffs upstream/chisel against the synced upstream commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # test_cross_vet.py vets throwaway Go modules (scripts/cross-vet).
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          check-latest: true
+          cache: false
+      - name: unittest
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+      - name: behaviour.md matches conformance tests
+        run: python3 scripts/behaviour-check --check
+      - name: README status matches the expectations files
+        run: python3 scripts/readme-status --check
+      - name: README and perf page match the recorded Bench run
+        run: python3 scripts/readme-perf --check
+      - name: Decisions index lists every decision
+        run: python3 scripts/decisions-index
+      - name: No lockfile pins a yanked crates.io version
+        run: python3 scripts/yanked-check
+      - name: The unsafe inventory is in step with the tree
+        run: python3 scripts/unsafe-check
+      - name: Workflows pass the zizmor security audit
+        # Pinned to an exact version so a new audit never fails an unrelated change; bump it
+        # deliberately. Deliberate exceptions carry an inline `zizmor: ignore[...]` reason.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -m pip install --quiet 'zizmor==1.33.1'
+          zizmor --no-progress .github/workflows
+  codespell:
+    name: Spelling
+    if: github.event_name != 'schedule' && (github.event_name != 'push' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: codespell
+        uses: codespell-project/actions-codespell@8f01853be192eb0f849a5c7d721450e7a467c579 # v2.2
+  gitleaks:
+    name: gitleaks
+    if: (github.event_name != 'schedule' || github.event.schedule == '17 4 * * 1') && (github.event_name != 'push' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Scan
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        run: |
+          # A pull request or a merge group: its own commits. A push or the weekly run: all
+          # history.
+          opts="--all"
+          if [ "$EVENT" = pull_request ] || [ "$EVENT" = merge_group ]; then opts="$BASE..$HEAD"; fi
+          docker run --rm -v "$PWD:/repo" -w /repo ghcr.io/gitleaks/gitleaks:v8.30.1 \
+            git /repo --log-opts="$opts" --redact --no-banner --verbose
+
+  # The required check (docs/orchestration.md, "Branch protection"): passes when the scan
+  # passed, fails when it failed or was cancelled. always(), because a skipped gate would
+  # count as passing.
+  secrets-gate:
+    name: Secrets gate
+    needs: [gitleaks]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci-gate verdict
+  deny-changes:
+    name: Path filter
+    if: github.event_name != 'push' && (github.event_name != 'schedule' || github.event.schedule == '17 6 * * *')
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          PATHS: '["**/Cargo.toml", "**/Cargo.lock", "deny.toml", ".github/workflows/checks.yml"]'
+        run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
+  deny:
+    name: advisories, bans, licences, sources
+    needs: deny-changes
+    if: needs.deny-changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-deny@0.22.3
+      - run: cargo deny --manifest-path Cargo.toml --workspace check
+      - run: cargo deny --manifest-path fuzz/Cargo.toml check
+
+  # The required check (docs/orchestration.md, "Branch protection"): passes when every job
+  # passed or the path filter skipped it, fails when one failed or was cancelled. always(),
+  # because a skipped gate would count as passing.
+  deny-gate:
+    name: Deny gate
+    needs: [deny-changes, deny]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci-gate verdict
+
+  # CodeQL: advanced setup, replacing GitHub's default so the scan can use
+  # .github/codeql/codeql-config.yml (which skips test-only paths).
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    if: (github.event_name != 'schedule' || github.event.schedule == '27 4 * * 1') && (github.event_name != 'push' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: actions
+            build-mode: none
+          - language: go
+            build-mode: autobuild
+          - language: python
+            build-mode: none
+          - language: rust
+            build-mode: none
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: matrix.language == 'go'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          check-latest: true
+          cache: false
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+          config-file: ./.github/codeql/codeql-config.yml
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: "/language:${{ matrix.language }}"
+
+  govulncheck-changes:
+    name: Path filter
+    if: (github.event_name != 'schedule' || github.event.schedule == '41 4 * * 1') && (github.event_name != 'push' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          PATHS: '["**/*.go", "**/go.mod", "**/go.sum", "scripts/govulncheck-*", ".github/workflows/checks.yml"]'
+        run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
+
+  govulncheck-conformance:
+    name: conformance/ (gated)
+    needs: govulncheck-changes
+    if: needs.govulncheck-changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          check-latest: true
+          cache-dependency-path: conformance/go.sum
+      - run: scripts/govulncheck-conformance
+
+  govulncheck-upstream:
+    name: upstream/chisel (report-only)
+    needs: govulncheck-changes
+    if: needs.govulncheck-changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          check-latest: true
+          cache-dependency-path: upstream/chisel/go.sum
+      - run: scripts/govulncheck-upstream
+        continue-on-error: true
+
+  govulncheck-gate:
+    name: Govulncheck gate
+    needs: [govulncheck-changes, govulncheck-conformance]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci-gate verdict

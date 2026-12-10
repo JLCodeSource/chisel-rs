@@ -27,9 +27,13 @@ pub const BUILD_VERSION: &str = env!("CHISEL_RESOLVED_VERSION");
 #[doc(hidden)]
 pub mod config;
 #[doc(hidden)]
+pub mod discovery;
+#[doc(hidden)]
 pub mod duration;
 #[doc(hidden)]
 pub mod errno;
+#[cfg(feature = "ext")]
+pub mod ext;
 pub mod extensions;
 #[doc(hidden)]
 pub mod keepalive;
@@ -48,6 +52,8 @@ pub mod pid;
 pub mod policy;
 #[doc(hidden)]
 pub mod prefix;
+#[doc(hidden)]
+pub mod quic;
 #[doc(hidden)]
 pub mod redact;
 #[doc(hidden)]

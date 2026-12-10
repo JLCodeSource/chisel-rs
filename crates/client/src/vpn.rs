@@ -79,6 +79,7 @@ use crate::log::{debug, info};
 
 use crate::connect::Handler;
 
+mod discovery;
 mod dns;
 #[cfg(feature = "vpn")]
 mod engine;
@@ -123,6 +124,10 @@ pub struct VpnConfig {
     /// flows to addresses inside them, which this client dials. Needs a server started with
     /// `--vpn-offer` and an identity allowed to offer them. Empty: none.
     pub offers: Vec<Offer>,
+    /// Consumer of discovery (decision 0013 §16): the address of the local interface to put the
+    /// offerers' mDNS and SSDP answers on, and to hear local queries on. `None`: no discovery.
+    /// The server's `reach` rule must opt in too.
+    pub discover: Option<Ipv4Addr>,
 }
 
 impl VpnConfig {
@@ -148,6 +153,7 @@ impl Default for VpnConfig {
             http: None,
             udp_deadline: None,
             offers: Vec::new(),
+            discover: None,
         }
     }
 }
@@ -257,9 +263,28 @@ pub struct VpnSetup {
     pub mtu: usize,
     /// Resolvers to use for names, reachable through the VPN; empty for none.
     pub dns: Vec<IpAddr>,
+    /// Resolvers for names at or under a suffix (0013 §15.3), asked through the VPN before
+    /// `dns`: the names an offering client answers for.
+    pub split: Vec<(String, Vec<IpAddr>)>,
 }
 
 impl VpnSetup {
+    /// The resolvers to ask for `host`: those of the longest `split` suffix it is at or under,
+    /// else `dns`.
+    pub fn resolvers_for(&self, host: &str) -> &[IpAddr] {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        self.split
+            .iter()
+            .filter(|(domain, _)| {
+                host == *domain
+                    || host
+                        .strip_suffix(domain.as_str())
+                        .is_some_and(|rest| rest.ends_with('.'))
+            })
+            .max_by_key(|(domain, _)| domain.len())
+            .map_or(&self.dns[..], |(_, resolvers)| &resolvers[..])
+    }
+
     fn from_reply(reply: SetupReply) -> VpnSetup {
         VpnSetup {
             address4: reply.address4.and_then(|a| match a.addr() {
@@ -273,6 +298,11 @@ impl VpnSetup {
             routes: reply.routes.into_iter().map(Route).collect(),
             mtu: reply.mtu,
             dns: reply.dns,
+            split: reply
+                .split
+                .into_iter()
+                .map(|e| (e.domain, e.resolvers))
+                .collect(),
         }
     }
 }
@@ -396,6 +426,10 @@ pub(crate) struct Vpn {
     offered: watch::Sender<Option<Result<OfferStatus, OfferError>>>,
     /// The flows the server may open on the current connection.
     incoming: offer::Incoming,
+    /// The discovery relays of the accepted offers (0013 §16).
+    relays: discovery::Relays,
+    /// The interface a consumer of discovery emits on.
+    discover: Option<Ipv4Addr>,
     /// The current connection's outcome: `None` while (re)connecting.
     state: watch::Sender<Option<Result<VpnSetup, VpnError>>>,
     /// Where flows open while the VPN is up: `None` otherwise.
@@ -434,6 +468,8 @@ impl Vpn {
             offers: config.offers.iter().map(|o| o.0.clone()).collect(),
             offered: watch::Sender::new(None),
             incoming: offer::Incoming::default(),
+            relays: discovery::Relays::default(),
+            discover: config.discover,
             state: watch::Sender::new(None),
             flows: watch::Sender::new(None),
             log,
@@ -522,6 +558,7 @@ impl Vpn {
             domain: domain.to_owned(),
             routes: setup.routes.iter().map(|r| r.0).collect(),
         }));
+        self.consume_discovery(&session, domain, &setup);
         self.set(Some(Ok(setup)));
         // Userspace mode has no packets to carry.
         let Some(device) = &self.device else {
@@ -539,6 +576,19 @@ impl Vpn {
             }
             Err(e) => fail(VpnError::Failed(format!("vpn-packets: {e}"))),
         }
+    }
+
+    /// A consumer of discovery (0013 §16): puts what the offerers relay on the local interface.
+    fn consume_discovery(&self, session: &Arc<Session>, domain: &str, setup: &VpnSetup) {
+        let Some(iface) = self.discover else {
+            return;
+        };
+        let link = discovery::Link {
+            session: session.clone(),
+            domain: domain.to_owned(),
+        };
+        let routes = setup.routes.iter().map(|r| r.0).collect();
+        self.relays.consume(iface, routes, link, &self.log);
     }
 
     /// Bind userspace mode's proxies, SOCKS5 and HTTP, and give what serves them until it is
@@ -599,14 +649,15 @@ impl Vpn {
     }
 
     /// `host:port` as an address to reach through the VPN (0007 §3): asked of the granted
-    /// resolvers over `vpn-udp@D` flows, or of the OS resolver when none was granted. Of its
+    /// resolvers (the split ones for an offered suffix, 0013 §15.3) over `vpn-udp@D` flows, or of
+    /// the OS resolver when none was granted. Of its
     /// addresses, the first inside the granted routes, else the first.
     pub(crate) async fn resolve(&self, host: &str, port: u16) -> io::Result<SocketAddr> {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(SocketAddr::new(ip, port));
         }
         let resolvers = match self.state() {
-            Some(Ok(setup)) => setup.dns,
+            Some(Ok(setup)) => setup.resolvers_for(host).to_vec(),
             _ => Vec::new(),
         };
         let found: Vec<IpAddr> = if resolvers.is_empty() {
@@ -940,6 +991,28 @@ mod tests {
         assert_eq!((bare.address4, bare.address6), (None, None));
     }
 
+    /// 0013 §15.3: `Split` is read from the reply, and a name goes to the resolvers of the
+    /// longest suffix it is at or under, any other to `dns`.
+    #[test]
+    fn a_split_suffix_picks_the_resolvers_for_a_name() {
+        let reply: SetupReply = serde_json::from_str(
+            r#"{"Mtu":1400,"Dns":["10.0.0.53"],"Split":[
+                {"Domain":"home.lan","Resolvers":["192.168.1.1"]},
+                {"Domain":"lab.home.lan","Resolvers":["192.168.2.1"]}]}"#,
+        )
+        .unwrap();
+        let setup = VpnSetup::from_reply(reply);
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(setup.resolvers_for("nas.home.lan"), [ip("192.168.1.1")]);
+        assert_eq!(setup.resolvers_for("NAS.Home.LAN."), [ip("192.168.1.1")]);
+        assert_eq!(setup.resolvers_for("home.lan"), [ip("192.168.1.1")]);
+        assert_eq!(setup.resolvers_for("x.lab.home.lan"), [ip("192.168.2.1")]);
+        assert_eq!(setup.resolvers_for("example.org"), [ip("10.0.0.53")]);
+        // A look-alike is not under the suffix.
+        assert_eq!(setup.resolvers_for("evilhome.lan"), [ip("10.0.0.53")]);
+        assert_eq!(setup.resolvers_for("home.lan.evil.test"), [ip("10.0.0.53")]);
+    }
+
     /// The error texts are the log lines' (B-190).
     #[test]
     fn vpn_errors_read_as_the_log_lines() {
@@ -970,6 +1043,7 @@ mod tests {
             routes: vec![],
             mtu,
             dns: vec![],
+            split: vec![],
         };
         vpn.set(Some(Ok(setup(1400))));
         let mut updates = vpn.updates();

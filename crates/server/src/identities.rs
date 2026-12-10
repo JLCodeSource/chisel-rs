@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
-use chisel_core::identities::{Identity, fingerprint, parse_identities};
+use chisel_core::identities::{CertBinding, Identity, PeerCert, fingerprint};
 use chisel_core::log::Logger;
 use chisel_core::policy::{Consumer, Lists, parse_lists};
 use chisel_core::vpn::VpnPolicy;
@@ -12,13 +12,73 @@ use russh::keys::PublicKey;
 use tokio::sync::watch;
 
 use crate::log::{debug, info};
-use crate::users::{Users, unanchored, watch_file};
+use crate::users::{Users, unanchored};
+use crate::watch::watch_file;
+
+/// What the extension API adds to a load (decision 0016 §6); nothing without the `ext`
+/// feature, so `reload` reads the same either way.
+#[cfg(feature = "ext")]
+pub(crate) use chisel_core::ext::ExtPolicy;
+
+#[cfg(not(feature = "ext"))]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ExtPolicy;
+
+#[cfg(not(feature = "ext"))]
+pub(crate) struct Staged;
+
+#[cfg(not(feature = "ext"))]
+impl ExtPolicy {
+    fn parse(
+        &self,
+        content: &str,
+    ) -> Result<(Vec<Identity>, Staged), chisel_core::identities::IdentitiesError> {
+        chisel_core::identities::parse_identities(content).map(|identities| (identities, Staged))
+    }
+
+    fn publish(&self, _: Staged) {}
+}
 
 /// Who a key session authenticated as: the identity's name and the key's fingerprint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Principal {
     pub name: String,
     pub fingerprint: String,
+}
+
+/// Who a verified client certificate authenticated as (decision 0006 §11.2).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "wired into the SSH none sign-in by crs-d222 slice 3"
+    )
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertPrincipal {
+    pub name: String,
+    /// The `certs` entry that matched, as `uri spiffe://…`, for the `Open` log line.
+    pub binding: String,
+    /// The certificate's `SHA256:` fingerprint.
+    pub fingerprint: String,
+}
+
+/// What a verified client certificate binds to.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "wired into the SSH none sign-in by crs-d222 slice 3"
+    )
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CertLookup {
+    Bound(CertPrincipal),
+    /// No identity lists it.
+    Unbound,
+    /// Several identities match it, through different attributes: refused, never guessed
+    /// (§11.1 wants a unique match). The names, sorted.
+    Ambiguous(Vec<String>),
 }
 
 /// What one reload produces, swapped in whole so that no reader sees a new index with the
@@ -66,6 +126,8 @@ pub struct Identities {
     vpn_pool: Option<Pool>,
     /// `--vpn-policy`: the global allow and deny lists (0013 §10), read with the identities.
     policy_path: Option<String>,
+    /// The extensions' policy sections, read and published with the identities (0016 §6).
+    ext: ExtPolicy,
 }
 
 impl Identities {
@@ -83,12 +145,26 @@ impl Identities {
 
     /// [`load`](Identities::load) with the global policy file `policy` (0013 §10), which is
     /// read and reloaded with the identities.
+    #[cfg(test)]
     pub fn load_with(
         path: &str,
         users: Arc<Users>,
         log: Logger,
         vpn_pool: Option<Pool>,
         policy: Option<&str>,
+    ) -> Result<Identities, String> {
+        Identities::load_ext(path, users, log, vpn_pool, policy, Default::default())
+    }
+
+    /// [`load_with`](Identities::load_with) with the sections of the extensions in `ext`, which
+    /// every load and reload parses, checks and publishes (decision 0016 §6).
+    pub(crate) fn load_ext(
+        path: &str,
+        users: Arc<Users>,
+        log: Logger,
+        vpn_pool: Option<Pool>,
+        policy: Option<&str>,
+        ext: ExtPolicy,
     ) -> Result<Identities, String> {
         info!(log, "Loading identities file {path}");
         let file = "identities file";
@@ -111,6 +187,7 @@ impl Identities {
             generation: watch::Sender::new(0),
             vpn_pool,
             policy_path: policy.map(str::to_owned),
+            ext,
         };
         identities.reload()?;
         Ok(identities)
@@ -121,7 +198,7 @@ impl Identities {
     pub fn reload(&self) -> Result<(), String> {
         let content = std::fs::read_to_string(&self.path)
             .map_err(|e| format!("Failed to read identities file: {}, error: {e}", self.path))?;
-        let identities = parse_identities(&content).map_err(|e| e.to_string())?;
+        let (identities, staged) = self.ext.parse(&content).map_err(|e| e.to_string())?;
         let global = self.read_policy()?;
         let addresses = match &self.vpn_pool {
             Some(pool) => pool
@@ -153,6 +230,7 @@ impl Identities {
             addresses,
             global: Arc::new(global.unwrap_or_default()),
         };
+        self.ext.publish(staged);
         self.generation.send_modify(|g| *g += 1);
         Ok(())
     }
@@ -198,6 +276,63 @@ impl Identities {
             .map(|name| Principal { name, fingerprint })
     }
 
+    /// Whether any identity binds a certificate by SAN (§11.2): such a binding needs a CA.
+    pub fn binds_san(&self) -> bool {
+        self.binds(CertBinding::is_san)
+    }
+
+    /// Whether any identity lists a certificate at all.
+    pub fn binds_certs(&self) -> bool {
+        self.binds(|_| true)
+    }
+
+    fn binds(&self, which: impl Fn(&CertBinding) -> bool) -> bool {
+        let snapshot = self.read();
+        let mut all = snapshot.identities.iter().flat_map(|i| &i.certs);
+        all.any(which)
+    }
+
+    /// Whether `cert` is one an identity pins by fingerprint or SPKI: what a server with no CA
+    /// trusts (§11.6b). A SAN is never enough here, being self-asserted on a self-signed
+    /// certificate.
+    pub fn pinned(&self, cert: &PeerCert) -> bool {
+        let snapshot = self.read();
+        let mut pins = snapshot
+            .identities
+            .iter()
+            .flat_map(|i| &i.certs)
+            .filter(|b| !b.is_san());
+        pins.any(|b| b.matches(cert))
+    }
+
+    /// The identity whose `certs` match `cert`, a leaf the TLS layer verified (§11.1).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired into the SSH none sign-in by crs-d222 slice 3"
+        )
+    )]
+    pub fn find_cert(&self, cert: &PeerCert) -> CertLookup {
+        let snapshot = self.read();
+        let mut matches = snapshot.identities.iter().filter_map(|i| {
+            let binding = i.certs.iter().find(|b| b.matches(cert))?;
+            Some((i.name.clone(), binding.to_string()))
+        });
+        let Some((name, binding)) = matches.next() else {
+            return CertLookup::Unbound;
+        };
+        let rest: Vec<String> = matches.map(|(n, _)| n).collect();
+        if rest.is_empty() {
+            return CertLookup::Bound(CertPrincipal {
+                name,
+                binding,
+                fingerprint: cert.fingerprint.clone(),
+            });
+        }
+        CertLookup::Ambiguous(std::iter::once(name).chain(rest).collect())
+    }
+
     /// The name of the identity the key with `fingerprint` belongs to now.
     pub fn owner(&self, fingerprint: &str) -> Option<String> {
         self.read()
@@ -231,6 +366,17 @@ impl Identities {
             addresses: snapshot.addresses.get(name).copied(),
             global: snapshot.global.clone(),
         })
+    }
+
+    /// The identities that may offer networks, with their `vpn` policy, from one snapshot:
+    /// whose resolvers and suffixes a client's split DNS is built from (0013 §15.3).
+    pub fn offerers(&self) -> Vec<(String, VpnPolicy)> {
+        self.read()
+            .identities
+            .iter()
+            .filter_map(|i| Some((i.name.clone(), i.vpn.clone()?)))
+            .filter(|(_, vpn)| !vpn.offer.is_empty())
+            .collect()
     }
 
     /// The prefixes some identity's `offer` rules name: reserved while nobody owns them
@@ -756,6 +902,99 @@ pub(crate) mod tests {
         assert!(ids.get("bob").is_none());
     }
 
+    /// A certificate (made at run time) with the given SANs, as the TLS layer would hand over.
+    fn peer(uris: &[&str], dns: &[&str]) -> chisel_core::identities::PeerCert {
+        use rcgen::{CertificateParams, KeyPair, SanType};
+        let mut params = CertificateParams::new(vec![]).unwrap();
+        for u in uris {
+            params
+                .subject_alt_names
+                .push(SanType::URI((*u).try_into().unwrap()));
+        }
+        for d in dns {
+            params
+                .subject_alt_names
+                .push(SanType::DnsName((*d).try_into().unwrap()));
+        }
+        let der = params.self_signed(&KeyPair::generate().unwrap()).unwrap();
+        chisel_core::identities::PeerCert::from_der(der.der()).unwrap()
+    }
+
+    /// Decision 0006 §11.1: a verified certificate resolves to the identity whose `certs`
+    /// entry matches it; the answer names the entry that matched, for the `Open` log line.
+    #[test]
+    fn a_certificate_resolves_to_its_identity() {
+        let cert = peer(&["spiffe://example.org/alice"], &["a.example"]);
+        let file = File::new(
+            "certfind",
+            &serde_json::json!({
+                "alice": {"certs": [{"uri": "spiffe://example.org/alice"}]},
+                "bob": {"certs": [{"fingerprint": "SHA256:nope"}], "keys": [alice().line]},
+            }),
+        );
+        let ids = file.load();
+        assert_eq!(
+            ids.find_cert(&cert),
+            CertLookup::Bound(CertPrincipal {
+                name: "alice".into(),
+                binding: "uri spiffe://example.org/alice".into(),
+                fingerprint: cert.fingerprint.clone(),
+            })
+        );
+        assert_eq!(
+            ids.find_cert(&peer(&[], &["other.example"])),
+            CertLookup::Unbound
+        );
+    }
+
+    /// A certificate that matches two identities through different attributes is refused,
+    /// naming both, never resolved to whichever sorts first (§11.1: a match must be unique).
+    #[test]
+    fn a_certificate_matching_two_identities_is_ambiguous() {
+        let cert = peer(&["spiffe://example.org/x"], &["x.example"]);
+        let file = File::new(
+            "certamb",
+            &serde_json::json!({
+                "alice": {"certs": [{"uri": "spiffe://example.org/x"}]},
+                "bob": {"certs": [{"fingerprint": cert.fingerprint}]},
+            }),
+        );
+        assert_eq!(
+            file.load().find_cert(&cert),
+            CertLookup::Ambiguous(vec!["alice".into(), "bob".into()])
+        );
+    }
+
+    /// §5: the identities file is live. A cert entry added or removed takes effect on reload.
+    #[test]
+    fn certs_follow_a_reload() {
+        let cert = peer(&[], &["a.example"]);
+        let file = File::new(
+            "certreload",
+            &serde_json::json!({"alice": {"keys": [alice().line]}}),
+        );
+        let ids = file.load();
+        assert_eq!(ids.find_cert(&cert), CertLookup::Unbound);
+        file.rewrite(&serde_json::json!({"alice": {"certs": [{"dns": "a.example"}]}}).to_string());
+        ids.reload().unwrap();
+        assert!(matches!(ids.find_cert(&cert), CertLookup::Bound(p) if p.name == "alice"));
+        file.rewrite(&serde_json::json!({"alice": {"keys": [alice().line]}}).to_string());
+        ids.reload().unwrap();
+        assert_eq!(ids.find_cert(&cert), CertLookup::Unbound);
+    }
+
+    /// An identity with only certs has no key, so no key finds it.
+    #[test]
+    fn a_certs_only_identity_has_no_key() {
+        let file = File::new(
+            "certonly",
+            &serde_json::json!({"alice": {"certs": [{"dns": "a.example"}]}}),
+        );
+        let ids = file.load();
+        assert_eq!(ids.find(alice().public()), None);
+        assert!(!ids.is_empty());
+    }
+
     #[test]
     fn an_empty_file_is_an_empty_index() {
         let file = File::new("empty", &serde_json::json!({}));
@@ -850,5 +1089,213 @@ pub(crate) mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         watcher.abort();
         assert_eq!(ids.owner(&alice().fingerprint).as_deref(), Some("bob"));
+    }
+
+    /// Decision 0016 §6 (crs-37p1): an extension's sections ride the same load, reload and
+    /// watcher as the identities, and a reload that fails changes nothing.
+    #[cfg(feature = "ext")]
+    mod ext_sections {
+        use super::*;
+        use chisel_core::ext::{
+            AuthMethod, Capability, Error, ExtPolicy, PolicyView, Principal, Section, SectionSpec,
+            ServerExtension, SessionCtx, SessionFacts,
+        };
+        use serde_json::{Value, json};
+
+        /// The section `fleet-x` holds: its `pool`, which must not start with `!`.
+        #[derive(Debug, PartialEq)]
+        struct Pool(String);
+
+        #[derive(Default)]
+        struct Fleet {
+            changed: Mutex<Vec<u64>>,
+        }
+
+        impl ServerExtension for Fleet {
+            fn capability(&self) -> Capability {
+                Capability::new("fleet-x", &[1])
+            }
+            fn init(&self, _: &Value) -> Result<(), Error> {
+                Ok(())
+            }
+            fn sections(&self) -> Vec<SectionSpec> {
+                vec![SectionSpec::new(&["fleet-x"])]
+            }
+            fn parse_section(
+                &self,
+                owner: &str,
+                _: &SectionSpec,
+                raw: &Value,
+            ) -> Result<Section, String> {
+                match raw["pool"].as_str() {
+                    Some(p) if !p.starts_with('!') => Ok(Section::new(Pool(p.to_owned()))),
+                    _ => Err(format!("{owner} has no usable pool")),
+                }
+            }
+            fn policy_changed(&self, view: &PolicyView) {
+                self.changed.lock().unwrap().push(view.generation());
+            }
+        }
+
+        fn fleet_file(tag: &str, pool: &str) -> File {
+            File::new(
+                tag,
+                &json!({"alice": {"keys": [alice().line], "fleet-x": {"pool": pool}}}),
+            )
+        }
+
+        fn open(
+            file: &File,
+            fleet: &Arc<Fleet>,
+            enabled: bool,
+            log: Logger,
+        ) -> Result<(Arc<Identities>, ExtPolicy), String> {
+            let registered: Vec<Arc<dyn ServerExtension>> = vec![fleet.clone()];
+            let on = if enabled {
+                registered.clone()
+            } else {
+                Vec::new()
+            };
+            let policy = ExtPolicy::new(&registered, &on);
+            let ids =
+                Identities::load_ext(file.path(), Arc::default(), log, None, None, policy.clone())?;
+            Ok((Arc::new(ids), policy))
+        }
+
+        fn ctx(policy: &ExtPolicy, auth: AuthMethod) -> SessionCtx {
+            let principal =
+                Principal::new("alice", alice().fingerprint.clone(), "ssh-ed25519", auth);
+            SessionCtx::new(1, Some(principal), SessionFacts::new(None, 1))
+                .with_policy(policy.store().handle("fleet-x"))
+        }
+
+        #[test]
+        fn the_sections_are_published_by_the_load_and_by_every_reload() {
+            let file = fleet_file("ext-reload", "a");
+            let fleet = Arc::new(Fleet::default());
+            let (ids, policy) = open(&file, &fleet, true, crate::log::stderr()).unwrap();
+            let ctx = ctx(&policy, AuthMethod::Key);
+            assert_eq!(ctx.section::<Pool>().unwrap().0, "a");
+            assert_eq!(ctx.generation(), 1);
+            file.rewrite(
+                &json!({"alice": {"keys": [alice().line], "fleet-x": {"pool": "b"}}}).to_string(),
+            );
+            ids.reload().unwrap();
+            assert_eq!(ctx.section::<Pool>().unwrap().0, "b");
+            assert_eq!(ctx.generation(), 2);
+            assert_eq!(*fleet.changed.lock().unwrap(), [1, 2]);
+        }
+
+        #[test]
+        fn a_reload_the_extension_refuses_keeps_the_identities_and_the_sections() {
+            let file = fleet_file("ext-refused", "a");
+            let fleet = Arc::new(Fleet::default());
+            let (ids, policy) = open(&file, &fleet, true, crate::log::stderr()).unwrap();
+            // The file would also drop alice's key for ci's, but the extension refuses it.
+            file.rewrite(
+                &json!({"ci": {"keys": [ci().line], "fleet-x": {"pool": "!x"}}}).to_string(),
+            );
+            let err = ids.reload().unwrap_err();
+            assert_eq!(
+                err,
+                "Invalid identities file: identity \"ci\": extension \"fleet-x\": section \
+                 \"fleet-x\": ci has no usable pool"
+            );
+            assert_eq!(ids.owner(&alice().fingerprint).as_deref(), Some("alice"));
+            assert_eq!(ids.owner(&ci().fingerprint), None);
+            let ctx = ctx(&policy, AuthMethod::Key);
+            assert_eq!(ctx.section::<Pool>().unwrap().0, "a");
+            assert_eq!(ctx.generation(), 1);
+        }
+
+        #[test]
+        fn a_section_of_an_extension_that_is_not_enabled_refuses_the_start() {
+            let file = fleet_file("ext-off", "a");
+            let err = open(
+                &file,
+                &Arc::new(Fleet::default()),
+                false,
+                crate::log::stderr(),
+            )
+            .expect_err("refused");
+            assert_eq!(
+                err,
+                "Invalid identities file: identity \"alice\": section \"fleet-x\" belongs to \
+                 extension \"fleet-x\", which is not enabled"
+            );
+        }
+
+        #[test]
+        fn a_password_session_has_no_section_even_under_a_key_identitys_name() {
+            let file = fleet_file("ext-password", "a");
+            let (_ids, policy) = open(&file, &Arc::default(), true, crate::log::stderr()).unwrap();
+            assert!(
+                ctx(&policy, AuthMethod::Password)
+                    .section::<Pool>()
+                    .is_none()
+            );
+        }
+
+        /// What a session's extension is handed reads the live sections (§6): the host gives
+        /// every context the store the identities publish into.
+        #[test]
+        fn a_sessions_extension_context_reads_what_the_identities_publish() {
+            let file = fleet_file("ext-host", "a");
+            let fleet = Arc::new(Fleet::default());
+            let (ids, policy) = open(&file, &fleet, true, crate::log::stderr()).unwrap();
+            let enabled: Vec<Arc<dyn ServerExtension>> = vec![fleet];
+            let host = crate::ext::Host::new(&enabled, std::time::Duration::from_secs(30), 8)
+                .with_policy(policy.store());
+            let who = crate::ext::Who {
+                id: 7,
+                principal: Some(Principal::new(
+                    "alice",
+                    alice().fingerprint.clone(),
+                    "ssh-ed25519",
+                    AuthMethod::Key,
+                )),
+                peer: None,
+                post_quantum: false,
+            };
+            let ctx = host.context(&who, "fleet-x", 1);
+            assert_eq!(ctx.section::<Pool>().unwrap().0, "a");
+            file.rewrite(
+                &json!({"alice": {"keys": [alice().line], "fleet-x": {"pool": "b"}}}).to_string(),
+            );
+            ids.reload().unwrap();
+            assert_eq!(
+                ctx.section::<Pool>().unwrap().0,
+                "b",
+                "the same context, live"
+            );
+        }
+
+        /// The watcher reloads the file like any change; a refused one is logged with the
+        /// extension's name and changes nothing.
+        #[tokio::test(start_paused = true)]
+        async fn the_watcher_logs_a_refused_section_and_keeps_the_last_good_one() {
+            let file = fleet_file("ext-watch", "a");
+            let (log, lines) = captured();
+            let (ids, policy) = open(&file, &Arc::default(), true, log).unwrap();
+            let watcher = tokio::spawn(ids.clone().watch());
+            file.rewrite(
+                &json!({"alice": {"keys": [alice().line], "fleet-x": {"pool": "!unusable"}}})
+                    .to_string(),
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            watcher.abort();
+            assert_eq!(
+                ctx(&policy, AuthMethod::Key).section::<Pool>().unwrap().0,
+                "a"
+            );
+            let lines = lines.lock().unwrap();
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains("Failed to reload the identities file")
+                        && l.contains("extension \"fleet-x\"")),
+                "{lines:?}"
+            );
+        }
     }
 }

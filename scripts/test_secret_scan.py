@@ -19,7 +19,7 @@ from workflow_jobs import WORKFLOWS, gate_problems, job, jobs, top
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / ".gitleaks.toml"
-WORKFLOW = WORKFLOWS / "secrets.yml"
+WORKFLOW = WORKFLOWS / "checks.yml"
 
 # A PEM private key block with its body, as a source literal, a JSON string or a file. A mention
 # of the header alone (a format string, a doc) has no body and is not key material.
@@ -113,6 +113,19 @@ class Config(unittest.TestCase):
                 ]
                 self.assertEqual(len(scoped), 1, f"{path} needs a private-key-only allowlist entry")
 
+    def test_the_tls_group_name_is_allowed_for_the_generic_api_key_rule_alone(self):
+        # `key exchange group: X25519MLKEM768` reads to the rule as `key` + a high-entropy
+        # token (crs-nuc5). The entry matches that name only, for that rule only.
+        blocks = re.split(r"(?m)^\[\[allowlists\]\]", self.text)[1:]
+        scoped = [
+            b
+            for b in blocks
+            if re.search(r'(?m)^targetRules\s*=\s*\["generic-api-key"\]\s*$', b)
+            and "X25519MLKEM768" in b
+            and re.search(r"(?m)^regexes\s*=", b)
+        ]
+        self.assertEqual(len(scoped), 1)
+
     def test_every_allowed_path_or_pattern_has_a_reason(self):
         for block in re.split(r"(?m)^\[\[allowlists\]\]", self.text)[1:]:
             self.assertRegex(block, r'(?m)^description\s*=\s*"[^"]{20,}"')
@@ -134,8 +147,8 @@ class Workflow(unittest.TestCase):
         self.assertIn("fetch-depth: 0", scan)
 
     def test_a_gate_always_reports(self):
-        self.assertEqual(list(jobs(self.text)), ["gitleaks", "gate"])
-        self.assertEqual(gate_problems(self.text, ["gitleaks"]), [])
+        self.assertIn("secrets-gate", jobs(self.text))
+        self.assertEqual(gate_problems(self.text, ["gitleaks"], "secrets-gate"), [])
 
 
 if __name__ == "__main__":

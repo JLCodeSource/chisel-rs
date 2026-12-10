@@ -1,32 +1,44 @@
 name: Rust
+# Everything that builds, tests or checks the Rust code, one workflow (crs-n0pf): the stable
+# toolchain checks, rustdoc, the vendored russh, the other operating systems and the real TUN
+# (`rust`, `doc`, `russh`, `os`, `tun`, Rust gate); the CI build (CI gate); the semver check
+# against crates.io (Semver gate); the TUN helper under sudo (TUN helper gate); the crates.io
+# dry run (Crates gate; the publish job stays in crates.yml); and the fuzz replay with its
+# short advisory run (Fuzz gate; the weekly long run is in nightly.yml).
+#
+# Each part keeps its own path filter, in a `<part>-changes` job, so the workflow always
+# starts and every gate always reports (crs-rgax). A push is filtered by the same job, from the
+# event's `before` (scripts/ci-gate, crs-n0pf), except the crates dry run, which runs on every
+# push to main and dev as before. The CI build and the fuzz run never ran on a push to main or
+# dev, so they skip it.
 on:
   # GitHub's merge queue tests queued PRs combined with dev (crs-mergequeue).
   merge_group:
   pull_request:
   push:
     branches: [main, dev, master]
-    paths: ["crates/**", "vendor/**", "fixtures/**", "Cargo.toml", "Cargo.lock", "Makefile", ".github/workflows/rust.yml"]
 permissions:
   contents: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  CARGO_TERM_COLOR: always
 jobs:
-  # Pull requests are filtered here, not on the trigger, so the workflow always starts and
-  # the gate below always reports (crs-rgax). Pushes keep the filter on the trigger.
   changes:
     name: Path filter
     runs-on: ubuntu-latest
     outputs:
       run: ${{ steps.filter.outputs.run }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 2
       - id: filter
         env:
           EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
           PATHS: '["crates/**", "vendor/**", "fixtures/**", "Cargo.toml", "Cargo.lock", "Makefile", ".github/workflows/rust.yml"]'
         run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
 
@@ -36,16 +48,16 @@ jobs:
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # A local ACME server for the --tls-domain test (never the real LetsEncrypt).
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
           check-latest: true
@@ -68,44 +80,42 @@ jobs:
       - run: cargo test -p chisel-rs-client --features vpn
       - run: cargo clippy -p chisel-rs --all-targets --features vpn -- -D warnings
       - run: cargo test -p chisel-rs --features vpn --test tun_fd
+      # The additive, experimental `ext` feature (decision 0016) is off above: build and test it on too.
+      - run: cargo clippy -p chisel-rs --all-targets --features ext -- -D warnings
+      - run: cargo test -p chisel-rs --features ext
       # The embedding example (decision 0004) must keep running, not just compiling.
       - run: cargo run -p chisel-rs --example embed
       - name: Release binary is where the conformance matrix looks
         run: cargo build --release && test -x target/release/chisel && target/release/chisel --version
 
-  # The API docs as docs.rs renders them: a broken or private intra-doc link, a stray
-  # footnote or an unclosed HTML tag fails here instead of on docs.rs (crs-14d).
   doc:
     name: rustdoc (-D warnings)
     needs: changes
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: make doc
 
-  # The vendored russh fork's own suite (crs-5yd), so the patches in
-  # vendor/russh/CHISEL_PATCHES.md stay covered. vendor/russh is its own package, outside
-  # the workspace, with its own Cargo.lock and target dir. Nothing in it is skipped.
   russh:
     name: vendored russh tests
     needs: changes
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: vendor/russh
       # The agent tests spawn ssh-agent (openssh-client); russh_matches_openssh in
@@ -117,8 +127,6 @@ jobs:
       - run: cargo test --no-fail-fast
         working-directory: vendor/russh
 
-  # The same workspace on the other release platforms. Windows compiles core::signal's
-  # non-unix ctrl_c fallback (crs-o7t), which Linux never builds.
   os:
     name: build, clippy, test (${{ matrix.os }})
     needs: changes
@@ -129,16 +137,16 @@ jobs:
       matrix:
         os: [windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # tests/go_server.rs builds the upstream Go binary to interoperate with.
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
           check-latest: true
@@ -151,23 +159,24 @@ jobs:
       - run: cargo test -p chisel-rs-client --features vpn
       - run: cargo clippy -p chisel-rs --all-targets --features vpn -- -D warnings
       - run: cargo test -p chisel-rs --features vpn --test tun_fd
+      # The additive, experimental `ext` feature, on (decision 0016).
+      - run: cargo clippy -p chisel-rs --all-targets --features ext -- -D warnings
+      - run: cargo test -p chisel-rs --features ext
       - run: cargo build --release
 
-  # A real TUN, made as an admin would (crs-10g.4, decision 0007 §8): the unprivileged test
-  # process opens it by name. The test skips, with its reason, where no device is named.
   tun:
     name: real TUN (Linux)
     needs: changes
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Create the TUN once, as the admin step
         run: |
           sudo ip tuntap add dev chisel-ci0 mode tun user "$(id -un)"
@@ -178,16 +187,352 @@ jobs:
           CHISEL_TEST_TUN: chisel-ci0
         run: cargo test -p chisel-rs-client --features vpn --lib vpn::tun -- --nocapture
 
-  # The required check (docs/orchestration.md, "Branch protection"): passes when every job
-  # passed or the path filter skipped it, fails when one failed or was cancelled. always(),
-  # because a skipped gate would count as passing.
   gate:
     name: Rust gate
     needs: [changes, rust, doc, russh, os, tun]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci-gate verdict
+
+  ci-changes:
+    name: Path filter
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          PATHS_IGNORE: '["docs/**", "**/*.md"]'
+        run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
+
+  ci-test:
+    name: Build & Test
+    needs: ci-changes
+    if: needs.ci-changes.outputs.run == 'true'
+    strategy:
+      matrix:
+        go-version: ["stable"]
+        platform: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ matrix.go-version }}
+          check-latest: true
+          cache-dependency-path: upstream/chisel/go.sum
+      - name: Build
+        working-directory: upstream/chisel
+        run: go build -v -o /dev/null .
+      - name: Test
+        working-directory: upstream/chisel
+        run: go test -v ./...
+
+  ci-gate:
+    name: CI gate
+    needs: [ci-changes, ci-test]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci-gate verdict
+
+  semver-changes:
+    name: Path filter
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          PATHS: '["crates/**", "vendor/**", "Cargo.toml", "Cargo.lock", ".github/workflows/rust.yml"]'
+        run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
+
+  semver-checks:
+    name: chisel_rs API against crates.io
+    needs: semver-changes
+    if: needs.semver-changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-semver-checks@0.52.0
+      - run: cargo semver-checks --package chisel-rs --package chisel-rs-server --package chisel-rs-client --package chisel-rs-core
+      # The additive `vpn` feature (crs-10g.3) is off above. A feature the baseline lacks is
+      # ignored there, so this checks the API with it on against the same release. The same run
+      # covers the additive, experimental `ext` feature (decision 0016).
+      - run: cargo semver-checks --all-features --package chisel-rs --package chisel-rs-server --package chisel-rs-client --package chisel-rs-core
+
+  semver-gate:
+    name: Semver gate
+    needs: [semver-changes, semver-checks]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci-gate verdict
+
+  tun-changes:
+    name: Path filter
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          PATHS: '["crates/tun-helper/**", "Cargo.toml", "Cargo.lock", ".github/workflows/rust.yml"]'
+        run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
+
+  real-tun:
+    name: Real TUN under sudo
+    needs: tun-changes
+    if: needs.tun-changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build the test as the runner user, run it as root
+        run: |
+          set -o pipefail
+          exe=$(cargo test -p chisel-rs-tun-helper --test real_tun --no-run --message-format=json \
+            | python3 -c 'import json,sys; print([m["executable"] for m in map(json.loads, sys.stdin) if m.get("executable") and m["target"]["name"] == "real_tun"][0])')
+          ls -l /dev/net/tun
+          sudo "$exe" --nocapture 2>&1 | tee real_tun.log
+          # The test skips itself, saying why, without root or /dev/net/tun: a skip here is a failure.
+          if grep -q SKIPPED real_tun.log; then echo "the real-TUN test skipped itself"; exit 1; fi
+
+  tun-gate:
+    name: TUN helper gate
+    needs: [tun-changes, real-tun]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci-gate verdict
+
+  crates-changes:
+    name: Path filter
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          PATHS: '["**/Cargo.toml", "Cargo.lock", "**/build.rs", "**/README.md", "**/LICENSE", "vendor/russh/**", ".github/workflows/crates.yml", ".github/workflows/rust.yml", "scripts/publish-crates"]'
+        run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
+
+  dry-run:
+    name: Dry run
+    needs: crates-changes
+    if: (github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'merge_group') && needs.crates-changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    env:
+      REF: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Keep the workflow's publish script
+        run: cp scripts/publish-crates "$RUNNER_TEMP/publish-crates"
+      # The release tree replaces the workflow checkout at the workspace root.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ env.REF }}
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2  # zizmor: ignore[cache-poisoning] dry-run only, the publish job below builds nothing from this cache
+      - run: python3 "$RUNNER_TEMP/publish-crates" --dry-run --root .
+
+  crates-gate:
+    name: Crates gate
+    needs: [crates-changes, dry-run]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci-gate verdict
+
+  fuzz-changes:
+    name: Path filter
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          PATHS: '["crates/core/**", "crates/tunnel/**", "crates/server/**", "crates/cli/src/cmd/**", "vendor/**", "fixtures/**", "fuzz/**", "Cargo.toml", ".github/workflows/rust.yml"]'
+        run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
+
+  fuzz-replay:
+    name: replay seeds and regressions (stable)
+    needs: fuzz-changes
+    if: needs.fuzz-changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+      - run: cargo fmt --check
+        working-directory: fuzz
+      - run: cargo clippy --all-targets -- -D warnings
+        working-directory: fuzz
+      - run: cargo test
+        working-directory: fuzz
+
+  fuzz:
+    name: fuzz ${{ matrix.target }}
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    needs: fuzz-replay
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - remote
+          - config
+          - udp_frames
+          - http_head
+          - authfile
+          - go_regex
+          - extensions
+          - vpn_setup
+          - vpn_flow
+          - vpn_packets
+          - vpn_allow
+          - identities
+          - mappings_wire
+          - chain
+    env:
+      FUZZ_SECONDS: '60'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+          key: nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Seed the corpus from fixtures/
+        run: cargo run --example seed
+        working-directory: fuzz
+      - name: Build the instrumented target
+        run: cargo fuzz build ${{ matrix.target }}
+      - name: Replay the seeds and saved findings (deterministic)
+        run: |
+          mkdir -p fuzz/regressions/${{ matrix.target }}
+          cargo fuzz run ${{ matrix.target }} fuzz/corpus/${{ matrix.target }} fuzz/regressions/${{ matrix.target }} -- -runs=0
+      - name: Fuzz for ${{ env.FUZZ_SECONDS }} s (advisory)
+        id: random
+        # On pull requests a new random finding must not fail an unrelated change.
+        continue-on-error: true
+        run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=$FUZZ_SECONDS
+      - name: Report a random finding
+        if: always() && steps.random.outcome == 'failure'
+        run: |
+          echo "::warning title=fuzz ${{ matrix.target }}::random fuzzing found an input; see the fuzz-${{ matrix.target }}-crash artifact and docs/fuzzing.md"
+          {
+            echo "## fuzz ${{ matrix.target }}: random run found an input"
+            echo
+            echo "Advisory on pull requests (it does not fail the PR). The input is in the"
+            echo "\`fuzz-${{ matrix.target }}-crash\` artifact and its Base64 is in this job's log."
+            echo "Triage it against Go as docs/fuzzing.md describes."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the crashing input
+        if: always() && (steps.random.outcome == 'failure' || failure())
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-${{ matrix.target }}-crash
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+
+  fuzz-gate:
+    name: Fuzz gate
+    needs: [fuzz-changes, fuzz-replay, fuzz]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - env:

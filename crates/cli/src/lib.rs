@@ -80,7 +80,9 @@
 //! # Features
 //!
 //! `server` and `client` gate the [`server`] and [`client`] modules; `cli` builds the `chisel` binary and pulls in
-//! clap. All three are on by default. To embed one side only:
+//! clap. All three are on by default. Two additive features are off by default: `vpn` (the
+//! client's packet-device engine, [`client::vpn`]) and `ext` (the experimental extension API, `ext`).
+//! To embed one side only:
 //!
 //! ```toml
 //! chisel-rs = { version = "0.2", default-features = false, features = ["client"] }
@@ -100,6 +102,28 @@ pub mod log {
     pub use chisel_core::log::{Level, LogSink, Record};
 }
 
+/// The extension API (decision 0016): the types out-of-tree extensions share with the core.
+/// **Experimental**: until two extensions are built on it, a minor release may break it, with
+/// a changelog entry and a bumped [`API_LEVEL`](ext::API_LEVEL). Needs the `ext` feature (off
+/// by default).
+#[cfg(feature = "ext")]
+pub mod ext {
+    pub use chisel_core::ext::{
+        API_LEVEL, AuthMethod, BoxFuture, Capability, Decision, Error, ExtChannel, MAX_CHANNELS,
+        MAX_PAYLOAD, PolicyView, Principal, Refusal, RefusalCode, Reply, Section, SectionSpec,
+        ServerExtension, SessionCtx, SessionFacts,
+    };
+}
+
+// With the `ext` feature off the module does not exist; this fails to compile unless so.
+#[cfg_attr(
+    not(feature = "ext"),
+    doc = "```compile_fail,E0432
+use chisel_rs::ext::Principal;
+```"
+)]
+mod ext_is_off_by_default {}
+
 /// A chisel server: Go's `server` package. Needs the `server` feature (on by default).
 #[cfg(feature = "server")]
 pub mod server {
@@ -111,7 +135,7 @@ pub mod server {
 pub mod client {
     pub use chisel_client::{
         Client, Config, Error, Hop, Mapping, MappingError, MappingLimits, MappingState,
-        MappingStats, TlsConfig,
+        MappingStats, Negotiated, TlsConfig,
     };
     pub use chisel_core::extensions::{Extensions, IdentityData};
 

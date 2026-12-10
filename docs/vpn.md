@@ -8,7 +8,7 @@ VPN mode.
 > **How this guide was checked.** The flags are spelled as `chisel server --help` and
 > `chisel client --help` print them. Every JSON example below is loaded by the identities parser in
 > a unit test (`crates/core/tests/vpn_guide.rs`). The flows in the worked examples are the ones the
-> engine and conformance tests exercise (see [Where it is tested](#8-where-it-is-tested)). The
+> engine and conformance tests exercise (see [Where it is tested](#10-where-it-is-tested)). The
 > command lines were not run by hand for this guide.
 
 ## 1. What it is
@@ -257,7 +257,100 @@ ask for less.
 - **Revocation.** Remove the key (or its `vpn` entry) from the identities file and reload. Sessions
   of a removed key close at once; a narrower `allow` applies to the next flow.
 
-## 8. Where it is tested
+## 8. Names in offered networks
+
+A client can offer a network **with its names**: `nas.home.lan` resolves on the offering client,
+with the resolver inside the offered network, never on the server. The server only sees the name.
+
+```
+chisel client --extended --vpn-offer 192.168.1.0/24@192.168.1.1+home.lan  <server>
+```
+
+The form is `NET[:PORTS][/PROTO]@RESOLVER[,..]+DOMAIN[,..]`; `@` and `+` are each optional. A
+suffix has two or more labels. Without `@`, the owner's own resolver is used.
+
+The server authorises the suffixes with `domains` on the identity's `offer` rule. A resolver bound
+to them in the file (`resolvers`) is what other clients are granted for split DNS:
+
+```json
+{
+  "lab": {
+    "keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA… lab"],
+    "vpn": {"offer": [{"to": "192.168.1.0/24", "domains": ["home.lan"], "resolvers": ["192.168.1.1"]}]}
+  },
+  "alice": {
+    "keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA… alice"],
+    "vpn": {"reach": [{"from": "lab", "to": "192.168.1.0/24"}]}
+  }
+}
+```
+
+- **The server's proxies** (`--vpn-offer-socks`, `--vpn-offer-http`) pass a name under an offered
+  suffix to its owner, which resolves it and dials; a name no offer answers for is refused
+  (SOCKS5 "address type not supported", HTTP 400). `@local` rules judge a name on the host rule, or
+  on a rule that covers the whole offered network; a `deny` that could cover any address of the
+  offer refuses it. `UDP ASSOCIATE` datagrams to a name are dropped.
+- **The owner's checks.** It resolves only names under the suffixes it offered, and drops every
+  answer outside its accepted offers, so a name cannot lead out of them.
+- **VPN clients** get a `Split` list in the setup reply: the suffixes of the offerers their `reach`
+  rules name, with the resolvers the file binds to them, when `reach` covers each resolver on udp
+  and tcp 53 and no `deny` stops it. Their engine asks those resolvers, longest suffix first, for a
+  name under it, through the VPN; other names use the granted `Dns`.
+- **Refusals** have their own codes in the offer reply: `domain-not-authorised`, `domain-overlap`
+  (the same or a nested suffix is held by another identity) and `resolver-outside-offer`. The
+  network is still accepted, without names.
+
+Library users call `Offer::with_names(resolvers, domains)`. Design: decision 0013 §15.
+
+## 9. Discovery of an offered LAN (mDNS and SSDP)
+
+Printers, casting targets, NAS boxes and Home Assistant announce themselves by multicast, which does
+not cross a routed VPN. An offering client can **relay** those announcements, without layer 2:
+
+```
+chisel client --extended --vpn-offer 192.168.1.0/24~mdns=_ipp._tcp;_airplay._tcp  <server>
+```
+
+The form is `NET[:PORTS][/PROTO]@RESOLVER+DOMAIN~KIND[,KIND][=TYPE;TYPE]`, with every part after
+the network optional. `KIND` is `mdns` or `ssdp`; `TYPE`s are mDNS service types (`_ipp._tcp`), SSDP
+`ST`/`NT` values (`upnp:rootdevice`) or `*`. With no types the **built-in list** applies: printers and
+scanners, casting (Chromecast, AirPlay), Home Assistant and web UIs. File sharing and remote login
+(`_smb`, `_ssh`, …) are never built in.
+
+**It is off unless the server says so.** The identity's `offer` rule allows it:
+
+```json
+{
+  "lab": {
+    "keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA… lab"],
+    "vpn": {"offer": [{"to": "192.168.1.0/24", "discovery": ["mdns"], "services": ["_ipp._tcp", "_airplay._tcp"]}]}
+  }
+}
+```
+
+`discovery` lists the kinds; `services` is the ceiling of types (absent: the built-in list). A request
+beyond the rule is refused **whole** with `discovery-not-authorised`; the network stays accepted
+without discovery.
+
+- **What crosses.** Only datagrams from hosts inside the offer, for allowlisted types, carrying only
+  addresses inside the offer (so a link-local-only answer is dropped), at most 20 a second per kind,
+  with repeats within 2 seconds collapsed. Nothing is rewritten.
+- **What goes back.** Only queries from VPN clients, sent from ports of the relay's own so answers
+  return by unicast and never loop; an answer from the VPN is never put on the LAN.
+- **What cannot work this way:** non-IP protocols, Wake-on-LAN, services that insist on being
+  on-link, DHCP, and a device that must appear on the LAN with its own MAC. These are layer 2
+  (decision 0014).
+- **Who sees it.** Only a consumer whose `reach` rule for the offerer says `"discovery": true`
+  (`{"reach": [{"from": "lab", "to": "192.168.1.0/24", "discovery": true}]}`), and only for the hosts
+  that rule covers: a `deny` entry hides the host it names. The consumer runs
+  `--vpn-discover ADDR`, the address of the local interface to put the answers on and to hear local
+  queries on. The server's hub re-checks every frame, so a client that lies about what it relays gets
+  nothing across. The emitter also drops an answer naming an address outside its granted routes.
+- IPv4 only for now (the IPv6 groups need an interface index).
+
+Library users call `Offer::with_discovery`. Design: decision 0013 §16.
+
+## 10. Where it is tested
 
 - **Engine and flows:** `crates/client/tests/vpn.rs` (TCP, UDP, ICMP, closed ports, MTU, IPv4 and
   IPv6, bulk transfer, idle expiry) against a real server.
@@ -265,4 +358,4 @@ ask for less.
   `crates/core/tests/vpn_guide.rs` (this guide's JSON).
 - **Server:** `crates/server/tests/handle.rs` (the domain rule) and the server's own VPN tests.
 - **Binaries:** the `conformance/ext` suite, run with `EXT=1 make ratchet`.
-- **Behaviour rows:** B-190 to B-197 in [behaviour.md](behaviour.md).
+- **Behaviour rows:** B-190 to B-197, B-370 to B-374 and B-380 to B-387 in [behaviour.md](behaviour.md).

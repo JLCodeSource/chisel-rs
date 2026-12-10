@@ -30,8 +30,13 @@ run `cargo publish` or `cargo login`, and never handle a crates.io token.
    the `vX.Y.Z` tag on that merge commit. `release.yml` builds the archives and drafts the
    GitHub release.
 2. Review the draft and publish it.
-3. The `release: published` event starts `Publish crates`. If the `crates-io` environment
-   requires approval, approve the run. The crates follow.
+3. The `release: published` event starts `Publish crates`. The `crates-io` environment
+   requires the maintainer's approval, so the publish job sits **waiting** (Actions → the
+   `Publish crates` run for the release, titled with the release name → Review deployments)
+   until it is approved. The crates follow. The event does fire for a draft that
+   `release.yml` created with `GITHUB_TOKEN` and a person then published (v0.3.0's run,
+   crs-5vip); a run that shows only the path filter and the gate and waits is that run, not a
+   missing trigger.
 
 The job, which only runs in `JLCodeSource/chisel-rs` (never from a fork):
 
@@ -53,7 +58,10 @@ brand-new crate names) is retried with a doubling backoff capped at 10 minutes, 
 all. After each upload it waits until the API shows the crate before publishing the next.
 
 To publish an existing release tag, or to resume a failed run, start the workflow by hand
-(Actions → Publish crates → Run workflow) with the tag, e.g. `v0.1.0`.
+(Actions → Publish crates → Run workflow) with the tag, e.g. `v0.1.0`. A `workflow_dispatch`
+run is no substitute for approving the release run, it is a second run: cancel the release
+run that is still waiting (or approve it too: it skips the crates already on crates.io), so
+no stale run stays pending.
 
 ### Which credential runs when
 
@@ -183,9 +191,9 @@ and cut a patch release if chisel-rs is affected.
 
 ## API compatibility
 
-The `chisel_rs` library API follows semver from 0.2: within 0.2.x, changes are additive
-(decision 0004, section 6). The `Semver` workflow
-([`.github/workflows/semver.yml`](../.github/workflows/semver.yml)) runs, on every pull
+The `chisel_rs` library API follows semver from 0.2: within a minor series, changes are additive
+(decision 0004, section 6). The `semver-checks` job of the `Rust` workflow
+([`.github/workflows/rust.yml`](../.github/workflows/rust.yml)) runs, on every pull
 request to and push to `dev` or `main` that touches Rust code or manifests:
 
 ```sh
@@ -193,7 +201,7 @@ cargo semver-checks --package chisel-rs --package chisel-rs-server --package chi
 ```
 
 It compares each crate with its newest release on crates.io, so the baseline moves on with
-each release. A breaking change fails it until the workspace version says 0.3. The
+each release. A breaking change fails it until the workspace version names the next minor. The
 `cargo-semver-checks` version is pinned in the workflow; run the same version locally.
 
 `chisel-rs-server`, `chisel-rs-client` and `chisel-rs-core` are checked only because
@@ -209,6 +217,11 @@ no stable API of their own. If the check flags an item of theirs that is not par
 narrow the check. `scripts/test_semver_checks.py` keeps `chisel_core::log` showing exactly
 the items `chisel_rs::log` re-exports. `chisel-rs-tunnel` and `chisel-rs-russh` are not
 checked, as `chisel_rs` re-exports nothing of theirs.
+
+The same all-features run covers the experimental `ext` feature (decision 0016): its types
+live in `chisel-rs-core`'s `ext` module, visible only with the feature on, and the baseline
+release has neither, so the check starts guarding them from the first release that has them.
+`API_LEVEL` is the promise of record while `ext` is experimental.
 
 One gap remains: the check cannot see a name dropped from the `pub use` lists in
 `crates/cli/src/lib.rs` (crs-t7mm).

@@ -7,11 +7,15 @@ report.
 """
 
 import socket
+import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import vpn_bench as vb
+from workflow_jobs import job
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -166,6 +170,49 @@ class Contenders(unittest.TestCase):
         self.assertEqual(ids["bench"]["vpn"]["allow"], ["10.99.0.1/32"])
 
 
+class WireGuard(unittest.TestCase):
+    def wg_set_calls(self):
+        """The `wg set` argument lists start_wireguard runs, with `run` recorded, not executed."""
+        calls = []
+        self.inputs = {}
+
+        def fake_run(*argv, **kw):
+            calls.append(list(argv))
+            self.inputs[tuple(argv)] = kw.get("input")
+            return SimpleNamespace(stdout="key\n", stderr="", returncode=0)
+
+        with tempfile.TemporaryDirectory() as work, mock.patch.object(vb, "run", fake_run):
+            vb.start_wireguard(SimpleNamespace(work=Path(work)))
+        return [c for c in calls if c[:3] == ["ip", "netns", "exec"] and c[4:6] == ["wg", "set"]]
+
+    def test_the_interface_options_come_before_the_peer(self):
+        # `wg set` takes the interface's own options (listen-port, private-key) first; after
+        # `peer KEY` every word is a peer option, and listen-port there is an error (crs-ysxe:
+        # the first Bench-VPN run failed every wireguard row on it).
+        calls = self.wg_set_calls()
+        self.assertEqual(len(calls), 2)
+        for argv in calls:
+            peer = argv.index("peer")
+            for option in ("private-key", "listen-port"):
+                if option in argv:
+                    self.assertLess(argv.index(option), peer, argv)
+
+    def test_the_private_key_goes_in_on_stdin_not_by_path(self):
+        # The second Bench-VPN run got `fopen: Permission denied` from wg on the key file in
+        # the work directory (crs-ysxe); standard input has no path to be refused.
+        for argv in self.wg_set_calls():
+            self.assertEqual(argv[argv.index("private-key") + 1], "/dev/stdin", argv)
+            self.assertEqual(self.inputs[tuple(argv)], "key\n")
+
+
+class Commands(unittest.TestCase):
+    def test_a_failed_command_says_why_in_the_error_that_reaches_the_report(self):
+        # The wireguard rows said "returned non-zero exit status 1" and nothing else.
+        with self.assertRaises(Exception) as caught:
+            vb.run("sh", "-c", "echo bad-$((6 * 7)) >&2; exit 3")  # the argv never spells it
+        self.assertIn("bad-42", str(caught.exception))
+
+
 class Report(unittest.TestCase):
     RESULTS = {
         "lan": {
@@ -198,10 +245,11 @@ class Report(unittest.TestCase):
 
 
 class Workflow(unittest.TestCase):
-    TEXT = (ROOT / ".github" / "workflows" / "vpn-bench.yml").read_text()
+    ALL = (ROOT / ".github" / "workflows" / "nightly.yml").read_text()
+    TEXT = job(ALL, "vpn-bench")
 
     def test_it_runs_by_hand_and_weekly_and_never_on_pull_requests(self):
-        head = self.TEXT.split("jobs:")[0]
+        head = self.ALL.split("jobs:")[0]
         self.assertIn("workflow_dispatch:", head)
         self.assertIn("schedule:", head)
         self.assertNotIn("pull_request", head)

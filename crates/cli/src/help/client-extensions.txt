@@ -12,7 +12,8 @@
                  its own network; names resolve through the resolvers the server
                  grants, else the OS's. Needs a server started with --extended --vpn
                  whose identities file gives this client's --identity a vpn entry.
-                 With it, no remote is needed.
+                 With it, no remote is needed; with nothing else to do, a VPN that
+                 cannot be set up ends the client with an error.
   --vpn-http     VPN in userspace mode, as --vpn-socks, with an HTTP proxy (CONNECT
                  only) on this local address; beside --vpn-socks or instead of it.
   --vpn-route    A network to reach through the VPN, such as 10.0.0.0/8 (repeatable);
@@ -29,3 +30,14 @@
                  client carries the device's packets and needs no privileges; addresses and
                  routes are the helper's or yours to apply (see docs/vpn-tun.md). With it,
                  no remote is needed; not with --vpn-socks or --vpn-http.
+  --require-pq   Offer only hybrid post-quantum key exchange: in SSH
+                 mlkem768x25519-sha256, in TLS X25519MLKEM768 or secp256r1MLKEM768, on
+                 every hop. A server that cannot do it fails the handshake ("--require-pq:
+                 the server offers no post-quantum key exchange") instead of the
+                 connection falling back to a classical exchange. Off by default.
+                 Needs --extended.
+  --quic         Ask the server for a QUIC data path over UDP, set up through the SSH
+                 session (a pinned certificate and a single-use token): encrypted and
+                 authenticated like the rest. TCP and forward UDP tunnels use it; if blocked
+                 the client says so and carries on over the websocket path. Off
+                 by default. Needs --extended and a server started with --quic.

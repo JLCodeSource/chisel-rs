@@ -63,3 +63,28 @@
                  How long an offer stays owned after its client's last session ends
                  (default 10m). Its flows fail at once meanwhile.
 
+  --require-pq   Offer only hybrid post-quantum key exchange: in SSH
+                 mlkem768x25519-sha256, in TLS (--tls-key, --tls-cert, --tls-domain)
+                 X25519MLKEM768 or secp256r1MLKEM768. A client that cannot do it fails the
+                 handshake instead of falling back to a classical exchange, so older
+                 clients (a Go chisel built on an old x/crypto, any TLS stack without
+                 ML-KEM) are refused. Off by default. Requires --extended.
+  --quic         Serve a QUIC data path on the UDP port with the TCP port's number. A
+                 client that asks (--quic) gets, over its SSH session, the endpoint, the
+                 SHA-256 of a generated self-signed certificate it pins, and a single-use
+                 token that attaches the connection to that session; with --require-pq
+                 only the hybrid post-quantum TLS groups are accepted. TCP and forward UDP
+                 tunnels then use it. Off by default. Requires --extended
+                 and --extension-domain.
+  --quic-advertise HOST:PORT
+                 The address to tell clients to use for QUIC, for a server whose UDP port
+                 is published elsewhere (default: the host the client used, with the UDP
+                 port). Requires --quic.
+
+  --tls-client-roots system
+                 Trust the operating system's roots for client certificates instead of
+                 --tls-ca (not both), for clients whose certificates come from a public CA.
+                 Only identities-file certs entries with an exact uri or dns SAN (or a
+                 fingerprint or spki pin) can match, and a certificate must carry the
+                 clientAuth extended key usage. Warned at every start: any certificate
+                 chaining to a public CA is verified. Needs --identities. Requires --extended.

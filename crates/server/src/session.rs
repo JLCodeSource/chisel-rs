@@ -23,7 +23,6 @@ use russh::{Channel, ChannelOpenFailure};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
-use tokio_rustls::TlsAcceptor;
 
 use crate::acme::Manager;
 
@@ -51,7 +50,7 @@ pub async fn serve(
     options: Options,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), String> {
-    let config = Arc::new(ssh_config(key)?);
+    let config = Arc::new(ssh_config(key, options.require_pq)?);
     let mut sessions = JoinSet::new();
     let mut count = 0;
     let (stop, stopped) = tokio::sync::watch::channel(false);
@@ -99,7 +98,7 @@ fn advertised_methods(keys: bool) -> russh::MethodSet {
 }
 
 /// The SSH server settings: chisel's banner and the chisel host key.
-fn ssh_config(key: &HostKey) -> Result<server::Config, String> {
+fn ssh_config(key: &HostKey, require_pq: bool) -> Result<server::Config, String> {
     Ok(server::Config {
         server_id: russh::SshId::Standard(
             format!("SSH-{}-server", chisel_tunnel::PROTOCOL_VERSION).into(),
@@ -110,7 +109,7 @@ fn ssh_config(key: &HostKey) -> Result<server::Config, String> {
         methods: advertised_methods(false),
         auth_rejection_time: FAILED_LOGIN_WAIT,
         auth_rejection_time_initial: Some(PROBE_REFUSAL_WAIT),
-        preferred: chisel_tunnel::ssh::preferred(),
+        preferred: chisel_tunnel::ssh::preferred_for(require_pq),
         host_key_signer: Some(key.signer()),
         ..Default::default()
     })
@@ -139,8 +138,13 @@ pub struct Options {
     pub reverse: bool,
     /// `--socks5`: serve the built-in SOCKS5 proxy on `socks` channels.
     pub socks5: bool,
+    /// `--require-pq`: offer only the hybrid post-quantum SSH key exchange.
+    pub require_pq: bool,
     /// `--extended`: what this server negotiates; `None` answers no offer (decision 0005).
     pub extensions: Option<Negotiation>,
+    /// The enabled extensions of the extension API (decision 0016); `None`: none.
+    #[cfg(feature = "ext")]
+    pub ext: Option<Arc<crate::ext::Host>>,
     /// Who may connect; empty means everybody.
     pub users: Arc<Users>,
     /// Key identities (decision 0006): `Some` only in extension mode with `--identities`.
@@ -153,6 +157,8 @@ pub struct Options {
     pub vpn_dns: Vec<std::net::IpAddr>,
     /// `--vpn-offer` (decision 0013): the networks clients offer. `None`: no offers.
     pub vpn_offers: Option<Arc<crate::vpn::Offers>>,
+    /// `--quic` (decision 0008, amendment 1): the QUIC listener. `None`: no QUIC path.
+    pub quic: Option<Arc<crate::quic::Quic>>,
     /// `CHISEL_UDP_MAX_SIZE`, `_MAX_CONNS` and `_DEADLINE`: the limits of UDP forwarding on
     /// `chisel` channels, reverse UDP listeners and VPN UDP flows, read once at start.
     pub udp: Limits,
@@ -171,8 +177,8 @@ pub struct Options {
 /// How a connection's TLS is terminated.
 #[derive(Clone)]
 pub enum Tls {
-    /// `--tls-key`/`--tls-cert`: one fixed certificate.
-    Static(TlsAcceptor),
+    /// `--tls-key`/`--tls-cert`: one certificate, reloaded when its files change (crs-3j2z).
+    Static(Arc<crate::live_tls::LiveTls>),
     /// `--tls-domain`: certificates ordered on demand from an ACME CA.
     Acme(Arc<Manager>),
 }
@@ -209,13 +215,17 @@ impl Default for Options {
             ws_buff_size: 0,
             reverse: false,
             socks5: false,
+            require_pq: false,
             extensions: None,
+            #[cfg(feature = "ext")]
+            ext: None,
             users: Arc::default(),
             identities: None,
             mappings: None,
             vpn: None,
             vpn_dns: Vec::new(),
             vpn_offers: None,
+            quic: None,
             udp: Limits::default(),
             tls: None,
             backend: None,
@@ -233,6 +243,14 @@ struct Origin {
     /// The address's slot among its unauthenticated connections (B-204), until it logs in.
     pending: Option<crate::throttle::Pending>,
     stop: Stop,
+    /// The TLS key-exchange group the connection negotiated; `None` without TLS.
+    tls_group: Option<String>,
+}
+
+/// The name of the TLS key-exchange group `conn` negotiated, as `X25519MLKEM768`.
+fn tls_group(conn: &tokio_rustls::rustls::ServerConnection) -> Option<String> {
+    conn.negotiated_key_exchange_group()
+        .map(|g| chisel_core::tls::group_label(g.name()).to_owned())
 }
 
 async fn connection(
@@ -268,16 +286,21 @@ async fn connection(
         ip,
         pending,
         stop,
+        tls_group: None,
     };
     match options.tls.clone() {
-        Some(Tls::Static(acceptor)) => {
+        Some(Tls::Static(live)) => {
             let tls = within(
                 options.head_timeout,
                 "the TLS handshake",
-                acceptor.accept(tcp),
+                live.acceptor().accept(tcp),
             )
             .await?
             .map_err(|e| e.to_string())?;
+            let origin = Origin {
+                tls_group: tls_group(tls.get_ref().1),
+                ..origin
+            };
             session(config, tls, options, origin).await
         }
         Some(Tls::Acme(manager)) => match manager.accept(tcp).await.inspect_err(|e| {
@@ -286,7 +309,13 @@ async fn connection(
                 .log
                 .unprefixed(format_args!("http: TLS handshake error from {peer}: {e}"));
         })? {
-            Some(tls) => session(config, tls, options, origin).await,
+            Some(tls) => {
+                let origin = Origin {
+                    tls_group: tls_group(tls.get_ref().1),
+                    ..origin
+                };
+                session(config, tls, options, origin).await
+            }
             None => Ok(()),
         },
         None => session(config, tcp, options, origin).await,
@@ -320,6 +349,7 @@ where
         ip,
         pending,
         mut stop,
+        tls_group,
     } = origin;
     let mut stream = Prefixed::new(stream);
     let head = tokio::select! {
@@ -357,7 +387,7 @@ where
     // guard goes with the session, so a session that outlives the server logs it then.
     let hijacked = Hijacked(request);
     tokio::select! {
-        ended = tunnel_session(config, stream, &key, options, id, Source { peer, ip, pending }, hijacked) => ended,
+        ended = tunnel_session(config, stream, &key, options, id, Source { peer, ip, pending, tls_group }, hijacked) => ended,
         () = stopped(&mut stop) => Ok(()),
     }
 }
@@ -386,6 +416,7 @@ struct Source {
     peer: String,
     ip: Option<std::net::IpAddr>,
     pending: Option<crate::throttle::Pending>,
+    tls_group: Option<String>,
 }
 
 /// One chisel WebSocket session, from the upgrade to the SSH connection closing.
@@ -395,7 +426,12 @@ async fn tunnel_session<S>(
     key: &str,
     options: Options,
     id: u32,
-    Source { peer, ip, pending }: Source,
+    Source {
+        peer,
+        ip,
+        pending,
+        tls_group,
+    }: Source,
     hijacked: Hijacked,
 ) -> Result<(), String>
 where
@@ -405,6 +441,14 @@ where
         .await
         .map_err(|e| e.to_string())?;
     let log = options.log.clone();
+    if let Some(group) = tls_group {
+        // Extension mode may say more than Go's server; plain mode keeps its output.
+        if options.extensions.is_some() {
+            info!(log, "session#{id}: TLS key exchange group: {group}");
+        } else {
+            debug!(log, "session#{id}: TLS key exchange group: {group}");
+        }
+    }
     debug!(log, "session#{id}: Handshaking with {peer}...");
     let config_timeout = options.config_timeout;
     let first_request = Arc::new(AtomicBool::new(false));
@@ -428,12 +472,16 @@ where
             udp_flows: Arc::default(),
             live_flows: Default::default(),
             offering: None,
+            quic: None,
             first_request: first_request.clone(),
             authenticated: authenticated.clone(),
             opened: opened.clone(),
             conns: Arc::default(),
             tasks: JoinSet::new(),
             mappings: None,
+            #[cfg(feature = "ext")]
+            ext: None,
+            kex_logged: false,
         },
     )
     .await
@@ -545,6 +593,8 @@ enum Phase {
 }
 
 struct ChiselHandler {
+    /// Whether the session's key exchange has been logged (the initial one only).
+    kex_logged: bool,
     options: Options,
     /// Go's `session#N` counter, for log lines.
     id: u32,
@@ -571,6 +621,8 @@ struct ChiselHandler {
     live_flows: crate::vpn::LiveFlows,
     /// Set once this session has offered (0013 §2): the registry learns when it ends.
     offering: Option<OfferingSession>,
+    /// Set once this session asked for the QUIC endpoint (0008): the path ends with it.
+    quic: Option<crate::quic::QuicSession>,
     /// Set once the first request has arrived, to stop the config deadline.
     first_request: Arc<AtomicBool>,
     /// Notified once the client has authenticated: the config deadline starts then.
@@ -584,6 +636,9 @@ struct ChiselHandler {
     tasks: JoinSet<()>,
     /// Dynamic mappings, once agreed (decision 0011); dropped with the session.
     mappings: Option<crate::mappings::SessionMappings>,
+    /// The extensions this session agreed, once `config` is answered (decision 0016).
+    #[cfg(feature = "ext")]
+    ext: Option<crate::ext::Session>,
 }
 
 impl ChiselHandler {
@@ -601,11 +656,15 @@ impl ChiselHandler {
     }
 
     /// The `config` request: validate it, start the reverse listeners, reply.
-    fn handle_config(&mut self, payload: &[u8], session: &Session) -> GlobalRequestReply {
+    async fn handle_config(
+        &mut self,
+        payload: &[u8],
+        handle: server::Handle,
+    ) -> GlobalRequestReply {
         let id = self.id;
         if self.identity.is_some() && !negotiates_identity(payload) {
             // Decision 0006 §4: a key session must agree on `identity`; close it.
-            let handle = session.handle();
+            let handle = handle.clone();
             self.spawn(async move { hang_up(&handle).await });
             return self.refuse_config("identity extension not negotiated".into());
         }
@@ -636,7 +695,7 @@ impl ChiselHandler {
         for remote in cfg.remotes.into_iter().filter(|r| r.reverse) {
             self.spawn(bind_reverse(
                 self.options.log.clone(),
-                session.handle(),
+                handle.clone(),
                 remote,
                 self.options.udp,
                 format!("session#{id}: tun"),
@@ -649,22 +708,22 @@ impl ChiselHandler {
         if !self.options.keepalive.is_zero() {
             self.spawn(keep_alive(
                 self.options.log.clone(),
-                session.handle(),
+                handle.clone(),
                 self.id,
                 self.options.keepalive,
                 self.options.ping_timeout.unwrap_or(self.options.keepalive),
             ));
         }
-        let (reply, agreed) = self.answer(payload);
+        let (reply, agreed) = self.answer(payload).await;
         self.agreed = agreed.clone();
         if agreed.version(mappings_wire::CAPABILITY.name).is_some() {
-            self.start_mappings(session);
+            self.start_mappings(handle);
         }
         GlobalRequestReply::Success(reply)
     }
 
     /// Decision 0011: `mappings` was agreed, so this session serves mapping requests.
-    fn start_mappings(&mut self, session: &Session) {
+    fn start_mappings(&mut self, handle: server::Handle) {
         let (Some(hub), Some(ids), Some(principal), Some(domain)) = (
             self.options.mappings.clone(),
             self.options.identities.clone(),
@@ -683,7 +742,7 @@ impl ChiselHandler {
             crate::mappings::Link {
                 session: self.id,
                 log: self.options.log.clone(),
-                handle: session.handle(),
+                handle,
                 domain,
                 dial_timeout: self.options.dial_timeout,
             },
@@ -692,9 +751,9 @@ impl ChiselHandler {
 
     /// Decision 0005 §2-§3: an extended server answers an offer, and only an offer, so a Go
     /// client never sees a payload.
-    fn answer(&self, payload: &[u8]) -> (Vec<u8>, Extensions) {
-        let (id, log) = (self.id, &self.options.log);
-        let Some(ours) = &self.options.extensions else {
+    async fn answer(&mut self, payload: &[u8]) -> (Vec<u8>, Extensions) {
+        let (id, log) = (self.id, self.options.log.clone());
+        let Some(ours) = self.options.extensions.clone() else {
             return (Vec::new(), Extensions::default());
         };
         let Some(offer) = Offer::from_config(payload) else {
@@ -704,9 +763,12 @@ impl ChiselHandler {
             );
             return (Vec::new(), Extensions::default());
         };
-        let mut answer = Answer::select(&offer, &self.capabilities(ours), ours.domain.as_deref());
+        let mut answer = Answer::select(&offer, &self.capabilities(&ours), ours.domain.as_deref());
         self.add_identity_data(&mut answer);
         self.add_mappings_data(&mut answer);
+        #[cfg(feature = "ext")]
+        self.negotiate_extensions(&offer, ours.domain.as_deref(), &mut answer)
+            .await;
         let agreed = answer.agreed();
         if agreed.is_empty() {
             debug!(log, "session#{id}: compatible mode (no extensions agreed)");
@@ -726,8 +788,62 @@ impl ChiselHandler {
             .filter(|c| c.name != identities::CAPABILITY.name || self.identity.is_some())
             .filter(|c| c.name != mappings_wire::CAPABILITY.name || self.mapping_policy().is_some())
             .filter(|c| c.name != vpn::OFFER_CAPABILITY.name || self.options.vpn_offers.is_some())
+            .filter(|c| c.name != chisel_core::quic::CAPABILITY.name || self.options.quic.is_some())
+            // An extension of the extension API agrees through its own `accept`.
+            .filter(|c| !self.is_extension(c.name))
             .copied()
             .collect()
+    }
+
+    /// Whether `name` is an enabled extension of the extension API.
+    #[cfg(feature = "ext")]
+    fn is_extension(&self, name: &str) -> bool {
+        self.options
+            .ext
+            .as_ref()
+            .is_some_and(|host| host.owns(name))
+    }
+
+    #[cfg(not(feature = "ext"))]
+    fn is_extension(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// Decision 0016 §3: ask the enabled extensions that were offered to `accept`, and keep
+    /// what they agreed for the session.
+    #[cfg(feature = "ext")]
+    async fn negotiate_extensions(
+        &mut self,
+        offer: &Offer,
+        domain: Option<&str>,
+        answer: &mut Answer,
+    ) {
+        let Some(host) = self.options.ext.clone() else {
+            return;
+        };
+        let principal = self.identity.as_ref().map(|p| {
+            chisel_core::ext::Principal::new(
+                &p.name,
+                &p.fingerprint,
+                "ssh-ed25519",
+                chisel_core::ext::AuthMethod::Key,
+            )
+            .with_grants(
+                self.acl().is_some_and(|u| !u.addrs.is_empty()),
+                self.vpn_grant().is_some(),
+                self.mapping_policy().is_some(),
+            )
+        });
+        let who = crate::ext::Who {
+            id: self.id,
+            principal,
+            peer: self.peer.parse().ok(),
+            post_quantum: self.options.require_pq,
+        };
+        self.ext = Some(
+            host.negotiate(&who, offer, domain, answer, &self.options.log)
+                .await,
+        );
     }
 
     /// The session's mapping permission: a key identity's `mappings`, on a server with
@@ -843,6 +959,43 @@ impl ChiselHandler {
 }
 
 impl ChiselHandler {
+    /// `quic-endpoint@<domain>` for this session, when it agreed `quic` with a server that
+    /// listens for it: otherwise the request is unknown to it.
+    fn quic_wire_name(&self) -> Option<String> {
+        self.options.quic.as_ref()?;
+        self.agreed.version(chisel_core::quic::CAPABILITY.name)?;
+        Some(vpn::wire_name(
+            chisel_core::quic::ENDPOINT,
+            self.agreed.domain()?,
+        ))
+    }
+
+    /// `quic-endpoint@D` (0008 §3): the endpoint, the certificate hash and a single-use token
+    /// bound to this session. One QUIC connection per session: a second request is refused.
+    fn quic_endpoint(&mut self) -> GlobalRequestReply {
+        let Some(quic) = self.options.quic.clone() else {
+            return GlobalRequestReply::Failure(Vec::new());
+        };
+        if self.quic.is_some() {
+            return GlobalRequestReply::Failure(b"quic: busy".to_vec());
+        }
+        let exit = QuicExit {
+            options: self.options.clone(),
+            id: self.id,
+            identity: self.identity.clone(),
+            user: self.user.clone(),
+            conns: self.conns.clone(),
+        };
+        let serve: crate::quic::Serve = Arc::new(move |incoming| {
+            tokio::spawn(serve_quic_stream(exit.clone(), incoming));
+        });
+        let reply = quic.endpoint(self.id, serve).encode();
+        self.quic = Some(crate::quic::QuicSession::new(quic, self.id));
+        GlobalRequestReply::Success(reply)
+    }
+}
+
+impl ChiselHandler {
     /// `<name>@<domain>` for this session, when it agreed `vpn` with a VPN server (decision
     /// 0007 §2): otherwise the VPN's requests and channels are unknown to it.
     fn vpn_wire_name(&self, name: &str) -> Option<String> {
@@ -889,13 +1042,29 @@ impl ChiselHandler {
                 .as_ref()
                 .is_some_and(|g| g.policy.screen_host(&g.consumer(name), &g.global, ip))
         };
+        // Built from the file, like the routes: a hostile offerer's own say changes nothing.
+        let split = |g: &VpnGrant| {
+            let offerers = self
+                .options
+                .identities
+                .as_ref()
+                .map(|ids| ids.offerers())
+                .unwrap_or_default();
+            let offerers: Vec<(&str, &vpn::VpnPolicy)> =
+                offerers.iter().map(|(n, p)| (n.as_str(), p)).collect();
+            g.policy.split_dns(&offerers, &g.global)
+        };
         match crate::vpn::setup(
             grant.as_ref().map(|g| &g.policy),
             grant.as_ref().and_then(|g| g.addresses),
             &self.options.vpn_dns,
             screen,
             payload,
-        ) {
+        )
+        .map(|mut reply| {
+            reply.split = grant.as_ref().map(split).unwrap_or_default();
+            reply
+        }) {
             Ok(reply) => {
                 info!(
                     self.options.log,
@@ -913,6 +1082,62 @@ impl ChiselHandler {
                 GlobalRequestReply::Failure(e.into_bytes())
             }
         }
+    }
+
+    /// `vpn-disc@D` (0013 §16.8): an offering client's relay (`offer`) sends the answers it let
+    /// through and takes the queries; a consumer (`consume`) takes the answers it may see and
+    /// sends its queries. The hub re-checks every frame against the live offers and policy.
+    async fn open_discovery(
+        &mut self,
+        channel: Channel<Msg>,
+        data: &[u8],
+        reply: server::ChannelOpenHandle,
+    ) {
+        let (Some(offers), Some(principal), Some(ids)) = (
+            self.options.vpn_offers.clone(),
+            self.identity.clone(),
+            self.options.identities.clone(),
+        ) else {
+            reply.reject(prohibited("discovery not available")).await;
+            return;
+        };
+        let owner = data == vpn::DISC_OFFER;
+        if !owner && data != vpn::DISC_CONSUME {
+            reply.reject(prohibited("unknown discovery role")).await;
+            return;
+        }
+        let name = principal.name;
+        let (frames, mut inbox) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let attached = if owner {
+            offers.hub.attach_owner(&name, frames)
+        } else {
+            let (ids, who) = (ids.clone(), name.clone());
+            offers.hub.attach_consumer(
+                &name,
+                Arc::new(move || ids.vpn_grant(&who).map(|g| g.policy)),
+                frames,
+            )
+        };
+        reply.accept().await;
+        let (log, id) = (self.options.log.clone(), self.id);
+        self.spawn(async move {
+            let _attached = attached;
+            let hub = offers.hub.clone();
+            let held = |who: &str| offers.registry.lock().unwrap().offers_of(who);
+            let deliver = |body: Vec<u8>| {
+                let sent = if owner {
+                    hub.relay_answer(&name, &held(&name), &body)
+                } else {
+                    hub.relay_query(&name, &held, &body)
+                };
+                if let Some(why) = sent.dropped {
+                    debug!(log, "session#{id}: vpn: discovery frame dropped: {why:?}");
+                }
+                sent.to > 0
+            };
+            let _ = chisel_tunnel::packets::pump(channel.into_stream(), 1500, &mut inbox, deliver)
+                .await;
+        });
     }
 
     /// `vpn-packets@D` (0007 §2.2): one per session, after a successful setup.
@@ -1290,21 +1515,7 @@ impl ChiselHandler {
     /// `remotes` looked up by name (decision 0006 §5); `None` when authentication is off.
     /// A vanished identity allows nothing.
     fn acl(&self) -> Option<User> {
-        let Some(principal) = &self.identity else {
-            return self.user.clone();
-        };
-        let remotes = self
-            .options
-            .identities
-            .as_ref()
-            .and_then(|ids| ids.get(&principal.name))
-            .map(|i| i.remotes)
-            .unwrap_or_default();
-        Some(User {
-            name: principal.name.clone(),
-            pass: String::new(),
-            addrs: remotes,
-        })
+        acl_for(&self.options, &self.identity, &self.user)
     }
 
     /// Wait out the backoff of this source and username before judging an attempt (B-204).
@@ -1421,6 +1632,25 @@ fn revoked(principal: &Principal) -> String {
 impl Handler for ChiselHandler {
     type Error = russh::Error;
 
+    /// Logs the SSH key exchange the session agreed (crs-nuc5): an info line in extension
+    /// mode, a debug line in plain mode, and for the initial exchange only.
+    async fn kex_done(
+        &mut self,
+        names: &russh::Names,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if !self.kex_logged {
+            self.kex_logged = true;
+            let (log, id, kex) = (&self.options.log, self.id, names.kex.as_ref());
+            if self.options.extensions.is_some() {
+                info!(log, "session#{id}: SSH key exchange: {kex}");
+            } else {
+                debug!(log, "session#{id}: SSH key exchange: {kex}");
+            }
+        }
+        Ok(())
+    }
+
     /// Go checks for a removed user straight after the SSH handshake, before it waits for `config`.
     /// Then, like Go (`server_handler.go:82`), it logs `Verifying configuration` before any request.
     async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
@@ -1531,7 +1761,7 @@ impl Handler for ChiselHandler {
                 return Ok(GlobalRequestReply::Failure(Vec::new()));
             }
             let reply = if name == "config" {
-                self.handle_config(data, session)
+                self.handle_config(data, session.handle()).await
             } else {
                 self.refuse_config("server: expecting config request".into())
             };
@@ -1554,8 +1784,18 @@ impl Handler for ChiselHandler {
         {
             return Ok(self.vpn_setup(data));
         }
+        #[cfg(feature = "ext")]
+        if self.phase == Phase::Configured
+            && let Some(ext) = &self.ext
+            && let Some(reply) = ext.request(name, data).await
+        {
+            return Ok(reply);
+        }
         if self.phase == Phase::Configured && self.vpn_offer_wire_name().as_deref() == Some(name) {
             return Ok(self.vpn_offer(data, session.handle()));
+        }
+        if self.phase == Phase::Configured && self.quic_wire_name().as_deref() == Some(name) {
+            return Ok(self.quic_endpoint());
         }
         Ok(match (self.phase, name) {
             (Phase::Configured, "ping") => GlobalRequestReply::Success(b"pong".to_vec()),
@@ -1599,67 +1839,192 @@ impl Handler for ChiselHandler {
             self.open_udp_flow(channel, data, reply).await;
             return Ok(());
         }
+        if self.options.vpn_offers.is_some()
+            && self.vpn_wire_name(vpn::DISC).as_deref() == Some(typ)
+        {
+            self.open_discovery(channel, data, reply).await;
+            return Ok(());
+        }
+        #[cfg(feature = "ext")]
+        if let Some(ext) = &self.ext
+            && ext.owns(typ)
+        {
+            if let Some(job) = ext.open(channel, typ, data, reply).await {
+                self.spawn(job);
+            }
+            return Ok(());
+        }
         if typ != "chisel" {
             reply.reject(ChannelOpenFailure::UnknownChannelType).await;
             return Ok(());
         }
         // The channel's extra data is the raw destination "host:port".
-        let mut dest = String::from_utf8_lossy(data).into_owned();
-        let socks_udp = dest == chisel_tunnel::SOCKS_UDP_DESTINATION;
-        if socks_udp {
-            // UDP associations use the same capability and ACL token as TCP SOCKS.
-            dest = chisel_tunnel::SOCKS_DESTINATION.to_string();
-        }
-        let (addr, proto) = l4_proto(&dest);
-        let socks = addr == chisel_tunnel::SOCKS_DESTINATION;
-        if socks && !self.options.socks5 {
-            debug!(
-                self.options.log,
-                "session#{}: tun: Denied socks request, please enable socks", self.id
-            );
-            reply.reject(prohibited("SOCKS5 is not enabled")).await;
-            return Ok(());
-        }
-        // Re-resolve the user per channel, so authfile reloads reach connected clients
-        // (`server_handler.go:167-176`).
-        let allowed = if self.identity.is_some() {
-            channel_allowed(self.acl().as_ref(), &dest)
-        } else {
-            self.user.as_ref().is_none_or(|u| {
-                let live = self.options.users.get(&u.name);
-                live.is_some_and(|live| channel_allowed(Some(&live), &dest))
-            })
+        let dest = String::from_utf8_lossy(data).into_owned();
+        let exit = match judge(&self.options, self.id, &self.identity, &self.user, &dest) {
+            Ok(exit) => exit,
+            Err(text) => {
+                reply.reject(prohibited(text)).await;
+                return Ok(());
+            }
         };
-        if !allowed {
-            info!(self.options.log, "Denied connection to {addr} (ACL)");
-            reply.reject(prohibited("access denied")).await;
-            return Ok(());
+        match exit {
+            Exit::Socks { udp } => {
+                reply.accept().await;
+                let limits = chisel_tunnel::socks_udp_limits(&|k| std::env::var(k).ok());
+                self.spawn(async move {
+                    let stream = channel.into_stream();
+                    let _ = if udp {
+                        chisel_tunnel::serve_socks_udp(stream, limits).await
+                    } else {
+                        chisel_tunnel::serve_socks(stream).await
+                    };
+                });
+                return Ok(());
+            }
+            Exit::Udp(addr) => {
+                // No dial: the target is a datagram endpoint, reached per flow.
+                reply.accept().await;
+                let limits = self.options.udp;
+                self.spawn(async move {
+                    let _ = chisel_tunnel::udp::handle(channel.into_stream(), &addr, limits).await;
+                });
+                return Ok(());
+            }
+            Exit::Dial(dest) => {
+                self.dial_and_pipe(channel, reply, &dest, "tun", None).await;
+            }
         }
-        if socks {
-            reply.accept().await;
-            let limits = chisel_tunnel::socks_udp_limits(&|k| std::env::var(k).ok());
-            self.spawn(async move {
-                let stream = channel.into_stream();
-                let _ = if socks_udp {
-                    chisel_tunnel::serve_socks_udp(stream, limits).await
-                } else {
-                    chisel_tunnel::serve_socks(stream).await
-                };
-            });
-            return Ok(());
-        }
-        if proto == "udp" {
-            // No dial: the target is a datagram endpoint, reached per flow.
-            reply.accept().await;
-            let limits = self.options.udp;
-            self.spawn(async move {
-                let _ = chisel_tunnel::udp::handle(channel.into_stream(), &addr, limits).await;
-            });
-            return Ok(());
-        }
-        self.dial_and_pipe(channel, reply, &dest, "tun", None).await;
         Ok(())
     }
+}
+
+/// What an exit-side request for a destination turned out to be (decision 0008 §5 runs the
+/// same procedure for a QUIC stream as for a `chisel` channel).
+enum Exit {
+    /// The built-in SOCKS5 server; `udp` for an association.
+    Socks { udp: bool },
+    /// A UDP endpoint, reached per flow (no dial).
+    Udp(String),
+    /// A TCP destination to dial.
+    Dial(String),
+}
+
+/// The exit side's decision for `dest`: SOCKS enabled, then the live ACL of the session's user
+/// or identity (re-resolved on every request, so authfile reloads reach connected clients,
+/// `server_handler.go:167-176`). `Err` is the text the entry side is refused with.
+fn judge(
+    options: &Options,
+    id: u32,
+    identity: &Option<Principal>,
+    user: &Option<User>,
+    dest: &str,
+) -> Result<Exit, &'static str> {
+    let mut dest = dest.to_owned();
+    let socks_udp = dest == chisel_tunnel::SOCKS_UDP_DESTINATION;
+    if socks_udp {
+        // UDP associations use the same capability and ACL token as TCP SOCKS.
+        dest = chisel_tunnel::SOCKS_DESTINATION.to_string();
+    }
+    let (addr, proto) = l4_proto(&dest);
+    let socks = addr == chisel_tunnel::SOCKS_DESTINATION;
+    if socks && !options.socks5 {
+        debug!(
+            options.log,
+            "session#{id}: tun: Denied socks request, please enable socks"
+        );
+        return Err("SOCKS5 is not enabled");
+    }
+    let allowed = if identity.is_some() {
+        channel_allowed(acl_for(options, identity, user).as_ref(), &dest)
+    } else {
+        user.as_ref().is_none_or(|u| {
+            let live = options.users.get(&u.name);
+            live.is_some_and(|live| channel_allowed(Some(&live), &dest))
+        })
+    };
+    if !allowed {
+        info!(options.log, "Denied connection to {addr} (ACL)");
+        return Err("access denied");
+    }
+    Ok(if socks {
+        Exit::Socks { udp: socks_udp }
+    } else if proto == "udp" {
+        Exit::Udp(addr)
+    } else {
+        Exit::Dial(dest)
+    })
+}
+
+/// A session's address ACL: `remotes` of its key identity looked up by name (decision 0006
+/// §5; a vanished identity allows nothing), or its password user; `None` without authentication.
+fn acl_for(options: &Options, identity: &Option<Principal>, user: &Option<User>) -> Option<User> {
+    let Some(principal) = identity else {
+        return user.clone();
+    };
+    let remotes = options
+        .identities
+        .as_ref()
+        .and_then(|ids| ids.get(&principal.name))
+        .map(|i| i.remotes)
+        .unwrap_or_default();
+    Some(User {
+        name: principal.name.clone(),
+        pass: String::new(),
+        addrs: remotes,
+    })
+}
+
+/// The exit side of one QUIC stream (decision 0008 §5): the same decision as a channel, with
+/// the answer going back as the stream's status byte. Only TCP and SOCKS CONNECT travel as
+/// streams; UDP flows ride datagrams; SOCKS UDP stays on SSH.
+async fn serve_quic_stream(exit: QuicExit, incoming: chisel_tunnel::quic::Incoming) {
+    let (options, id) = (&exit.options, exit.id);
+    let dest = incoming.dest.clone();
+    debug!(options.log, "session#{id}: QUIC stream to {dest}");
+    match judge(options, id, &exit.identity, &exit.user, &dest) {
+        Err(text) => incoming.refuse(text).await,
+        Ok(Exit::Udp(addr)) => {
+            debug!(options.log, "session#{id}: QUIC flow to {dest}");
+            if let Ok(flow) = incoming.accept_flow().await {
+                let _ = chisel_tunnel::udp::handle(flow, &addr, options.udp).await;
+            }
+        }
+        Ok(Exit::Socks { udp: true }) => {
+            incoming.refuse("not available over quic").await;
+        }
+        Ok(Exit::Socks { udp: false }) => {
+            if let Ok(stream) = incoming.accept().await {
+                let _ = chisel_tunnel::serve_socks(stream).await;
+            }
+        }
+        Ok(Exit::Dial(dest)) => {
+            match chisel_tunnel::tcp::connect_within(&dest, options.dial_timeout).await {
+                Err(e) => {
+                    debug!(options.log, "session#{id}: tun: Failed to dial {dest}: {e}");
+                    incoming
+                        .refuse(&chisel_tunnel::tcp::dial_error_text(&dest, &e))
+                        .await;
+                }
+                Ok(mut conn) => {
+                    let Ok(mut stream) = incoming.accept().await else {
+                        return;
+                    };
+                    let report = |l: String| debug!(options.log, "session#{id}: tun: {l}");
+                    counted_pipe(&exit.conns, &mut stream, &mut conn, report).await;
+                }
+            }
+        }
+    }
+}
+
+/// What a session's QUIC streams need to be served as its channels are.
+#[derive(Clone)]
+struct QuicExit {
+    options: Options,
+    id: u32,
+    identity: Option<Principal>,
+    user: Option<User>,
+    conns: Arc<ConnCount>,
 }
 
 #[cfg(test)]
@@ -1698,7 +2063,7 @@ pub(crate) mod tests {
     #[test]
     fn ssh_uses_the_shared_preferences() {
         let key = chisel_core::keys::PrivateKey::from_seed(b"cipher").host_key();
-        let config = ssh_config(&key).unwrap();
+        let config = ssh_config(&key, false).unwrap();
         assert_eq!(
             format!("{:?}", config.preferred),
             format!("{:?}", chisel_tunnel::ssh::preferred())
@@ -1885,7 +2250,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn key_exchange_signs_through_the_host_key_signer() {
         let key = chisel_core::keys::PrivateKey::from_seed(b"signer").host_key();
-        let mut config = ssh_config(&key).unwrap();
+        let mut config = ssh_config(&key, false).unwrap();
         let signer = config.host_key_signer.take().expect("a host key signer");
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = calls.clone();
@@ -1993,7 +2358,7 @@ pub(crate) mod tests {
         ip: Option<std::net::IpAddr>,
     ) -> (client::Handle<Client>, tokio::sync::watch::Sender<bool>) {
         let key = chisel_core::keys::PrivateKey::from_seed(b"in-memory").host_key();
-        let config = Arc::new(ssh_config(&key).unwrap());
+        let config = Arc::new(ssh_config(&key, false).unwrap());
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
         let (stop_tx, stop) = tokio::sync::watch::channel(false);
         let origin = Origin {
@@ -2002,6 +2367,7 @@ pub(crate) mod tests {
             ip,
             pending: None,
             stop,
+            tls_group: None,
         };
         tokio::spawn(async move {
             let _ = session(config, server_io, options, origin).await;
@@ -3211,6 +3577,47 @@ pub(crate) mod tests {
             );
             let lines = lines.lock().unwrap().clone();
             assert!(lines.iter().any(|l| l.contains(&want)), "{lines:#?}");
+        }
+
+        /// 0013 §15.3: the setup reply carries `Split`, built from the identities file: the
+        /// suffixes of the offerers the client reaches, with the resolvers the file binds to
+        /// them; and a reload that removes the `reach` rule takes it away from the next setup.
+        #[tokio::test]
+        async fn setup_grants_the_split_resolvers_of_the_offerers_the_client_reaches() {
+            let doc = |reach: serde_json::Value| {
+                serde_json::json!({
+                    "alice": {"keys": [alice().line], "vpn": {"reach": reach}},
+                    "ci": {"keys": [ci().line], "vpn": {"offer": [{
+                        "to": "192.168.0.0/16",
+                        "domains": ["home.lan"],
+                        "resolvers": ["192.168.1.1"],
+                    }]}},
+                })
+            };
+            let reaching = serde_json::json!([{"from": "ci", "to": "192.168.0.0/16"}]);
+            let file = File::new("session-vpn-split", &doc(reaching));
+            let ids = file.load();
+            let (options, _egress) = vpn_server(&ids, crate::log::stderr());
+            let (handle, _, _stop) = configured(options, alice(), BOTH).await;
+            let setup = || async {
+                let reply = handle
+                    .global_request(&setup_request(), b"{}")
+                    .await
+                    .unwrap();
+                let GlobalRequestReply::Success(payload) = reply else {
+                    panic!("setup refused: {reply:?}");
+                };
+                serde_json::from_slice::<serde_json::Value>(&payload).unwrap()
+            };
+            assert_eq!(
+                setup().await["Split"],
+                serde_json::json!([{"Domain": "home.lan", "Resolvers": ["192.168.1.1"]}])
+            );
+            file.rewrite(
+                &doc(serde_json::json!([{"from": "ci", "to": "10.9.0.0/16"}])).to_string(),
+            );
+            ids.reload().unwrap();
+            assert!(setup().await.get("Split").is_none());
         }
 
         /// 0006 §8: with a VPN pool, the grant line names the addresses the client holds, so

@@ -25,26 +25,19 @@ from workflow_jobs import ROOT, condition, jobs, needs, top, workflow
 SCRIPT = ROOT / "scripts" / "ci-gate"
 ORCHESTRATION = ROOT / "docs" / "orchestration.md"
 
-# Workflow -> its gate job's name (the check a ruleset requires).
-GATES = {
-    "ci.yml": "CI gate",
-    "conformance.yml": "Conformance gate",
-    "crates.yml": "Crates gate",
-    "deny.yml": "Deny gate",
-    "fuzz.yml": "Fuzz gate",
-    "rust.yml": "Rust gate",
-    "semver.yml": "Semver gate",
-}
-# Real jobs the gate deliberately does not wait for, and why.
-NOT_GATED = {
-    # The coverage report is advisory and slow; the gate never waits for it (pf-wrt).
-    "conformance.yml": {"coverage"},
-    # Publishing runs only for a release or by hand, never on a pull request.
-    "crates.yml": {"publish"},
-}
-# Real jobs that are not path-filtered.
-UNFILTERED = {"crates.yml": {"publish"}}
-FILTERED_IF = "needs.changes.outputs.run == 'true'"
+# Each path-filtered part of a workflow: (file, its `changes` job, its gate job, the gate's name
+# (the check a ruleset requires), the real jobs the gate waits for). A file holds several parts
+# once workflows are merged (crs-n0pf), so a part's filter and gate carry a prefix.
+PARTS = [
+    ("rust.yml", "changes", "gate", "Rust gate", {"rust", "doc", "russh", "os", "tun"}),
+    ("rust.yml", "ci-changes", "ci-gate", "CI gate", {"ci-test"}),
+    ("rust.yml", "semver-changes", "semver-gate", "Semver gate", {"semver-checks"}),
+    ("rust.yml", "crates-changes", "crates-gate", "Crates gate", {"dry-run"}),
+    ("rust.yml", "fuzz-changes", "fuzz-gate", "Fuzz gate", {"fuzz-replay", "fuzz"}),
+    ("conformance.yml", "changes", "gate", "Conformance gate",
+     {"unit", "build", "combo", "extended-combo", "ext", "ratchet"}),
+    ("checks.yml", "deny-changes", "deny-gate", "Deny gate", {"deny"}),
+]
 STATUS_FUNCTIONS = re.compile(r"always\(\)|cancelled\(\)|failure\(\)|success\(\)")
 
 _script = []
@@ -59,21 +52,21 @@ def script():
 
 class Workflows(unittest.TestCase):
     def each(self):
-        """(workflow, gate name, text) for each gated workflow; callers open the subTest."""
-        return [(name, check, workflow(name)) for name, check in GATES.items()]
+        """(file, changes id, gate id, check, real jobs, text) per part; callers open the subTest."""
+        return [(f, c, g, check, real, workflow(f)) for f, c, g, check, real in PARTS]
 
     def test_pull_requests_always_start_the_workflow(self):
-        for name, _, text in self.each():
+        for name in sorted({f for f, *_ in PARTS}):
             with self.subTest(workflow=name):
-                m = re.search(r"(?ms)^  pull_request:\n(.*?)(?=^  \S|\Z)", top(text))
+                m = re.search(r"(?ms)^  pull_request:\n(.*?)(?=^  \S|\Z)", top(workflow(name)))
                 self.assertIsNotNone(m, "no pull_request trigger")
                 self.assertNotRegex(m.group(1), r"paths(-ignore)?:")
 
     def test_a_changes_job_filters_the_paths(self):
-        for name, _, text in self.each():
-            with self.subTest(workflow=name):
-                changes = jobs(text).get("changes")
-                self.assertIsNotNone(changes, "no `changes` job")
+        for name, c, _, check, _, text in self.each():
+            with self.subTest(part=check):
+                changes = jobs(text).get(c)
+                self.assertIsNotNone(changes, f"no `{c}` job")
                 self.assertEqual(needs(changes), [])
                 self.assertIn("fetch-depth: 2", changes)
                 self.assertIn("run: python3 scripts/ci-gate changes >> \"$GITHUB_OUTPUT\"", changes)
@@ -81,43 +74,59 @@ class Workflows(unittest.TestCase):
                 self.assertRegex(changes, r"\n          PATHS(_IGNORE)?: '\[.+\]'\n")
 
     def test_every_real_job_waits_for_the_filter(self):
-        for name, _, text in self.each():
-            with self.subTest(workflow=name):
+        for name, c, _, check, real, text in self.each():
+            with self.subTest(part=check):
                 all_jobs = jobs(text)
-                real = set(all_jobs) - {"changes", "gate"} - UNFILTERED.get(name, set())
+                filtered = f"needs.{c}.outputs.run == 'true'"
 
                 def reaches_changes(job_id):
                     deps = needs(all_jobs[job_id])
-                    return "changes" in deps or any(reaches_changes(d) for d in deps)
+                    return c in deps or any(reaches_changes(d) for d in deps)
 
                 for job_id in sorted(real):
                     with self.subTest(job=job_id):
                         body = all_jobs[job_id]
-                        if "changes" in needs(body):
-                            self.assertIn(FILTERED_IF, condition(body))
+                        if c in needs(body):
+                            self.assertIn(filtered, condition(body))
                         else:
                             self.assertTrue(reaches_changes(job_id), "not filtered")
                             # A status function would run it even when its filtered needs were skipped.
                             self.assertNotRegex(condition(body), STATUS_FUNCTIONS)
 
-    def test_the_gate_needs_every_real_job(self):
-        for name, check, text in self.each():
-            with self.subTest(workflow=name):
-                all_jobs = jobs(text)
-                g = all_jobs.get("gate")
-                self.assertIsNotNone(g, "no `gate` job")
-                self.assertIn(f"    name: {check}\n", g)
-                expected = set(all_jobs) - {"gate"} - NOT_GATED.get(name, set())
-                self.assertEqual(sorted(needs(g)), sorted(expected))
-                self.assertEqual(condition(g), "always()")
-                self.assertIn("NEEDS: ${{ toJSON(needs) }}", g)
-                self.assertIn("run: python3 scripts/ci-gate verdict", g)
+    def test_the_gate_needs_its_filter_and_every_real_job(self):
+        for name, c, g, check, real, text in self.each():
+            with self.subTest(part=check):
+                gate = jobs(text).get(g)
+                self.assertIsNotNone(gate, f"no `{g}` job")
+                self.assertIn(f"    name: {check}\n", gate)
+                self.assertEqual(sorted(needs(gate)), sorted(real | {c}))
+                self.assertEqual(condition(gate), "always()")
+                self.assertIn("NEEDS: ${{ toJSON(needs) }}", gate)
+                self.assertIn("run: python3 scripts/ci-gate verdict", gate)
+
+    def test_every_real_job_of_a_gated_workflow_is_gated_or_listed_here(self):
+        """A job added to rust.yml, conformance.yml or checks.yml must join a part or be listed."""
+        # The jobs no part gates: the TUN helper's (its own gate, tested in test_tun_helper.py),
+        # coverage (advisory and slow, pf-wrt) and the macOS and Windows lanes (not required).
+        apart = {
+            "rust.yml": {"tun-changes", "real-tun", "tun-gate", "semver-changes", "semver-gate",
+                         "ci-changes", "ci-gate", "crates-changes", "crates-gate", "fuzz-changes",
+                         "fuzz-gate", "changes", "gate"},
+            "conformance.yml": {"changes", "gate", "coverage", "platforms-changes", "platform", "e2e-changes", "topology",
+                "e2e-gate"},
+            "checks.yml": {"commit-lint", "scripts-tests", "codespell", "gitleaks", "secrets-gate",
+                           "deny-changes", "deny-gate", "analyze", "govulncheck-changes",
+                           "govulncheck-conformance", "govulncheck-upstream", "govulncheck-gate"},
+        }
+        for name, listed in apart.items():
+            parts = set().union(*(real for f, _, _, _, real in PARTS if f == name))
+            self.assertEqual(set(jobs(workflow(name))) - parts - listed, set(), name)
 
     def test_the_rulesets_require_every_gate(self):
         docs = ORCHESTRATION.read_text()
         section = docs[docs.index("## Branch protection") :]
         section = section[: section.index("\n## ", 1)]
-        for check in GATES.values():
+        for _, _, _, check, _ in PARTS:
             with self.subTest(check=check):
                 self.assertIn(f"`{check}`", section)
 
@@ -125,7 +134,7 @@ class Workflows(unittest.TestCase):
 def run(argv, env):
     out = io.StringIO()
     with redirect_stdout(out):
-        code = script().main(argv, env, changed_files=lambda: FILES)
+        code = script().main(argv, env, changed_files=lambda before=None: FILES)
     return code, out.getvalue()
 
 
@@ -185,6 +194,67 @@ class Changes(unittest.TestCase):
         for env in (pr, {**pr, "PATHS": "[]", "PATHS_IGNORE": "[]"}):
             with self.subTest(env=env), self.assertRaises(SystemExit):
                 run(["changes"], env)
+
+
+class PushChanges(unittest.TestCase):
+    """A push is filtered like a pull request when its job says where it started (crs-n0pf):
+    BEFORE is the event's `before`, and the changed files are BEFORE..HEAD."""
+
+    SHA = "1" * 40
+
+    def changes(self, env, files=FILES):
+        asked = []
+
+        def changed_files(before=None):
+            asked.append(before)
+            return files
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = script().main(["changes"], {"EVENT": "push", **env}, changed_files=changed_files)
+        return code, out.getvalue(), asked
+
+    def test_a_push_diffs_from_before_and_applies_the_paths(self):
+        env = {"BEFORE": self.SHA, "PATHS": '["crates/**"]'}
+        self.assertEqual(self.changes(env), (0, "run=true\n", [self.SHA]))
+        self.assertEqual(self.changes({**env, "PATHS": '["fuzz/**"]'}), (0, "run=false\n", [self.SHA]))
+
+    def test_a_push_applies_paths_ignore_too(self):
+        env = {"BEFORE": self.SHA, "PATHS_IGNORE": '["docs/**", "crates/**"]'}
+        self.assertEqual(self.changes(env)[1], "run=false\n")
+        self.assertEqual(self.changes({**env, "PATHS_IGNORE": '["docs/**"]'})[1], "run=true\n")
+
+    def test_a_new_branch_or_a_force_push_runs_everything_without_a_diff(self):
+        for before in ("", "0" * 40):
+            with self.subTest(before=before):
+                env = {"BEFORE": before, "PATHS": '["fuzz/**"]'}
+                self.assertEqual(self.changes(env), (0, "run=true\n", []))
+
+    def test_a_before_that_cannot_be_diffed_runs_everything(self):
+        env = {"BEFORE": self.SHA, "PATHS": '["fuzz/**"]'}
+        self.assertEqual(self.changes(env, files=None)[1], "run=true\n")
+
+    def test_a_push_can_have_its_own_filter(self):
+        env = {"BEFORE": self.SHA, "PATHS": '["nope/**"]', "PUSH_PATHS_IGNORE": '["docs/**"]'}
+        self.assertEqual(self.changes(env)[1], "run=true\n")
+
+    def test_a_push_job_without_before_still_runs_always(self):
+        self.assertEqual(self.changes({"PATHS": '["fuzz/**"]'}), (0, "run=true\n", []))
+
+    def test_the_git_diff_of_a_push_names_before_and_falls_back_to_none(self):
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            raise script().subprocess.CalledProcessError(128, cmd)
+
+        real = script().subprocess.run
+        script().subprocess.run = fake_run
+        try:
+            self.assertIsNone(script().git_changed_files(self.SHA))
+        finally:
+            script().subprocess.run = real
+        self.assertIn(["git", "diff", "--name-only", "--no-renames", self.SHA, "HEAD"], calls)
 
 
 class Verdict(unittest.TestCase):

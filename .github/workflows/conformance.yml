@@ -1,11 +1,17 @@
 name: Conformance
+# Linux conformance (Conformance gate), the macOS and Windows lanes, and the container topology
+# suite e2e/ (E2E gate): everything that runs the built binaries against each other (crs-n0pf).
 on:
   # GitHub's merge queue tests queued PRs combined with dev (crs-mergequeue).
   merge_group:
   pull_request:
   push:
     branches: [main, dev, master]
-    paths-ignore: ["docs/**", "**/*.md"]
+  # The macOS and Windows lanes and the e2e suite (below) also run nightly and by hand.
+  schedule:
+    - cron: "23 2 * * *" # nightly, 02:23 UTC: the macOS and Windows lanes
+    - cron: "17 3 * * *" # nightly, 03:17 UTC: the container topology suite
+  workflow_dispatch: {}
 permissions:
   contents: read
 concurrency:
@@ -19,21 +25,24 @@ concurrency:
 # extension mode (EXTENDED=1, gated by "ratchet" against the same expectations),
 # and "ext" runs and gates the extension suite, conformance/ext (EXT=1).
 jobs:
-  # Pull requests are filtered here, not on the trigger, so the workflow always starts and
-  # the gate below always reports (crs-rgax). Pushes keep the filter on the trigger.
+  # Pull requests and pushes are filtered here, not on the trigger, so the workflow always
+  # starts and the gate below always reports (crs-rgax, crs-n0pf). The nightly and manual runs
+  # are for the macOS and Windows lanes only.
   changes:
     name: Path filter
+    if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     outputs:
       run: ${{ steps.filter.outputs.run }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 2
       - id: filter
         env:
           EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
           PATHS_IGNORE: '["docs/**", "**/*.md"]'
         run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
 
@@ -43,10 +52,10 @@ jobs:
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
           check-latest: true
@@ -65,21 +74,21 @@ jobs:
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
           check-latest: true
           cache-dependency-path: upstream/chisel/go.sum
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: mkdir -p bins && (cd upstream/chisel && go build -o ../../bins/chisel-go .)
       - run: cargo build --release && cp target/release/chisel bins/chisel-rust
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: chisel-bins
           path: bins/
@@ -94,15 +103,15 @@ jobs:
       matrix:
         combo: [go-go, rust-go, go-rust, rust-rust]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
           check-latest: true
           cache-dependency-path: conformance/go.sum
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: chisel-bins
           path: bins
@@ -120,7 +129,7 @@ jobs:
         env:
           COMBO: ${{ matrix.combo }}
         run: cd conformance && go run ./cmd/summary
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: conformance-results-${{ matrix.combo }}
@@ -136,15 +145,15 @@ jobs:
       matrix:
         combo: [go-go, rust-go, go-rust, rust-rust]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
           check-latest: true
           cache-dependency-path: conformance/go.sum
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: chisel-bins
           path: bins
@@ -163,7 +172,7 @@ jobs:
           EXTENDED: 1
           COMBO: ${{ matrix.combo }}
         run: cd conformance && go run ./cmd/summary
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: conformance-extended-results-${{ matrix.combo }}
@@ -175,15 +184,15 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
           check-latest: true
           cache-dependency-path: conformance/go.sum
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: chisel-bins
           path: bins
@@ -209,7 +218,7 @@ jobs:
         env:
           EXT: 1
         run: cd conformance && go run ./cmd/ratchet
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: conformance-ext-results
@@ -222,15 +231,15 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.run == 'true' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
           check-latest: true
           cache-dependency-path: conformance/go.sum
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: conformance-results-*
           path: conformance/results
@@ -239,7 +248,7 @@ jobs:
         run: cd conformance && go run ./cmd/summary
       - name: Ratchet gate
         run: cd conformance && go run ./cmd/ratchet
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: conformance-extended-results-*
           path: conformance/results/extended
@@ -248,7 +257,7 @@ jobs:
         env:
           EXTENDED: 1
         run: cd conformance && go run ./cmd/summary && go run ./cmd/ratchet
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: conformance-results
@@ -260,10 +269,10 @@ jobs:
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
           check-latest: true
@@ -274,7 +283,7 @@ jobs:
         run: make coverage
       - name: Upload coverage report
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: go-coverage
           path: conformance/coverage/
@@ -288,7 +297,159 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci-gate verdict
+
+  # The four-combo conformance matrix on macos-latest and windows-latest (crs-82p), each with its
+  # own ratchet (CONFORMANCE_OS: conformance/expectations/<os>/). Linux, above, stays the gate
+  # for pull requests; these lanes run nightly, on pushes to main and dev, by hand, and on pull
+  # requests that change this workflow or a platform's expectations. docs/conformance-platforms.md.
+  platforms-changes:
+    name: Path filter (macOS and Windows)
+    if: github.event_name != 'merge_group' && (github.event_name != 'schedule' || github.event.schedule == '23 2 * * *')
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          PATHS: '[".github/workflows/conformance.yml", "conformance/expectations/macos/**", "conformance/expectations/windows/**"]'
+          PUSH_PATHS_IGNORE: '["docs/**", "**/*.md"]'
+        run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
+
+  platform:
+    name: Conformance (${{ matrix.lane }})
+    needs: platforms-changes
+    if: needs.platforms-changes.outputs.run == 'true' && (github.event_name != 'push' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            lane: macos
+            exe: ""
+          - os: windows-latest
+            lane: windows
+            exe: ".exe"
+    defaults:
+      run:
+        shell: bash
+    env:
+      CONFORMANCE_OS: ${{ matrix.lane }}
+      CHISEL_GO_BIN: ${{ github.workspace }}/bins/chisel-go${{ matrix.exe }}
+      CHISEL_RUST_BIN: ${{ github.workspace }}/target/release/chisel${{ matrix.exe }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          check-latest: true
+          cache-dependency-path: |
+            conformance/go.sum
+            upstream/chisel/go.sum
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build the Go and Rust binaries
+        run: |
+          mkdir -p bins
+          (cd upstream/chisel && go build -o "$CHISEL_GO_BIN" .)
+          cargo build --release
+          "$CHISEL_GO_BIN" --version && "$CHISEL_RUST_BIN" --version
+      # Every test runs twice (COUNT=2) so the ratchet can tell a flaky test from a failing one.
+      # A failing go-go run is not fatal here: the platform's ratchet below is the gate.
+      - name: Run the four combos
+        env:
+          COUNT: 2
+        run: cd conformance && { go run ./cmd/matrix || echo "::notice::matrix reported failures; the ratchet decides"; }
+      - name: Failing tests
+        if: always()
+        run: cd conformance && go run ./cmd/summary
+      - name: Platform ratchet (conformance/expectations/${{ matrix.lane }})
+        run: cd conformance && go run ./cmd/ratchet
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: platform-results-${{ matrix.lane }}
+          path: conformance/results/${{ matrix.lane }}/
+          retention-days: 14
+
+  # The container topology suite, e2e/ (docs/e2e-containers.md): chisel across isolated Docker networks.
+  e2e-changes:
+    name: Path filter
+    if: github.event_name != 'schedule' || github.event.schedule == '17 3 * * *'
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          PATHS: '["crates/**", "vendor/**", "upstream/chisel/**", "e2e/**", "Cargo.toml", "Cargo.lock", "Makefile", ".github/workflows/conformance.yml"]'
+        run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
+
+  topology:
+    name: Topology scenarios
+    needs: e2e-changes
+    if: needs.e2e-changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          check-latest: true
+          cache-dependency-path: |
+            upstream/chisel/go.sum
+            e2e/go.mod
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The runner's glibc is what the Rust binary links against, so the containers use its release.
+      - name: The scenarios, across the isolated networks
+        env:
+          E2E_LOGS: ${{ github.workspace }}/e2e-logs
+        run: make e2e
+      - name: The negative control fails on a flattened topology
+        run: make e2e-flat
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: e2e-container-logs
+          path: e2e-logs/
+          retention-days: 7
+
+  e2e-gate:
+    name: E2E gate
+    needs: [e2e-changes, topology]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - env:
