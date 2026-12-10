@@ -878,6 +878,23 @@ mod tests {
         assert_eq!((&x, &y), (b"a", b"bb"));
     }
 
+    /// SSH puts no small cap on the channels a session holds open, so an attached connection
+    /// must not either: a browser behind a SOCKS remote holds dozens of tunnels at once.
+    #[tokio::test]
+    async fn an_attached_connection_holds_many_tunnels_open_at_once() {
+        let (_l, conn) = attached_with_handler().await;
+        let mut open = Vec::new();
+        for n in 0..64 {
+            let tunnel = tokio::time::timeout(
+                Duration::from_secs(5),
+                open_tunnel(&conn, &format!("t{n}:1")),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("tunnel {n} waited for stream credit"));
+            open.push(tunnel.unwrap());
+        }
+    }
+
     #[tokio::test]
     async fn without_a_handler_a_valid_tunnel_request_is_refused() {
         let (l, mut rx) = bind(Settings::default());
