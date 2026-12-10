@@ -191,7 +191,7 @@ and cut a patch release if chisel-rs is affected.
 
 ## API compatibility
 
-The `chisel_rs` library API follows semver from 0.2: within 0.2.x, changes are additive
+The `chisel_rs` library API follows semver from 0.2: within a minor series, changes are additive
 (decision 0004, section 6). The `semver-checks` job of the `Rust` workflow
 ([`.github/workflows/rust.yml`](../.github/workflows/rust.yml)) runs, on every pull
 request to and push to `dev` or `main` that touches Rust code or manifests:
@@ -201,7 +201,7 @@ cargo semver-checks --package chisel-rs --package chisel-rs-server --package chi
 ```
 
 It compares each crate with its newest release on crates.io, so the baseline moves on with
-each release. A breaking change fails it until the workspace version says 0.3. The
+each release. A breaking change fails it until the workspace version names the next minor. The
 `cargo-semver-checks` version is pinned in the workflow; run the same version locally.
 
 `chisel-rs-server`, `chisel-rs-client` and `chisel-rs-core` are checked only because

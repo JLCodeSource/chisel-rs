@@ -6,10 +6,10 @@ Only the latest minor release of chisel-rs gets security fixes.
 
 | Version | Supported |
 | ------- | --------- |
-| 0.3.x   | yes |
+| 0.4.x   | yes |
 | older   | no |
 
-A fix ships as a patch release of the supported minor (for example 0.3.1).
+A fix ships as a patch release of the supported minor (for example 0.4.1).
 
 ## Reporting a vulnerability
 

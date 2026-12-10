@@ -7,6 +7,7 @@ It is published on crates.io as `chisel-rs-russh` (its lib is still `russh`), se
 `docs/publishing.md`; the manifest changes for that are package metadata only, plus an
 empty `[workspace]` table so cargo never looks for a workspace above it (crs-4vzw).
 `chisel-rs-russh` 0.65.4 carried patches 1 to 12; 0.65.5 (chisel-rs 0.2.0) adds 13 to 16.
+0.65.6 (chisel-rs 0.4.0) adds 17.
 The fork's version is no longer russh's: its patch number goes up with each republish.
 
 Every chisel change is listed below with the test that drives it, so each can be
@@ -172,7 +173,7 @@ nothing, so a chisel server could not say which key exchange a session negotiate
 `server::Handler::kex_done(names, session)` (default: nothing) runs after each completed key
 exchange, the initial one and every rekey, with the agreed `Names`; the shared secret is left out,
 as no server code needs it. chisel logs the agreed exchange at connect (`--require-pq`, crs-nuc5).
-Unreleased: it goes out with the next `chisel-rs-russh` republish. Test:
+Released in 0.65.6. Test:
 `tests/test_server_kex_done.rs`.
 
 ## Running the suite

@@ -73,8 +73,8 @@
                  client that asks (--quic) gets, over its SSH session, the endpoint, the
                  SHA-256 of a generated self-signed certificate it pins, and a single-use
                  token that attaches the connection to that session; with --require-pq
-                 only the hybrid post-quantum TLS groups are accepted. TCP tunnels then use it
-                 (UDP remotes stay on the websocket path). Off by default. Requires --extended
+                 only the hybrid post-quantum TLS groups are accepted. TCP and forward UDP
+                 tunnels then use it. Off by default. Requires --extended
                  and --extension-domain.
   --quic-advertise HOST:PORT
                  The address to tell clients to use for QUIC, for a server whose UDP port
