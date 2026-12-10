@@ -172,7 +172,7 @@ async fn without_a_live_grant_admin_is_not_agreed_and_the_channel_is_unknown() {
 /// Without `--admin` nothing is offered, whatever the identities say.
 #[tokio::test]
 async fn a_node_without_admin_never_agrees_it() {
-    let node = node("off", &people());
+    let node = node("never", &people());
     let (handle, answer, _stop) = login(options(&node, false), alice()).await;
     assert_eq!(answer["Accept"], json!({"identity": 1}));
     assert!(Admin::open(&handle).await.is_err());
