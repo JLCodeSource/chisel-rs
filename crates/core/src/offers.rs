@@ -100,17 +100,56 @@ impl FromStr for Offer {
 
     fn from_str(s: &str) -> Result<Offer, String> {
         let invalid = |why: &str| format!("invalid offer {s:?}: {why}");
-        match Rule::parse_target(s.trim()).map_err(|why| invalid(&why))? {
+        // `NET[:PORTS][/PROTO]`, then `@RESOLVER[,..]`, then `+DOMAIN[,..]`; the last two are
+        // each optional (0013 §15.1).
+        let (rest, domains) = match s.trim().split_once('+') {
+            Some((rest, list)) => (rest, Some(list)),
+            None => (s.trim(), None),
+        };
+        let (target, resolvers) = match rest.split_once('@') {
+            Some((target, list)) => (target, Some(list)),
+            None => (rest, None),
+        };
+        let resolvers = resolvers
+            .map(|list| parse_list(list, parse_resolver))
+            .transpose()
+            .map_err(|why| invalid(&why))?
+            .unwrap_or_default();
+        let domains = domains
+            .map(|list| parse_list(list, parse_suffix))
+            .transpose()
+            .map_err(|why| invalid(&why))?
+            .unwrap_or_default();
+        match Rule::parse_target(target.trim()).map_err(|why| invalid(&why))? {
             (Dest::Net(net), ports, proto) => Ok(Offer {
                 net,
                 ports,
                 proto,
-                resolvers: Vec::new(),
-                domains: Vec::new(),
+                resolvers,
+                domains,
             }),
             (Dest::Any, ..) => Err(invalid("expected a network, not *")),
             (Dest::Host(_), ..) => Err(invalid("expected a network, not a host name")),
         }
+    }
+}
+
+/// Each comma-separated item of `list`, read by `parse`.
+fn parse_list<T>(list: &str, parse: impl Fn(&str) -> Result<T, String>) -> Result<Vec<T>, String> {
+    list.split(',').map(parse).collect()
+}
+
+fn parse_resolver(s: &str) -> Result<IpAddr, String> {
+    s.parse()
+        .map_err(|_| format!("resolver {s:?} is not an address"))
+}
+
+/// A DNS suffix an offer answers for: two or more labels, never a wildcard.
+fn parse_suffix(s: &str) -> Result<String, String> {
+    let claim = crate::policy::parse_domain_claim(s)?;
+    match claim.strip_prefix("*.") {
+        Some(_) => Err("an offer names a suffix, not a wildcard".into()),
+        None => Ok(claim),
     }
 }
 
@@ -122,6 +161,14 @@ impl fmt::Display for Offer {
         }
         if let Some(proto) = self.proto {
             write!(f, "/{proto}")?;
+        }
+        let join = |list: &[String]| list.join(",");
+        if !self.resolvers.is_empty() {
+            let resolvers: Vec<String> = self.resolvers.iter().map(ToString::to_string).collect();
+            write!(f, "@{}", join(&resolvers))?;
+        }
+        if !self.domains.is_empty() {
+            write!(f, "+{}", join(&self.domains))?;
         }
         Ok(())
     }
@@ -1218,6 +1265,46 @@ mod tests {
     }
 
     // ---- names in offers (0013 §15, crs-8q30) ----
+
+    /// 0013 §15.1: `NET[:PORTS][/PROTO]@RESOLVER[,..]+DOMAIN[,..]`, as `--vpn-offer` writes
+    /// it; each of `@` and `+` is optional, and Display writes it back.
+    #[test]
+    fn an_offer_reads_and_writes_its_resolvers_and_domains() {
+        let o = offer("10.8.0.0/16:53,443/tcp@10.8.0.2,10.8.0.3+Home.Lan,corp.example");
+        assert_eq!(
+            (o.resolvers(), o.domains()),
+            (
+                &[ip("10.8.0.2"), ip("10.8.0.3")][..],
+                &["home.lan".to_owned(), "corp.example".to_owned()][..]
+            )
+        );
+        assert_eq!(
+            o.to_string(),
+            "10.8.0.0/16:53,443/tcp@10.8.0.2,10.8.0.3+home.lan,corp.example"
+        );
+        let bare = offer("10.8.0.0/16+home.lan");
+        assert!(bare.resolvers().is_empty());
+        assert_eq!(bare.to_string(), "10.8.0.0/16+home.lan");
+        assert_eq!(offer("10.8.0.0/16").to_string(), "10.8.0.0/16");
+    }
+
+    #[test]
+    fn a_bad_resolver_or_domain_is_an_invalid_offer() {
+        for bad in [
+            "10.8.0.0/16@nas+home.lan",
+            "10.8.0.0/16@+home.lan",
+            "10.8.0.0/16@10.8.0.2+",
+            "10.8.0.0/16+lan",
+            "10.8.0.0/16+home.lan,",
+            "10.8.0.0/16+*.home.lan",
+        ] {
+            let e = bad.parse::<Offer>().unwrap_err();
+            assert!(
+                e.starts_with(&format!("invalid offer {bad:?}: ")),
+                "{bad}: {e}"
+            );
+        }
+    }
 
     /// An `offer` rule in its object form, with the suffixes and resolvers it may claim.
     fn named_rule(to: &str, domains: &[&str], resolvers: &[&str]) -> Rule {

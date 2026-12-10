@@ -31,6 +31,16 @@ use crate::log::{debug, info};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offer(pub(crate) chisel_core::offers::Offer);
 
+impl Offer {
+    /// The offer answering for the DNS suffixes `domains` (such as `home.lan`), whose names
+    /// the client resolves with `resolvers`, addresses inside the offered network; with no
+    /// resolver it uses the OS's. The server must authorise the suffixes (0013 §15.1).
+    #[must_use]
+    pub fn with_names(self, resolvers: Vec<IpAddr>, domains: Vec<String>) -> Offer {
+        Offer(self.0.with_names(resolvers, domains))
+    }
+}
+
 impl FromStr for Offer {
     type Err = String;
 
@@ -794,6 +804,19 @@ mod tests {
 
     /// 0013 §15.2: the owner resolves the name with the offer's resolver and dials an address
     /// inside the offer; the server never sees it.
+    /// 0013 §15.1: the public `Offer` can name resolvers and suffixes, in code or in the
+    /// `--vpn-offer` form, and both say the same.
+    #[test]
+    fn an_offer_names_its_resolvers_and_suffixes_in_code_or_text() {
+        let coded = "10.8.0.0/16"
+            .parse::<Offer>()
+            .unwrap()
+            .with_names(vec!["10.8.0.2".parse().unwrap()], vec!["home.lan".into()]);
+        let text: Offer = "10.8.0.0/16@10.8.0.2+home.lan".parse().unwrap();
+        assert_eq!(coded, text);
+        assert_eq!(coded.to_string(), "10.8.0.0/16@10.8.0.2+home.lan");
+    }
+
     #[tokio::test]
     async fn a_name_flow_is_resolved_by_the_owner_and_dialled() {
         let target = echo_server().await;

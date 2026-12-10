@@ -320,6 +320,7 @@ pub fn setup(
         routes: grant(&request.routes, &policy.routable_prefixes()),
         mtu: granted_mtu(request.mtu),
         dns,
+        split: Vec::new(),
     })
 }
 
