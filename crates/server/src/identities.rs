@@ -28,6 +28,13 @@ pub(crate) struct ExtPolicy;
 pub(crate) struct Staged;
 
 #[cfg(not(feature = "ext"))]
+impl Staged {
+    fn with_global(self, _: Arc<Lists>) -> Staged {
+        self
+    }
+}
+
+#[cfg(not(feature = "ext"))]
 impl ExtPolicy {
     fn parse(
         &self,
@@ -211,12 +218,13 @@ impl Identities {
                 );
             }
         }
+        let global = Arc::new(global.unwrap_or_default());
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = Snapshot {
             identities,
             addresses,
-            global: Arc::new(global.unwrap_or_default()),
+            global: global.clone(),
         };
-        self.ext.publish(staged);
+        self.ext.publish(staged.with_global(global));
         self.generation.send_modify(|g| *g += 1);
         Ok(())
     }
