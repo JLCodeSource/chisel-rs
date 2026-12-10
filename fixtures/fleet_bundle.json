@@ -1,0 +1,271 @@
+{
+  "schema": "chisel-rs/fleet-bundle/v1",
+  "domain": "chisel.test",
+  "node": "SHA256:nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+  "keys": {
+    "alice": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFAcumn9XUE7zFV2E7TZPb1RodeFgej5Anux+nmm1Wiq alice",
+    "bob": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILzI329gjHzZAkPIE0FY2/9Fgq6Rj4zRz6hEswJQ1jBw bob",
+    "token": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIM6xJmmTEQxT283mM3C4ALJC27B7FiUPrhPg+ps2bEDLAAAABHNzaDo= token"
+  },
+  "canonical": [
+    {
+      "name": "sorted-keys",
+      "input": "{\"b\":1,\"a\":{\"d\":2,\"c\":[3,1,2]}}",
+      "canonical": "{\"a\":{\"c\":[3,1,2],\"d\":2},\"b\":1}"
+    },
+    {
+      "name": "whitespace",
+      "input": " {\n\t\"a\" : [ 1 , { } , [ ] , null , true , false ] }\r\n",
+      "canonical": "{\"a\":[1,{},[],null,true,false]}"
+    },
+    {
+      "name": "integers",
+      "input": "[0,-1,9223372036854775807,-9223372036854775808,18446744073709551615]",
+      "canonical": "[0,-1,9223372036854775807,-9223372036854775808,18446744073709551615]"
+    },
+    {
+      "name": "escapes",
+      "input": "[\"\\u0041\\/\\\"\\\\\\b\\f\\n\\r\\t\\u0001\\u001F\\u007f\\u2028<>&\"]",
+      "canonical": "[\"A/\\\"\\\\\\b\\f\\n\\r\\t\\u0001\\u001f <>&\"]"
+    },
+    {
+      "name": "non-ascii-keys-by-code-point",
+      "input": "{\"\\ud83d\\ude00\":1,\"\\uff01\":2,\"z\":3,\"\\u00e9\":4,\"Z\":5}",
+      "canonical": "{\"Z\":5,\"z\":3,\"é\":4,\"！\":2,\"😀\":1}"
+    },
+    {
+      "name": "duplicate-key",
+      "input": "{\"a\":1,\"a\":2}",
+      "error": true
+    },
+    {
+      "name": "nested-duplicate-key",
+      "input": "[{\"a\":{\"b\":1,\"b\":1}}]",
+      "error": true
+    },
+    {
+      "name": "duplicate-key-by-escape",
+      "input": "{\"a\":1,\"\\u0061\":2}",
+      "error": true
+    },
+    {
+      "name": "fraction",
+      "input": "[1.5]",
+      "error": true
+    },
+    {
+      "name": "exponent",
+      "input": "[1e3]",
+      "error": true
+    },
+    {
+      "name": "negative-zero",
+      "input": "-0",
+      "error": true
+    },
+    {
+      "name": "too-large",
+      "input": "18446744073709551616",
+      "error": true
+    },
+    {
+      "name": "trailing-data",
+      "input": "{} {}",
+      "error": true
+    },
+    {
+      "name": "lone-surrogate",
+      "input": "\"\\ud800\"",
+      "error": true
+    }
+  ],
+  "bundles": [
+    {
+      "name": "one-signer",
+      "signers": [
+        "alice"
+      ],
+      "document": {
+        "format": 1,
+        "fleet": "home",
+        "target": "SHA256:nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+        "seq": 42,
+        "prev": "sha256:abababababababababababababababababababababababababababababababab",
+        "issued": "2026-12-07T10:00:00Z",
+        "not_after": "2026-12-07T10:15:00Z",
+        "config": {
+          "vpn": {
+            "allow": [
+              "10.99.0.0/24"
+            ]
+          },
+          "identities": {
+            "ops-laptop": {
+              "mappings": {
+                "max": 5
+              }
+            }
+          }
+        },
+        "signatures": [
+          {
+            "key": "SHA256:vjqp8aA+2qO75Ro55Ng+x4Jyr0O6sXyreytX2UPhXZM",
+            "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgUBy6af1dQTvMVXYTtNk9vVGh14\nWB6PkCe7H6eabVaKoAAAAfY2hpc2VsLWZsZWV0LWJ1bmRsZUBjaGlzZWwudGVzdAAAAAAA\nAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAECzlhis9zqFzvVRh8EHy1FgAvsXis\nMBtREgdMYuE4wa0IFAZnMntkHAg/QVW1NI9h0mU6FtnPQl+iOk/F4a7JwO\n-----END SSH SIGNATURE-----\n"
+          }
+        ]
+      },
+      "signed_bytes": "{\"config\":{\"identities\":{\"ops-laptop\":{\"mappings\":{\"max\":5}}},\"vpn\":{\"allow\":[\"10.99.0.0/24\"]}},\"fleet\":\"home\",\"format\":1,\"issued\":\"2026-12-07T10:00:00Z\",\"not_after\":\"2026-12-07T10:15:00Z\",\"prev\":\"sha256:abababababababababababababababababababababababababababababababab\",\"seq\":42,\"target\":\"SHA256:nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn\"}",
+      "hash": "sha256:8cfdad6a04540a59a98818722201d89b5081ca4d7e9cfe0416843e4d8fda93d6"
+    },
+    {
+      "name": "two-signers",
+      "signers": [
+        "alice",
+        "bob"
+      ],
+      "document": {
+        "format": 1,
+        "fleet": "home",
+        "target": "SHA256:nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+        "seq": 42,
+        "prev": "sha256:abababababababababababababababababababababababababababababababab",
+        "issued": "2026-12-07T10:00:00Z",
+        "not_after": "2026-12-07T10:15:00Z",
+        "config": {
+          "vpn": {
+            "allow": [
+              "10.99.0.0/24"
+            ]
+          },
+          "identities": {
+            "ops-laptop": {
+              "mappings": {
+                "max": 5
+              }
+            }
+          }
+        },
+        "signatures": [
+          {
+            "key": "SHA256:vjqp8aA+2qO75Ro55Ng+x4Jyr0O6sXyreytX2UPhXZM",
+            "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgUBy6af1dQTvMVXYTtNk9vVGh14\nWB6PkCe7H6eabVaKoAAAAfY2hpc2VsLWZsZWV0LWJ1bmRsZUBjaGlzZWwudGVzdAAAAAAA\nAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAECzlhis9zqFzvVRh8EHy1FgAvsXis\nMBtREgdMYuE4wa0IFAZnMntkHAg/QVW1NI9h0mU6FtnPQl+iOk/F4a7JwO\n-----END SSH SIGNATURE-----\n"
+          },
+          {
+            "key": "SHA256:0iZ40N5tmQkU8c4NH0JFGHaDRevok2uKdArhQoSxt70",
+            "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgvMjfb2CMfNkCQ8gTQVjb/0WCrp\nGPjNHPqESzAlDWMHAAAAAfY2hpc2VsLWZsZWV0LWJ1bmRsZUBjaGlzZWwudGVzdAAAAAAA\nAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEB3BxYzZnJW5cOF4aQ5T/m5S930kS\n8vVlG+Kosx13Mk4piArK0BS1001arH9ZSTggd8On4nH+5LRfpaYYn+vZUK\n-----END SSH SIGNATURE-----\n"
+          }
+        ]
+      },
+      "signed_bytes": "{\"config\":{\"identities\":{\"ops-laptop\":{\"mappings\":{\"max\":5}}},\"vpn\":{\"allow\":[\"10.99.0.0/24\"]}},\"fleet\":\"home\",\"format\":1,\"issued\":\"2026-12-07T10:00:00Z\",\"not_after\":\"2026-12-07T10:15:00Z\",\"prev\":\"sha256:abababababababababababababababababababababababababababababababab\",\"seq\":42,\"target\":\"SHA256:nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn\"}",
+      "hash": "sha256:8cfdad6a04540a59a98818722201d89b5081ca4d7e9cfe0416843e4d8fda93d6"
+    },
+    {
+      "name": "hardware-key",
+      "signers": [
+        "token"
+      ],
+      "document": {
+        "format": 1,
+        "fleet": "home",
+        "target": "SHA256:nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+        "seq": 42,
+        "prev": "sha256:abababababababababababababababababababababababababababababababab",
+        "issued": "2026-12-07T10:00:00Z",
+        "not_after": "2026-12-07T10:15:00Z",
+        "config": {
+          "vpn": {
+            "allow": [
+              "10.99.0.0/24"
+            ]
+          },
+          "identities": {
+            "ops-laptop": {
+              "mappings": {
+                "max": 5
+              }
+            }
+          }
+        },
+        "signatures": [
+          {
+            "key": "SHA256:J1cUlwkb3F/ZwrmBZcrzhJ1aONBJCOupJ+QqhwyD4Js",
+            "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgzrEmaZ\nMRDFPbzeYzcLgAskLbsHsWJQ+uE+D6mzZsQMsAAAAEc3NoOgAAAB9jaGlzZWwtZmxlZXQt\nYnVuZGxlQGNoaXNlbC50ZXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NT\nE5QG9wZW5zc2guY29tAAAAQHmAUuOU+L7D+SFsInrk0rjIkJACBbQctPOHi0OApcS1UWqe\np+1SkpaKJlZ2j6WjevDwyxxnfIQh+a/xHDDGWAoBAAAABw==\n-----END SSH SIGNATURE-----\n"
+          }
+        ]
+      },
+      "signed_bytes": "{\"config\":{\"identities\":{\"ops-laptop\":{\"mappings\":{\"max\":5}}},\"vpn\":{\"allow\":[\"10.99.0.0/24\"]}},\"fleet\":\"home\",\"format\":1,\"issued\":\"2026-12-07T10:00:00Z\",\"not_after\":\"2026-12-07T10:15:00Z\",\"prev\":\"sha256:abababababababababababababababababababababababababababababababab\",\"seq\":42,\"target\":\"SHA256:nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn\"}",
+      "hash": "sha256:8cfdad6a04540a59a98818722201d89b5081ca4d7e9cfe0416843e4d8fda93d6"
+    },
+    {
+      "name": "first-bundle",
+      "signers": [
+        "bob"
+      ],
+      "document": {
+        "format": 1,
+        "fleet": "home",
+        "target": "SHA256:nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+        "seq": 1,
+        "prev": null,
+        "issued": "2026-12-07T10:00:00Z",
+        "not_after": "2026-12-07T10:15:00Z",
+        "config": {
+          "note": "grüße <&>   \"q\" \\ \t\u0001"
+        },
+        "signatures": [
+          {
+            "key": "SHA256:0iZ40N5tmQkU8c4NH0JFGHaDRevok2uKdArhQoSxt70",
+            "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgvMjfb2CMfNkCQ8gTQVjb/0WCrp\nGPjNHPqESzAlDWMHAAAAAfY2hpc2VsLWZsZWV0LWJ1bmRsZUBjaGlzZWwudGVzdAAAAAAA\nAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEBLGYpjjX7b0Y9dhlOxuwO4emeT0b\nM4dhXEj9zy7DxwxgnTuaeeog7W5ioImmfgXhnBMJq6uRArxZRB7DDnW6kC\n-----END SSH SIGNATURE-----\n"
+          }
+        ]
+      },
+      "signed_bytes": "{\"config\":{\"note\":\"grüße <&>   \\\"q\\\" \\\\ \\t\\u0001\"},\"fleet\":\"home\",\"format\":1,\"issued\":\"2026-12-07T10:00:00Z\",\"not_after\":\"2026-12-07T10:15:00Z\",\"prev\":null,\"seq\":1,\"target\":\"SHA256:nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn\"}",
+      "hash": "sha256:caf2dd09849850154c5cbb310090f746fafd252b8c5aa8bd1a82b6a98703e3f5"
+    },
+    {
+      "name": "per-node-overrides",
+      "signers": [
+        "alice"
+      ],
+      "document": {
+        "format": 1,
+        "fleet": "home",
+        "target": "fleet",
+        "seq": 42,
+        "prev": "sha256:abababababababababababababababababababababababababababababababab",
+        "issued": "2026-12-07T10:00:00Z",
+        "not_after": "2026-12-07T10:15:00Z",
+        "config": {
+          "vpn": {
+            "allow": [
+              "10.99.0.0/24"
+            ]
+          },
+          "identities": {
+            "ops-laptop": {
+              "mappings": {
+                "max": 5
+              }
+            }
+          }
+        },
+        "overrides": {
+          "SHA256:nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn": {
+            "vpn": {
+              "allow": []
+            }
+          },
+          "SHA256:ooooooooooooooooooooooooooooooooooooooooooo": {}
+        },
+        "signatures": [
+          {
+            "key": "SHA256:vjqp8aA+2qO75Ro55Ng+x4Jyr0O6sXyreytX2UPhXZM",
+            "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgUBy6af1dQTvMVXYTtNk9vVGh14\nWB6PkCe7H6eabVaKoAAAAfY2hpc2VsLWZsZWV0LWJ1bmRsZUBjaGlzZWwudGVzdAAAAAAA\nAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAED/iTNdJMmA0llTI6HxE0cpY9ZCrt\nT1Dru8+1jdMogxPaZ8hTxivLFXkX/F1BePg/z+pp3nNTM4iKk4IBfqfG8G\n-----END SSH SIGNATURE-----\n"
+          }
+        ]
+      },
+      "signed_bytes": "{\"config\":{\"identities\":{\"ops-laptop\":{\"mappings\":{\"max\":5}}},\"vpn\":{\"allow\":[\"10.99.0.0/24\"]}},\"fleet\":\"home\",\"format\":1,\"issued\":\"2026-12-07T10:00:00Z\",\"not_after\":\"2026-12-07T10:15:00Z\",\"overrides\":{\"SHA256:nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn\":{\"vpn\":{\"allow\":[]}},\"SHA256:ooooooooooooooooooooooooooooooooooooooooooo\":{}},\"prev\":\"sha256:abababababababababababababababababababababababababababababababab\",\"seq\":42,\"target\":\"fleet\"}",
+      "hash": "sha256:c6895600305c3793ec95bc56ad68cfbe3e636c5402a312716b37a1b3f624bb01"
+    }
+  ]
+}
