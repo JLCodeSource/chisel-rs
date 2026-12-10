@@ -154,7 +154,7 @@ impl Bundle {
     /// Read a bundle document; checks its shape, not its signatures.
     pub fn parse(document: &[u8]) -> Result<Bundle, Error> {
         if document.len() > MAX_BYTES {
-            return Err(Error::Limit(format!("a bundle over {MAX_BYTES} bytes")));
+            return Err(too_large());
         }
         let Value::Object(mut fields) = canonical::parse(document).map_err(Error::Invalid)? else {
             return Err(invalid("the bundle is not an object"));
@@ -270,71 +270,102 @@ impl Bundle {
     /// Check the signatures, signer count, target, fleet, expiry, `seq` and `prev`, in that
     /// order: nothing the document says is acted on before its signatures hold.
     pub fn verify<'a>(&'a self, expect: &Expect<'_>) -> Result<Verified<'a>, Error> {
+        let message = self.signed_bytes()?;
+        let signers = self.signers(&message, expect)?;
+        self.body.check_applies(expect)?;
+        Ok(Verified {
+            signers,
+            hash: hash_of(&message),
+            node_override: self
+                .body
+                .overrides
+                .as_ref()
+                .and_then(|o| o.get(expect.node)),
+        })
+    }
+
+    /// Who signed `message`, distinct and sorted: every signature must be a listed signer's
+    /// and hold, and there must be enough of them.
+    fn signers(&self, message: &[u8], expect: &Expect<'_>) -> Result<Vec<String>, Error> {
         if self.signatures.len() > MAX_SIGNATURES {
             return Err(Error::Limit(format!(
                 "more than {MAX_SIGNATURES} signatures"
             )));
         }
-        let message = self.signed_bytes()?;
         if message.len() > MAX_BYTES {
-            return Err(Error::Limit(format!("a bundle over {MAX_BYTES} bytes")));
+            return Err(too_large());
         }
         let namespace = namespace(expect.domain);
-        let mut signers = BTreeSet::new();
-        for entry in &self.signatures {
-            let (signature, key) = read_signature(&entry.sig)?;
-            let print = fingerprint(&key);
-            if print != entry.key {
-                return Err(invalid("a signature's \"key\" is not the key that made it"));
-            }
-            if !expect.signers.contains(&print) {
-                return Err(Error::Denied(format!("{print} is not a listed signer")));
-            }
-            key.verify(&namespace, &message, &signature)
-                .map_err(|_| invalid(&format!("the signature of {print} does not verify")))?;
-            if key.algorithm() == Algorithm::SkEd25519 && !user_present(&signature) {
-                return Err(invalid(&format!(
-                    "the signature of {print} was made without user presence (no touch)"
-                )));
-            }
-            signers.insert(print);
-        }
+        let signers = self
+            .signatures
+            .iter()
+            .map(|entry| entry.signer(&namespace, message, expect.signers))
+            .collect::<Result<BTreeSet<_>, _>>()?;
         let need = expect.approvals.max(1);
         let have = u32::try_from(signers.len()).unwrap_or(u32::MAX);
         if have < need {
             return Err(Error::NeedApprovals { need, have });
         }
+        Ok(signers.into_iter().collect())
+    }
+}
 
-        let b = &self.body;
-        let for_the_fleet = b.target == "fleet" && b.overrides.is_some();
-        if b.target != expect.node && !for_the_fleet {
+impl Signature {
+    /// The fingerprint of the key that made this signature over `message`, if it is `listed`
+    /// and the signature holds.
+    fn signer(&self, namespace: &str, message: &[u8], listed: &[String]) -> Result<String, Error> {
+        let (signature, key) = read_signature(&self.sig)?;
+        let print = fingerprint(&key);
+        if print != self.key {
+            return Err(invalid("a signature's \"key\" is not the key that made it"));
+        }
+        if !listed.contains(&print) {
+            return Err(Error::Denied(format!("{print} is not a listed signer")));
+        }
+        key.verify(namespace, message, &signature)
+            .map_err(|_| invalid(&format!("the signature of {print} does not verify")))?;
+        if key.algorithm() == Algorithm::SkEd25519 && !user_present(&signature) {
+            return Err(invalid(&format!(
+                "the signature of {print} was made without user presence (no touch)"
+            )));
+        }
+        Ok(print)
+    }
+}
+
+impl Body {
+    /// Whether this node is the one meant, and now the time: for it, its fleet, not expired,
+    /// newer than what it applied and built on that.
+    fn check_applies(&self, expect: &Expect<'_>) -> Result<(), Error> {
+        let for_the_fleet = self.target == "fleet" && self.overrides.is_some();
+        if self.target != expect.node && !for_the_fleet {
             return Err(invalid("the bundle is for another node"));
         }
-        if expect.fleet.is_some_and(|fleet| fleet != b.fleet) {
+        if expect.fleet.is_some_and(|fleet| fleet != self.fleet) {
             return Err(invalid("the bundle is for another fleet"));
         }
-        if expect.now >= b.not_after {
-            return Err(Error::Stale(format!("expired at {}", b.not_after)));
+        if expect.now >= self.not_after {
+            return Err(Error::Stale(format!("expired at {}", self.not_after)));
         }
         if let Some(applied) = expect.applied
-            && b.seq <= applied.seq
+            && self.seq <= applied.seq
         {
             return Err(Error::Stale(format!(
                 "seq {} is not newer than the applied {}",
-                b.seq, applied.seq
+                self.seq, applied.seq
             )));
         }
-        if b.prev.as_deref() != expect.applied.map(|a| a.hash) {
+        if self.prev.as_deref() != expect.applied.map(|a| a.hash) {
             return Err(Error::Conflict(
                 "the node moved since the bundle was planned: plan again".into(),
             ));
         }
-        Ok(Verified {
-            signers: signers.into_iter().collect(),
-            hash: hash_of(&message),
-            node_override: b.overrides.as_ref().and_then(|o| o.get(expect.node)),
-        })
+        Ok(())
     }
+}
+
+fn too_large() -> Error {
+    Error::Limit(format!("a bundle over {MAX_BYTES} bytes"))
 }
 
 fn invalid(why: &str) -> Error {
