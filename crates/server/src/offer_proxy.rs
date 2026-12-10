@@ -419,8 +419,32 @@ mod tests {
         Arc<crate::offer_flows::tests::Fake>,
         impl Drop,
     ) {
+        proxy_picking(socks, any_port, (offers, fake, attached)).await
+    }
+
+    /// A TCP listener on a port the system picks.
+    fn any_port() -> std::net::TcpListener {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap()
+    }
+
+    /// [`proxy_over`] on a listener from `ports`.
+    async fn proxy_picking(
+        socks: bool,
+        mut ports: impl FnMut() -> std::net::TcpListener,
+        (offers, fake, attached): (
+            Offers,
+            Arc<crate::offer_flows::tests::Fake>,
+            crate::offer_flows::Attachment,
+        ),
+    ) -> (
+        std::net::SocketAddr,
+        Arc<crate::offer_flows::tests::Fake>,
+        impl Drop,
+    ) {
         let offers = Arc::new(offers);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = ports();
+        listener.set_nonblocking(true).unwrap();
+        let listener = TcpListener::from_std(listener).unwrap();
         let addr = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
             if socks {
@@ -669,6 +693,23 @@ mod tests {
         packet.extend(dst.port().to_be_bytes());
         packet.extend(payload);
         packet
+    }
+
+    /// crs-q330: a port that is free for TCP may not be for UDP (Windows reserves port ranges
+    /// per protocol), so the test proxy must listen on one that is free for both.
+    #[tokio::test]
+    async fn socks_udp_test_proxy_passes_over_a_port_that_udp_cannot_have() {
+        let tcp_only = any_port();
+        // Held here, or already by someone else: either way UDP cannot have it.
+        let _held = std::net::UdpSocket::bind(tcp_only.local_addr().unwrap());
+        let mut first = Some(tcp_only);
+        let (addr, _fake, _g) = proxy_picking(
+            true,
+            move || first.take().unwrap_or_else(any_port),
+            offering(&["@local -> 10.8.0.0/16"], 8),
+        )
+        .await;
+        associate(addr).await;
     }
 
     /// 0013 §5: a SOCKS5 `UDP ASSOCIATE` relays datagrams into an offer, through a
