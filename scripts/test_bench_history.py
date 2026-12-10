@@ -12,10 +12,12 @@ import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
 from workflow_jobs import WORKFLOWS, condition, jobs, needs, top
+from workflow_steps import run_blocks, steps
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "bench-history"
@@ -211,15 +213,9 @@ class RecordJob(unittest.TestCase):
 
 def append_step_script():
     """The shell of the record job's "Append this run to history.jsonl" step, dedented."""
-    text = WORKFLOW.read_text()
-    step = text[text.index("- name: Append this run to history.jsonl"):]
-    block = step[step.index("run: |\n") + len("run: |\n"):]
-    lines = []
-    for line in block.splitlines():
-        if line.strip() and not line.startswith(" " * 10):
-            break
-        lines.append(line[10:])
-    return "\n".join(lines) + "\n"
+    [step] = [s for s in steps(WORKFLOW.read_text()) if "- name: Append this run to history.jsonl" in s]
+    [block] = run_blocks(step)
+    return textwrap.dedent(block.split("\n", 1)[1]).rstrip("\n") + "\n"
 
 
 class RecordStep(unittest.TestCase):
