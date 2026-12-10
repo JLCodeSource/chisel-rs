@@ -48,7 +48,7 @@ jobs:
   asan:
     name: asan ${{ matrix.target }}
     if: github.event.schedule == '23 2 * * *' || inputs.job == 'sanitizers'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -79,7 +79,7 @@ jobs:
   miri:
     name: miri
     if: github.event.schedule == '23 2 * * *' || inputs.job == 'sanitizers'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -98,7 +98,7 @@ jobs:
   slow:
     name: Slow lane
     if: github.event.schedule == '17 3 * * *' || inputs.job == 'slow-lane'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -118,7 +118,7 @@ jobs:
   yanked-check:
     name: No lockfile pins a yanked crates.io version
     if: github.event.schedule == '53 5 * * 4' || inputs.job == 'yanked'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -132,7 +132,7 @@ jobs:
     permissions:
       contents: read
       issues: write
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -168,7 +168,7 @@ jobs:
   vpn-bench:
     name: chisel vs VPNs
     if: github.event.schedule == '43 3 * * 2' || inputs.job == 'vpn-bench'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -220,7 +220,7 @@ jobs:
   fuzz-long:
     name: fuzz ${{ matrix.target }}
     if: github.event.schedule == '41 4 * * 3' || inputs.job == 'fuzz'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -293,7 +293,7 @@ jobs:
   kex-cost:
     name: ML-KEM-768 + X25519 server cost (Rust vs Go)
     if: inputs.job == 'kex-cost'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

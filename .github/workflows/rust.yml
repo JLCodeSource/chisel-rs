@@ -27,7 +27,7 @@ env:
 jobs:
   changes:
     name: Path filter
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       run: ${{ steps.filter.outputs.run }}
     steps:
@@ -46,7 +46,7 @@ jobs:
     name: fmt, clippy, test
     needs: changes
     if: needs.changes.outputs.run == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -92,7 +92,7 @@ jobs:
     name: rustdoc (-D warnings)
     needs: changes
     if: needs.changes.outputs.run == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -107,7 +107,7 @@ jobs:
     name: vendored russh tests
     needs: changes
     if: needs.changes.outputs.run == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -168,7 +168,7 @@ jobs:
     name: real TUN (Linux)
     needs: changes
     if: needs.changes.outputs.run == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -191,7 +191,7 @@ jobs:
     name: Rust gate
     needs: [changes, rust, doc, russh, os, tun]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -203,7 +203,7 @@ jobs:
   ci-changes:
     name: Path filter
     if: github.event_name != 'push'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       run: ${{ steps.filter.outputs.run }}
     steps:
@@ -224,7 +224,7 @@ jobs:
     strategy:
       matrix:
         go-version: ["stable"]
-        platform: [ubuntu-latest, macos-latest, windows-latest]
+        platform: [ubuntu-24.04, macos-latest, windows-latest]
     runs-on: ${{ matrix.platform }}
     steps:
       - name: Checkout
@@ -249,7 +249,7 @@ jobs:
     name: CI gate
     needs: [ci-changes, ci-test]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -260,7 +260,7 @@ jobs:
 
   semver-changes:
     name: Path filter
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       run: ${{ steps.filter.outputs.run }}
     steps:
@@ -279,7 +279,7 @@ jobs:
     name: chisel_rs API against crates.io
     needs: semver-changes
     if: needs.semver-changes.outputs.run == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -301,7 +301,7 @@ jobs:
     name: Semver gate
     needs: [semver-changes, semver-checks]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -312,7 +312,7 @@ jobs:
 
   tun-changes:
     name: Path filter
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       run: ${{ steps.filter.outputs.run }}
     steps:
@@ -331,7 +331,7 @@ jobs:
     name: Real TUN under sudo
     needs: tun-changes
     if: needs.tun-changes.outputs.run == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -352,7 +352,7 @@ jobs:
     name: TUN helper gate
     needs: [tun-changes, real-tun]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -363,7 +363,7 @@ jobs:
 
   crates-changes:
     name: Path filter
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       run: ${{ steps.filter.outputs.run }}
     steps:
@@ -381,7 +381,7 @@ jobs:
     name: Dry run
     needs: crates-changes
     if: (github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'merge_group') && needs.crates-changes.outputs.run == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       REF: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
@@ -405,7 +405,7 @@ jobs:
     name: Crates gate
     needs: [crates-changes, dry-run]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -417,7 +417,7 @@ jobs:
   fuzz-changes:
     name: Path filter
     if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       run: ${{ steps.filter.outputs.run }}
     steps:
@@ -435,7 +435,7 @@ jobs:
     name: replay seeds and regressions (stable)
     needs: fuzz-changes
     if: needs.fuzz-changes.outputs.run == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -458,7 +458,7 @@ jobs:
     name: fuzz ${{ matrix.target }}
     if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
     needs: fuzz-replay
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -530,7 +530,7 @@ jobs:
     name: Fuzz gate
     needs: [fuzz-changes, fuzz-replay, fuzz]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
