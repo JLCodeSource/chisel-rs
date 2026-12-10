@@ -16,8 +16,11 @@ use std::task::{Context, Poll};
 use serde_json::{Map, Value};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, ReadHalf, WriteHalf};
 
+mod audit;
 pub mod policy;
 mod sections;
+use audit::Auditor;
+pub use audit::{AuditEvent, AuditOutcome, AuditSink};
 use sections::Sections;
 pub use sections::{ExtPolicy, PolicyHandle, PolicyStore, Staged};
 
@@ -547,6 +550,7 @@ pub struct SessionCtx {
     principal: Option<Principal>,
     facts: Arc<SessionFacts>,
     policy: Option<PolicyHandle>,
+    auditor: Option<Auditor>,
 }
 
 impl SessionCtx {
@@ -557,6 +561,7 @@ impl SessionCtx {
             principal,
             facts: Arc::new(facts),
             policy: None,
+            auditor: None,
         }
     }
 
@@ -566,6 +571,27 @@ impl SessionCtx {
     pub fn with_policy(mut self, policy: PolicyHandle) -> SessionCtx {
         self.policy = Some(policy);
         self
+    }
+
+    /// Write audit events through `sink`, as the extension `extension`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_audit(mut self, sink: Arc<dyn AuditSink>, extension: &str) -> SessionCtx {
+        self.auditor = Some(Auditor {
+            sink,
+            extension: extension.into(),
+        });
+        self
+    }
+
+    /// Record `event` in the audit log (0016 §7). The core fills in the session, the identity,
+    /// its fingerprint and the extension's name.
+    pub fn audit(&self, event: AuditEvent) {
+        if let Some(auditor) = &self.auditor {
+            auditor
+                .sink
+                .record(self.id, self.principal.as_ref(), &auditor.extension, &event);
+        }
     }
 
     /// The session number of the log lines, `session#N`.
