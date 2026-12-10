@@ -1204,6 +1204,48 @@ pub(crate) mod tests {
             );
         }
 
+        /// crs-h5u7 (0016 §7): `ctx.policy()` decides against the global policy file as it was
+        /// last loaded.
+        #[test]
+        fn the_evaluator_follows_the_global_policy_file() {
+            use chisel_core::ext::policy::{Consumer, Denial, Flow, Proto, parse_lists};
+            let file = fleet_file("ext-global", "a");
+            let global = File::policy("ext-global-policy", "{}");
+            let policy = ExtPolicy::new(
+                &[Arc::new(Fleet::default()) as _],
+                &[Arc::new(Fleet::default()) as _],
+            );
+            let ids = Identities::load_ext(
+                file.path(),
+                Arc::default(),
+                crate::log::stderr(),
+                None,
+                Some(global.path()),
+                policy.clone(),
+            )
+            .unwrap();
+            let ctx = ctx(&policy, AuthMethod::Key);
+            let grant = parse_lists(r#"{"allow":["*"]}"#).unwrap();
+            let flow = Flow::new(
+                Consumer::Identity {
+                    name: "alice",
+                    address: None,
+                },
+                "10.8.0.1:80".parse().unwrap(),
+                Proto::Tcp,
+            );
+            assert_eq!(ctx.policy().evaluate(&grant, &flow), Ok(()));
+            global.rewrite(r#"{"deny":["@any -> 10.8.0.0/16"]}"#);
+            ids.reload().unwrap();
+            assert_eq!(
+                ctx.policy().evaluate(&grant, &flow),
+                Err(Denial::Deny {
+                    global: true,
+                    index: 0
+                })
+            );
+        }
+
         #[test]
         fn a_password_session_has_no_section_even_under_a_key_identitys_name() {
             let file = fleet_file("ext-password", "a");
