@@ -306,7 +306,7 @@ where
         },
         Err(_) => None,
     };
-    let limits = crate::socks_udp::limits_from_env(&|k| std::env::var(k).ok());
+    let limits = crate::socks_udp::limits();
     if let Err(e) = serve(tcp, udp, limits, log.clone(), open).await {
         log(&format!("SOCKS UDP read error: {e}"));
     }

@@ -2063,7 +2063,7 @@ impl Handler for ChiselHandler {
         match exit {
             Exit::Socks { udp } => {
                 reply.accept().await;
-                let limits = chisel_tunnel::socks_udp_limits(&|k| std::env::var(k).ok());
+                let limits = chisel_tunnel::socks_udp_limits();
                 self.spawn(async move {
                     let stream = channel.into_stream();
                     let _ = if udp {
@@ -2185,7 +2185,7 @@ async fn serve_quic_stream(exit: QuicExit, incoming: chisel_tunnel::quic::Incomi
         Ok(Exit::Socks { udp: true }) => {
             debug!(options.log, "session#{id}: QUIC flow to {dest}");
             if let Ok(flow) = incoming.accept_flow().await {
-                let limits = chisel_tunnel::socks_udp_limits(&|k| std::env::var(k).ok());
+                let limits = chisel_tunnel::socks_udp_limits();
                 let _ = chisel_tunnel::relay_socks_udp(flow, limits).await;
             }
         }

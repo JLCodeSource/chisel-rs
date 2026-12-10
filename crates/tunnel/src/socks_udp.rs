@@ -48,6 +48,11 @@ pub fn limits_from_env(get: &dyn Fn(&str) -> Option<String>) -> Limits {
     }
 }
 
+/// [`limits_from_env`] over the process environment.
+pub fn limits() -> Limits {
+    limits_from_env(&|k| std::env::var(k).ok())
+}
+
 /// A SOCKS5 address: host (IP literal or domain), port, and its wire form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Address {

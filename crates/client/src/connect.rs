@@ -285,7 +285,7 @@ impl client::Handler for Handler {
             reply.accept().await;
             let stream = channel.into_stream();
             if udp {
-                let limits = chisel_tunnel::socks_udp_limits(&|k| std::env::var(k).ok());
+                let limits = chisel_tunnel::socks_udp_limits();
                 tokio::spawn(async move {
                     let _ = chisel_tunnel::serve_socks_udp(stream, limits).await;
                 });
@@ -1687,21 +1687,7 @@ mod tests {
     /// as "no tunnel" and not as a refusal.
     #[tokio::test]
     async fn a_tunnel_falls_back_to_ssh_when_the_quic_connection_is_closed() {
-        let (listener, mut events) = chisel_tunnel::quic::Listener::bind(
-            "127.0.0.1:0".parse().unwrap(),
-            chisel_tunnel::quic::Settings::default(),
-        )
-        .unwrap();
-        let token = listener.issue(1);
-        let conn = chisel_tunnel::quic::connect(
-            listener.local_addr(),
-            &listener.cert_sha256(),
-            &token,
-            false,
-        )
-        .await
-        .unwrap();
-        let _attached = events.recv().await;
+        let (_listener, conn) = attached_connection(None).await;
         conn.close(0u32.into(), b"gone");
         let (_quic_tx, quic) = watch::channel(Some(chisel_tunnel::quic::Path::new(conn)));
         let (_live, mut slot) = watch::channel(None);
@@ -1709,17 +1695,17 @@ mod tests {
         assert!(matches!(opened, Err(Unopened::NoTunnel)));
     }
 
-    /// An attached path to a listener whose exit side refuses every stream with `text`.
-    async fn path_refusing(
-        text: &'static str,
-    ) -> (chisel_tunnel::quic::Listener, chisel_tunnel::quic::Path) {
-        let refuse: chisel_tunnel::quic::TunnelHandler = Arc::new(move |_, incoming| {
-            tokio::spawn(incoming.refuse(text));
-        });
+    /// A QUIC connection attached to a fresh listener, whose exit side is `tunnels`.
+    async fn attached_connection(
+        tunnels: Option<chisel_tunnel::quic::TunnelHandler>,
+    ) -> (
+        chisel_tunnel::quic::Listener,
+        chisel_tunnel::quic::Connection,
+    ) {
         let (listener, mut events) = chisel_tunnel::quic::Listener::bind_with(
             "127.0.0.1:0".parse().unwrap(),
             chisel_tunnel::quic::Settings::default(),
-            Some(refuse),
+            tunnels,
         )
         .unwrap();
         let token = listener.issue(1);
@@ -1732,12 +1718,16 @@ mod tests {
         .await
         .unwrap();
         let _attached = events.recv().await;
-        (listener, chisel_tunnel::quic::Path::new(conn))
+        (listener, conn)
     }
 
     /// What `open_socks` gives for a QUIC refusal of `text`, with no SSH session to fall back to.
     async fn refused_socks(dest: &str, text: &'static str) -> chisel_tunnel::OpenFailure {
-        let (_listener, path) = path_refusing(text).await;
+        let refuse: chisel_tunnel::quic::TunnelHandler = Arc::new(move |_, incoming| {
+            tokio::spawn(incoming.refuse(text));
+        });
+        let (_listener, conn) = attached_connection(Some(refuse)).await;
+        let path = chisel_tunnel::quic::Path::new(conn);
         let (_quic_tx, quic) = watch::channel(Some(path));
         let (_live, mut slot) = watch::channel(None);
         open_socks(&mut slot, &quic, Duration::ZERO, dest)
