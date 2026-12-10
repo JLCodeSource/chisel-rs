@@ -71,6 +71,12 @@ impl PolicyStore {
         self.generation.load(Ordering::Relaxed)
     }
 
+    /// The global lists live now.
+    fn global(&self) -> Arc<Lists> {
+        let current = self.current.read().unwrap_or_else(PoisonError::into_inner);
+        current.global.clone()
+    }
+
     /// A handle for `extension`'s contexts.
     pub fn handle(self: &Arc<Self>, extension: &str) -> PolicyHandle {
         PolicyHandle {
@@ -280,7 +286,7 @@ impl ExtPolicy {
     fn validate(&self, sections: &Arc<Sections>) -> Result<(), IdentitiesError> {
         let next = self.store.generation() + 1;
         // The lists live now: those of this load are published with it.
-        let global = self.store.view(&"".into()).global;
+        let global = self.store.global();
         for (name, extension) in self.running() {
             let view = PolicyView {
                 sections: sections.clone(),
