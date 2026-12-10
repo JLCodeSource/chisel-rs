@@ -894,6 +894,7 @@ async fn bind_remotes(
                 listeners.spawn(serve_udpsocks(
                     log.clone(),
                     slot.clone(),
+                    quic.clone(),
                     wait,
                     listener,
                     remote.to_string(),
@@ -1418,25 +1419,60 @@ async fn serve_udp(
 async fn serve_udpsocks(
     log: Logger,
     slot: Slot,
+    quic: QuicSlot,
     wait: Duration,
     listener: TcpListener,
     name: String,
 ) {
     let lines: chisel_tunnel::Log = Arc::new(move |line| info!(log, "tun: proxy#{name}: {line}"));
     chisel_tunnel::serve_udpsocks(listener, lines, move |dest| {
-        let mut slot = slot.clone();
-        async move {
-            let session = session_for(&mut slot, wait)
-                .await
-                .ok_or_else(chisel_tunnel::OpenFailure::no_tunnel)?;
-            let chan = session
-                .channel_open_custom("chisel", dest.as_bytes())
-                .await
-                .map_err(chisel_tunnel::OpenFailure::from)?;
-            Ok(chan.into_stream())
-        }
+        let (mut slot, quic) = (slot.clone(), quic.clone());
+        async move { open_socks(&mut slot, &quic, wait, dest).await }
     })
     .await;
+}
+
+/// The refusal of a v0.4.0 server, which takes streams and UDP flows over QUIC but not SOCKS
+/// UDP associations.
+const NOT_OVER_QUIC: &str = "not available over quic";
+
+/// One of a `udpsocks` connection's tunnels, `socks` or a SOCKS UDP association: over the
+/// attached QUIC connection when there is one, else a `chisel` channel, as for
+/// [`open_tunnel`].
+async fn open_socks(
+    slot: &mut Slot,
+    quic: &QuicSlot,
+    wait: Duration,
+    dest: &str,
+) -> Result<Box<dyn Duplex>, chisel_tunnel::OpenFailure> {
+    use chisel_tunnel::quic::OpenError;
+    let path = quic.borrow().clone();
+    if let Some(path) = path {
+        let opened: Result<Box<dyn Duplex>, OpenError> =
+            if dest == chisel_tunnel::SOCKS_UDP_DESTINATION {
+                path.open_socks_udp().await.map(|s| Box::new(s) as _)
+            } else {
+                path.open_tunnel(dest).await.map(|s| Box::new(s) as _)
+            };
+        match opened {
+            Ok(stream) => return Ok(stream),
+            Err(OpenError::Refused(text)) if text != NOT_OVER_QUIC => {
+                return Err(chisel_tunnel::OpenFailure {
+                    kind: chisel_tunnel::OpenKind::Prohibited,
+                    text: Some(text),
+                });
+            }
+            Err(_) => {}
+        }
+    }
+    let session = session_for(slot, wait)
+        .await
+        .ok_or_else(chisel_tunnel::OpenFailure::no_tunnel)?;
+    let chan = session
+        .channel_open_custom("chisel", dest.as_bytes())
+        .await
+        .map_err(chisel_tunnel::OpenFailure::from)?;
+    Ok(Box::new(chan.into_stream()))
 }
 
 /// Accepts local connections and tunnels each through a `chisel` channel, dropping a

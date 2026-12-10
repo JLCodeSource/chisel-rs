@@ -192,6 +192,19 @@ impl Path {
     pub async fn open_flow(&self, dest: &str) -> Result<crate::quic_flows::FlowStream, OpenError> {
         open_flow(&self.conn, &self.mux, dest).await
     }
+
+    /// A SOCKS UDP association: a flow carrying the `socks-udp-v1` frames, one per datagram.
+    /// The exit side's yes stands for its `READY` marker, which is handed out first here, so
+    /// the entry side reads the flow as it reads the channel.
+    pub async fn open_socks_udp(
+        &self,
+    ) -> Result<crate::Prefixed<crate::quic_flows::FlowStream>, OpenError> {
+        let flow = self.open_flow(crate::socks_udp::UDP_DESTINATION).await?;
+        Ok(crate::Prefixed::with_prefix(
+            crate::socks_udp::READY.to_vec(),
+            flow,
+        ))
+    }
 }
 
 /// Opens a stream and sends the tunnel header for `dest`.
@@ -228,7 +241,7 @@ async fn read_answer(recv: &mut quinn::RecvStream) -> Result<(), OpenError> {
     ))
 }
 
-/// Opens a UDP flow to `dest` (ending in `/udp`) over an attached connection: the exit side's
+/// Opens a UDP flow to `dest` (ending in `/udp`, or a SOCKS UDP association) over an attached connection: the exit side's
 /// answer, then datagrams through `mux`. `Transport` also when the path carries no datagrams.
 pub async fn open_flow(
     conn: &quinn::Connection,
