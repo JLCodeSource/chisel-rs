@@ -597,7 +597,6 @@ mod tests {
         let data = IdentityData {
             name: "alice".into(),
             key: "SHA256:abc".into(),
-            cert: None,
         };
         let value = serde_json::to_value(&data).unwrap();
         assert_eq!(
@@ -608,31 +607,24 @@ mod tests {
     }
 
     /// §11.2: a certificate session adds `"Cert":"SHA256:…"`; a certificate-only one has no key,
-    /// so no `Key` at all, and both read back.
+    /// so no `Key` at all.
     #[test]
     fn identity_data_may_carry_the_certificate() {
         let both = IdentityData {
             name: "alice".into(),
             key: "SHA256:k".into(),
-            cert: Some("SHA256:c".into()),
         };
         assert_eq!(
-            serde_json::to_value(&both).unwrap(),
+            both.to_value_bound(Some("SHA256:c")),
             serde_json::json!({"Name": "alice", "Key": "SHA256:k", "Cert": "SHA256:c"})
         );
         let cert_only = IdentityData {
             name: "alice".into(),
             key: String::new(),
-            cert: Some("SHA256:c".into()),
         };
-        let value = serde_json::to_value(&cert_only).unwrap();
         assert_eq!(
-            value,
+            cert_only.to_value_bound(Some("SHA256:c")),
             serde_json::json!({"Name": "alice", "Cert": "SHA256:c"})
-        );
-        assert_eq!(
-            serde_json::from_value::<IdentityData>(value).unwrap(),
-            cert_only
         );
     }
 
