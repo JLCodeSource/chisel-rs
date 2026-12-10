@@ -113,6 +113,13 @@ pub mod ext {
         MAX_PAYLOAD, PolicyView, Principal, Refusal, RefusalCode, Reply, Section, SectionSpec,
         ServerExtension, SessionCtx, SessionFacts,
     };
+
+    /// The shared evaluator: rules, lists and the one function that decides a flow.
+    pub mod policy {
+        pub use chisel_core::ext::policy::{
+            Consumer, Denial, Flow, Lists, Proto, Rule, evaluate, parse_lists,
+        };
+    }
 }
 
 // With the `ext` feature off the module does not exist; this fails to compile unless so.

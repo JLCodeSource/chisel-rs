@@ -16,9 +16,10 @@ use std::task::{Context, Poll};
 use serde_json::{Map, Value};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, ReadHalf, WriteHalf};
 
-mod policy;
-use policy::Sections;
-pub use policy::{ExtPolicy, PolicyHandle, PolicyStore, Staged};
+pub mod policy;
+mod sections;
+use sections::Sections;
+pub use sections::{ExtPolicy, PolicyHandle, PolicyStore, Staged};
 
 /// Bumped on every breaking change of the extension API (0016 §2). Independent of the
 /// capability versions an extension negotiates on the wire.

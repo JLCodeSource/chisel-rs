@@ -1,275 +1,171 @@
-//! Policy sections of the extension API (decision 0016 §6): an extension's permissions live in
-//! the identities file as opaque sections the core stores and the extension validates, and a
-//! reload publishes them all or not at all.
+//! The evaluator of the extension API (decision 0016 §7): allow and deny rules in the grammar
+//! of 0013 §10, and one function that decides a flow. Experimental: use it as
+//! `chisel_rs::ext::policy`.
+//!
+//! These are types of this API's own around [`crate::policy`], so that the built-ins can
+//! change theirs without breaking an extension.
 
-use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::net::{IpAddr, SocketAddr};
+use std::str::FromStr;
 
-use serde_json::Value;
+use serde::Deserialize;
 
-use super::{AuthMethod, PolicyView, Principal, Section, SectionSpec, ServerExtension};
-use crate::identities::{IdentitiesError, Identity, parse_extracting, parse_identities};
+use crate::mappings::Proto as CoreProto;
+use crate::policy as core;
 
-/// One identity's section of one extension.
-#[derive(Debug)]
-struct Placed {
-    identity: String,
-    extension: String,
-    section: Section,
-}
+/// One rule, `[FROM ->] TO[:PORTS][/PROTO]` or its JSON object form.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub struct Rule(core::Rule);
 
-/// Every section of one load, in identity-name order.
-#[derive(Debug, Default)]
-pub(super) struct Sections(Vec<Placed>);
+impl FromStr for Rule {
+    type Err = String;
 
-impl Sections {
-    pub(super) fn of<T: Send + Sync + 'static>(
-        &self,
-        extension: &str,
-        identity: &str,
-    ) -> Option<Arc<T>> {
-        self.0
-            .iter()
-            .filter(|p| p.extension == extension && p.identity == identity)
-            .find_map(|p| p.section.downcast())
-    }
-
-    pub(super) fn all<T: Send + Sync + 'static>(&self, extension: &str) -> Vec<(String, Arc<T>)> {
-        self.0
-            .iter()
-            .filter(|p| p.extension == extension)
-            .filter_map(|p| Some((p.identity.clone(), p.section.downcast()?)))
-            .collect()
+    fn from_str(s: &str) -> Result<Rule, String> {
+        s.parse().map(Rule)
     }
 }
 
-/// The live sections and their generation, shared by the loader that publishes and the
-/// sessions that read.
-#[doc(hidden)]
-#[derive(Debug, Default)]
-pub struct PolicyStore {
-    current: RwLock<(Arc<Sections>, u64)>,
-    /// The same generation, for a read per frame without the lock.
-    generation: AtomicU64,
-}
-
-impl PolicyStore {
-    /// How many loads have been published; 0 before the first.
-    pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Relaxed)
-    }
-
-    /// A handle for `extension`'s contexts.
-    pub fn handle(self: &Arc<Self>, extension: &str) -> PolicyHandle {
-        PolicyHandle {
-            store: self.clone(),
-            extension: extension.into(),
-        }
-    }
-
-    fn view(&self, extension: &Arc<str>) -> PolicyView {
-        let (sections, generation) = {
-            let current = self.current.read().unwrap_or_else(PoisonError::into_inner);
-            (current.0.clone(), current.1)
-        };
-        PolicyView {
-            sections,
-            extension: extension.clone(),
-            generation,
-        }
-    }
-
-    /// Swap in `sections` and return the generation they now have.
-    fn publish(&self, sections: Arc<Sections>) -> u64 {
-        let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
-        let generation = current.1 + 1;
-        *current = (sections, generation);
-        self.generation.store(generation, Ordering::Release);
-        generation
-    }
-}
-
-/// What a [`SessionCtx`](super::SessionCtx) reads its extension's sections through.
-#[doc(hidden)]
-#[derive(Debug, Clone)]
-pub struct PolicyHandle {
-    store: Arc<PolicyStore>,
-    extension: Arc<str>,
-}
-
-impl PolicyHandle {
-    pub(super) fn generation(&self) -> u64 {
-        self.store.generation()
-    }
-
-    /// `identity`'s section for a session authenticated as `principal`: password sessions and
-    /// sessions without a principal have none (0006 §8: extension features are for key
-    /// identities).
-    pub(super) fn section_of<T: Send + Sync + 'static>(
-        &self,
-        principal: Option<&Principal>,
-        identity: &str,
-    ) -> Option<Arc<T>> {
-        principal.filter(|p| p.auth_method() == AuthMethod::Key)?;
-        self.store.view(&self.extension).section_of(identity)
-    }
-}
-
-/// One registered extension's place in the loader.
-struct Rule {
-    spec: SectionSpec,
-    extension: Arc<dyn ServerExtension>,
-    name: String,
-    enabled: bool,
-}
-
-/// What the loader needs of the extensions, and where it publishes: the sections the
-/// registered extensions declared, which of those are enabled, and the store.
-#[doc(hidden)]
-#[derive(Clone, Default)]
-pub struct ExtPolicy {
-    rules: Arc<Vec<Rule>>,
-    store: Arc<PolicyStore>,
-}
-
-impl fmt::Debug for ExtPolicy {
+impl fmt::Display for Rule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ExtPolicy")
-            .field("sections", &self.rules.len())
-            .field("generation", &self.store.generation())
-            .finish()
+        self.0.fmt(f)
     }
 }
 
-/// A load that parsed and validated, not yet published.
-#[doc(hidden)]
-pub struct Staged(Arc<Sections>);
+/// An `allow` and a `deny` list, as `{"allow": [..], "deny": [..]}`. Without an `allow` list a
+/// grant allows nothing, and a global list leaves the grants to decide.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub struct Lists(pub(super) core::Lists);
 
-impl ExtPolicy {
-    /// The loader for `registered` extensions, of which `enabled` run. A section of one that
-    /// does not run fails the load (0016 §6.2).
-    pub fn new(
-        registered: &[Arc<dyn ServerExtension>],
-        enabled: &[Arc<dyn ServerExtension>],
-    ) -> ExtPolicy {
-        let running: BTreeSet<String> = enabled
-            .iter()
-            .map(|e| e.capability().name().to_owned())
-            .collect();
-        let mut rules = Vec::new();
-        for extension in registered {
-            let name = extension.capability().name().to_owned();
-            let enabled = running.contains(&name);
-            for spec in extension.sections() {
-                rules.push(Rule {
-                    spec,
-                    extension: extension.clone(),
-                    name: name.clone(),
-                    enabled,
-                });
-            }
-        }
-        ExtPolicy {
-            rules: Arc::new(rules),
-            store: Arc::default(),
-        }
+impl Lists {
+    pub fn new(allow: Option<Vec<Rule>>, deny: Vec<Rule>) -> Lists {
+        let rules = |rules: Vec<Rule>| rules.into_iter().map(|r| r.0).collect();
+        Lists(core::Lists {
+            allow: allow.map(rules),
+            deny: rules(deny),
+        })
     }
+}
 
-    /// Where the sections are published, for the contexts of sessions.
-    pub fn store(&self) -> Arc<PolicyStore> {
-        self.store.clone()
-    }
+/// Read [`Lists`] from JSON; `Err` is the parser's message.
+pub fn parse_lists(text: &str) -> Result<Lists, String> {
+    core::parse_lists(text).map(Lists)
+}
 
-    /// Parse the content of an identities file with the extensions' sections: the identities as
-    /// ever, each section by its extension, then each extension's cross-section check.
-    /// Nothing is published; any failure fails the whole load (0016 §6.1 to §6.5).
-    pub fn parse(&self, content: &str) -> Result<(Vec<Identity>, Staged), IdentitiesError> {
-        let mut taken = Vec::new();
-        let identities = if self.rules.is_empty() {
-            parse_identities(content)?
-        } else {
-            parse_extracting(content, |identity, entry| {
-                for (at, rule) in self.rules.iter().enumerate() {
-                    let Some(raw) = rule.spec.take(entry) else {
-                        continue;
-                    };
-                    if !rule.enabled {
-                        return Err(format!(
-                            "section \"{}\" belongs to extension \"{}\", which is not enabled",
-                            rule.spec, rule.name
-                        ));
-                    }
-                    taken.push((identity.to_owned(), at, raw));
-                }
-                Ok(())
-            })?
-        };
-        let sections = self.parse_sections(taken)?;
-        self.validate(&sections)?;
-        Ok((identities, Staged(sections)))
-    }
+/// The transport of a flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Proto {
+    Tcp,
+    Udp,
+}
 
-    /// Each section by its extension, in identity-name order: the first refusal fails the load.
-    fn parse_sections(
-        &self,
-        taken: Vec<(String, usize, Value)>,
-    ) -> Result<Arc<Sections>, IdentitiesError> {
-        let mut placed = Vec::with_capacity(taken.len());
-        for (identity, at, raw) in taken {
-            let rule = &self.rules[at];
-            let section = rule
-                .extension
-                .parse_section(&identity, &rule.spec, &raw)
-                .map_err(|e| {
-                    IdentitiesError::new(format!(
-                        "identity {identity:?}: extension \"{}\": section \"{}\": {e}",
-                        rule.name, rule.spec
-                    ))
-                })?;
-            placed.push(Placed {
-                identity,
-                extension: rule.name.clone(),
-                section,
-            });
-        }
-        Ok(Arc::new(Sections(placed)))
-    }
+/// Who opens a flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Consumer<'a> {
+    /// A server-side proxy: `@local`.
+    Local,
+    /// A client, by identity name and pool address.
+    Identity {
+        name: &'a str,
+        address: Option<IpAddr>,
+    },
+}
 
-    /// The extensions that run and have sections, once each.
-    fn running(&self) -> Vec<(&str, &Arc<dyn ServerExtension>)> {
-        let mut running: Vec<(&str, &Arc<dyn ServerExtension>)> = Vec::new();
-        for rule in self.rules.iter().filter(|r| r.enabled) {
-            if !running.iter().any(|(name, _)| *name == rule.name) {
-                running.push((&rule.name, &rule.extension));
-            }
-        }
-        running
-    }
+/// A flow to decide: who, to where, over what.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Flow<'a> {
+    pub consumer: Consumer<'a>,
+    pub dst: SocketAddr,
+    pub proto: Proto,
+    /// The host name that was asked for, which `dst` is one answer of.
+    pub host: Option<&'a str>,
+}
 
-    /// Each running extension's `validate_all`, shown the generation the load will have.
-    fn validate(&self, sections: &Arc<Sections>) -> Result<(), IdentitiesError> {
-        let next = self.store.generation() + 1;
-        for (name, extension) in self.running() {
-            let view = PolicyView {
-                sections: sections.clone(),
-                extension: name.into(),
-                generation: next,
-            };
-            extension
-                .validate_all(&view)
-                .map_err(|e| IdentitiesError::new(format!("extension \"{name}\": {e}")))?;
-        }
-        Ok(())
-    }
-
-    /// Make a parsed load the live one: the generation moves, then each running extension is
-    /// told with `policy_changed`.
-    pub fn publish(&self, staged: Staged) {
-        self.store.publish(staged.0);
-        for (name, extension) in self.running() {
-            extension.policy_changed(&self.store.view(&name.into()));
+impl<'a> Flow<'a> {
+    pub fn new(consumer: Consumer<'a>, dst: SocketAddr, proto: Proto) -> Flow<'a> {
+        Flow {
+            consumer,
+            dst,
+            proto,
+            host: None,
         }
     }
+
+    /// The same flow, asked for by the name `host`.
+    #[must_use]
+    pub fn with_host(mut self, host: &'a str) -> Flow<'a> {
+        self.host = Some(host);
+        self
+    }
+
+    fn to_core(self) -> core::Flow<'a> {
+        core::Flow {
+            consumer: match self.consumer {
+                Consumer::Local => core::Consumer::Local,
+                Consumer::Identity { name, address } => core::Consumer::Identity { name, address },
+            },
+            dst: self.dst,
+            proto: match self.proto {
+                Proto::Tcp => CoreProto::Tcp,
+                Proto::Udp => CoreProto::Udp,
+            },
+            host: self.host,
+        }
+    }
+}
+
+/// Why a flow was refused; `Display` is the reason an audit line gives (0013 §10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Denial {
+    /// Loopback, link-local or unspecified, and no grant rule names it.
+    InternalAddress,
+    /// A deny rule matched: the global list's, or the grant's, by position.
+    Deny { global: bool, index: usize },
+    /// No grant rule covers the consumer and address.
+    NoAllowRule,
+    /// A grant rule covers them, but not this port or protocol.
+    PortProto,
+    /// The grant permits it, the global allow list does not.
+    GlobalAllow,
+}
+
+impl From<core::Denial> for Denial {
+    fn from(d: core::Denial) -> Denial {
+        match d {
+            core::Denial::InternalAddress => Denial::InternalAddress,
+            core::Denial::Deny { global, index } => Denial::Deny { global, index },
+            core::Denial::NoAllowRule => Denial::NoAllowRule,
+            core::Denial::PortProto => Denial::PortProto,
+            core::Denial::GlobalAllow => Denial::GlobalAllow,
+        }
+    }
+}
+
+impl fmt::Display for Denial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Denial::InternalAddress => core::Denial::InternalAddress,
+            Denial::Deny { global, index } => core::Denial::Deny { global, index },
+            Denial::NoAllowRule => core::Denial::NoAllowRule,
+            Denial::PortProto => core::Denial::PortProto,
+            Denial::GlobalAllow => core::Denial::GlobalAllow,
+        }
+        .fmt(f)
+    }
+}
+
+impl std::error::Error for Denial {}
+
+/// Decide `flow` for a `grant` against the `global` lists, in the order of 0013 §10: the
+/// internal-address rule, global deny, grant deny, grant allow and global allow, ports and
+/// protocol.
+pub fn evaluate(grant: &Lists, global: &Lists, flow: &Flow<'_>) -> Result<(), Denial> {
+    let allow = grant.0.allow.as_deref().unwrap_or_default();
+    core::evaluate(allow, &grant.0.deny, &global.0, &flow.to_core()).map_err(Denial::from)
 }

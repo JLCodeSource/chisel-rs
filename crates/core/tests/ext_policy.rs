@@ -4,9 +4,7 @@
 
 use std::net::SocketAddr;
 
-use chisel_core::ext::policy::{
-    Consumer, Denial, Flow, Lists, Proto, Rule, evaluate, parse_lists,
-};
+use chisel_core::ext::policy::{Consumer, Denial, Flow, Lists, Proto, Rule, evaluate, parse_lists};
 
 fn addr(s: &str) -> SocketAddr {
     s.parse().unwrap()
