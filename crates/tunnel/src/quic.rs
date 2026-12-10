@@ -154,10 +154,17 @@ pub enum OpenError {
     Transport(String),
 }
 
+impl OpenError {
+    fn transport(e: impl std::fmt::Display) -> OpenError {
+        OpenError::Transport(e.to_string())
+    }
+}
+
 /// Opens a tunnel to `dest` over an attached connection and waits for the exit side's answer.
 pub async fn open_tunnel(conn: &quinn::Connection, dest: &str) -> Result<TunnelStream, OpenError> {
-    let transport = |e: &dyn std::fmt::Display| OpenError::Transport(e.to_string());
-    let (send, mut recv) = open_request(conn, dest).await.map_err(|e| transport(&e))?;
+    let (send, mut recv) = open_request(conn, dest)
+        .await
+        .map_err(OpenError::transport)?;
     read_answer(&mut recv).await?;
     Ok(tokio::io::join(recv, send))
 }
@@ -201,20 +208,21 @@ async fn open_request(
 
 /// Reads the exit side's answer: `Ok` on yes, `Refused` with its text on no.
 async fn read_answer(recv: &mut quinn::RecvStream) -> Result<(), OpenError> {
-    let transport = |e: &dyn std::fmt::Display| OpenError::Transport(e.to_string());
     let mut status = [0u8; 1];
     recv.read_exact(&mut status)
         .await
-        .map_err(|e| transport(&e))?;
+        .map_err(OpenError::transport)?;
     if status[0] == TUNNEL_OK {
         return Ok(());
     }
     let mut len = [0u8; 2];
-    recv.read_exact(&mut len).await.map_err(|e| transport(&e))?;
+    recv.read_exact(&mut len)
+        .await
+        .map_err(OpenError::transport)?;
     let mut text = vec![0u8; usize::from(u16::from_be_bytes(len)).min(MAX_REASON)];
     recv.read_exact(&mut text)
         .await
-        .map_err(|e| transport(&e))?;
+        .map_err(OpenError::transport)?;
     Err(OpenError::Refused(
         String::from_utf8_lossy(&text).into_owned(),
     ))
@@ -227,14 +235,17 @@ pub async fn open_flow(
     mux: &crate::quic_flows::FlowMux,
     dest: &str,
 ) -> Result<crate::quic_flows::FlowStream, OpenError> {
-    let transport = |e: &dyn std::fmt::Display| OpenError::Transport(e.to_string());
     if conn.max_datagram_size().is_none() {
         return Err(OpenError::Transport("datagrams are not available".into()));
     }
-    let (send, mut recv) = open_request(conn, dest).await.map_err(|e| transport(&e))?;
+    let (send, mut recv) = open_request(conn, dest)
+        .await
+        .map_err(OpenError::transport)?;
     read_answer(&mut recv).await?;
     let mut id = [0u8; crate::quic_flows::ID_LEN];
-    recv.read_exact(&mut id).await.map_err(|e| transport(&e))?;
+    recv.read_exact(&mut id)
+        .await
+        .map_err(OpenError::transport)?;
     let mut flow = mux.register(u32::from_be_bytes(id));
     flow.bind_setup(send, recv);
     Ok(flow)
