@@ -22,7 +22,7 @@ use russh::client::{ChannelOpenHandle, Msg};
 use russh::{Channel, GlobalRequestReply};
 
 use super::{Session, Vpn, discovery};
-use crate::connect::CONNS;
+use crate::connect::{CONNS, Duplex};
 use crate::log::{debug, info};
 
 /// One network a client offers to the server: `NET[:PORTS][/PROTO]`, such as
@@ -352,6 +352,37 @@ impl Vpn {
             })
     }
 
+    /// The bytes of a flow dialled at `dst`: for the DNS port of a translated offer, with the
+    /// answers rewritten to the addresses consumers know (0013 §17.3).
+    fn flow(
+        &self,
+        channel: Channel<Msg>,
+        offers: &[chisel_core::offers::Offer],
+        dst: SocketAddr,
+    ) -> Box<dyn Duplex> {
+        let channel = channel.into_stream();
+        let mut translated: Vec<_> = offers
+            .iter()
+            .filter(|o| o.is_translated())
+            .cloned()
+            .collect();
+        // The resolver's own range first, should two offers share a real range.
+        translated.sort_by_key(|o| !o.real_net().contains(dst.ip()));
+        let of_dns = dst.port() == self.dns_port()
+            && translated
+                .first()
+                .is_some_and(|o| o.real_net().contains(dst.ip()));
+        if !of_dns {
+            return Box::new(channel);
+        }
+        Box::new(super::dns::rewritten(channel, move |ip| {
+            translated
+                .iter()
+                .find(|o| o.real_net().contains(ip))
+                .map_or(ip, |o| o.to_virtual(ip))
+        }))
+    }
+
     /// A flow the server opened (0013 §4): dialled only when it passes the checks, else
     /// refused `prohibited`.
     pub(crate) async fn serve_incoming(
@@ -378,11 +409,12 @@ impl Vpn {
             }
         };
         let dest = dst.to_string();
+        let flow = |channel: Channel<Msg>| self.flow(channel, &offers, dst);
         match proto {
             Proto::Tcp => match chisel_tunnel::tcp::connect_within(&dest, dial_timeout).await {
                 Ok(mut conn) => {
                     reply.accept().await;
-                    counted_pipe(&CONNS, &mut channel.into_stream(), &mut conn, |l| {
+                    counted_pipe(&CONNS, &mut flow(channel), &mut conn, |l| {
                         debug!(log, "VPN: {l}");
                     })
                     .await;
@@ -398,7 +430,7 @@ impl Vpn {
                 Ok(socket) => {
                     reply.accept().await;
                     let limits = Limits::from_env(&|k| std::env::var(k).ok());
-                    serve_connected(channel.into_stream(), socket, limits).await;
+                    serve_connected(flow(channel), socket, limits).await;
                 }
                 Err(e) => {
                     debug!(log, "VPN: Failed to reach {dest}: {e}");

@@ -1533,7 +1533,7 @@ async fn serve_accepted<A, F>(
 }
 
 /// One tunnel's byte stream, over QUIC or an SSH channel.
-trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
+pub(crate) trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
 
 /// The attached QUIC connection, if any (decision 0008 §5).

@@ -63,6 +63,11 @@ impl Offer {
         self.discovery.as_ref()
     }
 
+    /// Whether this offer stands for another range than the one offered.
+    pub fn is_translated(&self) -> bool {
+        self.real.is_some()
+    }
+
     /// The range of the offering side that this offer stands for.
     pub fn real_net(&self) -> Prefix {
         self.real.unwrap_or(self.net)
