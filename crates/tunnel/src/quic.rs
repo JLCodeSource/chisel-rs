@@ -1,7 +1,8 @@
 //! The QUIC data path's transport (decision 0008, amendment 1): a self-signed listener whose
 //! certificate the peer pins by hash, and the attach stream that ties a QUIC connection to
 //! the SSH session whose token it presents, then tunnels as streams (0008 §5): a header with
-//! the destination, the exit side's answer byte, then raw bytes. Datagrams are off.
+//! the destination, the exit side's answer byte, then raw bytes. Either end opens them: the
+//! client for its forward remotes, the server for reverse ones. UDP flows ride datagrams.
 
 use std::io;
 use std::net::SocketAddr;
