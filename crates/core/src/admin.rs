@@ -2,7 +2,7 @@
 //! identity grant and the wire shapes of the `admin@D` channel.
 //!
 //! A frame is a 4-byte big-endian length and one JSON object (the framing of 0011 §4). The
-//! side that administers sends [`Request`]s; the node answers each with `{"id", "ok"}` or
+//! side that administers sends `Request`s; the node answers each with `{"id", "ok"}` or
 //! `{"id", "error"}`, and after `watch` sends `{"id", "event"}` frames.
 
 use std::io;
