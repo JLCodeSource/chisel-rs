@@ -12,6 +12,8 @@ import unittest
 from workflow_jobs import ROOT
 
 AGENTS = ROOT / "AGENTS.md"
+# What a worker or an unattended orchestrator is told besides AGENTS.md.
+PROMPTS = ["docs/worker-prompt.md", "docs/autonomous-prompt.md", "docs/orchestration.md"]
 
 # CI runs both over every push (checks.yml, the scripts-tests job); each needs `--check`.
 PUSH_CHECKS = [
@@ -63,6 +65,13 @@ class AgentsMd(unittest.TestCase):
             with self.subTest(needle=needle):
                 self.assertIn(needle, listed)
         self.assertNotIn("`make ratchet` twice", self.text)
+
+    def test_no_prompt_still_asks_for_the_ratchet_twice(self):
+        for name in PROMPTS:
+            with self.subTest(doc=name):
+                text = (ROOT / name).read_text()
+                self.assertNotRegex(text, r"make ratchet`? \(?twice")
+                self.assertIn("scripts/risk-tier", text)
 
     def test_the_tier_is_reported_and_reviewed(self):
         """crs-7tgq: a PR body states its tier; the orchestrator checks it and may raise it."""
