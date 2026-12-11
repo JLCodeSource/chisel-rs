@@ -979,6 +979,27 @@ mod tests {
         );
     }
 
+    /// 0013 §17.2: a client whose offers give one virtual address two real ones does not
+    /// start.
+    #[test]
+    fn offers_that_translate_one_address_two_ways_are_refused() {
+        let (device, _end) = crate::vpn::packet_device(1);
+        let mut vpn = crate::vpn::VpnConfig::new(device);
+        vpn.offers = [
+            "192.168.1.0/24=10.201.1.0/24",
+            "172.16.1.0/24=10.201.1.0/24",
+        ]
+        .map(|o| o.parse().unwrap())
+        .to_vec();
+        let mut config = Config::default();
+        config.server = "http://127.0.0.1:1".into();
+        config.extended = true;
+        config.extension_domain = "example.test".into();
+        config.vpn = Some(vpn);
+        let err = Client::new(config).err().expect("refused").to_string();
+        assert!(err.contains("10.201.1.0"), "{err}");
+    }
+
     /// `udpsocks` is a real remote now (B-096/B-106), no longer "not implemented yet".
     #[test]
     fn udpsocks_remotes_are_accepted() {

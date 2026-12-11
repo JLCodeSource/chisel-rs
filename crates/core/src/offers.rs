@@ -842,7 +842,7 @@ mod tests {
     #[test]
     fn an_incoming_flow_must_be_inside_an_accepted_offer() {
         let accepted = offers(&["192.168.1.0/24:22,443/tcp", "10.9.0.0/16"]);
-        let check = |d: &str, p| check_flow(&accepted, dst(d), p);
+        let check = |d: &str, p| check_flow(&accepted, dst(d), p).map(drop);
         assert_eq!(check("192.168.1.5:22", Proto::Tcp), Ok(()));
         assert_eq!(check("10.9.4.4:53", Proto::Udp), Ok(()));
         assert_eq!(
@@ -863,7 +863,7 @@ mod tests {
         );
         assert_eq!(check("1.1.1.1:1", Proto::Tcp), Err(FlowRefusal::NotOffered));
         assert_eq!(
-            check_flow(&[], dst("10.9.4.4:53"), Proto::Udp),
+            check_flow(&[], dst("10.9.4.4:53"), Proto::Udp).map(drop),
             Err(FlowRefusal::NotOffered)
         );
     }
@@ -880,24 +880,136 @@ mod tests {
             "[fe80::1]:80",
         ] {
             assert_eq!(
-                check_flow(&wide, dst(d), Proto::Tcp),
+                check_flow(&wide, dst(d), Proto::Tcp).map(drop),
                 Err(FlowRefusal::InternalAddress),
                 "{d}"
             );
         }
         let named = offers(&["127.0.0.1/32:8080/tcp"]);
         assert_eq!(
-            check_flow(&named, dst("127.0.0.1:8080"), Proto::Tcp),
+            check_flow(&named, dst("127.0.0.1:8080"), Proto::Tcp).map(drop),
             Ok(())
         );
         assert_eq!(
-            check_flow(&named, dst("127.0.0.1:9090"), Proto::Tcp),
+            check_flow(&named, dst("127.0.0.1:9090"), Proto::Tcp).map(drop),
             Err(FlowRefusal::PortProto)
         );
         assert_eq!(
-            check_flow(&named, dst("127.0.0.2:8080"), Proto::Tcp),
+            check_flow(&named, dst("127.0.0.2:8080"), Proto::Tcp).map(drop),
             Err(FlowRefusal::NotOffered)
         );
+    }
+
+    /// 0013 §17: `REAL=VIRTUAL` offers the virtual range. Nothing but the offering client
+    /// sees the real one.
+    #[test]
+    fn a_translated_offer_puts_only_the_virtual_range_on_the_wire() {
+        let o = offer("192.168.1.0/24=10.201.1.0/24:22/tcp@192.168.1.1+home.lan");
+        assert_eq!(
+            o.to_string(),
+            "192.168.1.0/24=10.201.1.0/24:22/tcp@192.168.1.1+home.lan"
+        );
+        let wire = o.to_wire();
+        assert_eq!(wire.net, "10.201.1.0/24".parse().unwrap());
+        assert_eq!(wire.resolvers, [ip("10.201.1.1")]);
+        assert_eq!(
+            Offer::from_wire(&wire).unwrap().to_string(),
+            "10.201.1.0/24:22/tcp@10.201.1.1+home.lan"
+        );
+        let json = serde_json::to_string(&wire).unwrap();
+        assert!(!json.contains("192.168"), "{json}");
+    }
+
+    #[test]
+    fn a_translation_keeps_the_size_and_family_and_carries_no_discovery() {
+        for bad in [
+            "192.168.1.0/24=10.201.1.0/25",
+            "192.168.1.0/24=fd00::/24",
+            "192.168.1.0/24=*",
+            "192.168.1.5/24=10.201.1.0/24",
+            "192.168.1.0/24=10.201.1.0/24@192.168.2.1+home.lan",
+            "192.168.1.0/24=10.201.1.0/24~mdns",
+        ] {
+            assert!(bad.parse::<Offer>().is_err(), "{bad}");
+        }
+        assert!("fd00:1::/64=fd00:2::/64".parse::<Offer>().is_ok());
+    }
+
+    /// 0013 §17.2: the address dialled is the real one with the same host bits, and the
+    /// internal-address rule is judged on it.
+    #[test]
+    fn a_flow_into_a_translated_offer_dials_the_real_address() {
+        let accepted = offers(&["192.168.1.0/24=10.201.1.0/24:22/tcp", "10.9.0.0/16"]);
+        let check = |d: &str| check_flow(&accepted, dst(d), Proto::Tcp);
+        assert_eq!(check("10.201.1.77:22"), Ok(dst("192.168.1.77:22")));
+        assert_eq!(check("10.9.4.4:80"), Ok(dst("10.9.4.4:80")));
+        assert_eq!(
+            check("192.168.1.77:22"),
+            Err(FlowRefusal::NotOffered),
+            "the real address is not what is offered"
+        );
+        assert_eq!(check("10.201.1.77:80"), Err(FlowRefusal::PortProto));
+
+        let loopback = offers(&["127.0.0.1/32=10.201.1.1/32"]);
+        assert_eq!(
+            check_flow(&loopback, dst("10.201.1.1:80"), Proto::Tcp),
+            Ok(dst("127.0.0.1:80")),
+            "the offer names the loopback host"
+        );
+        let wide = offers(&["0.0.0.0/1=128.0.0.0/1"]);
+        assert_eq!(
+            check_flow(&wide, dst("255.0.0.1:80"), Proto::Tcp),
+            Err(FlowRefusal::InternalAddress),
+            "it stands for 127.0.0.1, which a wide range does not name"
+        );
+    }
+
+    /// 0013 §17.3: a name resolves to real addresses, so those are screened against the real
+    /// ranges and dialled as they are.
+    #[test]
+    fn resolved_names_are_screened_against_the_real_ranges() {
+        let accepted = offers(&["192.168.1.0/24=10.201.1.0/24"]);
+        let found = [ip("10.201.1.5"), ip("192.168.1.5")];
+        assert_eq!(
+            screen_resolved(&accepted, &found, 22, Proto::Tcp),
+            [dst("192.168.1.5:22")]
+        );
+    }
+
+    /// 0013 §17.2: one virtual address stands for one real address.
+    #[test]
+    fn one_virtual_address_never_stands_for_two_real_ones() {
+        for ok in [
+            &[
+                "192.168.1.0/24=10.201.1.0/24:22",
+                "192.168.1.0/24=10.201.1.0/24:80",
+            ][..],
+            &[
+                "192.168.1.0/24=10.201.1.0/24",
+                "192.168.1.0/24=10.201.2.0/24",
+            ],
+            &[
+                "192.168.0.0/16=10.201.0.0/16",
+                "192.168.7.0/24=10.201.7.0/24",
+            ],
+            &["10.9.0.0/16", "10.9.1.0/24"],
+        ] {
+            assert_eq!(check_translations(&offers(ok)), Ok(()), "{ok:?}");
+        }
+        for bad in [
+            &[
+                "192.168.1.0/24=10.201.1.0/24",
+                "172.16.1.0/24=10.201.1.0/24",
+            ][..],
+            &["192.168.1.0/24=10.201.1.0/24", "10.201.1.0/24"],
+            &[
+                "192.168.0.0/16=10.201.0.0/16",
+                "192.168.8.0/24=10.201.7.0/24",
+            ],
+        ] {
+            let err = check_translations(&offers(bad)).unwrap_err();
+            assert!(err.contains("10.201"), "{err}");
+        }
     }
 
     /// A client keeps only what the server accepted of what it offered: an entry is covered

@@ -171,3 +171,43 @@ func TestExtVpnReverseASuffixOutsideTheRuleIsRefusedAndTheNetworkStays(t *testin
 	c.WaitLog(t, "domain-not-authorised", vpnWait)
 	c.WaitLog(t, "VPN: offer 127.0.0.1/32 accepted", vpnWait)
 }
+
+// 0013 §17: two sites with the same LAN (loopback stands for it) are both reached, each under
+// its own virtual range, and each client dials its real address.
+func TestExtVpnReverseTwoSitesWithTheSameLanAreBothReached(t *testing.T) {
+	harness.RequireCombo(t, "rust", "rust")
+	alice, bob := harness.NewClientKey(t), harness.NewClientKey(t)
+	rules := func(key harness.ClientKey, virtual string) harness.Identity {
+		return harness.Identity{
+			Keys: []string{key.Public}, Remotes: []string{"*"},
+			VPN: &harness.VPNPolicy{Offer: []harness.OfferRule{{To: virtual}}},
+		}
+	}
+	socks := fmt.Sprintf("127.0.0.1:%d", harness.FreePort(t))
+	srv, _ := identityServer(t, map[string]harness.Identity{
+		"alice": rules(alice, "10.201.1.1/32"),
+		"bob":   rules(bob, "10.201.2.1/32"),
+	}, "--extension-domain", ext.Domain, "--vpn", "--vpn-offer",
+		"--vpn-offer-socks", socks, "--vpn-offer-local", "10.201.0.0/16")
+
+	sites := map[string]string{"10.201.1.1": "alice", "10.201.2.1": "bob"}
+	keys := map[string]harness.ClientKey{"alice": alice, "bob": bob}
+	for virtual, name := range sites {
+		spec := "127.0.0.1/32=" + virtual + "/32"
+		c := harness.SpawnClient(t, withKey(srv, keys[name], "--vpn-offer", spec))
+		c.WaitLog(t, "VPN: offer "+spec+" accepted", vpnWait)
+		sites[virtual] = spec
+	}
+	for virtual := range sites {
+		_, port, err := net.SplitHostPort(harness.StartEcho(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn, err := harness.SocksConnect(socks, net.JoinHostPort(virtual, port))
+		if err != nil {
+			t.Fatalf("SOCKS5 CONNECT to %s: %v\n%s", virtual, err, srv.Logs())
+		}
+		roundTrip(t, conn)
+		conn.Close()
+	}
+}
