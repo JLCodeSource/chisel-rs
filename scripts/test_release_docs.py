@@ -133,6 +133,13 @@ def links_in(section):
     return {int(a) for a, _ in links}
 
 
+def experimental_group(case, section):
+    """The '### Experimental' group of a release's section."""
+    m = re.search(r"(?ms)^### Experimental.*?(?=^### |\Z)", section)
+    case.assertTrue(m, "no '### Experimental' group")
+    return m.group(0)
+
+
 class CurrentRelease(unittest.TestCase):
     """Holds for whichever version the workspace is at."""
 
@@ -217,10 +224,9 @@ class ReleaseNotes040(unittest.TestCase):
         self.assertEqual(wanted - links_in(self.section), set())
 
     def test_unfinished_work_is_listed_as_experimental_and_off(self):
-        m = re.search(r"(?ms)^### Experimental.*?(?=^### |\Z)", self.section)
-        self.assertTrue(m, "no '### Experimental' group")
+        group = experimental_group(self, self.section)
         for needle in ("off by default", "QUIC", "`ext`", "certificate"):
-            self.assertIn(needle, m.group(0))
+            self.assertIn(needle, group)
 
 
 # Every pull request merged into dev after the v0.4.0 release merge (crs-w52w).
@@ -248,10 +254,9 @@ class ReleaseNotes041(unittest.TestCase):
         )
 
     def test_unfinished_work_is_listed_as_experimental_and_off(self):
-        m = re.search(r"(?ms)^### Experimental.*?(?=^### |\Z)", self.section)
-        self.assertTrue(m, "no '### Experimental' group")
+        group = experimental_group(self, self.section)
         for needle in ("off by default", "certificate", "`ext`", "bundle", "QUIC"):
-            self.assertIn(needle, m.group(0))
+            self.assertIn(needle, group)
 
     def test_whats_new_help_names_the_features_of_this_release(self):
         text = read("crates/cli/src/help/topics/whats-new.txt")
