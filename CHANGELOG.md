@@ -37,6 +37,7 @@ Each piece is **off by default**, unfinished, and may change.
 
 - **Certificates as identities** now sign in: a client certificate bound by `certs` in the identities file is accepted without a key, or with one where both are required, and a TLS-terminating proxy in between is refused with a log line. Off unless the identities file has `certs`. A session is not yet closed when its certificate expires. [#372](https://github.com/JLCodeSource/chisel-rs/pull/372) [#373](https://github.com/JLCodeSource/chisel-rs/pull/373)
 - **Extension API step 5** (the `ext` cargo feature): a policy evaluator, `ctx.audit` and counters. `--audit FILE` is outside the feature and records mapping events too; `--mappings-audit` still works. [#386](https://github.com/JLCodeSource/chisel-rs/pull/386)
+- **Extension API step 6** (the `ext` cargo feature): `Server::disable_extension`, panics contained to their session, and a breaker that disables an extension after 3 panics in 10 minutes; `Server::extensions()` lists their state. [#394](https://github.com/JLCodeSource/chisel-rs/pull/394)
 - **Fleet bundle** format and signing (canonical JSON, SSHSIG, security keys) as a library only: no node reads a bundle yet. [#383](https://github.com/JLCodeSource/chisel-rs/pull/383)
 - The **QUIC data path** stays experimental (see QUIC above).
 
