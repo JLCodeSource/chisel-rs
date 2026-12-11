@@ -895,18 +895,28 @@ def contenders():
 # ---- running -----------------------------------------------------------------------------
 
 
-def measure_in_ns(tunnel, duration, pings, wait):
+def in_ns(tunnel, command, options, failed):
+    """Run this script's `command` against the tunnel's peer from inside the client namespace
+    and return the JSON it prints; `options` end the command line."""
     here = str(Path(__file__).resolve())
     kind, proxy = tunnel.via
-    argv = [sys.executable, here, "measure", "--target", f"{tunnel.target[0]}:{tunnel.target[1]}",
-            "--duration", str(duration), "--pings", str(pings), "--wait", str(wait)]
+    argv = [sys.executable, here, command, "--target", f"{tunnel.target[0]}:{tunnel.target[1]}"]
     if kind == "socks":
         argv += ["--socks", f"{proxy[0]}:{proxy[1]}"]
-    r = run(*ns_argv(NS_CLIENT, argv), check=False)
+    r = run(*ns_argv(NS_CLIENT, argv + options), check=False)
     if r.returncode != 0:
-        reason = (r.stderr.strip().splitlines() or ["measurement failed"])[-1]
-        raise RuntimeError(reason)
+        raise RuntimeError((r.stderr.strip().splitlines() or [failed])[-1])
     return json.loads(r.stdout)
+
+
+def measure_in_ns(tunnel, duration, pings, wait):
+    options = ["--duration", str(duration), "--pings", str(pings), "--wait", str(wait)]
+    return in_ns(tunnel, "measure", options, "measurement failed")
+
+
+def handshake_in_ns(tunnel, wait):
+    options = ["--wait", str(wait), "--wait-line", QUIC_UP if tunnel.quic else "", "--", *tunnel.client_argv]
+    return in_ns(tunnel, "handshake", options, "handshake timing failed")["median"]
 
 
 def read_log(path):
@@ -924,19 +934,6 @@ def wait_quic(log, wait):
             raise RuntimeError(f"no QUIC data path within {wait:g}s")
         time.sleep(0.01)
     return time.time()
-
-
-def handshake_in_ns(tunnel, wait):
-    here = str(Path(__file__).resolve())
-    kind, proxy = tunnel.via
-    argv = [sys.executable, here, "handshake", "--target", f"{tunnel.target[0]}:{tunnel.target[1]}",
-            "--wait", str(wait), "--wait-line", QUIC_UP if tunnel.quic else ""]
-    if kind == "socks":
-        argv += ["--socks", f"{proxy[0]}:{proxy[1]}"]
-    r = run(*ns_argv(NS_CLIENT, argv + ["--", *tunnel.client_argv]), check=False)
-    if r.returncode != 0:
-        raise RuntimeError((r.stderr.strip().splitlines() or ["handshake timing failed"])[-1])
-    return json.loads(r.stdout)["median"]
 
 
 def run_contender(c, env, duration, pings, wait):
@@ -1122,16 +1119,14 @@ def main(argv=None):
     r.add_argument("--in-userns", action="store_true", help=argparse.SUPPRESS)
     pe = sub.add_parser("peer")
     pe.add_argument("--port", type=int, default=PEER_PORT)
-    m = sub.add_parser("measure")
-    m.add_argument("--target", required=True)
-    m.add_argument("--socks", default="")
+    peered = argparse.ArgumentParser(add_help=False)
+    peered.add_argument("--target", required=True)
+    peered.add_argument("--socks", default="")
+    peered.add_argument("--wait", type=float, default=30)
+    m = sub.add_parser("measure", parents=[peered])
     m.add_argument("--duration", type=float, default=5)
     m.add_argument("--pings", type=int, default=100)
-    m.add_argument("--wait", type=float, default=30)
-    h = sub.add_parser("handshake")
-    h.add_argument("--target", required=True)
-    h.add_argument("--socks", default="")
-    h.add_argument("--wait", type=float, default=30)
+    h = sub.add_parser("handshake", parents=[peered])
     h.add_argument("--wait-line", default="")
     h.add_argument("argv", nargs=argparse.REMAINDER)
     tx = sub.add_parser("tunexec")
