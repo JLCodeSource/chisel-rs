@@ -7,3 +7,5 @@
                  (<name>@<domain>): one you control, such as example.org. A server sends it
                  to its clients, so only the server needs it; a client that sets it only
                  accepts that domain. Unset: extensions that need it are off.
+  --config FILE  Read settings from this config file; flags win. It does not need
+                 --extended. See: chisel help setup

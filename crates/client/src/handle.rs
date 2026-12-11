@@ -709,6 +709,39 @@ impl Client {
         Ok(())
     }
 
+    /// A chisel-rs extension: enrols `public_key` (one OpenSSH public key line) with a server
+    /// that invites (decision 0015 §16), and returns its reply, the JSON `chisel join` reads.
+    ///
+    /// The client signs in with [`Config::auth`], which here is `chisel-join:<secret>` from a
+    /// join token, and asks for nothing else: it is not started and opens no tunnel. It needs
+    /// [`Config::extended`] and [`Config::extension_domain`], and should pin
+    /// [`Config::fingerprint`].
+    pub async fn enrol(&self, public_key: &str) -> Result<String, Error> {
+        let p = &*self.prepared;
+        let domain = p
+            .extensions
+            .as_ref()
+            .and_then(|n| n.domain.as_deref())
+            .ok_or_else(|| Error::Extension("enrol requires extension_domain".into()))?;
+        let request = chisel_core::vpn::wire_name(chisel_core::join::REQUEST, domain);
+        let payload = serde_json::to_vec(&chisel_core::join::Request {
+            key: public_key.to_owned(),
+        })
+        .expect("plain data");
+        let env = |k: &str| std::env::var(k).ok();
+        let mut opts = p.last.options(connect::Options {
+            ws_timeout: Some(env_duration(&env, "WS_TIMEOUT", Duration::from_secs(45))),
+            extensions: p.extensions.as_ref(),
+            require_pq: p.require_pq,
+            ..connect::Options::default()
+        });
+        opts.proxy = p.proxy.as_ref();
+        let reply = connect::once(&p.last.server, opts, &request, &payload)
+            .await
+            .map_err(Error::Connection)?;
+        String::from_utf8(reply).map_err(|e| Error::Connection(e.to_string()))
+    }
+
     /// Wait for a live connection to the server (Go `Ready`): `true` once connected, `false`
     /// if the client stops first. Wrap it in `tokio::time::timeout` for a deadline.
     pub async fn ready(&self) -> bool {

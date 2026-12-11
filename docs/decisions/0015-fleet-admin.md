@@ -674,6 +674,76 @@ and `policy.fleet`); **wire names** are `name@D` (0005 §4).
 | `admin@D`, `fleet-join@D` | wire names | SSH | the admin channel and the enrolment session |
 | `chisel-fleet-bundle@D` | namespace | SSHSIG | the bundle signature namespace (§5) |
 
+### 16. Invite and join: a new box enrols its key (crs-daw6, v0.4.1)
+
+§14 enrols a node so that a fleet admin may manage it. The same token also solves the first,
+smaller problem: **a new box needs an identity on a server**, today a copied public key and a
+hand-written `identities.json`. This is built first, in v0.4.1, and it is the enrolment-token
+design of §14.3, not a second one.
+
+**Two opt-ins, off by default.** The server runs with `--invites <file>` (needs `--extended`,
+`--extension-domain` and `--identities`). Without it nothing changes. The operator then runs
+`chisel invite <name>`, which prints one line, `chisel join <token>`.
+
+**The token** is `chisel-join-1:` and the base64url of `{"url","fingerprint","domain","secret"}`:
+the server's public URL, its host key fingerprint (so the node pins before it sends anything), the
+extension domain and a 256-bit secret. **It carries no grant.** As in §14.3, the server stores only
+the secret's SHA-256, its expiry and the name it is bound to; it is single use; it lives 15 minutes
+by default and at most 24 hours (`--ttl`); `chisel invite --revoke <name>` removes it early.
+
+**One difference from §14.3, stated.** There the token is never in argv. Here the point is one line
+to paste, so `chisel join <token>` accepts it there; `chisel join -` reads it from standard input
+and `$CHISEL_JOIN_TOKEN` is read when no token is given. A leaked token is bounded by single use
+and its short life.
+
+**The exchange.** The node makes its ed25519 key if it has none, connects with the fingerprint
+pinned and signs in to SSH with the password method as the reserved user `chisel-join`, with the
+secret. Such a session may send one request, `fleet-join@D` (§15), with `{"key":"ssh-ed25519 …"}`;
+it opens no channel and no listener, and `config` is refused. The server consumes the invite,
+writes the identity (the key and the invite's grants) into the identities file, checks that the
+result still loads, reloads it and answers `{"name","offer","reach","allow","remotes"}`.
+**Only the public key crosses the wire.** The node does not prove possession of the private key:
+whoever holds the token decides which key is enrolled either way. The throttle of 0006 applies to a
+wrong secret, and the join, each refusal and the key's fingerprint are logged, never the secret.
+With `--invites` the reserved user is the invite check's alone, never the authfile's.
+
+**Grants** are named when inviting, and default to nothing: `--remote REGEX` (`remotes`),
+`--offer NET` (`vpn.offer`), `--reach NAME:NET` (`vpn.reach`), `--allow NET` (`vpn.allow`). A name
+that already has an identity is refused. **The node consents separately**: it offers a network only
+with its own `--offer`, whatever the server permits.
+
+**The node's settings** are written to a config file (§17). `chisel key send <token> --identity
+<file>` is the same exchange for a key that already exists, and writes no config.
+
+**Role symmetry (0017).** A join enrols a *dialling* key on a listening server, the only
+direction that exists today; when 0017's listen-and-dial roles land, the same token and request
+enrol either end.
+
+### 17. The config file (crs-daw6)
+
+`chisel client` and `chisel server` read a JSON file, so that a set-up box needs no flags:
+
+```json
+{"public_url": "https://chisel.example.com",
+ "server": {"extended": true, "keyfile": "/home/u/.config/chisel/server.key"},
+ "client": {"server": "https://chisel.example.com", "remotes": ["3000"], "extended": true}}
+```
+
+The keys of `server` and `client` are that command's long flags, with `_` or `-`; a switch is
+`true`, a repeatable flag a list. `client` also holds the positionals, `server` and `remotes`.
+`public_url` is for `chisel invite`. An unknown setting is an error.
+
+The file is `--config <file>`, else `$CHISEL_CONFIG`, else `~/.config/chisel/config.json`
+(`$XDG_CONFIG_HOME`). **A flag wins over the file, and an environment variable the flag already
+reads wins over the file too.** The default file is used by `chisel server` when it has a `server`
+section, and by `chisel client` when it has a `client` section and the command line names no server:
+a command that names its server means exactly what it says. When the file changes, the process
+restarts its server or client with the new settings; a file that does not load is logged and the
+running settings stay.
+
+`chisel setup` asks the questions (role, what to offer, with the local subnets suggested, what to
+reach, the server URL), takes each as a flag too, and writes this file.
+
 ## Consequences
 
 - **One more way in.** Admin is a new privileged surface on every node that turns it on. The design

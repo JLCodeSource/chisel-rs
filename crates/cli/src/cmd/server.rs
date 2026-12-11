@@ -10,6 +10,9 @@ use clap::Args;
 #[derive(Args, Debug, Clone, Default)]
 #[command(override_usage = "chisel server [options]")]
 pub struct ServerArgs {
+    /// Read settings from this config file (decision 0015 §17); flags win.
+    #[arg(long)]
+    pub config: Option<String>,
     /// HTTP listening host (defaults to $HOST, else 0.0.0.0).
     #[arg(long, env = "HOST")]
     pub host: Option<String>,
@@ -73,6 +76,10 @@ pub struct ServerArgs {
     /// Path to a key identities file (decision 0006); requires --extended.
     #[arg(long)]
     pub identities: Option<String>,
+    /// Let new boxes join with a `chisel invite` token (decision 0015 §16): the pending
+    /// invites file. Requires --extended, --identities and --extension-domain.
+    #[arg(long)]
+    pub invites: Option<String>,
     /// Turn off dynamic port mappings (decision 0011); requires --extended.
     #[arg(long)]
     pub no_mappings: bool,
@@ -172,6 +179,9 @@ impl ServerArgs {
         if self.identities.is_some() {
             used.push("--identities");
         }
+        if self.invites.is_some() {
+            used.push("--invites");
+        }
         if self.no_mappings {
             used.push("--no-mappings");
         }
@@ -234,6 +244,9 @@ impl ServerArgs {
         }
         used.extend(self.offer_flags());
         used.extend(self.quic_flags());
+        if self.invites.is_some() {
+            used.push("--invites");
+        }
         used
     }
 
@@ -343,6 +356,7 @@ fn config(
     config.extended = args.extended;
     config.extension_domain = args.extension_domain.clone().unwrap_or_default();
     config.identities = args.identities.clone().unwrap_or_default();
+    config.invites = args.invites.clone().unwrap_or_default();
     config.no_mappings = args.no_mappings;
     if let Some(max) = args.mappings_max {
         config.mappings_max = max;

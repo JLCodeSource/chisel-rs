@@ -1,0 +1,55 @@
+
+  chisel help setup
+
+  Set boxes up without writing JSON or copying keys.
+
+  1. On the server (the box the others can reach):
+
+    chisel setup --role server --url https://chisel.example.com
+    chisel server
+
+  2. Still on the server, once for each new box:
+
+    chisel invite gateway --offer 192.168.1.0/24
+    chisel invite laptop --reach gateway:192.168.1.0/24
+
+     Each prints one line, `chisel join <token>`. It works once, for 15 minutes.
+     Nothing is granted unless the invite names it:
+
+       --offer NET      the box may offer this network to the others
+       --reach NAME:NET the box may reach what NAME offers
+       --allow NET      the box may reach this network through the server
+       --remote REGEX   the box may ask for these port forwards
+
+     (--offer and --reach need boxes to be allowed to offer: answer yes in
+     `chisel setup`, or add --offers.)
+
+  3. On the new box, paste the line. The box offering a network says so itself:
+
+    chisel join <token> --offer 192.168.1.0/24
+
+     Then run `chisel client`.
+
+     A box that may reach a network gets SOCKS5 on 127.0.0.1:1080 (--socks).
+
+  `chisel setup` alone asks these questions one at a time. A box that already has
+  a key sends only its public half: chisel key send <token> --identity FILE.
+
+  Settings are in ~/.config/chisel/config.json: the long flags of `client` and
+  `server`. A flag wins over the file, and a running chisel follows changes to it.
+  To use another file:
+
+    chisel server --config ./chisel.json
+    chisel client --config ./chisel.json https://chisel.example.com 3000
+
+  `chisel setup` turns invites on for you. By hand it is:
+
+    chisel server --extended --extension-domain example.org \
+      --identities identities.json --invites invites.json
+
+  Security: the token holds the server's fingerprint, so the new box checks it is
+  talking to your server. Send it over a channel you trust; anyone who uses it
+  first gets the box's place. Private keys never leave the box.
+
+  Read more: https://github.com/JLCodeSource/chisel-rs/blob/main/docs/setup.md
+

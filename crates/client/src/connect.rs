@@ -952,6 +952,29 @@ pub(crate) fn listen_error(addr: &str, e: &std::io::Error) -> String {
     format!("listen tcp {addr}: bind: {reason}")
 }
 
+/// One request on a session of its own, which sends no `config`: an enrolment (decision 0015
+/// §16). `Err` is why the session could not be made, or the server's refusal.
+pub(crate) async fn once(
+    server: &ServerUrl,
+    opts: Options<'_>,
+    request: &str,
+    payload: &[u8],
+) -> Result<Vec<u8>, String> {
+    let (session, _ended) =
+        connect_session(server, opts, Serves::of(&[]), dial_tcp(server, opts)).await?;
+    let reply = session
+        .global_request(request, payload)
+        .await
+        .map_err(|e| e.to_string());
+    let _ = session
+        .disconnect(russh::Disconnect::ByApplication, "", "en")
+        .await;
+    match reply? {
+        GlobalRequestReply::Success(answer) => Ok(answer),
+        GlobalRequestReply::Failure(why) => Err(String::from_utf8_lossy(&why).into_owned()),
+    }
+}
+
 /// The TCP connection to the server, directly or through `--proxy`, its errors worded as Go's.
 async fn dial_tcp(server: &ServerUrl, opts: Options<'_>) -> Result<OpErrors<TcpStream>, String> {
     let tcp = Proxy::dial(opts.proxy, &server.host_port)

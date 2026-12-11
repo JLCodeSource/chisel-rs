@@ -15,6 +15,9 @@ use super::{chain, headers, wait_or_interrupt};
 #[derive(Args, Debug, Clone)]
 #[command(override_usage = "chisel client [options] <server> <remote> [remote] ...")]
 pub struct ClientArgs {
+    /// Read settings from this config file (decision 0015 §17); flags win.
+    #[arg(long)]
+    pub config: Option<String>,
     /// URL of the chisel server.
     #[arg(value_name = "server")]
     pub server: String,

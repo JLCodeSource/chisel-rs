@@ -876,6 +876,7 @@ fn a_chain_file_readable_by_others_is_warned_about() {
 
 /// crs-7s0m: the `chisel help <topic>` screens, one per extension feature.
 const TOPICS: &[&str] = &[
+    "setup",
     "mesh",
     "vpn",
     "offers",

@@ -313,6 +313,23 @@ nodes and the introducer run `--direct` and each of the three grants it from its
 | T-DIR-9 | **E**: admin reached over a direct path without the node's consent | the node's own identities file: unexpired `admin` grant, `direct` field and the authenticated key; `--admin`, signatures, limits and audit as on a session (0018 §9) |
 | T-DIR-10 | **T**: a moved stream or a second lane lets data be injected or reordered | every lane is an authenticated, encrypted connection of the same flow's two ends; moves are ordered on the control channel by byte offset; datagram flows promise no order (0018 §7) |
 
+### 4.14 Invite and join (0015 §16, built in v0.4.1)
+
+New trust boundary: with `--invites`, a client with no key can sign in to do one thing, have an
+identity made. Off by default.
+
+| ID | Threat | Mitigation |
+|---|---|---|
+| T-JOIN-1 | **S**: someone else uses a leaked token | single use, 15 minutes by default and 24 h at most, `--revoke`; the grants are the invite's alone, and the join is logged with the key's fingerprint and address. Whoever uses it first gets the box's place: send it over a trusted channel |
+| T-JOIN-2 | **S**: the new box talks to an impostor server | the token pins the host key fingerprint, checked before the secret is sent |
+| T-JOIN-3 | **E**: the enrolment session does more than enrol | it may send only `fleet-join@D`; `config` is refused, so it opens no channel or listener |
+| T-JOIN-4 | **T/I**: the invites file | stores hashes only, mode `0600`, changed under a file lock; the identities file is written whole, checked to load, and put back if it does not |
+| T-JOIN-5 | **D/S**: guessing secrets | 256 random bits, and the failed-login throttle (B-204) applies |
+| T-JOIN-6 | **I**: the token in shell history or the process list | accepted (the one-line join is the point), bounded by T-JOIN-1; `chisel join -` and `$CHISEL_JOIN_TOKEN` avoid argv |
+
+A server that adds to its identities file at run time needs write access to it: with `--invites`,
+whoever can write the invites file can add identities, so it needs the identities file's care.
+
 ## 5. Gaps filed as beads
 
 | Bead | Priority | Covers |

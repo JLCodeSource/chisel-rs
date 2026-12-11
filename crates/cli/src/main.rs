@@ -7,10 +7,13 @@ mod cmd;
 mod help;
 
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chisel_core::BUILD_VERSION;
 use clap::{CommandFactory, Parser, Subcommand};
 use cmd::client::ClientArgs;
+use cmd::follow::{Refused, checked, expand, follow};
 use cmd::server::ServerArgs;
 
 #[derive(Parser, Debug)]
@@ -29,6 +32,15 @@ enum Command {
     Server(ServerArgs),
     /// Runs chisel in client mode
     Client(ClientArgs),
+    /// Sets this box up, asking what it needs and writing the config file
+    Setup(cmd::setup::SetupArgs),
+    /// Prints the `chisel join` line that lets a new box in (decision 0015 §16)
+    Invite(cmd::invite::InviteArgs),
+    /// Joins a server with the token of a `chisel invite`
+    Join(cmd::join::JoinArgs),
+    /// Sends an existing public key to a server, with an invite token
+    #[command(subcommand)]
+    Key(cmd::join::KeyCommand),
     /// Changes a running client's dynamic mappings through its `--control` socket or pipe
     #[cfg(any(unix, windows))]
     Mapping(cmd::control::MappingArgs),
@@ -44,35 +56,41 @@ fn main() -> ExitCode {
         eprint!("{}", help::usage_error(&[], BUILD_VERSION, Some(&message)));
         return ExitCode::from(1);
     }
-    let cli = match parse(&args) {
-        Ok(cli) => cli,
-        Err(e) if !e.use_stderr() => e.exit(),
-        Err(e) => {
-            eprint!(
-                "{}",
-                help::usage_error(
-                    &args,
-                    BUILD_VERSION,
-                    help::usage_message(&e, &args).as_deref()
-                )
-            );
-            return ExitCode::from(1);
+    // A reload runs the command again, with the config file read afresh.
+    loop {
+        let expanded = match expand(&args) {
+            Ok(expanded) => expanded,
+            Err(msg) => {
+                chisel_core::log::print_stamped(&msg);
+                return ExitCode::from(1);
+            }
+        };
+        let cli = match checked(&expanded.args) {
+            Ok(cli) => cli,
+            Err(Refused::Parse(e)) if !e.use_stderr() => e.exit(),
+            Err(refused) => {
+                let message = match refused {
+                    Refused::Parse(e) => help::usage_message(&e, &args),
+                    Refused::Flags(m) => Some(m),
+                };
+                eprint!(
+                    "{}",
+                    help::usage_error(&args, BUILD_VERSION, message.as_deref())
+                );
+                return ExitCode::from(1);
+            }
+        };
+        let changed = Arc::new(AtomicBool::new(false));
+        if let Some(file) = expanded.file.clone() {
+            follow(file, args.clone(), expanded.args, changed.clone());
         }
-    };
-    if let Err(m) = cli
-        .command
-        .as_ref()
-        .map_or(Ok(()), Command::check_extension_flags)
-    {
-        eprint!("{}", help::usage_error(&args, BUILD_VERSION, Some(&m)));
-        return ExitCode::from(1);
-    }
-    match run(cli) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(msg) => {
+        if let Err(msg) = run(cli) {
             // Go: `log.Fatal(err)`.
             chisel_core::log::print_stamped(&msg);
-            ExitCode::from(1)
+            return ExitCode::from(1);
+        }
+        if !changed.load(Ordering::Acquire) {
+            return ExitCode::SUCCESS;
         }
     }
 }
@@ -87,6 +105,7 @@ impl Command {
                 .and_then(|()| a.flags_need_domain()),
             Command::Client(a) => cmd::require_extended(a.extended, &a.extension_flags())
                 .and_then(|()| a.vpn_flags_need_vpn_socks()),
+            Command::Setup(_) | Command::Invite(_) | Command::Join(_) | Command::Key(_) => Ok(()),
             #[cfg(any(unix, windows))]
             Command::Mapping(_) => Ok(()),
         }
@@ -108,6 +127,10 @@ fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Some(Command::Server(args)) => cmd::server::run(args),
         Some(Command::Client(args)) => cmd::client::run(args),
+        Some(Command::Setup(args)) => cmd::setup::run(args),
+        Some(Command::Invite(args)) => cmd::invite::run(args),
+        Some(Command::Join(args)) => cmd::join::run(args),
+        Some(Command::Key(command)) => cmd::join::run_key(command),
         #[cfg(any(unix, windows))]
         Some(Command::Mapping(args)) => cmd::control::run(args),
         None => Err("a command is required".into()),
