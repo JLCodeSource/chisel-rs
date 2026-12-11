@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use chisel_core::join::{Answer, REQUEST, Request, Token};
+use chisel_core::join::{Answer, Token};
 use chisel_rs::client::{Client, Config};
 use clap::{Args, Subcommand};
 use serde_json::json;
@@ -97,15 +97,12 @@ fn enrol(token: &Token, public: String, transport: &Transport) -> Result<Answer,
     config.require_pq = transport.require_pq;
     config.tls.ca = transport.tls_ca.clone().unwrap_or_default();
     config.tls.skip_verify = transport.tls_skip_verify;
-    let request = chisel_core::vpn::wire_name(REQUEST, &token.domain);
-    let payload = serde_json::to_vec(&Request { key: public }).map_err(|e| e.to_string())?;
-    let mut reply = Vec::new();
+    let mut reply = String::new();
     block_on(async {
-        let client = Client::new(config)?;
-        reply = client.request_once(&request, &payload).await?;
+        reply = Client::new(config)?.enrol(&public).await?;
         Ok::<_, chisel_rs::client::Error>(())
     })?;
-    serde_json::from_slice(&reply).map_err(|e| format!("invalid answer from the server: {e}"))
+    serde_json::from_str(&reply).map_err(|e| format!("invalid answer from the server: {e}"))
 }
 
 /// The public line of the private key at `path`, making the key first if there is none.
