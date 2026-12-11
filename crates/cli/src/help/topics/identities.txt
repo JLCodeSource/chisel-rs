@@ -21,6 +21,16 @@
 
   "remotes" lists the tunnels the key may open; "" allows any.
 
+  Let a key look at the server (read-only): give its identity
+  "admin": {"role": "reader"} and start the server with --admin.
+    chisel server --extended --extension-domain example.org \
+      --identities identities.json --admin
+  Or with a label, a shorter limit on grants (days) and its own audit file:
+    chisel server --extended --extension-domain example.org \
+      --identities identities.json --admin --admin-name gw-a \
+      --admin-max-grant 7 --admin-audit admin-audit.jsonl
+  More: https://github.com/JLCodeSource/chisel-rs/blob/main/docs/fleet.md
+
   Security: use --fingerprint on the client to be sure it is your server.
   Removing a key from the file closes its sessions at once. A server with
   identities and no password users accepts no passwords.
