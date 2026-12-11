@@ -68,12 +68,9 @@ fn a_server_is_set_up_by_flags_and_offers_nothing_unasked() {
     }
     // The file is enough for an invite.
     let out = chisel(&["invite", "gw"], &home, "");
-    assert!(out.status.success(), "{}", text(&out));
-    assert!(
-        text(&out).contains("chisel join chisel-join-1:"),
-        "{}",
-        text(&out)
-    );
+    // The output holds the token, so it is not printed.
+    assert!(out.status.success(), "invite failed: {}", out.status);
+    assert!(text(&out).contains("chisel join chisel-join-1:"), "no join line");
 }
 
 #[test]

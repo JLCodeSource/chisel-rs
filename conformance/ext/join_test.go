@@ -56,7 +56,7 @@ func (s invitingServer) invite(t *testing.T, name string, grants ...string) stri
 			return token
 		}
 	}
-	t.Fatalf("no `chisel join` line:\n%s", p.Logs())
+	t.Fatal("no `chisel join` line in the invite's output")
 	return ""
 }
 
@@ -135,7 +135,7 @@ func TestExtJoinATokenWorksOnce(t *testing.T) {
 		t.Fatalf("identities:\n%s", ids)
 	}
 	if strings.Contains(srv.Logs(), token) {
-		t.Fatalf("the token is in the log:\n%s", srv.Logs())
+		t.Fatal("the token is in the server log")
 	}
 }
 

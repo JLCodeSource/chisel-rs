@@ -364,7 +364,7 @@ mod tests {
     #[test]
     fn a_token_survives_a_round_trip_and_hides_its_secret() {
         let text = token().encode();
-        assert!(text.starts_with(TOKEN_PREFIX), "{text}");
+        assert!(text.starts_with(TOKEN_PREFIX), "no token prefix");
         assert!(!text.contains(char::is_whitespace));
         assert_eq!(Token::parse(&format!("  {text}\n")).unwrap(), token());
         assert!(!format!("{:?}", token()).contains("s3cret"));
@@ -378,7 +378,8 @@ mod tests {
         let path = dir("single");
         let invites = Invites::new(&path);
         let secret = invites.add("gw", &Grants::default(), MINUTE, 1000).unwrap();
-        assert!(secret.len() >= 40, "{secret}");
+        let length = secret.len();
+        assert!(length >= 40, "a secret of {length} characters");
         assert!(!std::fs::read_to_string(&path).unwrap().contains(&secret));
         #[cfg(unix)]
         {
