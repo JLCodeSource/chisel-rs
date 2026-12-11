@@ -10,10 +10,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from script_module import load
+from script_module import load_script
 
 ROOT = Path(__file__).resolve().parent.parent
-br = load("bench-record")
+br = load_script(ROOT / "scripts" / "bench-record")
 
 RUN = {
     "databaseId": 123, "url": "https://github.com/o/r/actions/runs/123", "workflowName": "Nightly",
