@@ -3,7 +3,17 @@
 
 use std::time::Duration;
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use russh::keys::ssh_key::private::Ed25519Keypair;
+use russh::keys::ssh_key::{LineEnding, PrivateKey};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::fsperm::private_options;
+use crate::identities::parse_identities;
+use crate::prefix::Prefix;
 
 /// The SSH user a joining node signs in as, with the token's secret as the password. With
 /// `--invites` it is the invite check's alone.
@@ -39,11 +49,17 @@ impl std::fmt::Debug for Token {
 
 impl Token {
     pub fn encode(&self) -> String {
-        unimplemented!()
+        let json = serde_json::to_vec(self).expect("a token is plain strings");
+        format!("{TOKEN_PREFIX}{}", URL_SAFE_NO_PAD.encode(json))
     }
 
-    pub fn parse(_text: &str) -> Result<Token, String> {
-        unimplemented!()
+    pub fn parse(text: &str) -> Result<Token, String> {
+        let body = text.trim().strip_prefix(TOKEN_PREFIX).ok_or_else(|| {
+            format!("not a join token: it starts with {TOKEN_PREFIX:?} (see `chisel invite`)")
+        })?;
+        let damaged = || "the join token is damaged: copy the whole line".to_string();
+        let json = URL_SAFE_NO_PAD.decode(body).map_err(|_| damaged())?;
+        serde_json::from_slice(&json).map_err(|_| damaged())
     }
 }
 
@@ -68,6 +84,44 @@ pub struct Grants {
     pub allow: Vec<String>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Invite {
+    name: String,
+    secret_sha256: String,
+    /// Unix seconds.
+    expires: u64,
+    grants: Grants,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pending {
+    invites: Vec<Invite>,
+}
+
+impl Pending {
+    fn find(&self, secret: &str, now: u64) -> Result<usize, String> {
+        let hash = hash(secret);
+        let i = self
+            .invites
+            .iter()
+            .position(|i| i.secret_sha256 == hash)
+            .ok_or("unknown or already used invite")?;
+        if self.invites[i].expires <= now {
+            return Err("the invite has expired".into());
+        }
+        Ok(i)
+    }
+}
+
+fn hash(secret: &str) -> String {
+    Sha256::digest(secret.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// The invites file of a server (`--invites`): the pending invites, each stored as the hash of
 /// its secret.
 #[derive(Debug, Clone)]
@@ -80,65 +134,193 @@ impl Invites {
         Invites { path: path.into() }
     }
 
+    /// Runs `change` on the pending invites, holding the file's lock so that `chisel invite`
+    /// and the server cannot undo each other, and writes them back if it succeeds.
+    fn locked<T>(
+        &self,
+        now: u64,
+        change: impl FnOnce(&mut Pending) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let error = |e: std::io::Error| format!("invites file {}: {e}", self.path);
+        let lock = private_options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(format!("{}.lock", self.path))
+            .map_err(error)?;
+        lock.lock().map_err(error)?;
+        let mut pending = self.read()?;
+        let out = change(&mut pending)?;
+        pending.invites.retain(|i| i.expires > now);
+        let json = serde_json::to_string_pretty(&pending).expect("plain data");
+        write_private(&self.path, &json).map_err(error)?;
+        Ok(out)
+    }
+
+    /// The file as it is now; a missing one holds no invite.
+    fn read(&self) -> Result<Pending, String> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => serde_json::from_str(&text)
+                .map_err(|e| format!("invalid invites file {}: {e}", self.path)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Pending::default()),
+            Err(e) => Err(format!("invites file {}: {e}", self.path)),
+        }
+    }
+
     /// A new invite for the identity `name`, replacing a pending one of that name; returns its
     /// secret, which is stored nowhere.
     pub fn add(
         &self,
-        _name: &str,
-        _grants: &Grants,
-        _ttl: Duration,
-        _now: u64,
+        name: &str,
+        grants: &Grants,
+        ttl: Duration,
+        now: u64,
     ) -> Result<String, String> {
-        unimplemented!()
+        if ttl > MAX_TTL {
+            return Err("an invite lives at most 24 hours".into());
+        }
+        // Refuse a name or a grant the identities file would not load, now rather than when
+        // the new box joins.
+        let probe = public_line(&new_client_key("probe")?)?;
+        add_identity("{}", name, &probe, grants)?;
+        let secret = URL_SAFE_NO_PAD.encode(random()?);
+        let invite = Invite {
+            name: name.to_owned(),
+            secret_sha256: hash(&secret),
+            expires: now + ttl.as_secs(),
+            grants: grants.clone(),
+        };
+        self.locked(now, |pending| {
+            pending.invites.retain(|i| i.name != name);
+            pending.invites.push(invite);
+            Ok(secret)
+        })
     }
 
     /// Drops the pending invite of `name`; whether there was one.
-    pub fn revoke(&self, _name: &str) -> Result<bool, String> {
-        unimplemented!()
+    pub fn revoke(&self, name: &str) -> Result<bool, String> {
+        self.locked(0, |pending| {
+            let before = pending.invites.len();
+            pending.invites.retain(|i| i.name != name);
+            Ok(pending.invites.len() < before)
+        })
     }
 
-    /// Whether `secret` opens a pending invite now; it stays pending.
-    pub fn check(&self, _secret: &str, _now: u64) -> Result<String, String> {
-        unimplemented!()
+    /// The name `secret` invites now; the invite stays pending.
+    pub fn check(&self, secret: &str, now: u64) -> Result<String, String> {
+        let mut pending = self.read()?;
+        let i = pending.find(secret, now)?;
+        Ok(pending.invites.swap_remove(i).name)
     }
 
     /// Consumes the invite of `secret` if `apply` succeeds on it, so a refused request can be
     /// put right and sent again.
     pub fn redeem<T>(
         &self,
-        _secret: &str,
-        _now: u64,
-        _apply: impl FnOnce(&str, &Grants) -> Result<T, String>,
+        secret: &str,
+        now: u64,
+        apply: impl FnOnce(&str, &Grants) -> Result<T, String>,
     ) -> Result<(String, T), String> {
-        unimplemented!()
+        self.locked(now, |pending| {
+            let i = pending.find(secret, now)?;
+            let out = apply(&pending.invites[i].name, &pending.invites[i].grants)?;
+            Ok((pending.invites.remove(i).name, out))
+        })
     }
+}
+
+/// Writes `content` to `path` through a private file beside it, so a reader sees the old file
+/// or the new one.
+pub fn write_private(path: &str, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let next = format!("{path}.new");
+    let _ = std::fs::remove_file(&next);
+    private_options()
+        .create_new(true)
+        .write(true)
+        .open(&next)?
+        .write_all(content.as_bytes())?;
+    std::fs::rename(&next, path)
+}
+
+fn random() -> Result<[u8; 32], String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| format!("system randomness: {e}"))?;
+    Ok(bytes)
 }
 
 /// The identities file `content` with the identity `name` added, holding `key` and `grants`.
 /// The result is checked to load; an existing name is refused.
 pub fn add_identity(
-    _content: &str,
-    _name: &str,
-    _key: &str,
-    _grants: &Grants,
+    content: &str,
+    name: &str,
+    key: &str,
+    grants: &Grants,
 ) -> Result<String, String> {
-    unimplemented!()
+    let mut file: serde_json::Map<String, Value> =
+        serde_json::from_str(content).map_err(|e| format!("invalid identities file: {e}"))?;
+    if name == JOIN_USER {
+        return Err(format!("the name {JOIN_USER:?} is reserved"));
+    }
+    // A grant is a network: an identities file also takes host names, which these are not.
+    let nets_given = grants.offer.iter().chain(&grants.allow);
+    for net in nets_given.chain(grants.reach.iter().map(|r| &r.to)) {
+        net.parse::<Prefix>()?;
+    }
+    if file.contains_key(name) {
+        return Err(format!("an identity named {name:?} already exists"));
+    }
+    let mut identity = json!({ "keys": [key] });
+    if !grants.remotes.is_empty() {
+        identity["remotes"] = json!(grants.remotes);
+    }
+    let mut vpn = serde_json::Map::new();
+    let nets = |list: &[String]| {
+        list.iter()
+            .map(|to| json!({ "to": to }))
+            .collect::<Vec<_>>()
+    };
+    if !grants.allow.is_empty() {
+        vpn.insert("allow".into(), json!(grants.allow));
+    }
+    if !grants.offer.is_empty() {
+        vpn.insert("offer".into(), json!(nets(&grants.offer)));
+    }
+    if !grants.reach.is_empty() {
+        vpn.insert("reach".into(), json!(grants.reach));
+    }
+    if !vpn.is_empty() {
+        identity["vpn"] = Value::Object(vpn);
+    }
+    file.insert(name.to_owned(), identity);
+    let text = serde_json::to_string_pretty(&file).expect("plain data");
+    parse_identities(&text).map_err(|e| e.to_string())?;
+    Ok(text)
 }
 
 /// A new unencrypted ed25519 key in the OpenSSH format `--identity` reads.
-pub fn new_client_key(_comment: &str) -> Result<String, String> {
-    unimplemented!()
+pub fn new_client_key(comment: &str) -> Result<String, String> {
+    let mut key = PrivateKey::from(Ed25519Keypair::from_seed(&random()?));
+    key.set_comment(comment);
+    key.to_openssh(LineEnding::LF)
+        .map(|text| text.to_string())
+        .map_err(|e| e.to_string())
 }
 
 /// The one-line public key of an OpenSSH private key: all that ever leaves the node.
-pub fn public_line(_private: &str) -> Result<String, String> {
-    unimplemented!()
+pub fn public_line(private: &str) -> Result<String, String> {
+    let key = PrivateKey::from_openssh(private).map_err(|e| format!("invalid client key: {e}"))?;
+    if key.is_encrypted() {
+        return Err("client key is encrypted: not supported".into());
+    }
+    key.public_key().to_openssh().map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::identities::parse_identities;
+use crate::prefix::Prefix;
 
     const MINUTE: Duration = Duration::from_secs(60);
 
