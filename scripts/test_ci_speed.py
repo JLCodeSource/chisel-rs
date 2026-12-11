@@ -1,8 +1,10 @@
 """Guard: what keeps a pull request's CI short without losing coverage (crs-cywa)."""
 
+import re
 import unittest
 
 from workflow_jobs import ROOT, concurrency, gate_problems, job, workflow
+from workflow_steps import steps
 
 # The workflows a pull request runs.
 PR_WORKFLOWS = ("checks.yml", "conformance.yml", "rust.yml")
@@ -52,6 +54,43 @@ class OneRequiredCheckPerWorkflow(unittest.TestCase):
         docs = (ROOT / "docs" / "orchestration.md").read_text()
         for _, check, _ in AGGREGATES:
             self.assertIn(f"`{check}`", docs)
+
+# Every cargo command the macOS and Windows job ran before it was split, and its shard now.
+OS_COMMANDS = {
+    "cargo clippy --workspace --all-targets -- -D warnings": "workspace",
+    "cargo test --workspace --no-fail-fast": "workspace",
+    "cargo clippy -p chisel-rs-client --all-targets --features vpn -- -D warnings": "features",
+    "cargo test -p chisel-rs-client --features vpn": "features",
+    "cargo clippy -p chisel-rs --all-targets --features vpn -- -D warnings": "features",
+    "cargo test -p chisel-rs --features vpn --test tun_fd": "features",
+    "cargo clippy -p chisel-rs --all-targets --features ext -- -D warnings": "features",
+    "cargo test -p chisel-rs --features ext": "features",
+    "cargo build --release": "features",
+}
+
+
+class OsShards(unittest.TestCase):
+    """The macOS and Windows tests are the longest thing a pull request waits for, so they run as
+    two jobs per OS side by side, with no command lost."""
+
+    def setUp(self):
+        self.body = job(workflow("rust.yml"), "os")
+
+    def test_each_os_runs_both_shards(self):
+        self.assertIn("os: [windows-latest, macos-latest]", self.body)
+        self.assertIn("shard: [workspace, features]", self.body)
+        self.assertIn("name: build, clippy, test (${{ matrix.os }}, ${{ matrix.shard }})", self.body)
+        self.assertIn("key: ${{ matrix.shard }}", self.body)
+
+    def test_every_command_runs_in_exactly_one_shard(self):
+        found = {}
+        for step in steps(self.body):
+            command = re.search(r"run: (cargo .+)", step)
+            if command:
+                shard = re.search(r"if: matrix.shard == '(\w+)'", step)
+                self.assertNotIn(command.group(1), found)
+                found[command.group(1)] = shard.group(1) if shard else None
+        self.assertEqual(found, OS_COMMANDS)
 
 
 if __name__ == "__main__":
