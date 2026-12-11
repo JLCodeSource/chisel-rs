@@ -208,8 +208,12 @@ enough: 0014 §11 (crs-o4mp) makes the pool the service user's alone and L2 a ke
 
 ### 4.9 Fleet admin (0015, as designed, accepted)
 
-Design only. One identity approved as admin on several nodes pushes signed, versioned config bundles;
-each node bounds and audits them.
+One identity approved as admin on several nodes pushes signed, versioned config bundles; each node
+bounds and audits them. **Built so far: the read-only node API** (crs-rdqf.1, [`fleet.md`](../fleet.md)):
+opt-in by flag and grant, no password or certificate-only admins, `describe`, `config.get`, `audit.get`
+and `watch`, and the audit file. It changes nothing on a node, so T-FLEET-3 to 7 are design until
+`plan` and `apply` exist. One limit to know: reads are not rate limited, and each is audited, so a
+`reader` can grow the audit file as fast as it can send requests.
 
 | Id | Threat | Mitigation |
 |---|---|---|
