@@ -18,6 +18,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, ReadHalf, WriteHalf};
 
 mod audit;
 mod counters;
+mod host;
 mod lifecycle;
 pub mod policy;
 mod sections;
@@ -25,6 +26,8 @@ use audit::Auditor;
 pub use audit::{AuditEvent, AuditOutcome, AuditSink};
 pub(crate) use counters::report as counter_report;
 pub use counters::{Counter, Counters};
+#[doc(hidden)]
+pub use host::{Admitted, Host, Session, Who};
 use lifecycle::Cancel;
 pub use lifecycle::{Breaker, ExtensionInfo, OnDisable, contain};
 use sections::Sections;

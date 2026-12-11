@@ -1426,9 +1426,9 @@ pub(crate) mod tests {
                 std::time::Duration::from_secs(30),
                 std::time::Duration::ZERO,
             );
-            let host = crate::ext::Host::new(&enabled, timeout, 8, grace, crate::log::stderr())
+            let host = chisel_core::ext::Host::new(&enabled, timeout, 8, grace, crate::log::stderr())
                 .with_policy(policy.store());
-            let who = crate::ext::Who {
+            let who = chisel_core::ext::Who {
                 id: 7,
                 principal: Some(Principal::new(
                     "alice",

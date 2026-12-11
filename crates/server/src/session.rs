@@ -147,7 +147,7 @@ pub struct Options {
     pub admin: Option<Arc<crate::admin::Hub>>,
     /// The enabled extensions of the extension API (decision 0016); `None`: none.
     #[cfg(feature = "ext")]
-    pub ext: Option<Arc<crate::ext::Host>>,
+    pub ext: Option<Arc<chisel_core::ext::Host>>,
     /// Who may connect; empty means everybody.
     pub users: Arc<Users>,
     /// Key identities (decision 0006): `Some` only in extension mode with `--identities`.
@@ -689,7 +689,7 @@ struct ChiselHandler {
     post_quantum_kex: bool,
     /// The extensions this session agreed, once `config` is answered (decision 0016).
     #[cfg(feature = "ext")]
-    ext: Option<crate::ext::Session>,
+    ext: Option<chisel_core::ext::Session>,
 }
 
 impl ChiselHandler {
@@ -786,7 +786,7 @@ impl ChiselHandler {
         self.agreed = agreed.clone();
         #[cfg(feature = "ext")]
         if let Some(ext) = &self.ext {
-            for job in ext.supervise(&handle) {
+            for job in crate::ext::supervise(ext, &handle) {
                 self.spawn(job);
             }
         }
@@ -914,7 +914,7 @@ impl ChiselHandler {
                 self.mapping_policy().is_some(),
             )
         });
-        let who = crate::ext::Who {
+        let who = chisel_core::ext::Who {
             id: self.id,
             principal,
             peer: self.peer.parse().ok(),
@@ -2196,7 +2196,7 @@ impl Handler for ChiselHandler {
         {
             // Not one of the session's tasks, which end with it at once: an extension's
             // handler gets its grace period to finish (0016 §5), and no longer.
-            if let Some(job) = ext.open(channel, typ, data, reply).await {
+            if let Some(job) = crate::ext::open(ext, channel, typ, data, reply).await {
                 tokio::spawn(job);
             }
             return Ok(());

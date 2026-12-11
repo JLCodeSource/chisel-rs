@@ -716,7 +716,7 @@ pub struct Server {
     extensions: Option<Negotiation>,
     /// The registered extensions that are enabled, initialised at `Server::new` (0016 §8).
     #[cfg(feature = "ext")]
-    ext_host: Arc<crate::ext::Host>,
+    ext_host: Arc<chisel_core::ext::Host>,
     /// Dynamic mappings: `Some` in extension mode unless `no_mappings`.
     mappings: Option<Arc<crate::mappings::Hub>>,
     /// The node admin API: `Some` with `admin`.
@@ -772,7 +772,7 @@ impl Server {
             )
             .map_err(|e| Error::Extension(e.to_string()))?;
             ext_policy = chisel_core::ext::ExtPolicy::new(&config.extensions, &enabled);
-            let host = crate::ext::Host::new(
+            let host = chisel_core::ext::Host::new(
                 &enabled,
                 config.extension_request_timeout,
                 config.extension_max_channels,
