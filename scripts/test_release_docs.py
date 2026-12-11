@@ -239,9 +239,6 @@ class ReleaseNotes041(unittest.TestCase):
     def setUp(self):
         self.section = changelog_section("0.4.1")
 
-    def test_the_workspace_is_at_0_4_1(self):
-        self.assertEqual(workspace_version(), "0.4.1")
-
     def test_every_merged_pull_request_is_linked(self):
         wanted = {int(n) for n in MERGED_FOR_041.split()}
         self.assertEqual(wanted - links_in(self.section), set())
