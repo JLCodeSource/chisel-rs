@@ -155,9 +155,9 @@ class Commands(unittest.TestCase):
         )
         self.assert_does_not_run(cmds, "cargo", "make ")
 
-    def test_t2_tests_the_crate_and_its_dependants(self):
+    def test_t2_tests_the_crate_and_its_dependents(self):
         cmds = commands("crates/server/src/watch.rs")
-        # chisel-rs-client tests against the server (a dev-dependency), so it is a dependant.
+        # chisel-rs-client tests against the server (a dev-dependency), so it is a dependent.
         crates = "-p chisel-rs -p chisel-rs-client -p chisel-rs-ext-example -p chisel-rs-server"
         self.assert_runs(
             cmds,

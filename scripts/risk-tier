@@ -9,7 +9,7 @@ Prints the tier, the path that decided it and the commands to run from the repo 
 
   T0  docs and our help text: the scripts tests, the doc checks and spelling
   T1  tooling (scripts/, .github/, Makefile): T0, zizmor and commit-lint
-  T2  contained code in one crate: T1, and fmt, clippy and the tests of it and its dependants
+  T2  contained code in one crate: T1, and fmt, clippy and the tests of it and its dependents
   T3  the wire, crypto, auth, Go parity, dependencies, several crates, release, and any path
       not classified here: everything, with `make ratchet` once
 
@@ -97,7 +97,7 @@ def assess(paths):
     return tier, why, crates
 
 
-def packages_with_dependants(crates):
+def packages_with_dependents(crates):
     """The package names of these crate directories and of every crate that depends on them,
     through normal, dev or build dependencies."""
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["dependencies"]
@@ -141,7 +141,7 @@ def commands(tier, crates, paths, lock):
     if tier >= 2:
         only = ""
         if tier == 2:
-            only = "".join(f" -p {name}" for name in packages_with_dependants(crates))
+            only = "".join(f" -p {name}" for name in packages_with_dependents(crates))
         run += [
             "python3 scripts/unsafe-check",
             f"{lock}cargo fmt --check",
