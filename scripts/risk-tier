@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""How much to run locally before a push, from what changed (bead crs-7tgq).
+
+  scripts/risk-tier                     the paths changed since origin/dev, untracked ones too
+  scripts/risk-tier [--] PATH...        these paths
+  scripts/risk-tier --at-least T3 ...   raise the tier (it is never lowered)
+
+Prints the tier, the path that decided it and the commands to run from the repo root:
+
+  T0  docs and our help text: the scripts tests, the doc checks and spelling
+  T1  tooling (scripts/, .github/, Makefile): T0, zizmor and commit-lint
+  T2  contained code in one crate: T1, and fmt, clippy and the tests of it and its dependants
+  T3  the wire, crypto, auth, Go parity, dependencies, several crates, release, and any path
+      not classified here: everything, with `make ratchet` once
+
+The tier of a change is the highest tier of its paths. It only decides what runs locally: CI
+runs whatever its path filters require. A path says nothing about what changed inside it, so
+raise the tier when contained code does touch the wire or Go's behaviour.
+"""
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+from script_module import load_script
+
+ROOT = Path(__file__).resolve().parent.parent
+LOCK = "~/.cache/orch-checks/locked "
+matches = load_script(ROOT / "scripts" / "ci-gate").matches
+
+
+def sources(crate, *modules):
+    return [f"crates/{crate}/src/{module}.rs" for module in modules]
+
+
+# The sources that carry the wire, crypto, identities or behaviour Go also has. The rest of a
+# crate (its tests too) is contained code. core and tunnel are the protocol, tun-helper is
+# privileged: all of their sources.
+HIGH_RISK_SOURCES = [
+    "crates/core/src/**/*.rs",
+    "crates/tunnel/src/**/*.rs",
+    "crates/tun-helper/src/**/*.rs",
+    *sources(
+        "server", "acme", "audit", "discovery_hub", "env", "ext", "handshake", "http", "icmp",
+        "identities", "lib", "live_tls", "log", "mappings", "mappings/**/*", "offer_flows",
+        "offer_proxy", "quic", "reverse", "session", "throttle", "users", "vpn",
+    ),
+    *sources(
+        "client", "connect", "identity", "lib", "log", "mappings", "negotiated", "proxy", "quic",
+        "retry", "reverse", "server_url", "tls", "vpn", "vpn/**/*",
+    ),
+    *sources("cli", "argv", "cmd", "cmd/**/*", "help", "main"),
+]
+
+# The first rule that matches a path gives its tier and the reason; no rule means T3.
+RULES = [
+    (3, "vendored, upstream or golden data", ["vendor/**", "upstream/**", "fixtures/**"]),
+    (3, "the ratchet", ["conformance/expectations/**"]),
+    (0, "docs", ["docs/**", "**/*.md"]),
+    # Our own help screens. The other .txt screens are Go's output, byte for byte.
+    (0, "help text", ["crates/cli/src/help/*extensions.txt", "crates/cli/src/help/topics/**"]),
+    (3, "Go's help screens", ["crates/cli/src/help/*.txt"]),
+    (3, "release", [".github/workflows/release.yml", ".github/workflows/crates.yml",
+                    "scripts/publish-crates"]),
+    (1, "tooling", ["scripts/**", ".github/**", "Makefile", ".codespellrc", ".gitignore",
+                    ".gitattributes", ".gitleaks.toml"]),
+    (3, "dependencies or build script", ["**/Cargo.toml", "**/Cargo.lock", "**/build.rs"]),
+    (3, "wire, crypto, auth or Go parity", HIGH_RISK_SOURCES),
+]
+CRATE = re.compile(r"crates/([^/]+)/")
+
+
+def classify(path):
+    """(tier, reason, crate directory or None) of one changed path."""
+    for tier, reason, patterns in RULES:
+        if any(matches(pattern, path) for pattern in patterns):
+            return tier, reason, None
+    crate = CRATE.match(path)
+    if crate and (ROOT / "crates" / crate[1] / "Cargo.toml").exists():
+        return 2, f"contained code in crate {crate[1]}", crate[1]
+    return 3, "not classified", None
+
+
+def assess(paths):
+    """(tier, why, crate directories with contained changes) of a whole change."""
+    found = [(*classify(path), path) for path in paths]
+    crates = {crate for _, _, crate, _ in found if crate}
+    tier, reason, _, path = max(found, key=lambda f: f[0], default=(0, "nothing changed", None, ""))
+    why = f"{path} ({reason})" if path else reason
+    if tier == 2 and len(crates) > 1:
+        return 3, f"several crates: {', '.join(sorted(crates))}", crates
+    return tier, why, crates
+
+
+def packages_with_dependants(crates):
+    """The package names of these crate directories and of every crate that depends on them,
+    through normal, dev or build dependencies."""
+    workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["dependencies"]
+    names, uses = {}, {}
+    for manifest in ROOT.glob("crates/*/Cargo.toml"):
+        crate, data = manifest.parent.name, tomllib.loads(manifest.read_text())
+        names[crate] = data["package"]["name"]
+        uses[crate] = set()
+        for table in (data, *data.get("target", {}).values()):
+            for kind in ("dependencies", "dev-dependencies", "build-dependencies"):
+                for key, spec in table.get(kind, {}).items():
+                    spec = spec if isinstance(spec, dict) else {}
+                    path = workspace.get(key, {}) if spec.get("workspace") else spec
+                    if isinstance(path, dict) and "path" in path:
+                        uses[crate].add(Path(path["path"]).name)
+    wanted = set(crates)
+    while more := {crate for crate, used in uses.items() if used & wanted} - wanted:
+        wanted |= more
+    return sorted(names[crate] for crate in wanted)
+
+
+def zizmor_version():
+    """The version CI audits the workflows with (checks.yml)."""
+    return re.search(r"zizmor==([\d.]+)", (ROOT / ".github/workflows/checks.yml").read_text())[1]
+
+
+def commands(tier, crates, paths, lock):
+    """The commands for this tier, each including those of the tiers below it."""
+    run = [
+        "python3 -m unittest discover -s scripts -p 'test_*.py'",
+        "python3 scripts/behaviour-check --check",
+        "python3 scripts/readme-status --check",
+        "python3 scripts/readme-perf --check",
+        "python3 scripts/decisions-index",
+        "uvx codespell",
+    ]
+    if tier >= 1:
+        run += [
+            f"uvx zizmor=={zizmor_version()} --no-progress .github/workflows",
+            "python3 scripts/commit-lint origin/dev HEAD",
+        ]
+    if tier >= 2:
+        only = ""
+        if tier == 2:
+            only = "".join(f" -p {name}" for name in packages_with_dependants(crates))
+        run += [
+            "python3 scripts/unsafe-check",
+            f"{lock}cargo fmt --check",
+            f"{lock}cargo clippy{only} --all-targets -- -D warnings",
+            f"{lock}cargo test{only}",
+        ]
+    if tier == 3:
+        run.append(f"{lock}go -C conformance test ./...")
+        # The suites outside the workspace, when what they cover changed.
+        for tree, command in (
+            ("upstream/chisel/", "go -C upstream/chisel test ./..."),
+            ("vendor/russh/", "cargo test --manifest-path vendor/russh/Cargo.toml"),
+            ("fuzz/", "cargo test --manifest-path fuzz/Cargo.toml"),
+            ("e2e/", "go -C e2e test ./..."),
+        ):
+            if any(path.startswith(tree) for path in paths):
+                run.append(lock + command)
+        run.append(f"{lock}make ratchet")
+    return run
+
+
+def changed_paths():
+    """What differs from where the branch left origin/dev, committed or not."""
+    def git(*args):
+        out = subprocess.run(["git", "-C", str(ROOT), *args], check=True, capture_output=True,
+                             text=True).stdout
+        return out.splitlines()
+
+    return (git("diff", "--name-only", "--no-renames", "--merge-base", "origin/dev")
+            + git("ls-files", "--others", "--exclude-standard"))
+
+
+def main(argv=None, env=os.environ):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--at-least", choices=["T0", "T1", "T2", "T3"], default="T0")
+    parser.add_argument("paths", nargs="*")
+    args = parser.parse_args(argv)
+    paths = args.paths or changed_paths()
+    tier, why, crates = assess(paths)
+    if int(args.at_least[1]) > tier:
+        tier, why = int(args.at_least[1]), f"raised from T{tier}: {why}"
+        # Raised with no contained code to narrow it to: the whole workspace.
+        if tier == 2 and not crates:
+            crates = {manifest.parent.name for manifest in ROOT.glob("crates/*/Cargo.toml")}
+    print(f"T{tier}: {why}")
+    print("\n".join(commands(tier, crates, paths, "" if env.get("CI") else LOCK)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
