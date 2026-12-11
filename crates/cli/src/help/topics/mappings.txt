@@ -12,7 +12,7 @@
 
   Server:
     chisel server --extended --extension-domain example.org \
-      --identities identities.json --mappings-audit mappings.log
+      --identities identities.json --audit audit.log
 
   Client, listening for changes on a local socket (a named pipe on Windows):
     chisel client --extended --extension-domain example.org \
@@ -29,9 +29,13 @@
     chisel server --extended --extension-domain example.org \
       --identities identities.json --mappings-max 100 --mappings-allow-privileged
     chisel server --extended --identities identities.json --no-mappings
+    chisel server --extended --extension-domain example.org \
+      --identities identities.json --mappings-audit audit.log
 
     --mappings-allow-privileged  let a rule's port range include ports below 1024
     --no-mappings                turn the feature off
+    --audit                      log every mapping event to a file
+    --mappings-audit             the older name of --audit
 
   Security: nothing can be mapped unless the key's "mappings" entry allows it.
   Keep the control socket private; it is created for its owner only.
