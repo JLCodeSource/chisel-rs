@@ -29,6 +29,12 @@ def top(text):
     return text[: text.index("\njobs:\n")]
 
 
+def concurrency(text):
+    """The workflow's own `concurrency:` as {key: value}, as written; {} without one."""
+    m = re.search(r"(?m)^concurrency:\n((?:[ ]+.*\n?)*)", top(text) + "\n")
+    return dict(re.findall(r"(?m)^  ([\w-]+): (.+)$", m.group(1))) if m else {}
+
+
 def jobs(text):
     """{job id: its text, from its key up to the next job key (or the end)}. By key rather than
     by position, so adding or reordering jobs cannot hand a test the wrong job."""
