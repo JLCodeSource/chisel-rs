@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parent.parent
 LOCKFILES = ("Cargo.lock", "vendor/russh/Cargo.lock")
 INDEX = "https://index.crates.io"
 # crates.io asks clients of its index and API for a User-Agent that says who they are.
-USER_AGENT = "chisel-rs-yanked-check (https://github.com/JLCodeSource/chisel-rs)"
+USER_AGENT = "chisel-rs-yanked-check (https://github.com/chisel-rs/chisel-rs)"
 CRATES_IO_SOURCES = (
     "registry+https://github.com/rust-lang/crates.io-index",
     "sparse+https://index.crates.io/",

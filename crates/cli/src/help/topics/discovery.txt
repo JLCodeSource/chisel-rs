@@ -23,5 +23,5 @@
   Security: off unless the offer, the server's rules and the user all ask.
   IPv4 only for now.
 
-  Docs: https://github.com/JLCodeSource/chisel-rs/blob/main/docs/vpn.md (section 9)
+  Docs: https://github.com/chisel-rs/chisel-rs/blob/main/docs/vpn.md (section 9)
 

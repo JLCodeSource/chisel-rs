@@ -5,7 +5,7 @@ and how to rerun it are in [docs/vpn-bench.md](../vpn-bench.md); the numbers bel
 Bench-VPN run.
 
 <!-- VPNBENCH:START -->
-Run [47917755934](https://github.com/JLCodeSource/chisel-rs/actions/runs/47917755934) of the Bench-VPN workflow (2026-12-07), on `bead/crs-ysxe` (the v0.3.0 code plus the harness fixes for wireguard that the first run, [47913516406](https://github.com/JLCodeSource/chisel-rs/actions/runs/47913516406) on `main`, showed it needed). A GitHub-hosted `ubuntu-latest` runner, 5 s of bulk data each way; every contender produced numbers. A shared runner is noisy: read the ratios, not the digits. On `lan` the host CPU column counts the whole runner.
+Run [47917755934](https://github.com/chisel-rs/chisel-rs/actions/runs/47917755934) of the Bench-VPN workflow (2026-12-07), on `bead/crs-ysxe` (the v0.3.0 code plus the harness fixes for wireguard that the first run, [47913516406](https://github.com/chisel-rs/chisel-rs/actions/runs/47913516406) on `main`, showed it needed). A GitHub-hosted `ubuntu-latest` runner, 5 s of bulk data each way; every contender produced numbers. A shared runner is noisy: read the ratios, not the digits. On `lan` the host CPU column counts the whole runner.
 
 ### lan
 

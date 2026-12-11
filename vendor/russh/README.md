@@ -1,7 +1,7 @@
 # chisel-rs-russh
 
 **This is a patched fork of [russh](https://github.com/warp-tech/russh) 0.65.4**, published
-as `chisel-rs-russh` so that [chisel-rs](https://github.com/JLCodeSource/chisel-rs) (a
+as `chisel-rs-russh` so that [chisel-rs](https://github.com/chisel-rs/chisel-rs) (a
 wire-compatible Rust port of [jpillora/chisel](https://github.com/jpillora/chisel)) can be
 installed from crates.io. Its library is still called `russh`.
 

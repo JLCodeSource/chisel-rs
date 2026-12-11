@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from workflow_jobs import WORKFLOWS, job
+from workflow_jobs import FORK_GUARD, WORKFLOWS, job
 
 SCRIPT = Path(__file__).resolve().parent / "upstream-sync"
 ENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
@@ -209,7 +209,7 @@ class WatchWorkflow(unittest.TestCase):
         self.assertRegex(self.whole, r"schedule:\n(\s+- cron: .+\n)+")
         self.assertIn("workflow_dispatch:", self.whole)
         self.assertIn("github.event.schedule == '41 4 * * 2'", self.text)
-        self.assertIn("github.repository == 'JLCodeSource/chisel-rs'", self.text)
+        self.assertIn(FORK_GUARD, self.text)
 
     def test_can_only_read_code_and_write_issues(self):
         perms = set(re.findall(r"^\s+(contents|issues|pull-requests|actions|packages): (\w+)$",

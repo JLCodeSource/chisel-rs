@@ -113,7 +113,7 @@ jobs:
   record:
     name: Record in the bench-results history
     needs: bench
-    if: github.repository == 'JLCodeSource/chisel-rs' && !inputs.chain && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    if: github.repository == 'chisel-rs/chisel-rs' && !inputs.chain && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

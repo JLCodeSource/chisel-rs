@@ -3,7 +3,7 @@ You are a worker on the chisel-rs project (a Rust port of jpillora/chisel). You 
 Follow AGENTS.md in this repo exactly. It is binding. Red/green/refactor as separate commits is not optional, and nothing is pushed straight to `dev` or `main`.
 
 Steps:
-1. **Setup.** You're running locally on the maintainer's laptop, in your own git worktree (`~/code/JLCodeSource/chisel-rs-wt/{BEAD_ID}`), already on branch `bead/{BEAD_ID}` from `origin/dev`. Check with `git status -sb`. Work only in this worktree. `bd` is already set up and uses chisel-rs's own beads database; there's nothing to install. Run `bd show {BEAD_ID}` and read the description, acceptance criteria, dependencies and notes. Read AGENTS.md and docs/orchestration.md.
+1. **Setup.** You're running locally on the maintainer's laptop, in your own git worktree (`~/code/chisel-rs/chisel-rs-wt/{BEAD_ID}`), already on branch `bead/{BEAD_ID}` from `origin/dev`. Check with `git status -sb`. Work only in this worktree. `bd` is already set up and uses chisel-rs's own beads database; there's nothing to install. Run `bd show {BEAD_ID}` and read the description, acceptance criteria, dependencies and notes. Read AGENTS.md and docs/orchestration.md.
 2. **Branch.** You're on `bead/{BEAD_ID}`. Don't switch branches.
 3. **Work** strictly as red → green → refactor commits:
    - `test:` with the failure output in the body;
@@ -16,7 +16,7 @@ Steps:
    - `git fetch origin dev && git rebase origin/dev`.
    - Run what `scripts/risk-tier` prints (AGENTS.md): the ratchet once, and only at T3. State the tier in the PR body.
    - Push by branch name, from a local branch named `bead/{BEAD_ID}`: `git branch -f bead/{BEAD_ID} HEAD && git push -u origin bead/{BEAD_ID}`, then after a rebase `git push --force-with-lease origin bead/{BEAD_ID}`. Never use `HEAD:refs/heads/...`: it does not match the repo's permission allowlist and prompts the user every time.
-   - Open a PR against `dev` (never `main`, which takes only release merges): `gh api repos/JLCodeSource/chisel-rs/pulls -f title='{BEAD_ID}: <short title>' -f head='bead/{BEAD_ID}' -f base=dev -f body='<report>'`.
+   - Open a PR against `dev` (never `main`, which takes only release merges): `gh api repos/chisel-rs/chisel-rs/pulls -f title='{BEAD_ID}: <short title>' -f head='bead/{BEAD_ID}' -f base=dev -f body='<report>'`.
      - The body is your report: the ordered red/green/refactor commits, checks run and their results, tests added, follow-on beads and why, any "Refactor handed up", and open questions.
      - End the body with: 🤖 Generated with [Claude Code](https://claude.com/claude-code)
    - Run `bd update {BEAD_ID} --append-notes "PR #<n> open"`.
@@ -26,7 +26,7 @@ Steps:
    - Close off anything you left loose: uncommitted work, temporary files, TODOs you added.
    - Raise follow-on beads for anything that would improve the system or the platform: wider refactorings that warrant a bigger change, gaps in the harness, tooling or CI, process friction, and risks. File them even if you're unsure; the orchestrator triages.
    - **Last action: `bd sync`.** It must succeed. If it halts on a conflict, resolve the conflict properly and never overwrite, then sync again.
-7. **Report** to the orchestrator. Sessions can't message each other, so the report goes in two places: append it to the PR body (`gh api -X PATCH repos/JLCodeSource/chisel-rs/pulls/<n> -f body=...`), and add a short note to the bead (`bd update {BEAD_ID} --append-notes "PR #<n>: <outcome>. READY FOR ARCHIVAL"`, then `bd sync` again). The report covers:
+7. **Report** to the orchestrator. Sessions can't message each other, so the report goes in two places: append it to the PR body (`gh api -X PATCH repos/chisel-rs/chisel-rs/pulls/<n> -f body=...`), and add a short note to the bead (`bd update {BEAD_ID} --append-notes "PR #<n>: <outcome>. READY FOR ARCHIVAL"`, then `bd sync` again). The report covers:
    - the bead id;
    - the PR number and link;
    - outcome (done or blocked);

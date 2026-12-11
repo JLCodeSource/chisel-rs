@@ -29,11 +29,11 @@
     chisel server --extended --extension-domain example.org \
       --identities identities.json --admin --admin-name gw-a \
       --admin-max-grant 7 --admin-audit admin-audit.jsonl
-  More: https://github.com/JLCodeSource/chisel-rs/blob/main/docs/fleet.md
+  More: https://github.com/chisel-rs/chisel-rs/blob/main/docs/fleet.md
 
   Security: use --fingerprint on the client to be sure it is your server.
   Removing a key from the file closes its sessions at once. A server with
   identities and no password users accepts no passwords.
 
-  Docs: https://github.com/JLCodeSource/chisel-rs/blob/main/docs/client-keys.md
+  Docs: https://github.com/chisel-rs/chisel-rs/blob/main/docs/client-keys.md
 

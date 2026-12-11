@@ -1,7 +1,7 @@
 """Shared reading of a Bench report (conformance/cmd/bench's bench.json) for readme-perf and
 bench-history: the baseline combo, a metric's median ratio over it, and its better direction."""
 
-REPO = "JLCodeSource/chisel-rs"
+REPO = "chisel-rs/chisel-rs"
 BASELINE = "go-go"
 
 

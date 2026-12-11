@@ -30,5 +30,5 @@
   ends TLS. A name is only as trustworthy as the authority that signed it.
 
   Docs:
-  https://github.com/JLCodeSource/chisel-rs/blob/main/docs/decisions/0006-client-key-identity.md (section 11)
+  https://github.com/chisel-rs/chisel-rs/blob/main/docs/decisions/0006-client-key-identity.md (section 11)
 

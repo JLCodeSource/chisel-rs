@@ -17,13 +17,13 @@ autotests = false
 autobenches = false
 publish = true
 description = "Patched fork of russh 0.65.4 (an SSH client and server library) carrying the chisel protocol patches used by chisel-rs."
-homepage = "https://github.com/JLCodeSource/chisel-rs/tree/main/vendor/russh"
+homepage = "https://github.com/chisel-rs/chisel-rs/tree/main/vendor/russh"
 documentation = "https://docs.rs/chisel-rs-russh"
 readme = "README.md"
 keywords = ["ssh", "chisel", "russh"]
 categories = ["network-programming", "cryptography"]
 license = "Apache-2.0"
-repository = "https://github.com/JLCodeSource/chisel-rs"
+repository = "https://github.com/chisel-rs/chisel-rs"
 include = ["/src/**/*.rs", "/Cargo.toml", "/README.md", "/LICENSE", "/CHISEL_PATCHES.md"]
 resolver = "2"
 

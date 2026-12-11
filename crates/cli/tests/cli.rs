@@ -919,7 +919,7 @@ fn every_help_topic_has_an_example_and_a_docs_link() {
             "{topic} has no example:\n{text}"
         );
         assert!(
-            text.contains("https://github.com/JLCodeSource/chisel-rs"),
+            text.contains("https://github.com/chisel-rs/chisel-rs"),
             "{topic} has no docs link:\n{text}"
         );
     }

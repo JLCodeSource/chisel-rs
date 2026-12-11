@@ -16,9 +16,9 @@ A fix ships as a patch release of the supported minor (for example 0.4.1).
 **Do not open a public issue, pull request or discussion for a vulnerability.**
 
 Use GitHub's private vulnerability reporting: open the repository's
-[Security tab](https://github.com/JLCodeSource/chisel-rs/security) and choose
+[Security tab](https://github.com/chisel-rs/chisel-rs/security) and choose
 **Report a vulnerability**, or go straight to
-<https://github.com/JLCodeSource/chisel-rs/security/advisories/new>. The report is visible only to
+<https://github.com/chisel-rs/chisel-rs/security/advisories/new>. The report is visible only to
 the maintainer.
 
 Please include:

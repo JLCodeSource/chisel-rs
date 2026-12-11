@@ -68,7 +68,7 @@ class ReleaseDocs(unittest.TestCase):
     def test_readme_explains_how_to_verify_a_release(self):
         """crs-wwxa.14: checksums, build provenance attestations and the SBOM."""
         text = read("README.md")
-        for needle in ("gh attestation verify", "--repo JLCodeSource/chisel-rs", "sbom.cdx.json", "SHA256SUMS"):
+        for needle in ("gh attestation verify", "--repo chisel-rs/chisel-rs", "sbom.cdx.json", "SHA256SUMS"):
             self.assertIn(needle, text)
 
     def test_publishing_doc_says_the_release_workflow_makes_them_and_never_publishes(self):
@@ -127,7 +127,7 @@ def changelog_section(version):
 
 def links_in(section):
     """The pull request numbers `section` links in full; fails on a bare or mislabelled one."""
-    links = re.findall(r"\[#(\d+)\]\(https://github\.com/JLCodeSource/chisel-rs/pull/(\d+)\)", section)
+    links = re.findall(r"\[#(\d+)\]\(https://github\.com/chisel-rs/chisel-rs/pull/(\d+)\)", section)
     assert all(a == b for a, b in links), "a link's text and number differ"
     assert not re.search(r"#\d{3}\b", re.sub(r"\[#\d+\]\([^)]*\)", "", section)), "a bare PR number"
     return {int(a) for a, _ in links}

@@ -12,5 +12,5 @@
   --login-throttle       failed logins before further attempts are delayed
   --max-unauthenticated  connections one address may hold without signing in
 
-  Docs: https://github.com/JLCodeSource/chisel-rs/blob/main/docs/security/threat-model.md
+  Docs: https://github.com/chisel-rs/chisel-rs/blob/main/docs/security/threat-model.md
 

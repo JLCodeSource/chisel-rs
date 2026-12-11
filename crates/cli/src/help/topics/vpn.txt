@@ -39,6 +39,6 @@
   VPN access. The server's operator can see where your connections go.
 
   Docs:
-  https://github.com/JLCodeSource/chisel-rs/blob/main/docs/vpn.md
-  https://github.com/JLCodeSource/chisel-rs/blob/main/docs/vpn-tun.md
+  https://github.com/chisel-rs/chisel-rs/blob/main/docs/vpn.md
+  https://github.com/chisel-rs/chisel-rs/blob/main/docs/vpn-tun.md
 

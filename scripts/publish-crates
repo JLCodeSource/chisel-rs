@@ -33,7 +33,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 API = "https://crates.io/api/v1/crates"
 # crates.io asks API clients for a User-Agent that says who they are.
-USER_AGENT = "chisel-rs-publish-crates (https://github.com/JLCodeSource/chisel-rs)"
+USER_AGENT = "chisel-rs-publish-crates (https://github.com/chisel-rs/chisel-rs)"
 RUSSH_DIR = "vendor/russh"
 RUSSH_MANIFEST = f"{RUSSH_DIR}/Cargo.toml"
 # cargo output that says a crate came from crates.io rather than from this tree: a download,

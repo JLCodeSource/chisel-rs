@@ -1,7 +1,7 @@
 """Guards for publishing the crates to crates.io (bead crs-sf7, docs/publishing.md).
 
 - .github/workflows/crates.yml publishes when a GitHub release is published, or by hand for
-  a given tag, only in JLCodeSource/chisel-rs, in the `crates-io` environment, with OIDC and
+  a given tag, only in chisel-rs/chisel-rs, in the `crates-io` environment, with OIDC and
   write-ish permissions on that job alone. Pull requests that touch it get a dry run.
 - scripts/publish-crates does the work: checks the versions against the tag, skips a crate
   whose version is already on crates.io, publishes the rest in dependency order, waits for
@@ -20,7 +20,7 @@ import unittest
 from pathlib import Path
 
 from script_module import load_script
-from workflow_jobs import WORKFLOWS, condition, jobs, top, workflow
+from workflow_jobs import FORK_GUARD, WORKFLOWS, condition, jobs, top, workflow
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = WORKFLOWS / "crates.yml"
@@ -130,7 +130,7 @@ class Workflow(unittest.TestCase):
     def test_publish_job_only_runs_in_this_repository_for_a_release_or_by_hand(self):
         # An allow-list: a push or a pull request must never reach the publish job.
         guard = condition(self.publish)
-        self.assertEqual(guard, f"github.repository == 'JLCodeSource/chisel-rs' && "
+        self.assertEqual(guard, f"{FORK_GUARD} && "
                                 f"({PUBLISH_EVENTS})")
 
     def test_publish_job_runs_in_the_crates_io_environment(self):
@@ -419,7 +419,7 @@ class FakeApi:
 
 class Api(ScriptTest):
     def test_user_agent_names_the_repository_and_no_person(self):
-        self.assertIn("github.com/JLCodeSource/chisel-rs", self.pc.USER_AGENT)
+        self.assertIn("github.com/chisel-rs/chisel-rs", self.pc.USER_AGENT)
         self.assertNotIn("@", self.pc.USER_AGENT)
 
     def test_is_published(self):
