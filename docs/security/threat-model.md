@@ -4,7 +4,7 @@ Status: v0.3, written for crs-wwxa.7 (security epic crs-wwxa). It covers the Go-
 `--extended` features of [0005](../decisions/0005-extension-mode.md) to
 [0013](../decisions/0013-reverse-vpn.md), the layer-2 VPN of [0014](../decisions/0014-layer-2-vpn.md) and the fleet admin of
 [0015](../decisions/0015-fleet-admin.md). The
-reverse VPN, the layer-2 VPN and the fleet admin are **as designed**, not built; their rows say "design" where the control is
+reverse VPN, the layer-2 VPN, the fleet admin and direct paths ([0018](../decisions/0018-direct-paths.md)) are **as designed**, not built; their rows say "design" where the control is
 not in code yet. How the pieces fit is in [architecture.md](../architecture.md);
 behaviour rows (B-nnn) are in [behaviour.md](../behaviour.md).
 
@@ -291,6 +291,26 @@ never see any of it: every symmetric feature is extended-mode and negotiated (00
 | T-SYM-6 | **T/E**: a local process reconfigures a server through its new control socket | a Unix socket, mode 0600, peer-credential checked, off by default, never TCP, no key material in any reply (0011 §8, 0017 §3.7); the same boundary as the client's today |
 | T-SYM-7 | **R**: a performing client's actions are unattributed | the performer logs what its peer asked, in the audit format of the server (0011 §7), with the peer's name and fingerprint from the file, never from the wire (0017 §3.4) |
 
+### 4.13 Direct paths between nodes (0018, as designed, proposed)
+
+A new trust boundary: **two nodes talk over a QUIC connection the server does not see**, set up by an
+introducer that is trusted to deliver messages and to restrict, never to authenticate. A node that opts in
+also accepts inbound UDP from the internet while an introduction is live. Everything is off unless both
+nodes and the introducer run `--direct` and each of the three grants it from its own file.
+
+| Id | Threat | Mitigation (design) |
+|---|---|---|
+| T-DIR-1 | **S**: a compromised introducer or on-path attacker sits between two nodes | mutual TLS 1.3 by each node's own key, matched against the key in the node's **own** peers or identities file; the introducer's fingerprint only selects the entry; no trust on first use across an introducer; no skip option (0018 §4); test: a substituted key gets no connection |
+| T-DIR-2 | **E**: a connection acts without an introduction | attach-before-use with the agreed introduction id; nothing is processed before mutual authentication (0018 §4); the 64 unattached-connection cap of T-QUIC-4 |
+| T-DIR-3 | **E**: an introducer or peer widens what a node performs | the performer's own entry and lists decide; the introducer's flow rules only narrow; grants never compose (0018 §5) |
+| T-DIR-4 | **E/R**: direct flows escape the server's `reach`, deny lists and audit | the performer enforces the rules sent with the offer and logs each flow; the server logs each introduction. Accepted: the server cannot check or record a direct flow, so an operator who needs that does not grant `direct` (0018 §5) |
+| T-DIR-5 | **I**: addresses, local ones above all, are disclosed | off by default; `--direct-share` bounds the types, `local` only when asked, and a per-peer entry can share less (0018 §6). Accepted: a direct peer learns the public address it connects to |
+| T-DIR-6 | **D**: candidates aim a node's packets at a third party, or probe its own network | candidates only between granted, authenticated parties and the introducer; loopback, link-local, multicast and unspecified refused; at most 8 per node; bounded attempts with backoff; introductions rate-limited per identity (0018 §2, §3). Residual: a few QUIC Initials per round to an address a granted peer or the introducer chose |
+| T-DIR-7 | **I**: a classical handshake where post-quantum was required | `--require-pq` restricts the direct path's TLS groups to the hybrids; the fallback is the relayed path, held to the same flag (0018 §4) |
+| T-DIR-8 | **E**: a revoked node keeps its direct path | a node's reload closes it at once; the introducer revokes it; with the introducer gone it lives at most 60 s (0018 §6, §8). Residual: a node that only the introducer's files dropped keeps it until the revoke arrives or the 60 s ends |
+| T-DIR-9 | **E**: admin reached over a direct path without the node's consent | the node's own identities file: unexpired `admin` grant, `direct` field and the authenticated key; `--admin`, signatures, limits and audit as on a session (0018 §9) |
+| T-DIR-10 | **T**: a moved stream or a second lane lets data be injected or reordered | every lane is an authenticated, encrypted connection of the same flow's two ends; moves are ordered on the control channel by byte offset; datagram flows promise no order (0018 §7) |
+
 ## 5. Gaps filed as beads
 
 | Bead | Priority | Covers |
@@ -317,4 +337,4 @@ reporting process are crs-wwxa.13.
 
 When a decision changes a trust boundary, a feature or its policy, update the row. When a gap bead closes,
 move its row to mitigated with the test. The reverse-VPN rows turn from "design" to code references as
-crs-10g.21 to .26 land; the mTLS-binding rows (4.10) when 0006 §11 is accepted and built; the layer-2 rows (4.8) when the beads of 0014 are cut and land; the fleet-admin rows (4.9) when the child beads of crs-rdqf land; the extension-API rows (4.11) when 0016 is accepted and built.
+crs-10g.21 to .26 land; the mTLS-binding rows (4.10) when 0006 §11 is accepted and built; the layer-2 rows (4.8) when the beads of 0014 are cut and land; the fleet-admin rows (4.9) when the child beads of crs-rdqf land; the extension-API rows (4.11) when 0016 is accepted and built; the direct-path rows (4.13) when 0018 is accepted and built.
