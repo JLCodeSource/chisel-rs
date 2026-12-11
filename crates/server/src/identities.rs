@@ -28,6 +28,13 @@ pub(crate) struct ExtPolicy;
 pub(crate) struct Staged;
 
 #[cfg(not(feature = "ext"))]
+impl Staged {
+    fn with_global(self, _: Arc<Lists>) -> Staged {
+        self
+    }
+}
+
+#[cfg(not(feature = "ext"))]
 impl ExtPolicy {
     fn parse(
         &self,
@@ -211,12 +218,13 @@ impl Identities {
                 );
             }
         }
+        let global = Arc::new(global.unwrap_or_default());
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = Snapshot {
             identities,
             addresses,
-            global: Arc::new(global.unwrap_or_default()),
+            global: global.clone(),
         };
-        self.ext.publish(staged);
+        self.ext.publish(staged.with_global(global));
         self.generation.send_modify(|g| *g += 1);
         Ok(())
     }
@@ -1201,6 +1209,48 @@ pub(crate) mod tests {
                 err,
                 "Invalid identities file: identity \"alice\": section \"fleet-x\" belongs to \
                  extension \"fleet-x\", which is not enabled"
+            );
+        }
+
+        /// crs-h5u7 (0016 §7): `ctx.policy()` decides against the global policy file as it was
+        /// last loaded.
+        #[test]
+        fn the_evaluator_follows_the_global_policy_file() {
+            use chisel_core::ext::policy::{Consumer, Denial, Flow, Proto, parse_lists};
+            let file = fleet_file("ext-global", "a");
+            let global = File::policy("ext-global-policy", "{}");
+            let policy = ExtPolicy::new(
+                &[Arc::new(Fleet::default()) as _],
+                &[Arc::new(Fleet::default()) as _],
+            );
+            let ids = Identities::load_ext(
+                file.path(),
+                Arc::default(),
+                crate::log::stderr(),
+                None,
+                Some(global.path()),
+                policy.clone(),
+            )
+            .unwrap();
+            let ctx = ctx(&policy, AuthMethod::Key);
+            let grant = parse_lists(r#"{"allow":["*"]}"#).unwrap();
+            let flow = Flow::new(
+                Consumer::Identity {
+                    name: "alice",
+                    address: None,
+                },
+                "10.8.0.1:80".parse().unwrap(),
+                Proto::Tcp,
+            );
+            assert_eq!(ctx.policy().evaluate(&grant, &flow), Ok(()));
+            global.rewrite(r#"{"deny":["@any -> 10.8.0.0/16"]}"#);
+            ids.reload().unwrap();
+            assert_eq!(
+                ctx.policy().evaluate(&grant, &flow),
+                Err(Denial::Deny {
+                    global: true,
+                    index: 0
+                })
             );
         }
 

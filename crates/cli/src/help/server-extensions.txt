@@ -12,9 +12,10 @@
   --mappings-allow-privileged
                  Let a mapping rule's port range include ports below 1024; otherwise
                  they must be listed on their own. Requires --extension-domain.
+  --audit        Append every mapping request, mapping teardown and extension audit event
+                 to this file, one JSON object per line.
   --mappings-audit
-                 Append every mapping request and teardown to this file, one JSON object
-                 per line. Requires --extension-domain.
+                 The older name of --audit. Requires --extension-domain.
   --login-throttle
                  Failed logins tolerated from one address, or for one username, before
                  each further attempt waits 1 s, 2 s, 4 s ... up to 30 s (default 5; 0

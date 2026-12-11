@@ -402,6 +402,11 @@ fn usage_errors_exit_one_with_help_and_error_on_stderr() {
             Some("flag --no-mappings requires --extended"),
         ),
         (
+            &["server", "--audit", "audit.jsonl"],
+            "Usage: chisel server [options]",
+            Some("flag --audit requires --extended"),
+        ),
+        (
             &["server", "--mappings-audit", "audit.jsonl"],
             "Usage: chisel server [options]",
             Some("flag --mappings-audit requires --extended"),

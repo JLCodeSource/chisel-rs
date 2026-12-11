@@ -1,11 +1,26 @@
-//! The dynamic-mapping audit (decision 0011 §4): every mapping request and every
-//! policy-driven teardown is logged at info, and with `--mappings-audit` also appended to a
-//! file as one JSON object per line.
+//! The audit (decisions 0011 §4 and 0016 §7): every mapping request, every policy-driven
+//! teardown and every extension's audit event is logged at info, and with `--audit` (or its
+//! alias `--mappings-audit`) also appended to a file as one JSON object per line.
 
 use std::fmt;
 use std::fs::File;
 use std::io::Write;
 use std::sync::Mutex;
+#[cfg(feature = "ext")]
+use std::{
+    collections::HashMap,
+    panic::AssertUnwindSafe,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+#[cfg(feature = "ext")]
+use chisel_core::ext::{AuditEvent, AuditOutcome, AuditSink, Principal, RefusalCode};
+#[cfg(feature = "ext")]
+use chisel_core::log::Logger;
+
+#[cfg(feature = "ext")]
+use crate::log::info;
 
 /// What a mapping event was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +98,7 @@ impl fmt::Display for Event {
     }
 }
 
-/// The `--mappings-audit` file, opened for appending; rotation is the operator's.
+/// The `--audit` file, opened for appending; rotation is the operator's.
 #[derive(Debug)]
 pub(crate) struct AuditFile {
     file: Mutex<File>,
@@ -91,12 +106,12 @@ pub(crate) struct AuditFile {
 
 impl AuditFile {
     /// Open (or create) `path` for appending; `Err` is the startup message.
-    pub fn open(path: &str) -> Result<AuditFile, String> {
+    pub fn open(path: &str, what: &str) -> Result<AuditFile, String> {
         let file = chisel_core::fsperm::private_options()
             .create(true)
             .append(true)
             .open(path)
-            .map_err(|e| format!("Failed to open the mappings audit file {path}: {e}"))?;
+            .map_err(|e| format!("Failed to open the {what} {path}: {e}"))?;
         Ok(AuditFile {
             file: Mutex::new(file),
         })
@@ -105,7 +120,7 @@ impl AuditFile {
     /// Append `event`, stamped `now`, as one line written whole.
     pub fn append(&self, event: &Event, now: jiff::Timestamp) -> std::io::Result<()> {
         let (result, reason) = event.result();
-        let mut line = serde_json::to_vec(&serde_json::json!({
+        self.write(&serde_json::json!({
             "time": crate::stamp::utc_millis(now),
             "session": event.session,
             "identity": event.identity,
@@ -115,11 +130,158 @@ impl AuditFile {
             "remote": event.remote,
             "result": result,
             "reason": reason,
-        }))?;
+        }))
+    }
+
+    /// Append one JSON object as a line, written whole.
+    fn write(&self, object: &serde_json::Value) -> std::io::Result<()> {
+        let mut line = serde_json::to_vec(object)?;
         line.push(b'\n');
         let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
         file.write_all(&line)?;
         file.flush()
+    }
+}
+
+/// How long an identical extension event is counted instead of written (the rule of 0013
+/// §10 for repeats).
+#[cfg(feature = "ext")]
+const REPEAT_WINDOW: Duration = Duration::from_secs(60);
+
+/// How many distinct events are remembered for that. Past it, new ones are all written.
+#[cfg(feature = "ext")]
+const REMEMBERED: usize = 1024;
+
+/// What makes two extension events identical: everything but the session and the time.
+#[cfg(feature = "ext")]
+type Key = (
+    Option<String>,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+);
+
+/// Writes extensions' events: the attribution is the core's, an identical event within a
+/// minute is only counted, and the count goes with the next one written.
+#[cfg(feature = "ext")]
+pub(crate) struct ExtAudit {
+    /// Asserted unwind-safe because a `config.log` callback need not be, and every context
+    /// holds this sink (see `AuditSink`). Sound: nothing here is left half-written by a panic
+    /// in the callback. It is called with no lock held, and the logger is only read.
+    log: AssertUnwindSafe<Logger>,
+    file: Option<Arc<AuditFile>>,
+    /// When each event was last written, and how many repeats were held back since.
+    seen: Mutex<HashMap<Key, (Instant, u64)>>,
+}
+
+#[cfg(feature = "ext")]
+impl ExtAudit {
+    pub fn new(log: Logger, file: Option<Arc<AuditFile>>) -> ExtAudit {
+        ExtAudit {
+            log: AssertUnwindSafe(log),
+            file,
+            seen: Mutex::default(),
+        }
+    }
+
+    /// Whether to write `key` now: `Some(n)` with the repeats held back since it was last
+    /// written, `None` for a repeat within the window.
+    fn admit(&self, key: Key, now: Instant) -> Option<u64> {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((written, held)) = seen.get_mut(&key) {
+            if now.duration_since(*written) < REPEAT_WINDOW {
+                *held += 1;
+                return None;
+            }
+            *written = now;
+            return Some(std::mem::take(held));
+        }
+        if seen.len() >= REMEMBERED {
+            seen.retain(|_, (written, _)| now.duration_since(*written) < REPEAT_WINDOW);
+        }
+        if seen.len() < REMEMBERED {
+            seen.insert(key, (now, 0));
+        }
+        Some(0)
+    }
+}
+
+#[cfg(feature = "ext")]
+impl AuditSink for ExtAudit {
+    fn record(
+        &self,
+        session: u32,
+        principal: Option<&Principal>,
+        extension: &str,
+        event: &AuditEvent,
+    ) {
+        let identity = principal.map(|p| p.identity().to_owned());
+        let fingerprint = principal.map(|p| p.fingerprint().to_owned());
+        let result = match event.outcome() {
+            AuditOutcome::Refused(code) => code_name(code),
+            _ => "ok",
+        };
+        let key = (
+            identity.clone(),
+            extension.to_owned(),
+            event.op().to_owned(),
+            result.to_owned(),
+            event.detail().map(str::to_owned),
+            event.remote().map(str::to_owned),
+        );
+        let Some(repeated) = self.admit(key, Instant::now()) else {
+            return;
+        };
+        let who = match (&identity, &fingerprint) {
+            (Some(name), Some(key)) => format!("{name} ({key})"),
+            _ => "a session without a key".to_owned(),
+        };
+        let mut line = format!("session#{session}: extension {extension}: {}", event.op());
+        if let Some(remote) = event.remote() {
+            line.push_str(&format!(" {remote}"));
+        }
+        line.push_str(&format!(" by {who}: {result}"));
+        if let Some(detail) = event.detail() {
+            line.push_str(&format!(": {detail}"));
+        }
+        if repeated > 0 {
+            line.push_str(&format!(" ({repeated} repeats not logged)"));
+        }
+        info!(self.log, "{line}");
+        let Some(file) = &self.file else {
+            return;
+        };
+        let mut object = serde_json::json!({
+            "time": crate::stamp::utc_millis(jiff::Timestamp::now()),
+            "session": session,
+            "identity": identity,
+            "fingerprint": fingerprint,
+            "ext": extension,
+            "op": event.op(),
+            "remote": event.remote(),
+            "result": result,
+            "reason": event.detail(),
+        });
+        if repeated > 0 {
+            object["repeated"] = repeated.into();
+        }
+        if let Err(e) = file.write(&object) {
+            info!(self.log, "Failed to write the audit file: {e}");
+        }
+    }
+}
+
+/// A refusal code as the audit and 0011's replies spell it.
+#[cfg(feature = "ext")]
+fn code_name(code: RefusalCode) -> &'static str {
+    match code {
+        RefusalCode::Denied => "denied",
+        RefusalCode::Invalid => "invalid",
+        RefusalCode::Limit => "limit",
+        RefusalCode::Unavailable => "unavailable",
+        _ => "internal",
     }
 }
 
@@ -208,7 +370,7 @@ mod tests {
     fn a_new_audit_file_is_private() {
         use std::os::unix::fs::PermissionsExt;
         let path = temp_path("mode");
-        AuditFile::open(path.to_str().unwrap()).unwrap();
+        AuditFile::open(path.to_str().unwrap(), "mappings audit file").unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         let _ = std::fs::remove_file(&path);
@@ -217,7 +379,7 @@ mod tests {
     #[test]
     fn the_audit_file_gets_one_json_object_per_event() {
         let path = temp_path("json");
-        let audit = AuditFile::open(path.to_str().unwrap()).unwrap();
+        let audit = AuditFile::open(path.to_str().unwrap(), "mappings audit file").unwrap();
         let denied = alice(
             Op::Add,
             Some("db"),
@@ -267,11 +429,11 @@ mod tests {
         let path = temp_path("append");
         std::fs::write(&path, "{\"earlier\":true}\n").unwrap();
         let list = alice(Op::List, None, None, Outcome::Ok(None));
-        AuditFile::open(path.to_str().unwrap())
+        AuditFile::open(path.to_str().unwrap(), "mappings audit file")
             .unwrap()
             .append(&list, at("2026-12-05T10:00:00Z"))
             .unwrap();
-        AuditFile::open(path.to_str().unwrap())
+        AuditFile::open(path.to_str().unwrap(), "mappings audit file")
             .unwrap()
             .append(&list, at("2026-12-05T10:00:01Z"))
             .unwrap();
@@ -285,7 +447,7 @@ mod tests {
     fn an_audit_file_that_cannot_be_opened_is_an_error() {
         let dir = temp_path("dir");
         std::fs::create_dir_all(&dir).unwrap();
-        let err = AuditFile::open(dir.to_str().unwrap()).unwrap_err();
+        let err = AuditFile::open(dir.to_str().unwrap(), "mappings audit file").unwrap_err();
         assert!(
             err.starts_with(&format!(
                 "Failed to open the mappings audit file {}: ",
@@ -294,5 +456,43 @@ mod tests {
             "{err}"
         );
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// The key of an extension event that differs from others by `op` alone.
+    #[cfg(feature = "ext")]
+    fn key(op: &str) -> Key {
+        let (ext, ok) = ("demo".into(), "ok".into());
+        (None, ext, op.into(), ok, None, None)
+    }
+
+    /// A repeat is held back for a minute, and the next one written carries the count.
+    #[cfg(feature = "ext")]
+    #[test]
+    fn repeats_are_counted_and_go_with_the_next_event_after_the_window() {
+        let audit = ExtAudit::new(crate::log::stderr(), None);
+        let start = Instant::now();
+        assert_eq!(audit.admit(key("a"), start), Some(0));
+        assert_eq!(audit.admit(key("a"), start + REPEAT_WINDOW / 2), None);
+        assert_eq!(audit.admit(key("a"), start + REPEAT_WINDOW / 2), None);
+        // Another event is not a repeat of it.
+        assert_eq!(audit.admit(key("b"), start), Some(0));
+        assert_eq!(audit.admit(key("a"), start + REPEAT_WINDOW), Some(2));
+        assert_eq!(audit.admit(key("a"), start + 3 * REPEAT_WINDOW), Some(0));
+    }
+
+    /// Past the memory's bound a new event is written every time; old ones make room.
+    #[cfg(feature = "ext")]
+    #[test]
+    fn the_memory_of_events_is_bounded() {
+        let audit = ExtAudit::new(crate::log::stderr(), None);
+        let start = Instant::now();
+        for n in 0..REMEMBERED {
+            audit.admit(key(&n.to_string()), start);
+        }
+        assert_eq!(audit.admit(key("one-too-many"), start), Some(0));
+        assert_eq!(audit.admit(key("one-too-many"), start), Some(0));
+        let later = start + REPEAT_WINDOW;
+        assert_eq!(audit.admit(key("one-too-many"), later), Some(0));
+        assert_eq!(audit.admit(key("one-too-many"), later), None);
     }
 }

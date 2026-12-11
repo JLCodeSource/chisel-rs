@@ -3,29 +3,18 @@
 //! SSH client that speaks the `config` offer, the echo request and the echo channel.
 #![cfg(feature = "ext")]
 
+mod common;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chisel_server::{Config, Server};
+use common::{Client, DOMAIN, dial, start};
 use russh::client;
-use russh::keys::PublicKeyOrCertificate;
 use russh::server::GlobalRequestReply;
 use russh::{ChannelMsg, ChannelOpenFailure};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
-
-const DOMAIN: &str = "example.org";
-
-struct Client;
-
-impl client::Handler for Client {
-    type Error = russh::Error;
-
-    async fn check_server_key(&mut self, _: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
-        Ok(true)
-    }
-}
 
 /// A started server with the example registered; `settings` are the example's.
 async fn serve(enabled: bool, settings: Value, tune: impl FnOnce(&mut Config)) -> Server {
@@ -38,20 +27,11 @@ async fn serve(enabled: bool, settings: Value, tune: impl FnOnce(&mut Config)) -
     }
     config.extension_settings.insert("example".into(), settings);
     tune(&mut config);
-    let server = Server::new(config).expect("starts");
-    server.start("127.0.0.1", "0").await.expect("listens");
-    server
+    start(config).await
 }
 
 async fn connect(server: &Server) -> client::Handle<Client> {
-    let addr = server.local_addr().expect("listening");
-    let tcp = TcpStream::connect(addr).await.unwrap();
-    let ws = chisel_tunnel::ws_upgrade(tcp, &addr.to_string(), "/", &[], 0)
-        .await
-        .unwrap();
-    let mut handle = client::connect_stream(Arc::new(client::Config::default()), ws, Client)
-        .await
-        .unwrap();
+    let mut handle = dial(server).await;
     assert!(
         handle
             .authenticate_password("", &chisel_test_keys::password())

@@ -36,6 +36,17 @@ def top_level_items(text):
     return {m.group(2): m.group(1) for m in ITEM.finditer(text)}
 
 
+def module_items(path):
+    """`top_level_items` of the module at `path`, and the items it re-exports from its own
+    submodules, each with the lines of its definition there."""
+    text = path.read_text()
+    items = top_level_items(text)
+    for sub, names in re.findall(r"(?m)^pub use (\w+)::(\{[^}]*\}|\w+);", text):
+        defined = module_items(path.with_suffix("") / f"{sub}.rs")
+        items |= {name: defined[name] for name in names_in(names)}
+    return items
+
+
 def hidden(attributes):
     return "#[doc(hidden)]" in attributes
 
@@ -120,13 +131,18 @@ class SemverChecks(unittest.TestCase):
 
 def core_re_exports():
     """{module: names} for each `pub use chisel_core::<module>::…` in chisel_rs's lib.rs,
-    with a `{A, B}` list or a single name."""
+    with a `{A, B}` list or a single name. A nested module is keyed `ext::policy`."""
     found = {}
     for module, names in re.findall(
-        r"pub use chisel_core::(\w+)::(\{[^}]*\}|\w+);", CHISEL_RS_LIB.read_text()
+        r"pub use chisel_core::((?:\w+::)*\w+)::(\{[^}]*\}|\w+);", CHISEL_RS_LIB.read_text()
     ):
         found.setdefault(module, set()).update(names_in(names))
     return found
+
+
+def core_module(module):
+    """The file of chisel_core's `module`."""
+    return CORE_LIB.parent / f"{module.replace('::', '/')}.rs"
 
 
 class CoreVisibility(unittest.TestCase):
@@ -139,14 +155,19 @@ class CoreVisibility(unittest.TestCase):
         self.assertLessEqual({"log", "extensions"}, set(core_re_exports()))
 
     def test_re_exported_modules_are_visible(self):
-        modules = top_level_items(CORE_LIB.read_text())
         for module in core_re_exports():
             with self.subTest(module=module):
-                self.assertFalse(hidden(modules[module]))
+                parent, _, name = module.rpartition("::")
+                outer = core_module(parent) if parent else CORE_LIB
+                self.assertFalse(hidden(module_items(outer)[name]))
 
     def test_only_the_re_exported_items_are_visible(self):
-        for module, re_exported in core_re_exports().items():
-            items = top_level_items((CORE_LIB.parent / f"{module}.rs").read_text())
+        exports = core_re_exports()
+        for module, names in exports.items():
+            items = module_items(core_module(module))
+            # A nested module chisel_rs re-exports from is API of its parent too.
+            nested = {m.rpartition("::")[2] for m in exports if m.rpartition("::")[0] == module}
+            re_exported = names | nested
             self.assertLessEqual(re_exported, set(items), module)
             for name, attributes in items.items():
                 with self.subTest(module=module, item=name):

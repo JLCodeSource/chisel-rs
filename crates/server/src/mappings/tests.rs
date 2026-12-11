@@ -708,12 +708,13 @@ async fn every_request_is_appended_to_the_audit_file() {
         std::process::id()
     ));
     let _ = std::fs::remove_file(&path);
-    let audit = crate::audit::AuditFile::open(path.to_str().unwrap()).unwrap();
+    let audit =
+        crate::audit::AuditFile::open(path.to_str().unwrap(), "mappings audit file").unwrap();
     let f = fixture_with(
         "audit",
         alice(),
         Settings {
-            audit: Some(audit),
+            audit: Some(Arc::new(audit)),
             ..settings()
         },
     )

@@ -90,7 +90,17 @@ pin_fns!(
 
 pins!(
     #[cfg(feature = "ext")]
-    chisel_rs_ext_keeps_its_names: chisel_rs::ext => AuthMethod, Capability, Decision, Error, ExtChannel, Principal, Refusal, RefusalCode, Reply, SessionCtx, SessionFacts, PolicyView, Section, SectionSpec
+    chisel_rs_ext_policy_keeps_its_names: chisel_rs::ext::policy => Consumer, Denial, Flow, Lists, Proto, Rule
+);
+
+pin_fns!(
+    #[cfg(feature = "ext")]
+    chisel_rs_ext_policy_keeps_its_functions: chisel_rs::ext::policy => evaluate, parse_lists
+);
+
+pins!(
+    #[cfg(feature = "ext")]
+    chisel_rs_ext_keeps_its_names: chisel_rs::ext => AuditEvent, AuditOutcome, AuthMethod, Capability, Counter, Decision, Error, ExtChannel, Principal, Refusal, RefusalCode, Reply, SessionCtx, SessionFacts, PolicyView, Section, SectionSpec
 );
 
 pin_future_aliases!(

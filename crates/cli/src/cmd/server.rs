@@ -82,7 +82,11 @@ pub struct ServerArgs {
     /// Let mapping rules' port ranges include ports below 1024; requires --extended.
     #[arg(long)]
     pub mappings_allow_privileged: bool,
-    /// Append every mapping event to this file as a JSON line; requires --extended.
+    /// Append every mapping and extension audit event to this file as a JSON line; requires
+    /// --extended.
+    #[arg(long)]
+    pub audit: Option<String>,
+    /// The older name of --audit; requires --extended.
     #[arg(long)]
     pub mappings_audit: Option<String>,
     /// Failed logins tolerated per address or username before backoff (default 5, 0 = off);
@@ -176,6 +180,9 @@ impl ServerArgs {
         }
         if self.mappings_allow_privileged {
             used.push("--mappings-allow-privileged");
+        }
+        if self.audit.is_some() {
+            used.push("--audit");
         }
         if self.mappings_audit.is_some() {
             used.push("--mappings-audit");
@@ -341,6 +348,7 @@ fn config(
         config.mappings_max = max;
     }
     config.mappings_allow_privileged = args.mappings_allow_privileged;
+    config.audit = args.audit.clone().unwrap_or_default();
     config.mappings_audit = args.mappings_audit.clone().unwrap_or_default();
     if let Some(n) = args.login_throttle {
         config.login_throttle = n;
@@ -601,6 +609,18 @@ mod tests {
         assert_eq!(config.mappings_audit, "audit.jsonl");
         let default = config_of(&ServerArgs::default());
         assert_eq!(default.mappings_max, 1024);
+    }
+
+    /// 0016 Q3: `--audit` is the one audit file; it needs no extension domain.
+    #[test]
+    fn audit_sets_the_config_and_needs_only_extended() {
+        let args = ServerArgs {
+            audit: Some("audit.jsonl".into()),
+            ..ServerArgs::default()
+        };
+        assert_eq!(args.extension_flags(), ["--audit"]);
+        assert!(args.domain_flags().is_empty());
+        assert_eq!(config_of(&args).audit, "audit.jsonl");
     }
 
     /// B-204: the login-throttle flags are extension flags and reach the config.
