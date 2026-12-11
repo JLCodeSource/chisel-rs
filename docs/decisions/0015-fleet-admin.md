@@ -60,8 +60,12 @@ Constraints that shape everything below:
 
 Two switches, both local to the node:
 
-**The flag.** `chisel server --extended --admin` (and `chisel client … --extended --admin-listen`
-for a node that is mainly a client; open question 1). Without it the node never offers the `admin`
+**The flag.** `--extended --admin`, on `chisel server` and on `chisel client` alike (open question 1;
+role symmetry, [0017](0017-role-symmetry.md) §3.8): an accepting client takes `--accept` and `--admin` like a
+server. `--admin-listen <addr>` **stays** beside it: an opt-in admin listener of the node's own, on a node of
+either preset, for when no server or direct path is available (the third of the three remote routes of 0017
+§3.7, which also covers the route through the session a node already holds). It implies `--admin`, and its
+acceptor is the shared one of 0017 B5. Without either flag the node never offers the `admin`
 capability, the identities file's `admin` field is **refused at load** ("admin is not enabled",
 an error, not a silent ignore: 0006 §8), and the `admin@D` channel type is rejected. Env:
 `CHISEL_ADMIN`.
@@ -482,9 +486,9 @@ on. A stolen **enrolment token** or **fleet CA key** (§14) adds two doors, boun
   The admin never silently overwrites local changes: the `prev` check of §5 says so.
 - **Node-side pull, a per-node setting (decision, question 6).** Push stays the default. A node
   whose operator wants it may *also* fetch its bundle: `pull` in `admin-limits` (local, never
-  pushable) names the admin endpoint (a chisel server address and its pinned host key), the
-  interval (default 5 minutes, at least 30 seconds) and the fleet id. The node dials out as an
-  ordinary client, authenticates with its own node key, and asks the admin side for the newest
+  pushable) names the admin endpoint (the address of an accepting node and its pinned host key), the
+  interval (default 5 minutes, at least 30 seconds) and the fleet id. The node dials out over the generic
+  dial path (`--dial` on a server, 0017 B5; there is no second one for admin), authenticates with its own node key, and asks the admin side for the newest
   bundle for its id. It treats the result **exactly like a pushed one**: the same signatures,
   `target`, `seq`, `prev`, `not_after`, scopes, ceilings, `local-approval` and confirm window of
   §8. The channel proves nothing about the content: a hostile or stolen admin endpoint can
@@ -558,6 +562,9 @@ Per-node grants (§2) stay the rule, and **nothing makes a fleet-wide grant the 
 removes the manual step of editing each node's identities file: the node's operator opts in
 locally, and the admin side, if it has chosen to, enrols the node. It is two opt-ins, one on each
 side, plus a credential.
+
+An enrolment is an ordinary session that the node dials: on a server preset it uses the same generic dial path
+as the pull of §11 (0017 §3.8).
 
 **14.1 The node's opt-in (local).** The node's operator starts it with
 `--fleet-join <fleet-id>` and a **trust anchor**, `--fleet-trust <file>`: the fleet admin's
@@ -651,8 +658,8 @@ and `policy.fleet`); **wire names** are `name@D` (0005 §4).
 
 | Name | Kind | Where | Meaning |
 |---|---|---|---|
-| `--admin` | flag | server | the node's opt-in (§2); env `CHISEL_ADMIN` |
-| `--admin-listen` | flag | client | the same, for a node that is mainly a client (question 1) |
+| `--admin` | flag | node | the node's opt-in (§2), on a server or a client; env `CHISEL_ADMIN` |
+| `--admin-listen <addr>` | flag | node | an opt-in admin listener of the node's own (§2, 0017 §3.7); implies `--admin` |
 | `--admin-limits <file>` | flag | node | the local limits file (§7) |
 | `--admin-max-grant <days>` | flag | node | longest `not_after` accepted (default 30); file key `max_grant_days` |
 | `--admin-freeze-file <path>` | flag | node | a file whose presence freezes every apply (§7) |
@@ -767,7 +774,7 @@ All ten are decided (crs-rdqf-decisions).
 1. **Which nodes can be admin targets: servers only, or clients too?** **Decided: servers and
    clients.** `--admin` on `chisel server`, and `--admin-listen` on a client (a node that is mainly a
    client), so a client-only node is administered directly as well as through its control socket
-   (0011 §8). The same grant, limits and audit apply to both; a client node has fewer pushable
+   (0011 §8). *Since 0017:* both take `--admin`, and `--admin-listen` is a node's own opt-in listener (§2). The same grant, limits and audit apply to both; a client node has fewer pushable
    scopes (§6), since it has no identities or VPN policy of its own to change.
 2. **Fleet-wide admin as the default, or per-node grants?** **Decided: per-node grants, never
    fleet-wide by default, plus auto-join** (§14): a node enrols itself when its own operator passed
@@ -825,7 +832,7 @@ refactor cycle, and the GUI bead is crs-10g.8's:
 8. **Short-lived certificates and remote limits** (`crs-rdqf.8`, optional, v2). SSH certificate
    logins for admin and, if wanted, remote admin management with mandatory two-person approval.
 9. **Auto-join, node-side pull and client targets** (`crs-rdqf.9`, after 4 and 6). `--fleet-join`
-   and `--fleet-trust`, `joined.fleet.json`, enrolment tokens and CA certificates, `--fleet-accept-auto-join`, the node's `pull`, the `--admin-listen` of a client node, and the overrides form of
+   and `--fleet-trust`, `joined.fleet.json`, enrolment tokens and CA certificates, `--fleet-accept-auto-join`, the node's `pull`, `--admin-listen`, and the overrides form of
    a bundle; the audit on both sides and the theft tests of §14.6.
 
 Items 2 and 3 can run in parallel with 1. Documentation (`docs/fleet.md`) and the conformance rows
