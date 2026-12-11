@@ -185,14 +185,19 @@ impl<'a> Engine<'a> {
                 .iface
                 .poll_delay(Instant::now(), &self.sockets)
                 .map_or(Duration::from_secs(1), Duration::from);
+            let full = self.phy.is_full();
+            let device = self.phy.tx.clone();
             tokio::select! {
+                // The stack has packets the device has no room for yet.
+                Ok(room) = device.reserve(), if full => drop(room),
                 packet = from_device.recv() => match packet {
                     Some(packet) => self.packet(packet),
                     None => return,
                 },
                 Some(event) = self.events_rx.recv() => self.event(event),
                 () = self.wake.notified() => {}
-                () = tokio::time::sleep(delay) => {}
+                // Not while full: the stack's pending packets would make that a busy loop.
+                () = tokio::time::sleep(delay), if !full => {}
             }
         }
     }
@@ -677,16 +682,30 @@ struct Phy {
     mtu: usize,
 }
 
+impl Phy {
+    /// The device's queue has no room: the stack keeps its packets until it has (the engine
+    /// waits for room, see [`Engine::run`]) rather than have them dropped and sent again.
+    fn is_full(&self) -> bool {
+        self.tx.capacity() == 0
+    }
+}
+
 impl phy::Device for Phy {
     type RxToken<'t> = RxToken;
     type TxToken<'t> = TxToken<'t>;
 
     fn receive(&mut self, _: Instant) -> Option<(RxToken, TxToken<'_>)> {
+        if self.is_full() {
+            return None;
+        }
         let packet = self.rx.pop_front()?;
         Some((RxToken(packet), TxToken(&self.tx)))
     }
 
     fn transmit(&mut self, _: Instant) -> Option<TxToken<'_>> {
+        if self.is_full() {
+            return None;
+        }
         Some(TxToken(&self.tx))
     }
 
