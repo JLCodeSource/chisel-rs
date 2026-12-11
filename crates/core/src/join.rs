@@ -122,6 +122,21 @@ fn hash(secret: &str) -> String {
         .collect()
 }
 
+/// The body of a `fleet-join@D` request: the new box's public key line, and nothing else.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub key: String,
+}
+
+/// The server's reply to a join: the identity made and what it was granted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answer {
+    pub name: String,
+    #[serde(flatten)]
+    pub grants: Grants,
+}
+
 /// The invites file of a server (`--invites`): the pending invites, each stored as the hash of
 /// its secret.
 #[derive(Debug, Clone)]
@@ -320,7 +335,6 @@ pub fn public_line(private: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::identities::parse_identities;
-use crate::prefix::Prefix;
 
     const MINUTE: Duration = Duration::from_secs(60);
 
@@ -366,7 +380,12 @@ use crate::prefix::Prefix;
             assert_eq!(mode & 0o777, 0o600);
         }
         assert_eq!(invites.check(&secret, 1059).unwrap(), "gw");
-        assert!(invites.check(&secret, 1060).unwrap_err().contains("expired"));
+        assert!(
+            invites
+                .check(&secret, 1060)
+                .unwrap_err()
+                .contains("expired")
+        );
         assert!(invites.check("wrong", 1000).is_err());
 
         let refused = invites.redeem(&secret, 1000, |_, _| Err::<(), _>("no".into()));
@@ -432,7 +451,10 @@ use crate::prefix::Prefix;
         let added = ids.iter().find(|i| i.name == "box").unwrap();
         assert!(added.has_access("127.0.0.1:22"));
         let vpn = added.vpn.as_ref().unwrap();
-        assert_eq!((vpn.offer.len(), vpn.reach.len(), vpn.allow.len()), (1, 1, 1));
+        assert_eq!(
+            (vpn.offer.len(), vpn.reach.len(), vpn.allow.len()),
+            (1, 1, 1)
+        );
         assert_eq!(ids.len(), 2);
 
         let again = add_identity(&two, "box", &public_key(), &Grants::default());

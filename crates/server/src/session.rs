@@ -151,6 +151,8 @@ pub struct Options {
     pub identities: Option<Arc<Identities>>,
     /// Dynamic mappings (decision 0011): `Some` in extension mode unless `--no-mappings`.
     pub mappings: Option<Arc<crate::mappings::Hub>>,
+    /// `--invites` (decision 0015 §16): new boxes may join. `None`: off.
+    pub(crate) joins: Option<Arc<crate::join::Joins>>,
     /// `--vpn` (decision 0007): where packets that pass policy go. `None`: no VPN.
     pub vpn: Option<Egress>,
     /// `--vpn-dns` (decision 0007 §3): resolvers for identities that name none.
@@ -222,6 +224,7 @@ impl Default for Options {
             users: Arc::default(),
             identities: None,
             mappings: None,
+            joins: None,
             vpn: None,
             vpn_dns: Vec::new(),
             vpn_offers: None,
@@ -477,6 +480,7 @@ where
             ip,
             pending,
             user: None,
+            joining: None,
             identity: None,
             conn_cert: peer_cert,
             cert_login: None,
@@ -629,6 +633,8 @@ struct ChiselHandler {
     pending: Option<crate::throttle::Pending>,
     /// The authenticated password user; `None` when authentication is off or by key.
     user: Option<User>,
+    /// The invite secret of an enrolment session (decision 0015 §16), which may only join.
+    joining: Option<String>,
     /// The key identity, for a session authenticated by key (decision 0006 §4).
     identity: Option<Principal>,
     /// The client certificate the TLS layer verified on this connection (decision 0006 §11.2).
@@ -682,6 +688,18 @@ impl ChiselHandler {
     fn refuse_config(&self, msg: String) -> GlobalRequestReply {
         debug!(self.options.log, "session#{}: Failed: {msg}", self.id);
         GlobalRequestReply::Failure(msg.into_bytes())
+    }
+
+    /// The one request of an enrolment session: `fleet-join@D` (decision 0015 §16).
+    fn join(&self, secret: &str, name: &str, data: &[u8]) -> GlobalRequestReply {
+        let reply = match &self.options.joins {
+            Some(joins) if joins.request_name() == name => joins.redeem(secret, data, &self.peer),
+            _ => Err("an invite only joins".to_string()),
+        };
+        match reply {
+            Ok(answer) => GlobalRequestReply::Success(answer),
+            Err(text) => GlobalRequestReply::Failure(text.into_bytes()),
+        }
     }
 
     /// The `config` request: validate it, start the reverse listeners, reply.
@@ -1865,6 +1883,17 @@ impl Handler for ChiselHandler {
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
         self.throttle_wait(user).await;
+        // With `--invites` the reserved user is the invite check's alone (0015 §16).
+        if user == chisel_core::join::JOIN_USER
+            && let Some(joins) = &self.options.joins
+        {
+            return Ok(if joins.check(password, &self.peer) {
+                self.joining = Some(password.to_owned());
+                self.login_accepted(user)
+            } else {
+                self.login_refused(user)
+            });
+        }
         let users = &self.options.users;
         if users.is_empty() && self.password_door_is_open() {
             return Ok(Auth::Accept);
@@ -1953,12 +1982,16 @@ impl Handler for ChiselHandler {
             if self.close_if_user_removed(session)? {
                 return Ok(GlobalRequestReply::Failure(Vec::new()));
             }
-            let reply = if name == "config" {
+            let reply = if let Some(secret) = self.joining.clone() {
+                self.join(&secret, name, data)
+            } else if name == "config" {
                 self.handle_config(data, session.handle()).await
             } else {
                 self.refuse_config("server: expecting config request".into())
             };
-            let accepted = matches!(reply, GlobalRequestReply::Success(_));
+            // An enrolment session is never configured, so it opens nothing.
+            let accepted =
+                matches!(reply, GlobalRequestReply::Success(_)) && self.joining.is_none();
             self.phase = if accepted {
                 Phase::Configured
             } else {

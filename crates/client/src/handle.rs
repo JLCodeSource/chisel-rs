@@ -709,6 +709,24 @@ impl Client {
         Ok(())
     }
 
+    /// Signs in with `auth`, sends the one global request `request` and returns the reply,
+    /// without starting the client: how `chisel join` enrols (decision 0015 §16).
+    #[doc(hidden)]
+    pub async fn request_once(&self, request: &str, payload: &[u8]) -> Result<Vec<u8>, Error> {
+        let p = &*self.prepared;
+        let env = |k: &str| std::env::var(k).ok();
+        let mut opts = p.last.options(connect::Options {
+            ws_timeout: Some(env_duration(&env, "WS_TIMEOUT", Duration::from_secs(45))),
+            extensions: p.extensions.as_ref(),
+            require_pq: p.require_pq,
+            ..connect::Options::default()
+        });
+        opts.proxy = p.proxy.as_ref();
+        connect::once(&p.last.server, opts, request, payload)
+            .await
+            .map_err(Error::Connection)
+    }
+
     /// Wait for a live connection to the server (Go `Ready`): `true` once connected, `false`
     /// if the client stops first. Wrap it in `tokio::time::timeout` for a deadline.
     pub async fn ready(&self) -> bool {

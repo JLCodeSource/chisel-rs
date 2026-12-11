@@ -15,6 +15,7 @@ use chisel_core::vpn::pool::Pool;
 use tokio::sync::{oneshot, watch};
 
 use crate::identities::{ExtPolicy, Identities};
+use crate::join::Joins;
 use crate::log::info;
 use crate::users::{Users, pinned_users};
 use crate::{acme, http, session};
@@ -57,6 +58,10 @@ pub struct Config {
     /// Path to the key identities file (decision 0006 §2), reloaded whenever it changes. An
     /// extension setting: valid only with `extended`. `""`: none.
     pub identities: String,
+    /// Path to the pending invites file (decision 0015 §16): `chisel join` may enrol a new
+    /// identity into `identities`. An extension setting that needs `identities` and
+    /// `extension_domain`. `""`: nobody joins.
+    pub invites: String,
     /// Turn dynamic mappings off (decision 0011 §2). An extension setting.
     pub no_mappings: bool,
     /// Dynamic mappings across all sessions (0011 §7); 1024 by default. An extension setting.
@@ -166,6 +171,7 @@ impl std::fmt::Debug for Config {
             .field("extended", &self.extended)
             .field("extension_domain", &self.extension_domain)
             .field("identities", &self.identities)
+            .field("invites", &self.invites)
             .field("no_mappings", &self.no_mappings)
             .field("mappings_max", &self.mappings_max)
             .field("mappings_allow_privileged", &self.mappings_allow_privileged)
@@ -208,6 +214,7 @@ impl Default for Config {
             extended: false,
             extension_domain: String::new(),
             identities: String::new(),
+            invites: String::new(),
             no_mappings: false,
             mappings_max: crate::mappings::DEFAULT_MAX,
             mappings_allow_privileged: false,
@@ -502,6 +509,9 @@ fn domain_settings(config: &Config) -> Vec<&'static str> {
     }
     set.extend(offer_settings(config));
     set.extend(quic_settings(config));
+    if !config.invites.is_empty() {
+        set.push("invites");
+    }
     set
 }
 
@@ -568,6 +578,9 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
     }
     if !config.identities.is_empty() {
         set.push("identities");
+    }
+    if !config.invites.is_empty() {
+        set.push("invites");
     }
     if config.no_mappings {
         set.push("no_mappings");
@@ -654,6 +667,8 @@ pub struct Server {
     key: Arc<HostKey>,
     fingerprint: String,
     pub(crate) users: Arc<Users>,
+    /// `--invites`: new boxes may join.
+    joins: Option<Arc<Joins>>,
     /// Key identities: `Some` in extension mode with an identities file.
     identities: Option<Arc<Identities>>,
     log: Logger,
@@ -769,6 +784,7 @@ impl Server {
             );
         }
         let mappings = mappings_hub(&config, audit.clone());
+        let joins = joins(&config, identities.as_ref(), &log)?;
         let backend = non_empty(&config.backend)
             .map(http::Backend::parse)
             .transpose()
@@ -795,6 +811,7 @@ impl Server {
             #[cfg(feature = "ext")]
             ext_host,
             mappings,
+            joins,
             vpn,
             offer_local: offer_local(&config.vpn_offer_local)?,
             offer_consumers: load_consumers(&config.vpn_offer_consumers, &config.vpn_offer_local)?,
@@ -963,6 +980,7 @@ impl Server {
             #[cfg(feature = "ext")]
             ext: Some(self.ext_host.clone()),
             mappings: self.mappings.clone(),
+            joins: self.joins.clone(),
             throttle: self.config.extended.then(|| {
                 crate::throttle::Throttle::new(
                     self.config.login_throttle,
@@ -1223,6 +1241,28 @@ fn mappings_hub(
             resolve: crate::mappings::Resolve::system(),
         },
     )))
+}
+
+/// The enrolment side of `config.invites` (decision 0015 §16); it adds to the identities, so
+/// it needs them.
+fn joins(
+    config: &Config,
+    identities: Option<&Arc<Identities>>,
+    log: &Logger,
+) -> Result<Option<Arc<Joins>>, Error> {
+    if config.invites.is_empty() {
+        return Ok(None);
+    }
+    let identities =
+        identities.ok_or_else(|| Error::Extension("invites requires identities".into()))?;
+    info!(log, "Invites enabled: {}", config.invites);
+    Ok(Some(Arc::new(Joins::new(
+        &config.invites,
+        &config.identities,
+        identities.clone(),
+        &config.extension_domain,
+        log.clone(),
+    ))))
 }
 
 /// The identities index for `config.identities` (decision 0006 §3). `Server::new` has already

@@ -2,7 +2,7 @@
 //! config file it writes is one `chisel server` and `chisel client` run from.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 fn dir(name: &str) -> PathBuf {
@@ -12,7 +12,7 @@ fn dir(name: &str) -> PathBuf {
     dir
 }
 
-fn chisel(args: &[&str], home: &PathBuf, input: &str) -> Output {
+fn chisel(args: &[&str], home: &Path, input: &str) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_chisel"))
         .args(args)
         .env("HOME", home)
@@ -37,7 +37,7 @@ fn text(out: &Output) -> String {
     )
 }
 
-fn config(home: &PathBuf) -> serde_json::Value {
+fn config(home: &Path) -> serde_json::Value {
     let path = home.join(".config/chisel/config.json");
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
@@ -46,8 +46,13 @@ fn config(home: &PathBuf) -> serde_json::Value {
 fn a_server_is_set_up_by_flags_and_offers_nothing_unasked() {
     let home = dir("server");
     let url = "https://chisel.example.com";
-    let out = chisel(&["setup", "--role", "server", "--url", url, "--yes"], &home, "");
+    let out = chisel(
+        &["setup", "--role", "server", "--url", url, "--yes"],
+        &home,
+        "",
+    );
     assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("tls_cert"), "{}", text(&out));
     let file = config(&home);
     assert_eq!(file["public_url"], url);
     let server = &file["server"];
@@ -56,12 +61,19 @@ fn a_server_is_set_up_by_flags_and_offers_nothing_unasked() {
     assert!(server.get("vpn_offer").is_none(), "{server}");
     for key in ["keyfile", "identities", "invites"] {
         let path = server[key].as_str().unwrap();
-        assert!(key == "invites" || std::path::Path::new(path).exists(), "{path}");
+        assert!(
+            key == "invites" || std::path::Path::new(path).exists(),
+            "{path}"
+        );
     }
     // The file is enough for an invite.
     let out = chisel(&["invite", "gw"], &home, "");
     assert!(out.status.success(), "{}", text(&out));
-    assert!(text(&out).contains("chisel join chisel-join-1:"), "{}", text(&out));
+    assert!(
+        text(&out).contains("chisel join chisel-join-1:"),
+        "{}",
+        text(&out)
+    );
 }
 
 #[test]
@@ -107,7 +119,10 @@ fn a_node_without_a_token_gets_a_key_and_is_told_how_to_be_let_in() {
 #[test]
 fn setup_without_a_role_or_a_url_says_what_is_missing() {
     let home = dir("missing");
-    for args in [&["setup", "--yes"][..], &["setup", "--role", "server", "--yes"]] {
+    for args in [
+        &["setup", "--yes"][..],
+        &["setup", "--role", "server", "--yes"],
+    ] {
         let out = chisel(args, &home, "");
         assert!(!out.status.success(), "{}", text(&out));
         assert!(text(&out).contains("--"), "{}", text(&out));
