@@ -66,3 +66,11 @@ fn without_a_sink_audit_does_nothing() {
     SessionCtx::new(1, None, SessionFacts::new(None, 1))
         .audit(AuditEvent::new("attach", AuditOutcome::Ok));
 }
+
+/// A context was unwind-safe in 0.4.0, and losing that breaks a caller's `catch_unwind`: the
+/// sink and the counters a context holds must not take it away. Checked by compiling.
+#[test]
+fn a_context_stays_unwind_safe() {
+    fn unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+    unwind_safe::<SessionCtx>();
+}
