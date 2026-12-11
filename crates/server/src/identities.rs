@@ -1378,6 +1378,7 @@ pub(crate) mod tests {
                 None,
                 Some(global.path()),
                 policy.clone(),
+                None,
             )
             .unwrap();
             let ctx = ctx(&policy, AuthMethod::Key);
