@@ -6,6 +6,7 @@ Bench-VPN workflow; what is tested here is what does not: the netem arguments, t
 report.
 """
 
+import json
 import socket
 import sys
 import tempfile
@@ -16,6 +17,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import vpn_bench as vb
+import vpn_tailscale as ts
 from workflow_jobs import job, workflow
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -277,6 +279,53 @@ class Handshake(unittest.TestCase):
         self.assertEqual(got["median"], sorted(got["samples"])[1])
 
 
+class Tailscale(unittest.TestCase):
+    """crs-t1s2: tailscaled joined to a headscale in the harness; nothing leaves the runner."""
+
+    def test_the_contenders_cover_both_modes_and_both_paths(self):
+        names = [c.name for c in vb.contenders()]
+        for mode in ("userspace", "kernel"):
+            self.assertIn(f"tailscale {mode}", names)
+            self.assertIn(f"tailscale {mode} derp", names)
+
+    def test_headscale_uses_only_its_own_relay_and_phones_nobody(self):
+        cfg = ts.headscale_config(Path("/w"), "10.99.0.1")
+        self.assertIn("server_url: https://10.99.0.1:8443", cfg)
+        self.assertIn("urls: []", cfg)
+        self.assertIn("auto_update_enabled: false", cfg)
+        self.assertIn("disable_check_updates: true", cfg)
+        self.assertRegex(cfg, r"logtail:\n  enabled: false")
+        self.assertRegex(cfg, r"magic_dns: false\n.*\n  override_local_dns: false")
+        self.assertIn("automatically_add_embedded_derp_region: true", cfg)
+        for outside in ("tailscale.com", "1.1.1.1", "letsencrypt"):
+            self.assertNotIn(outside, cfg)
+
+    def test_tailscaled_logs_nowhere_and_picks_its_mode(self):
+        argv = ts.tailscaled_argv("/bin/tailscaled", Path("/w/c"), "userspace", "/w/ca.pem", socks=1055)
+        self.assertIn("TS_NO_LOGS_NO_SUPPORT=true", argv)
+        self.assertIn("SSL_CERT_FILE=/w/ca.pem", argv)
+        self.assertIn("--no-logs-no-support", argv)
+        self.assertIn("--tun=userspace-networking", argv)
+        self.assertIn("--socks5-server=127.0.0.1:1055", argv)
+        kernel = ts.tailscaled_argv("/bin/tailscaled", Path("/w/c"), "kernel", "/w/ca.pem")
+        self.assertNotIn("--tun=userspace-networking", kernel)
+        self.assertTrue(any(a.startswith("--tun=ts") for a in kernel))
+
+    def test_joining_needs_no_account_only_the_harness_key(self):
+        argv = ts.up_argv("/bin/tailscale", "/w/c.sock", "10.99.0.1", "KEY", "client")
+        self.assertIn("--login-server=https://10.99.0.1:8443", argv)
+        self.assertIn("--authkey=KEY", argv)
+        self.assertIn("--accept-dns=false", argv)
+
+    def test_the_path_a_measurement_took_is_read_from_the_status(self):
+        def status(**peer):
+            return json.dumps({"Peer": {"k": peer}})
+
+        self.assertEqual(ts.peer_path(status(CurAddr="10.99.0.1:41641", Relay="headscale")), "direct")
+        self.assertEqual(ts.peer_path(status(CurAddr="", Relay="headscale")), "derp")
+        self.assertIsNone(ts.peer_path(status(CurAddr="", Relay="")))
+
+
 class WireGuard(unittest.TestCase):
     def wg_set_calls(self):
         """The `wg set` argument lists start_wireguard runs, with `run` recorded, not executed."""
@@ -381,6 +430,15 @@ class Workflow(unittest.TestCase):
         self.assertIn("--features vpn", self.TEXT)
         self.assertIn("classical-source", self.TEXT)
         self.assertIn("--chisel-classical", self.TEXT)
+
+    def test_tailscale_and_headscale_are_pinned_and_checked_before_use(self):
+        self.assertRegex(self.TEXT, r"TAILSCALE_VERSION: \d+\.\d+\.\d+")
+        self.assertRegex(self.TEXT, r"HEADSCALE_VERSION: \d+\.\d+\.\d+")
+        self.assertRegex(self.TEXT, r"TAILSCALE_SHA256: [0-9a-f]{64}")
+        self.assertRegex(self.TEXT, r"HEADSCALE_SHA256: [0-9a-f]{64}")
+        self.assertEqual(self.TEXT.count("sha256sum -c"), 2)
+        self.assertIn("--headscale", self.TEXT)
+        self.assertIn("--tailscale-dir", self.TEXT)
 
     def test_it_runs_as_root_on_a_hosted_runner_and_keeps_the_results(self):
         self.assertIn("runs-on: ubuntu-24.04", self.TEXT)
