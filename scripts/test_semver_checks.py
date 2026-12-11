@@ -27,7 +27,7 @@ CORE_LIB = ROOT / "crates" / "core" / "src" / "lib.rs"
 CHISEL_RS_LIB = ROOT / "crates" / "cli" / "src" / "lib.rs"
 # A top-level item with the attribute and doc lines just above it.
 ITEM = re.compile(
-    r"(?m)((?:^(?:#\[.*\]|///.*)\n)*)^pub (?:mod|struct|enum|fn|const|static|trait|type) (\w+)"
+    r"(?m)((?:^(?:#\[.*\]|///.*)\n)*)^pub (?:mod|struct|enum|(?:async )?fn|const|static|trait|type) (\w+)"
 )
 
 
