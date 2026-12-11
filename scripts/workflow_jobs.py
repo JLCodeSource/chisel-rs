@@ -10,6 +10,9 @@ from pathlib import Path
 # The repository root and its workflow files, for the tests that read them.
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / ".github" / "workflows"
+# The repository the release, publish, bench and nightly jobs are pinned to (never a fork).
+REPO = "chisel-rs/chisel-rs"
+FORK_GUARD = f"github.repository == '{REPO}'"
 
 def fuzz_targets():
     """The names of the cargo-fuzz targets, sorted: one per file in fuzz/fuzz_targets."""

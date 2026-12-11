@@ -8,7 +8,7 @@ images, upstream credentials) and must only ever create a DRAFT release.
 import re
 import unittest
 
-from workflow_jobs import ROOT, all_workflows, job, needs, workflow
+from workflow_jobs import FORK_GUARD, ROOT, all_workflows, job, needs, workflow
 from workflow_steps import steps
 
 
@@ -133,7 +133,7 @@ class SupplyChain(unittest.TestCase):
         step = self.attest_step()
         self.assertIn("github.event_name == 'push'", step)
         self.assertIn("startsWith(github.ref, 'refs/tags/v')", step)
-        self.assertIn("github.repository == 'chisel-rs/chisel-rs'", step)
+        self.assertIn(FORK_GUARD, step)
 
     def test_only_the_checksums_job_may_attest_and_the_top_level_stays_read_only(self):
         self.assertRegex(self.text, r"(?m)^permissions:\n  contents: read\n")

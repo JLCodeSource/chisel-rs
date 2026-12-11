@@ -16,7 +16,7 @@ import textwrap
 import unittest
 from pathlib import Path
 
-from workflow_jobs import WORKFLOWS, condition, jobs, needs, top
+from workflow_jobs import FORK_GUARD, WORKFLOWS, condition, jobs, needs, top
 from workflow_steps import run_blocks, steps
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -190,7 +190,7 @@ class RecordJob(unittest.TestCase):
 
     def test_records_only_this_repo_on_main_or_a_tag(self):
         cond = condition(self.record)
-        self.assertIn("github.repository == 'chisel-rs/chisel-rs'", cond)
+        self.assertIn(FORK_GUARD, cond)
         self.assertIn("github.ref == 'refs/heads/main'", cond)
         self.assertIn("startsWith(github.ref, 'refs/tags/v')", cond)
         self.assertEqual(needs(self.record), ["bench"])
