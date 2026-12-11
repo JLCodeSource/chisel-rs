@@ -31,6 +31,9 @@ on:
       profiles:
         description: "vpn-bench: link profiles (lan, wan, lossy), comma-separated"
         default: "lan,wan,lossy"
+      build_ref:
+        description: "vpn-bench: ref to build and measure (empty: this one)"
+        default: ""
       duration:
         description: "vpn-bench: seconds of bulk data each way"
         default: "5"
@@ -170,13 +173,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The code measured: this one, or the ref asked for (the harness stays this branch's).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.build_ref || github.sha }}
+          path: build
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
           check-latest: true
-          cache-dependency-path: upstream/chisel/go.sum
+          cache-dependency-path: build/upstream/chisel/go.sum
       - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: build
       - name: Install the contenders
         run: |
           sudo apt-get update -qq
@@ -184,15 +195,24 @@ jobs:
           sudo modprobe wireguard || true
       - name: Build Go and Rust binaries
         run: |
-          (cd upstream/chisel && go build -trimpath -ldflags "-s -w" -o "$RUNNER_TEMP/chisel-go" .)
-          cargo build --release
+          (cd build/upstream/chisel && go build -trimpath -ldflags "-s -w" -o "$RUNNER_TEMP/chisel-go" .)
+          cd build
+          cargo build --release -p chisel-rs --features vpn
+          cp target/release/chisel "$RUNNER_TEMP/chisel-rs"
+          # The classical twin: the same sources without the hybrid key exchange.
+          python3 ../scripts/vpn_bench.py classical-source crates/tunnel/src/ssh.rs crates/tunnel/src/quic.rs
+          cargo build --release -p chisel-rs --features vpn
+          cp target/release/chisel "$RUNNER_TEMP/chisel-rs-classical"
+          git checkout -- crates/tunnel/src
+          git rev-parse HEAD > "$GITHUB_WORKSPACE/vpn-bench-sha.txt"
       - name: Run the comparison
         env:
           PROFILES: ${{ inputs.profiles || 'lan,wan,lossy' }}
           DURATION: ${{ inputs.duration || '5' }}
         run: |
           sudo env "PATH=$PATH" python3 scripts/vpn_bench.py run \
-            --chisel-rs "$GITHUB_WORKSPACE/target/release/chisel" --chisel-go "$RUNNER_TEMP/chisel-go" \
+            --chisel-rs "$RUNNER_TEMP/chisel-rs" --chisel-classical "$RUNNER_TEMP/chisel-rs-classical" \
+            --chisel-go "$RUNNER_TEMP/chisel-go" \
             --profiles "$PROFILES" --duration "$DURATION" \
             --logs vpn-bench-logs --json vpn-bench.json --md vpn-bench.md
           sudo chown -R "$USER" vpn-bench-logs vpn-bench.json vpn-bench.md
@@ -206,6 +226,7 @@ jobs:
           path: |
             vpn-bench.json
             vpn-bench.md
+            vpn-bench-sha.txt
             vpn-bench-logs/
           retention-days: 90
 
