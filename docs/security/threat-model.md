@@ -179,6 +179,7 @@ and each should land with the named test.
 | T-RVPN-8 | **E**: a hub consumer reaches an offer it has no right to, or falls through to server egress | `reach` rules per identity; an owned offer always wins over egress, and no `reach` means refused, not retried as egress (0013 §6) |
 | T-RVPN-9 | **R**: no trail of who reached which network | both sides log each denial and each accepted offer with identity and fingerprint, rate-limited per (identity, destination, reason) (0013 §10, §12) |
 | T-RVPN-10 | **T**: a bad policy file widens access | strict grammar: an unknown field or a non-canonical prefix fails the load, the last good file is kept; deny wins over allow (0013 §10); fuzz targets for the grammar: crs-wwxa.6 |
+| T-RVPN-11 | **E/T**: a translated offer (0013 §17) reaches addresses the server never authorised, or the client rewrites traffic it should not | the identity rule authorises the virtual range only, and the client alone maps it, to the real range written in its own flag, which a server cannot change; the internal-address rule is judged on the real address; rewriting touches only `A`/`AAAA` records inside the real range, on port 53 flows of that offer |
 
 ### 4.8 The layer-2 VPN (0014, accepted for a separate repository, as designed)
 

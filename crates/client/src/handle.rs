@@ -521,6 +521,10 @@ impl Client {
             capabilities(&config),
         )
         .map_err(Error::Extension)?;
+        if let Some(vpn) = &config.vpn {
+            let offers: Vec<_> = vpn.offers.iter().map(|o| o.0.clone()).collect();
+            chisel_core::offers::check_translations(&offers).map_err(Error::Extension)?;
+        }
         let log = Logger::new("client", config.verbose, config.log.clone());
         let identity = non_empty(&config.identity)
             .map(|value| crate::identity::reloaded(value, log.clone()))
@@ -977,6 +981,32 @@ mod tests {
                 chisel_core::vpn::OFFER_CAPABILITY
             ]
         );
+    }
+
+    /// 0013 §17.2: a client whose offers give one virtual address two real ones does not
+    /// start.
+    #[test]
+    fn offers_that_translate_one_address_two_ways_are_refused() {
+        let (device, _end) = crate::vpn::packet_device(1);
+        let mut vpn = crate::vpn::VpnConfig::new(device);
+        vpn.offers = [
+            "192.168.1.0/24=10.201.1.0/24",
+            "172.16.1.0/24=10.201.1.0/24",
+        ]
+        .map(|o| o.parse().unwrap())
+        .to_vec();
+        let config = Config {
+            server: "http://127.0.0.1:1".into(),
+            extended: true,
+            extension_domain: "example.test".into(),
+            vpn: Some(vpn),
+            ..Config::default()
+        };
+        let Err(err) = Client::new(config) else {
+            panic!("the offers are refused");
+        };
+        let err = err.to_string();
+        assert!(err.contains("10.201.1.0"), "{err}");
     }
 
     /// `udpsocks` is a real remote now (B-096/B-106), no longer "not implemented yet".

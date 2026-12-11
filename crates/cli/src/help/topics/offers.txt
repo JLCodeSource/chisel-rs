@@ -22,6 +22,11 @@
     {"lab": {"keys": ["ssh-ed25519 AAAA..."],
              "vpn": {"offer": [{"to": "192.168.1.0/24"}]}}}
 
+  Two sites with the same LAN: offer each under a range of its own, and name
+  that range in identities.json. Here 10.201.2.7 is 192.168.1.7 at site b:
+    site a:  --vpn-offer 192.168.1.0/24=10.201.1.0/24
+    site b:  --vpn-offer 192.168.1.0/24=10.201.2.0/24
+
   Named users of the proxies, each with a password and rules, and limits:
     chisel server --extended --extension-domain example.org --vpn --vpn-offer \
       --identities identities.json --vpn-offer-socks 1081 \
