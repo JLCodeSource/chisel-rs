@@ -29,9 +29,9 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Command {
     /// Runs chisel in server mode
-    Server(ServerArgs),
+    Server(Box<ServerArgs>),
     /// Runs chisel in client mode
-    Client(ClientArgs),
+    Client(Box<ClientArgs>),
     /// Sets this box up, asking what it needs and writing the config file
     Setup(cmd::setup::SetupArgs),
     /// Prints the `chisel join` line that lets a new box in (decision 0015 §16)
@@ -125,8 +125,8 @@ fn run(cli: Cli) -> Result<(), String> {
         return Ok(());
     }
     match cli.command {
-        Some(Command::Server(args)) => cmd::server::run(args),
-        Some(Command::Client(args)) => cmd::client::run(args),
+        Some(Command::Server(args)) => cmd::server::run(*args),
+        Some(Command::Client(args)) => cmd::client::run(*args),
         Some(Command::Setup(args)) => cmd::setup::run(args),
         Some(Command::Invite(args)) => cmd::invite::run(args),
         Some(Command::Join(args)) => cmd::join::run(args),
