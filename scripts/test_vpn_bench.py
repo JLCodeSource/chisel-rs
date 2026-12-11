@@ -317,6 +317,18 @@ class Tailscale(unittest.TestCase):
         self.assertIn("--authkey=KEY", argv)
         self.assertIn("--accept-dns=false", argv)
 
+    def test_waiting_for_the_first_answer_sends_one_ping_at_a_time(self):
+        # `ping --c=100 --until-direct=false` sends all 100, a second apart, and would count
+        # that time as connecting.
+        argv = ts.ping_argv("/bin/tailscale", "/w/c.sock", "100.64.0.1", direct=False)
+        self.assertIn("--c=1", argv)
+        self.assertIn("--until-direct=false", argv)
+
+    def test_waiting_for_a_direct_path_pings_until_there_is_one(self):
+        argv = ts.ping_argv("/bin/tailscale", "/w/c.sock", "100.64.0.1", direct=True)
+        self.assertIn("--until-direct=true", argv)
+        self.assertEqual(argv[-1], "100.64.0.1")
+
     def test_the_path_a_measurement_took_is_read_from_the_status(self):
         def status(**peer):
             return json.dumps({"Peer": {"k": peer}})
