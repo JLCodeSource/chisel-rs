@@ -23,6 +23,8 @@ use crate::identities::{Identities, Principal};
 use crate::log::info;
 
 mod audit;
+mod pushable;
+pub(crate) use pushable::Pushable;
 
 /// The admin channels one session may hold open.
 const MAX_CHANNELS: usize = 4;

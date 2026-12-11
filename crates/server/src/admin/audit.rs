@@ -22,11 +22,11 @@ pub(super) struct Log {
 impl Log {
     pub(super) fn open(path: &str) -> Result<Log, String> {
         let failed = |e: std::io::Error| format!("Failed to open the admin audit file {path}: {e}");
-        let mut options = std::fs::OpenOptions::new();
-        options.append(true).create(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let file = options.open(path).map_err(failed)?;
+        let file = chisel_core::fsperm::private_options()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(failed)?;
         let last = entries(path)
             .map_err(failed)?
             .filter_map(|(_, entry)| entry["seq"].as_u64())
