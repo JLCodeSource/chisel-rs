@@ -85,6 +85,10 @@ class Netem:
             out += ["rate", f"{self.rate_mbit:g}mbit"]
         return out
 
+    def probe_timeout(self):
+        """How long one connect attempt waits before the next: two round trips and a little."""
+        return 0.02 + 4 * self.delay_ms / 1000
+
 
 # Delays are per direction, so the round trip is twice the delay.
 PROFILES = {
@@ -217,7 +221,7 @@ def socks5_connect(proxy, host, port, timeout=10):
         raise
 
 
-def ping_open(via, target, connect_timeout=0.3):
+def ping_open(via, target, connect_timeout):
     """A connection through `via` that has already answered one PING byte; OSError if not yet.
 
     A direct connect is retried quickly (a TUN route's first SYN is lost before the client holds
@@ -253,7 +257,7 @@ def stop_group(proc):
             continue
 
 
-def handshake_ms(via, target, argv, repeat=HANDSHAKES, wait=30, wait_line=""):
+def handshake_ms(via, target, argv, repeat=HANDSHAKES, wait=30, wait_line="", probe=0.3):
     """Start the client `argv` `repeat` times and time each start to the first answer through
     the tunnel (and, with wait_line, to that line in its output): {"samples", "median"} in ms."""
     samples = []
@@ -266,7 +270,7 @@ def handshake_ms(via, target, argv, repeat=HANDSHAKES, wait=30, wait_line=""):
                 while True:
                     if not answered:
                         try:
-                            ping_open(via, target).close()
+                            ping_open(via, target, probe).close()
                             answered = True
                         except OSError:
                             pass
@@ -285,7 +289,7 @@ def handshake_ms(via, target, argv, repeat=HANDSHAKES, wait=30, wait_line=""):
     return {"samples": samples, "median": statistics.median(samples)}
 
 
-def measure(via, target, duration, pings, wait):
+def measure(via, target, duration, pings, wait, probe=0.3):
     """Measure the tunnel `via` ("direct", None) or ("socks", (host, port)) to the peer at
     target (host, port): when it first answers, ping-pong latency, and bulk throughput."""
     kind, proxy = via
@@ -304,7 +308,7 @@ def measure(via, target, duration, pings, wait):
     deadline = time.time() + wait
     while True:
         try:
-            conn = ping_open(via, target)
+            conn = ping_open(via, target, probe)
             ready_ts = time.time()
             break
         except OSError:
@@ -633,6 +637,7 @@ class Env:
     tailscale_dir: str = ""
     profile: str = ""
     wait: float = 30
+    probe: float = 0.3
     keep: list = field(default_factory=list)  # the peer, which outlives every contender
 
 
@@ -919,13 +924,13 @@ def in_ns(tunnel, command, options, failed):
     return json.loads(r.stdout)
 
 
-def measure_in_ns(tunnel, duration, pings, wait):
-    options = ["--duration", str(duration), "--pings", str(pings), "--wait", str(wait)]
+def measure_in_ns(tunnel, duration, pings, wait, probe):
+    options = ["--duration", str(duration), "--pings", str(pings), "--wait", str(wait), "--probe", str(probe)]
     return in_ns(tunnel, "measure", options, "measurement failed")
 
 
-def handshake_in_ns(tunnel, wait):
-    options = ["--wait", str(wait), "--wait-line", QUIC_UP if tunnel.quic else "", "--", *tunnel.client_argv]
+def handshake_in_ns(tunnel, wait, probe):
+    options = ["--wait", str(wait), "--probe", str(probe), "--wait-line", QUIC_UP if tunnel.quic else "", "--", *tunnel.client_argv]
     return in_ns(tunnel, "handshake", options, "handshake timing failed")["median"]
 
 
@@ -954,7 +959,7 @@ def run_contender(c, env, duration, pings, wait):
         sampler = RssSampler(tunnel.pids)
         sampler.start()
         cpu0 = busy_seconds()
-        got = measure_in_ns(tunnel, duration, pings, wait)
+        got = measure_in_ns(tunnel, duration, pings, wait, env.probe)
         cpu = busy_seconds() - cpu0
         rss_kb = sampler.finish()
         tunnel.check()
@@ -969,7 +974,7 @@ def run_contender(c, env, duration, pings, wait):
         if tunnel.client_argv:
             result["kex"] = kex_from_log(read_log(tunnel.client_log))
             env.procs.stop([tunnel.client])
-            result["handshake_ms"] = handshake_in_ns(tunnel, wait)
+            result["handshake_ms"] = handshake_in_ns(tunnel, wait, env.probe)
         return result
     finally:
         if tunnel:
@@ -993,6 +998,7 @@ def run_all(args):
         env = Env(
             work, procs, args.chisel_rs, args.chisel_go, f"bench-{os.getpid()}.example.org",
             chisel_classical=args.chisel_classical, profile=profile, wait=args.wait,
+            probe=netem.probe_timeout(),
             headscale=args.headscale, tailscale_dir=args.tailscale_dir,
         )
         here = str(Path(__file__).resolve())
@@ -1133,6 +1139,7 @@ def main(argv=None):
     peered.add_argument("--target", required=True)
     peered.add_argument("--socks", default="")
     peered.add_argument("--wait", type=float, default=30)
+    peered.add_argument("--probe", type=float, default=0.3)
     m = sub.add_parser("measure", parents=[peered])
     m.add_argument("--duration", type=float, default=5)
     m.add_argument("--pings", type=int, default=100)
@@ -1174,10 +1181,10 @@ def main(argv=None):
             if args.cmd == "handshake":
                 got = handshake_ms(
                     via, (host, int(port)), args.argv[args.argv[:1] == ["--"] :],
-                    wait=args.wait, wait_line=args.wait_line,
+                    wait=args.wait, wait_line=args.wait_line, probe=args.probe,
                 )
             else:
-                got = measure(via, (host, int(port)), args.duration, args.pings, args.wait)
+                got = measure(via, (host, int(port)), args.duration, args.pings, args.wait, args.probe)
             print(json.dumps(got))
         except NoTunnel as e:
             print(e, file=sys.stderr)
