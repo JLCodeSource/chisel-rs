@@ -188,6 +188,11 @@ and cut a patch release if chisel-rs is affected.
   `vendor/russh/CHISEL_PATCHES.md`. The base russh version is named there and in the fork's
   README, not in its version number. A rebase onto a newer russh takes that russh's version
   (for example 0.66.0) and starts its own patch count from there.
+- Between releases `dev` may carry a prerelease of the next version, for example `0.5.0-dev`,
+  with its changes under `## [Unreleased]` in the changelog; README and SECURITY keep naming
+  the released minor. On `main`, in a pull request into it and for a tag the version must be a
+  plain `X.Y.Z` that matches the newest changelog heading (`scripts/release-version`), so
+  release prep replaces the prerelease before the release pull request.
 
 ## API compatibility
 

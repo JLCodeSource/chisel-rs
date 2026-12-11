@@ -2,10 +2,15 @@
 publishing flow (crs-5vip)."""
 
 import json
+import os
 import re
 import unittest
 
+from script_module import load_script
 from workflow_jobs import ROOT
+
+RELEASE = load_script(ROOT / "scripts" / "release-version")
+workspace_version = RELEASE.workspace_version
 
 BENCH_RUN = "47231183573"
 # The README and the perf page must cite the same Bench run.
@@ -18,16 +23,9 @@ def read(name):
 
 class ReleaseDocs(unittest.TestCase):
     def test_workspace_version_matches_the_newest_changelog_entry(self):
-        cargo = workspace_version()
-        entries = re.findall(r"(?m)^## \[(\d+\.\d+\.\d+)\]", read("CHANGELOG.md"))
-        self.assertTrue(entries, "CHANGELOG.md has no '## [x.y.z]' entry")
-        if cargo != entries[0]:
-            # Between releases `dev` carries the next version under `## [Unreleased]`: the
-            # same major and a higher minor or patch than the newest released entry.
-            self.assertIn("## [Unreleased]", read("CHANGELOG.md"))
-            self.assertGreater(
-                tuple(map(int, cargo.split("."))), tuple(map(int, entries[0].split(".")))
-            )
+        """Strict on main and for tags; elsewhere a prerelease of a later version passes."""
+        problems = RELEASE.problems(workspace_version(), read("CHANGELOG.md"), RELEASE.releasing(os.environ))
+        self.assertEqual(problems, [])
 
     def test_internal_crate_pins_are_the_workspace_version(self):
         text = read("Cargo.toml")
@@ -111,12 +109,14 @@ class VpnHelperInstall(unittest.TestCase):
         self.assertNotIn("install -m 0755 target/release/chisel-tun-helper", install)
 
 
-def workspace_version():
-    return re.search(r'(?m)^version = "([^"]+)"', read("Cargo.toml")).group(1)
+def is_prerelease(version):
+    return "-" in version
 
 
-def workspace_minor():
-    return ".".join(workspace_version().split(".")[:2])
+def released_minor():
+    """The minor of the newest release: what users can depend on while dev carries a
+    prerelease of the next one."""
+    return ".".join(RELEASE.released(read("CHANGELOG.md"))[0].split(".")[:2])
 
 
 def changelog_section(version):
@@ -141,25 +141,22 @@ def experimental_group(case, section):
 
 
 class CurrentRelease(unittest.TestCase):
-    """Holds for whichever version the workspace is at."""
-
-    def test_the_changelog_has_a_section_for_the_workspace_version(self):
-        version = workspace_version()
-        entries = re.findall(r"(?m)^## \[(\d+\.\d+\.\d+)\]", read("CHANGELOG.md"))
-        self.assertEqual(entries[0], version, "the newest changelog section is the workspace version")
+    """Holds for whichever version the workspace is at, a prerelease included."""
 
     def test_nothing_waits_under_unreleased_once_the_section_exists(self):
+        if is_prerelease(workspace_version()):
+            self.skipTest("a prerelease collects entries under [Unreleased]")
         text = read("CHANGELOG.md")
         m = re.search(r"(?ms)^## \[Unreleased\](.*?)(?=^## \[)", text)
         body = m.group(1) if m else ""
         self.assertNotRegex(body, r"(?m)^- ", "entries under [Unreleased] belong in the release section")
 
-    def test_the_readme_embedding_snippet_names_the_current_minor(self):
-        minor = workspace_minor()
+    def test_the_readme_embedding_snippet_names_the_released_minor(self):
+        minor = released_minor()
         self.assertIn(f'chisel-rs = {{ version = "{minor}"', read("README.md"))
 
-    def test_the_security_policy_supports_the_current_minor(self):
-        minor = workspace_minor()
+    def test_the_security_policy_supports_the_released_minor(self):
+        minor = released_minor()
         self.assertRegex(read("SECURITY.md"), rf"(?m)^\| {re.escape(minor)}\.x\s+\| yes \|")
 
     def test_no_shipped_feature_is_described_as_planned(self):
@@ -238,9 +235,6 @@ class ReleaseNotes041(unittest.TestCase):
 
     def setUp(self):
         self.section = changelog_section("0.4.1")
-
-    def test_the_workspace_is_at_0_4_1(self):
-        self.assertEqual(workspace_version(), "0.4.1")
 
     def test_every_merged_pull_request_is_linked(self):
         wanted = {int(n) for n in MERGED_FOR_041.split()}
