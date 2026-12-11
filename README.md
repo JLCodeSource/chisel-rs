@@ -140,7 +140,7 @@ With `--extended` on both sides, chisel-rs adds features that Go chisel does not
 - **One-command chains:** `chisel client --chain hop1,hop2 …` reaches a server through jump hops, like `ssh -J`. See [docs/chaining.md](docs/chaining.md#one-command-for-a-whole-chain).
 - **Offered-network DNS and discovery:** an offer can name resolvers and domain suffixes, and ask for an mDNS and SSDP discovery relay. See [docs/vpn.md](docs/vpn.md).
 - **Post-quantum only:** `--require-pq` refuses any key exchange that is not a hybrid post-quantum one.
-- **QUIC data path (experimental, off by default):** `--quic` on both sides carries TCP, forward UDP and forward `udpsocks` tunnels over QUIC, falling back to the websocket path. See [decision 0008](docs/decisions/0008-quic-data-path.md).
+- **QUIC data path (experimental, off by default):** `--quic` on both sides carries TCP, UDP and `udpsocks` tunnels, forward and reverse, over QUIC, falling back to the websocket path. See [decision 0008](docs/decisions/0008-quic-data-path.md).
 
 How the pieces fit together is in [docs/architecture.md](docs/architecture.md); every design decision, with its status, is indexed in [docs/decisions/README.md](docs/decisions/README.md).
 
