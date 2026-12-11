@@ -1,5 +1,5 @@
 //! The server's side of the extension API's run time ([`chisel_core::ext::Host`]): what is
-//! particular to its transport, answering a channel open and closing the session.
+//! particular to its transport, answering a channel open and sending.
 //!
 //! Compiled only with the `ext` feature.
 
@@ -36,23 +36,16 @@ impl Link for ServerLink {
             Ok(ExtChannel::new(channel.into_stream()))
         })
     }
+
+    fn close(&self) -> BoxFuture<'static, ()> {
+        let handle = self.0.clone();
+        Box::pin(async move { hang_up(&handle).await })
+    }
 }
 
 /// The [`Link`] of the session `handle` drives.
 pub(crate) fn link(handle: &russh::server::Handle) -> Arc<dyn Link> {
     Arc::new(ServerLink(handle.clone()))
-}
-
-/// [`Session::supervise`] with this session closed through `handle`.
-pub(crate) fn supervise(
-    session: &Session,
-    handle: &russh::server::Handle,
-) -> Vec<BoxFuture<'static, ()>> {
-    let handle = handle.clone();
-    session.supervise(move || {
-        let handle = handle.clone();
-        Box::pin(async move { hang_up(&handle).await })
-    })
 }
 
 /// A channel open for an agreed extension (the caller checked [`Session::owns`]): reject it

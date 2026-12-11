@@ -786,7 +786,7 @@ impl ChiselHandler {
         self.agreed = agreed.clone();
         #[cfg(feature = "ext")]
         if let Some(ext) = &self.ext {
-            for job in crate::ext::supervise(ext, &handle) {
+            for job in ext.supervise() {
                 self.spawn(job);
             }
         }

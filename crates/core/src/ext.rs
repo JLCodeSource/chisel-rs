@@ -183,7 +183,7 @@ impl SessionFacts {
         self
     }
 
-    /// The peer address as the server sees it.
+    /// The peer address as this node sees it; `None` on a dialer.
     pub fn peer_addr(&self) -> Option<SocketAddr> {
         self.peer
     }

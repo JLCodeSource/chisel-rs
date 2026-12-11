@@ -69,6 +69,15 @@ impl Link for ClientLink {
             Ok(ExtChannel::new(channel.into_stream()))
         })
     }
+
+    fn close(&self) -> BoxFuture<'static, ()> {
+        let session = self.0.clone();
+        Box::pin(async move {
+            let _ = session
+                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                .await;
+        })
+    }
 }
 
 /// The session numbers extensions see, one per connection of this process.
@@ -107,19 +116,10 @@ impl Offering {
         agreed: &Extensions,
         post_quantum: bool,
         gate: &watch::Sender<Gate>,
-        session: &Arc<Session>,
     ) -> Vec<AbortHandle> {
         let (agreed, jobs) = self.0.agree(agreed, post_quantum);
-        let closer = session.clone();
         let tasks = agreed
-            .supervise(move || {
-                let session = closer.clone();
-                Box::pin(async move {
-                    let _ = session
-                        .disconnect(russh::Disconnect::ByApplication, "", "en")
-                        .await;
-                })
-            })
+            .supervise()
             .into_iter()
             .map(|job| tokio::spawn(job).abort_handle())
             .collect();

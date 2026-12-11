@@ -66,8 +66,9 @@ impl Entry {
     }
 }
 
-/// How a role sends what an extension sends: SSH global requests and channel opens on its
-/// side of the session.
+/// How a role drives its side of the SSH session for extensions: the global requests and
+/// channel opens they send, and closing it.
+#[doc(hidden)]
 pub trait Link: Send + Sync {
     /// The peer's reply to the global request `name`; `None` when the session is gone.
     fn request(
@@ -79,6 +80,9 @@ pub trait Link: Send + Sync {
     /// A channel of type `typ` to the peer, or why it did not open.
     fn open(&self, typ: String, payload: Vec<u8>)
     -> BoxFuture<'static, Result<ExtChannel, String>>;
+
+    /// Close the session.
+    fn close(&self) -> BoxFuture<'static, ()>;
 }
 
 /// Whether the session agreed an extension.
@@ -209,6 +213,7 @@ impl Outbound {
 }
 
 /// The enabled extensions of a node and the limits that apply to all of them.
+#[doc(hidden)]
 pub struct Host {
     entries: Vec<Arc<Entry>>,
     /// How long `accept` and a global request handler may take (`extension_request_timeout`).
@@ -517,11 +522,13 @@ impl Host {
             domain: domain.map(str::to_owned),
             agreed,
             broken,
+            link,
         }
     }
 }
 
 /// A dialer's extensions between its offer and the answer.
+#[doc(hidden)]
 pub struct Dialing {
     host: Arc<Host>,
     who: Who,
@@ -593,6 +600,7 @@ impl Dialing {
             domain: domain.map(str::to_owned),
             agreed: session,
             broken,
+            link: self.link,
         };
         (session, jobs)
     }
@@ -611,6 +619,7 @@ fn common_versions(entry: &Entry, offer: &Offer) -> Option<Vec<u32>> {
 }
 
 /// Who a session is, for the contexts handed to extensions and for log lines.
+#[doc(hidden)]
 pub struct Who {
     pub role: Role,
     pub id: u32,
@@ -736,6 +745,7 @@ impl Drop for Running {
 }
 
 /// The extensions one session agreed: the dispatch gate (0016 §3). Dropped with the session.
+#[doc(hidden)]
 pub struct Session {
     host: Arc<Host>,
     log: Logger,
@@ -743,6 +753,7 @@ pub struct Session {
     domain: Option<String>,
     agreed: Vec<Arc<Agreed>>,
     broken: Arc<watch::Sender<bool>>,
+    link: Arc<dyn Link>,
 }
 
 impl Drop for Session {
@@ -754,21 +765,18 @@ impl Drop for Session {
 }
 
 impl Session {
-    /// What the session runs next to itself, as its own tasks: close it through `handle` if a
+    /// What the session runs next to itself, as its own tasks: close it if a
     /// handler panics, and end an extension's part when that extension is disabled.
-    pub fn supervise<C>(&self, close: C) -> Vec<BoxFuture<'static, ()>>
-    where
-        C: Fn() -> BoxFuture<'static, ()> + Clone + Send + 'static,
-    {
+    pub fn supervise(&self) -> Vec<BoxFuture<'static, ()>> {
         let mut jobs: Vec<BoxFuture<'static, ()>> = Vec::new();
-        let (mut broken, closer) = (self.broken.subscribe(), close.clone());
+        let (mut broken, link) = (self.broken.subscribe(), self.link.clone());
         jobs.push(Box::pin(async move {
             if broken.wait_for(|b| *b).await.is_ok() {
-                closer().await;
+                link.close().await;
             }
         }));
         for agreed in &self.agreed {
-            let (mut off, closer) = (agreed.entry.off.subscribe(), close.clone());
+            let (mut off, link) = (agreed.entry.off.subscribe(), self.link.clone());
             let agreed = agreed.clone();
             jobs.push(Box::pin(async move {
                 if off.wait_for(|off| *off).await.is_err() {
@@ -778,7 +786,7 @@ impl Session {
                     let _ = retiring.await;
                 }
                 if agreed.entry.on_disable != OnDisable::KeepSession {
-                    closer().await;
+                    link.close().await;
                 }
             }));
         }
@@ -880,6 +888,7 @@ impl Session {
 }
 
 /// A channel open the gate let through.
+#[doc(hidden)]
 pub struct Admitted {
     slots: Slots,
     running: Running,

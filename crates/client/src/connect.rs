@@ -751,7 +751,7 @@ async fn run_session(
     #[cfg(feature = "ext")]
     if let Some(offering) = offering {
         let post_quantum = negotiated.post_quantum();
-        let tasks = offering.open(&agreed, post_quantum, &gate, &session);
+        let tasks = offering.open(&agreed, post_quantum, &gate);
         ending.tasks.extend(tasks);
     }
     let set_agreed = |e: Option<Extensions>| {
