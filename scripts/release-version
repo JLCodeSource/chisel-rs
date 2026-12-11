@@ -25,6 +25,12 @@ def released(changelog):
     return re.findall(rf"(?m)^## \[({PLAIN})\]", changelog)
 
 
+def workspace_version(root=ROOT):
+    """The version in [workspace.package] of the Cargo.toml in `root`."""
+    with open(root / "Cargo.toml", "rb") as f:
+        return tomllib.load(f)["workspace"]["package"]["version"]
+
+
 def releasing(env):
     """Whether a CI run with this environment is on main, going into it, or on a tag."""
     ref = env.get("GITHUB_REF", "")
@@ -62,8 +68,7 @@ def main(argv=None):
     parser.add_argument("--tag", required=True, help="release tag, e.g. v0.4.1")
     parser.add_argument("--root", type=Path, default=ROOT, help="checkout (default: this one)")
     args = parser.parse_args(argv)
-    with open(args.root / "Cargo.toml", "rb") as f:
-        version = tomllib.load(f)["workspace"]["package"]["version"]
+    version = workspace_version(args.root)
     found = problems(version, (args.root / "CHANGELOG.md").read_text(), releasing=True)
     if args.tag != f"v{version}":
         found.insert(0, f"tag {args.tag} does not name the workspace version {version}")

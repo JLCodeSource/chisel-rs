@@ -51,6 +51,7 @@ ORDER = [
     "chisel-rs-client",
     "chisel-rs",
 ]
+workspace_version = load_script(ROOT / "scripts" / "release-version").workspace_version
 
 
 class ScriptTest(unittest.TestCase):
@@ -72,11 +73,6 @@ class ScriptTest(unittest.TestCase):
         outer = self.pc.enclosing_workspace(Path(tempfile.gettempdir()) / "probe")
         if outer:
             self.skipTest(f"the temp dir is inside the cargo workspace of {outer}")
-
-
-def workspace_version():
-    with open(ROOT / "Cargo.toml", "rb") as f:
-        return tomllib.load(f)["workspace"]["package"]["version"]
 
 
 class Workflow(unittest.TestCase):

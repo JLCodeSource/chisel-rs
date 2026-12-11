@@ -19,6 +19,7 @@ import re
 import tomllib
 import unittest
 
+from script_module import load_script
 from workflow_jobs import ROOT, WORKFLOWS, job, jobs, top
 
 WORKFLOW = WORKFLOWS / "rust.yml"
@@ -245,9 +246,8 @@ class ReExportVisibility(unittest.TestCase):
     def test_workspace_is_in_the_0_3_cycle(self):
         # The Semver job compares with the newest release on crates.io, 0.2.0. The 0.3 cycle
         # takes breaking changes (the hidden log macros), which that job refuses at 0.2.x.
-        text = (ROOT / "Cargo.toml").read_text()
-        version = re.search(r'(?m)^version = "(\d+)\.(\d+)\.\d+(?:-[0-9A-Za-z.-]+)?"', text).groups()
-        self.assertGreaterEqual(tuple(map(int, version)), (0, 3))
+        version = load_script(ROOT / "scripts" / "release-version").workspace_version()
+        self.assertGreaterEqual(tuple(map(int, version.split(".")[:2])), (0, 3))
 
     def test_core_exports_only_the_macros_0_2_0_shipped_and_hides_them(self):
         # log_info! and log_debug! were visible in 0.2.0, so no new exported macro; the 0.3

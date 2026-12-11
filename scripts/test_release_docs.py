@@ -10,6 +10,7 @@ from script_module import load_script
 from workflow_jobs import ROOT
 
 RELEASE = load_script(ROOT / "scripts" / "release-version")
+workspace_version = RELEASE.workspace_version
 
 BENCH_RUN = "47231183573"
 # The README and the perf page must cite the same Bench run.
@@ -106,10 +107,6 @@ class VpnHelperInstall(unittest.TestCase):
         # Building from source is the alternative, and says where cargo puts the binary.
         self.assertIn("cargo build --release -p chisel-rs-tun-helper", install)
         self.assertNotIn("install -m 0755 target/release/chisel-tun-helper", install)
-
-
-def workspace_version():
-    return re.search(r'(?m)^version = "([^"]+)"', read("Cargo.toml")).group(1)
 
 
 def is_prerelease(version):
