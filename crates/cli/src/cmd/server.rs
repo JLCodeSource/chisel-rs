@@ -172,80 +172,44 @@ pub struct ServerArgs {
 impl ServerArgs {
     /// The QUIC flags given (decision 0008, amendment 1): extension flags with wire names.
     fn quic_flags(&self) -> Vec<&'static str> {
-        [
+        given(&[
             (self.quic, "--quic"),
             (self.quic_advertise.is_some(), "--quic-advertise"),
-        ]
-        .into_iter()
-        .filter_map(|(given, flag)| given.then_some(flag))
-        .collect()
+        ])
     }
 
     /// The extension flags given, as `--name` (decision 0005 §1): each is valid only with
     /// `--extended`. Each extension adds its own.
     pub fn extension_flags(&self) -> Vec<&'static str> {
-        let mut used = Vec::new();
-        if self.extension_domain.is_some() {
-            used.push("--extension-domain");
-        }
-        if self.identities.is_some() {
-            used.push("--identities");
-        }
-        if self.invites.is_some() {
-            used.push("--invites");
-        }
-        if self.no_mappings {
-            used.push("--no-mappings");
-        }
-        if self.mappings_max.is_some() {
-            used.push("--mappings-max");
-        }
-        if self.mappings_allow_privileged {
-            used.push("--mappings-allow-privileged");
-        }
-        if self.audit.is_some() {
-            used.push("--audit");
-        }
-        if self.mappings_audit.is_some() {
-            used.push("--mappings-audit");
-        }
-        if self.login_throttle.is_some() {
-            used.push("--login-throttle");
-        }
-        if self.max_unauthenticated.is_some() {
-            used.push("--max-unauthenticated");
-        }
-        if self.vpn {
-            used.push("--vpn");
-        }
-        if !self.vpn_pool.is_empty() {
-            used.push("--vpn-pool");
-        }
-        if !self.vpn_dns.is_empty() {
-            used.push("--vpn-dns");
-        }
-        if self.vpn_policy.is_some() {
-            used.push("--vpn-policy");
-        }
-        if self.admin {
-            used.push("--admin");
-        }
-        if self.admin_name.is_some() {
-            used.push("--admin-name");
-        }
-        if self.admin_max_grant.is_some() {
-            used.push("--admin-max-grant");
-        }
-        if self.admin_audit.is_some() {
-            used.push("--admin-audit");
-        }
-        if self.require_pq {
-            used.push("--require-pq");
-        }
+        let mut used = given(&[
+            (self.extension_domain.is_some(), "--extension-domain"),
+            (self.identities.is_some(), "--identities"),
+            (self.invites.is_some(), "--invites"),
+            (self.no_mappings, "--no-mappings"),
+            (self.mappings_max.is_some(), "--mappings-max"),
+            (
+                self.mappings_allow_privileged,
+                "--mappings-allow-privileged",
+            ),
+            (self.audit.is_some(), "--audit"),
+            (self.mappings_audit.is_some(), "--mappings-audit"),
+            (self.login_throttle.is_some(), "--login-throttle"),
+            (self.max_unauthenticated.is_some(), "--max-unauthenticated"),
+            (self.vpn, "--vpn"),
+            (!self.vpn_pool.is_empty(), "--vpn-pool"),
+            (!self.vpn_dns.is_empty(), "--vpn-dns"),
+            (self.vpn_policy.is_some(), "--vpn-policy"),
+            (self.admin, "--admin"),
+            (self.admin_name.is_some(), "--admin-name"),
+            (self.admin_max_grant.is_some(), "--admin-max-grant"),
+            (self.admin_audit.is_some(), "--admin-audit"),
+            (self.require_pq, "--require-pq"),
+        ]);
         used.extend(self.quic_flags());
-        if self.tls_client_roots.is_some() {
-            used.push("--tls-client-roots");
-        }
+        used.extend(given(&[(
+            self.tls_client_roots.is_some(),
+            "--tls-client-roots",
+        )]));
         used.extend(self.offer_flags());
         used
     }
@@ -253,19 +217,15 @@ impl ServerArgs {
     /// The extension flags given whose extension has wire names, so they need an
     /// `--extension-domain` (decision 0005 §4). Each such extension adds its own.
     fn domain_flags(&self) -> Vec<&'static str> {
-        let mut used = Vec::new();
-        if self.mappings_max.is_some() {
-            used.push("--mappings-max");
-        }
-        if self.mappings_allow_privileged {
-            used.push("--mappings-allow-privileged");
-        }
-        if self.mappings_audit.is_some() {
-            used.push("--mappings-audit");
-        }
-        if self.vpn {
-            used.push("--vpn");
-        }
+        let mut used = given(&[
+            (self.mappings_max.is_some(), "--mappings-max"),
+            (
+                self.mappings_allow_privileged,
+                "--mappings-allow-privileged",
+            ),
+            (self.mappings_audit.is_some(), "--mappings-audit"),
+            (self.vpn, "--vpn"),
+        ]);
         used.extend(self.offer_flags());
         used.extend(self.quic_flags());
         if self.invites.is_some() {
@@ -300,7 +260,7 @@ impl ServerArgs {
 
     /// The offer flags given (decision 0013), as `--name`, `--vpn-offer` first.
     fn offer_flags(&self) -> Vec<&'static str> {
-        [
+        given(&[
             (self.vpn_offer, "--vpn-offer"),
             (self.vpn_offer_socks.is_some(), "--vpn-offer-socks"),
             (self.vpn_offer_http.is_some(), "--vpn-offer-http"),
@@ -308,10 +268,7 @@ impl ServerArgs {
             (self.vpn_offer_consumers.is_some(), "--vpn-offer-consumers"),
             (self.vpn_offer_max_flows.is_some(), "--vpn-offer-max-flows"),
             (self.vpn_offer_hold.is_some(), "--vpn-offer-hold"),
-        ]
-        .into_iter()
-        .filter_map(|(given, flag)| given.then_some(flag))
-        .collect()
+        ])
     }
 
     /// The `--vpn-offer-*` flags without `--vpn-offer`: a usage error naming the first.
@@ -344,6 +301,14 @@ fn listen_addr(args: &ServerArgs) -> (String, String) {
         or_default(&args.host, "0.0.0.0"),
         or_default(&args.port, "8080"),
     )
+}
+
+/// The names of the flags that were given, in the table's order.
+fn given(flags: &[(bool, &'static str)]) -> Vec<&'static str> {
+    flags
+        .iter()
+        .filter_map(|&(given, flag)| given.then_some(flag))
+        .collect()
 }
 
 /// Whether an on/off environment variable turns its setting on.
