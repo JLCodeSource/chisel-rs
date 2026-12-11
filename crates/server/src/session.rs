@@ -2654,15 +2654,17 @@ pub(crate) mod tests {
         }
     }
 
-    /// Serve with `options` on a free port and return an authenticated SSH client that never
-    /// sent `config`. The server stops when the returned sender is dropped.
+    /// Serve with `options`, which have no users, on a free port and return an authenticated
+    /// SSH client that never sent `config`. The server stops when the returned sender is dropped.
     async fn connect_raw(
         options: Options,
     ) -> (client::Handle<Client>, tokio::sync::oneshot::Sender<()>) {
-        connect_as(options, "", "").await
+        let (mut handle, stop) = connect_ssh(options).await;
+        assert!(authenticate_to_open_server(&mut handle).await);
+        (handle, stop)
     }
 
-    /// [`connect_raw`], authenticating as `user`.
+    /// [`connect_ssh`], authenticating as `user`.
     async fn connect_as(
         options: Options,
         user: &str,
