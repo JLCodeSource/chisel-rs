@@ -111,12 +111,13 @@ class Workflows(unittest.TestCase):
         apart = {
             "rust.yml": {"tun-changes", "real-tun", "tun-gate", "semver-changes", "semver-gate",
                          "ci-changes", "ci-gate", "crates-changes", "crates-gate", "fuzz-changes",
-                         "fuzz-gate", "changes", "gate"},
+                         "fuzz-gate", "changes", "gate", "required"},
             "conformance.yml": {"changes", "gate", "coverage", "platforms-changes", "platform", "e2e-changes", "topology",
                 "e2e-gate"},
             "checks.yml": {"commit-lint", "scripts-tests", "codespell", "gitleaks", "secrets-gate",
                            "deny-changes", "deny-gate", "analyze", "govulncheck-changes",
-                           "govulncheck-conformance", "govulncheck-upstream", "govulncheck-gate"},
+                           "govulncheck-conformance", "govulncheck-upstream", "govulncheck-gate",
+                           "required"},
         }
         for name, listed in apart.items():
             parts = set().union(*(real for f, _, _, _, real in PARTS if f == name))
