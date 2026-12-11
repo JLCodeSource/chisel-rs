@@ -1,6 +1,7 @@
   chisel-rs extensions (all off by default; both sides need --extended):
 
   What                                    Turn on with          Learn more
+  Set boxes up without writing JSON       (no --extended)       chisel help setup
   Join several machines into one network  --vpn, --vpn-offer    chisel help mesh
   Reach a network behind the server       --vpn, --vpn-socks    chisel help vpn
   Offer your network (reverse VPN)        --vpn-offer           chisel help offers

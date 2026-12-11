@@ -90,4 +90,8 @@
                  clientAuth extended key usage. Warned at every start: any certificate
                  chaining to a public CA is verified. Needs --identities. Requires --extended.
 
+  --invites      The file of invite tokens that `chisel invite` writes. A new box may then
+                 sign in once with a token to be given an identity. Off by default; needs
+                 --identities and --extension-domain. Requires --extended.
+
   Examples for each feature: chisel help <topic> (chisel --help lists the topics).

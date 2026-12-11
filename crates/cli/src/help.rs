@@ -4,7 +4,6 @@
 //! `server` and `client` help then add the `chisel-rs extensions:` block (decision 0005 §1),
 //! after all of Go's text, so Go's help stays a byte-identical prefix.
 
-const SETUP: &str = include_str!("help/setup.txt");
 const ROOT: &str = include_str!("help/root.txt");
 const SERVER: &str = include_str!("help/server.txt");
 const CLIENT: &str = include_str!("help/client.txt");
@@ -15,6 +14,7 @@ const ROOT_EXTENSIONS: &str = include_str!("help/root-extensions.txt");
 
 /// The `chisel help <topic>` screens, in the order the root screen lists them.
 const TOPICS: &[(&str, &str)] = &[
+    ("setup", include_str!("help/topics/setup.txt")),
     ("mesh", include_str!("help/topics/mesh.txt")),
     ("vpn", include_str!("help/topics/vpn.txt")),
     ("offers", include_str!("help/topics/offers.txt")),
@@ -172,10 +172,6 @@ pub fn usage_message(e: &clap::Error, original: &[String]) -> Option<String> {
 /// (without `argv[0]`), or `None` if the arguments are not a help request and
 /// should be parsed normally. No arguments at all prints root help, like Go.
 pub fn for_args(args: &[String], version: &str) -> Option<String> {
-    // `chisel help setup` (decision 0015 §17).
-    if args == ["help", "setup"] {
-        return Some(SETUP.to_owned());
-    }
     match args.first().map(String::as_str) {
         None => {}
         Some("help") => return help_command(&args[1..], version),
