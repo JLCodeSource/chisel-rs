@@ -47,13 +47,20 @@ enum Screen {
 }
 
 impl Screen {
+    /// The screen of the command called `name`, if it has one of its own.
+    fn named(name: &str) -> Option<Screen> {
+        match name {
+            "server" => Some(Screen::Server),
+            "client" => Some(Screen::Client),
+            _ => None,
+        }
+    }
+
     /// The screen for the command `args` selects (`server`, `client`, else root).
     fn of(args: &[String]) -> Screen {
-        match args.first().map(String::as_str) {
-            Some("server") => Screen::Server,
-            Some("client") => Screen::Client,
-            _ => Screen::Root,
-        }
+        args.first()
+            .and_then(|name| Screen::named(name))
+            .unwrap_or(Screen::Root)
     }
 
     /// Go's text with the build version substituted, then the chisel-rs block: for the root,
@@ -75,12 +82,13 @@ fn help_command(rest: &[String], version: &str) -> Option<String> {
     let name = match rest.first().map(String::as_str) {
         None => return Some(Screen::Root.render(version)),
         Some(flag) if is_help_flag(flag) => return Some(Screen::Root.render(version)),
-        Some("server") => return Some(Screen::Server.render(version)),
-        Some("client") => return Some(Screen::Client.render(version)),
         Some("topics") => return Some(topic_names() + "\n"),
         Some("mapping") => "mappings",
         Some(name) => name,
     };
+    if let Some(screen) = Screen::named(name) {
+        return Some(screen.render(version));
+    }
     TOPICS
         .iter()
         .find(|(topic, _)| *topic == name)
@@ -167,7 +175,7 @@ pub fn for_args(args: &[String], version: &str) -> Option<String> {
         None => {}
         Some("help") => return help_command(&args[1..], version),
         Some(_) if !args.iter().any(|a| is_help_flag(a)) => return None,
-        Some("server" | "client") => {}
+        Some(command) if Screen::named(command).is_some() => {}
         // A leading flag (`--help`, `-v -h`, ...) stays at the root.
         Some(first) if first.starts_with('-') => {}
         // Unknown command: not help; let the parser report it.
