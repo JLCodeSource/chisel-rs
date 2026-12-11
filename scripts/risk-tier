@@ -26,6 +26,7 @@ import sys
 import tomllib
 from pathlib import Path
 
+from cargo_manifest import dependency_tables
 from script_module import load_script
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -105,13 +106,12 @@ def packages_with_dependants(crates):
         crate, data = manifest.parent.name, tomllib.loads(manifest.read_text())
         names[crate] = data["package"]["name"]
         uses[crate] = set()
-        for table in (data, *data.get("target", {}).values()):
-            for kind in ("dependencies", "dev-dependencies", "build-dependencies"):
-                for key, spec in table.get(kind, {}).items():
-                    spec = spec if isinstance(spec, dict) else {}
-                    path = workspace.get(key, {}) if spec.get("workspace") else spec
-                    if isinstance(path, dict) and "path" in path:
-                        uses[crate].add(Path(path["path"]).name)
+        for _, dependencies in dependency_tables(data):
+            for key, spec in dependencies.items():
+                spec = spec if isinstance(spec, dict) else {}
+                path = workspace.get(key, {}) if spec.get("workspace") else spec
+                if isinstance(path, dict) and "path" in path:
+                    uses[crate].add(Path(path["path"]).name)
     wanted = set(crates)
     while more := {crate for crate, used in uses.items() if used & wanted} - wanted:
         wanted |= more
