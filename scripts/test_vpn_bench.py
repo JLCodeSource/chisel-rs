@@ -6,6 +6,7 @@ Bench-VPN workflow; what is tested here is what does not: the netem arguments, t
 report.
 """
 
+import ipaddress
 import json
 import socket
 import sys
@@ -210,6 +211,13 @@ class ChiselModes(unittest.TestCase):
             server, client = self.commands("ws", variant)
             self.assertIn("--extended", client)
             self.assertNotIn("--require-pq", server + client)
+
+    def test_the_server_pool_holds_the_address_the_tun_client_is_given(self):
+        # The first run's three vpn-tun rows failed: "vpn address4 100.64.0.2 is outside the
+        # pool 100.92.0.0/16" (the pool defaults to a /16 drawn from the server's key).
+        server, _ = self.commands("vpn-tun")
+        pool = ipaddress.ip_network(server[server.index("--vpn-pool") + 1])
+        self.assertIn(ipaddress.ip_address(vb.TUN_ADDR), pool)
 
     def test_the_plain_tunnels_stay_as_they_were(self):
         self.assertNotIn("--extended", self.commands("ws")[0] + self.commands("ws")[1])
