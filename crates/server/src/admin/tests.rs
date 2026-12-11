@@ -218,8 +218,9 @@ async fn config_get_holds_no_keys_and_no_admin_set() {
         "{reply}"
     );
     let text = reply.to_string();
-    for secret in ["ssh-ed25519", "\"keys\"", "\"admin\"", "not_after"] {
-        assert!(!text.contains(secret), "{secret} in {text}");
+    for withheld in ["ssh-ed25519", "\"keys\"", "\"admin\"", "not_after"] {
+        // The reply is not printed: a failure here means it holds what must not be logged.
+        assert!(!text.contains(withheld), "config.get holds {withheld}");
     }
     let described = admin.call(json!({"id": 2, "op": "describe"})).await;
     assert_eq!(described["ok"]["config"]["hash"], body["hash"]);
