@@ -40,6 +40,7 @@ use crate::server_url::ServerUrl;
 use crate::vpn::Vpn;
 use chisel_core::duration::format_duration;
 use chisel_core::log::Logger;
+use chisel_tunnel::quic::{Duplex, open_over};
 
 /// Go's tunnel `connStats`: numbers the connections the server opens to this client (`R:`).
 pub(crate) static CONNS: ConnCount = ConnCount::new();
@@ -127,10 +128,8 @@ fn io_cause(err: &(dyn std::error::Error + 'static)) -> Option<String> {
 pub(crate) struct Handler {
     fingerprint: String,
     rejection: Rejection,
-    /// Go's `Config.Outbound`: only a client with `R:` remotes dials targets for the server.
-    outbound: bool,
-    /// Go's `Config.Socks`: serve SOCKS5 on `socks` channels, only with `R:` and a socks remote.
-    socks: bool,
+    /// What this client does for the server's `chisel` channels.
+    exit: Exit,
     /// Why the session ended, for the retry loop's `Connection error` line.
     cause: Cause,
     /// The key exchange the handshake agreed, read once the session is up.
@@ -141,8 +140,6 @@ pub(crate) struct Handler {
     log: Logger,
     /// Dropped with the handler, i.e. when russh's session task ends, however it ends.
     _closed: oneshot::Sender<()>,
-    /// `$CHISEL_DIAL_TIMEOUT`: how long dialling a reverse remote's target may take.
-    dial_timeout: Duration,
     /// The dynamic mappings, whose reverse connections the server opens (decision 0011).
     mappings: Option<Arc<Mappings>>,
     /// The VPN, whose offers the server opens flows into (decision 0013).
@@ -235,7 +232,7 @@ impl client::Handler for Handler {
         // `chisel` target.
         if let Some(vpn) = self.vpn.as_ref().filter(|v| v.claims(typ)) {
             let (vpn, typ, data) = (vpn.clone(), typ.to_owned(), data.to_vec());
-            let dial_timeout = self.dial_timeout;
+            let dial_timeout = self.exit.dial_timeout;
             tokio::spawn(async move {
                 vpn.serve_incoming(&typ, channel, &data, reply, dial_timeout)
                     .await;
@@ -265,18 +262,12 @@ impl client::Handler for Handler {
                 reply,
                 target.addr,
                 &CONNS,
-                self.dial_timeout,
+                self.exit.dial_timeout,
             ));
             return Ok(());
         }
         let target = String::from_utf8_lossy(data).into_owned();
-        let exit = Exit {
-            log: self.log.clone(),
-            outbound: self.outbound,
-            socks: self.socks,
-            dial_timeout: self.dial_timeout,
-        };
-        match exit.judge(&target) {
+        match self.exit.judge(&target) {
             Err(text) => {
                 reply.reject(prohibited(text)).await;
                 return Ok(());
@@ -304,7 +295,7 @@ impl client::Handler for Handler {
             reply,
             target,
             &CONNS,
-            self.dial_timeout,
+            self.exit.dial_timeout,
         ));
         Ok(())
     }
@@ -1142,11 +1133,22 @@ async fn within<T>(
 /// What the server may ask this client to do (Go's `Config.Outbound` and `Config.Socks`).
 #[derive(Clone, Copy)]
 struct Serves {
+    /// Go's `Config.Outbound`: only a client with `R:` remotes dials targets for the server.
     outbound: bool,
+    /// Go's `Config.Socks`: serve SOCKS5, only with `R:` and a socks remote.
     socks: bool,
 }
 
 impl Serves {
+    fn exit(&self, log: Logger, dial_timeout: Duration) -> Exit {
+        Exit {
+            log,
+            outbound: self.outbound,
+            socks: self.socks,
+            dial_timeout,
+        }
+    }
+
     fn of(remotes: &[Remote]) -> Self {
         let outbound = remotes.iter().any(|r| r.reverse);
         Serves {
@@ -1179,9 +1181,7 @@ where
         announce: opts.extensions.is_some(),
         fingerprint: opts.fingerprint.to_string(),
         rejection: rejection.clone(),
-        outbound: serves.outbound,
-        socks: serves.socks,
-        dial_timeout: opts.dial_timeout,
+        exit: serves.exit(log.clone(), opts.dial_timeout),
         mappings: opts.mappings.cloned(),
         vpn: opts.vpn.cloned(),
         _closed: closed_tx,
@@ -1464,7 +1464,7 @@ async fn serve_udp(
     let limits = chisel_tunnel::udp::Limits::from_env(&|k| std::env::var(k).ok());
     let dest = format!("{dest}/udp");
     let result = chisel_tunnel::udp::listen(socket, limits, || async {
-        open_flow(&mut slot.clone(), &quic, wait, &dest)
+        open_tunnel(&mut slot.clone(), &quic, wait, &dest)
             .await
             .map_err(|e| match e {
                 Unopened::NoTunnel => std::io::Error::other("no SSH connection"),
@@ -1496,10 +1496,6 @@ async fn serve_udpsocks(
     .await;
 }
 
-/// The refusal of a v0.4.0 server, which takes streams and UDP flows over QUIC but not SOCKS
-/// UDP associations.
-const NOT_OVER_QUIC: &str = "not available over quic";
-
 /// One of a `udpsocks` connection's tunnels, `socks` or a SOCKS UDP association: over the
 /// attached QUIC connection when there is one, else a `chisel` channel, as for
 /// [`open_tunnel`].
@@ -1509,25 +1505,12 @@ async fn open_socks(
     wait: Duration,
     dest: &str,
 ) -> Result<Box<dyn Duplex>, chisel_tunnel::OpenFailure> {
-    use chisel_tunnel::quic::OpenError;
     let path = quic.borrow().path();
-    if let Some(path) = path {
-        let opened: Result<Box<dyn Duplex>, OpenError> =
-            if dest == chisel_tunnel::SOCKS_UDP_DESTINATION {
-                path.open_socks_udp().await.map(|s| Box::new(s) as _)
-            } else {
-                path.open_tunnel(dest).await.map(|s| Box::new(s) as _)
-            };
-        match opened {
-            Ok(stream) => return Ok(stream),
-            Err(OpenError::Refused(text)) if text != NOT_OVER_QUIC => {
-                return Err(chisel_tunnel::OpenFailure {
-                    kind: chisel_tunnel::OpenKind::Prohibited,
-                    text: Some(text),
-                });
-            }
-            Err(_) => {}
-        }
+    if let Some(opened) = open_over(path, dest).await {
+        return opened.map_err(|text| chisel_tunnel::OpenFailure {
+            kind: chisel_tunnel::OpenKind::Prohibited,
+            text: Some(text),
+        });
     }
     let session = session_for(slot, wait)
         .await
@@ -1596,26 +1579,12 @@ async fn serve_accepted<A, F>(
     }
 }
 
-/// One tunnel's byte stream, over QUIC or an SSH channel.
-pub(crate) trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
-
 /// The attached QUIC connection, if any (decision 0008 §5).
 pub(crate) type QuicSlot = watch::Receiver<QuicState>;
 
-/// What a failed QUIC open means for the tunnel: an exit side that refused is final, as it is
-/// over SSH (`Err`); QUIC itself failing (a closed connection, a reset stream) lets the caller
-/// use an SSH channel (`Ok`).
-fn quic_failed(e: chisel_tunnel::quic::OpenError) -> Result<(), Unopened> {
-    match e {
-        chisel_tunnel::quic::OpenError::Refused(text) => Err(Unopened::Refused(text)),
-        chisel_tunnel::quic::OpenError::Transport(_) => Ok(()),
-    }
-}
-
-/// A new tunnel to `dest`: a stream on the attached QUIC connection when there is one, else a
-/// `chisel` channel. An exit side that refuses is final, as it is over SSH; QUIC itself
-/// failing (a closed connection, a reset stream) falls back to SSH for this tunnel.
+/// A new tunnel to `dest`, or UDP flow when it ends in `/udp`: on the attached QUIC connection
+/// when there is one ([`open_over`]), else a `chisel` channel. An exit side that refuses is
+/// final, as it is over SSH.
 async fn open_tunnel(
     slot: &mut Slot,
     quic: &QuicSlot,
@@ -1623,32 +1592,8 @@ async fn open_tunnel(
     dest: &str,
 ) -> Result<Box<dyn Duplex>, Unopened> {
     let path = quic.borrow().path();
-    if let Some(path) = path {
-        match path.open_tunnel(dest).await {
-            Ok(stream) => return Ok(Box::new(stream)),
-            Err(e) => quic_failed(e)?,
-        }
-    }
-    Ok(Box::new(
-        open_channel(slot, wait, dest).await?.into_stream(),
-    ))
-}
-
-/// A new UDP flow to `dest` (ending in `/udp`): datagrams on the attached QUIC connection
-/// when there is one that carries them, else a `chisel` channel. As for [`open_tunnel`], a
-/// refusal is final and a QUIC failure falls back to SSH.
-async fn open_flow(
-    slot: &mut Slot,
-    quic: &QuicSlot,
-    wait: Duration,
-    dest: &str,
-) -> Result<Box<dyn Duplex>, Unopened> {
-    let path = quic.borrow().path();
-    if let Some(path) = path {
-        match path.open_flow(dest).await {
-            Ok(flow) => return Ok(Box::new(flow)),
-            Err(e) => quic_failed(e)?,
-        }
+    if let Some(opened) = open_over(path, dest).await {
+        return opened.map_err(Unopened::Refused);
     }
     Ok(Box::new(
         open_channel(slot, wait, dest).await?.into_stream(),
