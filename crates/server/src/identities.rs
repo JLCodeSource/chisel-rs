@@ -1273,7 +1273,11 @@ pub(crate) mod tests {
             let fleet = Arc::new(Fleet::default());
             let (ids, policy) = open(&file, &fleet, true, crate::log::stderr()).unwrap();
             let enabled: Vec<Arc<dyn ServerExtension>> = vec![fleet];
-            let host = crate::ext::Host::new(&enabled, std::time::Duration::from_secs(30), 8)
+            let (timeout, grace) = (
+                std::time::Duration::from_secs(30),
+                std::time::Duration::ZERO,
+            );
+            let host = crate::ext::Host::new(&enabled, timeout, 8, grace, crate::log::stderr())
                 .with_policy(policy.store());
             let who = crate::ext::Who {
                 id: 7,

@@ -8,69 +8,11 @@ mod common;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chisel_server::{Config, Server};
-use common::{Client, DOMAIN, dial, start};
-use russh::client;
+use common::{DOMAIN, configure, connect, echo, failed, serve};
 use russh::server::GlobalRequestReply;
 use russh::{ChannelMsg, ChannelOpenFailure};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-/// A started server with the example registered; `settings` are the example's.
-async fn serve(enabled: bool, settings: Value, tune: impl FnOnce(&mut Config)) -> Server {
-    let mut config = Config::default();
-    config.extended = true;
-    config.extension_domain = DOMAIN.into();
-    chisel_ext_example::register(&mut config);
-    if enabled {
-        config.enabled_extensions = vec!["example".into()];
-    }
-    config.extension_settings.insert("example".into(), settings);
-    tune(&mut config);
-    start(config).await
-}
-
-async fn connect(server: &Server) -> client::Handle<Client> {
-    let mut handle = dial(server).await;
-    assert!(
-        handle
-            .authenticate_password("", &chisel_test_keys::password())
-            .await
-            .unwrap()
-            .success()
-    );
-    handle
-}
-
-fn config_with(offer: Value) -> Vec<u8> {
-    json!({"Version": "v", "Remotes": null,
-           "ChiselRsExtensions": {"V": 1, "Offer": offer}})
-    .to_string()
-    .into_bytes()
-}
-
-/// The `ChiselRsExtensions` object of the `config` reply.
-async fn configure(handle: &client::Handle<Client>, offer: Value) -> Value {
-    match handle
-        .global_request("config", &config_with(offer))
-        .await
-        .unwrap()
-    {
-        GlobalRequestReply::Success(payload) => {
-            let mut v: Value = serde_json::from_slice(&payload).unwrap();
-            v["ChiselRsExtensions"].take()
-        }
-        other => panic!("config refused: {other:?}"),
-    }
-}
-
-async fn echo(handle: &client::Handle<Client>, name: &str, payload: &[u8]) -> GlobalRequestReply {
-    handle.global_request(name, payload).await.unwrap()
-}
-
-fn failed(reply: &GlobalRequestReply) -> bool {
-    matches!(reply, GlobalRequestReply::Failure(_))
-}
 
 // --- negotiation (§3) -----------------------------------------------------------------------
 

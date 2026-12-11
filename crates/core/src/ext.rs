@@ -18,12 +18,15 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, ReadHalf, WriteHalf};
 
 mod audit;
 mod counters;
+mod lifecycle;
 pub mod policy;
 mod sections;
 use audit::Auditor;
 pub use audit::{AuditEvent, AuditOutcome, AuditSink};
 pub(crate) use counters::report as counter_report;
 pub use counters::{Counter, Counters};
+use lifecycle::Cancel;
+pub use lifecycle::{Breaker, ExtensionInfo, OnDisable, contain};
 use sections::Sections;
 pub use sections::{ExtPolicy, PolicyHandle, PolicyStore, Staged};
 
@@ -561,6 +564,7 @@ pub struct SessionCtx {
     policy: Option<PolicyHandle>,
     auditor: Option<Auditor>,
     counters: Option<Arc<Counters>>,
+    cancel: Option<Cancel>,
 }
 
 impl SessionCtx {
@@ -573,6 +577,32 @@ impl SessionCtx {
             policy: None,
             auditor: None,
             counters: None,
+            cancel: None,
+        }
+    }
+
+    /// Cancel the context when `session` or `disabled` turns true.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_cancel(
+        mut self,
+        session: tokio::sync::watch::Receiver<bool>,
+        disabled: tokio::sync::watch::Receiver<bool>,
+    ) -> SessionCtx {
+        self.cancel = Some(Cancel::new(session, disabled));
+        self
+    }
+
+    /// Completes when the session ends or the extension is disabled (0016 §5): release what
+    /// the session holds. The core drops a handler still running after the grace period.
+    /// Without a host it never completes. Owns its data, so it may be moved into a task.
+    pub fn cancelled(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
+        let cancel = self.cancel.clone();
+        async move {
+            match cancel {
+                Some(cancel) => cancel.wait().await,
+                None => std::future::pending().await,
+            }
         }
     }
 
@@ -795,6 +825,18 @@ pub trait ServerExtension: Send + Sync + 'static {
     /// is the extension's to act on.
     fn policy_changed(&self, view: &PolicyView) {
         let _ = view;
+    }
+
+    /// What happens to this extension's sessions when it is disabled; read once at
+    /// `Server::new`.
+    fn on_disable(&self) -> OnDisable {
+        OnDisable::CloseSession
+    }
+
+    /// The session ended, or the extension was disabled: release everything the session held.
+    /// Called once per session that agreed the extension, after its handlers have returned.
+    fn session_closed(&self, ctx: &SessionCtx) {
+        let _ = ctx;
     }
 
     /// A global request `<local>@<domain>`, only for the local names this extension declared

@@ -74,3 +74,22 @@ are open failures: `UnknownChannelType` for a name the session did not agree, `R
 - **Counters** are `ctx.counter(name)`, per extension and server, and print on lines after Go's stats line.
   `describe` (open question 4) does not exist yet.
 - **Deferred:** `ctx.log()` (§7), filed as a follow-on.
+
+## A6. Disable and the breaker: what step 6 settled (crs-vbmh, step 6)
+
+- **`on_disable` is a trait method** (`OnDisable::CloseSession` by default, or `KeepSession`), read once at
+  `Server::new`.
+- **`session_closed` is called once per session that agreed the extension**, when the session ends or the
+  extension is disabled, after its handlers have returned or been dropped. A session it did not agree is not
+  reported.
+- **The grace period is `Config.extension_grace_period`** (5 s). It also applies when a session ends: an
+  extension channel is no longer aborted with the session at once. `accept` keeps its own deadline.
+- **`ctx.cancelled()` returns an owned future**, so a handler can move it into a task.
+- **The breaker's limit is fixed** (3 panics in 10 minutes). A panic closes its session whatever
+  `on_disable` says. `session_closed` panics count too.
+- **`disable_extension` errs on a name the server does not run**, and is idempotent otherwise.
+- **Not contained:** panics in `init`, `parse_section`, `validate_all` and `policy_changed`; a follow-on.
+- **Requirements:** disabling an extension does not disable those that `require` it in sessions that
+  already agreed them; new sessions do not agree them.
+- **Role symmetry (0017):** the breaker, panic containment, cancellation and `OnDisable` are in `chisel_core`;
+  the client half (step 7) uses them for `Client::disable_extension` and `Client::extensions`.
