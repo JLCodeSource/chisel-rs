@@ -7,8 +7,16 @@ Go source references are relative to `upstream/chisel/`; protocol sections (§) 
 [protocol.md](../protocol.md). Related: [0004](0004-embedding-api.md) (the embedding API and its semver),
 [0005](0005-extension-mode.md) (capabilities, negotiation, wire names), [0006](0006-client-key-identity.md)
 (identities and their per-feature grants), [0013](0013-reverse-vpn.md) §10 (the shared allow/deny
-evaluator), [0014](0014-layer-2-vpn.md) §12 (layer 2 lives out of tree, on this API) and
-[0015](0015-fleet-admin.md) (fleet admin).
+evaluator), [0014](0014-layer-2-vpn.md) §12 (layer 2 lives out of tree, on this API),
+[0015](0015-fleet-admin.md) (fleet admin) and [0017](0017-role-symmetry.md) (role symmetry).
+
+**Amended for role symmetry (0017 §3.6, bead crs-olrs).** §3 and §6 now describe **one** `Extension` trait for
+both roles, a `Principal` that is an identity or a peer, and sections that may sit in the identities file or
+the peers file. What steps 1 to 6 decided while building is in
+[extension-api-amendments.md](../extension-api-amendments.md).
+Steps 1 to 6 built the server side as `ServerExtension` with `global_request` and `channel`;
+step 7 renames it to `Extension` with `on_request` and `on_channel`, a breaking change of the experimental
+surface (§2), so `API_LEVEL` is bumped there.
 
 ## Context
 
@@ -59,8 +67,7 @@ stock binary does not enable it):
 |---|---|
 | `chisel_rs::ext` | the shared types: `Principal`, `SessionFacts`, `Section`, `Reply`, `ExtChannel`, `Error`, `Refusal`, `AuditEvent`, `API_LEVEL` |
 | `chisel_rs::ext::policy` | the evaluator: `Rule`, `Lists`, `Flow`, `Consumer`, `Denial`, `evaluate`, `parse_lists` (a stable subset of `chisel_core::policy`) |
-| `chisel_rs::server::ServerExtension` | the trait a server extension implements (`ext` feature) |
-| `chisel_rs::client::ClientExtension` | the trait a client extension implements (`ext` feature) |
+| `chisel_rs::ext::Extension` | the one trait an extension implements, for either role (`ext` feature) |
 
 Each item is a deliberate re-export or a new wrapper type, as 0004 §5 requires ("anything an embedder asks for
 is a new, reviewed addition to `chisel_rs`"). **No internal crate type appears in a signature**: no `russh`
@@ -88,33 +95,41 @@ type, no `chisel_core::vpn` type. That keeps `vendor/russh` and the internal cra
 
 ### 3. What an extension is
 
-An extension is registered as a pair of objects, one per side. A binary embedding only a server registers only
-the server half.
+An extension is **one object**, registered the same way on a client or a server (0017: anything one role can
+do, the other can do too). Which role the node plays does not change what the extension implements: whoever
+receives a request or a channel runs the handler.
 
 ```rust
-/// Registered with `server::Config::extensions` (a `Vec<Arc<dyn ServerExtension>>`).
-pub trait ServerExtension: Send + Sync + 'static {
+/// Registered with `server::Config::extensions` or `client::Config::extensions`
+/// (a `Vec<Arc<dyn Extension>>`).
+pub trait Extension: Send + Sync + 'static {
     /// The capability: name, versions implemented, whether it uses wire names (0005 §4).
     fn capability(&self) -> Capability;
     fn api_level(&self) -> u32 { API_LEVEL }
-    /// The sections of the identities and policy files that belong to this extension (§6).
+    /// The sections of the identities, peers and policy files that belong to this extension (§6).
     fn sections(&self) -> Vec<SectionSpec> { Vec::new() }
     /// Other capabilities that must also be agreed, for example `identity` (§5).
     fn requires(&self) -> Vec<&'static str> { Vec::new() }
 
-    /// Called once at `Server::new`, with the extension's settings object (§8).
+    /// Called once when the node is built, with the extension's settings object (§8).
     fn init(&self, settings: &serde_json::Value, host: &Host) -> Result<(), Error>;
 
-    /// Called per session, after authentication and the client's offer: accept one of the offered
-    /// versions (with optional answer `Data`), or decline with a reason (logged; 0005 §3).
+    /// Negotiation, dialer: extra data for the offer of this session.
+    fn offer(&self, ctx: &SessionCtx) -> Option<serde_json::Value> { None }
+    /// Negotiation, acceptor: accept one of the offered versions (with optional answer `Data`), or
+    /// decline with a reason (logged; 0005 §3).
     fn accept<'a>(&'a self, ctx: &'a SessionCtx, offered: &'a [u32]) -> BoxFuture<'a, Decision>;
+    /// Negotiation, dialer: called once with the agreed version and the acceptor's answer `Data`.
+    fn on_negotiated<'a>(&'a self, ctx: &'a SessionCtx, data: Option<&'a serde_json::Value>)
+        -> BoxFuture<'a, ()>;
 
-    /// A global request named `<local>@<domain>` (only the names this extension declared).
-    fn global_request<'a>(&'a self, ctx: &'a SessionCtx, local: &'a str, payload: &'a [u8])
+    /// Either role: a global request named `<local>@<domain>` that the peer sent (only the names
+    /// this extension declared).
+    fn on_request<'a>(&'a self, ctx: &'a SessionCtx, local: &'a str, payload: &'a [u8])
         -> BoxFuture<'a, Result<Reply, Refusal>>;
-
-    /// A channel of a declared type. The extension owns it until it returns.
-    fn channel<'a>(&'a self, ctx: &'a SessionCtx, local: &'a str, payload: &'a [u8], ch: ExtChannel)
+    /// Either role: a channel of a declared type that the peer opened. The extension owns it until
+    /// it returns.
+    fn on_channel<'a>(&'a self, ctx: &'a SessionCtx, local: &'a str, payload: &'a [u8], ch: ExtChannel)
         -> BoxFuture<'a, Result<(), Refusal>>;
 
     /// The session ended, for any reason. Release everything the session held.
@@ -122,15 +137,21 @@ pub trait ServerExtension: Send + Sync + 'static {
 }
 ```
 
-The client trait mirrors it: `capability`, `init`, `offer` (extra offer data), `on_negotiated(ctx, data)`
-(called once, with the agreed version and the server's answer `Data`), `global_request` and `channel` for the
-server-initiated direction, and `session_closed`. Methods return boxed futures because a trait object must be
-dyn-compatible; the crate does not need `async-trait`.
+Methods return boxed futures because a trait object must be dyn-compatible; the crate does not need
+`async-trait`. The §6 loader methods (`parse_section`, `validate_all`, `policy_changed`) and `on_disable` (§8)
+are on the same trait.
+
+**Only negotiation follows the transport role** (0017 §2), because the exchange of 0005 §2 is directional: the
+dialer offers (`offer`, `on_negotiated`) and the acceptor answers (`accept`). A node that does both runs each
+for the sessions where it is that end; `ctx.role()` says which. Everything after the capability is agreed is
+the same on both ends: either may call `ctx.request` and `ctx.open_channel` (§4), and either runs
+`on_request` and `on_channel` for what its peer sends. Settings that make sense on one role only (an
+acceptor's listener limits) are the extension's own settings, not a second trait.
 
 **What the core does for it:**
 
-- **Negotiation.** The extension's `Capability` joins the lists the server and client build (0005 §2). The
-  server calls `accept` when the offer names the capability and the principal is known; `Accept` and `Data`
+- **Negotiation.** The extension's `Capability` joins the lists each node builds (0005 §2). The
+  acceptor calls `accept` when the offer names the capability and the principal is known; `Accept` and `Data`
   come from the `Decision`. A declined capability is left out of `Accept` with the reason logged, exactly like
   `identity` for a password session (0006 §6).
 - **Wire names.** The extension declares **local** names (`vpn-l2-setup`, `vpn-frames`); the core composes
@@ -139,7 +160,7 @@ dyn-compatible; the crate does not need `async-trait`.
 - **Dispatch gate.** A request or channel for an extension is routed only if that extension was agreed **for
   this session**. Otherwise the core refuses it as unknown (channel: `UnknownChannelType`; request: the
   existing failure reply), so an extension never has to defend against an un-negotiated peer (T-EXT-2).
-- **Registration checks, at `Server::new` / `Client::new`:** names are unique; a capability name may not
+- **Registration checks, at `Server::new` and `Client::new` (the same code):** names are unique; a capability name may not
   equal a built-in (`identity`, `vpn`, `vpn-offer`, `mappings`, `quic`, `masque`, `admin`) or one registered
   earlier; local names may not equal `config`, `ping`, `chisel` or a built-in wire name; each name is a short
   lowercase identifier (0005 §4); `requires` names exist; section specs do not collide (§6). Any failure is a
@@ -149,13 +170,14 @@ dyn-compatible; the crate does not need `async-trait`.
 
 ### 4. What an extension sees, and what it never does
 
-`SessionCtx` is a cheap, cloneable handle to one session (client or server side). It exposes:
+`SessionCtx` is a cheap, cloneable handle to one session, on either end. It exposes:
 
 | Item | Detail |
 |---|---|
 | `id()` | the session number used in log lines (`session#N`) |
-| `principal()` | server side: `Option<Principal>`; see below |
-| `facts()` | `SessionFacts`: peer address as the server sees it, whether the key exchange was post-quantum hybrid, whether a verified mTLS client certificate was presented (and its identity string), the agreed version (the domain string is not here: names are composed by the core, §3) |
+| `role()` | `Dialer` or `Acceptor` (0017 §2) |
+| `principal()` | `Option<Principal>`: who the **other end** is; see below |
+| `facts()` | `SessionFacts`: peer address as this node sees it, whether the key exchange was post-quantum hybrid, whether a verified mTLS client certificate was presented (and its identity string), the agreed version (the domain string is not here: names are composed by the core, §3) |
 | `section::<T>()` | the principal's own policy section, already parsed (§6) |
 | `policy()` | the shared evaluator with the live global lists (§7) |
 | `log()`, `audit()` | the session's logger and audit writer, prefixed and attributed (§7) |
@@ -163,11 +185,15 @@ dyn-compatible; the crate does not need `async-trait`.
 | `request(local, payload)`, `open_channel(local, payload)` | send the extension's **own** declared request or channel type to the peer (either side), size-capped (§5) |
 | `close_session(reason)` | end the session, for example on revocation |
 
-`Principal` holds: the **identity name**, the **public key fingerprint** (`SHA256:…`), the key algorithm, how
+`Principal` is the other end as **this node authorised it**, one of two kinds: an **identity** (the acceptor's
+view of a dialer, from the identities file) or a **peer** (the dialer's view of an acceptor, from the peers
+file of 0017 §4). It holds: the **kind**, the **name** in that file, the **public key fingerprint**
+(`SHA256:…`; for a peer, the pinned host key), the key algorithm, how
 the session authenticated (`Key`, `Password`), and the built-in grants as booleans (`has_remotes`, `has_vpn`,
 `has_mappings`: a coarse view that does not freeze the internal grant structs). The principal is a snapshot of
 who authenticated; the *current* permission is always read through `section` and `policy` (0006 §8: live
-lookups, never a cached decision).
+lookups, never a cached decision). A session to an acceptor that matches no peers entry has **no principal**
+(0017 §3.5), so it has no sections and no grants.
 
 **What is exposed:** the facts above, the public key **fingerprint and algorithm** (the full public key only
 on request through `principal().public_key()`, because a grant file refers to keys by their text), the
@@ -225,7 +251,14 @@ Logged secrets: the `Debug` and `Display` impls of every context type redact key
 ### 6. Principals, policy sections and reload
 
 An extension's permissions live in the same files as everyone's, as **opaque sections** that the core stores
-and the extension validates. This is the one part that touches the identities loader.
+and the extension validates. This is the one part that touches the loader.
+
+**Which file.** A section sits in an **identity entry** (what this node grants a dialer, in the identities
+file) or in a **peer entry** (what this node grants an acceptor it dialed, in the peers file of 0017 §4),
+through the same `SectionSpec`, the same loader and the same all-or-nothing reload. The file follows the
+session: `ctx.section` reads the identities file on an acceptor session and the peers file on a dialer session.
+The rules below say "identity" for both kinds of entry. The two files have separate names, so a lookup never
+crosses from one to the other.
 
 **Where a section may live.** `SectionSpec` names a **path**; two shapes are allowed, so 0014's `vpn.l2` and a
 free-standing grant both work:
@@ -250,7 +283,7 @@ The **global policy file** gets the matching shape: a top-level `"ext": {"<capab
    where `T: Send + Sync + 'static` is the extension's own validated type, with the identity name for its error
    messages. The core stores it as `Arc<dyn Any>` in the same **snapshot** as the built-in index (the
    snapshot of `crates/server/src/identities.rs`), so no reader sees a new section next to old addresses.
-4. A section on a **password user** is a load error, as for every extension feature (0006 §8): "needs a key
+4. A section on a **password user** is a load error (a peers file has no password peers, 0017 §4), as for every extension feature (0006 §8): "needs a key
    identity". The core checks this before calling the extension.
 5. **All or nothing.** If any identity's section fails `parse_section`, the whole reload fails, the last good
    snapshot stays live, and the error is logged with the extension's name (0006 §5). The extension can also
@@ -272,9 +305,10 @@ form, `host.section_of::<T>(identity_name)`, is for an extension that needs to l
 example to check an address pool); it is restricted to the extension's **own** sections and never exposes
 keys.
 
-**Client side.** The client has no identities file. A `ClientExtension` is configured by its own settings
-object (§8) and may declare a client-side **policy file** section through the same `SectionSpec` (the
-offering client's `--vpn-offer-policy` of 0013 §10 is the model), with the same reload.
+**A node that dials.** Its sections come from the peers file (0017 §4, bead crs-0cfq), which is the
+client-side section file that question 6 asked for: there is no second, extension-only file. Until the peers
+file exists a dialer has no principal and no sections, and an extension there is configured by its settings
+object (§8) alone. The global `"ext"` object belongs to the policy file of whichever node reads one.
 
 ### 7. The evaluator, logging and audit
 
@@ -309,19 +343,19 @@ though it can write misleading `detail` text (it is trusted code; §9).
 let mut config = server::Config::default();
 config.extended = true;
 config.extension_domain = "example.org".into();
-config.extensions = vec![Arc::new(chisel_rs_l2::L2Server::new())];   // registered
+config.extensions = vec![Arc::new(chisel_rs_l2::L2::new())];   // registered; client::Config is the same
 config.enabled_extensions = vec!["vpn-l2".into()];                    // enabled, by name
 config.extension_settings.insert("vpn-l2".into(), json!({ "tap-pool": ["tap-a", "tap-b"] }));
 ```
 
 `enabled_extensions` and `extension_settings` are plain config; for a binary built on `chisel_rs::cli`, a
 hook `cli::run_with(Registry)` adds the registered extensions and the flags **`--extension NAME`** (repeatable;
-enables it) and **`--extension-settings FILE`** (a JSON object keyed by extension name, read with the same
+enables it) and **`--extension-settings FILE`**, on `server` and `client` alike, (a JSON object keyed by extension name, read with the same
 permission checks as the identities file). The extension may add its own flags through the registry, as
 `--vpn-l2-taps` is in 0014 §12. All of it requires `--extended`, like every extension setting (0005 §1): using
 one without it is a config error that names `extended`.
 
-**Refused at start.** `Server::new` fails, naming the extension, when: it is enabled but not registered ("no
+**Refused at start.** `Server::new` (or `Client::new`) fails, naming the extension, when: it is enabled but not registered ("no
 such extension compiled into this binary"); `api_level` is unsupported; `requires` names a capability the
 binary does not have; its `init` returns an error (bad settings, a missing TAP pool); a registration check of
 §3 fails; or sections it needs cannot load (§6). A **registered but unenabled** extension does nothing and
@@ -426,8 +460,8 @@ crates* belongs to the embedder's build, not to a library that does not load cod
 | 0014 needs | Served by |
 |---|---|
 | capability `vpn-l2` v1, agreed only with `--vpn-l2` and an `l2` grant | `capability()`, `accept()` reading `ctx.section::<L2Grant>()`; `requires()` lists `identity` and `vpn` |
-| `vpn-l2-setup@D` global request (MTU, MAC, reply with granted MAC and bridge) | `global_request("vpn-l2-setup")` |
-| `vpn-frames@D` channel, length-prefixed frames, bounded queue with tail drop | `channel("vpn-frames")` and `ExtChannel`; the extension owns the queue (§5) |
+| `vpn-l2-setup@D` global request (MTU, MAC, reply with granted MAC and bridge) | `on_request("vpn-l2-setup")` |
+| `vpn-frames@D` channel, length-prefixed frames, bounded queue with tail drop | `on_channel("vpn-frames")` and `ExtChannel`; the extension owns the queue (§5) |
 | the identity's `vpn.l2` entry (`macs`, `max-pps`, `not-after`, `require-pq`, the frame filter) | section path `["vpn","l2"]`, parsed and validated by L2's `parse_section`; `validate_all` for pool conflicts |
 | revocation closes the frame channel **before the next frame** (0014 §11.2) | `ctx.generation()` relaxed load per frame; `cancelled()` for key removal; `policy_changed` |
 | `require-pq`, `require-client-cert` | `ctx.facts().pq` and `.client_cert` |
@@ -510,7 +544,7 @@ admin instead:
    not carry an API nothing in it uses, and embedders opt in knowingly.
 6. **A client-side section source.** Allow a client extension a policy file with the same reload (§6, last
    paragraph), or only a settings object? *Recommend the file*, because the reverse VPN's `--vpn-offer-policy`
-   already needs it and one mechanism is cheaper than two.
+   already needs it and one mechanism is cheaper than two. **Since 0017 the file is the peers file** (§6).
 7. **Runtime enable.** Confirm that there is no `enable_extension` after start (§8)? *Recommend confirm*; a
    runtime switch-on is exactly what a stolen admin key (0015 §10) would want.
 8. **Process isolation.** Build the subprocess implementation now? *Recommend no* (§9): wait for a second
@@ -539,8 +573,9 @@ Each step is its own bead and goes through red, green, refactor. The first two c
    and rate limit, the shared audit file (question 3), counters (question 4).
 6. **Disable and the breaker**: `disable_extension`, panic containment, the grace-period abort,
    `Server::extensions()`.
-7. **The client half**, with `on_negotiated`, server-initiated requests and channels, and the client-side
-   section file.
+7. **The client half**: the one role-neutral `Extension` trait (§3), registration and disabling on a client,
+   `offer` and `on_negotiated`, and requests and channels in both directions. Sections in peer entries need the
+   peers file (0017 B2, crs-0cfq): whichever of the two lands second wires them.
 8. **`cli::run_with`**, `--extension` and `--extension-settings`, help text in the `chisel-rs extensions:`
    block.
 9. **The conformance lane** (`conformance/ext/`, `TestExtApi…` and the fallback tests) and the threat-model
