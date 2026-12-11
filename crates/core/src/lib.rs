@@ -39,6 +39,8 @@ pub mod errno;
 pub mod ext;
 pub mod extensions;
 #[doc(hidden)]
+pub mod join;
+#[doc(hidden)]
 pub mod keepalive;
 #[doc(hidden)]
 pub mod keys;
