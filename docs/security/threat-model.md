@@ -336,6 +336,25 @@ identity made. Off by default.
 A server that adds to its identities file at run time needs write access to it: with `--invites`,
 whoever can write the invites file can add identities, so it needs the identities file's care.
 
+### 4.15 The L3 packet mode (0019, as designed, proposed)
+
+A new trust boundary: **a peer hands the other side's kernel whole IP packets**, where stream mode only let
+it ask for a socket. Off unless the server, the identity and the client all opt in; QUIC only, so never on
+the websocket path.
+
+| Id | Threat | Mitigation (design) |
+|---|---|---|
+| T-L3-1 | **S**: a client forges another client's, or any, source address | the allowed sources of the session (its assigned addresses and accepted offers) are checked on every packet; anything else is dropped and counted (0019 §6) |
+| T-L3-2 | **E**: a client reaches the server's own services, loopback or metadata | every address of the server, the TUN's included, is internal and reachable only when `allow` names it exactly; the internal-address rule per packet; recommended `input` drop on the TUN as defence in depth (0019 §6.4) |
+| T-L3-3 | **E/T**: crafted packets attack the server's kernel (fragments, IP options, source routing, unusual protocols) | bounded header validation; options, routing headers and fragments dropped; only TCP, UDP, ICMP and ICMPv6 unless the identity lists more; fuzzed parser (0019 §6) |
+| T-L3-4 | **E**: the server's network starts connections to clients, or a routed pool exposes them | inbound to a client only as a reply to its own flow or by a `reach` rule; masquerade where used (0019 §6.5) |
+| T-L3-5 | **E**: a compromised server process abuses the helper to NAT or forward arbitrary traffic | the helper accepts `nat` only for prefixes named at its own start (`--allow-nat`), only on TUNs it opened, rules removed on close (0019 §4) |
+| T-L3-6 | **D**: packet floods, flow-table exhaustion | bounded queues with tail drop, flow table cap with LRU, optional per-identity rate (0019 §6.6) |
+| T-L3-7 | **I**: a classical handshake where post-quantum was required, or a plaintext lane | no plaintext lane; `--require-pq` allows only hybrid groups and otherwise gives no L3 session (0019 §2) |
+| T-L3-8 | **D/I**: a full tunnel leaks when QUIC drops | routes are held and packets dropped until it returns (0019 §3, as T-VPN-7) |
+| T-L3-9 | **S/E**: a compromised introducer names another node's address for a peer (0018) | the performer's own entry for the peer wins over the introducer's address (0019 §9) |
+| T-L3-10 | **T**: a translated offer rewrites wrongly (checksums, ICMP inner headers) | stateless 1:1 rewrite tested against kernel NETMAP; addresses inside payloads not rewritten, stated (0019 §5) |
+
 ## 5. Gaps filed as beads
 
 | Bead | Priority | Covers |
