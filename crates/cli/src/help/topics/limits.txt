@@ -1,0 +1,16 @@
+
+  Slowing down attackers (chisel-rs only)
+
+  What it is: limits on password guessing and on connections that have not
+  signed in yet. Both are on by default once --extended is set.
+
+  Use it when: your server is on the internet and you want other limits.
+
+  Server (the values shown are the defaults; 0 turns each one off):
+    chisel server --extended --login-throttle 5 --max-unauthenticated 32
+
+  --login-throttle       failed logins before further attempts are delayed
+  --max-unauthenticated  connections one address may hold without signing in
+
+  Docs: https://github.com/JLCodeSource/chisel-rs/blob/main/docs/security/threat-model.md
+

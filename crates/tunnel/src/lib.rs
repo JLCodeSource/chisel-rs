@@ -48,8 +48,8 @@ pub use socks::{DESTINATION as SOCKS_DESTINATION, serve as serve_socks};
 pub use socks_relay::{Log, OpenFailure, OpenKind, open_error_text, serve_udpsocks};
 #[doc(hidden)]
 pub use socks_udp::{
-    UDP_DESTINATION as SOCKS_UDP_DESTINATION, limits_from_env as socks_udp_limits,
-    serve_exit as serve_socks_udp,
+    UDP_DESTINATION as SOCKS_UDP_DESTINATION, limits as socks_udp_limits,
+    relay_exit as relay_socks_udp, serve_exit as serve_socks_udp,
 };
 #[doc(hidden)]
 pub use ws::{

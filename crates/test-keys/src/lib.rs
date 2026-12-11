@@ -143,3 +143,18 @@ pub fn tls_handshake(
     }
     Err("the handshake did not finish".into())
 }
+
+/// A DER certificate as a PEM file's text (`-----BEGIN CERTIFICATE-----`, 64-column base64).
+pub fn cert_pem(der: &[u8]) -> String {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+    let lines: Vec<&str> = b64
+        .as_bytes()
+        .chunks(64)
+        .map(|c| std::str::from_utf8(c).expect("base64 is ASCII"))
+        .collect();
+    format!(
+        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+        lines.join("\n")
+    )
+}

@@ -303,7 +303,7 @@ impl From<Failure> for Error {
 /// which a server only grants an identity (decision 0011 §2).
 fn capabilities(config: &Config) -> Vec<Capability> {
     let mut offered = Vec::new();
-    if !config.identity.is_empty() {
+    if !config.identity.is_empty() || !config.tls.cert.is_empty() {
         offered.push(chisel_core::identities::CAPABILITY);
         offered.push(chisel_core::mappings::wire::CAPABILITY);
     }
@@ -353,6 +353,8 @@ struct Endpoint {
     /// The client key (decision 0006), for the last hop only: `Config.identity` names the
     /// key for `Config.server`.
     identity: Option<crate::reload::Reloaded<russh::keys::PrivateKey>>,
+    /// A TLS client certificate is configured for this server: sign in by it when it is bound.
+    cert_login: bool,
     fingerprint: String,
     tls: Option<crate::reload::Reloaded<rustls::ClientConfig>>,
     headers: Vec<(String, String)>,
@@ -430,6 +432,7 @@ impl Endpoint {
             log,
             auth,
             identity: None,
+            cert_login: client_tls.is_some() && non_empty(&tls.cert).is_some(),
             fingerprint,
             tls: client_tls,
             headers,
@@ -444,6 +447,7 @@ impl Endpoint {
             log: &self.log,
             auth: non_empty(&self.auth),
             identity: self.identity.as_ref(),
+            cert_login: self.cert_login,
             fingerprint: &self.fingerprint,
             tls: self.tls.as_ref(),
             headers: &self.headers,
@@ -517,6 +521,10 @@ impl Client {
             capabilities(&config),
         )
         .map_err(Error::Extension)?;
+        if let Some(vpn) = &config.vpn {
+            let offers: Vec<_> = vpn.offers.iter().map(|o| o.0.clone()).collect();
+            chisel_core::offers::check_translations(&offers).map_err(Error::Extension)?;
+        }
         let log = Logger::new("client", config.verbose, config.log.clone());
         let identity = non_empty(&config.identity)
             .map(|value| crate::identity::reloaded(value, log.clone()))
@@ -699,6 +707,39 @@ impl Client {
             stop: Some(stop),
         });
         Ok(())
+    }
+
+    /// A chisel-rs extension: enrols `public_key` (one OpenSSH public key line) with a server
+    /// that invites (decision 0015 §16), and returns its reply, the JSON `chisel join` reads.
+    ///
+    /// The client signs in with [`Config::auth`], which here is `chisel-join:<secret>` from a
+    /// join token, and asks for nothing else: it is not started and opens no tunnel. It needs
+    /// [`Config::extended`] and [`Config::extension_domain`], and should pin
+    /// [`Config::fingerprint`].
+    pub async fn enrol(&self, public_key: &str) -> Result<String, Error> {
+        let p = &*self.prepared;
+        let domain = p
+            .extensions
+            .as_ref()
+            .and_then(|n| n.domain.as_deref())
+            .ok_or_else(|| Error::Extension("enrol requires extension_domain".into()))?;
+        let request = chisel_core::vpn::wire_name(chisel_core::join::REQUEST, domain);
+        let payload = serde_json::to_vec(&chisel_core::join::Request {
+            key: public_key.to_owned(),
+        })
+        .expect("plain data");
+        let env = |k: &str| std::env::var(k).ok();
+        let mut opts = p.last.options(connect::Options {
+            ws_timeout: Some(env_duration(&env, "WS_TIMEOUT", Duration::from_secs(45))),
+            extensions: p.extensions.as_ref(),
+            require_pq: p.require_pq,
+            ..connect::Options::default()
+        });
+        opts.proxy = p.proxy.as_ref();
+        let reply = connect::once(&p.last.server, opts, &request, &payload)
+            .await
+            .map_err(Error::Connection)?;
+        String::from_utf8(reply).map_err(|e| Error::Connection(e.to_string()))
     }
 
     /// Wait for a live connection to the server (Go `Ready`): `true` once connected, `false`
@@ -973,6 +1014,32 @@ mod tests {
                 chisel_core::vpn::OFFER_CAPABILITY
             ]
         );
+    }
+
+    /// 0013 §17.2: a client whose offers give one virtual address two real ones does not
+    /// start.
+    #[test]
+    fn offers_that_translate_one_address_two_ways_are_refused() {
+        let (device, _end) = crate::vpn::packet_device(1);
+        let mut vpn = crate::vpn::VpnConfig::new(device);
+        vpn.offers = [
+            "192.168.1.0/24=10.201.1.0/24",
+            "172.16.1.0/24=10.201.1.0/24",
+        ]
+        .map(|o| o.parse().unwrap())
+        .to_vec();
+        let config = Config {
+            server: "http://127.0.0.1:1".into(),
+            extended: true,
+            extension_domain: "example.test".into(),
+            vpn: Some(vpn),
+            ..Config::default()
+        };
+        let Err(err) = Client::new(config) else {
+            panic!("the offers are refused");
+        };
+        let err = err.to_string();
+        assert!(err.contains("10.201.1.0"), "{err}");
     }
 
     /// `udpsocks` is a real remote now (B-096/B-106), no longer "not implemented yet".

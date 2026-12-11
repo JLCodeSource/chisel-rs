@@ -54,8 +54,8 @@ PR 153. So the Linux checks also prove the code still compiles for the other pla
   `unit` job of `conformance.yml` runs it on every pull request; it takes seconds. It reports
   every failing OS and module (`FAIL GOOS=windows <dir>`) before failing. Put platform-specific
   code in a `_unix.go`/`_windows.go` file or behind a `//go:build` line, as the harness does.
-- **Rust:** the `build, clippy, test (windows-latest)` and `(macos-latest)` jobs of `rust.yml`
-  already build the workspace on both platforms for every pull request that touches the Rust code,
+- **Rust:** the `build, clippy, test` jobs of `rust.yml` (two shards for each of Windows and
+  macOS) already build the workspace on both platforms for every pull request that touches the Rust code,
   so no cross-check is needed there.
 
 ## Tests not expected on a platform, and why

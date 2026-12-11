@@ -1,0 +1,45 @@
+
+  Dynamic mappings: add and remove tunnels while running (chisel-rs only)
+
+  What it is: change a running client's port mappings without restarting it,
+  within limits the server sets for that key.
+
+  Use it when: you do not know all your tunnels when you start the client.
+
+  In identities.json, say what the key may map:
+    {"alice": {"keys": ["ssh-ed25519 AAAA..."], "mappings": {"max": 8,
+      "forward": [{"to": "10.0.0.0/8", "ports": "22,443"}]}}}
+
+  Server:
+    chisel server --extended --extension-domain example.org \
+      --identities identities.json --audit audit.log
+
+  Client, listening for changes on a local socket (a named pipe on Windows):
+    chisel client --extended --extension-domain example.org \
+      --identity ~/.chisel/id_ed25519 --control /tmp/chisel.sock \
+      http://server.example.com:8080
+
+  Then add, list and remove (the first argument after add is a name you choose):
+    chisel mapping --control /tmp/chisel.sock add web 127.0.0.1:3000:10.0.0.5:443
+    chisel mapping --control /tmp/chisel.sock add --replace web 3001:10.0.0.5:443
+    chisel mapping --control /tmp/chisel.sock list
+    chisel mapping --control /tmp/chisel.sock remove --drain 0s web
+
+  More server settings:
+    chisel server --extended --extension-domain example.org \
+      --identities identities.json --mappings-max 100 --mappings-allow-privileged
+    chisel server --extended --identities identities.json --no-mappings
+    chisel server --extended --extension-domain example.org \
+      --identities identities.json --mappings-audit audit.log
+
+    --mappings-allow-privileged  let a rule's port range include ports below 1024
+    --no-mappings                turn the feature off
+    --audit                      log every mapping event to a file
+    --mappings-audit             the older name of --audit
+
+  Security: nothing can be mapped unless the key's "mappings" entry allows it.
+  Keep the control socket private; it is created for its owner only.
+
+  Docs:
+  https://github.com/JLCodeSource/chisel-rs/blob/main/docs/decisions/0011-dynamic-mappings.md
+

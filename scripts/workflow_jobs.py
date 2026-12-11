@@ -11,6 +11,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / ".github" / "workflows"
 
+def fuzz_targets():
+    """The names of the cargo-fuzz targets, sorted: one per file in fuzz/fuzz_targets."""
+    return sorted(p.stem for p in (ROOT / "fuzz" / "fuzz_targets").glob("*.rs"))
+
+
 def all_workflows():
     """Every workflow file, sorted by name."""
     return sorted(WORKFLOWS.glob("*.yml"))
@@ -27,6 +32,12 @@ JOB_KEY = re.compile(r"(?m)^  ([\w-]+):\n")
 def top(text):
     """Everything above `jobs:` (triggers, permissions, concurrency)."""
     return text[: text.index("\njobs:\n")]
+
+
+def concurrency(text):
+    """The workflow's own `concurrency:` as {key: value}, as written; {} without one."""
+    m = re.search(r"(?m)^concurrency:\n((?:[ ]+.*\n?)*)", top(text) + "\n")
+    return dict(re.findall(r"(?m)^  ([\w-]+): (.+)$", m.group(1))) if m else {}
 
 
 def jobs(text):

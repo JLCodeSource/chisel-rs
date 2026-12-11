@@ -48,6 +48,11 @@ pub fn limits_from_env(get: &dyn Fn(&str) -> Option<String>) -> Limits {
     }
 }
 
+/// [`limits_from_env`] over the process environment.
+pub fn limits() -> Limits {
+    limits_from_env(&|k| std::env::var(k).ok())
+}
+
 /// A SOCKS5 address: host (IP literal or domain), port, and its wire form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Address {
@@ -302,13 +307,23 @@ impl<S> Exit<S> {
 
 type Sockets = HashMap<bool, Arc<UdpSocket>>;
 
-/// Serve one association on the exit (Go `handleSocksUDP`): announce `READY`, then relay each
-/// framed datagram to its destination and each reply back. Returns when the channel ends.
+/// Serve one association on the exit (Go `handleSocksUDP`): announce `READY`, then
+/// [`relay_exit`]. Returns when the channel ends.
 pub async fn serve_exit<S>(mut stream: S, limits: Limits) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     stream.write_all(READY).await?;
+    relay_exit(stream, limits).await
+}
+
+/// The association itself: relay each framed datagram to its destination and each reply back.
+/// Over a QUIC flow this is all of it: the flow's accept stands for `READY`, which as a
+/// datagram could be lost.
+pub async fn relay_exit<S>(stream: S, limits: Limits) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (mut r, w) = tokio::io::split(stream);
     let exit = Arc::new(Exit {
         limits,

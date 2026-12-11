@@ -4,7 +4,7 @@ Status: v0.3, written for crs-wwxa.7 (security epic crs-wwxa). It covers the Go-
 `--extended` features of [0005](../decisions/0005-extension-mode.md) to
 [0013](../decisions/0013-reverse-vpn.md), the layer-2 VPN of [0014](../decisions/0014-layer-2-vpn.md) and the fleet admin of
 [0015](../decisions/0015-fleet-admin.md). The
-reverse VPN, the layer-2 VPN and the fleet admin are **as designed**, not built; their rows say "design" where the control is
+reverse VPN, the layer-2 VPN, the fleet admin and direct paths ([0018](../decisions/0018-direct-paths.md)) are **as designed**, not built; their rows say "design" where the control is
 not in code yet. How the pieces fit is in [architecture.md](../architecture.md);
 behaviour rows (B-nnn) are in [behaviour.md](../behaviour.md).
 
@@ -112,6 +112,7 @@ or suite.
 | T-QUIC-4 | **D**: unauthenticated UDP floods | at most 64 unattached connections, quinn's anti-amplification limit; Retry under load and per-source limits are slice 4 |
 | T-QUIC-5 | **T**: token theft or replay | single use, 30 s, one outstanding per session, travels only inside SSH and the pinned TLS connection (B-411) |
 | T-QUIC-6 | **T/D**: forged or flooded datagrams | datagrams only exist on an attached, pinned TLS 1.3 connection, so an off-path attacker can neither inject nor read them; a datagram for an unknown flow, an oversized one or one for a full queue is dropped and counted, never buffered without bound (B-417, B-418) |
+| T-QUIC-7 | **D**: streams held open on a connection | 8 before the attach, 4096 once attached, which only the holder of a session's token reaches (B-421) |
 
 ### 4.3 Identities and key authentication (0006)
 
@@ -178,6 +179,7 @@ and each should land with the named test.
 | T-RVPN-8 | **E**: a hub consumer reaches an offer it has no right to, or falls through to server egress | `reach` rules per identity; an owned offer always wins over egress, and no `reach` means refused, not retried as egress (0013 §6) |
 | T-RVPN-9 | **R**: no trail of who reached which network | both sides log each denial and each accepted offer with identity and fingerprint, rate-limited per (identity, destination, reason) (0013 §10, §12) |
 | T-RVPN-10 | **T**: a bad policy file widens access | strict grammar: an unknown field or a non-canonical prefix fails the load, the last good file is kept; deny wins over allow (0013 §10); fuzz targets for the grammar: crs-wwxa.6 |
+| T-RVPN-11 | **E/T**: a translated offer (0013 §17) reaches addresses the server never authorised, or the client rewrites traffic it should not | the identity rule authorises the virtual range only, and the client alone maps it, to the real range written in its own flag, which a server cannot change; the internal-address rule is judged on the real address; rewriting touches only `A`/`AAAA` records inside the real range, on port 53 flows of that offer |
 
 ### 4.8 The layer-2 VPN (0014, accepted for a separate repository, as designed)
 
@@ -236,7 +238,12 @@ revocation. They answer different questions and the recommended use is both: mTL
 for policy. A TLS-terminating proxy defeats the gate (it holds the client's session), and `ws://` has none.
 The rows below are the binding of an identity to a verified client certificate (0006 §11, accepted
 2026-12-08 under the principle "reasonable defaults, easy to override for more function or more security");
-they are design until v0.5 lands.
+they are design until v0.5 lands. **Built so far (crs-d222):** the matchers and the file format
+(T-MTLS-1), the trust sources and the refuse-to-start rules (T-MTLS-1, -2), the SSH `none` sign-in with
+both factors and `identity` v2 (T-MTLS-3, -6), the unbind-by-reload close (T-MTLS-4) and the proxy
+refusal with its log line (T-MTLS-5). **Not yet built:** closing a session at the certificate's `notAfter`
+and `--tls-crl` (T-MTLS-4); the `Open` line carries the certificate fingerprint only, not the matched
+URI or DNS name (T-MTLS-7).
 
 | Id | Threat | Mitigation |
 |---|---|---|
@@ -260,15 +267,16 @@ privileges; the API narrows what a well-behaved one can touch but does not sandb
 | T-API-1 | **E**: a hostile or compromised extension crate | accepted risk, stated in 0016 §9: in-process, no sandbox. Nothing loads at run time (no `dlopen`, plugin directory or auto-registration); the stock binary registers none; the binary's author, the operator (`--extension`), the identity grant and the peer's offer are four separate decisions |
 | T-API-2 | **I**: an extension reads keys, passwords or other identities | the API exposes the principal's name and key fingerprint and its own sections only; no host key, no passwords, no other extension's section, no raw SSH handle (0016 §4); `Debug` impls redact |
 | T-API-3 | **E**: an extension changes an authentication result or a built-in grant | no API for it; sections are opaque to the core's grants, and password users cannot hold one (0016 §6.4) |
-| T-API-4 | **S/R**: an extension forges another identity's audit line | identity and fingerprint are filled in by the core, never the extension (0016 §7) |
+| T-API-4 | **S/R**: an extension forges another identity's audit line | identity and fingerprint are filled in by the core, never the extension; its `op`, `detail` and `remote` lose control characters and are cut, so none starts another line (0016 §7) |
 | T-API-5 | **E**: a peer reaches an extension it did not negotiate | the core's dispatch gate refuses an un-negotiated request or channel as unknown (0016 §3, T-EXT-2) |
 | T-API-6 | **E**: a grant is silently ignored, so an older server grants less or more than intended | a section nobody registered, or whose extension is not enabled, fails the load; the last good snapshot stays (0016 §6) |
-| T-API-7 | **D**: a slow, hung, panicking or flooding extension harms other sessions | per-request deadline, per-session and global channel and payload caps, a grace-period abort, panic containment with a breaker, no unbounded queue in the core (0016 §5); residual: a blocking call on the runtime, or `panic = "abort"` builds |
+| T-API-7 | **D**: a slow, hung, panicking or flooding extension harms other sessions | per-request deadline, per-session and global channel and payload caps, a grace-period abort (`extension_grace_period`, 5 s), panic containment (the panicking session closes; three panics in 10 minutes disable the extension), no unbounded queue in the core (0016 §5, built: crs-vbmh); residual: a blocking call on the runtime, tasks the extension spawns itself and does not tie to `cancelled()`, `panic = "abort"` builds, and a panic in `parse_section`, `validate_all` or `policy_changed`, which is not contained |
 | T-API-8 | **E**: a runtime path turns a privileged extension on | there is no `enable_extension` after start; disabling is allowed, enabling is a restart (0016 §8) |
 | T-API-9 | **T**: a name collision with a built-in or Go's names | registration checks refuse duplicates and the reserved names; local names are composed with the session domain by the core (0016 §3) |
 | T-API-10 | **T**: an extension section pushed by the fleet admin | not pushable in v1; a section opts in with `pushable`, default false (0016 §12) |
+| T-API-11 | **D**: a peer makes an extension fill the audit file or the log | an identical event within 60 s is counted, not written, with at most 1024 events remembered (0016 §7). Residual: events that differ (a peer-chosen destination in `remote`, say) are all written; an extension bounds what it puts there, and rotation is the operator's |
 
-### 4.12 Role symmetry (0017, as designed, proposed)
+### 4.12 Role symmetry (0017, as designed, accepted)
 
 A new trust boundary: **a node accepts requests from a peer it dialed, and a client can accept connections.**
 Until now only a server performed what a peer asked (binding, dialing, forwarding); with 0017 a client, or a
@@ -277,13 +285,50 @@ never see any of it: every symmetric feature is extended-mode and negotiated (00
 
 | Id | Threat | Mitigation (design) |
 |---|---|---|
-| T-SYM-1 | **S/E**: a man-in-the-middle, or an unpinned server, makes a client bind or dial things | in extended mode a peers entry needs a pinned host key; **an unpinned session has no grants** and never reaches a peer feature (0017 §3.5, §6); nothing in the file is granted to a password or an anonymous server |
+| T-SYM-1 | **S/E**: a man-in-the-middle, or an unpinned server, makes a client bind or dial things | in extended mode a peers entry grants only to a pinned host key; **an ungranted session** never reaches a peer feature (0017 §3.5, §6); nothing in the file is granted to a password or an anonymous server. A name-only entry is **trust on first use**: an attacker present at the first connection gets its grants (accepted, 0017 §4); `--peers-strict` refuses such entries |
 | T-SYM-2 | **E**: a compromised or rogue server abuses what the client granted | deny by default (an absent peers file grants nothing); grants are the performer's, narrowed by the same rule objects, internal-address rule and deny-wins evaluator as the server side (0011 §3, 0013 §4, §10); live reload and revocation close the session (0017 §4) |
 | T-SYM-3 | **E**: confused deputy, a node relays one peer's grant to another | grants never compose: a grant is the performer's, for this session's principal only; relaying exists only through the hub of 0013 §6 and chains (0012), each with its own check (0017 §2) |
 | T-SYM-4 | **D/I**: an accepting client is a listener on the internet | opt-in (`--accept`, off by default, a Cargo feature, 0017 open question 6); the same throttle, unauthenticated cap, TLS and strict loader as the server (0017 §3.1); no password peers, so nothing weak is reachable |
 | T-SYM-5 | **E**: a downgrade or role confusion pulls a Go peer into a symmetric feature | the capability exchange decides and silence means plain chisel; SSH roles follow the dial direction, the handshake strings stay Go's (0017 §1, §2) |
 | T-SYM-6 | **T/E**: a local process reconfigures a server through its new control socket | a Unix socket, mode 0600, peer-credential checked, off by default, never TCP, no key material in any reply (0011 §8, 0017 §3.7); the same boundary as the client's today |
 | T-SYM-7 | **R**: a performing client's actions are unattributed | the performer logs what its peer asked, in the audit format of the server (0011 §7), with the peer's name and fingerprint from the file, never from the wire (0017 §3.4) |
+
+### 4.13 Direct paths between nodes (0018, as designed, proposed)
+
+A new trust boundary: **two nodes talk over a QUIC connection the server does not see**, set up by an
+introducer that is trusted to deliver messages and to restrict, never to authenticate. A node that opts in
+also accepts inbound UDP from the internet while an introduction is live. Everything is off unless both
+nodes and the introducer run `--direct` and each of the three grants it from its own file.
+
+| Id | Threat | Mitigation (design) |
+|---|---|---|
+| T-DIR-1 | **S**: a compromised introducer or on-path attacker sits between two nodes | mutual TLS 1.3 by each node's own key, matched against the key in the node's **own** peers or identities file; the introducer's fingerprint only selects the entry; no trust on first use across an introducer; no skip option (0018 §4); test: a substituted key gets no connection |
+| T-DIR-2 | **E**: a connection acts without an introduction | attach-before-use with the agreed introduction id; nothing is processed before mutual authentication (0018 §4); the 64 unattached-connection cap of T-QUIC-4 |
+| T-DIR-3 | **E**: an introducer or peer widens what a node performs | the performer's own entry and lists decide; the introducer's flow rules only narrow; grants never compose (0018 §5) |
+| T-DIR-4 | **E/R**: direct flows escape the server's `reach`, deny lists and audit | the performer enforces the rules sent with the offer and logs each flow; the server logs each introduction. Accepted: the server cannot check or record a direct flow, so an operator who needs that does not grant `direct` (0018 §5) |
+| T-DIR-5 | **I**: addresses, local ones above all, are disclosed | off by default; `--direct-share` bounds the types, `local` only when asked, and a per-peer entry can share less (0018 §6). Accepted: a direct peer learns the public address it connects to |
+| T-DIR-6 | **D**: candidates aim a node's packets at a third party, or probe its own network | candidates only between granted, authenticated parties and the introducer; loopback, link-local, multicast and unspecified refused; at most 8 per node; bounded attempts with backoff; introductions rate-limited per identity (0018 §2, §3). Residual: a few QUIC Initials per round to an address a granted peer or the introducer chose |
+| T-DIR-7 | **I**: a classical handshake where post-quantum was required | `--require-pq` restricts the direct path's TLS groups to the hybrids; the fallback is the relayed path, held to the same flag (0018 §4) |
+| T-DIR-8 | **E**: a revoked node keeps its direct path | a node's reload closes it at once; the introducer revokes it; with the introducer gone it lives at most 60 s (0018 §6, §8). Residual: a node that only the introducer's files dropped keeps it until the revoke arrives or the 60 s ends |
+| T-DIR-9 | **E**: admin reached over a direct path without the node's consent | the node's own identities file: unexpired `admin` grant, `direct` field and the authenticated key; `--admin`, signatures, limits and audit as on a session (0018 §9) |
+| T-DIR-10 | **T**: a moved stream or a second lane lets data be injected or reordered | every lane is an authenticated, encrypted connection of the same flow's two ends; moves are ordered on the control channel by byte offset; datagram flows promise no order (0018 §7) |
+
+### 4.14 Invite and join (0015 §16, built in v0.4.1)
+
+New trust boundary: with `--invites`, a client with no key can sign in to do one thing, have an
+identity made. Off by default.
+
+| ID | Threat | Mitigation |
+|---|---|---|
+| T-JOIN-1 | **S**: someone else uses a leaked token | single use, 15 minutes by default and 24 h at most, `--revoke`; the grants are the invite's alone, and the join is logged with the key's fingerprint and address. Whoever uses it first gets the box's place: send it over a trusted channel |
+| T-JOIN-2 | **S**: the new box talks to an impostor server | the token pins the host key fingerprint, checked before the secret is sent |
+| T-JOIN-3 | **E**: the enrolment session does more than enrol | it may send only `fleet-join@D`; `config` is refused, so it opens no channel or listener |
+| T-JOIN-4 | **T/I**: the invites file | stores hashes only, mode `0600`, changed under a file lock; the identities file is written whole, checked to load, and put back if it does not |
+| T-JOIN-5 | **D/S**: guessing secrets | 256 random bits, and the failed-login throttle (B-204) applies |
+| T-JOIN-6 | **I**: the token in shell history or the process list | accepted (the one-line join is the point), bounded by T-JOIN-1; `chisel join -` and `$CHISEL_JOIN_TOKEN` avoid argv |
+
+A server that adds to its identities file at run time needs write access to it: with `--invites`,
+whoever can write the invites file can add identities, so it needs the identities file's care.
 
 ## 5. Gaps filed as beads
 
@@ -311,4 +356,4 @@ reporting process are crs-wwxa.13.
 
 When a decision changes a trust boundary, a feature or its policy, update the row. When a gap bead closes,
 move its row to mitigated with the test. The reverse-VPN rows turn from "design" to code references as
-crs-10g.21 to .26 land; the mTLS-binding rows (4.10) when 0006 §11 is accepted and built; the layer-2 rows (4.8) when the beads of 0014 are cut and land; the fleet-admin rows (4.9) when the child beads of crs-rdqf land; the extension-API rows (4.11) when 0016 is accepted and built.
+crs-10g.21 to .26 land; the mTLS-binding rows (4.10) when 0006 §11 is accepted and built; the layer-2 rows (4.8) when the beads of 0014 are cut and land; the fleet-admin rows (4.9) when the child beads of crs-rdqf land; the extension-API rows (4.11) when 0016 is accepted and built; the direct-path rows (4.13) when 0018 is accepted and built.

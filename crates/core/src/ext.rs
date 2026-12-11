@@ -16,9 +16,19 @@ use std::task::{Context, Poll};
 use serde_json::{Map, Value};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, ReadHalf, WriteHalf};
 
-mod policy;
-use policy::Sections;
-pub use policy::{ExtPolicy, PolicyHandle, PolicyStore, Staged};
+mod audit;
+mod counters;
+mod lifecycle;
+pub mod policy;
+mod sections;
+use audit::Auditor;
+pub use audit::{AuditEvent, AuditOutcome, AuditSink};
+pub(crate) use counters::report as counter_report;
+pub use counters::{Counter, Counters};
+use lifecycle::Cancel;
+pub use lifecycle::{Breaker, ExtensionInfo, OnDisable, contain};
+use sections::Sections;
+pub use sections::{ExtPolicy, PolicyHandle, PolicyStore, Staged};
 
 /// Bumped on every breaking change of the extension API (0016 §2). Independent of the
 /// capability versions an extension negotiates on the wire.
@@ -207,6 +217,19 @@ pub enum RefusalCode {
     Internal,
 }
 
+/// `text` without control characters, cut to `max` bytes at a character boundary: what the
+/// core lets an extension put in front of a peer or into a log.
+fn clean(text: &str, max: usize) -> String {
+    let mut clean = String::new();
+    for c in text.chars().filter(|c| !c.is_control()) {
+        if clean.len() + c.len_utf8() > max {
+            break;
+        }
+        clean.push(c);
+    }
+    clean
+}
+
 /// The most bytes of a refusal's message that reach the peer.
 const PEER_MESSAGE_MAX: usize = 200;
 
@@ -223,16 +246,9 @@ pub struct Refusal {
 impl Refusal {
     /// A refusal; the message is stripped of control characters and cut to 200 bytes.
     pub fn new(code: RefusalCode, peer_message: impl AsRef<str>) -> Refusal {
-        let mut message = String::new();
-        for c in peer_message.as_ref().chars().filter(|c| !c.is_control()) {
-            if message.len() + c.len_utf8() > PEER_MESSAGE_MAX {
-                break;
-            }
-            message.push(c);
-        }
         Refusal {
             code,
-            peer_message: message,
+            peer_message: clean(peer_message.as_ref(), PEER_MESSAGE_MAX),
             detail: None,
         }
     }
@@ -507,11 +523,22 @@ impl fmt::Debug for Section {
 #[derive(Debug, Clone)]
 pub struct PolicyView {
     sections: Arc<Sections>,
+    global: Arc<crate::policy::Lists>,
     extension: Arc<str>,
     generation: u64,
 }
 
 impl PolicyView {
+    /// Decide `flow` for `grant` against the global lists of this view (0016 §7): the shared
+    /// order of 0013 §10, which an extension can tighten but not loosen.
+    pub fn evaluate(
+        &self,
+        grant: &policy::Lists,
+        flow: &policy::Flow<'_>,
+    ) -> Result<(), policy::Denial> {
+        policy::evaluate_against(grant, &self.global, flow)
+    }
+
     /// The load's generation: it grows with every successful reload.
     pub fn generation(&self) -> u64 {
         self.generation
@@ -535,6 +562,9 @@ pub struct SessionCtx {
     principal: Option<Principal>,
     facts: Arc<SessionFacts>,
     policy: Option<PolicyHandle>,
+    auditor: Option<Auditor>,
+    counters: Option<Arc<Counters>>,
+    cancel: Option<Cancel>,
 }
 
 impl SessionCtx {
@@ -545,6 +575,34 @@ impl SessionCtx {
             principal,
             facts: Arc::new(facts),
             policy: None,
+            auditor: None,
+            counters: None,
+            cancel: None,
+        }
+    }
+
+    /// Cancel the context when `session` or `disabled` turns true.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_cancel(
+        mut self,
+        session: tokio::sync::watch::Receiver<bool>,
+        disabled: tokio::sync::watch::Receiver<bool>,
+    ) -> SessionCtx {
+        self.cancel = Some(Cancel::new(session, disabled));
+        self
+    }
+
+    /// Completes when the session ends or the extension is disabled (0016 §5): release what
+    /// the session holds. The core drops a handler still running after the grace period.
+    /// Without a host it never completes. Owns its data, so it may be moved into a task.
+    pub fn cancelled(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
+        let cancel = self.cancel.clone();
+        async move {
+            match cancel {
+                Some(cancel) => cancel.wait().await,
+                None => std::future::pending().await,
+            }
         }
     }
 
@@ -554,6 +612,45 @@ impl SessionCtx {
     pub fn with_policy(mut self, policy: PolicyHandle) -> SessionCtx {
         self.policy = Some(policy);
         self
+    }
+
+    /// Write audit events through `sink`, as the extension `extension`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_audit(mut self, sink: Arc<dyn AuditSink>, extension: &str) -> SessionCtx {
+        self.auditor = Some(Auditor {
+            sink,
+            extension: extension.into(),
+        });
+        self
+    }
+
+    /// Record `event` in the audit log (0016 §7). The core fills in the session, the identity,
+    /// its fingerprint and the extension's name.
+    pub fn audit(&self, event: AuditEvent) {
+        if let Some(auditor) = &self.auditor {
+            auditor
+                .sink
+                .record(self.id, self.principal.as_ref(), &auditor.extension, &event);
+        }
+    }
+
+    /// Count in `counters`, the extension's own.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_counters(mut self, counters: Arc<Counters>) -> SessionCtx {
+        self.counters = Some(counters);
+        self
+    }
+
+    /// The extension's counter `name` (lowercase letters, digits and `-`), shared by its
+    /// sessions and shown with the process stats (0016 §7). Without a host, or past 32
+    /// names, one that reports nothing.
+    pub fn counter(&self, name: &str) -> Counter {
+        match &self.counters {
+            Some(counters) => counters.counter(name),
+            None => Counter::default(),
+        }
     }
 
     /// The session number of the log lines, `session#N`.
@@ -583,6 +680,15 @@ impl SessionCtx {
         self.policy
             .as_ref()?
             .section_of(self.principal.as_ref(), identity)
+    }
+
+    /// The live policy: this extension's sections and the global lists, as of now. Take it
+    /// again after [`Self::generation`] moves. Without an identities file it is empty.
+    pub fn policy(&self) -> PolicyView {
+        match &self.policy {
+            Some(handle) => handle.view(),
+            None => Arc::new(PolicyStore::default()).handle("").view(),
+        }
     }
 
     /// How many policy loads have been published: it moves with every successful reload, so an
@@ -719,6 +825,18 @@ pub trait ServerExtension: Send + Sync + 'static {
     /// is the extension's to act on.
     fn policy_changed(&self, view: &PolicyView) {
         let _ = view;
+    }
+
+    /// What happens to this extension's sessions when it is disabled; read once at
+    /// `Server::new`.
+    fn on_disable(&self) -> OnDisable {
+        OnDisable::CloseSession
+    }
+
+    /// The session ended, or the extension was disabled: release everything the session held.
+    /// Called once per session that agreed the extension, after its handlers have returned.
+    fn session_closed(&self, ctx: &SessionCtx) {
+        let _ = ctx;
     }
 
     /// A global request `<local>@<domain>`, only for the local names this extension declared

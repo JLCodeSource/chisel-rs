@@ -61,6 +61,15 @@ pub fn stats_line(tasks: usize, rss_bytes: u64) -> String {
     )
 }
 
+/// The lines the SIGUSR2 stats add after Go's, one for each extension with counters
+/// (decision 0016 open question 4); none without the `ext` feature.
+pub fn extension_stats() -> Vec<String> {
+    #[cfg(feature = "ext")]
+    return crate::ext::counter_report();
+    #[cfg(not(feature = "ext"))]
+    Vec::new()
+}
+
 /// Resident set size in bytes (`VmRSS`); 0 where `/proc` is unavailable. Only the POSIX
 /// SIGUSR2 stats logger reports it.
 #[cfg(unix)]
@@ -99,6 +108,9 @@ fn spawn_stats() {
                     .metrics()
                     .num_alive_tasks();
                 crate::log::print_stamped(&stats_line(tasks, resident_bytes()));
+                for line in extension_stats() {
+                    crate::log::print_stamped(&line);
+                }
             }
         });
     }

@@ -1,0 +1,27 @@
+
+  Discovery: find printers and other devices on an offered network (chisel-rs)
+
+  What it is: devices announce themselves with "multicast" messages (mDNS and
+  SSDP) that do not cross a VPN. The offering client can relay them.
+
+  Use it when: you share a network with 'chisel help offers' and want its
+  printers or media devices to show up by name.
+
+  Client offering the network, with relaying turned on:
+    chisel client --extended --extension-domain example.org \
+      --identity ~/.chisel/id_ed25519 --vpn-offer 192.168.1.0/24~mdns,ssdp \
+      http://server.example.com:8080
+
+  Client using it (put the answers on your local address 192.168.0.10):
+    chisel client --extended --extension-domain example.org \
+      --identity ~/.chisel/id_ed25519 --vpn-socks 1080 \
+      --vpn-discover 192.168.0.10 http://server.example.com:8080
+
+  The server must allow both in identities.json: "discovery" on the offer rule,
+  and "discovery": true on the other key's reach rule.
+
+  Security: off unless the offer, the server's rules and the user all ask.
+  IPv4 only for now.
+
+  Docs: https://github.com/JLCodeSource/chisel-rs/blob/main/docs/vpn.md (section 9)
+

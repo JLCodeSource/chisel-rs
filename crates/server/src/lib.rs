@@ -16,6 +16,7 @@ mod handshake;
 mod http;
 mod icmp;
 mod identities;
+mod join;
 mod live_tls;
 mod log;
 mod mappings;

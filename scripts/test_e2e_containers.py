@@ -6,12 +6,10 @@ scenarios and the flat-network check that make targets define.
 """
 
 import unittest
-from pathlib import Path
 
-from workflow_jobs import condition, job, needs
+from workflow_jobs import ROOT, condition, job, needs, workflow
 
-ROOT = Path(__file__).resolve().parent.parent
-WORKFLOW = (ROOT / ".github" / "workflows" / "conformance.yml").read_text()
+WORKFLOW = workflow("conformance.yml")
 
 
 class E2eWorkflow(unittest.TestCase):

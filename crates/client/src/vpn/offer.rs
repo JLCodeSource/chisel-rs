@@ -22,12 +22,13 @@ use russh::client::{ChannelOpenHandle, Msg};
 use russh::{Channel, GlobalRequestReply};
 
 use super::{Session, Vpn, discovery};
-use crate::connect::CONNS;
+use crate::connect::{CONNS, Duplex};
 use crate::log::{debug, info};
 
 /// One network a client offers to the server: `NET[:PORTS][/PROTO]`, such as
 /// `192.168.1.0/24:22,443/tcp`. A canonical prefix, IPv4 or IPv6; ports and protocol absent
-/// mean all. Parse one with [`str::parse`].
+/// mean all. `REAL=NET` offers the client's range `REAL` as `NET`, of the same size, so two
+/// sites with one LAN can both be offered. Parse one with [`str::parse`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offer(pub(crate) chisel_core::offers::Offer);
 
@@ -102,6 +103,29 @@ impl fmt::Display for OfferError {
 
 impl std::error::Error for OfferError {}
 
+/// Why a flow the server opened is not dialled.
+struct Refused {
+    /// What this client says of it, if anything.
+    log: Option<String>,
+    /// What the server is told.
+    reason: String,
+}
+
+impl Refused {
+    /// A `proto` flow to `target` refused for `why`; the server is told `to` is not allowed.
+    fn flow(
+        proto: Proto,
+        target: impl fmt::Display,
+        why: impl fmt::Display,
+        to: String,
+    ) -> Refused {
+        Refused {
+            log: Some(format!("Denied {proto} flow to {target}: {why}")),
+            reason: format!("{to} not allowed: {why}"),
+        }
+    }
+}
+
 /// What a connection's server may open flows into: the connection's domain, and the offers it
 /// accepted.
 #[derive(Debug, Default)]
@@ -164,7 +188,7 @@ impl Vpn {
             };
         }
         for resolver in offer.resolvers() {
-            let at = SocketAddr::new(*resolver, self.dns_port());
+            let at = SocketAddr::new(offer.to_real(*resolver), self.dns_port());
             match super::dns::lookup_udp(at, name, wait).await {
                 Ok(found) if !found.is_empty() => return found,
                 Ok(_) => {}
@@ -234,6 +258,11 @@ impl Vpn {
             .iter()
             .map(|r| {
                 let offer = chisel_core::offers::Offer::from_wire(&r.offer).map_err(invalid)?;
+                // As configured, when it is one of ours: the user wrote the real range too.
+                let offer = match self.offers.iter().find(|o| offer.covered_by(o)) {
+                    Some(own) => offer.translated_as(own),
+                    None => offer,
+                };
                 info!(
                     self.log,
                     "VPN: server refused offer {offer}: {} ({})", r.code, r.reason
@@ -292,6 +321,68 @@ impl Vpn {
         Some((proto, offers.clone()))
     }
 
+    /// The address a flow with extra data `data` is dialled at, once it passed the checks of
+    /// 0013 §4: for a translated offer, the real one behind the address asked for (§17.2).
+    async fn destination(
+        &self,
+        offers: &[chisel_core::offers::Offer],
+        proto: Proto,
+        data: &[u8],
+        wait: Duration,
+    ) -> Result<SocketAddr, Refused> {
+        let address_err = match serde_json::from_slice::<FlowOpen>(data) {
+            Ok(FlowOpen { dst, .. }) => {
+                return check_flow(offers, dst, proto)
+                    .map_err(|why| Refused::flow(proto, dst, why, format!("vpn flow to {dst}")));
+            }
+            Err(e) => e,
+        };
+        // A name: this client resolves it (0013 §15.2).
+        let Ok(open) = serde_json::from_slice::<NameFlowOpen>(data) else {
+            return Err(Refused {
+                log: None,
+                reason: format!("invalid vpn flow: {address_err}"),
+            });
+        };
+        self.resolved(offers, proto, &open, wait)
+            .await
+            .map_err(|why| {
+                let to = format!("vpn flow to {}", open.name);
+                Refused::flow(proto, &open.name, why, to)
+            })
+    }
+
+    /// The bytes of a flow dialled at `dst`: for the DNS port of a translated offer, with the
+    /// answers rewritten to the addresses consumers know (0013 §17.3).
+    fn flow(
+        &self,
+        channel: Channel<Msg>,
+        offers: &[chisel_core::offers::Offer],
+        dst: SocketAddr,
+    ) -> Box<dyn Duplex> {
+        let channel = channel.into_stream();
+        let mut translated: Vec<_> = offers
+            .iter()
+            .filter(|o| o.is_translated())
+            .cloned()
+            .collect();
+        // The resolver's own range first, should two offers share a real range.
+        translated.sort_by_key(|o| !o.real_net().contains(dst.ip()));
+        let of_dns = dst.port() == self.dns_port()
+            && translated
+                .first()
+                .is_some_and(|o| o.real_net().contains(dst.ip()));
+        if !of_dns {
+            return Box::new(channel);
+        }
+        Box::new(super::dns::rewritten(channel, move |ip| {
+            translated
+                .iter()
+                .find(|o| o.real_net().contains(ip))
+                .map_or(ip, |o| o.to_virtual(ip))
+        }))
+    }
+
     /// A flow the server opened (0013 §4): dialled only when it passes the checks, else
     /// refused `prohibited`.
     pub(crate) async fn serve_incoming(
@@ -307,44 +398,23 @@ impl Vpn {
             reply.reject(prohibited("vpn-offer not agreed")).await;
             return;
         };
-        let dst = match serde_json::from_slice::<FlowOpen>(data) {
-            Ok(open) => open.dst,
-            Err(address_err) => match serde_json::from_slice::<NameFlowOpen>(data) {
-                // A name: this client resolves it (0013 §15.2).
-                Ok(open) => match self.resolved(&offers, proto, &open, dial_timeout).await {
-                    Ok(dst) => dst,
-                    Err(why) => {
-                        info!(log, "VPN: Denied {proto} flow to {}: {why}", open.name);
-                        reply
-                            .reject(prohibited(&format!(
-                                "vpn flow to {} not allowed: {why}",
-                                open.name
-                            )))
-                            .await;
-                        return;
-                    }
-                },
-                Err(_) => {
-                    reply
-                        .reject(prohibited(&format!("invalid vpn flow: {address_err}")))
-                        .await;
-                    return;
+        let dst = match self.destination(&offers, proto, data, dial_timeout).await {
+            Ok(dst) => dst,
+            Err(refused) => {
+                if let Some(line) = refused.log {
+                    info!(log, "VPN: {line}");
                 }
-            },
+                reply.reject(prohibited(&refused.reason)).await;
+                return;
+            }
         };
-        if let Err(why) = check_flow(&offers, dst, proto) {
-            info!(log, "VPN: Denied {proto} flow to {dst}: {why}");
-            reply
-                .reject(prohibited(&format!("vpn flow to {dst} not allowed: {why}")))
-                .await;
-            return;
-        }
         let dest = dst.to_string();
+        let flow = |channel: Channel<Msg>| self.flow(channel, &offers, dst);
         match proto {
             Proto::Tcp => match chisel_tunnel::tcp::connect_within(&dest, dial_timeout).await {
                 Ok(mut conn) => {
                     reply.accept().await;
-                    counted_pipe(&CONNS, &mut channel.into_stream(), &mut conn, |l| {
+                    counted_pipe(&CONNS, &mut flow(channel), &mut conn, |l| {
                         debug!(log, "VPN: {l}");
                     })
                     .await;
@@ -360,7 +430,7 @@ impl Vpn {
                 Ok(socket) => {
                     reply.accept().await;
                     let limits = Limits::from_env(&|k| std::env::var(k).ok());
-                    serve_connected(channel.into_stream(), socket, limits).await;
+                    serve_connected(flow(channel), socket, limits).await;
                 }
                 Err(e) => {
                     debug!(log, "VPN: Failed to reach {dest}: {e}");
@@ -392,9 +462,11 @@ impl Vpn {
                 // The names too: the server never widens what this client answers for.
                 let resolvers = a.resolvers().iter().filter(|r| own.resolvers().contains(r));
                 let domains = a.domains().iter().filter(|d| own.domains().contains(d));
+                // Named while still untranslated, as the server's addresses are.
                 let named = a
                     .clone()
-                    .with_names(resolvers.copied().collect(), domains.cloned().collect());
+                    .with_names(resolvers.copied().collect(), domains.cloned().collect())
+                    .translated_as(own);
                 // Nor does it switch discovery on, or widen it (0013 §16.2).
                 Some(match own.discovery().filter(|d| a.discovery() == Some(d)) {
                     Some(discovery) => named.with_discovery(discovery.clone()),
@@ -915,5 +987,82 @@ mod tests {
         assert!(kept[1].discovery().is_none(), "never asked for: dropped");
         let exact = vpn.within_configured(vec![own.clone()]);
         assert_eq!(exact[0].discovery(), own.discovery());
+    }
+
+    // ---- translated offers (0013 §17, crs-vpg9) ----
+
+    /// The `A` question for `nas.home.lan`.
+    fn question() -> Vec<u8> {
+        let mut q = vec![0, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        q.extend_from_slice(b"\x03nas\x04home\x03lan\x00\x00\x01\x00\x01");
+        q
+    }
+
+    /// The first frame the other end of `stream` sends.
+    async fn frame<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Vec<u8> {
+        let mut reader = DatagramReader::new(2048);
+        let mut buf = [0u8; 512];
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                if let Some(Datagram::Data(d)) = reader.next_datagram() {
+                    return d;
+                }
+                let n = stream.read(&mut buf).await.unwrap();
+                assert_ne!(n, 0, "the flow ended");
+                reader.push(&buf[..n]);
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    /// 0013 §17.3: a consumer asking the site's resolver at its virtual address gets
+    /// virtual addresses back, over UDP.
+    #[tokio::test]
+    async fn dns_answers_of_a_translated_offer_name_virtual_addresses() {
+        let (dns, _) = fake_resolver("127.0.0.1".parse().unwrap()).await;
+        let (handle, vpn, _lines) = connected(Some(&["127.0.0.1/32=10.201.1.1/32"])).await;
+        vpn.set_dns_port(dns);
+        let mut stream = handle
+            .channel_open_custom(udp(), &flow(format!("10.201.1.1:{dns}")))
+            .await
+            .expect("accepted")
+            .into_stream();
+        let mut out = Vec::new();
+        encode_datagram(&question(), &mut out);
+        stream.write_all(&out).await.unwrap();
+        let reply = frame(&mut stream).await;
+        assert_eq!(reply[reply.len() - 4..], [10, 201, 1, 1]);
+    }
+
+    /// The same over TCP, where DNS messages are length-framed the same way.
+    #[tokio::test]
+    async fn dns_over_tcp_through_a_translated_offer_is_rewritten_too() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dns = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let q = frame(&mut conn).await;
+            let mut reply = q;
+            reply[2] = 0x81;
+            reply[3] = 0x80;
+            reply[7] = 1;
+            reply.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+            let mut out = Vec::new();
+            encode_datagram(&reply, &mut out);
+            conn.write_all(&out).await.unwrap();
+        });
+        let (handle, vpn, _lines) = connected(Some(&["127.0.0.1/32=10.201.1.1/32"])).await;
+        vpn.set_dns_port(dns);
+        let mut stream = handle
+            .channel_open_custom(tcp(), &flow(format!("10.201.1.1:{dns}")))
+            .await
+            .expect("accepted")
+            .into_stream();
+        let mut out = Vec::new();
+        encode_datagram(&question(), &mut out);
+        stream.write_all(&out).await.unwrap();
+        let reply = frame(&mut stream).await;
+        assert_eq!(reply[reply.len() - 4..], [10, 201, 1, 1]);
     }
 }

@@ -334,7 +334,10 @@ drop the gate and rely on identities. §11 explores letting the certificate carr
 ### 11. Binding an identity to a verified client certificate (accepted, crs-d222; built in v0.5)
 
 **Status of this section: accepted.** The maintainer decided every question below on 2026-12-08;
-the implementation is v0.5, so v0.4 can ship first. Nothing here is built yet.
+the implementation is v0.5, so v0.4 can ship first. Built so far (crs-d222, B-400 to B-403): §11.1
+(matchers), §11.2 (trust, `none`, `identity` v2, both factors), §11.4 (proxy refusal), the unbind
+close of §11.3 and the pins and system roots of §11.6a and §11.6b. Not yet: closing at `notAfter`
+and `--tls-crl` (§11.3).
 
 **Governing principle: reasonable defaults, easy to override for more function or more
 security.** Every default below is the conservative, simple choice that works with no extra flag.

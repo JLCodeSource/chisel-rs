@@ -4,10 +4,11 @@
 
 use std::io;
 use std::net::IpAddr;
+use std::ops::Range;
 use std::time::Duration;
 
 use chisel_core::vpn::{Datagram, DatagramReader, encode_datagram};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 
 /// The `A` record type: IPv4 addresses.
 pub(crate) const A: u16 = 1;
@@ -55,22 +56,14 @@ pub(crate) fn answers(response: &[u8], id: u16, qtype: u16) -> Option<Vec<IpAddr
         // NXDOMAIN, or the resolver failed: no addresses.
         return Some(Vec::new());
     }
-    let questions = u16::from_be_bytes([header[4], header[5]]);
     let records = u16::from_be_bytes([header[6], header[7]]);
-    let mut at = 12;
-    for _ in 0..questions {
-        at = skip_name(response, at)? + 4;
-    }
+    let mut at = skip_questions(response)?;
     let mut found = Vec::new();
     for _ in 0..records {
-        at = skip_name(response, at)?;
-        let fixed = response.get(at..at + 10)?;
-        let rtype = u16::from_be_bytes([fixed[0], fixed[1]]);
-        let class = u16::from_be_bytes([fixed[2], fixed[3]]);
-        let len = usize::from(u16::from_be_bytes([fixed[8], fixed[9]]));
-        let data = response.get(at + 10..at + 10 + len)?;
-        at += 10 + len;
-        if rtype != qtype || class != 1 {
+        let record = record(response, at)?;
+        at = record.data.end;
+        let data = &response[record.data];
+        if record.rtype != qtype || record.class != 1 {
             continue;
         }
         if let Ok(v4) = <[u8; 4]>::try_from(data) {
@@ -80,6 +73,33 @@ pub(crate) fn answers(response: &[u8], id: u16, qtype: u16) -> Option<Vec<IpAddr
         }
     }
     Some(found)
+}
+
+/// Where the first record of `message` starts: past its header and questions.
+fn skip_questions(message: &[u8]) -> Option<usize> {
+    let count = u16::from_be_bytes([*message.get(4)?, *message.get(5)?]);
+    (0..count).try_fold(12, |at, _| Some(skip_name(message, at)? + 4))
+}
+
+/// A resource record: what it is, and where in its message its data lies.
+struct Record {
+    rtype: u16,
+    class: u16,
+    data: Range<usize>,
+}
+
+/// The record at `at`, whole: `None` when `message` ends first.
+fn record(message: &[u8], at: usize) -> Option<Record> {
+    let at = skip_name(message, at)?;
+    let fixed = message.get(at..at + 10)?;
+    let len = usize::from(u16::from_be_bytes([fixed[8], fixed[9]]));
+    let data = at + 10..at + 10 + len;
+    message.get(data.clone())?;
+    Some(Record {
+        rtype: u16::from_be_bytes([fixed[0], fixed[1]]),
+        class: u16::from_be_bytes([fixed[2], fixed[3]]),
+        data,
+    })
 }
 
 /// Where the name at `at` ends: its labels, then a zero or a compression pointer.
@@ -95,6 +115,87 @@ fn skip_name(message: &[u8], mut at: usize) -> Option<usize> {
             l => at += 1 + usize::from(l),
         }
     }
+}
+
+/// Rewrites, in place, the address of every `A` and `AAAA` record of the response `message`
+/// by `map`, which keeps the family (0013 §17.3). Anything else, and a message that does not
+/// parse from there on, is left as it is.
+pub(crate) fn rewrite_addresses(message: &mut [u8], map: impl Fn(IpAddr) -> IpAddr) {
+    // `None`: the message ended early, with nothing more to rewrite.
+    let _ = rewrite_records(message, &map);
+}
+
+fn rewrite_records(message: &mut [u8], map: &impl Fn(IpAddr) -> IpAddr) -> Option<()> {
+    let header: [u8; 12] = message.get(..12)?.try_into().ok()?;
+    if header[2] & 0x80 == 0 {
+        return Some(());
+    }
+    let count = |at: usize| u16::from_be_bytes([header[at], header[at + 1]]);
+    let mut at = skip_questions(message)?;
+    for _ in 0..u32::from(count(6)) + u32::from(count(8)) + u32::from(count(10)) {
+        let Record { rtype, class, data } = record(message, at)?;
+        at = data.end;
+        let data = &mut message[data];
+        if class != 1 {
+            continue;
+        }
+        if rtype == A
+            && let Ok(v4) = <&mut [u8; 4]>::try_from(&mut *data)
+            && let IpAddr::V4(new) = map(IpAddr::from(*v4))
+        {
+            *v4 = new.octets();
+        } else if rtype == AAAA
+            && let Ok(v6) = <&mut [u8; 16]>::try_from(data)
+            && let IpAddr::V6(new) = map(IpAddr::from(*v6))
+        {
+            *v6 = new.octets();
+        }
+    }
+    Some(())
+}
+
+/// `flow`, a DNS flow, with the addresses in what is written to it rewritten by `map`: DNS
+/// over UDP (one `vpn-udp@D` frame per datagram) and over TCP frame a message alike, with a
+/// `u16` length.
+pub(crate) fn rewritten<S>(
+    flow: S,
+    map: impl Fn(IpAddr) -> IpAddr + Send + Sync + 'static,
+) -> DuplexStream
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
+    let (near, far) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let (mut from_flow, mut to_flow) = tokio::io::split(flow);
+        let (mut from_far, mut to_far) = tokio::io::split(near);
+        let questions = async {
+            let _ = tokio::io::copy(&mut from_flow, &mut to_far).await;
+            let _ = to_far.shutdown().await;
+            std::future::pending::<()>().await;
+        };
+        let answers = async {
+            let mut reader = DatagramReader::new(usize::from(u16::MAX));
+            let mut buf = vec![0u8; 16 * 1024];
+            while let Ok(n @ 1..) = from_far.read(&mut buf).await {
+                reader.push(&buf[..n]);
+                while let Some(Datagram::Data(mut message)) = reader.next_datagram() {
+                    rewrite_addresses(&mut message, &map);
+                    let mut frame = Vec::with_capacity(2 + message.len());
+                    encode_datagram(&message, &mut frame);
+                    if to_flow.write_all(&frame).await.is_err() || to_flow.flush().await.is_err() {
+                        return;
+                    }
+                }
+            }
+        };
+        // The flow stays open for answers after the questions end, never the other way.
+        tokio::select! {
+            () = questions => {}
+            () = answers => {}
+        }
+        let _ = to_flow.shutdown().await;
+    });
+    far
 }
 
 /// `name`'s addresses, asked of the resolver at the other end of `flow` (a `vpn-udp@D`
@@ -307,5 +408,45 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(found, vec!["10.0.0.5".parse::<IpAddr>().unwrap()]);
+    }
+
+    /// 0013 §17.3: every `A` and `AAAA` answer is rewritten in place; a question, another
+    /// record type and a broken message are left as they are.
+    #[test]
+    fn address_records_of_a_response_are_rewritten_in_place() {
+        let map = |ip: IpAddr| match ip.to_string().as_str() {
+            "10.0.0.5" => "10.201.0.5".parse().unwrap(),
+            "fd00::5" => "fd09::5".parse().unwrap(),
+            _ => ip,
+        };
+        let q = query(7, "db.example.org", A).unwrap();
+        let six: [u8; 16] = "fd00::5".parse::<std::net::Ipv6Addr>().unwrap().octets();
+        let nine: [u8; 16] = "fd09::5".parse::<std::net::Ipv6Addr>().unwrap().octets();
+        let cname: &[u8] = &[10, 0, 0, 5];
+        let records: [(u16, &[u8]); 4] = [
+            (5, cname),
+            (A, &[10, 0, 0, 5]),
+            (A, &[10, 0, 0, 6]),
+            (AAAA, &six),
+        ];
+        let mut message = response(&q, 0, &records);
+        rewrite_addresses(&mut message, map);
+        let want: [(u16, &[u8]); 4] = [
+            (5, cname),
+            (A, &[10, 201, 0, 5]),
+            (A, &[10, 0, 0, 6]),
+            (AAAA, &nine),
+        ];
+        assert_eq!(message, response(&q, 0, &want));
+
+        for untouched in [q.clone(), message[..message.len() - 3].to_vec(), vec![0; 5]] {
+            let mut copy = untouched.clone();
+            rewrite_addresses(&mut copy, |_| "9.9.9.9".parse().unwrap());
+            if untouched.len() > q.len() {
+                assert_eq!(copy.len(), untouched.len());
+            } else {
+                assert_eq!(copy, untouched);
+            }
+        }
     }
 }

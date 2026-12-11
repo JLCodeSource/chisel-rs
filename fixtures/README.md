@@ -226,3 +226,31 @@ empty struct). Sources are `host:port`, IPv6 bracketed. Payload lengths
 127/128 and 255/256 cross gob's uint encoding boundaries; 9012 is the default
 max. Rust checks the frames in `crates/tunnel/tests/udp_fixtures.rs` and the
 `chisel_tunnel::udp` codec (encode and decode) in `crates/tunnel/tests/udp_gob.rs`.
+
+## fleet_bundle.json (`chisel-rs/fleet-bundle/v1`)
+
+Source of truth: decision 0015 §5, §10 and question 7. Go chisel has no counterpart, so the
+independent reference is OpenSSH: every signature here was made by `ssh-keygen -Y sign`
+(ed25519) or, for `sk-ssh-ed25519`, assembled around an `openssl` ed25519 signature and
+accepted by `ssh-keygen -Y verify`. The private keys were thrown away. Test:
+`crates/core/tests/fleet_bundle.rs`.
+
+```json
+{ "schema": "chisel-rs/fleet-bundle/v1", "domain": "chisel.test", "node": "SHA256:...",
+  "keys": {"<name>": "<public key line>"},
+  "canonical": [ {"name": "...", "input": "...", "canonical": "..."} | {"name", "input", "error": true} ],
+  "bundles": [ <bundle>, ... ],
+  "untouched": {"public_key": "...", "document": {...}} }
+```
+
+Canonical JSON: object keys sorted by their UTF-8 bytes (code point order, not UTF-16 as RFC
+8785), no whitespace, UTF-8, integers from -2^63 to 2^64-1 only. Strings escape `"`, `\\` and
+controls below U+0020 (`\b \t \n \f \r`, else lowercase `\u00xx`); all else is raw. Duplicate
+keys, fractions, exponents, `-0` and trailing data are refused.
+
+A `<bundle>` has `name`, `signers` (names in `keys`), `document` (the signed bundle),
+`signed_bytes` (the canonical JSON of `document` without `signatures`: what is signed, with
+no trailing newline) and `hash` (`sha256:<hex>` of it, the next bundle's `prev`).
+`issued` and `not_after` are RFC 3339 in UTC with `Z`; `prev` is `null` in a node's first
+bundle. `untouched` holds an `sk` signature made without the user-presence flag, which a node
+refuses.

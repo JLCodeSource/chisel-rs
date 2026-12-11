@@ -23,7 +23,7 @@ use chisel_tunnel::socks_relay::{self, Authenticator, OpenFailure};
 use chisel_tunnel::socks_udp::{self, READY, UDP_DESTINATION, parse_datagram};
 use chisel_tunnel::udp::Limits;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream, WriteHalf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
@@ -37,20 +37,34 @@ const PIPE: usize = 64 * 1024;
 /// Serve SOCKS5 `CONNECT`s on `listener`, and `UDP ASSOCIATE` relays on a UDP socket beside it,
 /// until the listener fails; dropping the future ends every connection.
 pub async fn serve_socks(listener: TcpListener, offers: Arc<Offers>, log: Logger) {
-    let udp = match listener.local_addr() {
-        Ok(addr) => match chisel_tunnel::listen::udp(&addr.to_string()).await {
-            Ok(udp) => Some(udp),
-            Err(e) => {
+    let udp = match udp_beside(&listener).await {
+        Ok(udp) => Some(udp),
+        Err(e) => {
+            if let Ok(addr) = listener.local_addr() {
                 info!(
                     log,
                     "vpn: offer proxy: SOCKS5 UDP unavailable on {addr}: {e}"
                 );
-                None
             }
-        },
-        Err(_) => None,
+            None
+        }
     };
-    let limits = socks_udp::limits_from_env(&|k| std::env::var(k).ok());
+    serve_socks_over(listener, udp, offers, log).await;
+}
+
+/// The UDP socket on `listener`'s own port, for its `UDP ASSOCIATE` relays.
+async fn udp_beside(listener: &TcpListener) -> io::Result<UdpSocket> {
+    chisel_tunnel::listen::udp(&listener.local_addr()?.to_string()).await
+}
+
+/// [`serve_socks`] on sockets already bound; without `udp`, `CONNECT` only.
+async fn serve_socks_over(
+    listener: TcpListener,
+    udp: Option<UdpSocket>,
+    offers: Arc<Offers>,
+    log: Logger,
+) {
+    let limits = socks_udp::limits();
     let relay_log = log.clone();
     let say: socks_relay::Log =
         Arc::new(move |line: &str| debug!(relay_log, "vpn: offer proxy: {line}"));
@@ -419,12 +433,54 @@ mod tests {
         Arc<crate::offer_flows::tests::Fake>,
         impl Drop,
     ) {
+        proxy_picking(socks, any_port, (offers, fake, attached)).await
+    }
+
+    /// A TCP listener on a port the system picks.
+    fn any_port() -> std::net::TcpListener {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap()
+    }
+
+    /// [`proxy_over`] on a listener from `ports`.
+    async fn proxy_picking(
+        socks: bool,
+        mut ports: impl FnMut() -> std::net::TcpListener,
+        (offers, fake, attached): (
+            Offers,
+            Arc<crate::offer_flows::tests::Fake>,
+            crate::offer_flows::Attachment,
+        ),
+    ) -> (
+        std::net::SocketAddr,
+        Arc<crate::offer_flows::tests::Fake>,
+        impl Drop,
+    ) {
         let offers = Arc::new(offers);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut next = || {
+            let listener = ports();
+            listener.set_nonblocking(true).unwrap();
+            TcpListener::from_std(listener).unwrap()
+        };
+        // Windows reserves port ranges per protocol, so a port TCP was given may be closed to
+        // UDP. Those passed over stay bound, so the system does not offer one again.
+        let mut passed_over = Vec::new();
+        let (listener, udp) = loop {
+            let listener = next();
+            if !socks {
+                break (listener, None);
+            }
+            match udp_beside(&listener).await {
+                Ok(udp) => break (listener, Some(udp)),
+                Err(e) => {
+                    passed_over.push(listener);
+                    assert!(passed_over.len() < 1000, "no port free for UDP too: {e}");
+                }
+            }
+        };
         let addr = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
             if socks {
-                serve_socks(listener, offers, quiet()).await
+                serve_socks_over(listener, udp, offers, quiet()).await
             } else {
                 serve_http(listener, offers, quiet()).await
             }
@@ -580,18 +636,7 @@ mod tests {
         assert_eq!(socks_connect(addr, "8.8.8.8:53").await.0, 3);
         let (addr2, _f, _g2) = proxy(true, &[]).await;
         assert_eq!(socks_connect(addr2, "10.8.0.7:22").await.0, 2);
-        let mut conn = TcpStream::connect(addr).await.unwrap();
-        conn.write_all(&[5, 1, 0]).await.unwrap();
-        let mut method = [0u8; 2];
-        conn.read_exact(&mut method).await.unwrap();
-        let name = b"db.internal";
-        let mut req = vec![5, 1, 0, 3, name.len() as u8];
-        req.extend(name);
-        req.extend(22u16.to_be_bytes());
-        conn.write_all(&req).await.unwrap();
-        let mut reply = [0u8; 10];
-        conn.read_exact(&mut reply).await.unwrap();
-        assert_eq!(reply[1], 8);
+        assert_eq!(socks_connect_name(addr, "db.internal", 22).await.0, 8);
         assert!(fake.opened.lock().unwrap().is_empty());
     }
 
@@ -648,6 +693,12 @@ mod tests {
         conn.write_all(&[5, 1, 0]).await.unwrap();
         let mut method = [0u8; 2];
         conn.read_exact(&mut method).await.unwrap();
+        let relay = relay_address(&mut conn).await;
+        (conn, relay)
+    }
+
+    /// A `UDP ASSOCIATE` on a greeted connection: the relay's address, from the reply.
+    async fn relay_address(conn: &mut TcpStream) -> std::net::SocketAddr {
         conn.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
             .await
             .unwrap();
@@ -655,7 +706,7 @@ mod tests {
         conn.read_exact(&mut reply).await.unwrap();
         assert_eq!(reply[1], 0, "UDP ASSOCIATE refused: {reply:?}");
         let port = u16::from_be_bytes([reply[8], reply[9]]);
-        (conn, std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+        std::net::SocketAddr::from(([127, 0, 0, 1], port))
     }
 
     /// A SOCKS5 UDP datagram to the IPv4 `dst`.
@@ -669,6 +720,23 @@ mod tests {
         packet.extend(dst.port().to_be_bytes());
         packet.extend(payload);
         packet
+    }
+
+    /// crs-q330: a port that is free for TCP may not be for UDP (Windows reserves port ranges
+    /// per protocol), so the test proxy must listen on one that is free for both.
+    #[tokio::test]
+    async fn socks_udp_test_proxy_passes_over_a_port_that_udp_cannot_have() {
+        let tcp_only = any_port();
+        // Held here, or already by someone else: either way UDP cannot have it.
+        let _held = std::net::UdpSocket::bind(tcp_only.local_addr().unwrap());
+        let mut first = Some(tcp_only);
+        let (addr, _fake, _g) = proxy_picking(
+            true,
+            move || first.take().unwrap_or_else(any_port),
+            offering(&["@local -> 10.8.0.0/16"], 8),
+        )
+        .await;
+        associate(addr).await;
     }
 
     /// 0013 §5: a SOCKS5 `UDP ASSOCIATE` relays datagrams into an offer, through a
@@ -903,14 +971,8 @@ mod tests {
         let associate_as = |user: &'static str, pass: &'static str| async move {
             let mut ctl = TcpStream::connect(addr).await.unwrap();
             socks_login(&mut ctl, &[2], Some((user, pass))).await;
-            ctl.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
-                .await
-                .unwrap();
-            let mut reply = [0u8; 10];
-            ctl.read_exact(&mut reply).await.unwrap();
-            assert_eq!(reply[1], 0);
-            let port = u16::from_be_bytes([reply[8], reply[9]]);
-            (ctl, std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+            let relay = relay_address(&mut ctl).await;
+            (ctl, relay)
         };
         let (bob, bob_relay) = associate_as("bob", "hunter2").await;
         app.send_to(&udp_packet("10.8.0.7:80", b"x"), bob_relay)

@@ -31,6 +31,10 @@ const CODE_REFUSED: u32 = 1;
 /// How many connections may be mid-handshake or unattached at once (0008 §9).
 const MAX_UNATTACHED: usize = 64;
 
+/// How many streams an attached peer may hold open: one per tunnel or UDP flow. Before the
+/// attach only the transport's few are allowed.
+const ATTACHED_STREAMS: u32 = 4096;
+
 /// quinn's keepalive and idle timeout (0008 §6): NAT mappings stay open, a dead path is noticed.
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
 const MAX_IDLE: Duration = Duration::from_secs(60);
@@ -150,10 +154,17 @@ pub enum OpenError {
     Transport(String),
 }
 
+impl OpenError {
+    fn transport(e: impl std::fmt::Display) -> OpenError {
+        OpenError::Transport(e.to_string())
+    }
+}
+
 /// Opens a tunnel to `dest` over an attached connection and waits for the exit side's answer.
 pub async fn open_tunnel(conn: &quinn::Connection, dest: &str) -> Result<TunnelStream, OpenError> {
-    let transport = |e: &dyn std::fmt::Display| OpenError::Transport(e.to_string());
-    let (send, mut recv) = open_request(conn, dest).await.map_err(|e| transport(&e))?;
+    let (send, mut recv) = open_request(conn, dest)
+        .await
+        .map_err(OpenError::transport)?;
     read_answer(&mut recv).await?;
     Ok(tokio::io::join(recv, send))
 }
@@ -181,6 +192,19 @@ impl Path {
     pub async fn open_flow(&self, dest: &str) -> Result<crate::quic_flows::FlowStream, OpenError> {
         open_flow(&self.conn, &self.mux, dest).await
     }
+
+    /// A SOCKS UDP association: a flow carrying the `socks-udp-v1` frames, one per datagram.
+    /// The exit side's yes stands for its `READY` marker, which is handed out first here, so
+    /// the entry side reads the flow as it reads the channel.
+    pub async fn open_socks_udp(
+        &self,
+    ) -> Result<crate::Prefixed<crate::quic_flows::FlowStream>, OpenError> {
+        let flow = self.open_flow(crate::socks_udp::UDP_DESTINATION).await?;
+        Ok(crate::Prefixed::with_prefix(
+            crate::socks_udp::READY.to_vec(),
+            flow,
+        ))
+    }
 }
 
 /// Opens a stream and sends the tunnel header for `dest`.
@@ -197,40 +221,44 @@ async fn open_request(
 
 /// Reads the exit side's answer: `Ok` on yes, `Refused` with its text on no.
 async fn read_answer(recv: &mut quinn::RecvStream) -> Result<(), OpenError> {
-    let transport = |e: &dyn std::fmt::Display| OpenError::Transport(e.to_string());
     let mut status = [0u8; 1];
     recv.read_exact(&mut status)
         .await
-        .map_err(|e| transport(&e))?;
+        .map_err(OpenError::transport)?;
     if status[0] == TUNNEL_OK {
         return Ok(());
     }
     let mut len = [0u8; 2];
-    recv.read_exact(&mut len).await.map_err(|e| transport(&e))?;
+    recv.read_exact(&mut len)
+        .await
+        .map_err(OpenError::transport)?;
     let mut text = vec![0u8; usize::from(u16::from_be_bytes(len)).min(MAX_REASON)];
     recv.read_exact(&mut text)
         .await
-        .map_err(|e| transport(&e))?;
+        .map_err(OpenError::transport)?;
     Err(OpenError::Refused(
         String::from_utf8_lossy(&text).into_owned(),
     ))
 }
 
-/// Opens a UDP flow to `dest` (ending in `/udp`) over an attached connection: the exit side's
+/// Opens a UDP flow to `dest` (ending in `/udp`, or a SOCKS UDP association) over an attached connection: the exit side's
 /// answer, then datagrams through `mux`. `Transport` also when the path carries no datagrams.
 pub async fn open_flow(
     conn: &quinn::Connection,
     mux: &crate::quic_flows::FlowMux,
     dest: &str,
 ) -> Result<crate::quic_flows::FlowStream, OpenError> {
-    let transport = |e: &dyn std::fmt::Display| OpenError::Transport(e.to_string());
     if conn.max_datagram_size().is_none() {
         return Err(OpenError::Transport("datagrams are not available".into()));
     }
-    let (send, mut recv) = open_request(conn, dest).await.map_err(|e| transport(&e))?;
+    let (send, mut recv) = open_request(conn, dest)
+        .await
+        .map_err(OpenError::transport)?;
     read_answer(&mut recv).await?;
     let mut id = [0u8; crate::quic_flows::ID_LEN];
-    recv.read_exact(&mut id).await.map_err(|e| transport(&e))?;
+    recv.read_exact(&mut id)
+        .await
+        .map_err(OpenError::transport)?;
     let mut flow = mux.register(u32::from_be_bytes(id));
     flow.bind_setup(send, recv);
     Ok(flow)
@@ -421,6 +449,7 @@ async fn accept_loop(
             drop(permit);
             match outcome {
                 Ok((session, control)) => {
+                    conn.set_max_concurrent_bi_streams(ATTACHED_STREAMS.into());
                     let _ = events.send(Event::Attached(Attached {
                         session,
                         remote,
@@ -876,6 +905,23 @@ mod tests {
         a.read_exact(&mut x).await.unwrap();
         b.read_exact(&mut y).await.unwrap();
         assert_eq!((&x, &y), (b"a", b"bb"));
+    }
+
+    /// SSH puts no small cap on the channels a session holds open, so an attached connection
+    /// must not either: a browser behind a SOCKS remote holds dozens of tunnels at once.
+    #[tokio::test]
+    async fn an_attached_connection_holds_many_tunnels_open_at_once() {
+        let (_l, conn) = attached_with_handler().await;
+        let mut open = Vec::new();
+        for n in 0..64 {
+            let tunnel = tokio::time::timeout(
+                Duration::from_secs(5),
+                open_tunnel(&conn, &format!("t{n}:1")),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("tunnel {n} waited for stream credit"));
+            open.push(tunnel.unwrap());
+        }
     }
 
     #[tokio::test]

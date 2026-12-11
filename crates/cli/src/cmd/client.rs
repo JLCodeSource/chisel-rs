@@ -15,6 +15,9 @@ use super::{chain, headers, wait_or_interrupt};
 #[derive(Args, Debug, Clone)]
 #[command(override_usage = "chisel client [options] <server> <remote> [remote] ...")]
 pub struct ClientArgs {
+    /// Read settings from this config file (decision 0015 §17); flags win.
+    #[arg(long)]
+    pub config: Option<String>,
     /// URL of the chisel server.
     #[arg(value_name = "server")]
     pub server: String,
@@ -102,7 +105,8 @@ pub struct ClientArgs {
     /// A network to offer to the server, as `NET[:PORTS][/PROTO][@RESOLVER+DOMAIN][~KIND[=TYPE]]`
     /// (repeatable): the server's proxies and other VPN clients may then reach it through this
     /// client (decision 0013). `~mdns,ssdp` asks for the discovery relay, off unless the server's
-    /// rule allows it. Needs `--extended`.
+    /// rule allows it. `REAL=NET` offers the local network REAL under the range NET, so two sites
+    /// with the same LAN can both be offered. Needs `--extended`.
     #[arg(long)]
     pub vpn_offer: Vec<String>,
     /// Consume discovery: the IPv4 address of the local interface to put the offering clients'

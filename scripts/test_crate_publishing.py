@@ -15,6 +15,7 @@ import re
 import tomllib
 import unittest
 
+from cargo_manifest import dependency_tables
 from workflow_jobs import ROOT, workflow
 
 REPOSITORY = "https://github.com/JLCodeSource/chisel-rs"
@@ -65,12 +66,6 @@ def crates():
     yield RUSSH, "chisel-rs-russh", "Apache-2.0"
 
 
-def dependency_tables(manifest):
-    for key in ("dependencies", "dev-dependencies", "build-dependencies"):
-        yield key, manifest.get(key, {})
-    for target, table in manifest.get("target", {}).items():
-        for key in ("dependencies", "dev-dependencies", "build-dependencies"):
-            yield f"target.{target}.{key}", table.get(key, {})
 
 
 def packaged(crate):

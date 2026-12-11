@@ -109,10 +109,18 @@ pub mod log {
 #[cfg(feature = "ext")]
 pub mod ext {
     pub use chisel_core::ext::{
-        API_LEVEL, AuthMethod, BoxFuture, Capability, Decision, Error, ExtChannel, MAX_CHANNELS,
-        MAX_PAYLOAD, PolicyView, Principal, Refusal, RefusalCode, Reply, Section, SectionSpec,
-        ServerExtension, SessionCtx, SessionFacts,
+        API_LEVEL, AuditEvent, AuditOutcome, AuthMethod, BoxFuture, Capability, Counter, Decision,
+        Error, ExtChannel, ExtensionInfo, MAX_CHANNELS, MAX_PAYLOAD, OnDisable, PolicyView,
+        Principal, Refusal, RefusalCode, Reply, Section, SectionSpec, ServerExtension, SessionCtx,
+        SessionFacts,
     };
+
+    /// The shared evaluator: rules, lists and the one function that decides a flow.
+    pub mod policy {
+        pub use chisel_core::ext::policy::{
+            Consumer, Denial, Flow, Lists, Proto, Rule, evaluate, parse_lists,
+        };
+    }
 }
 
 // With the `ext` feature off the module does not exist; this fails to compile unless so.

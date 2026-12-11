@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use chisel_core::BUILD_VERSION;
 use chisel_core::duration::{env_duration, format_duration};
 use chisel_core::extensions::{Answer, Capability, Extensions, Negotiation, Offer};
-use chisel_core::identities;
+use chisel_core::identities::{self, PeerCert};
 use chisel_core::mappings::Proto;
 use chisel_core::mappings::wire as mappings_wire;
 use chisel_core::remote::{Remote, l4_proto};
@@ -29,7 +29,7 @@ use crate::acme::Manager;
 use crate::env;
 use crate::handshake::{channel_allowed, check_config, version_mismatch};
 use crate::http::{Backend, Head, RequestLog, Route, reject, serve_plain};
-use crate::identities::{Identities, Principal, VpnGrant};
+use crate::identities::{CertLookup, CertPrincipal, Identities, Principal, VpnGrant};
 use crate::log::{debug, info};
 use crate::offer_flows::{Flow as HubFlow, FlowError, Origin as HubOrigin};
 use crate::reverse::bind_reverse;
@@ -151,6 +151,8 @@ pub struct Options {
     pub identities: Option<Arc<Identities>>,
     /// Dynamic mappings (decision 0011): `Some` in extension mode unless `--no-mappings`.
     pub mappings: Option<Arc<crate::mappings::Hub>>,
+    /// `--invites` (decision 0015 §16): new boxes may join. `None`: off.
+    pub(crate) joins: Option<Arc<crate::join::Joins>>,
     /// `--vpn` (decision 0007): where packets that pass policy go. `None`: no VPN.
     pub vpn: Option<Egress>,
     /// `--vpn-dns` (decision 0007 §3): resolvers for identities that name none.
@@ -222,6 +224,7 @@ impl Default for Options {
             users: Arc::default(),
             identities: None,
             mappings: None,
+            joins: None,
             vpn: None,
             vpn_dns: Vec::new(),
             vpn_offers: None,
@@ -245,6 +248,13 @@ struct Origin {
     stop: Stop,
     /// The TLS key-exchange group the connection negotiated; `None` without TLS.
     tls_group: Option<String>,
+    /// The leaf of the client certificate the TLS layer verified; `None` without one.
+    peer_cert: Option<PeerCert>,
+}
+
+/// The client certificate `conn` verified, if the client presented one (decision 0006 §11.2).
+fn peer_cert(conn: &tokio_rustls::rustls::ServerConnection) -> Option<PeerCert> {
+    PeerCert::from_der(conn.peer_certificates()?.first()?).ok()
 }
 
 /// The name of the TLS key-exchange group `conn` negotiated, as `X25519MLKEM768`.
@@ -287,6 +297,7 @@ async fn connection(
         pending,
         stop,
         tls_group: None,
+        peer_cert: None,
     };
     match options.tls.clone() {
         Some(Tls::Static(live)) => {
@@ -299,6 +310,7 @@ async fn connection(
             .map_err(|e| e.to_string())?;
             let origin = Origin {
                 tls_group: tls_group(tls.get_ref().1),
+                peer_cert: peer_cert(tls.get_ref().1),
                 ..origin
             };
             session(config, tls, options, origin).await
@@ -312,6 +324,7 @@ async fn connection(
             Some(tls) => {
                 let origin = Origin {
                     tls_group: tls_group(tls.get_ref().1),
+                    peer_cert: peer_cert(tls.get_ref().1),
                     ..origin
                 };
                 session(config, tls, options, origin).await
@@ -350,6 +363,7 @@ where
         pending,
         mut stop,
         tls_group,
+        peer_cert,
     } = origin;
     let mut stream = Prefixed::new(stream);
     let head = tokio::select! {
@@ -387,7 +401,7 @@ where
     // guard goes with the session, so a session that outlives the server logs it then.
     let hijacked = Hijacked(request);
     tokio::select! {
-        ended = tunnel_session(config, stream, &key, options, id, Source { peer, ip, pending, tls_group }, hijacked) => ended,
+        ended = tunnel_session(config, stream, &key, options, id, Source { peer, ip, pending, tls_group, peer_cert }, hijacked) => ended,
         () = stopped(&mut stop) => Ok(()),
     }
 }
@@ -417,6 +431,7 @@ struct Source {
     ip: Option<std::net::IpAddr>,
     pending: Option<crate::throttle::Pending>,
     tls_group: Option<String>,
+    peer_cert: Option<PeerCert>,
 }
 
 /// One chisel WebSocket session, from the upgrade to the SSH connection closing.
@@ -431,6 +446,7 @@ async fn tunnel_session<S>(
         ip,
         pending,
         tls_group,
+        peer_cert,
     }: Source,
     hijacked: Hijacked,
 ) -> Result<(), String>
@@ -464,7 +480,11 @@ where
             ip,
             pending,
             user: None,
+            joining: None,
             identity: None,
+            conn_cert: peer_cert,
+            cert_login: None,
+            proxy_noted: false,
             phase: Phase::AwaitingConfig,
             agreed: Extensions::default(),
             vpn_mtu: None,
@@ -527,12 +547,19 @@ async fn config_deadline(
 
 /// Go's `Open (user=... addr=... remotes=...)` line, logged once a config is accepted. A key
 /// session adds `key=<fingerprint>` after the user (decision 0006 §5).
-fn open_line(user: Option<&User>, key: Option<&str>, addr: &str, remotes: &[Remote]) -> String {
+fn open_line(
+    user: Option<&User>,
+    key: Option<&str>,
+    bound_sha256: Option<&str>,
+    addr: &str,
+    remotes: &[Remote],
+) -> String {
     let user = user.map_or("-", |u| u.name.as_str());
     let key = key.map_or(String::new(), |k| format!(" key={k}"));
+    let bound = bound_sha256.map_or(String::new(), |c| format!(" cert={c}"));
     let remotes: Vec<_> = remotes.iter().map(Remote::encode).collect();
     format!(
-        "Open (user={user}{key} addr={addr} remotes={})",
+        "Open (user={user}{key}{bound} addr={addr} remotes={})",
         remotes.join(",")
     )
 }
@@ -606,8 +633,16 @@ struct ChiselHandler {
     pending: Option<crate::throttle::Pending>,
     /// The authenticated password user; `None` when authentication is off or by key.
     user: Option<User>,
+    /// The invite secret of an enrolment session (decision 0015 §16), which may only join.
+    joining: Option<String>,
     /// The key identity, for a session authenticated by key (decision 0006 §4).
     identity: Option<Principal>,
+    /// The client certificate the TLS layer verified on this connection (decision 0006 §11.2).
+    conn_cert: Option<PeerCert>,
+    /// What the certificate bound this session to, once it signed in by it.
+    cert_login: Option<CertPrincipal>,
+    /// Whether the missing-certificate line (decision 0006 §11.4) was logged for this connection.
+    proxy_noted: bool,
     phase: Phase,
     /// The extensions agreed in `config` (decision 0005); empty in compatible mode.
     agreed: Extensions,
@@ -655,6 +690,18 @@ impl ChiselHandler {
         GlobalRequestReply::Failure(msg.into_bytes())
     }
 
+    /// The one request of an enrolment session: `fleet-join@D` (decision 0015 §16).
+    fn join(&self, secret: &str, name: &str, data: &[u8]) -> GlobalRequestReply {
+        let reply = match &self.options.joins {
+            Some(joins) if joins.request_name() == name => joins.redeem(secret, data, &self.peer),
+            _ => Err("an invite only joins".to_string()),
+        };
+        match reply {
+            Ok(answer) => GlobalRequestReply::Success(answer),
+            Err(text) => GlobalRequestReply::Failure(text.into_bytes()),
+        }
+    }
+
     /// The `config` request: validate it, start the reverse listeners, reply.
     async fn handle_config(
         &mut self,
@@ -662,7 +709,7 @@ impl ChiselHandler {
         handle: server::Handle,
     ) -> GlobalRequestReply {
         let id = self.id;
-        if self.identity.is_some() && !negotiates_identity(payload) {
+        if self.identity.is_some() && !negotiates_identity(payload, self.identity_capability()) {
             // Decision 0006 §4: a key session must agree on `identity`; close it.
             let handle = handle.clone();
             self.spawn(async move { hang_up(&handle).await });
@@ -684,7 +731,11 @@ impl ChiselHandler {
             "session#{id}: {}",
             open_line(
                 acl.as_ref(),
-                self.identity.as_ref().map(|p| p.fingerprint.as_str()),
+                self.identity
+                    .as_ref()
+                    .map(|p| p.fingerprint.as_str())
+                    .filter(|k| !k.is_empty()),
+                self.cert_login.as_ref().map(|c| c.fingerprint.as_str()),
                 &self.peer,
                 &cfg.remotes
             )
@@ -716,6 +767,12 @@ impl ChiselHandler {
         }
         let (reply, agreed) = self.answer(payload).await;
         self.agreed = agreed.clone();
+        #[cfg(feature = "ext")]
+        if let Some(ext) = &self.ext {
+            for job in ext.supervise(&handle) {
+                self.spawn(job);
+            }
+        }
         if agreed.version(mappings_wire::CAPABILITY.name).is_some() {
             self.start_mappings(handle);
         }
@@ -786,12 +843,15 @@ impl ChiselHandler {
         ours.capabilities
             .iter()
             .filter(|c| c.name != identities::CAPABILITY.name || self.identity.is_some())
+            .map(|c| match c.name == identities::CAPABILITY.name {
+                true => self.identity_capability(),
+                false => *c,
+            })
             .filter(|c| c.name != mappings_wire::CAPABILITY.name || self.mapping_policy().is_some())
             .filter(|c| c.name != vpn::OFFER_CAPABILITY.name || self.options.vpn_offers.is_some())
             .filter(|c| c.name != chisel_core::quic::CAPABILITY.name || self.options.quic.is_some())
             // An extension of the extension API agrees through its own `accept`.
             .filter(|c| !self.is_extension(c.name))
-            .copied()
             .collect()
     }
 
@@ -846,6 +906,20 @@ impl ChiselHandler {
         );
     }
 
+    /// The version of `identity` this session may agree: 2 once a client certificate bound it
+    /// (a change of meaning), else 1, so a key session behaves as it always did (§11.2).
+    fn identity_capability(&self) -> Capability {
+        let versions: &'static [u32] = if self.cert_login.is_some() {
+            &[2]
+        } else {
+            &[1]
+        };
+        Capability {
+            versions,
+            ..identities::CAPABILITY
+        }
+    }
+
     /// The session's mapping permission: a key identity's `mappings`, on a server with
     /// mappings on (decision 0011 §2, §6).
     fn mapping_policy(&self) -> Option<chisel_core::mappings::MappingPolicy> {
@@ -878,7 +952,10 @@ impl ChiselHandler {
                 name: principal.name.clone(),
                 key: principal.fingerprint.clone(),
             };
-            answer.data.insert(name.to_owned(), data.to_value());
+            let bound = self.cert_login.as_ref().map(|c| c.fingerprint.as_str());
+            answer
+                .data
+                .insert(name.to_owned(), data.to_value_bound(bound));
         }
     }
 }
@@ -1007,6 +1084,7 @@ impl ChiselHandler {
     /// Who this session is, for audit lines (decision 0006 §8).
     fn who(&self) -> String {
         match (&self.identity, &self.user) {
+            (Some(p), _) if p.fingerprint.is_empty() => format!("{} (certificate)", p.name),
             (Some(p), _) => format!("{} (key {})", p.name, p.fingerprint),
             (None, Some(u)) => format!("user {}", u.name),
             (None, None) => "anonymous".into(),
@@ -1419,9 +1497,9 @@ impl ChiselHandler {
 
 /// Whether `payload`, a `config` request, agrees on `identity`: by the same selection as the
 /// answer, so the two cannot disagree.
-fn negotiates_identity(payload: &[u8]) -> bool {
+fn negotiates_identity(payload: &[u8], capability: Capability) -> bool {
     Offer::from_config(payload).is_some_and(|offer| {
-        Answer::select(&offer, &[identities::CAPABILITY], None)
+        Answer::select(&offer, &[capability], None)
             .accept
             .contains_key(identities::CAPABILITY.name)
     })
@@ -1449,7 +1527,7 @@ async fn keep_alive(
 }
 
 /// Close the connection from the server side, with no reason given.
-async fn hang_up(handle: &server::Handle) {
+pub(crate) async fn hang_up(handle: &server::Handle) {
     let _ = handle
         .disconnect(russh::Disconnect::ByApplication, String::new(), "en".into())
         .await;
@@ -1459,16 +1537,18 @@ impl ChiselHandler {
     /// An authfile reload may remove the user after it authenticated. Go closes such a session
     /// (`server_handler.go:72-80`); returns whether this one was closed.
     fn close_if_user_removed(&self, session: &mut Session) -> Result<bool, russh::Error> {
-        if let Some(principal) = &self.identity {
-            if self.still_owns(principal) {
+        if let Some(held) = self.held() {
+            let line = self
+                .options
+                .identities
+                .as_ref()
+                .map_or(Some("the identities index is gone".to_owned()), |ids| {
+                    held.revoked(ids)
+                });
+            let Some(line) = line else {
                 return Ok(false);
-            }
-            info!(
-                self.options.log,
-                "session#{}: {}",
-                self.id,
-                revoked(principal)
-            );
+            };
+            info!(self.options.log, "session#{}: {line}", self.id);
             session.disconnect(russh::Disconnect::ByApplication, "", "en")?;
             return Ok(true);
         }
@@ -1504,11 +1584,66 @@ impl ChiselHandler {
             .is_some_and(|ids| !ids.is_empty())
     }
 
-    /// Whether the key of `principal` still belongs to its identity (decision 0006 §5).
-    fn still_owns(&self, principal: &Principal) -> bool {
-        self.options.identities.as_ref().is_some_and(|ids| {
-            ids.owner(&principal.fingerprint).as_deref() == Some(principal.name.as_str())
-        })
+    /// A copy of the identity named `name` in the current index.
+    fn identity_named(&self, name: &str) -> Option<identities::Identity> {
+        self.options.identities.as_ref()?.get(name)
+    }
+
+    /// What this connection's client certificate binds to; `None` without one, or without
+    /// identities.
+    fn bound_peer(&self) -> Option<CertLookup> {
+        let (cert, ids) = (self.conn_cert.as_ref()?, self.options.identities.as_ref()?);
+        Some(ids.find_cert(cert))
+    }
+
+    /// Decision 0006 §11.4: `name` is an identity that signs in by certificate, and this
+    /// connection has none, as behind a TLS-terminating proxy or over `ws://`. Said once per
+    /// connection; a name that is no such identity says nothing.
+    fn note_missing_certificate(&mut self, name: &str) {
+        if self.proxy_noted {
+            return;
+        }
+        let binds = self
+            .identity_named(name)
+            .is_some_and(|i| !i.certs.is_empty());
+        if binds {
+            self.proxy_noted = true;
+            info!(
+                self.options.log,
+                "identity {name:?} needs a client certificate but this connection has none \
+                 (a TLS-terminating proxy?)"
+            );
+        }
+    }
+
+    /// The second factor of a key login (decision 0006 §11.2): an identity that lists
+    /// certificates needs the connection's certificate to bind it too, unless `require` is
+    /// `any`; when it does bind it, the session records that. The refusal otherwise.
+    fn cert_factor(&mut self, user: &str, principal: &Principal) -> Result<(), Auth> {
+        let identity = self.identity_named(&principal.name);
+        let Some(identity) = identity.filter(|i| !i.certs.is_empty()) else {
+            return Ok(());
+        };
+        let bound = match self.bound_peer() {
+            Some(CertLookup::Bound(p)) if p.name == principal.name => Some(p),
+            _ => None,
+        };
+        if bound.is_none() && !identity.require_any {
+            if self.conn_cert.is_none() {
+                self.note_missing_certificate(&principal.name);
+            } else {
+                info!(
+                    self.options.log,
+                    "Login failed for key {} as identity {}: its client certificate does not bind it ({})",
+                    principal.fingerprint,
+                    principal.name,
+                    self.peer
+                );
+            }
+            return Err(self.login_refused(user));
+        }
+        self.cert_login = bound;
+        Ok(())
     }
 
     /// The live ACL this session is checked against: the password user's, or the identity's
@@ -1565,27 +1700,23 @@ impl ChiselHandler {
     /// reload from now on; `None` for a session with no identity.
     fn identity_changes(
         &self,
-    ) -> Option<(
-        Principal,
-        Arc<Identities>,
-        tokio::sync::watch::Receiver<u64>,
-    )> {
-        let (principal, ids) = (self.identity.clone()?, self.options.identities.clone()?);
+    ) -> Option<(Held, Arc<Identities>, tokio::sync::watch::Receiver<u64>)> {
+        let (held, ids) = (self.held()?, self.options.identities.clone()?);
         let mut changed = ids.subscribe();
         changed.mark_unchanged();
-        Some((principal, ids, changed))
+        Some((held, ids, changed))
     }
 
     /// Close the session as soon as a reload takes its key away (decision 0006 §5).
     fn watch_revocation(&mut self, session: &Session) {
-        let Some((principal, ids, mut changed)) = self.identity_changes() else {
+        let Some((held, ids, mut changed)) = self.identity_changes() else {
             return;
         };
         let (handle, log, id) = (session.handle(), self.options.log.clone(), self.id);
         self.spawn(async move {
             while changed.changed().await.is_ok() {
-                if ids.owner(&principal.fingerprint).as_deref() != Some(principal.name.as_str()) {
-                    info!(log, "session#{id}: {}", revoked(&principal));
+                if let Some(line) = held.revoked(&ids) {
+                    info!(log, "session#{id}: {line}");
                     hang_up(&handle).await;
                     return;
                 }
@@ -1598,9 +1729,10 @@ impl ChiselHandler {
     /// On every identities reload, close the VPN flows the identity's new policy no longer
     /// allows (crs-wwxa.21); a removed identity has none, and is hung up by `watch_revocation`.
     fn watch_flows(&mut self) {
-        let Some((principal, ids, mut changed)) = self.identity_changes() else {
+        let Some((held, ids, mut changed)) = self.identity_changes() else {
             return;
         };
+        let principal = held.principal;
         let (flows, log, id, who) = (
             self.live_flows.clone(),
             self.options.log.clone(),
@@ -1621,12 +1753,43 @@ impl ChiselHandler {
     }
 }
 
-/// The log line for a session whose key was revoked.
-fn revoked(principal: &Principal) -> String {
-    format!(
-        "key {} for identity {} was revoked; closing",
-        principal.fingerprint, principal.name
-    )
+/// What a session signed in with: its identity, and the client certificate when that bound it.
+/// A reload can take either away (decision 0006 §5, §11.3).
+#[derive(Clone)]
+struct Held {
+    principal: Principal,
+    /// The client certificate the session signed in by, if it did.
+    peer: Option<PeerCert>,
+}
+
+impl Held {
+    /// The log line that closes the session if `ids` no longer grants what it signed in with.
+    fn revoked(&self, ids: &Identities) -> Option<String> {
+        let Principal { name, fingerprint } = &self.principal;
+        if !fingerprint.is_empty() && ids.owner(fingerprint).as_deref() != Some(name.as_str()) {
+            return Some(format!(
+                "key {fingerprint} for identity {name} was revoked; closing"
+            ));
+        }
+        let peer = self.peer.as_ref()?;
+        match ids.find_cert(peer) {
+            CertLookup::Bound(p) if p.name == *name => None,
+            _ => Some(format!(
+                "certificate {} for identity {name} was revoked; closing",
+                peer.fingerprint
+            )),
+        }
+    }
+}
+
+impl ChiselHandler {
+    /// What this session signed in with, if it has an identity.
+    fn held(&self) -> Option<Held> {
+        Some(Held {
+            principal: self.identity.clone()?,
+            peer: self.cert_login.as_ref().and(self.conn_cert.clone()),
+        })
+    }
 }
 
 impl Handler for ChiselHandler {
@@ -1669,12 +1832,74 @@ impl Handler for ChiselHandler {
         Ok(())
     }
 
-    async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
-        Ok(self.refusal())
+    /// `none` is the SSH way of asking to be authenticated by what the transport proved
+    /// (decision 0006 §11.2): accepted only for a verified client certificate that binds an
+    /// identity, under that identity's name or the empty one. Everything else is refused as
+    /// ever, which is what Go's client expects of its first attempt.
+    async fn auth_none(&mut self, user: &str) -> Result<Auth, Self::Error> {
+        let Some(found) = self.bound_peer() else {
+            if self.conn_cert.is_none() {
+                self.note_missing_certificate(user);
+            }
+            return Ok(self.refusal());
+        };
+        let bound = match found {
+            CertLookup::Bound(p) if user.is_empty() || user == p.name => p,
+            CertLookup::Bound(p) => {
+                info!(
+                    self.options.log,
+                    "Login failed for certificate {} as {user:?}: certificate belongs to {:?} ({})",
+                    p.fingerprint,
+                    p.name,
+                    self.peer
+                );
+                return Ok(self.login_refused(user));
+            }
+            CertLookup::Ambiguous(names) => {
+                info!(
+                    self.options.log,
+                    "Login failed for certificate: it matches more than one identity ({}) ({})",
+                    names.join(", "),
+                    self.peer
+                );
+                return Ok(self.login_refused(user));
+            }
+            CertLookup::Unbound => return Ok(self.refusal()),
+        };
+        let identity = self.identity_named(&bound.name);
+        let Some(identity) = identity else {
+            return Ok(self.refusal());
+        };
+        if !identity.keys.is_empty() && !identity.require_any {
+            // Both factors: the certificate is the first, the key completes it.
+            return Ok(Auth::Reject {
+                proceed_with_methods: Some(russh::MethodSet::from(
+                    &[russh::MethodKind::PublicKey][..],
+                )),
+                partial_success: true,
+            });
+        }
+        self.identity = Some(Principal {
+            name: bound.name.clone(),
+            fingerprint: String::new(),
+        });
+        self.cert_login = Some(bound);
+        Ok(self.login_accepted(user))
     }
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
         self.throttle_wait(user).await;
+        // With `--invites` the reserved user is the invite check's alone (0015 §16).
+        if user == chisel_core::join::JOIN_USER
+            && let Some(joins) = &self.options.joins
+        {
+            return Ok(if joins.check(password, &self.peer) {
+                self.joining = Some(password.to_owned());
+                self.login_accepted(user)
+            } else {
+                self.login_refused(user)
+            });
+        }
         let users = &self.options.users;
         if users.is_empty() && self.password_door_is_open() {
             return Ok(Auth::Accept);
@@ -1745,6 +1970,9 @@ impl Handler for ChiselHandler {
             );
             return Ok(self.login_refused(user));
         }
+        if let Err(refusal) = self.cert_factor(user, &principal) {
+            return Ok(refusal);
+        }
         self.identity = Some(principal);
         Ok(self.login_accepted(user))
     }
@@ -1760,12 +1988,16 @@ impl Handler for ChiselHandler {
             if self.close_if_user_removed(session)? {
                 return Ok(GlobalRequestReply::Failure(Vec::new()));
             }
-            let reply = if name == "config" {
+            let reply = if let Some(secret) = self.joining.clone() {
+                self.join(&secret, name, data)
+            } else if name == "config" {
                 self.handle_config(data, session.handle()).await
             } else {
                 self.refuse_config("server: expecting config request".into())
             };
-            let accepted = matches!(reply, GlobalRequestReply::Success(_));
+            // An enrolment session is never configured, so it opens nothing.
+            let accepted =
+                matches!(reply, GlobalRequestReply::Success(_)) && self.joining.is_none();
             self.phase = if accepted {
                 Phase::Configured
             } else {
@@ -1849,8 +2081,10 @@ impl Handler for ChiselHandler {
         if let Some(ext) = &self.ext
             && ext.owns(typ)
         {
+            // Not one of the session's tasks, which end with it at once: an extension's
+            // handler gets its grace period to finish (0016 §5), and no longer.
             if let Some(job) = ext.open(channel, typ, data, reply).await {
-                self.spawn(job);
+                tokio::spawn(job);
             }
             return Ok(());
         }
@@ -1870,7 +2104,7 @@ impl Handler for ChiselHandler {
         match exit {
             Exit::Socks { udp } => {
                 reply.accept().await;
-                let limits = chisel_tunnel::socks_udp_limits(&|k| std::env::var(k).ok());
+                let limits = chisel_tunnel::socks_udp_limits();
                 self.spawn(async move {
                     let stream = channel.into_stream();
                     let _ = if udp {
@@ -1975,8 +2209,8 @@ fn acl_for(options: &Options, identity: &Option<Principal>, user: &Option<User>)
 }
 
 /// The exit side of one QUIC stream (decision 0008 §5): the same decision as a channel, with
-/// the answer going back as the stream's status byte. Only TCP and SOCKS CONNECT travel as
-/// streams; UDP flows ride datagrams; SOCKS UDP stays on SSH.
+/// the answer going back as the stream's status byte. TCP and SOCKS CONNECT travel as streams;
+/// UDP flows and SOCKS UDP associations ride datagrams.
 async fn serve_quic_stream(exit: QuicExit, incoming: chisel_tunnel::quic::Incoming) {
     let (options, id) = (&exit.options, exit.id);
     let dest = incoming.dest.clone();
@@ -1990,7 +2224,11 @@ async fn serve_quic_stream(exit: QuicExit, incoming: chisel_tunnel::quic::Incomi
             }
         }
         Ok(Exit::Socks { udp: true }) => {
-            incoming.refuse("not available over quic").await;
+            debug!(options.log, "session#{id}: QUIC flow to {dest}");
+            if let Ok(flow) = incoming.accept_flow().await {
+                let limits = chisel_tunnel::socks_udp_limits();
+                let _ = chisel_tunnel::relay_socks_udp(flow, limits).await;
+            }
         }
         Ok(Exit::Socks { udp: false }) => {
             if let Ok(stream) = incoming.accept().await {
@@ -2077,8 +2315,26 @@ pub(crate) mod tests {
             decode_remote("R:4000:5000").unwrap(),
         ];
         assert_eq!(
-            open_line(None, None, "10.0.0.1:5555", &remotes),
+            open_line(None, None, None, "10.0.0.1:5555", &remotes),
             "Open (user=- addr=10.0.0.1:5555 remotes=127.0.0.1:2000:127.0.0.1:3000,R:0.0.0.0:4000:127.0.0.1:5000)"
+        );
+    }
+
+    /// Decision 0006 §11.5: a certificate session adds `cert=SHA256:…` after `key=`.
+    #[test]
+    fn open_line_names_the_key_and_the_certificate() {
+        let line = |key, cert| open_line(None, key, cert, "a:1", &[]);
+        assert_eq!(
+            line(Some("SHA256:k"), None),
+            "Open (user=- key=SHA256:k addr=a:1 remotes=)"
+        );
+        assert_eq!(
+            line(None, Some("SHA256:c")),
+            "Open (user=- cert=SHA256:c addr=a:1 remotes=)"
+        );
+        assert_eq!(
+            line(Some("SHA256:k"), Some("SHA256:c")),
+            "Open (user=- key=SHA256:k cert=SHA256:c addr=a:1 remotes=)"
         );
     }
 
@@ -2368,6 +2624,7 @@ pub(crate) mod tests {
             pending: None,
             stop,
             tls_group: None,
+            peer_cert: None,
         };
         tokio::spawn(async move {
             let _ = session(config, server_io, options, origin).await;
@@ -3231,6 +3488,458 @@ pub(crate) mod tests {
             ids.reload().unwrap();
             let reply = handle.global_request("config", &config(&[])).await;
             assert!(reply.is_err(), "a moved key got a config reply: {reply:?}");
+        }
+    }
+
+    mod cert_login {
+        //! Decision 0006 §11.2: a verified, bound client certificate signs in by SSH `none`,
+        //! with `identity` v2 and, when keys are listed too, both factors. Every session
+        //! here is a real TLS connection to the server, so the certificate is the one the
+        //! handshake verified.
+        use super::identity::{answer, offering, with_key};
+        use super::*;
+        use crate::identities::test_keys::*;
+        use crate::identities::tests::File;
+        use chisel_test_keys::TempFile;
+        use rcgen::{
+            BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+        };
+        use russh::MethodKind;
+        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+        use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+
+        struct Leaf {
+            der: CertificateDer<'static>,
+            key: KeyPair,
+        }
+
+        impl Leaf {
+            fn fingerprint(&self) -> String {
+                chisel_core::identities::PeerCert::from_der(&self.der)
+                    .unwrap()
+                    .fingerprint
+            }
+        }
+
+        /// A CA, the server's certificate, and what a TLS client needs to trust the server.
+        struct Rig {
+            ca_file: TempFile,
+            issuer: Issuer<'static, KeyPair>,
+            server_cert: TempFile,
+            server_key: TempFile,
+            server_der: CertificateDer<'static>,
+        }
+
+        impl Rig {
+            fn new() -> Rig {
+                let key = KeyPair::generate().unwrap();
+                let mut p = CertificateParams::new(vec![]).unwrap();
+                p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+                let ca_der = p.self_signed(&key).unwrap().der().clone();
+                let issuer = Issuer::new(p, key);
+                let mut sp = CertificateParams::new(vec!["localhost".into()]).unwrap();
+                sp.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+                let skey = KeyPair::generate().unwrap();
+                let server_der = sp.self_signed(&skey).unwrap().der().clone();
+                Rig {
+                    ca_file: TempFile::new("cl-ca.pem", &chisel_test_keys::cert_pem(&ca_der)),
+                    issuer,
+                    server_cert: TempFile::new(
+                        "cl-server.pem",
+                        &chisel_test_keys::cert_pem(&server_der),
+                    ),
+                    server_key: TempFile::new("cl-server-key.pem", &skey.serialize_pem()),
+                    server_der,
+                }
+            }
+
+            /// A client certificate from the CA, with this DNS SAN.
+            fn leaf(&self, dns: &str) -> Leaf {
+                let mut p = CertificateParams::new(vec![dns.into()]).unwrap();
+                p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+                let key = KeyPair::generate().unwrap();
+                let der = p.signed_by(&key, &self.issuer).unwrap().der().clone();
+                Leaf { der, key }
+            }
+
+            /// `base` with TLS on, trusting the CA, and `identity` offered.
+            fn options(&self, ids: &Arc<Identities>) -> Options {
+                let tls = crate::live_tls::LiveTls::load(
+                    self.server_key.path(),
+                    self.server_cert.path(),
+                    crate::handle::Trust::Ca(self.ca_file.path().to_owned()),
+                    false,
+                    &Options::default().log,
+                )
+                .unwrap();
+                Options {
+                    identities: Some(ids.clone()),
+                    extensions: Some(Negotiation {
+                        capabilities: vec![chisel_core::identities::CAPABILITY],
+                        domain: None,
+                    }),
+                    tls: Some(Tls::Static(Arc::new(tls))),
+                    ..Options::default()
+                }
+            }
+
+            /// An SSH client over TLS presenting `leaf`.
+            async fn connect(
+                &self,
+                options: Options,
+                leaf: &Leaf,
+            ) -> (client::Handle<Client>, tokio::sync::oneshot::Sender<()>) {
+                let mut roots = RootCertStore::empty();
+                roots.add(self.server_der.clone()).unwrap();
+                let key = PrivateKeyDer::try_from(leaf.key.serialize_der()).unwrap();
+                let config = Arc::new(
+                    ClientConfig::builder()
+                        .with_root_certificates(roots)
+                        .with_client_auth_cert(vec![leaf.der.clone()], key)
+                        .unwrap(),
+                );
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let host = chisel_core::keys::PrivateKey::from_seed(b"cert-login").host_key();
+                let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+                tokio::spawn(async move {
+                    let _ = serve(listener, &host, options, async {
+                        let _ = stopped.await;
+                    })
+                    .await;
+                });
+                let tcp = TcpStream::connect(addr).await.unwrap();
+                let ws = chisel_tunnel::ws_upgrade_tls(
+                    tcp,
+                    &addr.to_string(),
+                    ServerName::try_from("localhost").unwrap(),
+                    config,
+                    "/",
+                    &[],
+                    0,
+                )
+                .await
+                .unwrap();
+                let handle =
+                    client::connect_stream(Arc::new(client::Config::default()), ws, Client)
+                        .await
+                        .unwrap();
+                (handle, stop)
+            }
+        }
+
+        fn ids(tag: &str, json: serde_json::Value) -> (File, Arc<Identities>) {
+            let file = File::new(&format!("session-cert-{tag}"), &json);
+            let ids = file.load();
+            (file, ids)
+        }
+
+        fn methods(result: &russh::client::AuthResult) -> (Vec<MethodKind>, bool) {
+            match result {
+                russh::client::AuthResult::Success => panic!("authenticated"),
+                russh::client::AuthResult::Failure {
+                    remaining_methods,
+                    partial_success,
+                } => (
+                    remaining_methods.iter().copied().collect(),
+                    *partial_success,
+                ),
+            }
+        }
+
+        const DNS: &str = "alice.example.org";
+
+        fn cert_only() -> serde_json::Value {
+            serde_json::json!({"alice": {"certs": [{"dns": DNS}], "remotes": ["*"]}})
+        }
+
+        /// The meaning of a bound certificate: `none` under its identity's name, or the empty
+        /// one, signs in; another name does not.
+        #[tokio::test]
+        async fn a_bound_certificate_signs_in_by_none() {
+            let rig = Rig::new();
+            let (_f, ids) = ids("none", cert_only());
+            let leaf = rig.leaf(DNS);
+            for user in ["", "alice"] {
+                let (mut handle, _stop) = rig.connect(rig.options(&ids), &leaf).await;
+                assert!(
+                    handle.authenticate_none(user).await.unwrap().success(),
+                    "{user:?}"
+                );
+            }
+            let (mut handle, _stop) = rig.connect(rig.options(&ids), &leaf).await;
+            let refused = handle.authenticate_none("bob").await.unwrap();
+            assert!(!refused.success());
+        }
+
+        /// A valid certificate no identity lists gets the usual refusal and the usual methods.
+        #[tokio::test]
+        async fn an_unbound_certificate_is_refused_none() {
+            let rig = Rig::new();
+            let (_f, ids) = ids("unbound", cert_only());
+            let (mut handle, _stop) = rig
+                .connect(rig.options(&ids), &rig.leaf("mallory.example.org"))
+                .await;
+            let none = handle.authenticate_none("").await.unwrap();
+            let (mut listed, partial) = methods(&none);
+            listed.sort_by_key(|m| format!("{m:?}"));
+            assert_eq!(
+                (listed, partial),
+                (vec![MethodKind::Password, MethodKind::PublicKey], false)
+            );
+        }
+
+        /// A certificate that matches two identities through different attributes binds none.
+        #[tokio::test]
+        async fn an_ambiguous_certificate_is_refused() {
+            let rig = Rig::new();
+            let leaf = rig.leaf(DNS);
+            let (_f, ids) = ids(
+                "ambiguous",
+                serde_json::json!({
+                    "alice": {"certs": [{"dns": DNS}]},
+                    "bob": {"certs": [{"fingerprint": leaf.fingerprint()}]},
+                }),
+            );
+            let (mut handle, _stop) = rig.connect(rig.options(&ids), &leaf).await;
+            assert!(!handle.authenticate_none("").await.unwrap().success());
+        }
+
+        /// `none` is accepted only for a bound certificate: without TLS, as behind a
+        /// terminating proxy, it is refused as before.
+        #[tokio::test]
+        async fn none_without_a_certificate_is_refused() {
+            let (_f, ids) = ids("plain", cert_only());
+            let options = Options {
+                identities: Some(ids.clone()),
+                ..Options::default()
+            };
+            let (mut handle, _stop) = connect_ssh(options).await;
+            assert!(!handle.authenticate_none("alice").await.unwrap().success());
+        }
+
+        /// §11.2: the session agrees `identity` v2, whose data names the certificate and, with
+        /// no key, no key; a client that offers only v1 is refused, as a key session without it.
+        #[tokio::test]
+        async fn a_certificate_session_agrees_identity_v2_with_the_cert_fingerprint() {
+            let rig = Rig::new();
+            let (_f, ids) = ids("v2", cert_only());
+            let leaf = rig.leaf(DNS);
+            let (mut handle, _stop) = rig.connect(rig.options(&ids), &leaf).await;
+            assert!(handle.authenticate_none("").await.unwrap().success());
+            let reply = handle
+                .global_request("config", &offering(r#"{"identity":[1,2]}"#))
+                .await
+                .unwrap();
+            assert_eq!(
+                answer(reply),
+                serde_json::json!({
+                    "V": 1,
+                    "Accept": {"identity": 2},
+                    "Data": {"identity": {"Name": "alice", "Cert": leaf.fingerprint()}},
+                })
+            );
+            let (mut v1, _stop) = rig.connect(rig.options(&ids), &leaf).await;
+            assert!(v1.authenticate_none("").await.unwrap().success());
+            let reply = v1
+                .global_request("config", &offering(r#"{"identity":[1]}"#))
+                .await
+                .unwrap();
+            assert_eq!(
+                reply,
+                GlobalRequestReply::Failure(b"identity extension not negotiated".to_vec())
+            );
+        }
+
+        fn both() -> serde_json::Value {
+            serde_json::json!({
+                "alice": {"keys": [alice().line], "certs": [{"dns": DNS}], "remotes": ["*"]},
+                "ci": {"keys": [ci().line], "remotes": ["*"]},
+            })
+        }
+
+        /// §11.2: with keys and certs listed, both are required: `none` is a partial success
+        /// that leaves `publickey`, and the key then completes the sign-in.
+        #[tokio::test]
+        async fn both_factors_are_required_by_default() {
+            let rig = Rig::new();
+            let (_f, ids) = ids("both", both());
+            let leaf = rig.leaf(DNS);
+            let (mut handle, _stop) = rig.connect(rig.options(&ids), &leaf).await;
+            let none = handle.authenticate_none("").await.unwrap();
+            assert_eq!(methods(&none), (vec![MethodKind::PublicKey], true));
+            assert!(with_key(&mut handle, "", alice()).await.success());
+            // The answer names both.
+            let reply = handle
+                .global_request("config", &offering(r#"{"identity":[1,2]}"#))
+                .await
+                .unwrap();
+            assert_eq!(
+                answer(reply)["Data"]["identity"],
+                serde_json::json!({
+                    "Name": "alice", "Key": alice().fingerprint, "Cert": leaf.fingerprint()
+                })
+            );
+        }
+
+        /// The key alone is not enough for an identity that needs both, nor is another
+        /// identity's key under this certificate.
+        #[tokio::test]
+        async fn a_key_without_its_certificate_is_refused() {
+            let rig = Rig::new();
+            let (_f, ids) = ids("keyonly", both());
+            // No certificate at all (plain connection).
+            let options = Options {
+                identities: Some(ids.clone()),
+                ..Options::default()
+            };
+            let (mut handle, _stop) = connect_ssh(options).await;
+            assert!(!with_key(&mut handle, "", alice()).await.success());
+            // A certificate that binds nothing.
+            let (mut handle, _stop) = rig
+                .connect(rig.options(&ids), &rig.leaf("mallory.example.org"))
+                .await;
+            assert!(!with_key(&mut handle, "", alice()).await.success());
+            // Alice's certificate with ci's key (ci needs no certificate, so it signs in as ci).
+            let (mut handle, _stop) = rig.connect(rig.options(&ids), &rig.leaf(DNS)).await;
+            assert!(with_key(&mut handle, "ci", ci()).await.success());
+        }
+
+        /// `"require": "any"` is the migration path: the key alone, or the certificate alone.
+        #[tokio::test]
+        async fn require_any_accepts_either_factor() {
+            let rig = Rig::new();
+            let mut json = both();
+            json["alice"]["require"] = "any".into();
+            let (_f, ids) = ids("any", json);
+            let (mut handle, _stop) = rig.connect(rig.options(&ids), &rig.leaf(DNS)).await;
+            assert!(handle.authenticate_none("").await.unwrap().success());
+            let options = Options {
+                identities: Some(ids.clone()),
+                ..Options::default()
+            };
+            let (mut handle, _stop) = connect_ssh(options).await;
+            assert!(with_key(&mut handle, "", alice()).await.success());
+        }
+
+        /// A key-only identity is unchanged by a certificate on the connection.
+        #[tokio::test]
+        async fn a_key_identity_ignores_the_connections_certificate() {
+            let rig = Rig::new();
+            let (_f, ids) = ids("keyid", both());
+            let (mut handle, _stop) = rig.connect(rig.options(&ids), &rig.leaf("x.example")).await;
+            let none = handle.authenticate_none("ci").await.unwrap();
+            assert!(!none.success());
+            assert!(with_key(&mut handle, "", ci()).await.success());
+        }
+
+        const PROXY: &str = "identity \"alice\" needs a client certificate but this connection \
+                             has none (a TLS-terminating proxy?)";
+
+        fn plain(ids: &Arc<Identities>, log: Logger) -> Options {
+            Options {
+                identities: Some(ids.clone()),
+                log,
+                ..Options::default()
+            }
+        }
+
+        fn proxy_lines(lines: &Arc<Mutex<Vec<String>>>) -> usize {
+            lines
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.contains(PROXY))
+                .count()
+        }
+
+        /// §11.4: behind a TLS-terminating proxy there is no certificate to bind, so a cert-bound
+        /// identity cannot sign in, and the server says why, once per connection.
+        #[tokio::test]
+        async fn none_under_a_cert_identitys_name_without_a_certificate_logs_why_once() {
+            let (_f, ids) = ids("proxy-none", cert_only());
+            let (log, lines) = captured();
+            let (mut handle, _stop) = connect_ssh(plain(&ids, log)).await;
+            for _ in 0..2 {
+                assert!(!handle.authenticate_none("alice").await.unwrap().success());
+            }
+            assert_eq!(proxy_lines(&lines), 1, "{:?}", lines.lock().unwrap());
+        }
+
+        /// The same for a key login of an identity that needs both factors.
+        #[tokio::test]
+        async fn a_key_of_a_both_factor_identity_without_a_certificate_logs_why() {
+            let (_f, ids) = ids("proxy-key", both());
+            let (log, lines) = captured();
+            let (mut handle, _stop) = connect_ssh(plain(&ids, log)).await;
+            assert!(!with_key(&mut handle, "", alice()).await.success());
+            assert_eq!(proxy_lines(&lines), 1, "{:?}", lines.lock().unwrap());
+        }
+
+        /// Key and password identities still work through the proxy, and say nothing about it.
+        #[tokio::test]
+        async fn key_identities_and_require_any_work_through_a_proxy_without_the_line() {
+            let (_f, keys) = ids("proxy-quiet", both());
+            let (log, lines) = captured();
+            let (mut handle, _stop) = connect_ssh(plain(&keys, log.clone())).await;
+            assert!(with_key(&mut handle, "", ci()).await.success());
+            let mut json = both();
+            json["alice"]["require"] = "any".into();
+            let (_f2, any) = ids("proxy-any", json);
+            let (mut handle, _stop) = connect_ssh(plain(&any, log)).await;
+            assert!(with_key(&mut handle, "", alice()).await.success());
+            assert_eq!(proxy_lines(&lines), 0, "{:?}", lines.lock().unwrap());
+        }
+
+        /// A certificate that binds nothing is a different failure: no proxy hint.
+        #[tokio::test]
+        async fn an_unbound_certificate_does_not_blame_a_proxy() {
+            let rig = Rig::new();
+            let (_f, ids) = ids("proxy-unbound", cert_only());
+            let (log, lines) = captured();
+            let options = Options {
+                log,
+                ..rig.options(&ids)
+            };
+            let (mut handle, _stop) = rig.connect(options, &rig.leaf("mallory.example.org")).await;
+            assert!(!handle.authenticate_none("alice").await.unwrap().success());
+            assert_eq!(proxy_lines(&lines), 0, "{:?}", lines.lock().unwrap());
+        }
+
+        /// §11.3: unbinding the certificate and reloading closes the live session with the line
+        /// §5 defines for keys.
+        #[tokio::test]
+        async fn removing_the_binding_closes_the_session() {
+            let rig = Rig::new();
+            let (file, ids) = ids("unbind", cert_only());
+            let leaf = rig.leaf(DNS);
+            let (log, lines) = captured();
+            let options = Options {
+                log,
+                ..rig.options(&ids)
+            };
+            let (mut handle, _stop) = rig.connect(options, &leaf).await;
+            assert!(handle.authenticate_none("").await.unwrap().success());
+            let reply = handle
+                .global_request("config", &offering(r#"{"identity":[2]}"#))
+                .await
+                .unwrap();
+            answer(reply);
+            file.rewrite(
+                &serde_json::json!({"alice": {"certs": [{"dns": "other.example.org"}]}})
+                    .to_string(),
+            );
+            ids.reload().unwrap();
+            wait_closed(&handle).await;
+            let want = format!(
+                "certificate {} for identity alice was revoked; closing",
+                leaf.fingerprint()
+            );
+            assert!(
+                lines.lock().unwrap().iter().any(|l| l.contains(&want)),
+                "{:?}",
+                lines.lock().unwrap()
+            );
         }
     }
 

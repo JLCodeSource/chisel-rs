@@ -285,7 +285,7 @@ impl client::Handler for Handler {
             reply.accept().await;
             let stream = channel.into_stream();
             if udp {
-                let limits = chisel_tunnel::socks_udp_limits(&|k| std::env::var(k).ok());
+                let limits = chisel_tunnel::socks_udp_limits();
                 tokio::spawn(async move {
                     let _ = chisel_tunnel::serve_socks_udp(stream, limits).await;
                 });
@@ -338,6 +338,9 @@ pub struct Options<'a> {
     pub auth: Option<&'a str>,
     /// `--identity`: the client key, tried before the password (decision 0006 §4).
     pub identity: Option<&'a crate::reload::Reloaded<russh::keys::PrivateKey>>,
+    /// `--tls-cert` is set: try SSH `none` first, which a server that binds the certificate to
+    /// an identity accepts (decision 0006 §11.2).
+    pub cert_login: bool,
     /// `--fingerprint`; empty accepts any host key.
     pub fingerprint: &'a str,
     /// The handshake settings for `wss://` servers.
@@ -386,6 +389,7 @@ impl Default for Options<'_> {
             log: crate::log::stderr(),
             auth: None,
             identity: None,
+            cert_login: false,
             fingerprint: "",
             tls: None,
             headers: &[],
@@ -890,6 +894,7 @@ async fn bind_remotes(
                 listeners.spawn(serve_udpsocks(
                     log.clone(),
                     slot.clone(),
+                    quic.clone(),
                     wait,
                     listener,
                     remote.to_string(),
@@ -945,6 +950,29 @@ pub(crate) fn listen_error(addr: &str, e: &std::io::Error) -> String {
         _ => e.to_string(),
     };
     format!("listen tcp {addr}: bind: {reason}")
+}
+
+/// One request on a session of its own, which sends no `config`: an enrolment (decision 0015
+/// §16). `Err` is why the session could not be made, or the server's refusal.
+pub(crate) async fn once(
+    server: &ServerUrl,
+    opts: Options<'_>,
+    request: &str,
+    payload: &[u8],
+) -> Result<Vec<u8>, String> {
+    let (session, _ended) =
+        connect_session(server, opts, Serves::of(&[]), dial_tcp(server, opts)).await?;
+    let reply = session
+        .global_request(request, payload)
+        .await
+        .map_err(|e| e.to_string());
+    let _ = session
+        .disconnect(russh::Disconnect::ByApplication, "", "en")
+        .await;
+    match reply? {
+        GlobalRequestReply::Success(answer) => Ok(answer),
+        GlobalRequestReply::Failure(why) => Err(String::from_utf8_lossy(&why).into_owned()),
+    }
 }
 
 /// The TCP connection to the server, directly or through `--proxy`, its errors worded as Go's.
@@ -1181,6 +1209,19 @@ fn password_fallback(opts: &Options<'_>) -> Result<(), &'static str> {
 async fn authenticate(session: &mut Handle<Handler>, opts: Options<'_>) -> Result<(), String> {
     let log = opts.log;
     let (user, pass) = credentials(opts.auth);
+    if opts.cert_login {
+        // The certificate is already proven by TLS; a server that binds it says yes to `none`.
+        // Otherwise (Go, or a certificate no identity lists) this is the refusal a Go client's
+        // first attempt gets, and the key and password below proceed as before. A partial
+        // success asks for the key too.
+        let result = session
+            .authenticate_none(user.clone())
+            .await
+            .map_err(|e| log_handshake_failed(log, e))?;
+        if result.success() {
+            return Ok(());
+        }
+    }
     if let Some(key) = opts.identity {
         let key = russh::keys::PrivateKeyWithHashAlg::new(key.current(), None);
         let result = session
@@ -1212,6 +1253,18 @@ async fn authenticate(session: &mut Handle<Handler>, opts: Options<'_>) -> Resul
         return Err(text);
     }
     Ok(())
+}
+
+/// What bound a session, for the `Authenticated as identity` line: `key SHA256:…`,
+/// `certificate SHA256:…`, or both.
+fn credentials_text(key: &str, certificate_sha256: Option<&str>) -> String {
+    let key = (!key.is_empty()).then(|| format!("key {key}"));
+    let bound = certificate_sha256.map(|c| format!("certificate {c}"));
+    [key, bound]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The chisel `config` handshake, with the extension offer when `extensions` is set; the
@@ -1289,7 +1342,9 @@ fn read_reply(
     if let Some(identity) = agreed.identity() {
         info!(
             log,
-            "Authenticated as identity {} (key {})", identity.name, identity.key
+            "Authenticated as identity {} ({})",
+            identity.name,
+            credentials_text(&identity.key, agreed.certificate_sha256())
         );
     }
     Ok(agreed)
@@ -1387,25 +1442,60 @@ async fn serve_udp(
 async fn serve_udpsocks(
     log: Logger,
     slot: Slot,
+    quic: QuicSlot,
     wait: Duration,
     listener: TcpListener,
     name: String,
 ) {
     let lines: chisel_tunnel::Log = Arc::new(move |line| info!(log, "tun: proxy#{name}: {line}"));
     chisel_tunnel::serve_udpsocks(listener, lines, move |dest| {
-        let mut slot = slot.clone();
-        async move {
-            let session = session_for(&mut slot, wait)
-                .await
-                .ok_or_else(chisel_tunnel::OpenFailure::no_tunnel)?;
-            let chan = session
-                .channel_open_custom("chisel", dest.as_bytes())
-                .await
-                .map_err(chisel_tunnel::OpenFailure::from)?;
-            Ok(chan.into_stream())
-        }
+        let (mut slot, quic) = (slot.clone(), quic.clone());
+        async move { open_socks(&mut slot, &quic, wait, dest).await }
     })
     .await;
+}
+
+/// The refusal of a v0.4.0 server, which takes streams and UDP flows over QUIC but not SOCKS
+/// UDP associations.
+const NOT_OVER_QUIC: &str = "not available over quic";
+
+/// One of a `udpsocks` connection's tunnels, `socks` or a SOCKS UDP association: over the
+/// attached QUIC connection when there is one, else a `chisel` channel, as for
+/// [`open_tunnel`].
+async fn open_socks(
+    slot: &mut Slot,
+    quic: &QuicSlot,
+    wait: Duration,
+    dest: &str,
+) -> Result<Box<dyn Duplex>, chisel_tunnel::OpenFailure> {
+    use chisel_tunnel::quic::OpenError;
+    let path = quic.borrow().clone();
+    if let Some(path) = path {
+        let opened: Result<Box<dyn Duplex>, OpenError> =
+            if dest == chisel_tunnel::SOCKS_UDP_DESTINATION {
+                path.open_socks_udp().await.map(|s| Box::new(s) as _)
+            } else {
+                path.open_tunnel(dest).await.map(|s| Box::new(s) as _)
+            };
+        match opened {
+            Ok(stream) => return Ok(stream),
+            Err(OpenError::Refused(text)) if text != NOT_OVER_QUIC => {
+                return Err(chisel_tunnel::OpenFailure {
+                    kind: chisel_tunnel::OpenKind::Prohibited,
+                    text: Some(text),
+                });
+            }
+            Err(_) => {}
+        }
+    }
+    let session = session_for(slot, wait)
+        .await
+        .ok_or_else(chisel_tunnel::OpenFailure::no_tunnel)?;
+    let chan = session
+        .channel_open_custom("chisel", dest.as_bytes())
+        .await
+        .map_err(chisel_tunnel::OpenFailure::from)?;
+    Ok(Box::new(chan.into_stream()))
 }
 
 /// Accepts local connections and tunnels each through a `chisel` channel, dropping a
@@ -1466,7 +1556,7 @@ async fn serve_accepted<A, F>(
 }
 
 /// One tunnel's byte stream, over QUIC or an SSH channel.
-trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
+pub(crate) trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
 
 /// The attached QUIC connection, if any (decision 0008 §5).
@@ -1620,9 +1710,25 @@ mod tests {
     /// as "no tunnel" and not as a refusal.
     #[tokio::test]
     async fn a_tunnel_falls_back_to_ssh_when_the_quic_connection_is_closed() {
-        let (listener, mut events) = chisel_tunnel::quic::Listener::bind(
+        let (_listener, conn) = attached_connection(None).await;
+        conn.close(0u32.into(), b"gone");
+        let (_quic_tx, quic) = watch::channel(Some(chisel_tunnel::quic::Path::new(conn)));
+        let (_live, mut slot) = watch::channel(None);
+        let opened = open_tunnel(&mut slot, &quic, Duration::ZERO, "x:1").await;
+        assert!(matches!(opened, Err(Unopened::NoTunnel)));
+    }
+
+    /// A QUIC connection attached to a fresh listener, whose exit side is `tunnels`.
+    async fn attached_connection(
+        tunnels: Option<chisel_tunnel::quic::TunnelHandler>,
+    ) -> (
+        chisel_tunnel::quic::Listener,
+        chisel_tunnel::quic::Connection,
+    ) {
+        let (listener, mut events) = chisel_tunnel::quic::Listener::bind_with(
             "127.0.0.1:0".parse().unwrap(),
             chisel_tunnel::quic::Settings::default(),
+            tunnels,
         )
         .unwrap();
         let token = listener.issue(1);
@@ -1635,11 +1741,42 @@ mod tests {
         .await
         .unwrap();
         let _attached = events.recv().await;
-        conn.close(0u32.into(), b"gone");
-        let (_quic_tx, quic) = watch::channel(Some(chisel_tunnel::quic::Path::new(conn)));
+        (listener, conn)
+    }
+
+    /// What `open_socks` gives for a QUIC refusal of `text`, with no SSH session to fall back to.
+    async fn refused_socks(dest: &str, text: &'static str) -> chisel_tunnel::OpenFailure {
+        let refuse: chisel_tunnel::quic::TunnelHandler = Arc::new(move |_, incoming| {
+            tokio::spawn(incoming.refuse(text));
+        });
+        let (_listener, conn) = attached_connection(Some(refuse)).await;
+        let path = chisel_tunnel::quic::Path::new(conn);
+        let (_quic_tx, quic) = watch::channel(Some(path));
         let (_live, mut slot) = watch::channel(None);
-        let opened = open_tunnel(&mut slot, &quic, Duration::ZERO, "x:1").await;
-        assert!(matches!(opened, Err(Unopened::NoTunnel)));
+        open_socks(&mut slot, &quic, Duration::ZERO, dest)
+            .await
+            .err()
+            .unwrap()
+    }
+
+    /// A v0.4.0 server takes `udp` flows over QUIC but not SOCKS associations, and says so:
+    /// that one goes to SSH. Any other refusal is final, as an SSH `Prohibited` is.
+    #[tokio::test]
+    async fn a_server_that_cannot_associate_over_quic_gets_an_ssh_channel_instead() {
+        let dest = chisel_tunnel::SOCKS_UDP_DESTINATION;
+        assert_eq!(
+            refused_socks(dest, "not available over quic").await,
+            chisel_tunnel::OpenFailure::no_tunnel()
+        );
+        for dest in [dest, chisel_tunnel::SOCKS_DESTINATION] {
+            assert_eq!(
+                refused_socks(dest, "access denied").await,
+                chisel_tunnel::OpenFailure {
+                    kind: chisel_tunnel::OpenKind::Prohibited,
+                    text: Some("access denied".into()),
+                }
+            );
+        }
     }
 
     /// Go's `runStdio` starts another pass whenever one ends, so a stdio remote outlives

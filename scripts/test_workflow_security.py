@@ -3,6 +3,9 @@
 - Every third-party action is pinned by its full commit SHA, with the version in a comment, so a
   moved tag cannot change what CI runs (Dependabot's github-actions ecosystem keeps them current).
 - Every workflow sets `permissions:` at the top (read-only), and widens them per job only.
+- No `dtolnay/rust-toolchain`: it has no release tags and regenerates its `stable` and `nightly`
+  branches, which orphans any commit we pin (zizmor impostor-commit, crs-bxkx). Toolchains are
+  installed with the runner's own rustup in a `run:` step.
 - No `pull_request_target` (it runs with secrets, so it must never meet a PR's code).
 - Checkouts do not persist the token, unless the job pushes (the allowlist below).
 - A workflow a version-tag push starts restores no cache unless each cache step carries its own
@@ -18,7 +21,7 @@ Parsed as text, like the other workflow guards.
 import re
 import unittest
 
-from workflow_jobs import WORKFLOWS, jobs, top
+from workflow_jobs import all_workflows, jobs, top
 from workflow_steps import run_blocks, steps
 
 # Jobs that push with the checkout's token, so their checkout keeps it: (workflow, job).
@@ -30,7 +33,7 @@ USES = re.compile(r"(?m)^ *(?:- )?uses: *(\S+)(?: *#(.*))?$")
 
 
 def workflows():
-    return {p.name: p.read_text() for p in sorted(WORKFLOWS.glob("*.yml"))}
+    return {p.name: p.read_text() for p in all_workflows()}
 
 
 def pins():
@@ -77,6 +80,10 @@ class WorkflowSecurity(unittest.TestCase):
         # A floating tag (`# v2`) moves, and zizmor's ref-version-mismatch then fails every PR.
         bad = [f"{name}: {ref} # {comment}" for name, ref, comment in pins() if FLOATING_MAJOR.match(comment)]
         self.assertEqual(bad, [], "name the exact tag the SHA points to (`# v2.90.16`), not a major")
+
+    def test_no_workflow_uses_the_dtolnay_toolchain_action(self):
+        found = [f"{name}: {ref}" for name, ref, _ in pins() if ref.startswith("dtolnay/rust-toolchain@")]
+        self.assertEqual(found, [], "use `run: rustup toolchain install ... && rustup default ...`")
 
     def test_every_workflow_sets_permissions_at_the_top(self):
         missing = [n for n, t in workflows().items() if not re.search(r"(?m)^permissions:", top(t))]

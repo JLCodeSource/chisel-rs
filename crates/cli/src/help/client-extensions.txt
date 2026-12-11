@@ -20,6 +20,13 @@
                  the server grants it narrowed to the identity's policy. Without it,
                  the client asks for everything the policy allows. Needs --vpn-socks
                  or --vpn-http.
+  --vpn-offer    Offer a network you are on, as NET[:PORTS][/PROTO] (repeatable), so
+                 the server's proxies and other VPN clients can reach it through you.
+                 Needs a server with --vpn-offer and an identity with an "offer" entry.
+                 Add @RESOLVER+DOMAIN to offer its names, ~mdns,ssdp to relay discovery.
+                 REAL=NET offers your LAN REAL under another range, NET.
+  --vpn-discover Show the devices announced on offered networks on this local IPv4
+                 address (mDNS and SSDP). Needs --vpn-socks, --vpn-http or --vpn-tun-fd.
   --control      Serve mapping changes on this Unix socket (mode 0600, owner only), for
                  `chisel mapping --control <path> add|remove|list` or other tools, which
                  add and remove port mappings while the client runs (needs an --identity
@@ -41,3 +48,5 @@
                  authenticated like the rest. TCP and forward UDP tunnels use it; if blocked
                  the client says so and carries on over the websocket path. Off
                  by default. Needs --extended and a server started with --quic.
+
+  Examples for each feature: chisel help <topic> (chisel --help lists the topics).

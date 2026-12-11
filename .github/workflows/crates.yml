@@ -41,7 +41,7 @@ jobs:
     # Never from a fork, and only for a published release or a manual run: a push or a
     # pull request only ever dry-runs.
     if: github.repository == 'JLCodeSource/chisel-rs' && (github.event_name == 'release' || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # The maintainer can require approval on this environment; it works without rules too.
     environment: crates-io
     permissions:
@@ -68,9 +68,7 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ env.REF }}
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
+      - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - name: Trusted Publishing token
         id: auth
         if: env.HAS_TOKEN_SECRET != 'true'

@@ -38,7 +38,7 @@ pub(crate) async fn serve(listener: TcpListener, vpn: Arc<Vpn>) {
         },
         Err(_) => None,
     };
-    let limits = socks_udp::limits_from_env(&|k| std::env::var(k).ok());
+    let limits = socks_udp::limits();
     let log_to = vpn.clone();
     let log: socks_relay::Log = Arc::new(move |line: &str| debug!(log_to.log, "VPN: {line}"));
     let open = move |destination: &'static str| {

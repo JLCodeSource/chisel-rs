@@ -45,11 +45,11 @@ tmux new-window -d -n "$win" -c ~/code/JLCodeSource/chisel-rs-wt/$id \
      - test quality, naming and structure.
    - **Assess integration.** Does it fit the surrounding code? Does it duplicate something? Does landing it call for a wider refactoring? Do small refactors as a commit on the branch before merging. Larger ones become a bead.
    - **Refactors handed up.** If the PR has a "Refactor handed up" section, review that code in depth and do the refactor on the branch before merging; if it is too large for this PR, raise a bead and send the cycle back for a smaller real refactor.
-   - **Test before merging.** In the main clone, check out the branch, rebase it on the latest `dev`, and run the full checks:
+   - **Test before merging.** In the main clone, check out the branch, rebase it on the latest `dev`, check the tier the PR states (raise it if the change deserves more) and run what `scripts/risk-tier` prints for it. At T3 that is:
      - at the repo root: `cargo fmt --check`, clippy `--all-targets -D warnings`, and test (`CARGO_BUILD_JOBS=4`: the machine is shared);
      - in `conformance/`: `go test ./...` in a clean env;
      - `go test ./...` in `upstream/chisel/`, if the Go original was touched;
-     - `make ratchet` twice;
+     - `make ratchet` once;
      - the `scripts/` unittests;
      - commit-lint.
    - **Decide.**
@@ -103,6 +103,7 @@ Set by the maintainer (admin rights). One ruleset per branch, both **active** wi
 - **`main`:** the same rules. Its pull requests come only from `dev`.
 - Required checks, for both: `Commit messages and red/green order`, `scripts/ unit tests` (Commit lint), `Spelling`, `Analyze (actions)`, `Analyze (go)`, `Analyze (python)`, `Analyze (rust)` (CodeQL), and the gates `CI gate`, `Conformance gate`, `Crates gate`, `Deny gate`, `Fuzz gate`, `Rust gate`, `Semver gate`. All of them start on every pull request: a required check that never starts blocks the merge.
 - The gates (crs-rgax): CI, Conformance, the crates dry run, Deny (cargo-deny, `deny.toml`), Fuzz, Rust and Semver are path-filtered, so each filters pull requests in a `Path filter` job instead of on its trigger, and ends with an always-running gate job (`scripts/ci-gate`). The gate passes when its workflow's jobs passed or the filter skipped them, and fails when one failed or was cancelled. So require the gate, never a job behind a filter (`fmt, clippy, test`, `Conformance ratchet`, `Build & Test`, `Dry run`): on a docs-only pull request those are skipped. The Conformance gate does not wait for `Go coverage gap report` (advisory, pf-wrt). Fuzz's gate waits for the replay and for each target's instrumented seed replay (blocking by design); its 60 s of random fuzzing stays advisory.
+- **One check per workflow (crs-cywa), for the maintainer to switch to:** once the jobs are on `dev` and `main`, each ruleset's list can shrink to `Checks required`, `Rust required` and `Conformance gate`. `Checks required` stands for commit lint, the scripts tests, spelling, the four `Analyze` jobs and the Deny gate; `Rust required` for the Rust, CI, Semver, Crates and Fuzz gates. They report under those names only on pull requests and merge groups. The list below stays valid until then.
 - The `required_status_checks` rule, for both rulesets:
   ```json
   {

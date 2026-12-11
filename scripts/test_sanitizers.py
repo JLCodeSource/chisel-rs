@@ -14,11 +14,11 @@ workflow when run alone).
 import re
 import unittest
 
-from workflow_jobs import ROOT, WORKFLOWS, job, jobs, top
+from workflow_jobs import ROOT, WORKFLOWS, fuzz_targets, job, jobs, top
 
 WORKFLOW = WORKFLOWS / "nightly.yml"
 DOC = ROOT / "docs" / "security" / "sanitizers.md"
-TARGETS = sorted(p.stem for p in (ROOT / "fuzz" / "fuzz_targets").glob("*.rs"))
+TARGETS = fuzz_targets()
 
 # The unit-test filters Miri runs, per crate: pure parsing and policy code, no sockets or clock.
 MIRI_FILTERS = {
@@ -50,7 +50,7 @@ class Workflow(unittest.TestCase):
 
     def test_miri_runs_each_listed_filter(self):
         miri = job(self.text, "miri")
-        self.assertIn("components: miri", miri)
+        self.assertIn("rustup toolchain install nightly --profile minimal --no-self-update --component miri", miri)
         for crate, filters in MIRI_FILTERS.items():
             line = next((l for l in miri.splitlines() if f"-p {crate}" in l), "")
             self.assertIn("cargo miri test", line, crate)

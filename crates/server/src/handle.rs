@@ -15,6 +15,7 @@ use chisel_core::vpn::pool::Pool;
 use tokio::sync::{oneshot, watch};
 
 use crate::identities::{ExtPolicy, Identities};
+use crate::join::Joins;
 use crate::log::info;
 use crate::users::{Users, pinned_users};
 use crate::{acme, http, session};
@@ -57,14 +58,21 @@ pub struct Config {
     /// Path to the key identities file (decision 0006 §2), reloaded whenever it changes. An
     /// extension setting: valid only with `extended`. `""`: none.
     pub identities: String,
+    /// Path to the pending invites file (decision 0015 §16): `chisel join` may enrol a new
+    /// identity into `identities`. An extension setting that needs `identities` and
+    /// `extension_domain`. `""`: nobody joins.
+    pub invites: String,
     /// Turn dynamic mappings off (decision 0011 §2). An extension setting.
     pub no_mappings: bool,
     /// Dynamic mappings across all sessions (0011 §7); 1024 by default. An extension setting.
     pub mappings_max: usize,
     /// Let mapping rules' port ranges include ports below 1024 (0011 §3). An extension setting.
     pub mappings_allow_privileged: bool,
-    /// Append every mapping event to this file as a JSON line (0011 §4). An extension
-    /// setting. `""`: none.
+    /// Append every mapping event, and every extension's audit event, to this file as a JSON
+    /// line (0011 §4, 0016 §7). An extension setting. `""`: none.
+    pub audit: String,
+    /// The older name of [`Self::audit`], from when only mappings were audited (0016 open
+    /// question 3). Set one of the two, or both to the same path.
     pub mappings_audit: String,
     /// Failed logins tolerated per address or username before each further one is answered
     /// later and later, up to 30 s (B-204, T-AUTH-1); 5 by default, 0 turns the backoff off.
@@ -143,6 +151,10 @@ pub struct Config {
     /// 1024.
     #[cfg(feature = "ext")]
     pub extension_max_channels: usize,
+    /// How long an extension's handler may run on once its session ended or it was disabled,
+    /// before the core drops it (0016 §5). Default 5 s.
+    #[cfg(feature = "ext")]
+    pub extension_grace_period: Duration,
 }
 
 impl std::fmt::Debug for Config {
@@ -163,9 +175,11 @@ impl std::fmt::Debug for Config {
             .field("extended", &self.extended)
             .field("extension_domain", &self.extension_domain)
             .field("identities", &self.identities)
+            .field("invites", &self.invites)
             .field("no_mappings", &self.no_mappings)
             .field("mappings_max", &self.mappings_max)
             .field("mappings_allow_privileged", &self.mappings_allow_privileged)
+            .field("audit", &self.audit)
             .field("mappings_audit", &self.mappings_audit)
             .field("vpn", &self.vpn)
             .field("vpn_pool", &self.vpn_pool)
@@ -204,9 +218,11 @@ impl Default for Config {
             extended: false,
             extension_domain: String::new(),
             identities: String::new(),
+            invites: String::new(),
             no_mappings: false,
             mappings_max: crate::mappings::DEFAULT_MAX,
             mappings_allow_privileged: false,
+            audit: String::new(),
             mappings_audit: String::new(),
             login_throttle: crate::throttle::DEFAULT_FREE,
             max_unauthenticated: crate::throttle::DEFAULT_MAX_PENDING,
@@ -234,6 +250,8 @@ impl Default for Config {
             extension_request_timeout: Duration::from_secs(30),
             #[cfg(feature = "ext")]
             extension_max_channels: 1024,
+            #[cfg(feature = "ext")]
+            extension_grace_period: Duration::from_secs(5),
         }
     }
 }
@@ -497,6 +515,9 @@ fn domain_settings(config: &Config) -> Vec<&'static str> {
     }
     set.extend(offer_settings(config));
     set.extend(quic_settings(config));
+    if !config.invites.is_empty() {
+        set.push("invites");
+    }
     set
 }
 
@@ -564,10 +585,16 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
     if !config.identities.is_empty() {
         set.push("identities");
     }
+    if !config.invites.is_empty() {
+        set.push("invites");
+    }
     if config.no_mappings {
         set.push("no_mappings");
     }
     set.extend(mappings_settings(config));
+    if !config.audit.is_empty() {
+        set.push("audit");
+    }
     if config.login_throttle != crate::throttle::DEFAULT_FREE {
         set.push("login_throttle");
     }
@@ -646,6 +673,8 @@ pub struct Server {
     key: Arc<HostKey>,
     fingerprint: String,
     pub(crate) users: Arc<Users>,
+    /// `--invites`: new boxes may join.
+    joins: Option<Arc<Joins>>,
     /// Key identities: `Some` in extension mode with an identities file.
     identities: Option<Arc<Identities>>,
     log: Logger,
@@ -689,6 +718,8 @@ impl Server {
             "extension_domain",
         )
         .map_err(Error::Extension)?;
+        let log = Logger::new("server", config.verbose, config.log.clone());
+        let audit = audit_file(&config)?;
         #[cfg_attr(not(feature = "ext"), allow(unused_mut))]
         let mut capabilities = capabilities(&config);
         #[cfg(feature = "ext")]
@@ -710,15 +741,20 @@ impl Server {
                 &enabled,
                 config.extension_request_timeout,
                 config.extension_max_channels,
+                config.extension_grace_period,
+                log.clone(),
             )
-            .with_policy(ext_policy.store());
+            .with_policy(ext_policy.store())
+            .with_audit(Arc::new(crate::audit::ExtAudit::new(
+                log.clone(),
+                audit.clone(),
+            )));
             capabilities.extend(host.capabilities());
             Arc::new(host)
         };
         let extensions =
             Negotiation::from_config(config.extended, &config.extension_domain, capabilities)
                 .map_err(Error::Extension)?;
-        let log = Logger::new("server", config.verbose, config.log.clone());
         let pinned = pinned_users(non_empty(&config.auth)).map_err(Error::Auth)?;
         let users = Users::load(pinned, non_empty(&config.auth_file), log.clone())
             .map_err(Error::AuthFile)?;
@@ -755,7 +791,8 @@ impl Server {
                  without --extension-domain"
             );
         }
-        let mappings = mappings_hub(&config)?;
+        let mappings = mappings_hub(&config, audit.clone());
+        let joins = joins(&config, identities.as_ref(), &log)?;
         let backend = non_empty(&config.backend)
             .map(http::Backend::parse)
             .transpose()
@@ -782,6 +819,7 @@ impl Server {
             #[cfg(feature = "ext")]
             ext_host,
             mappings,
+            joins,
             vpn,
             offer_local: offer_local(&config.vpn_offer_local)?,
             offer_consumers: load_consumers(&config.vpn_offer_consumers, &config.vpn_offer_local)?,
@@ -789,6 +827,32 @@ impl Server {
             lifecycle: Lifecycle::default(),
             running: Mutex::new(None),
         })
+    }
+
+    /// Stop agreeing the extension `name` and cancel its part in every session (decision 0016
+    /// §8): `cancelled()` completes, handlers still running after the grace period are
+    /// dropped, `session_closed` is called, and the session closes unless the extension keeps
+    /// it. There is no way to enable it again short of a new `Server`. Disabling it twice is
+    /// fine; naming one that this server does not run is an error.
+    #[cfg(feature = "ext")]
+    pub fn disable_extension(&self, name: &str) -> Result<(), Error> {
+        if self.ext_host.disable(name, "disabled by the embedder") {
+            Ok(())
+        } else {
+            Err(Error::Extension(format!(
+                "extension \"{name}\": this server does not run it"
+            )))
+        }
+    }
+
+    /// Every registered extension, in registration order, with its state (0016 §8).
+    #[cfg(feature = "ext")]
+    pub fn extensions(&self) -> Vec<chisel_core::ext::ExtensionInfo> {
+        self.config
+            .extensions
+            .iter()
+            .map(|ext| self.ext_host.info(&ext.capability()))
+            .collect()
     }
 
     /// The host key's SHA256 fingerprint, for clients' `--fingerprint` (Go `GetFingerprint`).
@@ -950,6 +1014,7 @@ impl Server {
             #[cfg(feature = "ext")]
             ext: Some(self.ext_host.clone()),
             mappings: self.mappings.clone(),
+            joins: self.joins.clone(),
             throttle: self.config.extended.then(|| {
                 crate::throttle::Throttle::new(
                     self.config.login_throttle,
@@ -1175,23 +1240,62 @@ impl Drop for Server {
     }
 }
 
+/// The audit file `config` names by `audit` or its alias `mappings_audit` (0016 Q3), opened
+/// once for every writer, so a bad path stops the server. `None` outside extension mode.
+fn audit_file(config: &Config) -> Result<Option<Arc<crate::audit::AuditFile>>, Error> {
+    let (path, what) = match (non_empty(&config.audit), non_empty(&config.mappings_audit)) {
+        _ if !config.extended => return Ok(None),
+        (Some(audit), Some(alias)) if audit != alias => {
+            return Err(Error::Extension(
+                "audit and mappings_audit name different files; set one".into(),
+            ));
+        }
+        (Some(path), _) => (path, "audit file"),
+        (None, Some(path)) => (path, "mappings audit file"),
+        (None, None) => return Ok(None),
+    };
+    let file = crate::audit::AuditFile::open(path, what).map_err(Error::Extension)?;
+    Ok(Some(Arc::new(file)))
+}
+
 /// The mappings hub for `config` (decision 0011): none outside extension mode or with
-/// `no_mappings`. The audit file is opened here, so a bad path stops the server.
-fn mappings_hub(config: &Config) -> Result<Option<Arc<crate::mappings::Hub>>, Error> {
+/// `no_mappings`.
+fn mappings_hub(
+    config: &Config,
+    audit: Option<Arc<crate::audit::AuditFile>>,
+) -> Option<Arc<crate::mappings::Hub>> {
     if !config.extended || config.no_mappings {
-        return Ok(None);
+        return None;
     }
-    let audit = non_empty(&config.mappings_audit)
-        .map(crate::audit::AuditFile::open)
-        .transpose()
-        .map_err(Error::Extension)?;
-    Ok(Some(Arc::new(crate::mappings::Hub::new(
+    Some(Arc::new(crate::mappings::Hub::new(
         crate::mappings::Settings {
             max: config.mappings_max,
             allow_privileged: config.mappings_allow_privileged,
             audit,
             resolve: crate::mappings::Resolve::system(),
         },
+    )))
+}
+
+/// The enrolment side of `config.invites` (decision 0015 §16); it adds to the identities, so
+/// it needs them.
+fn joins(
+    config: &Config,
+    identities: Option<&Arc<Identities>>,
+    log: &Logger,
+) -> Result<Option<Arc<Joins>>, Error> {
+    if config.invites.is_empty() {
+        return Ok(None);
+    }
+    let identities =
+        identities.ok_or_else(|| Error::Extension("invites requires identities".into()))?;
+    info!(log, "Invites enabled: {}", config.invites);
+    Ok(Some(Arc::new(Joins::new(
+        &config.invites,
+        &config.identities,
+        identities.clone(),
+        &config.extension_domain,
+        log.clone(),
     ))))
 }
 

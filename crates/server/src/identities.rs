@@ -28,6 +28,13 @@ pub(crate) struct ExtPolicy;
 pub(crate) struct Staged;
 
 #[cfg(not(feature = "ext"))]
+impl Staged {
+    fn with_global(self, _: Arc<Lists>) -> Staged {
+        self
+    }
+}
+
+#[cfg(not(feature = "ext"))]
 impl ExtPolicy {
     fn parse(
         &self,
@@ -47,13 +54,6 @@ pub struct Principal {
 }
 
 /// Who a verified client certificate authenticated as (decision 0006 §11.2).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired into the SSH none sign-in by crs-d222 slice 3"
-    )
-)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CertPrincipal {
     pub name: String,
@@ -64,13 +64,6 @@ pub struct CertPrincipal {
 }
 
 /// What a verified client certificate binds to.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired into the SSH none sign-in by crs-d222 slice 3"
-    )
-)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CertLookup {
     Bound(CertPrincipal),
@@ -225,12 +218,13 @@ impl Identities {
                 );
             }
         }
+        let global = Arc::new(global.unwrap_or_default());
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = Snapshot {
             identities,
             addresses,
-            global: Arc::new(global.unwrap_or_default()),
+            global: global.clone(),
         };
-        self.ext.publish(staged);
+        self.ext.publish(staged.with_global(global));
         self.generation.send_modify(|g| *g += 1);
         Ok(())
     }
@@ -306,13 +300,6 @@ impl Identities {
     }
 
     /// The identity whose `certs` match `cert`, a leaf the TLS layer verified (§11.1).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired into the SSH none sign-in by crs-d222 slice 3"
-        )
-    )]
     pub fn find_cert(&self, cert: &PeerCert) -> CertLookup {
         let snapshot = self.read();
         let mut matches = snapshot.identities.iter().filter_map(|i| {
@@ -1225,6 +1212,48 @@ pub(crate) mod tests {
             );
         }
 
+        /// crs-h5u7 (0016 §7): `ctx.policy()` decides against the global policy file as it was
+        /// last loaded.
+        #[test]
+        fn the_evaluator_follows_the_global_policy_file() {
+            use chisel_core::ext::policy::{Consumer, Denial, Flow, Proto, parse_lists};
+            let file = fleet_file("ext-global", "a");
+            let global = File::policy("ext-global-policy", "{}");
+            let policy = ExtPolicy::new(
+                &[Arc::new(Fleet::default()) as _],
+                &[Arc::new(Fleet::default()) as _],
+            );
+            let ids = Identities::load_ext(
+                file.path(),
+                Arc::default(),
+                crate::log::stderr(),
+                None,
+                Some(global.path()),
+                policy.clone(),
+            )
+            .unwrap();
+            let ctx = ctx(&policy, AuthMethod::Key);
+            let grant = parse_lists(r#"{"allow":["*"]}"#).unwrap();
+            let flow = Flow::new(
+                Consumer::Identity {
+                    name: "alice",
+                    address: None,
+                },
+                "10.8.0.1:80".parse().unwrap(),
+                Proto::Tcp,
+            );
+            assert_eq!(ctx.policy().evaluate(&grant, &flow), Ok(()));
+            global.rewrite(r#"{"deny":["@any -> 10.8.0.0/16"]}"#);
+            ids.reload().unwrap();
+            assert_eq!(
+                ctx.policy().evaluate(&grant, &flow),
+                Err(Denial::Deny {
+                    global: true,
+                    index: 0
+                })
+            );
+        }
+
         #[test]
         fn a_password_session_has_no_section_even_under_a_key_identitys_name() {
             let file = fleet_file("ext-password", "a");
@@ -1244,7 +1273,11 @@ pub(crate) mod tests {
             let fleet = Arc::new(Fleet::default());
             let (ids, policy) = open(&file, &fleet, true, crate::log::stderr()).unwrap();
             let enabled: Vec<Arc<dyn ServerExtension>> = vec![fleet];
-            let host = crate::ext::Host::new(&enabled, std::time::Duration::from_secs(30), 8)
+            let (timeout, grace) = (
+                std::time::Duration::from_secs(30),
+                std::time::Duration::ZERO,
+            );
+            let host = crate::ext::Host::new(&enabled, timeout, 8, grace, crate::log::stderr())
                 .with_policy(policy.store());
             let who = crate::ext::Who {
                 id: 7,

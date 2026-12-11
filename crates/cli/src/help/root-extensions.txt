@@ -1,0 +1,21 @@
+  chisel-rs extensions (all off by default; both sides need --extended):
+
+  What                                    Turn on with          Learn more
+  Set boxes up without writing JSON       (no --extended)       chisel help setup
+  Join several machines into one network  --vpn, --vpn-offer    chisel help mesh
+  Reach a network behind the server       --vpn, --vpn-socks    chisel help vpn
+  Offer your network (reverse VPN)        --vpn-offer           chisel help offers
+  Sign in with a key, not a password      --identities          chisel help identities
+  Sign in with a certificate              --identities          chisel help certs
+  Add and remove tunnels while running    --control             chisel help mappings
+  Go through other servers (jump hosts)   --chain               chisel help chain
+  Faster transport over UDP               --quic                chisel help quic
+  Quantum-safe key exchange only          --require-pq          chisel help pq
+  Find printers on an offered network     --vpn-discover        chisel help discovery
+  Change files without a restart          (automatic)           chisel help reload
+  Limit password guessing                 --login-throttle      chisel help limits
+  What changed in 0.4                                           chisel help whats-new
+
+  Type 'chisel help <topic>' for what it is and an example to copy.
+  chisel-rs docs: https://github.com/JLCodeSource/chisel-rs#readme
+

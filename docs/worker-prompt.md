@@ -14,7 +14,7 @@ Steps:
 4. **Out-of-scope findings:** file them with `bd create ... --deps discovered-from:{BEAD_ID}`. Don't widen your bead. Record progress on your bead with `bd update {BEAD_ID} --append-notes "..."`.
 5. **Finish with a PR:**
    - `git fetch origin dev && git rebase origin/dev`.
-   - Run all the checks listed in AGENTS.md, including `make ratchet` twice (all 4 combos).
+   - Run what `scripts/risk-tier` prints (AGENTS.md): the ratchet once, and only at T3. State the tier in the PR body.
    - Push by branch name, from a local branch named `bead/{BEAD_ID}`: `git branch -f bead/{BEAD_ID} HEAD && git push -u origin bead/{BEAD_ID}`, then after a rebase `git push --force-with-lease origin bead/{BEAD_ID}`. Never use `HEAD:refs/heads/...`: it does not match the repo's permission allowlist and prompts the user every time.
    - Open a PR against `dev` (never `main`, which takes only release merges): `gh api repos/JLCodeSource/chisel-rs/pulls -f title='{BEAD_ID}: <short title>' -f head='bead/{BEAD_ID}' -f base=dev -f body='<report>'`.
      - The body is your report: the ordered red/green/refactor commits, checks run and their results, tests added, follow-on beads and why, any "Refactor handed up", and open questions.

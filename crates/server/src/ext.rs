@@ -1,41 +1,84 @@
 //! The extension API at run time (decision 0016 §3, §5): the enabled extensions join the
 //! negotiation through `accept`, the dispatch gate routes only what a session agreed, and the
-//! limits and the request deadline bound what an extension can take.
+//! limits and the request deadline bound what an extension can take. An extension's part in a
+//! session ends (§5, §8) when the session does, when the extension is disabled, or when a
+//! handler panics, which also closes the session.
 //!
 //! Compiled only with the `ext` feature.
 
+use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use chisel_core::ext::{
-    BoxFuture, Capability, Decision, ExtChannel, PolicyStore, Principal, ServerExtension,
-    SessionCtx, SessionFacts,
+    AuditSink, BoxFuture, Breaker, Capability, Counters, Decision, ExtChannel, ExtensionInfo,
+    OnDisable, PolicyStore, Principal, Refusal, ServerExtension, SessionCtx, SessionFacts, contain,
 };
 use chisel_core::extensions::{Answer, Offer};
 use chisel_core::log::Logger;
 use russh::server::{ChannelOpenHandle, GlobalRequestReply, Msg};
 use russh::{Channel, ChannelOpenFailure};
+use tokio::sync::watch;
 
 use crate::log::info;
+use crate::session::hang_up;
 
 /// One enabled extension and its capability, read once at start.
 struct Entry {
     ext: Arc<dyn ServerExtension>,
     cap: Capability,
+    /// What its sessions count, for the stats.
+    counters: Arc<Counters>,
+    on_disable: OnDisable,
+    /// Why it was disabled, once it was; `off` turns true with it.
+    why_off: OnceLock<String>,
+    off: watch::Sender<bool>,
+    breaker: Breaker,
+    /// The sessions using it now.
+    sessions: AtomicUsize,
+}
+
+impl Entry {
+    /// Disable it for good: new sessions do not agree it, existing ones are told.
+    fn disable(&self, why: &str, log: &Logger) {
+        if self.why_off.set(why.to_owned()).is_ok() {
+            info!(log, "extension {}: disabled: {why}", self.cap.name());
+            self.off.send_replace(true);
+        }
+    }
+
+    /// One of its handlers panicked in session `id`: say so, and trip the breaker.
+    fn panicked(&self, log: &Logger, id: u32, what: &str, message: &str) {
+        note(
+            log,
+            id,
+            self.cap.name(),
+            what,
+            &format!("panicked: {message}"),
+        );
+        if self.breaker.record(Instant::now()) {
+            self.disable("too many panics", log);
+        }
+    }
 }
 
 /// The enabled extensions of a server and the limits that apply to all of them.
 pub(crate) struct Host {
-    entries: Vec<Entry>,
+    entries: Vec<Arc<Entry>>,
     /// How long `accept` and a global request handler may take (`extension_request_timeout`).
     request_timeout: Duration,
     /// Extension channels open across the server, against `max_channels`.
     channels: Arc<AtomicUsize>,
     max_channels: usize,
+    /// How long a handler may run on once cancelled (`extension_grace_period`).
+    grace: Duration,
+    log: Logger,
     /// Where the identities publish the extensions' policy sections (0016 §6).
     policy: Arc<PolicyStore>,
+    /// Where every context's `audit` goes (0016 §7).
+    audit: Option<Arc<dyn AuditSink>>,
 }
 
 impl Host {
@@ -43,19 +86,33 @@ impl Host {
         extensions: &[Arc<dyn ServerExtension>],
         request_timeout: Duration,
         max_channels: usize,
+        grace: Duration,
+        log: Logger,
     ) -> Host {
         Host {
             entries: extensions
                 .iter()
-                .map(|ext| Entry {
-                    cap: ext.capability(),
-                    ext: ext.clone(),
+                .map(|ext| {
+                    let cap = ext.capability();
+                    Arc::new(Entry {
+                        counters: Counters::register(cap.name()),
+                        cap,
+                        on_disable: ext.on_disable(),
+                        ext: ext.clone(),
+                        why_off: OnceLock::new(),
+                        off: watch::Sender::new(false),
+                        breaker: Breaker::default(),
+                        sessions: AtomicUsize::new(0),
+                    })
                 })
                 .collect(),
             request_timeout,
             channels: Arc::default(),
             max_channels,
+            grace,
+            log,
             policy: Arc::default(),
+            audit: None,
         }
     }
 
@@ -66,15 +123,56 @@ impl Host {
         self
     }
 
+    /// Hand every session's context `sink` to audit through.
+    #[must_use]
+    pub(crate) fn with_audit(mut self, sink: Arc<dyn AuditSink>) -> Host {
+        self.audit = Some(sink);
+        self
+    }
+
+    fn entry(&self, name: &str) -> Option<&Arc<Entry>> {
+        self.entries.iter().find(|e| e.cap.name() == name)
+    }
+
+    /// Disable the enabled extension `name`; false when there is none.
+    pub(crate) fn disable(&self, name: &str, why: &str) -> bool {
+        let entry = self.entry(name);
+        if let Some(entry) = entry {
+            entry.disable(why, &self.log);
+        }
+        entry.is_some()
+    }
+
+    /// The state of the registered extension with capability `cap`.
+    pub(crate) fn info(&self, cap: &Capability) -> ExtensionInfo {
+        let entry = self.entry(cap.name());
+        let why = entry.and_then(|e| e.why_off.get().cloned());
+        ExtensionInfo::new(
+            cap.name(),
+            cap.versions(),
+            entry.is_some() && why.is_none(),
+            why,
+            entry.map_or(0, |e| e.sessions.load(Ordering::Relaxed)),
+        )
+    }
+
     /// The context of `who`'s session for the extension `name` agreed at `version` (0 before
     /// then), reading `name`'s sections.
     pub(crate) fn context(&self, who: &Who, name: &str, version: u32) -> SessionCtx {
-        SessionCtx::new(
+        let ctx = SessionCtx::new(
             who.id,
             who.principal.clone(),
             SessionFacts::new(who.peer, version).with_post_quantum(who.post_quantum),
         )
-        .with_policy(self.policy.handle(name))
+        .with_policy(self.policy.handle(name));
+        let ctx = match self.entry(name) {
+            Some(entry) => ctx.with_counters(entry.counters.clone()),
+            None => ctx,
+        };
+        match &self.audit {
+            Some(sink) => ctx.with_audit(sink.clone(), name),
+            None => ctx,
+        }
     }
 
     /// The enabled extensions' capabilities, as the negotiation lists them.
@@ -88,7 +186,28 @@ impl Host {
     /// Whether `name` is an enabled extension's capability: the built-in selection leaves
     /// those to [`Host::negotiate`].
     pub(crate) fn owns(&self, name: &str) -> bool {
-        self.entries.iter().any(|e| e.cap.name() == name)
+        self.entry(name).is_some()
+    }
+
+    /// `entry`'s answer to the offered `versions`, a decline past the deadline; `None` when
+    /// `accept` panicked.
+    async fn ask(
+        &self,
+        entry: &Entry,
+        ctx: &SessionCtx,
+        versions: &[u32],
+        who: &Who,
+        log: &Logger,
+    ) -> Option<Decision> {
+        let accept = contain(async { entry.ext.accept(ctx, versions).await });
+        match tokio::time::timeout(self.request_timeout, accept).await {
+            Err(_) => Some(Decision::decline("accept timed out")),
+            Ok(Ok(decision)) => Some(decision),
+            Ok(Err(panic)) => {
+                entry.panicked(log, who.id, "accept", &panic);
+                None
+            }
+        }
     }
 
     /// Ask each offered extension to `accept`, and add the agreed ones to `answer` with their
@@ -103,7 +222,8 @@ impl Host {
         log: &Logger,
     ) -> Session {
         let mut agreed = Vec::new();
-        let mut pending: Vec<&Entry> = self
+        let broken = Arc::new(watch::Sender::new(false));
+        let mut pending: Vec<&Arc<Entry>> = self
             .entries
             .iter()
             .filter(|e| domain.is_some() || e.cap.wire_names().is_empty())
@@ -121,23 +241,39 @@ impl Host {
             let Some(common) = common_versions(entry, offer) else {
                 continue;
             };
-            let asked = self.context(who, name, 0);
-            let decision =
-                tokio::time::timeout(self.request_timeout, entry.ext.accept(&asked, &common))
-                    .await
-                    .unwrap_or_else(|_| Decision::decline("accept timed out"));
-            match decision {
+            if let Some(why) = entry.why_off.get() {
+                who.declined(log, name, &format!("disabled: {why}"));
+                continue;
+            }
+            let ended = watch::Sender::new(false);
+            let cancellable = |version| {
+                self.context(who, name, version)
+                    .with_cancel(ended.subscribe(), entry.off.subscribe())
+            };
+            let asked = cancellable(0);
+            let decision = self.ask(entry, &asked, &common, who, log).await;
+            if decision.is_none() {
+                broken.send_replace(true);
+            }
+            match decision.unwrap_or_else(|| Decision::decline("accept panicked")) {
                 Decision::Accept { version, data } if common.contains(&version) => {
                     answer.accept.insert(name.to_owned(), version);
                     if let Some(data) = data {
                         answer.data.insert(name.to_owned(), data);
                     }
-                    agreed.push(Agreed {
-                        ext: entry.ext.clone(),
-                        cap: entry.cap.clone(),
-                        ctx: self.context(who, name, version),
+                    entry.sessions.fetch_add(1, Ordering::Relaxed);
+                    agreed.push(Arc::new(Agreed {
+                        ctx: cancellable(version),
+                        entry: entry.clone(),
                         channels: Arc::default(),
-                    });
+                        ended,
+                        running: watch::Sender::new(0),
+                        retired: AtomicBool::new(false),
+                        broken: broken.clone(),
+                        grace: self.grace,
+                        log: log.clone(),
+                        id: who.id,
+                    }));
                 }
                 Decision::Accept { version, .. } => who.declined(
                     log,
@@ -159,6 +295,7 @@ impl Host {
             id: who.id,
             domain: domain.map(str::to_owned),
             agreed,
+            broken,
         }
     }
 }
@@ -205,11 +342,100 @@ impl Who {
 
 /// An extension this session agreed.
 struct Agreed {
-    ext: Arc<dyn ServerExtension>,
-    cap: Capability,
+    entry: Arc<Entry>,
     ctx: SessionCtx,
     /// This session's open channels of this extension, against the capability's cap.
     channels: Arc<AtomicUsize>,
+    /// Set when the extension's part in this session is over.
+    ended: watch::Sender<bool>,
+    /// Handlers running now: `session_closed` waits for them.
+    running: watch::Sender<usize>,
+    retired: AtomicBool,
+    /// Set when a handler of this session panicked: the session is then closed.
+    broken: Arc<watch::Sender<bool>>,
+    grace: Duration,
+    log: Logger,
+    id: u32,
+}
+
+/// How a handler's run ended.
+enum Ran<T> {
+    Done(T),
+    Panicked,
+    /// Still running when the grace period after `cancelled()` ran out.
+    Aborted,
+}
+
+impl Agreed {
+    /// Over: the session let it go, or the extension is disabled.
+    fn gone(&self) -> bool {
+        self.retired.load(Ordering::Acquire) || self.entry.why_off.get().is_some()
+    }
+
+    /// Run `handler` (called `what` in the log), containing its panic and dropping it if it
+    /// outlives the grace period.
+    async fn run<T>(&self, what: &str, handler: impl Future<Output = T>) -> Ran<T> {
+        let cancelled = self.ctx.cancelled();
+        tokio::select! {
+            ran = contain(handler) => match ran {
+                Ok(output) => Ran::Done(output),
+                Err(panic) => {
+                    self.entry.panicked(&self.log, self.id, what, &panic);
+                    self.broken.send_replace(true);
+                    Ran::Panicked
+                }
+            },
+            () = async {
+                cancelled.await;
+                tokio::time::sleep(self.grace).await;
+            } => Ran::Aborted,
+        }
+    }
+
+    /// End the extension's part in this session, once: cancel, wait for its handlers, then
+    /// `session_closed`. The returned task, if one was needed, finishes after that call.
+    fn retire(self: &Arc<Self>) -> Option<tokio::task::JoinHandle<()>> {
+        if self.retired.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        self.ended.send_replace(true);
+        self.entry.sessions.fetch_sub(1, Ordering::Relaxed);
+        if *self.running.borrow() == 0 {
+            self.closed();
+            return None;
+        }
+        let this = self.clone();
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        Some(runtime.spawn(async move {
+            let mut running = this.running.subscribe();
+            let _ = running.wait_for(|n| *n == 0).await;
+            this.closed();
+        }))
+    }
+
+    fn closed(&self) {
+        let closed = std::panic::AssertUnwindSafe(|| self.entry.ext.session_closed(&self.ctx));
+        if std::panic::catch_unwind(closed).is_err() {
+            self.entry
+                .panicked(&self.log, self.id, "session_closed", "message on stderr");
+        }
+    }
+}
+
+/// One handler counted in [`Agreed::running`], until dropped.
+struct Running(Arc<Agreed>);
+
+impl Running {
+    fn new(agreed: &Arc<Agreed>) -> Running {
+        agreed.running.send_modify(|n| *n += 1);
+        Running(agreed.clone())
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.running.send_modify(|n| *n -= 1);
+    }
 }
 
 /// The extensions one session agreed: the dispatch gate (0016 §3). Dropped with the session.
@@ -218,14 +444,51 @@ pub(crate) struct Session {
     log: Logger,
     id: u32,
     domain: Option<String>,
-    agreed: Vec<Agreed>,
+    agreed: Vec<Arc<Agreed>>,
+    broken: Arc<watch::Sender<bool>>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        for agreed in &self.agreed {
+            agreed.retire();
+        }
+    }
 }
 
 impl Session {
+    /// What the session runs next to itself, as its own tasks: close it through `handle` if a
+    /// handler panics, and end an extension's part when that extension is disabled.
+    pub(crate) fn supervise(&self, handle: &russh::server::Handle) -> Vec<BoxFuture<'static, ()>> {
+        let mut jobs: Vec<BoxFuture<'static, ()>> = Vec::new();
+        let (mut broken, closer) = (self.broken.subscribe(), handle.clone());
+        jobs.push(Box::pin(async move {
+            if broken.wait_for(|b| *b).await.is_ok() {
+                hang_up(&closer).await;
+            }
+        }));
+        for agreed in &self.agreed {
+            let (mut off, closer) = (agreed.entry.off.subscribe(), handle.clone());
+            let agreed = agreed.clone();
+            jobs.push(Box::pin(async move {
+                if off.wait_for(|off| *off).await.is_err() {
+                    return;
+                }
+                if let Some(retiring) = agreed.retire() {
+                    let _ = retiring.await;
+                }
+                if agreed.entry.on_disable != OnDisable::KeepSession {
+                    hang_up(&closer).await;
+                }
+            }));
+        }
+        jobs
+    }
+
     /// The agreed extension that owns the SSH name `wire` (`<local>@<session domain>`), and its
     /// local name. Nothing else is routed: an extension never sees what was not agreed, nor a
-    /// name it did not declare, nor another domain.
-    fn route<'a>(&'a self, wire: &'a str) -> Option<(&'a Agreed, &'a str)> {
+    /// name it did not declare, nor another domain, nor anything once its part is over.
+    fn route<'a>(&'a self, wire: &'a str) -> Option<(&'a Arc<Agreed>, &'a str)> {
         let (local, domain) = wire.split_once('@')?;
         if self.domain.as_deref() != Some(domain) {
             return None;
@@ -233,7 +496,7 @@ impl Session {
         let agreed = self
             .agreed
             .iter()
-            .find(|a| a.cap.wire_names().iter().any(|n| n == local))?;
+            .find(|a| !a.gone() && a.entry.cap.wire_names().iter().any(|n| n == local))?;
         Some((agreed, local))
     }
 
@@ -251,38 +514,44 @@ impl Session {
     /// owns `name`. Over-sized payloads and replies fail; so does a handler past the deadline.
     pub(crate) async fn request(&self, name: &str, payload: &[u8]) -> Option<GlobalRequestReply> {
         let (agreed, local) = self.route(name)?;
-        let ext = agreed.cap.name();
+        let (ext, cap) = (agreed.entry.cap.name(), &agreed.entry.cap);
         let fail = |text: &str| Some(GlobalRequestReply::Failure(text.as_bytes().to_vec()));
-        if payload.len() > agreed.cap.max_payload() {
+        if payload.len() > cap.max_payload() {
             self.note(ext, local, "payload over the limit");
             return fail("payload too large");
         }
-        let handled = tokio::time::timeout(
-            self.host.request_timeout,
-            agreed.ext.global_request(&agreed.ctx, local, payload),
-        )
-        .await;
+        let _running = Running::new(agreed);
+        let handler = async {
+            agreed
+                .entry
+                .ext
+                .global_request(&agreed.ctx, local, payload)
+                .await
+        };
+        let handled =
+            tokio::time::timeout(self.host.request_timeout, agreed.run(local, handler)).await;
         match handled {
             Err(_) => {
                 self.note(ext, local, "timed out");
                 fail("request timed out")
             }
-            Ok(Err(refusal)) => {
-                let detail = refusal.detail().unwrap_or(refusal.peer_message());
-                self.note(ext, local, &format!("refused: {detail}"));
+            Ok(Ran::Panicked) => fail("internal error"),
+            Ok(Ran::Aborted) => fail("extension closed"),
+            Ok(Ran::Done(Err(refusal))) => {
+                self.note(ext, local, &format!("refused: {}", logged(&refusal)));
                 fail(refusal.peer_message())
             }
-            Ok(Ok(reply)) if reply.payload().len() > agreed.cap.max_payload() => {
+            Ok(Ran::Done(Ok(reply))) if reply.payload().len() > cap.max_payload() => {
                 self.note(ext, local, "reply over the limit");
                 fail("reply too large")
             }
-            Ok(Ok(reply)) => Some(GlobalRequestReply::Success(reply.into_payload())),
+            Ok(Ran::Done(Ok(reply))) => Some(GlobalRequestReply::Success(reply.into_payload())),
         }
     }
 
     /// A channel open for an agreed extension (the caller checked [`Session::owns`]): reject
     /// it over a limit, else confirm it and return the job that runs the handler. The caller
-    /// spawns the job, so it ends with the session.
+    /// spawns the job; it ends by itself, at the latest a grace period after the session.
     pub(crate) async fn open(
         &self,
         channel: Channel<Msg>,
@@ -291,30 +560,47 @@ impl Session {
         reply: ChannelOpenHandle,
     ) -> Option<BoxFuture<'static, ()>> {
         let (agreed, local) = self.route(typ)?;
-        let ext = agreed.cap.name().to_owned();
-        let slots = if payload.len() > agreed.cap.max_payload() {
+        let cap = &agreed.entry.cap;
+        let slots = if payload.len() > cap.max_payload() {
             None
         } else {
-            Slots::take(&agreed.channels, agreed.cap.max_channels(), &self.host)
+            Slots::take(&agreed.channels, cap.max_channels(), &self.host)
         };
         let Some(slots) = slots else {
-            self.note(&ext, local, "channel refused (limit)");
+            self.note(cap.name(), local, "channel refused (limit)");
             reply.reject(ChannelOpenFailure::ResourceShortage).await;
             return None;
         };
+        let running = Running::new(agreed);
         reply.accept().await;
-        let (handler, ctx) = (agreed.ext.clone(), agreed.ctx.clone());
         let (local, payload) = (local.to_owned(), payload.to_vec());
-        let (log, id) = (self.log.clone(), self.id);
+        let agreed = agreed.clone();
         Some(Box::pin(async move {
-            let _slots = slots;
+            let _held = (slots, running);
             let stream = ExtChannel::new(channel.into_stream());
-            if let Err(refusal) = handler.channel(&ctx, &local, &payload, stream).await {
-                let detail = refusal.detail().unwrap_or(refusal.peer_message());
-                note(&log, id, &ext, &local, &format!("channel ended: {detail}"));
-            }
+            let handler = async {
+                let ext = &agreed.entry.ext;
+                ext.channel(&agreed.ctx, &local, &payload, stream).await
+            };
+            let ended = match agreed.run(&local, handler).await {
+                Ran::Done(Err(refusal)) => format!("channel ended: {}", logged(&refusal)),
+                Ran::Aborted => "channel dropped after the grace period".to_owned(),
+                Ran::Done(Ok(())) | Ran::Panicked => return,
+            };
+            note(
+                &agreed.log,
+                agreed.id,
+                agreed.entry.cap.name(),
+                &local,
+                &ended,
+            );
         }))
     }
+}
+
+/// What the log says of `refusal`: its detail, which the peer never sees, if it has one.
+fn logged(refusal: &Refusal) -> &str {
+    refusal.detail().unwrap_or(refusal.peer_message())
 }
 
 fn note(log: &Logger, id: u32, ext: &str, local: &str, what: &str) {

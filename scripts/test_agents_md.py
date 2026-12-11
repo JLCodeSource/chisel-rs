@@ -12,6 +12,8 @@ import unittest
 from workflow_jobs import ROOT
 
 AGENTS = ROOT / "AGENTS.md"
+# What a worker or an unattended orchestrator is told besides AGENTS.md.
+PROMPTS = ["docs/worker-prompt.md", "docs/autonomous-prompt.md", "docs/orchestration.md"]
 
 # CI runs both over every push (checks.yml, the scripts-tests job); each needs `--check`.
 PUSH_CHECKS = [
@@ -55,6 +57,26 @@ class AgentsMd(unittest.TestCase):
         for check in PUSH_CHECKS:
             with self.subTest(check=check):
                 self.assertIn(f"`{check}`", listed)
+
+    def test_the_pre_push_list_goes_by_the_risk_tier(self):
+        """crs-7tgq: scripts/risk-tier says what to run; the ratchet runs once, and only at T3."""
+        listed = "\n".join(push_rules(self.text))
+        for needle in ("`scripts/risk-tier`", "ratchet once", "T3"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, listed)
+        self.assertNotIn("`make ratchet` twice", self.text)
+
+    def test_no_prompt_still_asks_for_the_ratchet_twice(self):
+        for name in PROMPTS:
+            with self.subTest(doc=name):
+                text = (ROOT / name).read_text()
+                self.assertNotRegex(text, r"make ratchet`? \(?twice")
+                self.assertIn("scripts/risk-tier", text)
+
+    def test_the_tier_is_reported_and_reviewed(self):
+        """crs-7tgq: a PR body states its tier; the orchestrator checks it and may raise it."""
+        self.assertRegex(self.text, r"(?i)body states the (risk )?tier")
+        self.assertRegex(self.text, r"(?i)check the tier[^.]*raise it")
 
     def test_behaviour_row_numbers_come_from_the_orchestrator(self):
         rule = [

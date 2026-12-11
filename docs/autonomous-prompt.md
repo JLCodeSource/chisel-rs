@@ -33,7 +33,7 @@ Nobody will answer questions. Keep making progress and leave as much finished wo
 - On every start or resume, don't re-plan: read the handoff note, `bd list --status in_progress`, `git status`, open PRs, then carry on.
 
 ## Minimise cost
-- **CI:** run fmt, clippy, tests, `make ratchet` (twice) and the scripts checks locally first; push only when they pass, and batch commits so a push triggers one CI run. No WIP or re-trigger pushes. If CI shows failures with zero steps run, it is billing, not code. Don't re-run failing CI blindly; diagnose locally.
+- **CI:** run what `scripts/risk-tier` prints locally first (the ratchet once, and only at T3); push only when they pass, and batch commits so a push triggers one CI run. No WIP or re-trigger pushes. If CI shows failures with zero steps run, it is billing, not code. Don't re-run failing CI blindly; diagnose locally.
 - **Tokens:** search before reading, read only the ranges you need, don't re-read what you just wrote, keep status messages brief. No subagents unless the work is truly parallel and large.
 - Prefer finishing and shipping a small item over starting several big ones.
 

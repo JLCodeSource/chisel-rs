@@ -20,7 +20,7 @@ import unittest
 from contextlib import redirect_stdout
 
 from script_module import load_script
-from workflow_jobs import ROOT, condition, jobs, needs, top, workflow
+from workflow_jobs import ROOT, condition, gate_problems, jobs, needs, top, workflow
 
 SCRIPT = ROOT / "scripts" / "ci-gate"
 ORCHESTRATION = ROOT / "docs" / "orchestration.md"
@@ -33,7 +33,7 @@ PARTS = [
     ("rust.yml", "ci-changes", "ci-gate", "CI gate", {"ci-test"}),
     ("rust.yml", "semver-changes", "semver-gate", "Semver gate", {"semver-checks"}),
     ("rust.yml", "crates-changes", "crates-gate", "Crates gate", {"dry-run"}),
-    ("rust.yml", "fuzz-changes", "fuzz-gate", "Fuzz gate", {"fuzz-replay", "fuzz"}),
+    ("rust.yml", "fuzz-changes", "fuzz-gate", "Fuzz gate", {"fuzz-replay", "fuzz-build", "fuzz"}),
     ("conformance.yml", "changes", "gate", "Conformance gate",
      {"unit", "build", "combo", "extended-combo", "ext", "ratchet"}),
     ("checks.yml", "deny-changes", "deny-gate", "Deny gate", {"deny"}),
@@ -96,13 +96,11 @@ class Workflows(unittest.TestCase):
     def test_the_gate_needs_its_filter_and_every_real_job(self):
         for name, c, g, check, real, text in self.each():
             with self.subTest(part=check):
-                gate = jobs(text).get(g)
-                self.assertIsNotNone(gate, f"no `{g}` job")
-                self.assertIn(f"    name: {check}\n", gate)
+                self.assertEqual(gate_problems(text, needs(jobs(text).get(g, "")), g), [])
+                gate = jobs(text)[g]
                 self.assertEqual(sorted(needs(gate)), sorted(real | {c}))
-                self.assertEqual(condition(gate), "always()")
+                self.assertIn(f"    name: {check}\n", gate)
                 self.assertIn("NEEDS: ${{ toJSON(needs) }}", gate)
-                self.assertIn("run: python3 scripts/ci-gate verdict", gate)
 
     def test_every_real_job_of_a_gated_workflow_is_gated_or_listed_here(self):
         """A job added to rust.yml, conformance.yml or checks.yml must join a part or be listed."""
@@ -111,12 +109,13 @@ class Workflows(unittest.TestCase):
         apart = {
             "rust.yml": {"tun-changes", "real-tun", "tun-gate", "semver-changes", "semver-gate",
                          "ci-changes", "ci-gate", "crates-changes", "crates-gate", "fuzz-changes",
-                         "fuzz-gate", "changes", "gate"},
+                         "fuzz-gate", "changes", "gate", "required"},
             "conformance.yml": {"changes", "gate", "coverage", "platforms-changes", "platform", "e2e-changes", "topology",
                 "e2e-gate"},
             "checks.yml": {"commit-lint", "scripts-tests", "codespell", "gitleaks", "secrets-gate",
                            "deny-changes", "deny-gate", "analyze", "govulncheck-changes",
-                           "govulncheck-conformance", "govulncheck-upstream", "govulncheck-gate"},
+                           "govulncheck-conformance", "govulncheck-upstream", "govulncheck-gate",
+                           "required"},
         }
         for name, listed in apart.items():
             parts = set().union(*(real for f, _, _, _, real in PARTS if f == name))

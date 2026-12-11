@@ -402,6 +402,11 @@ fn usage_errors_exit_one_with_help_and_error_on_stderr() {
             Some("flag --no-mappings requires --extended"),
         ),
         (
+            &["server", "--audit", "audit.jsonl"],
+            "Usage: chisel server [options]",
+            Some("flag --audit requires --extended"),
+        ),
+        (
             &["server", "--mappings-audit", "audit.jsonl"],
             "Usage: chisel server [options]",
             Some("flag --mappings-audit requires --extended"),
@@ -577,7 +582,8 @@ fn extensions_block() -> String {
     std::fs::read_to_string(path).expect("extensions help")
 }
 
-/// Root help is Go's byte for byte. `server` and `client` help is Go's byte for byte as a
+/// Root help is Go's byte for byte as a prefix, followed only by the short `chisel-rs
+/// extensions` block (crs-7s0m). `server` and `client` help is Go's byte for byte as a
 /// prefix, followed only by the `chisel-rs extensions:` block (decision 0005 §1) and, for
 /// each command, its own extension flags (`--identities` and `--identity`, decision 0006 §3;
 /// `--chain`, decision 0012), in the same block: the shared lines have no closing blank line, each command's own
@@ -590,6 +596,7 @@ fn help_screens_match_go_byte_for_byte() {
         (&["-help"], "root"),
         (&["--h"], "root"),
         (&[], "root"),
+        (&["help"], "root"),
         (&["server", "--help"], "server"),
         (&["server", "-h"], "server"),
         (&["client", "--help"], "client"),
@@ -600,7 +607,7 @@ fn help_screens_match_go_byte_for_byte() {
         assert_eq!(o.status.code(), Some(0), "{args:?}: {o:?}");
         assert_eq!(err(&o), "", "{args:?}");
         let want = match *name {
-            "root" => golden(name),
+            "root" => golden(name) + &golden("root-extensions"),
             "server" => golden(name) + &extensions_block() + &golden("server-extensions"),
             "client" => golden(name) + &extensions_block() + &golden("client-extensions"),
             _ => unreachable!("{name}"),
@@ -865,4 +872,76 @@ fn a_chain_file_readable_by_others_is_warned_about() {
             err(&o)
         );
     }
+}
+
+/// crs-7s0m: the `chisel help <topic>` screens, one per extension feature.
+const TOPICS: &[&str] = &[
+    "setup",
+    "mesh",
+    "vpn",
+    "offers",
+    "identities",
+    "certs",
+    "mappings",
+    "chain",
+    "quic",
+    "pq",
+    "discovery",
+    "reload",
+    "limits",
+    "whats-new",
+];
+
+fn help_of(args: &[&str]) -> String {
+    let o = chisel(args);
+    assert_eq!(o.status.code(), Some(0), "{args:?}: {o:?}");
+    assert_eq!(err(&o), "", "{args:?}");
+    out(&o)
+}
+
+#[test]
+fn root_help_points_at_every_topic() {
+    let root = help_of(&["--help"]);
+    for want in ["chisel help <topic>", "--extended", "off by default"] {
+        assert!(root.contains(want), "{want:?} is not in:\n{root}");
+    }
+    for topic in TOPICS {
+        assert!(root.contains(topic), "{topic} is not in:\n{root}");
+    }
+}
+
+#[test]
+fn every_help_topic_has_an_example_and_a_docs_link() {
+    for topic in TOPICS {
+        let text = help_of(&["help", topic]);
+        assert!(
+            text.contains("\n    chisel "),
+            "{topic} has no example:\n{text}"
+        );
+        assert!(
+            text.contains("https://github.com/JLCodeSource/chisel-rs"),
+            "{topic} has no docs link:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn help_before_a_command_prints_that_commands_help() {
+    for cmd in ["server", "client"] {
+        assert_eq!(help_of(&["help", cmd]), help_of(&[cmd, "--help"]));
+        assert!(help_of(&[cmd, "--help"]).contains("chisel help <topic>"));
+    }
+    assert_eq!(help_of(&["help", "-h"]), help_of(&["-h"]));
+}
+
+#[test]
+fn unknown_help_topic_is_a_usage_error_that_lists_the_topics() {
+    let o = chisel(&["help", "bogus"]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert_eq!(out(&o), "");
+    let e = err(&o);
+    assert!(
+        e.contains("unknown help topic: bogus") && e.contains("vpn") && e.contains("certs"),
+        "{e}"
+    );
 }

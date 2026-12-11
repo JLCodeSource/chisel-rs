@@ -1,13 +1,28 @@
 //! The `chisel server`, `chisel client` and `chisel mapping` subcommands, built on the public
 //! API.
 
+use tokio::sync::Notify;
+
 mod chain;
 pub mod client;
+pub mod config_file;
 #[cfg(any(unix, windows))]
 pub mod control;
+pub mod follow;
 mod headers;
+pub mod invite;
+pub mod join;
 pub mod server;
+pub mod setup;
 mod warnings;
+
+/// Set when the config file changed: the running command stops and is started again.
+static RELOAD: Notify = Notify::const_new();
+
+/// Asks the running `client` or `server` to stop, to be started with new settings.
+pub fn reload() {
+    RELOAD.notify_one();
+}
 
 /// A flag or env value that is set and non-empty: Go treats an empty one as unset. The
 /// library does too, so plain copies into a config need no check; only fallbacks do.
@@ -44,6 +59,10 @@ async fn wait_or_interrupt<E, W: Future<Output = Result<(), E>>>(
     tokio::select! {
         result = wait() => result,
         () = interrupt => {
+            stop();
+            wait().await
+        }
+        () = RELOAD.notified() => {
             stop();
             wait().await
         }

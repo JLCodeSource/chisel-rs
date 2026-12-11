@@ -1,10 +1,7 @@
 # 0016: A public extension API, so out-of-tree crates can add capabilities (v0.5)
 
-Status: accepted, provisionally (bead crs-3kjg). The maintainer had no time to decide the open questions and
-asked for the most sensible decisions given their earlier guidance (sensible defaults, easy to override for more
-function or more security), with a review of the trade-offs when they are next available. Every recommendation
-below is taken as decided on that basis; the implementation beads (Extension API 1/9 to 9/9) are cut and stay
-easy to change until that review.
+Status: accepted (bead crs-3kjg). Every recommendation below was first taken provisionally; the maintainer has
+since accepted all ten open questions as written. The implementation beads are Extension API 1/9 to 9/9.
 
 Go source references are relative to `upstream/chisel/`; protocol sections (§) refer to
 [protocol.md](../protocol.md). Related: [0004](0004-embedding-api.md) (the embedding API and its semver),

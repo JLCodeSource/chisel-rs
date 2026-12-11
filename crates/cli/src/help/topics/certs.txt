@@ -1,0 +1,34 @@
+
+  Certificates as identities (chisel-rs only, new and experimental)
+
+  What it is: a client signs in with its TLS certificate, the one that proves
+  who it is to a web server, instead of a password or key. "mTLS" is TLS where
+  both sides show a certificate.
+
+  Use it when: you already issue certificates to your machines.
+
+  In identities.json, name the certificate by its URI or DNS name, or by its
+  fingerprint:
+    {"alice": {"certs": [{"uri": "spiffe://example.org/alice"}]}}
+
+  Server (--tls-ca is the authority that signed the client certificates):
+    chisel server --extended --identities identities.json \
+      --tls-key server.key --tls-cert server.crt --tls-ca ca.crt
+
+  Client:
+    chisel client --extended --tls-key alice.key --tls-cert alice.crt \
+      https://server.example.com 3000
+
+  Certificates from a public authority, trusted through the operating system:
+    chisel server --extended --identities identities.json \
+      --tls-key server.key --tls-cert server.crt --tls-client-roots system
+
+  An identity with both "keys" and "certs" needs both, unless it says
+  "require": "any".
+
+  Security: it only works on a direct TLS connection, not behind a proxy that
+  ends TLS. A name is only as trustworthy as the authority that signed it.
+
+  Docs:
+  https://github.com/JLCodeSource/chisel-rs/blob/main/docs/decisions/0006-client-key-identity.md (section 11)
+

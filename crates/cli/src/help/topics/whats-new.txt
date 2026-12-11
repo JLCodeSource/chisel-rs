@@ -1,0 +1,17 @@
+
+  What is new in 0.4 (all off unless you ask)
+
+  Post-quantum only      --require-pq             chisel help pq
+  DNS for offered nets   --vpn-offer NET@NS+NAME  chisel help offers
+  Device discovery       --vpn-discover ADDR      chisel help discovery
+  Reload without restart (files, automatic)       chisel help reload
+  Certificate sign-in    "certs" in identities    chisel help certs
+  QUIC (experimental)    --quic                   chisel help quic
+  Boxes with no JSON     setup, invite, join      chisel help setup
+  Same LAN at two sites  --vpn-offer REAL=VIRTUAL chisel help offers
+
+  Example, a server that only accepts post-quantum clients:
+    chisel server --extended --require-pq --port 8080
+
+  Full list: https://github.com/JLCodeSource/chisel-rs/blob/main/CHANGELOG.md
+
