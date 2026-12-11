@@ -995,12 +995,17 @@ mod tests {
         ]
         .map(|o| o.parse().unwrap())
         .to_vec();
-        let mut config = Config::default();
-        config.server = "http://127.0.0.1:1".into();
-        config.extended = true;
-        config.extension_domain = "example.test".into();
-        config.vpn = Some(vpn);
-        let err = Client::new(config).err().expect("refused").to_string();
+        let config = Config {
+            server: "http://127.0.0.1:1".into(),
+            extended: true,
+            extension_domain: "example.test".into(),
+            vpn: Some(vpn),
+            ..Config::default()
+        };
+        let Err(err) = Client::new(config) else {
+            panic!("the offers are refused");
+        };
+        let err = err.to_string();
         assert!(err.contains("10.201.1.0"), "{err}");
     }
 

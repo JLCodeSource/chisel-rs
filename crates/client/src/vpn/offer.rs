@@ -103,6 +103,29 @@ impl fmt::Display for OfferError {
 
 impl std::error::Error for OfferError {}
 
+/// Why a flow the server opened is not dialled.
+struct Refused {
+    /// What this client says of it, if anything.
+    log: Option<String>,
+    /// What the server is told.
+    reason: String,
+}
+
+impl Refused {
+    /// A `proto` flow to `target` refused for `why`; the server is told `to` is not allowed.
+    fn flow(
+        proto: Proto,
+        target: impl fmt::Display,
+        why: impl fmt::Display,
+        to: String,
+    ) -> Refused {
+        Refused {
+            log: Some(format!("Denied {proto} flow to {target}: {why}")),
+            reason: format!("{to} not allowed: {why}"),
+        }
+    }
+}
+
 /// What a connection's server may open flows into: the connection's domain, and the offers it
 /// accepted.
 #[derive(Debug, Default)]
@@ -298,6 +321,37 @@ impl Vpn {
         Some((proto, offers.clone()))
     }
 
+    /// The address a flow with extra data `data` is dialled at, once it passed the checks of
+    /// 0013 §4: for a translated offer, the real one behind the address asked for (§17.2).
+    async fn destination(
+        &self,
+        offers: &[chisel_core::offers::Offer],
+        proto: Proto,
+        data: &[u8],
+        wait: Duration,
+    ) -> Result<SocketAddr, Refused> {
+        let address_err = match serde_json::from_slice::<FlowOpen>(data) {
+            Ok(FlowOpen { dst, .. }) => {
+                return check_flow(offers, dst, proto)
+                    .map_err(|why| Refused::flow(proto, dst, why, format!("vpn flow to {dst}")));
+            }
+            Err(e) => e,
+        };
+        // A name: this client resolves it (0013 §15.2).
+        let Ok(open) = serde_json::from_slice::<NameFlowOpen>(data) else {
+            return Err(Refused {
+                log: None,
+                reason: format!("invalid vpn flow: {address_err}"),
+            });
+        };
+        self.resolved(offers, proto, &open, wait)
+            .await
+            .map_err(|why| {
+                let to = format!("vpn flow to {}", open.name);
+                Refused::flow(proto, &open.name, why, to)
+            })
+    }
+
     /// A flow the server opened (0013 §4): dialled only when it passes the checks, else
     /// refused `prohibited`.
     pub(crate) async fn serve_incoming(
@@ -313,43 +367,15 @@ impl Vpn {
             reply.reject(prohibited("vpn-offer not agreed")).await;
             return;
         };
-        // The address to dial, checked: a translated offer's flow arrives for the virtual one.
-        let dst = match serde_json::from_slice::<FlowOpen>(data) {
-            Ok(open) => match check_flow(&offers, open.dst, proto) {
-                Ok(real) => real,
-                Err(why) => {
-                    info!(log, "VPN: Denied {proto} flow to {}: {why}", open.dst);
-                    reply
-                        .reject(prohibited(&format!(
-                            "vpn flow to {} not allowed: {why}",
-                            open.dst
-                        )))
-                        .await;
-                    return;
+        let dst = match self.destination(&offers, proto, data, dial_timeout).await {
+            Ok(dst) => dst,
+            Err(refused) => {
+                if let Some(line) = refused.log {
+                    info!(log, "VPN: {line}");
                 }
-            },
-            Err(address_err) => match serde_json::from_slice::<NameFlowOpen>(data) {
-                // A name: this client resolves it (0013 §15.2).
-                Ok(open) => match self.resolved(&offers, proto, &open, dial_timeout).await {
-                    Ok(dst) => dst,
-                    Err(why) => {
-                        info!(log, "VPN: Denied {proto} flow to {}: {why}", open.name);
-                        reply
-                            .reject(prohibited(&format!(
-                                "vpn flow to {} not allowed: {why}",
-                                open.name
-                            )))
-                            .await;
-                        return;
-                    }
-                },
-                Err(_) => {
-                    reply
-                        .reject(prohibited(&format!("invalid vpn flow: {address_err}")))
-                        .await;
-                    return;
-                }
-            },
+                reply.reject(prohibited(&refused.reason)).await;
+                return;
+            }
         };
         let dest = dst.to_string();
         match proto {
