@@ -33,7 +33,7 @@ PARTS = [
     ("rust.yml", "ci-changes", "ci-gate", "CI gate", {"ci-test"}),
     ("rust.yml", "semver-changes", "semver-gate", "Semver gate", {"semver-checks"}),
     ("rust.yml", "crates-changes", "crates-gate", "Crates gate", {"dry-run"}),
-    ("rust.yml", "fuzz-changes", "fuzz-gate", "Fuzz gate", {"fuzz-replay", "fuzz"}),
+    ("rust.yml", "fuzz-changes", "fuzz-gate", "Fuzz gate", {"fuzz-replay", "fuzz-build", "fuzz"}),
     ("conformance.yml", "changes", "gate", "Conformance gate",
      {"unit", "build", "combo", "extended-combo", "ext", "ratchet"}),
     ("checks.yml", "deny-changes", "deny-gate", "Deny gate", {"deny"}),

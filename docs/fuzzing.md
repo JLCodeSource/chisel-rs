@@ -52,7 +52,7 @@ target on stable. That is what a pull request runs first.
 
 ## In CI
 
-`.github/workflows/rust.yml` (pull requests: jobs `fuzz-replay` and `fuzz`) and `.github/workflows/nightly.yml` (job `fuzz-long`), on GitHub-hosted runners only.
+`.github/workflows/rust.yml` (pull requests: jobs `fuzz-replay`, `fuzz-build`, which builds every instrumented target once, and `fuzz`, one per target, which runs the built binary) and `.github/workflows/nightly.yml` (job `fuzz-long`), on GitHub-hosted runners only.
 
 **Pull requests** that touch `crates/core`, `crates/tunnel`, `crates/server`, `vendor/`, `fixtures/`
 or `fuzz/` get:
