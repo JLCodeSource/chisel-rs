@@ -7,6 +7,7 @@ report.
 """
 
 import socket
+import sys
 import tempfile
 import threading
 import unittest
@@ -170,6 +171,112 @@ class Contenders(unittest.TestCase):
         self.assertEqual(ids["bench"]["vpn"]["allow"], ["10.99.0.1/32"])
 
 
+class ChiselModes(unittest.TestCase):
+    """crs-t1s2: QUIC, the real TUN mode, and post-quantum against classical."""
+
+    def test_every_mode_has_its_require_pq_and_classical_variant(self):
+        names = [c.name for c in vb.contenders()]
+        for base in ("ws", "socks", "vpn-socks", "quic ws", "quic socks", "vpn-tun"):
+            for variant in ("", " +require-pq", " +classical"):
+                self.assertIn(f"chisel-rs {base}{variant}", names)
+        # require-pq needs --extended, so the plain modes also get an extended baseline.
+        self.assertIn("chisel-rs ws +ext", names)
+        self.assertIn("chisel-rs socks +ext", names)
+        self.assertEqual(len(names), len(set(names)))
+
+    def commands(self, kind, variant=""):
+        return vb.chisel_commands(
+            "chisel", kind, "10.99.0.1", "bench.example.org",
+            identities="/x/ids.json", identity="/x/key", variant=variant,
+        )
+
+    def test_quic_is_asked_for_on_both_sides_of_an_extended_tunnel(self):
+        for kind in ("quic-ws", "quic-socks"):
+            server, client = self.commands(kind)
+            for argv in (server, client):
+                self.assertIn("--extended", argv)
+                self.assertIn("--quic", argv)
+                self.assertEqual(argv[argv.index("--extension-domain") + 1], "bench.example.org")
+        self.assertIn("--socks5", self.commands("quic-socks")[0])
+
+    def test_require_pq_goes_to_both_sides_and_ext_alone_does_not(self):
+        server, client = self.commands("ws", "require-pq")
+        for argv in (server, client):
+            self.assertIn("--require-pq", argv)
+            self.assertIn("--extended", argv)
+        for variant in ("ext", "classical"):
+            server, client = self.commands("ws", variant)
+            self.assertIn("--extended", client)
+            self.assertNotIn("--require-pq", server + client)
+
+    def test_the_plain_tunnels_stay_as_they_were(self):
+        self.assertNotIn("--extended", self.commands("ws")[0] + self.commands("ws")[1])
+
+    def test_the_tun_client_takes_the_descriptor_the_launcher_leaves_open(self):
+        server, client = self.commands("vpn-tun")
+        self.assertIn("--vpn", server)
+        self.assertEqual(client[client.index("--vpn-tun-fd") + 1], str(vb.TUN_FD))
+        self.assertNotIn("--vpn-socks", client)
+
+    def test_the_tun_identity_fixes_the_address_the_device_gets(self):
+        ids = vb.identities_json("ssh-ed25519 AAAA key", "10.98.0.1", address4="100.64.0.2")
+        self.assertEqual(ids["bench"]["vpn"]["address4"], "100.64.0.2")
+
+
+class ClassicalBuild(unittest.TestCase):
+    """chisel-rs prefers ML-KEM already, so a classical baseline is a build without it, made
+    from the real sources in CI only."""
+
+    def patched(self, name):
+        return vb.classical_source((ROOT / "crates" / "tunnel" / "src" / name).read_text(), name)
+
+    def test_the_ssh_default_preference_loses_the_hybrid_exchange(self):
+        out = self.patched("ssh.rs")
+        body = out[out.index("pub fn preferred() -> Preferred") :]
+        body = body[: body.index("\n}\n")]
+        self.assertIn("CURVE25519", body)
+        self.assertNotIn("MLKEM", body)
+
+    def test_the_quic_tls_provider_is_pinned_to_x25519(self):
+        self.assertIn("kx_group::X25519]", self.patched("quic.rs"))
+
+    def test_a_source_that_moved_fails_the_build_instead_of_measuring_pq_twice(self):
+        for name in ("ssh.rs", "quic.rs"):
+            with self.assertRaises(ValueError):
+                vb.classical_source("fn other() {}", name)
+
+
+class ClientLog(unittest.TestCase):
+    def test_the_negotiated_key_exchange_is_read_from_the_client_log(self):
+        log = "2026 client: Connected\n2026 client: SSH key exchange: mlkem768x25519-sha256\n"
+        self.assertEqual(vb.kex_from_log(log), "mlkem768x25519-sha256")
+        self.assertIsNone(vb.kex_from_log("client: Connected"))
+
+    def test_quic_that_fell_back_is_not_a_quic_measurement(self):
+        self.assertTrue(vb.quic_state("client: QUIC data path: connected to 10.99.0.1:8080"))
+        self.assertIsNone(vb.quic_state("client: Connected"))
+        with self.assertRaises(RuntimeError):
+            vb.quic_state("client: QUIC unavailable (timeout): using the websocket path")
+
+
+class Handshake(unittest.TestCase):
+    def test_it_is_the_median_of_fresh_client_starts(self):
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        script = (
+            "import sys,threading; sys.path.insert(0, sys.argv[1]); import vpn_bench as vb;"
+            "vb.serve_peer(int(sys.argv[2]), threading.Event(), '127.0.0.1')"
+        )
+        got = vb.handshake_ms(
+            ("direct", None), ("127.0.0.1", port),
+            [sys.executable, "-c", script, str(ROOT / "scripts"), str(port)], repeat=3, wait=10,
+        )
+        self.assertEqual(len(got["samples"]), 3)
+        self.assertEqual(got["median"], sorted(got["samples"])[1])
+
+
 class WireGuard(unittest.TestCase):
     def wg_set_calls(self):
         """The `wg set` argument lists start_wireguard runs, with `run` recorded, not executed."""
@@ -236,6 +343,20 @@ class Report(unittest.TestCase):
         md = vb.render_markdown(self.RESULTS)
         self.assertIn("| openvpn tcp | failed: tunnel did not come up |", md)
 
+    def test_post_quantum_rows_are_compared_in_a_table_of_their_own(self):
+        row = {
+            "connect_ms": 60.0, "latency": {"median": 0.4, "p95": 0.6, "jitter": 0.1},
+            "down_mbit": 900.0, "up_mbit": 850.0, "cpu_s": 2.0, "rss_mb": 18.0,
+        }
+        results = {"lan": {
+            "chisel-rs ws +classical": {**row, "handshake_ms": 3.5, "kex": "curve25519-sha256"},
+            "chisel-rs ws +ext": {**row, "handshake_ms": 3.75, "kex": "mlkem768x25519-sha256"},
+            "chisel-rs ws +require-pq": {**row, "handshake_ms": 3.8, "kex": "mlkem768x25519-sha256"},
+        }}
+        md = vb.render_markdown(results)
+        self.assertIn("Post-quantum against classical", md)
+        self.assertRegex(md, r"\| ws \| curve25519-sha256 \| 3\.5 \|.*mlkem768x25519-sha256 \| 3\.8")
+
     def test_the_block_is_spliced_between_the_markers_of_the_doc(self):
         doc = (ROOT / "docs" / "bench" / "vpn-compare.md").read_text()
         self.assertIn(vb.START, doc)
@@ -254,6 +375,12 @@ class Workflow(unittest.TestCase):
         self.assertIn("schedule:", head)
         self.assertNotIn("pull_request", head)
         self.assertNotIn("push:", head)
+
+    def test_it_builds_the_ref_asked_for_and_a_classical_twin(self):
+        self.assertIn("ref: ${{ inputs.build_ref || github.sha }}", self.TEXT)
+        self.assertIn("--features vpn", self.TEXT)
+        self.assertIn("classical-source", self.TEXT)
+        self.assertIn("--chisel-classical", self.TEXT)
 
     def test_it_runs_as_root_on_a_hosted_runner_and_keeps_the_results(self):
         self.assertIn("runs-on: ubuntu-24.04", self.TEXT)
