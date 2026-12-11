@@ -1285,8 +1285,15 @@ pub(crate) mod tests {
                 Vec::new()
             };
             let policy = ExtPolicy::new(&registered, &on);
-            let ids =
-                Identities::load_ext(file.path(), Arc::default(), log, None, None, policy.clone())?;
+            let ids = Identities::load_ext(
+                file.path(),
+                Arc::default(),
+                log,
+                None,
+                None,
+                policy.clone(),
+                None,
+            )?;
             Ok((Arc::new(ids), policy))
         }
 
