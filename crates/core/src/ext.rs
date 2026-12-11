@@ -18,13 +18,18 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, ReadHalf, WriteHalf};
 
 mod audit;
 mod counters;
+mod host;
 mod lifecycle;
 pub mod policy;
 mod sections;
 use audit::Auditor;
 pub use audit::{AuditEvent, AuditOutcome, AuditSink};
+#[doc(hidden)]
+pub use audit::{AuditWriter, ExtAudit};
 pub(crate) use counters::report as counter_report;
 pub use counters::{Counter, Counters};
+#[doc(hidden)]
+pub use host::{Admitted, Dialing, Host, Link, Session, Who};
 use lifecycle::Cancel;
 pub use lifecycle::{Breaker, ExtensionInfo, OnDisable, contain};
 use sections::Sections;
@@ -32,7 +37,7 @@ pub use sections::{ExtPolicy, PolicyHandle, PolicyStore, Staged};
 
 /// Bumped on every breaking change of the extension API (0016 §2). Independent of the
 /// capability versions an extension negotiates on the wire.
-pub const API_LEVEL: u32 = 1;
+pub const API_LEVEL: u32 = 2;
 
 /// The most bytes of a request or channel-open payload the core hands an extension (0016 §5);
 /// an extension may lower it for itself, never raise it.
@@ -40,6 +45,9 @@ pub const MAX_PAYLOAD: usize = 64 * 1024;
 
 /// The most channels one session may hold for one extension (0016 §5); lowerable likewise.
 pub const MAX_CHANNELS: usize = 8;
+
+/// The most requests one session may have unanswered for one extension (0016 §5).
+const MAX_REQUESTS: usize = 4;
 
 /// The future of a trait method: boxed, because the traits are used as `dyn` objects.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -129,7 +137,18 @@ impl Principal {
     }
 }
 
-/// What the server saw of a session.
+/// Which end of the SSH session this node is (decision 0017 §2): the dialer offers, the
+/// acceptor answers. Everything after negotiation is the same on both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Role {
+    /// Opened the connection: a chisel client.
+    Dialer,
+    /// Accepted it: a chisel server.
+    Acceptor,
+}
+
+/// What this node saw of a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SessionFacts {
@@ -164,7 +183,7 @@ impl SessionFacts {
         self
     }
 
-    /// The peer address as the server sees it.
+    /// The peer address as this node sees it; `None` on a dialer.
     pub fn peer_addr(&self) -> Option<SocketAddr> {
         self.peer
     }
@@ -561,6 +580,9 @@ pub struct SessionCtx {
     id: u32,
     principal: Option<Principal>,
     facts: Arc<SessionFacts>,
+    role: Role,
+    offer_data: Option<Arc<Value>>,
+    outbound: Option<Arc<std::panic::AssertUnwindSafe<host::Outbound>>>,
     policy: Option<PolicyHandle>,
     auditor: Option<Auditor>,
     counters: Option<Arc<Counters>>,
@@ -574,10 +596,66 @@ impl SessionCtx {
             id,
             principal,
             facts: Arc::new(facts),
+            role: Role::Acceptor,
+            offer_data: None,
+            outbound: None,
             policy: None,
             auditor: None,
             counters: None,
             cancel: None,
+        }
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_role(mut self, role: Role) -> SessionCtx {
+        self.role = role;
+        self
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_offer_data(mut self, data: Option<Value>) -> SessionCtx {
+        self.offer_data = data.map(Arc::new);
+        self
+    }
+
+    fn with_outbound(mut self, outbound: host::Outbound) -> SessionCtx {
+        self.outbound = Some(Arc::new(std::panic::AssertUnwindSafe(outbound)));
+        self
+    }
+
+    /// Which end of the session this node is.
+    pub fn role(&self) -> Role {
+        self.role
+    }
+
+    /// On an acceptor, the data the dialer offered the capability with
+    /// ([`Extension::offer`]); `None` on a dialer, or when it sent none.
+    pub fn offer_data(&self) -> Option<&Value> {
+        self.offer_data.as_deref()
+    }
+
+    /// Send the peer a request of one of this extension's own names (`local`, as declared),
+    /// and wait for its reply. Refused for a name it did not declare, a payload over the cap,
+    /// more than four unanswered ones, a session that did not agree it or is over, and what
+    /// the peer refuses. Before the capability is agreed it waits for that.
+    ///
+    /// A handler must not await it for its own session's request (replies follow request
+    /// order, so it would wait for itself): spawn a task, or use a channel.
+    pub async fn request(&self, local: &str, payload: &[u8]) -> Result<Reply, Refusal> {
+        match &self.outbound {
+            Some(outbound) => outbound.request(local, payload).await,
+            None => Err(host::unavailable("no session")),
+        }
+    }
+
+    /// Open a channel of one of this extension's own types to the peer. Dropping it closes
+    /// it; the limits are those of channels the peer opens.
+    pub async fn open_channel(&self, local: &str, payload: &[u8]) -> Result<ExtChannel, Refusal> {
+        match &self.outbound {
+            Some(outbound) => outbound.open_channel(local, payload).await,
+            None => Err(host::unavailable("no session")),
         }
     }
 
@@ -708,6 +786,8 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Duplex for T {}
 /// closes the channel.
 pub struct ExtChannel {
     io: Box<dyn Duplex>,
+    /// The places a channel we opened holds under the limits, given back when it is dropped.
+    held: Option<Box<dyn Any + Send>>,
 }
 
 impl ExtChannel {
@@ -715,7 +795,13 @@ impl ExtChannel {
     pub fn new<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(stream: S) -> ExtChannel {
         ExtChannel {
             io: Box::new(stream),
+            held: None,
         }
+    }
+
+    fn holding(mut self, held: impl Any + Send) -> ExtChannel {
+        self.held = Some(Box::new(held));
+        self
     }
 
     /// Read and write halves, to use from two tasks.
@@ -758,10 +844,10 @@ impl AsyncWrite for ExtChannel {
     }
 }
 
-/// The server half of an extension (0016 §3). Registered with `server::Config::extensions`
-/// and run only if also named in `enabled_extensions`. Everything after `init` has a default,
+/// An extension, for either role (0016 §3). Registered with `server::Config::extensions` or
+/// `client::Config::extensions` and run only if also named in `enabled_extensions`. Everything after `init` has a default,
 /// so later steps of the API add methods without breaking an extension (0016 §2).
-pub trait ServerExtension: Send + Sync + 'static {
+pub trait Extension: Send + Sync + 'static {
     /// The capability: name, versions implemented, local wire names.
     fn capability(&self) -> Capability;
 
@@ -841,8 +927,26 @@ pub trait ServerExtension: Send + Sync + 'static {
 
     /// A global request `<local>@<domain>`, only for the local names this extension declared
     /// and only in a session that agreed it. Awaited in order; past the request deadline the
+    /// Negotiation, dialer: extra data for this session's offer.
+    fn offer(&self, ctx: &SessionCtx) -> Option<Value> {
+        let _ = ctx;
+        None
+    }
+
+    /// Negotiation, dialer: called once with the agreed version (in `ctx.facts()`) and the
+    /// acceptor's answer data. It runs beside the session, until it returns or the session
+    /// ends.
+    fn on_negotiated<'a>(
+        &'a self,
+        ctx: &'a SessionCtx,
+        data: Option<&'a Value>,
+    ) -> BoxFuture<'a, ()> {
+        let _ = (ctx, data);
+        Box::pin(async {})
+    }
+
     /// reply is a failure. The default refuses.
-    fn global_request<'a>(
+    fn on_request<'a>(
         &'a self,
         ctx: &'a SessionCtx,
         local: &'a str,
@@ -855,7 +959,7 @@ pub trait ServerExtension: Send + Sync + 'static {
     /// A channel of a declared type, already confirmed; the extension owns it until this
     /// returns (the channel then closes). An `Err` is logged: the open cannot be refused any
     /// more (amendment A3). The default closes it.
-    fn channel<'a>(
+    fn on_channel<'a>(
         &'a self,
         ctx: &'a SessionCtx,
         local: &'a str,
@@ -932,7 +1036,7 @@ fn config_error(extension: &str, message: impl fmt::Display) -> Error {
 }
 
 /// Check one registered extension on its own (§3).
-fn check_registered(ext: &dyn ServerExtension) -> Result<Capability, Error> {
+fn check_registered(ext: &dyn Extension) -> Result<Capability, Error> {
     let cap = ext.capability();
     let name = cap.name().to_owned();
     if !is_identifier(&name) {
@@ -978,11 +1082,11 @@ fn check_registered(ext: &dyn ServerExtension) -> Result<Capability, Error> {
     Ok(cap)
 }
 
-type Registered<'a> = BTreeMap<String, &'a Arc<dyn ServerExtension>>;
-type Enabled<'a> = Vec<(&'a str, &'a Arc<dyn ServerExtension>)>;
+type Registered<'a> = BTreeMap<String, &'a Arc<dyn Extension>>;
+type Enabled<'a> = Vec<(&'a str, &'a Arc<dyn Extension>)>;
 
 /// Check every registered extension, whether enabled or not, and index them by name.
-fn check_all_registered(registered: &[Arc<dyn ServerExtension>]) -> Result<Registered<'_>, Error> {
+fn check_all_registered(registered: &[Arc<dyn Extension>]) -> Result<Registered<'_>, Error> {
     let mut by_name = BTreeMap::new();
     let mut local_names = BTreeSet::new();
     let mut section_owners = BTreeMap::new();
@@ -1055,12 +1159,12 @@ fn resolve_enabled<'a>(
 /// names needs `has_domain` (0016 amendment A1).
 #[doc(hidden)]
 pub fn plan_registration(
-    registered: &[Arc<dyn ServerExtension>],
+    registered: &[Arc<dyn Extension>],
     enabled: &[String],
     settings: &BTreeMap<String, serde_json::Value>,
     active_built_ins: &[&str],
     has_domain: bool,
-) -> Result<Vec<Arc<dyn ServerExtension>>, Error> {
+) -> Result<Vec<Arc<dyn Extension>>, Error> {
     let by_name = check_all_registered(registered)?;
     if let Some(name) = settings.keys().find(|k| !by_name.contains_key(*k)) {
         return Err(config_error(

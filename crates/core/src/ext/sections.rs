@@ -9,7 +9,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use serde_json::Value;
 
-use super::{AuthMethod, PolicyView, Principal, Section, SectionSpec, ServerExtension};
+use super::{AuthMethod, Extension, PolicyView, Principal, Section, SectionSpec};
 use crate::identities::{IdentitiesError, Identity, parse_extracting, parse_identities};
 use crate::policy::Lists;
 
@@ -141,7 +141,7 @@ impl PolicyHandle {
 /// One registered extension's place in the loader.
 struct Rule {
     spec: SectionSpec,
-    extension: Arc<dyn ServerExtension>,
+    extension: Arc<dyn Extension>,
     name: String,
     enabled: bool,
 }
@@ -183,10 +183,7 @@ impl Staged {
 impl ExtPolicy {
     /// The loader for `registered` extensions, of which `enabled` run. A section of one that
     /// does not run fails the load (0016 §6.2).
-    pub fn new(
-        registered: &[Arc<dyn ServerExtension>],
-        enabled: &[Arc<dyn ServerExtension>],
-    ) -> ExtPolicy {
+    pub fn new(registered: &[Arc<dyn Extension>], enabled: &[Arc<dyn Extension>]) -> ExtPolicy {
         let running: BTreeSet<String> = enabled
             .iter()
             .map(|e| e.capability().name().to_owned())
@@ -272,8 +269,8 @@ impl ExtPolicy {
     }
 
     /// The extensions that run and have sections, once each.
-    fn running(&self) -> Vec<(&str, &Arc<dyn ServerExtension>)> {
-        let mut running: Vec<(&str, &Arc<dyn ServerExtension>)> = Vec::new();
+    fn running(&self) -> Vec<(&str, &Arc<dyn Extension>)> {
+        let mut running: Vec<(&str, &Arc<dyn Extension>)> = Vec::new();
         for rule in self.rules.iter().filter(|r| r.enabled) {
             if !running.iter().any(|(name, _)| *name == rule.name) {
                 running.push((&rule.name, &rule.extension));

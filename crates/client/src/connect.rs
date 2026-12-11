@@ -144,6 +144,21 @@ pub(crate) struct Handler {
     mappings: Option<Arc<Mappings>>,
     /// The VPN, whose offers the server opens flows into (decision 0013).
     vpn: Option<Arc<Vpn>>,
+    /// The agreed extensions of the extension API (decision 0016); `None`: none enabled.
+    #[cfg(feature = "ext")]
+    ext: Option<watch::Receiver<crate::ext::Gate>>,
+}
+
+impl Handler {
+    /// The extensions that own the SSH name `wire`, once the session has agreed them. Only a
+    /// `<name>@<domain>` can be theirs.
+    #[cfg(feature = "ext")]
+    async fn extensions_for(&mut self, wire: &str) -> Option<Arc<chisel_core::ext::Session>> {
+        if !wire.contains('@') {
+            return None;
+        }
+        crate::ext::agreed(self.ext.as_mut()?).await
+    }
 }
 
 impl client::Handler for Handler {
@@ -214,6 +229,12 @@ impl client::Handler for Handler {
         if name == "ping" {
             return Ok(GlobalRequestReply::Success(b"pong".to_vec()));
         }
+        #[cfg(feature = "ext")]
+        if let Some(ext) = self.extensions_for(name).await
+            && let Some(reply) = ext.request(name, _data).await
+        {
+            return Ok(reply);
+        }
         debug!(self.log, "tun: Unknown request: {name}");
         Ok(GlobalRequestReply::Failure(Vec::new()))
     }
@@ -264,6 +285,20 @@ impl client::Handler for Handler {
                 &CONNS,
                 self.exit.dial_timeout,
             ));
+            return Ok(());
+        }
+        #[cfg(feature = "ext")]
+        if let Some(ext) = self.extensions_for(typ).await
+            && ext.owns(typ)
+        {
+            let Some(admitted) = ext.admit(typ, data) else {
+                reply
+                    .reject(russh::ChannelOpenFailure::ResourceShortage)
+                    .await;
+                return Ok(());
+            };
+            reply.accept().await;
+            tokio::spawn(admitted.run(channel.into_stream()));
             return Ok(());
         }
         let target = String::from_utf8_lossy(data).into_owned();
@@ -374,6 +409,12 @@ pub struct Options<'a> {
     pub vpn: Option<&'a Arc<Vpn>>,
     /// The client's dynamic mappings (decision 0011); `None` on a jump hop.
     pub mappings: Option<&'a Arc<Mappings>>,
+    /// The enabled extensions of the extension API (decision 0016); `None`: none.
+    #[cfg(feature = "ext")]
+    pub(crate) ext: Option<&'a Arc<chisel_core::ext::Host>>,
+    /// Where this connection's agreed extensions go, for its handler.
+    #[cfg(feature = "ext")]
+    pub(crate) ext_gate: Option<&'a watch::Receiver<crate::ext::Gate>>,
 }
 
 impl Default for Options<'_> {
@@ -397,6 +438,10 @@ impl Default for Options<'_> {
             extensions: None,
             agreed: None,
             negotiated: None,
+            #[cfg(feature = "ext")]
+            ext: None,
+            #[cfg(feature = "ext")]
+            ext_gate: None,
             require_pq: false,
             quic: false,
             quic_link: None,
@@ -656,6 +701,14 @@ async fn run_session(
         return fail("malformed ws or wss URL".to_string());
     }
     let serves = Serves::of(remotes);
+    // Opened once the server has answered the offer, and closed however the session ends.
+    #[cfg(feature = "ext")]
+    let (gate, gated) = watch::channel(crate::ext::Gate::Pending);
+    #[cfg(feature = "ext")]
+    let opts = Options {
+        ext_gate: opts.ext.map(|_| &gated),
+        ..opts
+    };
     let connected = match via {
         None => connect_session(server, opts, serves, dial_tcp(server, opts)).await,
         Some(c) => connect_session(server, opts, serves, c.dial(&server.host_port)).await,
@@ -671,13 +724,36 @@ async fn run_session(
         session: session.clone(),
         live,
         tasks: Vec::new(),
+        #[cfg(feature = "ext")]
+        gate: &gate,
     };
     let t0 = Instant::now();
     debug!(log, "Sending config");
-    let agreed = match send_config(&session, remotes, opts.extensions, log).await {
+    #[cfg(feature = "ext")]
+    let offering = opts
+        .ext
+        .map(|host| crate::ext::Offering::new(host, &session, log));
+    #[cfg(feature = "ext")]
+    let ours = offering
+        .as_ref()
+        .zip(opts.extensions)
+        .map(|(offering, ours)| offering.offer(ours));
+    let offered = opts
+        .extensions
+        .map(|n| (n.clone(), Offer::of(&n.capabilities)));
+    #[cfg(feature = "ext")]
+    let offered = ours.or(offered);
+    let sent = offered.as_ref().map(|(ours, offer)| (ours, offer));
+    let agreed = match send_config(&session, remotes, sent, log).await {
         Ok(agreed) => agreed,
         Err(e) => return fail(e),
     };
+    #[cfg(feature = "ext")]
+    if let Some(offering) = offering {
+        let post_quantum = negotiated.post_quantum();
+        let tasks = offering.open(&agreed, post_quantum, &gate);
+        ending.tasks.extend(tasks);
+    }
     let set_agreed = |e: Option<Extensions>| {
         if let Some(slot) = opts.agreed {
             *slot.lock().unwrap() = e;
@@ -795,6 +871,9 @@ struct Ending<'a> {
     session: Arc<Session>,
     live: &'a Live,
     tasks: Vec<tokio::task::AbortHandle>,
+    /// The extensions end with the session.
+    #[cfg(feature = "ext")]
+    gate: &'a watch::Sender<crate::ext::Gate>,
 }
 
 impl Drop for Ending<'_> {
@@ -802,6 +881,8 @@ impl Drop for Ending<'_> {
         for task in &self.tasks {
             task.abort();
         }
+        #[cfg(feature = "ext")]
+        self.gate.send_replace(crate::ext::Gate::Closed);
         self.live.send_replace(None);
         if self.session.is_closed() {
             return;
@@ -1184,6 +1265,8 @@ where
         exit: serves.exit(log.clone(), opts.dial_timeout),
         mappings: opts.mappings.cloned(),
         vpn: opts.vpn.cloned(),
+        #[cfg(feature = "ext")]
+        ext: opts.ext_gate.cloned(),
         _closed: closed_tx,
     };
     let mut session = client::connect_stream(Arc::new(ssh_config(opts.require_pq)), ws, handler)
@@ -1290,20 +1373,19 @@ fn credentials_text(key: &str, certificate_sha256: Option<&str>) -> String {
 async fn send_config(
     session: &Handle<Handler>,
     remotes: &[Remote],
-    extensions: Option<&Negotiation>,
+    offered: Option<(&Negotiation, &Offer)>,
     log: &Logger,
 ) -> Result<Extensions, String> {
-    let offer = extensions.map(|n| Offer::of(&n.capabilities));
     let cfg = Config {
         version: BUILD_VERSION.into(),
         remotes: remotes.to_vec(),
     }
-    .encode_with(offer.as_ref());
+    .encode_with(offered.map(|(_, offer)| offer));
     let reply = session
         .global_request("config", cfg.as_bytes())
         .await
         .map_err(|e| e.to_string())?;
-    read_reply(reply, extensions.zip(offer.as_ref()), log)
+    read_reply(reply, offered, log)
 }
 
 /// The `config` reply (decision 0005 §2-§3). Without an offer it is Go's: any payload is an

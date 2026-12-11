@@ -15,11 +15,12 @@ name = "chisel_ext_example"
 [features]
 # Everything here needs the extension API, which is experimental and off by default. Without
 # the feature the crate is empty, so a workspace build does not switch the API on for the rest.
-ext = ["dep:chisel-core", "dep:chisel-server", "dep:serde_json", "dep:tokio"]
+ext = ["dep:chisel-core", "dep:chisel-server", "dep:chisel-client", "dep:serde_json", "dep:tokio"]
 
 [dependencies]
 chisel-core = { workspace = true, features = ["ext"], optional = true }
 chisel-server = { workspace = true, features = ["ext"], optional = true }
+chisel-client = { workspace = true, features = ["ext"], optional = true }
 serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 

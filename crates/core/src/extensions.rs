@@ -95,6 +95,10 @@ pub struct Offer {
     pub v: u32,
     #[serde(rename = "Offer")]
     pub offer: BTreeMap<String, Vec<u32>>,
+    /// Per-extension data from the dialer, keyed by capability name (decision 0016 §3), as the
+    /// answer's `Data` is the acceptor's.
+    #[serde(rename = "Data", default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub data: BTreeMap<String, serde_json::Value>,
 }
 
 impl Offer {
@@ -106,6 +110,7 @@ impl Offer {
                 .iter()
                 .map(|c| (c.name.to_owned(), c.versions.to_vec()))
                 .collect(),
+            data: BTreeMap::new(),
         }
     }
 

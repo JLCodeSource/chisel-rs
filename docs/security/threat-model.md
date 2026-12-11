@@ -280,6 +280,7 @@ privileges; the API narrows what a well-behaved one can touch but does not sandb
 | T-API-9 | **T**: a name collision with a built-in or Go's names | registration checks refuse duplicates and the reserved names; local names are composed with the session domain by the core (0016 §3) |
 | T-API-10 | **T**: an extension section pushed by the fleet admin | not pushable in v1; a section opts in with `pushable`, default false (0016 §12) |
 | T-API-11 | **D**: a peer makes an extension fill the audit file or the log | an identical event within 60 s is counted, not written, with at most 1024 events remembered (0016 §7). Residual: events that differ (a peer-chosen destination in `remote`, say) are all written; an extension bounds what it puts there, and rotation is the operator's |
+| T-API-12 | **E**: a server drives the handlers of a client that enabled an extension (0017: either end may send requests and channels; built: crs-wqz5) | the client opts in twice (registered and enabled) and only an extension the session agreed is routed, under the session's domain; the same caps, deadline and panic breaker as on a server. Residual: until the peers file (crs-0cfq) the server is no principal, so the client has no per-server grant: an enabled extension serves whichever server the client dials, pinned by `fingerprint` or not. An extension that does something privileged on request must check `ctx.role()` and its own settings, or wait for grants |
 
 ### 4.12 Role symmetry (0017, as designed, accepted)
 

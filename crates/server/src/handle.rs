@@ -138,7 +138,7 @@ pub struct Config {
     /// The extensions this binary registers (decision 0016 §3). Registered ones are checked;
     /// only those named in `enabled_extensions` run. Needs the `ext` feature.
     #[cfg(feature = "ext")]
-    pub extensions: Vec<std::sync::Arc<dyn chisel_core::ext::ServerExtension>>,
+    pub extensions: Vec<std::sync::Arc<dyn chisel_core::ext::Extension>>,
     /// The registered extensions to run, by name; needs `extended`. Fixed at `Server::new`:
     /// nothing can be enabled once the server is running (0016 §8).
     #[cfg(feature = "ext")]
@@ -716,7 +716,7 @@ pub struct Server {
     extensions: Option<Negotiation>,
     /// The registered extensions that are enabled, initialised at `Server::new` (0016 §8).
     #[cfg(feature = "ext")]
-    ext_host: Arc<crate::ext::Host>,
+    ext_host: Arc<chisel_core::ext::Host>,
     /// Dynamic mappings: `Some` in extension mode unless `no_mappings`.
     mappings: Option<Arc<crate::mappings::Hub>>,
     /// The node admin API: `Some` with `admin`.
@@ -772,7 +772,7 @@ impl Server {
             )
             .map_err(|e| Error::Extension(e.to_string()))?;
             ext_policy = chisel_core::ext::ExtPolicy::new(&config.extensions, &enabled);
-            let host = crate::ext::Host::new(
+            let host = chisel_core::ext::Host::new(
                 &enabled,
                 config.extension_request_timeout,
                 config.extension_max_channels,
@@ -780,9 +780,12 @@ impl Server {
                 log.clone(),
             )
             .with_policy(ext_policy.store())
-            .with_audit(Arc::new(crate::audit::ExtAudit::new(
+            .with_audit(Arc::new(chisel_core::ext::ExtAudit::new(
                 log.clone(),
-                audit.clone(),
+                audit
+                    .clone()
+                    .map(|file| file as Arc<dyn chisel_core::ext::AuditWriter>),
+                "a session without a key",
             )));
             capabilities.extend(host.capabilities());
             Arc::new(host)

@@ -1225,8 +1225,8 @@ pub(crate) mod tests {
     mod ext_sections {
         use super::*;
         use chisel_core::ext::{
-            AuthMethod, Capability, Error, ExtPolicy, PolicyView, Principal, Section, SectionSpec,
-            ServerExtension, SessionCtx, SessionFacts,
+            AuthMethod, Capability, Error, ExtPolicy, Extension, PolicyView, Principal, Section,
+            SectionSpec, SessionCtx, SessionFacts,
         };
         use serde_json::{Value, json};
 
@@ -1239,7 +1239,7 @@ pub(crate) mod tests {
             changed: Mutex<Vec<u64>>,
         }
 
-        impl ServerExtension for Fleet {
+        impl Extension for Fleet {
             fn capability(&self) -> Capability {
                 Capability::new("fleet-x", &[1])
             }
@@ -1278,7 +1278,7 @@ pub(crate) mod tests {
             enabled: bool,
             log: Logger,
         ) -> Result<(Arc<Identities>, ExtPolicy), String> {
-            let registered: Vec<Arc<dyn ServerExtension>> = vec![fleet.clone()];
+            let registered: Vec<Arc<dyn Extension>> = vec![fleet.clone()];
             let on = if enabled {
                 registered.clone()
             } else {
@@ -1421,14 +1421,16 @@ pub(crate) mod tests {
             let file = fleet_file("ext-host", "a");
             let fleet = Arc::new(Fleet::default());
             let (ids, policy) = open(&file, &fleet, true, crate::log::stderr()).unwrap();
-            let enabled: Vec<Arc<dyn ServerExtension>> = vec![fleet];
+            let enabled: Vec<Arc<dyn Extension>> = vec![fleet];
             let (timeout, grace) = (
                 std::time::Duration::from_secs(30),
                 std::time::Duration::ZERO,
             );
-            let host = crate::ext::Host::new(&enabled, timeout, 8, grace, crate::log::stderr())
-                .with_policy(policy.store());
-            let who = crate::ext::Who {
+            let host =
+                chisel_core::ext::Host::new(&enabled, timeout, 8, grace, crate::log::stderr())
+                    .with_policy(policy.store());
+            let who = chisel_core::ext::Who {
+                role: chisel_core::ext::Role::Acceptor,
                 id: 7,
                 principal: Some(Principal::new(
                     "alice",

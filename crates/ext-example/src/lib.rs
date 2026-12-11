@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chisel_core::ext::{
-    AuditEvent, AuditOutcome, BoxFuture, Capability, Decision, Error, ExtChannel, OnDisable,
-    Refusal, RefusalCode, Reply, ServerExtension, SessionCtx,
+    AuditEvent, AuditOutcome, BoxFuture, Capability, Decision, Error, ExtChannel, Extension,
+    OnDisable, Refusal, RefusalCode, Reply, SessionCtx,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -27,6 +27,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// Register the example in `config`, without enabling it: name it in
 /// `config.enabled_extensions` to run it.
 pub fn register(config: &mut chisel_server::Config) {
+    config.extensions.push(Arc::new(Example::new()));
+}
+
+/// [`register`] on a client: the same extension, for the other role.
+pub fn register_client(config: &mut chisel_client::Config) {
     config.extensions.push(Arc::new(Example::new()));
 }
 
@@ -39,6 +44,8 @@ pub struct Example {
     panic_accept: AtomicBool,
     keep_session: AtomicBool,
     closed: AtomicUsize,
+    negotiated: Mutex<Vec<Value>>,
+    session: Mutex<Option<SessionCtx>>,
     cancelled: Arc<AtomicUsize>,
 }
 
@@ -57,6 +64,16 @@ impl Example {
         self.cancelled.load(Ordering::Relaxed)
     }
 
+    /// The answer data `on_negotiated` was given, one for each agreed session of a dialer.
+    pub fn negotiated(&self) -> Vec<Value> {
+        self.negotiated.lock().unwrap().clone()
+    }
+
+    /// The last session it was asked to accept or told it was agreed, to send from.
+    pub fn session(&self) -> Option<SessionCtx> {
+        self.session.lock().unwrap().clone()
+    }
+
     /// Panic when asked to by the `panic` setting and payload.
     fn misbehave(&self, payload: &[u8]) {
         if payload == b"panic" && self.panic.load(Ordering::Relaxed) {
@@ -65,7 +82,7 @@ impl Example {
     }
 }
 
-impl ServerExtension for Example {
+impl Extension for Example {
     fn capability(&self) -> Capability {
         Capability::new("example", &[1, 2]).with_wire_names(["example-echo", "example-stream"])
     }
@@ -92,6 +109,7 @@ impl ServerExtension for Example {
             if let Some(reason) = self.decline.lock().unwrap().clone() {
                 return Decision::decline(reason);
             }
+            *self.session.lock().unwrap() = Some(ctx.clone());
             let who = ctx.principal().map_or("anonymous", |p| p.identity());
             let best = offered.iter().max().copied().unwrap_or(1);
             let (cancel, seen) = (ctx.cancelled(), self.cancelled.clone());
@@ -100,6 +118,27 @@ impl ServerExtension for Example {
                 seen.fetch_add(1, Ordering::Relaxed);
             });
             Decision::accept(best).with_data(json!({ "Greeting": format!("hello {who}") }))
+        })
+    }
+
+    fn offer(&self, _ctx: &SessionCtx) -> Option<Value> {
+        Some(json!({ "From": "dialer" }))
+    }
+
+    fn on_negotiated<'a>(
+        &'a self,
+        ctx: &'a SessionCtx,
+        data: Option<&'a Value>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let data = data.cloned().unwrap_or_default();
+            self.negotiated.lock().unwrap().push(data);
+            *self.session.lock().unwrap() = Some(ctx.clone());
+            let (cancel, seen) = (ctx.cancelled(), self.cancelled.clone());
+            tokio::spawn(async move {
+                cancel.await;
+                seen.fetch_add(1, Ordering::Relaxed);
+            });
         })
     }
 
@@ -115,7 +154,7 @@ impl ServerExtension for Example {
         self.closed.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn global_request<'a>(
+    fn on_request<'a>(
         &'a self,
         ctx: &'a SessionCtx,
         local: &'a str,
@@ -138,7 +177,7 @@ impl ServerExtension for Example {
         })
     }
 
-    fn channel<'a>(
+    fn on_channel<'a>(
         &'a self,
         _ctx: &'a SessionCtx,
         local: &'a str,

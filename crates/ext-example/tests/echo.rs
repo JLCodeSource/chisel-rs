@@ -238,7 +238,7 @@ async fn a_request_that_outlasts_the_deadline_fails_and_the_session_carries_on()
 /// An extension that needs the example agreed first, and has nothing else to say.
 struct Needy;
 
-impl chisel_core::ext::ServerExtension for Needy {
+impl chisel_core::ext::Extension for Needy {
     fn capability(&self) -> chisel_core::ext::Capability {
         chisel_core::ext::Capability::new("needy", &[1])
     }

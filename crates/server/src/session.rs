@@ -147,7 +147,7 @@ pub struct Options {
     pub admin: Option<Arc<crate::admin::Hub>>,
     /// The enabled extensions of the extension API (decision 0016); `None`: none.
     #[cfg(feature = "ext")]
-    pub ext: Option<Arc<crate::ext::Host>>,
+    pub ext: Option<Arc<chisel_core::ext::Host>>,
     /// Who may connect; empty means everybody.
     pub users: Arc<Users>,
     /// Key identities (decision 0006): `Some` only in extension mode with `--identities`.
@@ -689,7 +689,7 @@ struct ChiselHandler {
     post_quantum_kex: bool,
     /// The extensions this session agreed, once `config` is answered (decision 0016).
     #[cfg(feature = "ext")]
-    ext: Option<crate::ext::Session>,
+    ext: Option<chisel_core::ext::Session>,
 }
 
 impl ChiselHandler {
@@ -782,11 +782,11 @@ impl ChiselHandler {
                 self.options.ping_timeout.unwrap_or(self.options.keepalive),
             ));
         }
-        let (reply, agreed) = self.answer(payload).await;
+        let (reply, agreed) = self.answer(payload, &handle).await;
         self.agreed = agreed.clone();
         #[cfg(feature = "ext")]
         if let Some(ext) = &self.ext {
-            for job in ext.supervise(&handle) {
+            for job in ext.supervise() {
                 self.spawn(job);
             }
         }
@@ -826,7 +826,7 @@ impl ChiselHandler {
 
     /// Decision 0005 §2-§3: an extended server answers an offer, and only an offer, so a Go
     /// client never sees a payload.
-    async fn answer(&mut self, payload: &[u8]) -> (Vec<u8>, Extensions) {
+    async fn answer(&mut self, payload: &[u8], handle: &server::Handle) -> (Vec<u8>, Extensions) {
         let (id, log) = (self.id, self.options.log.clone());
         let Some(ours) = self.options.extensions.clone() else {
             return (Vec::new(), Extensions::default());
@@ -843,8 +843,10 @@ impl ChiselHandler {
         self.add_mappings_data(&mut answer);
         self.add_admin_data(&offer, &mut answer);
         #[cfg(feature = "ext")]
-        self.negotiate_extensions(&offer, ours.domain.as_deref(), &mut answer)
+        self.negotiate_extensions(&offer, ours.domain.as_deref(), &mut answer, handle)
             .await;
+        #[cfg(not(feature = "ext"))]
+        let _ = handle;
         let agreed = answer.agreed();
         if agreed.is_empty() {
             debug!(log, "session#{id}: compatible mode (no extensions agreed)");
@@ -897,6 +899,7 @@ impl ChiselHandler {
         offer: &Offer,
         domain: Option<&str>,
         answer: &mut Answer,
+        handle: &server::Handle,
     ) {
         let Some(host) = self.options.ext.clone() else {
             return;
@@ -914,15 +917,23 @@ impl ChiselHandler {
                 self.mapping_policy().is_some(),
             )
         });
-        let who = crate::ext::Who {
+        let who = chisel_core::ext::Who {
+            role: chisel_core::ext::Role::Acceptor,
             id: self.id,
             principal,
             peer: self.peer.parse().ok(),
             post_quantum: self.options.require_pq,
         };
         self.ext = Some(
-            host.negotiate(&who, offer, domain, answer, &self.options.log)
-                .await,
+            host.negotiate(
+                &who,
+                offer,
+                domain,
+                answer,
+                crate::ext::link(handle),
+                &self.options.log,
+            )
+            .await,
         );
     }
 
@@ -2196,7 +2207,7 @@ impl Handler for ChiselHandler {
         {
             // Not one of the session's tasks, which end with it at once: an extension's
             // handler gets its grace period to finish (0016 §5), and no longer.
-            if let Some(job) = ext.open(channel, typ, data, reply).await {
+            if let Some(job) = crate::ext::open(ext, channel, typ, data, reply).await {
                 tokio::spawn(job);
             }
             return Ok(());

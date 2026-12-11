@@ -82,6 +82,8 @@ jobs:
       # The additive, experimental `ext` feature (decision 0016) is off above: build and test it on too.
       - run: cargo clippy -p chisel-rs --all-targets --features ext -- -D warnings
       - run: cargo test -p chisel-rs --features ext
+      - run: cargo clippy -p chisel-rs-core -p chisel-rs-server -p chisel-rs-client -p chisel-rs-ext-example --all-targets --features chisel-rs-ext-example/ext -- -D warnings
+      - run: cargo test -p chisel-rs-core -p chisel-rs-server -p chisel-rs-client -p chisel-rs-ext-example --features chisel-rs-ext-example/ext
       # The embedding example (decision 0004) must keep running, not just compiling.
       - run: cargo run -p chisel-rs --example embed
       - name: Release binary is where the conformance matrix looks

@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chisel_core::ext::{
-    AuthMethod, Capability, Error, ExtPolicy, PolicyView, Principal, Section, SectionSpec,
-    ServerExtension, SessionCtx, SessionFacts, plan_registration,
+    AuthMethod, Capability, Error, ExtPolicy, Extension, PolicyView, Principal, Section,
+    SectionSpec, SessionCtx, SessionFacts, plan_registration,
 };
 use chisel_core::identities::Identity;
 use serde_json::{Value, json};
@@ -47,7 +47,7 @@ impl Demo {
     }
 }
 
-impl ServerExtension for Demo {
+impl Extension for Demo {
     fn capability(&self) -> Capability {
         Capability::new(self.name, &[1])
     }
@@ -96,7 +96,7 @@ impl ServerExtension for Demo {
     }
 }
 
-fn as_registered(ext: &Arc<Demo>) -> Arc<dyn ServerExtension> {
+fn as_registered(ext: &Arc<Demo>) -> Arc<dyn Extension> {
     ext.clone()
 }
 
