@@ -716,3 +716,28 @@ impl phy::TxToken for TxToken<'_> {
         result
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smoltcp::phy::{Device, TxToken as _};
+
+    /// A queue to the device that is full holds the stack's packets back; they are not
+    /// dropped, so the stack keeps them and sends them once the device has taken some.
+    #[test]
+    fn a_full_device_queue_holds_the_stack_back() {
+        let (tx, mut queued) = mpsc::channel(1);
+        let mut phy = Phy {
+            rx: VecDeque::new(),
+            tx,
+            mtu: 1500,
+        };
+        let now = Instant::from_millis(0);
+        phy.transmit(now)
+            .expect("room for a packet")
+            .consume(4, |packet| packet.fill(1));
+        assert!(phy.transmit(now).is_none(), "the queue is full");
+        assert_eq!(queued.try_recv().unwrap(), vec![1; 4]);
+        assert!(phy.transmit(now).is_some(), "the device took one");
+    }
+}
