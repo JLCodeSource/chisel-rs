@@ -42,17 +42,24 @@ fn config(home: &Path) -> serde_json::Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
+/// Runs a command that must succeed, and returns what it printed.
+fn succeeds(args: &[&str], home: &Path, input: &str) -> String {
+    let out = chisel(args, home, input);
+    // The output may hold a token, so only the status is printed.
+    assert!(out.status.success(), "{} failed: {}", args[0], out.status);
+    text(&out)
+}
+
 #[test]
 fn a_server_is_set_up_by_flags_and_offers_nothing_unasked() {
     let home = dir("server");
     let url = "https://chisel.example.com";
-    let out = chisel(
+    let said = succeeds(
         &["setup", "--role", "server", "--url", url, "--yes"],
         &home,
         "",
     );
-    assert!(out.status.success(), "{}", text(&out));
-    assert!(text(&out).contains("tls_cert"), "{}", text(&out));
+    assert!(said.contains("tls_cert"), "no TLS hint");
     let file = config(&home);
     assert_eq!(file["public_url"], url);
     let server = &file["server"];
@@ -67,18 +74,15 @@ fn a_server_is_set_up_by_flags_and_offers_nothing_unasked() {
         );
     }
     // The file is enough for an invite.
-    let out = chisel(&["invite", "gw"], &home, "");
-    // The output holds the token, so it is not printed.
-    assert!(out.status.success(), "invite failed: {}", out.status);
-    assert!(text(&out).contains("chisel join chisel-join-1:"), "no join line");
+    let said = succeeds(&["invite", "gw"], &home, "");
+    assert!(said.contains("chisel join chisel-join-1:"), "no join line");
 }
 
 #[test]
 fn the_questions_are_asked_and_answered_on_standard_input() {
     let home = dir("asked");
     // Role, URL, port (default), offers between boxes.
-    let out = chisel(&["setup"], &home, "server\nhttp://10.1.2.3:9000\n\ny\n");
-    assert!(out.status.success(), "{}", text(&out));
+    succeeds(&["setup"], &home, "server\nhttp://10.1.2.3:9000\n\ny\n");
     let server = &config(&home)["server"];
     assert_eq!(server["port"], "9000");
     assert_eq!(server["vpn"], true);
@@ -88,7 +92,7 @@ fn the_questions_are_asked_and_answered_on_standard_input() {
 #[test]
 fn a_node_without_a_token_gets_a_key_and_is_told_how_to_be_let_in() {
     let home = dir("node");
-    let out = chisel(
+    let said = succeeds(
         &[
             "setup",
             "--role",
@@ -104,13 +108,12 @@ fn a_node_without_a_token_gets_a_key_and_is_told_how_to_be_let_in() {
         &home,
         "",
     );
-    assert!(out.status.success(), "{}", text(&out));
     let client = &config(&home)["client"];
     assert_eq!(client["server"], "https://chisel.example.com");
     assert_eq!(client["remotes"], serde_json::json!(["3000"]));
     assert!(client.get("vpn_offer").is_none(), "{client}");
     assert!(std::path::Path::new(client["identity"].as_str().unwrap()).exists());
-    assert!(text(&out).contains("ssh-ed25519 "), "{}", text(&out));
+    assert!(said.contains("ssh-ed25519 "), "{said}");
 }
 
 #[test]
@@ -130,10 +133,9 @@ fn setup_without_a_role_or_a_url_says_what_is_missing() {
 #[test]
 fn help_setup_walks_through_both_boxes() {
     let home = dir("help");
-    let out = chisel(&["help", "setup"], &home, "");
-    assert!(out.status.success(), "{}", text(&out));
+    let said = succeeds(&["help", "setup"], &home, "");
     for phrase in ["chisel setup", "chisel invite", "chisel join", "--offer"] {
-        assert!(text(&out).contains(phrase), "{phrase}: {}", text(&out));
+        assert!(said.contains(phrase), "{phrase}: {said}");
     }
 }
 
