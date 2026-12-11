@@ -1,0 +1,19 @@
+
+  Live reload: change files without a restart (chisel-rs only)
+
+  What it is: the server notices changes to its users, identities, policy,
+  consumers and TLS files. A client re-reads its key and TLS files on every
+  reconnect.
+
+  Use it when: you add or revoke users, or renew certificates.
+
+  Nothing to turn on. Edit the file; the running server picks it up:
+    chisel server --extended --identities identities.json --port 8080
+
+  A file with a mistake is logged and the previous good one is kept. The
+  server's own host key (--keyfile) is the exception: restart to change it.
+
+  Security: removing a key closes its sessions at once.
+
+  Docs: https://github.com/JLCodeSource/chisel-rs/blob/main/docs/reload.md
+

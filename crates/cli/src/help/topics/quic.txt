@@ -1,0 +1,26 @@
+
+  QUIC data path (chisel-rs only, experimental)
+
+  What it is: carry tunnel traffic over QUIC (a modern protocol on UDP)
+  beside the usual connection, which stays for control.
+
+  Use it when: packet loss makes the normal connection slow. It is new; try it
+  and keep the default if it does not help.
+
+  Server (UDP port 8080 must be open too):
+    chisel server --extended --extension-domain example.org --quic --port 8080
+
+  Client:
+    chisel client --extended --extension-domain example.org --quic \
+      http://server.example.com:8080 3000
+
+  If the UDP port is published under another address:
+    chisel server --extended --extension-domain example.org --quic \
+      --quic-advertise server.example.com:9000
+
+  Security: encrypted and authenticated like the rest. If UDP is blocked the
+  client says so and carries on without it.
+
+  Docs:
+  https://github.com/JLCodeSource/chisel-rs/blob/main/docs/decisions/0008-quic-data-path.md
+

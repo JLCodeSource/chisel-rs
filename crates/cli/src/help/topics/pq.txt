@@ -1,0 +1,17 @@
+
+  Post-quantum only: --require-pq (chisel-rs only)
+
+  What it is: refuse any key exchange that a future quantum computer could
+  break. "Hybrid post-quantum" means a classical method and a new one together.
+
+  Use it when: recorded traffic must stay secret for many years.
+
+  Server, then client:
+    chisel server --extended --require-pq --port 8080
+    chisel client --extended --require-pq http://server.example.com:8080 3000
+
+  Security: peers that cannot do it are refused, including Go chisel and other
+  old clients. Both sides log which key exchange they agreed.
+
+  Docs: https://github.com/JLCodeSource/chisel-rs/blob/main/docs/security/crypto.md
+

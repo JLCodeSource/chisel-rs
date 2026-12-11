@@ -1,0 +1,44 @@
+
+  VPN mode (chisel-rs only)
+
+  What it is: reach a private network through the server, without root or a
+  virtual network card. A VPN here is a local proxy; the server makes each
+  connection for you from its own network.
+
+  Use it when: you want to reach many hosts behind the server, instead of
+  naming one remote for each of them.
+
+  Server (identities.json says who may reach what, see 'chisel help identities'):
+    chisel server --extended --extension-domain example.org --vpn \
+      --identities identities.json --port 8080
+
+  Client (a SOCKS5 proxy on 127.0.0.1:1080 and an HTTP proxy on port 8118):
+    chisel client --extended --extension-domain example.org \
+      --identity ~/.chisel/id_ed25519 --vpn-socks 1080 --vpn-http 8118 \
+      --vpn-route 10.0.0.0/8 http://server.example.com:8080
+
+  In identities.json, give the key a "vpn" entry:
+    {"alice": {"keys": ["ssh-ed25519 AAAA..."],
+               "vpn": {"allow": ["10.0.0.0/8"]}}}
+
+  Extra server settings:
+    chisel server --extended --extension-domain example.org --vpn \
+      --identities identities.json --vpn-pool 10.99.0.0/24 --vpn-dns 10.0.0.53 \
+      --vpn-policy policy.json
+
+    --vpn-pool    the addresses handed to clients (a default is chosen if unset)
+    --vpn-dns     a name server offered to clients
+    --vpn-policy  a file of allow and deny rules that apply to everyone
+
+  Linux, with a TUN (virtual network card) already opened by chisel-tun-helper,
+  passed in as file descriptor 3:
+    chisel client --extended --extension-domain example.org \
+      --identity ~/.chisel/id_ed25519 --vpn-tun-fd 3 http://server.example.com:8080
+
+  Security: the server decides what is reachable, per key; passwords never get
+  VPN access. The server's operator can see where your connections go.
+
+  Docs:
+  https://github.com/JLCodeSource/chisel-rs/blob/main/docs/vpn.md
+  https://github.com/JLCodeSource/chisel-rs/blob/main/docs/vpn-tun.md
+

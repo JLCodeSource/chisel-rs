@@ -40,6 +40,10 @@ fn main() -> ExitCode {
         print!("{text}");
         return ExitCode::SUCCESS;
     }
+    if let Some(message) = help::unknown_topic(&args) {
+        eprint!("{}", help::usage_error(&[], BUILD_VERSION, Some(&message)));
+        return ExitCode::from(1);
+    }
     let cli = match parse(&args) {
         Ok(cli) => cli,
         Err(e) if !e.use_stderr() => e.exit(),

@@ -1,0 +1,29 @@
+
+  Identities: sign in with a key instead of a password (chisel-rs only)
+
+  What it is: each client has its own SSH key. The server lists the public
+  keys, and what each one may do, in a JSON file (the "identities file").
+
+  Use it when: you want one revocable credential per person or machine.
+
+  Make a key on the client (no passphrase; chisel runs unattended):
+    mkdir -p ~/.chisel
+    ssh-keygen -t ed25519 -N '' -f ~/.chisel/id_ed25519
+
+  identities.json on the server, with the line from id_ed25519.pub:
+    {"alice": {"keys": ["ssh-ed25519 AAAA... alice"],
+               "remotes": ["^127.0.0.1:5432$"]}}
+
+  Server, then client:
+    chisel server --extended --identities identities.json --port 8080
+    chisel client --extended --identity ~/.chisel/id_ed25519 \
+      http://server.example.com:8080 5432
+
+  "remotes" lists the tunnels the key may open; "" allows any.
+
+  Security: use --fingerprint on the client to be sure it is your server.
+  Removing a key from the file closes its sessions at once. A server with
+  identities and no password users accepts no passwords.
+
+  Docs: https://github.com/JLCodeSource/chisel-rs/blob/main/docs/client-keys.md
+

@@ -1,0 +1,39 @@
+
+  Offering your network, or reverse VPN (chisel-rs only)
+
+  What it is: a client lets the server, and other VPN clients, reach the
+  network the client is on. The other direction of 'chisel help vpn'.
+
+  Use it when: the machine you want to reach is behind a firewall or NAT and
+  can only dial out.
+
+  Server (a SOCKS5 proxy on 127.0.0.1:1081 and an HTTP proxy on 8119, reaching
+  only SSH on the offered network):
+    chisel server --extended --extension-domain example.org --vpn --vpn-offer \
+      --identities identities.json --vpn-offer-socks 1081 --vpn-offer-http 8119 \
+      --vpn-offer-local 192.168.1.0/24:22/tcp
+
+  Client, on the network being offered:
+    chisel client --extended --extension-domain example.org \
+      --identity ~/.chisel/id_ed25519 --vpn-offer 192.168.1.0/24 \
+      http://server.example.com:8080
+
+  In identities.json, allow that key to offer it:
+    {"lab": {"keys": ["ssh-ed25519 AAAA..."],
+             "vpn": {"offer": [{"to": "192.168.1.0/24"}]}}}
+
+  Named users of the proxies, each with a password and rules, and limits:
+    chisel server --extended --extension-domain example.org --vpn --vpn-offer \
+      --identities identities.json --vpn-offer-socks 1081 \
+      --vpn-offer-consumers consumers.json --vpn-offer-max-flows 100 \
+      --vpn-offer-hold 10m
+
+    --vpn-offer-max-flows  how many connections one offering client may carry
+    --vpn-offer-hold       how long an offer is kept after its client drops
+
+  Security: nothing is reachable until you allow it, with --vpn-offer-local or
+  the consumers file. Anyone who can connect to a proxy port can use it, so
+  keep it on 127.0.0.1 unless you use named users.
+
+  Docs: https://github.com/JLCodeSource/chisel-rs/blob/main/docs/vpn.md
+

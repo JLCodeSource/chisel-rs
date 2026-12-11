@@ -1,0 +1,20 @@
+
+  Chains: reach a server through other servers, in one command (chisel-rs)
+
+  What it is: like 'ssh -J'. The client connects to the first hop, through it
+  to the second, and so on, then to the server.
+
+  Use it when: the server is only reachable from inside another network.
+
+  Example (the hops are ordinary chisel servers, Go chisel included):
+    chisel client --extended \
+      --chain http://hop1.example.com:8080,http://hop2.internal:8080 \
+      http://server.internal:8080 5432
+
+  For different settings per hop, use a JSON file: --chain @chain.json
+    chisel client --extended --chain @chain.json http://server.internal:8080 5432
+
+  Security: each hop only sees encrypted bytes meant for the next ones.
+
+  Docs: https://github.com/JLCodeSource/chisel-rs/blob/main/docs/chaining.md
+
