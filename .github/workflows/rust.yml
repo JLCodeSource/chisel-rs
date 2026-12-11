@@ -123,7 +123,7 @@ jobs:
         working-directory: vendor/russh
 
   os:
-    name: build, clippy, test (${{ matrix.os }})
+    name: build, clippy, test (${{ matrix.os }}, ${{ matrix.shard }})
     needs: changes
     if: needs.changes.outputs.run == 'true'
     runs-on: ${{ matrix.os }}
@@ -131,12 +131,17 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, macos-latest]
+        # Two jobs per OS: this was the longest wait of a pull request (crs-cywa). `workspace`
+        # is the default build; `features` is vpn, ext and the release build.
+        shard: [workspace, features]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --no-self-update --component clippy && rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.shard }}
       # tests/go_server.rs builds the upstream Go binary to interoperate with.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -144,17 +149,26 @@ jobs:
           check-latest: true
           cache: false
       - run: cargo clippy --workspace --all-targets -- -D warnings
+        if: matrix.shard == 'workspace'
       # --no-fail-fast: one platform quirk must not hide the others.
       - run: cargo test --workspace --no-fail-fast
+        if: matrix.shard == 'workspace'
       # The additive `vpn` feature, on (decision 0007 §8).
       - run: cargo clippy -p chisel-rs-client --all-targets --features vpn -- -D warnings
+        if: matrix.shard == 'features'
       - run: cargo test -p chisel-rs-client --features vpn
+        if: matrix.shard == 'features'
       - run: cargo clippy -p chisel-rs --all-targets --features vpn -- -D warnings
+        if: matrix.shard == 'features'
       - run: cargo test -p chisel-rs --features vpn --test tun_fd
+        if: matrix.shard == 'features'
       # The additive, experimental `ext` feature, on (decision 0016).
       - run: cargo clippy -p chisel-rs --all-targets --features ext -- -D warnings
+        if: matrix.shard == 'features'
       - run: cargo test -p chisel-rs --features ext
+        if: matrix.shard == 'features'
       - run: cargo build --release
+        if: matrix.shard == 'features'
 
   tun:
     name: real TUN (Linux)
