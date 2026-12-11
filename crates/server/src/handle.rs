@@ -146,6 +146,10 @@ pub struct Config {
     /// 1024.
     #[cfg(feature = "ext")]
     pub extension_max_channels: usize,
+    /// How long an extension's handler may run on once its session ended or it was disabled,
+    /// before the core drops it (0016 §5). Default 5 s.
+    #[cfg(feature = "ext")]
+    pub extension_grace_period: Duration,
 }
 
 impl std::fmt::Debug for Config {
@@ -239,6 +243,8 @@ impl Default for Config {
             extension_request_timeout: Duration::from_secs(30),
             #[cfg(feature = "ext")]
             extension_max_channels: 1024,
+            #[cfg(feature = "ext")]
+            extension_grace_period: Duration::from_secs(5),
         }
     }
 }
@@ -720,6 +726,8 @@ impl Server {
                 &enabled,
                 config.extension_request_timeout,
                 config.extension_max_channels,
+                config.extension_grace_period,
+                log.clone(),
             )
             .with_policy(ext_policy.store())
             .with_audit(Arc::new(crate::audit::ExtAudit::new(
@@ -802,6 +810,32 @@ impl Server {
             lifecycle: Lifecycle::default(),
             running: Mutex::new(None),
         })
+    }
+
+    /// Stop agreeing the extension `name` and cancel its part in every session (decision 0016
+    /// §8): `cancelled()` completes, handlers still running after the grace period are
+    /// dropped, `session_closed` is called, and the session closes unless the extension keeps
+    /// it. There is no way to enable it again short of a new `Server`. Disabling it twice is
+    /// fine; naming one that this server does not run is an error.
+    #[cfg(feature = "ext")]
+    pub fn disable_extension(&self, name: &str) -> Result<(), Error> {
+        if self.ext_host.disable(name, "disabled by the embedder") {
+            Ok(())
+        } else {
+            Err(Error::Extension(format!(
+                "extension \"{name}\": this server does not run it"
+            )))
+        }
+    }
+
+    /// Every registered extension, in registration order, with its state (0016 §8).
+    #[cfg(feature = "ext")]
+    pub fn extensions(&self) -> Vec<chisel_core::ext::ExtensionInfo> {
+        self.config
+            .extensions
+            .iter()
+            .map(|ext| self.ext_host.info(&ext.capability()))
+            .collect()
     }
 
     /// The host key's SHA256 fingerprint, for clients' `--fingerprint` (Go `GetFingerprint`).

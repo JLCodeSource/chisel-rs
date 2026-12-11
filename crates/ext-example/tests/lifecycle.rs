@@ -1,8 +1,6 @@
 //! Disable, the circuit breaker, panic containment and the grace-period abort of the extension
 //! API (decision 0016 §5, §8; crs-vbmh), end to end.
 #![cfg(feature = "ext")]
-// `common` also holds what only echo.rs uses.
-#![allow(dead_code)]
 
 mod common;
 

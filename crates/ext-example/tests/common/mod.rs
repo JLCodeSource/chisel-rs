@@ -1,6 +1,9 @@
 //! What the example's end-to-end tests share: a started server and a raw SSH client over its
 //! websocket.
 
+// Each test file uses its own part of this.
+#![allow(dead_code)]
+
 use std::sync::Arc;
 
 use chisel_server::{Config, Server};

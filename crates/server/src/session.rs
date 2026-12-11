@@ -749,6 +749,12 @@ impl ChiselHandler {
         }
         let (reply, agreed) = self.answer(payload).await;
         self.agreed = agreed.clone();
+        #[cfg(feature = "ext")]
+        if let Some(ext) = &self.ext {
+            for job in ext.supervise(&handle) {
+                self.spawn(job);
+            }
+        }
         if agreed.version(mappings_wire::CAPABILITY.name).is_some() {
             self.start_mappings(handle);
         }
@@ -1503,7 +1509,7 @@ async fn keep_alive(
 }
 
 /// Close the connection from the server side, with no reason given.
-async fn hang_up(handle: &server::Handle) {
+pub(crate) async fn hang_up(handle: &server::Handle) {
     let _ = handle
         .disconnect(russh::Disconnect::ByApplication, String::new(), "en".into())
         .await;
@@ -2042,8 +2048,10 @@ impl Handler for ChiselHandler {
         if let Some(ext) = &self.ext
             && ext.owns(typ)
         {
+            // Not one of the session's tasks, which end with it at once: an extension's
+            // handler gets its grace period to finish (0016 §5), and no longer.
             if let Some(job) = ext.open(channel, typ, data, reply).await {
-                self.spawn(job);
+                tokio::spawn(job);
             }
             return Ok(());
         }
