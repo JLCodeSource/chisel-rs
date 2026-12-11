@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use chisel_core::ext::{
     AuditSink, BoxFuture, Breaker, Capability, Counters, Decision, ExtChannel, ExtensionInfo,
-    OnDisable, PolicyStore, Principal, ServerExtension, SessionCtx, SessionFacts, contain,
+    OnDisable, PolicyStore, Principal, Refusal, ServerExtension, SessionCtx, SessionFacts, contain,
 };
 use chisel_core::extensions::{Answer, Offer};
 use chisel_core::log::Logger;
@@ -186,7 +186,28 @@ impl Host {
     /// Whether `name` is an enabled extension's capability: the built-in selection leaves
     /// those to [`Host::negotiate`].
     pub(crate) fn owns(&self, name: &str) -> bool {
-        self.entries.iter().any(|e| e.cap.name() == name)
+        self.entry(name).is_some()
+    }
+
+    /// `entry`'s answer to the offered `versions`, a decline past the deadline; `None` when
+    /// `accept` panicked.
+    async fn ask(
+        &self,
+        entry: &Entry,
+        ctx: &SessionCtx,
+        versions: &[u32],
+        who: &Who,
+        log: &Logger,
+    ) -> Option<Decision> {
+        let accept = contain(async { entry.ext.accept(ctx, versions).await });
+        match tokio::time::timeout(self.request_timeout, accept).await {
+            Err(_) => Some(Decision::decline("accept timed out")),
+            Ok(Ok(decision)) => Some(decision),
+            Ok(Err(panic)) => {
+                entry.panicked(log, who.id, "accept", &panic);
+                None
+            }
+        }
     }
 
     /// Ask each offered extension to `accept`, and add the agreed ones to `answer` with their
@@ -230,17 +251,11 @@ impl Host {
                     .with_cancel(ended.subscribe(), entry.off.subscribe())
             };
             let asked = cancellable(0);
-            let accept = contain(async { entry.ext.accept(&asked, &common).await });
-            let decision = match tokio::time::timeout(self.request_timeout, accept).await {
-                Err(_) => Decision::decline("accept timed out"),
-                Ok(Ok(decision)) => decision,
-                Ok(Err(panic)) => {
-                    entry.panicked(log, who.id, "accept", &panic);
-                    broken.send_replace(true);
-                    Decision::decline("accept panicked")
-                }
-            };
-            match decision {
+            let decision = self.ask(entry, &asked, &common, who, log).await;
+            if decision.is_none() {
+                broken.send_replace(true);
+            }
+            match decision.unwrap_or_else(|| Decision::decline("accept panicked")) {
                 Decision::Accept { version, data } if common.contains(&version) => {
                     answer.accept.insert(name.to_owned(), version);
                     if let Some(data) = data {
@@ -523,8 +538,7 @@ impl Session {
             Ok(Ran::Panicked) => fail("internal error"),
             Ok(Ran::Aborted) => fail("extension closed"),
             Ok(Ran::Done(Err(refusal))) => {
-                let detail = refusal.detail().unwrap_or(refusal.peer_message());
-                self.note(ext, local, &format!("refused: {detail}"));
+                self.note(ext, local, &format!("refused: {}", logged(&refusal)));
                 fail(refusal.peer_message())
             }
             Ok(Ran::Done(Ok(reply))) if reply.payload().len() > cap.max_payload() => {
@@ -569,10 +583,7 @@ impl Session {
                 ext.channel(&agreed.ctx, &local, &payload, stream).await
             };
             let ended = match agreed.run(&local, handler).await {
-                Ran::Done(Err(refusal)) => {
-                    let detail = refusal.detail().unwrap_or(refusal.peer_message());
-                    format!("channel ended: {detail}")
-                }
+                Ran::Done(Err(refusal)) => format!("channel ended: {}", logged(&refusal)),
                 Ran::Aborted => "channel dropped after the grace period".to_owned(),
                 Ran::Done(Ok(())) | Ran::Panicked => return,
             };
@@ -585,6 +596,11 @@ impl Session {
             );
         }))
     }
+}
+
+/// What the log says of `refusal`: its detail, which the peer never sees, if it has one.
+fn logged(refusal: &Refusal) -> &str {
+    refusal.detail().unwrap_or(refusal.peer_message())
 }
 
 fn note(log: &Logger, id: u32, ext: &str, local: &str, what: &str) {
