@@ -1,7 +1,8 @@
 # 0019: An L3 packet mode for the TUN VPN over QUIC datagrams (v0.5)
 
-Status: proposed (bead crs-glf7, label design, v0.5). Design only: the code comes from the beads of
-"Implementation order", cut on acceptance. It absorbs crs-080x (the QUIC amendment for a VPN packet channel
+Status: accepted (bead crs-glf7, label design, v0.5; the maintainer accepted every recommendation of
+"Open questions" on 2026-12-11). Design only: the code comes from the beads of "Implementation order"
+(L1 to L9, cut). It absorbs crs-080x (the QUIC amendment for a VPN packet channel
 over datagrams) and builds on [0007](0007-vpn-mode.md) (today's stream mode), [0008](0008-quic-data-path.md)
 (QUIC, keys through the SSH session), [0013](0013-reverse-vpn.md) (offers, translated offers),
 [0017](0017-role-symmetry.md) (role symmetry) and [0018](0018-direct-paths.md) (datagram lanes, §7).
@@ -384,7 +385,10 @@ request.
   amended with the numbers, and stream mode remains the VPN. That is a result worth having cheaply.
 - The threat model gains §4.15.
 
-## Open questions for the maintainer, with a recommendation each
+## Open questions and the maintainer's decisions
+
+The maintainer accepted all fifteen recommendations as written (2026-12-11). Both ends use the kernel TUN
+device; a userspace network stack stays the province of stream mode and `vpn-socks`.
 
 1. **Name and shape of the flag.** `--vpn-l3 off|auto|strict` on a client and `--vpn-l3` on a server, with
    `vpn.l3` per identity. **Recommendation: yes** (§8): three values keep the fallback explicit and
