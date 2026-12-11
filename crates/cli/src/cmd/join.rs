@@ -183,3 +183,22 @@ pub fn run_key(command: KeyCommand) -> Result<(), String> {
     println!("{} now knows this key as {:?}.", token.url, answer.name);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    /// The token is a secret: no parsed command may print it.
+    #[test]
+    fn a_parsed_command_never_prints_its_token() {
+        for line in [
+            &["chisel", "join", "S3CRET"][..],
+            &["chisel", "key", "send", "S3CRET", "--identity", "k"],
+            &["chisel", "setup", "--token", "S3CRET"],
+        ] {
+            let cli = crate::Cli::try_parse_from(line).unwrap();
+            let printed = format!("{cli:?}").contains("S3CRET");
+            assert!(!printed, "{} prints its token", line[1]);
+        }
+    }
+}
