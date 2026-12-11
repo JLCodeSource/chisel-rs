@@ -4,6 +4,7 @@
 
 use std::io;
 use std::net::IpAddr;
+use std::ops::Range;
 use std::time::Duration;
 
 use chisel_core::vpn::{Datagram, DatagramReader, encode_datagram};
@@ -55,22 +56,14 @@ pub(crate) fn answers(response: &[u8], id: u16, qtype: u16) -> Option<Vec<IpAddr
         // NXDOMAIN, or the resolver failed: no addresses.
         return Some(Vec::new());
     }
-    let questions = u16::from_be_bytes([header[4], header[5]]);
     let records = u16::from_be_bytes([header[6], header[7]]);
-    let mut at = 12;
-    for _ in 0..questions {
-        at = skip_name(response, at)? + 4;
-    }
+    let mut at = skip_questions(response)?;
     let mut found = Vec::new();
     for _ in 0..records {
-        at = skip_name(response, at)?;
-        let fixed = response.get(at..at + 10)?;
-        let rtype = u16::from_be_bytes([fixed[0], fixed[1]]);
-        let class = u16::from_be_bytes([fixed[2], fixed[3]]);
-        let len = usize::from(u16::from_be_bytes([fixed[8], fixed[9]]));
-        let data = response.get(at + 10..at + 10 + len)?;
-        at += 10 + len;
-        if rtype != qtype || class != 1 {
+        let record = record(response, at)?;
+        at = record.data.end;
+        let data = &response[record.data];
+        if record.rtype != qtype || record.class != 1 {
             continue;
         }
         if let Ok(v4) = <[u8; 4]>::try_from(data) {
@@ -80,6 +73,33 @@ pub(crate) fn answers(response: &[u8], id: u16, qtype: u16) -> Option<Vec<IpAddr
         }
     }
     Some(found)
+}
+
+/// Where the first record of `message` starts: past its header and questions.
+fn skip_questions(message: &[u8]) -> Option<usize> {
+    let count = u16::from_be_bytes([*message.get(4)?, *message.get(5)?]);
+    (0..count).try_fold(12, |at, _| Some(skip_name(message, at)? + 4))
+}
+
+/// A resource record: what it is, and where in its message its data lies.
+struct Record {
+    rtype: u16,
+    class: u16,
+    data: Range<usize>,
+}
+
+/// The record at `at`, whole: `None` when `message` ends first.
+fn record(message: &[u8], at: usize) -> Option<Record> {
+    let at = skip_name(message, at)?;
+    let fixed = message.get(at..at + 10)?;
+    let len = usize::from(u16::from_be_bytes([fixed[8], fixed[9]]));
+    let data = at + 10..at + 10 + len;
+    message.get(data.clone())?;
+    Some(Record {
+        rtype: u16::from_be_bytes([fixed[0], fixed[1]]),
+        class: u16::from_be_bytes([fixed[2], fixed[3]]),
+        data,
+    })
 }
 
 /// Where the name at `at` ends: its labels, then a zero or a compression pointer.
@@ -111,18 +131,11 @@ fn rewrite_records(message: &mut [u8], map: &impl Fn(IpAddr) -> IpAddr) -> Optio
         return Some(());
     }
     let count = |at: usize| u16::from_be_bytes([header[at], header[at + 1]]);
-    let mut at = 12;
-    for _ in 0..count(4) {
-        at = skip_name(message, at)? + 4;
-    }
+    let mut at = skip_questions(message)?;
     for _ in 0..u32::from(count(6)) + u32::from(count(8)) + u32::from(count(10)) {
-        at = skip_name(message, at)?;
-        let fixed = message.get(at..at + 10)?;
-        let rtype = u16::from_be_bytes([fixed[0], fixed[1]]);
-        let class = u16::from_be_bytes([fixed[2], fixed[3]]);
-        let len = usize::from(u16::from_be_bytes([fixed[8], fixed[9]]));
-        let data = message.get_mut(at + 10..at + 10 + len)?;
-        at += 10 + len;
+        let Record { rtype, class, data } = record(message, at)?;
+        at = data.end;
+        let data = &mut message[data];
         if class != 1 {
             continue;
         }
