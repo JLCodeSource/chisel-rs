@@ -9,6 +9,7 @@ use std::sync::Mutex;
 #[cfg(feature = "ext")]
 use std::{
     collections::HashMap,
+    panic::AssertUnwindSafe,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -166,7 +167,10 @@ type Key = (
 /// minute is only counted, and the count goes with the next one written.
 #[cfg(feature = "ext")]
 pub(crate) struct ExtAudit {
-    log: Logger,
+    /// Asserted unwind-safe because a `config.log` callback need not be, and every context
+    /// holds this sink (see `AuditSink`). Sound: nothing here is left half-written by a panic
+    /// in the callback. It is called with no lock held, and the logger is only read.
+    log: AssertUnwindSafe<Logger>,
     file: Option<Arc<AuditFile>>,
     /// When each event was last written, and how many repeats were held back since.
     seen: Mutex<HashMap<Key, (Instant, u64)>>,
@@ -176,7 +180,7 @@ pub(crate) struct ExtAudit {
 impl ExtAudit {
     pub fn new(log: Logger, file: Option<Arc<AuditFile>>) -> ExtAudit {
         ExtAudit {
-            log,
+            log: AssertUnwindSafe(log),
             file,
             seen: Mutex::default(),
         }

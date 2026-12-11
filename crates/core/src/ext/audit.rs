@@ -2,6 +2,7 @@
 //! adds which session, who and which extension, so no extension can write a line in another
 //! identity's name.
 
+use std::panic::RefUnwindSafe;
 use std::sync::Arc;
 
 use super::{Principal, RefusalCode, clean, is_identifier};
@@ -70,9 +71,10 @@ impl AuditEvent {
     }
 }
 
-/// Where a host writes audit events.
+/// Where a host writes audit events. `RefUnwindSafe`, so that holding one does not take the
+/// trait from [`SessionCtx`](super::SessionCtx).
 #[doc(hidden)]
-pub trait AuditSink: Send + Sync {
+pub trait AuditSink: Send + Sync + RefUnwindSafe {
     fn record(
         &self,
         session: u32,
