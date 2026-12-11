@@ -39,6 +39,30 @@ class Netem(unittest.TestCase):
         self.assertGreater(vb.PROFILES["wan"].delay_ms, 0)
 
 
+class Probe(unittest.TestCase):
+    """A SYN into a TUN route is lost until the client holds the device, so a connect is retried
+    after a probe timeout, and that timeout is the step every such time is a multiple of (the
+    first run's three vpn-tun handshakes were all 306.8 ms, with a 0.3 s timeout)."""
+
+    def test_the_timeout_follows_the_round_trip_of_the_link(self):
+        self.assertLess(vb.Netem().probe_timeout(), 0.05)
+        self.assertGreater(vb.Netem(delay_ms=20).probe_timeout(), 2 * 0.04)
+
+    def test_the_handshake_probes_with_the_timeout_it_is_given(self):
+        seen = []
+
+        class Stop(Exception):
+            pass
+
+        def fake(via, target, connect_timeout):
+            seen.append(connect_timeout)
+            raise Stop
+
+        with mock.patch.object(vb, "ping_open", fake), self.assertRaises(Stop):
+            vb.handshake_ms(("direct", None), ("127.0.0.1", 9), ["true"], repeat=1, wait=1, probe=0.07)
+        self.assertEqual(seen, [0.07])
+
+
 class Latency(unittest.TestCase):
     def test_median_p95_and_jitter(self):
         got = vb.summarize_latency([1.0, 2.0, 3.0, 4.0, 5.0])
