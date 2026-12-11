@@ -41,5 +41,5 @@
   Keep the control socket private; it is created for its owner only.
 
   Docs:
-  https://github.com/JLCodeSource/chisel-rs/blob/main/docs/decisions/0011-dynamic-mappings.md
+  https://github.com/chisel-rs/chisel-rs/blob/main/docs/decisions/0011-dynamic-mappings.md
 

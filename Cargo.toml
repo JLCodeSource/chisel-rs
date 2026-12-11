@@ -9,8 +9,8 @@ version = "0.4.1"
 edition = "2024"
 license = "MIT"
 rust-version = "1.89"
-repository = "https://github.com/JLCodeSource/chisel-rs"
-homepage = "https://github.com/JLCodeSource/chisel-rs#readme"
+repository = "https://github.com/chisel-rs/chisel-rs"
+homepage = "https://github.com/chisel-rs/chisel-rs#readme"
 publish = true
 
 [workspace.dependencies]

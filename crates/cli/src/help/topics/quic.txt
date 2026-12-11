@@ -22,5 +22,5 @@
   client says so and carries on without it.
 
   Docs:
-  https://github.com/JLCodeSource/chisel-rs/blob/main/docs/decisions/0008-quic-data-path.md
+  https://github.com/chisel-rs/chisel-rs/blob/main/docs/decisions/0008-quic-data-path.md
 

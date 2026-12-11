@@ -15,5 +15,5 @@
 
   Security: removing a key closes its sessions at once.
 
-  Docs: https://github.com/JLCodeSource/chisel-rs/blob/main/docs/reload.md
+  Docs: https://github.com/chisel-rs/chisel-rs/blob/main/docs/reload.md
 

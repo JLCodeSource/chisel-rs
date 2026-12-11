@@ -7,7 +7,7 @@ Every session runs locally on the maintainer's laptop (see "Where sessions run" 
 ## Starting the orchestrator
 In a terminal on the laptop:
 ```bash
-cd ~/code/JLCodeSource/chisel-rs && claude --remote-control
+cd ~/code/chisel-rs/chisel-rs && claude --remote-control
 ```
 Then tell it to act as the chisel-rs orchestrator per this file, and to self-pace its ticks with `/loop`.
 
@@ -15,12 +15,12 @@ Then tell it to act as the chisel-rs orchestrator per this file, and to self-pac
 Each worker runs in its own tmux window, in its own worktree, so the orchestrator can start it, message it, and later end it:
 ```bash
 id=<bead-id>
-git -C ~/code/JLCodeSource/chisel-rs fetch origin
-git -C ~/code/JLCodeSource/chisel-rs worktree add ~/code/JLCodeSource/chisel-rs-wt/$id -b bead/$id origin/dev
-sed -e "s/{BEAD_ID}/$id/g" -e "s/{BEAD_TITLE}/<title>/" docs/worker-prompt.md > ~/code/JLCodeSource/chisel-rs-wt/$id.prompt
+git -C ~/code/chisel-rs/chisel-rs fetch origin
+git -C ~/code/chisel-rs/chisel-rs worktree add ~/code/chisel-rs/chisel-rs-wt/$id -b bead/$id origin/dev
+sed -e "s/{BEAD_ID}/$id/g" -e "s/{BEAD_TITLE}/<title>/" docs/worker-prompt.md > ~/code/chisel-rs/chisel-rs-wt/$id.prompt
 win=${id//./_}   # tmux reads "crs-05d.7" as window "crs-05d", pane 7, so the window name has no dots
-tmux new-window -d -n "$win" -c ~/code/JLCodeSource/chisel-rs-wt/$id \
-  "claude --model sonnet --permission-mode default \"\$(cat ~/code/JLCodeSource/chisel-rs-wt/$id.prompt)\""
+tmux new-window -d -n "$win" -c ~/code/chisel-rs/chisel-rs-wt/$id \
+  "claude --model sonnet --permission-mode default \"\$(cat ~/code/chisel-rs/chisel-rs-wt/$id.prompt)\""
 ```
 - Run it inside the tmux session `chisel` (`tmux new-session -d -s chisel` if it doesn't exist).
 - Workers run in default permission mode, set explicitly: the user's own config may default to auto mode. The project's `.claude/settings.json` allowlist covers the routine commands; a worktree gets it from `origin/dev`.
@@ -29,7 +29,7 @@ tmux new-window -d -n "$win" -c ~/code/JLCodeSource/chisel-rs-wt/$id \
 - To read where it is: `tmux capture-pane -p -t chisel:$win | tail -40`, its bead notes, and its PR.
 - A worker stopped at a permission dialog can't take a message: the dialog takes the keystrokes. Approvals are the user's. `Escape` declines the dialog, which is safe.
 - Check each worker's pane for "using usage credits" every tick. If it shows, stop sending work to workers until the allowance resets.
-- Ending a worker (only after the user approves): `tmux kill-window -t chisel:$win`, then `git -C ~/code/JLCodeSource/chisel-rs worktree remove ~/code/JLCodeSource/chisel-rs-wt/$id` and delete the prompt file.
+- Ending a worker (only after the user approves): `tmux kill-window -t chisel:$win`, then `git -C ~/code/chisel-rs/chisel-rs worktree remove ~/code/chisel-rs/chisel-rs-wt/$id` and delete the prompt file.
 - `bd` works from any directory (the wrapper runs from `/beads`), but it runs Docker, so Claude sessions must run it outside the bash sandbox (the project settings exclude it).
 
 ## Orchestrator tick (about every 30 min)
@@ -77,7 +77,7 @@ Only the orchestrator dispatches, merges PRs and closes beads. Changes the orche
 ## Releases
 A release is a merge of `dev` into `main`, then a tag on that merge commit.
 1. **On `dev`, through a bead PR as usual:** bump the crate versions and write the CHANGELOG section, then run the pre-release checks (`docs/publishing.md`).
-2. **Release PR:** open a PR from `dev` into `main` (`gh api repos/JLCodeSource/chisel-rs/pulls -f title='Release vX.Y.Z' -f head=dev -f base=main -f body=...`). Wait for its checks: every required one, gates included (see "Branch protection").
+2. **Release PR:** open a PR from `dev` into `main` (`gh api repos/chisel-rs/chisel-rs/pulls -f title='Release vX.Y.Z' -f head=dev -f base=main -f body=...`). Wait for its checks: every required one, gates included (see "Branch protection").
 3. **Merge with a merge commit** (`merge_method=merge`). Never squash or rebase: `main`'s first-parent history is then one merge per release, and every commit on `dev` keeps its SHA. `main`'s tree after the merge is exactly `dev`'s.
 4. **Tag `main`:** `git fetch origin && git tag -a vX.Y.Z -m 'chisel-rs vX.Y.Z' origin/main && git push origin vX.Y.Z`. `release.yml` drafts the GitHub release; publishing it starts `Publish crates`, whose publish job **waits** for the maintainer to approve the `crates-io` environment (the user approves it; `docs/publishing.md`).
 5. **Nothing flows back.** `dev` is an ancestor of `main` after the merge, so the next release merge is conflict-free and `dev` needs no back-merge. (The binary's version comes from `Cargo.toml`, not from `git describe`, so `dev` not seeing the tag changes nothing.)
@@ -87,7 +87,7 @@ The user approves each release; the orchestrator prepares the release PR and han
 ### Release-merge dry run
 Check a release merge locally before opening the release PR, in a scratch clone so neither branch moves. Clone from GitHub: a clone of the main clone would take its local `main` and `dev` branches, which may be behind `origin`.
 ```bash
-S=$(mktemp -d)/rel && git clone -q https://github.com/JLCodeSource/chisel-rs.git "$S" && cd "$S"
+S=$(mktemp -d)/rel && git clone -q https://github.com/chisel-rs/chisel-rs.git "$S" && cd "$S"
 git switch -q -c rel-main origin/main && before=$(git rev-parse HEAD)
 git merge --no-ff --no-edit -m "Merge dev for release vX.Y.Z (dry run)" origin/dev
 test "$(git rev-parse HEAD^{tree})" = "$(git rev-parse origin/dev^{tree})" && echo "tree == dev"

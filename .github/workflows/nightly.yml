@@ -123,7 +123,7 @@ jobs:
 
   watch:
     name: Check for a new jpillora/chisel release
-    if: github.repository == 'JLCodeSource/chisel-rs' && (github.event.schedule == '41 4 * * 2' || inputs.job == 'upstream-watch')
+    if: github.repository == 'chisel-rs/chisel-rs' && (github.event.schedule == '41 4 * * 2' || inputs.job == 'upstream-watch')
     # Opens an issue: the only job here that may write.
     permissions:
       contents: read

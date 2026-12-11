@@ -199,7 +199,7 @@ remote (`conformance/cmd/bench`, `-chain 1,2,3`; see its README). Earlier hops a
 measured client starts. Ratios are against one hop in the same run, so they are comparable even
 though absolute numbers vary between runners.
 
-Run [47244665596](https://github.com/JLCodeSource/chisel-rs/actions/runs/47244665596), 4 December
+Run [47244665596](https://github.com/chisel-rs/chisel-rs/actions/runs/47244665596), 4 December
 2026, GitHub-hosted `ubuntu-latest` (4 vCPU), 7 interleaved iterations, median (p95):
 
 | Metric | 1 hop | 2 hops | 3 hops | 2 / 1 | 3 / 1 |

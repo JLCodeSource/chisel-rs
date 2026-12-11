@@ -6,7 +6,7 @@
 # docs/vpn-helper.md has the rest.
 [Unit]
 Description=chisel-rs TUN helper (owns the VPN's TUN for an unprivileged client)
-Documentation=https://github.com/JLCodeSource/chisel-rs/blob/main/docs/vpn-helper.md
+Documentation=https://github.com/chisel-rs/chisel-rs/blob/main/docs/vpn-helper.md
 
 [Service]
 Type=simple

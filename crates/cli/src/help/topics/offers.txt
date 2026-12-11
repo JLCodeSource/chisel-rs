@@ -40,5 +40,5 @@
   the consumers file. Anyone who can connect to a proxy port can use it, so
   keep it on 127.0.0.1 unless you use named users.
 
-  Docs: https://github.com/JLCodeSource/chisel-rs/blob/main/docs/vpn.md
+  Docs: https://github.com/chisel-rs/chisel-rs/blob/main/docs/vpn.md
 

@@ -38,7 +38,7 @@ run `cargo publish` or `cargo login`, and never handle a crates.io token.
    crs-5vip); a run that shows only the path filter and the gate and waits is that run, not a
    missing trigger.
 
-The job, which only runs in `JLCodeSource/chisel-rs` (never from a fork):
+The job, which only runs in `chisel-rs/chisel-rs` (never from a fork):
 
 - copies `scripts/publish-crates` from the workflow's own commit to `$RUNNER_TEMP`, then
   checks the tag out over the workspace root and runs the copy with `--root .` (so a tag
@@ -88,7 +88,7 @@ whose crates are not yet on crates.io):
 4. Actions → Publish crates → Run workflow, tag `v0.1.0`. Rerun it if it stops on a 429;
    it skips what is already published.
 5. For each of the six crates, on its crates.io page → Settings → Trusted Publishing → Add:
-   owner `JLCodeSource`, repository `chisel-rs`, workflow file `crates.yml`, environment
+   owner `chisel-rs`, repository `chisel-rs`, workflow file `crates.yml`, environment
    `crates-io`.
 6. Delete the `CARGO_REGISTRY_TOKEN` secret and revoke the token on crates.io. From now on
    the workflow uses Trusted Publishing.
@@ -140,7 +140,7 @@ is a public, permanent record) and never creates a release. Run it with
 `gh workflow run release.yml` and check the `SBOM` job's output (`SBOM: 1.5 <n> components`).
 
 To verify a release by hand, see the README: `sha256sum -c`, then
-`gh attestation verify <file> --repo JLCodeSource/chisel-rs`.
+`gh attestation verify <file> --repo chisel-rs/chisel-rs`.
 
 ## Security advisories and patch releases
 

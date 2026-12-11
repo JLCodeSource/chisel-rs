@@ -17,5 +17,5 @@
   What changed in 0.4                                           chisel help whats-new
 
   Type 'chisel help <topic>' for what it is and an example to copy.
-  chisel-rs docs: https://github.com/JLCodeSource/chisel-rs#readme
+  chisel-rs docs: https://github.com/chisel-rs/chisel-rs#readme
 

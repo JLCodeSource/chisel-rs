@@ -51,5 +51,5 @@
   talking to your server. Send it over a channel you trust; anyone who uses it
   first gets the box's place. Private keys never leave the box.
 
-  Read more: https://github.com/JLCodeSource/chisel-rs/blob/main/docs/setup.md
+  Read more: https://github.com/chisel-rs/chisel-rs/blob/main/docs/setup.md
 

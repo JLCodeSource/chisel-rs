@@ -13,5 +13,5 @@
   Example, a server that only accepts post-quantum clients:
     chisel server --extended --require-pq --port 8080
 
-  Full list: https://github.com/JLCodeSource/chisel-rs/blob/main/CHANGELOG.md
+  Full list: https://github.com/chisel-rs/chisel-rs/blob/main/CHANGELOG.md
 

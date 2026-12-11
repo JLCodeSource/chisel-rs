@@ -16,5 +16,5 @@
 
   Security: each hop only sees encrypted bytes meant for the next ones.
 
-  Docs: https://github.com/JLCodeSource/chisel-rs/blob/main/docs/chaining.md
+  Docs: https://github.com/chisel-rs/chisel-rs/blob/main/docs/chaining.md
 

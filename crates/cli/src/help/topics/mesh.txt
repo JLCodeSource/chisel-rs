@@ -54,5 +54,5 @@
   Security: nothing is reachable unless identities.json says so. The cloud
   server's operator can see where connections go.
 
-  Docs: https://github.com/JLCodeSource/chisel-rs/blob/main/docs/vpn.md
+  Docs: https://github.com/chisel-rs/chisel-rs/blob/main/docs/vpn.md
 

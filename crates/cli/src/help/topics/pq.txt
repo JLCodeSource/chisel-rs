@@ -13,5 +13,5 @@
   Security: peers that cannot do it are refused, including Go chisel and other
   old clients. Both sides log which key exchange they agreed.
 
-  Docs: https://github.com/JLCodeSource/chisel-rs/blob/main/docs/security/crypto.md
+  Docs: https://github.com/chisel-rs/chisel-rs/blob/main/docs/security/crypto.md
 
