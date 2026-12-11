@@ -209,7 +209,7 @@ class WatchWorkflow(unittest.TestCase):
         self.assertRegex(self.whole, r"schedule:\n(\s+- cron: .+\n)+")
         self.assertIn("workflow_dispatch:", self.whole)
         self.assertIn("github.event.schedule == '41 4 * * 2'", self.text)
-        self.assertIn("github.repository == 'JLCodeSource/chisel-rs'", self.text)
+        self.assertIn("github.repository == 'chisel-rs/chisel-rs'", self.text)
 
     def test_can_only_read_code_and_write_issues(self):
         perms = set(re.findall(r"^\s+(contents|issues|pull-requests|actions|packages): (\w+)$",

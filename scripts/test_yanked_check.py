@@ -240,7 +240,7 @@ class Wiring(unittest.TestCase):
         self.assertIn("python3 scripts/yanked-check", WORKFLOW.read_text())
 
     def test_user_agent_names_the_repo(self):
-        self.assertIn("github.com/JLCodeSource/chisel-rs", yc.USER_AGENT)
+        self.assertIn("github.com/chisel-rs/chisel-rs", yc.USER_AGENT)
 
 
 class Scheduled(unittest.TestCase):

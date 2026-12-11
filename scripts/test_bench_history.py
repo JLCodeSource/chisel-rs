@@ -138,7 +138,7 @@ class Trend(Fixture):
         header = table(self.out, "rust-rust / go-go")[0]
         self.assertEqual(header[:2], ["Metric", "Better"])
         self.assertEqual(header[2:], ["2026-11-03 v0.1.0", "2026-11-10 main", "2026-11-17 main"])
-        self.assertIn("[101](https://github.com/JLCodeSource/chisel-rs/actions/runs/101)", self.out)
+        self.assertIn("[101](https://github.com/chisel-rs/chisel-rs/actions/runs/101)", self.out)
 
     def test_cells_are_median_ratios_over_go_go(self):
         rows = {r[0]: r[2:] for r in table(self.out, "rust-rust / go-go")[2:]}
@@ -190,7 +190,7 @@ class RecordJob(unittest.TestCase):
 
     def test_records_only_this_repo_on_main_or_a_tag(self):
         cond = condition(self.record)
-        self.assertIn("github.repository == 'JLCodeSource/chisel-rs'", cond)
+        self.assertIn("github.repository == 'chisel-rs/chisel-rs'", cond)
         self.assertIn("github.ref == 'refs/heads/main'", cond)
         self.assertIn("startsWith(github.ref, 'refs/tags/v')", cond)
         self.assertEqual(needs(self.record), ["bench"])

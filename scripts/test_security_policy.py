@@ -20,7 +20,7 @@ class SecurityPolicy(unittest.TestCase):
     def test_security_md_names_the_private_reporting_route(self):
         text = read("SECURITY.md")
         self.assertIn("private vulnerability reporting", text.lower())
-        self.assertIn("https://github.com/JLCodeSource/chisel-rs/security", text)
+        self.assertIn("https://github.com/chisel-rs/chisel-rs/security", text)
         self.assertIn("do not open a public issue", text.lower())
 
     def test_security_md_states_supported_versions_and_scope(self):

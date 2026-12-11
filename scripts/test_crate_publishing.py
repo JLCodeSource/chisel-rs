@@ -18,7 +18,7 @@ import unittest
 from cargo_manifest import dependency_tables
 from workflow_jobs import ROOT, workflow
 
-REPOSITORY = "https://github.com/JLCodeSource/chisel-rs"
+REPOSITORY = "https://github.com/chisel-rs/chisel-rs"
 REQUIRED = (
     "description",
     "repository",

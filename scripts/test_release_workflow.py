@@ -133,7 +133,7 @@ class SupplyChain(unittest.TestCase):
         step = self.attest_step()
         self.assertIn("github.event_name == 'push'", step)
         self.assertIn("startsWith(github.ref, 'refs/tags/v')", step)
-        self.assertIn("github.repository == 'JLCodeSource/chisel-rs'", step)
+        self.assertIn("github.repository == 'chisel-rs/chisel-rs'", step)
 
     def test_only_the_checksums_job_may_attest_and_the_top_level_stays_read_only(self):
         self.assertRegex(self.text, r"(?m)^permissions:\n  contents: read\n")
