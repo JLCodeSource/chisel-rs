@@ -330,6 +330,24 @@ decide the defaults: single against several lanes (§7), with and without GSO/GR
 policy (§6) with a full table, MSS clamping on or off, and ring against aws-lc (0008 §11). **The gate:** the
 slices after L3 are cut only if L3 reaches 2x on `lan` without a loss regression.
 
+### 12. A userspace end: L3 without a kernel TUN (the maintainer, 2026-12-11)
+
+Either end of an L3 session may run **without a kernel TUN and without privilege**: the node terminates the
+peer's packets in a userspace network stack inside the chisel process (smoltcp, the stack stream mode
+already uses), as Tailscale's userspace networking does. The packets on the wire, the lane, the
+negotiation and every per-packet check of §6 are unchanged; only what sits behind the policy differs.
+
+- **A server without the helper** accepts L3 sessions and turns each inbound flow into an ordinary socket
+  of its own (egress), so an operator gets L3's packet transport and ICMP without a TUN, root or NAT.
+- **A client without a TUN** (no privilege, a container, a locked-down laptop) reaches the L3 network
+  through a local SOCKS5 proxy and port forwards, served from the same userspace stack.
+- It is chosen per node: `--vpn-l3-userspace` (or `vpn.l3.userspace` in the config file), and `auto` uses it
+  when no TUN can be opened. A kernel-TUN peer and a userspace peer interoperate: neither can tell.
+- **Expected speed:** near stream mode, below the kernel ends (the benchmark measures it as its own
+  contender, `l3-userspace`). It exists for reach, not speed, and does not count against §10's gates.
+- **Scope of the stack:** TCP, UDP and ICMP echo; no raw IP. The limits and flow table of §6 bound its
+  memory as they bound the kernel path.
+
 ### 11. Test plan
 
 - **Unit and fuzz** (tunnel crate): header parser and validator (every §6 rule, with truncated, oversize,
@@ -368,6 +386,8 @@ request.
    switching between sessions.
 8. **L8: Bench and docs** (§10): the `l3` contender, recorded numbers, `docs/vpn.md`, README rows.
 9. **L9: Direct paths** (§9): the address field in 0018's offer and the lane rule; needs 0018 D3 to D6.
+10. **L10: A userspace end** (§12): the smoltcp-backed end for a node without a TUN (server egress, client
+    SOCKS and forwards), `--vpn-l3-userspace` and `auto`, the `l3-userspace` bench contender. After L5.
 
 ## Consequences
 
@@ -387,7 +407,8 @@ request.
 
 ## Open questions and the maintainer's decisions
 
-The maintainer accepted all fifteen recommendations as written (2026-12-11). Both ends use the kernel TUN
+The maintainer accepted all fifteen recommendations as written (2026-12-11), and added §12: either end may
+run in userspace, without a kernel TUN, even though it is slower (slice L10). Both ends use the kernel TUN
 device; a userspace network stack stays the province of stream mode and `vpn-socks`.
 
 1. **Name and shape of the flag.** `--vpn-l3 off|auto|strict` on a client and `--vpn-l3` on a server, with
