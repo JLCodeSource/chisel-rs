@@ -138,7 +138,7 @@ pub struct Config {
     /// The extensions this binary registers (decision 0016 §3). Registered ones are checked;
     /// only those named in `enabled_extensions` run. Needs the `ext` feature.
     #[cfg(feature = "ext")]
-    pub extensions: Vec<std::sync::Arc<dyn chisel_core::ext::ServerExtension>>,
+    pub extensions: Vec<std::sync::Arc<dyn chisel_core::ext::Extension>>,
     /// The registered extensions to run, by name; needs `extended`. Fixed at `Server::new`:
     /// nothing can be enabled once the server is running (0016 §8).
     #[cfg(feature = "ext")]

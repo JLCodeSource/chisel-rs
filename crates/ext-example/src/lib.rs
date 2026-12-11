@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chisel_core::ext::{
-    AuditEvent, AuditOutcome, BoxFuture, Capability, Decision, Error, ExtChannel, OnDisable,
-    Refusal, RefusalCode, Reply, ServerExtension, SessionCtx,
+    AuditEvent, AuditOutcome, BoxFuture, Capability, Decision, Error, ExtChannel, Extension,
+    OnDisable, Refusal, RefusalCode, Reply, SessionCtx,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -65,7 +65,7 @@ impl Example {
     }
 }
 
-impl ServerExtension for Example {
+impl Extension for Example {
     fn capability(&self) -> Capability {
         Capability::new("example", &[1, 2]).with_wire_names(["example-echo", "example-stream"])
     }
@@ -115,7 +115,7 @@ impl ServerExtension for Example {
         self.closed.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn global_request<'a>(
+    fn on_request<'a>(
         &'a self,
         ctx: &'a SessionCtx,
         local: &'a str,
@@ -138,7 +138,7 @@ impl ServerExtension for Example {
         })
     }
 
-    fn channel<'a>(
+    fn on_channel<'a>(
         &'a self,
         _ctx: &'a SessionCtx,
         local: &'a str,

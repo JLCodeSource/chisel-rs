@@ -12,8 +12,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::{
-    AuditSink, BoxFuture, Breaker, Capability, Counters, Decision, ExtChannel, ExtensionInfo,
-    OnDisable, PolicyStore, Principal, Refusal, ServerExtension, SessionCtx, SessionFacts, contain,
+    AuditSink, BoxFuture, Breaker, Capability, Counters, Decision, ExtChannel, Extension,
+    ExtensionInfo, OnDisable, PolicyStore, Principal, Refusal, SessionCtx, SessionFacts, contain,
 };
 use russh::GlobalRequestReply;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -25,7 +25,7 @@ use crate::log_info as info;
 
 /// One enabled extension and its capability, read once at start.
 struct Entry {
-    ext: Arc<dyn ServerExtension>,
+    ext: Arc<dyn Extension>,
     cap: Capability,
     /// What its sessions count, for the stats.
     counters: Arc<Counters>,
@@ -81,7 +81,7 @@ pub struct Host {
 
 impl Host {
     pub fn new(
-        extensions: &[Arc<dyn ServerExtension>],
+        extensions: &[Arc<dyn Extension>],
         request_timeout: Duration,
         max_channels: usize,
         grace: Duration,
@@ -525,7 +525,7 @@ impl Session {
             agreed
                 .entry
                 .ext
-                .global_request(&agreed.ctx, local, payload)
+                .on_request(&agreed.ctx, local, payload)
                 .await
         };
         let handled =
@@ -602,7 +602,7 @@ impl Admitted {
             let stream = ExtChannel::new(stream);
             let handler = async {
                 let ext = &agreed.entry.ext;
-                ext.channel(&agreed.ctx, &local, &payload, stream).await
+                ext.on_channel(&agreed.ctx, &local, &payload, stream).await
             };
             let ended = match agreed.run(&local, handler).await {
                 Ran::Done(Err(refusal)) => format!("channel ended: {}", logged(&refusal)),

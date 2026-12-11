@@ -35,7 +35,7 @@ pub use sections::{ExtPolicy, PolicyHandle, PolicyStore, Staged};
 
 /// Bumped on every breaking change of the extension API (0016 §2). Independent of the
 /// capability versions an extension negotiates on the wire.
-pub const API_LEVEL: u32 = 1;
+pub const API_LEVEL: u32 = 2;
 
 /// The most bytes of a request or channel-open payload the core hands an extension (0016 §5);
 /// an extension may lower it for itself, never raise it.
@@ -761,10 +761,10 @@ impl AsyncWrite for ExtChannel {
     }
 }
 
-/// The server half of an extension (0016 §3). Registered with `server::Config::extensions`
-/// and run only if also named in `enabled_extensions`. Everything after `init` has a default,
+/// An extension, for either role (0016 §3). Registered with `server::Config::extensions` or
+/// `client::Config::extensions` and run only if also named in `enabled_extensions`. Everything after `init` has a default,
 /// so later steps of the API add methods without breaking an extension (0016 §2).
-pub trait ServerExtension: Send + Sync + 'static {
+pub trait Extension: Send + Sync + 'static {
     /// The capability: name, versions implemented, local wire names.
     fn capability(&self) -> Capability;
 
@@ -845,7 +845,7 @@ pub trait ServerExtension: Send + Sync + 'static {
     /// A global request `<local>@<domain>`, only for the local names this extension declared
     /// and only in a session that agreed it. Awaited in order; past the request deadline the
     /// reply is a failure. The default refuses.
-    fn global_request<'a>(
+    fn on_request<'a>(
         &'a self,
         ctx: &'a SessionCtx,
         local: &'a str,
@@ -858,7 +858,7 @@ pub trait ServerExtension: Send + Sync + 'static {
     /// A channel of a declared type, already confirmed; the extension owns it until this
     /// returns (the channel then closes). An `Err` is logged: the open cannot be refused any
     /// more (amendment A3). The default closes it.
-    fn channel<'a>(
+    fn on_channel<'a>(
         &'a self,
         ctx: &'a SessionCtx,
         local: &'a str,
@@ -935,7 +935,7 @@ fn config_error(extension: &str, message: impl fmt::Display) -> Error {
 }
 
 /// Check one registered extension on its own (§3).
-fn check_registered(ext: &dyn ServerExtension) -> Result<Capability, Error> {
+fn check_registered(ext: &dyn Extension) -> Result<Capability, Error> {
     let cap = ext.capability();
     let name = cap.name().to_owned();
     if !is_identifier(&name) {
@@ -981,11 +981,11 @@ fn check_registered(ext: &dyn ServerExtension) -> Result<Capability, Error> {
     Ok(cap)
 }
 
-type Registered<'a> = BTreeMap<String, &'a Arc<dyn ServerExtension>>;
-type Enabled<'a> = Vec<(&'a str, &'a Arc<dyn ServerExtension>)>;
+type Registered<'a> = BTreeMap<String, &'a Arc<dyn Extension>>;
+type Enabled<'a> = Vec<(&'a str, &'a Arc<dyn Extension>)>;
 
 /// Check every registered extension, whether enabled or not, and index them by name.
-fn check_all_registered(registered: &[Arc<dyn ServerExtension>]) -> Result<Registered<'_>, Error> {
+fn check_all_registered(registered: &[Arc<dyn Extension>]) -> Result<Registered<'_>, Error> {
     let mut by_name = BTreeMap::new();
     let mut local_names = BTreeSet::new();
     let mut section_owners = BTreeMap::new();
@@ -1058,12 +1058,12 @@ fn resolve_enabled<'a>(
 /// names needs `has_domain` (0016 amendment A1).
 #[doc(hidden)]
 pub fn plan_registration(
-    registered: &[Arc<dyn ServerExtension>],
+    registered: &[Arc<dyn Extension>],
     enabled: &[String],
     settings: &BTreeMap<String, serde_json::Value>,
     active_built_ins: &[&str],
     has_domain: bool,
-) -> Result<Vec<Arc<dyn ServerExtension>>, Error> {
+) -> Result<Vec<Arc<dyn Extension>>, Error> {
     let by_name = check_all_registered(registered)?;
     if let Some(name) = settings.keys().find(|k| !by_name.contains_key(*k)) {
         return Err(config_error(
