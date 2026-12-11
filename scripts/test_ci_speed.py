@@ -4,7 +4,7 @@ import re
 import unittest
 
 from workflow_jobs import ROOT, concurrency, gate_problems, job, needs, workflow
-from workflow_steps import steps
+from workflow_steps import run_blocks, steps
 
 TARGETS = sorted(p.stem for p in (ROOT / "fuzz" / "fuzz_targets").glob("*.rs"))
 
@@ -112,7 +112,8 @@ class FuzzTargetsBuiltOnce(unittest.TestCase):
     def test_the_target_jobs_download_them_and_build_nothing(self):
         self.assertEqual(needs(self.fuzz), ["fuzz-replay", "fuzz-build"])
         self.assertIn("actions/download-artifact@", self.fuzz)
-        self.assertNotRegex(self.fuzz, r"cargo |rustup ")
+        for block in run_blocks(self.fuzz):
+            self.assertNotRegex(block, r"cargo |rustup ")
 
     def test_every_target_still_replays_its_inputs_and_fuzzes(self):
         match = re.search(r"target:\n((?:          - \w+\n)+)", self.fuzz)
