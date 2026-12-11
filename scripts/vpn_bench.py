@@ -383,6 +383,9 @@ def chisel_commands(binary, kind, server_ip, domain, identities=None, identity=N
         return server + ["--socks5"], client + [url, "127.0.0.1:1080:socks"]
     if carrier in ("vpn-socks", "vpn-tun"):
         server += ["--vpn", "--identities", identities]
+        if carrier == "vpn-tun":
+            # The client's fixed address must lie in the pool, which defaults to another /16.
+            server += ["--vpn-pool", f"{TUN_ADDR.rsplit('.', 1)[0]}.0/24"]
         device = ["--vpn-socks", "127.0.0.1:1081"] if carrier == "vpn-socks" else ["--vpn-tun-fd", str(TUN_FD)]
         return server, client + ["--identity", identity, *device, url]
     raise ValueError(kind)
