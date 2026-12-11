@@ -8,6 +8,9 @@
 
 #[cfg(test)]
 mod build_version;
+/// Fleet admin (decision 0015): so far the signed config bundle, a library nothing serves yet.
+#[doc(hidden)]
+pub mod fleet;
 #[doc(hidden)]
 pub mod fsperm;
 mod go_regex;
