@@ -1,7 +1,8 @@
 # Extension API (0016): amendments the implementation steps took
 
-Amends [0016](decisions/0016-extension-api.md) (the file lands with PR for crs-3kjg; fold these into it when both are on
-`dev`). Each entry names the step that took it, and is easy to change: it is the maintainer's principle of a
+Amends [0016](decisions/0016-extension-api.md): where an entry and the record differ, the entry is what was built.
+
+Each entry names the step that took it, and is easy to change: it is the maintainer's principle of a
 sensible default with an easy override.
 
 ## A1. An enabled extension with wire names needs `extension_domain` (crs-6thm, step 3)

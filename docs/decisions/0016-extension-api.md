@@ -12,7 +12,9 @@ evaluator), [0014](0014-layer-2-vpn.md) §12 (layer 2 lives out of tree, on this
 
 **Amended for role symmetry (0017 §3.6, bead crs-olrs).** §3 and §6 now describe **one** `Extension` trait for
 both roles, a `Principal` that is an identity or a peer, and sections that may sit in the identities file or
-the peers file. Steps 1 to 6 built the server side as `ServerExtension` with `global_request` and `channel`;
+the peers file. What steps 1 to 6 decided while building is in
+[extension-api-amendments.md](../extension-api-amendments.md).
+Steps 1 to 6 built the server side as `ServerExtension` with `global_request` and `channel`;
 step 7 renames it to `Extension` with `on_request` and `on_channel`, a breaking change of the experimental
 surface (§2), so `API_LEVEL` is bumped there.
 
