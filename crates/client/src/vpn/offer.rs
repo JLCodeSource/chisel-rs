@@ -956,4 +956,81 @@ mod tests {
         let exact = vpn.within_configured(vec![own.clone()]);
         assert_eq!(exact[0].discovery(), own.discovery());
     }
+
+    // ---- translated offers (0013 §17, crs-vpg9) ----
+
+    /// The `A` question for `nas.home.lan`.
+    fn question() -> Vec<u8> {
+        let mut q = vec![0, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        q.extend_from_slice(b"\x03nas\x04home\x03lan\x00\x00\x01\x00\x01");
+        q
+    }
+
+    /// The first frame the other end of `stream` sends.
+    async fn frame<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Vec<u8> {
+        let mut reader = DatagramReader::new(2048);
+        let mut buf = [0u8; 512];
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                if let Some(Datagram::Data(d)) = reader.next_datagram() {
+                    return d;
+                }
+                let n = stream.read(&mut buf).await.unwrap();
+                assert_ne!(n, 0, "the flow ended");
+                reader.push(&buf[..n]);
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    /// 0013 §17.3: a consumer asking the site's resolver at its virtual address gets
+    /// virtual addresses back, over UDP.
+    #[tokio::test]
+    async fn dns_answers_of_a_translated_offer_name_virtual_addresses() {
+        let (dns, _) = fake_resolver("127.0.0.1".parse().unwrap()).await;
+        let (handle, vpn, _lines) = connected(Some(&["127.0.0.1/32=10.201.1.1/32"])).await;
+        vpn.set_dns_port(dns);
+        let mut stream = handle
+            .channel_open_custom(udp(), &flow(format!("10.201.1.1:{dns}")))
+            .await
+            .expect("accepted")
+            .into_stream();
+        let mut out = Vec::new();
+        encode_datagram(&question(), &mut out);
+        stream.write_all(&out).await.unwrap();
+        let reply = frame(&mut stream).await;
+        assert_eq!(reply[reply.len() - 4..], [10, 201, 1, 1]);
+    }
+
+    /// The same over TCP, where DNS messages are length-framed the same way.
+    #[tokio::test]
+    async fn dns_over_tcp_through_a_translated_offer_is_rewritten_too() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dns = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let q = frame(&mut conn).await;
+            let mut reply = q;
+            reply[2] = 0x81;
+            reply[3] = 0x80;
+            reply[7] = 1;
+            reply.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+            let mut out = Vec::new();
+            encode_datagram(&reply, &mut out);
+            conn.write_all(&out).await.unwrap();
+        });
+        let (handle, vpn, _lines) = connected(Some(&["127.0.0.1/32=10.201.1.1/32"])).await;
+        vpn.set_dns_port(dns);
+        let mut stream = handle
+            .channel_open_custom(tcp(), &flow(format!("10.201.1.1:{dns}")))
+            .await
+            .expect("accepted")
+            .into_stream();
+        let mut out = Vec::new();
+        encode_datagram(&question(), &mut out);
+        stream.write_all(&out).await.unwrap();
+        let reply = frame(&mut stream).await;
+        assert_eq!(reply[reply.len() - 4..], [10, 201, 1, 1]);
+    }
 }

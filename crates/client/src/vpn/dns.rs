@@ -308,4 +308,44 @@ mod tests {
             .unwrap();
         assert_eq!(found, vec!["10.0.0.5".parse::<IpAddr>().unwrap()]);
     }
+
+    /// 0013 §17.3: every `A` and `AAAA` answer is rewritten in place; a question, another
+    /// record type and a broken message are left as they are.
+    #[test]
+    fn address_records_of_a_response_are_rewritten_in_place() {
+        let map = |ip: IpAddr| match ip.to_string().as_str() {
+            "10.0.0.5" => "10.201.0.5".parse().unwrap(),
+            "fd00::5" => "fd09::5".parse().unwrap(),
+            _ => ip,
+        };
+        let q = query(7, "db.example.org", A).unwrap();
+        let six: [u8; 16] = "fd00::5".parse::<std::net::Ipv6Addr>().unwrap().octets();
+        let nine: [u8; 16] = "fd09::5".parse::<std::net::Ipv6Addr>().unwrap().octets();
+        let cname: &[u8] = &[10, 0, 0, 5];
+        let records: [(u16, &[u8]); 4] = [
+            (5, cname),
+            (A, &[10, 0, 0, 5]),
+            (A, &[10, 0, 0, 6]),
+            (AAAA, &six),
+        ];
+        let mut message = response(&q, 0, &records);
+        rewrite_addresses(&mut message, map);
+        let want: [(u16, &[u8]); 4] = [
+            (5, cname),
+            (A, &[10, 201, 0, 5]),
+            (A, &[10, 0, 0, 6]),
+            (AAAA, &nine),
+        ];
+        assert_eq!(message, response(&q, 0, &want));
+
+        for untouched in [q.clone(), message[..message.len() - 3].to_vec(), vec![0; 5]] {
+            let mut copy = untouched.clone();
+            rewrite_addresses(&mut copy, |_| "9.9.9.9".parse().unwrap());
+            if untouched.len() > q.len() {
+                assert_eq!(copy.len(), untouched.len());
+            } else {
+                assert_eq!(copy, untouched);
+            }
+        }
+    }
 }
