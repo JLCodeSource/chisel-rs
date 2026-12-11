@@ -11,6 +11,12 @@ server, is started, measured and stopped on it. Every contender is measured by t
 - CPU: the whole host's busy time while the throughput ran (kernel WireGuard has no process to
   ask), and the resident memory of the tunnel's processes (none for a kernel tunnel).
 
+chisel-rs is measured in each of its carriers (a forwarded port, a SOCKS remote, the userspace
+VPN, a real TUN device, and the QUIC data path), and each of those with the hybrid post-quantum
+key exchange it negotiates by default, with `--require-pq`, and as a classical build
+(`classical-source`). For chisel it also reports the median time from a fresh client start to
+the first answer, over several starts, apart from the steady-state throughput.
+
 A contender reaches the peer in one of two ways, `direct` (a local forwarded port, or a routed
 tunnel address) or through a SOCKS5 proxy. It needs root: the Bench-VPN workflow uses sudo, and
 without root the script re-runs itself in a user and network namespace of its own, where the
@@ -22,13 +28,16 @@ chisel contenders work and the kernel ones (WireGuard, OpenVPN, sshd) may not.
 """
 
 import argparse
+import fcntl
 import json
 import os
+import re
 import select
 import shutil
 import signal
 import socket
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -38,12 +47,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+import vpn_tailscale as ts
+
 START = "<!-- VPNBENCH:START -->"
 END = "<!-- VPNBENCH:END -->"
 
 NS_CLIENT, NS_SERVER = "vb-client", "vb-server"
 SERVER_IP, CLIENT_IP = "10.99.0.1", "10.99.0.2"
 PEER_PORT = 7000
+# The TUN mode: the peer's second address, which only the VPN reaches (routing the server's
+# own address into the device would loop the carrier into itself), the client's fixed address,
+# the device and the descriptor the client gets it on.
+VPN_PEER_IP, TUN_ADDR, TUN_DEV, TUN_FD = "10.98.0.1", "100.64.0.2", "vbtun", 3
+HANDSHAKES = 7
+QUIC_UP, QUIC_DOWN = "QUIC data path: connected", "QUIC unavailable"
 CHUNK = b"x" * 65536
 
 
@@ -67,6 +84,10 @@ class Netem:
         if self.rate_mbit:
             out += ["rate", f"{self.rate_mbit:g}mbit"]
         return out
+
+    def probe_timeout(self):
+        """How long one connect attempt waits before the next: two round trips and a little."""
+        return 0.02 + 4 * self.delay_ms / 1000
 
 
 # Delays are per direction, so the round trip is twice the delay.
@@ -200,7 +221,75 @@ def socks5_connect(proxy, host, port, timeout=10):
         raise
 
 
-def measure(via, target, duration, pings, wait):
+def ping_open(via, target, connect_timeout):
+    """A connection through `via` that has already answered one PING byte; OSError if not yet.
+
+    A direct connect is retried quickly (a TUN route's first SYN is lost before the client holds
+    the device, and the kernel's retry is a second away), but the answer is waited for."""
+    kind, proxy = via
+    if kind == "socks":
+        conn = socks5_connect(proxy, *target)
+    else:
+        conn = socket.create_connection(target, timeout=connect_timeout)
+    try:
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        conn.settimeout(10)
+        conn.sendall(b"PING\nx")
+        if conn.recv(1) != b"x":
+            raise OSError("no answer")
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+def stop_group(proc):
+    """Stop a process group, firmly if it does not go."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def handshake_ms(via, target, argv, repeat=HANDSHAKES, wait=30, wait_line="", probe=0.3):
+    """Start the client `argv` `repeat` times and time each start to the first answer through
+    the tunnel (and, with wait_line, to that line in its output): {"samples", "median"} in ms."""
+    samples = []
+    for _ in range(repeat):
+        with tempfile.TemporaryFile() as log:
+            start = time.perf_counter()
+            proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                answered = False
+                while True:
+                    if not answered:
+                        try:
+                            ping_open(via, target, probe).close()
+                            answered = True
+                        except OSError:
+                            pass
+                    if answered and wait_line:
+                        log.seek(0)
+                        if wait_line in log.read().decode(errors="replace"):
+                            break
+                    elif answered:
+                        break
+                    if time.perf_counter() - start > wait:
+                        raise NoTunnel(f"no answer through a fresh client within {wait:g}s")
+                    time.sleep(0.005)
+                samples.append((time.perf_counter() - start) * 1000)
+            finally:
+                stop_group(proc)
+    return {"samples": samples, "median": statistics.median(samples)}
+
+
+def measure(via, target, duration, pings, wait, probe=0.3):
     """Measure the tunnel `via` ("direct", None) or ("socks", (host, port)) to the peer at
     target (host, port): when it first answers, ping-pong latency, and bulk throughput."""
     kind, proxy = via
@@ -216,19 +305,12 @@ def measure(via, target, duration, pings, wait):
         conn.settimeout(duration + 20)
         return conn
 
-    def ping_conn(conn):
-        conn.sendall(b"PING\n")
-
     deadline = time.time() + wait
     while True:
         try:
-            conn = open_conn()
-            ping_conn(conn)
-            conn.sendall(b"x")
-            if conn.recv(1) == b"x":
-                ready_ts = time.time()
-                break
-            conn.close()
+            conn = ping_open(via, target, probe)
+            ready_ts = time.time()
+            break
         except OSError:
             pass
         if time.time() > deadline:
@@ -278,34 +360,92 @@ def measure(via, target, duration, pings, wait):
 # ---- the contenders' command lines -------------------------------------------------------
 
 
-def chisel_commands(binary, kind, server_ip, domain, identities=None, identity=None):
-    """(server argv, client argv) of a chisel contender: "ws" (a forwarded port), "socks" (a
-    SOCKS remote) or "vpn-socks" (VPN userspace mode, needing extended chisel-rs)."""
+def chisel_commands(binary, kind, server_ip, domain, identities=None, identity=None, variant=""):
+    """(server argv, client argv) of a chisel contender.
+
+    kind: "ws" (a forwarded port), "socks" (a SOCKS remote), "vpn-socks" (VPN userspace mode),
+    "vpn-tun" (VPN over a TUN device), "quic-ws" or "quic-socks" (the QUIC data path).
+    variant: "" (as it is), "ext" (--extended, no other change), "require-pq" or "classical"
+    (--extended, run with the classical build)."""
     url = f"http://{server_ip}:8080"
     server = [binary, "server", "--port", "8080"]
-    if kind == "ws":
-        return server, [binary, "client", url, f"127.0.0.1:7001:{server_ip}:{PEER_PORT}"]
-    if kind == "socks":
-        return server + ["--socks5"], [binary, "client", url, "127.0.0.1:1080:socks"]
-    if kind == "vpn-socks":
-        server += ["--extended", "--extension-domain", domain, "--vpn", "--identities", identities]
-        client = [
-            binary, "client", "--extended", "--extension-domain", domain,
-            "--identity", identity, "--vpn-socks", "127.0.0.1:1081", url,
-        ]
-        return server, client
+    client = [binary, "client"]
+    quic = kind.startswith("quic-")
+    carrier = kind.removeprefix("quic-")
+    if quic or carrier.startswith("vpn-") or variant:
+        server += ["--extended", "--extension-domain", domain]
+        client += ["--extended", "--extension-domain", domain]
+    if variant == "require-pq":
+        server += ["--require-pq"]
+        client += ["--require-pq"]
+    if quic:
+        server += ["--quic"]
+        client += ["--quic"]
+    if carrier == "ws":
+        return server, client + [url, f"127.0.0.1:7001:{server_ip}:{PEER_PORT}"]
+    if carrier == "socks":
+        return server + ["--socks5"], client + [url, "127.0.0.1:1080:socks"]
+    if carrier in ("vpn-socks", "vpn-tun"):
+        server += ["--vpn", "--identities", identities]
+        if carrier == "vpn-tun":
+            # The client's fixed address must lie in the pool, which defaults to another /16.
+            server += ["--vpn-pool", f"{TUN_ADDR.rsplit('.', 1)[0]}.0/24"]
+        device = ["--vpn-socks", "127.0.0.1:1081"] if carrier == "vpn-socks" else ["--vpn-tun-fd", str(TUN_FD)]
+        return server, client + ["--identity", identity, *device, url]
     raise ValueError(kind)
 
 
-def identities_json(public_key, peer_ip):
+def identities_json(public_key, peer_ip, address4=None):
     """An identities file whose one client key may use the VPN to reach only the peer."""
-    return {
-        "bench": {
-            "keys": [public_key],
-            "remotes": ["*"],
-            "vpn": {"allow": [f"{peer_ip}/32"]},
-        }
-    }
+    vpn = {"allow": [f"{peer_ip}/32"]}
+    if address4:
+        vpn["address4"] = address4
+    return {"bench": {"keys": [public_key], "remotes": ["*"], "vpn": vpn}}
+
+
+# What makes a classical build: the one place each key exchange preference comes from. A source
+# that no longer holds it fails the build rather than measuring the hybrid exchange twice.
+CLASSICAL = {
+    "ssh.rs": (
+        "        ..Preferred::DEFAULT\n",
+        """        kex: Cow::Borrowed(&[
+            russh::kex::CURVE25519,
+            russh::kex::EXTENSION_SUPPORT_AS_CLIENT,
+            russh::kex::EXTENSION_SUPPORT_AS_SERVER,
+            russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+            russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+        ]),
+        ..Preferred::DEFAULT
+""",
+    ),
+    "quic.rs": (
+        "Arc::new(aws_lc_rs::default_provider())",
+        "Arc::new(CryptoProvider { kx_groups: vec![aws_lc_rs::kx_group::X25519], "
+        "..aws_lc_rs::default_provider() })",
+    ),
+}
+
+
+def classical_source(text, name):
+    """crates/tunnel/src/<name> without the hybrid post-quantum key exchange."""
+    old, new = CLASSICAL[name]
+    if text.count(old) != 1:
+        raise ValueError(f"{name}: expected `{old.strip()}` exactly once; update CLASSICAL")
+    return text.replace(old, new)
+
+
+def kex_from_log(log):
+    """The SSH key exchange the client says it agreed, or None."""
+    found = re.findall(r"SSH key exchange: (\S+)", log)
+    return found[-1] if found else None
+
+
+def quic_state(log):
+    """True once the client says QUIC is up, None while it has said nothing; an error if it
+    fell back to the websocket path, whose numbers must not pass for QUIC's."""
+    if QUIC_DOWN in log:
+        raise RuntimeError(log[log.index(QUIC_DOWN) :].splitlines()[0])
+    return True if QUIC_UP in log else None
 
 
 # ---- namespaces and processes ------------------------------------------------------------
@@ -344,6 +484,31 @@ def setup_topology(netem):
         run("ip", "-n", ns, "link", "set", "lo", "up")
         if netem.args():
             run("ip", "netns", "exec", ns, "tc", "qdisc", "add", "dev", dev, "root", "netem", *netem.args())
+    add_vpn_peer_address()
+
+
+def add_vpn_peer_address():
+    run("ip", "-n", NS_SERVER, "addr", "add", f"{VPN_PEER_IP}/32", "dev", "lo")
+
+
+def setup_tun():
+    """The persistent TUN device the client attaches to, with its address and the one route."""
+    run("ip", "-n", NS_CLIENT, "tuntap", "add", "dev", TUN_DEV, "mode", "tun")
+    run("ip", "-n", NS_CLIENT, "addr", "add", f"{TUN_ADDR}/32", "dev", TUN_DEV)
+    run("ip", "-n", NS_CLIENT, "link", "set", TUN_DEV, "mtu", "1400", "up")
+    run("ip", "-n", NS_CLIENT, "route", "add", f"{VPN_PEER_IP}/32", "dev", TUN_DEV)
+
+
+def exec_with_tun(argv):
+    """Open the TUN device on descriptor TUN_FD and become `argv`, which inherits it."""
+    fd = os.open("/dev/net/tun", os.O_RDWR)
+    IFF_TUN, IFF_NO_PI, TUNSETIFF = 0x0001, 0x1000, 0x400454CA
+    fcntl.ioctl(fd, TUNSETIFF, struct.pack("16sH22x", TUN_DEV.encode(), IFF_TUN | IFF_NO_PI))
+    if fd != TUN_FD:
+        os.dup2(fd, TUN_FD)
+        os.close(fd)
+    os.set_inheritable(TUN_FD, True)
+    os.execv(argv[0], argv)
 
 
 def teardown_topology():
@@ -449,6 +614,15 @@ class Tunnel:
     t0: float
     pids: list = field(default_factory=list)
     undo: Callable = lambda: None
+    # A chisel tunnel's client, so its handshake can be timed from fresh starts.
+    client: object = None
+    client_argv: list = field(default_factory=list)
+    client_log: object = None
+    quic: bool = False
+    # Waits for a path that comes up after the first start (QUIC, Tailscale's direct path) and
+    # returns when the tunnel first worked; check() runs after the measurement.
+    settle: Callable = lambda: None
+    check: Callable = lambda: None
 
 
 @dataclass
@@ -458,6 +632,12 @@ class Env:
     chisel_rs: str
     chisel_go: str
     domain: str
+    chisel_classical: str = ""
+    headscale: str = ""
+    tailscale_dir: str = ""
+    profile: str = ""
+    wait: float = 30
+    probe: float = 0.3
     keep: list = field(default_factory=list)  # the peer, which outlives every contender
 
 
@@ -465,25 +645,143 @@ def peer_target():
     return (SERVER_IP, PEER_PORT)
 
 
-def chisel_contender(binary_attr, kind):
+def chisel_contender(binary_attr, kind, variant=""):
     def start(env):
-        binary = getattr(env, binary_attr)
+        binary = env.chisel_classical if variant == "classical" else getattr(env, binary_attr)
+        if not binary:
+            raise RuntimeError("no classical chisel-rs build (--chisel-classical)")
         identities = identity = None
-        if kind == "vpn-socks":
+        peer = SERVER_IP
+        if kind in ("vpn-socks", "vpn-tun"):
+            peer = VPN_PEER_IP if kind == "vpn-tun" else SERVER_IP
             identity = str(ssh_key(env.work / "chisel-key"))
             identities = str(env.work / "identities.json")
             public = Path(identity + ".pub").read_text().strip()
-            Path(identities).write_text(json.dumps(identities_json(public, SERVER_IP)))
-        server, client = chisel_commands(binary, kind, SERVER_IP, env.domain, identities, identity)
-        s = env.procs.spawn(NS_SERVER, server, f"{binary_attr}-{kind}-server")
+            address = TUN_ADDR if kind == "vpn-tun" else None
+            Path(identities).write_text(json.dumps(identities_json(public, peer, address)))
+        server, client = chisel_commands(
+            binary, kind, SERVER_IP, env.domain, identities, identity, variant
+        )
+        if kind == "vpn-tun":
+            setup_tun()
+            client = [sys.executable, str(Path(__file__).resolve()), "tunexec", "--", *client]
+        tag = f"{env.profile}-{binary_attr}-{kind}{'-' + variant if variant else ''}"
+        s = env.procs.spawn(NS_SERVER, server, f"{tag}-server")
         if not wait_listen(NS_SERVER, SERVER_IP, 8080):
             raise RuntimeError("the chisel server did not listen")
         t0 = time.time()
-        c = env.procs.spawn(NS_CLIENT, client, f"{binary_attr}-{kind}-client")
-        if kind == "ws":
-            return Tunnel(("direct", None), ("127.0.0.1", 7001), t0, [s.pid, c.pid])
-        port = 1081 if kind == "vpn-socks" else 1080
-        return Tunnel(("socks", ("127.0.0.1", port)), peer_target(), t0, [s.pid, c.pid])
+        c = env.procs.spawn(NS_CLIENT, client, f"{tag}-client")
+        if kind in ("ws", "quic-ws"):
+            via, target = ("direct", None), ("127.0.0.1", 7001)
+        elif kind == "vpn-tun":
+            via, target = ("direct", None), (VPN_PEER_IP, PEER_PORT)
+        else:
+            port = 1081 if kind == "vpn-socks" else 1080
+            via, target = ("socks", ("127.0.0.1", port)), peer_target()
+        log = env.procs.logdir / f"{tag}-client.log"
+        quic = {}
+        if kind.startswith("quic-"):
+            quic = {
+                "settle": lambda: wait_quic(log, env.wait),
+                # Still up at the end: not a fallback half-way through the measurement.
+                "check": lambda: quic_state(read_log(log)),
+                "quic": True,
+            }
+        return Tunnel(
+            via, target, t0, [s.pid, c.pid], client=c, client_argv=client, client_log=log, **quic
+        )
+
+    return start
+
+
+def wait_socket(path, timeout=15):
+    deadline = time.time() + timeout
+    while not Path(path).exists():
+        if time.time() > deadline:
+            raise RuntimeError(f"{path} did not appear within {timeout}s")
+        time.sleep(0.1)
+
+
+def tailscale_contender(mode, derp=False):
+    """Two tailscaled joined to a headscale beside them. derp: UDP between the namespaces is
+    dropped, which leaves the relay (over TCP) as the only path."""
+
+    def start(env):
+        if not env.headscale or not env.tailscale_dir:
+            raise RuntimeError("no --headscale and --tailscale-dir")
+        tailscale = str(Path(env.tailscale_dir) / "tailscale")
+        tailscaled = str(Path(env.tailscale_dir) / "tailscaled")
+        work = env.work / f"ts-{env.profile}-{mode}{'-derp' if derp else ''}"
+        work.mkdir()
+        run("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-nodes", "-keyout", str(work / "tls.key"), "-out", str(work / "tls.crt"), "-days", "2",
+            "-subj", "/CN=headscale", "-addext", f"subjectAltName=IP:{SERVER_IP}")
+        config = work / "headscale.yaml"
+        config.write_text(ts.headscale_config(work, SERVER_IP))
+        # tailscaled wants a route out of its namespace to call the network up; this one leads
+        # to the other namespace and no further.
+        run("ip", "-n", NS_CLIENT, "route", "add", "default", "via", SERVER_IP, check=False)
+        run("ip", "-n", NS_SERVER, "route", "add", "default", "via", CLIENT_IP, check=False)
+        drops = [["OUTPUT", "-d", SERVER_IP], ["INPUT", "-s", SERVER_IP]] if derp else []
+        for chain, flag, address in drops:
+            run(*ns_argv(NS_CLIENT, ["iptables", "-A", chain, "-p", "udp", flag, address, "-j", "DROP"]))
+
+        def undo():
+            for chain, flag, address in drops:
+                run(*ns_argv(NS_CLIENT, ["iptables", "-D", chain, "-p", "udp", flag, address, "-j", "DROP"]),
+                    check=False)
+
+        tag = work.name
+        h = env.procs.spawn(NS_SERVER, [env.headscale, "serve", "-c", str(config)], f"{tag}-headscale")
+        if not wait_listen(NS_SERVER, SERVER_IP, ts.PORT):
+            raise RuntimeError("headscale did not listen")
+        headscale = [env.headscale, "-c", str(config)]
+        user = json.loads(run(*headscale, "users", "create", "bench", "-o", "json").stdout)["id"]
+        key = json.loads(
+            run(*headscale, "preauthkeys", "create", "--user", str(user), "--reusable", "-o", "json").stdout
+        )["key"]
+
+        def join(side, ns, hostname):
+            state = work / side
+            daemon = env.procs.spawn(ns, ts.tailscaled_argv(
+                tailscaled, state, mode, work / "tls.crt", side,
+                ts.SOCKS_PORT if side == "client" else None,
+            ), f"{tag}-{side}")
+            wait_socket(f"{state}.sock")
+            run(*ns_argv(ns, ts.up_argv(tailscale, f"{state}.sock", SERVER_IP, key, hostname)))
+            return daemon
+
+        s = join("server", NS_SERVER, "server")
+        peer = run(tailscale, f"--socket={work / 'server'}.sock", "ip", "-4").stdout.strip()
+        t0 = time.time()
+        c = join("client", NS_CLIENT, "client")
+        sock = f"{work / 'client'}.sock"
+        cli = [tailscale, f"--socket={sock}"]
+
+        def ping(direct):
+            return run(*ns_argv(NS_CLIENT, ts.ping_argv(tailscale, sock, peer, direct)), check=False)
+
+        def settle():
+            # The first pong, by any path, is when the tunnel first worked; a direct path is
+            # then waited for, so the throughput is not measured through the relay.
+            deadline = time.time() + env.wait
+            while ping(direct=False).returncode != 0:
+                if time.time() > deadline:
+                    raise RuntimeError(f"no pong from the peer within {env.wait:g}s")
+            first = time.time()
+            if not derp:
+                ping(direct=True)  # check() says if none came
+            return first
+
+        def check():
+            took = ts.peer_path(run(*cli, "status", "--json").stdout)
+            want = "derp" if derp else "direct"
+            if took != want:
+                raise RuntimeError(f"the path was {took}, not {want}")
+
+        via = ("socks", ("127.0.0.1", ts.SOCKS_PORT)) if mode == "userspace" else ("direct", None)
+        return Tunnel(via, (peer, PEER_PORT), t0, [h.pid, s.pid, c.pid], undo=undo,
+                      settle=settle, check=check)
 
     return start
 
@@ -573,59 +871,118 @@ class Contender:
     needs: tuple = ()  # binaries this contender runs
 
 
+def chisel_rs_contenders():
+    """Each chisel-rs carrier with the key exchange it negotiates, --require-pq and classical.
+
+    The plain tunnels run without --extended; --require-pq needs it, so they also run with
+    --extended alone, which is what their two variants are compared with."""
+    modes = [
+        ("ws", "ws", ()), ("socks", "socks", ()), ("vpn-socks", "vpn-socks", ("ssh-keygen",)),
+        ("quic ws", "quic-ws", ()), ("quic socks", "quic-socks", ()),
+        ("vpn-tun", "vpn-tun", ("ssh-keygen",)),
+    ]
+    out = []
+    for label, kind, needs in modes:
+        variants = ["", "ext", "require-pq", "classical"] if kind in ("ws", "socks") else ["", "require-pq", "classical"]
+        for variant in variants:
+            name = f"chisel-rs {label}" + (f" +{variant}" if variant else "")
+            out.append(Contender(name, chisel_contender("chisel_rs", kind, variant), needs))
+    return out
+
+
 def contenders():
-    return [
-        Contender("chisel-rs ws", chisel_contender("chisel_rs", "ws")),
-        Contender("chisel-rs socks", chisel_contender("chisel_rs", "socks")),
-        Contender("chisel-rs vpn-socks", chisel_contender("chisel_rs", "vpn-socks"), ("ssh-keygen",)),
+    return chisel_rs_contenders() + [
         Contender("go chisel ws", chisel_contender("chisel_go", "ws")),
         Contender("go chisel socks", chisel_contender("chisel_go", "socks")),
         Contender("wireguard (kernel)", start_wireguard, ("wg",)),
         Contender("openvpn udp", start_openvpn("udp"), ("openvpn", "openssl")),
         Contender("openvpn tcp", start_openvpn("tcp"), ("openvpn", "openssl")),
         Contender("ssh socks", start_ssh_socks, ("ssh", "ssh-keygen")),
+    ] + [
+        Contender(
+            f"tailscale {mode}{' derp' if derp else ''}", tailscale_contender(mode, derp), ("openssl",)
+        )
+        for mode in ("userspace", "kernel")
+        for derp in (False, True)
     ]
 
 
 # ---- running -----------------------------------------------------------------------------
 
 
-def measure_in_ns(tunnel, duration, pings, wait):
+def in_ns(tunnel, command, options, failed):
+    """Run this script's `command` against the tunnel's peer from inside the client namespace
+    and return the JSON it prints; `options` end the command line."""
     here = str(Path(__file__).resolve())
     kind, proxy = tunnel.via
-    argv = [sys.executable, here, "measure", "--target", f"{tunnel.target[0]}:{tunnel.target[1]}",
-            "--duration", str(duration), "--pings", str(pings), "--wait", str(wait)]
+    argv = [sys.executable, here, command, "--target", f"{tunnel.target[0]}:{tunnel.target[1]}"]
     if kind == "socks":
         argv += ["--socks", f"{proxy[0]}:{proxy[1]}"]
-    r = run(*ns_argv(NS_CLIENT, argv), check=False)
+    r = run(*ns_argv(NS_CLIENT, argv + options), check=False)
     if r.returncode != 0:
-        reason = (r.stderr.strip().splitlines() or ["measurement failed"])[-1]
-        raise RuntimeError(reason)
+        raise RuntimeError((r.stderr.strip().splitlines() or [failed])[-1])
     return json.loads(r.stdout)
 
 
-def run_contender(c, env, duration, pings, wait):
-    tunnel = c.start(env)
+def measure_in_ns(tunnel, duration, pings, wait, probe):
+    options = ["--duration", str(duration), "--pings", str(pings), "--wait", str(wait), "--probe", str(probe)]
+    return in_ns(tunnel, "measure", options, "measurement failed")
+
+
+def handshake_in_ns(tunnel, wait, probe):
+    options = ["--wait", str(wait), "--probe", str(probe), "--wait-line", QUIC_UP if tunnel.quic else "", "--", *tunnel.client_argv]
+    return in_ns(tunnel, "handshake", options, "handshake timing failed")["median"]
+
+
+def read_log(path):
     try:
+        return Path(path).read_text(errors="replace")
+    except OSError:
+        return ""
+
+
+def wait_quic(log, wait):
+    """When the client says QUIC is up."""
+    deadline = time.time() + wait
+    while not quic_state(read_log(log)):
+        if time.time() > deadline:
+            raise RuntimeError(f"no QUIC data path within {wait:g}s")
+        time.sleep(0.01)
+    return time.time()
+
+
+def run_contender(c, env, duration, pings, wait):
+    tunnel = None
+    try:
+        tunnel = c.start(env)
+        settled = tunnel.settle()
         sampler = RssSampler(tunnel.pids)
         sampler.start()
         cpu0 = busy_seconds()
-        got = measure_in_ns(tunnel, duration, pings, wait)
+        got = measure_in_ns(tunnel, duration, pings, wait, env.probe)
         cpu = busy_seconds() - cpu0
         rss_kb = sampler.finish()
-        return {
-            "connect_ms": (got["ready_ts"] - tunnel.t0) * 1000,
+        tunnel.check()
+        result = {
+            "connect_ms": ((settled or got["ready_ts"]) - tunnel.t0) * 1000,
             "latency": summarize_latency(got["latency_ms"]),
             "down_mbit": got["down_mbit"],
             "up_mbit": got["up_mbit"],
             "cpu_s": cpu,
             "rss_mb": rss_kb / 1024 if rss_kb else None,
         }
+        if tunnel.client_argv:
+            result["kex"] = kex_from_log(read_log(tunnel.client_log))
+            env.procs.stop([tunnel.client])
+            result["handshake_ms"] = handshake_in_ns(tunnel, wait, env.probe)
+        return result
     finally:
+        if tunnel:
+            tunnel.undo()
         env.procs.stop([p for p in env.procs.items if p not in env.keep])
         for ns in (NS_CLIENT, NS_SERVER):
-            run("ip", "-n", ns, "link", "delete", "wg0", check=False)
-            run("ip", "-n", ns, "link", "delete", "tun0", check=False)
+            for dev in ("wg0", "tun0", TUN_DEV):
+                run("ip", "-n", ns, "link", "delete", dev, check=False)
 
 
 def run_all(args):
@@ -638,7 +995,12 @@ def run_all(args):
         netem = PROFILES[profile]
         setup_topology(netem)
         procs = Procs(logdir=logs)
-        env = Env(work, procs, args.chisel_rs, args.chisel_go, f"bench-{os.getpid()}.example.org")
+        env = Env(
+            work, procs, args.chisel_rs, args.chisel_go, f"bench-{os.getpid()}.example.org",
+            chisel_classical=args.chisel_classical, profile=profile, wait=args.wait,
+            probe=netem.probe_timeout(),
+            headscale=args.headscale, tailscale_dir=args.tailscale_dir,
+        )
         here = str(Path(__file__).resolve())
         procs.spawn(NS_SERVER, [sys.executable, here, "peer", "--port", str(PEER_PORT)], "peer")
         wait_listen(NS_SERVER, SERVER_IP, PEER_PORT)
@@ -695,7 +1057,46 @@ def render_markdown(results):
             else:
                 out.append(f"| {name} | " + " | ".join(cell(c[2](row)) for c in COLUMNS) + " |")
         out.append("")
+        out += render_pq(rows)
     return "\n".join(out)
+
+
+def pq_modes(rows):
+    """{mode: {"classical", "hybrid", "require-pq"}} for the chisel-rs rows that have the
+    three to compare; "hybrid" is the extended tunnel as it negotiates by default."""
+    out = {}
+    for name in rows:
+        if not name.startswith("chisel-rs "):
+            continue
+        mode, _, variant = name.removeprefix("chisel-rs ").partition(" +")
+        if variant in ("classical", "require-pq"):
+            ext = f"chisel-rs {mode} +ext"
+            hybrid = ext if ext in rows else f"chisel-rs {mode}"
+            out.setdefault(mode, {"hybrid": hybrid})[variant] = name
+    return out
+
+
+def render_pq(rows):
+    modes = pq_modes(rows)
+    if not modes:
+        return []
+    kinds = ("classical", "hybrid", "require-pq")
+    head = "| Mode | " + " | ".join(f"{k} kex | {k} handshake ms | {k} download Mbit/s | {k} upload Mbit/s" for k in kinds) + " |"
+    out = ["Post-quantum against classical (handshake: median of fresh client starts; "
+           "throughput: steady state):", "", head, "|---|" + "---|---:|---:|---:|" * len(kinds)]
+    for mode, names in modes.items():
+        cells = []
+        for kind in kinds:
+            row = rows.get(names.get(kind, ""), {})
+            if not row:
+                cells += ["n/a"] * 4
+            elif "error" in row:
+                cells += [f"failed: {row['error']}", "n/a", "n/a", "n/a"]
+            else:
+                cells += [row.get("kex") or "n/a", cell(row.get("handshake_ms")),
+                          cell(row["down_mbit"]), cell(row["up_mbit"])]
+        out.append(f"| {mode} | " + " | ".join(cells) + " |")
+    return out + [""]
 
 
 def splice_doc(doc, block):
@@ -720,6 +1121,9 @@ def main(argv=None):
     r = sub.add_parser("run", help="run the contenders over each profile")
     r.add_argument("--chisel-rs", required=True)
     r.add_argument("--chisel-go", required=True)
+    r.add_argument("--chisel-classical", default="", help="chisel-rs built without ML-KEM")
+    r.add_argument("--headscale", default="", help="the headscale binary")
+    r.add_argument("--tailscale-dir", default="", help="the directory with tailscale and tailscaled")
     r.add_argument("--profiles", default=",".join(PROFILES))
     r.add_argument("--only", default="", help="comma-separated contender names")
     r.add_argument("--duration", type=float, default=5, help="seconds of bulk data each way")
@@ -731,12 +1135,21 @@ def main(argv=None):
     r.add_argument("--in-userns", action="store_true", help=argparse.SUPPRESS)
     pe = sub.add_parser("peer")
     pe.add_argument("--port", type=int, default=PEER_PORT)
-    m = sub.add_parser("measure")
-    m.add_argument("--target", required=True)
-    m.add_argument("--socks", default="")
+    peered = argparse.ArgumentParser(add_help=False)
+    peered.add_argument("--target", required=True)
+    peered.add_argument("--socks", default="")
+    peered.add_argument("--wait", type=float, default=30)
+    peered.add_argument("--probe", type=float, default=0.3)
+    m = sub.add_parser("measure", parents=[peered])
     m.add_argument("--duration", type=float, default=5)
     m.add_argument("--pings", type=int, default=100)
-    m.add_argument("--wait", type=float, default=30)
+    h = sub.add_parser("handshake", parents=[peered])
+    h.add_argument("--wait-line", default="")
+    h.add_argument("argv", nargs=argparse.REMAINDER)
+    tx = sub.add_parser("tunexec")
+    tx.add_argument("argv", nargs=argparse.REMAINDER)
+    cs = sub.add_parser("classical-source", help="drop ML-KEM from a copy of the tunnel crate")
+    cs.add_argument("paths", nargs="+")
     w = sub.add_parser("waitport")
     w.add_argument("host")
     w.add_argument("port", type=int)
@@ -753,14 +1166,26 @@ def main(argv=None):
         serve_peer(args.port, stop)
     elif args.cmd == "waitport":
         return 0 if wait_port(args.host, args.port, args.timeout) else 1
-    elif args.cmd == "measure":
+    elif args.cmd == "tunexec":
+        exec_with_tun(args.argv[args.argv[:1] == ["--"] :])
+    elif args.cmd == "classical-source":
+        for path in map(Path, args.paths):
+            path.write_text(classical_source(path.read_text(), path.name))
+    elif args.cmd in ("measure", "handshake"):
         host, port = args.target.rsplit(":", 1)
         via = ("direct", None)
         if args.socks:
             sh, sp = args.socks.rsplit(":", 1)
             via = ("socks", (sh, int(sp)))
         try:
-            print(json.dumps(measure(via, (host, int(port)), args.duration, args.pings, args.wait)))
+            if args.cmd == "handshake":
+                got = handshake_ms(
+                    via, (host, int(port)), args.argv[args.argv[:1] == ["--"] :],
+                    wait=args.wait, wait_line=args.wait_line, probe=args.probe,
+                )
+            else:
+                got = measure(via, (host, int(port)), args.duration, args.pings, args.wait, args.probe)
+            print(json.dumps(got))
         except NoTunnel as e:
             print(e, file=sys.stderr)
             return 1

@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Commit a benchmark run's numbers as markdown (crs-t1s2).
+
+usage: bench-record RUN_ID [--history-only] [--pr]
+
+Downloads the artifacts of a Bench or Bench-VPN (Nightly, vpn-bench) run with `gh` and writes
+docs/bench/history/YYYY-MM-DD-<run>.md and the latest tables: docs/bench/vpn-compare.md for a
+VPN run, the "Latest run" block of docs/perf.md for a Bench run. --history-only writes the
+history file alone, for a baseline that must not become the latest numbers. --pr commits the
+files on a bench/<run> branch from origin/dev and opens the pull request.
+
+The workflows cannot open that pull request themselves: the repository does not let Actions
+create pull requests, and a token that pushes would need more than reading.
+"""
+
+import argparse
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from bench_report import REPO
+
+# Result file -> (the doc with the latest numbers, its markers' name).
+KINDS = {"vpn-bench.md": ("docs/bench/vpn-compare.md", "VPNBENCH"), "bench.md": ("docs/perf.md", "LATEST")}
+
+
+def splice(text, name, block):
+    start, end = f"<!-- {name}:START -->", f"<!-- {name}:END -->"
+    i, j = text.find(start), text.find(end)
+    if i < 0 or j < i:
+        raise SystemExit(f"bench-record: the doc needs {start} and {end} markers")
+    return text[: i + len(start)] + "\n" + block + "\n" + text[j:]
+
+
+def find(artifacts, name):
+    found = sorted(Path(artifacts).rglob(name))
+    return found[0] if found else None
+
+
+def record(root, run, artifacts, history_only=False):
+    """Write the markdown for `run` (as `gh run view --json` gives it) from its artifacts
+    directory; the files written."""
+    for result, (doc, markers) in KINDS.items():
+        if path := find(artifacts, result):
+            break
+    else:
+        raise SystemExit(f"bench-record: no {' or '.join(KINDS)} in the run's artifacts")
+    sha_file = find(artifacts, "vpn-bench-sha.txt")
+    sha = sha_file.read_text().strip() if sha_file else run["headSha"]
+    date = run["createdAt"][:10]
+    note = (
+        f"Run [{run['databaseId']}]({run['url']}) of the {run['workflowName']} workflow, {date}, "
+        f"from `{run['headBranch']}`, measuring commit `{sha[:12]}`, on a GitHub-hosted runner. "
+        "A shared runner is noisy: read the ratios, not the digits."
+    )
+    block = note + "\n\n" + path.read_text().strip() + "\n"
+    history = Path(root) / "docs" / "bench" / "history" / f"{date}-{run['databaseId']}.md"
+    history.parent.mkdir(parents=True, exist_ok=True)
+    history.write_text(f"# Benchmark run {run['databaseId']}\n\n{block}")
+    if history_only:
+        return [history]
+    latest = Path(root) / doc
+    latest.write_text(splice(latest.read_text(), markers, block))
+    return [history, latest]
+
+
+def sh(*argv, cwd=None):
+    return subprocess.run(argv, check=True, cwd=cwd, capture_output=True, text=True).stdout
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("run_id")
+    parser.add_argument("--history-only", action="store_true")
+    parser.add_argument("--pr", action="store_true")
+    args = parser.parse_args(argv)
+    root = Path(__file__).resolve().parent.parent
+    fields = "databaseId,url,workflowName,headBranch,headSha,createdAt"
+    run = json.loads(sh("gh", "run", "view", args.run_id, "-R", REPO, "--json", fields))
+    branch = f"bench/{run['databaseId']}"
+    if args.pr:
+        sh("git", "fetch", "origin", "dev", cwd=root)
+        sh("git", "switch", "-c", branch, "origin/dev", cwd=root)
+    with tempfile.TemporaryDirectory() as tmp:
+        sh("gh", "run", "download", args.run_id, "-R", REPO, "-D", tmp)
+        written = record(root, run, tmp, args.history_only)
+    print("\n".join(str(p.relative_to(root)) for p in written))
+    if args.pr:
+        title = f"docs: record benchmark run {run['databaseId']}"
+        sh("git", "add", *map(str, written), cwd=root)
+        sh("git", "commit", "-m", title, cwd=root)
+        sh("git", "push", "-u", "origin", branch, cwd=root)
+        print(sh("gh", "api", f"repos/{REPO}/pulls", "-f", f"title={title}", "-f", f"head={branch}",
+                 "-f", "base=dev", "-f", f"body=Numbers from {run['url']}.", "--jq", ".html_url").strip())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
