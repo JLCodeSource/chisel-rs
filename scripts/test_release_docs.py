@@ -230,7 +230,7 @@ class ReleaseNotes040(unittest.TestCase):
 
 
 # Every pull request merged into dev after the v0.4.0 release merge (crs-w52w).
-MERGED_FOR_041 = "372 373 379 380 381 382 383 384 385 386 388 389 390 391 392"
+MERGED_FOR_041 = "372 373 379 380 381 382 383 384 385 386 388 389 390 391 392 394"
 
 
 class ReleaseNotes041(unittest.TestCase):
