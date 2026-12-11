@@ -2801,13 +2801,7 @@ pub(crate) mod tests {
         };
         let (opened_tx, mut opened) = tokio::sync::mpsc::unbounded_channel();
         let (mut handle, _stop) = connect_ssh_with(options, ChannelLog(opened_tx)).await;
-        assert!(
-            handle
-                .authenticate_password("", "")
-                .await
-                .unwrap()
-                .success()
-        );
+        assert!(authenticate_to_open_server(&mut handle).await);
         let local = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -2998,7 +2992,9 @@ pub(crate) mod tests {
 
     /// Authenticates against a server without users, which takes any credentials (as Go's does
     /// with no authfile): these are made up per run, nothing the test depends on.
-    async fn authenticate_to_open_server(handle: &mut client::Handle<Client>) -> bool {
+    async fn authenticate_to_open_server<H: client::Handler>(
+        handle: &mut client::Handle<H>,
+    ) -> bool {
         let anyone = format!("anyone-{}", std::process::id());
         handle
             .authenticate_password(anyone.clone(), anyone)
