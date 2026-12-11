@@ -14,10 +14,14 @@ use crate::log::{debug, info};
 /// What serves one session's tunnels: its exit-side procedure (decision 0008 §5).
 pub(crate) type Serve = Arc<dyn Fn(Incoming) + Send + Sync>;
 
+/// Where a session's attached path goes, for the streams the server opens (reverse remotes).
+pub(crate) type Paths = tokio::sync::watch::Sender<Option<chisel_tunnel::quic::Path>>;
+
 /// A session that was told the endpoint: its QUIC connection once attached.
 struct Entry {
     conn: Option<chisel_tunnel::quic::Connection>,
     serve: Serve,
+    paths: Paths,
 }
 
 /// One server's QUIC state, shared by its sessions.
@@ -86,16 +90,17 @@ impl Quic {
             Event::Attached(Attached {
                 session,
                 remote,
-                conn,
+                path,
             }) => {
                 let mut sessions = self.sessions.lock().unwrap();
                 match sessions.get_mut(&session) {
                     Some(entry) => {
+                        entry.conn = Some(path.conn.clone());
+                        entry.paths.send_replace(Some(path));
                         info!(self.log, "session#{session}: QUIC attached from {remote}");
-                        entry.conn = Some(conn);
                     }
                     // The session ended between the token and the attach.
-                    None => conn.close(1u32.into(), b"session ended"),
+                    None => path.conn.close(1u32.into(), b"session ended"),
                 }
             }
             Event::Refused { remote, why } => {
@@ -105,11 +110,13 @@ impl Quic {
     }
 
     /// What to tell `session` (0008 §3): a fresh token, the certificate hash, the address.
-    pub(crate) fn endpoint(&self, session: u32, serve: Serve) -> Endpoint {
-        self.sessions
-            .lock()
-            .unwrap()
-            .insert(session, Entry { conn: None, serve });
+    pub(crate) fn endpoint(&self, session: u32, serve: Serve, paths: Paths) -> Endpoint {
+        let entry = Entry {
+            conn: None,
+            serve,
+            paths,
+        };
+        self.sessions.lock().unwrap().insert(session, entry);
         let addr = if self.advertise.is_empty() {
             format!(":{}", self.local_addr().port())
         } else {

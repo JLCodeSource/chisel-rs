@@ -497,6 +497,7 @@ where
             live_flows: Default::default(),
             offering: None,
             quic: None,
+            quic_path: tokio::sync::watch::channel(None).0,
             first_request: first_request.clone(),
             authenticated: authenticated.clone(),
             opened: opened.clone(),
@@ -665,6 +666,8 @@ struct ChiselHandler {
     offering: Option<OfferingSession>,
     /// Set once this session asked for the QUIC endpoint (0008): the path ends with it.
     quic: Option<crate::quic::QuicSession>,
+    /// The attached QUIC path, for the streams the server opens (reverse remotes).
+    quic_path: crate::quic::Paths,
     /// Set once the first request has arrived, to stop the config deadline.
     first_request: Arc<AtomicBool>,
     /// Notified once the client has authenticated: the config deadline starts then.
@@ -763,6 +766,7 @@ impl ChiselHandler {
                 remote,
                 self.options.udp,
                 format!("session#{id}: tun"),
+                self.quic_path.subscribe(),
             ));
         }
         if bound {
@@ -1168,7 +1172,9 @@ impl ChiselHandler {
         let serve: crate::quic::Serve = Arc::new(move |incoming| {
             tokio::spawn(serve_quic_stream(exit.clone(), incoming));
         });
-        let reply = quic.endpoint(self.id, serve).encode();
+        let reply = quic
+            .endpoint(self.id, serve, self.quic_path.clone())
+            .encode();
         self.quic = Some(crate::quic::QuicSession::new(quic, self.id));
         GlobalRequestReply::Success(reply)
     }

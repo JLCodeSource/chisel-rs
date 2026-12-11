@@ -596,7 +596,7 @@ impl Client {
                 agreed: Agreed::default(),
                 require_pq: config.require_pq,
                 quic: config.quic,
-                quic_link: tokio::sync::watch::channel(None).0,
+                quic_link: tokio::sync::watch::channel(crate::quic::State::Down).0,
                 negotiated: connect::Agreement::default(),
                 vpn,
                 mappings: Arc::new(crate::mappings::Mappings::new(

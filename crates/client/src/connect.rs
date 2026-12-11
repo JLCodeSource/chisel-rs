@@ -33,8 +33,9 @@ use tokio::task::JoinSet;
 use crate::log::{debug, info};
 use crate::mappings::Mappings;
 use crate::proxy::Proxy;
+use crate::quic::State as QuicState;
 use crate::retry::{Backoff, Retry, exhausted};
-use crate::reverse;
+use crate::reverse::{self, Exit, Target};
 use crate::server_url::ServerUrl;
 use crate::vpn::Vpn;
 use chisel_core::duration::format_duration;
@@ -268,33 +269,34 @@ impl client::Handler for Handler {
             ));
             return Ok(());
         }
-        if !self.outbound {
-            debug!(self.log, "tun: Denied outbound connection");
-            reply.reject(prohibited("Denied outbound connection")).await;
-            return Ok(());
-        }
         let target = String::from_utf8_lossy(data).into_owned();
-        // Go checks one capability for both socks forms (`tunnel_out_ssh.go:42-54`).
-        let udp = target == chisel_tunnel::SOCKS_UDP_DESTINATION;
-        if udp || target == chisel_tunnel::SOCKS_DESTINATION {
-            if !self.socks {
-                debug!(self.log, "tun: Denied socks request, please enable socks");
-                reply.reject(prohibited("SOCKS5 is not enabled")).await;
+        let exit = Exit {
+            log: self.log.clone(),
+            outbound: self.outbound,
+            socks: self.socks,
+            dial_timeout: self.dial_timeout,
+        };
+        match exit.judge(&target) {
+            Err(text) => {
+                reply.reject(prohibited(text)).await;
                 return Ok(());
             }
-            reply.accept().await;
-            let stream = channel.into_stream();
-            if udp {
-                let limits = chisel_tunnel::socks_udp_limits();
-                tokio::spawn(async move {
-                    let _ = chisel_tunnel::serve_socks_udp(stream, limits).await;
-                });
-            } else {
-                tokio::spawn(async move {
-                    let _ = chisel_tunnel::serve_socks(stream).await;
-                });
+            Ok(kind @ (Target::Socks | Target::SocksUdp)) => {
+                reply.accept().await;
+                let stream = channel.into_stream();
+                if kind == Target::SocksUdp {
+                    let limits = chisel_tunnel::socks_udp_limits();
+                    tokio::spawn(async move {
+                        let _ = chisel_tunnel::serve_socks_udp(stream, limits).await;
+                    });
+                } else {
+                    tokio::spawn(async move {
+                        let _ = chisel_tunnel::serve_socks(stream).await;
+                    });
+                }
+                return Ok(());
             }
-            return Ok(());
+            Ok(Target::Tcp(_) | Target::Udp(_)) => {}
         }
         tokio::spawn(reverse::serve(
             self.log.clone(),
@@ -452,7 +454,7 @@ pub async fn run(
     let slot = live.subscribe();
     let quic = opts
         .quic_link
-        .map_or_else(|| watch::channel(None).1, |l| l.subscribe());
+        .map_or_else(|| watch::channel(QuicState::Down).1, |l| l.subscribe());
     let mut listeners = JoinSet::new();
     if let Err(e) = bind_remotes(log, &remotes, &slot, &quic, opts.ssh_wait, &mut listeners).await {
         listeners.shutdown().await;
@@ -696,17 +698,32 @@ async fn run_session(
         .map(|v| tokio::spawn(v.clone().run(session.clone(), agreed.clone())));
     ending.tasks.extend(vpn.as_ref().map(|t| t.abort_handle()));
     // Decision 0008, amendment 1: the QUIC data path, asked for once `quic` is agreed.
-    let quic =
-        (opts.quic && agreed.version(chisel_core::quic::CAPABILITY.name).is_some()).then(|| {
-            tokio::spawn(crate::quic::run(
-                session.clone(),
-                agreed.clone(),
-                server.host().to_owned(),
-                opts.require_pq,
-                log.clone(),
-                opts.quic_link.cloned(),
-            ))
+    let asks_quic = opts.quic && agreed.version(chisel_core::quic::CAPABILITY.name).is_some();
+    // Said before the connection is announced, so a tunnel opened at once knows to wait.
+    if let Some(link) = opts.quic_link {
+        link.send_replace(if asks_quic {
+            QuicState::Pending
+        } else {
+            QuicState::Down
         });
+    }
+    let quic = asks_quic.then(|| {
+        let exit = Exit {
+            log: log.clone(),
+            outbound: serves.outbound,
+            socks: serves.socks,
+            dial_timeout: opts.dial_timeout,
+        };
+        tokio::spawn(crate::quic::run(
+            session.clone(),
+            agreed.clone(),
+            server.host().to_owned(),
+            opts.require_pq,
+            log.clone(),
+            opts.quic_link.cloned(),
+            exit,
+        ))
+    });
     ending.tasks.extend(quic.as_ref().map(|t| t.abort_handle()));
     if let Some(m) = opts.mappings {
         m.connected(&agreed);
@@ -862,6 +879,7 @@ async fn bind_remotes(
             listeners.spawn(serve_stdio(
                 log.clone(),
                 slot.clone(),
+                quic.clone(),
                 wait,
                 remote.to_string(),
                 remote.remote(),
@@ -1354,17 +1372,31 @@ fn read_reply(
 /// Like Go, it never gives up: each pass that finds no tunnel in time, fails to open the channel,
 /// or sees the channel end starts the next one (`share/tunnel/tunnel_in_proxy.go:113-123`). Each
 /// pass is the proxy's next `conn#N`, logged as a listening proxy's connections are.
-async fn serve_stdio(log: Logger, slot: Slot, wait: Duration, name: String, dest: String) {
+async fn serve_stdio(
+    log: Logger,
+    slot: Slot,
+    quic: QuicSlot,
+    wait: Duration,
+    name: String,
+    dest: String,
+) {
     let mut count = 0;
     repeat_forever(|| {
         let mut slot = slot.clone();
+        let mut quic = quic.clone();
         let dest = dest.clone();
         let log = log.clone();
         count += 1;
         let name = format!("{name}: conn#{count}");
         async move {
+            let open = async {
+                // A stdio connection opens as soon as there is a session, before QUIC can
+                // have attached; unlike a socket's, it would never move to it.
+                settle(&mut slot, &mut quic, wait).await;
+                open_tunnel(&mut slot, &quic, wait, &dest).await
+            };
             pipe_remote_with(
-                open_channel(&mut slot, wait, &dest),
+                open,
                 pipe_stdio,
                 |line| debug!(log, "tun: proxy#{name}: {line}"),
                 |line| info!(log, "tun: proxy#{name}: {line}"),
@@ -1379,8 +1411,8 @@ async fn serve_stdio(log: Logger, slot: Slot, wait: Duration, name: String, dest
 /// returns the bytes (sent, received). Nothing can reach stdout after that, so unlike a socket
 /// the pass does not wait for stdin to hit EOF (Go's `Pipe` ends it with the next stdin byte,
 /// whose write fails on the closed channel).
-async fn pipe_stdio(chan: Channel<Msg>) -> (u64, u64) {
-    let (mut from_chan, mut to_chan) = tokio::io::split(chan.into_stream());
+async fn pipe_stdio(chan: Box<dyn Duplex>) -> (u64, u64) {
+    let (mut from_chan, mut to_chan) = tokio::io::split(chan);
     let mut to_chan = Counted::new(&mut to_chan);
     let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
@@ -1396,6 +1428,15 @@ async fn pipe_stdio(chan: Channel<Msg>) -> (u64, u64) {
     };
     let _ = stdout.flush().await;
     (to_chan.written(), received)
+}
+
+/// Once there is a session, waits for the QUIC path it asked for to attach or fail.
+async fn settle(slot: &mut Slot, quic: &mut QuicSlot, wait: Duration) {
+    if session_for(slot, wait).await.is_none() {
+        return;
+    }
+    let settled = quic.wait_for(|state| !matches!(state, QuicState::Pending));
+    let _ = tokio::time::timeout(crate::quic::DEADLINE, settled).await;
 }
 
 /// Runs `pass` back to back for ever, yielding between passes so a pass that returns at once
@@ -1469,7 +1510,7 @@ async fn open_socks(
     dest: &str,
 ) -> Result<Box<dyn Duplex>, chisel_tunnel::OpenFailure> {
     use chisel_tunnel::quic::OpenError;
-    let path = quic.borrow().clone();
+    let path = quic.borrow().path();
     if let Some(path) = path {
         let opened: Result<Box<dyn Duplex>, OpenError> =
             if dest == chisel_tunnel::SOCKS_UDP_DESTINATION {
@@ -1560,7 +1601,7 @@ pub(crate) trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
 
 /// The attached QUIC connection, if any (decision 0008 §5).
-pub(crate) type QuicSlot = watch::Receiver<Option<chisel_tunnel::quic::Path>>;
+pub(crate) type QuicSlot = watch::Receiver<QuicState>;
 
 /// What a failed QUIC open means for the tunnel: an exit side that refused is final, as it is
 /// over SSH (`Err`); QUIC itself failing (a closed connection, a reset stream) lets the caller
@@ -1581,7 +1622,7 @@ async fn open_tunnel(
     wait: Duration,
     dest: &str,
 ) -> Result<Box<dyn Duplex>, Unopened> {
-    let path = quic.borrow().clone();
+    let path = quic.borrow().path();
     if let Some(path) = path {
         match path.open_tunnel(dest).await {
             Ok(stream) => return Ok(Box::new(stream)),
@@ -1602,7 +1643,7 @@ async fn open_flow(
     wait: Duration,
     dest: &str,
 ) -> Result<Box<dyn Duplex>, Unopened> {
-    let path = quic.borrow().clone();
+    let path = quic.borrow().path();
     if let Some(path) = path {
         match path.open_flow(dest).await {
             Ok(flow) => return Ok(Box::new(flow)),
@@ -1695,7 +1736,7 @@ mod tests {
             crate::log::stderr().clone(),
             fails,
             slot,
-            watch::channel(None).1,
+            watch::channel(QuicState::Down).1,
             Duration::ZERO,
             "p".into(),
             "d".into(),
@@ -1712,7 +1753,7 @@ mod tests {
     async fn a_tunnel_falls_back_to_ssh_when_the_quic_connection_is_closed() {
         let (_listener, conn) = attached_connection(None).await;
         conn.close(0u32.into(), b"gone");
-        let (_quic_tx, quic) = watch::channel(Some(chisel_tunnel::quic::Path::new(conn)));
+        let (_quic_tx, quic) = watch::channel(QuicState::Up(chisel_tunnel::quic::Path::new(conn)));
         let (_live, mut slot) = watch::channel(None);
         let opened = open_tunnel(&mut slot, &quic, Duration::ZERO, "x:1").await;
         assert!(matches!(opened, Err(Unopened::NoTunnel)));
@@ -1751,7 +1792,7 @@ mod tests {
         });
         let (_listener, conn) = attached_connection(Some(refuse)).await;
         let path = chisel_tunnel::quic::Path::new(conn);
-        let (_quic_tx, quic) = watch::channel(Some(path));
+        let (_quic_tx, quic) = watch::channel(QuicState::Up(path));
         let (_live, mut slot) = watch::channel(None);
         open_socks(&mut slot, &quic, Duration::ZERO, dest)
             .await
