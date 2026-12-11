@@ -168,7 +168,14 @@ jobs:
     name: chisel vs VPNs
     if: github.event.schedule == '43 3 * * 2' || inputs.job == 'vpn-bench'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
+    env:
+      # Pinned, and checked against these digests before use (pkgs.tailscale.com publishes the
+      # first beside the tarball; headscale's is in its release's checksums.txt).
+      TAILSCALE_VERSION: 1.106.4
+      TAILSCALE_SHA256: b2ed0c7b6109669d690ceef57e9112a0fc24f45c5cafacdc2ae999a91d1050f1
+      HEADSCALE_VERSION: 0.29.8
+      HEADSCALE_SHA256: 4f55dc066924bdc234a4b300c7330df4fbd89d42ba180176b6335d4a3c19759b
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -193,6 +200,15 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq wireguard-tools openvpn openssh-server
           sudo modprobe wireguard || true
+      - name: Download Tailscale and headscale
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o tailscale.tgz "https://pkgs.tailscale.com/stable/tailscale_${TAILSCALE_VERSION}_amd64.tgz"
+          echo "$TAILSCALE_SHA256  tailscale.tgz" | sha256sum -c
+          mkdir tailscale && tar -xzf tailscale.tgz -C tailscale --strip-components=1
+          curl -fsSL -o headscale "https://github.com/juanfont/headscale/releases/download/v${HEADSCALE_VERSION}/headscale_${HEADSCALE_VERSION}_linux_amd64"
+          echo "$HEADSCALE_SHA256  headscale" | sha256sum -c
+          chmod +x headscale
       - name: Build Go and Rust binaries
         run: |
           (cd build/upstream/chisel && go build -trimpath -ldflags "-s -w" -o "$RUNNER_TEMP/chisel-go" .)
@@ -213,6 +229,7 @@ jobs:
           sudo env "PATH=$PATH" python3 scripts/vpn_bench.py run \
             --chisel-rs "$RUNNER_TEMP/chisel-rs" --chisel-classical "$RUNNER_TEMP/chisel-rs-classical" \
             --chisel-go "$RUNNER_TEMP/chisel-go" \
+            --headscale "$RUNNER_TEMP/headscale" --tailscale-dir "$RUNNER_TEMP/tailscale" \
             --profiles "$PROFILES" --duration "$DURATION" \
             --logs vpn-bench-logs --json vpn-bench.json --md vpn-bench.md
           sudo chown -R "$USER" vpn-bench-logs vpn-bench.json vpn-bench.md

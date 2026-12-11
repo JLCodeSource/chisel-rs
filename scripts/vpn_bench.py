@@ -47,6 +47,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+import vpn_tailscale as ts
+
 START = "<!-- VPNBENCH:START -->"
 END = "<!-- VPNBENCH:END -->"
 
@@ -610,6 +612,10 @@ class Tunnel:
     client_argv: list = field(default_factory=list)
     client_log: object = None
     quic: bool = False
+    # Waits for a path that comes up after the first start (QUIC, Tailscale's direct path) and
+    # returns when the tunnel first worked; check() runs after the measurement.
+    settle: Callable = lambda: None
+    check: Callable = lambda: None
 
 
 @dataclass
@@ -620,7 +626,10 @@ class Env:
     chisel_go: str
     domain: str
     chisel_classical: str = ""
+    headscale: str = ""
+    tailscale_dir: str = ""
     profile: str = ""
+    wait: float = 30
     keep: list = field(default_factory=list)  # the peer, which outlives every contender
 
 
@@ -661,10 +670,103 @@ def chisel_contender(binary_attr, kind, variant=""):
         else:
             port = 1081 if kind == "vpn-socks" else 1080
             via, target = ("socks", ("127.0.0.1", port)), peer_target()
+        log = env.procs.logdir / f"{tag}-client.log"
+        quic = {}
+        if kind.startswith("quic-"):
+            quic = {
+                "settle": lambda: wait_quic(log, env.wait),
+                # Still up at the end: not a fallback half-way through the measurement.
+                "check": lambda: quic_state(read_log(log)),
+                "quic": True,
+            }
         return Tunnel(
-            via, target, t0, [s.pid, c.pid], client=c, client_argv=client,
-            client_log=env.procs.logdir / f"{tag}-client.log", quic=kind.startswith("quic-"),
+            via, target, t0, [s.pid, c.pid], client=c, client_argv=client, client_log=log, **quic
         )
+
+    return start
+
+
+def wait_socket(path, timeout=15):
+    deadline = time.time() + timeout
+    while not Path(path).exists():
+        if time.time() > deadline:
+            raise RuntimeError(f"{path} did not appear within {timeout}s")
+        time.sleep(0.1)
+
+
+def tailscale_contender(mode, derp=False):
+    """Two tailscaled joined to a headscale beside them. derp: UDP between the namespaces is
+    dropped, which leaves the relay (over TCP) as the only path."""
+
+    def start(env):
+        if not env.headscale or not env.tailscale_dir:
+            raise RuntimeError("no --headscale and --tailscale-dir")
+        tailscale = str(Path(env.tailscale_dir) / "tailscale")
+        tailscaled = str(Path(env.tailscale_dir) / "tailscaled")
+        work = env.work / f"ts-{env.profile}-{mode}{'-derp' if derp else ''}"
+        work.mkdir()
+        run("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-nodes", "-keyout", str(work / "tls.key"), "-out", str(work / "tls.crt"), "-days", "2",
+            "-subj", "/CN=headscale", "-addext", f"subjectAltName=IP:{SERVER_IP}")
+        config = work / "headscale.yaml"
+        config.write_text(ts.headscale_config(work, SERVER_IP))
+        # tailscaled wants a route out of its namespace to call the network up; this one leads
+        # to the other namespace and no further.
+        run("ip", "-n", NS_CLIENT, "route", "add", "default", "via", SERVER_IP, check=False)
+        run("ip", "-n", NS_SERVER, "route", "add", "default", "via", CLIENT_IP, check=False)
+        drops = [["OUTPUT", "-d", SERVER_IP], ["INPUT", "-s", SERVER_IP]] if derp else []
+        for chain, flag, address in drops:
+            run(*ns_argv(NS_CLIENT, ["iptables", "-A", chain, "-p", "udp", flag, address, "-j", "DROP"]))
+
+        def undo():
+            for chain, flag, address in drops:
+                run(*ns_argv(NS_CLIENT, ["iptables", "-D", chain, "-p", "udp", flag, address, "-j", "DROP"]),
+                    check=False)
+
+        tag = work.name
+        h = env.procs.spawn(NS_SERVER, [env.headscale, "serve", "-c", str(config)], f"{tag}-headscale")
+        if not wait_listen(NS_SERVER, SERVER_IP, ts.PORT):
+            raise RuntimeError("headscale did not listen")
+        headscale = [env.headscale, "-c", str(config)]
+        user = json.loads(run(*headscale, "users", "create", "bench", "-o", "json").stdout)["id"]
+        key = json.loads(
+            run(*headscale, "preauthkeys", "create", "--user", str(user), "--reusable", "-o", "json").stdout
+        )["key"]
+
+        def join(side, ns, hostname):
+            state = work / side
+            daemon = env.procs.spawn(ns, ts.tailscaled_argv(
+                tailscaled, state, mode, work / "tls.crt", side,
+                ts.SOCKS_PORT if side == "client" else None,
+            ), f"{tag}-{side}")
+            wait_socket(f"{state}.sock")
+            run(*ns_argv(ns, ts.up_argv(tailscale, f"{state}.sock", SERVER_IP, key, hostname)))
+            return daemon
+
+        s = join("server", NS_SERVER, "server")
+        peer = run(tailscale, f"--socket={work / 'server'}.sock", "ip", "-4").stdout.strip()
+        t0 = time.time()
+        c = join("client", NS_CLIENT, "client")
+        cli = [tailscale, f"--socket={work / 'client'}.sock"]
+
+        def settle():
+            # The first pong, by any path, is when the tunnel first worked; a direct path is
+            # then waited for, so the throughput is not measured through the relay.
+            run(*ns_argv(NS_CLIENT, cli + ["ping", "--c", "100", "--until-direct=false", peer]))
+            first = time.time()
+            if not derp:
+                run(*ns_argv(NS_CLIENT, cli + ["ping", "--c", "60", "--timeout", "1s", peer]), check=False)
+            return first
+
+        def check():
+            took = ts.peer_path(run(*cli, "status", "--json").stdout)
+            want = "derp" if derp else "direct"
+            if took != want:
+                raise RuntimeError(f"the path was {took}, not {want}")
+
+        via = ("socks", ("127.0.0.1", ts.SOCKS_PORT)) if mode == "userspace" else ("direct", None)
+        return Tunnel(via, (peer, PEER_PORT), t0, [h.pid, s.pid, c.pid], undo=undo,
+                      settle=settle, check=check)
 
     return start
 
@@ -781,6 +883,12 @@ def contenders():
         Contender("openvpn udp", start_openvpn("udp"), ("openvpn", "openssl")),
         Contender("openvpn tcp", start_openvpn("tcp"), ("openvpn", "openssl")),
         Contender("ssh socks", start_ssh_socks, ("ssh", "ssh-keygen")),
+    ] + [
+        Contender(
+            f"tailscale {mode}{' derp' if derp else ''}", tailscale_contender(mode, derp), ("openssl",)
+        )
+        for mode in ("userspace", "kernel")
+        for derp in (False, True)
     ]
 
 
@@ -808,9 +916,10 @@ def read_log(path):
         return ""
 
 
-def wait_quic(tunnel, wait):
+def wait_quic(log, wait):
+    """When the client says QUIC is up."""
     deadline = time.time() + wait
-    while not quic_state(read_log(tunnel.client_log)):
+    while not quic_state(read_log(log)):
         if time.time() > deadline:
             raise RuntimeError(f"no QUIC data path within {wait:g}s")
         time.sleep(0.01)
@@ -834,17 +943,16 @@ def run_contender(c, env, duration, pings, wait):
     tunnel = None
     try:
         tunnel = c.start(env)
-        quic_ts = wait_quic(tunnel, wait) if tunnel.quic else None
+        settled = tunnel.settle()
         sampler = RssSampler(tunnel.pids)
         sampler.start()
         cpu0 = busy_seconds()
         got = measure_in_ns(tunnel, duration, pings, wait)
         cpu = busy_seconds() - cpu0
         rss_kb = sampler.finish()
-        if tunnel.quic:
-            quic_state(read_log(tunnel.client_log))  # still up: not a fallback mid-run
+        tunnel.check()
         result = {
-            "connect_ms": ((quic_ts or got["ready_ts"]) - tunnel.t0) * 1000,
+            "connect_ms": ((settled or got["ready_ts"]) - tunnel.t0) * 1000,
             "latency": summarize_latency(got["latency_ms"]),
             "down_mbit": got["down_mbit"],
             "up_mbit": got["up_mbit"],
@@ -877,7 +985,8 @@ def run_all(args):
         procs = Procs(logdir=logs)
         env = Env(
             work, procs, args.chisel_rs, args.chisel_go, f"bench-{os.getpid()}.example.org",
-            chisel_classical=args.chisel_classical, profile=profile,
+            chisel_classical=args.chisel_classical, profile=profile, wait=args.wait,
+            headscale=args.headscale, tailscale_dir=args.tailscale_dir,
         )
         here = str(Path(__file__).resolve())
         procs.spawn(NS_SERVER, [sys.executable, here, "peer", "--port", str(PEER_PORT)], "peer")
@@ -1000,6 +1109,8 @@ def main(argv=None):
     r.add_argument("--chisel-rs", required=True)
     r.add_argument("--chisel-go", required=True)
     r.add_argument("--chisel-classical", default="", help="chisel-rs built without ML-KEM")
+    r.add_argument("--headscale", default="", help="the headscale binary")
+    r.add_argument("--tailscale-dir", default="", help="the directory with tailscale and tailscaled")
     r.add_argument("--profiles", default=",".join(PROFILES))
     r.add_argument("--only", default="", help="comma-separated contender names")
     r.add_argument("--duration", type=float, default=5, help="seconds of bulk data each way")
