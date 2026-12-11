@@ -285,7 +285,7 @@ impl client::Handler for Handler {
             reply.accept().await;
             let stream = channel.into_stream();
             if udp {
-                let limits = chisel_tunnel::socks_udp_limits(&|k| std::env::var(k).ok());
+                let limits = chisel_tunnel::socks_udp_limits();
                 tokio::spawn(async move {
                     let _ = chisel_tunnel::serve_socks_udp(stream, limits).await;
                 });
@@ -894,6 +894,7 @@ async fn bind_remotes(
                 listeners.spawn(serve_udpsocks(
                     log.clone(),
                     slot.clone(),
+                    quic.clone(),
                     wait,
                     listener,
                     remote.to_string(),
@@ -1418,25 +1419,60 @@ async fn serve_udp(
 async fn serve_udpsocks(
     log: Logger,
     slot: Slot,
+    quic: QuicSlot,
     wait: Duration,
     listener: TcpListener,
     name: String,
 ) {
     let lines: chisel_tunnel::Log = Arc::new(move |line| info!(log, "tun: proxy#{name}: {line}"));
     chisel_tunnel::serve_udpsocks(listener, lines, move |dest| {
-        let mut slot = slot.clone();
-        async move {
-            let session = session_for(&mut slot, wait)
-                .await
-                .ok_or_else(chisel_tunnel::OpenFailure::no_tunnel)?;
-            let chan = session
-                .channel_open_custom("chisel", dest.as_bytes())
-                .await
-                .map_err(chisel_tunnel::OpenFailure::from)?;
-            Ok(chan.into_stream())
-        }
+        let (mut slot, quic) = (slot.clone(), quic.clone());
+        async move { open_socks(&mut slot, &quic, wait, dest).await }
     })
     .await;
+}
+
+/// The refusal of a v0.4.0 server, which takes streams and UDP flows over QUIC but not SOCKS
+/// UDP associations.
+const NOT_OVER_QUIC: &str = "not available over quic";
+
+/// One of a `udpsocks` connection's tunnels, `socks` or a SOCKS UDP association: over the
+/// attached QUIC connection when there is one, else a `chisel` channel, as for
+/// [`open_tunnel`].
+async fn open_socks(
+    slot: &mut Slot,
+    quic: &QuicSlot,
+    wait: Duration,
+    dest: &str,
+) -> Result<Box<dyn Duplex>, chisel_tunnel::OpenFailure> {
+    use chisel_tunnel::quic::OpenError;
+    let path = quic.borrow().clone();
+    if let Some(path) = path {
+        let opened: Result<Box<dyn Duplex>, OpenError> =
+            if dest == chisel_tunnel::SOCKS_UDP_DESTINATION {
+                path.open_socks_udp().await.map(|s| Box::new(s) as _)
+            } else {
+                path.open_tunnel(dest).await.map(|s| Box::new(s) as _)
+            };
+        match opened {
+            Ok(stream) => return Ok(stream),
+            Err(OpenError::Refused(text)) if text != NOT_OVER_QUIC => {
+                return Err(chisel_tunnel::OpenFailure {
+                    kind: chisel_tunnel::OpenKind::Prohibited,
+                    text: Some(text),
+                });
+            }
+            Err(_) => {}
+        }
+    }
+    let session = session_for(slot, wait)
+        .await
+        .ok_or_else(chisel_tunnel::OpenFailure::no_tunnel)?;
+    let chan = session
+        .channel_open_custom("chisel", dest.as_bytes())
+        .await
+        .map_err(chisel_tunnel::OpenFailure::from)?;
+    Ok(Box::new(chan.into_stream()))
 }
 
 /// Accepts local connections and tunnels each through a `chisel` channel, dropping a
@@ -1651,9 +1687,25 @@ mod tests {
     /// as "no tunnel" and not as a refusal.
     #[tokio::test]
     async fn a_tunnel_falls_back_to_ssh_when_the_quic_connection_is_closed() {
-        let (listener, mut events) = chisel_tunnel::quic::Listener::bind(
+        let (_listener, conn) = attached_connection(None).await;
+        conn.close(0u32.into(), b"gone");
+        let (_quic_tx, quic) = watch::channel(Some(chisel_tunnel::quic::Path::new(conn)));
+        let (_live, mut slot) = watch::channel(None);
+        let opened = open_tunnel(&mut slot, &quic, Duration::ZERO, "x:1").await;
+        assert!(matches!(opened, Err(Unopened::NoTunnel)));
+    }
+
+    /// A QUIC connection attached to a fresh listener, whose exit side is `tunnels`.
+    async fn attached_connection(
+        tunnels: Option<chisel_tunnel::quic::TunnelHandler>,
+    ) -> (
+        chisel_tunnel::quic::Listener,
+        chisel_tunnel::quic::Connection,
+    ) {
+        let (listener, mut events) = chisel_tunnel::quic::Listener::bind_with(
             "127.0.0.1:0".parse().unwrap(),
             chisel_tunnel::quic::Settings::default(),
+            tunnels,
         )
         .unwrap();
         let token = listener.issue(1);
@@ -1666,11 +1718,42 @@ mod tests {
         .await
         .unwrap();
         let _attached = events.recv().await;
-        conn.close(0u32.into(), b"gone");
-        let (_quic_tx, quic) = watch::channel(Some(chisel_tunnel::quic::Path::new(conn)));
+        (listener, conn)
+    }
+
+    /// What `open_socks` gives for a QUIC refusal of `text`, with no SSH session to fall back to.
+    async fn refused_socks(dest: &str, text: &'static str) -> chisel_tunnel::OpenFailure {
+        let refuse: chisel_tunnel::quic::TunnelHandler = Arc::new(move |_, incoming| {
+            tokio::spawn(incoming.refuse(text));
+        });
+        let (_listener, conn) = attached_connection(Some(refuse)).await;
+        let path = chisel_tunnel::quic::Path::new(conn);
+        let (_quic_tx, quic) = watch::channel(Some(path));
         let (_live, mut slot) = watch::channel(None);
-        let opened = open_tunnel(&mut slot, &quic, Duration::ZERO, "x:1").await;
-        assert!(matches!(opened, Err(Unopened::NoTunnel)));
+        open_socks(&mut slot, &quic, Duration::ZERO, dest)
+            .await
+            .err()
+            .unwrap()
+    }
+
+    /// A v0.4.0 server takes `udp` flows over QUIC but not SOCKS associations, and says so:
+    /// that one goes to SSH. Any other refusal is final, as an SSH `Prohibited` is.
+    #[tokio::test]
+    async fn a_server_that_cannot_associate_over_quic_gets_an_ssh_channel_instead() {
+        let dest = chisel_tunnel::SOCKS_UDP_DESTINATION;
+        assert_eq!(
+            refused_socks(dest, "not available over quic").await,
+            chisel_tunnel::OpenFailure::no_tunnel()
+        );
+        for dest in [dest, chisel_tunnel::SOCKS_DESTINATION] {
+            assert_eq!(
+                refused_socks(dest, "access denied").await,
+                chisel_tunnel::OpenFailure {
+                    kind: chisel_tunnel::OpenKind::Prohibited,
+                    text: Some("access denied".into()),
+                }
+            );
+        }
     }
 
     /// Go's `runStdio` starts another pass whenever one ends, so a stdio remote outlives

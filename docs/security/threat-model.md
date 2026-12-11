@@ -112,6 +112,7 @@ or suite.
 | T-QUIC-4 | **D**: unauthenticated UDP floods | at most 64 unattached connections, quinn's anti-amplification limit; Retry under load and per-source limits are slice 4 |
 | T-QUIC-5 | **T**: token theft or replay | single use, 30 s, one outstanding per session, travels only inside SSH and the pinned TLS connection (B-411) |
 | T-QUIC-6 | **T/D**: forged or flooded datagrams | datagrams only exist on an attached, pinned TLS 1.3 connection, so an off-path attacker can neither inject nor read them; a datagram for an unknown flow, an oversized one or one for a full queue is dropped and counted, never buffered without bound (B-417, B-418) |
+| T-QUIC-7 | **D**: streams held open on a connection | 8 before the attach, 4096 once attached, which only the holder of a session's token reaches (B-421) |
 
 ### 4.3 Identities and key authentication (0006)
 

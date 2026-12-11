@@ -50,7 +50,7 @@ pub async fn serve_socks(listener: TcpListener, offers: Arc<Offers>, log: Logger
         },
         Err(_) => None,
     };
-    let limits = socks_udp::limits_from_env(&|k| std::env::var(k).ok());
+    let limits = socks_udp::limits();
     let relay_log = log.clone();
     let say: socks_relay::Log =
         Arc::new(move |line: &str| debug!(relay_log, "vpn: offer proxy: {line}"));

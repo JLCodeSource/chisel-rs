@@ -5,6 +5,8 @@
 use std::time::Duration;
 
 use chisel_client::{Client, Config};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
 
 #[allow(dead_code)]
@@ -36,6 +38,8 @@ struct Setup {
     server_quic: bool,
     client_quic: bool,
     require_pq: bool,
+    /// The server's `--socks5`.
+    socks5: bool,
     advertise: &'static str,
     /// The client's remotes.
     remotes: Vec<String>,
@@ -49,6 +53,7 @@ impl Default for Setup {
             server_quic: true,
             client_quic: true,
             require_pq: false,
+            socks5: false,
             advertise: "",
             remotes: Vec::new(),
             authfile: None,
@@ -66,6 +71,7 @@ async fn connected(setup: Setup) -> Pair {
     sconfig.quic = setup.server_quic;
     sconfig.quic_advertise = setup.advertise.into();
     sconfig.require_pq = setup.require_pq;
+    sconfig.socks5 = setup.socks5;
     sconfig.verbose = true;
     let authfile = setup
         .authfile
@@ -390,4 +396,136 @@ async fn a_udp_tunnel_over_quic_works_with_require_pq() {
         Some(&b"pq"[..])
     );
     assert!(said(&p.server_log, "QUIC flow to"));
+}
+
+/// A port free on both TCP and UDP, as a `udpsocks` remote needs.
+fn free_shared_port() -> u16 {
+    loop {
+        let port = free_udp_port();
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+/// A connected pair with one `udpsocks` remote, and its local port.
+async fn udpsocks(setup: Setup) -> (Pair, u16) {
+    let local = free_shared_port();
+    let p = connected(Setup {
+        remotes: vec![format!("127.0.0.1:{local}:udpsocks")],
+        ..setup
+    })
+    .await;
+    (p, local)
+}
+
+/// A SOCKS5 request for `command` (1 CONNECT, 3 UDP ASSOCIATE) to loopback `port`: the control
+/// connection, the reply code and the bound port.
+async fn socks_request(local: u16, command: u8, port: u16) -> (TcpStream, u8, u16) {
+    let mut control = TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+    control.write_all(&[5, 1, 0]).await.unwrap();
+    let mut method = [0u8; 2];
+    control.read_exact(&mut method).await.unwrap();
+    assert_eq!(method, [5, 0]);
+    let [hi, lo] = port.to_be_bytes();
+    control
+        .write_all(&[5, command, 0, 1, 127, 0, 0, 1, hi, lo])
+        .await
+        .unwrap();
+    let mut reply = [0u8; 10];
+    timeout(LONG, control.read_exact(&mut reply))
+        .await
+        .expect("a SOCKS reply in time")
+        .unwrap();
+    (control, reply[1], u16::from_be_bytes([reply[8], reply[9]]))
+}
+
+/// Associates on `local` and sends `payload` to a UDP echo server through the relay.
+async fn socks_udp_round_trips(local: u16, payload: &[u8]) {
+    let target = udp_echo().await;
+    let (_control, code, relay) = socks_request(local, 3, 0).await;
+    assert_eq!(code, 0);
+    let [hi, lo] = target.to_be_bytes();
+    let mut packet = vec![0, 0, 0, 1, 127, 0, 0, 1, hi, lo];
+    packet.extend_from_slice(payload);
+    assert_eq!(udp_round_trip(relay, &packet).await, Some(packet));
+}
+
+#[tokio::test]
+async fn a_socks_udp_association_goes_over_quic_datagrams_once_attached() {
+    let (p, local) = udpsocks(Setup {
+        socks5: true,
+        ..Setup::default()
+    })
+    .await;
+    attached(&p).await;
+    socks_udp_round_trips(local, b"associate").await;
+    assert!(
+        hears(&p.server_log, "QUIC flow to socks-udp-v1").await,
+        "{:?}",
+        p.server_log.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_socks_connect_on_a_udpsocks_remote_goes_over_quic_once_attached() {
+    let (p, local) = udpsocks(Setup {
+        socks5: true,
+        ..Setup::default()
+    })
+    .await;
+    attached(&p).await;
+    let (mut control, code, _) = socks_request(local, 1, echo().await).await;
+    assert_eq!(code, 0);
+    control.write_all(b"connect").await.unwrap();
+    let mut buf = [0u8; 7];
+    control.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"connect");
+    assert!(
+        hears(&p.server_log, "QUIC stream to socks").await,
+        "{:?}",
+        p.server_log.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_socks_udp_association_goes_over_the_websocket_path_when_quic_is_unavailable() {
+    let (p, local) = udpsocks(Setup {
+        socks5: true,
+        advertise: "127.0.0.1:9",
+        ..Setup::default()
+    })
+    .await;
+    assert!(hears(&p.client_log, "QUIC unavailable (").await);
+    socks_udp_round_trips(local, b"over ssh").await;
+    assert!(!said(&p.server_log, "QUIC flow to"));
+}
+
+#[tokio::test]
+async fn a_socks_udp_association_over_quic_works_with_require_pq() {
+    let (p, local) = udpsocks(Setup {
+        socks5: true,
+        require_pq: true,
+        ..Setup::default()
+    })
+    .await;
+    attached(&p).await;
+    socks_udp_round_trips(local, b"pq").await;
+    assert!(said(&p.server_log, "QUIC flow to socks-udp-v1"));
+}
+
+#[tokio::test]
+async fn a_server_without_socks_refuses_an_association_over_quic_as_over_ssh() {
+    let (p, local) = udpsocks(Setup::default()).await;
+    attached(&p).await;
+    let (_control, code, _) = socks_request(local, 3, 0).await;
+    assert_eq!(code, 2, "not allowed by ruleset");
+    assert!(hears(&p.server_log, "QUIC stream to socks-udp-v1").await);
+    assert!(
+        hears(
+            &p.client_log,
+            "SOCKS UDP channel unavailable: SOCKS5 is not enabled"
+        )
+        .await
+    );
 }

@@ -21,9 +21,14 @@ const HEAD_CHUNK: usize = 4096;
 impl<S: AsyncRead + Unpin> Prefixed<S> {
     /// Wraps `inner`, with nothing read yet.
     pub fn new(inner: S) -> Self {
+        Self::with_prefix(Vec::new(), inner)
+    }
+
+    /// Wraps `inner`, handing out `prefix` before anything `inner` sends.
+    pub fn with_prefix(prefix: Vec<u8>, inner: S) -> Self {
         Prefixed {
             inner,
-            buf: Vec::new(),
+            buf: prefix,
             pos: 0,
         }
     }
