@@ -22,6 +22,11 @@ pub const CAPABILITY: Capability = Capability {
 /// The request that asks the peer for its QUIC endpoint (0008 §3), before its `@<domain>`.
 pub const ENDPOINT: &str = "quic-endpoint";
 
+/// What a client puts in its [`ENDPOINT`] request to say it serves the streams and flows the
+/// server opens (reverse remotes). Without it the server opens none, so a client that never
+/// accepts them is never left waiting.
+pub const SERVES_STREAMS: &[u8] = b"serves-streams";
+
 /// The ALPN of the QUIC connection (0008 §2).
 pub const ALPN: &[u8] = b"chisel-rs/1";
 

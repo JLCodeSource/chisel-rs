@@ -21,7 +21,8 @@ pub(crate) type Paths = tokio::sync::watch::Sender<Option<chisel_tunnel::quic::P
 struct Entry {
     conn: Option<chisel_tunnel::quic::Connection>,
     serve: Serve,
-    paths: Paths,
+    /// `None` for a client that does not serve streams the server opens.
+    paths: Option<Paths>,
 }
 
 /// One server's QUIC state, shared by its sessions.
@@ -96,7 +97,9 @@ impl Quic {
                 match sessions.get_mut(&session) {
                     Some(entry) => {
                         entry.conn = Some(path.conn.clone());
-                        entry.paths.send_replace(Some(path));
+                        if let Some(paths) = &entry.paths {
+                            paths.send_replace(Some(path));
+                        }
                         info!(self.log, "session#{session}: QUIC attached from {remote}");
                     }
                     // The session ended between the token and the attach.
@@ -110,7 +113,7 @@ impl Quic {
     }
 
     /// What to tell `session` (0008 §3): a fresh token, the certificate hash, the address.
-    pub(crate) fn endpoint(&self, session: u32, serve: Serve, paths: Paths) -> Endpoint {
+    pub(crate) fn endpoint(&self, session: u32, serve: Serve, paths: Option<Paths>) -> Endpoint {
         let entry = Entry {
             conn: None,
             serve,

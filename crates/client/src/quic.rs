@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use chisel_core::extensions::Extensions;
 use chisel_core::log::Logger;
-use chisel_core::quic::{CAPABILITY, ENDPOINT, Endpoint};
+use chisel_core::quic::{CAPABILITY, ENDPOINT, Endpoint, SERVES_STREAMS};
 use chisel_core::vpn::wire_name;
 use russh::GlobalRequestReply;
 use russh::client::Handle;
@@ -77,7 +77,7 @@ pub(crate) async fn run(
         info!(log, "QUIC unavailable ({why}): using the websocket path");
     };
     let reply = match session
-        .global_request(wire_name(ENDPOINT, domain), b"")
+        .global_request(wire_name(ENDPOINT, domain), SERVES_STREAMS)
         .await
     {
         Ok(GlobalRequestReply::Success(payload)) => payload,

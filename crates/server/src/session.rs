@@ -1155,7 +1155,7 @@ impl ChiselHandler {
 
     /// `quic-endpoint@D` (0008 §3): the endpoint, the certificate hash and a single-use token
     /// bound to this session. One QUIC connection per session: a second request is refused.
-    fn quic_endpoint(&mut self) -> GlobalRequestReply {
+    fn quic_endpoint(&mut self, serves_streams: bool) -> GlobalRequestReply {
         let Some(quic) = self.options.quic.clone() else {
             return GlobalRequestReply::Failure(Vec::new());
         };
@@ -1172,9 +1172,8 @@ impl ChiselHandler {
         let serve: crate::quic::Serve = Arc::new(move |incoming| {
             tokio::spawn(serve_quic_stream(exit.clone(), incoming));
         });
-        let reply = quic
-            .endpoint(self.id, serve, self.quic_path.clone())
-            .encode();
+        let paths = serves_streams.then(|| self.quic_path.clone());
+        let reply = quic.endpoint(self.id, serve, paths).encode();
         self.quic = Some(crate::quic::QuicSession::new(quic, self.id));
         GlobalRequestReply::Success(reply)
     }
@@ -2136,7 +2135,8 @@ impl Handler for ChiselHandler {
             return Ok(self.vpn_offer(data, session.handle()));
         }
         if self.phase == Phase::Configured && self.quic_wire_name().as_deref() == Some(name) {
-            return Ok(self.quic_endpoint());
+            let serves_streams = data == chisel_core::quic::SERVES_STREAMS;
+            return Ok(self.quic_endpoint(serves_streams));
         }
         Ok(match (self.phase, name) {
             (Phase::Configured, "ping") => GlobalRequestReply::Success(b"pong".to_vec()),
