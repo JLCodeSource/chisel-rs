@@ -351,10 +351,11 @@ mod tests {
     #[test]
     fn the_default_file_is_not_read_for_a_command_that_names_its_server() {
         let path = file("default", CLIENT);
-        let home = path.strip_suffix("/config.json").unwrap().to_owned();
-        std::fs::create_dir_all(format!("{home}/chisel")).unwrap();
-        std::fs::copy(&path, format!("{home}/chisel/config.json")).unwrap();
-        let env = [("XDG_CONFIG_HOME", home.as_str())];
+        // The config directory is injected, and built with `Path`: Windows separators.
+        let home = std::path::Path::new(&path).parent().unwrap();
+        std::fs::create_dir_all(home.join("chisel")).unwrap();
+        std::fs::copy(&path, home.join("chisel").join("config.json")).unwrap();
+        let env = [("XDG_CONFIG_HOME", home.to_str().unwrap())];
         let named = ["client", "http://other", "9"];
         assert_eq!(expanded(&named, &env).unwrap(), args(&named));
         let bare = expanded(&["client", "-v"], &env).unwrap();
