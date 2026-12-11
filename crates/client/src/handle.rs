@@ -521,6 +521,10 @@ impl Client {
             capabilities(&config),
         )
         .map_err(Error::Extension)?;
+        if let Some(vpn) = &config.vpn {
+            let offers: Vec<_> = vpn.offers.iter().map(|o| o.0.clone()).collect();
+            chisel_core::offers::check_translations(&offers).map_err(Error::Extension)?;
+        }
         let log = Logger::new("client", config.verbose, config.log.clone());
         let identity = non_empty(&config.identity)
             .map(|value| crate::identity::reloaded(value, log.clone()))

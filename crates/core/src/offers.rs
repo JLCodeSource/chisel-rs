@@ -16,10 +16,15 @@ use crate::policy::{Dest, Rule, parse_domain_claim, parse_ports, parse_proto};
 use crate::prefix::Prefix;
 
 /// One offered network: a prefix, and optionally the ports and protocol offered of it
-/// (0013 §2). Written `NET[:PORTS][/PROTO]`, as the destination of a rule.
+/// (0013 §2). Written `NET[:PORTS][/PROTO]`, as the destination of a rule, or
+/// `REAL=NET[:PORTS][/PROTO]` for a translated offer (§17).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offer {
+    /// The range offered: what the server and consumers see.
     pub net: Prefix,
+    /// The offering side's own range behind `net`, the same size and family (0013 §17);
+    /// `None`: `net` is that range. Never on the wire.
+    real: Option<Prefix>,
     /// `None`: every port.
     ports: Option<Ports>,
     /// `None`: both protocols.
@@ -34,8 +39,9 @@ pub struct Offer {
 
 impl Offer {
     /// The offer with `resolvers` and `domains` (0013 §15.1).
+    /// `resolvers` are written as the offering side knows them (§17.3).
     pub fn with_names(mut self, resolvers: Vec<IpAddr>, domains: Vec<String>) -> Offer {
-        self.resolvers = resolvers;
+        self.resolvers = resolvers.into_iter().map(|r| self.to_virtual(r)).collect();
         self.domains = domains;
         self
     }
@@ -57,7 +63,30 @@ impl Offer {
         self.discovery.as_ref()
     }
 
-    /// The resolvers this offer names.
+    /// The range of the offering side that this offer stands for.
+    pub fn real_net(&self) -> Prefix {
+        self.real.unwrap_or(self.net)
+    }
+
+    /// The real address behind `ip`, an address of the offered range.
+    pub fn to_real(&self, ip: IpAddr) -> IpAddr {
+        translate(ip, &self.net, &self.real_net())
+    }
+
+    /// The offered address of the real address `ip`; `ip` itself when the offer holds none.
+    pub fn to_virtual(&self, ip: IpAddr) -> IpAddr {
+        translate(ip, &self.real_net(), &self.net)
+    }
+
+    /// This offer, standing for what `own`, an offer covering it, stands for.
+    pub fn translated_as(mut self, own: &Offer) -> Offer {
+        self.real = own
+            .real
+            .map(|_| Prefix::new(own.to_real(self.net.addr()), self.net.len()));
+        self
+    }
+
+    /// The resolvers this offer names, as offered.
     pub fn resolvers(&self) -> &[IpAddr] {
         &self.resolvers
     }
@@ -91,6 +120,22 @@ impl Offer {
             Dest::Host(_) => false,
         };
         net && self.ports_within(rule.ports.as_ref()) && self.proto_within(rule.proto)
+    }
+
+    /// Why this offer, with `resolvers` as written, cannot be translated (0013 §17).
+    fn translatable(&self, resolvers: &[IpAddr]) -> Result<(), &'static str> {
+        let Some(real) = self.real else {
+            return Ok(());
+        };
+        if real.len() != self.net.len() || real.addr().is_ipv4() != self.net.addr().is_ipv4() {
+            Err("both ranges must have the same size and family")
+        } else if !resolvers.iter().all(|r| real.contains(*r)) {
+            Err("a resolver is outside the real range")
+        } else if self.discovery.is_some() {
+            Err("discovery cannot be translated")
+        } else {
+            Ok(())
+        }
     }
 
     /// Whether every port this offer carries is one of `limit`'s (`None`: all ports).
@@ -138,6 +183,14 @@ impl FromStr for Offer {
             Some((target, list)) => (target, Some(list)),
             None => (rest, None),
         };
+        let (real, target) = match target.split_once('=') {
+            Some((real, target)) => (Some(real.trim()), target),
+            None => (None, target),
+        };
+        let real = real
+            .map(Prefix::parse)
+            .transpose()
+            .map_err(|why| invalid(&why))?;
         let resolvers = resolvers
             .map(|list| parse_list(list, parse_resolver))
             .transpose()
@@ -149,18 +202,53 @@ impl FromStr for Offer {
             .map_err(|why| invalid(&why))?
             .unwrap_or_default();
         match Rule::parse_target(target.trim()).map_err(|why| invalid(&why))? {
-            (Dest::Net(net), ports, proto) => Ok(Offer {
-                net,
-                ports,
-                proto,
-                resolvers,
-                domains,
-                discovery,
-            }),
+            (Dest::Net(net), ports, proto) => {
+                let offer = Offer {
+                    net,
+                    real,
+                    ports,
+                    proto,
+                    resolvers: Vec::new(),
+                    domains: Vec::new(),
+                    discovery,
+                };
+                offer.translatable(&resolvers).map_err(&invalid)?;
+                Ok(offer.with_names(resolvers, domains))
+            }
             (Dest::Any, ..) => Err(invalid("expected a network, not *")),
             (Dest::Host(_), ..) => Err(invalid("expected a network, not a host name")),
         }
     }
+}
+
+/// `ip` of `from`, as the address of `to` with the same host bits.
+fn translate(ip: IpAddr, from: &Prefix, to: &Prefix) -> IpAddr {
+    if from.contains(ip) {
+        to.nth(from.host_number(ip))
+    } else {
+        ip
+    }
+}
+
+/// Why a client's `offers` cannot stand together (0013 §17.2): where their offered ranges
+/// share addresses, each of those must stand for one real address.
+pub fn check_translations(offers: &[Offer]) -> Result<(), String> {
+    for (i, a) in offers.iter().enumerate() {
+        for b in &offers[i + 1..] {
+            // Of two overlapping prefixes the narrower is what they share.
+            let shared = if a.net.len() >= b.net.len() {
+                a.net.addr()
+            } else {
+                b.net.addr()
+            };
+            if a.net.overlaps(&b.net) && a.to_real(shared) != b.to_real(shared) {
+                return Err(format!(
+                    "offers {a} and {b} give the same addresses two meanings"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Each comma-separated item of `list`, read by `parse`.
@@ -184,6 +272,9 @@ fn parse_suffix(s: &str) -> Result<String, String> {
 
 impl fmt::Display for Offer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(real) = &self.real {
+            write!(f, "{real}=")?;
+        }
         write!(f, "{}", self.net)?;
         if let Some(ports) = &self.ports {
             write!(f, ":{ports}")?;
@@ -193,7 +284,11 @@ impl fmt::Display for Offer {
         }
         let join = |list: &[String]| list.join(",");
         if !self.resolvers.is_empty() {
-            let resolvers: Vec<String> = self.resolvers.iter().map(ToString::to_string).collect();
+            let resolvers: Vec<String> = self
+                .resolvers
+                .iter()
+                .map(|r| self.to_real(*r).to_string())
+                .collect();
             write!(f, "@{}", join(&resolvers))?;
         }
         if !self.domains.is_empty() {
@@ -374,21 +469,39 @@ impl fmt::Display for FlowRefusal {
 /// The checks of 0013 §4 an incoming flow passes before it is dialled: `dst` is inside an
 /// accepted offer, an internal address only when an offer's prefix lies wholly inside its
 /// block, and the port and protocol are the offer's. The client's own lists (§10) are not here.
-pub fn check_flow(offers: &[Offer], dst: SocketAddr, proto: Proto) -> Result<(), FlowRefusal> {
-    let ip = dst.ip();
-    let holding: Vec<&Offer> = offers.iter().filter(|o| o.net.contains(ip)).collect();
-    if holding.is_empty() {
-        return Err(FlowRefusal::NotOffered);
+/// The address to dial: `dst`, or the real one behind it in a translated offer (§17.2), which
+/// the internal-address rule is judged on.
+pub fn check_flow(
+    offers: &[Offer],
+    dst: SocketAddr,
+    proto: Proto,
+) -> Result<SocketAddr, FlowRefusal> {
+    let held = offers
+        .iter()
+        .filter(|o| o.net.contains(dst.ip()))
+        .map(|o| (o, o.to_real(dst.ip())));
+    check_held(held, dst.port(), proto)
+}
+
+/// [`check_flow`] of the offers holding a flow's address, each with the real one.
+fn check_held<'a>(
+    held: impl Iterator<Item = (&'a Offer, IpAddr)>,
+    port: u16,
+    proto: Proto,
+) -> Result<SocketAddr, FlowRefusal> {
+    let mut refusal = FlowRefusal::NotOffered;
+    for (offer, ip) in held {
+        if !offer.real_net().reaches(ip) {
+            if refusal == FlowRefusal::NotOffered {
+                refusal = FlowRefusal::InternalAddress;
+            }
+        } else if offer.allows(port, proto) {
+            return Ok(SocketAddr::new(ip, port));
+        } else {
+            refusal = FlowRefusal::PortProto;
+        }
     }
-    let reaching: Vec<&Offer> = holding.into_iter().filter(|o| o.net.reaches(ip)).collect();
-    if reaching.is_empty() {
-        return Err(FlowRefusal::InternalAddress);
-    }
-    if reaching.iter().any(|o| o.allows(dst.port(), proto)) {
-        Ok(())
-    } else {
-        Err(FlowRefusal::PortProto)
-    }
+    Err(refusal)
 }
 
 /// The accepted offer that answers for `name` (0013 §15.2): the one whose suffix is the
@@ -410,9 +523,10 @@ pub fn check_name<'a>(offers: &'a [Offer], name: &str) -> Result<&'a Offer, Flow
         .ok_or(FlowRefusal::NameNotOffered)
 }
 
-/// The addresses of `addrs` a flow to `port` over `proto` may dial: each must pass
-/// [`check_flow`], so an answer outside the accepted offers is discarded (the DNS-rebinding
-/// defence of 0013 §15.2). Order is the resolver's.
+/// The addresses of `addrs`, real ones as a name resolves to, that a flow to `port` over
+/// `proto` may dial: each must pass the checks of [`check_flow`] on the offers' real ranges,
+/// so an answer outside the accepted offers is discarded (the DNS-rebinding defence of 0013
+/// §15.2). Order is the resolver's.
 pub fn screen_resolved(
     offers: &[Offer],
     addrs: &[IpAddr],
@@ -421,8 +535,10 @@ pub fn screen_resolved(
 ) -> Vec<SocketAddr> {
     addrs
         .iter()
-        .map(|ip| SocketAddr::new(*ip, port))
-        .filter(|dst| check_flow(offers, *dst, proto).is_ok())
+        .filter_map(|&ip| {
+            let held = offers.iter().filter(|o| o.real_net().contains(ip));
+            check_held(held.map(|o| (o, ip)), port, proto).ok()
+        })
         .collect()
 }
 
@@ -460,6 +576,7 @@ impl Offer {
     pub fn from_wire(wire: &WireOffer) -> Result<Offer, String> {
         Ok(Offer {
             net: wire.net,
+            real: None,
             ports: wire.ports.as_deref().map(parse_ports).transpose()?,
             proto: wire.proto.as_deref().map(parse_proto).transpose()?,
             resolvers: wire.resolvers.clone(),

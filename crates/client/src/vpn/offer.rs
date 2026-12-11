@@ -27,7 +27,8 @@ use crate::log::{debug, info};
 
 /// One network a client offers to the server: `NET[:PORTS][/PROTO]`, such as
 /// `192.168.1.0/24:22,443/tcp`. A canonical prefix, IPv4 or IPv6; ports and protocol absent
-/// mean all. Parse one with [`str::parse`].
+/// mean all. `REAL=NET` offers the client's range `REAL` as `NET`, of the same size, so two
+/// sites with one LAN can both be offered. Parse one with [`str::parse`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offer(pub(crate) chisel_core::offers::Offer);
 
@@ -164,7 +165,7 @@ impl Vpn {
             };
         }
         for resolver in offer.resolvers() {
-            let at = SocketAddr::new(*resolver, self.dns_port());
+            let at = SocketAddr::new(offer.to_real(*resolver), self.dns_port());
             match super::dns::lookup_udp(at, name, wait).await {
                 Ok(found) if !found.is_empty() => return found,
                 Ok(_) => {}
@@ -234,6 +235,11 @@ impl Vpn {
             .iter()
             .map(|r| {
                 let offer = chisel_core::offers::Offer::from_wire(&r.offer).map_err(invalid)?;
+                // As configured, when it is one of ours: the user wrote the real range too.
+                let offer = match self.offers.iter().find(|o| offer.covered_by(o)) {
+                    Some(own) => offer.translated_as(own),
+                    None => offer,
+                };
                 info!(
                     self.log,
                     "VPN: server refused offer {offer}: {} ({})", r.code, r.reason
@@ -307,8 +313,21 @@ impl Vpn {
             reply.reject(prohibited("vpn-offer not agreed")).await;
             return;
         };
+        // The address to dial, checked: a translated offer's flow arrives for the virtual one.
         let dst = match serde_json::from_slice::<FlowOpen>(data) {
-            Ok(open) => open.dst,
+            Ok(open) => match check_flow(&offers, open.dst, proto) {
+                Ok(real) => real,
+                Err(why) => {
+                    info!(log, "VPN: Denied {proto} flow to {}: {why}", open.dst);
+                    reply
+                        .reject(prohibited(&format!(
+                            "vpn flow to {} not allowed: {why}",
+                            open.dst
+                        )))
+                        .await;
+                    return;
+                }
+            },
             Err(address_err) => match serde_json::from_slice::<NameFlowOpen>(data) {
                 // A name: this client resolves it (0013 §15.2).
                 Ok(open) => match self.resolved(&offers, proto, &open, dial_timeout).await {
@@ -332,13 +351,6 @@ impl Vpn {
                 }
             },
         };
-        if let Err(why) = check_flow(&offers, dst, proto) {
-            info!(log, "VPN: Denied {proto} flow to {dst}: {why}");
-            reply
-                .reject(prohibited(&format!("vpn flow to {dst} not allowed: {why}")))
-                .await;
-            return;
-        }
         let dest = dst.to_string();
         match proto {
             Proto::Tcp => match chisel_tunnel::tcp::connect_within(&dest, dial_timeout).await {
@@ -392,9 +404,11 @@ impl Vpn {
                 // The names too: the server never widens what this client answers for.
                 let resolvers = a.resolvers().iter().filter(|r| own.resolvers().contains(r));
                 let domains = a.domains().iter().filter(|d| own.domains().contains(d));
+                // Named while still untranslated, as the server's addresses are.
                 let named = a
                     .clone()
-                    .with_names(resolvers.copied().collect(), domains.cloned().collect());
+                    .with_names(resolvers.copied().collect(), domains.cloned().collect())
+                    .translated_as(own);
                 // Nor does it switch discovery on, or widen it (0013 §16.2).
                 Some(match own.discovery().filter(|d| a.discovery() == Some(d)) {
                     Some(discovery) => named.with_discovery(discovery.clone()),
