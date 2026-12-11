@@ -196,6 +196,13 @@ impl Offers {
         }
     }
 
+    /// Every offered network and the identity that owns it.
+    pub fn claimed(&self) -> Vec<(String, chisel_core::prefix::Prefix)> {
+        let registry = self.registry.lock().unwrap();
+        let claimed = registry.claimed();
+        claimed.map(|(by, net)| (by.to_owned(), net)).collect()
+    }
+
     /// A session of `identity` started: its claims stand while it lives, and for the hold
     /// time after (0013 §8).
     pub fn connect(&self, identity: &str) {

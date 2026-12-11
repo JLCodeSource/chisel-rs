@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use russh::keys::{Algorithm, HashAlg, PublicKey};
 use serde::Deserialize;
 
+use crate::admin::parse_grant;
 use crate::extensions::Capability;
 use crate::mappings::{MappingPolicy, parse_policy};
 use crate::users::{AddrPattern, AuthfileError};
@@ -41,6 +42,8 @@ pub struct Identity {
     pub mappings: Option<MappingPolicy>,
     /// VPN access (decision 0007 §7); `None` grants none.
     pub vpn: Option<VpnPolicy>,
+    /// The admin grant (decision 0015 §2); `None` when the identity has no `admin` field.
+    pub admin: Option<crate::admin::AdminGrant>,
 }
 
 impl Identity {
@@ -259,6 +262,7 @@ struct RawIdentity {
     remotes: Vec<String>,
     mappings: Option<serde_json::Value>,
     vpn: Option<VpnPolicy>,
+    admin: Option<serde_json::Value>,
 }
 
 /// Parse the content of an `--identities` file. Identities are returned sorted by name.
@@ -362,6 +366,16 @@ fn build(raw: BTreeMap<String, RawIdentity>) -> Result<Vec<Identity>, Identities
                  so the client could not reach it"
             )));
         }
+        if raw.admin.is_some() && keys.is_empty() {
+            return Err(err(format!(
+                "identity {name:?}: admin needs a key: a certificate cannot administer a node"
+            )));
+        }
+        let admin = raw
+            .admin
+            .map(parse_grant)
+            .transpose()
+            .map_err(|e| err(format!("identity {name:?}: admin: {e}")))?;
         identities.push(Identity {
             name,
             keys,
@@ -370,6 +384,7 @@ fn build(raw: BTreeMap<String, RawIdentity>) -> Result<Vec<Identity>, Identities
             remotes,
             mappings,
             vpn: raw.vpn,
+            admin,
         });
     }
     Ok(identities)
@@ -553,6 +568,90 @@ mod tests {
         assert_eq!(
             error(serde_json::json!({"alice": {"keys": []}})),
             "Invalid identities file: identity \"alice\" has no keys or certs"
+        );
+    }
+
+    /// 0015 §2: an identity's `admin` field is parsed into its grant.
+    #[test]
+    fn the_admin_field_is_parsed() {
+        let ids = parse(serde_json::json!({"ops": {
+            "keys": [generated_key("a")],
+            "admin": {
+                "role": "operator",
+                "scopes": ["identities.vpn"],
+                "not_after": "2026-12-14T00:00:00Z",
+                "signers": ["SHA256:abc"],
+                "approvals": 2,
+            },
+        }}))
+        .unwrap();
+        let grant = ids[0].admin.as_ref().expect("a grant");
+        assert_eq!(grant.role.as_deref(), Some("operator"));
+        assert_eq!(grant.scopes, ["identities.vpn"]);
+        assert_eq!(
+            grant.not_after,
+            Some("2026-12-14T00:00:00Z".parse().unwrap())
+        );
+        assert_eq!(grant.signers, ["SHA256:abc"]);
+        assert_eq!(grant.approvals, 2);
+    }
+
+    /// 0015 §2: a bad grant fails the whole load, with the identity named.
+    #[test]
+    fn a_bad_admin_field_fails_the_load() {
+        let key = generated_key("a");
+        let admin = |admin: serde_json::Value| {
+            error(serde_json::json!({"ops": {"keys": [key], "admin": admin}}))
+        };
+        for (grant, why) in [
+            (
+                serde_json::json!({"role": "root"}),
+                "role is \"root\", not \"reader\", \"operator\" or \"owner\"",
+            ),
+            (
+                serde_json::json!({"role": "operator"}),
+                "role \"operator\" needs not_after",
+            ),
+            (
+                serde_json::json!({"role": "owner"}),
+                "role \"owner\" needs not_after",
+            ),
+            (
+                serde_json::json!({"role": "reader", "scopes": ["secrets"]}),
+                "unknown scope \"secrets\"",
+            ),
+            (
+                serde_json::json!({"role": "reader", "not_after": "tomorrow"}),
+                "not_after",
+            ),
+            (
+                serde_json::json!({"role": "reader", "approvals": 0}),
+                "approvals must be at least 1",
+            ),
+            (
+                serde_json::json!({"role": "reader", "signers": ["ssh-ed25519 AAAA"]}),
+                "signer",
+            ),
+            (
+                serde_json::json!({"rolle": "reader"}),
+                "unknown field `rolle`",
+            ),
+        ] {
+            let err = admin(grant.clone());
+            assert!(
+                err.starts_with("Invalid identities file: ")
+                    && err.contains("ops")
+                    && err.contains(why),
+                "{grant}: {err}"
+            );
+        }
+        assert_eq!(
+            error(serde_json::json!({"ops": {
+                "certs": [{"dns": "a.example"}],
+                "admin": {"role": "reader"},
+            }})),
+            "Invalid identities file: identity \"ops\": admin needs a key: a certificate \
+             cannot administer a node"
         );
     }
 

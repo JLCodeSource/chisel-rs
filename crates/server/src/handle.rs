@@ -124,6 +124,17 @@ pub struct Config {
     /// restriction of what the server offers, so it is not an extension and works with or
     /// without `extended`.
     pub require_pq: bool,
+    /// Serve the read-only node admin API to identities with an `admin` grant (decision 0015),
+    /// on the `admin@D` channel of their own session. An extension setting: needs `extended`,
+    /// `extension_domain` and `identities`. Off by default.
+    pub admin: bool,
+    /// A display label for this node in the admin API's `describe`. Needs `admin`.
+    pub admin_name: String,
+    /// The longest an admin grant's `not_after` may be, in days. Default 30. Needs `admin`.
+    pub admin_max_grant: u32,
+    /// The admin audit file, one JSON object per line; empty: beside the identities file,
+    /// `<identities>.admin-audit.jsonl`. Needs `admin`.
+    pub admin_audit: String,
     /// The extensions this binary registers (decision 0016 §3). Registered ones are checked;
     /// only those named in `enabled_extensions` run. Needs the `ext` feature.
     #[cfg(feature = "ext")]
@@ -185,6 +196,10 @@ impl std::fmt::Debug for Config {
             .field("vpn_pool", &self.vpn_pool)
             .field("vpn_dns", &self.vpn_dns)
             .field("require_pq", &self.require_pq)
+            .field("admin", &self.admin)
+            .field("admin_name", &self.admin_name)
+            .field("admin_max_grant", &self.admin_max_grant)
+            .field("admin_audit", &self.admin_audit)
             .field("quic", &self.quic)
             .field("quic_advertise", &self.quic_advertise);
         #[cfg(feature = "ext")]
@@ -238,6 +253,10 @@ impl Default for Config {
             vpn_offer_max_flows: DEFAULT_MAX_FLOWS,
             vpn_offer_hold: OFFER_HOLD,
             require_pq: false,
+            admin: false,
+            admin_name: String::new(),
+            admin_max_grant: ADMIN_MAX_GRANT,
+            admin_audit: String::new(),
             #[cfg(feature = "ext")]
             extensions: Vec::new(),
             #[cfg(feature = "ext")]
@@ -399,6 +418,9 @@ impl std::error::Error for Error {
 /// How long an offer is held after its owner's last session ends (0013 §8) by default.
 const OFFER_HOLD: Duration = Duration::from_secs(600);
 
+/// The longest an admin grant may last (0015 §10) by default, in days.
+const ADMIN_MAX_GRANT: u32 = 30;
+
 /// Concurrent TCP flows per offering identity (0013 §5) by default.
 const DEFAULT_MAX_FLOWS: usize = 1024;
 
@@ -499,6 +521,10 @@ fn capabilities(config: &Config) -> Vec<Capability> {
             capabilities.push(chisel_core::vpn::OFFER_CAPABILITY);
         }
     }
+    // Decision 0015 §2: only a node started with `--admin`.
+    if config.admin {
+        capabilities.push(chisel_core::admin::CAPABILITY);
+    }
     capabilities
 }
 
@@ -517,6 +543,9 @@ fn domain_settings(config: &Config) -> Vec<&'static str> {
     set.extend(quic_settings(config));
     if !config.invites.is_empty() {
         set.push("invites");
+    }
+    if config.admin {
+        set.push("admin");
     }
     set
 }
@@ -618,6 +647,10 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
     }
     set.extend(offer_settings(config));
     set.extend(quic_settings(config));
+    if config.admin {
+        set.push("admin");
+    }
+    set.extend(admin_settings(config));
     set
 }
 
@@ -686,6 +719,8 @@ pub struct Server {
     ext_host: Arc<crate::ext::Host>,
     /// Dynamic mappings: `Some` in extension mode unless `no_mappings`.
     mappings: Option<Arc<crate::mappings::Hub>>,
+    /// The node admin API: `Some` with `admin`.
+    admin: Option<Arc<crate::admin::Hub>>,
     /// The VPN address pool and resolvers: `Some` with `vpn`.
     vpn: Option<VpnAddressing>,
     /// What the offer proxies, as `@local`, may reach.
@@ -773,6 +808,13 @@ impl Server {
         // Go's `server.Errorf` (server/server.go:99,107,111) prefixes `server: `.
         .map_err(|e| Error::Key(format!("server: {e}")))?;
         let vpn = vpn_addressing(&config, &key.fingerprint())?;
+        if !config.admin {
+            if let Some(name) = admin_settings(&config).first() {
+                return Err(Error::Extension(format!("{name} requires admin")));
+            }
+        } else if config.identities.is_empty() {
+            return Err(Error::Extension("admin requires identities".into()));
+        }
         let identities = load_identities(
             &config,
             &users,
@@ -793,6 +835,7 @@ impl Server {
         }
         let mappings = mappings_hub(&config, audit.clone());
         let joins = joins(&config, identities.as_ref(), &log)?;
+        let admin = admin_hub(&config, &key, identities.as_ref())?;
         let backend = non_empty(&config.backend)
             .map(http::Backend::parse)
             .transpose()
@@ -820,6 +863,7 @@ impl Server {
             ext_host,
             mappings,
             joins,
+            admin,
             vpn,
             offer_local: offer_local(&config.vpn_offer_local)?,
             offer_consumers: load_consumers(&config.vpn_offer_consumers, &config.vpn_offer_local)?,
@@ -974,6 +1018,19 @@ impl Server {
                 }
             }
         }
+        if let Some(admin) = &self.admin {
+            let (socks, http) = offer_proxies;
+            let listen = [Some(addr), socks, http];
+            admin.serving(
+                listen.iter().flatten().map(ToString::to_string).collect(),
+                self.vpn
+                    .as_ref()
+                    .map(|v| [v.pool.v4.to_string(), v.pool.v6.to_string()]),
+                offers.clone(),
+            );
+            let warnings = tokio::spawn(admin.clone().warn_hourly(self.log.clone()));
+            offer_tasks.lock().unwrap().push(warnings);
+        }
         let quic = if self.config.quic {
             let udp = SocketAddr::new(addr.ip(), addr.port());
             match crate::quic::Quic::start(
@@ -1011,6 +1068,7 @@ impl Server {
             tls,
             backend: self.backend.clone(),
             extensions: self.extensions.clone(),
+            admin: self.admin.clone(),
             #[cfg(feature = "ext")]
             ext: Some(self.ext_host.clone()),
             mappings: self.mappings.clone(),
@@ -1321,9 +1379,47 @@ fn load_identities(
         vpn_pool,
         non_empty(&config.vpn_policy),
         ext,
+        config.admin.then_some(config.admin_max_grant),
     )
     .map(|i| Some(Arc::new(i)))
     .map_err(Error::Identities)
+}
+
+/// The node admin API (decision 0015), with `admin`. `Server::new` has already required
+/// the identities.
+fn admin_hub(
+    config: &Config,
+    key: &HostKey,
+    identities: Option<&Arc<Identities>>,
+) -> Result<Option<Arc<crate::admin::Hub>>, Error> {
+    let Some(identities) = identities.filter(|_| config.admin) else {
+        return Ok(None);
+    };
+    let audit = match non_empty(&config.admin_audit) {
+        Some(path) => path.to_owned(),
+        None => format!("{}.admin-audit.jsonl", config.identities),
+    };
+    let settings = crate::admin::Settings {
+        node: chisel_core::identities::fingerprint(key.ssh_key().public_key()),
+        name: config.admin_name.clone(),
+        audit,
+    };
+    crate::admin::Hub::new(settings, identities.clone())
+        .map(|hub| Some(Arc::new(hub)))
+        .map_err(Error::Extension)
+}
+
+/// The admin settings of `config` that are set apart from `admin` itself, by field name: they
+/// need `admin`.
+fn admin_settings(config: &Config) -> Vec<&'static str> {
+    [
+        (!config.admin_name.is_empty(), "admin_name"),
+        (config.admin_max_grant != ADMIN_MAX_GRANT, "admin_max_grant"),
+        (!config.admin_audit.is_empty(), "admin_audit"),
+    ]
+    .into_iter()
+    .filter_map(|(set, name)| set.then_some(name))
+    .collect()
 }
 
 /// A setting that is not empty (Go treats an empty flag or env value as unset).
@@ -1645,6 +1741,89 @@ mod tests {
             Err(e) => panic!("{e}"),
             Ok(_) => panic!("accepted without identities"),
         }
+    }
+
+    /// 0015 §2: `--admin` is an extension setting with wire names, for key identities only,
+    /// and its own settings need it.
+    #[test]
+    fn admin_settings_need_extended_a_domain_identities_and_admin() {
+        let refused = |config: Config| match Server::new(config) {
+            Err(super::Error::Extension(e)) => e,
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("accepted"),
+        };
+        let base = Config {
+            key_seed: "admin".into(),
+            admin: true,
+            ..Config::default()
+        };
+        assert_eq!(refused(base.clone()), "admin requires extended");
+        let extended = Config {
+            extended: true,
+            ..base
+        };
+        assert_eq!(refused(extended.clone()), "admin requires extension_domain");
+        assert_eq!(
+            refused(Config {
+                extension_domain: "example.org".into(),
+                ..extended.clone()
+            }),
+            "admin requires identities"
+        );
+        for (name, config) in [
+            (
+                "admin_name",
+                Config {
+                    admin: false,
+                    admin_name: "gw".into(),
+                    ..extended.clone()
+                },
+            ),
+            (
+                "admin_max_grant",
+                Config {
+                    admin: false,
+                    admin_max_grant: 3,
+                    ..extended.clone()
+                },
+            ),
+            (
+                "admin_audit",
+                Config {
+                    admin: false,
+                    admin_audit: "a.jsonl".into(),
+                    ..extended.clone()
+                },
+            ),
+        ] {
+            assert_eq!(refused(config), format!("{name} requires admin"));
+        }
+    }
+
+    /// 0015 §3: once started, the admin API knows where the server listens.
+    #[tokio::test]
+    async fn a_started_server_tells_the_admin_api_where_it_listens() {
+        let key = crate::identities::test_keys::alice();
+        let file = crate::identities::tests::File::new(
+            "admin-listen",
+            &serde_json::json!({"alice": {"keys": [key.line], "admin": {"role": "reader"}}}),
+        );
+        let audit = format!("{}.admin-audit.jsonl", file.path());
+        let server = Server::new(Config {
+            key_seed: "admin".into(),
+            extended: true,
+            extension_domain: "example.org".into(),
+            identities: file.path().into(),
+            admin: true,
+            ..Config::default()
+        })
+        .unwrap();
+        server.start("127.0.0.1", "0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let hub = server.admin.as_ref().expect("admin is on");
+        assert_eq!(hub.listening(), [addr.to_string()]);
+        server.close();
+        let _ = std::fs::remove_file(audit);
     }
 
     /// §4: an audit file that cannot be opened stops the server from starting.
