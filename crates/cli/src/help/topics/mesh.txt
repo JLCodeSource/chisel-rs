@@ -1,0 +1,58 @@
+
+  Mesh: join your laptop, a cloud server and a remote network (chisel-rs only)
+
+  What it is: both the laptop and a box on the remote network dial out to a
+  cloud server. The remote box offers its network; the laptop reaches it. Only
+  the cloud server needs an open port.
+
+    laptop  --->  cloud server  <---  remote box (on 192.168.1.0/24)
+
+  1. Keys. On the cloud server, once, then on each client:
+    chisel server --keygen server.key
+    mkdir -p ~/.chisel
+    ssh-keygen -t ed25519 -N '' -f ~/.chisel/id_ed25519
+
+  2. identities.json on the cloud server, with each client's id_ed25519.pub:
+    {"laptop": {"keys": ["ssh-ed25519 AAAA... laptop"],
+                "vpn": {"reach": [{"from": "remote", "to": "192.168.1.0/24"}]}},
+     "remote": {"keys": ["ssh-ed25519 AAAA... remote"],
+                "vpn": {"offer": [{"to": "192.168.1.0/24"}]}}}
+
+     "offer" is what a key may share; "reach" is whose shares it may use;
+     "allow" (not needed here) is what it may reach on the server's own network.
+
+  3. The three commands. The server prints "Fingerprint ..." when it starts;
+     give that value to both clients, so they only talk to your server.
+
+     Cloud server:
+    chisel server --extended --extension-domain example.org --vpn --vpn-offer \
+      --identities identities.json --keyfile server.key --port 8080
+
+     Remote box:
+    chisel client --extended --extension-domain example.org \
+      --identity ~/.chisel/id_ed25519 --fingerprint PASTE-IT-HERE \
+      --vpn-offer 192.168.1.0/24 http://cloud.example.com:8080
+
+     Laptop:
+    chisel client --extended --extension-domain example.org \
+      --identity ~/.chisel/id_ed25519 --fingerprint PASTE-IT-HERE \
+      --vpn-socks 1080 http://cloud.example.com:8080
+
+  The remote box also logs "vpn not allowed for this user". That is expected:
+  it only shares its network, it does not use yours.
+
+  4. Use the proxy on the laptop:
+    curl --socks5-hostname 127.0.0.1:1080 http://192.168.1.10/
+    ssh -o ProxyCommand='nc -x 127.0.0.1:1080 %h %p' user@192.168.1.20
+
+  Rules: offered networks must not overlap. Two sites that both use
+  192.168.1.0/24 cannot both be offered, so renumber one.
+
+  Today all traffic is relayed through the cloud server. A direct path between
+  the two boxes is planned but not built.
+
+  Security: nothing is reachable unless identities.json says so. The cloud
+  server's operator can see where connections go.
+
+  Docs: https://github.com/JLCodeSource/chisel-rs/blob/main/docs/vpn.md
+

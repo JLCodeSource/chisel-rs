@@ -10,6 +10,29 @@ const CLIENT: &str = include_str!("help/client.txt");
 const EXTENSIONS: &str = include_str!("help/extensions.txt");
 const SERVER_EXTENSIONS: &str = include_str!("help/server-extensions.txt");
 const CLIENT_EXTENSIONS: &str = include_str!("help/client-extensions.txt");
+const ROOT_EXTENSIONS: &str = include_str!("help/root-extensions.txt");
+
+/// The `chisel help <topic>` screens, in the order the root screen lists them.
+const TOPICS: &[(&str, &str)] = &[
+    ("mesh", include_str!("help/topics/mesh.txt")),
+    ("vpn", include_str!("help/topics/vpn.txt")),
+    ("offers", include_str!("help/topics/offers.txt")),
+    ("identities", include_str!("help/topics/identities.txt")),
+    ("certs", include_str!("help/topics/certs.txt")),
+    ("mappings", include_str!("help/topics/mappings.txt")),
+    ("chain", include_str!("help/topics/chain.txt")),
+    ("quic", include_str!("help/topics/quic.txt")),
+    ("pq", include_str!("help/topics/pq.txt")),
+    ("discovery", include_str!("help/topics/discovery.txt")),
+    ("reload", include_str!("help/topics/reload.txt")),
+    ("limits", include_str!("help/topics/limits.txt")),
+    ("whats-new", include_str!("help/topics/whats-new.txt")),
+];
+
+fn topic_names() -> String {
+    let names: Vec<&str> = TOPICS.iter().map(|(name, _)| *name).collect();
+    names.join(" ")
+}
 
 fn is_help_flag(arg: &str) -> bool {
     matches!(arg, "--help" | "-help" | "--h" | "-h")
@@ -24,25 +47,62 @@ enum Screen {
 }
 
 impl Screen {
-    /// The screen for the command `args` selects (`server`, `client`, else root).
-    fn of(args: &[String]) -> Screen {
-        match args.first().map(String::as_str) {
-            Some("server") => Screen::Server,
-            Some("client") => Screen::Client,
-            _ => Screen::Root,
+    /// The screen of the command called `name`, if it has one of its own.
+    fn named(name: &str) -> Option<Screen> {
+        match name {
+            "server" => Some(Screen::Server),
+            "client" => Some(Screen::Client),
+            _ => None,
         }
     }
 
-    /// Go's text with the build version substituted; `server` and `client` add the
-    /// extensions block after it: the shared lines, then the command's own extension flags,
-    /// which close the block with its blank line.
+    /// The screen for the command `args` selects (`server`, `client`, else root).
+    fn of(args: &[String]) -> Screen {
+        args.first()
+            .and_then(|name| Screen::named(name))
+            .unwrap_or(Screen::Root)
+    }
+
+    /// Go's text with the build version substituted, then the chisel-rs block: for the root,
+    /// a table of features; for `server` and `client`, the shared lines and then the command's
+    /// own extension flags, which close the block with its blank line.
     fn render(self, version: &str) -> String {
         let (go, extensions, own) = match self {
-            Screen::Root => (ROOT, "", ""),
+            Screen::Root => (ROOT, ROOT_EXTENSIONS, ""),
             Screen::Server => (SERVER, EXTENSIONS, SERVER_EXTENSIONS),
             Screen::Client => (CLIENT, EXTENSIONS, CLIENT_EXTENSIONS),
         };
         go.replace("{version}", version) + extensions + own
+    }
+}
+
+/// `chisel help [server|client|<topic>]`: a chisel-rs addition, so Go has no such command.
+/// `topics` lists the topic names; `mapping` is the `mappings` topic.
+fn help_command(rest: &[String], version: &str) -> Option<String> {
+    let name = match rest.first().map(String::as_str) {
+        None => return Some(Screen::Root.render(version)),
+        Some(flag) if is_help_flag(flag) => return Some(Screen::Root.render(version)),
+        Some("topics") => return Some(topic_names() + "\n"),
+        Some("mapping") => "mappings",
+        Some(name) => name,
+    };
+    if let Some(screen) = Screen::named(name) {
+        return Some(screen.render(version));
+    }
+    TOPICS
+        .iter()
+        .find(|(topic, _)| *topic == name)
+        .map(|(_, text)| text.to_string())
+}
+
+/// The error for `chisel help <something unknown>`, listing what there is.
+pub fn unknown_topic(args: &[String]) -> Option<String> {
+    match args {
+        [help, name, ..] if help == "help" => Some(format!(
+            "unknown help topic: {name} (topics: {})",
+            topic_names()
+        )),
+        _ => None,
     }
 }
 
@@ -113,8 +173,9 @@ pub fn usage_message(e: &clap::Error, original: &[String]) -> Option<String> {
 pub fn for_args(args: &[String], version: &str) -> Option<String> {
     match args.first().map(String::as_str) {
         None => {}
+        Some("help") => return help_command(&args[1..], version),
         Some(_) if !args.iter().any(|a| is_help_flag(a)) => return None,
-        Some("server" | "client") => {}
+        Some(command) if Screen::named(command).is_some() => {}
         // A leading flag (`--help`, `-v -h`, ...) stays at the root.
         Some(first) if first.starts_with('-') => {}
         // Unknown command: not help; let the parser report it.
