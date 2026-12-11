@@ -4,7 +4,60 @@ This is the changelog of chisel-rs, the Rust port. The history of the upstream G
 
 ## [Unreleased]
 
-## [0.4.0] - unreleased
+## [0.4.1] - unreleased
+
+chisel-rs 0.4.1 makes the new features easier to find and to set up: `chisel help <topic>`, `chisel setup` with invite and join, and reverse VPN offers for two sites with the same LAN. It also fixes a hang in the experimental QUIC data path. The wire protocol is unchanged, and without `--extended` it still interoperates with Go chisel in both directions. One change applies without `--extended`: `chisel server` and `chisel client` now read a config file when one exists (see Setting boxes up).
+
+### Help
+
+- `chisel -h`, `--help` and `help` list chisel-rs's features after Go's help text, which is unchanged. **`chisel help <topic>`** explains each with examples to copy, including `chisel help mesh`. `chisel client --help` now lists `--vpn-offer` and `--vpn-discover`. [#384](https://github.com/JLCodeSource/chisel-rs/pull/384)
+
+### Setting boxes up
+
+A new box joins with no hand-written JSON and no key copying ([guide](docs/setup.md)). [#388](https://github.com/JLCodeSource/chisel-rs/pull/388)
+
+- **`chisel setup`** asks what a box is and writes its config file; every question is also a flag.
+- **`chisel invite <name>`** prints one `chisel join <token>` line. The new box makes its own key and sends only the public half; `chisel key send` does the same for a key it already has. The server takes invites only with `--invites <file>` (off by default; with `--extended`), and an invite grants nothing unless asked to.
+- **A config file** (`--config`, `$CHISEL_CONFIG` or `~/.config/chisel/config.json`) holds the long flags of `server` and `client`; a flag on the command line wins. A running process restarts its server or client when the file changes, dropping live sessions.
+
+### Two sites with the same LAN
+
+- **Translated offers:** `--vpn-offer REAL=VIRTUAL` (off unless asked for) offers a LAN under another range, mapped 1:1 by the offering client alone, so two sites that both use `192.168.1.0/24` can both be reached. DNS answers through the offer are rewritten to match. [#391](https://github.com/JLCodeSource/chisel-rs/pull/391)
+
+### QUIC
+
+The data path is still experimental and off by default (`--quic`).
+
+- **Fixed:** over QUIC, the eighth concurrent forward TCP or `socks` tunnel waited for ever. The bug is in v0.4.0. [#382](https://github.com/JLCodeSource/chisel-rs/pull/382)
+- Forward `udpsocks` remotes, both SOCKS `CONNECT` and `UDP ASSOCIATE`, now use QUIC. A UDP packet too big for the path is dropped, where the SSH path would carry it. [#382](https://github.com/JLCodeSource/chisel-rs/pull/382)
+
+### Experimental
+
+Each piece is **off by default**, unfinished, and may change.
+
+- **Certificates as identities** now sign in: a client certificate bound by `certs` in the identities file is accepted without a key, or with one where both are required, and a TLS-terminating proxy in between is refused with a log line. Off unless the identities file has `certs`. A session is not yet closed when its certificate expires. [#372](https://github.com/JLCodeSource/chisel-rs/pull/372) [#373](https://github.com/JLCodeSource/chisel-rs/pull/373)
+- **Extension API step 5** (the `ext` cargo feature): a policy evaluator, `ctx.audit` and counters. `--audit FILE` is outside the feature and records mapping events too; `--mappings-audit` still works. [#386](https://github.com/JLCodeSource/chisel-rs/pull/386)
+- **Fleet bundle** format and signing (canonical JSON, SSHSIG, security keys) as a library only: no node reads a bundle yet. [#383](https://github.com/JLCodeSource/chisel-rs/pull/383)
+- The **QUIC data path** stays experimental (see QUIC above).
+
+### Design records
+
+- Role symmetry ([0017](docs/decisions/0017-role-symmetry.md)) is **accepted**; direct paths between nodes ([0018](docs/decisions/0018-direct-paths.md)) is **proposed**. Neither adds behaviour in this release. [#381](https://github.com/JLCodeSource/chisel-rs/pull/381) [#390](https://github.com/JLCodeSource/chisel-rs/pull/390)
+
+### Releases, CI and testing
+
+- Linux CI and release runners are pinned to `ubuntu-24.04`, whose successor broke the musl build, and toolchains are installed with `rustup`. [#379](https://github.com/JLCodeSource/chisel-rs/pull/379) [#380](https://github.com/JLCodeSource/chisel-rs/pull/380)
+- CI shards the macOS and Windows tests, builds the fuzz targets once and ends each workflow in one gate; `scripts/risk-tier` says which checks a change needs before a push. [#389](https://github.com/JLCodeSource/chisel-rs/pull/389) [#392](https://github.com/JLCodeSource/chisel-rs/pull/392)
+- A Windows flake in the offer proxy's UDP tests is fixed. [#385](https://github.com/JLCodeSource/chisel-rs/pull/385)
+
+### Known limits
+
+- Offered networks cannot be pinged, translated or not.
+- A translated offer cannot be used with the discovery relay, and `PTR`, `SVCB`, `HTTPS` and `TXT` records are not rewritten; DNSSEC validation of a rewritten answer fails.
+- `chisel setup` sets up no TLS certificate, and `setup` and `join` have not been tried on Windows or macOS.
+- Against Go chisel only plain chisel is available, and `go-rust` and `rust-rust` still differ from Go where `docs/behaviour.md` says so.
+
+## [0.4.0] - 2026-12-10
 
 chisel-rs adds opt-in post-quantum enforcement, names in offered networks and a discovery relay for offered LANs, and carries the first, experimental, pieces of v0.5: an extension API, a QUIC data path and certificates as identities. The wire protocol and the `chisel` command line are unchanged without `--extended`: a v0.4 binary without it still interoperates with Go chisel in both directions. One change applies without `--extended`: a server's TLS files are now reloaded while it runs (see Live reload).
 
