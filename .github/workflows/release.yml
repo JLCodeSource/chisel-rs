@@ -36,13 +36,18 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      # The tag's version, or the dry run's input: one place, for every job below.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The tag's version, or the dry run's input: one place, for every job below. A tag
+      # must be a plain vX.Y.Z naming the workspace and the newest changelog section.
       - name: Work out the version
         id: version
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           if [ "$GITHUB_REF_TYPE" = tag ]; then
+            python3 scripts/release-version --tag "$GITHUB_REF_NAME"
             version="${GITHUB_REF_NAME#v}"
           else
             version="${INPUT_VERSION:-0.0.0-dryrun}"
