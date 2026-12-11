@@ -88,6 +88,6 @@ fn rules_and_lists_are_read_in_the_compact_form_and_denials_say_why() {
     assert_eq!(built, lists(r#"{"allow":["alice -> 10.0.0.0/8:22/tcp"]}"#));
     let embedded: Vec<Rule> = serde_json::from_str(r#"["alice -> 10.0.0.0/8:22/tcp"]"#).unwrap();
     assert_eq!(embedded, [rule]);
-    assert!(parse_lists(r#"{"alow":[]}"#).is_err());
+    assert!(parse_lists(r#"{"permit":[]}"#).is_err());
     assert_eq!(Denial::NoAllowRule.to_string(), "no allow rule");
 }
