@@ -27,13 +27,29 @@ pub struct Transport {
     pub tls_skip_verify: bool,
 }
 
+/// A token as typed. Its `Debug` hides it, so a parsed command can be printed.
+#[derive(Clone)]
+pub struct Secret(pub String);
+
+impl From<String> for Secret {
+    fn from(text: String) -> Self {
+        Self(text)
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
 /// Join a server with the token `chisel invite` printed.
 #[derive(Args, Debug, Clone, Default)]
 #[command(override_usage = "chisel join <token> [options]")]
 pub struct JoinArgs {
     /// The token (`-` reads it from standard input).
     #[arg(env = "CHISEL_JOIN_TOKEN", hide_env_values = true)]
-    pub token: Option<String>,
+    pub token: Option<Secret>,
     /// This box's private key; made if the file does not exist.
     #[arg(long)]
     pub identity: Option<String>,
@@ -63,7 +79,7 @@ pub enum KeyCommand {
 pub struct SendArgs {
     /// The token (`-` reads it from standard input).
     #[arg(env = "CHISEL_JOIN_TOKEN", hide_env_values = true)]
-    pub token: Option<String>,
+    pub token: Option<Secret>,
     /// The private key whose public half to send.
     #[arg(long)]
     pub identity: String,
@@ -72,8 +88,8 @@ pub struct SendArgs {
 }
 
 /// The token, from the argument, `$CHISEL_JOIN_TOKEN` or standard input.
-fn read_token(given: Option<&str>) -> Result<Token, String> {
-    match given {
+fn read_token(given: Option<&Secret>) -> Result<Token, String> {
+    match given.map(|secret| secret.0.as_str()) {
         Some("-") => {
             let mut line = String::new();
             std::io::stdin()
@@ -118,7 +134,7 @@ pub fn public_key(path: &Path) -> Result<String, String> {
 }
 
 pub fn run(args: JoinArgs) -> Result<(), String> {
-    let token = read_token(args.token.as_deref())?;
+    let token = read_token(args.token.as_ref())?;
     let config = config_file::target(args.config.as_deref())?;
     let identity = match &args.identity {
         Some(path) => PathBuf::from(path),
@@ -174,7 +190,7 @@ pub fn run(args: JoinArgs) -> Result<(), String> {
 
 pub fn run_key(command: KeyCommand) -> Result<(), String> {
     let KeyCommand::Send(args) = command;
-    let token = read_token(args.token.as_deref())?;
+    let token = read_token(args.token.as_ref())?;
     let path = Path::new(&args.identity);
     if !path.exists() {
         return Err(format!("{}: no such key", args.identity));

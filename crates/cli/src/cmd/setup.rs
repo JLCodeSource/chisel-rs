@@ -27,7 +27,7 @@ pub struct SetupArgs {
     pub offers: bool,
     /// Node: the token of a `chisel invite`, which does the rest.
     #[arg(long, env = "CHISEL_JOIN_TOKEN", hide_env_values = true)]
-    pub token: Option<String>,
+    pub token: Option<join::Secret>,
     /// Node without a token: the server's URL.
     #[arg(long)]
     pub server: Option<String>,
@@ -235,7 +235,7 @@ fn server(args: &SetupArgs, ask: &Questions, config: &Path) -> Result<(), String
 
 fn node(args: &SetupArgs, ask: &Questions, config: &Path) -> Result<(), String> {
     let token = ask.ask(
-        args.token.as_ref(),
+        args.token.as_ref().map(|secret| &secret.0),
         "The token from `chisel invite` on the server (blank if you have none):",
     )?;
     let found = std::fs::read_to_string("/proc/net/route")
@@ -255,7 +255,7 @@ fn node(args: &SetupArgs, ask: &Questions, config: &Path) -> Result<(), String> 
     )?;
     if let Some(token) = token {
         join::run(join::JoinArgs {
-            token: Some(token),
+            token: Some(token.into()),
             offer,
             config: Some(config.display().to_string()),
             force: args.force,
