@@ -1,7 +1,7 @@
 //! Invite and join (decision 0015 §16): a new box enrols its public key with a one-line token.
 //! chisel-rs only, off unless the server runs with `--invites`.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -26,6 +26,13 @@ pub const TOKEN_PREFIX: &str = "chisel-join-1:";
 pub const DEFAULT_TTL: Duration = Duration::from_secs(15 * 60);
 /// The longest `--ttl` accepted.
 pub const MAX_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Unix seconds now, the clock invites expire by.
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 
 /// What `chisel join` is given: where the server is, how to know it, and the one secret.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

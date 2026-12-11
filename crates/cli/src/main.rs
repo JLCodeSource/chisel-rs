@@ -9,12 +9,11 @@ mod help;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use chisel_core::BUILD_VERSION;
 use clap::{CommandFactory, Parser, Subcommand};
 use cmd::client::ClientArgs;
-use cmd::config_file;
+use cmd::follow::{Refused, checked, expand, follow};
 use cmd::server::ServerArgs;
 
 #[derive(Parser, Debug)]
@@ -94,67 +93,6 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
     }
-}
-
-/// `args` with the config file's settings added (decision 0015 §17).
-fn expand(args: &[String]) -> Result<config_file::Expanded, String> {
-    let command = Cli::command();
-    let args = argv::normalize_args(args, &command);
-    config_file::expand(&args, &command, &|k| std::env::var(k).ok())
-}
-
-/// Why a command line is not run.
-enum Refused {
-    Parse(clap::Error),
-    Flags(String),
-}
-
-fn checked(args: &[String]) -> Result<Cli, Refused> {
-    let cli = parse(args).map_err(Refused::Parse)?;
-    cli.command
-        .as_ref()
-        .map_or(Ok(()), Command::check_extension_flags)
-        .map_err(Refused::Flags)?;
-    Ok(cli)
-}
-
-/// How often the config file is read again.
-const FOLLOW_EVERY: Duration = Duration::from_millis(500);
-
-/// Watches the config file: once it says something else that can be run, the running command
-/// is told to stop and `changed` is set. A file that does not load is reported, once, and the
-/// running settings stay.
-fn follow(file: String, typed: Vec<String>, running: Vec<String>, changed: Arc<AtomicBool>) {
-    let mut seen = std::fs::read(&file).ok();
-    std::thread::spawn(move || {
-        loop {
-            std::thread::sleep(FOLLOW_EVERY);
-            let now = std::fs::read(&file).ok();
-            if now == seen || now.is_none() {
-                continue;
-            }
-            seen = now;
-            let next = expand(&typed).and_then(|next| match checked(&next.args) {
-                Ok(_) => Ok(next.args),
-                Err(Refused::Parse(e)) => Err(e.to_string().lines().next().unwrap_or("").into()),
-                Err(Refused::Flags(m)) => Err(m),
-            });
-            match next {
-                Ok(next) if next == running => {}
-                Ok(_) => {
-                    chisel_core::log::print_stamped(&format!(
-                        "config file {file} changed: restarting"
-                    ));
-                    changed.store(true, Ordering::Release);
-                    cmd::reload();
-                    return;
-                }
-                Err(e) => {
-                    chisel_core::log::print_stamped(&format!("{e}: keeping the running settings"))
-                }
-            }
-        }
-    });
 }
 
 impl Command {

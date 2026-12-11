@@ -1,9 +1,8 @@
 //! `--invites` (decision 0015 §16): the enrolment sessions of `chisel join`.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use chisel_core::join::{Answer, Invites, Request, add_identity, write_private};
+use chisel_core::join::{Answer, Invites, Request, add_identity, now, write_private};
 use chisel_core::log::Logger;
 
 use crate::identities::Identities;
@@ -19,13 +18,6 @@ pub(crate) struct Joins {
     /// The operator's domain: the request is `fleet-join@<domain>`.
     domain: String,
     log: Logger,
-}
-
-/// Unix seconds now.
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 impl Joins {

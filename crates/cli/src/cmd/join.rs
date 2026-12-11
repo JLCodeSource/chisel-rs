@@ -13,6 +13,20 @@ use super::{block_on, config_file};
 /// The local port a box that may reach networks serves SOCKS5 on, unless `--socks` says.
 const DEFAULT_SOCKS: &str = "127.0.0.1:1080";
 
+/// The TLS and key-exchange choices of an enrolment.
+#[derive(Args, Debug, Clone, Default)]
+pub struct Transport {
+    /// Use only post-quantum key exchange.
+    #[arg(long)]
+    pub require_pq: bool,
+    /// A CA bundle to check the server's TLS certificate with.
+    #[arg(long)]
+    pub tls_ca: Option<String>,
+    /// Accept any TLS certificate; the server's SSH fingerprint is still checked.
+    #[arg(long)]
+    pub tls_skip_verify: bool,
+}
+
 /// Join a server with the token `chisel invite` printed.
 #[derive(Args, Debug, Clone, Default)]
 #[command(override_usage = "chisel join <token> [options]")]
@@ -35,15 +49,8 @@ pub struct JoinArgs {
     /// Replace the client settings the config file already has.
     #[arg(long)]
     pub force: bool,
-    /// Use only post-quantum key exchange.
-    #[arg(long)]
-    pub require_pq: bool,
-    /// A CA bundle to check the server's TLS certificate with.
-    #[arg(long)]
-    pub tls_ca: Option<String>,
-    /// Accept any TLS certificate; the server's SSH fingerprint is still checked.
-    #[arg(long)]
-    pub tls_skip_verify: bool,
+    #[command(flatten)]
+    pub transport: Transport,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -60,22 +67,8 @@ pub struct SendArgs {
     /// The private key whose public half to send.
     #[arg(long)]
     pub identity: String,
-    /// Use only post-quantum key exchange.
-    #[arg(long)]
-    pub require_pq: bool,
-    /// A CA bundle to check the server's TLS certificate with.
-    #[arg(long)]
-    pub tls_ca: Option<String>,
-    /// Accept any TLS certificate; the server's SSH fingerprint is still checked.
-    #[arg(long)]
-    pub tls_skip_verify: bool,
-}
-
-/// The TLS and key-exchange choices of an enrolment.
-struct Transport {
-    require_pq: bool,
-    tls_ca: Option<String>,
-    tls_skip_verify: bool,
+    #[command(flatten)]
+    pub transport: Transport,
 }
 
 /// The token, from the argument, `$CHISEL_JOIN_TOKEN` or standard input.
@@ -94,7 +87,7 @@ fn read_token(given: Option<&str>) -> Result<Token, String> {
 }
 
 /// Sends the public key `public` to the token's server and returns what it was granted.
-fn enrol(token: &Token, public: String, transport: Transport) -> Result<Answer, String> {
+fn enrol(token: &Token, public: String, transport: &Transport) -> Result<Answer, String> {
     let mut config = Config::default();
     config.server = token.url.clone();
     config.fingerprint = token.fingerprint.clone();
@@ -102,7 +95,7 @@ fn enrol(token: &Token, public: String, transport: Transport) -> Result<Answer, 
     config.extended = true;
     config.extension_domain = token.domain.clone();
     config.require_pq = transport.require_pq;
-    config.tls.ca = transport.tls_ca.unwrap_or_default();
+    config.tls.ca = transport.tls_ca.clone().unwrap_or_default();
     config.tls.skip_verify = transport.tls_skip_verify;
     let request = chisel_core::vpn::wire_name(REQUEST, &token.domain);
     let payload = serde_json::to_vec(&Request { key: public }).map_err(|e| e.to_string())?;
@@ -138,15 +131,7 @@ pub fn run(args: JoinArgs) -> Result<(), String> {
     // Checked before the token is spent.
     config_file::free_for_client(&config, &token.url, args.force)?;
     let public = public_key(&identity)?;
-    let answer = enrol(
-        &token,
-        public,
-        Transport {
-            require_pq: args.require_pq,
-            tls_ca: args.tls_ca.clone(),
-            tls_skip_verify: args.tls_skip_verify,
-        },
-    )?;
+    let answer = enrol(&token, public, &args.transport)?;
     let mut client = json!({
         "server": token.url,
         "extended": true,
@@ -165,13 +150,13 @@ pub fn run(args: JoinArgs) -> Result<(), String> {
     if !args.offer.is_empty() {
         client["vpn_offer"] = json!(args.offer);
     }
-    if args.require_pq {
+    if args.transport.require_pq {
         client["require_pq"] = json!(true);
     }
-    if let Some(ca) = &args.tls_ca {
+    if let Some(ca) = &args.transport.tls_ca {
         client["tls_ca"] = json!(ca);
     }
-    if args.tls_skip_verify {
+    if args.transport.tls_skip_verify {
         client["tls_skip_verify"] = json!(true);
     }
     config_file::save_value(&config, "client", client)?;
@@ -197,15 +182,7 @@ pub fn run_key(command: KeyCommand) -> Result<(), String> {
     if !path.exists() {
         return Err(format!("{}: no such key", args.identity));
     }
-    let answer = enrol(
-        &token,
-        public_key(path)?,
-        Transport {
-            require_pq: args.require_pq,
-            tls_ca: args.tls_ca.clone(),
-            tls_skip_verify: args.tls_skip_verify,
-        },
-    )?;
+    let answer = enrol(&token, public_key(path)?, &args.transport)?;
     println!("{} now knows this key as {:?}.", token.url, answer.name);
     Ok(())
 }

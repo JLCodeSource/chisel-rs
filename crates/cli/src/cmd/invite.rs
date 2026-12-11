@@ -1,9 +1,7 @@
 //! `chisel invite`: the server operator's half of a join (decision 0015 §16).
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use chisel_core::duration::parse_duration;
-use chisel_core::join::{DEFAULT_TTL, Grants, Invites, Reach, Token};
+use chisel_core::join::{DEFAULT_TTL, Grants, Invites, Reach, Token, now};
 use chisel_rs::server::{Config, Server};
 use clap::Args;
 
@@ -108,10 +106,7 @@ pub fn run(args: InviteArgs) -> Result<(), String> {
         reach,
         allow: args.allow.clone(),
     };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let secret = invites.add(&args.name, &grants, ttl, now)?;
+    let secret = invites.add(&args.name, &grants, ttl, now())?;
     let token = Token {
         url,
         fingerprint,
