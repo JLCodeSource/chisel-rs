@@ -93,6 +93,15 @@ def up_argv(tailscale, socket, address, key, hostname):
     ]
 
 
+def ping_argv(tailscale, socket, peer, direct):
+    """`tailscale ping`: one ping for the first answer by any path, or (direct) pings a second
+    apart until a direct path answers. Without --until-direct every one of --c pings is sent."""
+    return [
+        tailscale, f"--socket={socket}", "ping", "--c=60" if direct else "--c=1",
+        f"--until-direct={'true' if direct else 'false'}", "--timeout=1s", peer,
+    ]
+
+
 def peer_path(status_json):
     """How the one peer in `tailscale status --json` is reached: "direct", "derp" or None."""
     for peer in (json.loads(status_json).get("Peer") or {}).values():

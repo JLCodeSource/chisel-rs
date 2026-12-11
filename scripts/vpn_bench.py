@@ -747,15 +747,22 @@ def tailscale_contender(mode, derp=False):
         peer = run(tailscale, f"--socket={work / 'server'}.sock", "ip", "-4").stdout.strip()
         t0 = time.time()
         c = join("client", NS_CLIENT, "client")
-        cli = [tailscale, f"--socket={work / 'client'}.sock"]
+        sock = f"{work / 'client'}.sock"
+        cli = [tailscale, f"--socket={sock}"]
+
+        def ping(direct):
+            return run(*ns_argv(NS_CLIENT, ts.ping_argv(tailscale, sock, peer, direct)), check=False)
 
         def settle():
             # The first pong, by any path, is when the tunnel first worked; a direct path is
             # then waited for, so the throughput is not measured through the relay.
-            run(*ns_argv(NS_CLIENT, cli + ["ping", "--c", "100", "--until-direct=false", peer]))
+            deadline = time.time() + env.wait
+            while ping(direct=False).returncode != 0:
+                if time.time() > deadline:
+                    raise RuntimeError(f"no pong from the peer within {env.wait:g}s")
             first = time.time()
             if not derp:
-                run(*ns_argv(NS_CLIENT, cli + ["ping", "--c", "60", "--timeout", "1s", peer]), check=False)
+                ping(direct=True)  # check() says if none came
             return first
 
         def check():
