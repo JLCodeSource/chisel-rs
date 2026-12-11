@@ -3,10 +3,10 @@
 import re
 import unittest
 
-from workflow_jobs import ROOT, concurrency, gate_problems, job, needs, workflow
+from workflow_jobs import ROOT, concurrency, fuzz_targets, gate_problems, job, needs, workflow
 from workflow_steps import run_blocks, steps
 
-TARGETS = sorted(p.stem for p in (ROOT / "fuzz" / "fuzz_targets").glob("*.rs"))
+TARGETS = fuzz_targets()
 
 # The workflows a pull request runs.
 PR_WORKFLOWS = ("checks.yml", "conformance.yml", "rust.yml")

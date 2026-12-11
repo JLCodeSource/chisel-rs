@@ -11,6 +11,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / ".github" / "workflows"
 
+def fuzz_targets():
+    """The names of the cargo-fuzz targets, sorted: one per file in fuzz/fuzz_targets."""
+    return sorted(p.stem for p in (ROOT / "fuzz" / "fuzz_targets").glob("*.rs"))
+
+
 def all_workflows():
     """Every workflow file, sorted by name."""
     return sorted(WORKFLOWS.glob("*.yml"))
