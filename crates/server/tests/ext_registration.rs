@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use chisel_core::ext::{API_LEVEL, Capability, Error, ServerExtension};
+use chisel_core::ext::{API_LEVEL, Capability, Error, Extension};
 use chisel_server::{Config, Server};
 use serde_json::{Value, json};
 
@@ -31,7 +31,7 @@ impl Fake {
     }
 }
 
-impl ServerExtension for Fake {
+impl Extension for Fake {
     fn capability(&self) -> Capability {
         self.capability.clone()
     }
@@ -58,7 +58,7 @@ fn config(registered: Vec<Arc<Fake>>, enabled: &[&str]) -> Config {
     c.extension_domain = "example.org".into();
     c.extensions = registered
         .into_iter()
-        .map(|f| f as Arc<dyn ServerExtension>)
+        .map(|f| f as Arc<dyn Extension>)
         .collect();
     c.enabled_extensions = enabled.iter().map(|n| (*n).to_owned()).collect();
     c

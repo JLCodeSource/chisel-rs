@@ -115,5 +115,5 @@ pin_fns!(
 
 pin_traits!(
     #[cfg(feature = "ext")]
-    chisel_rs_ext_keeps_its_traits: chisel_rs::ext => ServerExtension
+    chisel_rs_ext_keeps_its_traits: chisel_rs::ext => Extension
 );

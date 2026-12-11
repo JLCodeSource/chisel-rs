@@ -9,7 +9,7 @@ use chisel_rs::ext::{
 
 #[test]
 fn the_api_level_starts_at_one() {
-    assert_eq!(API_LEVEL, 1);
+    assert_eq!(API_LEVEL, 2);
 }
 
 #[test]
@@ -109,11 +109,11 @@ fn an_error_names_what_went_wrong() {
 #[cfg(feature = "server")]
 #[test]
 fn an_extension_registers_through_the_facade() {
-    use chisel_rs::ext::{Capability, ServerExtension};
+    use chisel_rs::ext::{Capability, Extension};
     use std::sync::Arc;
 
     struct Demo;
-    impl ServerExtension for Demo {
+    impl Extension for Demo {
         fn capability(&self) -> Capability {
             Capability::new("demo", &[1])
         }

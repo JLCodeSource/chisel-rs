@@ -1,9 +1,7 @@
 //! The types extensions negotiate and serve with (decision 0016 §3, §5; crs-6thm).
 #![cfg(feature = "ext")]
 
-use chisel_core::ext::{
-    Capability, Decision, ExtChannel, MAX_CHANNELS, MAX_PAYLOAD, ServerExtension,
-};
+use chisel_core::ext::{Capability, Decision, ExtChannel, Extension, MAX_CHANNELS, MAX_PAYLOAD};
 use chisel_core::ext::{Error, SessionCtx, SessionFacts};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -60,7 +58,7 @@ async fn an_ext_channel_is_a_byte_stream_that_splits() {
 /// agree the highest version, refuse requests and close channels.
 struct Bare;
 
-impl ServerExtension for Bare {
+impl Extension for Bare {
     fn capability(&self) -> Capability {
         Capability::new("bare", &[1, 3])
     }
@@ -80,10 +78,10 @@ async fn the_defaults_agree_the_highest_and_refuse_requests_and_channels() {
             data: None
         }
     ));
-    assert!(bare.global_request(&ctx, "x", b"").await.is_err());
+    assert!(bare.on_request(&ctx, "x", b"").await.is_err());
     let (a, _b) = tokio::io::duplex(8);
     assert!(
-        bare.channel(&ctx, "x", b"", ExtChannel::new(a))
+        bare.on_channel(&ctx, "x", b"", ExtChannel::new(a))
             .await
             .is_err()
     );
