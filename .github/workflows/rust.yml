@@ -20,7 +20,9 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A pull request replaces its older run. Every other run has a group to itself: GitHub drops a
+  # pending run that a newer one joins, even without cancel-in-progress (crs-cywa).
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CARGO_TERM_COLOR: always

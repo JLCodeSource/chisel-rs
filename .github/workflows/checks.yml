@@ -29,7 +29,9 @@ permissions:
   contents: read
 concurrency:
   # A timer gets its own group; a pull request or a push to a topic branch replaces the older run.
-  group: ${{ github.workflow }}-${{ github.event.schedule || github.ref }}
+  # Every dev or main run has a group to itself: GitHub drops a pending run that a newer one
+  # joins, even without cancel-in-progress (crs-cywa).
+  group: ${{ github.workflow }}-${{ github.event.schedule || (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev') }}
 jobs:
   commit-lint:
