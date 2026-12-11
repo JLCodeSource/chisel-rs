@@ -113,6 +113,7 @@ or suite.
 | T-QUIC-5 | **T**: token theft or replay | single use, 30 s, one outstanding per session, travels only inside SSH and the pinned TLS connection (B-411) |
 | T-QUIC-6 | **T/D**: forged or flooded datagrams | datagrams only exist on an attached, pinned TLS 1.3 connection, so an off-path attacker can neither inject nor read them; a datagram for an unknown flow, an oversized one or one for a full queue is dropped and counted, never buffered without bound (B-417, B-418) |
 | T-QUIC-7 | **D**: streams held open on a connection | 8 before the attach, 4096 once attached, which only the holder of a session's token reaches (B-421) |
+| T-QUIC-8 | **E**: the server opens a stream to make the client dial | the same authority as a server-opened SSH channel, over the pinned connection: refused unless the client has `R:` remotes, SOCKS only with an `R:` SOCKS remote, decided by the one rule both paths use; the server opens streams only to a client that asked for them (B-454). The client trusts its server for the target, as Go does |
 
 ### 4.3 Identities and key authentication (0006)
 

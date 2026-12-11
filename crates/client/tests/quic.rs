@@ -40,6 +40,8 @@ struct Setup {
     require_pq: bool,
     /// The server's `--socks5`.
     socks5: bool,
+    /// The server's `--reverse`.
+    reverse: bool,
     advertise: &'static str,
     /// The client's remotes.
     remotes: Vec<String>,
@@ -54,6 +56,7 @@ impl Default for Setup {
             client_quic: true,
             require_pq: false,
             socks5: false,
+            reverse: false,
             advertise: "",
             remotes: Vec::new(),
             authfile: None,
@@ -72,6 +75,7 @@ async fn connected(setup: Setup) -> Pair {
     sconfig.quic_advertise = setup.advertise.into();
     sconfig.require_pq = setup.require_pq;
     sconfig.socks5 = setup.socks5;
+    sconfig.reverse = setup.reverse;
     sconfig.verbose = true;
     let authfile = setup
         .authfile
@@ -89,6 +93,7 @@ async fn connected(setup: Setup) -> Pair {
     config.quic = setup.client_quic;
     config.require_pq = setup.require_pq;
     config.log = Some(client_sink);
+    config.verbose = true;
     config.max_retry_count = Some(0);
     config.remotes = setup.remotes;
     if setup.authfile.is_some() {
@@ -527,5 +532,123 @@ async fn a_server_without_socks_refuses_an_association_over_quic_as_over_ssh() {
             "SOCKS UDP channel unavailable: SOCKS5 is not enabled"
         )
         .await
+    );
+}
+
+/// A connected pair with `--reverse` and one `R:` remote listening on the server at `local`.
+async fn reversed(local: u16, to: &str, setup: Setup) -> Pair {
+    connected(Setup {
+        reverse: true,
+        remotes: vec![format!("R:127.0.0.1:{local}:{to}")],
+        ..setup
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_reverse_tunnel_goes_over_quic_once_attached() {
+    let (target, local) = (echo().await, free_port());
+    let p = reversed(local, &format!("127.0.0.1:{target}"), Setup::default()).await;
+    attached(&p).await;
+    assert!(round_trips(local).await);
+    assert!(
+        hears(&p.client_log, &format!("QUIC stream to 127.0.0.1:{target}")).await,
+        "{:?}",
+        p.client_log.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_reverse_tunnel_goes_over_the_websocket_path_when_quic_is_unavailable() {
+    let (target, local) = (echo().await, free_port());
+    let p = reversed(
+        local,
+        &format!("127.0.0.1:{target}"),
+        Setup {
+            advertise: "127.0.0.1:9",
+            ..Setup::default()
+        },
+    )
+    .await;
+    assert!(hears(&p.client_log, "QUIC unavailable (").await);
+    assert!(round_trips(local).await);
+    assert!(!said(&p.client_log, "QUIC stream to"));
+}
+
+#[tokio::test]
+async fn a_reverse_tunnel_over_quic_works_with_require_pq() {
+    let (target, local) = (echo().await, free_port());
+    let p = reversed(
+        local,
+        &format!("127.0.0.1:{target}"),
+        Setup {
+            require_pq: true,
+            ..Setup::default()
+        },
+    )
+    .await;
+    attached(&p).await;
+    assert!(round_trips(local).await);
+    assert!(hears(&p.client_log, "QUIC stream to").await);
+}
+
+#[tokio::test]
+async fn a_reverse_dial_failure_over_quic_is_logged_as_over_ssh() {
+    let (target, local) = (free_port(), free_port());
+    let p = reversed(local, &format!("127.0.0.1:{target}"), Setup::default()).await;
+    attached(&p).await;
+    assert!(!round_trips(local).await);
+    assert!(
+        hears(&p.server_log, "Stream error: dial tcp").await,
+        "{:?}",
+        p.server_log.lock().unwrap()
+    );
+    assert!(
+        hears(&p.client_log, "QUIC stream to").await,
+        "the refusal came over QUIC"
+    );
+}
+
+#[tokio::test]
+async fn a_reverse_udp_tunnel_goes_over_quic_datagrams_once_attached() {
+    let (target, local) = (udp_echo().await, free_udp_port());
+    let p = reversed(local, &format!("127.0.0.1:{target}/udp"), Setup::default()).await;
+    attached(&p).await;
+    assert_eq!(
+        udp_round_trip(local, b"datagram").await.as_deref(),
+        Some(&b"datagram"[..])
+    );
+    assert!(
+        hears(
+            &p.client_log,
+            &format!("QUIC flow to 127.0.0.1:{target}/udp")
+        )
+        .await,
+        "{:?}",
+        p.client_log.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_reverse_socks_connect_and_association_go_over_quic_once_attached() {
+    let local = free_shared_port();
+    let p = reversed(local, "udpsocks", Setup::default()).await;
+    attached(&p).await;
+    let (mut control, code, _) = socks_request(local, 1, echo().await).await;
+    assert_eq!(code, 0);
+    control.write_all(b"connect").await.unwrap();
+    let mut buf = [0u8; 7];
+    control.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"connect");
+    assert!(
+        hears(&p.client_log, "QUIC stream to socks").await,
+        "{:?}",
+        p.client_log.lock().unwrap()
+    );
+    socks_udp_round_trips(local, b"associate").await;
+    assert!(
+        hears(&p.client_log, "QUIC flow to socks-udp-v1").await,
+        "{:?}",
+        p.client_log.lock().unwrap()
     );
 }

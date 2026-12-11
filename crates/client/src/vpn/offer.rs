@@ -22,8 +22,9 @@ use russh::client::{ChannelOpenHandle, Msg};
 use russh::{Channel, GlobalRequestReply};
 
 use super::{Session, Vpn, discovery};
-use crate::connect::{CONNS, Duplex};
+use crate::connect::CONNS;
 use crate::log::{debug, info};
+use chisel_tunnel::quic::Duplex;
 
 /// One network a client offers to the server: `NET[:PORTS][/PROTO]`, such as
 /// `192.168.1.0/24:22,443/tcp`. A canonical prefix, IPv4 or IPv6; ports and protocol absent

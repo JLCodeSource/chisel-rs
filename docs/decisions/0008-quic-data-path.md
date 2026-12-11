@@ -89,8 +89,11 @@ setup (§6): the QUIC handshake runs after the SSH handshake, not instead of it.
 After `config` has agreed `quic/1`, the client sends one SSH global request with `want_reply`:
 
 ```
-quic-endpoint@<domain>        (payload empty)
+quic-endpoint@<domain>        (payload `serves-streams`, or empty: crs-3c3m)
 ```
+
+The payload says that the client accepts the streams the server opens (reverse remotes); without it
+the server opens none.
 
 `<domain>` is 0005's open question (§4 there); this design uses whatever is chosen. The server
 replies **success** with a JSON payload:

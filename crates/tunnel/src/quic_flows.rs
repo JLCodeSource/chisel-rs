@@ -3,8 +3,9 @@
 //! datagrams, `u32 flow id | bytes`. A [`FlowStream`] presents one flow as the byte stream
 //! the existing UDP forwarding already speaks, one frame per datagram.
 //!
-//! Flow ids are chosen by the exit side and registered by the entry side; today only the
-//! server is an exit, so the two never collide.
+//! Flow ids are chosen by the exit side and registered by the entry side. Either end of a
+//! connection is an exit for the other's flows, so the client's ids have the top bit set and
+//! the server's have it clear: the two sets share one router without colliding.
 
 use std::collections::HashMap;
 use std::io;
@@ -24,6 +25,9 @@ pub const ID_LEN: usize = 4;
 /// Datagrams queued for one flow before the newest are dropped (UDP's own answer to a
 /// receiver that cannot keep up).
 const FLOW_QUEUE: usize = 256;
+
+/// The first flow id a client allocates; a server's start at 1.
+const CLIENT_IDS: u32 = 1 << 31;
 
 /// The datagram router of one attached connection.
 #[derive(Clone)]
@@ -52,10 +56,14 @@ impl FlowMux {
     /// Starts routing the connection's incoming datagrams to the flows registered here.
     /// The router ends with the connection.
     pub fn start(conn: quinn::Connection) -> FlowMux {
+        let first = match conn.side() {
+            quinn::Side::Client => CLIENT_IDS | 1,
+            quinn::Side::Server => 1,
+        };
         let inner = Arc::new(Inner {
             conn,
             flows: Mutex::default(),
-            next: AtomicU32::new(1),
+            next: AtomicU32::new(first),
             dropped: AtomicU64::new(0),
         });
         let router = inner.clone();

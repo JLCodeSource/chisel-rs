@@ -1,7 +1,8 @@
 //! The QUIC data path's transport (decision 0008, amendment 1): a self-signed listener whose
 //! certificate the peer pins by hash, and the attach stream that ties a QUIC connection to
 //! the SSH session whose token it presents, then tunnels as streams (0008 §5): a header with
-//! the destination, the exit side's answer byte, then raw bytes. Datagrams are off.
+//! the destination, the exit side's answer byte, then raw bytes. Either end opens them: the
+//! client for its forward remotes, the server for reverse ones. UDP flows ride datagrams.
 
 use std::io;
 use std::net::SocketAddr;
@@ -67,8 +68,8 @@ pub struct Attached {
     pub session: u32,
     /// The peer's address.
     pub remote: SocketAddr,
-    /// The connection; closing it ends the QUIC path.
-    pub conn: quinn::Connection,
+    /// The connection and its datagram router; closing it ends the QUIC path.
+    pub path: Path,
 }
 
 /// What happened on the listener.
@@ -193,6 +194,25 @@ impl Path {
         open_flow(&self.conn, &self.mux, dest).await
     }
 
+    /// Serves the tunnels and flows the peer opens, until the connection ends.
+    pub async fn serve(&self, serve: impl Fn(Incoming)) {
+        while let Some(incoming) = next_tunnel(&self.conn, &self.mux).await {
+            serve(incoming);
+        }
+    }
+
+    /// The stream to `dest` that this kind of destination takes: a SOCKS UDP association, a
+    /// UDP flow for `…/udp`, else a tunnel.
+    async fn open(&self, dest: &str) -> Result<Box<dyn Duplex>, OpenError> {
+        Ok(if dest == crate::socks_udp::UDP_DESTINATION {
+            Box::new(self.open_socks_udp().await?)
+        } else if dest.ends_with("/udp") {
+            Box::new(self.open_flow(dest).await?)
+        } else {
+            Box::new(self.open_tunnel(dest).await?)
+        })
+    }
+
     /// A SOCKS UDP association: a flow carrying the `socks-udp-v1` frames, one per datagram.
     /// The exit side's yes stands for its `READY` marker, which is handed out first here, so
     /// the entry side reads the flow as it reads the channel.
@@ -204,6 +224,25 @@ impl Path {
             crate::socks_udp::READY.to_vec(),
             flow,
         ))
+    }
+}
+
+/// One tunnel's byte stream, over QUIC or an SSH channel.
+pub trait Duplex: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Duplex for T {}
+
+/// The refusal of a v0.4.0 server, which takes streams and UDP flows over QUIC but not SOCKS
+/// UDP associations.
+const NOT_OVER_QUIC: &str = "not available over quic";
+
+/// Opens `dest` over `path`. `None` says to use an SSH channel instead: there is no path, or
+/// QUIC itself failed (a closed connection, a reset stream). An exit side that refused is
+/// final, as it is over SSH: `Err` with its text.
+pub async fn open_over(path: Option<Path>, dest: &str) -> Option<Result<Box<dyn Duplex>, String>> {
+    match path?.open(dest).await {
+        Ok(stream) => Some(Ok(stream)),
+        Err(OpenError::Refused(text)) if text != NOT_OVER_QUIC => Some(Err(text)),
+        Err(_) => None,
     }
 }
 
@@ -450,12 +489,13 @@ async fn accept_loop(
             match outcome {
                 Ok((session, control)) => {
                     conn.set_max_concurrent_bi_streams(ATTACHED_STREAMS.into());
+                    let path = Path::new(conn);
                     let _ = events.send(Event::Attached(Attached {
                         session,
                         remote,
-                        conn: conn.clone(),
+                        path: path.clone(),
                     }));
-                    serve_tunnels(conn, control, session, tunnels).await;
+                    serve_tunnels(path, control, session, tunnels).await;
                 }
                 Err(why) => {
                     let _ = events.send(Event::Refused { remote, why });
@@ -510,20 +550,18 @@ async fn attach(
 /// Serves the tunnels `conn` opens through `tunnels`, or refuses them when nothing serves.
 /// The control stream stays open until the connection ends.
 async fn serve_tunnels(
-    conn: quinn::Connection,
+    path: Path,
     _control: Control,
     session: u32,
     tunnels: Option<TunnelHandler>,
 ) {
-    let mux = crate::quic_flows::FlowMux::start(conn.clone());
-    while let Some(incoming) = next_tunnel(&conn, &mux).await {
-        match &tunnels {
-            Some(serve) => serve(session, incoming),
-            None => {
-                tokio::spawn(incoming.refuse("quic: tunnels are not served"));
-            }
+    path.serve(|incoming| match &tunnels {
+        Some(serve) => serve(session, incoming),
+        None => {
+            tokio::spawn(incoming.refuse("quic: tunnels are not served"));
         }
-    }
+    })
+    .await;
 }
 
 /// Connects to `addr`, pinning the certificate whose SHA-256 is `cert_sha256`, and attaches
@@ -549,6 +587,8 @@ pub async fn connect(
     if status[0] != STATUS_ATTACHED {
         return Err(format!("quic attach refused (status {})", status[0]));
     }
+    // The server may now open streams too (reverse remotes).
+    conn.set_max_concurrent_bi_streams(ATTACHED_STREAMS.into());
     // The control stream stays open for the life of the connection.
     let ended = conn.clone();
     tokio::spawn(async move {

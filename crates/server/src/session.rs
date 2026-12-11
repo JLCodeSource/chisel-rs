@@ -497,6 +497,7 @@ where
             live_flows: Default::default(),
             offering: None,
             quic: None,
+            quic_path: tokio::sync::watch::channel(None).0,
             first_request: first_request.clone(),
             authenticated: authenticated.clone(),
             opened: opened.clone(),
@@ -665,6 +666,8 @@ struct ChiselHandler {
     offering: Option<OfferingSession>,
     /// Set once this session asked for the QUIC endpoint (0008): the path ends with it.
     quic: Option<crate::quic::QuicSession>,
+    /// The attached QUIC path, for the streams the server opens (reverse remotes).
+    quic_path: crate::quic::Paths,
     /// Set once the first request has arrived, to stop the config deadline.
     first_request: Arc<AtomicBool>,
     /// Notified once the client has authenticated: the config deadline starts then.
@@ -763,6 +766,7 @@ impl ChiselHandler {
                 remote,
                 self.options.udp,
                 format!("session#{id}: tun"),
+                self.quic_path.subscribe(),
             ));
         }
         if bound {
@@ -1151,7 +1155,7 @@ impl ChiselHandler {
 
     /// `quic-endpoint@D` (0008 §3): the endpoint, the certificate hash and a single-use token
     /// bound to this session. One QUIC connection per session: a second request is refused.
-    fn quic_endpoint(&mut self) -> GlobalRequestReply {
+    fn quic_endpoint(&mut self, serves_streams: bool) -> GlobalRequestReply {
         let Some(quic) = self.options.quic.clone() else {
             return GlobalRequestReply::Failure(Vec::new());
         };
@@ -1168,7 +1172,8 @@ impl ChiselHandler {
         let serve: crate::quic::Serve = Arc::new(move |incoming| {
             tokio::spawn(serve_quic_stream(exit.clone(), incoming));
         });
-        let reply = quic.endpoint(self.id, serve).encode();
+        let paths = serves_streams.then(|| self.quic_path.clone());
+        let reply = quic.endpoint(self.id, serve, paths).encode();
         self.quic = Some(crate::quic::QuicSession::new(quic, self.id));
         GlobalRequestReply::Success(reply)
     }
@@ -2130,7 +2135,8 @@ impl Handler for ChiselHandler {
             return Ok(self.vpn_offer(data, session.handle()));
         }
         if self.phase == Phase::Configured && self.quic_wire_name().as_deref() == Some(name) {
-            return Ok(self.quic_endpoint());
+            let serves_streams = data == chisel_core::quic::SERVES_STREAMS;
+            return Ok(self.quic_endpoint(serves_streams));
         }
         Ok(match (self.phase, name) {
             (Phase::Configured, "ping") => GlobalRequestReply::Success(b"pong".to_vec()),
@@ -2648,15 +2654,17 @@ pub(crate) mod tests {
         }
     }
 
-    /// Serve with `options` on a free port and return an authenticated SSH client that never
-    /// sent `config`. The server stops when the returned sender is dropped.
+    /// Serve with `options`, which have no users, on a free port and return an authenticated
+    /// SSH client that never sent `config`. The server stops when the returned sender is dropped.
     async fn connect_raw(
         options: Options,
     ) -> (client::Handle<Client>, tokio::sync::oneshot::Sender<()>) {
-        connect_as(options, "", "").await
+        let (mut handle, stop) = connect_ssh(options).await;
+        assert!(authenticate_to_open_server(&mut handle).await);
+        (handle, stop)
     }
 
-    /// [`connect_raw`], authenticating as `user`.
+    /// [`connect_ssh`], authenticating as `user`.
     async fn connect_as(
         options: Options,
         user: &str,
@@ -2743,6 +2751,96 @@ pub(crate) mod tests {
             .await
             .unwrap();
         (handle, stop_tx)
+    }
+
+    /// A client that records the channels the server opens, and takes them.
+    struct ChannelLog(tokio::sync::mpsc::UnboundedSender<String>);
+
+    impl client::Handler for ChannelLog {
+        type Error = russh::Error;
+
+        async fn check_server_key(
+            &mut self,
+            _: &PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+
+        async fn server_channel_open_custom(
+            &mut self,
+            _channel: russh::Channel<client::Msg>,
+            _typ: &str,
+            data: &[u8],
+            reply: client::ChannelOpenHandle,
+            _session: &mut client::Session,
+        ) -> Result<(), Self::Error> {
+            let _ = self.0.send(String::from_utf8_lossy(data).into_owned());
+            reply.accept().await;
+            Ok(())
+        }
+    }
+
+    /// A client that asks for the endpoint but never says it serves streams, as one from
+    /// before reverse remotes went over QUIC does, is opened SSH channels: it would never
+    /// accept a QUIC stream, and the tunnel would wait for ever.
+    #[tokio::test]
+    async fn a_client_that_does_not_serve_quic_streams_is_opened_channels() {
+        let quic = crate::quic::Quic::start(
+            "127.0.0.1:0".parse().unwrap(),
+            String::new(),
+            false,
+            Options::default().log,
+        )
+        .unwrap();
+        let options = Options {
+            reverse: true,
+            quic: Some(quic),
+            extensions: Some(Negotiation {
+                capabilities: vec![chisel_core::quic::CAPABILITY],
+                domain: Some("chisel.test".into()),
+            }),
+            ..Options::default()
+        };
+        let (opened_tx, mut opened) = tokio::sync::mpsc::unbounded_channel();
+        let (mut handle, _stop) = connect_ssh_with(options, ChannelLog(opened_tx)).await;
+        assert!(authenticate_to_open_server(&mut handle).await);
+        let local = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let config = format!(
+            r#"{{"Version":"v","Remotes":[{{"LocalHost":"127.0.0.1","LocalPort":"{local}","LocalProto":"tcp","RemoteHost":"127.0.0.1","RemotePort":"9","RemoteProto":"tcp","Reverse":true}}],"ChiselRsExtensions":{{"V":1,"Offer":{{"quic":[1]}}}}}}"#
+        );
+        let reply = handle
+            .global_request("config", config.as_bytes())
+            .await
+            .unwrap();
+        assert!(matches!(reply, GlobalRequestReply::Success(_)), "{reply:?}");
+        let endpoint = match handle
+            .global_request("quic-endpoint@chisel.test", b"")
+            .await
+            .unwrap()
+        {
+            GlobalRequestReply::Success(p) => chisel_core::quic::Endpoint::decode(&p).unwrap(),
+            other => panic!("{other:?}"),
+        };
+        let port: u16 = endpoint.addr.trim_start_matches(':').parse().unwrap();
+        let _conn = chisel_tunnel::quic::connect(
+            ([127, 0, 0, 1], port).into(),
+            &endpoint.cert_sha256,
+            &endpoint.token_bytes().unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+        // The server takes the attach in after the client has its answer.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _local = TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+        let dest = tokio::time::timeout(Duration::from_secs(5), opened.recv())
+            .await
+            .expect("a channel, not a QUIC stream");
+        assert_eq!(dest.as_deref(), Some("127.0.0.1:9"));
     }
 
     /// B-204 (T-AUTH-1): failed-login throttling, in extension mode only.
@@ -2896,7 +2994,9 @@ pub(crate) mod tests {
 
     /// Authenticates against a server without users, which takes any credentials (as Go's does
     /// with no authfile): these are made up per run, nothing the test depends on.
-    async fn authenticate_to_open_server(handle: &mut client::Handle<Client>) -> bool {
+    async fn authenticate_to_open_server<H: client::Handler>(
+        handle: &mut client::Handle<H>,
+    ) -> bool {
         let anyone = format!("anyone-{}", std::process::id());
         handle
             .authenticate_password(anyone.clone(), anyone)
