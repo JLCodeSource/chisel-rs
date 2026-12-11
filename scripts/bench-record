@@ -20,7 +20,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-REPO = "JLCodeSource/chisel-rs"
+from bench_report import REPO
+
 # Result file -> (the doc with the latest numbers, its markers' name).
 KINDS = {"vpn-bench.md": ("docs/bench/vpn-compare.md", "VPNBENCH"), "bench.md": ("docs/perf.md", "LATEST")}
 
