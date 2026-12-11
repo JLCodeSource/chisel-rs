@@ -20,7 +20,7 @@ import unittest
 from contextlib import redirect_stdout
 
 from script_module import load_script
-from workflow_jobs import ROOT, condition, jobs, needs, top, workflow
+from workflow_jobs import ROOT, condition, gate_problems, jobs, needs, top, workflow
 
 SCRIPT = ROOT / "scripts" / "ci-gate"
 ORCHESTRATION = ROOT / "docs" / "orchestration.md"
@@ -96,13 +96,11 @@ class Workflows(unittest.TestCase):
     def test_the_gate_needs_its_filter_and_every_real_job(self):
         for name, c, g, check, real, text in self.each():
             with self.subTest(part=check):
-                gate = jobs(text).get(g)
-                self.assertIsNotNone(gate, f"no `{g}` job")
-                self.assertIn(f"    name: {check}\n", gate)
+                self.assertEqual(gate_problems(text, needs(jobs(text).get(g, "")), g), [])
+                gate = jobs(text)[g]
                 self.assertEqual(sorted(needs(gate)), sorted(real | {c}))
-                self.assertEqual(condition(gate), "always()")
+                self.assertIn(f"    name: {check}\n", gate)
                 self.assertIn("NEEDS: ${{ toJSON(needs) }}", gate)
-                self.assertIn("run: python3 scripts/ci-gate verdict", gate)
 
     def test_every_real_job_of_a_gated_workflow_is_gated_or_listed_here(self):
         """A job added to rust.yml, conformance.yml or checks.yml must join a part or be listed."""
