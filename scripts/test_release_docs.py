@@ -204,8 +204,8 @@ class ReleaseNotes040(unittest.TestCase):
     def setUp(self):
         self.section = changelog_section("0.4.0")
 
-    def test_the_workspace_is_at_0_4_0(self):
-        self.assertEqual(workspace_version(), "0.4.0")
+    def test_the_section_is_dated_with_the_tag(self):
+        self.assertTrue(self.section.startswith("## [0.4.0] - 2026-12-10\n"))
 
     def test_the_section_is_grouped_and_names_the_features(self):
         self.assertGreaterEqual(len(re.findall(r"(?m)^### ", self.section)), 5)
@@ -221,6 +221,42 @@ class ReleaseNotes040(unittest.TestCase):
         self.assertTrue(m, "no '### Experimental' group")
         for needle in ("off by default", "QUIC", "`ext`", "certificate"):
             self.assertIn(needle, m.group(0))
+
+
+# Every pull request merged into dev after the v0.4.0 release merge (crs-w52w).
+MERGED_FOR_041 = "372 373 379 380 381 382 383 384 385 386 388 389 390 391 392"
+
+
+class ReleaseNotes041(unittest.TestCase):
+    """The v0.4.1 release notes (crs-w52w)."""
+
+    def setUp(self):
+        self.section = changelog_section("0.4.1")
+
+    def test_the_workspace_is_at_0_4_1(self):
+        self.assertEqual(workspace_version(), "0.4.1")
+
+    def test_every_merged_pull_request_is_linked(self):
+        wanted = {int(n) for n in MERGED_FOR_041.split()}
+        self.assertEqual(wanted - links_in(self.section), set())
+
+    def test_the_groups_lead_with_what_a_user_sees(self):
+        heads = re.findall(r"(?m)^### (.+)$", self.section)
+        self.assertEqual(
+            heads[:4],
+            ["Help", "Setting boxes up", "Two sites with the same LAN", "QUIC"],
+        )
+
+    def test_unfinished_work_is_listed_as_experimental_and_off(self):
+        m = re.search(r"(?ms)^### Experimental.*?(?=^### |\Z)", self.section)
+        self.assertTrue(m, "no '### Experimental' group")
+        for needle in ("off by default", "certificate", "`ext`", "bundle", "QUIC"):
+            self.assertIn(needle, m.group(0))
+
+    def test_whats_new_help_names_the_features_of_this_release(self):
+        text = read("crates/cli/src/help/topics/whats-new.txt")
+        for needle in ("chisel help setup", "REAL=VIRTUAL"):
+            self.assertIn(needle, text)
 
 
 class ForkVersion(unittest.TestCase):
