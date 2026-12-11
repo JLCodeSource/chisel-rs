@@ -56,6 +56,18 @@ class ExtFeature(unittest.TestCase):
                 with self.subTest(job=name, command=command):
                     self.assertIn(f"      - run: {command}\n", job(ci, name))
 
+    def test_ci_runs_the_end_to_end_tests_of_the_example(self):
+        # The workspace run leaves `ext` off, which compiles those tests to nothing. Linux only:
+        # the os job is the longest a pull request waits for.
+        ci = workflow("rust.yml")
+        packages = "-p chisel-rs-core -p chisel-rs-server -p chisel-rs-client -p chisel-rs-ext-example"
+        for command in (
+            f"cargo clippy {packages} --all-targets --features chisel-rs-ext-example/ext -- -D warnings",
+            f"cargo test {packages} --features chisel-rs-ext-example/ext",
+        ):
+            with self.subTest(command=command):
+                self.assertIn(f"      - run: {command}\n", job(ci, "rust"))
+
     def test_semver_checks_it_through_all_features(self):
         semver = job(workflow("rust.yml"), "semver-checks")
         self.assertRegex(semver, r"run: cargo semver-checks --all-features --package chisel-rs ")
