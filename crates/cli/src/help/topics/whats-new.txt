@@ -7,6 +7,8 @@
   Reload without restart (files, automatic)       chisel help reload
   Certificate sign-in    "certs" in identities    chisel help certs
   QUIC (experimental)    --quic                   chisel help quic
+  Boxes with no JSON     setup, invite, join      chisel help setup
+  Same LAN at two sites  --vpn-offer REAL=VIRTUAL chisel help offers
 
   Example, a server that only accepts post-quantum clients:
     chisel server --extended --require-pq --port 8080
