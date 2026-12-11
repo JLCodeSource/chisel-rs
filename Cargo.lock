@@ -446,6 +446,7 @@ dependencies = [
 name = "chisel-rs-ext-example"
 version = "0.0.0"
 dependencies = [
+ "chisel-rs-client",
  "chisel-rs-core",
  "chisel-rs-russh",
  "chisel-rs-server",

@@ -25,7 +25,7 @@ def text(*parts):
 class ExtFeature(unittest.TestCase):
     def test_chisel_rs_forwards_it_to_core_and_does_not_default_to_it(self):
         features = manifest("cli")["features"]
-        self.assertEqual(features["ext"], ["chisel-core/ext", "chisel-server?/ext"])
+        self.assertEqual(features["ext"], ["chisel-core/ext", "chisel-server?/ext", "chisel-client?/ext"])
         self.assertNotIn("ext", features["default"])
 
     def test_core_has_it_off_by_default(self):

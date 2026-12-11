@@ -18,6 +18,8 @@ include = ["/src/**/*.rs", "/Cargo.toml", "/README.md", "/LICENSE"]
 name = "chisel_client"
 
 [features]
+# The extension API (decision 0016), experimental: registration in `Config`.
+ext = ["chisel-core/ext"]
 # The packet-device engine (decision 0007 §1, §8): smoltcp terminates the TCP and UDP a
 # packet device carries, as flows. Userspace mode (no device) needs none of it.
 vpn = ["dep:smoltcp", "dep:libc"]
