@@ -4,6 +4,25 @@ How the chisel modes compare with WireGuard, OpenVPN, Tailscale and ssh on an em
 and how to rerun it are in [docs/vpn-bench.md](../vpn-bench.md); the numbers below are spliced in from a
 Bench-VPN run.
 
+## What each contender is
+
+Read the rows by what they are, not by their names. The row ids are kept as they are so that the
+[history](history/) files line up.
+
+- **`vpn-tun` is the VPN.** A real TUN device with an address, routes and ICMP, for every program on
+  the machine. It is the like-for-like comparison with **WireGuard (kernel)** and **Tailscale
+  kernel**, which are interfaces too.
+- **`vpn-socks` is not a VPN.** It is a SOCKS5 proxy whose connections are routed over the mesh by a
+  userspace TCP/IP stack: no interface, no ICMP, and only the programs pointed at the proxy use it.
+  It matches **Tailscale userspace**, which is also a userspace stack with a SOCKS5 server, and is
+  not comparable with WireGuard.
+- **`ws` and `socks`** are plain chisel: a forwarded port, and a SOCKS5 remote on the server. **`quic`**
+  carries the same two over QUIC. They are tunnels for particular connections, like `ssh -D`.
+- **WireGuard (kernel)** and **OpenVPN** are interfaces; **ssh socks** is a SOCKS5 proxy over one
+  SSH connection.
+- **`+ext`, `+require-pq` and `+classical`** are a chisel-rs row with only its key exchange changed
+  (see [vpn-bench.md](../vpn-bench.md)).
+
 <!-- VPNBENCH:START -->
 Run [48846666983](https://github.com/chisel-rs/chisel-rs/actions/runs/48846666983) of the Nightly workflow, 2026-12-11, from `bead/crs-t1s2`, measuring commit `66259cff21b1`, on a GitHub-hosted runner. A shared runner is noisy: read the ratios, not the digits.
 
@@ -174,7 +193,7 @@ of 438 ms against 371 to 411 ms. On `lan` it carries 5.6 Gbit/s where the websoc
 6.8 against 3.9 on v0.4.0), which is what it is for, but a single 5 s run cannot size the gain.
 
 **Tailscale.** Its kernel mode on `lan` (6.4 Gbit/s) is ahead of everything but chisel-rs's
-forwarded-port, SOCKS and userspace-VPN modes (10.3 to 11.5 Gbit/s) and ssh (6.9); userspace mode is at 4.2 Gbit/s, near
+forwarded-port, SOCKS and `vpn-socks` modes (10.3 to 11.5 Gbit/s) and ssh (6.9); userspace mode is at 4.2 Gbit/s, near
 WireGuard's 4.2. On `wan` it reaches 86 to 88 Mbit/s direct and 80 Mbit/s through the relay, below
 chisel-rs's 93. It uses 138 to 171 MB of memory against chisel's 45 and takes 3.4 to 4.0 s to join
 and find a direct path (5.8 to 7.6 s through the relay), against chisel's 0.05 to 0.74 s.
@@ -183,8 +202,8 @@ and find a direct path (5.8 to 7.6 s through the relay), against chisel's 0.05 t
 
 | Gap | Numbers (v0.4.1) | Why |
 |---|---|---|
-| Real TUN VPN, `lan`: download | 1.3 Gbit/s, against WireGuard 4.2 and Tailscale kernel 6.4; upload is 3.2, so download is 2.4 times slower than upload | The client terminates the device's TCP in a userspace stack (smoltcp) and carries each connection as a stream (decision 0007 §1): every byte crosses the device, the stack and the SSH channel in user space. The kernel tunnels copy it once. Why download is the slower way is not profiled; the client's stack receiving and acknowledging it is the likely place. |
-| Connect time on `wan` | TUN 737 ms, userspace VPN 532, forwarded port 371 to 411, QUIC 438; WireGuard 172 | A chisel connection is a TCP handshake, an HTTP upgrade, an SSH key exchange, authentication, then the VPN setup, each waiting round trips (40 ms each here): a fresh client reaches its first answer in about nine for the plain tunnel (368 ms) and thirteen for the TUN (538 ms), the connect column's first start in eighteen. WireGuard needs one. Tailscale is slower than all of them. |
+| `vpn-tun`, `lan`: download | 1.3 Gbit/s, against WireGuard 4.2 and Tailscale kernel 6.4; upload is 3.2, so download is 2.4 times slower than upload | The client terminates the device's TCP in a userspace stack (smoltcp) and carries each connection as a stream (decision 0007 §1): every byte crosses the device, the stack and the SSH channel in user space. The kernel tunnels copy it once. Why download is the slower way is not profiled; the client's stack receiving and acknowledging it is the likely place. |
+| Connect time on `wan` | TUN 737 ms, `vpn-socks` 532, forwarded port 371 to 411, QUIC 438; WireGuard 172 | A chisel connection is a TCP handshake, an HTTP upgrade, an SSH key exchange, authentication, then the VPN setup, each waiting round trips (40 ms each here): a fresh client reaches its first answer in about nine for the plain tunnel (368 ms) and thirteen for the TUN (538 ms), the connect column's first start in eighteen. WireGuard needs one. Tailscale is slower than all of them. |
 | QUIC on `lan` | 5.6 Gbit/s, Tailscale kernel 6.4 | Per-packet cost of QUIC in user space; it is still ahead of WireGuard (4.2). |
 
 Not gaps: on `wan` every chisel-rs mode fills the link (93 Mbit/s against WireGuard's 88.6), and the

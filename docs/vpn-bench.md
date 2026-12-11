@@ -23,8 +23,8 @@ Delays and rates apply to each direction, so the round trip is twice the delay.
 |---|---|
 | chisel-rs ws | a forwarded port (`127.0.0.1:7001:peer:7000`) |
 | chisel-rs socks | a SOCKS remote (`127.0.0.1:1080:socks`) |
-| chisel-rs vpn-socks | VPN userspace mode (`--extended --vpn --identities` on the server, `--identity --vpn-socks` on the client) |
-| chisel-rs vpn-tun | the VPN over a real TUN device in the client namespace (`--vpn-tun-fd`, a build with the `vpn` feature) |
+| chisel-rs vpn-socks | **not a VPN**: a SOCKS5 proxy whose connections are routed over the mesh by a userspace stack (no interface, no ICMP, per-app use only), so it matches Tailscale userspace. `--extended --vpn --identities` on the server, `--identity --vpn-socks` on the client |
+| chisel-rs vpn-tun | **the VPN**: a real TUN device in the client namespace with an address and routes for every program, so it is the like-for-like row with WireGuard and Tailscale kernel. `--vpn-tun-fd`, a build with the `vpn` feature |
 | chisel-rs quic ws, quic socks | the QUIC data path (`--extended --quic`); a row that fell back to the websocket path is a failure |
 | tailscale userspace, kernel | two `tailscaled` joined to a headscale in the server namespace, userspace networking (reached through its SOCKS5 server) or a TUN device; the path must be direct |
 | tailscale userspace derp, kernel derp | the same with UDP dropped, so traffic goes through headscale's embedded DERP relay |
