@@ -20,7 +20,9 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A pull request replaces its older run. Every other run has a group to itself: GitHub drops a
+  # pending run that a newer one joins, even without cancel-in-progress (crs-cywa).
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CARGO_TERM_COLOR: always
@@ -121,7 +123,7 @@ jobs:
         working-directory: vendor/russh
 
   os:
-    name: build, clippy, test (${{ matrix.os }})
+    name: build, clippy, test (${{ matrix.os }}, ${{ matrix.shard }})
     needs: changes
     if: needs.changes.outputs.run == 'true'
     runs-on: ${{ matrix.os }}
@@ -129,12 +131,17 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, macos-latest]
+        # Two jobs per OS: this was the longest wait of a pull request (crs-cywa). `workspace`
+        # is the default build; `features` is vpn, ext and the release build.
+        shard: [workspace, features]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --no-self-update --component clippy && rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.shard }}
       # tests/go_server.rs builds the upstream Go binary to interoperate with.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -142,17 +149,26 @@ jobs:
           check-latest: true
           cache: false
       - run: cargo clippy --workspace --all-targets -- -D warnings
+        if: matrix.shard == 'workspace'
       # --no-fail-fast: one platform quirk must not hide the others.
       - run: cargo test --workspace --no-fail-fast
+        if: matrix.shard == 'workspace'
       # The additive `vpn` feature, on (decision 0007 §8).
       - run: cargo clippy -p chisel-rs-client --all-targets --features vpn -- -D warnings
+        if: matrix.shard == 'features'
       - run: cargo test -p chisel-rs-client --features vpn
+        if: matrix.shard == 'features'
       - run: cargo clippy -p chisel-rs --all-targets --features vpn -- -D warnings
+        if: matrix.shard == 'features'
       - run: cargo test -p chisel-rs --features vpn --test tun_fd
+        if: matrix.shard == 'features'
       # The additive, experimental `ext` feature, on (decision 0016).
       - run: cargo clippy -p chisel-rs --all-targets --features ext -- -D warnings
+        if: matrix.shard == 'features'
       - run: cargo test -p chisel-rs --features ext
+        if: matrix.shard == 'features'
       - run: cargo build --release
+        if: matrix.shard == 'features'
 
   tun:
     name: real TUN (Linux)
@@ -435,10 +451,48 @@ jobs:
       - run: cargo test
         working-directory: fuzz
 
+  # Every instrumented target, built once and handed to the `fuzz` jobs (crs-cywa).
+  fuzz-build:
+    name: build the fuzz targets
+    needs: fuzz-changes
+    if: needs.fuzz-changes.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly --profile minimal --no-self-update && rustup default nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+          key: nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Seed the corpus from fixtures/
+        run: cargo run --example seed
+        working-directory: fuzz
+      - name: Build every instrumented target
+        run: cargo fuzz build
+      - name: Collect the binaries
+        run: |
+          mkdir -p fuzz/bins
+          for source in fuzz/fuzz_targets/*.rs; do
+            cp "fuzz/target/x86_64-unknown-linux-gnu/release/$(basename "$source" .rs)" fuzz/bins/
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-targets
+          path: |
+            fuzz/bins/
+            fuzz/corpus/
+          if-no-files-found: error
+          retention-days: 1
+
   fuzz:
     name: fuzz ${{ matrix.target }}
     if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
-    needs: fuzz-replay
+    needs: [fuzz-replay, fuzz-build]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -461,31 +515,31 @@ jobs:
           - chain
     env:
       FUZZ_SECONDS: '60'
+      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install nightly --profile minimal --no-self-update && rustup default nightly
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          workspaces: fuzz
-          key: nightly
-      - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz --locked
-      - name: Seed the corpus from fixtures/
-        run: cargo run --example seed
-        working-directory: fuzz
-      - name: Build the instrumented target
-        run: cargo fuzz build ${{ matrix.target }}
+          name: fuzz-targets
+          path: fuzz
+      # The binaries run as `cargo fuzz run` would run them, including its ASan option.
       - name: Replay the seeds and saved findings (deterministic)
+        env:
+          ASAN_OPTIONS: detect_odr_violation=0
         run: |
-          mkdir -p fuzz/regressions/${{ matrix.target }}
-          cargo fuzz run ${{ matrix.target }} fuzz/corpus/${{ matrix.target }} fuzz/regressions/${{ matrix.target }} -- -runs=0
+          mkdir -p "fuzz/regressions/$TARGET" "fuzz/corpus/$TARGET" "fuzz/artifacts/$TARGET"
+          chmod +x "fuzz/bins/$TARGET"
+          "fuzz/bins/$TARGET" -artifact_prefix="fuzz/artifacts/$TARGET/" -runs=0 "fuzz/corpus/$TARGET" "fuzz/regressions/$TARGET"
       - name: Fuzz for ${{ env.FUZZ_SECONDS }} s (advisory)
         id: random
         # On pull requests a new random finding must not fail an unrelated change.
         continue-on-error: true
-        run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=$FUZZ_SECONDS
+        env:
+          ASAN_OPTIONS: detect_odr_violation=0
+        run: |
+          "fuzz/bins/$TARGET" -artifact_prefix="fuzz/artifacts/$TARGET/" -max_total_time="$FUZZ_SECONDS" "fuzz/corpus/$TARGET"
       - name: Report a random finding
         if: always() && steps.random.outcome == 'failure'
         run: |
@@ -507,7 +561,23 @@ jobs:
 
   fuzz-gate:
     name: Fuzz gate
-    needs: [fuzz-changes, fuzz-replay, fuzz]
+    needs: [fuzz-changes, fuzz-replay, fuzz-build, fuzz]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci-gate verdict
+
+  # The one check a ruleset needs from this workflow (docs/orchestration.md, "Branch
+  # protection"). Named so only on a pull request or merge group: a push run of the same commit
+  # skips jobs, and its pass must not stand in for theirs.
+  required:
+    name: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'Rust required' || 'Rust (push)' }}
+    needs: [gate, ci-gate, semver-gate, crates-gate, fuzz-gate]
     if: always()
     runs-on: ubuntu-24.04
     steps:

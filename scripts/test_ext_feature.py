@@ -12,15 +12,10 @@ Decision 0016 §2 (crs-nqit): `chisel_rs::ext` holds `Principal`, `SessionFacts`
 """
 
 import re
-import tomllib
 import unittest
 
+from crate_manifest import manifest
 from workflow_jobs import ROOT, job, workflow
-
-
-def manifest(crate):
-    with open(ROOT / "crates" / crate / "Cargo.toml", "rb") as f:
-        return tomllib.load(f)
 
 
 def text(*parts):

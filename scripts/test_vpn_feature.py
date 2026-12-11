@@ -11,16 +11,10 @@ brings in smoltcp, the userspace TCP/IP stack that terminates a packet device's 
   on as well as the default ones (the `Rust` workflow, checked in test_semver_checks.py).
 """
 
-import tomllib
 import unittest
 
+from crate_manifest import manifest
 from workflow_jobs import ROOT, job, workflow
-
-
-
-def manifest(crate):
-    with open(ROOT / "crates" / crate / "Cargo.toml", "rb") as f:
-        return tomllib.load(f)
 
 
 class VpnFeature(unittest.TestCase):

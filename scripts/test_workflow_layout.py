@@ -10,7 +10,7 @@ protection", the two rulesets) is still the name of one job.
 import re
 import unittest
 
-from workflow_jobs import WORKFLOWS, all_workflows, jobs, top, workflow
+from workflow_jobs import WORKFLOWS, all_workflows, concurrency, jobs, top, workflow
 
 # The contexts the `dev` and `main` rulesets require, exactly as written there.
 REQUIRED_CHECKS = (
@@ -113,5 +113,4 @@ class WorkflowLayout(unittest.TestCase):
         self.assertLessEqual(len(all_workflows()), MAX_WORKFLOWS)
 
     def test_the_nightly_workflow_gives_each_schedule_its_own_concurrency_group(self):
-        text = workflow("nightly.yml")
-        self.assertIn("github.event.schedule", text.split("\njobs:\n")[0])
+        self.assertIn("github.event.schedule", concurrency(workflow("nightly.yml"))["group"])

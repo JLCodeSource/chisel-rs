@@ -29,7 +29,9 @@ permissions:
   contents: read
 concurrency:
   # A timer gets its own group; a pull request or a push to a topic branch replaces the older run.
-  group: ${{ github.workflow }}-${{ github.event.schedule || github.ref }}
+  # Every dev or main run has a group to itself: GitHub drops a pending run that a newer one
+  # joins, even without cancel-in-progress (crs-cywa).
+  group: ${{ github.workflow }}-${{ github.event.schedule || (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev') }}
 jobs:
   commit-lint:
@@ -274,6 +276,22 @@ jobs:
   govulncheck-gate:
     name: Govulncheck gate
     needs: [govulncheck-changes, govulncheck-conformance]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci-gate verdict
+
+  # The one check a ruleset needs from this workflow (docs/orchestration.md, "Branch
+  # protection"). Named so only on a pull request or merge group: a push run of the same commit
+  # skips jobs, and its pass must not stand in for theirs.
+  required:
+    name: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'Checks required' || 'Checks (push)' }}
+    needs: [commit-lint, scripts-tests, codespell, analyze, deny-gate]
     if: always()
     runs-on: ubuntu-24.04
     steps:

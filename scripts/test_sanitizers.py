@@ -14,11 +14,11 @@ workflow when run alone).
 import re
 import unittest
 
-from workflow_jobs import ROOT, WORKFLOWS, job, jobs, top
+from workflow_jobs import ROOT, WORKFLOWS, fuzz_targets, job, jobs, top
 
 WORKFLOW = WORKFLOWS / "nightly.yml"
 DOC = ROOT / "docs" / "security" / "sanitizers.md"
-TARGETS = sorted(p.stem for p in (ROOT / "fuzz" / "fuzz_targets").glob("*.rs"))
+TARGETS = fuzz_targets()
 
 # The unit-test filters Miri runs, per crate: pure parsing and policy code, no sockets or clock.
 MIRI_FILTERS = {
