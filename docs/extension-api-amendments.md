@@ -94,3 +94,23 @@ are open failures: `UnknownChannelType` for a name the session did not agree, `R
   already agreed them; new sessions do not agree them.
 - **Role symmetry (0017):** the breaker, panic containment, cancellation and `OnDisable` are in `chisel_core`;
   the client half (step 7) uses them for `Client::disable_extension` and `Client::extensions`.
+
+## A7. The client half: what step 7 settled (crs-wqz5)
+
+- **One trait, `Extension`**, with `on_request` and `on_channel`; `API_LEVEL` is 2.
+- **The offer carries `Data`**, as the answer does: `ChiselRsExtensions.Data.<capability>` is what `offer()`
+  returned, and the acceptor reads it with `ctx.offer_data()`. Left out when empty, so the offer is unchanged
+  without it.
+- **`ctx.request` and `ctx.open_channel` wait for the agreement.** A context from `accept` or `offer` may be
+  moved into a task that sends once the session has agreed the capability. A request handler must not await a
+  request on its own session (SSH replies follow request order).
+- **`on_negotiated` runs beside the session** for as long as it likes, under the same cancellation and grace
+  period as a channel handler. The acceptor has no such hook: it sends from `accept`'s context.
+- **No client-side section file yet.** The peers file (crs-0cfq) is the one (§6); until it lands a dialer has
+  no principal and no sections, and that bead wires them. `ctx.facts().peer_addr()` is `None` on a dialer.
+- **A client needs no `extension_domain`** for an extension with wire names (A1 is the acceptor's rule): it uses
+  the server's. Without one, such an extension is not agreed.
+- **A chain's jump hops run no extensions**; the last hop does.
+- **`Client::registered_extensions`**, not `extensions`: that name already reports what was agreed.
+- **Audit on a client goes to its log only** (`--audit` is a server setting); a dialer's lines say `by the
+  server`.
