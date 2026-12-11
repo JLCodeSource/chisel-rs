@@ -3,8 +3,10 @@
 import re
 import unittest
 
-from workflow_jobs import ROOT, concurrency, gate_problems, job, workflow
+from workflow_jobs import ROOT, concurrency, gate_problems, job, needs, workflow
 from workflow_steps import steps
+
+TARGETS = sorted(p.stem for p in (ROOT / "fuzz" / "fuzz_targets").glob("*.rs"))
 
 # The workflows a pull request runs.
 PR_WORKFLOWS = ("checks.yml", "conformance.yml", "rust.yml")
@@ -91,6 +93,39 @@ class OsShards(unittest.TestCase):
                 self.assertNotIn(command.group(1), found)
                 found[command.group(1)] = shard.group(1) if shard else None
         self.assertEqual(found, OS_COMMANDS)
+
+class FuzzTargetsBuiltOnce(unittest.TestCase):
+    """The instrumented targets are built in one job and handed to the per-target jobs."""
+
+    def setUp(self):
+        self.text = workflow("rust.yml")
+        self.build = job(self.text, "fuzz-build") or ""
+        self.fuzz = job(self.text, "fuzz")
+
+    def test_one_job_builds_every_target_and_uploads_them_with_the_seeds(self):
+        self.assertIn("run: cargo fuzz build\n", self.build)
+        self.assertIn("run: cargo run --example seed\n", self.build)
+        self.assertIn("actions/upload-artifact@", self.build)
+        for path in ("fuzz/bins/", "fuzz/corpus/"):
+            self.assertIn(path, self.build)
+
+    def test_the_target_jobs_download_them_and_build_nothing(self):
+        self.assertEqual(needs(self.fuzz), ["fuzz-replay", "fuzz-build"])
+        self.assertIn("actions/download-artifact@", self.fuzz)
+        self.assertNotRegex(self.fuzz, r"cargo |rustup ")
+
+    def test_every_target_still_replays_its_inputs_and_fuzzes(self):
+        match = re.search(r"target:\n((?:          - \w+\n)+)", self.fuzz)
+        self.assertEqual(sorted(match.group(1).split()[1::2]), TARGETS)
+        replay, random = [s for s in steps(self.fuzz) if '"fuzz/bins/$TARGET"' in s]
+        self.assertIn("-runs=0", replay)
+        self.assertIn('"fuzz/regressions/$TARGET"', replay)
+        self.assertIn('-max_total_time="$FUZZ_SECONDS"', random)
+        self.assertIn("continue-on-error: true", random)
+
+    def test_a_failed_build_fails_the_fuzz_gate(self):
+        """The target jobs are skipped when the build fails, and a skip passes a gate."""
+        self.assertIn("fuzz-build", needs(job(self.text, "fuzz-gate")))
 
 
 if __name__ == "__main__":
