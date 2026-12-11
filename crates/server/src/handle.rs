@@ -780,9 +780,12 @@ impl Server {
                 log.clone(),
             )
             .with_policy(ext_policy.store())
-            .with_audit(Arc::new(crate::audit::ExtAudit::new(
+            .with_audit(Arc::new(chisel_core::ext::ExtAudit::new(
                 log.clone(),
-                audit.clone(),
+                audit
+                    .clone()
+                    .map(|file| file as Arc<dyn chisel_core::ext::AuditWriter>),
+                "a session without a key",
             )));
             capabilities.extend(host.capabilities());
             Arc::new(host)

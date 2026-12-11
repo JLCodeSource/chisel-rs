@@ -3,11 +3,45 @@
 //!
 //! Compiled only with the `ext` feature.
 
-use chisel_core::ext::{BoxFuture, Session};
-use russh::server::{ChannelOpenHandle, Msg};
+use std::sync::Arc;
+
+use chisel_core::ext::{BoxFuture, ExtChannel, Link, Session};
+use russh::server::{ChannelOpenHandle, GlobalRequestReply, Msg};
 use russh::{Channel, ChannelOpenFailure};
 
 use crate::session::hang_up;
+
+/// What extensions send, over the server's side of the session.
+struct ServerLink(russh::server::Handle);
+
+impl Link for ServerLink {
+    fn request(
+        &self,
+        name: String,
+        payload: Vec<u8>,
+    ) -> BoxFuture<'static, Option<GlobalRequestReply>> {
+        let handle = self.0.clone();
+        Box::pin(async move { handle.global_request(name, &payload).await.ok() })
+    }
+
+    fn open(
+        &self,
+        typ: String,
+        payload: Vec<u8>,
+    ) -> BoxFuture<'static, Result<ExtChannel, String>> {
+        let handle = self.0.clone();
+        Box::pin(async move {
+            let channel = handle.channel_open_custom(typ, &payload).await;
+            let channel = channel.map_err(|e| e.to_string())?;
+            Ok(ExtChannel::new(channel.into_stream()))
+        })
+    }
+}
+
+/// The [`Link`] of the session `handle` drives.
+pub(crate) fn link(handle: &russh::server::Handle) -> Arc<dyn Link> {
+    Arc::new(ServerLink(handle.clone()))
+}
 
 /// [`Session::supervise`] with this session closed through `handle`.
 pub(crate) fn supervise(

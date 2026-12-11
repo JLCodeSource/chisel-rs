@@ -30,6 +30,11 @@ pub fn register(config: &mut chisel_server::Config) {
     config.extensions.push(Arc::new(Example::new()));
 }
 
+/// [`register`] on a client: the same extension, for the other role.
+pub fn register_client(config: &mut chisel_client::Config) {
+    config.extensions.push(Arc::new(Example::new()));
+}
+
 /// The example extension: echoes.
 #[derive(Default)]
 pub struct Example {
@@ -39,6 +44,8 @@ pub struct Example {
     panic_accept: AtomicBool,
     keep_session: AtomicBool,
     closed: AtomicUsize,
+    negotiated: Mutex<Vec<Value>>,
+    session: Mutex<Option<SessionCtx>>,
     cancelled: Arc<AtomicUsize>,
 }
 
@@ -55,6 +62,16 @@ impl Example {
     /// How many agreed sessions saw `cancelled()` complete.
     pub fn cancelled(&self) -> usize {
         self.cancelled.load(Ordering::Relaxed)
+    }
+
+    /// The answer data `on_negotiated` was given, one for each agreed session of a dialer.
+    pub fn negotiated(&self) -> Vec<Value> {
+        self.negotiated.lock().unwrap().clone()
+    }
+
+    /// The last session it was asked to accept or told it was agreed, to send from.
+    pub fn session(&self) -> Option<SessionCtx> {
+        self.session.lock().unwrap().clone()
     }
 
     /// Panic when asked to by the `panic` setting and payload.
@@ -92,6 +109,7 @@ impl Extension for Example {
             if let Some(reason) = self.decline.lock().unwrap().clone() {
                 return Decision::decline(reason);
             }
+            *self.session.lock().unwrap() = Some(ctx.clone());
             let who = ctx.principal().map_or("anonymous", |p| p.identity());
             let best = offered.iter().max().copied().unwrap_or(1);
             let (cancel, seen) = (ctx.cancelled(), self.cancelled.clone());
@@ -100,6 +118,27 @@ impl Extension for Example {
                 seen.fetch_add(1, Ordering::Relaxed);
             });
             Decision::accept(best).with_data(json!({ "Greeting": format!("hello {who}") }))
+        })
+    }
+
+    fn offer(&self, _ctx: &SessionCtx) -> Option<Value> {
+        Some(json!({ "From": "dialer" }))
+    }
+
+    fn on_negotiated<'a>(
+        &'a self,
+        ctx: &'a SessionCtx,
+        data: Option<&'a Value>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let data = data.cloned().unwrap_or_default();
+            self.negotiated.lock().unwrap().push(data);
+            *self.session.lock().unwrap() = Some(ctx.clone());
+            let (cancel, seen) = (ctx.cancelled(), self.cancelled.clone());
+            tokio::spawn(async move {
+                cancel.await;
+                seen.fetch_add(1, Ordering::Relaxed);
+            });
         })
     }
 

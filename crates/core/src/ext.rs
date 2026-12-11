@@ -24,10 +24,12 @@ pub mod policy;
 mod sections;
 use audit::Auditor;
 pub use audit::{AuditEvent, AuditOutcome, AuditSink};
+#[doc(hidden)]
+pub use audit::{AuditWriter, ExtAudit};
 pub(crate) use counters::report as counter_report;
 pub use counters::{Counter, Counters};
 #[doc(hidden)]
-pub use host::{Admitted, Host, Session, Who};
+pub use host::{Admitted, Dialing, Host, Link, Session, Who};
 use lifecycle::Cancel;
 pub use lifecycle::{Breaker, ExtensionInfo, OnDisable, contain};
 use sections::Sections;
@@ -43,6 +45,9 @@ pub const MAX_PAYLOAD: usize = 64 * 1024;
 
 /// The most channels one session may hold for one extension (0016 §5); lowerable likewise.
 pub const MAX_CHANNELS: usize = 8;
+
+/// The most requests one session may have unanswered for one extension (0016 §5).
+const MAX_REQUESTS: usize = 4;
 
 /// The future of a trait method: boxed, because the traits are used as `dyn` objects.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -132,7 +137,18 @@ impl Principal {
     }
 }
 
-/// What the server saw of a session.
+/// Which end of the SSH session this node is (decision 0017 §2): the dialer offers, the
+/// acceptor answers. Everything after negotiation is the same on both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Role {
+    /// Opened the connection: a chisel client.
+    Dialer,
+    /// Accepted it: a chisel server.
+    Acceptor,
+}
+
+/// What this node saw of a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SessionFacts {
@@ -564,6 +580,9 @@ pub struct SessionCtx {
     id: u32,
     principal: Option<Principal>,
     facts: Arc<SessionFacts>,
+    role: Role,
+    offer_data: Option<Arc<Value>>,
+    outbound: Option<Arc<std::panic::AssertUnwindSafe<host::Outbound>>>,
     policy: Option<PolicyHandle>,
     auditor: Option<Auditor>,
     counters: Option<Arc<Counters>>,
@@ -577,10 +596,66 @@ impl SessionCtx {
             id,
             principal,
             facts: Arc::new(facts),
+            role: Role::Acceptor,
+            offer_data: None,
+            outbound: None,
             policy: None,
             auditor: None,
             counters: None,
             cancel: None,
+        }
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_role(mut self, role: Role) -> SessionCtx {
+        self.role = role;
+        self
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_offer_data(mut self, data: Option<Value>) -> SessionCtx {
+        self.offer_data = data.map(Arc::new);
+        self
+    }
+
+    fn with_outbound(mut self, outbound: host::Outbound) -> SessionCtx {
+        self.outbound = Some(Arc::new(std::panic::AssertUnwindSafe(outbound)));
+        self
+    }
+
+    /// Which end of the session this node is.
+    pub fn role(&self) -> Role {
+        self.role
+    }
+
+    /// On an acceptor, the data the dialer offered the capability with
+    /// ([`Extension::offer`]); `None` on a dialer, or when it sent none.
+    pub fn offer_data(&self) -> Option<&Value> {
+        self.offer_data.as_deref()
+    }
+
+    /// Send the peer a request of one of this extension's own names (`local`, as declared),
+    /// and wait for its reply. Refused for a name it did not declare, a payload over the cap,
+    /// more than four unanswered ones, a session that did not agree it or is over, and what
+    /// the peer refuses. Before the capability is agreed it waits for that.
+    ///
+    /// A handler must not await it for its own session's request (replies follow request
+    /// order, so it would wait for itself): spawn a task, or use a channel.
+    pub async fn request(&self, local: &str, payload: &[u8]) -> Result<Reply, Refusal> {
+        match &self.outbound {
+            Some(outbound) => outbound.request(local, payload).await,
+            None => Err(host::unavailable("no session")),
+        }
+    }
+
+    /// Open a channel of one of this extension's own types to the peer. Dropping it closes
+    /// it; the limits are those of channels the peer opens.
+    pub async fn open_channel(&self, local: &str, payload: &[u8]) -> Result<ExtChannel, Refusal> {
+        match &self.outbound {
+            Some(outbound) => outbound.open_channel(local, payload).await,
+            None => Err(host::unavailable("no session")),
         }
     }
 
@@ -711,6 +786,8 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Duplex for T {}
 /// closes the channel.
 pub struct ExtChannel {
     io: Box<dyn Duplex>,
+    /// The places a channel we opened holds under the limits, given back when it is dropped.
+    held: Option<Box<dyn Any + Send>>,
 }
 
 impl ExtChannel {
@@ -718,7 +795,13 @@ impl ExtChannel {
     pub fn new<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(stream: S) -> ExtChannel {
         ExtChannel {
             io: Box::new(stream),
+            held: None,
         }
+    }
+
+    fn holding(mut self, held: impl Any + Send) -> ExtChannel {
+        self.held = Some(Box::new(held));
+        self
     }
 
     /// Read and write halves, to use from two tasks.
@@ -844,6 +927,24 @@ pub trait Extension: Send + Sync + 'static {
 
     /// A global request `<local>@<domain>`, only for the local names this extension declared
     /// and only in a session that agreed it. Awaited in order; past the request deadline the
+    /// Negotiation, dialer: extra data for this session's offer.
+    fn offer(&self, ctx: &SessionCtx) -> Option<Value> {
+        let _ = ctx;
+        None
+    }
+
+    /// Negotiation, dialer: called once with the agreed version (in `ctx.facts()`) and the
+    /// acceptor's answer data. It runs beside the session, until it returns or the session
+    /// ends.
+    fn on_negotiated<'a>(
+        &'a self,
+        ctx: &'a SessionCtx,
+        data: Option<&'a Value>,
+    ) -> BoxFuture<'a, ()> {
+        let _ = (ctx, data);
+        Box::pin(async {})
+    }
+
     /// reply is a failure. The default refuses.
     fn on_request<'a>(
         &'a self,

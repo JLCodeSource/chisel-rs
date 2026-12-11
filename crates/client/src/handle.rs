@@ -86,6 +86,29 @@ pub struct Config {
     /// session by a token and a pinned certificate, with the websocket path as the fallback.
     /// An extension setting: needs `extended`. Off by default.
     pub quic: bool,
+    /// The extensions this binary registers (decision 0016 §3), the same ones a server takes.
+    /// Registered ones are checked; only those named in `enabled_extensions` run. Needs the
+    /// `ext` feature.
+    #[cfg(feature = "ext")]
+    pub extensions: Vec<Arc<dyn chisel_core::ext::Extension>>,
+    /// The registered extensions to run, by name; needs `extended`. Fixed at `Client::new`:
+    /// there is no way to enable one later (0016 §8).
+    #[cfg(feature = "ext")]
+    pub enabled_extensions: Vec<String>,
+    /// Each extension's settings object, by name; `{}` when absent.
+    #[cfg(feature = "ext")]
+    pub extension_settings: std::collections::BTreeMap<String, serde_json::Value>,
+    /// How long an extension's request handler, and a request or channel open it sends, may
+    /// take. Default 30 s.
+    #[cfg(feature = "ext")]
+    pub extension_request_timeout: Duration,
+    /// The most channels extensions may hold open (0016 §5). Default 1024.
+    #[cfg(feature = "ext")]
+    pub extension_max_channels: usize,
+    /// How long an extension's handler may run on once its session ended or it was disabled.
+    /// Default 5 s.
+    #[cfg(feature = "ext")]
+    pub extension_grace_period: Duration,
 }
 
 /// A jump hop of a chain (decision 0012 §4): its server and the per-connection settings of
@@ -138,8 +161,8 @@ impl std::fmt::Debug for Config {
     /// Without the credentials: `auth`, the proxy's password, the header values, an inline
     /// identity key and the TLS key.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Config")
-            .field("server", &redact::url(&self.server))
+        let mut f = f.debug_struct("Config");
+        f.field("server", &redact::url(&self.server))
             .field("remotes", &self.remotes)
             .field("fingerprint", &self.fingerprint)
             .field("auth", &Secret(&self.auth))
@@ -159,8 +182,18 @@ impl std::fmt::Debug for Config {
             .field("vpn", &self.vpn)
             .field("mappings_list_interval", &self.mappings_list_interval)
             .field("require_pq", &self.require_pq)
-            .field("quic", &self.quic)
-            .finish()
+            .field("quic", &self.quic);
+        #[cfg(feature = "ext")]
+        f.field(
+            "extensions",
+            &self
+                .extensions
+                .iter()
+                .map(|e| e.capability().name().to_owned())
+                .collect::<Vec<_>>(),
+        )
+        .field("enabled_extensions", &self.enabled_extensions);
+        f.finish_non_exhaustive()
     }
 }
 
@@ -188,6 +221,18 @@ impl Default for Config {
             mappings_list_interval: crate::mappings::LIST_EVERY,
             require_pq: false,
             quic: false,
+            #[cfg(feature = "ext")]
+            extensions: Vec::new(),
+            #[cfg(feature = "ext")]
+            enabled_extensions: Vec::new(),
+            #[cfg(feature = "ext")]
+            extension_settings: std::collections::BTreeMap::new(),
+            #[cfg(feature = "ext")]
+            extension_request_timeout: Duration::from_secs(30),
+            #[cfg(feature = "ext")]
+            extension_max_channels: 1024,
+            #[cfg(feature = "ext")]
+            extension_grace_period: Duration::from_secs(5),
         }
     }
 }
@@ -341,6 +386,10 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
     if config.quic {
         set.push("quic");
     }
+    #[cfg(feature = "ext")]
+    if !config.enabled_extensions.is_empty() {
+        set.push("enabled_extensions");
+    }
     set
 }
 
@@ -476,6 +525,12 @@ struct Prepared {
     agreed: Agreed,
     /// [`Config::require_pq`], for the SSH settings of every connection.
     require_pq: bool,
+    /// The enabled extensions of the extension API; `None` when none are.
+    #[cfg(feature = "ext")]
+    ext: Option<Arc<chisel_core::ext::Host>>,
+    /// Every registered one, for [`Client::registered_extensions`].
+    #[cfg(feature = "ext")]
+    registered: Vec<Arc<dyn chisel_core::ext::Extension>>,
     /// [`Config::quic`]: ask for the QUIC data path on every connection.
     quic: bool,
     /// The attached QUIC connection of the last hop, for new tunnels.
@@ -488,6 +543,38 @@ struct Prepared {
     mappings: Arc<crate::mappings::Mappings>,
     /// `$CHISEL_SSH_WAIT`: how long a local connection waits for the tunnel.
     ssh_wait: Duration,
+}
+
+/// The enabled extensions of `config`, checked and initialised as a server's are (0016 §8),
+/// with `log` as their audit. A client's wire names use the server's domain, so none is asked
+/// of it (0016 amendment A1 is the acceptor's rule).
+#[cfg(feature = "ext")]
+fn extension_host(
+    config: &Config,
+    log: &Logger,
+) -> Result<Option<Arc<chisel_core::ext::Host>>, Error> {
+    let built_ins: Vec<_> = capabilities(config).iter().map(|c| c.name).collect();
+    let enabled = chisel_core::ext::plan_registration(
+        &config.extensions,
+        &config.enabled_extensions,
+        &config.extension_settings,
+        &built_ins,
+        true,
+    )
+    .map_err(|e| Error::Extension(e.to_string()))?;
+    if enabled.is_empty() {
+        return Ok(None);
+    }
+    let audit = chisel_core::ext::ExtAudit::new(log.clone(), None, "the server");
+    let host = chisel_core::ext::Host::new(
+        &enabled,
+        config.extension_request_timeout,
+        config.extension_max_channels,
+        config.extension_grace_period,
+        log.clone(),
+    )
+    .with_audit(Arc::new(audit));
+    Ok(Some(Arc::new(host)))
 }
 
 /// A chisel client (Go `client.Client`). Needs a tokio runtime from [`Client::start`] on.
@@ -526,6 +613,8 @@ impl Client {
             chisel_core::offers::check_translations(&offers).map_err(Error::Extension)?;
         }
         let log = Logger::new("client", config.verbose, config.log.clone());
+        #[cfg(feature = "ext")]
+        let ext = extension_host(&config, &log)?;
         let identity = non_empty(&config.identity)
             .map(|value| crate::identity::reloaded(value, log.clone()))
             .transpose()
@@ -595,6 +684,10 @@ impl Client {
                 extensions,
                 agreed: Agreed::default(),
                 require_pq: config.require_pq,
+                #[cfg(feature = "ext")]
+                ext,
+                #[cfg(feature = "ext")]
+                registered: config.extensions,
                 quic: config.quic,
                 quic_link: tokio::sync::watch::channel(crate::quic::State::Down).0,
                 negotiated: connect::Agreement::default(),
@@ -653,6 +746,8 @@ impl Client {
                 quic: p.quic,
                 vpn: p.vpn.as_ref(),
                 mappings: Some(&p.mappings),
+                #[cfg(feature = "ext")]
+                ext: p.ext.as_ref(),
                 ..connect::Options::default()
             };
             // `--proxy` reaches the first server this machine connects to.
@@ -668,6 +763,8 @@ impl Client {
                         quic: false,
                         vpn: None,
                         mappings: None,
+                        #[cfg(feature = "ext")]
+                        ext: None,
                         ..hop.options(base)
                     },
                 })
@@ -762,6 +859,47 @@ impl Client {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Stop offering the extension `name` and cancel its part in the session (decision 0016
+    /// §8): `cancelled()` completes, handlers still running after the grace period are
+    /// dropped, `session_closed` is called, and the session reconnects without it unless the
+    /// extension keeps it. There is no way to enable it again short of a new `Client`.
+    /// Disabling it twice is fine; naming one that this client does not run is an error.
+    #[cfg(feature = "ext")]
+    pub fn disable_extension(&self, name: &str) -> Result<(), Error> {
+        let host = self.prepared.ext.as_ref();
+        if host.is_some_and(|host| host.disable(name, "disabled by the embedder")) {
+            Ok(())
+        } else {
+            Err(Error::Extension(format!(
+                "extension \"{name}\": this client does not run it"
+            )))
+        }
+    }
+
+    /// Every registered extension, in registration order, with its state (0016 §8). What
+    /// the current connection agreed is [`Client::extensions`].
+    #[cfg(feature = "ext")]
+    pub fn registered_extensions(&self) -> Vec<chisel_core::ext::ExtensionInfo> {
+        let host = self.prepared.ext.as_ref();
+        self.prepared
+            .registered
+            .iter()
+            .map(|ext| {
+                let cap = ext.capability();
+                match host {
+                    Some(host) => host.info(&cap),
+                    None => chisel_core::ext::ExtensionInfo::new(
+                        cap.name(),
+                        cap.versions(),
+                        false,
+                        None,
+                        0,
+                    ),
+                }
+            })
+            .collect()
     }
 
     /// The key exchanges the current connection agreed (crs-nuc5): the SSH exchange, and the

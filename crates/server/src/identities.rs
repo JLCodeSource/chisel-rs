@@ -1430,6 +1430,7 @@ pub(crate) mod tests {
                 chisel_core::ext::Host::new(&enabled, timeout, 8, grace, crate::log::stderr())
                     .with_policy(policy.store());
             let who = chisel_core::ext::Who {
+                role: chisel_core::ext::Role::Acceptor,
                 id: 7,
                 principal: Some(Principal::new(
                     "alice",

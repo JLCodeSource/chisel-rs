@@ -782,7 +782,7 @@ impl ChiselHandler {
                 self.options.ping_timeout.unwrap_or(self.options.keepalive),
             ));
         }
-        let (reply, agreed) = self.answer(payload).await;
+        let (reply, agreed) = self.answer(payload, &handle).await;
         self.agreed = agreed.clone();
         #[cfg(feature = "ext")]
         if let Some(ext) = &self.ext {
@@ -826,7 +826,7 @@ impl ChiselHandler {
 
     /// Decision 0005 §2-§3: an extended server answers an offer, and only an offer, so a Go
     /// client never sees a payload.
-    async fn answer(&mut self, payload: &[u8]) -> (Vec<u8>, Extensions) {
+    async fn answer(&mut self, payload: &[u8], handle: &server::Handle) -> (Vec<u8>, Extensions) {
         let (id, log) = (self.id, self.options.log.clone());
         let Some(ours) = self.options.extensions.clone() else {
             return (Vec::new(), Extensions::default());
@@ -843,8 +843,10 @@ impl ChiselHandler {
         self.add_mappings_data(&mut answer);
         self.add_admin_data(&offer, &mut answer);
         #[cfg(feature = "ext")]
-        self.negotiate_extensions(&offer, ours.domain.as_deref(), &mut answer)
+        self.negotiate_extensions(&offer, ours.domain.as_deref(), &mut answer, handle)
             .await;
+        #[cfg(not(feature = "ext"))]
+        let _ = handle;
         let agreed = answer.agreed();
         if agreed.is_empty() {
             debug!(log, "session#{id}: compatible mode (no extensions agreed)");
@@ -897,6 +899,7 @@ impl ChiselHandler {
         offer: &Offer,
         domain: Option<&str>,
         answer: &mut Answer,
+        handle: &server::Handle,
     ) {
         let Some(host) = self.options.ext.clone() else {
             return;
@@ -915,14 +918,22 @@ impl ChiselHandler {
             )
         });
         let who = chisel_core::ext::Who {
+            role: chisel_core::ext::Role::Acceptor,
             id: self.id,
             principal,
             peer: self.peer.parse().ok(),
             post_quantum: self.options.require_pq,
         };
         self.ext = Some(
-            host.negotiate(&who, offer, domain, answer, &self.options.log)
-                .await,
+            host.negotiate(
+                &who,
+                offer,
+                domain,
+                answer,
+                crate::ext::link(handle),
+                &self.options.log,
+            )
+            .await,
         );
     }
 

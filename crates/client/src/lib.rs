@@ -6,6 +6,8 @@
 #![deny(unsafe_code)]
 
 mod connect;
+#[cfg(feature = "ext")]
+mod ext;
 mod handle;
 mod identity;
 mod log;

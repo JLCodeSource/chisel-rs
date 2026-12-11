@@ -111,7 +111,7 @@ pub mod ext {
     pub use chisel_core::ext::{
         API_LEVEL, AuditEvent, AuditOutcome, AuthMethod, BoxFuture, Capability, Counter, Decision,
         Error, ExtChannel, Extension, ExtensionInfo, MAX_CHANNELS, MAX_PAYLOAD, OnDisable,
-        PolicyView, Principal, Refusal, RefusalCode, Reply, Section, SectionSpec, SessionCtx,
+        PolicyView, Principal, Refusal, RefusalCode, Reply, Role, Section, SectionSpec, SessionCtx,
         SessionFacts,
     };
 

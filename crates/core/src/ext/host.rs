@@ -5,6 +5,8 @@
 //! panics, which also closes the session. The role's own crate does what is particular to its
 //! transport: it answers the channel open and closes the session.
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -13,13 +15,15 @@ use std::time::{Duration, Instant};
 
 use super::{
     AuditSink, BoxFuture, Breaker, Capability, Counters, Decision, ExtChannel, Extension,
-    ExtensionInfo, OnDisable, PolicyStore, Principal, Refusal, SessionCtx, SessionFacts, contain,
+    ExtensionInfo, MAX_REQUESTS, OnDisable, PolicyStore, Principal, Refusal, RefusalCode, Reply,
+    Role, SessionCtx, SessionFacts, contain,
 };
 use russh::GlobalRequestReply;
+use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 
-use crate::extensions::{Answer, Offer};
+use crate::extensions::{Answer, Extensions, Offer};
 use crate::log::Logger;
 use crate::log_info as info;
 
@@ -62,7 +66,149 @@ impl Entry {
     }
 }
 
-/// The enabled extensions of a server and the limits that apply to all of them.
+/// How a role sends what an extension sends: SSH global requests and channel opens on its
+/// side of the session.
+pub trait Link: Send + Sync {
+    /// The peer's reply to the global request `name`; `None` when the session is gone.
+    fn request(
+        &self,
+        name: String,
+        payload: Vec<u8>,
+    ) -> BoxFuture<'static, Option<GlobalRequestReply>>;
+
+    /// A channel of type `typ` to the peer, or why it did not open.
+    fn open(&self, typ: String, payload: Vec<u8>)
+    -> BoxFuture<'static, Result<ExtChannel, String>>;
+}
+
+/// Whether the session agreed an extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Agreement {
+    Pending,
+    Agreed,
+    Declined,
+    Over,
+}
+
+/// One extension's part in one session, from when it is first asked about it.
+struct Part {
+    agreement: watch::Sender<Agreement>,
+    /// Set when the extension's part in this session is over.
+    ended: watch::Sender<bool>,
+    /// This session's open channels of this extension, against the capability's cap.
+    channels: Arc<AtomicUsize>,
+    /// Its requests the peer has not answered.
+    requests: Arc<AtomicUsize>,
+}
+
+impl Part {
+    fn new() -> Part {
+        Part {
+            agreement: watch::Sender::new(Agreement::Pending),
+            ended: watch::Sender::new(false),
+            channels: Arc::default(),
+            requests: Arc::default(),
+        }
+    }
+}
+
+/// Where a context sends what its extension sends.
+pub(super) struct Outbound {
+    entry: Arc<Entry>,
+    link: Arc<dyn Link>,
+    domain: Option<String>,
+    agreement: watch::Receiver<Agreement>,
+    requests: Arc<AtomicUsize>,
+    channels: Arc<AtomicUsize>,
+    all_channels: Arc<AtomicUsize>,
+    max_channels: usize,
+    timeout: Duration,
+}
+
+impl fmt::Debug for Outbound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Outbound")
+    }
+}
+
+/// A refusal of what cannot be sent now.
+pub(super) fn unavailable(why: &str) -> Refusal {
+    Refusal::new(RefusalCode::Unavailable, why)
+}
+
+fn over_limit(why: &str) -> Refusal {
+    Refusal::new(RefusalCode::Limit, why)
+}
+
+impl Outbound {
+    /// The SSH name to send `local` and `payload` under, once the session agreed the
+    /// extension.
+    async fn wire(&self, local: &str, payload: &[u8]) -> Result<String, Refusal> {
+        let cap = &self.entry.cap;
+        if !cap.wire_names().iter().any(|n| n == local) {
+            return Err(Refusal::new(RefusalCode::Invalid, "not a declared name"));
+        }
+        if payload.len() > cap.max_payload() {
+            return Err(over_limit("payload too large"));
+        }
+        let mut agreement = self.agreement.clone();
+        let agreed = agreement
+            .wait_for(|a| *a != Agreement::Pending)
+            .await
+            .map(|a| *a == Agreement::Agreed)
+            .unwrap_or(false);
+        if !agreed || self.entry.why_off.get().is_some() {
+            return Err(unavailable("the session does not run the extension"));
+        }
+        let domain = self.domain.as_deref();
+        let domain = domain.ok_or_else(|| unavailable("no extension domain"))?;
+        Ok(format!("{local}@{domain}"))
+    }
+
+    pub(super) async fn request(&self, local: &str, payload: &[u8]) -> Result<Reply, Refusal> {
+        let name = self.wire(local, payload).await?;
+        let _slot = Slot::take(&self.requests, MAX_REQUESTS)
+            .ok_or_else(|| over_limit("too many requests outstanding"))?;
+        let sent = self.link.request(name, payload.to_vec());
+        match tokio::time::timeout(self.timeout, sent).await {
+            Err(_) => Err(unavailable("request timed out")),
+            Ok(None) => Err(unavailable("the session is closed")),
+            Ok(Some(GlobalRequestReply::Failure(message))) => Err(Refusal::new(
+                RefusalCode::Denied,
+                String::from_utf8_lossy(&message),
+            )),
+            Ok(Some(GlobalRequestReply::Success(reply))) => {
+                if reply.len() > self.entry.cap.max_payload() {
+                    return Err(over_limit("reply too large"));
+                }
+                Ok(Reply::new(reply))
+            }
+        }
+    }
+
+    pub(super) async fn open_channel(
+        &self,
+        local: &str,
+        payload: &[u8],
+    ) -> Result<ExtChannel, Refusal> {
+        let typ = self.wire(local, payload).await?;
+        let slots = Slots::take(
+            &self.channels,
+            self.entry.cap.max_channels(),
+            &self.all_channels,
+            self.max_channels,
+        )
+        .ok_or_else(|| over_limit("too many channels"))?;
+        let opened = self.link.open(typ, payload.to_vec());
+        match tokio::time::timeout(self.timeout, opened).await {
+            Err(_) => Err(unavailable("channel open timed out")),
+            Ok(Err(why)) => Err(unavailable(&why)),
+            Ok(Ok(channel)) => Ok(channel.holding(slots)),
+        }
+    }
+}
+
+/// The enabled extensions of a node and the limits that apply to all of them.
 pub struct Host {
     entries: Vec<Arc<Entry>>,
     /// How long `accept` and a global request handler may take (`extension_request_timeout`).
@@ -77,6 +223,12 @@ pub struct Host {
     policy: Arc<PolicyStore>,
     /// Where every context's `audit` goes (0016 §7).
     audit: Option<Arc<dyn AuditSink>>,
+}
+
+impl fmt::Debug for Host {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Host")
+    }
 }
 
 impl Host {
@@ -162,6 +314,7 @@ impl Host {
             who.principal.clone(),
             SessionFacts::new(who.peer, version).with_post_quantum(who.post_quantum),
         )
+        .with_role(who.role)
         .with_policy(self.policy.handle(name));
         let ctx = match self.entry(name) {
             Some(entry) => ctx.with_counters(entry.counters.clone()),
@@ -170,6 +323,60 @@ impl Host {
         match &self.audit {
             Some(sink) => ctx.with_audit(sink.clone(), name),
             None => ctx,
+        }
+    }
+
+    /// The context of `part` of `entry` in `who`'s session, which may send through `link`.
+    fn part_context(
+        &self,
+        who: &Who,
+        entry: &Arc<Entry>,
+        version: u32,
+        part: &Part,
+        link: &Arc<dyn Link>,
+        domain: Option<&str>,
+    ) -> SessionCtx {
+        self.context(who, entry.cap.name(), version)
+            .with_cancel(part.ended.subscribe(), entry.off.subscribe())
+            .with_outbound(Outbound {
+                entry: entry.clone(),
+                link: link.clone(),
+                domain: domain.map(str::to_owned),
+                agreement: part.agreement.subscribe(),
+                requests: part.requests.clone(),
+                channels: part.channels.clone(),
+                all_channels: self.channels.clone(),
+                max_channels: self.max_channels,
+                timeout: self.request_timeout,
+            })
+    }
+
+    /// What a dialer offers for this session: `offer` of every extension still enabled.
+    pub fn dial(self: &Arc<Self>, who: Who, link: Arc<dyn Link>, log: &Logger) -> Dialing {
+        let mut parts = Vec::new();
+        let mut data = BTreeMap::new();
+        for entry in self.entries.iter().filter(|e| e.why_off.get().is_none()) {
+            let part = Part::new();
+            let ctx = self.part_context(&who, entry, 0, &part, &link, None);
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| entry.ext.offer(&ctx))) {
+                Ok(Some(value)) => {
+                    data.insert(entry.cap.name().to_owned(), value);
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    entry.panicked(log, who.id, "offer", "message on stderr");
+                    continue;
+                }
+            }
+            parts.push((entry.clone(), part));
+        }
+        Dialing {
+            host: self.clone(),
+            who,
+            link,
+            log: log.clone(),
+            parts,
+            data,
         }
     }
 
@@ -208,6 +415,31 @@ impl Host {
         }
     }
 
+    /// `entry` is agreed for session `id`: count it, and open what waits for that.
+    fn agree(
+        &self,
+        entry: &Arc<Entry>,
+        ctx: SessionCtx,
+        part: Part,
+        broken: &Arc<watch::Sender<bool>>,
+        log: &Logger,
+        id: u32,
+    ) -> Arc<Agreed> {
+        entry.sessions.fetch_add(1, Ordering::Relaxed);
+        part.agreement.send_replace(Agreement::Agreed);
+        Arc::new(Agreed {
+            ctx,
+            entry: entry.clone(),
+            part,
+            running: watch::Sender::new(0),
+            retired: AtomicBool::new(false),
+            broken: broken.clone(),
+            grace: self.grace,
+            log: log.clone(),
+            id,
+        })
+    }
+
     /// Ask each offered extension to `accept`, and add the agreed ones to `answer` with their
     /// data. `domain` is the session's; an extension with wire names is not asked without one.
     /// An extension is asked once everything it `requires` is agreed.
@@ -217,6 +449,7 @@ impl Host {
         offer: &Offer,
         domain: Option<&str>,
         answer: &mut Answer,
+        link: Arc<dyn Link>,
         log: &Logger,
     ) -> Session {
         let mut agreed = Vec::new();
@@ -243,43 +476,34 @@ impl Host {
                 who.declined(log, name, &format!("disabled: {why}"));
                 continue;
             }
-            let ended = watch::Sender::new(false);
-            let cancellable = |version| {
-                self.context(who, name, version)
-                    .with_cancel(ended.subscribe(), entry.off.subscribe())
+            let part = Part::new();
+            let offered = offer.data.get(name).cloned();
+            let context = |version| {
+                self.part_context(who, entry, version, &part, &link, domain)
+                    .with_offer_data(offered.clone())
             };
-            let asked = cancellable(0);
+            let asked = context(0);
             let decision = self.ask(entry, &asked, &common, who, log).await;
             if decision.is_none() {
                 broken.send_replace(true);
             }
-            match decision.unwrap_or_else(|| Decision::decline("accept panicked")) {
+            let refused = match decision.unwrap_or_else(|| Decision::decline("accept panicked")) {
                 Decision::Accept { version, data } if common.contains(&version) => {
                     answer.accept.insert(name.to_owned(), version);
                     if let Some(data) = data {
                         answer.data.insert(name.to_owned(), data);
                     }
-                    entry.sessions.fetch_add(1, Ordering::Relaxed);
-                    agreed.push(Arc::new(Agreed {
-                        ctx: cancellable(version),
-                        entry: entry.clone(),
-                        channels: Arc::default(),
-                        ended,
-                        running: watch::Sender::new(0),
-                        retired: AtomicBool::new(false),
-                        broken: broken.clone(),
-                        grace: self.grace,
-                        log: log.clone(),
-                        id: who.id,
-                    }));
+                    let ctx = context(version);
+                    agreed.push(self.agree(entry, ctx, part, &broken, log, who.id));
+                    continue;
                 }
-                Decision::Accept { version, .. } => who.declined(
-                    log,
-                    name,
-                    &format!("it agreed version {version}, which was not on offer"),
-                ),
-                Decision::Decline(reason) => who.declined(log, name, &reason),
-            }
+                Decision::Accept { version, .. } => {
+                    format!("it agreed version {version}, which was not on offer")
+                }
+                Decision::Decline(reason) => reason,
+            };
+            part.agreement.send_replace(Agreement::Declined);
+            who.declined(log, name, &refused);
         }
         for entry in pending {
             if common_versions(entry, offer).is_some() {
@@ -297,6 +521,83 @@ impl Host {
     }
 }
 
+/// A dialer's extensions between its offer and the answer.
+pub struct Dialing {
+    host: Arc<Host>,
+    who: Who,
+    link: Arc<dyn Link>,
+    log: Logger,
+    parts: Vec<(Arc<Entry>, Part)>,
+    data: BTreeMap<String, Value>,
+}
+
+impl Dialing {
+    /// The capabilities to offer.
+    pub fn capabilities(&self) -> Vec<crate::extensions::Capability> {
+        self.parts
+            .iter()
+            .map(|(e, _)| super::negotiation_capability(&e.cap))
+            .collect()
+    }
+
+    /// The data to offer with them.
+    pub fn data(&self) -> BTreeMap<String, Value> {
+        self.data.clone()
+    }
+
+    /// The session, given what the acceptor `agreed`, and the job of each agreed extension's
+    /// `on_negotiated`, for the caller to spawn. `post_quantum` is of the key exchange.
+    pub fn agree(
+        mut self,
+        agreed: &Extensions,
+        post_quantum: bool,
+    ) -> (Session, Vec<BoxFuture<'static, ()>>) {
+        self.who.post_quantum = post_quantum;
+        let broken = Arc::new(watch::Sender::new(false));
+        let domain = agreed.domain();
+        let mut session = Vec::new();
+        let mut jobs: Vec<BoxFuture<'static, ()>> = Vec::new();
+        for (entry, part) in self.parts {
+            let name = entry.cap.name();
+            let version = agreed
+                .version(name)
+                .filter(|v| entry.cap.versions().contains(v));
+            let routable = domain.is_some() || entry.cap.wire_names().is_empty();
+            let Some(version) = version.filter(|_| routable) else {
+                part.agreement.send_replace(Agreement::Declined);
+                continue;
+            };
+            let ctx = self
+                .host
+                .part_context(&self.who, &entry, version, &part, &self.link, domain);
+            let data = agreed.data(name).cloned();
+            let part = self
+                .host
+                .agree(&entry, ctx, part, &broken, &self.log, self.who.id);
+            let running = Running::new(&part);
+            let agreed = part.clone();
+            jobs.push(Box::pin(async move {
+                let _running = running;
+                let handler = async {
+                    let ext = &agreed.entry.ext;
+                    ext.on_negotiated(&agreed.ctx, data.as_ref()).await
+                };
+                agreed.run("on_negotiated", handler).await;
+            }));
+            session.push(part);
+        }
+        let session = Session {
+            host: self.host,
+            log: self.log,
+            id: self.who.id,
+            domain: domain.map(str::to_owned),
+            agreed: session,
+            broken,
+        };
+        (session, jobs)
+    }
+}
+
 /// The versions both sides implement, in the client's order of offer; `None` when the client
 /// did not offer the extension or none match.
 fn common_versions(entry: &Entry, offer: &Offer) -> Option<Vec<u32>> {
@@ -311,6 +612,7 @@ fn common_versions(entry: &Entry, offer: &Offer) -> Option<Vec<u32>> {
 
 /// Who a session is, for the contexts handed to extensions and for log lines.
 pub struct Who {
+    pub role: Role,
     pub id: u32,
     pub principal: Option<Principal>,
     pub peer: Option<SocketAddr>,
@@ -341,10 +643,7 @@ impl Who {
 struct Agreed {
     entry: Arc<Entry>,
     ctx: SessionCtx,
-    /// This session's open channels of this extension, against the capability's cap.
-    channels: Arc<AtomicUsize>,
-    /// Set when the extension's part in this session is over.
-    ended: watch::Sender<bool>,
+    part: Part,
     /// Handlers running now: `session_closed` waits for them.
     running: watch::Sender<usize>,
     retired: AtomicBool,
@@ -395,7 +694,8 @@ impl Agreed {
         if self.retired.swap(true, Ordering::AcqRel) {
             return None;
         }
-        self.ended.send_replace(true);
+        self.part.agreement.send_replace(Agreement::Over);
+        self.part.ended.send_replace(true);
         self.entry.sessions.fetch_sub(1, Ordering::Relaxed);
         if *self.running.borrow() == 0 {
             self.closed();
@@ -558,7 +858,12 @@ impl Session {
         let slots = if payload.len() > cap.max_payload() {
             None
         } else {
-            Slots::take(&agreed.channels, cap.max_channels(), &self.host)
+            Slots::take(
+                &agreed.part.channels,
+                cap.max_channels(),
+                &self.host.channels,
+                self.host.max_channels,
+            )
         };
         let Some(slots) = slots else {
             self.note(cap.name(), local, "channel refused (limit)");
@@ -664,10 +969,15 @@ struct Slots {
 
 impl Slots {
     /// A place under both caps, or `None` (a place already taken is given back).
-    fn take(session: &Arc<AtomicUsize>, session_max: usize, host: &Host) -> Option<Slots> {
+    fn take(
+        session: &Arc<AtomicUsize>,
+        session_max: usize,
+        all: &Arc<AtomicUsize>,
+        all_max: usize,
+    ) -> Option<Slots> {
         Some(Slots {
             _session: Slot::take(session, session_max)?,
-            _server: Slot::take(&host.channels, host.max_channels)?,
+            _server: Slot::take(all, all_max)?,
         })
     }
 }
