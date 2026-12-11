@@ -302,6 +302,30 @@ to them in the file (`resolvers`) is what other clients are granted for split DN
 
 Library users call `Offer::with_names(resolvers, domains)`. Design: decision 0013 §15.
 
+### Two sites with the same LAN (translated offers)
+
+Two sites often both use `192.168.1.0/24`, and only one of them can hold a prefix. Offer each LAN
+under a range of its own, as `REAL=VIRTUAL`:
+
+```
+site a:  chisel client --extended --vpn-offer 192.168.1.0/24=10.201.1.0/24  <server>
+site b:  chisel client --extended --vpn-offer 192.168.1.0/24=10.201.2.0/24  <server>
+```
+
+The server and everyone using the offers see only the virtual ranges: `10.201.2.7` is host `.7` at
+site b. The offering client maps each address 1:1 to its real LAN when it dials.
+
+- **Rules name the virtual range**: both the identity's `offer` rule and `reach`. The two ranges
+  must be the same size and family.
+- **Names** work as above, with resolvers written as real addresses
+  (`192.168.1.0/24=10.201.1.0/24@192.168.1.1+a.lan`). Give each site its own suffix. `A` and `AAAA`
+  answers to DNS queries sent through the offer are rewritten to virtual addresses; DNSSEC
+  validation of those answers fails, and `PTR`, `SVCB`/`HTTPS` hints and `TXT` are not rewritten.
+- **Not carried:** discovery (`~mdns`, `~ssdp`) is refused with a translated offer, and ping reaches
+  no offered network.
+
+Design: decision 0013 §17.
+
 ## 9. Discovery of an offered LAN (mDNS and SSDP)
 
 Printers, casting targets, NAS boxes and Home Assistant announce themselves by multicast, which does
