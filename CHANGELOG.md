@@ -4,6 +4,10 @@ This is the changelog of chisel-rs, the Rust port. The history of the upstream G
 
 ## [Unreleased]
 
+### Extension API (`ext` feature, experimental, off by default)
+
+- **Breaking:** the `ServerExtension` trait is now the role-neutral `Extension`, with `on_request` and `on_channel` in place of `global_request` and `channel`, and `API_LEVEL` is 2. A client can register extensions too. The workspace is `0.5.0-dev`, because the rename is a breaking change for `chisel-rs-core`.
+
 ## [0.4.1] - unreleased
 
 chisel-rs 0.4.1 makes the new features easier to find and to set up: `chisel help <topic>`, `chisel setup` with invite and join, and reverse VPN offers for two sites with the same LAN. It also fixes a hang in the experimental QUIC data path. The wire protocol is unchanged, and without `--extended` it still interoperates with Go chisel in both directions. One change applies without `--extended`: `chisel server` and `chisel client` now read a config file when one exists (see Setting boxes up).
