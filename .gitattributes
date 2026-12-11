@@ -2,3 +2,6 @@
 # generated output; never convert EOLs. TestFixturesPinnedToLF guards this list.
 fixtures/** text eol=lf
 upstream/chisel/share/ccrypto/testdata/** text eol=lf
+# The CLI embeds its help screens with include_str!: the same bytes on every OS, and the `\`
+# continuations in the examples stay followed by a newline.
+crates/cli/src/help/** text eol=lf
