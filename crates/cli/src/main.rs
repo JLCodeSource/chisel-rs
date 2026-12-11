@@ -118,14 +118,18 @@ fn run(cli: Cli) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// What `chisel <args>` prints when `args` asks for help.
+    fn help_text(args: &[&str]) -> Option<String> {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        help::for_args(&args, "v")
+    }
+
     /// The command lines of every topic screen, `\\` continuations joined.
     fn examples() -> Vec<String> {
-        let topics = help::for_args(&["help".into(), "topics".into()], "v")
-            .expect("`chisel help topics` lists the topics");
+        let topics = help_text(&["help", "topics"]).expect("`chisel help topics` lists the topics");
         let mut found = Vec::new();
         for topic in topics.split_whitespace() {
-            let args = ["help".to_string(), topic.to_string()];
-            let text = help::for_args(&args, "v").expect("every listed topic has a screen");
+            let text = help_text(&["help", topic]).expect("every listed topic has a screen");
             let joined = text.replace(" \\\n", " ");
             found.extend(
                 joined
@@ -160,7 +164,7 @@ mod tests {
             let Some(sub) = root.find_subcommand(name) else {
                 continue;
             };
-            let go = help::for_args(&[name.into(), "--help".into()], "v").unwrap_or_default();
+            let go = help_text(&[name, "--help"]).unwrap_or_default();
             let go = go.split("chisel-rs extensions:").next().unwrap_or_default();
             for flag in sub.get_arguments().filter_map(|a| a.get_long()) {
                 let flag = format!("--{flag}");
@@ -181,7 +185,7 @@ mod tests {
         let root = Cli::command();
         for name in ["server", "client"] {
             let sub = root.find_subcommand(name).expect("subcommand");
-            let help = help::for_args(&[name.into(), "--help".into()], "v").expect("help");
+            let help = help_text(&[name, "--help"]).expect("help");
             let listed: Vec<&str> = help
                 .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
                 .collect();
