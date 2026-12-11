@@ -8,16 +8,18 @@
 //!
 //! Its settings object (`extension_settings["example"]`) switches deliberate misbehaviour on
 //! for tests: `{"decline": "reason"}` declines every session, `{"hang": true}` never answers a
-//! request.
+//! request, `{"panic": true}` panics on a request or channel open whose payload is `panic`,
+//! `{"panic_accept": true}` panics in `accept`, and `{"keep_session": true}` keeps its sessions
+//! when it is disabled.
 #![forbid(unsafe_code)]
 #![cfg(feature = "ext")]
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chisel_core::ext::{
-    AuditEvent, AuditOutcome, BoxFuture, Capability, Decision, Error, ExtChannel, Refusal,
-    RefusalCode, Reply, ServerExtension, SessionCtx,
+    AuditEvent, AuditOutcome, BoxFuture, Capability, Decision, Error, ExtChannel, OnDisable,
+    Refusal, RefusalCode, Reply, ServerExtension, SessionCtx,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -33,11 +35,33 @@ pub fn register(config: &mut chisel_server::Config) {
 pub struct Example {
     decline: Mutex<Option<String>>,
     hang: AtomicBool,
+    panic: AtomicBool,
+    panic_accept: AtomicBool,
+    keep_session: AtomicBool,
+    closed: AtomicUsize,
+    cancelled: Arc<AtomicUsize>,
 }
 
 impl Example {
     pub fn new() -> Example {
         Example::default()
+    }
+
+    /// How many sessions `session_closed` was called for.
+    pub fn closed(&self) -> usize {
+        self.closed.load(Ordering::Relaxed)
+    }
+
+    /// How many agreed sessions saw `cancelled()` complete.
+    pub fn cancelled(&self) -> usize {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    /// Panic when asked to by the `panic` setting and payload.
+    fn misbehave(&self, payload: &[u8]) {
+        if payload == b"panic" && self.panic.load(Ordering::Relaxed) {
+            panic!("the example was told to panic");
+        }
     }
 }
 
@@ -48,22 +72,47 @@ impl ServerExtension for Example {
 
     fn init(&self, settings: &Value) -> Result<(), Error> {
         *self.decline.lock().unwrap() = settings["decline"].as_str().map(str::to_owned);
-        self.hang.store(
-            settings["hang"].as_bool().unwrap_or(false),
-            Ordering::Relaxed,
-        );
+        for (flag, name) in [
+            (&self.hang, "hang"),
+            (&self.panic, "panic"),
+            (&self.panic_accept, "panic_accept"),
+            (&self.keep_session, "keep_session"),
+        ] {
+            flag.store(settings[name].as_bool().unwrap_or(false), Ordering::Relaxed);
+        }
         Ok(())
     }
 
     fn accept<'a>(&'a self, ctx: &'a SessionCtx, offered: &'a [u32]) -> BoxFuture<'a, Decision> {
         Box::pin(async move {
+            assert!(
+                !self.panic_accept.load(Ordering::Relaxed),
+                "the example was told to panic"
+            );
             if let Some(reason) = self.decline.lock().unwrap().clone() {
                 return Decision::decline(reason);
             }
             let who = ctx.principal().map_or("anonymous", |p| p.identity());
             let best = offered.iter().max().copied().unwrap_or(1);
+            let (cancel, seen) = (ctx.cancelled(), self.cancelled.clone());
+            tokio::spawn(async move {
+                cancel.await;
+                seen.fetch_add(1, Ordering::Relaxed);
+            });
             Decision::accept(best).with_data(json!({ "Greeting": format!("hello {who}") }))
         })
+    }
+
+    fn on_disable(&self) -> OnDisable {
+        if self.keep_session.load(Ordering::Relaxed) {
+            OnDisable::KeepSession
+        } else {
+            OnDisable::CloseSession
+        }
+    }
+
+    fn session_closed(&self, _ctx: &SessionCtx) {
+        self.closed.fetch_add(1, Ordering::Relaxed);
     }
 
     fn global_request<'a>(
@@ -79,6 +128,7 @@ impl ServerExtension for Example {
             if self.hang.load(Ordering::Relaxed) {
                 std::future::pending::<()>().await;
             }
+            self.misbehave(payload);
             ctx.counter("echoes").add(1);
             ctx.audit(
                 AuditEvent::new("echo", AuditOutcome::Ok)
@@ -92,10 +142,11 @@ impl ServerExtension for Example {
         &'a self,
         _ctx: &'a SessionCtx,
         local: &'a str,
-        _payload: &'a [u8],
+        payload: &'a [u8],
         channel: ExtChannel,
     ) -> BoxFuture<'a, Result<(), Refusal>> {
         Box::pin(async move {
+            self.misbehave(payload);
             if local != "example-stream" {
                 return Err(Refusal::new(RefusalCode::Invalid, "not a channel"));
             }
