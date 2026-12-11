@@ -139,6 +139,26 @@ func TestExtJoinATokenWorksOnce(t *testing.T) {
 	}
 }
 
+// `chisel key send` enrols a key the box already has, and writes no config.
+func TestExtJoinKeySendEnrolsAnExistingKey(t *testing.T) {
+	harness.RequireCombo(t, "rust", "rust")
+	srv := startInvitingServer(t)
+	key := harness.NewClientKey(t)
+	home := t.TempDir()
+	token := srv.invite(t, "old", "--remote", ".*")
+	p := harness.Spawn(t, harness.Cmd{Bin: harness.ClientBin(t),
+		Args: []string{"key", "send", token, "--identity", key.Path}, Env: []string{"HOME=" + home}})
+	if code := p.WaitExit(t, 20*time.Second); code != 0 {
+		t.Fatalf("key send: %d\n%s\n%s", code, p.Logs(), srv.Logs())
+	}
+	if _, err := os.Stat(filepath.Join(home, ".config")); !os.IsNotExist(err) {
+		t.Fatalf("key send wrote under HOME: %v", err)
+	}
+	remote, _ := echoRemote(t)
+	c := harness.SpawnClient(t, withKey(srv.Server, key, "--fingerprint", srv.Fingerprint(t)), remote)
+	c.WaitLog(t, authenticatedAs("old", key), vpnWait)
+}
+
 // Without --invites there is nothing to join: the reserved user is refused like any other.
 func TestExtJoinIsOffWithoutInvites(t *testing.T) {
 	harness.RequireCombo(t, "rust", "rust")
