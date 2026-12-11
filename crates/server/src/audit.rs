@@ -458,15 +458,18 @@ mod tests {
         let _ = std::fs::remove_dir(&dir);
     }
 
+    /// The key of an extension event that differs from others by `op` alone.
+    #[cfg(feature = "ext")]
+    fn key(op: &str) -> Key {
+        let (ext, ok) = ("demo".into(), "ok".into());
+        (None, ext, op.into(), ok, None, None)
+    }
+
     /// A repeat is held back for a minute, and the next one written carries the count.
     #[cfg(feature = "ext")]
     #[test]
     fn repeats_are_counted_and_go_with_the_next_event_after_the_window() {
         let audit = ExtAudit::new(crate::log::stderr(), None);
-        let key = |op: &str| -> Key {
-            let (ext, op, ok) = ("demo".into(), op.into(), "ok".into());
-            (None, ext, op, ok, None, None)
-        };
         let start = Instant::now();
         assert_eq!(audit.admit(key("a"), start), Some(0));
         assert_eq!(audit.admit(key("a"), start + REPEAT_WINDOW / 2), None);
@@ -482,18 +485,14 @@ mod tests {
     #[test]
     fn the_memory_of_events_is_bounded() {
         let audit = ExtAudit::new(crate::log::stderr(), None);
-        let key = |n: usize| -> Key {
-            let (ext, op, ok) = ("demo".into(), n.to_string(), "ok".into());
-            (None, ext, op, ok, None, None)
-        };
         let start = Instant::now();
         for n in 0..REMEMBERED {
-            audit.admit(key(n), start);
+            audit.admit(key(&n.to_string()), start);
         }
-        assert_eq!(audit.admit(key(REMEMBERED), start), Some(0));
-        assert_eq!(audit.admit(key(REMEMBERED), start), Some(0));
+        assert_eq!(audit.admit(key("one-too-many"), start), Some(0));
+        assert_eq!(audit.admit(key("one-too-many"), start), Some(0));
         let later = start + REPEAT_WINDOW;
-        assert_eq!(audit.admit(key(REMEMBERED), later), Some(0));
-        assert_eq!(audit.admit(key(REMEMBERED), later), None);
+        assert_eq!(audit.admit(key("one-too-many"), later), Some(0));
+        assert_eq!(audit.admit(key("one-too-many"), later), None);
     }
 }
