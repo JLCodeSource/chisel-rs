@@ -78,7 +78,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (to_channel, mut for_channel) = mpsc::channel(QUEUE);
-    let mut from_device = device.to_tunnel.lock().await;
+    let mut from_device = device.outgoing().lock().await;
     let mut engine = Engine::new(&vpn, device, mtu, to_channel);
     tokio::select! {
         counts = carry(stream, mtu, &mut for_channel, device, &vpn.log) => counts,
@@ -151,7 +151,7 @@ impl<'a> Engine<'a> {
         let device_mtu = stack_mtu(vpn.mtu, device.mtu());
         let mut phy = Phy {
             rx: VecDeque::new(),
-            tx: device.from_tunnel.clone(),
+            tx: device.incoming().clone(),
             mtu: device_mtu,
         };
         let seed = std::time::SystemTime::now()
@@ -289,7 +289,7 @@ impl<'a> Engine<'a> {
             packet.to_vec(),
             datagrams,
             self.vpn.clone(),
-            self.device.from_tunnel.clone(),
+            self.device.incoming().clone(),
             self.udp_limits,
             self.events.clone(),
         ));
@@ -443,7 +443,7 @@ impl<'a> Engine<'a> {
 
     /// A packet the engine makes, for the device; dropped when its queue is full (§5).
     fn to_device(&self, packet: Vec<u8>) {
-        let _ = self.device.from_tunnel.try_send(packet);
+        let _ = self.device.incoming().try_send(packet);
     }
 }
 

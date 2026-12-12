@@ -343,7 +343,7 @@ identity made. Off by default.
 A server that adds to its identities file at run time needs write access to it: with `--invites`,
 whoever can write the invites file can add identities, so it needs the identities file's care.
 
-### 4.15 The L3 packet mode (0019, as designed, proposed)
+### 4.15 The L3 packet mode (0019, accepted; slice L3 built)
 
 A new trust boundary: **a peer hands the other side's kernel whole IP packets**, where stream mode only let
 it ask for a socket. Off unless the server, the identity and the client all opt in; QUIC only, so never on
@@ -361,6 +361,18 @@ the websocket path.
 | T-L3-8 | **D/I**: a full tunnel leaks when QUIC drops | routes are held and packets dropped until it returns (0019 §3, as T-VPN-7) |
 | T-L3-9 | **S/E**: a compromised introducer names another node's address for a peer (0018) | the performer's own entry for the peer wins over the introducer's address (0019 §9) |
 | T-L3-10 | **T**: a translated offer rewrites wrongly (checksums, ICMP inner headers) | stateless 1:1 rewrite tested against kernel NETMAP; addresses inside payloads not rewritten, stated (0019 §5) |
+
+**Built so far (slice L3, IPv6 only, B-501).** Source check (T-L3-1), header validation and the protocol
+filter (T-L3-3), the flow table with its cap, which also keeps the server's network from starting
+connections to a client (T-L3-4; there is no `reach` or masquerade yet), bounded queues with tail drop
+(T-L3-6; one lane a session and one session an address, rate-limited ICMPv6 errors; no per-identity
+rate or per-session share of the TUN's ingress queue yet), and no plaintext lane with `--require-pq` held by the QUIC
+connection (T-L3-7). Not built: **T-L3-2 is open**: the server's own addresses are not yet treated as
+internal, so a destination the identity's `allow` covers may be the server's device or another local
+address, and the host's `INPUT` firewall on the device is what stands there until slice L5. There is no NAT,
+helper `nat` command, offer, introducer or translation yet (T-L3-5, 9, 10). The server's device is
+handed in by the operator (`--vpn-tun-fd`), so the server itself stays unprivileged; anything the
+kernel forwards from that device is the operator's routing and firewall.
 
 ### 4.16 Admin through the held session (0020, as designed, proposed)
 

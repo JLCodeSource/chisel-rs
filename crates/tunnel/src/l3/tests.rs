@@ -734,3 +734,97 @@ fn an_icmpv4_parameter_problem_quoting_a_live_flow_is_delivered() {
             .is_ok()
     );
 }
+
+/// Sums a packet's ICMPv6 checksum with its pseudo-header: zero when it is right.
+fn icmpv6_sum(packet: &[u8]) -> u16 {
+    let body = &packet[40..];
+    let mut bytes = packet[8..40].to_vec();
+    bytes.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(&[0, 0, 0, 58]);
+    bytes.extend_from_slice(body);
+    if bytes.len() % 2 == 1 {
+        bytes.push(0);
+    }
+    let mut sum: u32 = bytes
+        .chunks(2)
+        .map(|w| u32::from(u16::from_be_bytes([w[0], w[1]])))
+        .sum();
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// A UDP packet from `src` to `dst` with `len` payload bytes (IPv6).
+fn udp6(src: &str, dst: &str, len: usize) -> Vec<u8> {
+    let addr = |a: &str| a.parse::<std::net::Ipv6Addr>().unwrap().octets();
+    let udp_len = (8 + len) as u16;
+    let mut p = vec![0x60, 0, 0, 0];
+    p.extend_from_slice(&udp_len.to_be_bytes());
+    p.extend_from_slice(&[17, 64]);
+    p.extend_from_slice(&addr(src));
+    p.extend_from_slice(&addr(dst));
+    p.extend_from_slice(&1000u16.to_be_bytes());
+    p.extend_from_slice(&53u16.to_be_bytes());
+    p.extend_from_slice(&udp_len.to_be_bytes());
+    p.extend_from_slice(&[0, 0]);
+    p.resize(48 + len, 0xab);
+    p
+}
+
+/// Decision 0019 §7: a packet over the budget is answered with ICMPv6 "packet too big", to its
+/// source, from its destination, quoting it, no bigger than 1280.
+#[test]
+fn a_packet_over_the_budget_is_answered_with_packet_too_big() {
+    let big = udp6("fd00::2", "2001:db8::1", 1400);
+    let reply = too_big(&big, 1300).expect("an answer");
+    let parsed = parse(&reply).expect("a valid packet");
+    assert_eq!(
+        parsed.src,
+        "2001:db8::1".parse::<std::net::IpAddr>().unwrap()
+    );
+    assert_eq!(parsed.dst, "fd00::2".parse::<std::net::IpAddr>().unwrap());
+    assert_eq!(parsed.icmp, Some((2, 0)));
+    assert_eq!(reply.len(), MIN_MTU);
+    assert_eq!(&reply[44..48], &1300u32.to_be_bytes());
+    assert_eq!(&reply[48..], &big[..MIN_MTU - 48]);
+    assert_eq!(icmpv6_sum(&reply), 0);
+}
+
+/// RFC 4443 §2.4(e): no error about an ICMPv6 error, nor to a source that is not one host;
+/// and IPv4 is not answered yet (slice L4).
+#[test]
+fn packet_too_big_is_not_sent_about_errors_or_to_no_host() {
+    let reply = too_big(&udp6("fd00::2", "2001:db8::1", 1400), 1300).unwrap();
+    assert_eq!(too_big(&reply, 1280), None, "about an error");
+    assert_eq!(too_big(&udp6("::", "2001:db8::1", 1400), 1300), None);
+    assert_eq!(too_big(&udp6("fd00::2", "ff02::1", 1400), 1300), None);
+    let mut v4 = vec![0x45u8; 1500];
+    v4[9] = 17;
+    assert_eq!(too_big(&v4, 1300), None);
+}
+
+/// RFC 8201 §4: a host ignores an MTU under 1280, so none is announced: the packet is dropped.
+#[test]
+fn packet_too_big_never_announces_less_than_the_minimum() {
+    let big = udp6("fd00::2", "2001:db8::1", 1400);
+    assert_eq!(too_big(&big, 1279), None);
+    assert!(too_big(&big, 1280).is_some());
+}
+
+/// RFC 4443 §2.4(f): the errors a node writes are rate-limited.
+#[test]
+fn icmp_errors_are_rate_limited() {
+    let start = Instant::now();
+    let mut limit = ErrorLimit::new(start);
+    for _ in 0..ErrorLimit::BURST {
+        assert!(limit.allow(start));
+    }
+    assert!(!limit.allow(start), "the burst is spent");
+    let later = start + Duration::from_secs(1) / ErrorLimit::PER_SECOND;
+    assert!(limit.allow(later), "one is back");
+    assert!(!limit.allow(later));
+    let rested = start + Duration::from_secs(3600);
+    let allowed = (0..1000).filter(|_| limit.allow(rested)).count();
+    assert_eq!(allowed, ErrorLimit::BURST as usize, "no more than a burst");
+}

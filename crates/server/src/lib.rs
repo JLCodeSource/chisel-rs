@@ -18,6 +18,7 @@ mod http;
 mod icmp;
 mod identities;
 mod join;
+mod l3;
 mod live_tls;
 mod log;
 mod mappings;
@@ -32,6 +33,7 @@ mod users;
 mod vpn;
 mod watch;
 
+pub use chisel_tunnel::packet_device::{DeviceEnd, PacketDevice, packet_device};
 pub use handle::{Config, Error, Server, TlsConfig, User};
 
 /// Entry points for the `fuzz/` crate only (feature `fuzzing`); not an API.

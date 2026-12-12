@@ -71,6 +71,7 @@ use chisel_core::vpn::{
     CAPABILITY, FlowOpen, PACKETS, Prefix, SETUP, SetupReply, SetupRequest, TCP, UDP, list,
     wire_name,
 };
+pub use chisel_tunnel::packet_device::{DeviceEnd, PacketDevice, packet_device};
 use chisel_tunnel::packets;
 use russh::GlobalRequestReply;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -88,6 +89,7 @@ mod engine;
 #[cfg(all(feature = "vpn", target_os = "linux"))]
 mod gso;
 mod http;
+mod l3_lane;
 mod offer;
 mod socks;
 #[cfg(all(feature = "vpn", target_os = "linux"))]
@@ -377,67 +379,6 @@ impl VpnUpdates {
     }
 }
 
-/// The client's end of a packet device: whole IPv4/IPv6 packets in and out. It outlives
-/// connections: each connection's packet channel takes it over in turn. Make one with
-/// [`packet_device`].
-#[derive(Clone)]
-pub struct PacketDevice {
-    to_tunnel: Arc<tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>>,
-    from_tunnel: mpsc::Sender<Vec<u8>>,
-    /// The device's own MTU, `0` when it has not said.
-    mtu: usize,
-}
-
-impl PacketDevice {
-    /// This device, saying that its own MTU is `mtu`. The TCP the client terminates for the
-    /// device uses it instead of the default (1500), so a device whose MTU an admin raised
-    /// carries bigger segments; `0` leaves it unsaid.
-    #[must_use]
-    pub fn with_mtu(self, mtu: usize) -> PacketDevice {
-        PacketDevice { mtu, ..self }
-    }
-
-    /// The device's own MTU, `0` when it has not said.
-    #[cfg_attr(not(feature = "vpn"), allow(dead_code))] // the engine reads it
-    pub(crate) fn mtu(&self) -> usize {
-        self.mtu
-    }
-}
-
-impl fmt::Debug for PacketDevice {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("PacketDevice")
-    }
-}
-
-/// Your end of a [`PacketDevice`]: send each IPv4/IPv6 packet for the VPN into `to_tunnel`,
-/// and receive the packets that arrive through it on `from_tunnel`. One packet per message,
-/// with no link-layer header.
-#[derive(Debug)]
-pub struct DeviceEnd {
-    pub to_tunnel: mpsc::Sender<Vec<u8>>,
-    pub from_tunnel: mpsc::Receiver<Vec<u8>>,
-}
-
-/// A packet device whose queues hold `capacity` packets each way. When your end does not
-/// keep up, packets from the tunnel are dropped, as a router would, rather than slowing the
-/// connection (0007 §5).
-pub fn packet_device(capacity: usize) -> (PacketDevice, DeviceEnd) {
-    let (to_tunnel, from_device) = mpsc::channel(capacity);
-    let (to_device, from_tunnel) = mpsc::channel(capacity);
-    (
-        PacketDevice {
-            to_tunnel: Arc::new(tokio::sync::Mutex::new(from_device)),
-            from_tunnel: to_device,
-            mtu: 0,
-        },
-        DeviceEnd {
-            to_tunnel,
-            from_tunnel,
-        },
-    )
-}
-
 /// What a packet channel carried, for its closing log line.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Counts {
@@ -579,6 +520,14 @@ impl Vpn {
         if self.l3 == L3Preference::Off {
             return Ok(None);
         }
+        if self.device.is_none() {
+            const WHY: &str = "L3 VPN unavailable (no packet device)";
+            if self.l3 == L3Preference::Strict {
+                return Err(VpnError::Failed(WHY.into()));
+            }
+            info!(self.log, "VPN: {WHY}: using the stream mode");
+            return Ok(None);
+        }
         let available: Result<(), &str> = match (agreed.version(l3::CAPABILITY.name), quic) {
             (None, _) => Err("the server does not offer vpn-l3"),
             (_, None) => Err("not asked for (no --quic)"),
@@ -621,6 +570,7 @@ impl Vpn {
             info!(self.log, "VPN: {e}");
             self.set(Some(Err(e)));
         };
+        let lane_quic = quic.clone();
         let setup = self.setup(&session, &agreed, quic).await;
         // The offers stand whether or not this identity may reach anything (0013 §2).
         self.offer(&session, &agreed).await;
@@ -647,20 +597,33 @@ impl Vpn {
             list(&setup.routes),
             setup.mtu
         );
+        // An L3 session's packets ride its lane, and nothing else is opened for it (0019 §8).
+        let lane = match setup.mode {
+            L3Mode::Stream => None,
+            L3Mode::L3 => match l3_lane::open(lane_quic).await {
+                Ok(lane) => Some(lane),
+                Err(why) => return fail(VpnError::Failed(format!("L3 VPN: {why}"))),
+            },
+        };
         let mtu = setup.mtu;
         // `setup` succeeded, so `vpn` was agreed with a domain.
         let domain = agreed.domain().unwrap_or_default();
-        self.flows.send_replace(Some(Flows {
-            session: session.clone(),
-            domain: domain.to_owned(),
-            routes: setup.routes.iter().map(|r| r.0).collect(),
-        }));
+        if lane.is_none() {
+            self.flows.send_replace(Some(Flows {
+                session: session.clone(),
+                domain: domain.to_owned(),
+                routes: setup.routes.iter().map(|r| r.0).collect(),
+            }));
+        }
         self.consume_discovery(&session, domain, &setup);
-        self.set(Some(Ok(setup)));
+        self.set(Some(Ok(setup.clone())));
         // Userspace mode has no packets to carry.
         let Some(device) = &self.device else {
             return;
         };
+        if let Some(lane) = lane {
+            return l3_lane::run(lane, device, &setup, &self.log).await;
+        }
         match session
             .channel_open_custom(wire_name(PACKETS, domain), &[][..])
             .await
@@ -870,7 +833,7 @@ pub(crate) async fn pump<S>(stream: S, mtu: usize, device: &PacketDevice, log: &
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut from_device = device.to_tunnel.lock().await;
+    let mut from_device = device.outgoing().lock().await;
     carry(stream, mtu, &mut from_device, device, log).await
 }
 
@@ -887,7 +850,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     // Never wait for the device: a full queue drops (§5).
-    let deliver = |packet| device.from_tunnel.try_send(packet).is_ok();
+    let deliver = |packet| device.incoming().try_send(packet).is_ok();
     let (pumped, error) = packets::pump(stream, mtu, to_tunnel, deliver).await;
     if let Some(e) = error {
         debug!(log, "VPN: {e}; closing the packet channel");

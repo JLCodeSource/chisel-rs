@@ -2080,7 +2080,32 @@ async fn the_consumers_file_reloads_live() {
     let _ = std::fs::remove_file(consumers);
 }
 
-/// 0019 §3, §8: the L3 mode is negotiated, with no data path yet. One server (`--vpn-l3`,
+/// What the L3 tests' identity may reach: L3 carries IPv6 only for now.
+const L3_ALLOW: &[&str] = &["10.0.0.0/8", "2001:db8::/32"];
+
+/// A client of `server` that asks for the L3 mode as `preference` says, over QUIC, with
+/// `device`; and its log.
+async fn l3_client(
+    server: &chisel_server::Server,
+    key: &test_keys::PrivateKey,
+    preference: chisel_client::vpn::L3Preference,
+    device: chisel_client::vpn::PacketDevice,
+    quic: bool,
+) -> (Client, Lines) {
+    let (log, lines) = sink();
+    let mut vpn = VpnConfig::new(device);
+    vpn.l3 = preference;
+    let mut config =
+        vpn_client_config(server.local_addr().unwrap(), server.fingerprint(), key, vpn);
+    config.quic = quic;
+    config.max_retry_count = Some(0);
+    config.log = Some(log);
+    let client = Client::new(config).unwrap();
+    client.start().await.unwrap();
+    (client, lines)
+}
+
+/// 0019 §3, §8: the L3 mode's negotiation. One server (`--vpn-l3`,
 /// the identity's `vpn.l3`) and one client (`--vpn-l3`) with or without QUIC; the client's
 /// outcome and its log.
 async fn l3_pair(
@@ -2090,28 +2115,17 @@ async fn l3_pair(
     quic: bool,
 ) -> (Result<VpnSetup, VpnError>, Lines) {
     let key = test_keys::ed25519();
-    let vpn = serde_json::json!({"allow": ["10.0.0.0/8"], "l3": identity_l3});
+    let vpn = serde_json::json!({"allow": L3_ALLOW, "l3": identity_l3});
+    let (device_at_server, _server_end) = packet_device(16);
     let (server, _, _file) = configured_server(&key, vpn, |config| {
         config.vpn = true;
         config.vpn_l3 = server_l3;
+        config.vpn_device = server_l3.then_some(device_at_server);
         config.quic = quic;
     })
     .await;
     let (device, _end) = packet_device(16);
-    let (log, lines) = sink();
-    let mut vpn = VpnConfig::new(device);
-    vpn.l3 = preference;
-    let mut config = vpn_client_config(
-        server.local_addr().unwrap(),
-        server.fingerprint(),
-        &key,
-        vpn,
-    );
-    config.quic = quic;
-    config.max_retry_count = Some(0);
-    config.log = Some(log);
-    let client = Client::new(config).unwrap();
-    client.start().await.unwrap();
+    let (client, lines) = l3_client(&server, &key, preference, device, quic).await;
     assert!(timeout(LONG, client.ready()).await.expect("connects"));
     let outcome = vpn_outcome(&client).await;
     client.close();
@@ -2168,4 +2182,242 @@ async fn a_missing_opt_in_gives_stream_mode_or_a_strict_error() {
         let err = outcome.expect_err("refused").to_string();
         assert!(err.contains("L3 VPN unavailable"), "{err}");
     }
+}
+
+/// A UDP packet (IPv6) from `src` to `dst`, each with its port, carrying `len` bytes.
+fn udp6(src: (&str, u16), dst: (&str, u16), len: usize) -> Vec<u8> {
+    let addr = |a: &str| a.parse::<std::net::Ipv6Addr>().unwrap().octets();
+    let udp_len = u16::try_from(8 + len).unwrap().to_be_bytes();
+    let mut p = vec![0x60, 0, 0, 0];
+    p.extend_from_slice(&udp_len);
+    p.extend_from_slice(&[17, 64]);
+    p.extend_from_slice(&addr(src.0));
+    p.extend_from_slice(&addr(dst.0));
+    p.extend_from_slice(&src.1.to_be_bytes());
+    p.extend_from_slice(&dst.1.to_be_bytes());
+    p.extend_from_slice(&udp_len);
+    p.extend_from_slice(&[0, 0]);
+    p.resize(48 + len, 0x5a);
+    p
+}
+
+/// An L3 session between two in-memory packet devices.
+struct L3 {
+    server: chisel_server::Server,
+    client: Client,
+    /// The server's TUN, as the test holds it.
+    at_server: DeviceEnd,
+    /// The client's TUN, as the test holds it.
+    at_client: DeviceEnd,
+    setup: VpnSetup,
+    /// The client's address.
+    address: String,
+    server_lines: Lines,
+    identities: TempFile,
+    key: test_keys::PrivateKey,
+}
+
+async fn l3_session() -> L3 {
+    let key = test_keys::ed25519();
+    let (device_at_server, at_server) = packet_device(64);
+    let vpn = serde_json::json!({"allow": L3_ALLOW, "l3": true});
+    let (server, server_lines, identities) = configured_server(&key, vpn, |config| {
+        config.vpn = true;
+        config.vpn_l3 = true;
+        config.vpn_device = Some(device_at_server);
+        config.quic = true;
+    })
+    .await;
+    let (device, at_client) = packet_device(64);
+    let strict = chisel_client::vpn::L3Preference::Strict;
+    let (client, lines) = l3_client(&server, &key, strict, device, true).await;
+    let setup = vpn_outcome(&client).await.expect("granted");
+    logged(&lines, "L3 VPN: carrying IPv6 packets").await;
+    let address = setup.address6.expect("an address").to_string();
+    L3 {
+        server,
+        client,
+        at_server,
+        at_client,
+        setup,
+        address,
+        server_lines,
+        identities,
+        key,
+    }
+}
+
+/// The next packet a device is handed.
+async fn delivered(end: &mut DeviceEnd) -> Vec<u8> {
+    timeout(LONG, end.from_tunnel.recv())
+        .await
+        .expect("a packet in time")
+        .expect("the device is open")
+}
+
+/// 0019 §1, §2: a packet that enters one device leaves through the other, unchanged, both
+/// ways; the grant is IPv6 alone for now, with an MTU that holds IPv6's minimum.
+#[tokio::test]
+async fn l3_packets_cross_between_the_two_devices() {
+    let mut l3 = l3_session().await;
+    assert_eq!(l3.setup.address4, None);
+    assert!(
+        l3.setup.routes.iter().all(|r| r.to_string().contains(':')),
+        "{:?}",
+        l3.setup.routes
+    );
+    assert!((1280..1500).contains(&l3.setup.mtu), "mtu {}", l3.setup.mtu);
+    let out = udp6((&l3.address, 1000), ("2001:db8::1", 53), 100);
+    l3.at_client.to_tunnel.send(out.clone()).await.unwrap();
+    assert_eq!(delivered(&mut l3.at_server).await, out);
+    let back = udp6(("2001:db8::1", 53), (&l3.address, 1000), 200);
+    l3.at_server.to_tunnel.send(back.clone()).await.unwrap();
+    assert_eq!(delivered(&mut l3.at_client).await, back);
+    l3.client.close();
+    l3.server.close();
+}
+
+/// 0019 §6: a forged source and a destination outside `allow` never reach the server's
+/// device, and only a reply to a flow the client started reaches the client.
+#[tokio::test]
+async fn l3_drops_what_the_policy_and_the_flows_do_not_admit() {
+    let mut l3 = l3_session().await;
+    let spoofed = udp6(("fd00::99", 1000), ("2001:db8::1", 53), 10);
+    let forbidden = udp6((&l3.address, 1000), ("2001:dead::1", 53), 10);
+    let good = udp6((&l3.address, 1000), ("2001:db8::1", 53), 10);
+    for packet in [spoofed, forbidden, good.clone()] {
+        l3.at_client.to_tunnel.send(packet).await.unwrap();
+    }
+    assert_eq!(delivered(&mut l3.at_server).await, good);
+    let unsolicited = udp6(("2001:db8::1", 53), (&l3.address, 2000), 10);
+    let reply = udp6(("2001:db8::1", 53), (&l3.address, 1000), 10);
+    for packet in [unsolicited, reply.clone()] {
+        l3.at_server.to_tunnel.send(packet).await.unwrap();
+    }
+    assert_eq!(delivered(&mut l3.at_client).await, reply);
+    l3.client.close();
+    l3.server.close();
+}
+
+/// 0019 §7: a packet over the lane's budget is answered at the node whose device sent it
+/// with ICMPv6 "packet too big", and is not carried.
+#[tokio::test]
+async fn l3_answers_an_oversize_packet_with_packet_too_big() {
+    let mut l3 = l3_session().await;
+    let mtu_of = |p: &[u8]| {
+        assert_eq!((p[6], p[40]), (58, 2), "an ICMPv6 packet too big");
+        u32::from_be_bytes(p[44..48].try_into().unwrap()) as usize
+    };
+    let big = udp6((&l3.address, 1000), ("2001:db8::1", 53), 2000);
+    l3.at_client.to_tunnel.send(big).await.unwrap();
+    let answer = delivered(&mut l3.at_client).await;
+    assert!((1280..1500).contains(&mtu_of(&answer)));
+    // The server's side of the same, for a reply of a live flow.
+    let small = udp6((&l3.address, 1000), ("2001:db8::1", 53), 10);
+    l3.at_client.to_tunnel.send(small.clone()).await.unwrap();
+    assert_eq!(delivered(&mut l3.at_server).await, small);
+    let big = udp6(("2001:db8::1", 53), (&l3.address, 1000), 2000);
+    l3.at_server.to_tunnel.send(big).await.unwrap();
+    let answer = delivered(&mut l3.at_server).await;
+    assert!((1280..1500).contains(&mtu_of(&answer)));
+    l3.client.close();
+    l3.server.close();
+}
+
+/// Puts `count` copies of `packet` on `end`'s device and counts what comes back to it.
+async fn answers_to(end: &mut DeviceEnd, packet: Vec<u8>, count: usize) -> usize {
+    let mut answers = 0;
+    for _ in 0..count {
+        end.to_tunnel.send(packet.clone()).await.unwrap();
+        while end.from_tunnel.try_recv().is_ok() {
+            answers += 1;
+        }
+    }
+    let quiet = Duration::from_millis(300);
+    while timeout(quiet, end.from_tunnel.recv()).await.is_ok() {
+        answers += 1;
+    }
+    answers
+}
+
+/// RFC 4443 §2.4(f): a stream of oversize packets draws far fewer "packet too big" than
+/// packets, at either end.
+#[tokio::test]
+async fn l3_rate_limits_packet_too_big() {
+    let mut l3 = l3_session().await;
+    let big = udp6((&l3.address, 1000), ("2001:db8::1", 53), 2000);
+    let answers = answers_to(&mut l3.at_client, big, 1000).await;
+    assert!((1..400).contains(&answers), "client: {answers}");
+    let small = udp6((&l3.address, 1000), ("2001:db8::1", 53), 10);
+    l3.at_client.to_tunnel.send(small.clone()).await.unwrap();
+    assert_eq!(delivered(&mut l3.at_server).await, small);
+    let big = udp6(("2001:db8::1", 53), (&l3.address, 1000), 2000);
+    let answers = answers_to(&mut l3.at_server, big, 1000).await;
+    assert!((1..400).contains(&answers), "server: {answers}");
+    l3.client.close();
+    l3.server.close();
+}
+
+/// A second session of an identity has the first one's address: it gets no L3 mode, and
+/// the first keeps its packets.
+#[tokio::test]
+async fn a_second_session_of_an_identity_gets_no_l3() {
+    use chisel_client::vpn::{L3Mode, L3Preference};
+    let mut l3 = l3_session().await;
+    let (device, _end) = packet_device(16);
+    let auto = L3Preference::Auto;
+    let (second, _) = l3_client(&l3.server, &l3.key, auto, device, true).await;
+    assert_eq!(
+        vpn_outcome(&second).await.expect("granted").mode,
+        L3Mode::Stream
+    );
+    logged(&l3.server_lines, "vpn: L3 unavailable: another session").await;
+    let out = udp6((&l3.address, 1000), ("2001:db8::1", 53), 10);
+    l3.at_client.to_tunnel.send(out.clone()).await.unwrap();
+    assert_eq!(delivered(&mut l3.at_server).await, out);
+    let back = udp6(("2001:db8::1", 53), (&l3.address, 1000), 10);
+    l3.at_server.to_tunnel.send(back.clone()).await.unwrap();
+    assert_eq!(delivered(&mut l3.at_client).await, back);
+    second.close();
+    l3.client.close();
+    l3.server.close();
+}
+
+/// 0019 §6: a reload that takes `vpn.l3` away closes the lane.
+#[tokio::test]
+async fn a_reload_that_withdraws_l3_closes_the_lane() {
+    let l3 = l3_session().await;
+    let line = l3.key.public_key().to_openssh().unwrap();
+    let alice = serde_json::json!({"alice": {"keys": [line], "remotes": ["*"],
+        "vpn": {"allow": L3_ALLOW}}});
+    std::fs::write(l3.identities.path(), alice.to_string()).unwrap();
+    logged(&l3.server_lines, "vpn: L3 lane closed").await;
+    l3.client.close();
+    l3.server.close();
+}
+
+/// A client with no packet device has nothing to carry packets on: stream mode, or under
+/// `strict` an error.
+#[tokio::test]
+async fn l3_needs_a_packet_device_at_both_ends() {
+    use chisel_client::vpn::{L3Mode, L3Preference};
+    let key = test_keys::ed25519();
+    // A server with `--vpn-l3` and no device.
+    let vpn = serde_json::json!({"allow": L3_ALLOW, "l3": true});
+    let (server, _, _file) = configured_server(&key, vpn.clone(), |config| {
+        config.vpn = true;
+        config.vpn_l3 = true;
+        config.quic = true;
+    })
+    .await;
+    let (device, _end) = packet_device(16);
+    let auto = L3Preference::Auto;
+    let (client, lines) = l3_client(&server, &key, auto, device, true).await;
+    assert_eq!(
+        vpn_outcome(&client).await.expect("granted").mode,
+        L3Mode::Stream
+    );
+    logged(&lines, "L3 VPN unavailable").await;
+    client.close();
+    server.close();
 }

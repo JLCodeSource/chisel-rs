@@ -379,6 +379,12 @@ request.
 3. **L3: IPv6 packets over a datagram lane, routing only** (§2, §4): the lane registration (shared with
    0018 D1, crs-ueue), server TUN through the helper, MTU from the datagram budget, "too big" generation,
    the client side. The first benchmark (§10).
+   *Built (crs-2oa0, B-501, [numbers](../bench/vpn-l3.md)). Where it differs from §2: the datagram's
+   prefix is the **4-byte flow id** of B-417, not a one-byte varint lane id, which would collide with
+   the flow ids on the same connection, so the inner MTU is `max_datagram_size() - 4`. The server's
+   TUN is passed in with `--vpn-tun-fd`, as on the client; no launcher of the helper ships yet.
+   The MTU is fixed when the mode is granted; a budget that later falls
+   below 1280 drops the packets over it, unanswered. `--quic-mtu-ceiling` and MSS clamping are not built.*
 4. **L4: IPv4, the pool and NAT** (§4): the helper's `forward` and `nat` commands with `--allow-nat`,
    `--vpn-l3-nat`, masquerade, operator documentation.
 5. **L5: Policy per packet in full** (§6): `allow`, internal addresses including the server's own, reach

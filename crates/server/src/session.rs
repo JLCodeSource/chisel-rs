@@ -165,6 +165,8 @@ pub struct Options {
     pub vpn_offers: Option<Arc<crate::vpn::Offers>>,
     /// `--vpn-l3` (decision 0019 §8): the L3 mode may be granted.
     pub vpn_l3: bool,
+    /// The L3 mode's device and its sessions. `None`: the mode is granted to nobody.
+    pub vpn_l3_hub: Option<Arc<crate::l3::Hub>>,
     /// `--quic` (decision 0008, amendment 1): the QUIC listener. `None`: no QUIC path.
     pub quic: Option<Arc<crate::quic::Quic>>,
     /// `CHISEL_UDP_MAX_SIZE`, `_MAX_CONNS` and `_DEADLINE`: the limits of UDP forwarding on
@@ -236,6 +238,7 @@ impl Default for Options {
             vpn_dns: Vec::new(),
             vpn_offers: None,
             vpn_l3: false,
+            vpn_l3_hub: None,
             quic: None,
             udp: Limits::default(),
             tls: None,
@@ -496,6 +499,7 @@ where
             phase: Phase::AwaitingConfig,
             agreed: Extensions::default(),
             vpn_mtu: None,
+            l3: Default::default(),
             packets_open: false,
             udp_flows: Arc::default(),
             live_flows: Default::default(),
@@ -660,6 +664,9 @@ struct ChiselHandler {
     agreed: Extensions,
     /// The packet-channel MTU once `vpn-setup@D` has succeeded (decision 0007 §2.1).
     vpn_mtu: Option<usize>,
+    /// The session's L3 mode: its address once `vpn-setup@D` has granted it, until its lane
+    /// takes it (decision 0019 §2).
+    l3: crate::l3::Owned,
     /// Whether this session's one packet channel was opened (§2.2).
     packets_open: bool,
     /// This session's open `vpn-udp@D` flows, capped by `CHISEL_UDP_MAX_CONNS` (§4).
@@ -1183,6 +1190,7 @@ impl ChiselHandler {
             identity: self.identity.clone(),
             user: self.user.clone(),
             conns: self.conns.clone(),
+            l3: self.l3.0.clone(),
         };
         let serve: crate::quic::Serve = Arc::new(move |incoming| {
             tokio::spawn(serve_quic_stream(exit.clone(), incoming));
@@ -1233,7 +1241,7 @@ impl ChiselHandler {
     }
 
     /// `vpn-setup@D` (0007 §2.1): grant routes within the identity's policy, or refuse.
-    fn vpn_setup(&mut self, payload: &[u8]) -> GlobalRequestReply {
+    async fn vpn_setup(&mut self, payload: &[u8]) -> GlobalRequestReply {
         let (id, who) = (self.id, self.who());
         let grant = self.vpn_grant();
         let name = self.identity.as_ref().map_or("", |p| p.name.as_str());
@@ -1254,15 +1262,17 @@ impl ChiselHandler {
                 offerers.iter().map(|(n, p)| (n.as_str(), p)).collect();
             g.policy.split_dns(&offerers, &g.global)
         };
-        // Decision 0019 §8: L3 needs the server's flag, the identity's `vpn.l3` and an attached
-        // QUIC connection; any one missing answers `stream`.
         let requested = serde_json::from_slice::<vpn::SetupRequest>(payload)
             .ok()
             .and_then(|r| r.mode);
-        let served_l3 = self.options.vpn_l3
-            && self.agreed.version(l3::CAPABILITY.name).is_some()
-            && self.quic.is_some()
-            && grant.as_ref().is_some_and(|g| g.policy.l3);
+        // An L3 session opens no packet channel and no flow (0019 §8), which a second setup
+        // after its lane would allow.
+        if !self.l3.0.renew() {
+            let why = "L3 already served on this session";
+            info!(self.options.log, "session#{id}: vpn: refused {who}: {why}");
+            self.vpn_mtu = None;
+            return GlobalRequestReply::Failure(why.into());
+        }
         match crate::vpn::setup(
             grant.as_ref().map(|g| &g.policy),
             grant.as_ref().and_then(|g| g.addresses),
@@ -1272,10 +1282,13 @@ impl ChiselHandler {
         )
         .map(|mut reply| {
             reply.split = grant.as_ref().map(split).unwrap_or_default();
-            reply.mode = l3::grant(requested, served_l3);
             reply
         }) {
-            Ok(reply) => {
+            Ok(mut reply) => {
+                let policy_l3 = grant.as_ref().is_some_and(|g| g.policy.l3);
+                let served =
+                    requested == Some(l3::Mode::L3) && policy_l3 && self.grant_l3(&mut reply).await;
+                reply.mode = l3::grant(requested, served);
                 info!(
                     self.options.log,
                     "session#{id}: vpn: granted routes {} (mtu {}){} to {who}",
@@ -1283,7 +1296,8 @@ impl ChiselHandler {
                     reply.mtu,
                     crate::vpn::addresses_note(&reply)
                 );
-                self.vpn_mtu = Some(reply.mtu);
+                // An L3 session opens no packet channel and no flow (0019 §8).
+                self.vpn_mtu = (!served).then_some(reply.mtu);
                 GlobalRequestReply::Success(serde_json::to_vec(&reply).expect("serialises"))
             }
             Err(e) => {
@@ -1292,6 +1306,57 @@ impl ChiselHandler {
                 GlobalRequestReply::Failure(e.into_bytes())
             }
         }
+    }
+
+    /// Grant the L3 mode to the session asking for it (decision 0019 §2, §8), when the server
+    /// has its flag and its device, the client's QUIC connection is attached and can carry
+    /// IPv6's minimum MTU, and the identity has an IPv6 address and route: `reply` is then
+    /// narrowed to IPv6, with the lane's MTU.
+    async fn grant_l3(&self, reply: &mut vpn::SetupReply) -> bool {
+        /// How long a QUIC attach, and then path-MTU discovery, are waited for.
+        const WAIT: Duration = Duration::from_secs(1);
+        let (Some(hub), true) = (&self.options.vpn_l3_hub, self.options.vpn_l3) else {
+            return false;
+        };
+        if self.agreed.version(l3::CAPABILITY.name).is_none() || self.quic.is_none() {
+            return false;
+        }
+        let refused = |why: &str| {
+            info!(
+                self.options.log,
+                "session#{}: vpn: L3 unavailable: {why}", self.id
+            );
+            false
+        };
+        let routes: Vec<_> = reply
+            .routes
+            .iter()
+            .filter(|r| r.addr().is_ipv6())
+            .copied()
+            .collect();
+        let Some(IpAddr::V6(address)) = reply.address6.map(|a| a.addr()) else {
+            return refused("no IPv6 address");
+        };
+        if routes.is_empty() {
+            return refused("no IPv6 route");
+        }
+        let mut paths = self.quic_path.subscribe();
+        let attached = tokio::time::timeout(WAIT, paths.wait_for(Option::is_some)).await;
+        let Some(path) = attached.ok().and_then(|p| p.ok()?.clone()) else {
+            return refused("no QUIC connection is attached");
+        };
+        let budget = path.settle_budget(WAIT).await.unwrap_or(0);
+        if budget < chisel_tunnel::l3::MIN_MTU {
+            return refused("the path's datagrams are too small for IPv6");
+        }
+        let Some(claim) = hub.claim(address) else {
+            return refused("another session has this identity's address");
+        };
+        reply.mtu = hub.mtu().map_or(budget, |mtu| mtu.min(budget));
+        reply.routes = routes;
+        reply.address4 = None;
+        self.l3.0.hold(claim);
+        true
     }
 
     /// `vpn-disc@D` (0013 §16.8): an offering client's relay (`offer`) sends the answers it let
@@ -2147,7 +2212,7 @@ impl Handler for ChiselHandler {
         if self.phase == Phase::Configured
             && self.vpn_wire_name(vpn::SETUP).as_deref() == Some(name)
         {
-            return Ok(self.vpn_setup(data));
+            return Ok(self.vpn_setup(data).await);
         }
         #[cfg(feature = "ext")]
         if self.phase == Phase::Configured
@@ -2353,6 +2418,10 @@ async fn serve_quic_stream(exit: QuicExit, incoming: chisel_tunnel::quic::Incomi
     let (options, id) = (&exit.options, exit.id);
     let dest = incoming.dest.clone();
     debug!(options.log, "session#{id}: QUIC stream to {dest}");
+    if let Some(lane) = incoming.lane_name() {
+        let lane = lane.to_owned();
+        return serve_lane(exit, incoming, &lane).await;
+    }
     match judge(options, id, &exit.identity, &exit.user, &dest) {
         Err(text) => incoming.refuse(text).await,
         Ok(Exit::Udp(addr)) => {
@@ -2393,6 +2462,27 @@ async fn serve_quic_stream(exit: QuicExit, incoming: chisel_tunnel::quic::Incomi
     }
 }
 
+/// A packet lane a session asks for (decision 0019 §2): the L3 lane, once, for a session
+/// that was granted the mode.
+async fn serve_lane(exit: QuicExit, incoming: chisel_tunnel::quic::Incoming, lane: &str) {
+    let (options, id) = (&exit.options, exit.id);
+    let claim = (lane == l3::LANE).then(|| exit.l3.take()).flatten();
+    let (Some(claim), Some(hub), Some(principal), Some(ids)) = (
+        claim,
+        options.vpn_l3_hub.clone(),
+        &exit.identity,
+        options.identities.clone(),
+    ) else {
+        return incoming.refuse("no such lane for this session").await;
+    };
+    let policy = LivePolicy::new(ids, &principal.name).refusing_offers(options.vpn_offers.clone());
+    let Ok(lane) = incoming.accept_lane().await else {
+        return;
+    };
+    let prefix = format!("session#{id}: vpn");
+    hub.serve(lane, claim, policy, &options.log, &prefix).await;
+}
+
 /// What a session's QUIC streams need to be served as its channels are.
 #[derive(Clone)]
 struct QuicExit {
@@ -2401,6 +2491,7 @@ struct QuicExit {
     identity: Option<Principal>,
     user: Option<User>,
     conns: Arc<ConnCount>,
+    l3: crate::l3::SessionL3,
 }
 
 #[cfg(test)]

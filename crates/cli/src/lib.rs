@@ -135,7 +135,9 @@ mod ext_is_off_by_default {}
 /// A chisel server: Go's `server` package. Needs the `server` feature (on by default).
 #[cfg(feature = "server")]
 pub mod server {
-    pub use chisel_server::{Config, Error, Server, TlsConfig, User};
+    pub use chisel_server::{
+        Config, DeviceEnd, Error, PacketDevice, Server, TlsConfig, User, packet_device,
+    };
 }
 
 /// A chisel client: Go's `client` package. Needs the `client` feature (on by default).

@@ -17,6 +17,9 @@ pub const CAPABILITY: Capability = Capability {
     wire_names: false,
 };
 
+/// The name of the QUIC datagram lane an L3 session's packets ride (0019 §2).
+pub const LANE: &str = "l3";
+
 /// How a VPN session carries its traffic (0019 §1): fixed for the session.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
