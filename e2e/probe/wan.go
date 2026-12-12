@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"sort"
 	"strconv"
@@ -118,8 +119,8 @@ func hole(args []string) error {
 }
 
 // train [-n N] [-interval D] [-wait D] DST: sends N datagrams to a `probe serve` UDP echo, D
-// apart, waits for the stragglers, and prints one line: sent, received (duplicates counted once)
-// and the median round trip in microseconds.
+// apart, waits for the stragglers, and prints one line: sent, received (duplicates counted once),
+// duplicates, overtaking (see countArrivals) and the median round trip in microseconds.
 func train(args []string) error {
 	fs := flag.NewFlagSet("train", flag.ExitOnError)
 	n := fs.Int("n", 20, "datagrams to send")
@@ -159,14 +160,23 @@ func train(args []string) error {
 		time.Sleep(*interval)
 	}
 	seen := map[int64]int64{}
+	var arrivals []int
 	deadline := time.After(*wait)
 collect:
-	for len(seen) < *n {
+	for {
+		// Once every datagram is answered, only copies can still be on their way.
+		var quiet <-chan time.Time
+		if len(seen) == *n {
+			quiet = time.After(500 * time.Millisecond)
+		}
 		select {
 		case r := <-rtt:
+			arrivals = append(arrivals, int(r[0]))
 			if _, dup := seen[r[0]]; !dup {
 				seen[r[0]] = r[1]
 			}
+		case <-quiet:
+			break collect
 		case <-deadline:
 			break collect
 		}
@@ -180,8 +190,34 @@ collect:
 	if len(all) > 0 {
 		median = all[len(all)/2]
 	}
-	fmt.Printf("sent=%d received=%d median_us=%d\n", *n, len(seen), median)
+	received, duplicates, overtaking := countArrivals(arrivals)
+	fmt.Printf("sent=%d received=%d duplicates=%d overtaking=%d median_us=%d\n",
+		*n, received, duplicates, overtaking, median)
 	return nil
+}
+
+// countArrivals reads the sequence numbers in the order their answers came: received is the
+// datagrams answered, duplicates the answers beyond a datagram's first, and overtaking the
+// datagrams whose first answer came before that of one sent earlier, which is what netem's
+// reordering does to the datagrams it sends at once.
+func countArrivals(arrivals []int) (received, duplicates, overtaking int) {
+	first := make([]int, 0, len(arrivals))
+	seen := map[int]bool{}
+	for _, seq := range arrivals {
+		if seen[seq] {
+			duplicates++
+			continue
+		}
+		seen[seq] = true
+		first = append(first, seq)
+	}
+	for i, least := len(first)-1, math.MaxInt; i >= 0; i-- {
+		if first[i] > least {
+			overtaking++
+		}
+		least = min(least, first[i])
+	}
+	return len(first), duplicates, overtaking
 }
 
 // sink PORT: accepts one TCP connection, reads it to the end and prints how many bytes came and

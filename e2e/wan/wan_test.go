@@ -41,7 +41,7 @@ func TestRTTIsTwiceTheOneWayDelay(t *testing.T) {
 func TestNetemArgsCarryDelayJitterLossReorderAndDuplication(t *testing.T) {
 	p := Profile{Name: "x", DelayMs: 60, JitterMs: 40, LossPct: 3, ReorderPct: 2, DuplicatePct: 0.1}
 	got := strings.Join(p.NetemArgs(), " ")
-	want := "delay 60ms 40ms loss 3% reorder 2% 50% duplicate 0.1%"
+	want := "delay 60ms 40ms loss 3% reorder 2% duplicate 0.1%"
 	if got != want {
 		t.Fatalf("netem args = %q, want %q", got, want)
 	}

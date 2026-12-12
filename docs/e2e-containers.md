@@ -140,6 +140,11 @@ towards the WAN is shaped at the profile's up rate, what goes towards the LAN at
 so the round trip crosses the delay twice and a datagram with its echo loses about twice the
 profile's loss. `netem` shapes UDP and QUIC as it shapes TCP.
 
+Reordering is `netem`'s own: that share of packets is sent at once, ahead of those still waiting
+out the delay. It takes no correlation, because `netem`'s correlated random number is bunched
+around the middle of its range: with a 50% correlation, 2% or 5% of reordering never happens
+(crs-ckaw). Jitter reorders packets by itself as well, on top of the profile's share.
+
 NAT is `iptables` on the router, for the one host behind it:
 
 | Type | Mapping | Who can send in | How |
@@ -157,6 +162,12 @@ rule is gone.
 | `TestWanLossShowsUpAsInTheProfile` | An unshaped link loses nothing; with 5% loss each way, about 9.75% of 1000 echoed datagrams are lost. |
 | `TestWanTheRateLimitCapsThroughput` | TCP goodput through an 8 Mbit/s `tbf` is between 5 and 8.8 Mbit/s. |
 | `TestWanNatTypesDecideWhoCanReachAHostBehindThem` | Behind a full-cone NAT a datagram from another port of the server and from another address (`peer-b`, behind `nat-b`) reaches the host; behind a port-restricted or symmetric NAT it does not, while a packet from the exact address the host sent to always does. A symmetric NAT gives the same source port two different mappings for two destinations; the others give one. |
+| `TestWanMobileProfilesHaveTheirRoundTripAndLoss` | With the whole of `4g` or `congested-4g` on the link, the median round trip of 4000 datagrams is the profile's RTT within its jitter and a margin, and the share lost is 0.5 to 1.6 times what two crossings give (1.0% and 5.9%). |
+| `TestWanMobileProfilesCapBothDirections` | TCP goodput up (peer to `pub`) and down (`pub` to peer, through a full-cone NAT) is between 60% and 105% of the profile's rate. Delay only: TCP under loss or reordering would be limited by them, not by the rate. |
+| `TestWanReorderingAndDuplicationOnTheirOwn` | With delay plus reordering and duplication only (each alone at 5%, and each mobile profile's figures), no datagram of 10000 is lost, the share whose answer overtakes an earlier one's is 0.5 to 1.6 times what two crossings give, and the share of extra copies 0.3 to 2 times. A profile with no duplication gets none. |
+
+The tolerances are several standard deviations of the binomial counts, so a run does not fail by
+chance, and still far from zero or double: an effect that is off or applied twice fails.
 
 Not covered yet, and filed as follow-ons of crs-sh8q: replay of recorded cellular traces, a
 browser container, and the latency bench lane.
