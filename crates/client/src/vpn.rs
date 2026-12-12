@@ -374,8 +374,7 @@ impl PacketDevice {
     /// carries bigger segments; `0` leaves it unsaid.
     #[must_use]
     pub fn with_mtu(self, mtu: usize) -> PacketDevice {
-        let _ = mtu;
-        self
+        PacketDevice { mtu, ..self }
     }
 
     /// The device's own MTU, `0` when it has not said.

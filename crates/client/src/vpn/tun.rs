@@ -369,6 +369,7 @@ impl Tun {
     /// a Tokio runtime.
     pub fn into_device(self, capacity: usize) -> io::Result<(PacketDevice, TunTasks)> {
         let (device, end) = packet_device(capacity);
+        let device = device.with_mtu(self.mtu);
         Ok((device, self.pump(end)?))
     }
 

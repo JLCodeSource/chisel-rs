@@ -40,11 +40,19 @@ use crate::log::debug;
 
 /// The device MTU when the config names none (§6).
 const DEVICE_MTU: usize = 1500;
+/// The least a stack MTU can be (RFC 791's smallest datagram every host takes), and the most an IP
+/// packet can hold.
+const MIN_STACK_MTU: usize = 576;
+const MAX_IP_PACKET: usize = 65535;
+
 /// The MTU the stack's TCP uses: the device's own when it says (`device`, kept to what an IP
 /// packet can be and above a minimal one), else the configured one, else the default (§6).
 fn stack_mtu(configured: usize, device: usize) -> usize {
-    let _ = device;
-    if configured == 0 { DEVICE_MTU } else { configured }
+    match (device, configured) {
+        (0, 0) => DEVICE_MTU,
+        (0, configured) => configured,
+        (device, _) => device.clamp(MIN_STACK_MTU, MAX_IP_PACKET),
+    }
 }
 
 /// Each TCP socket's buffers, each way.
