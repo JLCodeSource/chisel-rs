@@ -1,6 +1,7 @@
 """scripts/risk-tier: how much to run locally before a push, from the changed paths (crs-7tgq).
 
-T0 docs, T1 tooling, T2 one crate's contained code, T3 everything with `make ratchet` once.
+T0 docs, T1 tooling, T2 one crate's (or the GUI frontend's) contained code, T3 everything with
+`make ratchet` once.
 The tier of a change is the highest tier of its paths, and CI runs the same whatever it says.
 """
 
@@ -110,6 +111,18 @@ class Tiers(unittest.TestCase):
     def test_a_path_nobody_classified_is_t3(self):
         self.check("T3", "something/new.bin", "fuzz/fuzz_targets/remote.rs", "e2e/main_test.go")
 
+    def test_the_gui_frontend_is_contained_code_and_its_docs_are_docs(self):
+        # apps/gui is an npm package with its own lock file (crs-jnep.3): nothing in the
+        # workspace builds against it, so its code and its dependencies are contained.
+        self.check("T2", "apps/gui/src/lib/components/Button.svelte", "apps/gui/package-lock.json",
+                   "apps/gui/package.json", "apps/gui/.gitignore", "apps/gui/tests/e2e/catalogue.spec.ts")
+        self.check("T0", "apps/gui/README.md")
+
+    def test_the_gui_with_a_crate_takes_the_crate_s_tier(self):
+        gui = "apps/gui/src/lib/shell/Shell.svelte"
+        self.assertEqual(tier(gui, "crates/server/src/watch.rs"), "T2")
+        self.assertEqual(tier(gui, "crates/tunnel/src/ssh.rs"), "T3")
+
     def test_mixed_changes_take_the_higher_tier(self):
         self.assertEqual(tier("README.md", "scripts/ci-gate"), "T1")
         self.assertEqual(tier("README.md", "crates/server/src/watch.rs"), "T2")
@@ -167,6 +180,30 @@ class Commands(unittest.TestCase):
             LOCKED + f"cargo test {crates}",
         )
         self.assert_does_not_run(cmds, "chisel-rs-core", "make ratchet", "go -C")
+
+    def test_t2_for_the_gui_runs_its_own_checks_and_no_cargo(self):
+        cmds = commands("apps/gui/src/lib/components/Button.svelte")
+        self.assert_runs(
+            cmds,
+            "zizmor",
+            "scripts/commit-lint origin/dev HEAD",
+            LOCKED + "npm --prefix apps/gui ci",
+            "npm --prefix apps/gui run lint",
+            "npm --prefix apps/gui run check",
+            "npm --prefix apps/gui test",
+            LOCKED + "npm --prefix apps/gui run build",
+            LOCKED + "npm --prefix apps/gui run test:e2e",
+        )
+        self.assert_does_not_run(cmds, "cargo", "make ratchet", "go -C")
+
+    def test_the_gui_checks_run_only_when_the_gui_changed(self):
+        gui = "apps/gui/src/lib/shell/Shell.svelte"
+        self.assert_runs(commands(gui, "crates/server/src/watch.rs"), "npm --prefix apps/gui test",
+                         "cargo test -p")
+        self.assert_runs(commands(gui, "crates/tunnel/src/ssh.rs"), "npm --prefix apps/gui test",
+                         "make ratchet")
+        self.assert_does_not_run(commands("crates/tunnel/src/ssh.rs"), "npm")
+        self.assert_does_not_run(commands("crates/server/src/watch.rs"), "npm")
 
     def test_t3_runs_everything_with_the_ratchet_once(self):
         cmds = commands("crates/tunnel/src/ssh.rs")
