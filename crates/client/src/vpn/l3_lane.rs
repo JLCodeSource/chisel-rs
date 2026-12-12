@@ -4,11 +4,13 @@
 //! the mode never changes mid-session (§3).
 
 use std::net::IpAddr;
+use std::time::Instant;
 
 use chisel_core::log::Logger;
 use chisel_core::vpn::l3::LANE;
-use chisel_tunnel::l3::{Parsed, Protocols, parse, send_or_answer};
+use chisel_tunnel::l3::{ErrorLimit, Parsed, Protocols, below_minimum, parse, send_or_answer};
 use chisel_tunnel::quic_flows::Lane;
+use chisel_tunnel::quic_flows::Sent;
 
 use super::{PacketDevice, VpnSetup};
 use crate::connect::QuicSlot;
@@ -44,12 +46,23 @@ pub(super) async fn run(mut lane: Lane, device: &PacketDevice, setup: &VpnSetup,
     );
     let mut outgoing = device.outgoing().lock().await;
     let mut open = true;
+    let mut errors = ErrorLimit::new(Instant::now());
+    let mut narrowed = false;
     loop {
         tokio::select! {
             packet = outgoing.recv() => {
                 let Some(packet) = packet else { return };
-                if let (_, Some(answer)) = send_or_answer(&lane, &packet) {
+                let allow = || errors.allow(Instant::now());
+                let (sent, answer) = send_or_answer(&lane, &packet, allow);
+                if let Some(answer) = answer {
                     let _ = device.incoming().try_send(answer);
+                }
+                if !narrowed && sent == Sent::TooBig && below_minimum(&lane) {
+                    narrowed = true;
+                    info!(
+                        log,
+                        "VPN: L3 path too small for IPv6 now: packets over its datagrams are dropped"
+                    );
                 }
             }
             packet = lane.recv(), if open => match packet {

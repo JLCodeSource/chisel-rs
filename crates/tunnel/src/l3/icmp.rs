@@ -3,7 +3,7 @@
 //! is generated at the TUN, so nothing on the way can filter it.
 
 use std::net::{IpAddr, Ipv6Addr};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chisel_core::vpn::icmp::icmpv6_packet;
 
@@ -17,10 +17,14 @@ const PACKET_TOO_BIG: u8 = 2;
 const FIRST_INFORMATIONAL: u8 = 128;
 
 /// The "packet too big" answering `packet`, which is over `mtu`: from its destination to its
-/// source, quoting as much of it as 1280 bytes hold. `None` when there is to be no answer
-/// (RFC 4443 §2.4): it is not a valid IPv6 packet, it is itself an ICMPv6 error, or its
-/// source or destination is not one host. IPv4 is slice L4's.
+/// source, quoting as much of it as 1280 bytes hold. `None` when there is to be no answer:
+/// `mtu` is under 1280, which a host ignores (RFC 8201 §4), or (RFC 4443 §2.4) it is not a
+/// valid IPv6 packet, it is itself an ICMPv6 error, or its source or destination is not one
+/// host. IPv4 is slice L4's.
 pub fn too_big(packet: &[u8], mtu: u32) -> Option<Vec<u8>> {
+    if (mtu as usize) < MIN_MTU {
+        return None;
+    }
     let parsed = parse(packet).ok()?;
     let (IpAddr::V6(src), IpAddr::V6(dst)) = (parsed.src, parsed.dst) else {
         return None;
@@ -40,7 +44,10 @@ pub fn too_big(packet: &[u8], mtu: u32) -> Option<Vec<u8>> {
 /// How many ICMPv6 errors a node may write (RFC 4443 §2.4(f)): a token bucket, so a source of
 /// oversize packets cannot draw an error for each.
 #[derive(Debug)]
-pub struct ErrorLimit;
+pub struct ErrorLimit {
+    /// When the bucket is full again: each error written puts it one interval further off.
+    full_at: Instant,
+}
 
 impl ErrorLimit {
     /// The most errors at once.
@@ -49,23 +56,40 @@ impl ErrorLimit {
     pub const PER_SECOND: u32 = 100;
 
     /// A full bucket at `now`.
-    pub fn new(_now: Instant) -> ErrorLimit {
-        ErrorLimit
+    pub fn new(now: Instant) -> ErrorLimit {
+        ErrorLimit { full_at: now }
     }
 
     /// Whether an error may be written at `now`; it is then counted as written.
-    pub fn allow(&mut self, _now: Instant) -> bool {
-        true
+    pub fn allow(&mut self, now: Instant) -> bool {
+        let interval = Duration::from_secs(1) / Self::PER_SECOND;
+        let full_at = self.full_at.max(now);
+        let allowed = full_at - now <= interval * (Self::BURST - 1);
+        if allowed {
+            self.full_at = full_at + interval;
+        }
+        allowed
     }
 }
 
 /// Sends `packet` on `lane`; one over the lane's budget is not sent, and its "packet too big"
-/// comes back for the device it came from.
-pub fn send_or_answer(lane: &Lane, packet: &[u8]) -> (Sent, Option<Vec<u8>>) {
+/// comes back for the device it came from, when `allow` lets one more error be written.
+pub fn send_or_answer(
+    lane: &Lane,
+    packet: &[u8],
+    allow: impl FnOnce() -> bool,
+) -> (Sent, Option<Vec<u8>>) {
     let sent = lane.send(packet);
     let answer = (sent == Sent::TooBig)
         .then(|| u32::try_from(lane.max_packet()?).ok())
         .flatten()
-        .and_then(|mtu| too_big(packet, mtu));
+        .and_then(|mtu| too_big(packet, mtu))
+        .filter(|_| allow());
     (sent, answer)
+}
+
+/// Whether the path has shrunk so far that `lane` no longer carries IPv6's minimum MTU: what
+/// is over its budget can then only be dropped.
+pub fn below_minimum(lane: &Lane) -> bool {
+    lane.max_packet().is_some_and(|max| max < MIN_MTU)
 }

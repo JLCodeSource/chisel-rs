@@ -12,7 +12,9 @@ use std::time::Instant;
 
 use chisel_core::log::Logger;
 use chisel_core::prefix::Prefix;
-use chisel_tunnel::l3::{Engine, Limits, Protocols, Sources, send_or_answer};
+use chisel_tunnel::l3::{
+    Engine, ErrorLimit, Limits, Protocols, Sources, below_minimum, send_or_answer,
+};
 use chisel_tunnel::quic_flows::{Lane, Sent};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
@@ -20,6 +22,9 @@ use tokio::task::AbortHandle;
 use crate::PacketDevice;
 use crate::log::info;
 use crate::vpn::LivePolicy;
+
+/// Logged once by a lane whose path shrank under IPv6's minimum.
+const NARROWED: &str = "L3 path too small for IPv6 now: packets over its datagrams are dropped";
 
 /// Packets waiting for one session's lane before the newest are dropped.
 const SESSION_QUEUE: usize = 1024;
@@ -102,6 +107,8 @@ impl Drop for Owned {
 pub(crate) struct Hub {
     device: PacketDevice,
     peers: Peers,
+    /// The ICMPv6 errors written to the device, for every session together.
+    errors: Mutex<ErrorLimit>,
     reader: AbortHandle,
 }
 
@@ -119,6 +126,7 @@ impl Hub {
         Arc::new(Hub {
             device,
             peers,
+            errors: Mutex::new(ErrorLimit::new(Instant::now())),
             reader,
         })
     }
@@ -160,6 +168,7 @@ impl Hub {
         let sources = Sources::new(vec![Prefix::host(IpAddr::V6(claim.address))]);
         let mut engine = Engine::new(sources, Protocols::default(), Limits::default());
         let (mut sent, mut received, mut dropped) = (0u64, 0u64, 0u64);
+        let mut narrowed = false;
         info!(log, "{prefix}: L3 lane open");
         while policy.l3() {
             tokio::select! {
@@ -185,13 +194,20 @@ impl Hub {
                         dropped += 1;
                         continue;
                     }
-                    let (outcome, answer) = send_or_answer(&lane, &packet);
+                    let allow = || self.errors.lock().unwrap().allow(Instant::now());
+                    let (outcome, answer) = send_or_answer(&lane, &packet, allow);
                     if let Some(answer) = answer {
                         self.deliver(answer);
                     }
                     match outcome {
                         Sent::Sent => received += 1,
-                        Sent::TooBig => dropped += 1,
+                        Sent::TooBig => {
+                            dropped += 1;
+                            if !narrowed && below_minimum(&lane) {
+                                narrowed = true;
+                                info!(log, "{prefix}: {NARROWED}");
+                            }
+                        }
                         Sent::Closed => break,
                     }
                 }

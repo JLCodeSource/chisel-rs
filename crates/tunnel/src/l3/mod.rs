@@ -22,7 +22,7 @@ pub mod icmp;
 
 pub use flows::{FlowTable, Limits};
 pub use header::{DropReason, Parsed, Protocols, Sources, parse};
-pub use icmp::{ErrorLimit, send_or_answer, too_big};
+pub use icmp::{ErrorLimit, below_minimum, send_or_answer, too_big};
 
 /// The smallest MTU an L3 session runs with: IPv6's minimum (decision 0019 §2). A path whose
 /// datagrams cannot carry it gets no L3 session.
