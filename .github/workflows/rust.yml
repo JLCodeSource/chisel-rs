@@ -241,7 +241,7 @@ jobs:
       - id: filter
         env:
           EVENT: ${{ github.event_name }}
-          BEFORE: ${{ github.event.before }}
+          BEFORE: ${{ github.event.before || github.event.merge_group.base_sha }}
           PATHS: '["apps/control-plane/**", ".github/workflows/rust.yml"]'
         run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
 
