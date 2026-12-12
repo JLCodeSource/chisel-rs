@@ -1,4 +1,4 @@
-# 0018: Direct paths between nodes (v0.5)
+# 0018: Direct paths between nodes (v0.7)
 
 Status: proposed (bead crs-2iw4, label design, release v0.7). The maintainer answered all eight open
 questions on 2026-12-12 ([decision log](#decision-log)); [Amendment 1](#amendment-1-mesh-resilience) adds
@@ -277,7 +277,10 @@ unchanged; an introducer that substitutes a key, an address or wider rules gets 
 - A pair that opts in to mesh resilience outlives its introducer, and the introducer's revocation of it is no
   longer bounded in time ([Amendment 1](#amendment-1-mesh-resilience)).
 
-## Open questions for review, with a recommendation each
+## Open questions and the maintainer's decisions
+
+All eight are answered: each question below keeps its recommendation, and the [decision log](#decision-log)
+says what was decided.
 
 1. **What does `--direct` share by default?** `ipv6,reflexive`, or nothing until `--direct-share` is given.
    **Recommendation: `ipv6,reflexive`.** They are addresses the peer sees on connecting anyway; `local`,

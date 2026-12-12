@@ -1,4 +1,4 @@
-# 0009: HTTP/3 MASQUE transport (CONNECT-UDP, CONNECT-IP) as an extension (v0.3)
+# 0009: HTTP/3 MASQUE transport (CONNECT-UDP, CONNECT-IP) as an extension (v0.8)
 
 Status: proposed (bead crs-10g.13, epic crs-10g), scheduled for release v0.8 (the maintainer,
 2026-12-12; [decision log](#decision-log)). Design only; the orchestrator reviews it before a spike or any
