@@ -76,29 +76,37 @@ func natOn(t *testing.T, router, wanIP, peer string, kind wan.Nat) {
 	t.Cleanup(reset)
 }
 
-// train sends n UDP echoes from svc to the probe target at dst, interval apart, and returns what
-// came back: the count and the median round trip.
+// trainResult is what `probe train` reports: the datagrams sent and answered, and the median
+// round trip of the answers.
 type trainResult struct {
 	sent, received int
 	median         time.Duration
 }
 
+// parseTrain reads the key=value line `probe train` prints.
+func parseTrain(out string) trainResult {
+	var r trainResult
+	for _, kv := range strings.Fields(out) {
+		k, v, _ := strings.Cut(kv, "=")
+		n, _ := strconv.Atoi(v)
+		switch k {
+		case "sent":
+			r.sent = n
+		case "received":
+			r.received = n
+		case "median_us":
+			r.median = time.Duration(n) * time.Microsecond
+		}
+	}
+	return r
+}
+
+// train sends n UDP echoes from svc to the probe target at dst, interval apart, and returns what
+// came back.
 func train(t *testing.T, svc, dst string, n int, interval time.Duration) trainResult {
 	t.Helper()
 	out := must(t, svc, "probe", "train", "-n", strconv.Itoa(n), "-interval", interval.String(), "-wait", "3s", dst)
-	r := trainResult{}
-	for _, kv := range strings.Fields(out) {
-		k, v, _ := strings.Cut(kv, "=")
-		switch k {
-		case "sent":
-			r.sent, _ = strconv.Atoi(v)
-		case "received":
-			r.received, _ = strconv.Atoi(v)
-		case "median_us":
-			us, _ := strconv.Atoi(v)
-			r.median = time.Duration(us) * time.Microsecond
-		}
-	}
+	r := parseTrain(out)
 	if r.sent != n {
 		t.Fatalf("train sent %d of %d: %s", r.sent, n, out)
 	}
