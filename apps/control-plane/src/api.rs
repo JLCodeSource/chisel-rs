@@ -343,13 +343,6 @@ pub(crate) async fn setup(State(inner): Shared, client: Client, Body(s): Body<Se
             "give the owner's public_key, or a ca, or both",
         ));
     }
-    if !inner.take_setup_token(&s.token) {
-        return Err(ApiError::new(
-            StatusCode::UNAUTHORIZED,
-            "setup-refused",
-            "set-up refused",
-        ));
-    }
     let owner = NewOperator {
         name: s.operator.clone(),
         role: Role::TenantOwner,
@@ -362,10 +355,19 @@ pub(crate) async fn setup(State(inner): Shared, client: Client, Body(s): Body<Se
         source: client.source(),
         result: "ok".into(),
     };
-    let (tenant, operator) =
+    let created = inner.with_setup_token(&s.token, || {
         inner
             .store
-            .create_tenant(&s.tenant, owner, s.ca.as_deref(), inner.now(), event)?;
+            .create_tenant(&s.tenant, owner, s.ca.as_deref(), inner.now(), event)
+    });
+    let Some(created) = created else {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "setup-refused",
+            "set-up refused",
+        ));
+    };
+    let (tenant, operator) = created?;
     Ok(Json(json!({"tenant": tenant, "operator": operator})))
 }
 

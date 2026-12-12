@@ -60,7 +60,12 @@ async fn a_malformed_set_up_keeps_the_token() {
     }
     let body = json!({"token": token, "tenant": "alpha", "operator": "ann", "public_key": public(&key(1))});
     let reply = h.post("/api/v1/setup", As::Nobody, body).await;
-    assert_eq!(reply.status, StatusCode::OK, "the token survives: {}", reply.body);
+    assert_eq!(
+        reply.status,
+        StatusCode::OK,
+        "the token survives: {}",
+        reply.body
+    );
 }
 
 #[tokio::test]

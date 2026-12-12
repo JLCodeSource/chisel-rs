@@ -73,14 +73,23 @@ impl Inner {
         self.pending.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Uses up the set-up token if `token` is it.
-    pub fn take_setup_token(&self, token: &str) -> bool {
+    /// Runs `set_up` if `token` is the set-up token, and uses the token up only if it succeeds;
+    /// `None` when `token` is not it. The token is held for the whole call, so two set-ups
+    /// never both run.
+    pub fn with_setup_token<T, E>(
+        &self,
+        token: &str,
+        set_up: impl FnOnce() -> Result<T, E>,
+    ) -> Option<Result<T, E>> {
         let mut setup = self.setup.lock().unwrap_or_else(|p| p.into_inner());
-        if setup.as_deref() == Some(sha256_hex(token.as_bytes()).as_str()) {
-            *setup = None;
-            return true;
+        if setup.as_deref() != Some(sha256_hex(token.as_bytes()).as_str()) {
+            return None;
         }
-        false
+        let done = set_up();
+        if done.is_ok() {
+            *setup = None;
+        }
+        Some(done)
     }
 }
 
