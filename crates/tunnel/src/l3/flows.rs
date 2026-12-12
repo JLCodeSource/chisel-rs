@@ -1,9 +1,10 @@
 //! The flow table of the stateful inbound rule (decision 0019 §6.5): bounded, with an idle
 //! timeout per protocol and LRU eviction at a cap.
 
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
-use super::header::Parsed;
+use super::header::{ICMP, ICMPV6, Parsed, TCP, Tuple};
 
 /// The table's bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,38 +27,151 @@ impl Default for Limits {
     }
 }
 
-/// The flows a peer started.
+#[derive(Debug)]
+struct Entry {
+    last: Instant,
+    /// The flow's place in the recency order.
+    seq: u64,
+}
+
+/// The flows a peer started, by the 5-tuple as the peer sends it (`src` is the peer's side).
 #[derive(Debug)]
 pub struct FlowTable {
     limits: Limits,
+    flows: HashMap<Tuple, Entry>,
+    /// Flows from least to most recently used.
+    order: BTreeMap<u64, Tuple>,
+    next_seq: u64,
 }
 
 impl FlowTable {
     /// An empty table.
     pub fn new(limits: Limits) -> FlowTable {
-        FlowTable { limits }
+        FlowTable {
+            limits,
+            flows: HashMap::new(),
+            order: BTreeMap::new(),
+            next_seq: 0,
+        }
     }
 
-    /// Records (or refreshes) the flow `packet`, from the peer, opens or continues.
+    /// Records (or refreshes) the flow `packet`, from the peer, opens or continues. An ICMP
+    /// message that is not an echo request opens nothing.
     pub fn outbound(&mut self, packet: &Parsed, now: Instant) {
-        let _ = (packet, now);
-        todo!()
+        let Some(key) = outbound_key(packet) else {
+            return;
+        };
+        if self.flows.contains_key(&key) {
+            self.touch(key, now);
+            return;
+        }
+        self.forget_expired_oldest(now);
+        let cap = self.limits.max_flows.max(1);
+        while self.flows.len() >= cap {
+            let Some((_, oldest)) = self.order.pop_first() else {
+                break;
+            };
+            self.flows.remove(&oldest);
+        }
+        self.touch(key, now);
     }
 
     /// Whether `packet`, toward the peer, replies to a live flow (or is an ICMP error about one);
-    /// a hit refreshes the flow.
+    /// a reply refreshes the flow, an error does not.
     pub fn inbound(&mut self, packet: &Parsed, now: Instant) -> bool {
-        let _ = (packet, now);
-        todo!()
+        let (key, refresh) = match (packet.quoted, packet.icmp) {
+            (Some(quoted), _) => (quoted, false),
+            (None, Some((ty, _))) if !is_echo_reply(packet.src.is_ipv6(), ty) => return false,
+            _ => (
+                Tuple {
+                    proto: packet.proto,
+                    src: packet.dst,
+                    src_port: packet.dst_port,
+                    dst: packet.src,
+                    dst_port: packet.src_port,
+                },
+                true,
+            ),
+        };
+        let Some(entry) = self.flows.get(&key) else {
+            return false;
+        };
+        if self.expired(key.proto, entry.last, now) {
+            self.remove(&key);
+            return false;
+        }
+        if refresh {
+            self.touch(key, now);
+        }
+        true
     }
 
     /// How many flows are kept (expired ones are forgotten when met, or on insertion).
     pub fn len(&self) -> usize {
-        todo!()
+        self.flows.len()
     }
 
     /// Whether no flow is kept.
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.flows.is_empty()
     }
+
+    fn expired(&self, proto: u8, last: Instant, now: Instant) -> bool {
+        let idle = if proto == TCP {
+            self.limits.tcp_idle
+        } else {
+            self.limits.udp_idle
+        };
+        now.saturating_duration_since(last) >= idle
+    }
+
+    /// Marks `key` as used now, adding it if new.
+    fn touch(&mut self, key: Tuple, now: Instant) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        if let Some(old) = self.flows.insert(key, Entry { last: now, seq }) {
+            self.order.remove(&old.seq);
+        }
+        self.order.insert(seq, key);
+    }
+
+    fn remove(&mut self, key: &Tuple) {
+        if let Some(entry) = self.flows.remove(key) {
+            self.order.remove(&entry.seq);
+        }
+    }
+
+    /// Drops the expired flows at the cold end of the order, so a full table loses what is
+    /// already dead before it loses a live flow.
+    fn forget_expired_oldest(&mut self, now: Instant) {
+        while let Some((_, key)) = self.order.first_key_value() {
+            let key = *key;
+            if !self.expired(key.proto, self.flows[&key].last, now) {
+                break;
+            }
+            self.remove(&key);
+        }
+    }
+}
+
+fn is_echo_reply(v6: bool, ty: u8) -> bool {
+    ty == if v6 { 129 } else { 0 }
+}
+
+/// The flow a packet from the peer belongs to; none for an ICMP message that is not an echo
+/// request.
+fn outbound_key(packet: &Parsed) -> Option<Tuple> {
+    let v6 = packet.src.is_ipv6();
+    let echo_request = if v6 { 128 } else { 8 };
+    match (packet.proto, packet.icmp) {
+        (ICMP, Some((ty, _))) | (ICMPV6, Some((ty, _))) if ty != echo_request => return None,
+        _ => {}
+    }
+    Some(Tuple {
+        proto: packet.proto,
+        src: packet.src,
+        src_port: packet.src_port,
+        dst: packet.dst,
+        dst_port: packet.dst_port,
+    })
 }

@@ -37,13 +37,12 @@ pub struct Counters {
 impl Counters {
     /// How many packets were dropped for `reason`.
     pub fn dropped(&self, reason: DropReason) -> u64 {
-        let _ = reason;
-        todo!()
+        self.dropped[reason.index()]
     }
 
     /// How many packets were dropped in all.
     pub fn dropped_total(&self) -> u64 {
-        todo!()
+        self.dropped.iter().sum()
     }
 }
 
@@ -70,14 +69,19 @@ impl Engine {
     /// Checks 1 to 3 of §6 on a packet from the peer. A pass does not record the flow: the caller
     /// does that with [`Engine::record_outbound`] once the checks it owns (the `allow` list) pass too.
     pub fn from_peer(&mut self, packet: &[u8]) -> Result<Parsed, DropReason> {
-        let _ = packet;
-        todo!()
+        let checked = parse(packet).and_then(|parsed| {
+            if !self.sources.allows(parsed.src) {
+                return Err(DropReason::Spoofed);
+            }
+            self.protocols.check(&parsed)?;
+            Ok(parsed)
+        });
+        self.count(checked, |c| &mut c.from_peer)
     }
 
     /// Records the flow a packet from the peer opens or continues.
     pub fn record_outbound(&mut self, packet: &Parsed, now: Instant) {
-        let _ = (packet, now);
-        todo!()
+        self.flows.outbound(packet, now);
     }
 
     /// Check 5 of §6 on a packet toward the peer from the kernel: valid, a protocol the session
@@ -89,8 +93,28 @@ impl Engine {
         now: Instant,
         reach: impl FnOnce(&Parsed) -> bool,
     ) -> Result<Parsed, DropReason> {
-        let _ = (packet, now, reach);
-        todo!()
+        let checked = parse(packet).and_then(|parsed| {
+            self.protocols.check(&parsed)?;
+            if self.flows.inbound(&parsed, now) || reach(&parsed) {
+                Ok(parsed)
+            } else {
+                Err(DropReason::Unsolicited)
+            }
+        });
+        self.count(checked, |c| &mut c.to_peer)
+    }
+
+    /// Counts the outcome: a pass in `passed`, a drop under its reason.
+    fn count(
+        &mut self,
+        outcome: Result<Parsed, DropReason>,
+        passed: impl FnOnce(&mut Counters) -> &mut u64,
+    ) -> Result<Parsed, DropReason> {
+        match &outcome {
+            Ok(_) => *passed(&mut self.counters) += 1,
+            Err(reason) => self.counters.dropped[reason.index()] += 1,
+        }
+        outcome
     }
 
     /// The counters so far.
