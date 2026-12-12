@@ -7,8 +7,8 @@ use std::net::IpAddr;
 
 use chisel_core::log::Logger;
 use chisel_core::vpn::l3::LANE;
-use chisel_tunnel::l3::{Parsed, Protocols, parse, too_big};
-use chisel_tunnel::quic_flows::{Lane, Sent};
+use chisel_tunnel::l3::{Parsed, Protocols, parse, send_or_answer};
+use chisel_tunnel::quic_flows::Lane;
 
 use super::{PacketDevice, VpnSetup};
 use crate::connect::QuicSlot;
@@ -48,11 +48,8 @@ pub(super) async fn run(mut lane: Lane, device: &PacketDevice, setup: &VpnSetup,
         tokio::select! {
             packet = outgoing.recv() => {
                 let Some(packet) = packet else { return };
-                if lane.send(&packet) == Sent::TooBig {
-                    let budget = lane.max_packet().and_then(|m| u32::try_from(m).ok());
-                    if let Some(answer) = budget.and_then(|mtu| too_big(&packet, mtu)) {
-                        let _ = device.incoming().try_send(answer);
-                    }
+                if let (_, Some(answer)) = send_or_answer(&lane, &packet) {
+                    let _ = device.incoming().try_send(answer);
                 }
             }
             packet = lane.recv(), if open => match packet {

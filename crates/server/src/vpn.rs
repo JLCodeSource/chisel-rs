@@ -7,7 +7,7 @@
 
 use std::future::Future;
 use std::io::{self, ErrorKind};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -392,9 +392,21 @@ impl LivePolicy {
     }
 
     /// Whether an L3 packet's destination is one the identity may reach, on its port for TCP
-    /// and UDP (0019 §6 check 4), and not in an offered or offerable prefix (0013 §8).
+    /// and UDP (0019 §6 check 4).
     pub(crate) fn admits_l3(&mut self, packet: &Parsed) -> bool {
-        if Offers::is_offered_in(self.offers.as_ref(), packet.dst) {
+        let proto = match packet.proto {
+            l3::header::TCP => Some(Proto::Tcp),
+            l3::header::UDP => Some(Proto::Udp),
+            _ => None,
+        };
+        self.reaches(packet.dst, proto.map(|p| (p, packet.dst_port)))
+    }
+
+    /// Whether the identity may send a packet to `dst`, as the policy stands now: on a port
+    /// for TCP and UDP, the host alone for the rest, and never into an offered or offerable
+    /// prefix (0013 §8).
+    fn reaches(&mut self, dst: IpAddr, flow: Option<(Proto, u16)>) -> bool {
+        if Offers::is_offered_in(self.offers.as_ref(), dst) {
             return false;
         }
         self.refresh();
@@ -402,19 +414,12 @@ impl LivePolicy {
             return false;
         };
         let consumer = grant.consumer(&self.name);
-        let proto = match packet.proto {
-            l3::header::TCP => Some(Proto::Tcp),
-            l3::header::UDP => Some(Proto::Udp),
-            _ => None,
-        };
-        match proto {
-            Some(proto) => {
-                let dst = SocketAddr::new(packet.dst, packet.dst_port);
+        match flow {
+            Some((proto, port)) => {
+                let dst = SocketAddr::new(dst, port);
                 grant.policy.decide(&consumer, &grant.global, dst, proto)
             }
-            None => grant
-                .policy
-                .decide_host(&consumer, &grant.global, packet.dst),
+            None => grant.policy.decide_host(&consumer, &grant.global, dst),
         }
         .is_ok()
     }
@@ -423,20 +428,7 @@ impl LivePolicy {
     /// v1, §2.2) to an address the policy allows (§7), and not into an offered or offerable
     /// prefix (0013 §8).
     fn admits(&mut self, packet: &[u8]) -> bool {
-        let Some(info) = inspect(packet) else {
-            return false;
-        };
-        if !info.icmp || Offers::is_offered_in(self.offers.as_ref(), info.dst) {
-            return false;
-        }
-        self.refresh();
-        let Some(grant) = &self.current else {
-            return false;
-        };
-        grant
-            .policy
-            .decide_host(&grant.consumer(&self.name), &grant.global, info.dst)
-            .is_ok()
+        inspect(packet).is_some_and(|info| info.icmp && self.reaches(info.dst, None))
     }
 }
 

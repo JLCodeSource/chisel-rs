@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use chisel_core::log::Logger;
 use chisel_core::prefix::Prefix;
-use chisel_tunnel::l3::{Engine, Limits, Protocols, Sources, too_big};
+use chisel_tunnel::l3::{Engine, Limits, Protocols, Sources, send_or_answer};
 use chisel_tunnel::quic_flows::{Lane, Sent};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
@@ -111,15 +111,13 @@ impl Hub {
                         dropped += 1;
                         continue;
                     }
-                    match lane.send(&packet) {
+                    let (outcome, answer) = send_or_answer(&lane, &packet);
+                    if let Some(answer) = answer {
+                        self.deliver(answer);
+                    }
+                    match outcome {
                         Sent::Sent => received += 1,
-                        Sent::TooBig => {
-                            dropped += 1;
-                            let budget = lane.max_packet().and_then(|m| u32::try_from(m).ok());
-                            if let Some(answer) = budget.and_then(|mtu| too_big(&packet, mtu)) {
-                                self.deliver(answer);
-                            }
-                        }
+                        Sent::TooBig => dropped += 1,
                         Sent::Closed => break,
                     }
                 }

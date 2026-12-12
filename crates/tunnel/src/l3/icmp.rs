@@ -8,6 +8,7 @@ use chisel_core::vpn::icmp::icmpv6_packet;
 
 use super::MIN_MTU;
 use super::header::parse;
+use crate::quic_flows::{Lane, Sent};
 
 const HEADER: usize = 40;
 const PACKET_TOO_BIG: u8 = 2;
@@ -33,4 +34,15 @@ pub fn too_big(packet: &[u8], mtu: u32) -> Option<Vec<u8>> {
     body.extend_from_slice(&mtu.to_be_bytes());
     body.extend_from_slice(quoted);
     Some(icmpv6_packet(dst, src, body))
+}
+
+/// Sends `packet` on `lane`; one over the lane's budget is not sent, and its "packet too big"
+/// comes back for the device it came from.
+pub fn send_or_answer(lane: &Lane, packet: &[u8]) -> (Sent, Option<Vec<u8>>) {
+    let sent = lane.send(packet);
+    let answer = (sent == Sent::TooBig)
+        .then(|| u32::try_from(lane.max_packet()?).ok())
+        .flatten()
+        .and_then(|mtu| too_big(packet, mtu));
+    (sent, answer)
 }
