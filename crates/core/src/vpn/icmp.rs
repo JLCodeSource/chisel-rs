@@ -2,7 +2,7 @@
 //! IP packet, the message the server sends for it on an unprivileged ICMP socket, the reply
 //! read back from that socket, and the IP packet that carries the reply to the client.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 /// An echo request or reply: the addresses of the IP packet that carries it, and its ICMP
 /// identifier, sequence number and data.
@@ -146,22 +146,7 @@ fn echo_packet(echo: &Echo, request: bool) -> Vec<u8> {
             } else {
                 ECHO_REPLY_V6
             };
-            let mut message = echo_message(kind, echo);
-            let len = u32::try_from(message.len()).expect("an echo fits an IP packet");
-            let mut pseudo = Vec::with_capacity(40);
-            pseudo.extend_from_slice(&src.octets());
-            pseudo.extend_from_slice(&dst.octets());
-            pseudo.extend_from_slice(&len.to_be_bytes());
-            pseudo.extend_from_slice(&[0, 0, 0, ICMPV6]);
-            let sum = checksum(&[&pseudo, &message]);
-            set_checksum(&mut message, sum);
-            let mut packet = vec![0x60, 0, 0, 0];
-            packet.extend_from_slice(&u16::try_from(len).expect("fits").to_be_bytes());
-            packet.extend_from_slice(&[ICMPV6, TTL]);
-            packet.extend_from_slice(&src.octets());
-            packet.extend_from_slice(&dst.octets());
-            packet.extend_from_slice(&message);
-            packet
+            icmpv6_packet(src, dst, echo_message(kind, echo))
         }
         (IpAddr::V4(src), IpAddr::V4(dst)) => {
             let kind = if request { ECHO_REQUEST } else { ECHO_REPLY };
@@ -181,6 +166,28 @@ fn echo_packet(echo: &Echo, request: bool) -> Vec<u8> {
         }
         _ => panic!("an echo's addresses are of one family"),
     }
+}
+
+/// The IPv6 packet from `src` to `dst` carrying the ICMPv6 `message`, whose checksum (bytes 2
+/// and 3, zero on the way in) is filled in. The message fits one packet.
+pub fn icmpv6_packet(src: Ipv6Addr, dst: Ipv6Addr, mut message: Vec<u8>) -> Vec<u8> {
+    let len = u16::try_from(message.len()).expect("an ICMPv6 message fits a packet");
+    let pseudo = [
+        &src.octets()[..],
+        &dst.octets(),
+        &u32::from(len).to_be_bytes(),
+        &[0, 0, 0, ICMPV6],
+    ]
+    .concat();
+    let sum = checksum(&[&pseudo, &message]);
+    set_checksum(&mut message, sum);
+    let mut packet = vec![0x60, 0, 0, 0];
+    packet.extend_from_slice(&len.to_be_bytes());
+    packet.extend_from_slice(&[ICMPV6, TTL]);
+    packet.extend_from_slice(&src.octets());
+    packet.extend_from_slice(&dst.octets());
+    packet.extend_from_slice(&message);
+    packet
 }
 
 /// The Internet checksum (RFC 1071) of `chunks`, taken as one byte string: the ones'
