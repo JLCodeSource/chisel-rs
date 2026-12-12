@@ -59,7 +59,7 @@ class Workflow(unittest.TestCase):
                     self.assertIn(name, line)
 
     def test_no_sanitizer_job_gates_a_pull_request(self):
-        self.assertEqual(list(jobs(self.text)), ["asan", "miri", "slow", "yanked-check", "watch", "vpn-bench", "fuzz-long", "kex-cost"])
+        self.assertEqual(list(jobs(self.text)), ["asan", "miri", "slow", "control-plane", "yanked-check", "watch", "vpn-bench", "fuzz-long", "kex-cost"])
 
 
 class Pinning(unittest.TestCase):

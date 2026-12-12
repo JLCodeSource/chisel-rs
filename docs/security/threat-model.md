@@ -440,6 +440,15 @@ reporting process are crs-wwxa.13.
 - **`Via` is unverifiable by the client** (T-RVPN-4): the server is trusted for what it reports about
   consumers, and for nothing else.
 - **A stolen private key** is a credential theft, handled by revocation (T-ID-1), not by chisel.
+- **Whoever reads the control plane's set-up file first names the tenant** (0023 §3, bootstrap): the
+  one-time set-up URL (256 random bits, kept only as a hash) is written to `<database>.setup-url`, created
+  afresh with mode 0600 and never through a link, and is never printed or logged; only that file's path is.
+  Anyone who can read the service account's files can take the set-up, so that account's files are the
+  boundary. The token is used once, and only by a set-up that succeeds.
+- **The control plane's audit tail can be cut** (0023 §9): each tenant's audit is a hash chain, so an edited
+  or missing row shows, but someone with write access to the database can delete the newest rows and leave a
+  shorter chain that still verifies. The audit API returns the chain's head (`seq`, `hash`); an auditor who
+  pins it sees the cut on the next read.
 
 ## 7. Keeping this document true
 

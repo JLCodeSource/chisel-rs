@@ -11,7 +11,8 @@ Prints the tier, the path that decided it and the commands to run from the repo 
   T1  tooling (scripts/, .github/, Makefile): T0, zizmor and commit-lint
   T2  contained code in one crate: T1, and fmt, clippy and the tests of it and its dependents,
       with the feature builds CI runs for those crates (read from rust.yml); or in the GUI
-      frontend (apps/gui): T1, and its lint, type check, tests, build and e2e
+      frontend (apps/gui): T1, and its lint, type check, tests, build and e2e; or in the control
+      plane (apps/control-plane): T1, and fmt, clippy and the tests of its own workspace
   T3  the wire, crypto, auth, Go parity, dependencies, several crates, release, and any path
       not classified here: everything, with `make ratchet` once
 
@@ -59,10 +60,20 @@ HIGH_RISK_SOURCES = [
     *sources("cli", "argv", "cmd", "cmd/**/*", "help", "main"),
 ]
 
-# The GUI frontend (decision 0010) and its own checks, run from the repo root.
-GUI = "apps/gui"
-GUI_CHECKS = [("ci", True), ("run lint", False), ("run check", False), ("test", False),
-              ("run build", True), ("run test:e2e", True)]
+# The apps with a build of their own, outside the cargo workspace: a change in one runs its own
+# checks from the repo root, each (command, heavy); the heavy ones (install, build, browser)
+# take the lock as cargo does.
+GUI = "apps/gui"  # the GUI frontend (decision 0010), an npm package
+CONTROL_PLANE = "apps/control-plane"  # the control plane (decision 0023), a Cargo workspace
+APP_CHECKS = {
+    GUI: [(f"npm --prefix {GUI} {check}", heavy) for check, heavy in [
+        ("ci", True), ("run lint", False), ("run check", False), ("test", False),
+        ("run build", True), ("run test:e2e", True)]],
+    CONTROL_PLANE: [(f"cargo {check} --manifest-path {CONTROL_PLANE}/Cargo.toml{tail}", True)
+                    for check, tail in [("fmt --check", ""),
+                                        ("clippy", " --all-targets -- -D warnings"),
+                                        ("test", "")]],
+}
 
 # The first rule that matches a path gives its tier and the reason; no rule means T3.
 RULES = [
@@ -78,6 +89,9 @@ RULES = [
                     ".gitattributes", ".gitleaks.toml"]),
     # An npm package with its own lock file: nothing in the workspace builds against it.
     (2, "contained code in the GUI frontend", [f"{GUI}/**"]),
+    # Its own workspace and lock file (decision 0023 §2.2): no root crate, test or ratchet combo
+    # builds against it, so its own suite covers it, sign-in and tenancy included.
+    (2, "contained code in the control plane, its own workspace", [f"{CONTROL_PLANE}/**"]),
     (3, "dependencies or build script", ["**/Cargo.toml", "**/Cargo.lock", "**/build.rs"]),
     (3, "wire, crypto, auth or Go parity", HIGH_RISK_SOURCES),
 ]
@@ -174,20 +188,20 @@ def commands(tier, crates, paths, lock):
             f"{lock}cargo test{only}",
             *(lock + build for build in feature_builds(packages)),
         ]
-    if tier >= 2 and any(path.startswith(f"{GUI}/") for path in paths):
-        # The heavy ones (install, build, browser) take the lock like cargo does.
-        run += [f"{lock if heavy else ''}npm --prefix {GUI} {check}" for check, heavy in GUI_CHECKS]
+    for app, checks in APP_CHECKS.items():
+        if tier >= 2 and any(path.startswith(f"{app}/") for path in paths):
+            run += [f"{lock if heavy else ''}{command}" for command, heavy in checks]
     if tier == 3:
         run.append(f"{lock}go -C conformance test ./...")
         # The suites outside the workspace, when what they cover changed.
-        for tree, command in (
-            ("upstream/chisel/", "go -C upstream/chisel test ./..."),
-            ("vendor/russh/", "cargo test --manifest-path vendor/russh/Cargo.toml"),
-            ("fuzz/", "cargo test --manifest-path fuzz/Cargo.toml"),
-            ("e2e/", "go -C e2e test ./..."),
+        for tree, tree_commands in (
+            ("upstream/chisel/", ["go -C upstream/chisel test ./..."]),
+            ("vendor/russh/", ["cargo test --manifest-path vendor/russh/Cargo.toml"]),
+            ("fuzz/", ["cargo test --manifest-path fuzz/Cargo.toml"]),
+            ("e2e/", ["go -C e2e test ./..."]),
         ):
             if any(path.startswith(tree) for path in paths):
-                run.append(lock + command)
+                run.extend(lock + command for command in tree_commands)
         run.append(f"{lock}make ratchet")
     return run
 

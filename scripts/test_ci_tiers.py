@@ -28,8 +28,10 @@ SKIP_QUEUE = "github.event_name != 'merge_group'"
 # The jobs a merge group starts, per workflow: the fast gate, its path filters and the gates
 # that report the required checks.
 MERGE_QUEUE = {
+    # The control plane's own workspace is small, so its fmt, clippy and test join the fast gate.
     "rust.yml": {"changes", "rust", "gate", "ci-gate", "semver-gate", "tun-gate", "crates-gate",
-                 "fuzz-gate", "required"},
+                 "fuzz-gate", "control-plane-changes", "control-plane", "control-plane-gate",
+                 "required"},
     "conformance.yml": {"changes", "smoke", "gate", "e2e-gate"},
     "checks.yml": {"commit-lint", "scripts-tests", "codespell", "gitleaks", "secrets-gate",
                    "deny-changes", "deny", "deny-gate", "analyze", "govulncheck-changes",
@@ -96,10 +98,11 @@ class MergeQueueRunsTheFastGate(unittest.TestCase):
 
     def test_a_merge_group_is_path_filtered_from_its_base(self):
         """A docs-only merge group skips the Rust and conformance fast gates too."""
-        for name in ("rust.yml", "conformance.yml"):
-            with self.subTest(workflow=name):
+        for name, changes_id in (("rust.yml", "changes"), ("conformance.yml", "changes"),
+                                 ("rust.yml", "control-plane-changes")):
+            with self.subTest(workflow=name, filter=changes_id):
                 self.assertIn("BEFORE: ${{ github.event.before || github.event.merge_group.base_sha }}",
-                              job(workflow(name), "changes"))
+                              job(workflow(name), changes_id))
 
 
 class LightPullRequestsSkipTheMatrices(unittest.TestCase):
@@ -108,7 +111,7 @@ class LightPullRequestsSkipTheMatrices(unittest.TestCase):
 
     FILTERS = {
         "rust.yml": ["changes", "ci-changes", "semver-changes", "tun-changes", "crates-changes",
-                     "fuzz-changes"],
+                     "fuzz-changes", "control-plane-changes"],
         "conformance.yml": ["changes", "platforms-changes", "e2e-changes"],
     }
     CHANGES = {

@@ -8,6 +8,7 @@ name: Nightly
 #   sanitizers      nightly 02:23                asan replay of every fuzz target, and Miri
 #                                                (docs/security/sanitizers.md)
 #   slow-lane       nightly 03:17                `make ratchet-slow` (docs/slow-lane.md)
+#   control-plane   nightly 03:17                the control plane's tests (decision 0023 §2.2)
 #   vpn-bench       Tue 03:43                    chisel vs other VPNs (docs/vpn-bench.md)
 #   upstream-watch  Tue 04:41                    opens an issue for a new jpillora/chisel release
 #   yanked          Thu 05:53                    no lockfile pins a yanked crates.io version
@@ -27,7 +28,7 @@ on:
         description: "Which job to run"
         type: choice
         required: true
-        options: [sanitizers, slow-lane, vpn-bench, upstream-watch, yanked, fuzz, kex-cost]
+        options: [sanitizers, slow-lane, control-plane, vpn-bench, upstream-watch, yanked, fuzz, kex-cost]
       profiles:
         description: "vpn-bench: link profiles (lan, wan, lossy), comma-separated"
         default: "lan,wan,lossy"
@@ -113,6 +114,24 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: make ratchet-slow
+
+  control-plane:
+    name: Control plane
+    if: github.event.schedule == '17 3 * * *' || inputs.job == 'control-plane'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: apps/control-plane
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/control-plane -> target
+      - run: cargo test --locked
 
   yanked-check:
     name: No lockfile pins a yanked crates.io version

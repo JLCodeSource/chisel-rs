@@ -156,7 +156,7 @@ jobs:
       - id: filter
         env:
           EVENT: ${{ github.event_name }}
-          PATHS: '["**/Cargo.toml", "**/Cargo.lock", "deny.toml", ".github/workflows/checks.yml"]'
+          PATHS: '["**/Cargo.toml", "**/Cargo.lock", "deny.toml", "apps/control-plane/deny.toml", ".github/workflows/checks.yml"]'
         run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
   deny:
     name: advisories, bans, licences, sources
@@ -172,6 +172,8 @@ jobs:
           tool: cargo-deny@0.22.3
       - run: cargo deny --manifest-path Cargo.toml --workspace check
       - run: cargo deny --manifest-path fuzz/Cargo.toml check
+      # The control plane's own workspace, with its own configuration (decision 0023 §2.2).
+      - run: cargo deny --manifest-path apps/control-plane/Cargo.toml check
 
   # The required check (docs/orchestration.md, "Branch protection"): passes when every job
   # passed or the path filter skipped it, fails when one failed or was cancelled. always(),
