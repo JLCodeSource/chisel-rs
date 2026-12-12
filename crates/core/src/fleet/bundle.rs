@@ -8,7 +8,6 @@ use jiff::Timestamp;
 use russh::keys::ssh_key::{LineEnding, SshSig};
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 
 use super::canonical;
 use crate::identities::fingerprint;
@@ -232,7 +231,7 @@ impl Bundle {
 
     /// `sha256:<hex>` of [`Bundle::signed_bytes`], so co-signing does not change it.
     pub fn hash(&self) -> Result<String, Error> {
-        Ok(hash_of(&self.signed_bytes()?))
+        Ok(canonical::digest(&self.signed_bytes()?))
     }
 
     /// The whole document, in canonical form.
@@ -275,7 +274,7 @@ impl Bundle {
         self.body.check_applies(expect)?;
         Ok(Verified {
             signers,
-            hash: hash_of(&message),
+            hash: canonical::digest(&message),
             node_override: self
                 .body
                 .overrides
@@ -436,13 +435,4 @@ fn user_present(signature: &SshSig) -> bool {
         .len()
         .checked_sub(5)
         .is_some_and(|i| bytes[i] & USER_PRESENT != 0)
-}
-
-fn hash_of(message: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut hash = String::from("sha256:");
-    for byte in Sha256::digest(message) {
-        write!(hash, "{byte:02x}").expect("writing to a String");
-    }
-    hash
 }

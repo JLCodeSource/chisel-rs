@@ -587,7 +587,11 @@ async fn a_missing_approval_is_reported_with_the_diff() {
 /// reloads while the node runs; a file that does not load leaves the previous limits.
 #[tokio::test]
 async fn the_limits_file_bounds_plans_and_reloads() {
-    let node = limited("plan-limits", &fleet(), Some(&json!({"scopes": ["policy"]})));
+    let node = limited(
+        "plan-limits",
+        &fleet(),
+        Some(&json!({"scopes": ["policy"]})),
+    );
     let (handle, _, _stop) = login(options(&node, true), alice()).await;
     let mut admin = Admin::open(&handle).await.unwrap();
     let described = admin.call(json!({"id": 1, "op": "describe"})).await;
@@ -599,8 +603,14 @@ async fn the_limits_file_bounds_plans_and_reloads() {
         .plan(&bundle(mappings(2), &node_id(), &[alice()]))
         .await;
     assert_eq!(narrow["ok"]["ok"], false, "{narrow}");
-    assert_eq!(narrow["ok"]["refused"][0]["code"], "not-in-scope", "{narrow}");
-    assert_eq!(narrow["ok"]["refused"][0]["path"], "identities.bob.mappings");
+    assert_eq!(
+        narrow["ok"]["refused"][0]["code"], "not-in-scope",
+        "{narrow}"
+    );
+    assert_eq!(
+        narrow["ok"]["refused"][0]["path"],
+        "identities.bob.mappings"
+    );
 
     let limits = node.limits.as_ref().unwrap();
     limits.rewrite(
@@ -620,7 +630,10 @@ async fn the_limits_file_bounds_plans_and_reloads() {
     limits.rewrite("{");
     assert!(node.hub.reload_limits().is_err());
     let kept = admin.call(json!({"id": 3, "op": "describe"})).await;
-    assert_eq!(kept["ok"]["limits"]["scopes"], json!(["identities.mappings"]));
+    assert_eq!(
+        kept["ok"]["limits"]["scopes"],
+        json!(["identities.mappings"])
+    );
 }
 
 /// A limits file that does not load stops the start, as the identities file does.
@@ -645,7 +658,11 @@ fn a_bad_limits_file_stops_the_start() {
 async fn a_grant_longer_than_the_limits_allow_is_not_agreed() {
     let mut people = fleet();
     people["alice"]["admin"]["not_after"] = in_days(3).into();
-    let node = limited("plan-maxgrant", &people, Some(&json!({"max_grant_days": 2})));
+    let node = limited(
+        "plan-maxgrant",
+        &people,
+        Some(&json!({"max_grant_days": 2})),
+    );
     let (_handle, answer, _stop) = login(options(&node, true), alice()).await;
     assert_eq!(answer["Accept"], json!({"identity": 1}), "{answer}");
 }

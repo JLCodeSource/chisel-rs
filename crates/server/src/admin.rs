@@ -11,7 +11,7 @@ use chisel_core::BUILD_VERSION;
 #[cfg(test)]
 use chisel_core::admin::MAX_FRAME;
 use chisel_core::admin::{AdminGrant, Code, Refusal, Request, read_frame, write_frame};
-use chisel_core::fleet::bundle::{self, Bundle, Expect};
+use chisel_core::fleet::bundle::{self, Bundle, Expect, Verified};
 use chisel_core::fleet::limits::Limits;
 use chisel_core::fleet::plan::{self as planner, Current};
 use chisel_core::log::Logger;
@@ -569,6 +569,33 @@ impl Context {
         })
     }
 
+    /// Check `bundle` as an apply will: its signatures against `grant`'s signers, `need`
+    /// distinct ones, and whether it is for this node now. Short of signers whose signatures
+    /// all hold, it is verified with what it has, so a plan can show the diff and say how many
+    /// more it needs.
+    fn verify<'b>(
+        &self,
+        bundle: &'b Bundle,
+        grant: &AdminGrant,
+        need: u32,
+    ) -> Result<Verified<'b>, Refusal> {
+        let expect = |approvals| Expect {
+            node: &self.hub.node,
+            fleet: None,
+            domain: &self.hub.domain,
+            signers: &grant.signers,
+            approvals,
+            applied: None,
+            now: jiff::Timestamp::now(),
+        };
+        match bundle.verify(&expect(need)) {
+            Err(bundle::Error::NeedApprovals { have, .. }) if have > 0 => {
+                bundle.verify(&expect(have)).map_err(refusal)
+            }
+            verified => verified.map_err(refusal),
+        }
+    }
+
     /// `plan` (0015 §5): verify the bundle as an apply would, and answer the node's own diff
     /// of it. Changes nothing; `detail` is what the audit records of it.
     fn plan(&self, request: &Request, detail: &mut Option<Value>) -> Result<Value, Refusal> {
@@ -595,23 +622,7 @@ impl Context {
         let limits = self.hub.limits();
         let bundle = Bundle::parse(document.as_bytes()).map_err(refusal)?;
         let need = limits.approvals_for(grant.approvals);
-        let expect = |approvals| Expect {
-            node: &self.hub.node,
-            fleet: None,
-            domain: &self.hub.domain,
-            signers: &grant.signers,
-            approvals,
-            applied: None,
-            now: jiff::Timestamp::now(),
-        };
-        // Short of signers, every signature present still held: the plan shows the diff and
-        // says how many more it needs.
-        let verified = match bundle.verify(&expect(need)) {
-            Err(bundle::Error::NeedApprovals { have, .. }) if have > 0 => {
-                bundle.verify(&expect(have)).map_err(refusal)?
-            }
-            verified => verified.map_err(refusal)?,
-        };
+        let verified = self.verify(&bundle, &grant, need)?;
         let have = u32::try_from(verified.signers.len()).unwrap_or(u32::MAX);
         let desired = planner::merge_patch(
             &bundle.body.config,
