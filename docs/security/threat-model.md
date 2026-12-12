@@ -437,6 +437,10 @@ reporting process are crs-wwxa.13.
 - **`Via` is unverifiable by the client** (T-RVPN-4): the server is trusted for what it reports about
   consumers, and for nothing else.
 - **A stolen private key** is a credential theft, handled by revocation (T-ID-1), not by chisel.
+- **The control plane's audit tail can be cut** (0023 §9): each tenant's audit is a hash chain, so an edited
+  or missing row shows, but someone with write access to the database can delete the newest rows and leave a
+  shorter chain that still verifies. The audit API returns the chain's head (`seq`, `hash`); an auditor who
+  pins it sees the cut on the next read.
 
 ## 7. Keeping this document true
 

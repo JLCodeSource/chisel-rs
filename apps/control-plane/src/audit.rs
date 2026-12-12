@@ -1,11 +1,19 @@
 //! The per-tenant audit chain (decision 0023 §9): each row carries the SHA-256 of the previous
-//! row of its tenant, so a gap or an edit is visible to an auditor who exports the chain.
+//! row of its tenant, so a gap or an edit is visible to an auditor who exports the chain. Rows
+//! cut off the end leave a shorter chain that still verifies: only a head the auditor pinned
+//! earlier ([`head`]) shows them.
 
 use crate::data::{AuditEvent, AuditRow};
 use crate::ids::sha256_hex;
 
 /// The `prev_hash` of a tenant's first row.
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// The chain's head: the last row's `seq` and `hash`, or `(0, GENESIS)` for an empty chain.
+pub fn head(rows: &[AuditRow]) -> (u64, &str) {
+    rows.last()
+        .map_or((0, GENESIS), |row| (row.seq, row.hash.as_str()))
+}
 
 /// The hash of a row: SHA-256 over its fields and the previous row's hash.
 pub fn row_hash(prev_hash: &str, seq: u64, at: u64, event: &AuditEvent) -> String {

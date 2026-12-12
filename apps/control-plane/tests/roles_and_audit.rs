@@ -218,7 +218,12 @@ async fn the_audit_names_its_head_to_pin() {
     let (h, owner) = alpha().await;
     let reply = h.get("/api/v1/audit", As::Cli(&owner)).await;
     assert_eq!(reply.status, StatusCode::OK);
-    let last = reply.body["rows"].as_array().unwrap().last().map(row).unwrap();
+    let last = reply.body["rows"]
+        .as_array()
+        .unwrap()
+        .last()
+        .map(row)
+        .unwrap();
     assert_eq!(
         reply.body["head"],
         json!({"seq": last.seq, "hash": last.hash}),

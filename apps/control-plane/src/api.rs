@@ -16,6 +16,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use crate::audit;
 use crate::data::{
     self, AuditEvent, Lifetime, NewOperator, NewSession, Session, SessionKind, TenantScope,
 };
@@ -872,7 +873,11 @@ pub(crate) async fn create_fleet(
 /// The tenant's audit chain (0023 §9), for its owners and auditors.
 pub(crate) async fn audit(State(inner): Shared, auth: Authed) -> ApiResult {
     auth.require(Permission::ReadAudit)?;
-    Ok(Json(json!({"rows": inner.store.audit_log(auth.scope)?})))
+    let rows = inner.store.audit_log(auth.scope)?;
+    let (seq, hash) = audit::head(&rows);
+    Ok(Json(
+        json!({"rows": rows, "head": {"seq": seq, "hash": hash}}),
+    ))
 }
 
 /// Anything else: the frontend for a browser's GET, `not-found` for the API.
