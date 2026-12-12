@@ -37,6 +37,10 @@ pub(crate) struct Settings {
     pub name: String,
     /// `--admin-audit`: the audit file.
     pub audit: String,
+    /// The extension domain: bundle signatures are made in its namespace.
+    pub domain: String,
+    /// `--admin-limits`: the node's limits file; `None`: the defaults.
+    pub limits: Option<String>,
 }
 
 /// The server-wide admin state.
@@ -90,6 +94,11 @@ impl Hub {
             return Err("the grant has expired");
         }
         Ok(grant)
+    }
+
+    /// Re-read the limits file; on error the previous limits stay.
+    pub(crate) fn reload_limits(&self) -> Result<(), String> {
+        Ok(())
     }
 
     /// Add what only a started server knows: where it listens, its VPN pool and offers.

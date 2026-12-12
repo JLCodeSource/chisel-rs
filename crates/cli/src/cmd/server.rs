@@ -155,6 +155,10 @@ pub struct ServerArgs {
     /// The admin audit file (default beside --identities); requires --admin.
     #[arg(long)]
     pub admin_audit: Option<String>,
+    /// The node's admin limits file: scopes, ceilings, approvals (decision 0015 §7); requires
+    /// --admin.
+    #[arg(long)]
+    pub admin_limits: Option<String>,
     /// Serve a QUIC data path on the UDP port with the TCP port's number; requires --extended
     /// and --extension-domain.
     #[arg(long)]
@@ -668,6 +672,7 @@ mod tests {
             admin_name: Some("gw-a".into()),
             admin_max_grant: Some(7),
             admin_audit: Some("audit.jsonl".into()),
+            admin_limits: Some("limits.json".into()),
             ..ServerArgs::default()
         };
         assert_eq!(
@@ -676,7 +681,8 @@ mod tests {
                 "--admin",
                 "--admin-name",
                 "--admin-max-grant",
-                "--admin-audit"
+                "--admin-audit",
+                "--admin-limits"
             ]
         );
         let config = config_of(&args);
@@ -684,6 +690,7 @@ mod tests {
         assert_eq!(config.admin_name, "gw-a");
         assert_eq!(config.admin_max_grant, 7);
         assert_eq!(config.admin_audit, "audit.jsonl");
+        assert_eq!(config.admin_limits, "limits.json");
         let off = config_of(&ServerArgs::default());
         assert!(!off.admin);
         assert_eq!(off.admin_max_grant, 30);

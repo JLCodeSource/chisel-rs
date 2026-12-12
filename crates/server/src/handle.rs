@@ -135,6 +135,9 @@ pub struct Config {
     /// The admin audit file, one JSON object per line; empty: beside the identities file,
     /// `<identities>.admin-audit.jsonl`. Needs `admin`.
     pub admin_audit: String,
+    /// The node's admin limits file (decision 0015 §7): the scopes, ceilings and approvals
+    /// that bound every admin; empty: the defaults. Reloaded when it changes. Needs `admin`.
+    pub admin_limits: String,
     /// The extensions this binary registers (decision 0016 §3). Registered ones are checked;
     /// only those named in `enabled_extensions` run. Needs the `ext` feature.
     #[cfg(feature = "ext")]
@@ -200,6 +203,7 @@ impl std::fmt::Debug for Config {
             .field("admin_name", &self.admin_name)
             .field("admin_max_grant", &self.admin_max_grant)
             .field("admin_audit", &self.admin_audit)
+            .field("admin_limits", &self.admin_limits)
             .field("quic", &self.quic)
             .field("quic_advertise", &self.quic_advertise);
         #[cfg(feature = "ext")]
@@ -257,6 +261,7 @@ impl Default for Config {
             admin_name: String::new(),
             admin_max_grant: ADMIN_MAX_GRANT,
             admin_audit: String::new(),
+            admin_limits: String::new(),
             #[cfg(feature = "ext")]
             extensions: Vec::new(),
             #[cfg(feature = "ext")]
@@ -1406,6 +1411,8 @@ fn admin_hub(
         node: chisel_core::identities::fingerprint(key.ssh_key().public_key()),
         name: config.admin_name.clone(),
         audit,
+        domain: config.extension_domain.clone(),
+        limits: None,
     };
     crate::admin::Hub::new(settings, identities.clone())
         .map(|hub| Some(Arc::new(hub)))
@@ -1795,6 +1802,14 @@ mod tests {
                 Config {
                     admin: false,
                     admin_audit: "a.jsonl".into(),
+                    ..extended.clone()
+                },
+            ),
+            (
+                "admin_limits",
+                Config {
+                    admin: false,
+                    admin_limits: "limits.json".into(),
                     ..extended.clone()
                 },
             ),

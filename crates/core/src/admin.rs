@@ -131,6 +131,9 @@ pub struct Request {
     /// `audit.get`: at most this many entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
+    /// `plan`: the bundle document, as text, so its bytes are the ones signed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<String>,
 }
 
 /// Why a request was refused: the stable codes of 0015 §4.
@@ -142,6 +145,10 @@ pub enum Code {
     Invalid,
     Limit,
     Conflict,
+    NotInScope,
+    NeedApprovals,
+    Stale,
+    RateLimited,
 }
 
 impl Code {
@@ -151,6 +158,10 @@ impl Code {
             Code::Invalid => "invalid",
             Code::Limit => "limit",
             Code::Conflict => "conflict",
+            Code::NotInScope => "not-in-scope",
+            Code::NeedApprovals => "need-approvals",
+            Code::Stale => "stale",
+            Code::RateLimited => "rate-limited",
         }
     }
 }
