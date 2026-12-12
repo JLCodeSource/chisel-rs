@@ -94,11 +94,13 @@ test("Tab reaches every control in the catalogue, each with a visible 2-pixel fo
 test("reduced motion drops every duration to zero", async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
   await page.goto("/catalogue.html");
+  // The minified build may write zero as 0s or 0ms: compare the length, not the spelling.
   const durations = await page.evaluate(() => {
     const style = getComputedStyle(document.documentElement);
     return ["feedback", "state", "view"].map((k) => style.getPropertyValue(`--duration-${k}`).trim());
   });
-  expect(durations).toEqual(["0ms", "0ms", "0ms"]);
+  for (const value of durations) expect(value).toMatch(/^0(\.0+)?m?s$/);
+  expect(durations).toHaveLength(3);
 });
 
 test("text follows the OS text size", async ({ page }) => {
