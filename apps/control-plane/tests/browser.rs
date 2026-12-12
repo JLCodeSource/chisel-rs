@@ -29,28 +29,54 @@ async fn the_cli_approves_a_browser_by_its_code() {
     assert_eq!(waiting.status, StatusCode::ACCEPTED);
     assert!(waiting.cookie("__Host-chisel-session").is_none());
 
-    let shown = h.get(&format!("/api/v1/browser/requests/{code}"), As::Cli(&cli)).await;
+    let shown = h
+        .get(&format!("/api/v1/browser/requests/{code}"), As::Cli(&cli))
+        .await;
     assert_eq!(shown.status, StatusCode::OK, "{}", shown.body);
     assert_eq!(shown.body["user_agent"], "test-browser/1");
 
-    let approve = h.post("/api/v1/browser/approve", As::Cli(&cli), json!({"code": code})).await;
+    let approve = h
+        .post(
+            "/api/v1/browser/approve",
+            As::Cli(&cli),
+            json!({"code": code}),
+        )
+        .await;
     assert_eq!(approve.status, StatusCode::OK, "{}", approve.body);
     let done = h.complete(&pending).await;
     assert_eq!(done.status, StatusCode::OK, "{}", done.body);
     let session = done.cookie("__Host-chisel-session").unwrap();
     let me = h.get("/api/v1/me", As::Browser(&session)).await;
-    assert_eq!((me.status, &me.body["session"]["kind"]), (StatusCode::OK, &json!("browser")));
+    assert_eq!(
+        (me.status, &me.body["session"]["kind"]),
+        (StatusCode::OK, &json!("browser"))
+    );
 
     let again = h.complete(&pending).await;
-    assert_eq!(again.status, StatusCode::UNAUTHORIZED, "the request is used up");
+    assert_eq!(
+        again.status,
+        StatusCode::UNAUTHORIZED,
+        "the request is used up"
+    );
 }
 
 #[tokio::test]
 async fn an_unknown_code_is_not_found() {
     let (h, cli) = alpha().await;
-    let reply = h.post("/api/v1/browser/approve", As::Cli(&cli), json!({"code": "ABCD-EFGH"})).await;
-    assert_eq!((reply.status, reply.code()), (StatusCode::NOT_FOUND, "not-found"));
-    let shown = h.get("/api/v1/browser/requests/ABCD-EFGH", As::Cli(&cli)).await;
+    let reply = h
+        .post(
+            "/api/v1/browser/approve",
+            As::Cli(&cli),
+            json!({"code": "ABCD-EFGH"}),
+        )
+        .await;
+    assert_eq!(
+        (reply.status, reply.code()),
+        (StatusCode::NOT_FOUND, "not-found")
+    );
+    let shown = h
+        .get("/api/v1/browser/requests/ABCD-EFGH", As::Cli(&cli))
+        .await;
     assert_eq!(shown.status, StatusCode::NOT_FOUND);
 }
 
@@ -67,7 +93,13 @@ async fn only_a_cli_session_approves_a_browser() {
         )
         .await;
     let code = start.body["code"].as_str().unwrap();
-    let reply = h.post("/api/v1/browser/approve", As::Browser(&browser), json!({"code": code})).await;
+    let reply = h
+        .post(
+            "/api/v1/browser/approve",
+            As::Browser(&browser),
+            json!({"code": code}),
+        )
+        .await;
     assert_eq!(reply.status, StatusCode::FORBIDDEN);
 }
 
@@ -84,7 +116,13 @@ async fn a_browser_request_lives_ten_minutes() {
         .await;
     let code = start.body["code"].as_str().unwrap();
     h.clock.advance(601);
-    let reply = h.post("/api/v1/browser/approve", As::Cli(&cli), json!({"code": code})).await;
+    let reply = h
+        .post(
+            "/api/v1/browser/approve",
+            As::Cli(&cli),
+            json!({"code": code}),
+        )
+        .await;
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
 }
 
@@ -101,7 +139,12 @@ async fn the_session_cookie_is_host_only_secure_http_only_and_strict() {
         .await;
     let code = start.body["code"].as_str().unwrap().to_string();
     let pending = start.cookie("__Host-chisel-pending").unwrap();
-    h.post("/api/v1/browser/approve", As::Cli(&cli), json!({"code": code})).await;
+    h.post(
+        "/api/v1/browser/approve",
+        As::Cli(&cli),
+        json!({"code": code}),
+    )
+    .await;
     let done = h.complete(&pending).await;
     let cookies = [start.set_cookies(), done.set_cookies()].concat();
     assert!(!cookies.is_empty());
@@ -120,7 +163,10 @@ async fn a_browser_session_ends_after_twelve_idle_hours() {
     let (h, cli) = alpha().await;
     let browser = h.browser_login(&cli).await;
     h.clock.advance(12 * 3600);
-    assert_eq!(h.get("/api/v1/me", As::Browser(&browser)).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        h.get("/api/v1/me", As::Browser(&browser)).await.status,
+        StatusCode::UNAUTHORIZED
+    );
 }
 
 #[tokio::test]
@@ -130,10 +176,16 @@ async fn a_browser_session_ends_after_seven_days_however_active() {
     let step = 12 * 3600 - 60;
     for _ in 0..14 {
         h.clock.advance(step);
-        assert_eq!(h.get("/api/v1/me", As::Browser(&browser)).await.status, StatusCode::OK);
+        assert_eq!(
+            h.get("/api/v1/me", As::Browser(&browser)).await.status,
+            StatusCode::OK
+        );
     }
     h.clock.advance(7 * 24 * 3600 - 14 * step);
-    assert_eq!(h.get("/api/v1/me", As::Browser(&browser)).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        h.get("/api/v1/me", As::Browser(&browser)).await.status,
+        StatusCode::UNAUTHORIZED
+    );
 }
 
 #[tokio::test]
@@ -150,7 +202,11 @@ async fn a_browser_post_needs_the_services_origin() {
             b = b.header(header::ORIGIN, o);
         }
         let reply = h.send(b.body(Body::from(body.to_string())).unwrap()).await;
-        assert_eq!((reply.status, reply.code()), (StatusCode::FORBIDDEN, "bad-origin"), "{origin:?}");
+        assert_eq!(
+            (reply.status, reply.code()),
+            (StatusCode::FORBIDDEN, "bad-origin"),
+            "{origin:?}"
+        );
     }
     let ok = h.post("/api/v1/fleets", As::Browser(&browser), body).await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
@@ -185,7 +241,11 @@ async fn every_request_needs_the_services_host() {
                     .unwrap(),
             )
             .await;
-        assert_eq!((reply.status, reply.code()), (StatusCode::BAD_REQUEST, "bad-host"), "{path}");
+        assert_eq!(
+            (reply.status, reply.code()),
+            (StatusCode::BAD_REQUEST, "bad-host"),
+            "{path}"
+        );
     }
 }
 
@@ -198,13 +258,22 @@ async fn every_response_carries_the_security_headers() {
         h.get("/api/v1/me", As::Cli(&cli)).await,
         h.get("/api/v1/nothing-here", As::Nobody).await,
     ] {
-        let csp = reply.headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
-        assert!(csp.contains("script-src 'self'") && !csp.contains("unsafe-inline"), "{csp}");
+        let csp = reply.headers[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(
+            csp.contains("script-src 'self'") && !csp.contains("unsafe-inline"),
+            "{csp}"
+        );
         assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
         assert_eq!(reply.headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
         assert_eq!(reply.headers[header::REFERRER_POLICY], "no-referrer");
         assert_eq!(reply.headers[header::X_FRAME_OPTIONS], "DENY");
-        assert!(reply.headers.contains_key(header::STRICT_TRANSPORT_SECURITY));
+        assert!(
+            reply
+                .headers
+                .contains_key(header::STRICT_TRANSPORT_SECURITY)
+        );
     }
 }
 
@@ -220,7 +289,10 @@ mod step_up {
     async fn a_fresh_browser_session_changes_members() {
         let (h, cli) = alpha().await;
         let browser = h.browser_login(&cli).await;
-        assert_eq!(browser_add_member(&h, &browser).await.status, StatusCode::OK);
+        assert_eq!(
+            browser_add_member(&h, &browser).await.status,
+            StatusCode::OK
+        );
     }
 
     #[tokio::test]
@@ -230,15 +302,29 @@ mod step_up {
         let browser = h.browser_login(&cli).await;
         h.clock.advance(15 * 60);
         let refused = browser_add_member(&h, &browser).await;
-        assert_eq!((refused.status, refused.code()), (StatusCode::FORBIDDEN, "step-up-required"));
+        assert_eq!(
+            (refused.status, refused.code()),
+            (StatusCode::FORBIDDEN, "step-up-required")
+        );
 
-        let step = h.post("/api/v1/stepup", As::Browser(&browser), json!({})).await;
+        let step = h
+            .post("/api/v1/stepup", As::Browser(&browser), json!({}))
+            .await;
         assert_eq!(step.status, StatusCode::OK, "{}", step.body);
         let code = step.body["code"].as_str().unwrap();
         let fresh_cli = h.login("alpha", "ann", &key(1)).await;
-        let approve = h.post("/api/v1/browser/approve", As::Cli(&fresh_cli), json!({"code": code})).await;
+        let approve = h
+            .post(
+                "/api/v1/browser/approve",
+                As::Cli(&fresh_cli),
+                json!({"code": code}),
+            )
+            .await;
         assert_eq!(approve.status, StatusCode::OK, "{}", approve.body);
-        assert_eq!(browser_add_member(&h, &browser).await.status, StatusCode::OK);
+        assert_eq!(
+            browser_add_member(&h, &browser).await.status,
+            StatusCode::OK
+        );
     }
 
     #[tokio::test]
@@ -249,7 +335,12 @@ mod step_up {
         let refused = h.post("/api/v1/members", As::Cli(&cli), body.clone()).await;
         assert_eq!(refused.code(), "step-up-required");
         let fresh = h.login("alpha", "ann", &key(1)).await;
-        assert_eq!(h.post("/api/v1/members", As::Cli(&fresh), body).await.status, StatusCode::OK);
+        assert_eq!(
+            h.post("/api/v1/members", As::Cli(&fresh), body)
+                .await
+                .status,
+            StatusCode::OK
+        );
     }
 
     #[tokio::test]
@@ -258,12 +349,23 @@ mod step_up {
         h.add_member(&owner, "otto", "tenant-owner", &key(4)).await;
         let browser = h.browser_login(&owner).await;
         h.clock.advance(15 * 60);
-        let step = h.post("/api/v1/stepup", As::Browser(&browser), json!({})).await;
+        let step = h
+            .post("/api/v1/stepup", As::Browser(&browser), json!({}))
+            .await;
         let code = step.body["code"].as_str().unwrap();
         let otto = h.login("alpha", "otto", &key(4)).await;
-        let reply = h.post("/api/v1/browser/approve", As::Cli(&otto), json!({"code": code})).await;
+        let reply = h
+            .post(
+                "/api/v1/browser/approve",
+                As::Cli(&otto),
+                json!({"code": code}),
+            )
+            .await;
         assert_eq!(reply.status, StatusCode::NOT_FOUND);
-        assert_eq!(browser_add_member(&h, &browser).await.code(), "step-up-required");
+        assert_eq!(
+            browser_add_member(&h, &browser).await.code(),
+            "step-up-required"
+        );
     }
 
     #[tokio::test]
@@ -273,10 +375,26 @@ mod step_up {
         h.clock.advance(15 * 60);
         let path = format!("/api/v1/members/{id}");
         for reply in [
-            h.call(Method::PATCH, &path, As::Cli(&cli), Some(json!({"role": "editor"}))).await,
+            h.call(
+                Method::PATCH,
+                &path,
+                As::Cli(&cli),
+                Some(json!({"role": "editor"})),
+            )
+            .await,
             h.call(Method::DELETE, &path, As::Cli(&cli), None).await,
-            h.post("/api/v1/cas", As::Cli(&cli), json!({"public_key": public(&key(5))})).await,
-            h.post("/api/v1/revoked-key-ids", As::Cli(&cli), json!({"key_id": "x"})).await,
+            h.post(
+                "/api/v1/cas",
+                As::Cli(&cli),
+                json!({"public_key": public(&key(5))}),
+            )
+            .await,
+            h.post(
+                "/api/v1/revoked-key-ids",
+                As::Cli(&cli),
+                json!({"key_id": "x"}),
+            )
+            .await,
         ] {
             assert_eq!(reply.code(), "step-up-required", "{}", reply.body);
         }

@@ -5,8 +5,16 @@ use std::path::{Path, PathBuf};
 
 /// What betrays SQL or a database handle.
 const FORBIDDEN: &[&str] = &[
-    "rusqlite", "Connection", "execute(", "prepare(", "query_row", "SELECT ", "INSERT ", "UPDATE ",
-    "DELETE FROM", "CREATE TABLE",
+    "rusqlite",
+    "Connection",
+    "execute(",
+    "prepare(",
+    "query_row",
+    "SELECT ",
+    "INSERT ",
+    "UPDATE ",
+    "DELETE FROM",
+    "CREATE TABLE",
 ];
 
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -26,7 +34,10 @@ fn no_sql_outside_the_data_layer() {
     let data = src.join("data");
     let mut files = Vec::new();
     sources(&src, &mut files);
-    assert!(files.iter().any(|f| f.starts_with(&data)), "the data layer is where it should be");
+    assert!(
+        files.iter().any(|f| f.starts_with(&data)),
+        "the data layer is where it should be"
+    );
     let mut found = Vec::new();
     for file in files.iter().filter(|f| !f.starts_with(&data)) {
         let text = std::fs::read_to_string(file).unwrap();
@@ -36,7 +47,11 @@ fn no_sql_outside_the_data_layer() {
             }
         }
     }
-    assert!(found.is_empty(), "SQL outside src/data/:\n{}", found.join("\n"));
+    assert!(
+        found.is_empty(),
+        "SQL outside src/data/:\n{}",
+        found.join("\n")
+    );
 }
 
 #[test]

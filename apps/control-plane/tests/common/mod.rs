@@ -37,8 +37,13 @@ pub fn certificate(
     key_id: &str,
     valid: (u64, u64),
 ) -> Certificate {
-    let mut b = Builder::new([7u8; 16], subject.public_key().key_data().clone(), valid.0, valid.1)
-        .unwrap();
+    let mut b = Builder::new(
+        [7u8; 16],
+        subject.public_key().key_data().clone(),
+        valid.0,
+        valid.1,
+    )
+    .unwrap();
     b.cert_type(CertType::User).unwrap().key_id(key_id).unwrap();
     for p in principals {
         b.valid_principal(*p).unwrap();
@@ -103,7 +108,10 @@ impl Harness {
         Harness::with(None, None)
     }
 
-    pub fn with(database: Option<std::path::PathBuf>, frontend: Option<std::path::PathBuf>) -> Harness {
+    pub fn with(
+        database: Option<std::path::PathBuf>,
+        frontend: Option<std::path::PathBuf>,
+    ) -> Harness {
         let clock = Clock::manual(START);
         let service = Service::open(Config {
             origin: ORIGIN.into(),
@@ -114,7 +122,11 @@ impl Harness {
         })
         .unwrap();
         let router = service.router();
-        Harness { service, clock, router }
+        Harness {
+            service,
+            clock,
+            router,
+        }
     }
 
     /// Sends a request as it is.
@@ -125,12 +137,19 @@ impl Harness {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let body = serde_json::from_slice(&bytes)
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
-        Reply { status, headers, body }
+        Reply {
+            status,
+            headers,
+            body,
+        }
     }
 
     /// A request with the service's `Host`, authenticated as `who`.
     pub fn request(method: Method, path: &str, who: As<'_>) -> axum::http::request::Builder {
-        let mut b = Request::builder().method(method).uri(path).header(header::HOST, HOST);
+        let mut b = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, HOST);
         match who {
             As::Nobody => {}
             As::Cli(token) => b = b.header(header::AUTHORIZATION, format!("Bearer {token}")),
@@ -144,7 +163,13 @@ impl Harness {
     }
 
     /// A JSON call to the API.
-    pub async fn call(&self, method: Method, path: &str, who: As<'_>, body: Option<Value>) -> Reply {
+    pub async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        who: As<'_>,
+        body: Option<Value>,
+    ) -> Reply {
         let b = Harness::request(method, path, who);
         let request = match body {
             Some(v) => b
@@ -166,7 +191,8 @@ impl Harness {
     /// Sets up a tenant with its first owner, by a fresh set-up token.
     pub async fn setup(&self, tenant: &str, owner: &str, key: &PrivateKey) -> Reply {
         let token = self.service.issue_setup_token();
-        let body = json!({"token": token, "tenant": tenant, "operator": owner, "public_key": public(key)});
+        let body =
+            json!({"token": token, "tenant": tenant, "operator": owner, "public_key": public(key)});
         let reply = self.post("/api/v1/setup", As::Nobody, body).await;
         assert_eq!(reply.status, StatusCode::OK, "setup: {}", reply.body);
         reply
@@ -182,7 +208,12 @@ impl Harness {
     }
 
     /// Answers a challenge.
-    pub async fn answer(&self, id: &str, signature: &str, certificate: Option<&Certificate>) -> Reply {
+    pub async fn answer(
+        &self,
+        id: &str,
+        signature: &str,
+        certificate: Option<&Certificate>,
+    ) -> Reply {
         let mut body = json!({"id": id, "signature": signature});
         if let Some(c) = certificate {
             body["certificate"] = json!(c.to_openssh().unwrap());
@@ -211,7 +242,13 @@ impl Harness {
     }
 
     /// Adds a member by key as the owner `token`, and returns their id.
-    pub async fn add_member(&self, token: &str, name: &str, role: &str, key: &PrivateKey) -> String {
+    pub async fn add_member(
+        &self,
+        token: &str,
+        name: &str,
+        role: &str,
+        key: &PrivateKey,
+    ) -> String {
         let body = json!({"name": name, "role": role, "keys": [public(key)]});
         let reply = self.post("/api/v1/members", As::Cli(token), body).await;
         assert_eq!(reply.status, StatusCode::OK, "add member: {}", reply.body);
@@ -229,10 +266,21 @@ impl Harness {
                     .unwrap(),
             )
             .await;
-        assert_eq!(start.status, StatusCode::OK, "browser start: {}", start.body);
+        assert_eq!(
+            start.status,
+            StatusCode::OK,
+            "browser start: {}",
+            start.body
+        );
         let code = start.body["code"].as_str().unwrap().to_string();
         let pending = start.cookie("__Host-chisel-pending").unwrap();
-        let approve = self.post("/api/v1/browser/approve", As::Cli(cli_token), json!({"code": code})).await;
+        let approve = self
+            .post(
+                "/api/v1/browser/approve",
+                As::Cli(cli_token),
+                json!({"code": code}),
+            )
+            .await;
         assert_eq!(approve.status, StatusCode::OK, "approve: {}", approve.body);
         let done = self.complete(&pending).await;
         assert_eq!(done.status, StatusCode::OK, "complete: {}", done.body);

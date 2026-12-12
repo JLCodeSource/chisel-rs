@@ -23,18 +23,43 @@ struct World {
 async fn world() -> World {
     let (h, a) = alpha().await;
     let a_member = h.add_member(&a, "val", "viewer", &key(3)).await;
-    let fleet = h.post("/api/v1/fleets", As::Cli(&a), json!({"name": "edge"})).await;
+    let fleet = h
+        .post("/api/v1/fleets", As::Cli(&a), json!({"name": "edge"}))
+        .await;
     let a_fleet = fleet.body["id"].as_str().unwrap().to_string();
-    let ca = h.post("/api/v1/cas", As::Cli(&a), json!({"public_key": public(&key(5))})).await;
+    let ca = h
+        .post(
+            "/api/v1/cas",
+            As::Cli(&a),
+            json!({"public_key": public(&key(5))}),
+        )
+        .await;
     let a_ca = ca.body["id"].as_str().unwrap().to_string();
-    h.post("/api/v1/revoked-key-ids", As::Cli(&a), json!({"key_id": "alpha-secret-id"})).await;
+    h.post(
+        "/api/v1/revoked-key-ids",
+        As::Cli(&a),
+        json!({"key_id": "alpha-secret-id"}),
+    )
+    .await;
     h.setup("beta", "bob", &key(2)).await;
     let b = h.login("beta", "bob", &key(2)).await;
-    World { h, a, b, a_member, a_fleet, a_ca }
+    World {
+        h,
+        a,
+        b,
+        a_member,
+        a_fleet,
+        a_ca,
+    }
 }
 
 fn not_found(reply: &Reply, what: &str) {
-    assert_eq!((reply.status, reply.code()), (StatusCode::NOT_FOUND, "not-found"), "{what}: {}", reply.body);
+    assert_eq!(
+        (reply.status, reply.code()),
+        (StatusCode::NOT_FOUND, "not-found"),
+        "{what}: {}",
+        reply.body
+    );
 }
 
 fn text(v: &Value) -> String {
@@ -45,17 +70,34 @@ fn text(v: &Value) -> String {
 async fn b_reads_nothing_of_a_by_id() {
     let w = world().await;
     let b = As::Cli(&w.b);
-    not_found(&w.h.get(&format!("/api/v1/members/{}", w.a_member), b).await, "member");
-    not_found(&w.h.get(&format!("/api/v1/fleets/{}", w.a_fleet), b).await, "fleet");
+    not_found(
+        &w.h.get(&format!("/api/v1/members/{}", w.a_member), b).await,
+        "member",
+    );
+    not_found(
+        &w.h.get(&format!("/api/v1/fleets/{}", w.a_fleet), b).await,
+        "fleet",
+    );
 }
 
 #[tokio::test]
 async fn b_reads_nothing_of_a_by_guessed_id() {
     let w = world().await;
     let b = As::Cli(&w.b);
-    not_found(&w.h.get(&format!("/api/v1/members/{}", OperatorId::random()), b).await, "member");
-    not_found(&w.h.get(&format!("/api/v1/fleets/{}", FleetId::random()), b).await, "fleet");
-    not_found(&w.h.get("/api/v1/fleets/not-an-id", b).await, "malformed id");
+    not_found(
+        &w.h.get(&format!("/api/v1/members/{}", OperatorId::random()), b)
+            .await,
+        "member",
+    );
+    not_found(
+        &w.h.get(&format!("/api/v1/fleets/{}", FleetId::random()), b)
+            .await,
+        "fleet",
+    );
+    not_found(
+        &w.h.get("/api/v1/fleets/not-an-id", b).await,
+        "malformed id",
+    );
 }
 
 #[tokio::test]
@@ -72,7 +114,11 @@ async fn b_lists_nothing_of_a() {
     ] {
         let reply = w.h.get(path, b).await;
         assert_eq!(reply.status, StatusCode::OK, "{path}: {}", reply.body);
-        assert!(!text(&reply.body).contains(secret), "{path} shows {secret}: {}", reply.body);
+        assert!(
+            !text(&reply.body).contains(secret),
+            "{path} shows {secret}: {}",
+            reply.body
+        );
     }
 }
 
@@ -81,28 +127,62 @@ async fn b_changes_nothing_of_a() {
     let w = world().await;
     let b = As::Cli(&w.b);
     let member = format!("/api/v1/members/{}", w.a_member);
-    let patch = w.h.call(Method::PATCH, &member, b, Some(json!({"role": "tenant-owner"}))).await;
+    let patch =
+        w.h.call(
+            Method::PATCH,
+            &member,
+            b,
+            Some(json!({"role": "tenant-owner"})),
+        )
+        .await;
     not_found(&patch, "role");
-    not_found(&w.h.call(Method::DELETE, &member, b, None).await, "remove member");
+    not_found(
+        &w.h.call(Method::DELETE, &member, b, None).await,
+        "remove member",
+    );
     let ca = format!("/api/v1/cas/{}", w.a_ca);
     not_found(&w.h.call(Method::DELETE, &ca, b, None).await, "remove CA");
     let guessed = format!("/api/v1/cas/{}", CaId::random());
-    not_found(&w.h.call(Method::DELETE, &guessed, b, None).await, "remove guessed CA");
+    not_found(
+        &w.h.call(Method::DELETE, &guessed, b, None).await,
+        "remove guessed CA",
+    );
 
     let a = As::Cli(&w.a);
     let still = w.h.get(&member, a).await;
-    assert_eq!((still.status, &still.body["role"]), (StatusCode::OK, &json!("viewer")));
-    assert_eq!(w.h.get("/api/v1/cas", a).await.body["cas"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        (still.status, &still.body["role"]),
+        (StatusCode::OK, &json!("viewer"))
+    );
+    assert_eq!(
+        w.h.get("/api/v1/cas", a).await.body["cas"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]
 async fn names_are_per_tenant() {
     let w = world().await;
-    let mine = w.h.post("/api/v1/fleets", As::Cli(&w.b), json!({"name": "edge"})).await;
-    assert_eq!(mine.status, StatusCode::OK, "B may use a name A uses: {}", mine.body);
+    let mine =
+        w.h.post("/api/v1/fleets", As::Cli(&w.b), json!({"name": "edge"}))
+            .await;
+    assert_eq!(
+        mine.status,
+        StatusCode::OK,
+        "B may use a name A uses: {}",
+        mine.body
+    );
     assert_ne!(mine.body["id"], json!(w.a_fleet));
     let body = json!({"name": "val", "role": "viewer", "keys": [public(&key(3))]});
-    assert_eq!(w.h.post("/api/v1/members", As::Cli(&w.b), body).await.status, StatusCode::OK);
+    assert_eq!(
+        w.h.post("/api/v1/members", As::Cli(&w.b), body)
+            .await
+            .status,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]
@@ -118,8 +198,19 @@ async fn bs_key_does_not_sign_in_to_a() {
 async fn bs_ca_does_not_sign_in_to_a() {
     let w = world().await;
     let b = As::Cli(&w.b);
-    assert_eq!(w.h.post("/api/v1/cas", b, json!({"public_key": public(&key(7))})).await.status, StatusCode::OK);
-    let cert = certificate(&key(7), &key(6), &["alpha/val"], "x", (START - 1, START + 60));
+    assert_eq!(
+        w.h.post("/api/v1/cas", b, json!({"public_key": public(&key(7))}))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let cert = certificate(
+        &key(7),
+        &key(6),
+        &["alpha/val"],
+        "x",
+        (START - 1, START + 60),
+    );
     let reply = w.h.try_login("alpha", "val", &key(6), Some(&cert)).await;
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
 }
@@ -129,9 +220,17 @@ async fn b_cannot_approve_as_cross_tenant_step_up() {
     let w = world().await;
     let browser = w.h.browser_login(&w.a).await;
     w.h.clock.advance(15 * 60);
-    let step = w.h.post("/api/v1/stepup", As::Browser(&browser), json!({})).await;
+    let step =
+        w.h.post("/api/v1/stepup", As::Browser(&browser), json!({}))
+            .await;
     let code = step.body["code"].as_str().unwrap();
-    let reply = w.h.post("/api/v1/browser/approve", As::Cli(&w.b), json!({"code": code})).await;
+    let reply =
+        w.h.post(
+            "/api/v1/browser/approve",
+            As::Cli(&w.b),
+            json!({"code": code}),
+        )
+        .await;
     not_found(&reply, "step-up");
 }
 
@@ -141,5 +240,12 @@ async fn a_browser_approved_by_b_is_in_b() {
     let browser = w.h.browser_login(&w.b).await;
     let me = w.h.get("/api/v1/me", As::Browser(&browser)).await;
     assert_eq!(me.body["tenant"], "beta");
-    not_found(&w.h.get(&format!("/api/v1/fleets/{}", w.a_fleet), As::Browser(&browser)).await, "fleet");
+    not_found(
+        &w.h.get(
+            &format!("/api/v1/fleets/{}", w.a_fleet),
+            As::Browser(&browser),
+        )
+        .await,
+        "fleet",
+    );
 }

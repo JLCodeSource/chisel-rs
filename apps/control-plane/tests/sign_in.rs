@@ -23,7 +23,10 @@ async fn a_set_up_token_names_the_first_tenant_once() {
     let mut reuse = body;
     reuse["tenant"] = json!("beta");
     let second = h.post("/api/v1/setup", As::Nobody, reuse).await;
-    assert_eq!((second.status, second.code()), (StatusCode::UNAUTHORIZED, "setup-refused"));
+    assert_eq!(
+        (second.status, second.code()),
+        (StatusCode::UNAUTHORIZED, "setup-refused")
+    );
 }
 
 #[tokio::test]
@@ -32,7 +35,10 @@ async fn a_wrong_set_up_token_is_refused() {
     h.service.issue_setup_token();
     let body = json!({"token": "00".repeat(32), "tenant": "alpha", "operator": "ann", "public_key": public(&key(1))});
     let reply = h.post("/api/v1/setup", As::Nobody, body).await;
-    assert_eq!((reply.status, reply.code()), (StatusCode::UNAUTHORIZED, "setup-refused"));
+    assert_eq!(
+        (reply.status, reply.code()),
+        (StatusCode::UNAUTHORIZED, "setup-refused")
+    );
     assert!(h.service.needs_setup().unwrap());
 }
 
@@ -65,7 +71,10 @@ async fn a_replayed_signature_is_refused() {
     let signature = login::sign(&key(1), DOMAIN, &text).unwrap();
     assert_eq!(h.answer(&id, &signature, None).await.status, StatusCode::OK);
     let replay = h.answer(&id, &signature, None).await;
-    assert_eq!((replay.status, replay.code()), (StatusCode::UNAUTHORIZED, "sign-in-refused"));
+    assert_eq!(
+        (replay.status, replay.code()),
+        (StatusCode::UNAUTHORIZED, "sign-in-refused")
+    );
 }
 
 #[tokio::test]
@@ -73,12 +82,19 @@ async fn a_signature_in_another_namespace_is_refused() {
     let (h, _) = alpha().await;
     let (id, text) = h.challenge("alpha", "ann").await;
     let sig = key(1)
-        .sign("chisel-fleet-bundle@chisel.test", HashAlg::Sha512, text.as_bytes())
+        .sign(
+            "chisel-fleet-bundle@chisel.test",
+            HashAlg::Sha512,
+            text.as_bytes(),
+        )
         .unwrap()
         .to_pem(ssh_key::LineEnding::LF)
         .unwrap();
     let reply = h.answer(&id, &sig, None).await;
-    assert_eq!((reply.status, reply.code()), (StatusCode::UNAUTHORIZED, "sign-in-refused"));
+    assert_eq!(
+        (reply.status, reply.code()),
+        (StatusCode::UNAUTHORIZED, "sign-in-refused")
+    );
 }
 
 #[tokio::test]
@@ -87,7 +103,10 @@ async fn a_signature_of_other_text_is_refused() {
     let (id, _) = h.challenge("alpha", "ann").await;
     let (_, other) = h.challenge("alpha", "ann").await;
     let sig = login::sign(&key(1), DOMAIN, &other).unwrap();
-    assert_eq!(h.answer(&id, &sig, None).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        h.answer(&id, &sig, None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
 }
 
 #[tokio::test]
@@ -96,7 +115,10 @@ async fn a_challenge_lives_sixty_seconds() {
     let (id, text) = h.challenge("alpha", "ann").await;
     h.clock.advance(login::CHALLENGE_TTL + 1);
     let sig = login::sign(&key(1), DOMAIN, &text).unwrap();
-    assert_eq!(h.answer(&id, &sig, None).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        h.answer(&id, &sig, None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
 
     let (id, text) = h.challenge("alpha", "ann").await;
     h.clock.advance(login::CHALLENGE_TTL);
@@ -108,11 +130,15 @@ async fn a_challenge_lives_sixty_seconds() {
 async fn an_unregistered_key_is_refused_and_audited() {
     let (h, token) = alpha().await;
     let reply = h.try_login("alpha", "ann", &key(9), None).await;
-    assert_eq!((reply.status, reply.code()), (StatusCode::UNAUTHORIZED, "sign-in-refused"));
+    assert_eq!(
+        (reply.status, reply.code()),
+        (StatusCode::UNAUTHORIZED, "sign-in-refused")
+    );
     let audit = h.get("/api/v1/audit", As::Cli(&token)).await;
     let rows = audit.body["rows"].as_array().unwrap();
     assert!(
-        rows.iter().any(|r| r["action"] == "sign-in" && r["result"] == "refused: key"),
+        rows.iter()
+            .any(|r| r["action"] == "sign-in" && r["result"] == "refused: key"),
         "{}",
         audit.body
     );
@@ -133,10 +159,16 @@ async fn a_refusal_does_not_say_whether_the_tenant_or_operator_exists() {
 async fn the_cli_session_ends_after_twelve_hours() {
     let (h, token) = alpha().await;
     h.clock.advance(12 * 3600 - 1);
-    assert_eq!(h.get("/api/v1/me", As::Cli(&token)).await.status, StatusCode::OK);
+    assert_eq!(
+        h.get("/api/v1/me", As::Cli(&token)).await.status,
+        StatusCode::OK
+    );
     h.clock.advance(1);
     let me = h.get("/api/v1/me", As::Cli(&token)).await;
-    assert_eq!((me.status, me.code()), (StatusCode::UNAUTHORIZED, "sign-in-required"));
+    assert_eq!(
+        (me.status, me.code()),
+        (StatusCode::UNAUTHORIZED, "sign-in-required")
+    );
 }
 
 #[tokio::test]
@@ -144,12 +176,34 @@ async fn sign_out_and_sign_out_everywhere_revoke_server_side() {
     let (h, first) = alpha().await;
     let second = h.login("alpha", "ann", &key(1)).await;
     let third = h.login("alpha", "ann", &key(1)).await;
-    assert_eq!(h.post("/api/v1/logout", As::Cli(&first), json!({})).await.status, StatusCode::OK);
-    assert_eq!(h.get("/api/v1/me", As::Cli(&first)).await.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(h.get("/api/v1/me", As::Cli(&second)).await.status, StatusCode::OK);
-    assert_eq!(h.post("/api/v1/logout/all", As::Cli(&second), json!({})).await.status, StatusCode::OK);
-    assert_eq!(h.get("/api/v1/me", As::Cli(&second)).await.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(h.get("/api/v1/me", As::Cli(&third)).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        h.post("/api/v1/logout", As::Cli(&first), json!({}))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        h.get("/api/v1/me", As::Cli(&first)).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        h.get("/api/v1/me", As::Cli(&second)).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        h.post("/api/v1/logout/all", As::Cli(&second), json!({}))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        h.get("/api/v1/me", As::Cli(&second)).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        h.get("/api/v1/me", As::Cli(&third)).await.status,
+        StatusCode::UNAUTHORIZED
+    );
 }
 
 #[tokio::test]
@@ -173,7 +227,10 @@ async fn a_session_token_is_stored_only_as_its_hash() {
     let text = String::from_utf8_lossy(&bytes);
     assert!(!text.contains(&token), "the raw token is in the database");
     let hash = chisel_control_plane::ids::sha256_hex(token.as_bytes());
-    assert!(text.contains(&hash), "the token's hash is not in the database");
+    assert!(
+        text.contains(&hash),
+        "the token's hash is not in the database"
+    );
 }
 
 #[tokio::test]
@@ -181,11 +238,17 @@ async fn there_is_no_password_path() {
     let h = Harness::new();
     let token = h.service.issue_setup_token();
     let body = json!({"token": token, "tenant": "alpha", "operator": "ann", "password": "hunter2"});
-    assert_eq!(h.post("/api/v1/setup", As::Nobody, body).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        h.post("/api/v1/setup", As::Nobody, body).await.status,
+        StatusCode::BAD_REQUEST
+    );
     h.setup("alpha", "ann", &key(1)).await;
     let (id, _) = h.challenge("alpha", "ann").await;
     let body = json!({"id": id, "password": "hunter2"});
-    assert_eq!(h.post("/api/v1/login", As::Nobody, body).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        h.post("/api/v1/login", As::Nobody, body).await.status,
+        StatusCode::BAD_REQUEST
+    );
     let body = json!({"tenant": "alpha", "operator": "ann", "password": "hunter2"});
     let reply = h.post("/api/v1/login/challenge", As::Nobody, body).await;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
@@ -204,10 +267,21 @@ mod certificates {
     /// Tenant alpha with a CA (key 5) and an operator `cat` with no key of their own.
     async fn with_ca() -> (Harness, String) {
         let (h, owner) = alpha().await;
-        let reply = h.post("/api/v1/cas", As::Cli(&owner), json!({"public_key": public(&key(5))})).await;
+        let reply = h
+            .post(
+                "/api/v1/cas",
+                As::Cli(&owner),
+                json!({"public_key": public(&key(5))}),
+            )
+            .await;
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
         let body = json!({"name": "cat", "role": "viewer", "keys": []});
-        assert_eq!(h.post("/api/v1/members", As::Cli(&owner), body).await.status, StatusCode::OK);
+        assert_eq!(
+            h.post("/api/v1/members", As::Cli(&owner), body)
+                .await
+                .status,
+            StatusCode::OK
+        );
         (h, owner)
     }
 
@@ -227,14 +301,30 @@ mod certificates {
     async fn a_certificate_from_another_ca_is_refused() {
         let (h, _) = with_ca().await;
         let cert = certificate(&key(7), &key(6), &["alpha/cat"], "cat-1", valid());
-        assert_eq!(h.try_login("alpha", "cat", &key(6), Some(&cert)).await.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            h.try_login("alpha", "cat", &key(6), Some(&cert))
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[tokio::test]
     async fn an_expired_certificate_is_refused() {
         let (h, _) = with_ca().await;
-        let cert = certificate(&key(5), &key(6), &["alpha/cat"], "cat-1", (START - 7200, START - 1));
-        assert_eq!(h.try_login("alpha", "cat", &key(6), Some(&cert)).await.status, StatusCode::UNAUTHORIZED);
+        let cert = certificate(
+            &key(5),
+            &key(6),
+            &["alpha/cat"],
+            "cat-1",
+            (START - 7200, START - 1),
+        );
+        assert_eq!(
+            h.try_login("alpha", "cat", &key(6), Some(&cert))
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[tokio::test]
@@ -250,10 +340,21 @@ mod certificates {
     #[tokio::test]
     async fn a_revoked_key_id_is_refused() {
         let (h, owner) = with_ca().await;
-        let reply = h.post("/api/v1/revoked-key-ids", As::Cli(&owner), json!({"key_id": "cat-1"})).await;
+        let reply = h
+            .post(
+                "/api/v1/revoked-key-ids",
+                As::Cli(&owner),
+                json!({"key_id": "cat-1"}),
+            )
+            .await;
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
         let cert = certificate(&key(5), &key(6), &["alpha/cat"], "cat-1", valid());
-        assert_eq!(h.try_login("alpha", "cat", &key(6), Some(&cert)).await.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            h.try_login("alpha", "cat", &key(6), Some(&cert))
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[tokio::test]
@@ -275,9 +376,17 @@ mod certificates {
         )
         .unwrap();
         b.cert_type(ssh_key::certificate::CertType::Host).unwrap();
-        b.key_id("cat-1").unwrap().valid_principal("alpha/cat").unwrap();
+        b.key_id("cat-1")
+            .unwrap()
+            .valid_principal("alpha/cat")
+            .unwrap();
         let cert = b.sign(&key(5)).unwrap();
-        assert_eq!(h.try_login("alpha", "cat", &key(6), Some(&cert)).await.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            h.try_login("alpha", "cat", &key(6), Some(&cert))
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[tokio::test]
@@ -291,10 +400,18 @@ mod certificates {
         )
         .unwrap();
         b.cert_type(ssh_key::certificate::CertType::User).unwrap();
-        b.key_id("cat-1").unwrap().valid_principal("alpha/cat").unwrap();
+        b.key_id("cat-1")
+            .unwrap()
+            .valid_principal("alpha/cat")
+            .unwrap();
         b.critical_option("force-command", "true").unwrap();
         let cert = b.sign(&key(5)).unwrap();
-        assert_eq!(h.try_login("alpha", "cat", &key(6), Some(&cert)).await.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            h.try_login("alpha", "cat", &key(6), Some(&cert))
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[tokio::test]
@@ -302,9 +419,21 @@ mod certificates {
         let (h, owner) = with_ca().await;
         let cas = h.get("/api/v1/cas", As::Cli(&owner)).await;
         let id = cas.body["cas"][0]["id"].as_str().unwrap().to_string();
-        let gone = h.call(Method::DELETE, &format!("/api/v1/cas/{id}"), As::Cli(&owner), None).await;
+        let gone = h
+            .call(
+                Method::DELETE,
+                &format!("/api/v1/cas/{id}"),
+                As::Cli(&owner),
+                None,
+            )
+            .await;
         assert_eq!(gone.status, StatusCode::OK, "{}", gone.body);
         let cert = certificate(&key(5), &key(6), &["alpha/cat"], "cat-1", valid());
-        assert_eq!(h.try_login("alpha", "cat", &key(6), Some(&cert)).await.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            h.try_login("alpha", "cat", &key(6), Some(&cert))
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
     }
 }

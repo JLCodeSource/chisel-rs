@@ -105,12 +105,14 @@ class Workflows(unittest.TestCase):
     def test_every_real_job_of_a_gated_workflow_is_gated_or_listed_here(self):
         """A job added to rust.yml, conformance.yml or checks.yml must join a part or be listed."""
         # The jobs no part gates: the TUN helper's (its own gate, tested in test_tun_helper.py),
-        # coverage (advisory and slow, pf-wrt), the macOS and Windows lanes and the GUI frontend
-        # (not required; test_gui_workflow.py).
+        # the control plane's (its own gate, which only `Rust required` stands for, so no ruleset
+        # name changes; tested in test_control_plane.py), coverage (advisory and slow, pf-wrt),
+        # the macOS and Windows lanes and the GUI frontend (not required; test_gui_workflow.py).
         apart = {
             "rust.yml": {"tun-changes", "real-tun", "tun-gate", "semver-changes", "semver-gate",
                          "ci-changes", "ci-gate", "crates-changes", "crates-gate", "fuzz-changes",
-                         "fuzz-gate", "changes", "gate", "required"},
+                         "fuzz-gate", "changes", "gate", "required", "control-plane-changes",
+                         "control-plane", "control-plane-gate"},
             "conformance.yml": {"changes", "gate", "coverage", "platforms-changes", "platform", "e2e-changes", "topology",
                 "e2e-gate"},
             "checks.yml": {"commit-lint", "scripts-tests", "codespell", "gitleaks", "secrets-gate",
