@@ -3,7 +3,7 @@
 //! another lane. Nothing the sender says about itself is trusted.
 //!
 //! Pure code: no I/O, no clock of its own (the caller passes `now`), bounded work per packet.
-//! It is not wired into a data path yet (slice L3 does that). In order, for a packet **from** the
+//! The server and client wire it into their lanes. In order, for a packet **from** the
 //! peer ([`Engine::from_peer`]):
 //!
 //! 1. [`header::parse`]: the header validator (IPv4/IPv6, no options, no fragments, no routing
@@ -18,9 +18,15 @@
 
 pub mod flows;
 pub mod header;
+pub mod icmp;
 
 pub use flows::{FlowTable, Limits};
 pub use header::{DropReason, Parsed, Protocols, Sources, parse};
+pub use icmp::too_big;
+
+/// The smallest MTU an L3 session runs with: IPv6's minimum (decision 0019 §2). A path whose
+/// datagrams cannot carry it gets no L3 session.
+pub const MIN_MTU: usize = 1280;
 
 use std::time::Instant;
 

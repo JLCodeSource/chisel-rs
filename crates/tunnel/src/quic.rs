@@ -20,6 +20,8 @@ use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime
 use rustls::{CertificateError, DigitallySignedStruct, SignatureScheme};
 use tokio::sync::{Semaphore, mpsc};
 
+use crate::quic_flows::Lane;
+
 /// The QUIC connection type, for the crates that hold one.
 pub use quinn::Connection;
 
@@ -104,6 +106,10 @@ const HEADER_DEADLINE: Duration = Duration::from_secs(10);
 const TUNNEL_OK: u8 = 0;
 const TUNNEL_REFUSED: u8 = 1;
 
+/// The destination of a lane's setup stream: this, then the lane's name. No `host:port`
+/// begins with it.
+const LANE_PREFIX: &str = "lane/";
+
 /// The longest refusal text sent back.
 const MAX_REASON: usize = 1024;
 
@@ -121,14 +127,32 @@ impl Incoming {
     /// then travel as datagrams on this connection (0008 §5).
     pub async fn accept_flow(mut self) -> Result<crate::quic_flows::FlowStream, String> {
         let (id, mut flow) = self.mux.register_new();
+        self.answer_id(id).await?;
+        flow.bind_setup(self.send, self.recv);
+        Ok(flow)
+    }
+
+    /// The name of the packet lane asked for, when the setup stream asks for one.
+    pub fn lane_name(&self) -> Option<&str> {
+        self.dest.strip_prefix(LANE_PREFIX)
+    }
+
+    /// Answers yes to a lane: as [`Incoming::accept_flow`], for packets.
+    pub async fn accept_lane(mut self) -> Result<Lane, String> {
+        let (id, mut lane) = self.mux.register_new_lane();
+        self.answer_id(id).await?;
+        lane.bind_setup(self.send, self.recv);
+        Ok(lane)
+    }
+
+    /// The yes of a datagram flow: the answer byte and the flow's id.
+    async fn answer_id(&mut self, id: u32) -> Result<(), String> {
         let mut answer = vec![TUNNEL_OK];
         answer.extend_from_slice(&id.to_be_bytes());
         self.send
             .write_all(&answer)
             .await
-            .map_err(|e| format!("quic tunnel: {e}"))?;
-        flow.bind_setup(self.send, self.recv);
-        Ok(flow)
+            .map_err(|e| format!("quic tunnel: {e}"))
     }
 
     /// Answers no, with the text the entry side logs as `Stream error: <text>`.
@@ -192,6 +216,42 @@ impl Path {
     /// A UDP flow to `dest`, which ends in `/udp` (see [`open_flow`]).
     pub async fn open_flow(&self, dest: &str) -> Result<crate::quic_flows::FlowStream, OpenError> {
         open_flow(&self.conn, &self.mux, dest).await
+    }
+
+    /// Opens the packet lane `name` and waits for the exit side's answer.
+    pub async fn open_lane(&self, name: &str) -> Result<Lane, OpenError> {
+        let dest = format!("{LANE_PREFIX}{name}");
+        let (send, recv, id) = open_datagram_setup(&self.conn, &dest).await?;
+        let mut lane = self.mux.register_lane(id);
+        lane.bind_setup(send, recv);
+        Ok(lane)
+    }
+
+    /// The largest packet a lane of this path can carry, once path-MTU discovery has had up
+    /// to `limit` to settle (decision 0019 §2): quinn starts at 1200-byte packets and raises
+    /// them, so the first answer is not the path's. `None` without datagrams.
+    pub async fn settle_budget(&self, limit: Duration) -> Option<usize> {
+        /// How often the budget is looked at.
+        const TICK: Duration = Duration::from_millis(10);
+        /// The least time it must hold to count as settled.
+        const QUIET: Duration = Duration::from_millis(200);
+        let start = tokio::time::Instant::now();
+        let mut budget = self.conn.max_datagram_size()?;
+        let mut held_since = start;
+        while start.elapsed() < limit {
+            // A probe is answered after a round trip, so wait for two.
+            let quiet = QUIET.max(self.conn.rtt() * 2);
+            let enough = budget >= crate::l3::MIN_MTU + crate::quic_flows::ID_LEN;
+            if enough && held_since.elapsed() >= quiet {
+                break;
+            }
+            tokio::time::sleep(TICK).await;
+            let now = self.conn.max_datagram_size()?;
+            if now != budget {
+                (budget, held_since) = (now, tokio::time::Instant::now());
+            }
+        }
+        budget.checked_sub(crate::quic_flows::ID_LEN)
     }
 
     /// Serves the tunnels and flows the peer opens, until the connection ends.
@@ -287,6 +347,18 @@ pub async fn open_flow(
     mux: &crate::quic_flows::FlowMux,
     dest: &str,
 ) -> Result<crate::quic_flows::FlowStream, OpenError> {
+    let (send, recv, id) = open_datagram_setup(conn, dest).await?;
+    let mut flow = mux.register(id);
+    flow.bind_setup(send, recv);
+    Ok(flow)
+}
+
+/// The setup of a datagram flow or lane: the header for `dest`, the exit side's yes, and the
+/// id it chose.
+async fn open_datagram_setup(
+    conn: &quinn::Connection,
+    dest: &str,
+) -> Result<(quinn::SendStream, quinn::RecvStream, u32), OpenError> {
     if conn.max_datagram_size().is_none() {
         return Err(OpenError::Transport("datagrams are not available".into()));
     }
@@ -298,9 +370,7 @@ pub async fn open_flow(
     recv.read_exact(&mut id)
         .await
         .map_err(OpenError::transport)?;
-    let mut flow = mux.register(u32::from_be_bytes(id));
-    flow.bind_setup(send, recv);
-    Ok(flow)
+    Ok((send, recv, u32::from_be_bytes(id)))
 }
 
 /// Reads the next tunnel header off `conn`; a stream with a bad or late header is reset.

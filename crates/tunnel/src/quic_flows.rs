@@ -26,6 +26,10 @@ pub const ID_LEN: usize = 4;
 /// receiver that cannot keep up).
 const FLOW_QUEUE: usize = 256;
 
+/// The same for a packet lane ([`Lane`]): a VPN's packets come in bursts far larger than
+/// one UDP flow's.
+const LANE_QUEUE: usize = 2048;
+
 /// The first flow id a client allocates; a server's start at 1.
 const CLIENT_IDS: u32 = 1 << 31;
 
@@ -98,7 +102,22 @@ impl FlowMux {
 
     /// Registers a flow under the id the exit side chose.
     pub fn register(&self, id: u32) -> FlowStream {
-        let (tx, rx) = mpsc::channel(FLOW_QUEUE);
+        self.register_queued(id, FLOW_QUEUE)
+    }
+
+    /// Registers a packet lane under the id the exit side chose: a flow with a longer queue.
+    pub(crate) fn register_lane(&self, id: u32) -> Lane {
+        Lane(self.register_queued(id, LANE_QUEUE))
+    }
+
+    /// [`FlowMux::register_new`] for a packet lane.
+    pub(crate) fn register_new_lane(&self) -> (u32, Lane) {
+        let id = self.inner.next.fetch_add(1, Ordering::Relaxed);
+        (id, self.register_lane(id))
+    }
+
+    fn register_queued(&self, id: u32, queue: usize) -> FlowStream {
+        let (tx, rx) = mpsc::channel(queue);
         self.inner.flows.lock().unwrap().insert(id, tx);
         FlowStream {
             rx,
@@ -107,6 +126,44 @@ impl FlowMux {
             pending: Bytes::new(),
             setup: None,
         }
+    }
+}
+
+/// What became of a packet given to a [`Lane`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sent {
+    /// Queued as one datagram. The datagram may still be lost, as any may.
+    Sent,
+    /// Over the lane's budget ([`Lane::max_packet`]): not sent.
+    TooBig,
+    /// The lane or its connection is gone, or carries no datagrams.
+    Closed,
+}
+
+/// A packet lane (decision 0019 §2, 0018 §7): a flow that carries whole packets, one per
+/// datagram, registered by name over a setup stream. Nothing is reordered or retransmitted.
+pub struct Lane(FlowStream);
+
+impl Lane {
+    /// Ties the lane's end to its setup stream, as [`FlowStream::bind_setup`].
+    pub(crate) fn bind_setup(&mut self, send: quinn::SendStream, recv: quinn::RecvStream) {
+        self.0.bind_setup(send, recv);
+    }
+
+    /// The largest packet the lane carries now: the path's datagram budget less the id.
+    /// It changes with the path.
+    pub fn max_packet(&self) -> Option<usize> {
+        self.0.inner.conn.max_datagram_size()?.checked_sub(ID_LEN)
+    }
+
+    /// Sends one packet as one datagram.
+    pub fn send(&self, packet: &[u8]) -> Sent {
+        self.0.send_datagram(packet)
+    }
+
+    /// The next packet from the peer; `None` once the lane has ended.
+    pub async fn recv(&mut self) -> Option<Bytes> {
+        self.0.rx.recv().await
     }
 }
 
@@ -122,6 +179,28 @@ pub struct FlowStream {
 }
 
 impl FlowStream {
+    /// Sends `payload` as one datagram of this flow.
+    fn send_datagram(&self, payload: &[u8]) -> Sent {
+        let registered = self.inner.flows.lock().unwrap().contains_key(&self.id);
+        let Some(max) = self.inner.conn.max_datagram_size() else {
+            return Sent::Closed;
+        };
+        if !registered || self.inner.conn.close_reason().is_some() {
+            return Sent::Closed;
+        }
+        if ID_LEN + payload.len() > max {
+            self.inner.count_drop();
+            return Sent::TooBig;
+        }
+        let mut datagram = Vec::with_capacity(ID_LEN + payload.len());
+        datagram.extend_from_slice(&self.id.to_be_bytes());
+        datagram.extend_from_slice(payload);
+        match self.inner.conn.send_datagram(datagram.into()) {
+            Ok(()) => Sent::Sent,
+            Err(_) => Sent::Closed,
+        }
+    }
+
     /// Ties the flow's end to its setup stream: when `send` is dropped the peer sees the
     /// flow end, and when the peer ends its half the flow ends here.
     pub fn bind_setup(&mut self, send: quinn::SendStream, mut recv: quinn::RecvStream) {
