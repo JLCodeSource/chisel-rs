@@ -40,29 +40,356 @@ pub(crate) struct VnetHdr {
 impl VnetHdr {
     /// The header at the start of `frame`, if it is long enough.
     pub(crate) fn parse(frame: &[u8]) -> Option<VnetHdr> {
-        let _ = frame;
-        todo!("VnetHdr::parse")
+        let b = frame.get(..VNET_HDR_LEN)?;
+        let word = |at: usize| u16::from_ne_bytes([b[at], b[at + 1]]);
+        Some(VnetHdr {
+            flags: b[0],
+            gso_type: b[1],
+            hdr_len: word(2),
+            gso_size: word(4),
+            csum_start: word(6),
+            csum_offset: word(8),
+        })
     }
 
     /// The header as it leads a frame.
     pub(crate) fn encode(&self) -> [u8; VNET_HDR_LEN] {
-        todo!("VnetHdr::encode")
+        let mut b = [0u8; VNET_HDR_LEN];
+        b[0] = self.flags;
+        b[1] = self.gso_type;
+        b[2..4].copy_from_slice(&self.hdr_len.to_ne_bytes());
+        b[4..6].copy_from_slice(&self.gso_size.to_ne_bytes());
+        b[6..8].copy_from_slice(&self.csum_start.to_ne_bytes());
+        b[8..10].copy_from_slice(&self.csum_offset.to_ne_bytes());
+        b
     }
+}
+
+/// `VIRTIO_NET_HDR_GSO_ECN`: set on top of a GSO type; it changes nothing for splitting.
+const GSO_ECN: u8 = 0x80;
+const TCP_FIN: u8 = 0x01;
+const TCP_PSH: u8 = 0x08;
+const TCP_SYN: u8 = 0x02;
+const TCP_RST: u8 = 0x04;
+const TCP_URG: u8 = 0x20;
+const TCP_CWR: u8 = 0x80;
+const PROTO_TCP: u8 = 6;
+/// Where the checksum sits in a TCP header.
+const TCP_CSUM: usize = 16;
+/// The most an IP packet (IPv4 total length, or IPv6 payload) can hold.
+const MAX_IP: usize = 65535;
+
+/// The one's-complement sum of `data` as big-endian words (an odd last byte is padded),
+/// added to `acc`, not folded.
+fn sum(data: &[u8], mut acc: u64) -> u64 {
+    let mut chunks = data.chunks_exact(8);
+    for c in &mut chunks {
+        let v = u64::from_be_bytes(c.try_into().expect("eight bytes"));
+        acc += (v >> 32) + (v & 0xffff_ffff);
+    }
+    let rest = chunks.remainder();
+    for w in rest.chunks(2) {
+        acc += u64::from(u16::from_be_bytes([w[0], *w.get(1).unwrap_or(&0)]));
+    }
+    acc
+}
+
+/// `acc` folded to 16 bits.
+fn fold(mut acc: u64) -> u16 {
+    while acc > 0xffff {
+        acc = (acc & 0xffff) + (acc >> 16);
+    }
+    acc as u16
+}
+
+/// A packet's layout: IPv4 without options, or IPv6 without extension headers, then TCP.
+#[derive(Debug, Clone, Copy)]
+struct Layout {
+    v6: bool,
+    /// The IP header's length.
+    ip: usize,
+    /// The TCP header's length.
+    tcp: usize,
+}
+
+impl Layout {
+    /// The layout of `p`, if it is an IPv4 or IPv6 TCP packet whose lengths agree.
+    fn parse(p: &[u8]) -> Result<Layout, FrameError> {
+        let (v6, ip) = match p.first().map(|b| b >> 4) {
+            Some(4) => {
+                let ip = usize::from(p[0] & 0xf) * 4;
+                if ip < 20 || p.len() < ip || p[9] != PROTO_TCP {
+                    return Err(FrameError::Malformed);
+                }
+                (false, ip)
+            }
+            Some(6) if p.len() >= 40 && p[6] == PROTO_TCP => (true, 40),
+            _ => return Err(FrameError::Malformed),
+        };
+        let tcp = p.get(ip + 12).map_or(0, |b| usize::from(b >> 4) * 4);
+        if tcp < 20 || p.len() < ip + tcp {
+            return Err(FrameError::Malformed);
+        }
+        Ok(Layout { v6, ip, tcp })
+    }
+
+    fn hdr(&self) -> usize {
+        self.ip + self.tcp
+    }
+
+    /// The raw folded pseudo-header sum for a TCP segment of `len` bytes: what a partial
+    /// checksum holds.
+    fn pseudo(&self, p: &[u8], len: usize) -> u16 {
+        let addrs = if self.v6 { &p[8..40] } else { &p[12..20] };
+        fold(sum(addrs, u64::from(PROTO_TCP) + len as u64))
+    }
+
+    /// Set the lengths of `p` (a whole packet) and its checksums, IP header and TCP.
+    fn finish(&self, p: &mut [u8]) {
+        let len = p.len();
+        if self.v6 {
+            p[4..6].copy_from_slice(&((len - 40) as u16).to_be_bytes());
+        } else {
+            p[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+            p[10..12].fill(0);
+            let c = !fold(sum(&p[..self.ip], 0));
+            p[10..12].copy_from_slice(&c.to_be_bytes());
+        }
+        let at = self.ip + TCP_CSUM;
+        p[at..at + 2].fill(0);
+        let c = !fold(sum(&p[self.ip..], u64::from(self.pseudo(p, len - self.ip))));
+        p[at..at + 2].copy_from_slice(&c.to_be_bytes());
+    }
+}
+
+/// Complete the partial checksum at `csum_start + csum_offset`: the field holds the
+/// pseudo-header sum, and the sum over the rest is added to it.
+fn complete_checksum(p: &mut [u8], start: usize, offset: usize) -> Result<(), FrameError> {
+    let at = start + offset;
+    if start > p.len() || at + 2 > p.len() {
+        return Err(FrameError::Truncated);
+    }
+    let c = !fold(sum(&p[start..], 0));
+    p[at..at + 2].copy_from_slice(&c.to_be_bytes());
+    Ok(())
 }
 
 /// The packets in `frame` (a `virtio_net_hdr` and a packet read from the device): one
 /// packet per GSO segment, each with complete checksums, so the engine never sees an
 /// offload.
 pub(crate) fn split_frame(frame: &[u8]) -> Result<Vec<Vec<u8>>, FrameError> {
-    let _ = frame;
-    todo!("split_frame")
+    let hdr = VnetHdr::parse(frame).ok_or(FrameError::Truncated)?;
+    let packet = &frame[VNET_HDR_LEN..];
+    match hdr.gso_type & !GSO_ECN {
+        GSO_NONE => {
+            let mut p = packet.to_vec();
+            if hdr.flags & F_NEEDS_CSUM != 0 {
+                complete_checksum(&mut p, hdr.csum_start.into(), hdr.csum_offset.into())?;
+            }
+            Ok(vec![p])
+        }
+        GSO_TCPV4 | GSO_TCPV6 => segment(packet, &hdr),
+        other => Err(FrameError::Unsupported(other)),
+    }
+}
+
+/// The segments of the TCP packet `whole`, `hdr.gso_size` bytes of payload each.
+fn segment(whole: &[u8], hdr: &VnetHdr) -> Result<Vec<Vec<u8>>, FrameError> {
+    if usize::from(hdr.hdr_len) > whole.len() {
+        return Err(FrameError::Truncated);
+    }
+    let layout = Layout::parse(whole)?;
+    let size = usize::from(hdr.gso_size);
+    if size == 0 {
+        return Err(FrameError::Malformed);
+    }
+    let (headers, payload) = whole.split_at(layout.hdr());
+    let seq0 = u32::from_be_bytes(whole[layout.ip + 4..layout.ip + 8].try_into().expect("4"));
+    let id0 = u16::from_be_bytes([whole[4], whole[5]]);
+    let count = payload.len().div_ceil(size).max(1);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let chunk = &payload[(i * size).min(payload.len())..((i + 1) * size).min(payload.len())];
+        let mut p = Vec::with_capacity(headers.len() + chunk.len());
+        p.extend_from_slice(headers);
+        p.extend_from_slice(chunk);
+        let seq = seq0.wrapping_add((i * size) as u32);
+        p[layout.ip + 4..layout.ip + 8].copy_from_slice(&seq.to_be_bytes());
+        if !layout.v6 {
+            p[4..6].copy_from_slice(&id0.wrapping_add(i as u16).to_be_bytes());
+        }
+        let flags = &mut p[layout.ip + 13];
+        if i + 1 < count {
+            *flags &= !(TCP_FIN | TCP_PSH);
+        }
+        if i > 0 {
+            *flags &= !TCP_CWR;
+        }
+        layout.finish(&mut p);
+        out.push(p);
+    }
+    Ok(out)
+}
+
+/// A run of one flow's contiguous data segments, growing into one GSO frame.
+struct Run {
+    /// The frame so far: an empty `virtio_net_hdr`, then the first packet and the payloads
+    /// of those that joined it.
+    frame: Vec<u8>,
+    layout: Layout,
+    /// The first segment's headers with the fields that differ between segments zeroed.
+    key: Vec<u8>,
+    gso_size: usize,
+    next_seq: u32,
+    count: usize,
+    /// A segment that is short, or carries PSH or FIN, ends the run.
+    closed: bool,
+}
+
+/// The headers of `p` with what may differ between a run's segments zeroed: lengths, IPv4
+/// id and checksum, sequence number, PSH and FIN, and the TCP checksum.
+fn run_key(p: &[u8], layout: &Layout) -> Vec<u8> {
+    let mut key = p[..layout.hdr()].to_vec();
+    let (ip, tcp) = (layout.ip, layout.ip);
+    if layout.v6 {
+        key[4..6].fill(0);
+    } else {
+        key[2..6].fill(0);
+        key[10..12].fill(0);
+    }
+    key[tcp + 4..tcp + 8].fill(0);
+    key[tcp + 13] &= !(TCP_FIN | TCP_PSH);
+    key[ip + TCP_CSUM..ip + TCP_CSUM + 2].fill(0);
+    key
+}
+
+impl Run {
+    /// A run of `p` alone, if `p` can be part of one: an IP packet with no fragmentation
+    /// and TCP data, none of SYN, RST and URG.
+    fn start(p: Vec<u8>) -> Result<Run, Vec<u8>> {
+        let Ok(layout) = Layout::parse(&p) else {
+            return Err(p);
+        };
+        let whole_len = if layout.v6 {
+            40 + usize::from(u16::from_be_bytes([p[4], p[5]]))
+        } else {
+            usize::from(u16::from_be_bytes([p[2], p[3]]))
+        };
+        let flags = p[layout.ip + 13];
+        let fragmented = !layout.v6 && u16::from_be_bytes([p[6], p[7]]) & 0x3fff != 0;
+        let plain = layout.ip == if layout.v6 { 40 } else { 20 };
+        let payload = p.len().saturating_sub(layout.hdr());
+        if whole_len != p.len()
+            || fragmented
+            || !plain
+            || payload == 0
+            || flags & (TCP_SYN | TCP_RST | TCP_URG) != 0
+        {
+            return Err(p);
+        }
+        let seq = u32::from_be_bytes(p[layout.ip + 4..layout.ip + 8].try_into().expect("4"));
+        let key = run_key(&p, &layout);
+        let mut frame = Vec::with_capacity(VNET_HDR_LEN + MAX_IP);
+        frame.extend_from_slice(&[0; VNET_HDR_LEN]);
+        frame.extend_from_slice(&p);
+        Ok(Run {
+            layout,
+            key,
+            gso_size: payload,
+            next_seq: seq.wrapping_add(payload as u32),
+            count: 1,
+            closed: flags & (TCP_FIN | TCP_PSH) != 0,
+            frame,
+        })
+    }
+
+    /// Append `p` if it is the next segment of this run; give it back if not.
+    fn push(&mut self, p: Vec<u8>) -> Result<(), Vec<u8>> {
+        let l = self.layout;
+        let payload = p.len().saturating_sub(l.hdr());
+        let joins = !self.closed
+            && Layout::parse(&p).is_ok_and(|q| q.v6 == l.v6 && q.ip == l.ip && q.tcp == l.tcp)
+            && payload > 0
+            && payload <= self.gso_size
+            && p.len() >= l.hdr()
+            && p[l.ip + 13] & (TCP_SYN | TCP_RST | TCP_URG) == 0
+            && u32::from_be_bytes(p[l.ip + 4..l.ip + 8].try_into().expect("4")) == self.next_seq
+            && self.frame.len() - VNET_HDR_LEN + payload - if l.v6 { 40 } else { 0 } <= MAX_IP
+            && run_key(&p, &l) == self.key
+            && usize::from(u16::from_be_bytes(if l.v6 {
+                [p[4], p[5]]
+            } else {
+                [p[2], p[3]]
+            })) + if l.v6 { 40 } else { 0 }
+                == p.len();
+        if !joins {
+            return Err(p);
+        }
+        let flags = p[l.ip + 13];
+        self.frame[VNET_HDR_LEN + l.ip + 13] |= flags & (TCP_FIN | TCP_PSH);
+        self.frame.extend_from_slice(&p[l.hdr()..]);
+        self.next_seq = self.next_seq.wrapping_add(payload as u32);
+        self.count += 1;
+        self.closed = payload < self.gso_size || flags & (TCP_FIN | TCP_PSH) != 0;
+        Ok(())
+    }
+
+    /// The finished frame: GSO when segments joined, the packet as it was when none did.
+    fn finish(mut self) -> Vec<u8> {
+        if self.count == 1 {
+            return self.frame;
+        }
+        let l = self.layout;
+        let packet = &mut self.frame[VNET_HDR_LEN..];
+        let len = packet.len();
+        if l.v6 {
+            packet[4..6].copy_from_slice(&((len - 40) as u16).to_be_bytes());
+        } else {
+            packet[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+            packet[10..12].fill(0);
+            let c = !fold(sum(&packet[..l.ip], 0));
+            packet[10..12].copy_from_slice(&c.to_be_bytes());
+        }
+        let pseudo = l.pseudo(packet, len - l.ip);
+        let at = l.ip + TCP_CSUM;
+        packet[at..at + 2].copy_from_slice(&pseudo.to_be_bytes());
+        let hdr = VnetHdr {
+            flags: F_NEEDS_CSUM,
+            gso_type: if l.v6 { GSO_TCPV6 } else { GSO_TCPV4 },
+            hdr_len: l.hdr() as u16,
+            gso_size: self.gso_size as u16,
+            csum_start: l.ip as u16,
+            csum_offset: TCP_CSUM as u16,
+        };
+        self.frame[..VNET_HDR_LEN].copy_from_slice(&hdr.encode());
+        self.frame
+    }
 }
 
 /// Frames for `packets`, in order: each run of one flow's contiguous TCP data segments
 /// becomes one GSO frame, and every other packet a frame of its own with an empty header.
 pub(crate) fn coalesce(packets: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
-    let _ = packets;
-    todo!("coalesce")
+    let mut frames = Vec::new();
+    let mut run: Option<Run> = None;
+    for mut p in packets {
+        if let Some(r) = run.as_mut() {
+            match r.push(p) {
+                Ok(()) => continue,
+                Err(back) => p = back,
+            }
+        }
+        frames.extend(run.take().map(Run::finish));
+        match Run::start(p) {
+            Ok(r) => run = Some(r),
+            Err(p) => {
+                let mut frame = vec![0; VNET_HDR_LEN];
+                frame.extend_from_slice(&p);
+                frames.push(frame);
+            }
+        }
+    }
+    frames.extend(run.map(Run::finish));
+    frames
 }
 
 #[cfg(test)]
