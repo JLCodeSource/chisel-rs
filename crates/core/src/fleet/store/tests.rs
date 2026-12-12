@@ -287,7 +287,7 @@ fn a_held_bundle_survives_a_restart_until_released() {
 #[test]
 fn a_damaged_current_fails_the_open() {
     let dir = Dir::new("damaged");
-    std::fs::create_dir_all(&dir.0).unwrap();
+    private_dir().create(&dir.0).unwrap();
     std::fs::write(dir.0.join("current"), b"nonsense").unwrap();
     let error = Store::open(&dir.0).unwrap_err();
     assert!(error.contains("current"), "{error}");
