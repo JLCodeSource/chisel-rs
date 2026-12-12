@@ -1,1 +1,94 @@
-fn main() {}
+//! `chisel-control-plane`: runs the control plane (decision 0023).
+//!
+//! ```text
+//! chisel-control-plane --origin https://control.example --domain example.org \
+//!     --database control.sqlite [--listen 127.0.0.1:8443] [--frontend DIR] [--new-tenant]
+//! ```
+//!
+//! It serves plain HTTP on `--listen`, for a TLS-terminating proxy in front of it at `--origin`
+//! (in-binary TLS comes with the packaging slice, C5). At first start, and with `--new-tenant`,
+//! it prints a one-time set-up URL.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use chisel_control_plane::clock::Clock;
+use chisel_control_plane::{Config, Service};
+
+const USAGE: &str = "usage: chisel-control-plane --origin URL --domain DOMAIN --database FILE \
+[--listen ADDR] [--frontend DIR] [--new-tenant]";
+
+struct Args {
+    config: Config,
+    listen: SocketAddr,
+    new_tenant: bool,
+}
+
+fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
+    let (mut origin, mut domain, mut database, mut frontend) = (None, None, None, None);
+    let mut listen: SocketAddr = "127.0.0.1:8443".parse().expect("a socket address");
+    let mut new_tenant = false;
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or(format!("{arg} needs a value"));
+        match arg.as_str() {
+            "--origin" => origin = Some(value()?),
+            "--domain" => domain = Some(value()?),
+            "--database" => database = Some(PathBuf::from(value()?)),
+            "--frontend" => frontend = Some(PathBuf::from(value()?)),
+            "--listen" => listen = value()?.parse().map_err(|e| format!("--listen: {e}"))?,
+            "--new-tenant" => new_tenant = true,
+            "-h" | "--help" => return Err(USAGE.into()),
+            other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
+        }
+    }
+    let config = Config {
+        origin: origin.ok_or("--origin is required")?,
+        domain: domain.ok_or("--domain is required")?,
+        database: Some(database.ok_or("--database is required")?),
+        frontend,
+        clock: Clock::system(),
+    };
+    Ok(Args {
+        config,
+        listen,
+        new_tenant,
+    })
+}
+
+async fn run(args: Args) -> Result<(), String> {
+    let origin = args.config.origin.clone();
+    let service = Service::open(args.config).map_err(|e| e.to_string())?;
+    if args.new_tenant || service.needs_setup().map_err(|e| e.to_string())? {
+        let token = service.issue_setup_token();
+        println!("set-up (one use): {origin}/setup#token={token}");
+    }
+    let listener = tokio::net::TcpListener::bind(args.listen)
+        .await
+        .map_err(|e| format!("listen {}: {e}", args.listen))?;
+    println!("control plane: serving {origin} on http://{}", args.listen);
+    let app = service
+        .router()
+        .into_make_service_with_connect_info::<SocketAddr>();
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let result = match parse(std::env::args().skip(1)) {
+        Ok(args) => run(args).await,
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("chisel-control-plane: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

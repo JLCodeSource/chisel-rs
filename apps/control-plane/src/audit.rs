@@ -2,18 +2,36 @@
 //! row of its tenant, so a gap or an edit is visible to an auditor who exports the chain.
 
 use crate::data::{AuditEvent, AuditRow};
+use crate::ids::sha256_hex;
 
 /// The `prev_hash` of a tenant's first row.
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// The hash of a row: SHA-256 over its fields and the previous row's hash.
 pub fn row_hash(prev_hash: &str, seq: u64, at: u64, event: &AuditEvent) -> String {
-    let _ = (prev_hash, seq, at, event);
-    todo!()
+    // A JSON array: unambiguous whatever the fields hold.
+    let fields = serde_json::json!([
+        prev_hash,
+        seq,
+        at,
+        event.actor,
+        event.action,
+        event.object,
+        event.source,
+        event.result,
+    ]);
+    sha256_hex(fields.to_string().as_bytes())
 }
 
 /// Checks a tenant's exported chain; `Err(seq)` names the first row that does not follow.
 pub fn verify(rows: &[AuditRow]) -> Result<(), u64> {
-    let _ = rows;
-    todo!()
+    let mut prev = GENESIS;
+    for (row, seq) in rows.iter().zip(1..) {
+        let follows = row.seq == seq && row.prev_hash == prev;
+        if !follows || row.hash != row_hash(prev, row.seq, row.at, &row.event) {
+            return Err(row.seq);
+        }
+        prev = &row.hash;
+    }
+    Ok(())
 }

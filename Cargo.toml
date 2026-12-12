@@ -1,8 +1,9 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
-# The patched russh is a path dependency, not a workspace member; fuzz/ is its own workspace.
-exclude = ["vendor", "fuzz"]
+# The patched russh is a path dependency, not a workspace member; fuzz/ is its own workspace,
+# and so is the control plane in apps/control-plane (decision 0023 §2.2).
+exclude = ["vendor", "fuzz", "apps"]
 
 [workspace.package]
 version = "0.5.0-dev"

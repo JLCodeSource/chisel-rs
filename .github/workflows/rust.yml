@@ -226,6 +226,60 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
         run: python3 scripts/ci-gate verdict
 
+  # The control plane (decision 0023 §2.2): its own Cargo workspace, lock file and checks, so
+  # its own job, filter and gate. A push to dev is filtered the same way, from its `before`.
+  control-plane-changes:
+    name: Path filter
+    runs-on: ubuntu-24.04
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          PATHS: '["apps/control-plane/**", ".github/workflows/rust.yml"]'
+        run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
+
+  control-plane:
+    name: control plane fmt, clippy, test
+    needs: control-plane-changes
+    if: needs.control-plane-changes.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: apps/control-plane
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --no-self-update --component rustfmt,clippy && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/control-plane -> target
+      # Its own Cargo.lock, as committed.
+      - run: cargo fetch --locked
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  control-plane-gate:
+    name: Control plane gate
+    needs: [control-plane-changes, control-plane]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci-gate verdict
+
   ci-changes:
     name: Path filter
     if: github.event_name != 'merge_group'
@@ -605,7 +659,7 @@ jobs:
   # skips jobs, and its pass must not stand in for theirs.
   required:
     name: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'Rust required' || 'Rust (push)' }}
-    needs: [gate, ci-gate, semver-gate, crates-gate, fuzz-gate]
+    needs: [gate, ci-gate, semver-gate, crates-gate, fuzz-gate, control-plane-gate]
     if: always()
     runs-on: ubuntu-24.04
     steps:

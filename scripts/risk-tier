@@ -78,6 +78,8 @@ RULES = [
                     ".gitattributes", ".gitleaks.toml"]),
     # An npm package with its own lock file: nothing in the workspace builds against it.
     (2, "contained code in the GUI frontend", [f"{GUI}/**"]),
+    # Its own workspace, holding sign-in and tenancy: its own suite, below (decision 0023 §2.2).
+    (3, "the control plane: sign-in and tenancy, its own workspace", ["apps/control-plane/**"]),
     (3, "dependencies or build script", ["**/Cargo.toml", "**/Cargo.lock", "**/build.rs"]),
     (3, "wire, crypto, auth or Go parity", HIGH_RISK_SOURCES),
 ]
@@ -180,14 +182,19 @@ def commands(tier, crates, paths, lock):
     if tier == 3:
         run.append(f"{lock}go -C conformance test ./...")
         # The suites outside the workspace, when what they cover changed.
-        for tree, command in (
-            ("upstream/chisel/", "go -C upstream/chisel test ./..."),
-            ("vendor/russh/", "cargo test --manifest-path vendor/russh/Cargo.toml"),
-            ("fuzz/", "cargo test --manifest-path fuzz/Cargo.toml"),
-            ("e2e/", "go -C e2e test ./..."),
+        for tree, tree_commands in (
+            ("upstream/chisel/", ["go -C upstream/chisel test ./..."]),
+            ("vendor/russh/", ["cargo test --manifest-path vendor/russh/Cargo.toml"]),
+            ("fuzz/", ["cargo test --manifest-path fuzz/Cargo.toml"]),
+            ("e2e/", ["go -C e2e test ./..."]),
+            ("apps/control-plane/", [
+                "cargo fmt --check --manifest-path apps/control-plane/Cargo.toml",
+                "cargo clippy --manifest-path apps/control-plane/Cargo.toml --all-targets -- -D warnings",
+                "cargo test --manifest-path apps/control-plane/Cargo.toml",
+            ]),
         ):
             if any(path.startswith(tree) for path in paths):
-                run.append(lock + command)
+                run.extend(lock + command for command in tree_commands)
         run.append(f"{lock}make ratchet")
     return run
 

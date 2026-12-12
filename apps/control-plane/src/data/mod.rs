@@ -198,9 +198,16 @@ pub trait Storage: Send + Sync {
     /// How many tenants there are (bootstrap prints a set-up token while there are none).
     fn tenant_count(&self) -> Result<u64>;
 
-    /// Creates a tenant and its first owner (bootstrap, 0023 §3).
-    fn create_tenant(&self, name: &str, owner: NewOperator, now: u64)
-    -> Result<(TenantId, OperatorId)>;
+    /// Creates a tenant, its first owner and, if given, the CA that certifies its operators,
+    /// and audits it: bootstrap, in one transaction (0023 §3).
+    fn create_tenant(
+        &self,
+        name: &str,
+        owner: NewOperator,
+        ca: Option<&str>,
+        now: u64,
+        event: AuditEvent,
+    ) -> Result<(TenantId, OperatorId)>;
 
     /// What sign-in needs to check `operator` of `tenant`; `None` when either does not exist.
     fn login_record(&self, tenant: &str, operator: &str) -> Result<Option<LoginRecord>>;
@@ -224,6 +231,9 @@ pub trait Storage: Send + Sync {
     fn session(&self, token_hash: &str, now: u64) -> Result<Option<(TenantScope, Session)>>;
 
     // Scoped: everything else.
+
+    /// The tenant's name.
+    fn tenant_name(&self, scope: TenantScope) -> Result<String>;
 
     /// Records a session for `operator` of the scope's tenant (a browser approved by a CLI).
     fn create_scoped_session(
@@ -252,7 +262,8 @@ pub trait Storage: Send + Sync {
     fn members(&self, scope: TenantScope) -> Result<Vec<Operator>>;
 
     /// Adds an operator.
-    fn add_member(&self, scope: TenantScope, operator: NewOperator, now: u64) -> Result<OperatorId>;
+    fn add_member(&self, scope: TenantScope, operator: NewOperator, now: u64)
+    -> Result<OperatorId>;
 
     /// Changes an operator's role; refuses to leave the tenant with no owner.
     fn set_role(&self, scope: TenantScope, id: OperatorId, role: Role) -> Result<()>;

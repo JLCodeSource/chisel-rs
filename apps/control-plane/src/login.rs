@@ -5,7 +5,8 @@
 //! bundle, a release or anything else, and trades it for a session token. A challenge is used
 //! once and lives [`CHALLENGE_TTL`] seconds.
 
-use ssh_key::PrivateKey;
+use ssh_key::certificate::CertType;
+use ssh_key::{Certificate, Fingerprint, HashAlg, LineEnding, PrivateKey, PublicKey, SshSig};
 
 use crate::data::LoginRecord;
 
@@ -18,15 +19,23 @@ pub fn namespace(domain: &str) -> String {
 }
 
 /// The text a CLI signs.
-pub fn challenge_text(origin: &str, tenant: &str, operator: &str, nonce: &str, time: u64) -> String {
-    let _ = (origin, tenant, operator, nonce, time);
-    todo!()
+pub fn challenge_text(
+    origin: &str,
+    tenant: &str,
+    operator: &str,
+    nonce: &str,
+    time: u64,
+) -> String {
+    format!(
+        "chisel-control-login\nservice: {origin}\ntenant: {tenant}\noperator: {operator}\n\
+         nonce: {nonce}\ntime: {time}\n"
+    )
 }
 
 /// The CLI's half: an armored SSHSIG of `challenge` by `key`.
 pub fn sign(key: &PrivateKey, domain: &str, challenge: &str) -> ssh_key::Result<String> {
-    let _ = (key, domain, challenge);
-    todo!()
+    key.sign(&namespace(domain), HashAlg::Sha512, challenge.as_bytes())?
+        .to_pem(LineEnding::LF)
 }
 
 /// Why a sign-in was refused. The API answers every one the same way, so a refusal says
@@ -76,6 +85,50 @@ pub fn check(
     certificate: Option<&str>,
     now: u64,
 ) -> Result<String, Refusal> {
-    let _ = (record, tenant, domain, message, signature, certificate, now);
-    todo!()
+    let sig = SshSig::from_pem(signature).map_err(|_| Refusal::Signature)?;
+    let ns = namespace(domain);
+    let signer = PublicKey::new(sig.public_key().clone(), "");
+    if sig.namespace() != ns || signer.verify(&ns, message.as_bytes(), &sig).is_err() {
+        return Err(Refusal::Signature);
+    }
+    let fingerprint = signer.fingerprint(HashAlg::Sha256);
+    let Some(certificate) = certificate else {
+        let registered = signer
+            .to_openssh()
+            .is_ok_and(|k| record.operator().keys.contains(&k));
+        return if registered {
+            Ok(format!("key {fingerprint}"))
+        } else {
+            Err(Refusal::Key)
+        };
+    };
+    let cert = Certificate::from_openssh(certificate.trim()).map_err(|_| Refusal::Certificate)?;
+    if cert.public_key() != sig.public_key() {
+        return Err(Refusal::Key);
+    }
+    let cas: Vec<Fingerprint> = record
+        .cas()
+        .iter()
+        .filter_map(|ca| PublicKey::from_openssh(ca).ok())
+        .map(|ca| ca.fingerprint(HashAlg::Sha256))
+        .collect();
+    if cert.cert_type() != CertType::User || cert.validate_at(now, &cas).is_err() {
+        return Err(Refusal::Certificate);
+    }
+    // OpenSSH reads no principals as "any principal": never here.
+    let principal = format!("{tenant}/{}", record.operator().name);
+    if !cert.valid_principals().contains(&principal) {
+        return Err(Refusal::Principal);
+    }
+    if !cert.critical_options().is_empty() {
+        return Err(Refusal::CriticalOption);
+    }
+    if record
+        .revoked_key_ids()
+        .iter()
+        .any(|id| id == cert.key_id())
+    {
+        return Err(Refusal::Revoked);
+    }
+    Ok(format!("certificate {fingerprint} id {}", cert.key_id()))
 }

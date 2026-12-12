@@ -2,10 +2,21 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::Router;
+use axum::extract::{Request, State};
+use axum::http::{HeaderValue, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
 
+use crate::api::{self, ApiError};
 use crate::clock::Clock;
+use crate::data::{Sqlite, Storage};
+use crate::guards;
+use crate::ids::{secret, sha256_hex};
+use crate::pending::Pending;
 
 /// How a service runs.
 #[derive(Clone, Debug)]
@@ -42,30 +53,154 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// What every request shares.
+pub(crate) struct Inner {
+    pub config: Config,
+    /// The `Host` every request must name: the origin's authority.
+    pub host: String,
+    pub store: Box<dyn Storage>,
+    pub pending: Mutex<Pending>,
+    /// The hash of the live set-up token, if one was issued and not yet used.
+    pub setup: Mutex<Option<String>>,
+}
+
+impl Inner {
+    pub fn now(&self) -> u64 {
+        self.config.clock.now()
+    }
+
+    pub fn pending(&self) -> MutexGuard<'_, Pending> {
+        self.pending.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Uses up the set-up token if `token` is it.
+    pub fn take_setup_token(&self, token: &str) -> bool {
+        let mut setup = self.setup.lock().unwrap_or_else(|p| p.into_inner());
+        if setup.as_deref() == Some(sha256_hex(token.as_bytes()).as_str()) {
+            *setup = None;
+            return true;
+        }
+        false
+    }
+}
+
 /// A control plane.
 #[derive(Clone)]
-pub struct Service {}
+pub struct Service {
+    inner: Arc<Inner>,
+}
+
+/// The authority of an origin `scheme://host[:port]`, which must be `https`, or `http` on a
+/// loopback name; it has no path, query or credentials.
+fn origin_host(origin: &str) -> Result<String, Error> {
+    let bad = |why: &str| Error::Config(format!("origin {origin:?}: {why}"));
+    let (scheme, host) = origin
+        .split_once("://")
+        .ok_or_else(|| bad("not scheme://host"))?;
+    if host.is_empty() || host.contains(['/', '?', '#', '@']) {
+        return Err(bad("only scheme://host[:port], with nothing after it"));
+    }
+    let name = host.rsplit_once(':').map_or(host, |(n, _)| n);
+    let loopback = matches!(name, "localhost" | "127.0.0.1" | "[::1]");
+    match scheme {
+        "https" => Ok(host.to_ascii_lowercase()),
+        "http" if loopback => Ok(host.to_ascii_lowercase()),
+        _ => Err(bad(
+            "browsers keep the session cookie only over https (or http on localhost)",
+        )),
+    }
+}
 
 impl Service {
     /// Opens the database and makes the service.
     pub fn open(config: Config) -> Result<Service, Error> {
-        let _ = config;
-        todo!()
+        let host = origin_host(&config.origin)?;
+        if config.domain.is_empty() || config.domain.contains(char::is_whitespace) {
+            return Err(Error::Config(format!("domain {:?}", config.domain)));
+        }
+        let store = Sqlite::open(config.database.as_deref()).map_err(Error::Storage)?;
+        let inner = Inner {
+            config,
+            host,
+            store: Box::new(store),
+            pending: Mutex::default(),
+            setup: Mutex::default(),
+        };
+        Ok(Service {
+            inner: Arc::new(inner),
+        })
     }
 
     /// Whether no tenant exists yet, so set-up is needed.
     pub fn needs_setup(&self) -> Result<bool, Error> {
-        todo!()
+        Ok(self.inner.store.tenant_count().map_err(Error::Storage)? == 0)
     }
 
     /// A fresh one-time set-up token (256 bits), replacing any earlier one: whoever presents
     /// it names a new tenant and registers its first owner (0023 §3, bootstrap).
     pub fn issue_setup_token(&self) -> String {
-        todo!()
+        let token = secret();
+        *self.inner.setup.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(sha256_hex(token.as_bytes()));
+        token
     }
 
     /// The HTTP routes: the control API under `/api/v1`, and the frontend.
     pub fn router(&self) -> Router {
-        todo!()
+        let inner = self.inner.clone();
+        Router::new()
+            .route("/api/v1", get(api::info))
+            .route("/api/v1/setup", post(api::setup))
+            .route("/api/v1/login/challenge", post(api::challenge))
+            .route("/api/v1/login", post(api::login))
+            .route("/api/v1/logout", post(api::logout))
+            .route("/api/v1/logout/all", post(api::logout_all))
+            .route("/api/v1/browser/start", post(api::browser_start))
+            .route("/api/v1/browser/complete", post(api::browser_complete))
+            .route("/api/v1/browser/requests/{code}", get(api::browser_request))
+            .route("/api/v1/browser/approve", post(api::browser_approve))
+            .route("/api/v1/stepup", post(api::step_up))
+            .route("/api/v1/me", get(api::me))
+            .route("/api/v1/members", get(api::members).post(api::add_member))
+            .route(
+                "/api/v1/members/{id}",
+                get(api::member)
+                    .patch(api::set_role)
+                    .delete(api::remove_member),
+            )
+            .route("/api/v1/cas", get(api::cas).post(api::add_ca))
+            .route("/api/v1/cas/{id}", axum::routing::delete(api::remove_ca))
+            .route(
+                "/api/v1/revoked-key-ids",
+                get(api::revoked_key_ids).post(api::revoke_key_id),
+            )
+            .route("/api/v1/fleets", get(api::fleets).post(api::create_fleet))
+            .route("/api/v1/fleets/{id}", get(api::fleet))
+            .route("/api/v1/audit", get(api::audit))
+            .fallback(api::fallback)
+            .layer(middleware::from_fn_with_state(inner.clone(), guard))
+            .with_state(inner)
     }
+}
+
+/// The guards every request passes, and the headers every response carries.
+async fn guard(State(inner): State<Arc<Inner>>, request: Request, next: Next) -> Response {
+    let checked = guards::check(
+        request.method(),
+        request.headers(),
+        &inner.host,
+        &inner.config.origin,
+    );
+    let api = request.uri().path().starts_with("/api/");
+    let mut response = match checked {
+        Ok(()) => next.run(request).await,
+        Err(guards::Refused::Host) => ApiError::bad_host().into_response(),
+        Err(guards::Refused::Origin) => ApiError::bad_origin().into_response(),
+    };
+    let headers = response.headers_mut();
+    guards::add_security_headers(headers);
+    if api {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
 }

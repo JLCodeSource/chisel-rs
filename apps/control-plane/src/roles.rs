@@ -66,7 +66,10 @@ impl Role {
 
     /// Whether this role may do `permission`.
     pub fn allows(self, permission: Permission) -> bool {
-        let _ = permission;
-        todo!()
+        match permission {
+            Permission::Read => true,
+            Permission::ManageMembers | Permission::ManageFleets => self == Role::TenantOwner,
+            Permission::ReadAudit => matches!(self, Role::TenantOwner | Role::Auditor),
+        }
     }
 }
