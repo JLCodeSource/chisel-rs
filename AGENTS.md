@@ -10,6 +10,7 @@ A Rust port of [jpillora/chisel](https://github.com/jpillora/chisel), wire-compa
 - `conformance/`: Go module, a black-box e2e suite that drives binaries via `CHISEL_SERVER_BIN` / `CHISEL_CLIENT_BIN`. It never imports chisel packages.
 - `conformance/expectations/<combo>.txt`: the ratchet, listing the tests expected to pass per combo (`go-go`, `rust-go`, `go-rust`, `rust-rust`, written client-server).
 - `fixtures/`: language-neutral golden data generated from Go (keys, remotes, users, UDP frames).
+- `apps/gui/`: the GUI frontend (decision 0010), an npm package with its own lock file and no tie to the cargo workspace: the design system, the shell and the component catalogue. Its README has the commands and the rules its build enforces. CI runs it only when it changes (the "GUI gate").
 - `docs/`: protocol.md (the wire), behaviour.md (every observable behaviour), decisions/ (design records), security/threat-model.md (the v0.3 threat model, update it when a trust boundary or a feature policy changes), orchestration.md.
 
 ## Designs follow role symmetry

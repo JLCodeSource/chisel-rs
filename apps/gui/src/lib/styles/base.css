@@ -1,0 +1,89 @@
+/* The page defaults every view builds on. Tokens only (the design lint holds this file too). */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+/* The root size is the browser's, so the OS text size reaches every rem. */
+html {
+  font-size: 100%;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-body);
+  font-weight: var(--weight-regular);
+  line-height: var(--leading-prose);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+h1,
+h2,
+h3,
+h4 {
+  line-height: var(--leading-tight);
+  text-wrap: balance;
+}
+
+p {
+  text-wrap: pretty;
+}
+
+a {
+  color: var(--color-accent);
+}
+
+code,
+kbd,
+samp,
+pre,
+.mono {
+  font-family: var(--font-mono);
+}
+
+.numeric {
+  font-variant-numeric: tabular-nums;
+}
+
+/* The focus ring: the accent, 2 pixels, never removed. */
+:focus-visible {
+  outline: var(--line-focus) solid var(--color-accent);
+  outline-offset: var(--line-focus-offset);
+}
+
+::placeholder {
+  color: var(--color-text-muted);
+  opacity: 1;
+}
+
+::selection {
+  background: var(--color-accent-tint);
+  color: var(--color-text);
+}
+
+.visually-hidden {
+  position: absolute !important;
+  inline-size: var(--line-hairline);
+  block-size: var(--line-hairline);
+  margin: calc(-1 * var(--line-hairline));
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  border: 0;
+  white-space: nowrap;
+}
+
+/* Forced colours: let the system palette through, and keep marks and rings visible. */
+@media (forced-colors: active) {
+  :focus-visible {
+    outline-color: Highlight;
+  }
+}
