@@ -27,8 +27,8 @@ pub(super) struct IcmpTypes {
 const ICMP4_TYPES: IcmpTypes = IcmpTypes {
     request: 8,
     reply: 0,
-    errors: &[3, 11],
-    allowed: &[0, 8, 3, 11],
+    errors: &[3, 11, 12],
+    allowed: &[0, 8, 3, 11, 12],
 };
 
 const ICMP6_TYPES: IcmpTypes = IcmpTypes {
