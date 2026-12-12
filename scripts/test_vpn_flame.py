@@ -3,6 +3,7 @@ in a Bench-VPN run, and saying why when there can be none. perf and inferno are 
 
 import os
 import stat
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -73,6 +74,27 @@ class Flame(unittest.TestCase):
         self.assertIn("samples of 111", server.read_text())
         self.assertIn("samples of 222", (self.out / "lan-chisel-rs-vpn-tun-jumbo-client.svg").read_text())
         self.assertEqual(list(self.out.glob("*.data")), [])
+
+    def test_a_process_with_no_samples_leaves_no_graph_and_says_why(self):
+        self.tools()
+        self.tool("perf", PERF.replace('cat "$in"; exit', 'echo "bad data file" >&2; exit 1'))
+        self.tool("inferno-flamegraph", "#!/bin/sh\ncat >/dev/null; echo '<svg>ERROR: No valid input</svg>'\n")
+        rec = flame.Recorder(self.out)
+        rec.start("lan vpn-tun client", 111)
+        rec.stop()
+        flame.note(self.out)
+        self.assertEqual(list(self.out.glob("*.svg")), [])
+        self.assertIn("lan vpn-tun client: no samples (bad data file)", (self.out / "README.md").read_text())
+
+    def test_it_attaches_only_once_the_process_has_become_the_binary(self):
+        # The vpn-tun client starts as a launcher that execs chisel (crs-2yzn).
+        sleep = os.path.realpath("/bin/sleep")
+        launcher = subprocess.Popen(["/bin/sh", "-c", "read go; exec /bin/sleep 5"], stdin=subprocess.PIPE)
+        self.addCleanup(launcher.wait)
+        self.addCleanup(launcher.kill)
+        self.assertFalse(flame.wait_exec(launcher.pid, sleep, timeout=0.05))
+        launcher.stdin.close()
+        self.assertTrue(flame.wait_exec(launcher.pid, sleep, timeout=5))
 
     def test_the_notes_list_the_graphs_or_say_why_there_are_none(self):
         flame.note(self.out, "perf is not installed")
