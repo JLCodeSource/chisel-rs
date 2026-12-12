@@ -460,6 +460,7 @@ pub(crate) async fn login(
             kind: SessionKind::Cli,
             token_hash: &hash,
             lifetime,
+            auth_time: now,
             certified: credential.certified.as_ref(),
         },
         now,
@@ -651,14 +652,12 @@ fn approve(
                     kind: SessionKind::Browser,
                     token_hash: &hash,
                     lifetime,
+                    // No fresher than the CLI session that approved it.
+                    auth_time: auth.session.auth_time,
                     certified: auth.session.certified.as_ref(),
                 },
                 now,
             )?;
-            // No fresher than the CLI session that approved it (step-up, 0023 §4 item 5).
-            inner
-                .store
-                .set_auth_time(auth.scope, session, auth.session.auth_time)?;
             let mut event = auth.event("browser.sign-in", session.to_string());
             event.source = format!("{} for {source}", event.source);
             inner.store.audit(auth.scope, event, now)?;

@@ -120,6 +120,9 @@ pub struct NewSession<'a> {
     pub kind: SessionKind,
     pub token_hash: &'a str,
     pub lifetime: Lifetime,
+    /// When its operator last proved their key: now for a sign-in, the approving session's for
+    /// a browser a CLI approved (step-up, 0023 §4 item 5).
+    pub auth_time: u64,
     /// The certificate it is opened with; `None` for a registered key.
     pub certified: Option<&'a Certified>,
 }

@@ -233,13 +233,14 @@ fn insert_session(
         kind,
         token_hash,
         lifetime,
+        auth_time,
         certified,
     } = session;
     let id = SessionId::random();
     conn.execute(
         "INSERT INTO sessions (tenant_id, id, operator_id, kind, token_hash, created, last_seen, \
          auth_time, expires, idle, cert_key_id, cert_ca) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?6, ?7, ?8, ?9, ?10)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             tenant.to_string(),
             id.to_string(),
@@ -247,6 +248,7 @@ fn insert_session(
             kind_name(kind),
             token_hash,
             now,
+            auth_time,
             lifetime.expires,
             lifetime.idle,
             certified.map(|c| &c.key_id),
@@ -756,6 +758,7 @@ mod tests {
             kind,
             token_hash,
             lifetime,
+            auth_time: 100,
             certified: None,
         }
     }
