@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use chisel_core::vpn::icmp::checksum;
 use chisel_core::vpn::{Datagram, DatagramReader, encode_datagram};
-use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{self, ChecksumCapabilities, DeviceCapabilities, Medium};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant;
@@ -61,6 +61,9 @@ const TCP_BUFFER: usize = 64 * 1024;
 const READ_CHUNK: usize = 16 * 1024;
 /// Chunks waiting for a flow's channel: what its socket hands over before its window closes.
 const WRITE_QUEUE: usize = 4;
+/// The most egress rounds one turn of the engine runs, each sending up to one segment per
+/// socket: a socket buffer's worth of 1460-byte segments, and a bound so that a turn always ends.
+const EGRESS_ROUNDS: usize = 64;
 /// Datagrams waiting for a UDP flow, and packets waiting for the packet channel.
 const QUEUE: usize = 64;
 /// The stack's own addresses, which no packet uses: with them as the routes' gateway,
@@ -217,13 +220,28 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Let the stack take its packets and send its own, and move each flow's bytes.
+    /// Let the stack take its packets, move each flow's bytes, and send the stack's packets.
     fn poll(&mut self) {
         self.iface
             .poll(Instant::now(), &mut self.phy, &mut self.sockets);
         self.service();
-        self.iface
-            .poll(Instant::now(), &mut self.phy, &mut self.sockets);
+        self.send();
+    }
+
+    /// Send what the sockets have and the app's windows allow, while the device has room.
+    /// `Interface::poll` sends at most one segment per socket (crs-hpvf), so this runs
+    /// egress round after round until a round sends nothing.
+    fn send(&mut self) {
+        for _ in 0..EGRESS_ROUNDS {
+            if self.phy.is_full()
+                || self
+                    .iface
+                    .poll_egress(Instant::now(), &mut self.phy, &mut self.sockets)
+                    == PollResult::None
+            {
+                break;
+            }
+        }
     }
 
     /// A packet from the device.
@@ -786,6 +804,99 @@ mod tests {
         assert_eq!(stack_mtu(0, 9000), 9000);
         assert_eq!(stack_mtu(1400, 9000), 9000, "the device knows its link");
         assert_eq!(stack_mtu(0, 1400), 1400);
+    }
+
+    /// A segment from the app at `APP` to the destination at `DST`.
+    fn app_segment(seq: u32, ack: Option<TcpSeqNumber>, control: TcpControl) -> Vec<u8> {
+        let repr = TcpRepr {
+            src_port: APP.port(),
+            dst_port: DST.port(),
+            control,
+            seq_number: TcpSeqNumber(seq as i32),
+            ack_number: ack,
+            window_len: 0xffff,
+            // A scaled window (8 MiB): the app is never what holds the stack back here.
+            window_scale: (control == TcpControl::Syn).then_some(7),
+            max_seg_size: (control == TcpControl::Syn).then_some(1460),
+            sack_permitted: false,
+            sack_ranges: [None; 3],
+            timestamp: None,
+            payload: &[],
+        };
+        let mut body = vec![0; repr.buffer_len()];
+        repr.emit(
+            &mut TcpPacket::new_unchecked(&mut body),
+            &APP.ip().into(),
+            &DST.ip().into(),
+            &ChecksumCapabilities::default(),
+        );
+        ip_packet(APP.ip(), DST.ip(), IpProtocol::Tcp, &body)
+    }
+
+    const APP: SocketAddr =
+        SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(10, 9, 0, 1)), 40000);
+    const DST: SocketAddr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(10, 9, 0, 2)), 80);
+
+    /// crs-hpvf: one turn of the engine sends what the socket has and the app's window allows,
+    /// not one segment per `Interface::poll` (smoltcp 0.12 dispatches each socket once a call).
+    /// Download used to go out about two segments per acknowledgement from the app.
+    #[test]
+    fn one_turn_sends_the_whole_window() {
+        let (device, mut end) = crate::vpn::packet_device(256);
+        let vpn = Arc::new(Vpn::new(
+            &crate::vpn::VpnConfig::new(device.clone()),
+            crate::log::stderr().clone(),
+        ));
+        let (to_channel, _for_channel) = mpsc::channel(QUEUE);
+        let mut engine = Engine::new(&vpn, &device, 1500, to_channel);
+        let mut socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
+            tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
+        );
+        socket
+            .listen(IpListenEndpoint {
+                addr: Some(DST.ip().into()),
+                port: DST.port(),
+            })
+            .unwrap();
+        let handle = engine.sockets.add(socket);
+
+        // The handshake.
+        engine
+            .phy
+            .rx
+            .push_back(app_segment(1000, None, TcpControl::Syn));
+        engine.poll();
+        let syn_ack = end.from_tunnel.try_recv().expect("a SYN-ACK");
+        let ip = Ip::parse(&syn_ack).unwrap();
+        let theirs = TcpPacket::new_checked(ip.payload(&syn_ack))
+            .unwrap()
+            .seq_number();
+        engine
+            .phy
+            .rx
+            .push_back(app_segment(1001, Some(theirs + 1), TcpControl::None));
+        engine.poll();
+        let socket = engine.sockets.get_mut::<tcp::Socket>(handle);
+        assert_eq!(socket.state(), tcp::State::Established);
+
+        // A socket buffer of data, and one turn of the engine.
+        let sent = socket.send_slice(&[7; TCP_BUFFER]).unwrap();
+        assert_eq!(sent, TCP_BUFFER);
+        engine.poll();
+        let mut bytes = 0;
+        while let Ok(packet) = end.from_tunnel.try_recv() {
+            let ip = Ip::parse(&packet).unwrap();
+            bytes += TcpPacket::new_checked(ip.payload(&packet))
+                .unwrap()
+                .payload()
+                .len();
+        }
+        // Nagle may hold the last, partial segment back while the rest is in flight.
+        assert!(
+            bytes >= TCP_BUFFER - 1460,
+            "one turn sent {bytes} of the {TCP_BUFFER} bytes the window allows"
+        );
     }
 
     #[test]
