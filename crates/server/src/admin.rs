@@ -1,26 +1,28 @@
-//! The node admin API (decision 0015), served on the `admin@D` channel of a session. All of it
-//! reads: `describe`, `config.get`, `audit.get` and `watch`.
+//! The node admin API (decision 0015), served on the `admin@D` channel of a session: the reads
+//! `describe`, `config.get`, `audit.get` and `watch`, and `plan`, which changes nothing.
 
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::{Duration, Instant};
 
 use chisel_core::BUILD_VERSION;
 #[cfg(test)]
 use chisel_core::admin::MAX_FRAME;
-use chisel_core::admin::{
-    AdminGrant, Code, DEFAULT_SCOPES, Refusal, Request, read_frame, write_frame,
-};
+use chisel_core::admin::{AdminGrant, Code, Refusal, Request, read_frame, write_frame};
+use chisel_core::fleet::bundle::{self, Bundle, Expect, Verified};
+use chisel_core::fleet::limits::Limits;
+use chisel_core::fleet::plan::{self as planner, Current};
 use chisel_core::log::Logger;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinSet;
 
 use crate::identities::{Identities, Principal};
 use crate::log::info;
+use crate::watch::watch_file;
 
 mod audit;
 mod pushable;
@@ -37,13 +39,21 @@ pub(crate) struct Settings {
     pub name: String,
     /// `--admin-audit`: the audit file.
     pub audit: String,
+    /// The extension domain: bundle signatures are made in its namespace.
+    pub domain: String,
+    /// `--admin-limits`: the node's limits file; `None`: the defaults.
+    pub limits: Option<String>,
 }
 
 /// The server-wide admin state.
 pub(crate) struct Hub {
     node: String,
     name: String,
+    domain: String,
     ids: Arc<Identities>,
+    /// `--admin-limits`, and what it says now (0015 §7).
+    limits_path: Option<String>,
+    limits: RwLock<Arc<Limits>>,
     audit: audit::Log,
     events: broadcast::Sender<Value>,
     runtime: Mutex<Runtime>,
@@ -63,9 +73,16 @@ struct Runtime {
 
 impl Hub {
     pub(crate) fn new(settings: Settings, ids: Arc<Identities>) -> Result<Hub, String> {
+        let limits = match &settings.limits {
+            Some(path) => read_limits(path)?,
+            None => Limits::default(),
+        };
         Ok(Hub {
             node: settings.node,
             name: settings.name,
+            domain: settings.domain,
+            limits_path: settings.limits,
+            limits: RwLock::new(Arc::new(limits)),
             audit: audit::Log::open(&settings.audit)?,
             ids,
             events: broadcast::Sender::new(256),
@@ -86,10 +103,50 @@ impl Hub {
             .and_then(|i| i.admin)
             .filter(|g| g.role.is_some())
             .ok_or("the identity has no admin grant")?;
-        if grant.expired(jiff::Timestamp::now()) {
+        let now = jiff::Timestamp::now();
+        if grant.expired(now) {
             return Err("the grant has expired");
         }
+        if let Some(days) = self.limits().max_grant_days {
+            let longest = now + jiff::SignedDuration::from_hours(i64::from(days) * 24);
+            // A grant that never ends is longer than any bound.
+            if grant.not_after.is_none_or(|end| end > longest) {
+                return Err("the grant is longer than the node's max_grant_days");
+            }
+        }
         Ok(grant)
+    }
+
+    /// The node's limits now.
+    pub(crate) fn limits(&self) -> Arc<Limits> {
+        self.limits
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Re-read the limits file; on error the previous limits stay.
+    pub(crate) fn reload_limits(&self) -> Result<(), String> {
+        let Some(path) = &self.limits_path else {
+            return Ok(());
+        };
+        let limits = read_limits(path)?;
+        *self.limits.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(limits);
+        Ok(())
+    }
+
+    /// Reload the limits file whenever it changes, until the task is dropped; nothing without
+    /// one.
+    pub(crate) async fn watch_limits(self: Arc<Self>, log: Logger) {
+        let Some(path) = self.limits_path.clone() else {
+            return;
+        };
+        let hub = self.clone();
+        watch_file(path.clone(), move || match hub.reload_limits() {
+            Ok(()) => info!(log, "Admin limits file reloaded from: {path}"),
+            Err(e) => info!(log, "Failed to reload the admin limits file: {e}"),
+        })
+        .await;
     }
 
     /// Add what only a started server knows: where it listens, its VPN pool and offers.
@@ -110,6 +167,12 @@ impl Hub {
     #[cfg(test)]
     pub(crate) fn listening(&self) -> Vec<String> {
         self.runtime().listen.clone()
+    }
+
+    /// Where the node listens, as a pushed `listen` names it: its first listener.
+    fn listen_address(&self) -> Option<Value> {
+        let first = self.runtime().listen.first()?.parse::<SocketAddr>().ok()?;
+        Some(json!({"host": first.ip().to_string(), "port": first.port()}))
     }
 
     fn runtime(&self) -> MutexGuard<'_, Runtime> {
@@ -228,6 +291,38 @@ struct Context {
     watching: AtomicBool,
     /// Requests served, to keep the audit's lines of one session together.
     ops: AtomicU64,
+    /// `plan` and `apply` share it (0015 §4).
+    writes: Mutex<Bucket>,
+}
+
+/// A token bucket: [`Bucket::SIZE`] tokens, refilled at that many a minute.
+struct Bucket {
+    tokens: f64,
+    at: Instant,
+}
+
+impl Bucket {
+    const SIZE: f64 = 10.0;
+
+    fn full() -> Bucket {
+        Bucket {
+            tokens: Bucket::SIZE,
+            at: Instant::now(),
+        }
+    }
+
+    /// Take a token, if one is left.
+    fn take(&mut self) -> bool {
+        let now = Instant::now();
+        let refill = now.duration_since(self.at).as_secs_f64() * Bucket::SIZE / 60.0;
+        self.tokens = (self.tokens + refill).min(Bucket::SIZE);
+        self.at = now;
+        let ok = self.tokens >= 1.0;
+        if ok {
+            self.tokens -= 1.0;
+        }
+        ok
+    }
 }
 
 impl Session {
@@ -239,6 +334,7 @@ impl Session {
             channels: AtomicUsize::new(0),
             watching: AtomicBool::new(false),
             ops: AtomicU64::new(0),
+            writes: Mutex::new(Bucket::full()),
         };
         if let Some(ip) = context.hub.new_address(&context.peer.address) {
             info!(
@@ -248,7 +344,7 @@ impl Session {
                 context.peer.principal.name
             );
         }
-        context.record("open", None);
+        context.record("open", None, None);
         Session(Arc::new(context))
     }
 
@@ -266,7 +362,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.0.record("close", None);
+        self.0.record("close", None, None);
     }
 }
 
@@ -338,7 +434,8 @@ impl Channel {
                 frame = frames.recv() => match frame {
                     Some(Ok(Some(body))) => context.answer(&body, &mut watching).await,
                     Some(Err(e)) => {
-                        context.record("frame", Some(&Refusal::new(Code::Invalid, e.to_string())));
+                        let refusal = Refusal::new(Code::Invalid, e.to_string());
+                        context.record("frame", Some(&refusal), None);
                         break;
                     }
                     Some(Ok(None)) | None => break,
@@ -393,12 +490,13 @@ impl Context {
         let value: Value = serde_json::from_slice(body).unwrap_or_default();
         let id = value["id"].as_u64().unwrap_or(0);
         let op = op_name(value["op"].as_str());
+        let mut detail = None;
         let result = match serde_json::from_value::<Request>(value) {
-            Ok(request) => self.perform(request, watching).await,
+            Ok(request) => self.perform(request, watching, &mut detail).await,
             Err(e) => Err(Refusal::new(Code::Invalid, e.to_string())),
         };
         self.ops.fetch_add(1, Ordering::Relaxed);
-        self.record(&op, result.as_ref().err());
+        self.record(&op, result.as_ref().err(), detail);
         match result {
             Ok(ok) => json!({"id": id, "ok": ok}),
             Err(refusal) => json!({"id": id, "error": refusal}),
@@ -409,12 +507,14 @@ impl Context {
         self: &Arc<Self>,
         request: Request,
         watching: &mut Option<Watching>,
+        detail: &mut Option<Value>,
     ) -> Result<Value, Refusal> {
         if watching.is_some() {
             return Err(Refusal::new(Code::Conflict, "this channel is watching"));
         }
         match request.op.as_str() {
             "describe" => Ok(self.describe()),
+            "plan" => self.plan(&request, detail),
             "config.get" => {
                 let pushable = self.hub.ids.pushable();
                 Ok(json!({
@@ -466,12 +566,111 @@ impl Context {
             "networks": self.hub.networks(),
             "links": [],
             "config": {"seq": 0, "hash": self.hub.ids.pushable().hash, "applied": null},
-            "limits": {"scopes": DEFAULT_SCOPES, "approvals": 1},
+            "limits": self.hub.limits().describe(),
         })
     }
 
-    /// One audit entry: a log line, and a line of the audit file (0015 §9).
-    fn record(&self, op: &str, refusal: Option<&Refusal>) {
+    /// Check `bundle` as an apply will: its signatures against `grant`'s signers, `need`
+    /// distinct ones, and whether it is for this node now. Short of signers whose signatures
+    /// all hold, it is verified with what it has, so a plan can show the diff and say how many
+    /// more it needs.
+    fn verify<'b>(
+        &self,
+        bundle: &'b Bundle,
+        grant: &AdminGrant,
+        need: u32,
+    ) -> Result<Verified<'b>, Refusal> {
+        let expect = |approvals| Expect {
+            node: &self.hub.node,
+            fleet: None,
+            domain: &self.hub.domain,
+            signers: &grant.signers,
+            approvals,
+            applied: None,
+            now: jiff::Timestamp::now(),
+        };
+        match bundle.verify(&expect(need)) {
+            Err(bundle::Error::NeedApprovals { have, .. }) if have > 0 => {
+                bundle.verify(&expect(have)).map_err(refusal)
+            }
+            verified => verified.map_err(refusal),
+        }
+    }
+
+    /// `plan` (0015 §5): verify the bundle as an apply would, and answer the node's own diff
+    /// of it. Changes nothing; `detail` is what the audit records of it.
+    fn plan(&self, request: &Request, detail: &mut Option<Value>) -> Result<Value, Refusal> {
+        let grant = self
+            .hub
+            .grant(Some(&self.peer.principal))
+            .map_err(|why| Refusal::new(Code::Denied, why))?;
+        if !matches!(grant.role.as_deref(), Some("operator" | "owner")) {
+            return Err(Refusal::new(Code::Denied, "plan needs the operator role"));
+        }
+        let document = request
+            .bundle
+            .as_deref()
+            .ok_or_else(|| Refusal::new(Code::Invalid, "plan needs a bundle"))?;
+        if !self.writes.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let identity = &self.peer.principal.name;
+            self.hub
+                .emit("limit", json!({"what": "rate", "identity": identity}));
+            return Err(Refusal::new(
+                Code::RateLimited,
+                "more than 10 plans and applies a minute",
+            ));
+        }
+        let limits = self.hub.limits();
+        let bundle = Bundle::parse(document.as_bytes()).map_err(refusal)?;
+        let need = limits.approvals_for(grant.approvals);
+        let verified = self.verify(&bundle, &grant, need)?;
+        let have = u32::try_from(verified.signers.len()).unwrap_or(u32::MAX);
+        let desired = planner::merge_patch(
+            &bundle.body.config,
+            verified.node_override.unwrap_or(&Value::Null),
+        );
+        let (pushable, listen, fleet) = (
+            self.hub.ids.pushable(),
+            self.hub.listen_address(),
+            Map::new(),
+        );
+        let current = Current {
+            local: &pushable.config,
+            fleet: &fleet,
+            listen: listen.as_ref(),
+            login: &self.peer.principal.name,
+        };
+        let scopes = limits.scopes_for(&grant.scopes);
+        let plan = planner::plan(&current, &desired, &scopes, &limits.ceiling)
+            .map_err(|why| Refusal::new(Code::Invalid, why))?;
+        self.hub.ids.check_pushed(&plan.fleet).map_err(|why| {
+            Refusal::new(Code::Invalid, format!("the result does not load: {why}"))
+        })?;
+        let verdict = match (plan.refused.is_empty(), have >= need) {
+            (false, _) => "refused",
+            (true, false) => "need-approvals",
+            (true, true) => "ok",
+        };
+        let paths: Vec<_> = plan.diff.iter().map(|c| c.path.as_str()).collect();
+        *detail = Some(json!({
+            "seq": bundle.body.seq,
+            "hash": verified.hash,
+            "signers": verified.signers,
+            "paths": paths,
+            "verdict": verdict,
+        }));
+        let mut answer = plan.to_json();
+        answer["ok"] = (verdict == "ok").into();
+        answer["seq"] = bundle.body.seq.into();
+        answer["hash"] = verified.hash.as_str().into();
+        answer["needs"] = json!({"approvals": need, "have": have});
+        answer["confirm_secs"] = (if plan.confirm { 60 } else { 0 }).into();
+        Ok(answer)
+    }
+
+    /// One audit entry: a log line, and a line of the audit file (0015 §9), with what the
+    /// op adds in `detail` (a plan's bundle and verdict).
+    fn record(&self, op: &str, refusal: Option<&Refusal>, detail: Option<Value>) {
         let peer = &self.peer;
         let (id, name, key) = (
             peer.session,
@@ -502,6 +701,9 @@ impl Context {
         if let Some(r) = refusal {
             entry["reason"] = r.text.as_str().into();
         }
+        if let Some(detail) = detail {
+            entry["bundle"] = detail;
+        }
         if let Err(e) = self.hub.audit.append(entry) {
             info!(
                 peer.log,
@@ -509,6 +711,26 @@ impl Context {
             );
         }
     }
+}
+
+/// A bundle's refusal in the channel's shape: its code and its one-line reason.
+fn refusal(error: bundle::Error) -> Refusal {
+    let code = match error {
+        bundle::Error::Denied(_) => Code::Denied,
+        bundle::Error::NeedApprovals { .. } => Code::NeedApprovals,
+        bundle::Error::Stale(_) => Code::Stale,
+        bundle::Error::Conflict(_) => Code::Conflict,
+        bundle::Error::Limit(_) => Code::Limit,
+        _ => Code::Invalid,
+    };
+    Refusal::new(code, error.to_string())
+}
+
+/// Read the limits file at `path`.
+fn read_limits(path: &str) -> Result<Limits, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read admin limits file: {path}, error: {e}"))?;
+    Limits::parse(&text).map_err(|e| format!("Invalid admin limits file: {path}: {e}"))
 }
 
 /// The operation a request names, made safe to log: the peer chooses it.

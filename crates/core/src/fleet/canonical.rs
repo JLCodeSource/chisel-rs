@@ -79,6 +79,17 @@ impl<'de> Visitor<'de> for Strict {
     }
 }
 
+/// `sha256:<hex>` of canonical bytes: how a bundle and a node's pushable config are named.
+pub fn digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let mut hash = String::from("sha256:");
+    for byte in Sha256::digest(bytes) {
+        write!(hash, "{byte:02x}").expect("writing to a String");
+    }
+    hash
+}
+
 /// The canonical bytes of `value`; refuses a number that is not an integer.
 pub fn encode(value: &Value) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();

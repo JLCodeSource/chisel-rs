@@ -29,6 +29,9 @@
     chisel server --extended --extension-domain example.org \
       --identities identities.json --admin --admin-name gw-a \
       --admin-max-grant 7 --admin-audit admin-audit.jsonl
+  Bound what any admin may change here with a limits file of your own:
+    chisel server --extended --extension-domain example.org \
+      --identities identities.json --admin --admin-limits admin-limits.json
   More: https://github.com/chisel-rs/chisel-rs/blob/main/docs/fleet.md
 
   Security: use --fingerprint on the client to be sure it is your server.

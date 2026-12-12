@@ -10,7 +10,7 @@ use chisel_core::policy::{Consumer, Lists, parse_lists};
 use chisel_core::vpn::VpnPolicy;
 use chisel_core::vpn::pool::{Addresses, Pool, Wanted};
 use russh::keys::PublicKey;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::sync::watch;
 
 use crate::admin::Pushable;
@@ -88,6 +88,8 @@ struct Snapshot {
     global: Arc<Lists>,
     /// What the admin API reports; empty without `--admin`.
     pushable: Arc<Pushable>,
+    /// The identities file as read, which a plan's candidate is built on.
+    content: String,
 }
 
 /// An identity's live VPN access: its policy and its addresses, read together.
@@ -214,7 +216,8 @@ impl Identities {
         let content = std::fs::read_to_string(&self.path)
             .map_err(|e| format!("Failed to read identities file: {}, error: {e}", self.path))?;
         let (identities, staged) = self.ext.parse(&content).map_err(|e| e.to_string())?;
-        self.check_admins(&identities)?;
+        self.check_grants(&identities)?;
+        self.log_admins(&identities);
         let (global, policy) = self.read_policy()?.unzip();
         let pushable = self
             .admin_max_days
@@ -251,14 +254,58 @@ impl Identities {
             addresses,
             global: global.clone(),
             pushable: Arc::new(pushable),
+            content,
         };
         self.ext.publish(staged.with_global(global));
         self.generation.send_modify(|g| *g += 1);
         Ok(())
     }
 
-    /// Refuse grants this node does not allow (0015 §2, §7), and log the ones it takes.
-    fn check_admins(&self, identities: &[Identity]) -> Result<(), String> {
+    /// Whether the node's files with `fleet`'s pushed fields in place would still load
+    /// (decision 0015 §5, §8 step 3): the same strict loader as a start or a reload, into
+    /// nothing. A field the node's own file sets keeps its local value (§6).
+    pub(crate) fn check_pushed(&self, fleet: &Map<String, Value>) -> Result<(), String> {
+        let (content, policy) = {
+            let snapshot = self.read();
+            (
+                snapshot.content.clone(),
+                snapshot.pushable.config["policy"].clone(),
+            )
+        };
+        let mut entries: Map<String, Value> =
+            serde_json::from_str(&content).map_err(|e| e.to_string())?;
+        let pushed = fleet.get("identities").and_then(Value::as_object);
+        for (name, fields) in pushed.into_iter().flatten() {
+            let entry = entries.get_mut(name).and_then(Value::as_object_mut);
+            let fields = fields.as_object();
+            if let (Some(entry), Some(fields)) = (entry, fields) {
+                for (field, value) in fields {
+                    entry.entry(field).or_insert_with(|| value.clone());
+                }
+            }
+        }
+        let (identities, _) = self
+            .ext
+            .parse(&Value::Object(entries).to_string())
+            .map_err(|e| e.to_string())?;
+        self.check_grants(&identities)?;
+        if let Some(pool) = &self.vpn_pool {
+            pool.assign(&vpn_wants(&identities))
+                .map_err(|e| format!("Invalid identities file: {e}"))?;
+        }
+        if let Some(pushed) = fleet.get("policy").and_then(Value::as_object) {
+            let mut merged = policy.as_object().cloned().unwrap_or_default();
+            for (field, value) in pushed {
+                merged.entry(field).or_insert_with(|| value.clone());
+            }
+            parse_lists(&Value::Object(merged).to_string())
+                .map_err(|e| format!("Invalid policy file: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Refuse grants this node does not allow (0015 §2, §7).
+    fn check_grants(&self, identities: &[Identity]) -> Result<(), String> {
         let now = jiff::Timestamp::now();
         let admins = || {
             identities
@@ -280,7 +327,16 @@ impl Identities {
                 return refuse(&format!("admin not_after is more than {days} days away"));
             }
         }
-        for (identity, grant) in admins() {
+        Ok(())
+    }
+
+    /// Log each admin identity this load takes (0015 §2).
+    fn log_admins(&self, identities: &[Identity]) {
+        let now = jiff::Timestamp::now();
+        let admins = identities
+            .iter()
+            .filter_map(|i| Some((i, i.admin.as_ref()?)));
+        for (identity, grant) in admins {
             let Some(role) = &grant.role else {
                 continue;
             };
@@ -302,7 +358,6 @@ impl Identities {
                 grant.scopes.join(", ")
             );
         }
-        Ok(())
     }
 
     /// The pushable config as of the last reload.

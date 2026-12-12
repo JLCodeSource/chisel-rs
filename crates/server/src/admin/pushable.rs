@@ -2,7 +2,6 @@
 
 use chisel_core::fleet::canonical;
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 
 /// The pushable config (decision 0015 §6) as the node's files say it now.
 #[derive(Debug, Default)]
@@ -38,9 +37,7 @@ impl Pushable {
         let config = json!({"identities": identities, "policy": policy});
         // Only a fraction has no canonical form, and no pushable field takes one.
         let bytes = canonical::encode(&config).unwrap_or_else(|_| config.to_string().into_bytes());
-        let hash = Sha256::digest(bytes)
-            .iter()
-            .fold("sha256:".to_owned(), |hex, byte| format!("{hex}{byte:02x}"));
+        let hash = canonical::digest(&bytes);
         Pushable { config, hash }
     }
 }

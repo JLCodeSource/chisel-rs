@@ -148,7 +148,7 @@ pub struct ServerArgs {
     /// Offer only hybrid post-quantum key exchange, in SSH and in TLS; requires --extended.
     #[arg(long)]
     pub require_pq: bool,
-    /// Serve the read-only node admin API (decision 0015); requires --extended ($CHISEL_ADMIN).
+    /// Serve the node admin API (decision 0015); requires --extended ($CHISEL_ADMIN).
     #[arg(long)]
     pub admin: bool,
     /// A display label for this node in the admin API; requires --admin.
@@ -160,6 +160,10 @@ pub struct ServerArgs {
     /// The admin audit file (default beside --identities); requires --admin.
     #[arg(long)]
     pub admin_audit: Option<String>,
+    /// The node's admin limits file: scopes, ceilings, approvals (decision 0015 §7); requires
+    /// --admin.
+    #[arg(long)]
+    pub admin_limits: Option<String>,
     /// Serve a QUIC data path on the UDP port with the TCP port's number; requires --extended
     /// and --extension-domain.
     #[arg(long)]
@@ -209,6 +213,7 @@ impl ServerArgs {
             (self.admin_name.is_some(), "--admin-name"),
             (self.admin_max_grant.is_some(), "--admin-max-grant"),
             (self.admin_audit.is_some(), "--admin-audit"),
+            (self.admin_limits.is_some(), "--admin-limits"),
             (self.require_pq, "--require-pq"),
         ]);
         used.extend(self.quic_flags());
@@ -379,6 +384,7 @@ fn config(
         config.admin_max_grant = days;
     }
     config.admin_audit = args.admin_audit.clone().unwrap_or_default();
+    config.admin_limits = args.admin_limits.clone().unwrap_or_default();
     config.quic = args.quic;
     config.quic_advertise = args.quic_advertise.clone().unwrap_or_default();
     config.vpn_pool = args.vpn_pool.clone();
@@ -704,6 +710,7 @@ mod tests {
             admin_name: Some("gw-a".into()),
             admin_max_grant: Some(7),
             admin_audit: Some("audit.jsonl".into()),
+            admin_limits: Some("limits.json".into()),
             ..ServerArgs::default()
         };
         assert_eq!(
@@ -712,7 +719,8 @@ mod tests {
                 "--admin",
                 "--admin-name",
                 "--admin-max-grant",
-                "--admin-audit"
+                "--admin-audit",
+                "--admin-limits"
             ]
         );
         let config = config_of(&args);
@@ -720,6 +728,7 @@ mod tests {
         assert_eq!(config.admin_name, "gw-a");
         assert_eq!(config.admin_max_grant, 7);
         assert_eq!(config.admin_audit, "audit.jsonl");
+        assert_eq!(config.admin_limits, "limits.json");
         let off = config_of(&ServerArgs::default());
         assert!(!off.admin);
         assert_eq!(off.admin_max_grant, 30);
