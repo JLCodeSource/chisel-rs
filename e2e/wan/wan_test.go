@@ -134,6 +134,13 @@ func TestFlushNatClearsTheNatTable(t *testing.T) {
 	}
 }
 
+func TestFlushConntrackForgetsTheTrackedFlows(t *testing.T) {
+	want := []string{"conntrack", "-F"}
+	if got := FlushConntrack(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("flush = %v, want %v", got, want)
+	}
+}
+
 func flat(cmds [][]string) string {
 	var lines []string
 	for _, c := range cmds {

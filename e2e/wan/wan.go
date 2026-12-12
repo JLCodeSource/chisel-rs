@@ -154,3 +154,7 @@ func NatRules(kind Nat, s NatSpec) [][]string {
 
 // FlushNat empties the nat table.
 func FlushNat() []string { return []string{"iptables", "-t", "nat", "-F"} }
+
+// FlushConntrack forgets every tracked flow. A NAT rule only decides the fate of a flow's first
+// packet; the flow keeps its mapping after the rule is gone, so switching NAT types needs this.
+func FlushConntrack() []string { return []string{"conntrack", "-F"} }

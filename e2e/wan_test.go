@@ -67,9 +67,13 @@ func shapeAccess(t *testing.T, router, lanIP, wanIP string, p wan.Profile) {
 func natOn(t *testing.T, router, wanIP, peer string, kind wan.Nat) {
 	t.Helper()
 	spec := wan.NatSpec{WANIf: ifaceOf(t, router, wanIP), WANIP: wanIP, Peer: peer}
-	must(t, router, wan.FlushNat()...)
+	reset := func() {
+		run(router, wan.FlushNat()...)
+		run(router, wan.FlushConntrack()...)
+	}
+	reset()
 	mustAll(t, router, wan.NatRules(kind, spec))
-	t.Cleanup(func() { run(router, wan.FlushNat()...) })
+	t.Cleanup(reset)
 }
 
 // train sends n UDP echoes from svc to the probe target at dst, interval apart, and returns what
@@ -153,10 +157,18 @@ func TestWanTheRateLimitCapsThroughput(t *testing.T) {
 	shapeAccess(t, "nat-a", natALan, natAWan, p)
 	process(t, "pub", "sink", "probe sink 7200")
 	must(t, "peer-a", "probe", "blast", "-d", "4s", pubIP+":7200")
-	time.Sleep(500 * time.Millisecond)
-	log := must(t, "pub", "cat", "/tmp/sink.log")
+	// The sender is done once its socket buffers are, so the data takes a while to drain.
+	var log string
+	for i := 0; i < 100 && !strings.Contains(log, "kbit="); i++ {
+		time.Sleep(200 * time.Millisecond)
+		log = must(t, "pub", "cat", "/tmp/sink.log")
+	}
+	i := strings.Index(log, "kbit=")
+	if i < 0 {
+		t.Fatalf("the sink reported no goodput:\n%s", log)
+	}
 	var kbit int
-	fmt.Sscanf(log[strings.Index(log, "kbit="):], "kbit=%d", &kbit)
+	fmt.Sscanf(log[i:], "kbit=%d", &kbit)
 	if kbit < 5000 || kbit > 8800 {
 		t.Fatalf("goodput %d kbit/s through an 8000 kbit/s link:\n%s", kbit, log)
 	}
