@@ -267,7 +267,7 @@ class ChiselModes(unittest.TestCase):
         names = [c.name for c in vb.contenders()]
         self.assertIn("chisel-rs vpn-l3", names)
         self.assertIn("chisel-rs vpn-l3 +offload", names)
-        vpn = vb.identities_json("key", vb.VPN_PEER6, vb.TUN_ADDR6)["bench"]["vpn"]
+        vpn = vb.identities_json("key", vb.VPN_PEER6, address6=vb.TUN_ADDR6)["bench"]["vpn"]
         self.assertEqual(vpn, {"allow": [f"{vb.VPN_PEER6}/128"], "address6": vb.TUN_ADDR6, "l3": True})
 
     def test_the_peer_answers_over_ipv6_too(self):
