@@ -2083,6 +2083,28 @@ async fn the_consumers_file_reloads_live() {
 /// What the L3 tests' identity may reach: L3 carries IPv6 only for now.
 const L3_ALLOW: &[&str] = &["10.0.0.0/8", "2001:db8::/32"];
 
+/// A client of `server` that asks for the L3 mode as `preference` says, over QUIC, with
+/// `device`; and its log.
+async fn l3_client(
+    server: &chisel_server::Server,
+    key: &test_keys::PrivateKey,
+    preference: chisel_client::vpn::L3Preference,
+    device: chisel_client::vpn::PacketDevice,
+    quic: bool,
+) -> (Client, Lines) {
+    let (log, lines) = sink();
+    let mut vpn = VpnConfig::new(device);
+    vpn.l3 = preference;
+    let mut config =
+        vpn_client_config(server.local_addr().unwrap(), server.fingerprint(), key, vpn);
+    config.quic = quic;
+    config.max_retry_count = Some(0);
+    config.log = Some(log);
+    let client = Client::new(config).unwrap();
+    client.start().await.unwrap();
+    (client, lines)
+}
+
 /// 0019 §3, §8: the L3 mode's negotiation. One server (`--vpn-l3`,
 /// the identity's `vpn.l3`) and one client (`--vpn-l3`) with or without QUIC; the client's
 /// outcome and its log.
@@ -2103,20 +2125,7 @@ async fn l3_pair(
     })
     .await;
     let (device, _end) = packet_device(16);
-    let (log, lines) = sink();
-    let mut vpn = VpnConfig::new(device);
-    vpn.l3 = preference;
-    let mut config = vpn_client_config(
-        server.local_addr().unwrap(),
-        server.fingerprint(),
-        &key,
-        vpn,
-    );
-    config.quic = quic;
-    config.max_retry_count = Some(0);
-    config.log = Some(log);
-    let client = Client::new(config).unwrap();
-    client.start().await.unwrap();
+    let (client, lines) = l3_client(&server, &key, preference, device, quic).await;
     assert!(timeout(LONG, client.ready()).await.expect("connects"));
     let outcome = vpn_outcome(&client).await;
     client.close();
@@ -2220,19 +2229,8 @@ async fn l3_session() -> L3 {
     })
     .await;
     let (device, at_client) = packet_device(64);
-    let (log, lines) = sink();
-    let mut vpn = VpnConfig::new(device);
-    vpn.l3 = chisel_client::vpn::L3Preference::Strict;
-    let mut config = vpn_client_config(
-        server.local_addr().unwrap(),
-        server.fingerprint(),
-        &key,
-        vpn,
-    );
-    config.quic = true;
-    config.log = Some(log);
-    let client = Client::new(config).unwrap();
-    client.start().await.unwrap();
+    let strict = chisel_client::vpn::L3Preference::Strict;
+    let (client, lines) = l3_client(&server, &key, strict, device, true).await;
     let setup = vpn_outcome(&client).await.expect("granted");
     logged(&lines, "L3 VPN: carrying IPv6 packets").await;
     let address = setup.address6.expect("an address").to_string();
@@ -2333,19 +2331,8 @@ async fn a_second_session_of_an_identity_gets_no_l3() {
     use chisel_client::vpn::{L3Mode, L3Preference};
     let mut l3 = l3_session().await;
     let (device, _end) = packet_device(16);
-    let (log, _) = sink();
-    let mut vpn = VpnConfig::new(device);
-    vpn.l3 = L3Preference::Auto;
-    let mut config = vpn_client_config(
-        l3.server.local_addr().unwrap(),
-        l3.server.fingerprint(),
-        &l3.key,
-        vpn,
-    );
-    config.quic = true;
-    config.log = Some(log);
-    let second = Client::new(config).unwrap();
-    second.start().await.unwrap();
+    let auto = L3Preference::Auto;
+    let (second, _) = l3_client(&l3.server, &l3.key, auto, device, true).await;
     assert_eq!(
         vpn_outcome(&second).await.expect("granted").mode,
         L3Mode::Stream
@@ -2390,19 +2377,8 @@ async fn l3_needs_a_packet_device_at_both_ends() {
     })
     .await;
     let (device, _end) = packet_device(16);
-    let (log, lines) = sink();
-    let mut config = VpnConfig::new(device);
-    config.l3 = L3Preference::Auto;
-    let mut config = vpn_client_config(
-        server.local_addr().unwrap(),
-        server.fingerprint(),
-        &key,
-        config,
-    );
-    config.quic = true;
-    config.log = Some(log);
-    let client = Client::new(config).unwrap();
-    client.start().await.unwrap();
+    let auto = L3Preference::Auto;
+    let (client, lines) = l3_client(&server, &key, auto, device, true).await;
     assert_eq!(
         vpn_outcome(&client).await.expect("granted").mode,
         L3Mode::Stream
