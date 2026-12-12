@@ -83,6 +83,8 @@ mod discovery;
 mod dns;
 #[cfg(feature = "vpn")]
 mod engine;
+#[cfg(all(feature = "vpn", target_os = "linux"))]
+mod gso;
 mod http;
 mod offer;
 mod socks;
