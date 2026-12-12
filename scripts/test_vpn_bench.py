@@ -252,6 +252,33 @@ class ChiselModes(unittest.TestCase):
         self.assertEqual(client[client.index("--vpn-tun-fd") + 1], str(vb.TUN_FD))
         self.assertNotIn("--vpn-socks", client)
 
+    def test_the_l3_contender_gives_both_ends_a_tun_and_quic(self):
+        # Decision 0019 §10, slice L3: packets in QUIC datagrams, a TUN at each end. strict,
+        # so a run that fell back to the stream mode is an error rather than an L3 number.
+        server, client = self.commands("vpn-l3")
+        for argv in (server, client):
+            self.assertIn("--quic", argv)
+            self.assertIn("--extended", argv)
+            self.assertEqual(argv[argv.index("--vpn-tun-fd") + 1], str(vb.TUN_FD))
+        self.assertIn("--vpn-l3", server)
+        self.assertEqual(client[client.index("--vpn-l3") + 1], "strict")
+        pool = ipaddress.ip_network(server[server.index("--vpn-pool") + 1])
+        self.assertIn(ipaddress.ip_address(vb.TUN_ADDR6), pool)
+        names = [c.name for c in vb.contenders()]
+        self.assertIn("chisel-rs vpn-l3", names)
+        self.assertIn("chisel-rs vpn-l3 +offload", names)
+        vpn = vb.identities_json("key", vb.VPN_PEER6, vb.TUN_ADDR6)["bench"]["vpn"]
+        self.assertEqual(vpn, {"allow": [f"{vb.VPN_PEER6}/128"], "address6": vb.TUN_ADDR6, "l3": True})
+
+    def test_the_peer_answers_over_ipv6_too(self):
+        stop = threading.Event()
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        threading.Thread(target=vb.serve_peer, args=(port, stop), daemon=True).start()
+        self.addCleanup(stop.set)
+        self.assertTrue(vb.wait_port("::1", port, 5))
+
     def test_the_tun_mode_has_an_offloaded_variant(self):
         # crs-obsp: the launcher opens the device with IFF_VNET_HDR, which is how the client
         # is asked for offloaded frames; the plain row stays as it was, to compare with.
