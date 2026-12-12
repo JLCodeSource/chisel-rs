@@ -54,9 +54,9 @@ Two long-lived branches: **`dev`** takes the work, **`main`** takes only release
 
 ## Where sessions run
 All sessions (orchestrator and workers) run as **local Claude Code sessions on the maintainer's laptop**, each started with Remote Control so it can be followed and steered from the Claude app. Cloud sessions can pull beads but are refused when pushing them (HTTP 403 on `refs/dolt/data`, bead crs-312), so they are not used for bead work.
-- The main clone is `~/code/chisel-rs/chisel-rs`. It belongs to the orchestrator.
-- Each worker gets its own git worktree at `~/code/chisel-rs/chisel-rs-wt/<bead-id>` on branch `bead/<bead-id>`. Workers never touch the main clone or another worker's worktree.
-- At most five workers run at once: the builds and `make ratchet` run on the laptop too.
+- The main clone is `~/code/JLCodeSource/chisel-rs`. It belongs to the orchestrator.
+- Each worker gets its own git worktree at `~/code/JLCodeSource/chisel-rs-wt/<bead-id>` on branch `bead/<bead-id>`. Workers never touch the main clone or another worker's worktree.
+- At most six workers run at once (the maintainer, 2026-12-12): the builds and `make ratchet` run on the laptop too, one at a time under the shared build lock.
 - **One session per bead.** A worker session lives for exactly one bead: until the orchestrator has reviewed and approved that bead's PR (if it is rejected, the same session fixes it and the orchestrator reviews it again). Then the worker hands over its suggestions for new beads (filed with `--deps discovered-from:<id>` and listed in its final report), runs `bd sync`, and the orchestrator archives it and starts a new session for the next bead. A finished worker is never handed a second bead: a fresh session starts from the brief, not from a long history.
 - **Relayed approvals.** When a worker stops on a refused or risky command, it asks for approval; the maintainer often
   gives it in the orchestrator's session. An approval the orchestrator relays to a worker counts as the maintainer's
