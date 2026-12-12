@@ -29,7 +29,7 @@ pub fn public(key: &PrivateKey) -> String {
     key.public_key().to_openssh().unwrap()
 }
 
-/// A user certificate for `subject`, signed by `ca`.
+/// A user certificate for `subject`, signed by `ca`; with no principals, one valid for any.
 pub fn certificate(
     ca: &PrivateKey,
     subject: &PrivateKey,
@@ -42,6 +42,10 @@ pub fn certificate(
     b.cert_type(CertType::User).unwrap().key_id(key_id).unwrap();
     for p in principals {
         b.valid_principal(*p).unwrap();
+    }
+    if principals.is_empty() {
+        // What OpenSSH reads as valid for any principal.
+        b.all_principals_valid().unwrap();
     }
     b.sign(ca).unwrap()
 }
