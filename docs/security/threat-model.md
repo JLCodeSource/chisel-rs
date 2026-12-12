@@ -419,7 +419,7 @@ a held session).
 | T-DIST-14 | **E/S**: a membership certificate is forged, stolen or outlives its node | chisel only verifies OpenSSH certificates against the fleet CA key and never holds that key; certificates live for days; revoked key ids are carried in the signed release to the hubs that accept the group; a certificate gives membership clamped by the hub's policy, never a release signature (0021 §13, T-FLEET-12) |
 | T-DIST-15 | **I/E**: a control plane that hosts the model is compromised, or confuses two tenants | it holds no signing key and makes no signature: approvers' installed clients recompile and sign; parts are sealed, so it reads no view; a node accepts only signers in its own grant, so one tenant's operators cannot sign for another's nodes. Accepted: the models it hosts are read (0021 §15, 0010 §15) |
 
-### 4.16 The WebTransport endpoint (0022, as designed, proposed)
+### 4.18 The WebTransport endpoint (0022, as designed, proposed)
 
 A new trust boundary: **a web page, holding only a short-lived grant, reaches destinations from the node's
 network position.** The page is public code on a device the operator does not control, and HTTP/3 is a second
@@ -465,4 +465,4 @@ reporting process are crs-wwxa.13.
 
 When a decision changes a trust boundary, a feature or its policy, update the row. When a gap bead closes,
 move its row to mitigated with the test. The reverse-VPN rows turn from "design" to code references as
-crs-10g.21 to .26 land; the mTLS-binding rows (4.10) when 0006 §11 is accepted and built; the layer-2 rows (4.8) when the beads of 0014 are cut and land; the fleet-admin rows (4.9) when the child beads of crs-rdqf land; the extension-API rows (4.11) when 0016 is accepted and built; the direct-path rows (4.13) when 0018 is accepted and built; the admin-relay rows (4.16) when 0020 is accepted and the beads of its "Implementation order" land; the distribution rows (4.17) when 0021 is accepted and the slices D1 to D7 land; the WebTransport rows (4.16) when 0022 is accepted and built.
+crs-10g.21 to .26 land; the mTLS-binding rows (4.10) when 0006 §11 is accepted and built; the layer-2 rows (4.8) when the beads of 0014 are cut and land; the fleet-admin rows (4.9) when the child beads of crs-rdqf land; the extension-API rows (4.11) when 0016 is accepted and built; the direct-path rows (4.13) when 0018 is accepted and built; the admin-relay rows (4.16) when 0020 is accepted and the beads of its "Implementation order" land; the distribution rows (4.17) when 0021 is accepted and the slices D1 to D7 land; the WebTransport rows (4.18) when 0022 is accepted and built.
