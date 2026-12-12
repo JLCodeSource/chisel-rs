@@ -698,6 +698,26 @@ def peer_target():
     return (SERVER_IP, PEER_PORT)
 
 
+# What the VPN modes with a TUN reach (the other carriers reach the server's own address), and
+# the client's fixed address there, as `identities_json` takes it.
+TUN_PEERS = {"vpn-tun": VPN_PEER_IP, "vpn-l3": VPN_PEER6}
+TUN_ADDRESSES = {"vpn-tun": {"address4": TUN_ADDR}, "vpn-l3": {"address6": TUN_ADDR6}}
+
+
+def with_tuns(kind, variant, server, client):
+    """(server argv, client argv) with the TUN devices of `kind` set up, each end that has one
+    behind the launcher that opens it."""
+    if kind not in TUN_PEERS:
+        return server, client
+    offload, mtu = tun_options(variant)
+    if kind == "vpn-l3":
+        setup_l3_tuns(mtu)
+        server = tunexec_argv(server, offload)
+    else:
+        setup_tun(mtu)
+    return server, tunexec_argv(client, offload)
+
+
 def chisel_contender(binary_attr, kind, variant=""):
     def start(env):
         binary = env.chisel_classical if variant == "classical" else getattr(env, binary_attr)
@@ -705,26 +725,17 @@ def chisel_contender(binary_attr, kind, variant=""):
             raise RuntimeError("no classical chisel-rs build (--chisel-classical)")
         identities = identity = None
         peer = SERVER_IP
-        if kind in ("vpn-socks", "vpn-tun", "vpn-l3"):
-            peer = {"vpn-tun": VPN_PEER_IP, "vpn-l3": VPN_PEER6}.get(kind, SERVER_IP)
+        if kind == "vpn-socks" or kind in TUN_PEERS:
+            peer = TUN_PEERS.get(kind, SERVER_IP)
             identity = str(ssh_key(env.work / "chisel-key"))
             identities = str(env.work / "identities.json")
             public = Path(identity + ".pub").read_text().strip()
-            address4 = TUN_ADDR if kind == "vpn-tun" else None
-            address6 = TUN_ADDR6 if kind == "vpn-l3" else None
-            fixed = identities_json(public, peer, address4, address6)
+            fixed = identities_json(public, peer, **TUN_ADDRESSES.get(kind, {}))
             Path(identities).write_text(json.dumps(fixed))
         server, client = chisel_commands(
             binary, kind, SERVER_IP, env.domain, identities, identity, variant
         )
-        if kind == "vpn-tun":
-            offload, mtu = tun_options(variant)
-            setup_tun(mtu)
-            client = tunexec_argv(client, offload)
-        if kind == "vpn-l3":
-            offload, mtu = tun_options(variant)
-            setup_l3_tuns(mtu)
-            server, client = tunexec_argv(server, offload), tunexec_argv(client, offload)
+        server, client = with_tuns(kind, variant, server, client)
         tag = f"{env.profile}-{binary_attr}-{kind}{'-' + variant if variant else ''}"
         s = env.procs.spawn(NS_SERVER, server, f"{tag}-server")
         if not wait_listen(NS_SERVER, SERVER_IP, 8080):
@@ -733,10 +744,8 @@ def chisel_contender(binary_attr, kind, variant=""):
         c = env.procs.spawn(NS_CLIENT, client, f"{tag}-client")
         if kind in ("ws", "quic-ws"):
             via, target = ("direct", None), ("127.0.0.1", 7001)
-        elif kind == "vpn-tun":
-            via, target = ("direct", None), (VPN_PEER_IP, PEER_PORT)
-        elif kind == "vpn-l3":
-            via, target = ("direct", None), (VPN_PEER6, PEER_PORT)
+        elif kind in TUN_PEERS:
+            via, target = ("direct", None), (TUN_PEERS[kind], PEER_PORT)
         else:
             port = 1081 if kind == "vpn-socks" else 1080
             via, target = ("socks", ("127.0.0.1", port)), peer_target()
