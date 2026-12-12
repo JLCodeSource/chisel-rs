@@ -317,9 +317,9 @@ Add an `l3` contender to Bench-VPN (vpn-bench.md) beside `vpn` (stream mode), wi
 Tailscale (kernel) and OpenVPN as references, on `lan`, `wan` and `lossy` as now, each result recorded in
 `docs/bench/` through a pull request (the maintainer's rule), with dated history.
 
-| Case | Target (L3, IPv6 first) | Floor that stops the work |
+| Case | Target (L3, IPv6 first) | Floor that files a tuning bead |
 |---|---|---|
-| `lan` download and upload | after slice L3: at least 2x stream mode today; after L6 (GSO/GRO, crs-obsp in): **at least WireGuard (kernel)** on the same runner | below 1.5x stream mode after L6: stop and revisit (§Consequences) |
+| `lan` download and upload | after slice L3: at least 2x stream mode today; after L6 (GSO/GRO, crs-obsp in): **at least WireGuard (kernel)** on the same runner | below 1.5x stream mode after L6 |
 | `wan` 100 Mbit, 20 ms | within 5% of WireGuard | below stream mode |
 | `lossy` 1% | no collapse: at least WireGuard's | below stream mode (the TCP-over-TCP case that stream mode avoids) |
 | latency median and p95 | within 50 µs of WireGuard on `lan` | worse than stream mode |
@@ -327,8 +327,10 @@ Tailscale (kernel) and OpenVPN as references, on `lan`, `wan` and `lossy` as now
 
 A shared runner is noisy: the ratios are read, not the digits, as the bench says. Also measured, since they
 decide the defaults: single against several lanes (§7), with and without GSO/GRO, the cost of per-packet
-policy (§6) with a full table, MSS clamping on or off, and ring against aws-lc (0008 §11). **The gate:** the
-slices after L3 are cut only if L3 reaches 2x on `lan` without a loss regression.
+policy (§6) with a full table, MSS clamping on or off, and ring against aws-lc (0008 §11). **No gate** (the maintainer, 2026-12-12): every slice
+is built whatever the numbers say. A missed floor files a tuning bead with the numbers and does not stop or
+reorder the slices; a leak across sessions is a bug and is fixed before the next slice. L3 stays opt-in
+(open question 15) until the bench justifies more.
 
 ### 12. A userspace end: L3 without a kernel TUN (the maintainer, 2026-12-11)
 
@@ -344,7 +346,7 @@ negotiation and every per-packet check of §6 are unchanged; only what sits behi
 - It is chosen per node: `--vpn-l3-userspace` (or `vpn.l3.userspace` in the config file), and `auto` uses it
   when no TUN can be opened. A kernel-TUN peer and a userspace peer interoperate: neither can tell.
 - **Expected speed:** near stream mode, below the kernel ends (the benchmark measures it as its own
-  contender, `l3-userspace`). It exists for reach, not speed, and does not count against §10's gates.
+  contender, `l3-userspace`). It exists for reach, not speed, and is held to no floor of §10.
 - **Scope of the stack:** TCP, UDP and ICMP echo; no raw IP. The limits and flow table of §6 bound its
   memory as they bound the kernel path.
 
@@ -401,8 +403,9 @@ request.
 - **Needs privilege at the edges** (the helper on the server, optionally with NAT). The server process
   stays unprivileged; an operator without the helper has stream mode.
 - **No new cryptography.** QUIC's keys from the SSH session, PQ when required.
-- **It may not win.** If the floors of §10 are missed after L6, the work stops at that slice, the record is
-  amended with the numbers, and stream mode remains the VPN. That is a result worth having cheaply.
+- **It may not win, and it ships anyway.** The maintainer (2026-12-12) wants L3 mode in chisel even if the
+  floors of §10 are missed: every slice is built, a miss files a tuning bead with the numbers, and the mode
+  stays opt-in. Stream mode remains the default VPN until L3 earns more.
 - The threat model gains §4.15.
 
 ## Open questions and the maintainer's decisions
