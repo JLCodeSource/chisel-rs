@@ -10,7 +10,8 @@ Prints the tier, the path that decided it and the commands to run from the repo 
   T0  docs and our help text: the scripts tests, the doc checks and spelling
   T1  tooling (scripts/, .github/, Makefile): T0, zizmor and commit-lint
   T2  contained code in one crate: T1, and fmt, clippy and the tests of it and its dependents,
-      with the feature builds CI runs for those crates (read from rust.yml)
+      with the feature builds CI runs for those crates (read from rust.yml); or in the GUI
+      frontend (apps/gui): T1, and its lint, type check, tests, build and e2e
   T3  the wire, crypto, auth, Go parity, dependencies, several crates, release, and any path
       not classified here: everything, with `make ratchet` once
 
@@ -58,6 +59,11 @@ HIGH_RISK_SOURCES = [
     *sources("cli", "argv", "cmd", "cmd/**/*", "help", "main"),
 ]
 
+# The GUI frontend (decision 0010) and its own checks, run from the repo root.
+GUI = "apps/gui"
+GUI_CHECKS = [("ci", True), ("run lint", False), ("run check", False), ("test", False),
+              ("run build", True), ("run test:e2e", True)]
+
 # The first rule that matches a path gives its tier and the reason; no rule means T3.
 RULES = [
     (3, "vendored, upstream or golden data", ["vendor/**", "upstream/**", "fixtures/**"]),
@@ -70,6 +76,8 @@ RULES = [
                     "scripts/publish-crates"]),
     (1, "tooling", ["scripts/**", ".github/**", "Makefile", ".codespellrc", ".gitignore",
                     ".gitattributes", ".gitleaks.toml"]),
+    # An npm package with its own lock file: nothing in the workspace builds against it.
+    (2, "contained code in the GUI frontend", [f"{GUI}/**"]),
     (3, "dependencies or build script", ["**/Cargo.toml", "**/Cargo.lock", "**/build.rs"]),
     (3, "wire, crypto, auth or Go parity", HIGH_RISK_SOURCES),
 ]
@@ -156,7 +164,7 @@ def commands(tier, crates, paths, lock):
             f"uvx zizmor=={zizmor_version()} --no-progress .github/workflows",
             "python3 scripts/commit-lint origin/dev HEAD",
         ]
-    if tier >= 2:
+    if tier == 3 or (tier == 2 and crates):
         packages = packages_with_dependents(crates) if tier == 2 else None
         only = "".join(f" -p {name}" for name in packages or [])
         run += [
@@ -166,6 +174,9 @@ def commands(tier, crates, paths, lock):
             f"{lock}cargo test{only}",
             *(lock + build for build in feature_builds(packages)),
         ]
+    if tier >= 2 and any(path.startswith(f"{GUI}/") for path in paths):
+        # The heavy ones (install, build, browser) take the lock like cargo does.
+        run += [f"{lock if heavy else ''}npm --prefix {GUI} {check}" for check, heavy in GUI_CHECKS]
     if tier == 3:
         run.append(f"{lock}go -C conformance test ./...")
         # The suites outside the workspace, when what they cover changed.
