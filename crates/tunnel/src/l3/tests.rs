@@ -803,3 +803,28 @@ fn packet_too_big_is_not_sent_about_errors_or_to_no_host() {
     v4[9] = 17;
     assert_eq!(too_big(&v4, 1300), None);
 }
+
+/// RFC 8201 §4: a host ignores an MTU under 1280, so none is announced: the packet is dropped.
+#[test]
+fn packet_too_big_never_announces_less_than_the_minimum() {
+    let big = udp6("fd00::2", "2001:db8::1", 1400);
+    assert_eq!(too_big(&big, 1279), None);
+    assert!(too_big(&big, 1280).is_some());
+}
+
+/// RFC 4443 §2.4(f): the errors a node writes are rate-limited.
+#[test]
+fn icmp_errors_are_rate_limited() {
+    let start = Instant::now();
+    let mut limit = ErrorLimit::new(start);
+    for _ in 0..ErrorLimit::BURST {
+        assert!(limit.allow(start));
+    }
+    assert!(!limit.allow(start), "the burst is spent");
+    let later = start + Duration::from_secs(1) / ErrorLimit::PER_SECOND;
+    assert!(limit.allow(later), "one is back");
+    assert!(!limit.allow(later));
+    let rested = start + Duration::from_secs(3600);
+    let allowed = (0..1000).filter(|_| limit.allow(rested)).count();
+    assert_eq!(allowed, ErrorLimit::BURST as usize, "no more than a burst");
+}

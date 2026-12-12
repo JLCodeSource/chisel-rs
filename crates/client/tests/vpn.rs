@@ -2324,6 +2324,40 @@ async fn l3_answers_an_oversize_packet_with_packet_too_big() {
     l3.server.close();
 }
 
+/// Puts `count` copies of `packet` on `end`'s device and counts what comes back to it.
+async fn answers_to(end: &mut DeviceEnd, packet: Vec<u8>, count: usize) -> usize {
+    let mut answers = 0;
+    for _ in 0..count {
+        end.to_tunnel.send(packet.clone()).await.unwrap();
+        while end.from_tunnel.try_recv().is_ok() {
+            answers += 1;
+        }
+    }
+    let quiet = Duration::from_millis(300);
+    while timeout(quiet, end.from_tunnel.recv()).await.is_ok() {
+        answers += 1;
+    }
+    answers
+}
+
+/// RFC 4443 §2.4(f): a stream of oversize packets draws far fewer "packet too big" than
+/// packets, at either end.
+#[tokio::test]
+async fn l3_rate_limits_packet_too_big() {
+    let mut l3 = l3_session().await;
+    let big = udp6((&l3.address, 1000), ("2001:db8::1", 53), 2000);
+    let answers = answers_to(&mut l3.at_client, big, 1000).await;
+    assert!((1..400).contains(&answers), "client: {answers}");
+    let small = udp6((&l3.address, 1000), ("2001:db8::1", 53), 10);
+    l3.at_client.to_tunnel.send(small.clone()).await.unwrap();
+    assert_eq!(delivered(&mut l3.at_server).await, small);
+    let big = udp6(("2001:db8::1", 53), (&l3.address, 1000), 2000);
+    let answers = answers_to(&mut l3.at_server, big, 1000).await;
+    assert!((1..400).contains(&answers), "server: {answers}");
+    l3.client.close();
+    l3.server.close();
+}
+
 /// A second session of an identity has the first one's address: it gets no L3 mode, and
 /// the first keeps its packets.
 #[tokio::test]

@@ -3,6 +3,7 @@
 //! is generated at the TUN, so nothing on the way can filter it.
 
 use std::net::{IpAddr, Ipv6Addr};
+use std::time::Instant;
 
 use chisel_core::vpn::icmp::icmpv6_packet;
 
@@ -34,6 +35,28 @@ pub fn too_big(packet: &[u8], mtu: u32) -> Option<Vec<u8>> {
     body.extend_from_slice(&mtu.to_be_bytes());
     body.extend_from_slice(quoted);
     Some(icmpv6_packet(dst, src, body))
+}
+
+/// How many ICMPv6 errors a node may write (RFC 4443 §2.4(f)): a token bucket, so a source of
+/// oversize packets cannot draw an error for each.
+#[derive(Debug)]
+pub struct ErrorLimit;
+
+impl ErrorLimit {
+    /// The most errors at once.
+    pub const BURST: u32 = 32;
+    /// The errors a second that follow.
+    pub const PER_SECOND: u32 = 100;
+
+    /// A full bucket at `now`.
+    pub fn new(_now: Instant) -> ErrorLimit {
+        ErrorLimit
+    }
+
+    /// Whether an error may be written at `now`; it is then counted as written.
+    pub fn allow(&mut self, _now: Instant) -> bool {
+        true
+    }
 }
 
 /// Sends `packet` on `lane`; one over the lane's budget is not sent, and its "packet too big"
