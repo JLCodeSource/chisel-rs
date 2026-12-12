@@ -566,6 +566,42 @@ mod tests {
         assert_eq!(args.vpn_flags_need_vpn_socks(), Ok(()));
     }
 
+    /// Decision 0019 §8: `--vpn-l3 off|auto|strict` is an extension flag that reaches the VPN;
+    /// without it the VPN does not ask for L3, and it needs a VPN to carry.
+    #[test]
+    fn vpn_l3_is_an_extension_flag_passed_to_the_vpn() {
+        use chisel_rs::client::vpn::L3Preference;
+        let plain = parse(&["--extended", "--vpn-socks", "1080", "http://x"]).unwrap();
+        assert_eq!(vpn_config(&plain).unwrap().unwrap().l3, L3Preference::Off);
+        for (value, want) in [
+            ("off", L3Preference::Off),
+            ("auto", L3Preference::Auto),
+            ("strict", L3Preference::Strict),
+        ] {
+            let args = parse(&[
+                "--extended",
+                "--vpn-socks",
+                "1080",
+                "--vpn-l3",
+                value,
+                "http://x",
+            ])
+            .unwrap();
+            assert_eq!(args.extension_flags(), ["--vpn-socks", "--vpn-l3"]);
+            assert_eq!(vpn_config(&args).unwrap().unwrap().l3, want, "{value}");
+            assert_eq!(args.vpn_flags_need_vpn_socks(), Ok(()));
+        }
+        assert!(parse(&["--vpn-l3", "maybe", "http://x"]).is_err());
+        let alone = parse(&["--extended", "--vpn-l3", "auto", "http://x", "1"]).unwrap();
+        assert_eq!(
+            alone.vpn_flags_need_vpn_socks(),
+            Err(
+                "flag --vpn-l3 requires --vpn-socks, --vpn-http, --vpn-tun-fd or --vpn-offer"
+                    .into()
+            )
+        );
+    }
+
     /// 0013 §16.2: the offer's discovery suffix reads at the command line.
     #[test]
     fn a_vpn_offer_can_ask_for_discovery() {

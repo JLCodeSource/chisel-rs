@@ -1861,6 +1861,31 @@ mod tests {
         assert_eq!(capabilities(&vpn), [chisel_core::vpn::CAPABILITY]);
     }
 
+    /// Decision 0019 §8: `vpn-l3` is a capability only of a server started with `vpn` and
+    /// `vpn_l3`, and the setting needs `vpn`; a server without it never offers it.
+    #[test]
+    fn vpn_l3_is_a_capability_only_with_vpn_and_vpn_l3_set() {
+        let config = |vpn: bool, vpn_l3: bool| Config {
+            vpn,
+            vpn_l3,
+            ..vpn_config(&[], &[])
+        };
+        assert_eq!(
+            capabilities(&config(true, true)),
+            [
+                chisel_core::vpn::CAPABILITY,
+                chisel_core::vpn::l3::CAPABILITY
+            ]
+        );
+        assert_eq!(
+            capabilities(&config(true, false)),
+            [chisel_core::vpn::CAPABILITY]
+        );
+        assert_eq!(extension_error(config(false, true)), "vpn_l3 requires vpn");
+        assert!(super::extension_settings(&config(true, true)).contains(&"vpn_l3"));
+        assert!(!super::extension_settings(&config(true, false)).contains(&"vpn_l3"));
+    }
+
     /// Decision 0013 §2: `vpn-offer` is a capability only of a server started with `vpn` and
     /// `vpn_offer`, and the setting needs both `vpn` and the extension domain.
     #[test]

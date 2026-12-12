@@ -446,6 +446,34 @@ mod tests {
         assert_eq!(config.identities, "ids.json");
     }
 
+    /// Decision 0019 §8: `--vpn-l3` is an extension flag, reaches `Config.vpn_l3`, is off by
+    /// default and needs `--vpn`.
+    #[test]
+    fn vpn_l3_is_an_extension_flag_passed_to_the_config() {
+        let args = ServerArgs {
+            extended: true,
+            vpn: true,
+            vpn_l3: true,
+            ..ServerArgs::default()
+        };
+        assert_eq!(args.extension_flags(), ["--vpn", "--vpn-l3"]);
+        assert_eq!(args.vpn_flags_need_vpn(), Ok(()));
+        assert!(config(&args, std::time::Duration::ZERO, &|_| None).vpn_l3);
+        let off = ServerArgs {
+            vpn: true,
+            ..ServerArgs::default()
+        };
+        assert!(!config(&off, std::time::Duration::ZERO, &|_| None).vpn_l3);
+        let alone = ServerArgs {
+            vpn_l3: true,
+            ..ServerArgs::default()
+        };
+        assert_eq!(
+            alone.vpn_flags_need_vpn(),
+            Err("flag --vpn-l3 requires --vpn".into())
+        );
+    }
+
     /// Decision 0007 §2.4: `--vpn` is an extension flag and reaches `Config.vpn`.
     #[test]
     fn vpn_is_an_extension_flag_passed_to_the_config() {
