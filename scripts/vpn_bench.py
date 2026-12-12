@@ -491,11 +491,21 @@ def add_vpn_peer_address():
     run("ip", "-n", NS_SERVER, "addr", "add", f"{VPN_PEER_IP}/32", "dev", "lo")
 
 
-def setup_tun():
+TUN_MTU, TUN_JUMBO_MTU = 1400, 9000
+
+
+def tun_options(variant):
+    """(offloaded frames, device MTU) of a vpn-tun variant: "offload" opens the device with
+    IFF_VNET_HDR, "jumbo" does too and raises the MTU, which the client's TCP follows
+    (crs-obsp)."""
+    return variant in ("offload", "jumbo"), TUN_JUMBO_MTU if variant == "jumbo" else TUN_MTU
+
+
+def setup_tun(mtu=TUN_MTU):
     """The persistent TUN device the client attaches to, with its address and the one route."""
     run("ip", "-n", NS_CLIENT, "tuntap", "add", "dev", TUN_DEV, "mode", "tun")
     run("ip", "-n", NS_CLIENT, "addr", "add", f"{TUN_ADDR}/32", "dev", TUN_DEV)
-    run("ip", "-n", NS_CLIENT, "link", "set", TUN_DEV, "mtu", "1400", "up")
+    run("ip", "-n", NS_CLIENT, "link", "set", TUN_DEV, "mtu", str(mtu), "up")
     run("ip", "-n", NS_CLIENT, "route", "add", f"{VPN_PEER_IP}/32", "dev", TUN_DEV)
 
 
@@ -671,8 +681,9 @@ def chisel_contender(binary_attr, kind, variant=""):
             binary, kind, SERVER_IP, env.domain, identities, identity, variant
         )
         if kind == "vpn-tun":
-            setup_tun()
-            client = tunexec_argv(client, offload=variant == "offload")
+            offload, mtu = tun_options(variant)
+            setup_tun(mtu)
+            client = tunexec_argv(client, offload)
         tag = f"{env.profile}-{binary_attr}-{kind}{'-' + variant if variant else ''}"
         s = env.procs.spawn(NS_SERVER, server, f"{tag}-server")
         if not wait_listen(NS_SERVER, SERVER_IP, 8080):
@@ -893,7 +904,7 @@ def chisel_rs_contenders():
     for label, kind, needs in modes:
         variants = ["", "ext", "require-pq", "classical"] if kind in ("ws", "socks") else ["", "require-pq", "classical"]
         if kind == "vpn-tun":
-            variants.insert(1, "offload")
+            variants[1:1] = ["offload", "jumbo"]
         for variant in variants:
             name = f"chisel-rs {label}" + (f" +{variant}" if variant else "")
             out.append(Contender(name, chisel_contender("chisel_rs", kind, variant), needs))
