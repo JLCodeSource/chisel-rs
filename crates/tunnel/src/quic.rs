@@ -697,6 +697,7 @@ impl ServerCertVerifier for Pin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quic_flows::Sent;
     use chisel_core::quic::TOKEN_LEN;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1081,5 +1082,83 @@ mod tests {
         let (_l, conn, mux) = flow_pair().await;
         let err = open_flow(&conn, &mux, "target:80").await.err().unwrap();
         assert_eq!(err, OpenError::Refused("not a flow".into()));
+    }
+
+    /// An exit side that accepts every lane and echoes its packets.
+    fn lane_handler() -> TunnelHandler {
+        Arc::new(|_, incoming: Incoming| {
+            tokio::spawn(async move {
+                if incoming.lane_name() != Some("echo") {
+                    return incoming.refuse("no such lane").await;
+                }
+                let mut lane = incoming.accept_lane().await.unwrap();
+                while let Some(packet) = lane.recv().await {
+                    lane.send(&packet);
+                }
+            });
+        })
+    }
+
+    /// An entry side's path to a listener serving [`lane_handler`].
+    async fn lane_path() -> (Listener, Path) {
+        let (listener, mut rx) = Listener::bind_with(
+            LOOPBACK.parse().unwrap(),
+            Settings::default(),
+            Some(lane_handler()),
+        )
+        .unwrap();
+        let token = listener.issue(1);
+        let conn = connect(listener.local_addr(), &listener.cert_sha256(), &token, false)
+            .await
+            .unwrap();
+        event(&mut rx).await;
+        (listener, Path::new(conn))
+    }
+
+    /// Decision 0019 §2: a lane is registered by name over a setup stream, then carries one
+    /// packet per datagram, both ways.
+    #[tokio::test]
+    async fn a_named_lane_carries_packets_both_ways() {
+        let (_listener, path) = lane_path().await;
+        let mut lane = path.open_lane("echo").await.unwrap();
+        for packet in [&b"one"[..], &[7u8; 900]] {
+            assert_eq!(lane.send(packet), Sent::Sent);
+            assert_eq!(lane.recv().await.unwrap(), packet);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_lane_carries_the_exit_sides_text() {
+        let (_listener, path) = lane_path().await;
+        let refused = path.open_lane("nothing").await.err();
+        assert_eq!(refused, Some(OpenError::Refused("no such lane".into())));
+    }
+
+    /// Decision 0019 §2: the datagram budget, once path-MTU discovery has had its moment, is
+    /// what a lane carries; on loopback that is above IPv6's 1280.
+    #[tokio::test]
+    async fn the_lane_budget_is_the_datagram_budget_less_the_lane_id() {
+        let (_listener, path) = lane_path().await;
+        let budget = path.settle_budget(Duration::from_secs(1)).await.unwrap();
+        assert_eq!(
+            budget,
+            path.conn.max_datagram_size().unwrap() - crate::quic_flows::ID_LEN
+        );
+        assert!(budget >= crate::l3::MIN_MTU, "{budget}");
+        let mut lane = path.open_lane("echo").await.unwrap();
+        assert_eq!(lane.max_packet(), Some(budget));
+        assert_eq!(lane.send(&vec![1u8; budget + 1]), Sent::TooBig);
+        assert_eq!(lane.send(&vec![1u8; budget]), Sent::Sent);
+        assert_eq!(lane.recv().await.unwrap().len(), budget);
+    }
+
+    #[tokio::test]
+    async fn a_lane_ends_when_its_connection_does() {
+        let (listener, path) = lane_path().await;
+        let mut lane = path.open_lane("echo").await.unwrap();
+        listener.close();
+        let ended = tokio::time::timeout(Duration::from_secs(5), lane.recv()).await;
+        assert_eq!(ended.unwrap(), None);
+        assert_eq!(lane.send(b"late"), Sent::Closed);
     }
 }
