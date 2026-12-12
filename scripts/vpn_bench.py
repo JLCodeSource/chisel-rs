@@ -25,6 +25,9 @@ chisel contenders work and the kernel ones (WireGuard, OpenVPN, sshd) may not.
     scripts/vpn_bench.py run --chisel-rs <target dir>/release/chisel --chisel-go /path/chisel-go \
         --json vpn.json --md vpn.md
     scripts/vpn_bench.py doc --json vpn.json --doc docs/bench/vpn-compare.md
+
+`run --flame DIR` also profiles the chisel processes (scripts/vpn_flame.py); perf slows them, so
+its numbers are not for recording.
 """
 
 import argparse
@@ -47,6 +50,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+import vpn_flame
 import vpn_tailscale as ts
 
 START = "<!-- VPNBENCH:START -->"
@@ -657,6 +661,7 @@ class Env:
     wait: float = 30
     probe: float = 0.3
     keep: list = field(default_factory=list)  # the peer, which outlives every contender
+    flame: object = None  # a vpn_flame.Recorder, to profile the chisel processes
 
 
 def peer_target():
@@ -979,10 +984,15 @@ def run_contender(c, env, duration, pings, wait):
         settled = tunnel.settle()
         sampler = RssSampler(tunnel.pids)
         sampler.start()
+        if env.flame and tunnel.client_argv:
+            for side, pid in zip(("server", "client"), tunnel.pids):
+                env.flame.start(f"{env.profile} {c.name} {side}", pid)
         cpu0 = busy_seconds()
         got = measure_in_ns(tunnel, duration, pings, wait, env.probe)
         cpu = busy_seconds() - cpu0
         rss_kb = sampler.finish()
+        if env.flame:
+            env.flame.stop()
         tunnel.check()
         result = {
             "connect_ms": ((settled or got["ready_ts"]) - tunnel.t0) * 1000,
@@ -998,6 +1008,8 @@ def run_contender(c, env, duration, pings, wait):
             result["handshake_ms"] = handshake_in_ns(tunnel, wait, env.probe)
         return result
     finally:
+        if env.flame:
+            env.flame.stop()
         if tunnel:
             tunnel.undo()
         env.procs.stop([p for p in env.procs.items if p not in env.keep])
@@ -1021,6 +1033,7 @@ def run_all(args):
             chisel_classical=args.chisel_classical, profile=profile, wait=args.wait,
             probe=netem.probe_timeout(),
             headscale=args.headscale, tailscale_dir=args.tailscale_dir,
+            flame=vpn_flame.Recorder(args.flame) if args.flame else None,
         )
         here = str(Path(__file__).resolve())
         procs.spawn(NS_SERVER, [sys.executable, here, "peer", "--port", str(PEER_PORT)], "peer")
@@ -1141,7 +1154,8 @@ def main(argv=None):
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="run the contenders over each profile")
     r.add_argument("--chisel-rs", required=True)
-    r.add_argument("--chisel-go", required=True)
+    r.add_argument("--chisel-go", default="", help="for the go chisel contenders")
+    r.add_argument("--flame", default="", help="write perf flamegraphs of the chisel processes here")
     r.add_argument("--chisel-classical", default="", help="chisel-rs built without ML-KEM")
     r.add_argument("--headscale", default="", help="the headscale binary")
     r.add_argument("--tailscale-dir", default="", help="the directory with tailscale and tailscaled")
@@ -1222,7 +1236,13 @@ def main(argv=None):
         if args.in_userns:
             subprocess.run(["mount", "-t", "tmpfs", "tmpfs", "/run"], check=True)
             Path("/run/netns").mkdir(exist_ok=True)
+        if args.flame and (reason := vpn_flame.unavailable()):
+            vpn_flame.note(args.flame, reason)
+            print(f"no flamegraphs: {reason}")
+            return 0
         results = run_all(args)
+        if args.flame:
+            vpn_flame.note(args.flame)
         Path(args.json).write_text(json.dumps(results, indent=2))
         md = render_markdown(results)
         Path(args.md).write_text(md)
