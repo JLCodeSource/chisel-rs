@@ -185,14 +185,19 @@ impl<'a> Engine<'a> {
                 .iface
                 .poll_delay(Instant::now(), &self.sockets)
                 .map_or(Duration::from_secs(1), Duration::from);
+            let full = self.phy.is_full();
+            let device = self.phy.tx.clone();
             tokio::select! {
+                // The stack has packets the device has no room for yet.
+                Ok(room) = device.reserve(), if full => drop(room),
                 packet = from_device.recv() => match packet {
                     Some(packet) => self.packet(packet),
                     None => return,
                 },
                 Some(event) = self.events_rx.recv() => self.event(event),
                 () = self.wake.notified() => {}
-                () = tokio::time::sleep(delay) => {}
+                // Not while full: the stack's pending packets would make that a busy loop.
+                () = tokio::time::sleep(delay), if !full => {}
             }
         }
     }
@@ -677,17 +682,33 @@ struct Phy {
     mtu: usize,
 }
 
+impl Phy {
+    /// The device's queue has no room: the stack keeps its packets until it has (the engine
+    /// waits for room, see [`Engine::run`]) rather than have them dropped and sent again.
+    fn is_full(&self) -> bool {
+        self.tx.capacity() == 0
+    }
+
+    /// A token for one packet to the device, or none while its queue is full.
+    fn token(&self) -> Option<TxToken<'_>> {
+        (!self.is_full()).then_some(TxToken(&self.tx))
+    }
+}
+
 impl phy::Device for Phy {
     type RxToken<'t> = RxToken;
     type TxToken<'t> = TxToken<'t>;
 
     fn receive(&mut self, _: Instant) -> Option<(RxToken, TxToken<'_>)> {
+        if self.is_full() {
+            return None;
+        }
         let packet = self.rx.pop_front()?;
         Some((RxToken(packet), TxToken(&self.tx)))
     }
 
     fn transmit(&mut self, _: Instant) -> Option<TxToken<'_>> {
-        Some(TxToken(&self.tx))
+        self.token()
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -714,5 +735,30 @@ impl phy::TxToken for TxToken<'_> {
         let result = f(&mut packet);
         let _ = self.0.try_send(packet);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smoltcp::phy::{Device, TxToken as _};
+
+    /// A queue to the device that is full holds the stack's packets back; they are not
+    /// dropped, so the stack keeps them and sends them once the device has taken some.
+    #[test]
+    fn a_full_device_queue_holds_the_stack_back() {
+        let (tx, mut queued) = mpsc::channel(1);
+        let mut phy = Phy {
+            rx: VecDeque::new(),
+            tx,
+            mtu: 1500,
+        };
+        let now = Instant::from_millis(0);
+        phy.transmit(now)
+            .expect("room for a packet")
+            .consume(4, |packet| packet.fill(1));
+        assert!(phy.transmit(now).is_none(), "the queue is full");
+        assert_eq!(queued.try_recv().unwrap(), vec![1; 4]);
+        assert!(phy.transmit(now).is_some(), "the device took one");
     }
 }
