@@ -5,7 +5,8 @@ the fix. It follows [vpn-tun-download-profile.md](vpn-tun-download-profile.md) (
 found the download paced by acknowledgements from the app, and
 [vpn-tun-offload.md](vpn-tun-offload.md) (crs-obsp).
 
-**Result.** Download went from a median of 773 to 3119 Mbit/s on the laptop, level with upload.
+**Result.** Download went from a median of 773 to 3119 Mbit/s on the laptop, level with upload,
+and on a GitHub runner to 2787 Mbit/s, above kernel WireGuard's 2061 in the same run.
 
 ## The limiter
 
@@ -47,6 +48,22 @@ Upload's difference is within the run-to-run noise. One round of the jumbo row
 5159 and 4619 (medians) in crs-obsp's runs: the fix matters at the default MTU, where segments
 are small and many.
 
-Against kernel WireGuard on GitHub runners (4238 down in the v0.4.1 run), 3.1 Gbit/s is within
-the bead's 2x. The Bench-VPN run on this branch is recorded with `scripts/bench-record` in
-`docs/bench/history/`.
+## GitHub-hosted runner (2026-12-12)
+
+The Bench-VPN job (`nightly.yml`, job `vpn-bench`, profile `lan`, 5 s each way) on this branch,
+run 49009663003, recorded with `scripts/bench-record --history-only` in
+[history/2026-12-12-49009663003.md](history/2026-12-12-49009663003.md) (a branch run, so not the
+latest numbers in `vpn-compare.md`). Kernel WireGuard ran in the same job, on the same runner.
+
+| Row | Download Mbit/s | Upload Mbit/s |
+|---|---:|---:|
+| `chisel-rs vpn-tun` | **2787** | 2197 |
+| `vpn-tun +offload` | 3829 | 2652 |
+| `vpn-tun +jumbo` | 4003 | 4515 |
+| kernel WireGuard | 2061 | 2057 |
+
+This runner was slower than the one in the v0.4.1 run (kernel WireGuard 2061 here against 4238
+there), so compare rows within the run. Within it, `vpn-tun` download is 1.35x kernel WireGuard's,
+not 2x slower than it, which meets the bead's acceptance. In the v0.4.1 run the same row was 0.31x (1307
+against 4238). Offloaded frames now help download too (+37%): with the stack no longer held to two
+segments a turn, fewer and larger writes to the TUN pay off.
