@@ -961,7 +961,7 @@ impl Server {
             self.config.require_pq,
             &self.log,
         );
-        let (listener, quic) = match bind_serving(host, port, |udp| {
+        let (listener, addr, quic) = match bind_serving(host, port, |udp| {
             if !self.config.quic {
                 return Ok(None);
             }
@@ -981,7 +981,6 @@ impl Server {
                 return Err(e);
             }
         };
-        let addr = listener.local_addr().map_err(Error::Listen)?;
         let proto = if tls.is_some() { "https" } else { "http" };
         info!(self.log, "Listening on {proto}://{host}:{port}{extra}");
         if let Some(vpn) = &self.vpn {
@@ -1442,7 +1441,7 @@ async fn bind(host: &str, port: &str) -> std::io::Result<tokio::net::TcpListener
 }
 
 /// Listen on `host:port`, then bind the UDP side (QUIC) to the same port number with `udp`, which
-/// answers `Ok(None)` when there is none. With port `0` the OS picks the TCP port, and the UDP
+/// answers `Ok(None)` when there is none; the address it listens on comes with it. With port `0` the OS picks the TCP port, and the UDP
 /// port of that number can belong to someone else, so another port is picked (the busy one is
 /// held until the next is bound, so it is never picked twice). A port that was named is tried
 /// once.
@@ -1450,7 +1449,7 @@ async fn bind_serving<Q>(
     host: &str,
     port: &str,
     mut udp: impl FnMut(SocketAddr) -> Result<Option<Q>, String>,
-) -> Result<(tokio::net::TcpListener, Option<Q>), Error> {
+) -> Result<(tokio::net::TcpListener, SocketAddr, Option<Q>), Error> {
     const AUTOMATIC_ATTEMPTS: usize = 16;
     let attempts = if port == "0" { AUTOMATIC_ATTEMPTS } else { 1 };
     let mut busy = Vec::new();
@@ -1458,7 +1457,7 @@ async fn bind_serving<Q>(
         let listener = bind(host, port).await.map_err(Error::Listen)?;
         let addr = listener.local_addr().map_err(Error::Listen)?;
         match udp(addr) {
-            Ok(quic) => return Ok((listener, quic)),
+            Ok(quic) => return Ok((listener, addr, quic)),
             Err(e) if busy.len() + 1 >= attempts => {
                 return Err(Error::Listen(std::io::Error::other(e)));
             }
@@ -1592,7 +1591,7 @@ mod tests {
     #[tokio::test]
     async fn an_automatic_port_is_picked_again_when_its_udp_twin_is_taken() {
         let mut tried = Vec::new();
-        let (listener, quic) = bind_serving("127.0.0.1", "0", |udp| {
+        let (listener, _, quic) = bind_serving("127.0.0.1", "0", |udp| {
             tried.push(udp);
             if tried.len() == 1 {
                 Err("Address already in use".to_owned())
