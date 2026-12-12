@@ -826,6 +826,15 @@ mod tests {
         assert_eq!(inherited.name(), name);
     }
 
+    /// crs-obsp: the packet device says the TUN's MTU, so the stack's TCP follows the link.
+    #[tokio::test]
+    async fn the_device_carries_the_tuns_mtu() {
+        let (_kernel, ours) = UnixDatagram::pair().unwrap();
+        let tun = Tun::from_fd("tun7", 9000, OwnedFd::from(ours)).unwrap();
+        let (device, _tasks) = tun.into_device(8).unwrap();
+        assert_eq!(device.mtu(), 9000);
+    }
+
     /// `TunTasks` is part of the published API: it stays `UnwindSafe` and `RefUnwindSafe`
     /// (cargo-semver-checks: `auto_trait_impl_removed`), whatever it holds.
     #[test]
