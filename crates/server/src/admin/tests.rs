@@ -1129,17 +1129,21 @@ async fn a_revoked_grant_is_audited() {
     watching.abort();
 }
 
-/// What a forged generation in the store may push: never a key or an admin grant, whatever
-/// wrote it (the overlay takes only pushable fields, not just the plan).
+/// What a forged generation in the store may push: never a key or an admin grant, and only
+/// the policy's `allow` and `deny`, whatever wrote it (the overlay takes only pushable fields,
+/// not just the plan).
 #[tokio::test]
 async fn a_forged_generation_cannot_grant_admin_or_add_a_key() {
     use chisel_core::fleet::store::{Generation, Kind, Store};
     let node = node("forged", &fleet());
-    let config = json!({"identities": {"bob": {
-        "admin": {"role": "owner", "not_after": in_days(1)},
-        "keys": [phone().line],
-        "mappings": {"max": 2},
-    }}});
+    let config = json!({
+        "identities": {"bob": {
+            "admin": {"role": "owner", "not_after": in_days(1)},
+            "keys": [phone().line],
+            "mappings": {"max": 2},
+        }},
+        "policy": {"deny": ["10.66.0.0/16"], "smuggled": {"allow": ["0.0.0.0/0"]}},
+    });
     let (mut store, _) = Store::open(&node.store).unwrap();
     store
         .build(&Generation {
@@ -1161,6 +1165,11 @@ async fn a_forged_generation_cannot_grant_admin_or_add_a_key() {
     assert_eq!(bob.admin, None);
     assert_eq!(bob.keys.len(), 1);
     assert_eq!(bob_max(&ids), Some(2), "the pushable field is taken");
+    assert_eq!(
+        ids.global().deny.len(),
+        1,
+        "the pushable policy field is taken"
+    );
 }
 
 /// A generation the store names but cannot read stops the start: the node never starts on
