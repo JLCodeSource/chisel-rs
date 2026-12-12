@@ -52,6 +52,41 @@ async fn the_cli_approves_a_browser_by_its_code() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_code_is_approved_once_however_many_approvals_race() {
+    let (h, cli) = alpha().await;
+    let h = std::sync::Arc::new(h);
+    let rounds = 20;
+    for round in 0..rounds {
+        let start = h.start_browser().await;
+        let code = start.body["code"].as_str().unwrap().to_string();
+        let racers: Vec<_> = (0..8)
+            .map(|_| {
+                let (h, cli, code) = (h.clone(), cli.clone(), code.clone());
+                tokio::spawn(async move {
+                    let body = json!({"code": code});
+                    h.post("/api/v1/browser/approve", As::Cli(&cli), body).await.status
+                })
+            })
+            .collect();
+        let mut approved = 0;
+        for racer in racers {
+            if racer.await.unwrap() == StatusCode::OK {
+                approved += 1;
+            }
+        }
+        assert_eq!(approved, 1, "round {round}: one code, one approval");
+    }
+    let audit = h.get("/api/v1/audit", As::Cli(&cli)).await;
+    let sessions = audit.body["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["action"] == "browser.sign-in")
+        .count();
+    assert_eq!(sessions, rounds, "one browser session per code");
+}
+
 #[tokio::test]
 async fn an_unknown_code_is_not_found() {
     let (h, cli) = alpha().await;
