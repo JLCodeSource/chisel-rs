@@ -8,7 +8,7 @@
 use ssh_key::certificate::CertType;
 use ssh_key::{Certificate, Fingerprint, HashAlg, LineEnding, PrivateKey, PublicKey, SshSig};
 
-use crate::data::LoginRecord;
+use crate::data::{Certified, LoginRecord};
 
 /// How long a challenge may be answered, in seconds (threat model §4.19: a 60-second window).
 pub const CHALLENGE_TTL: u64 = 60;
@@ -74,8 +74,16 @@ impl Refusal {
     }
 }
 
-/// Checks a signed challenge for the record's operator; the credential that signed them in,
-/// for the audit (`key SHA256:…` or `certificate SHA256:… id …`).
+/// The credential that signed an operator in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Credential {
+    /// For the audit: `key SHA256:…` or `certificate SHA256:… id …`.
+    pub description: String,
+    /// The certificate, when it was one.
+    pub certified: Option<Certified>,
+}
+
+/// Checks a signed challenge for the record's operator; the credential that signed them in.
 pub fn check(
     record: &LoginRecord,
     tenant: &str,
@@ -84,7 +92,7 @@ pub fn check(
     signature: &str,
     certificate: Option<&str>,
     now: u64,
-) -> Result<String, Refusal> {
+) -> Result<Credential, Refusal> {
     let sig = SshSig::from_pem(signature).map_err(|_| Refusal::Signature)?;
     let ns = namespace(domain);
     let signer = PublicKey::new(sig.public_key().clone(), "");
@@ -97,7 +105,10 @@ pub fn check(
             .to_openssh()
             .is_ok_and(|k| record.operator().keys.contains(&k));
         return if registered {
-            Ok(format!("key {fingerprint}"))
+            Ok(Credential {
+                description: format!("key {fingerprint}"),
+                certified: None,
+            })
         } else {
             Err(Refusal::Key)
         };
@@ -130,5 +141,12 @@ pub fn check(
     {
         return Err(Refusal::Revoked);
     }
-    Ok(format!("certificate {fingerprint} id {}", cert.key_id()))
+    let ca = PublicKey::new(cert.signature_key().clone(), "").fingerprint(HashAlg::Sha256);
+    Ok(Credential {
+        description: format!("certificate {fingerprint} id {}", cert.key_id()),
+        certified: Some(Certified {
+            key_id: cert.key_id().to_owned(),
+            ca: ca.to_string(),
+        }),
+    })
 }

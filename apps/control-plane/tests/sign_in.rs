@@ -317,13 +317,25 @@ mod certificates {
         let (h, owner) = with_ca().await;
         let (cli, browser) = cat_signed_in(&h).await;
         let other = json!({"key_id": "someone-else"});
-        h.post("/api/v1/revoked-key-ids", As::Cli(&owner), other).await;
-        assert_eq!(signed_in(&h, &cli, &browser).await, (StatusCode::OK, StatusCode::OK));
+        h.post("/api/v1/revoked-key-ids", As::Cli(&owner), other)
+            .await;
+        assert_eq!(
+            signed_in(&h, &cli, &browser).await,
+            (StatusCode::OK, StatusCode::OK)
+        );
         let revoke = json!({"key_id": "cat-1"});
-        assert_eq!(h.post("/api/v1/revoked-key-ids", As::Cli(&owner), revoke).await.status, StatusCode::OK);
+        assert_eq!(
+            h.post("/api/v1/revoked-key-ids", As::Cli(&owner), revoke)
+                .await
+                .status,
+            StatusCode::OK
+        );
         let gone = (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED);
         assert_eq!(signed_in(&h, &cli, &browser).await, gone);
-        assert_eq!(h.get("/api/v1/me", As::Cli(&owner)).await.status, StatusCode::OK);
+        assert_eq!(
+            h.get("/api/v1/me", As::Cli(&owner)).await.status,
+            StatusCode::OK
+        );
     }
 
     #[tokio::test]
@@ -332,11 +344,21 @@ mod certificates {
         let (cli, browser) = cat_signed_in(&h).await;
         let cas = h.get("/api/v1/cas", As::Cli(&owner)).await;
         let id = cas.body["cas"][0]["id"].as_str().unwrap().to_string();
-        let gone = h.call(Method::DELETE, &format!("/api/v1/cas/{id}"), As::Cli(&owner), None).await;
+        let gone = h
+            .call(
+                Method::DELETE,
+                &format!("/api/v1/cas/{id}"),
+                As::Cli(&owner),
+                None,
+            )
+            .await;
         assert_eq!(gone.status, StatusCode::OK);
         let ended = (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED);
         assert_eq!(signed_in(&h, &cli, &browser).await, ended);
-        assert_eq!(h.get("/api/v1/me", As::Cli(&owner)).await.status, StatusCode::OK);
+        assert_eq!(
+            h.get("/api/v1/me", As::Cli(&owner)).await.status,
+            StatusCode::OK
+        );
     }
 
     #[tokio::test]

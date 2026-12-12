@@ -16,7 +16,9 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::data::{self, AuditEvent, Lifetime, NewOperator, Session, SessionKind, TenantScope};
+use crate::data::{
+    self, AuditEvent, Lifetime, NewOperator, NewSession, Session, SessionKind, TenantScope,
+};
 use crate::frontend;
 use crate::guards::{self, PENDING_COOKIE, SESSION_COOKIE};
 use crate::ids::{CaId, FleetId, OperatorId, hex, random_bytes, secret, sha256_hex};
@@ -442,16 +444,24 @@ pub(crate) async fn login(
             return Err(ApiError::sign_in_refused());
         }
     };
-    event.actor = format!("{} {credential}", challenge.operator);
+    event.actor = format!("{} {}", challenge.operator, credential.description);
     let token = secret();
     let lifetime = Lifetime {
         expires: now + CLI_LIFETIME,
         idle: None,
     };
     let hash = sha256_hex(token.as_bytes());
-    inner
-        .store
-        .create_session(&record, SessionKind::Cli, &hash, now, lifetime, event)?;
+    inner.store.create_session(
+        &record,
+        NewSession {
+            kind: SessionKind::Cli,
+            token_hash: &hash,
+            lifetime,
+            certified: credential.certified.as_ref(),
+        },
+        now,
+        event,
+    )?;
     Ok(Json(json!({"token": token, "expires": lifetime.expires})))
 }
 
@@ -634,10 +644,13 @@ fn approve(
             let session = inner.store.create_scoped_session(
                 auth.scope,
                 operator,
-                SessionKind::Browser,
-                &hash,
+                NewSession {
+                    kind: SessionKind::Browser,
+                    token_hash: &hash,
+                    lifetime,
+                    certified: auth.session.certified.as_ref(),
+                },
                 now,
-                lifetime,
             )?;
             // No fresher than the CLI session that approved it (step-up, 0023 §4 item 5).
             inner

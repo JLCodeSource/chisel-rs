@@ -8,8 +8,8 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, Transaction, params};
 use ssh_key::{HashAlg, PublicKey};
 
 use super::{
-    AuditEvent, AuditRow, Ca, Error, Fleet, Lifetime, LoginRecord, NewOperator, Operator, Result,
-    Session, SessionKind, Storage, TenantScope,
+    AuditEvent, AuditRow, Ca, Certified, Error, Fleet, LoginRecord, NewOperator, NewSession,
+    Operator, Result, Session, SessionKind, Storage, TenantScope,
 };
 use crate::audit;
 use crate::ids::{CaId, FleetId, OperatorId, SessionId, TenantId};
@@ -66,6 +66,8 @@ CREATE TABLE sessions (
     auth_time INTEGER NOT NULL,
     expires INTEGER NOT NULL,
     idle INTEGER,
+    cert_key_id TEXT,
+    cert_ca TEXT,
     revoked INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (tenant_id, id),
     FOREIGN KEY (tenant_id, operator_id) REFERENCES operators(tenant_id, id) ON DELETE CASCADE
@@ -224,15 +226,20 @@ fn insert_session(
     conn: &Connection,
     tenant: TenantId,
     operator: OperatorId,
-    kind: SessionKind,
-    token_hash: &str,
+    session: NewSession<'_>,
     now: u64,
-    lifetime: Lifetime,
 ) -> Result<SessionId> {
+    let NewSession {
+        kind,
+        token_hash,
+        lifetime,
+        certified,
+    } = session;
     let id = SessionId::random();
     conn.execute(
         "INSERT INTO sessions (tenant_id, id, operator_id, kind, token_hash, created, last_seen, \
-         auth_time, expires, idle) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?6, ?7, ?8)",
+         auth_time, expires, idle, cert_key_id, cert_ca) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?6, ?7, ?8, ?9, ?10)",
         params![
             tenant.to_string(),
             id.to_string(),
@@ -242,6 +249,8 @@ fn insert_session(
             now,
             lifetime.expires,
             lifetime.idle,
+            certified.map(|c| &c.key_id),
+            certified.map(|c| &c.ca),
         ],
     )
     .map_err(unique("token taken"))?;
@@ -410,23 +419,13 @@ impl Storage for Sqlite {
     fn create_session(
         &self,
         record: &LoginRecord,
-        kind: SessionKind,
-        token_hash: &str,
+        session: NewSession<'_>,
         now: u64,
-        lifetime: Lifetime,
         event: AuditEvent,
     ) -> Result<SessionId> {
         let mut conn = self.conn();
         let tx = conn.transaction().map_err(storage)?;
-        let id = insert_session(
-            &tx,
-            record.tenant,
-            record.operator.id,
-            kind,
-            token_hash,
-            now,
-            lifetime,
-        )?;
+        let id = insert_session(&tx, record.tenant, record.operator.id, session, now)?;
         append_audit(&tx, record.tenant, &event, now)?;
         tx.commit().map_err(storage)?;
         Ok(id)
@@ -440,7 +439,8 @@ impl Storage for Sqlite {
         let conn = self.conn();
         let found = conn
             .query_row(
-                "SELECT tenant_id, id, operator_id, kind, created, auth_time FROM sessions \
+                "SELECT tenant_id, id, operator_id, kind, created, auth_time, cert_key_id, cert_ca \
+                 FROM sessions \
                  WHERE token_hash = ?1 AND revoked = 0 AND expires > ?2 \
                  AND (idle IS NULL OR last_seen + idle > ?2)",
                 params![token_hash, now],
@@ -452,12 +452,14 @@ impl Storage for Sqlite {
                         r.get::<_, String>(3)?,
                         r.get::<_, u64>(4)?,
                         r.get::<_, u64>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, Option<String>>(7)?,
                     ))
                 },
             )
             .optional()
             .map_err(storage)?;
-        let Some((tenant, id, operator, kind, created, auth_time)) = found else {
+        let Some((tenant, id, operator, kind, created, auth_time, key_id, ca)) = found else {
             return Ok(None);
         };
         conn.execute(
@@ -479,6 +481,7 @@ impl Storage for Sqlite {
                 operator,
                 created,
                 auth_time,
+                certified: key_id.zip(ca).map(|(key_id, ca)| Certified { key_id, ca }),
             },
         )))
     }
@@ -499,22 +502,12 @@ impl Storage for Sqlite {
         &self,
         scope: TenantScope,
         operator: OperatorId,
-        kind: SessionKind,
-        token_hash: &str,
+        session: NewSession<'_>,
         now: u64,
-        lifetime: Lifetime,
     ) -> Result<SessionId> {
         let conn = self.conn();
         load_operator(&conn, scope.tenant, operator)?;
-        insert_session(
-            &conn,
-            scope.tenant,
-            operator,
-            kind,
-            token_hash,
-            now,
-            lifetime,
-        )
+        insert_session(&conn, scope.tenant, operator, session, now)
     }
 
     fn set_auth_time(&self, scope: TenantScope, session: SessionId, now: u64) -> Result<()> {
@@ -616,21 +609,46 @@ impl Storage for Sqlite {
     }
 
     fn remove_ca(&self, scope: TenantScope, id: CaId) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction().map_err(storage)?;
+        let tenant = scope.tenant.to_string();
+        let fingerprint: String = tx
+            .query_row(
+                "SELECT fingerprint FROM cas WHERE tenant_id = ?1 AND id = ?2",
+                params![tenant, id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage)?
+            .ok_or(Error::NotFound)?;
         change_one(
-            &self.conn(),
+            &tx,
             "DELETE FROM cas WHERE tenant_id = ?1 AND id = ?2",
-            params![scope.tenant.to_string(), id.to_string()],
+            params![tenant, id.to_string()],
+        )?;
+        tx.execute(
+            "UPDATE sessions SET revoked = 1 WHERE tenant_id = ?1 AND cert_ca = ?2",
+            params![tenant, fingerprint],
         )
+        .map_err(storage)?;
+        tx.commit().map_err(storage)
     }
 
     fn revoke_key_id(&self, scope: TenantScope, key_id: &str, now: u64) -> Result<()> {
-        self.conn()
-            .execute(
-                "INSERT OR IGNORE INTO revoked_key_ids (tenant_id, key_id, created) VALUES (?1, ?2, ?3)",
-                params![scope.tenant.to_string(), key_id, now],
-            )
-            .map_err(storage)?;
-        Ok(())
+        let mut conn = self.conn();
+        let tx = conn.transaction().map_err(storage)?;
+        let tenant = scope.tenant.to_string();
+        tx.execute(
+            "INSERT OR IGNORE INTO revoked_key_ids (tenant_id, key_id, created) VALUES (?1, ?2, ?3)",
+            params![tenant, key_id, now],
+        )
+        .map_err(storage)?;
+        tx.execute(
+            "UPDATE sessions SET revoked = 1 WHERE tenant_id = ?1 AND cert_key_id = ?2",
+            params![tenant, key_id],
+        )
+        .map_err(storage)?;
+        tx.commit().map_err(storage)
     }
 
     fn revoked_key_ids(&self, scope: TenantScope) -> Result<Vec<String>> {
@@ -726,10 +744,20 @@ mod tests {
     use ssh_key::private::Ed25519Keypair;
 
     use super::*;
+    use crate::data::Lifetime;
 
     fn key(seed: u8) -> String {
         let key = PrivateKey::from(Ed25519Keypair::from_seed(&[seed; 32]));
         key.public_key().to_openssh().unwrap()
+    }
+
+    fn new(kind: SessionKind, token_hash: &str, lifetime: Lifetime) -> NewSession<'_> {
+        NewSession {
+            kind,
+            token_hash,
+            lifetime,
+            certified: None,
+        }
     }
 
     fn owner(name: &str, seed: u8) -> NewOperator {
@@ -777,7 +805,7 @@ mod tests {
         db.revoke_key_id(a, "ann-old", 100).unwrap();
         db.audit(a, event("member.add"), 100).unwrap();
         let a_session = db
-            .create_scoped_session(a, a_owner, SessionKind::Cli, "hash-a", 100, LIFE)
+            .create_scoped_session(a, a_owner, new(SessionKind::Cli, "hash-a", LIFE), 100)
             .unwrap();
         Two {
             db,
@@ -853,7 +881,7 @@ mod tests {
             Err(Error::NotFound)
         );
         let made =
-            t.db.create_scoped_session(t.b, t.a_owner, SessionKind::Cli, "h", 100, LIFE);
+            t.db.create_scoped_session(t.b, t.a_owner, new(SessionKind::Cli, "h", LIFE), 100);
         assert_eq!(made, Err(Error::NotFound));
 
         assert_eq!(t.db.operator(t.a, t.a_viewer).unwrap().role, Role::Viewer);
@@ -905,7 +933,7 @@ mod tests {
             expires: 10_000,
             idle: Some(50),
         };
-        t.db.create_scoped_session(t.a, t.a_owner, SessionKind::Browser, "idle", 100, idle)
+        t.db.create_scoped_session(t.a, t.a_owner, new(SessionKind::Browser, "idle", idle), 100)
             .unwrap();
         assert!(t.db.session("idle", 140).unwrap().is_some());
         assert!(
@@ -920,7 +948,7 @@ mod tests {
             idle: None,
         };
         let s =
-            t.db.create_scoped_session(t.a, t.a_owner, SessionKind::Cli, "r", 100, fresh);
+            t.db.create_scoped_session(t.a, t.a_owner, new(SessionKind::Cli, "r", fresh), 100);
         t.db.revoke_session(t.a, s.unwrap()).unwrap();
         assert!(t.db.session("r", 101).unwrap().is_none());
     }
@@ -939,7 +967,7 @@ mod tests {
     fn removing_a_member_ends_their_sessions() {
         let t = two();
         let s =
-            t.db.create_scoped_session(t.a, t.a_viewer, SessionKind::Cli, "v", 100, LIFE);
+            t.db.create_scoped_session(t.a, t.a_viewer, new(SessionKind::Cli, "v", LIFE), 100);
         s.unwrap();
         t.db.remove_member(t.a, t.a_viewer).unwrap();
         assert!(t.db.session("v", 101).unwrap().is_none());

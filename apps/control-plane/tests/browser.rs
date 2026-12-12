@@ -65,7 +65,9 @@ async fn a_code_is_approved_once_however_many_approvals_race() {
                 let (h, cli, code) = (h.clone(), cli.clone(), code.clone());
                 tokio::spawn(async move {
                     let body = json!({"code": code});
-                    h.post("/api/v1/browser/approve", As::Cli(&cli), body).await.status
+                    h.post("/api/v1/browser/approve", As::Cli(&cli), body)
+                        .await
+                        .status
                 })
             })
             .collect();

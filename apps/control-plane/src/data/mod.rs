@@ -114,6 +114,16 @@ pub enum SessionKind {
     Browser,
 }
 
+/// A session to record. Only its token's hash is stored.
+#[derive(Clone, Copy, Debug)]
+pub struct NewSession<'a> {
+    pub kind: SessionKind,
+    pub token_hash: &'a str,
+    pub lifetime: Lifetime,
+    /// The certificate it is opened with; `None` for a registered key.
+    pub certified: Option<&'a Certified>,
+}
+
 /// When a new session ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Lifetime {
@@ -132,6 +142,17 @@ pub struct Session {
     pub created: u64,
     /// When its operator last proved their key: sign-in, or a CLI approval (step-up, 0023 §4).
     pub auth_time: u64,
+    /// The certificate it was opened with; `None` for a registered key.
+    pub certified: Option<Certified>,
+}
+
+/// The certificate behind a session: revoking its key id or removing its CA ends the session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Certified {
+    /// The certificate's key id.
+    pub key_id: String,
+    /// The SHA-256 fingerprint of the CA that signed it, as [`Ca::fingerprint`] writes it.
+    pub ca: String,
 }
 
 /// What sign-in needs to know about one operator of one tenant, before any session exists.
@@ -212,14 +233,12 @@ pub trait Storage: Send + Sync {
     /// What sign-in needs to check `operator` of `tenant`; `None` when either does not exist.
     fn login_record(&self, tenant: &str, operator: &str) -> Result<Option<LoginRecord>>;
 
-    /// Records a session for the record's operator, storing only `token_hash`, and audits it.
+    /// Records a session for the record's operator and audits it.
     fn create_session(
         &self,
         record: &LoginRecord,
-        kind: SessionKind,
-        token_hash: &str,
+        session: NewSession<'_>,
         now: u64,
-        lifetime: Lifetime,
         event: AuditEvent,
     ) -> Result<SessionId>;
 
@@ -240,10 +259,8 @@ pub trait Storage: Send + Sync {
         &self,
         scope: TenantScope,
         operator: OperatorId,
-        kind: SessionKind,
-        token_hash: &str,
+        session: NewSession<'_>,
         now: u64,
-        lifetime: Lifetime,
     ) -> Result<SessionId>;
 
     /// Sets when the session's operator last proved their key (step-up).
