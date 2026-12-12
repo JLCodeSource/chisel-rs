@@ -297,6 +297,48 @@ mod certificates {
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
     }
 
+    /// `cat` signed in by certificate `cat-1`, through the CLI and a browser it approved.
+    async fn cat_signed_in(h: &Harness) -> (String, String) {
+        let cert = certificate(&key(5), &key(6), &["alpha/cat"], "cat-1", valid());
+        let reply = h.try_login("alpha", "cat", &key(6), Some(&cert)).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let cli = reply.body["token"].as_str().unwrap().to_string();
+        let browser = h.browser_login(&cli).await;
+        (cli, browser)
+    }
+
+    async fn signed_in(h: &Harness, cli: &str, browser: &str) -> (StatusCode, StatusCode) {
+        let cli = h.get("/api/v1/me", As::Cli(cli)).await.status;
+        (cli, h.get("/api/v1/me", As::Browser(browser)).await.status)
+    }
+
+    #[tokio::test]
+    async fn revoking_a_key_id_ends_the_sessions_it_opened() {
+        let (h, owner) = with_ca().await;
+        let (cli, browser) = cat_signed_in(&h).await;
+        let other = json!({"key_id": "someone-else"});
+        h.post("/api/v1/revoked-key-ids", As::Cli(&owner), other).await;
+        assert_eq!(signed_in(&h, &cli, &browser).await, (StatusCode::OK, StatusCode::OK));
+        let revoke = json!({"key_id": "cat-1"});
+        assert_eq!(h.post("/api/v1/revoked-key-ids", As::Cli(&owner), revoke).await.status, StatusCode::OK);
+        let gone = (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED);
+        assert_eq!(signed_in(&h, &cli, &browser).await, gone);
+        assert_eq!(h.get("/api/v1/me", As::Cli(&owner)).await.status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn removing_a_ca_ends_the_sessions_its_certificates_opened() {
+        let (h, owner) = with_ca().await;
+        let (cli, browser) = cat_signed_in(&h).await;
+        let cas = h.get("/api/v1/cas", As::Cli(&owner)).await;
+        let id = cas.body["cas"][0]["id"].as_str().unwrap().to_string();
+        let gone = h.call(Method::DELETE, &format!("/api/v1/cas/{id}"), As::Cli(&owner), None).await;
+        assert_eq!(gone.status, StatusCode::OK);
+        let ended = (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED);
+        assert_eq!(signed_in(&h, &cli, &browser).await, ended);
+        assert_eq!(h.get("/api/v1/me", As::Cli(&owner)).await.status, StatusCode::OK);
+    }
+
     #[tokio::test]
     async fn a_certificate_from_another_ca_is_refused() {
         let (h, _) = with_ca().await;
