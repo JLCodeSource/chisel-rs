@@ -94,7 +94,6 @@ mod tun;
 #[cfg(all(feature = "vpn", target_os = "linux"))]
 pub use tun::{Tun, TunError, TunTasks};
 
-pub use chisel_core::vpn::l3::{Mode as L3Mode, Preference as L3Preference};
 pub use offer::{Offer, OfferError, OfferStatus, RefusedOffer};
 
 /// One SSH connection to the server.
@@ -167,6 +166,13 @@ impl Default for VpnConfig {
         }
     }
 }
+
+/// How a VPN session carries its traffic (decision 0019): the stream mode, or L3 packets.
+pub type L3Mode = l3::Mode;
+
+/// A client's wish for the L3 mode, from `--vpn-l3` (decision 0019 §3): `off`, `auto` or
+/// `strict`.
+pub type L3Preference = l3::Preference;
 
 /// A TCP connection through the VPN, from [`Client::vpn_connect`](crate::Client::vpn_connect):
 /// the server connected to the destination, and this is the byte stream. Shutting down the
