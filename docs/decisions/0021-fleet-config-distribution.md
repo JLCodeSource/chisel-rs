@@ -380,15 +380,15 @@ ceilings every node already enforces.
 Child beads of crs-rdqf. Each is its own red, green, refactor cycle, behind `--extended` and the admin
 capability, off by default, with live reload of any file it adds.
 
-| Slice | What | After |
-|---|---|---|
-| **D1** | The fleet model and the deterministic compiler: nodes, groups, selectors, relations, overrides; the neighbour rule with its two property tests; golden views. Extends crs-rdqf.5's fleet file | crs-rdqf.3, crs-rdqf.5 |
-| **D2** | The release format on the node: header, namespace, salted leaves, proofs, the checks of §4, release numbers, `accept`, `max_release_days`, `max_bundle_bytes`; `apply` takes a release part | crs-rdqf.4 |
-| **D3** | Release tooling on the admin side: compile to release, sign once, co-sign by recompiling, the archive, `--max-changed`, `chisel admin release`, the `Fleet` API additions. Extends crs-rdqf.6 | D1, D2, crs-rdqf.6 |
-| **D4** | Stores, fetch and mirrors: `--fleet-store`, `--fleet-mirror`, `fleet-fetch@D`, status reports, jitter, `stale_after`. Gives crs-rdqf.9's pull its mechanism | D2, crs-rdqf.9 |
-| **D5** | Sealed parts: the node's sealing key in `describe` and at join, HPKE sealing in the release tool, the no-plaintext scan | D4 |
-| **D6** | Signed rollout: the wave and `not_before` in the leaf, halts, the pull-side confirm window, gates in the tool | D3, D4 |
-| **D7** | Membership by certificate, for large hubs and returning nodes (optional, with crs-rdqf.8) | crs-rdqf.8, D1 |
+| Slice | Bead | What | After |
+|---|---|---|---|
+| **D1** | crs-rdqf.11 | The fleet model and the deterministic compiler: nodes, groups, selectors, relations, overrides; the neighbour rule with its two property tests; golden views. Extends crs-rdqf.5's fleet file | crs-rdqf.3, crs-rdqf.5 |
+| **D2** | crs-rdqf.12 | The release format on the node: header, namespace, salted leaves, proofs, the checks of §4, release numbers, `accept`, `max_release_days`, `max_bundle_bytes`; `apply` takes a release part | crs-rdqf.4 |
+| **D3** | crs-rdqf.13 | Release tooling on the admin side: compile to release, sign once, co-sign by recompiling, the archive, `--max-changed`, `chisel admin release`, the `Fleet` API additions. Extends crs-rdqf.6 | D1, D2, crs-rdqf.6 |
+| **D4** | crs-rdqf.14 | Stores, fetch and mirrors: `--fleet-store`, `--fleet-mirror`, `fleet-fetch@D`, status reports, jitter, `stale_after`. Gives crs-rdqf.9's pull its mechanism | D2, crs-rdqf.9 |
+| **D5** | crs-rdqf.15 | Sealed parts: the node's sealing key in `describe` and at join, HPKE sealing in the release tool, the no-plaintext scan | D4 |
+| **D6** | crs-rdqf.16 | Signed rollout: the wave and `not_before` in the leaf, halts, the pull-side confirm window, gates in the tool | D3, D4 |
+| **D7** | crs-rdqf.17 | Membership by certificate, for large hubs and returning nodes (optional, with crs-rdqf.8) | crs-rdqf.8, D1 |
 
 D1 and D2 can run in parallel. The GUI's topology editor (0010 G10) needs D1; its Changes screens (G11) need
 D3, and D6 for signed waves.
