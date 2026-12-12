@@ -75,7 +75,11 @@ jobs:
       - name: Decisions index lists every decision
         run: python3 scripts/decisions-index
       - name: No lockfile pins a yanked crates.io version
-        run: python3 scripts/yanked-check
+        # A pull request or merge-queue run fails only for yanks it adds (crs-rwx5); a yank the
+        # base has too is a warning, fixed once on dev. A push and the weekly run stay strict.
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || '' }}
+        run: python3 scripts/yanked-check --base "$BASE"
       - name: The unsafe inventory is in step with the tree
         run: python3 scripts/unsafe-check
       - name: Workflows pass the zizmor security audit

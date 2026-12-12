@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fail when a Cargo.lock pins a version that is yanked on crates.io (bead crs-fxj).
 
-usage: yanked-check [LOCKFILE ...]     default: Cargo.lock and vendor/russh/Cargo.lock
+usage: yanked-check [--base REF] [LOCKFILE ...]     default: Cargo.lock and vendor/russh/Cargo.lock
 
 `cargo install --locked chisel-rs` uses the lockfile packaged with the crate, and
 `cargo publish` only warns about yanked versions, so a yank would otherwise go unnoticed.
@@ -13,13 +13,19 @@ A read that fails transiently (network error, timeout, HTTP 429 or 5xx) is retri
 exponential backoff (bead crs-0te); if the registry stays unreachable, the script says so,
 distinct from a yanked pin.
 
-Exit status: 0 when nothing is yanked, 1 when something is (one line per pin), 2 when the
+With --base REF (a pull request or merge-queue run, bead crs-rwx5) each lockfile is compared with
+REF's copy: only a yanked pin the lockfile adds or changes fails. A pin that is yanked on REF as
+well is reported as a warning, because every open branch carries it and one fix on dev clears
+them all. Without --base, or with an empty one (a push, the weekly run), every yanked pin fails.
+
+Exit status: 0 when nothing is yanked (or only the base's yanks remain), 1 when something is (one line per pin), 2 when the
 index cannot be read.
 """
 
 import argparse
 import http.client
 import json
+import subprocess
 import sys
 import time
 import tomllib
@@ -50,15 +56,38 @@ class RegistryUnreachable(Exception):
     """The index kept failing with transient errors for every attempt."""
 
 
-def locked_packages(lockfile):
-    """The (name, version) pairs a lockfile takes from crates.io."""
-    with open(lockfile, "rb") as f:
-        lock = tomllib.load(f)
+class BaseUnreadable(Exception):
+    """The base ref to compare with does not resolve."""
+
+
+def pins_of(lock_text):
+    """The (name, version) pairs a lockfile's text takes from crates.io."""
+    lock = tomllib.loads(lock_text)
     return {
         (p["name"], p["version"])
         for p in lock.get("package", [])
         if p.get("source") in CRATES_IO_SOURCES
     }
+
+
+def locked_packages(lockfile):
+    """The (name, version) pairs a lockfile takes from crates.io."""
+    return pins_of(Path(lockfile).read_text())
+
+
+def read_base_lockfile(ref, path, cwd=ROOT):
+    """A lockfile's text as git ref `ref` has it; None when the ref has no such file."""
+    shown_at = subprocess.run(
+        ["git", "show", f"{ref}:{Path(path).as_posix()}"], cwd=cwd, capture_output=True, text=True
+    )
+    if shown_at.returncode == 0:
+        return shown_at.stdout
+    known = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], cwd=cwd, capture_output=True
+    )
+    if known.returncode != 0:
+        raise BaseUnreadable(f"cannot read the base {ref!r}: {shown_at.stderr.strip()}")
+    return None
 
 
 def index_path(name):
@@ -129,15 +158,42 @@ def find_yanked(pins_by_lockfile, fetch=fetch_index, workers=8, sleep=time.sleep
 def shown(path):
     """A lockfile path as reported: relative to the checkout when inside it."""
     path = path.resolve()
-    return path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
+    return str(path.relative_to(ROOT) if path.is_relative_to(ROOT) else path)
 
 
-def main(argv=None, fetch=fetch_index, out=sys.stdout, sleep=time.sleep):
+def base_pins(ref, pins_by_lockfile, read_base):
+    """{lockfile: pins the base `ref` already has}; empty when there is no base to compare with."""
+    if not ref:
+        return {}
+    texts = {lockfile: read_base(ref, lockfile) for lockfile in pins_by_lockfile}
+    return {lockfile: pins_of(text) for lockfile, text in texts.items() if text is not None}
+
+
+def report(found, inherited, base, out):
+    """Print each yanked pin, the base's as a warning; whether any pin is new to the base."""
+    added = False
+    for lockfile, name, version in found:
+        line = f"{lockfile}: {name} {version} is yanked on crates.io"
+        if (name, version) in inherited.get(lockfile, ()):
+            print(f"warning: {line}, already yanked on the base ({base}): fix it once on dev", file=out)
+        else:
+            print(line, file=out)
+            added = True
+    return added
+
+
+def main(argv=None, fetch=fetch_index, out=sys.stdout, sleep=time.sleep, read_base=read_base_lockfile):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--base", default="", help="git ref whose lockfiles' yanks only warn")
     parser.add_argument("lockfiles", nargs="*", type=Path)
     args = parser.parse_args(argv)
     lockfiles = args.lockfiles or [ROOT / p for p in LOCKFILES]
     pins = {shown(lockfile): locked_packages(lockfile) for lockfile in lockfiles}
+    try:
+        inherited = base_pins(args.base, pins, read_base)
+    except BaseUnreadable as e:
+        print(f"yanked-check: {e}", file=out)
+        return 2
     try:
         found = find_yanked(pins, fetch, sleep=sleep)
     except RegistryUnreachable as e:
@@ -151,9 +207,7 @@ def main(argv=None, fetch=fetch_index, out=sys.stdout, sleep=time.sleep):
     except INDEX_ERRORS as e:
         print(f"yanked-check: cannot read the crates.io index: {e}", file=out)
         return 2
-    for lockfile, name, version in found:
-        print(f"{lockfile}: {name} {version} is yanked on crates.io", file=out)
-    if found:
+    if report(found, inherited, args.base, out):
         print("Fix with a minimal `cargo update -p <name>` in that lockfile's directory.", file=out)
         return 1
     distinct = len(set().union(*pins.values()))
