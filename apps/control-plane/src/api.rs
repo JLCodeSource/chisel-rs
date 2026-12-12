@@ -83,6 +83,10 @@ impl ApiError {
         ApiError::new(StatusCode::FORBIDDEN, "forbidden", text)
     }
 
+    fn step_up_required(how: &str) -> ApiError {
+        ApiError::new(StatusCode::FORBIDDEN, "step-up-required", how)
+    }
+
     pub(crate) fn bad_host() -> ApiError {
         ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -148,11 +152,14 @@ pub(crate) struct Client {
     user_agent: String,
 }
 
+/// An audit `source`: the address and the client.
+fn source(address: &str, user_agent: &str) -> String {
+    format!("{address} {user_agent}").trim().to_string()
+}
+
 impl Client {
     fn source(&self) -> String {
-        format!("{} {}", self.address, self.user_agent)
-            .trim()
-            .to_string()
+        source(&self.address, &self.user_agent)
     }
 }
 
@@ -229,18 +236,18 @@ impl Authed {
     /// The permission, and a proof of key in the last [`STEP_UP`] seconds.
     fn require_fresh(&self, permission: Permission, now: u64) -> Result<(), ApiError> {
         self.require(permission)?;
-        if now.saturating_sub(self.session.auth_time) >= STEP_UP {
-            let how = match self.session.kind {
+        if !self.is_fresh(now) {
+            return Err(ApiError::step_up_required(match self.session.kind {
                 SessionKind::Cli => "sign in again with `chisel control login`",
                 SessionKind::Browser => "approve a step-up from the CLI",
-            };
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "step-up-required",
-                how,
-            ));
+            }));
         }
         Ok(())
+    }
+
+    /// Whether the operator proved their key in the last [`STEP_UP`] seconds.
+    fn is_fresh(&self, now: u64) -> bool {
+        now.saturating_sub(self.session.auth_time) < STEP_UP
     }
 
     fn event(&self, action: &str, object: impl Into<String>) -> AuditEvent {
@@ -581,9 +588,7 @@ pub(crate) async fn browser_approve(
                 "already approved",
             ));
         }
-        let source = format!("{} {}", request.address, request.user_agent)
-            .trim()
-            .to_string();
+        let source = source(&request.address, &request.user_agent);
         (key.clone(), request.purpose, source)
     };
     match purpose {
@@ -611,10 +616,8 @@ pub(crate) async fn browser_approve(
             inner.store.audit(auth.scope, event, now)?;
         }
         Purpose::StepUp { session, .. } => {
-            if now.saturating_sub(auth.session.auth_time) >= STEP_UP {
-                return Err(ApiError::new(
-                    StatusCode::FORBIDDEN,
-                    "step-up-required",
+            if !auth.is_fresh(now) {
+                return Err(ApiError::step_up_required(
                     "sign in again with `chisel control login`, then approve",
                 ));
             }

@@ -255,17 +255,21 @@ impl Harness {
         reply.body["id"].as_str().unwrap().to_string()
     }
 
+    /// A browser (user agent `test-browser/1`) asks to be signed in.
+    pub async fn start_browser(&self) -> Reply {
+        self.send(
+            Harness::request(Method::POST, "/api/v1/browser/start", As::Nobody)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::USER_AGENT, "test-browser/1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+    }
+
     /// Signs a browser in through the CLI's approval, and returns its session cookie.
     pub async fn browser_login(&self, cli_token: &str) -> String {
-        let start = self
-            .send(
-                Harness::request(Method::POST, "/api/v1/browser/start", As::Nobody)
-                    .header(header::ORIGIN, ORIGIN)
-                    .header(header::USER_AGENT, "test-browser/1")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await;
+        let start = self.start_browser().await;
         assert_eq!(
             start.status,
             StatusCode::OK,

@@ -11,15 +11,7 @@ use serde_json::json;
 #[tokio::test]
 async fn the_cli_approves_a_browser_by_its_code() {
     let (h, cli) = alpha().await;
-    let start = h
-        .send(
-            Harness::request(Method::POST, "/api/v1/browser/start", As::Nobody)
-                .header(header::ORIGIN, ORIGIN)
-                .header(header::USER_AGENT, "test-browser/1")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
+    let start = h.start_browser().await;
     assert_eq!(start.status, StatusCode::OK, "{}", start.body);
     let code = start.body["code"].as_str().unwrap().to_string();
     assert_eq!(code.len(), 9, "XXXX-XXXX: {code}");
@@ -84,14 +76,7 @@ async fn an_unknown_code_is_not_found() {
 async fn only_a_cli_session_approves_a_browser() {
     let (h, cli) = alpha().await;
     let browser = h.browser_login(&cli).await;
-    let start = h
-        .send(
-            Harness::request(Method::POST, "/api/v1/browser/start", As::Nobody)
-                .header(header::ORIGIN, ORIGIN)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
+    let start = h.start_browser().await;
     let code = start.body["code"].as_str().unwrap();
     let reply = h
         .post(
@@ -106,14 +91,7 @@ async fn only_a_cli_session_approves_a_browser() {
 #[tokio::test]
 async fn a_browser_request_lives_ten_minutes() {
     let (h, cli) = alpha().await;
-    let start = h
-        .send(
-            Harness::request(Method::POST, "/api/v1/browser/start", As::Nobody)
-                .header(header::ORIGIN, ORIGIN)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
+    let start = h.start_browser().await;
     let code = start.body["code"].as_str().unwrap();
     h.clock.advance(601);
     let reply = h
@@ -129,14 +107,7 @@ async fn a_browser_request_lives_ten_minutes() {
 #[tokio::test]
 async fn the_session_cookie_is_host_only_secure_http_only_and_strict() {
     let (h, cli) = alpha().await;
-    let start = h
-        .send(
-            Harness::request(Method::POST, "/api/v1/browser/start", As::Nobody)
-                .header(header::ORIGIN, ORIGIN)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
+    let start = h.start_browser().await;
     let code = start.body["code"].as_str().unwrap().to_string();
     let pending = start.cookie("__Host-chisel-pending").unwrap();
     h.post(

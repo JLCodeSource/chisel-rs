@@ -140,11 +140,23 @@ fn kind_name(kind: SessionKind) -> &'static str {
     }
 }
 
-fn changed(rows: usize) -> Result<()> {
-    if rows == 0 {
-        Err(Error::NotFound)
-    } else {
-        Ok(())
+/// Every row `sql` finds, each read by `row`.
+fn all<T>(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+    row: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    let mut stmt = conn.prepare(sql).map_err(storage)?;
+    let rows = stmt.query_map(params, row).map_err(storage)?;
+    rows.collect::<rusqlite::Result<_>>().map_err(storage)
+}
+
+/// Runs a change that must touch a row in the scope: touching none is "not found".
+fn change_one(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<()> {
+    match conn.execute(sql, params).map_err(storage)? {
+        0 => Err(Error::NotFound),
+        _ => Ok(()),
     }
 }
 
@@ -159,17 +171,13 @@ fn load_operator(conn: &Connection, tenant: TenantId, id: OperatorId) -> Result<
         .optional()
         .map_err(storage)?
         .ok_or(Error::NotFound)?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT public_key FROM operator_keys WHERE tenant_id = ?1 AND operator_id = ?2 \
-             ORDER BY public_key",
-        )
-        .map_err(storage)?;
-    let keys = stmt
-        .query_map(params![tenant.to_string(), id.to_string()], |r| r.get(0))
-        .map_err(storage)?
-        .collect::<rusqlite::Result<Vec<String>>>()
-        .map_err(storage)?;
+    let keys = all(
+        conn,
+        "SELECT public_key FROM operator_keys WHERE tenant_id = ?1 AND operator_id = ?2 \
+         ORDER BY public_key",
+        params![tenant.to_string(), id.to_string()],
+        |r| r.get(0),
+    )?;
     Ok(Operator {
         id,
         name,
@@ -387,13 +395,7 @@ impl Storage for Sqlite {
             tenant,
             OperatorId::parse(&operator_id).ok_or(Error::NotFound)?,
         )?;
-        let column = |sql: &str| -> Result<Vec<String>> {
-            let mut stmt = conn.prepare(sql).map_err(storage)?;
-            stmt.query_map(params![tenant.to_string()], |r| r.get(0))
-                .map_err(storage)?
-                .collect::<rusqlite::Result<_>>()
-                .map_err(storage)
-        };
+        let column = |sql| all(&conn, sql, params![tenant.to_string()], |r| r.get(0));
         let cas = column("SELECT public_key FROM cas WHERE tenant_id = ?1 ORDER BY created")?;
         let revoked_key_ids =
             column("SELECT key_id FROM revoked_key_ids WHERE tenant_id = ?1 ORDER BY key_id")?;
@@ -516,24 +518,18 @@ impl Storage for Sqlite {
     }
 
     fn set_auth_time(&self, scope: TenantScope, session: SessionId, now: u64) -> Result<()> {
-        changed(
-            self.conn()
-                .execute(
-                    "UPDATE sessions SET auth_time = ?1 WHERE tenant_id = ?2 AND id = ?3 AND revoked = 0",
-                    params![now, scope.tenant.to_string(), session.to_string()],
-                )
-                .map_err(storage)?,
+        change_one(
+            &self.conn(),
+            "UPDATE sessions SET auth_time = ?1 WHERE tenant_id = ?2 AND id = ?3 AND revoked = 0",
+            params![now, scope.tenant.to_string(), session.to_string()],
         )
     }
 
     fn revoke_session(&self, scope: TenantScope, session: SessionId) -> Result<()> {
-        changed(
-            self.conn()
-                .execute(
-                    "UPDATE sessions SET revoked = 1 WHERE tenant_id = ?1 AND id = ?2",
-                    params![scope.tenant.to_string(), session.to_string()],
-                )
-                .map_err(storage)?,
+        change_one(
+            &self.conn(),
+            "UPDATE sessions SET revoked = 1 WHERE tenant_id = ?1 AND id = ?2",
+            params![scope.tenant.to_string(), session.to_string()],
         )
     }
 
@@ -554,16 +550,12 @@ impl Storage for Sqlite {
 
     fn members(&self, scope: TenantScope) -> Result<Vec<Operator>> {
         let conn = self.conn();
-        let mut stmt = conn
-            .prepare("SELECT id FROM operators WHERE tenant_id = ?1 ORDER BY name")
-            .map_err(storage)?;
-        let ids = stmt
-            .query_map(params![scope.tenant.to_string()], |r| {
-                id_of(r.get(0)?, OperatorId::parse)
-            })
-            .map_err(storage)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(storage)?;
+        let ids = all(
+            &conn,
+            "SELECT id FROM operators WHERE tenant_id = ?1 ORDER BY name",
+            params![scope.tenant.to_string()],
+            |r| id_of(r.get(0)?, OperatorId::parse),
+        )?;
         ids.into_iter()
             .map(|id| load_operator(&conn, scope.tenant, id))
             .collect()
@@ -587,24 +579,20 @@ impl Storage for Sqlite {
         if role != Role::TenantOwner {
             keep_an_owner(&conn, scope.tenant, id)?;
         }
-        changed(
-            conn.execute(
-                "UPDATE operators SET role = ?1 WHERE tenant_id = ?2 AND id = ?3",
-                params![role.as_str(), scope.tenant.to_string(), id.to_string()],
-            )
-            .map_err(storage)?,
+        change_one(
+            &conn,
+            "UPDATE operators SET role = ?1 WHERE tenant_id = ?2 AND id = ?3",
+            params![role.as_str(), scope.tenant.to_string(), id.to_string()],
         )
     }
 
     fn remove_member(&self, scope: TenantScope, id: OperatorId) -> Result<()> {
         let conn = self.conn();
         keep_an_owner(&conn, scope.tenant, id)?;
-        changed(
-            conn.execute(
-                "DELETE FROM operators WHERE tenant_id = ?1 AND id = ?2",
-                params![scope.tenant.to_string(), id.to_string()],
-            )
-            .map_err(storage)?,
+        change_one(
+            &conn,
+            "DELETE FROM operators WHERE tenant_id = ?1 AND id = ?2",
+            params![scope.tenant.to_string(), id.to_string()],
         )
     }
 
@@ -613,32 +601,25 @@ impl Storage for Sqlite {
     }
 
     fn cas(&self, scope: TenantScope) -> Result<Vec<Ca>> {
-        let conn = self.conn();
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, public_key, fingerprint FROM cas WHERE tenant_id = ?1 ORDER BY created, id",
-            )
-            .map_err(storage)?;
-        stmt.query_map(params![scope.tenant.to_string()], |r| {
-            Ok(Ca {
-                id: id_of(r.get(0)?, CaId::parse)?,
-                public_key: r.get(1)?,
-                fingerprint: r.get(2)?,
-            })
-        })
-        .map_err(storage)?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(storage)
+        all(
+            &self.conn(),
+            "SELECT id, public_key, fingerprint FROM cas WHERE tenant_id = ?1 ORDER BY created, id",
+            params![scope.tenant.to_string()],
+            |r| {
+                Ok(Ca {
+                    id: id_of(r.get(0)?, CaId::parse)?,
+                    public_key: r.get(1)?,
+                    fingerprint: r.get(2)?,
+                })
+            },
+        )
     }
 
     fn remove_ca(&self, scope: TenantScope, id: CaId) -> Result<()> {
-        changed(
-            self.conn()
-                .execute(
-                    "DELETE FROM cas WHERE tenant_id = ?1 AND id = ?2",
-                    params![scope.tenant.to_string(), id.to_string()],
-                )
-                .map_err(storage)?,
+        change_one(
+            &self.conn(),
+            "DELETE FROM cas WHERE tenant_id = ?1 AND id = ?2",
+            params![scope.tenant.to_string(), id.to_string()],
         )
     }
 
@@ -653,14 +634,12 @@ impl Storage for Sqlite {
     }
 
     fn revoked_key_ids(&self, scope: TenantScope) -> Result<Vec<String>> {
-        let conn = self.conn();
-        let mut stmt = conn
-            .prepare("SELECT key_id FROM revoked_key_ids WHERE tenant_id = ?1 ORDER BY key_id")
-            .map_err(storage)?;
-        stmt.query_map(params![scope.tenant.to_string()], |r| r.get(0))
-            .map_err(storage)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(storage)
+        all(
+            &self.conn(),
+            "SELECT key_id FROM revoked_key_ids WHERE tenant_id = ?1 ORDER BY key_id",
+            params![scope.tenant.to_string()],
+            |r| r.get(0),
+        )
     }
 
     fn create_fleet(&self, scope: TenantScope, name: &str, now: u64) -> Result<FleetId> {
@@ -693,20 +672,18 @@ impl Storage for Sqlite {
     }
 
     fn fleets(&self, scope: TenantScope) -> Result<Vec<Fleet>> {
-        let conn = self.conn();
-        let mut stmt = conn
-            .prepare("SELECT id, name, created FROM fleets WHERE tenant_id = ?1 ORDER BY name")
-            .map_err(storage)?;
-        stmt.query_map(params![scope.tenant.to_string()], |r| {
-            Ok(Fleet {
-                id: id_of(r.get(0)?, FleetId::parse)?,
-                name: r.get(1)?,
-                created: r.get(2)?,
-            })
-        })
-        .map_err(storage)?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(storage)
+        all(
+            &self.conn(),
+            "SELECT id, name, created FROM fleets WHERE tenant_id = ?1 ORDER BY name",
+            params![scope.tenant.to_string()],
+            |r| {
+                Ok(Fleet {
+                    id: id_of(r.get(0)?, FleetId::parse)?,
+                    name: r.get(1)?,
+                    created: r.get(2)?,
+                })
+            },
+        )
     }
 
     fn audit(&self, scope: TenantScope, event: AuditEvent, now: u64) -> Result<()> {
@@ -717,31 +694,27 @@ impl Storage for Sqlite {
     }
 
     fn audit_log(&self, scope: TenantScope) -> Result<Vec<AuditRow>> {
-        let conn = self.conn();
-        let mut stmt = conn
-            .prepare(
-                "SELECT seq, at, actor, action, object, source, result, prev_hash, hash FROM audit \
-                 WHERE tenant_id = ?1 ORDER BY seq",
-            )
-            .map_err(storage)?;
-        stmt.query_map(params![scope.tenant.to_string()], |r| {
-            Ok(AuditRow {
-                seq: r.get(0)?,
-                at: r.get(1)?,
-                event: AuditEvent {
-                    actor: r.get(2)?,
-                    action: r.get(3)?,
-                    object: r.get(4)?,
-                    source: r.get(5)?,
-                    result: r.get(6)?,
-                },
-                prev_hash: r.get(7)?,
-                hash: r.get(8)?,
-            })
-        })
-        .map_err(storage)?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(storage)
+        all(
+            &self.conn(),
+            "SELECT seq, at, actor, action, object, source, result, prev_hash, hash FROM audit \
+             WHERE tenant_id = ?1 ORDER BY seq",
+            params![scope.tenant.to_string()],
+            |r| {
+                Ok(AuditRow {
+                    seq: r.get(0)?,
+                    at: r.get(1)?,
+                    event: AuditEvent {
+                        actor: r.get(2)?,
+                        action: r.get(3)?,
+                        object: r.get(4)?,
+                        source: r.get(5)?,
+                        result: r.get(6)?,
+                    },
+                    prev_hash: r.get(7)?,
+                    hash: r.get(8)?,
+                })
+            },
+        )
     }
 }
 
