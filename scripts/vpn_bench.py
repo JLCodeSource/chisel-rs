@@ -987,6 +987,7 @@ def run_contender(c, env, duration, pings, wait):
         sampler.start()
         if env.flame and tunnel.client_argv:
             for side, pid in zip(("server", "client"), tunnel.pids):
+                vpn_flame.wait_exec(pid, os.path.realpath(env.chisel_rs))
                 env.flame.start(f"{env.profile} {c.name} {side}", pid)
         cpu0 = busy_seconds()
         got = measure_in_ns(tunnel, duration, pings, wait, env.probe)
