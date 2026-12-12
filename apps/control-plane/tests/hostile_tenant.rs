@@ -116,8 +116,7 @@ async fn b_lists_nothing_of_a() {
         assert_eq!(reply.status, StatusCode::OK, "{path}: {}", reply.body);
         assert!(
             !text(&reply.body).contains(secret),
-            "{path} shows {secret}: {}",
-            reply.body
+            "{path} leaked the secret"
         );
     }
 }

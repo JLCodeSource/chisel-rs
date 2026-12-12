@@ -89,7 +89,10 @@ fn a_path_never_leaves_the_build() {
         outside.display().to_string(),
     ] {
         let got = frontend::asset(Some(&dir), &path);
-        assert!(got.is_none_or(|(bytes, _)| bytes != b"secret"), "{path}");
+        assert!(
+            got.is_none_or(|(bytes, _)| bytes != b"secret"),
+            "{path} leaked the secret"
+        );
     }
     std::fs::remove_file(&outside).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
