@@ -225,9 +225,22 @@ class Commands(unittest.TestCase):
             ("vendor/russh/src/lib.rs", "cargo test --manifest-path vendor/russh/Cargo.toml"),
             ("fuzz/src/lib.rs", "cargo test --manifest-path fuzz/Cargo.toml"),
             ("e2e/main_test.go", "go -C e2e test ./..."),
+            ("apps/control-plane/src/lib.rs", "cargo test --manifest-path apps/control-plane/Cargo.toml"),
         ):
             with self.subTest(path=path):
                 self.assert_runs(commands(path), LOCKED + needle)
+
+    def test_the_control_plane_is_t3_and_runs_its_own_workspace(self):
+        out = run("apps/control-plane/src/login.rs")
+        self.assertTrue(out.startswith("T3: apps/control-plane/src/login.rs (the control plane"), out)
+        cmds = commands("apps/control-plane/tests/sign_in.rs")
+        self.assert_runs(
+            cmds,
+            LOCKED + "cargo fmt --check --manifest-path apps/control-plane/Cargo.toml",
+            LOCKED + "cargo clippy --manifest-path apps/control-plane/Cargo.toml --all-targets -- -D warnings",
+            LOCKED + "cargo test --manifest-path apps/control-plane/Cargo.toml",
+        )
+        self.assert_does_not_run(commands("crates/tunnel/src/ssh.rs"), "apps/control-plane")
 
     def test_in_ci_nothing_is_locked(self):
         cmds = commands("Cargo.lock", ci="true")
