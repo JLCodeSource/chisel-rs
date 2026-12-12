@@ -1112,7 +1112,7 @@ async fn local_approval_holds_a_bundle_until_the_operator_accepts_it() {
 /// 0015 §7, §9: a grant taken away by editing the identities file is audited as a revoke.
 #[tokio::test]
 async fn a_revoked_grant_is_audited() {
-    let node = node("revoke", &fleet());
+    let node = node("revoke-audit", &fleet());
     let watching = tokio::spawn(node.hub.clone().watch_local(crate::log::stderr()));
     tokio::time::sleep(Duration::from_millis(100)).await;
     let mut people = fleet();
