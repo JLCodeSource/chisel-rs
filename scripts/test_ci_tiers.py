@@ -18,6 +18,7 @@ the rulesets are satisfied with their names unchanged.
 import re
 import unittest
 
+from script_module import load_script
 from workflow_jobs import ROOT, STATUS_FUNCTIONS, condition, job, jobs, needs, top, workflow
 from workflow_steps import steps
 
@@ -99,6 +100,42 @@ class MergeQueueRunsTheFastGate(unittest.TestCase):
             with self.subTest(workflow=name):
                 self.assertIn("BEFORE: ${{ github.event.before || github.event.merge_group.base_sha }}",
                               job(text, "changes"))
+
+
+def filter_env(changes_job):
+    """The PATHS / PATHS_IGNORE a path filter job hands scripts/ci-gate, as written."""
+    return dict(re.findall(r"\n          (PATHS|PATHS_IGNORE): '(\[.*\])'\n", changes_job))
+
+
+class LightPullRequestsSkipTheMatrices(unittest.TestCase):
+    """A pull request that changes only docs or only scripts/ runs none of the Rust or
+    conformance jobs: every path filter of those workflows says no."""
+
+    FILTERS = {
+        "rust.yml": ["changes", "ci-changes", "semver-changes", "tun-changes", "crates-changes",
+                     "fuzz-changes"],
+        "conformance.yml": ["changes", "platforms-changes", "e2e-changes"],
+    }
+    CHANGES = {
+        # Not README.md: the crates dry run rightly runs for it, as it ships in the crate.
+        "docs only": ["docs/orchestration.md", "docs/security/threat-model.md"],
+        "scripts only": ["scripts/test_ci_tiers.py", "scripts/ci-gate", "scripts/workflow_jobs.py"],
+    }
+
+    def test_every_filter_says_no(self):
+        gate = load_script(ROOT / "scripts" / "ci-gate")
+        for name, filters in self.FILTERS.items():
+            text = workflow(name)
+            for changes_id in filters:
+                env = {"EVENT": "pull_request", **filter_env(job(text, changes_id))}
+                for kind, files in self.CHANGES.items():
+                    with self.subTest(workflow=name, filter=changes_id, change=kind):
+                        self.assertFalse(gate.should_run(env, lambda before=None: files))
+
+    def test_the_upstream_go_tests_follow_upstream(self):
+        env = {"EVENT": "pull_request", **filter_env(job(workflow("rust.yml"), "ci-changes"))}
+        gate = load_script(ROOT / "scripts" / "ci-gate")
+        self.assertTrue(gate.should_run(env, lambda before=None: ["upstream/chisel/main.go"]))
 
 
 class ConformanceSmoke(unittest.TestCase):
