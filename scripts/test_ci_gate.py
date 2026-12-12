@@ -35,7 +35,7 @@ PARTS = [
     ("rust.yml", "crates-changes", "crates-gate", "Crates gate", {"dry-run"}),
     ("rust.yml", "fuzz-changes", "fuzz-gate", "Fuzz gate", {"fuzz-replay", "fuzz-build", "fuzz"}),
     ("conformance.yml", "changes", "gate", "Conformance gate",
-     {"unit", "build", "combo", "extended-combo", "ext", "ratchet"}),
+     {"unit", "build", "smoke", "suite"}),
     ("checks.yml", "deny-changes", "deny-gate", "Deny gate", {"deny"}),
 ]
 STATUS_FUNCTIONS = re.compile(r"always\(\)|cancelled\(\)|failure\(\)|success\(\)")
@@ -239,6 +239,16 @@ class PushChanges(unittest.TestCase):
 
     def test_a_push_job_without_before_still_runs_always(self):
         self.assertEqual(self.changes({"PATHS": '["fuzz/**"]'}), (0, "run=true\n", []))
+
+    def test_a_merge_group_diffs_from_its_base_like_a_push(self):
+        """The merge queue's fast gate is path-filtered too (crs-4ooh.1): BEFORE is the merge
+        group's base_sha. A push's own filter never applies to it."""
+        env = {"BEFORE": self.SHA, "PATHS": '["fuzz/**"]', "PUSH_PATHS_IGNORE": '["docs/**"]'}
+        out = io.StringIO()
+        with redirect_stdout(out):
+            script().main(["changes"], {"EVENT": "merge_group", **env},
+                          changed_files=lambda before=None: FILES)
+        self.assertEqual(out.getvalue(), "run=false\n")
 
     def test_the_git_diff_of_a_push_names_before_and_falls_back_to_none(self):
         calls = []
