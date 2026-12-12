@@ -226,7 +226,7 @@ mod tests {
     fn a_partial_checksum_is_completed() {
         let mut packet = tcp4(1, ACK, &data(100, 1));
         // The device leaves only the folded pseudo-header sum in the checksum field.
-        let (pseudo, _) = pseudo_sum4(&packet, 120 - 20);
+        let (pseudo, _) = pseudo_sum4(&packet, packet.len() - 20);
         packet[36..38].copy_from_slice(&pseudo.to_be_bytes());
         let hdr = VnetHdr {
             flags: F_NEEDS_CSUM,
