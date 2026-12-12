@@ -1030,6 +1030,9 @@ impl Server {
                 }
                 Err(e) => {
                     stop_watchers();
+                    if let Some(quic) = &quic {
+                        quic.close();
+                    }
                     return Err(Error::Listen(e));
                 }
             }
@@ -1439,16 +1442,29 @@ async fn bind(host: &str, port: &str) -> std::io::Result<tokio::net::TcpListener
 }
 
 /// Listen on `host:port`, then bind the UDP side (QUIC) to the same port number with `udp`, which
-/// answers `Ok(None)` when there is none.
+/// answers `Ok(None)` when there is none. With port `0` the OS picks the TCP port, and the UDP
+/// port of that number can belong to someone else, so another port is picked (the busy one is
+/// held until the next is bound, so it is never picked twice). A port that was named is tried
+/// once.
 async fn bind_serving<Q>(
     host: &str,
     port: &str,
     mut udp: impl FnMut(SocketAddr) -> Result<Option<Q>, String>,
 ) -> Result<(tokio::net::TcpListener, Option<Q>), Error> {
-    let listener = bind(host, port).await.map_err(Error::Listen)?;
-    let addr = listener.local_addr().map_err(Error::Listen)?;
-    let quic = udp(addr).map_err(|e| Error::Listen(std::io::Error::other(e)))?;
-    Ok((listener, quic))
+    const AUTOMATIC_ATTEMPTS: usize = 16;
+    let attempts = if port == "0" { AUTOMATIC_ATTEMPTS } else { 1 };
+    let mut busy = Vec::new();
+    loop {
+        let listener = bind(host, port).await.map_err(Error::Listen)?;
+        let addr = listener.local_addr().map_err(Error::Listen)?;
+        match udp(addr) {
+            Ok(quic) => return Ok((listener, quic)),
+            Err(e) if busy.len() + 1 >= attempts => {
+                return Err(Error::Listen(std::io::Error::other(e)));
+            }
+            Err(_) => busy.push(listener),
+        }
+    }
 }
 
 /// Listen for an offer proxy on `[ADDR:]PORT`, by default on `127.0.0.1`. Anyone who can
