@@ -90,8 +90,19 @@ async fn configured_server_at(
     config.verbose = true;
     config.log = Some(log);
     configure(&mut config);
-    let server = chisel_server::Server::new(config).unwrap();
-    server.start(host, "0").await.unwrap();
+    // With QUIC the UDP socket takes the TCP port's number, which another test's UDP socket may
+    // hold: try again on a new port.
+    let mut attempts = 0;
+    let server = loop {
+        let server = chisel_server::Server::new(config.clone()).unwrap();
+        match server.start(host, "0").await {
+            Ok(()) => break server,
+            Err(e) if attempts < 5 && e.to_string().contains("Address already in use") => {
+                attempts += 1;
+            }
+            Err(e) => panic!("{e}"),
+        }
+    };
     (server, lines, file)
 }
 
