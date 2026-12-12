@@ -573,6 +573,8 @@ pub(crate) async fn browser_approve(
         return Err(ApiError::forbidden("only the CLI approves a browser"));
     }
     let now = inner.now();
+    // Checking that the request is unapproved and claiming it happen under one lock, so two
+    // approvals racing for one code cannot both make a session.
     let (key, purpose, source) = {
         let mut pending = inner.pending();
         let (key, request) = pending
@@ -581,16 +583,45 @@ pub(crate) async fn browser_approve(
         if !may_approve(&auth, request.purpose) {
             return Err(ApiError::not_found());
         }
-        if request.token.is_some() {
+        if request.approving || request.token.is_some() {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
                 "conflict",
                 "already approved",
             ));
         }
+        request.approving = true;
         let source = source(&request.address, &request.user_agent);
         (key.clone(), request.purpose, source)
     };
+    let approved = approve(&inner, &auth, purpose, &source, now);
+    let mut pending = inner.pending();
+    match approved {
+        Ok(Some(token)) => {
+            if let Some(request) = pending.by_key(&key) {
+                request.token = Some(token);
+            }
+        }
+        Ok(None) => pending.remove_browser(&key),
+        Err(e) => {
+            if let Some(request) = pending.by_key(&key) {
+                request.approving = false;
+            }
+            return Err(e);
+        }
+    }
+    Ok(Json(json!({"ok": true})))
+}
+
+/// Carries out a claimed approval: the new browser session's token for a sign-in, `None` for a
+/// step-up.
+fn approve(
+    inner: &Inner,
+    auth: &Authed,
+    purpose: Purpose,
+    source: &str,
+    now: u64,
+) -> Result<Option<String>, ApiError> {
     match purpose {
         Purpose::SignIn => {
             let token = secret();
@@ -612,12 +643,10 @@ pub(crate) async fn browser_approve(
             inner
                 .store
                 .set_auth_time(auth.scope, session, auth.session.auth_time)?;
-            if let Some((_, request)) = inner.pending().by_code(&a.code, now) {
-                request.token = Some(token);
-            }
             let mut event = auth.event("browser.sign-in", session.to_string());
             event.source = format!("{} for {source}", event.source);
             inner.store.audit(auth.scope, event, now)?;
+            Ok(Some(token))
         }
         Purpose::StepUp { session, .. } => {
             if !auth.is_fresh(now) {
@@ -626,11 +655,10 @@ pub(crate) async fn browser_approve(
                 ));
             }
             inner.store.set_auth_time(auth.scope, session, now)?;
-            inner.pending().remove_browser(&key);
-            auth.audit(&inner, "step-up", session.to_string())?;
+            auth.audit(inner, "step-up", session.to_string())?;
+            Ok(None)
         }
     }
-    Ok(Json(json!({"ok": true})))
 }
 
 /// A browser session asks for a step-up: a code for its operator's CLI to approve.

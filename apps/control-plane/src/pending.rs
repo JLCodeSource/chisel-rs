@@ -46,6 +46,8 @@ pub struct BrowserRequest {
     pub user_agent: String,
     pub created: u64,
     pub purpose: Purpose,
+    /// Set while one approval is being carried out, so a second finds it taken.
+    pub approving: bool,
     /// Once approved for sign-in: the new session's token, handed to the browser once.
     pub token: Option<String>,
 }
@@ -111,6 +113,7 @@ impl Pending {
             user_agent,
             created: now,
             purpose,
+            approving: false,
             token: None,
         };
         self.browsers.insert(sha256_hex(secret.as_bytes()), request);
@@ -129,6 +132,11 @@ impl Pending {
     pub fn by_secret(&mut self, secret: &str, now: u64) -> Option<&mut BrowserRequest> {
         prune(&mut self.browsers, |b| b.created, BROWSER_TTL, now);
         self.browsers.get_mut(&sha256_hex(secret.as_bytes()))
+    }
+
+    /// The request whose secret hashes to `key`, live or not.
+    pub fn by_key(&mut self, key: &str) -> Option<&mut BrowserRequest> {
+        self.browsers.get_mut(key)
     }
 
     /// Forgets the request whose secret hashes to `key`.
