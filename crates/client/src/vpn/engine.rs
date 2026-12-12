@@ -220,15 +220,18 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Let the stack take its packets and send its own, and move each flow's bytes.
+    /// Let the stack take its packets, move each flow's bytes, and send the stack's packets.
     fn poll(&mut self) {
         self.iface
             .poll(Instant::now(), &mut self.phy, &mut self.sockets);
         self.service();
-        self.iface
-            .poll(Instant::now(), &mut self.phy, &mut self.sockets);
-        // `poll` sends at most one segment per socket (crs-hpvf): send the rest of what the
-        // sockets have and the app's windows allow, while the device has room.
+        self.send();
+    }
+
+    /// Send what the sockets have and the app's windows allow, while the device has room.
+    /// `Interface::poll` sends at most one segment per socket (crs-hpvf), so this runs
+    /// egress round after round until a round sends nothing.
+    fn send(&mut self) {
         for _ in 0..EGRESS_ROUNDS {
             if self.phy.is_full()
                 || self
