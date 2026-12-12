@@ -12,7 +12,8 @@ from workflow_jobs import ROOT
 RELEASE = load_script(ROOT / "scripts" / "release-version")
 workspace_version = RELEASE.workspace_version
 
-BENCH_RUN = "47231183573"
+# The run docs/bench/latest.json records, so refreshing the numbers needs no edit here.
+BENCH_RUN = str(json.loads((ROOT / "docs" / "bench" / "latest.json").read_text())["run"]["id"])
 # The README and the perf page must cite the same Bench run.
 RUN_LINK = f"actions/runs/{BENCH_RUN}"
 

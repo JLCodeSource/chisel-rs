@@ -5,39 +5,41 @@ Benchmarks run only on a GitHub-hosted runner (an unloaded, standard box), never
 ## Results
 
 <!-- PERF:START -->
-[Run 47231183573](https://github.com/chisel-rs/chisel-rs/actions/runs/47231183573), a `workflow_dispatch` run of the Bench workflow on `main` at commit `a7fbb34`, 2026-12-03: 7 iterations, cells are median (p95). The ratio columns are each combo's median over go-go's. **Better** says which way is better: ↑ higher for throughput, ↓ lower for everything else. Treat it as indicative: one run, on a shared hosted runner.
+[Run 48833334686](https://github.com/chisel-rs/chisel-rs/actions/runs/48833334686), a `push` run of the Bench workflow on `v0.4.1` at commit `ff73f7a`, 2026-12-11: 7 iterations, cells are median (p95). The ratio columns are each combo's median over go-go's. **Better** says which way is better: ↑ higher for throughput, ↓ lower for everything else. Treat it as indicative: one run, on a shared hosted runner.
 
 | Metric | Unit | Better | go-go | rust-go | go-rust | rust-rust | rust-rust / go-go | go-rust / go-go |
 |---|---|---|---:|---:|---:|---:|---:|---:|
-| connect_ms | ms | ↓ lower | 4.79 (4.87) | 2.04 (2.15) | 4.16 (5.19) | 1.80 (1.83) | 0.38x | 0.87x |
-| latency_median_ms | ms | ↓ lower | 0.22 (0.23) | 0.22 (0.22) | 0.22 (0.22) | 0.20 (0.20) | 0.89x | 1.00x |
-| latency_p95_ms | ms | ↓ lower | 0.26 (0.27) | 0.25 (0.25) | 0.25 (0.26) | 0.23 (0.23) | 0.89x | 0.98x |
-| throughput_1MB_MBps | MB/s | ↑ higher | 237 (258) | 498 (514) | 251 (260) | 508 (557) | 2.15x | 1.06x |
-| throughput_10MB_MBps | MB/s | ↑ higher | 470 (485) | 817 (841) | 481 (517) | 914 (993) | 1.94x | 1.02x |
-| throughput_100MB_MBps | MB/s | ↑ higher | 514 (528) | 873 (903) | 520 (527) | 1067 (1178) | 2.08x | 1.01x |
-| stdio_10MB_MBps | MB/s | ↑ higher | 390 (406) | 429 (470) | 416 (440) | 601 (607) | 1.54x | 1.07x |
-| concurrent_total_ms | ms | ↓ lower | 23.9 (26.1) | 16.8 (18.0) | 23.3 (24.4) | 14.2 (14.7) | 0.59x | 0.97x |
-| server_cpu_s | s | ↓ lower | 0.23 (0.24) | 0.21 (0.22) | 0.19 (0.20) | 0.15 (0.16) | 0.63x | 0.79x |
-| client_cpu_s | s | ↓ lower | 0.49 (0.50) | 0.20 (0.22) | 0.49 (0.52) | 0.17 (0.17) | 0.34x | 1.00x |
-| server_rss_mb | MB | ↓ lower | 20.5 (20.7) | 20.1 (20.4) | 17.4 (19.1) | 17.8 (20.2) | 0.87x | 0.85x |
-| client_rss_mb | MB | ↓ lower | 23.3 (23.7) | 16.0 (16.4) | 24.0 (24.2) | 17.8 (18.7) | 0.77x | 1.03x |
+| connect_ms | ms | ↓ lower | 4.53 (7.12) | 2.62 (2.90) | 3.92 (4.89) | 2.58 (2.64) | 0.57x | 0.87x |
+| tunnel_ready_ms | ms | ↓ lower | 5.84 (9.60) | 5.65 (6.02) | 6.04 (6.40) | 4.98 (5.20) | 0.85x | 1.03x |
+| latency_median_ms | ms | ↓ lower | 0.14 (0.15) | 0.13 (0.14) | 0.14 (0.14) | 0.13 (0.13) | 0.88x | 0.97x |
+| latency_p95_ms | ms | ↓ lower | 0.16 (0.30) | 0.16 (0.16) | 0.16 (0.17) | 0.15 (0.15) | 0.89x | 0.97x |
+| throughput_1MB_MBps | MB/s | ↑ higher | 299 (311) | 629 (726) | 317 (336) | 638 (668) | 2.13x | 1.06x |
+| throughput_10MB_MBps | MB/s | ↑ higher | 605 (669) | 991 (1113) | 581 (635) | 1248 (1277) | 2.06x | 0.96x |
+| throughput_100MB_MBps | MB/s | ↑ higher | 635 (677) | 1094 (1120) | 640 (667) | 1484 (1598) | 2.34x | 1.01x |
+| stdio_10MB_MBps | MB/s | ↑ higher | 502 (519) | 536 (591) | 507 (527) | 760 (790) | 1.51x | 1.01x |
+| concurrent_total_ms | ms | ↓ lower | 19.0 (20.3) | 13.4 (14.8) | 18.0 (20.3) | 10.5 (11.2) | 0.55x | 0.95x |
+| server_cpu_s | s | ↓ lower | 0.18 (0.19) | 0.16 (0.16) | 0.14 (0.14) | 0.11 (0.12) | 0.61x | 0.75x |
+| client_cpu_s | s | ↓ lower | 0.38 (0.41) | 0.15 (0.16) | 0.39 (0.40) | 0.12 (0.13) | 0.31x | 1.02x |
+| server_rss_mb | MB | ↓ lower | 20.5 (20.7) | 20.3 (20.6) | 21.9 (25.5) | 22.2 (22.9) | 1.08x | 1.07x |
+| client_rss_mb | MB | ↓ lower | 23.0 (27.6) | 20.2 (20.9) | 23.3 (25.8) | 21.6 (22.2) | 0.94x | 1.01x |
 
 The Go client against the Rust server (**go-rust**) against go-go: median ratio, with the range of the 7 go-rust iterations (min-max) over the go-go median.
 
 | Metric | go-rust / go-go |
 |---|---:|
-| connect_ms | 0.87 (0.83-1.09) |
-| latency_median_ms | 1.00 (0.99-1.01) |
-| latency_p95_ms | 0.98 (0.98-1.00) |
-| throughput_1MB_MBps | 1.06 (1.05-1.11) |
-| throughput_10MB_MBps | 1.02 (0.85-1.11) |
-| throughput_100MB_MBps | 1.01 (0.94-1.03) |
-| stdio_10MB_MBps | 1.07 (1.02-1.13) |
-| concurrent_total_ms | 0.97 (0.88-1.04) |
-| server_cpu_s | 0.79 (0.78-0.90) |
-| client_cpu_s | 1.00 (0.98-1.09) |
-| server_rss_mb | 0.85 (0.78-0.94) |
-| client_rss_mb | 1.03 (0.95-1.04) |
+| connect_ms | 0.87 (0.79-1.09) |
+| tunnel_ready_ms | 1.03 (0.98-1.10) |
+| latency_median_ms | 0.97 (0.93-0.99) |
+| latency_p95_ms | 0.97 (0.95-1.02) |
+| throughput_1MB_MBps | 1.06 (0.90-1.13) |
+| throughput_10MB_MBps | 0.96 (0.77-1.07) |
+| throughput_100MB_MBps | 1.01 (0.97-1.05) |
+| stdio_10MB_MBps | 1.01 (0.93-1.05) |
+| concurrent_total_ms | 0.95 (0.84-1.07) |
+| server_cpu_s | 0.75 (0.71-0.78) |
+| client_cpu_s | 1.02 (0.97-1.05) |
+| server_rss_mb | 1.07 (1.02-1.27) |
+| client_rss_mb | 1.01 (0.89-1.13) |
 
 _Generated by `scripts/readme-perf --write` from `docs/bench/latest.json`; CI runs `--check`._
 <!-- PERF:END -->
@@ -49,7 +51,48 @@ comparison. [`scripts/bench-record`](../scripts/bench-record) writes this block 
 in [bench/history](bench/history/).
 
 <!-- LATEST:START -->
-No run recorded yet.
+Run [48833334686](https://github.com/chisel-rs/chisel-rs/actions/runs/48833334686) of the Bench workflow, 2026-12-11, from `v0.4.1`, measuring commit `ff73f7afb8d3`, on a GitHub-hosted runner. A shared runner is noisy: read the ratios, not the digits.
+
+### chisel benchmark: Rust vs Go
+
+7 iteration(s), quick=false. Cells are median (p95); ratio is rust-rust / go-go median (lower is better except throughput).
+
+| Metric | Unit | go-go | rust-go | go-rust | rust-rust | Rust/Go |
+|---|---|---:|---:|---:|---:|---:|
+| connect_ms | ms | 4.53 (7.12) | 2.62 (2.90) | 3.92 (4.89) | 2.58 (2.64) | 0.57x |
+| tunnel_ready_ms | ms | 5.84 (9.60) | 5.65 (6.02) | 6.04 (6.40) | 4.98 (5.20) | 0.85x |
+| latency_median_ms | ms | 0.14 (0.15) | 0.13 (0.14) | 0.14 (0.14) | 0.13 (0.13) | 0.88x |
+| latency_p95_ms | ms | 0.16 (0.30) | 0.16 (0.16) | 0.16 (0.17) | 0.15 (0.15) | 0.89x |
+| throughput_1MB_MBps | MB/s | 299 (311) | 629 (726) | 317 (336) | 638 (668) | 2.13x |
+| throughput_10MB_MBps | MB/s | 605 (669) | 991 (1113) | 581 (635) | 1248 (1277) | 2.06x |
+| throughput_100MB_MBps | MB/s | 635 (677) | 1094 (1120) | 640 (667) | 1484 (1598) | 2.34x |
+| stdio_10MB_MBps | MB/s | 502 (519) | 536 (591) | 507 (527) | 760 (790) | 1.51x |
+| concurrent_total_ms | ms | 19.0 (20.3) | 13.4 (14.8) | 18.0 (20.3) | 10.5 (11.2) | 0.55x |
+| server_cpu_s | s | 0.18 (0.19) | 0.16 (0.16) | 0.14 (0.14) | 0.11 (0.12) | 0.61x |
+| client_cpu_s | s | 0.38 (0.41) | 0.15 (0.16) | 0.39 (0.40) | 0.12 (0.13) | 0.31x |
+| server_rss_mb | MB | 20.5 (20.7) | 20.3 (20.6) | 21.9 (25.5) | 22.2 (22.9) | 1.08x |
+| client_rss_mb | MB | 23.0 (27.6) | 20.2 (20.9) | 23.3 (25.8) | 21.6 (22.2) | 0.94x |
+
+**go-rust / go-go** (median ratio, range of go-rust min-max over the go-go median):
+
+| Metric | Ratio |
+|---|---:|
+| connect_ms | 0.87 (0.79-1.09) |
+| tunnel_ready_ms | 1.03 (0.98-1.10) |
+| latency_median_ms | 0.97 (0.93-0.99) |
+| latency_p95_ms | 0.97 (0.95-1.02) |
+| throughput_1MB_MBps | 1.06 (0.90-1.13) |
+| throughput_10MB_MBps | 0.96 (0.77-1.07) |
+| throughput_100MB_MBps | 1.01 (0.97-1.05) |
+| stdio_10MB_MBps | 1.01 (0.93-1.05) |
+| concurrent_total_ms | 0.95 (0.84-1.07) |
+| server_cpu_s | 0.75 (0.71-0.78) |
+| client_cpu_s | 1.02 (0.97-1.05) |
+| server_rss_mb | 1.07 (1.02-1.27) |
+| client_rss_mb | 1.01 (0.89-1.13) |
+
+**Regressions beyond 25%:** none
+
 <!-- LATEST:END -->
 
 ### Repeated runs (crs-ur4, refreshed for v0.2.0 by crs-cj7)
