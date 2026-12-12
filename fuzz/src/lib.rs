@@ -21,7 +21,7 @@ pub use v03::{
 pub use libfuzzer_sys::fuzz_target;
 
 /// Every target, by its `fuzz_targets/<name>.rs` name.
-pub const TARGETS: [&str; 14] = [
+pub const TARGETS: [&str; 15] = [
     "remote",
     "config",
     "udp_frames",
@@ -33,6 +33,7 @@ pub const TARGETS: [&str; 14] = [
     "vpn_flow",
     "vpn_packets",
     "vpn_allow",
+    "l3_packets",
     "identities",
     "mappings_wire",
     "chain",
