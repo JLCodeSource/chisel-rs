@@ -365,10 +365,11 @@ the websocket path.
 **Built so far (slice L3, IPv6 only, B-501).** Source check (T-L3-1), header validation and the protocol
 filter (T-L3-3), the flow table with its cap, which also keeps the server's network from starting
 connections to a client (T-L3-4; there is no `reach` or masquerade yet), bounded queues with tail drop
-(T-L3-6; no per-identity rate yet), and no plaintext lane with `--require-pq` held by the QUIC
+(T-L3-6; one lane a session and one session an address, rate-limited ICMPv6 errors; no per-identity
+rate or per-session share of the TUN's ingress queue yet), and no plaintext lane with `--require-pq` held by the QUIC
 connection (T-L3-7). Not built: **T-L3-2 is open**: the server's own addresses are not yet treated as
 internal, so a destination the identity's `allow` covers may be the server's device or another local
-address, and the host's firewall on the device is what stands there until slice L5. There is no NAT,
+address, and the host's `INPUT` firewall on the device is what stands there until slice L5. There is no NAT,
 helper `nat` command, offer, introducer or translation yet (T-L3-5, 9, 10). The server's device is
 handed in by the operator (`--vpn-tun-fd`), so the server itself stays unprivileged; anything the
 kernel forwards from that device is the operator's routing and firewall.
