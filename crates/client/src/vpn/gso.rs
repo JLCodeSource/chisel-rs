@@ -366,6 +366,18 @@ impl Run {
     }
 }
 
+/// Frames for `packets`, each its own frame with an empty header: no merging.
+pub(crate) fn unmerged(packets: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    packets
+        .into_iter()
+        .map(|p| {
+            let mut frame = vec![0; VNET_HDR_LEN];
+            frame.extend_from_slice(&p);
+            frame
+        })
+        .collect()
+}
+
 /// Frames for `packets`, in order: each run of one flow's contiguous TCP data segments
 /// becomes one GSO frame, and every other packet a frame of its own with an empty header.
 pub(crate) fn coalesce(packets: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
@@ -381,11 +393,7 @@ pub(crate) fn coalesce(packets: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
         frames.extend(run.take().map(Run::finish));
         match Run::start(p) {
             Ok(r) => run = Some(r),
-            Err(p) => {
-                let mut frame = vec![0; VNET_HDR_LEN];
-                frame.extend_from_slice(&p);
-                frames.push(frame);
-            }
+            Err(p) => frames.extend(unmerged(vec![p])),
         }
     }
     frames.extend(run.map(Run::finish));
