@@ -713,3 +713,24 @@ fn a_tcp_flow_idle_for_an_hour_still_admits_its_reply() {
         Err(DropReason::Unsolicited)
     );
 }
+
+#[test]
+fn an_icmpv4_parameter_problem_quoting_a_live_flow_is_delivered() {
+    let mut e = engine();
+    let t = Instant::now();
+    open(&mut e, &tcp4(CLIENT4, 40000, REMOTE4, 443), t);
+    let quoted = tcp4(CLIENT4, 40000, REMOTE4, 443);
+    let problem = v4(ICMP, REMOTE4, CLIENT4, &icmp(12, 0, 0, &quoted[..28]));
+    assert!(e.to_peer(&problem, t, |_| false).is_ok());
+    let other = tcp4(CLIENT4, 40001, REMOTE4, 443);
+    let stray = v4(ICMP, REMOTE4, CLIENT4, &icmp(12, 0, 0, &other[..28]));
+    assert_eq!(
+        e.to_peer(&stray, t, |_| false),
+        Err(DropReason::Unsolicited)
+    );
+    // From the peer it passes the filter, as the v6 equivalent does.
+    assert!(
+        e.from_peer(&v4(ICMP, CLIENT4, REMOTE4, &icmp(12, 0, 0, &quoted[..28])))
+            .is_ok()
+    );
+}
