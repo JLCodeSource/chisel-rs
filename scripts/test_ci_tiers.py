@@ -34,7 +34,7 @@ MERGE_QUEUE = {
     "checks.yml": {"commit-lint", "scripts-tests", "codespell", "gitleaks", "secrets-gate",
                    "deny-changes", "deny", "deny-gate", "analyze", "govulncheck-changes",
                    "govulncheck-conformance", "govulncheck-upstream", "govulncheck-gate",
-                   "required"},
+                   "gui-changes", "gui", "gui-gate", "required"},
 }
 
 

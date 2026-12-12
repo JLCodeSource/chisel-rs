@@ -2,6 +2,7 @@
 
 The frontend under apps/gui has its own JS toolchain. Its jobs run only when a pull request,
 merge group or push touches apps/gui (or this workflow), so Rust-only changes never start Node.
+They are cheap and path-filtered, so they stay in the merge queue's fast gate (test_ci_tiers.py).
 Its gate is not required by a ruleset: the required check names stay as they are
 (test_workflow_layout.py), the way the Govulncheck gate works.
 """
@@ -25,7 +26,9 @@ class GuiWorkflow(unittest.TestCase):
     def test_the_filter_names_the_frontend_and_this_workflow_only(self):
         changes = job(self.text, "gui-changes")
         self.assertIn("ci-gate changes", changes)
-        self.assertIn("BEFORE: ${{ github.event.before }}", changes)
+        # A merge group is filtered from its base (crs-4ooh.1), so a queue entry that does not
+        # touch apps/gui skips the frontend job.
+        self.assertIn("BEFORE: ${{ github.event.before || github.event.merge_group.base_sha }}", changes)
         paths = re.search(r"PATHS: '(.+)'", changes).group(1)
         self.assertEqual(paths, '["apps/gui/**", ".github/workflows/checks.yml"]')
         self.assertIn("github.event_name != 'schedule'", condition(changes))
