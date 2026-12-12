@@ -36,7 +36,9 @@
                  a launcher passed down or the TUN helper (chisel-tun-helper) returned. The
                  client carries the device's packets and needs no privileges; addresses and
                  routes are the helper's or yours to apply (see docs/vpn-tun.md). With it,
-                 no remote is needed; not with --vpn-socks or --vpn-http.
+                 no remote is needed; not with --vpn-socks or --vpn-http. A TUN opened with
+                 IFF_VNET_HDR is read and written in large TCP frames (offload), which is
+                 faster on fast links.
   --require-pq   Offer only hybrid post-quantum key exchange: in SSH
                  mlkem768x25519-sha256, in TLS X25519MLKEM768 or secp256r1MLKEM768, on
                  every hop. A server that cannot do it fails the handshake ("--require-pq:

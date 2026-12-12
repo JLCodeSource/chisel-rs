@@ -83,6 +83,8 @@ mod discovery;
 mod dns;
 #[cfg(feature = "vpn")]
 mod engine;
+#[cfg(all(feature = "vpn", target_os = "linux"))]
+mod gso;
 mod http;
 mod offer;
 mod socks;
@@ -362,6 +364,24 @@ impl VpnUpdates {
 pub struct PacketDevice {
     to_tunnel: Arc<tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>>,
     from_tunnel: mpsc::Sender<Vec<u8>>,
+    /// The device's own MTU, `0` when it has not said.
+    mtu: usize,
+}
+
+impl PacketDevice {
+    /// This device, saying that its own MTU is `mtu`. The TCP the client terminates for the
+    /// device uses it instead of the default (1500), so a device whose MTU an admin raised
+    /// carries bigger segments; `0` leaves it unsaid.
+    #[must_use]
+    pub fn with_mtu(self, mtu: usize) -> PacketDevice {
+        PacketDevice { mtu, ..self }
+    }
+
+    /// The device's own MTU, `0` when it has not said.
+    #[cfg_attr(not(feature = "vpn"), allow(dead_code))] // the engine reads it
+    pub(crate) fn mtu(&self) -> usize {
+        self.mtu
+    }
 }
 
 impl fmt::Debug for PacketDevice {
@@ -389,6 +409,7 @@ pub fn packet_device(capacity: usize) -> (PacketDevice, DeviceEnd) {
         PacketDevice {
             to_tunnel: Arc::new(tokio::sync::Mutex::new(from_device)),
             from_tunnel: to_device,
+            mtu: 0,
         },
         DeviceEnd {
             to_tunnel,

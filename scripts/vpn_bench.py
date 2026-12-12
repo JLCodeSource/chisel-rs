@@ -491,19 +491,37 @@ def add_vpn_peer_address():
     run("ip", "-n", NS_SERVER, "addr", "add", f"{VPN_PEER_IP}/32", "dev", "lo")
 
 
-def setup_tun():
+TUN_MTU, TUN_JUMBO_MTU = 1400, 9000
+
+
+def tun_options(variant):
+    """(offloaded frames, device MTU) of a vpn-tun variant: "offload" opens the device with
+    IFF_VNET_HDR, "jumbo" does too and raises the MTU, which the client's TCP follows
+    (crs-obsp)."""
+    return variant in ("offload", "jumbo"), TUN_JUMBO_MTU if variant == "jumbo" else TUN_MTU
+
+
+def setup_tun(mtu=TUN_MTU):
     """The persistent TUN device the client attaches to, with its address and the one route."""
     run("ip", "-n", NS_CLIENT, "tuntap", "add", "dev", TUN_DEV, "mode", "tun")
     run("ip", "-n", NS_CLIENT, "addr", "add", f"{TUN_ADDR}/32", "dev", TUN_DEV)
-    run("ip", "-n", NS_CLIENT, "link", "set", TUN_DEV, "mtu", "1400", "up")
+    run("ip", "-n", NS_CLIENT, "link", "set", TUN_DEV, "mtu", str(mtu), "up")
     run("ip", "-n", NS_CLIENT, "route", "add", f"{VPN_PEER_IP}/32", "dev", TUN_DEV)
 
 
-def exec_with_tun(argv):
+def tunexec_argv(client, offload):
+    """The launcher command that opens the TUN device and becomes `client`: with `offload`,
+    the device carries offloaded frames (IFF_VNET_HDR), which is how the client is asked for
+    them (crs-obsp)."""
+    return [sys.executable, str(Path(__file__).resolve()), "tunexec", *(["--vnet-hdr"] if offload else []), "--", *client]
+
+
+def exec_with_tun(argv, offload=False):
     """Open the TUN device on descriptor TUN_FD and become `argv`, which inherits it."""
     fd = os.open("/dev/net/tun", os.O_RDWR)
-    IFF_TUN, IFF_NO_PI, TUNSETIFF = 0x0001, 0x1000, 0x400454CA
-    fcntl.ioctl(fd, TUNSETIFF, struct.pack("16sH22x", TUN_DEV.encode(), IFF_TUN | IFF_NO_PI))
+    IFF_TUN, IFF_NO_PI, IFF_VNET_HDR, TUNSETIFF = 0x0001, 0x1000, 0x4000, 0x400454CA
+    flags = IFF_TUN | IFF_NO_PI | (IFF_VNET_HDR if offload else 0)
+    fcntl.ioctl(fd, TUNSETIFF, struct.pack("16sH22x", TUN_DEV.encode(), flags))
     if fd != TUN_FD:
         os.dup2(fd, TUN_FD)
         os.close(fd)
@@ -663,8 +681,9 @@ def chisel_contender(binary_attr, kind, variant=""):
             binary, kind, SERVER_IP, env.domain, identities, identity, variant
         )
         if kind == "vpn-tun":
-            setup_tun()
-            client = [sys.executable, str(Path(__file__).resolve()), "tunexec", "--", *client]
+            offload, mtu = tun_options(variant)
+            setup_tun(mtu)
+            client = tunexec_argv(client, offload)
         tag = f"{env.profile}-{binary_attr}-{kind}{'-' + variant if variant else ''}"
         s = env.procs.spawn(NS_SERVER, server, f"{tag}-server")
         if not wait_listen(NS_SERVER, SERVER_IP, 8080):
@@ -884,6 +903,8 @@ def chisel_rs_contenders():
     out = []
     for label, kind, needs in modes:
         variants = ["", "ext", "require-pq", "classical"] if kind in ("ws", "socks") else ["", "require-pq", "classical"]
+        if kind == "vpn-tun":
+            variants[1:1] = ["offload", "jumbo"]
         for variant in variants:
             name = f"chisel-rs {label}" + (f" +{variant}" if variant else "")
             out.append(Contender(name, chisel_contender("chisel_rs", kind, variant), needs))
@@ -1147,6 +1168,7 @@ def main(argv=None):
     h.add_argument("--wait-line", default="")
     h.add_argument("argv", nargs=argparse.REMAINDER)
     tx = sub.add_parser("tunexec")
+    tx.add_argument("--vnet-hdr", action="store_true", help="open the device with IFF_VNET_HDR")
     tx.add_argument("argv", nargs=argparse.REMAINDER)
     cs = sub.add_parser("classical-source", help="drop ML-KEM from a copy of the tunnel crate")
     cs.add_argument("paths", nargs="+")
@@ -1167,7 +1189,7 @@ def main(argv=None):
     elif args.cmd == "waitport":
         return 0 if wait_port(args.host, args.port, args.timeout) else 1
     elif args.cmd == "tunexec":
-        exec_with_tun(args.argv[args.argv[:1] == ["--"] :])
+        exec_with_tun(args.argv[args.argv[:1] == ["--"] :], args.vnet_hdr)
     elif args.cmd == "classical-source":
         for path in map(Path, args.paths):
             path.write_text(classical_source(path.read_text(), path.name))

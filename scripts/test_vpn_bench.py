@@ -252,6 +252,29 @@ class ChiselModes(unittest.TestCase):
         self.assertEqual(client[client.index("--vpn-tun-fd") + 1], str(vb.TUN_FD))
         self.assertNotIn("--vpn-socks", client)
 
+    def test_the_tun_mode_has_an_offloaded_variant(self):
+        # crs-obsp: the launcher opens the device with IFF_VNET_HDR, which is how the client
+        # is asked for offloaded frames; the plain row stays as it was, to compare with.
+        names = [c.name for c in vb.contenders()]
+        self.assertIn("chisel-rs vpn-tun +offload", names)
+        plain = vb.tunexec_argv(["chisel", "client"], offload=False)
+        self.assertNotIn("--vnet-hdr", plain)
+        offloaded = vb.tunexec_argv(["chisel", "client"], offload=True)
+        self.assertEqual(offloaded[offloaded.index("tunexec") + 1], "--vnet-hdr")
+        self.assertEqual(offloaded[-2:], ["chisel", "client"])
+        # The offload is no other change to the command line.
+        server, client = self.commands("vpn-tun", "offload")
+        self.assertEqual((server, client), self.commands("vpn-tun"))
+
+    def test_the_tun_variants_say_how_the_device_is_opened_and_its_mtu(self):
+        # crs-obsp: offloaded frames at the usual MTU, and with a jumbo MTU, each against the
+        # plain device.
+        self.assertEqual(vb.tun_options(""), (False, 1400))
+        self.assertEqual(vb.tun_options("offload"), (True, 1400))
+        self.assertEqual(vb.tun_options("jumbo"), (True, 9000))
+        names = [c.name for c in vb.contenders()]
+        self.assertIn("chisel-rs vpn-tun +jumbo", names)
+
     def test_the_tun_identity_fixes_the_address_the_device_gets(self):
         ids = vb.identities_json("ssh-ed25519 AAAA key", "10.98.0.1", address4="100.64.0.2")
         self.assertEqual(ids["bench"]["vpn"]["address4"], "100.64.0.2")

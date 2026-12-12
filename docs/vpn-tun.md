@@ -40,6 +40,17 @@ without packet information (the helper's and `ip tuntap` devices are).
   returns), and `Tun::from_inherited_fd(raw)` adopts a number a launcher passed down, asking the
   kernel for the name and MTU (`TUNGETIFF`); it works on a duplicate, so the original stays
   the caller's.
+- **Offloaded frames (opt-in, crs-obsp).** Open the device with `IFF_VNET_HDR` as well
+  (`TUNSETIFF` flags `IFF_TUN | IFF_NO_PI | IFF_VNET_HDR`; the Bench-VPN launcher does it for its
+  `vpn-tun +offload` row) and the client notices: it asks the kernel for TCP segmentation offload
+  and reads and writes frames of up to 64 KiB, so one read or write carries what took dozens, and
+  each flow's acknowledgements come back per frame, not per segment. Nothing else changes: the
+  engine still sees ordinary packets, and a descriptor opened without the flag behaves as before.
+  The client's TCP follows the device's own MTU: `ip link set dev NAME mtu 9000` makes the
+  stack's segments up to 8960 bytes, which is the bigger lever (about 0.95 to 5.2 Gbit/s download
+  on the `lan` bench profile, [numbers](bench/vpn-tun-offload.md)). Only TCP, whose flows end in the
+  client's stack, gains; UDP and ICMP above the VPN's channel MTU (1400) are answered with "too
+  big", as before. Embedders: `Tun::open_offloaded(name)`, `Tun::offloaded()`.
 - Addresses, routes and the MTU are not the client's to apply: the helper's `add-addr` and
   `route-add` commands, or the `ip` lines of `Tun::setup_commands`, do it.
 
