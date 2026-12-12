@@ -137,15 +137,23 @@ impl Layout {
         self.ip + self.tcp
     }
 
-    /// The raw folded pseudo-header sum for a TCP segment of `len` bytes: what a partial
-    /// checksum holds.
-    fn pseudo(&self, p: &[u8], len: usize) -> u16 {
-        let addrs = if self.v6 { &p[8..40] } else { &p[12..20] };
-        fold(sum(addrs, u64::from(PROTO_TCP) + len as u64))
+    /// What the length field leaves out: IPv6's payload length does not count its own header.
+    fn ip_overhead(&self) -> usize {
+        if self.v6 { 40 } else { 0 }
     }
 
-    /// Set the lengths of `p` (a whole packet) and its checksums, IP header and TCP.
-    fn finish(&self, p: &mut [u8]) {
+    /// The packet's length as its own header states it (IPv4 total length, or IPv6 payload
+    /// length and the fixed header).
+    fn declared_len(&self, p: &[u8]) -> usize {
+        if self.v6 {
+            40 + usize::from(u16::from_be_bytes([p[4], p[5]]))
+        } else {
+            usize::from(u16::from_be_bytes([p[2], p[3]]))
+        }
+    }
+
+    /// Set `p`'s own length field to its real length, and its IPv4 header checksum.
+    fn fix_ip(&self, p: &mut [u8]) {
         let len = p.len();
         if self.v6 {
             p[4..6].copy_from_slice(&((len - 40) as u16).to_be_bytes());
@@ -155,6 +163,19 @@ impl Layout {
             let c = !fold(sum(&p[..self.ip], 0));
             p[10..12].copy_from_slice(&c.to_be_bytes());
         }
+    }
+
+    /// The raw folded pseudo-header sum for a TCP segment of `len` bytes: what a partial
+    /// checksum holds.
+    fn pseudo(&self, p: &[u8], len: usize) -> u16 {
+        let addrs = if self.v6 { &p[8..40] } else { &p[12..20] };
+        fold(sum(addrs, u64::from(PROTO_TCP) + len as u64))
+    }
+
+    /// Set the length of `p` (a whole packet) and its checksums, IP header and TCP.
+    fn finish(&self, p: &mut [u8]) {
+        let len = p.len();
+        self.fix_ip(p);
         let at = self.ip + TCP_CSUM;
         p[at..at + 2].fill(0);
         let c = !fold(sum(&p[self.ip..], u64::from(self.pseudo(p, len - self.ip))));
@@ -250,7 +271,7 @@ struct Run {
 /// id and checksum, sequence number, PSH and FIN, and the TCP checksum.
 fn run_key(p: &[u8], layout: &Layout) -> Vec<u8> {
     let mut key = p[..layout.hdr()].to_vec();
-    let (ip, tcp) = (layout.ip, layout.ip);
+    let tcp = layout.ip;
     if layout.v6 {
         key[4..6].fill(0);
     } else {
@@ -259,7 +280,7 @@ fn run_key(p: &[u8], layout: &Layout) -> Vec<u8> {
     }
     key[tcp + 4..tcp + 8].fill(0);
     key[tcp + 13] &= !(TCP_FIN | TCP_PSH);
-    key[ip + TCP_CSUM..ip + TCP_CSUM + 2].fill(0);
+    key[tcp + TCP_CSUM..tcp + TCP_CSUM + 2].fill(0);
     key
 }
 
@@ -270,16 +291,11 @@ impl Run {
         let Ok(layout) = Layout::parse(&p) else {
             return Err(p);
         };
-        let whole_len = if layout.v6 {
-            40 + usize::from(u16::from_be_bytes([p[4], p[5]]))
-        } else {
-            usize::from(u16::from_be_bytes([p[2], p[3]]))
-        };
         let flags = p[layout.ip + 13];
         let fragmented = !layout.v6 && u16::from_be_bytes([p[6], p[7]]) & 0x3fff != 0;
         let plain = layout.ip == if layout.v6 { 40 } else { 20 };
         let payload = p.len().saturating_sub(layout.hdr());
-        if whole_len != p.len()
+        if layout.declared_len(&p) != p.len()
             || fragmented
             || !plain
             || payload == 0
@@ -303,25 +319,24 @@ impl Run {
         })
     }
 
+    /// The packet's length so far, without the frame's header.
+    fn packet_len(&self) -> usize {
+        self.frame.len() - VNET_HDR_LEN
+    }
+
     /// Append `p` if it is the next segment of this run; give it back if not.
     fn push(&mut self, p: Vec<u8>) -> Result<(), Vec<u8>> {
         let l = self.layout;
         let payload = p.len().saturating_sub(l.hdr());
         let joins = !self.closed
             && Layout::parse(&p).is_ok_and(|q| q.v6 == l.v6 && q.ip == l.ip && q.tcp == l.tcp)
+            && l.declared_len(&p) == p.len()
             && payload > 0
             && payload <= self.gso_size
-            && p.len() >= l.hdr()
             && p[l.ip + 13] & (TCP_SYN | TCP_RST | TCP_URG) == 0
             && u32::from_be_bytes(p[l.ip + 4..l.ip + 8].try_into().expect("4")) == self.next_seq
-            && self.frame.len() - VNET_HDR_LEN + payload - if l.v6 { 40 } else { 0 } <= MAX_IP
-            && run_key(&p, &l) == self.key
-            && usize::from(u16::from_be_bytes(if l.v6 {
-                [p[4], p[5]]
-            } else {
-                [p[2], p[3]]
-            })) + if l.v6 { 40 } else { 0 }
-                == p.len();
+            && self.packet_len() - l.ip_overhead() + payload <= MAX_IP
+            && run_key(&p, &l) == self.key;
         if !joins {
             return Err(p);
         }
@@ -342,14 +357,7 @@ impl Run {
         let l = self.layout;
         let packet = &mut self.frame[VNET_HDR_LEN..];
         let len = packet.len();
-        if l.v6 {
-            packet[4..6].copy_from_slice(&((len - 40) as u16).to_be_bytes());
-        } else {
-            packet[2..4].copy_from_slice(&(len as u16).to_be_bytes());
-            packet[10..12].fill(0);
-            let c = !fold(sum(&packet[..l.ip], 0));
-            packet[10..12].copy_from_slice(&c.to_be_bytes());
-        }
+        l.fix_ip(packet);
         let pseudo = l.pseudo(packet, len - l.ip);
         let at = l.ip + TCP_CSUM;
         packet[at..at + 2].copy_from_slice(&pseudo.to_be_bytes());
