@@ -29,9 +29,8 @@ from pathlib import Path
 
 from cargo_manifest import dependency_tables
 from script_module import load_script
-from workflow_jobs import job, workflow
+from workflow_jobs import ROOT, job, one_line_runs, workflow
 
-ROOT = Path(__file__).resolve().parent.parent
 LOCK = "~/.cache/orch-checks/locked "
 matches = load_script(ROOT / "scripts" / "ci-gate").matches
 
@@ -122,13 +121,14 @@ def packages_with_dependents(crates):
 
 def zizmor_version():
     """The version CI audits the workflows with (checks.yml)."""
-    return re.search(r"zizmor==([\d.]+)", (ROOT / ".github/workflows/checks.yml").read_text())[1]
+    return re.search(r"zizmor==([\d.]+)", workflow("checks.yml"))[1]
 
 
 def feature_builds(packages=None):
     """The `--features` builds of rust.yml's `rust` job (its other jobs repeat some of them),
     narrowed to these packages; all of them as CI writes them without."""
-    found = re.findall(r"cargo (?:clippy|test) .*--features .*", job(workflow("rust.yml"), "rust"))
+    found = [run for run in one_line_runs(job(workflow("rust.yml"), "rust"))
+             if re.match(r"cargo (?:clippy|test) .*--features ", run)]
     if packages is None:
         return found
     narrowed = []
