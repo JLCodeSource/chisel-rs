@@ -213,6 +213,19 @@ async fn every_state_change_is_audited_in_a_chain() {
     assert_eq!(audit::verify(&rows), Ok(()));
 }
 
+#[tokio::test]
+async fn the_audit_names_its_head_to_pin() {
+    let (h, owner) = alpha().await;
+    let reply = h.get("/api/v1/audit", As::Cli(&owner)).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let last = reply.body["rows"].as_array().unwrap().last().map(row).unwrap();
+    assert_eq!(
+        reply.body["head"],
+        json!({"seq": last.seq, "hash": last.hash}),
+        "an auditor pins the head, so a cut tail shows"
+    );
+}
+
 #[test]
 fn an_edited_or_missing_row_breaks_the_chain() {
     let mut rows = Vec::new();
