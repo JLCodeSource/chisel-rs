@@ -667,6 +667,33 @@ async fn a_grant_longer_than_the_limits_allow_is_not_agreed() {
     assert_eq!(answer["Accept"], json!({"identity": 1}), "{answer}");
 }
 
+/// 0015 §7: `max_grant_days` bounds every grant, so a reader grant that never ends is not
+/// agreed where the limits set it, and is agreed where they do not.
+#[tokio::test]
+async fn a_grant_without_an_end_is_not_agreed_under_max_grant_days() {
+    let bounded = limited(
+        "plan-endless",
+        &fleet(),
+        Some(&json!({"max_grant_days": 7})),
+    );
+    let (_handle, answer, _stop) = login(options(&bounded, true), phone()).await;
+    assert_eq!(answer["Accept"], json!({"identity": 1}), "{answer}");
+    assert_eq!(
+        bounded.hub.grant(Some(&Principal {
+            name: "phone".into(),
+            fingerprint: phone().fingerprint.clone(),
+        })),
+        Err("the grant is longer than the node's max_grant_days")
+    );
+    let unbounded = node("plan-endless-free", &fleet());
+    let (_handle, answer, _stop) = login(options(&unbounded, true), phone()).await;
+    assert_eq!(
+        answer["Accept"],
+        json!({"identity": 1, "admin": 1}),
+        "{answer}"
+    );
+}
+
 /// 0015 §6, §8: a plan that moves the node's listener says the apply needs a confirm window.
 #[tokio::test]
 async fn a_plan_that_moves_the_listener_asks_for_a_confirm_window() {
