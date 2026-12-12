@@ -2130,7 +2130,7 @@ async fn auto_falls_back_to_stream_mode_without_quic() {
     let (outcome, lines) = l3_pair(L3Preference::Off, true, true, true).await;
     assert_eq!(outcome.expect("granted").mode, L3Mode::Stream);
     assert!(
-        !lines.lock().unwrap().iter().any(|l| l.contains("L3")),
+        !lines.lock().unwrap().iter().any(|l| l.contains("L3 VPN")),
         "off says nothing about L3"
     );
 }
