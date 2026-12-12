@@ -152,6 +152,9 @@ jobs:
       fail-fast: false
       matrix:
         lane: [parity, extended]
+    env:
+      CHISEL_GO_BIN: ${{ github.workspace }}/bins/chisel-go
+      CHISEL_RUST_BIN: ${{ github.workspace }}/bins/chisel-rust
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -170,10 +173,7 @@ jobs:
           EXTENDED: ${{ matrix.lane == 'extended' && '1' || '' }}
           # Every test runs twice, so the ratchet sees a test that flaps (make ratchet-stable).
           COUNT: 2
-        run: |
-          chmod +x bins/*
-          export CHISEL_GO_BIN="$PWD/bins/chisel-go" CHISEL_RUST_BIN="$PWD/bins/chisel-rust"
-          cd conformance && go run ./cmd/matrix
+        run: chmod +x bins/* && cd conformance && go run ./cmd/matrix
       - name: Failing tests
         if: always()
         env:
@@ -194,9 +194,7 @@ jobs:
         env:
           EXT: 1
           COUNT: 2
-        run: |
-          export CHISEL_GO_BIN="$PWD/bins/chisel-go" CHISEL_RUST_BIN="$PWD/bins/chisel-rust"
-          cd conformance && go run ./cmd/matrix
+        run: cd conformance && go run ./cmd/matrix
       - name: Extension suite failing tests
         if: matrix.lane == 'extended' && always()
         env:
