@@ -7,10 +7,12 @@
 //!
 //! It serves plain HTTP on `--listen`, for a TLS-terminating proxy in front of it at `--origin`
 //! (in-binary TLS comes with the packaging slice, C5). At first start, and with `--new-tenant`,
-//! it prints a one-time set-up URL.
+//! it writes a one-time set-up URL to `<database>.setup-url`, readable only by its owner, and
+//! prints that file's path: never the token, since stdout often ends up in a log.
 
+use std::io::Write;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use chisel_control_plane::clock::Clock;
@@ -56,12 +58,45 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     })
 }
 
+/// Where the set-up URL of `database` is written.
+fn setup_file(database: &Path) -> PathBuf {
+    let mut name = database.as_os_str().to_owned();
+    name.push(".setup-url");
+    PathBuf::from(name)
+}
+
+/// Writes `url` to a new file at `path` that only its owner can read. An earlier set-up file is
+/// replaced; a link, or anything else that is not a plain file, is refused, never followed.
+fn write_setup_file(path: &Path, url: &str) -> Result<(), String> {
+    let fail = |e: std::io::Error| format!("set-up file {}: {e}", path.display());
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => std::fs::remove_file(path).map_err(fail)?,
+        Ok(_) => return Err(format!("set-up file {}: not a plain file", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(fail(e)),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    // create_new is O_CREAT|O_EXCL: it fails on anything already there, a link included.
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path).map_err(fail)?;
+    writeln!(file, "{url}").map_err(fail)
+}
+
 async fn run(args: Args) -> Result<(), String> {
     let origin = args.config.origin.clone();
+    let database = args
+        .config
+        .database
+        .clone()
+        .expect("--database is required");
     let service = Service::open(args.config).map_err(|e| e.to_string())?;
     if args.new_tenant || service.needs_setup().map_err(|e| e.to_string())? {
         let token = service.issue_setup_token();
-        println!("set-up (one use): {origin}/setup#token={token}");
+        let path = setup_file(&database);
+        write_setup_file(&path, &format!("{origin}/setup#token={token}"))?;
+        println!("set-up (one use): open the URL in {}", path.display());
     }
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await

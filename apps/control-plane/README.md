@@ -38,7 +38,10 @@ cargo run -- --origin https://control.example --domain example.org --database co
 
 It serves plain HTTP on `--listen` (default `127.0.0.1:8443`) for a TLS-terminating proxy at
 `--origin`; in-binary TLS comes with packaging (C5). At first start, and with `--new-tenant`,
-it prints a one-time set-up URL.
+it writes a one-time set-up URL to `<database>.setup-url` (for example `control.sqlite.setup-url`)
+and prints only that file's path. The file is created afresh with mode 0600 and never through a
+link; the token is never printed, since stdout often ends up in the journal or a container's log.
+Open the URL, or post its token to `POST /api/v1/setup`, then delete the file.
 
 ## The sign-in protocol, for a CLI
 
