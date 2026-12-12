@@ -2,8 +2,10 @@
 //! admin, whatever its grant says. Pure: a server node and a client node read it alike
 //! (decision 0017).
 
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Value, json};
 
+use crate::admin::{DEFAULT_SCOPES, SCOPES};
 use crate::prefix::Prefix;
 
 /// What `--admin-limits` says, or the defaults of a node without the file.
@@ -49,46 +51,155 @@ pub enum Apply {
 impl Default for Limits {
     fn default() -> Limits {
         Limits {
-            scopes: Vec::new(),
-            ceiling: Ceiling {
-                vpn_allow_within: None,
-                listen_within: Vec::new(),
-                listen_ports: (0, 0),
-                mappings_max: None,
-                never_internal: false,
-            },
-            approvals: 0,
+            scopes: DEFAULT_SCOPES.iter().map(|s| (*s).to_owned()).collect(),
+            ceiling: Ceiling::default(),
+            approvals: 1,
             apply: Apply::Auto,
             max_grant_days: None,
         }
     }
 }
 
-impl Limits {
-    /// Read a limits file's content.
-    pub fn parse(_text: &str) -> Result<Limits, String> {
-        Ok(Limits::default())
-    }
-
-    /// The scopes an admin whose grant names `grant` may touch on this node.
-    pub fn scopes_for(&self, _grant: &[String]) -> Vec<String> {
-        Vec::new()
-    }
-
-    /// The distinct signers a bundle needs for a grant asking for `grant`.
-    pub fn approvals_for(&self, grant: u32) -> u32 {
-        grant
-    }
-
-    /// What `describe` reports of the limits.
-    pub fn describe(&self) -> Value {
-        Value::Null
+impl Default for Ceiling {
+    fn default() -> Ceiling {
+        Ceiling {
+            vpn_allow_within: None,
+            listen_within: Vec::new(),
+            listen_ports: DEFAULT_LISTEN_PORTS,
+            mappings_max: None,
+            never_internal: true,
+        }
     }
 }
 
-/// Whether `scopes` covers `scope`: it names it, or a scope it is part of.
-pub fn covers(_scopes: &[String], _scope: &str) -> bool {
-    false
+/// The ports a pushed `listen` may bind when the file names none: the unprivileged ones.
+const DEFAULT_LISTEN_PORTS: (u16, u16) = (1024, 65535);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLimits {
+    scopes: Option<Vec<String>>,
+    #[serde(default)]
+    ceiling: RawCeiling,
+    approvals: Option<u32>,
+    apply: Option<String>,
+    max_grant_days: Option<u32>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCeiling {
+    vpn_allow_within: Option<Vec<String>>,
+    #[serde(default)]
+    listen_within: Vec<String>,
+    listen_ports: Option<String>,
+    mappings_max: Option<u16>,
+    never_internal: Option<bool>,
+}
+
+impl Limits {
+    /// Read a limits file's content. Strict, as the identities file is: an unknown key, scope
+    /// or value fails the load.
+    pub fn parse(text: &str) -> Result<Limits, String> {
+        let raw: RawLimits = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let defaults = Limits::default();
+        let scopes = raw.scopes.unwrap_or(defaults.scopes);
+        if let Some(scope) = scopes.iter().find(|s| !SCOPES.contains(&s.as_str())) {
+            return Err(format!("unknown scope {scope:?}"));
+        }
+        let approvals = raw.approvals.unwrap_or(1);
+        if approvals == 0 {
+            return Err("approvals must be at least 1".into());
+        }
+        let apply = match raw.apply.as_deref() {
+            None | Some("auto") => Apply::Auto,
+            Some("local-approval") => Apply::LocalApproval,
+            Some(other) => {
+                return Err(format!(
+                    "apply is {other:?}, not \"auto\" or \"local-approval\""
+                ));
+            }
+        };
+        if raw.max_grant_days == Some(0) {
+            return Err("max_grant_days must be at least 1".into());
+        }
+        Ok(Limits {
+            scopes,
+            ceiling: raw.ceiling.read()?,
+            approvals,
+            apply,
+            max_grant_days: raw.max_grant_days,
+        })
+    }
+
+    /// The scopes an admin whose grant names `grant` may touch on this node: each scope both
+    /// cover, in the order of 0015 §15's list, sorted.
+    pub fn scopes_for(&self, grant: &[String]) -> Vec<String> {
+        let mut scopes: Vec<String> = SCOPES
+            .iter()
+            .filter(|s| covers(grant, s) && covers(&self.scopes, s))
+            .map(|s| (*s).to_owned())
+            .collect();
+        scopes.sort();
+        scopes
+    }
+
+    /// The distinct signers a bundle needs for a grant asking for `grant`: the node's floor
+    /// raises it.
+    pub fn approvals_for(&self, grant: u32) -> u32 {
+        grant.max(self.approvals)
+    }
+
+    /// What `describe` reports of the limits (0015 §3).
+    pub fn describe(&self) -> Value {
+        json!({"scopes": self.scopes, "approvals": self.approvals})
+    }
+}
+
+impl RawCeiling {
+    fn read(self) -> Result<Ceiling, String> {
+        let prefixes = |name: &str, list: Vec<String>| {
+            list.iter()
+                .map(|p| Prefix::parse(p).map_err(|e| format!("ceiling {name} {p:?}: {e}")))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        if self.mappings_max == Some(0) {
+            return Err("ceiling mappings_max must be at least 1".into());
+        }
+        Ok(Ceiling {
+            vpn_allow_within: self
+                .vpn_allow_within
+                .map(|list| prefixes("vpn_allow_within", list))
+                .transpose()?,
+            listen_within: prefixes("listen_within", self.listen_within)?,
+            listen_ports: match self.listen_ports {
+                Some(range) => port_range(&range).ok_or_else(|| {
+                    format!("ceiling listen_ports {range:?} is not a range like 1024-65535")
+                })?,
+                None => DEFAULT_LISTEN_PORTS,
+            },
+            mappings_max: self.mappings_max,
+            never_internal: self.never_internal.unwrap_or(true),
+        })
+    }
+}
+
+/// `low-high` or a single port, low not above high.
+fn port_range(text: &str) -> Option<(u16, u16)> {
+    let (low, high) = text.split_once('-').unwrap_or((text, text));
+    let (low, high) = (low.parse().ok()?, high.parse().ok()?);
+    (low <= high).then_some((low, high))
+}
+
+/// Whether `scopes` covers `scope`: it names it, or a scope it is part of (`identities`
+/// covers `identities.vpn`).
+pub fn covers(scopes: &[String], scope: &str) -> bool {
+    scopes.iter().any(|s| {
+        scope == s
+            || scope
+                .strip_prefix(s.as_str())
+                .is_some_and(|rest| rest.starts_with('.'))
+    })
 }
 
 #[cfg(test)]
@@ -173,7 +284,10 @@ mod tests {
             (json!({"scopes": ["keys"]}), "unknown scope \"keys\""),
             (json!({"approvals": 0}), "approvals must be at least 1"),
             (json!({"apply": "always"}), "apply is \"always\""),
-            (json!({"max_grant_days": 0}), "max_grant_days must be at least 1"),
+            (
+                json!({"max_grant_days": 0}),
+                "max_grant_days must be at least 1",
+            ),
             (json!({"ceiling": {"cap": 1}}), "unknown field `cap`"),
             (
                 json!({"ceiling": {"vpn_allow_within": ["10.0.0.0/33"]}}),

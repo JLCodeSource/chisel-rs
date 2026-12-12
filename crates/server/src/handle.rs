@@ -1037,7 +1037,8 @@ impl Server {
                 offers.clone(),
             );
             let warnings = tokio::spawn(admin.clone().warn_hourly(self.log.clone()));
-            offer_tasks.lock().unwrap().push(warnings);
+            let limits = tokio::spawn(admin.clone().watch_limits(self.log.clone()));
+            offer_tasks.lock().unwrap().extend([warnings, limits]);
         }
         let quic = if self.config.quic {
             let udp = SocketAddr::new(addr.ip(), addr.port());
@@ -1412,7 +1413,7 @@ fn admin_hub(
         name: config.admin_name.clone(),
         audit,
         domain: config.extension_domain.clone(),
-        limits: None,
+        limits: non_empty(&config.admin_limits).map(str::to_owned),
     };
     crate::admin::Hub::new(settings, identities.clone())
         .map(|hub| Some(Arc::new(hub)))
@@ -1426,6 +1427,7 @@ fn admin_settings(config: &Config) -> Vec<&'static str> {
         (!config.admin_name.is_empty(), "admin_name"),
         (config.admin_max_grant != ADMIN_MAX_GRANT, "admin_max_grant"),
         (!config.admin_audit.is_empty(), "admin_audit"),
+        (!config.admin_limits.is_empty(), "admin_limits"),
     ]
     .into_iter()
     .filter_map(|(set, name)| set.then_some(name))

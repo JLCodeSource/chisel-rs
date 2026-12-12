@@ -143,7 +143,7 @@ pub struct ServerArgs {
     /// Offer only hybrid post-quantum key exchange, in SSH and in TLS; requires --extended.
     #[arg(long)]
     pub require_pq: bool,
-    /// Serve the read-only node admin API (decision 0015); requires --extended ($CHISEL_ADMIN).
+    /// Serve the node admin API (decision 0015); requires --extended ($CHISEL_ADMIN).
     #[arg(long)]
     pub admin: bool,
     /// A display label for this node in the admin API; requires --admin.
@@ -207,6 +207,7 @@ impl ServerArgs {
             (self.admin_name.is_some(), "--admin-name"),
             (self.admin_max_grant.is_some(), "--admin-max-grant"),
             (self.admin_audit.is_some(), "--admin-audit"),
+            (self.admin_limits.is_some(), "--admin-limits"),
             (self.require_pq, "--require-pq"),
         ]);
         used.extend(self.quic_flags());
@@ -376,6 +377,7 @@ fn config(
         config.admin_max_grant = days;
     }
     config.admin_audit = args.admin_audit.clone().unwrap_or_default();
+    config.admin_limits = args.admin_limits.clone().unwrap_or_default();
     config.quic = args.quic;
     config.quic_advertise = args.quic_advertise.clone().unwrap_or_default();
     config.vpn_pool = args.vpn_pool.clone();
