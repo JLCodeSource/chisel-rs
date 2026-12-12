@@ -499,7 +499,7 @@ where
             phase: Phase::AwaitingConfig,
             agreed: Extensions::default(),
             vpn_mtu: None,
-            l3_granted: Default::default(),
+            l3: Default::default(),
             packets_open: false,
             udp_flows: Arc::default(),
             live_flows: Default::default(),
@@ -664,9 +664,9 @@ struct ChiselHandler {
     agreed: Extensions,
     /// The packet-channel MTU once `vpn-setup@D` has succeeded (decision 0007 §2.1).
     vpn_mtu: Option<usize>,
-    /// The session's L3 address once `vpn-setup@D` has granted the mode, until its lane
+    /// The session's L3 mode: its address once `vpn-setup@D` has granted it, until its lane
     /// takes it (decision 0019 §2).
-    l3_granted: crate::l3::Granted,
+    l3: crate::l3::Owned,
     /// Whether this session's one packet channel was opened (§2.2).
     packets_open: bool,
     /// This session's open `vpn-udp@D` flows, capped by `CHISEL_UDP_MAX_CONNS` (§4).
@@ -1190,7 +1190,7 @@ impl ChiselHandler {
             identity: self.identity.clone(),
             user: self.user.clone(),
             conns: self.conns.clone(),
-            l3_granted: self.l3_granted.clone(),
+            l3: self.l3.0.clone(),
         };
         let serve: crate::quic::Serve = Arc::new(move |incoming| {
             tokio::spawn(serve_quic_stream(exit.clone(), incoming));
@@ -1265,7 +1265,14 @@ impl ChiselHandler {
         let requested = serde_json::from_slice::<vpn::SetupRequest>(payload)
             .ok()
             .and_then(|r| r.mode);
-        *self.l3_granted.lock().unwrap() = None;
+        // An L3 session opens no packet channel and no flow (0019 §8), which a second setup
+        // after its lane would allow.
+        if !self.l3.0.renew() {
+            let why = "L3 already served on this session";
+            info!(self.options.log, "session#{id}: vpn: refused {who}: {why}");
+            self.vpn_mtu = None;
+            return GlobalRequestReply::Failure(why.into());
+        }
         match crate::vpn::setup(
             grant.as_ref().map(|g| &g.policy),
             grant.as_ref().and_then(|g| g.addresses),
@@ -1342,10 +1349,13 @@ impl ChiselHandler {
         if budget < chisel_tunnel::l3::MIN_MTU {
             return refused("the path's datagrams are too small for IPv6");
         }
+        let Some(claim) = hub.claim(address) else {
+            return refused("another session has this identity's address");
+        };
         reply.mtu = hub.mtu().map_or(budget, |mtu| mtu.min(budget));
         reply.routes = routes;
         reply.address4 = None;
-        *self.l3_granted.lock().unwrap() = Some(address);
+        self.l3.0.hold(claim);
         true
     }
 
@@ -2456,11 +2466,9 @@ async fn serve_quic_stream(exit: QuicExit, incoming: chisel_tunnel::quic::Incomi
 /// that was granted the mode.
 async fn serve_lane(exit: QuicExit, incoming: chisel_tunnel::quic::Incoming, lane: &str) {
     let (options, id) = (&exit.options, exit.id);
-    let granted = (lane == l3::LANE)
-        .then(|| exit.l3_granted.lock().unwrap().take())
-        .flatten();
-    let (Some(address), Some(hub), Some(principal), Some(ids)) = (
-        granted,
+    let claim = (lane == l3::LANE).then(|| exit.l3.take()).flatten();
+    let (Some(claim), Some(hub), Some(principal), Some(ids)) = (
+        claim,
         options.vpn_l3_hub.clone(),
         &exit.identity,
         options.identities.clone(),
@@ -2472,8 +2480,7 @@ async fn serve_lane(exit: QuicExit, incoming: chisel_tunnel::quic::Incoming, lan
         return;
     };
     let prefix = format!("session#{id}: vpn");
-    hub.serve(lane, id, address, policy, &options.log, &prefix)
-        .await;
+    hub.serve(lane, claim, policy, &options.log, &prefix).await;
 }
 
 /// What a session's QUIC streams need to be served as its channels are.
@@ -2484,7 +2491,7 @@ struct QuicExit {
     identity: Option<Principal>,
     user: Option<User>,
     conns: Arc<ConnCount>,
-    l3_granted: crate::l3::Granted,
+    l3: crate::l3::SessionL3,
 }
 
 #[cfg(test)]

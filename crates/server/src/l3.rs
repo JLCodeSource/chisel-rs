@@ -5,6 +5,7 @@
 //! between the device and the network is the operator's.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -23,11 +24,8 @@ use crate::vpn::LivePolicy;
 /// Packets waiting for one session's lane before the newest are dropped.
 const SESSION_QUEUE: usize = 1024;
 
-/// Where a session's granted L3 address waits for its lane.
-pub(crate) type Granted = Arc<Mutex<Option<Ipv6Addr>>>;
-
-/// The sessions with a lane, by their address.
-type Peers = Arc<Mutex<HashMap<Ipv6Addr, Peer>>>;
+/// Where the device's packets go, by the address a session holds.
+type Peers = Arc<Mutex<HashMap<Ipv6Addr, mpsc::Sender<Vec<u8>>>>>;
 
 /// A session's hold on its address: the device's packets for it queue here until its lane
 /// serves them.
@@ -43,33 +41,61 @@ impl Drop for Claim {
     }
 }
 
-/// One session's L3 mode, shared by its requests and its streams.
+/// How far a session is with the L3 mode.
+#[derive(Default)]
+enum State {
+    #[default]
+    None,
+    /// Granted: the claim waits for the session's lane.
+    Held(Claim),
+    /// The session's one lane was opened, or the session is over.
+    Served,
+}
+
+/// One session's L3 mode, shared by its requests and its streams. A session is granted one
+/// lane: each has its own flow table and queue, so more would be memory without bound.
 #[derive(Clone, Default)]
-pub(crate) struct SessionL3(Arc<Mutex<Option<Claim>>>);
+pub(crate) struct SessionL3(Arc<Mutex<State>>);
 
 impl SessionL3 {
     /// Whether the session may set the VPN up again, letting go of what it holds.
     pub(crate) fn renew(&self) -> bool {
-        *self.0.lock().unwrap() = None;
+        let mut state = self.0.lock().unwrap();
+        if matches!(*state, State::Served) {
+            return false;
+        }
+        *state = State::None;
         true
     }
 
     pub(crate) fn hold(&self, claim: Claim) {
-        *self.0.lock().unwrap() = Some(claim);
+        *self.0.lock().unwrap() = State::Held(claim);
     }
 
     /// The claim for the session's lane.
     pub(crate) fn take(&self) -> Option<Claim> {
-        self.0.lock().unwrap().take()
+        let mut state = self.0.lock().unwrap();
+        match std::mem::take(&mut *state) {
+            State::Held(claim) => {
+                *state = State::Served;
+                Some(claim)
+            }
+            other => {
+                *state = other;
+                None
+            }
+        }
     }
 }
 
-/// The session's own end of [`SessionL3`].
+/// The session's own end of [`SessionL3`]: when it goes, a claim no lane took goes too.
+#[derive(Default)]
 pub(crate) struct Owned(pub(crate) SessionL3);
 
-struct Peer {
-    session: u32,
-    packets: mpsc::Sender<Vec<u8>>,
+impl Drop for Owned {
+    fn drop(&mut self) {
+        *self.0.0.lock().unwrap() = State::Served;
+    }
 }
 
 /// The device and who is on it.
@@ -102,14 +128,13 @@ impl Hub {
         Some(self.device.mtu()).filter(|mtu| *mtu > 0)
     }
 
-    /// Claim `address` for one session.
+    /// Claim `address` for one session; `None` while another holds it.
     pub(crate) fn claim(&self, address: Ipv6Addr) -> Option<Claim> {
         let (packets, queued) = mpsc::channel(SESSION_QUEUE);
-        let peer = Peer {
-            session: 0,
-            packets,
+        match self.peers.lock().unwrap().entry(address) {
+            Entry::Occupied(_) => return None,
+            Entry::Vacant(free) => free.insert(packets),
         };
-        self.peers.lock().unwrap().insert(address, peer);
         Some(Claim {
             address,
             queued,
@@ -122,21 +147,17 @@ impl Hub {
         self.device.incoming().try_send(packet).is_ok()
     }
 
-    /// Carry session `session`'s packets, whose source is `address`, until its lane ends or a
-    /// reload takes the mode away.
+    /// Carry the packets of the session holding `claim` until its lane ends or a reload takes
+    /// the mode away.
     pub(crate) async fn serve(
         &self,
         mut lane: Lane,
-        session: u32,
-        address: Ipv6Addr,
+        mut claim: Claim,
         mut policy: LivePolicy,
         log: &Logger,
         prefix: &str,
     ) {
-        let (packets, mut queued) = mpsc::channel(SESSION_QUEUE);
-        let peer = Peer { session, packets };
-        self.peers.lock().unwrap().insert(address, peer);
-        let sources = Sources::new(vec![Prefix::host(IpAddr::V6(address))]);
+        let sources = Sources::new(vec![Prefix::host(IpAddr::V6(claim.address))]);
         let mut engine = Engine::new(sources, Protocols::default(), Limits::default());
         let (mut sent, mut received, mut dropped) = (0u64, 0u64, 0u64);
         info!(log, "{prefix}: L3 lane open");
@@ -157,7 +178,7 @@ impl Hub {
                         _ => dropped += 1,
                     }
                 }
-                packet = queued.recv() => {
+                packet = claim.queued.recv() => {
                     let Some(packet) = packet else { break };
                     // No `reach` rule opens a flow toward a client yet (0019 §6 check 5).
                     if engine.to_peer(&packet, Instant::now(), |_| false).is_err() {
@@ -177,10 +198,6 @@ impl Hub {
                 () = policy.reloaded() => {}
             }
         }
-        let mut peers = self.peers.lock().unwrap();
-        if peers.get(&address).is_some_and(|p| p.session == session) {
-            peers.remove(&address);
-        }
         info!(
             log,
             "{prefix}: L3 lane closed (sent {sent}, received {received}, dropped {dropped})"
@@ -196,7 +213,7 @@ async fn route(device: PacketDevice, peers: Peers) {
             continue;
         };
         if let Some(peer) = peers.lock().unwrap().get(&dst) {
-            let _ = peer.packets.try_send(packet);
+            let _ = peer.try_send(packet);
         }
     }
 }
