@@ -196,21 +196,13 @@ impl Hub {
                     }
                     Err(_) => {
                         drop(store);
-                        let hub = self.clone();
-                        tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_secs(1)).await;
-                            hub.expire(seq);
-                        });
+                        self.expire_after(seq, 1);
                     }
                 }
                 return Err(store_refusal(e));
             }
         } else {
-            let hub = self.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(confirm_secs)).await;
-                hub.expire(seq);
-            });
+            self.expire_after(seq, confirm_secs);
         }
         drop(store);
         self.emit(
@@ -227,6 +219,15 @@ impl Hub {
             return Err("injected confirm failure".into());
         }
         store.confirm()
+    }
+
+    /// Close generation `seq`'s confirm window in `secs` seconds.
+    fn expire_after(self: &Arc<Self>, seq: u64, secs: u64) {
+        let hub = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            hub.expire(seq);
+        });
     }
 
     /// The confirm window of generation `seq` closes now: unconfirmed, it rolls back.

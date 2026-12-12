@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use chisel_core::admin::AdminGrant;
+use chisel_core::fleet::plan::POLICY_FIELDS;
 use chisel_core::identities::{CertBinding, Identity, PeerCert, fingerprint};
 use chisel_core::log::Logger;
 use chisel_core::policy::{Consumer, Lists, parse_lists};
@@ -13,11 +14,10 @@ use russh::keys::PublicKey;
 use serde_json::{Map, Value};
 use tokio::sync::watch;
 
-use crate::admin::{Pushable, VPN_FIELDS};
+use crate::admin::{Pushable, identity_policy, pick};
 use crate::log::{debug, info};
 use crate::users::{Users, unanchored};
 use crate::watch::watch_file;
-use chisel_core::fleet::plan::{IDENTITY_FIELDS, POLICY_FIELDS};
 
 /// What the extension API adds to a load (decision 0016 §6); nothing without the `ext`
 /// feature, so `reload` reads the same either way.
@@ -599,29 +599,12 @@ fn overlay(content: &str, fleet: &Map<String, Value>) -> Result<String, String> 
     for (name, fields) in pushed {
         let entry = entries.get_mut(name).and_then(Value::as_object_mut);
         if let (Some(entry), Some(fields)) = (entry, fields.as_object()) {
-            for (field, value) in pushable(fields, &IDENTITY_FIELDS) {
-                let value = match (field.as_str(), value) {
-                    ("vpn", Value::Object(vpn)) => {
-                        Value::Object(pushable(&vpn, &VPN_FIELDS).collect())
-                    }
-                    (_, value) => value,
-                };
+            for (field, value) in identity_policy(fields) {
                 entry.entry(field).or_insert(value);
             }
         }
     }
     Ok(Value::Object(entries).to_string())
-}
-
-/// The entries of `object` named in `fields`.
-fn pushable<'a>(
-    object: &'a Map<String, Value>,
-    fields: &'a [&str],
-) -> impl Iterator<Item = (String, Value)> + 'a {
-    object
-        .iter()
-        .filter(|(field, _)| fields.contains(&field.as_str()))
-        .map(|(field, value)| (field.clone(), value.clone()))
 }
 
 /// The global policy file's JSON, `local` (if any), with the `pushed` fields it does not set,
@@ -631,7 +614,7 @@ fn overlay_policy(local: Option<&Value>, pushed: &Map<String, Value>) -> Result<
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    for (field, value) in pushable(pushed, &POLICY_FIELDS) {
+    for (field, value) in pick(pushed, &POLICY_FIELDS) {
         merged.entry(field).or_insert(value);
     }
     parse_lists(&Value::Object(merged).to_string()).map_err(|e| format!("Invalid policy file: {e}"))
