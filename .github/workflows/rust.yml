@@ -537,6 +537,7 @@ jobs:
           - vpn_flow
           - vpn_packets
           - vpn_allow
+          - l3_packets
           - identities
           - mappings_wire
           - chain
