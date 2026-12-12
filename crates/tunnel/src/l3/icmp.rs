@@ -88,8 +88,16 @@ pub fn send_or_answer(
     (sent, answer)
 }
 
-/// Whether the path has shrunk so far that `lane` no longer carries IPv6's minimum MTU: what
-/// is over its budget can then only be dropped.
-pub fn below_minimum(lane: &Lane) -> bool {
-    lane.max_packet().is_some_and(|max| max < MIN_MTU)
+/// Notices, once a lane, that its path has shrunk so far that it no longer carries IPv6's
+/// minimum MTU: what is over its budget can then only be dropped, with no answer.
+#[derive(Debug, Default)]
+pub struct Narrowing(bool);
+
+impl Narrowing {
+    /// What to log, the first time `sent` says so of `lane`.
+    pub fn notice(&mut self, lane: &Lane, sent: Sent) -> Option<&'static str> {
+        let narrow = sent == Sent::TooBig && lane.max_packet().is_some_and(|max| max < MIN_MTU);
+        let first = narrow && !std::mem::replace(&mut self.0, true);
+        first.then_some("L3 path too small for IPv6 now: packets over its datagrams are dropped")
+    }
 }

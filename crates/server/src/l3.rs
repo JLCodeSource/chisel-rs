@@ -13,7 +13,7 @@ use std::time::Instant;
 use chisel_core::log::Logger;
 use chisel_core::prefix::Prefix;
 use chisel_tunnel::l3::{
-    Engine, ErrorLimit, Limits, Protocols, Sources, below_minimum, send_or_answer,
+    Engine, ErrorLimit, Limits, Narrowing, Protocols, Sources, send_or_answer,
 };
 use chisel_tunnel::quic_flows::{Lane, Sent};
 use tokio::sync::mpsc;
@@ -22,9 +22,6 @@ use tokio::task::AbortHandle;
 use crate::PacketDevice;
 use crate::log::info;
 use crate::vpn::LivePolicy;
-
-/// Logged once by a lane whose path shrank under IPv6's minimum.
-const NARROWED: &str = "L3 path too small for IPv6 now: packets over its datagrams are dropped";
 
 /// Packets waiting for one session's lane before the newest are dropped.
 const SESSION_QUEUE: usize = 1024;
@@ -168,7 +165,7 @@ impl Hub {
         let sources = Sources::new(vec![Prefix::host(IpAddr::V6(claim.address))]);
         let mut engine = Engine::new(sources, Protocols::default(), Limits::default());
         let (mut sent, mut received, mut dropped) = (0u64, 0u64, 0u64);
-        let mut narrowed = false;
+        let mut narrowing = Narrowing::default();
         info!(log, "{prefix}: L3 lane open");
         while policy.l3() {
             tokio::select! {
@@ -199,15 +196,12 @@ impl Hub {
                     if let Some(answer) = answer {
                         self.deliver(answer);
                     }
+                    if let Some(why) = narrowing.notice(&lane, outcome) {
+                        info!(log, "{prefix}: {why}");
+                    }
                     match outcome {
                         Sent::Sent => received += 1,
-                        Sent::TooBig => {
-                            dropped += 1;
-                            if !narrowed && below_minimum(&lane) {
-                                narrowed = true;
-                                info!(log, "{prefix}: {NARROWED}");
-                            }
-                        }
+                        Sent::TooBig => dropped += 1,
                         Sent::Closed => break,
                     }
                 }
