@@ -608,6 +608,10 @@ pub(crate) async fn browser_approve(
                 now,
                 lifetime,
             )?;
+            // No fresher than the CLI session that approved it (step-up, 0023 §4 item 5).
+            inner
+                .store
+                .set_auth_time(auth.scope, session, auth.session.auth_time)?;
             if let Some((_, request)) = inner.pending().by_code(&a.code, now) {
                 request.token = Some(token);
             }
