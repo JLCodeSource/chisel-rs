@@ -76,11 +76,11 @@ func natOn(t *testing.T, router, wanIP, peer string, kind wan.Nat) {
 	t.Cleanup(reset)
 }
 
-// trainResult is what `probe train` reports: the datagrams sent and answered, and the median
-// round trip of the answers.
+// trainResult is what `probe train` reports: the datagrams sent and answered, the answers that
+// came twice, the ones that overtook an earlier datagram's, and the median round trip.
 type trainResult struct {
-	sent, received int
-	median         time.Duration
+	sent, received, duplicates, overtaking int
+	median                                 time.Duration
 }
 
 // parseTrain reads the key=value line `probe train` prints.
@@ -94,6 +94,10 @@ func parseTrain(out string) trainResult {
 			r.sent = n
 		case "received":
 			r.received = n
+		case "duplicates":
+			r.duplicates = n
+		case "overtaking":
+			r.overtaking = n
 		case "median_us":
 			r.median = time.Duration(n) * time.Microsecond
 		}
@@ -163,23 +167,30 @@ func TestWanTheRateLimitCapsThroughput(t *testing.T) {
 	natOn(t, "nat-a", natAWan, peerAIP, wan.PortRestricted)
 	p := wan.Profile{Name: "slow", DelayMs: 5, UpKbit: 8000, DownKbit: 8000}
 	shapeAccess(t, "nat-a", natALan, natAWan, p)
-	process(t, "pub", "sink", "probe sink 7200")
-	must(t, "peer-a", "probe", "blast", "-d", "4s", pubIP+":7200")
+	if kbit := goodput(t, "peer-a", "pub", pubIP+":7200"); kbit < 5000 || kbit > 8800 {
+		t.Fatalf("goodput %d kbit/s through an 8000 kbit/s link", kbit)
+	}
+}
+
+// goodput runs a TCP transfer from sender to a sink in receiver, reached at dst, and returns the
+// kbit/s the sink measured.
+func goodput(t *testing.T, sender, receiver, dst string) int {
+	t.Helper()
+	process(t, receiver, "sink", "probe sink 7200")
+	must(t, sender, "probe", "blast", "-d", "4s", dst)
 	// The sender is done once its socket buffers are, so the data takes a while to drain.
 	var log string
-	for i := 0; i < 100 && !strings.Contains(log, "kbit="); i++ {
+	for i := 0; i < 150 && !strings.Contains(log, "kbit="); i++ {
 		time.Sleep(200 * time.Millisecond)
-		log = must(t, "pub", "cat", "/tmp/sink.log")
+		log = must(t, receiver, "cat", "/tmp/sink.log")
 	}
 	i := strings.Index(log, "kbit=")
 	if i < 0 {
-		t.Fatalf("the sink reported no goodput:\n%s", log)
+		t.Fatalf("the sink in %s reported no goodput:\n%s", receiver, log)
 	}
 	var kbit int
 	fmt.Sscanf(log[i:], "kbit=%d", &kbit)
-	if kbit < 5000 || kbit > 8800 {
-		t.Fatalf("goodput %d kbit/s through an 8000 kbit/s link:\n%s", kbit, log)
-	}
+	return kbit
 }
 
 // hole runs `probe hole` in peer-a: one socket on holePort that says hello to the observers on
