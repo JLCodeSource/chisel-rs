@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use chisel_core::vpn::icmp::checksum;
 use chisel_core::vpn::{Datagram, DatagramReader, encode_datagram};
-use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{self, ChecksumCapabilities, DeviceCapabilities, Medium};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant;
@@ -61,6 +61,9 @@ const TCP_BUFFER: usize = 64 * 1024;
 const READ_CHUNK: usize = 16 * 1024;
 /// Chunks waiting for a flow's channel: what its socket hands over before its window closes.
 const WRITE_QUEUE: usize = 4;
+/// The most egress rounds one turn of the engine runs, each sending up to one segment per
+/// socket: a socket buffer's worth of 1460-byte segments, and a bound so that a turn always ends.
+const EGRESS_ROUNDS: usize = 64;
 /// Datagrams waiting for a UDP flow, and packets waiting for the packet channel.
 const QUEUE: usize = 64;
 /// The stack's own addresses, which no packet uses: with them as the routes' gateway,
@@ -224,6 +227,18 @@ impl<'a> Engine<'a> {
         self.service();
         self.iface
             .poll(Instant::now(), &mut self.phy, &mut self.sockets);
+        // `poll` sends at most one segment per socket (crs-hpvf): send the rest of what the
+        // sockets have and the app's windows allow, while the device has room.
+        for _ in 0..EGRESS_ROUNDS {
+            if self.phy.is_full()
+                || self
+                    .iface
+                    .poll_egress(Instant::now(), &mut self.phy, &mut self.sockets)
+                    == PollResult::None
+            {
+                break;
+            }
+        }
     }
 
     /// A packet from the device.
