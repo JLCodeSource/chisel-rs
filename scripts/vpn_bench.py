@@ -499,11 +499,19 @@ def setup_tun():
     run("ip", "-n", NS_CLIENT, "route", "add", f"{VPN_PEER_IP}/32", "dev", TUN_DEV)
 
 
-def exec_with_tun(argv):
+def tunexec_argv(client, offload):
+    """The launcher command that opens the TUN device and becomes `client`: with `offload`,
+    the device carries offloaded frames (IFF_VNET_HDR), which is how the client is asked for
+    them (crs-obsp)."""
+    return [sys.executable, str(Path(__file__).resolve()), "tunexec", *(["--vnet-hdr"] if offload else []), "--", *client]
+
+
+def exec_with_tun(argv, offload=False):
     """Open the TUN device on descriptor TUN_FD and become `argv`, which inherits it."""
     fd = os.open("/dev/net/tun", os.O_RDWR)
-    IFF_TUN, IFF_NO_PI, TUNSETIFF = 0x0001, 0x1000, 0x400454CA
-    fcntl.ioctl(fd, TUNSETIFF, struct.pack("16sH22x", TUN_DEV.encode(), IFF_TUN | IFF_NO_PI))
+    IFF_TUN, IFF_NO_PI, IFF_VNET_HDR, TUNSETIFF = 0x0001, 0x1000, 0x4000, 0x400454CA
+    flags = IFF_TUN | IFF_NO_PI | (IFF_VNET_HDR if offload else 0)
+    fcntl.ioctl(fd, TUNSETIFF, struct.pack("16sH22x", TUN_DEV.encode(), flags))
     if fd != TUN_FD:
         os.dup2(fd, TUN_FD)
         os.close(fd)
@@ -664,7 +672,7 @@ def chisel_contender(binary_attr, kind, variant=""):
         )
         if kind == "vpn-tun":
             setup_tun()
-            client = [sys.executable, str(Path(__file__).resolve()), "tunexec", "--", *client]
+            client = tunexec_argv(client, offload=variant == "offload")
         tag = f"{env.profile}-{binary_attr}-{kind}{'-' + variant if variant else ''}"
         s = env.procs.spawn(NS_SERVER, server, f"{tag}-server")
         if not wait_listen(NS_SERVER, SERVER_IP, 8080):
@@ -884,6 +892,8 @@ def chisel_rs_contenders():
     out = []
     for label, kind, needs in modes:
         variants = ["", "ext", "require-pq", "classical"] if kind in ("ws", "socks") else ["", "require-pq", "classical"]
+        if kind == "vpn-tun":
+            variants.insert(1, "offload")
         for variant in variants:
             name = f"chisel-rs {label}" + (f" +{variant}" if variant else "")
             out.append(Contender(name, chisel_contender("chisel_rs", kind, variant), needs))
@@ -1147,6 +1157,7 @@ def main(argv=None):
     h.add_argument("--wait-line", default="")
     h.add_argument("argv", nargs=argparse.REMAINDER)
     tx = sub.add_parser("tunexec")
+    tx.add_argument("--vnet-hdr", action="store_true", help="open the device with IFF_VNET_HDR")
     tx.add_argument("argv", nargs=argparse.REMAINDER)
     cs = sub.add_parser("classical-source", help="drop ML-KEM from a copy of the tunnel crate")
     cs.add_argument("paths", nargs="+")
@@ -1167,7 +1178,7 @@ def main(argv=None):
     elif args.cmd == "waitport":
         return 0 if wait_port(args.host, args.port, args.timeout) else 1
     elif args.cmd == "tunexec":
-        exec_with_tun(args.argv[args.argv[:1] == ["--"] :])
+        exec_with_tun(args.argv[args.argv[:1] == ["--"] :], args.vnet_hdr)
     elif args.cmd == "classical-source":
         for path in map(Path, args.paths):
             path.write_text(classical_source(path.read_text(), path.name))
