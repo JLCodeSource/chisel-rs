@@ -67,6 +67,8 @@ VPN_PEER_IP, TUN_ADDR, TUN_DEV, TUN_FD = "10.98.0.1", "100.64.0.2", "vbtun", 3
 HANDSHAKES = 7
 QUIC_UP, QUIC_DOWN = "QUIC data path: connected", "QUIC unavailable"
 CHUNK = b"x" * 65536
+# This script, which runs itself again inside a namespace.
+HERE = str(Path(__file__).resolve())
 
 
 # ---- the emulated link -------------------------------------------------------------------
@@ -518,7 +520,7 @@ def tunexec_argv(client, offload):
     """The launcher command that opens the TUN device and becomes `client`: with `offload`,
     the device carries offloaded frames (IFF_VNET_HDR), which is how the client is asked for
     them (crs-obsp)."""
-    return [sys.executable, str(Path(__file__).resolve()), "tunexec", *(["--vnet-hdr"] if offload else []), "--", *client]
+    return [sys.executable, HERE, "tunexec", *(["--vnet-hdr"] if offload else []), "--", *client]
 
 
 def exec_with_tun(argv, offload=False):
@@ -575,8 +577,7 @@ class Procs:
 
 def wait_listen(ns, host, port, timeout=15):
     """Wait until host:port accepts, as seen from namespace ns."""
-    here = str(Path(__file__).resolve())
-    r = run(*ns_argv(ns, [sys.executable, here, "waitport", host, str(port), str(timeout)]), check=False)
+    r = run(*ns_argv(ns, [sys.executable, HERE, "waitport", host, str(port), str(timeout)]), check=False)
     return r.returncode == 0
 
 
@@ -940,9 +941,8 @@ def contenders():
 def in_ns(tunnel, command, options, failed):
     """Run this script's `command` against the tunnel's peer from inside the client namespace
     and return the JSON it prints; `options` end the command line."""
-    here = str(Path(__file__).resolve())
     kind, proxy = tunnel.via
-    argv = [sys.executable, here, command, "--target", f"{tunnel.target[0]}:{tunnel.target[1]}"]
+    argv = [sys.executable, HERE, command, "--target", f"{tunnel.target[0]}:{tunnel.target[1]}"]
     if kind == "socks":
         argv += ["--socks", f"{proxy[0]}:{proxy[1]}"]
     r = run(*ns_argv(NS_CLIENT, argv + options), check=False)
@@ -1037,8 +1037,7 @@ def run_all(args):
             headscale=args.headscale, tailscale_dir=args.tailscale_dir,
             flame=vpn_flame.Recorder(args.flame) if args.flame else None,
         )
-        here = str(Path(__file__).resolve())
-        procs.spawn(NS_SERVER, [sys.executable, here, "peer", "--port", str(PEER_PORT)], "peer")
+        procs.spawn(NS_SERVER, [sys.executable, HERE, "peer", "--port", str(PEER_PORT)], "peer")
         wait_listen(NS_SERVER, SERVER_IP, PEER_PORT)
         env.keep = list(procs.items)
         results[profile] = {}
