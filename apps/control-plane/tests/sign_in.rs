@@ -43,6 +43,27 @@ async fn a_wrong_set_up_token_is_refused() {
 }
 
 #[tokio::test]
+async fn a_malformed_set_up_keeps_the_token() {
+    let h = Harness::new();
+    let token = h.service.issue_setup_token();
+    for bad in [
+        json!({"token": token, "tenant": "alpha", "operator": "ann", "public_key": "not a key"}),
+        json!({"token": token, "tenant": "alpha", "operator": "ann", "ca": "not a key"}),
+    ] {
+        let reply = h.post("/api/v1/setup", As::Nobody, bad).await;
+        assert_eq!(
+            (reply.status, reply.code()),
+            (StatusCode::BAD_REQUEST, "bad-request"),
+            "{}",
+            reply.body
+        );
+    }
+    let body = json!({"token": token, "tenant": "alpha", "operator": "ann", "public_key": public(&key(1))});
+    let reply = h.post("/api/v1/setup", As::Nobody, body).await;
+    assert_eq!(reply.status, StatusCode::OK, "the token survives: {}", reply.body);
+}
+
+#[tokio::test]
 async fn a_registered_key_signs_in() {
     let (h, token) = alpha().await;
     assert_eq!(token.len(), 64);
