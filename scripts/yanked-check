@@ -158,7 +158,7 @@ def find_yanked(pins_by_lockfile, fetch=fetch_index, workers=8, sleep=time.sleep
 def shown(path):
     """A lockfile path as reported: relative to the checkout when inside it."""
     path = path.resolve()
-    return path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
+    return str(path.relative_to(ROOT) if path.is_relative_to(ROOT) else path)
 
 
 def base_pins(ref, pins_by_lockfile, read_base):
@@ -166,7 +166,20 @@ def base_pins(ref, pins_by_lockfile, read_base):
     if not ref:
         return {}
     texts = {lockfile: read_base(ref, lockfile) for lockfile in pins_by_lockfile}
-    return {str(lockfile): pins_of(text) for lockfile, text in texts.items() if text is not None}
+    return {lockfile: pins_of(text) for lockfile, text in texts.items() if text is not None}
+
+
+def report(found, inherited, base, out):
+    """Print each yanked pin, the base's as a warning; whether any pin is new to the base."""
+    added = False
+    for lockfile, name, version in found:
+        line = f"{lockfile}: {name} {version} is yanked on crates.io"
+        if (name, version) in inherited.get(lockfile, ()):
+            print(f"warning: {line}, already yanked on the base ({base}): fix it once on dev", file=out)
+        else:
+            print(line, file=out)
+            added = True
+    return added
 
 
 def main(argv=None, fetch=fetch_index, out=sys.stdout, sleep=time.sleep, read_base=read_base_lockfile):
@@ -194,17 +207,7 @@ def main(argv=None, fetch=fetch_index, out=sys.stdout, sleep=time.sleep, read_ba
     except INDEX_ERRORS as e:
         print(f"yanked-check: cannot read the crates.io index: {e}", file=out)
         return 2
-    failing = [pin for pin in found if (pin[1], pin[2]) not in inherited.get(pin[0], ())]
-    for lockfile, name, version in found:
-        line = f"{lockfile}: {name} {version} is yanked on crates.io"
-        if (lockfile, name, version) in failing:
-            print(line, file=out)
-        else:
-            print(
-                f"warning: {line}, already yanked on the base ({args.base}): fix it once on dev",
-                file=out,
-            )
-    if failing:
+    if report(found, inherited, args.base, out):
         print("Fix with a minimal `cargo update -p <name>` in that lockfile's directory.", file=out)
         return 1
     distinct = len(set().union(*pins.values()))
