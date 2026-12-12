@@ -241,7 +241,8 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}
-          PATHS_IGNORE: '["docs/**", "**/*.md"]'
+          # The upstream Go build and tests depend on nothing outside upstream/chisel (crs-4ooh.1).
+          PATHS: '["upstream/chisel/**", ".github/workflows/rust.yml"]'
         run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
 
   ci-test:

@@ -47,7 +47,9 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before || github.event.merge_group.base_sha }}
-          PATHS_IGNORE: '["docs/**", "**/*.md"]'
+          # scripts/ is tested by its own unit tests (Checks): a scripts-only change skips the
+          # suite (crs-4ooh.1).
+          PATHS_IGNORE: '["docs/**", "**/*.md", "scripts/**"]'
         run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
 
   unit:
