@@ -688,6 +688,11 @@ impl Phy {
     fn is_full(&self) -> bool {
         self.tx.capacity() == 0
     }
+
+    /// A token for one packet to the device, or none while its queue is full.
+    fn token(&self) -> Option<TxToken<'_>> {
+        (!self.is_full()).then_some(TxToken(&self.tx))
+    }
 }
 
 impl phy::Device for Phy {
@@ -703,10 +708,7 @@ impl phy::Device for Phy {
     }
 
     fn transmit(&mut self, _: Instant) -> Option<TxToken<'_>> {
-        if self.is_full() {
-            return None;
-        }
-        Some(TxToken(&self.tx))
+        self.token()
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
