@@ -1975,6 +1975,13 @@ mod tests {
             [chisel_core::vpn::CAPABILITY]
         );
         assert_eq!(extension_error(config(false, true)), "vpn_l3 requires vpn");
+        // Slice L3: the device L3 packets leave through is the L3 mode's alone.
+        let (device, _end) = chisel_tunnel::packet_device::packet_device(1);
+        let stray = Config {
+            vpn_device: Some(device),
+            ..config(true, false)
+        };
+        assert_eq!(extension_error(stray), "vpn_device requires vpn_l3");
         assert!(super::extension_settings(&config(true, true)).contains(&"vpn_l3"));
         assert!(!super::extension_settings(&config(true, false)).contains(&"vpn_l3"));
     }

@@ -488,6 +488,33 @@ mod tests {
         );
     }
 
+    /// Decision 0019 §4: `--vpn-tun-fd` is the L3 mode's device on the server: an extension
+    /// flag that needs `--vpn-l3`.
+    #[test]
+    fn vpn_tun_fd_is_an_extension_flag_that_needs_vpn_l3() {
+        let args = ServerArgs {
+            extended: true,
+            vpn: true,
+            vpn_l3: true,
+            vpn_tun_fd: Some(3),
+            ..ServerArgs::default()
+        };
+        assert_eq!(
+            args.extension_flags(),
+            ["--vpn", "--vpn-l3", "--vpn-tun-fd"]
+        );
+        assert_eq!(args.vpn_flags_need_vpn(), Ok(()));
+        let alone = ServerArgs {
+            vpn: true,
+            vpn_tun_fd: Some(3),
+            ..ServerArgs::default()
+        };
+        assert_eq!(
+            alone.vpn_flags_need_vpn(),
+            Err("flag --vpn-tun-fd requires --vpn-l3".into())
+        );
+    }
+
     /// Decision 0007 §2.4: `--vpn` is an extension flag and reaches `Config.vpn`.
     #[test]
     fn vpn_is_an_extension_flag_passed_to_the_config() {
