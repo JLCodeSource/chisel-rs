@@ -32,6 +32,11 @@
   Bound what any admin may change here with a limits file of your own:
     chisel server --extended --extension-domain example.org \
       --identities identities.json --admin --admin-limits admin-limits.json
+  Keep applied bundles in a store of your choosing, and a file that stops
+  every apply while it exists (accept a held bundle: its hash into DIR/accept):
+    chisel server --extended --extension-domain example.org \
+      --identities identities.json --admin --admin-store fleet.d \
+      --admin-freeze-file admin.freeze
   More: https://github.com/chisel-rs/chisel-rs/blob/main/docs/fleet.md
 
   Security: use --fingerprint on the client to be sure it is your server.

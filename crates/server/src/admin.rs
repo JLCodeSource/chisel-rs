@@ -1,5 +1,6 @@
 //! The node admin API (decision 0015), served on the `admin@D` channel of a session: the reads
-//! `describe`, `config.get`, `audit.get` and `watch`, and `plan`, which changes nothing.
+//! `describe`, `config.get`, `audit.get` and `watch`, `plan`, which changes nothing, and the
+//! writes `apply`, `confirm` and `rollback` (in [`apply`]).
 
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
@@ -11,9 +12,10 @@ use chisel_core::BUILD_VERSION;
 #[cfg(test)]
 use chisel_core::admin::MAX_FRAME;
 use chisel_core::admin::{AdminGrant, Code, Refusal, Request, read_frame, write_frame};
-use chisel_core::fleet::bundle::{self, Bundle, Expect, Verified};
+use chisel_core::fleet::bundle::{self, Applied, Bundle, Expect, Verified};
 use chisel_core::fleet::limits::Limits;
-use chisel_core::fleet::plan::{self as planner, Current};
+use chisel_core::fleet::plan::{self as planner, Current, Plan};
+use chisel_core::fleet::store::Store;
 use chisel_core::log::Logger;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -24,6 +26,7 @@ use crate::identities::{Identities, Principal};
 use crate::log::info;
 use crate::watch::watch_file;
 
+mod apply;
 mod audit;
 mod pushable;
 pub(crate) use pushable::Pushable;
@@ -47,6 +50,7 @@ pub(crate) struct Settings {
     pub store: String,
     /// `--admin-freeze-file`: while it exists, applies are refused.
     pub freeze: Option<String>,
+    pub log: Logger,
 }
 
 /// The server-wide admin state.
@@ -61,6 +65,14 @@ pub(crate) struct Hub {
     audit: audit::Log,
     events: broadcast::Sender<Value>,
     runtime: Mutex<Runtime>,
+    /// The generation store (0015 §8): the pushed config in force and its history.
+    store: Mutex<Store>,
+    store_path: String,
+    /// `--admin-freeze-file`.
+    freeze: Option<String>,
+    /// An apply, rollback or accept is running: one at a time (0015 §4).
+    applying: AtomicBool,
+    log: Logger,
     /// Configured sessions that agreed `vpn`, now.
     vpn_sessions: AtomicUsize,
     /// The hosts admin sessions have come from since the start.
@@ -81,7 +93,16 @@ impl Hub {
             Some(path) => read_limits(path)?,
             None => Limits::default(),
         };
-        Ok(Hub {
+        let (store, rolled_back) = Store::open(&settings.store)?;
+        if let Some(generation) = store.current()? {
+            ids.set_fleet(generation.config).map_err(|e| {
+                format!(
+                    "The pushed config of generation {} does not load: {e}",
+                    generation.seq
+                )
+            })?;
+        }
+        let hub = Hub {
             node: settings.node,
             name: settings.name,
             domain: settings.domain,
@@ -91,9 +112,18 @@ impl Hub {
             ids,
             events: broadcast::Sender::new(256),
             runtime: Mutex::default(),
+            store: Mutex::new(store),
+            store_path: settings.store,
+            freeze: settings.freeze,
+            applying: AtomicBool::new(false),
+            log: settings.log,
             vpn_sessions: AtomicUsize::new(0),
             seen: Mutex::default(),
-        })
+        };
+        if let Some(rolled_back) = rolled_back {
+            hub.rolled_back(rolled_back, "at start");
+        }
+        Ok(hub)
     }
 
     /// Why `principal` may not administer this node now; the live grant otherwise.
@@ -101,9 +131,14 @@ impl Hub {
         let principal = principal
             .filter(|p| !p.fingerprint.is_empty())
             .ok_or("the session did not sign in by key")?;
+        self.grant_of(&principal.name)
+    }
+
+    /// Why identity `name` may not administer this node now; its live grant otherwise.
+    fn grant_of(&self, name: &str) -> Result<AdminGrant, &'static str> {
         let grant = self
             .ids
-            .get(&principal.name)
+            .get(name)
             .and_then(|i| i.admin)
             .filter(|g| g.role.is_some())
             .ok_or("the identity has no admin grant")?;
@@ -248,13 +283,74 @@ impl Hub {
         }
     }
 
-    /// The confirm window of generation `seq` closes now: unconfirmed, it rolls back.
-    pub(crate) fn expire(&self, _seq: u64) {}
+    /// Check `bundle` as an apply will: its signatures against `grant`'s signers, `need`
+    /// distinct ones, and whether it is for this node now, newer than the last generation and
+    /// built on the one in force. With `partial`, a bundle short of signers whose signatures
+    /// all hold is verified with what it has, so a plan can show the diff and say how many more
+    /// it needs.
+    fn verify<'b>(
+        &self,
+        bundle: &'b Bundle,
+        grant: &AdminGrant,
+        need: u32,
+        partial: bool,
+    ) -> Result<Verified<'b>, Refusal> {
+        let (high, hash) = self.chain()?;
+        let expect = |approvals| Expect {
+            node: &self.node,
+            fleet: None,
+            domain: &self.domain,
+            signers: &grant.signers,
+            approvals,
+            applied: hash.as_deref().map(|hash| Applied { seq: high, hash }),
+            now: jiff::Timestamp::now(),
+        };
+        let verified = match bundle.verify(&expect(need)) {
+            Err(bundle::Error::NeedApprovals { have, .. }) if partial && have > 0 => {
+                bundle.verify(&expect(have))
+            }
+            verified => verified,
+        }
+        .map_err(refusal)?;
+        // Back on no generation after a rollback: still newer than every one before.
+        if hash.is_none() && bundle.body.seq <= high {
+            let why = format!(
+                "seq {} is not newer than the applied {high}",
+                bundle.body.seq
+            );
+            return Err(refusal(bundle::Error::Stale(why)));
+        }
+        Ok(verified)
+    }
 
-    /// Watch the node's local acts until the task is dropped: the freeze file, the store's
-    /// `accept` file and grants revoked by a reload.
-    pub(crate) async fn watch_local(self: Arc<Self>, _log: Logger) {
-        std::future::pending().await
+    /// The plan of `desired` on this node for an identity holding `grant` and signed in as
+    /// `login`: against the node's files and the pushed config in force, within the scopes and
+    /// ceilings, and its result through the strict loader.
+    fn plan_of(
+        &self,
+        desired: &Map<String, Value>,
+        grant: &AdminGrant,
+        login: &str,
+    ) -> Result<Plan, Refusal> {
+        let limits = self.limits();
+        let (pushable, listen, fleet) = (
+            self.ids.pushable(),
+            self.listen_address(),
+            self.fleet_in_force(),
+        );
+        let current = Current {
+            local: &pushable.config,
+            fleet: &fleet,
+            listen: listen.as_ref(),
+            login,
+        };
+        let scopes = limits.scopes_for(&grant.scopes);
+        let plan = planner::plan(&current, desired, &scopes, &limits.ceiling)
+            .map_err(|why| Refusal::new(Code::Invalid, why))?;
+        self.ids.check_pushed(&plan.fleet).map_err(|why| {
+            Refusal::new(Code::Invalid, format!("the result does not load: {why}"))
+        })?;
+        Ok(plan)
     }
 
     fn emit(&self, kind: &str, mut event: Value) {
@@ -528,15 +624,10 @@ impl Context {
         match request.op.as_str() {
             "describe" => Ok(self.describe()),
             "plan" => self.plan(&request, detail),
-            "config.get" => {
-                let pushable = self.hub.ids.pushable();
-                Ok(json!({
-                    "seq": 0,
-                    "hash": pushable.hash,
-                    "generations": [],
-                    "config": pushable.config,
-                }))
-            }
+            "apply" => self.apply(&request, detail),
+            "confirm" => self.confirm(detail),
+            "rollback" => self.rollback(&request, detail),
+            "config.get" => self.hub.config_get(),
             "audit.get" => {
                 let context = self.clone();
                 let (after, limit) = (request.after.unwrap_or(0), request.limit);
@@ -578,87 +669,32 @@ impl Context {
             "listen": self.hub.runtime().listen,
             "networks": self.hub.networks(),
             "links": [],
-            "config": {"seq": 0, "hash": self.hub.ids.pushable().hash, "applied": null},
+            "config": self.hub.config_summary(),
             "limits": self.hub.limits().describe(),
         })
-    }
-
-    /// Check `bundle` as an apply will: its signatures against `grant`'s signers, `need`
-    /// distinct ones, and whether it is for this node now. Short of signers whose signatures
-    /// all hold, it is verified with what it has, so a plan can show the diff and say how many
-    /// more it needs.
-    fn verify<'b>(
-        &self,
-        bundle: &'b Bundle,
-        grant: &AdminGrant,
-        need: u32,
-    ) -> Result<Verified<'b>, Refusal> {
-        let expect = |approvals| Expect {
-            node: &self.hub.node,
-            fleet: None,
-            domain: &self.hub.domain,
-            signers: &grant.signers,
-            approvals,
-            applied: None,
-            now: jiff::Timestamp::now(),
-        };
-        match bundle.verify(&expect(need)) {
-            Err(bundle::Error::NeedApprovals { have, .. }) if have > 0 => {
-                bundle.verify(&expect(have)).map_err(refusal)
-            }
-            verified => verified.map_err(refusal),
-        }
     }
 
     /// `plan` (0015 §5): verify the bundle as an apply would, and answer the node's own diff
     /// of it. Changes nothing; `detail` is what the audit records of it.
     fn plan(&self, request: &Request, detail: &mut Option<Value>) -> Result<Value, Refusal> {
-        let grant = self
-            .hub
-            .grant(Some(&self.peer.principal))
-            .map_err(|why| Refusal::new(Code::Denied, why))?;
-        if !matches!(grant.role.as_deref(), Some("operator" | "owner")) {
-            return Err(Refusal::new(Code::Denied, "plan needs the operator role"));
-        }
+        let grant = self.operator("plan")?;
         let document = request
             .bundle
             .as_deref()
             .ok_or_else(|| Refusal::new(Code::Invalid, "plan needs a bundle"))?;
-        if !self.writes.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let identity = &self.peer.principal.name;
-            self.hub
-                .emit("limit", json!({"what": "rate", "identity": identity}));
-            return Err(Refusal::new(
-                Code::RateLimited,
-                "more than 10 plans and applies a minute",
-            ));
-        }
+        self.take_write()?;
         let limits = self.hub.limits();
         let bundle = Bundle::parse(document.as_bytes()).map_err(refusal)?;
         let need = limits.approvals_for(grant.approvals);
-        let verified = self.verify(&bundle, &grant, need)?;
+        let verified = self.hub.verify(&bundle, &grant, need, true)?;
         let have = u32::try_from(verified.signers.len()).unwrap_or(u32::MAX);
         let desired = planner::merge_patch(
             &bundle.body.config,
             verified.node_override.unwrap_or(&Value::Null),
         );
-        let (pushable, listen, fleet) = (
-            self.hub.ids.pushable(),
-            self.hub.listen_address(),
-            Map::new(),
-        );
-        let current = Current {
-            local: &pushable.config,
-            fleet: &fleet,
-            listen: listen.as_ref(),
-            login: &self.peer.principal.name,
-        };
-        let scopes = limits.scopes_for(&grant.scopes);
-        let plan = planner::plan(&current, &desired, &scopes, &limits.ceiling)
-            .map_err(|why| Refusal::new(Code::Invalid, why))?;
-        self.hub.ids.check_pushed(&plan.fleet).map_err(|why| {
-            Refusal::new(Code::Invalid, format!("the result does not load: {why}"))
-        })?;
+        let plan = self
+            .hub
+            .plan_of(&desired, &grant, &self.peer.principal.name)?;
         let verdict = match (plan.refused.is_empty(), have >= need) {
             (false, _) => "refused",
             (true, false) => "need-approvals",
@@ -679,6 +715,35 @@ impl Context {
         answer["needs"] = json!({"approvals": need, "have": have});
         answer["confirm_secs"] = (if plan.confirm { 60 } else { 0 }).into();
         Ok(answer)
+    }
+
+    /// The live grant of the session's identity, if its role may `op`: operator or owner.
+    fn operator(&self, op: &str) -> Result<AdminGrant, Refusal> {
+        let grant = self
+            .hub
+            .grant(Some(&self.peer.principal))
+            .map_err(|why| Refusal::new(Code::Denied, why))?;
+        if !matches!(grant.role.as_deref(), Some("operator" | "owner")) {
+            return Err(Refusal::new(
+                Code::Denied,
+                format!("{op} needs the operator role"),
+            ));
+        }
+        Ok(grant)
+    }
+
+    /// A token of the bucket `plan`, `apply` and `rollback` share (0015 §4).
+    fn take_write(&self) -> Result<(), Refusal> {
+        if self.writes.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            return Ok(());
+        }
+        let identity = &self.peer.principal.name;
+        self.hub
+            .emit("limit", json!({"what": "rate", "identity": identity}));
+        Err(Refusal::new(
+            Code::RateLimited,
+            "more than 10 plans and applies a minute",
+        ))
     }
 
     /// One audit entry: a log line, and a line of the audit file (0015 §9), with what the

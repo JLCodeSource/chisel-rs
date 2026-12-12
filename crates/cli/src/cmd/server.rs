@@ -222,6 +222,8 @@ impl ServerArgs {
             (self.admin_max_grant.is_some(), "--admin-max-grant"),
             (self.admin_audit.is_some(), "--admin-audit"),
             (self.admin_limits.is_some(), "--admin-limits"),
+            (self.admin_store.is_some(), "--admin-store"),
+            (self.admin_freeze_file.is_some(), "--admin-freeze-file"),
             (self.require_pq, "--require-pq"),
         ]);
         used.extend(self.quic_flags());
@@ -393,6 +395,8 @@ fn config(
     }
     config.admin_audit = args.admin_audit.clone().unwrap_or_default();
     config.admin_limits = args.admin_limits.clone().unwrap_or_default();
+    config.admin_store = args.admin_store.clone().unwrap_or_default();
+    config.admin_freeze_file = args.admin_freeze_file.clone().unwrap_or_default();
     config.quic = args.quic;
     config.quic_advertise = args.quic_advertise.clone().unwrap_or_default();
     config.vpn_pool = args.vpn_pool.clone();

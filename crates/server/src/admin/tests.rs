@@ -98,6 +98,7 @@ fn settings(audit: &str, limits: Option<&File>) -> Settings {
         limits: limits.map(|l| l.path().to_owned()),
         store: audit.replace(".admin-audit.jsonl", ".fleet.d"),
         freeze: None,
+        log: crate::log::stderr(),
     }
 }
 
