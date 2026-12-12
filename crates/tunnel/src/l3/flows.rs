@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
-use super::header::{ICMP, ICMPV6, Parsed, TCP, Tuple};
+use super::header::{IcmpTypes, Parsed, TCP, Tuple};
 
 /// The table's bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,7 +81,9 @@ impl FlowTable {
     pub fn inbound(&mut self, packet: &Parsed, now: Instant) -> bool {
         let (key, refresh) = match (packet.quoted, packet.icmp) {
             (Some(quoted), _) => (quoted, false),
-            (None, Some((ty, _))) if !is_echo_reply(packet.src.is_ipv6(), ty) => return false,
+            (None, Some((ty, _))) if ty != IcmpTypes::of(packet.src.is_ipv6()).reply => {
+                return false;
+            }
             _ => (
                 Tuple {
                     proto: packet.proto,
@@ -154,18 +156,13 @@ impl FlowTable {
     }
 }
 
-fn is_echo_reply(v6: bool, ty: u8) -> bool {
-    ty == if v6 { 129 } else { 0 }
-}
-
 /// The flow a packet from the peer belongs to; none for an ICMP message that is not an echo
 /// request.
 fn outbound_key(packet: &Parsed) -> Option<Tuple> {
-    let v6 = packet.src.is_ipv6();
-    let echo_request = if v6 { 128 } else { 8 };
-    match (packet.proto, packet.icmp) {
-        (ICMP, Some((ty, _))) | (ICMPV6, Some((ty, _))) if ty != echo_request => return None,
-        _ => {}
+    if let Some((ty, _)) = packet.icmp
+        && ty != IcmpTypes::of(packet.src.is_ipv6()).request
+    {
+        return None;
     }
     Some(Tuple {
         proto: packet.proto,

@@ -13,6 +13,37 @@ pub const ICMP: u8 = 1;
 /// ICMPv6's next-header number (IPv6 only).
 pub const ICMPV6: u8 = 58;
 
+/// The ICMP message types the engine tells apart, for one IP family.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct IcmpTypes {
+    pub request: u8,
+    pub reply: u8,
+    /// Errors that quote the packet that caused them (path-MTU discovery and unreachables).
+    pub errors: &'static [u8],
+    /// Everything a session carries by default: echo and `errors`.
+    pub allowed: &'static [u8],
+}
+
+const ICMP4_TYPES: IcmpTypes = IcmpTypes {
+    request: 8,
+    reply: 0,
+    errors: &[3, 11],
+    allowed: &[0, 8, 3, 11],
+};
+
+const ICMP6_TYPES: IcmpTypes = IcmpTypes {
+    request: 128,
+    reply: 129,
+    errors: &[1, 2, 3, 4],
+    allowed: &[128, 129, 1, 2, 3, 4],
+};
+
+impl IcmpTypes {
+    pub(super) fn of(v6: bool) -> &'static IcmpTypes {
+        if v6 { &ICMP6_TYPES } else { &ICMP4_TYPES }
+    }
+}
+
 /// Why a packet was dropped. Each is counted on its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DropReason {
@@ -95,21 +126,21 @@ pub struct Tuple {
 
 /// Validates `packet`'s header (§6.1): bounded work, no checksum.
 pub fn parse(packet: &[u8]) -> Result<Parsed, DropReason> {
-    let (v6, src, dst, proto, l4_offset) = match packet.first().map(|b| b >> 4) {
+    let ip = match packet.first().map(|b| b >> 4) {
         Some(4) => ipv4(packet)?,
         Some(6) => ipv6(packet)?,
         _ => return Err(DropReason::Malformed),
     };
-    let upper = upper(v6, proto, &packet[l4_offset..])?;
+    let upper = upper(ip.v6, ip.proto, &packet[ip.l4_offset..])?;
     Ok(Parsed {
-        src,
-        dst,
-        proto,
+        src: ip.src,
+        dst: ip.dst,
+        proto: ip.proto,
         src_port: upper.ports.0,
         dst_port: upper.ports.1,
         icmp: upper.icmp,
         quoted: upper.quoted,
-        l4_offset,
+        l4_offset: ip.l4_offset,
     })
 }
 
@@ -122,7 +153,14 @@ const ROUTING: u8 = 43;
 const FRAGMENT: u8 = 44;
 const DESTINATION: u8 = 60;
 
-type Header = (bool, IpAddr, IpAddr, u8, usize);
+/// What the IP header gives the upper layer's parser.
+struct Header {
+    v6: bool,
+    src: IpAddr,
+    dst: IpAddr,
+    proto: u8,
+    l4_offset: usize,
+}
 
 fn ipv4(packet: &[u8]) -> Result<Header, DropReason> {
     if packet.len() < 20 {
@@ -142,11 +180,19 @@ fn ipv4(packet: &[u8]) -> Result<Header, DropReason> {
     }
     let src = IpAddr::from(<[u8; 4]>::try_from(&packet[12..16]).expect("4 bytes"));
     let dst = IpAddr::from(<[u8; 4]>::try_from(&packet[16..20]).expect("4 bytes"));
-    Ok((false, src, dst, packet[9], 20))
+    Ok(Header {
+        v6: false,
+        src,
+        dst,
+        proto: packet[9],
+        l4_offset: 20,
+    })
 }
 
 fn ipv6(packet: &[u8]) -> Result<Header, DropReason> {
-    if packet.len() < 40 || usize::from(u16::from_be_bytes([packet[4], packet[5]])) != packet.len() - 40 {
+    if packet.len() < 40
+        || usize::from(u16::from_be_bytes([packet[4], packet[5]])) != packet.len() - 40
+    {
         return Err(DropReason::Malformed);
     }
     let src = IpAddr::from(<[u8; 16]>::try_from(&packet[8..24]).expect("16 bytes"));
@@ -160,7 +206,9 @@ fn ipv6(packet: &[u8]) -> Result<Header, DropReason> {
             HOP_BY_HOP if walked > 0 => return Err(DropReason::Malformed),
             HOP_BY_HOP | DESTINATION => {
                 walked += 1;
-                let head = packet.get(offset..offset + 2).ok_or(DropReason::Malformed)?;
+                let head = packet
+                    .get(offset..offset + 2)
+                    .ok_or(DropReason::Malformed)?;
                 let len = (usize::from(head[1]) + 1) * 8;
                 if walked > MAX_EXTENSION_HEADERS || offset + len > packet.len() {
                     return Err(DropReason::Malformed);
@@ -168,7 +216,15 @@ fn ipv6(packet: &[u8]) -> Result<Header, DropReason> {
                 next = head[0];
                 offset += len;
             }
-            _ => return Ok((true, src, dst, next, offset)),
+            _ => {
+                return Ok(Header {
+                    v6: true,
+                    src,
+                    dst,
+                    proto: next,
+                    l4_offset: offset,
+                });
+            }
         }
     }
 }
@@ -219,20 +275,20 @@ fn upper(v6: bool, proto: u8, data: &[u8]) -> Result<Upper, DropReason> {
         _ if is_icmp(v6, proto) => {
             short(if v6 { 4 } else { 8 })?;
             let (ty, code) = (data[0], data[1]);
-            let (request, reply, errors): (u8, u8, &[u8]) = if v6 {
-                (128, 129, &[1, 2, 3, 4])
-            } else {
-                (8, 0, &[3, 4, 11, 12])
-            };
+            let kinds = IcmpTypes::of(v6);
             let mut upper = Upper {
                 icmp: Some((ty, code)),
                 ..Upper::default()
             };
-            if ty == request || ty == reply {
+            if ty == kinds.request || ty == kinds.reply {
                 short(8)?;
                 let id = be16(data, 4);
-                upper.ports = if ty == request { (id, 0) } else { (0, id) };
-            } else if errors.contains(&ty) && data.len() >= 8 {
+                upper.ports = if ty == kinds.request {
+                    (id, 0)
+                } else {
+                    (0, id)
+                };
+            } else if kinds.errors.contains(&ty) && data.len() >= 8 {
                 upper.quoted = quoted(&data[8..]);
             }
             Ok(upper)
@@ -262,10 +318,10 @@ fn quoted(data: &[u8]) -> Option<Tuple> {
     let (src_port, dst_port) = match proto {
         TCP | UDP if l4.len() >= 4 => (be16(l4, 0), be16(l4, 2)),
         _ if is_icmp(v6, proto) && l4.len() >= 6 => {
-            let id = be16(l4, 4);
-            match (v6, l4[0]) {
-                (false, 8) | (true, 128) => (id, 0),
-                (false, 0) | (true, 129) => (0, id),
+            let (id, kinds) = (be16(l4, 4), IcmpTypes::of(v6));
+            match l4[0] {
+                ty if ty == kinds.request => (id, 0),
+                ty if ty == kinds.reply => (0, id),
                 _ => return None,
             }
         }
@@ -315,15 +371,10 @@ impl Protocols {
 
     /// Whether the session carries `packet`'s protocol (and ICMP type).
     pub fn check(&self, packet: &Parsed) -> Result<(), DropReason> {
-        let v6 = packet.src.is_ipv6();
-        let icmp_types: &[u8] = if v6 {
-            &[1, 2, 3, 4, 128, 129]
-        } else {
-            &[0, 3, 8, 11]
-        };
+        let allowed = IcmpTypes::of(packet.src.is_ipv6()).allowed;
         match (packet.proto, packet.icmp) {
             (TCP | UDP, _) => Ok(()),
-            (_, Some((ty, _))) if icmp_types.contains(&ty) => Ok(()),
+            (_, Some((ty, _))) if allowed.contains(&ty) => Ok(()),
             (_, Some(_)) => Err(DropReason::Protocol),
             (proto, None) if self.extra.contains(&proto) => Ok(()),
             _ => Err(DropReason::Protocol),

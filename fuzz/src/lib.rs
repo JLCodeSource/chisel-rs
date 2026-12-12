@@ -14,7 +14,8 @@ use chisel_tunnel::udp::{Encoder, Packet, read_packet};
 
 mod v03;
 pub use v03::{
-    chain, extensions, identities, l3_packets, mappings_wire, vpn_allow, vpn_flow, vpn_packets, vpn_setup,
+    chain, extensions, identities, l3_packets, mappings_wire, vpn_allow, vpn_flow, vpn_packets,
+    vpn_setup,
 };
 
 /// libFuzzer's entry-point macro, for `fuzz_targets/`.

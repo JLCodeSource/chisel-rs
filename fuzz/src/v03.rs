@@ -319,7 +319,10 @@ pub fn l3_packets(data: &[u8]) {
         if toward_peer {
             let _ = engine.to_peer(packet, now, |p| p.dst_port == 22);
         } else if let Ok(parsed) = engine.from_peer(packet) {
-            assert!(sources.allows(parsed.src), "a source that was not assigned passed");
+            assert!(
+                sources.allows(parsed.src),
+                "a source that was not assigned passed"
+            );
             engine.record_outbound(&parsed, now);
             if matches!(parsed.proto, 6 | 17) {
                 let reply = mirror(packet, &parsed);
@@ -339,7 +342,11 @@ pub fn l3_packets(data: &[u8]) {
 /// `packet` with its addresses and ports swapped: what the other end sends back.
 fn mirror(packet: &[u8], parsed: &chisel_tunnel::l3::Parsed) -> Vec<u8> {
     let mut reply = packet.to_vec();
-    let (a, b, width) = if parsed.src.is_ipv4() { (12, 16, 4) } else { (8, 24, 16) };
+    let (a, b, width) = if parsed.src.is_ipv4() {
+        (12, 16, 4)
+    } else {
+        (8, 24, 16)
+    };
     for i in 0..width {
         reply.swap(a + i, b + i);
     }
