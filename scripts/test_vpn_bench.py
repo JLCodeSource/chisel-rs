@@ -266,6 +266,15 @@ class ChiselModes(unittest.TestCase):
         server, client = self.commands("vpn-tun", "offload")
         self.assertEqual((server, client), self.commands("vpn-tun"))
 
+    def test_the_tun_variants_say_how_the_device_is_opened_and_its_mtu(self):
+        # crs-obsp: offloaded frames at the usual MTU, and with a jumbo MTU, each against the
+        # plain device.
+        self.assertEqual(vb.tun_options(""), (False, 1400))
+        self.assertEqual(vb.tun_options("offload"), (True, 1400))
+        self.assertEqual(vb.tun_options("jumbo"), (True, 9000))
+        names = [c.name for c in vb.contenders()]
+        self.assertIn("chisel-rs vpn-tun +jumbo", names)
+
     def test_the_tun_identity_fixes_the_address_the_device_gets(self):
         ids = vb.identities_json("ssh-ed25519 AAAA key", "10.98.0.1", address4="100.64.0.2")
         self.assertEqual(ids["bench"]["vpn"]["address4"], "100.64.0.2")
