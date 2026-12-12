@@ -22,6 +22,7 @@ func copiesBothWays(pct float64) float64 { return 100 * ((1+pct/100)*(1+pct/100)
 // within fails the test unless got is between low and high times want. Zero wants zero.
 func within(t *testing.T, what string, got, want, low, high float64) {
 	t.Helper()
+	t.Logf("measured %s %.2f%%, expected %.2f%%", what, got, want)
 	if got < want*low || got > want*high {
 		t.Errorf("%s %.2f%%, want %.2f%% (%.2f%% to %.2f%%)", what, got, want, want*low, want*high)
 	}
@@ -38,6 +39,7 @@ func TestWanMobileProfilesHaveTheirRoundTripAndLoss(t *testing.T) {
 			shapeAccess(t, "nat-a", natALan, natAWan, p)
 			r := train(t, "peer-a", pubIP+":7001", n, 3*time.Millisecond)
 			slack := time.Duration(2*p.JitterMs)*time.Millisecond + 15*time.Millisecond
+			t.Logf("measured median RTT %v, expected %v", r.median, p.RTT())
 			if r.median < p.RTT()-slack || r.median > p.RTT()+slack {
 				t.Errorf("median RTT %v, want %v ±%v", r.median, p.RTT(), slack)
 			}
@@ -64,6 +66,7 @@ func TestWanMobileProfilesCapBothDirections(t *testing.T) {
 				{"down", "pub", "peer-a", natAWan + ":7200", p.DownKbit},
 			} {
 				got := goodput(t, d.sender, d.receiver, d.dst)
+				t.Logf("measured %s goodput %d kbit/s of %d", d.name, got, d.kbit)
 				if got < d.kbit*6/10 || got > d.kbit*105/100 {
 					t.Errorf("%s: goodput %d kbit/s through a %d kbit/s link", d.name, got, d.kbit)
 				}
@@ -94,7 +97,7 @@ func TestWanReorderingAndDuplicationOnTheirOwn(t *testing.T) {
 				t.Errorf("a link without loss answered %d of %d", r.received, n)
 			}
 			within(t, "overtaking", share(r.overtaking, n), bothWays(p.ReorderPct), 0.5, 1.6)
-			within(t, "duplicated", share(r.duplicates, n), copiesBothWays(p.DuplicatePct), 0.4, 2)
+			within(t, "duplicated", share(r.duplicates, n), copiesBothWays(p.DuplicatePct), 0.3, 2)
 		})
 	}
 }

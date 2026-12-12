@@ -51,8 +51,9 @@ func ByName(name string) (Profile, bool) {
 // RTT is the round trip a packet and its reply suffer in an idle link, without jitter.
 func (p Profile) RTT() time.Duration { return 2 * time.Duration(p.DelayMs) * time.Millisecond }
 
-// NetemArgs are the arguments that follow `netem` for this profile. Reordering takes a
-// correlation of 50%, and needs the delay, as netem does.
+// NetemArgs are the arguments that follow `netem` for this profile. Reordering needs the delay,
+// as netem does, and takes no correlation: netem's correlated random number is bunched around
+// the middle of its range, so with one a few percent of reordering never happens.
 func (p Profile) NetemArgs() []string {
 	args := []string{"delay", fmt.Sprintf("%dms", p.DelayMs)}
 	if p.JitterMs > 0 {
@@ -62,7 +63,7 @@ func (p Profile) NetemArgs() []string {
 		args = append(args, "loss", pct(p.LossPct))
 	}
 	if p.ReorderPct > 0 {
-		args = append(args, "reorder", pct(p.ReorderPct), "50%")
+		args = append(args, "reorder", pct(p.ReorderPct))
 	}
 	if p.DuplicatePct > 0 {
 		args = append(args, "duplicate", pct(p.DuplicatePct))
