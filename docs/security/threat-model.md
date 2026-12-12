@@ -216,10 +216,17 @@ opt-in by flag and grant, no password or certificate-only admins, `describe`, `c
 and `watch`, and the audit file; **the bundle format and its verify** (crs-rdqf.2); and **`plan` with the
 node limits** (crs-rdqf.3): the `--admin-limits` file (scopes, ceilings, an approvals floor,
 `max_grant_days`), reloaded live, and `plan`, which verifies a bundle as an apply will and answers the
-node's own diff. The parts of T-FLEET-3 to 5 that a plan exercises (signature, target, local-only fields,
-scopes, ceilings) and the shared token bucket of T-FLEET-7 are built; nothing changes a node until `apply`
-exists (crs-rdqf.4), so T-FLEET-6 and the rest of 7 are still design. One limit to know: reads are not rate
-limited, and each is audited, so a `reader` can grow the audit file as fast as it can send requests.
+node's own diff; and **apply** (crs-rdqf.4): `apply`, `confirm` and `rollback`, the generation store with
+its atomic swap, the confirm window and its auto-rollback (also at start), one apply at a time, the freeze
+file, local approval through the store's `accept` file, and the audit of every apply, confirm, rollback,
+freeze and revoke. T-FLEET-3 to 8 are built for what a bundle can push today (identities' policy fields
+and the global policy); a pushed listener move is planned but not applied yet, so its confirm-over-the-new-
+address rule (0015 §6) waits for the bead that applies it. Two new local surfaces: the store directory
+(`--admin-store`) holds signed bundles and the pushed policy, private to its owner, and whoever can write
+its `accept` file can apply a held bundle, so the store must be no more writable than the identities file;
+the freeze file works by existing, so whoever can create it can stop applies (never start one). One limit
+to know: reads are not rate limited, and each is audited, so a `reader` can grow the audit file as fast as
+it can send requests.
 
 | Id | Threat | Mitigation |
 |---|---|---|
