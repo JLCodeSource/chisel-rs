@@ -174,7 +174,10 @@ generation in force and is replaced by one rename at every step, so a node kille
 restarts on a whole generation: what a cut-short step left is removed at start. The node's own
 identities and policy files are never written; the pushed fields are an overlay on them, loaded by the
 same loader as a start or a `SIGHUP`, so a restart loads exactly what the apply put in force. The last
-five generations are kept. The store is private to its owner (`0700`, `0600`).
+five generations are kept. The store is private to its owner (`0700`, `0600`), and the node refuses
+to start on a store directory its group or others can write, or that it does not own: whoever can
+write the store can put config in force. A stored generation is read for its pushable fields only,
+and one that `current` names but the store has lost stops the start.
 
 **The confirm window.** With `confirm_secs` (at most 3600), the new generation is in force but not yet
 kept: `confirm`, from a session of the identity that applied it, keeps it (`{"generation": 4}`), and
@@ -186,7 +189,9 @@ generation never survives a restart.
 
 **`rollback`** re-applies the previous generation's pushed config as a new generation (`{"generation":
 5, "to": 3, …}`), planned like an apply, so the trail never loses a step. The next bundle builds on it
-(`prev` is the rollback's `applied` hash from `config.get`).
+(`prev` is the rollback's `applied` hash from `config.get`). A generation the store no longer has
+cannot be rolled back to (`invalid`). Under `local-approval` a rollback applies at once, without the
+operator's accept: it only returns to a config that was applied, and so approved, before.
 
 **One at a time.** A second apply, rollback or accept while one runs, or while a generation waits for
 its confirm, is `conflict`. `rollback` shares the token bucket of `plan` and `apply`.
@@ -200,7 +205,8 @@ it was `applied`. `watch` streams `applied`, `confirmed`, `rolled-back` and `pen
 These are local acts: they need no admin, and no admin can undo them.
 
 **Freeze.** While the file `--admin-freeze-file` names exists, the node refuses every `apply` and
-`rollback` (`denied`, "the node is frozen"); reads and plans go on. Its coming and going is audited
+`rollback` (`denied`, "the node is frozen"); reads and plans go on. It fails closed: a dangling link
+there, or a file the node cannot look at, freezes too. Its coming and going is audited
 (`freeze`, `thaw`).
 
 ```bash

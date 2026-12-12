@@ -222,9 +222,14 @@ file, local approval through the store's `accept` file, and the audit of every a
 freeze and revoke. T-FLEET-3 to 8 are built for what a bundle can push today (identities' policy fields
 and the global policy); a pushed listener move is planned but not applied yet, so its confirm-over-the-new-
 address rule (0015 §6) waits for the bead that applies it. Two new local surfaces: the store directory
-(`--admin-store`) holds signed bundles and the pushed policy, private to its owner, and whoever can write
-its `accept` file can apply a held bundle, so the store must be no more writable than the identities file;
-the freeze file works by existing, so whoever can create it can stop applies (never start one). One limit
+(`--admin-store`) holds signed bundles and the pushed policy, and whoever can write it can put config in
+force or apply a held bundle through its `accept` file. The node therefore refuses to start on a store
+directory its group or others can write, or that the node's user does not own; it reads only the pushable
+fields from a stored generation (never a key or an `admin` grant, whatever wrote it); and a generation
+`current` names that is missing stops the start instead of being taken for none. The freeze file works by
+existing and fails closed (a dangling link, or any error but "not found", freezes), so whoever can create it
+can stop applies (never start one). A `rollback` under `local-approval` applies without the operator's
+accept: it only returns to a config that was applied, and so approved, before. One limit
 to know: reads are not rate limited, and each is audited, so a `reader` can grow the audit file as fast as
 it can send requests.
 
