@@ -1,6 +1,7 @@
 """scripts/risk-tier: how much to run locally before a push, from the changed paths (crs-7tgq).
 
-T0 docs, T1 tooling, T2 one crate's (or the GUI frontend's) contained code, T3 everything with
+T0 docs, T1 tooling, T2 one crate's (or the GUI frontend's, or the control plane's) contained code,
+T3 everything with
 `make ratchet` once.
 The tier of a change is the highest tier of its paths, and CI runs the same whatever it says.
 """
@@ -225,22 +226,42 @@ class Commands(unittest.TestCase):
             ("vendor/russh/src/lib.rs", "cargo test --manifest-path vendor/russh/Cargo.toml"),
             ("fuzz/src/lib.rs", "cargo test --manifest-path fuzz/Cargo.toml"),
             ("e2e/main_test.go", "go -C e2e test ./..."),
-            ("apps/control-plane/src/lib.rs", "cargo test --manifest-path apps/control-plane/Cargo.toml"),
         ):
             with self.subTest(path=path):
                 self.assert_runs(commands(path), LOCKED + needle)
 
-    def test_the_control_plane_is_t3_and_runs_its_own_workspace(self):
+    def test_the_control_plane_is_t2_and_runs_only_its_own_workspace(self):
+        # Its own Cargo workspace and lock file, excluded from the root one (decision 0023 §2.2):
+        # nothing the root suite or the ratchet runs builds against it, as for the GUI.
         out = run("apps/control-plane/src/login.rs")
-        self.assertTrue(out.startswith("T3: apps/control-plane/src/login.rs (the control plane"), out)
+        self.assertTrue(out.startswith("T2: apps/control-plane/src/login.rs (contained code in the control plane"), out)
+        for path, expected in (("apps/control-plane/Cargo.toml", "T2"),
+                               ("apps/control-plane/Cargo.lock", "T2"),
+                               ("apps/control-plane/deny.toml", "T2"),
+                               ("apps/control-plane/README.md", "T0")):
+            with self.subTest(path=path):
+                self.assertEqual(tier(path), expected)
         cmds = commands("apps/control-plane/tests/sign_in.rs")
         self.assert_runs(
             cmds,
+            "zizmor",
+            "scripts/commit-lint origin/dev HEAD",
             LOCKED + "cargo fmt --check --manifest-path apps/control-plane/Cargo.toml",
             LOCKED + "cargo clippy --manifest-path apps/control-plane/Cargo.toml --all-targets -- -D warnings",
             LOCKED + "cargo test --manifest-path apps/control-plane/Cargo.toml",
         )
+        self.assert_does_not_run(cmds, "cargo test -p", "make ratchet", "go -C", "unsafe-check", "npm")
+        self.assertEqual([c for c in cmds if c.endswith("cargo test")], [], "the root suite")
+
+    def test_the_control_plane_checks_run_only_when_it_changed(self):
+        cp = "apps/control-plane/src/login.rs"
+        needle = "cargo test --manifest-path apps/control-plane/Cargo.toml"
+        self.assertEqual(tier(cp, "crates/server/src/watch.rs"), "T2")
+        self.assert_runs(commands(cp, "crates/server/src/watch.rs"), needle, "cargo test -p")
+        self.assertEqual(tier(cp, "crates/tunnel/src/ssh.rs"), "T3")
+        self.assert_runs(commands(cp, "crates/tunnel/src/ssh.rs"), needle, "make ratchet")
         self.assert_does_not_run(commands("crates/tunnel/src/ssh.rs"), "apps/control-plane")
+        self.assert_does_not_run(commands("crates/server/src/watch.rs"), "apps/control-plane")
 
     def test_in_ci_nothing_is_locked(self):
         cmds = commands("Cargo.lock", ci="true")
