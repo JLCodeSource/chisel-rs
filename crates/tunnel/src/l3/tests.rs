@@ -694,3 +694,22 @@ fn drop_reasons_have_distinct_names() {
     let names: std::collections::HashSet<_> = DropReason::ALL.iter().map(|r| r.name()).collect();
     assert_eq!(names.len(), DropReason::ALL.len());
 }
+
+#[test]
+fn a_tcp_flow_idle_for_an_hour_still_admits_its_reply() {
+    let mut e = engine();
+    let t = Instant::now();
+    open(&mut e, &tcp4(CLIENT4, 40000, REMOTE4, 22), t);
+    let reply = tcp4(REMOTE4, 22, CLIENT4, 40000);
+    let hour = t + Duration::from_secs(3600);
+    assert!(
+        e.to_peer(&reply, hour, |_| false).is_ok(),
+        "an idle ssh session survives an hour"
+    );
+    // The default is the two-hour floor of RFC 5382: past it the flow is forgotten.
+    let beyond = hour + Duration::from_secs(7200);
+    assert_eq!(
+        e.to_peer(&reply, beyond, |_| false),
+        Err(DropReason::Unsolicited)
+    );
+}
