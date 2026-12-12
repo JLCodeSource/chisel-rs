@@ -82,12 +82,11 @@ const MAX_IP: usize = 65535;
 /// The one's-complement sum of `data` as big-endian words (an odd last byte is padded),
 /// added to `acc`, not folded.
 fn sum(data: &[u8], mut acc: u64) -> u64 {
-    let mut chunks = data.chunks_exact(8);
-    for c in &mut chunks {
-        let v = u64::from_be_bytes(c.try_into().expect("eight bytes"));
+    let (chunks, rest) = data.as_chunks::<8>();
+    for c in chunks {
+        let v = u64::from_be_bytes(*c);
         acc += (v >> 32) + (v & 0xffff_ffff);
     }
-    let rest = chunks.remainder();
     for w in rest.chunks(2) {
         acc += u64::from(u16::from_be_bytes([w[0], *w.get(1).unwrap_or(&0)]));
     }

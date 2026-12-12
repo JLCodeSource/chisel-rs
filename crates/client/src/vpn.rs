@@ -378,6 +378,7 @@ impl PacketDevice {
     }
 
     /// The device's own MTU, `0` when it has not said.
+    #[cfg_attr(not(feature = "vpn"), allow(dead_code))] // the engine reads it
     pub(crate) fn mtu(&self) -> usize {
         self.mtu
     }
