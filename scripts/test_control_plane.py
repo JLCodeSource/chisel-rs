@@ -10,11 +10,11 @@
 - the nightly run tests it whatever changed; the daily `cargo deny` checks its workspace too.
 """
 
-import re
+import json
 import tomllib
 import unittest
 
-from workflow_jobs import ROOT, WORKFLOWS, job, jobs, needs
+from workflow_jobs import ROOT, WORKFLOWS, filter_env, gate_problems, job, jobs, needs
 
 APP = ROOT / "apps" / "control-plane"
 RUST = WORKFLOWS / "rust.yml"
@@ -59,9 +59,8 @@ class Ci(unittest.TestCase):
 
     def test_its_own_filter_job_and_gate(self):
         filt = job(self.text, "control-plane-changes")
-        paths = re.search(r"PATHS: '(\[.+\])'", filt).group(1)
-        for needed in ("apps/control-plane/**", ".github/workflows/rust.yml"):
-            self.assertIn(f'"{needed}"', paths)
+        self.assertEqual(json.loads(filter_env(filt)["PATHS"]),
+                         ["apps/control-plane/**", ".github/workflows/rust.yml"])
         self.assertIn("BEFORE: ${{ github.event.before || github.event.merge_group.base_sha }}", filt,
                       "a push and a merge group are filtered too")
         body = job(self.text, "control-plane")
@@ -69,9 +68,8 @@ class Ci(unittest.TestCase):
         for command in ("cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "cargo test"):
             self.assertIn(command, body)
         self.assertIn("working-directory: apps/control-plane", body)
-        gate = job(self.text, "control-plane-gate")
-        self.assertEqual(sorted(needs(gate)), ["control-plane", "control-plane-changes"])
-        self.assertIn("if: always()", gate)
+        self.assertEqual(gate_problems(self.text, ["control-plane-changes", "control-plane"],
+                                       "control-plane-gate"), [])
 
     def test_the_required_check_waits_for_it(self):
         self.assertIn("control-plane-gate", needs(job(self.text, "required")))
@@ -86,8 +84,8 @@ class Ci(unittest.TestCase):
     def test_cargo_deny_checks_it(self):
         checks = (WORKFLOWS / "checks.yml").read_text()
         self.assertIn("cargo deny --manifest-path apps/control-plane/Cargo.toml check", job(checks, "deny"))
-        paths = re.search(r"PATHS: '(\[.+\])'", job(checks, "deny-changes")).group(1)
-        self.assertIn('"apps/control-plane/deny.toml"', paths)
+        paths = json.loads(filter_env(job(checks, "deny-changes"))["PATHS"])
+        self.assertIn("apps/control-plane/deny.toml", paths)
 
 
 if __name__ == "__main__":
