@@ -552,24 +552,19 @@ impl Vpn {
         if self.l3 == L3Preference::Off {
             return Ok(None);
         }
-        let available = match (agreed.version(l3::CAPABILITY.name), quic) {
-            (None, _) => Err("the server does not offer vpn-l3".to_owned()),
-            (_, None) => Err("not asked for (no --quic)".to_owned()),
+        let available: Result<(), &str> = match (agreed.version(l3::CAPABILITY.name), quic) {
+            (None, _) => Err("the server does not offer vpn-l3"),
+            (_, None) => Err("not asked for (no --quic)"),
             (Some(_), Some(mut quic)) => {
                 let settled = quic.wait_for(|s| !matches!(s, QuicState::Pending));
                 match tokio::time::timeout(crate::quic::DEADLINE, settled).await {
                     Ok(Ok(state)) if matches!(*state, QuicState::Up(_)) => Ok(()),
-                    _ => Err("no QUIC connection is attached".to_owned()),
+                    _ => Err("no QUIC connection is attached"),
                 }
             }
         };
-        let why = available.as_ref().err().map(String::as_str);
-        let mode = l3::request(
-            self.l3,
-            available.as_ref().map(|_| ()).map_err(String::as_str),
-        )
-        .map_err(VpnError::Failed)?;
-        if let (None, Some(why)) = (mode, why) {
+        let mode = l3::request(self.l3, available).map_err(VpnError::Failed)?;
+        if let (None, Err(why)) = (mode, available) {
             info!(self.log, "VPN: {}", l3::fallback_note(why));
         }
         Ok(mode)
