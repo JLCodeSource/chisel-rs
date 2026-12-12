@@ -1,0 +1,309 @@
+//! Decision 0015 §8, §13: the generation store, and a node killed at each step of an apply.
+
+use super::*;
+use serde_json::json;
+
+/// An empty directory for one test.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(tag: &str) -> Dir {
+        let dir = std::env::temp_dir().join(format!("chisel-store-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Dir(dir)
+    }
+
+    fn open(&self) -> (Store, Option<RolledBack>) {
+        Store::open(&self.0).unwrap()
+    }
+
+    /// What is in the directory, sorted.
+    fn listing(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&self.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn at(second: i64) -> Timestamp {
+    Timestamp::from_second(1_800_000_000 + second).unwrap()
+}
+
+fn generation(seq: u64) -> Generation {
+    let config = json!({"identities": {"bob": {"mappings": {"max": seq}}}});
+    Generation {
+        seq,
+        hash: format!("sha256:{seq:064x}"),
+        kind: Kind::Apply,
+        by: "alice".into(),
+        signers: vec!["SHA256:alice".into()],
+        applied: at(seq as i64),
+        config: config.as_object().unwrap().clone(),
+        bundle: Some(format!("{{\"seq\":{seq}}}")),
+    }
+}
+
+/// Build, swap and confirm generation `seq`.
+fn apply(store: &mut Store, seq: u64) {
+    store.build(&generation(seq)).unwrap();
+    store.swap(seq, at(60), "alice").unwrap();
+    store.confirm().unwrap();
+}
+
+#[test]
+fn a_new_store_is_generation_zero() {
+    let dir = Dir::new("new");
+    let (store, rolled_back) = dir.open();
+    assert_eq!(rolled_back, None);
+    assert_eq!(store.state(), &State::default());
+    assert_eq!(store.current().unwrap(), None);
+    assert_eq!(store.generations().unwrap(), Vec::<u64>::new());
+    assert_eq!(store.previous().unwrap(), None);
+}
+
+/// Step 3 builds, step 4 swaps (unconfirmed), and a confirm keeps it, across a restart.
+#[test]
+fn an_apply_builds_swaps_and_confirms() {
+    let dir = Dir::new("apply");
+    let (mut store, _) = dir.open();
+    store.build(&generation(1)).unwrap();
+    assert_eq!(store.state().current, 0, "a build alone changes nothing");
+    store.swap(1, at(60), "alice").unwrap();
+    assert_eq!(
+        store.state(),
+        &State {
+            current: 1,
+            high: 1,
+            unconfirmed: Some(Unconfirmed {
+                prev: 0,
+                until: at(60),
+                by: "alice".into()
+            }),
+        }
+    );
+    assert_eq!(store.confirm().unwrap(), 1);
+    assert_eq!(store.state().unconfirmed, None);
+    assert_eq!(store.previous().unwrap(), Some(0));
+    drop(store);
+
+    let (store, rolled_back) = dir.open();
+    assert_eq!(rolled_back, None);
+    assert_eq!(store.state().current, 1);
+    assert_eq!(store.current().unwrap(), Some(generation(1)));
+}
+
+#[test]
+fn a_swap_names_only_a_built_generation_newer_than_any_before() {
+    let dir = Dir::new("swap-checks");
+    let (mut store, _) = dir.open();
+    assert!(store.swap(1, at(60), "alice").is_err(), "not built");
+    apply(&mut store, 2);
+    store.build(&generation(1)).unwrap_err();
+    assert!(store.swap(2, at(60), "alice").is_err(), "not newer");
+}
+
+/// 0015 §8: the node keeps the last `K` generations.
+#[test]
+fn a_confirm_keeps_the_last_five_generations() {
+    let dir = Dir::new("keep");
+    let (mut store, _) = dir.open();
+    for seq in 1..=7 {
+        apply(&mut store, seq);
+    }
+    assert_eq!(store.generations().unwrap(), vec![3, 4, 5, 6, 7]);
+    assert_eq!(store.previous().unwrap(), Some(6));
+    assert_eq!(store.get(2).unwrap(), None);
+    assert_eq!(store.get(6).unwrap(), Some(generation(6)));
+}
+
+/// A rollback puts the previous generation back and forgets the undone one, but not that its
+/// `seq` was used: the next bundle must be newer still.
+#[test]
+fn a_rollback_returns_to_the_previous_generation() {
+    let dir = Dir::new("rollback");
+    let (mut store, _) = dir.open();
+    apply(&mut store, 1);
+    store.build(&generation(2)).unwrap();
+    store.swap(2, at(60), "alice").unwrap();
+    assert_eq!(store.roll_back().unwrap(), RolledBack { from: 2, to: 1 });
+    assert_eq!(
+        store.state(),
+        &State {
+            current: 1,
+            high: 2,
+            unconfirmed: None
+        }
+    );
+    assert_eq!(store.generations().unwrap(), vec![1]);
+    assert!(store.roll_back().is_err(), "nothing waits for a confirm");
+    assert!(store.confirm().is_err(), "nothing waits for a confirm");
+    drop(store);
+    assert_eq!(dir.open().0.state().high, 2);
+}
+
+/// 0015 §8, §13: a node killed at any step restarts on a valid generation; one that was swapped
+/// in but not confirmed is rolled back, and nothing a cut-short step wrote is left behind.
+#[test]
+fn a_kill_at_each_step_restarts_on_a_consistent_generation() {
+    type Step = fn(&Dir, &mut Store);
+    let steps: [(&str, Step, u64, Option<RolledBack>); 7] = [
+        // Killed while writing generation 2's directory, before its rename.
+        (
+            "mid-build",
+            |dir, _| {
+                let tmp = dir.0.join(".gen-2.tmp");
+                std::fs::create_dir_all(&tmp).unwrap();
+                std::fs::write(tmp.join("generation.json"), b"{\"seq\":").unwrap();
+            },
+            1,
+            None,
+        ),
+        // Killed between steps 3 and 4: built, never named.
+        (
+            "built",
+            |_, store| store.build(&generation(2)).unwrap(),
+            1,
+            None,
+        ),
+        // Killed while writing the new `current`, before its rename.
+        (
+            "mid-swap",
+            |dir, store| {
+                store.build(&generation(2)).unwrap();
+                std::fs::write(dir.0.join(".current.tmp"), b"{\"current\":2").unwrap();
+            },
+            1,
+            None,
+        ),
+        // Killed between steps 4 and 5: in force, unconfirmed.
+        (
+            "swapped",
+            |_, store| {
+                store.build(&generation(2)).unwrap();
+                store.swap(2, at(60), "alice").unwrap();
+            },
+            1,
+            Some(RolledBack { from: 2, to: 1 }),
+        ),
+        // Killed while writing the confirmed `current`.
+        (
+            "mid-confirm",
+            |dir, store| {
+                store.build(&generation(2)).unwrap();
+                store.swap(2, at(60), "alice").unwrap();
+                std::fs::write(dir.0.join(".current.tmp"), b"{\"current\":2,\"high\":2}").unwrap();
+            },
+            1,
+            Some(RolledBack { from: 2, to: 1 }),
+        ),
+        // Killed after a rollback renamed `current`, before it removed the undone directory.
+        (
+            "mid-rollback",
+            |dir, store| {
+                store.build(&generation(2)).unwrap();
+                let state = std::fs::read(dir.0.join("current")).unwrap();
+                store.swap(2, at(60), "alice").unwrap();
+                std::fs::write(dir.0.join("current"), state).unwrap();
+            },
+            1,
+            None,
+        ),
+        // Killed after the confirm.
+        (
+            "confirmed",
+            |_, store| {
+                store.build(&generation(2)).unwrap();
+                store.swap(2, at(60), "alice").unwrap();
+                store.confirm().unwrap();
+            },
+            2,
+            None,
+        ),
+    ];
+    for (step, kill, current, rolled_back) in steps {
+        let dir = Dir::new(&format!("kill-{step}"));
+        let (mut store, _) = dir.open();
+        apply(&mut store, 1);
+        kill(&dir, &mut store);
+        drop(store);
+
+        let (store, recovered) = dir.open();
+        assert_eq!(recovered, rolled_back, "{step}");
+        assert_eq!(store.state().current, current, "{step}");
+        assert_eq!(store.state().unconfirmed, None, "{step}");
+        assert_eq!(
+            store.current().unwrap(),
+            Some(generation(current)),
+            "{step}"
+        );
+        let generations: Vec<u64> = (1..=current).collect();
+        assert_eq!(store.generations().unwrap(), generations, "{step}");
+        let names: Vec<String> = generations.iter().map(|g| format!("gen-{g}")).collect();
+        let mut expected = vec!["current".to_owned()];
+        expected.extend(names);
+        assert_eq!(
+            dir.listing(),
+            expected,
+            "{step}: nothing half-written is left"
+        );
+        // And the store goes on from there.
+        drop(store);
+        let (mut store, _) = dir.open();
+        apply(&mut store, 3);
+        assert_eq!(store.state().current, 3, "{step}");
+    }
+}
+
+/// `apply: "local-approval"`: a held bundle survives a restart until it is released.
+#[test]
+fn a_held_bundle_survives_a_restart_until_released() {
+    let dir = Dir::new("pending");
+    let (store, _) = dir.open();
+    let pending = Pending {
+        seq: 4,
+        hash: "sha256:4".into(),
+        by: "alice".into(),
+        bundle: "{}".into(),
+        confirm_secs: 60,
+    };
+    store.hold(&pending).unwrap();
+    drop(store);
+    let (store, _) = dir.open();
+    assert_eq!(store.pending().unwrap(), Some(pending));
+    store.release().unwrap();
+    assert_eq!(store.pending().unwrap(), None);
+}
+
+/// A `current` that does not parse is not guessed at: the open fails, naming it.
+#[test]
+fn a_damaged_current_fails_the_open() {
+    let dir = Dir::new("damaged");
+    std::fs::create_dir_all(&dir.0).unwrap();
+    std::fs::write(dir.0.join("current"), b"nonsense").unwrap();
+    let error = Store::open(&dir.0).unwrap_err();
+    assert!(error.contains("current"), "{error}");
+}
+
+/// The store holds signed bundles and the node's pushed policy: private to its owner.
+#[cfg(unix)]
+#[test]
+fn the_store_is_private_to_its_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Dir::new("private");
+    let (mut store, _) = dir.open();
+    apply(&mut store, 1);
+    let mode = |path: PathBuf| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(dir.0.clone()), 0o700);
+    assert_eq!(mode(dir.0.join("gen-1")), 0o700);
+    assert_eq!(mode(dir.0.join("gen-1/generation.json")), 0o600);
+    assert_eq!(mode(dir.0.join("current")), 0o600);
+}

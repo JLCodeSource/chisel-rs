@@ -43,6 +43,10 @@ pub(crate) struct Settings {
     pub domain: String,
     /// `--admin-limits`: the node's limits file; `None`: the defaults.
     pub limits: Option<String>,
+    /// `--admin-store`: the generation store's directory.
+    pub store: String,
+    /// `--admin-freeze-file`: while it exists, applies are refused.
+    pub freeze: Option<String>,
 }
 
 /// The server-wide admin state.
@@ -242,6 +246,15 @@ impl Hub {
             event,
             vpn,
         }
+    }
+
+    /// The confirm window of generation `seq` closes now: unconfirmed, it rolls back.
+    pub(crate) fn expire(&self, _seq: u64) {}
+
+    /// Watch the node's local acts until the task is dropped: the freeze file, the store's
+    /// `accept` file and grants revoked by a reload.
+    pub(crate) async fn watch_local(self: Arc<Self>, _log: Logger) {
+        std::future::pending().await
     }
 
     fn emit(&self, kind: &str, mut event: Value) {

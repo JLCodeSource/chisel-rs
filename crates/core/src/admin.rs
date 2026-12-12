@@ -134,6 +134,10 @@ pub struct Request {
     /// `plan`: the bundle document, as text, so its bytes are the ones signed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle: Option<String>,
+    /// `apply`: keep the previous generation, and roll back unless a `confirm` arrives within
+    /// this many seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_secs: Option<u64>,
 }
 
 /// Why a request was refused: the stable codes of 0015 §4.
