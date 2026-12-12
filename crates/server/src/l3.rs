@@ -29,6 +29,44 @@ pub(crate) type Granted = Arc<Mutex<Option<Ipv6Addr>>>;
 /// The sessions with a lane, by their address.
 type Peers = Arc<Mutex<HashMap<Ipv6Addr, Peer>>>;
 
+/// A session's hold on its address: the device's packets for it queue here until its lane
+/// serves them.
+pub(crate) struct Claim {
+    address: Ipv6Addr,
+    queued: mpsc::Receiver<Vec<u8>>,
+    peers: Peers,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.peers.lock().unwrap().remove(&self.address);
+    }
+}
+
+/// One session's L3 mode, shared by its requests and its streams.
+#[derive(Clone, Default)]
+pub(crate) struct SessionL3(Arc<Mutex<Option<Claim>>>);
+
+impl SessionL3 {
+    /// Whether the session may set the VPN up again, letting go of what it holds.
+    pub(crate) fn renew(&self) -> bool {
+        *self.0.lock().unwrap() = None;
+        true
+    }
+
+    pub(crate) fn hold(&self, claim: Claim) {
+        *self.0.lock().unwrap() = Some(claim);
+    }
+
+    /// The claim for the session's lane.
+    pub(crate) fn take(&self) -> Option<Claim> {
+        self.0.lock().unwrap().take()
+    }
+}
+
+/// The session's own end of [`SessionL3`].
+pub(crate) struct Owned(pub(crate) SessionL3);
+
 struct Peer {
     session: u32,
     packets: mpsc::Sender<Vec<u8>>,
@@ -62,6 +100,21 @@ impl Hub {
     /// The device's own MTU, when it has said one.
     pub(crate) fn mtu(&self) -> Option<usize> {
         Some(self.device.mtu()).filter(|mtu| *mtu > 0)
+    }
+
+    /// Claim `address` for one session.
+    pub(crate) fn claim(&self, address: Ipv6Addr) -> Option<Claim> {
+        let (packets, queued) = mpsc::channel(SESSION_QUEUE);
+        let peer = Peer {
+            session: 0,
+            packets,
+        };
+        self.peers.lock().unwrap().insert(address, peer);
+        Some(Claim {
+            address,
+            queued,
+            peers: self.peers.clone(),
+        })
     }
 
     /// Hands `packet` to the device; a full queue drops it, as a router would.
@@ -152,4 +205,68 @@ async fn route(device: PacketDevice, peers: Peers) {
 fn destination(packet: &[u8]) -> Option<Ipv6Addr> {
     let bytes: [u8; 16] = packet.get(24..40)?.try_into().ok()?;
     (packet[0] >> 4 == 6).then(|| Ipv6Addr::from(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::packet_device;
+
+    fn address() -> Ipv6Addr {
+        "fd00::2".parse().unwrap()
+    }
+
+    /// An IPv6 header alone, to `dst`: all the device's reader looks at.
+    fn ipv6_to(dst: Ipv6Addr) -> Vec<u8> {
+        let mut packet = vec![0u8; 40];
+        packet[0] = 0x60;
+        packet[24..].copy_from_slice(&dst.octets());
+        packet
+    }
+
+    /// Two sessions of one identity have the same address: the second gets no claim, and the
+    /// first keeps the device's packets.
+    #[tokio::test]
+    async fn an_address_has_one_claim_at_a_time() {
+        let (device, end) = packet_device(4);
+        let hub = Hub::start(device);
+        let mut first = hub.claim(address()).expect("free");
+        assert!(hub.claim(address()).is_none(), "taken");
+        let packet = ipv6_to(address());
+        end.to_tunnel.send(packet.clone()).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), first.queued.recv()).await;
+        assert_eq!(got.expect("in time"), Some(packet));
+        drop(first);
+        assert!(hub.claim(address()).is_some(), "free again");
+    }
+
+    /// A session has one lane: once it is taken, no setup may grant another.
+    #[tokio::test]
+    async fn a_session_is_granted_l3_once() {
+        let (device, _end) = packet_device(4);
+        let hub = Hub::start(device);
+        let session = SessionL3::default();
+        assert!(session.renew());
+        session.hold(hub.claim(address()).expect("free"));
+        assert!(session.renew(), "set up again before its lane");
+        session.hold(hub.claim(address()).expect("the old claim was let go"));
+        let _lane = session.take().expect("held");
+        assert!(session.take().is_none(), "one lane");
+        assert!(!session.renew(), "no second grant");
+    }
+
+    /// A session that ends before its lane opens frees its address.
+    #[tokio::test]
+    async fn the_end_of_a_session_frees_its_address() {
+        let (device, _end) = packet_device(4);
+        let hub = Hub::start(device);
+        let session = SessionL3::default();
+        let owner = Owned(session.clone());
+        session.hold(hub.claim(address()).expect("free"));
+        drop(owner);
+        assert!(hub.claim(address()).is_some(), "freed");
+        assert!(session.take().is_none());
+    }
 }

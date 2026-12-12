@@ -2326,6 +2326,42 @@ async fn l3_answers_an_oversize_packet_with_packet_too_big() {
     l3.server.close();
 }
 
+/// A second session of an identity has the first one's address: it gets no L3 mode, and
+/// the first keeps its packets.
+#[tokio::test]
+async fn a_second_session_of_an_identity_gets_no_l3() {
+    use chisel_client::vpn::{L3Mode, L3Preference};
+    let mut l3 = l3_session().await;
+    let (device, _end) = packet_device(16);
+    let (log, _) = sink();
+    let mut vpn = VpnConfig::new(device);
+    vpn.l3 = L3Preference::Auto;
+    let mut config = vpn_client_config(
+        l3.server.local_addr().unwrap(),
+        l3.server.fingerprint(),
+        &l3.key,
+        vpn,
+    );
+    config.quic = true;
+    config.log = Some(log);
+    let second = Client::new(config).unwrap();
+    second.start().await.unwrap();
+    assert_eq!(
+        vpn_outcome(&second).await.expect("granted").mode,
+        L3Mode::Stream
+    );
+    logged(&l3.server_lines, "vpn: L3 unavailable: another session").await;
+    let out = udp6((&l3.address, 1000), ("2001:db8::1", 53), 10);
+    l3.at_client.to_tunnel.send(out.clone()).await.unwrap();
+    assert_eq!(delivered(&mut l3.at_server).await, out);
+    let back = udp6(("2001:db8::1", 53), (&l3.address, 1000), 10);
+    l3.at_server.to_tunnel.send(back.clone()).await.unwrap();
+    assert_eq!(delivered(&mut l3.at_client).await, back);
+    second.close();
+    l3.client.close();
+    l3.server.close();
+}
+
 /// 0019 §6: a reload that takes `vpn.l3` away closes the lane.
 #[tokio::test]
 async fn a_reload_that_withdraws_l3_closes_the_lane() {
