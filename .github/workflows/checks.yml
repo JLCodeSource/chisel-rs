@@ -13,8 +13,8 @@ name: Checks
 #     (Monday 04:41) and by hand;
 #   * CodeQL (Analyze, one job per language): merge queue, pull requests, pushes to main and dev,
 #     and weekly (Monday 04:27); the only job with `security-events: write`;
-#   * the GUI frontend (apps/gui): merge queue, pull requests, pushes to any branch that touch
-#     it, and by hand.
+#   * the GUI frontend (apps/gui): merge queue (filtered from the group's base), pull requests,
+#     pushes to any branch that touch it, and by hand.
 on:
   # GitHub's merge queue tests queued PRs combined with dev (crs-mergequeue).
   merge_group:
@@ -318,7 +318,7 @@ jobs:
       - id: filter
         env:
           EVENT: ${{ github.event_name }}
-          BEFORE: ${{ github.event.before }}
+          BEFORE: ${{ github.event.before || github.event.merge_group.base_sha }}
           PATHS: '["apps/gui/**", ".github/workflows/checks.yml"]'
         run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
 
