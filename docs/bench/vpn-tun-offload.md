@@ -8,7 +8,8 @@ paced by the per-packet round trip through the TUN, not by CPU.
 **Result.** The device's MTU is the lever: with the TUN at 9000 the stack's TCP carries 8960-byte
 segments, so the same bytes cross the engine, the queues and the TUN in about a sixth of the
 packets, and download goes from about 0.95 to about 5.2 Gbit/s. Offloaded frames alone (the MTU left
-at 1400) add about 15%, because each frame carries up to 64 KiB but the stack still builds and
+at 1400) add about 15% on the laptop and nothing measurable for download on the GitHub runners
+(see the runner table), because each frame carries up to 64 KiB but the stack still builds and
 parses 1360-byte segments. Both are off unless the launcher asks (see below).
 
 ## Method
@@ -31,6 +32,23 @@ and at MTU 65000 plain 3751 and 5800, offloaded 3586 and 5253: past the TUN's us
 segments no longer help, and offload adds nothing once the MTU is large. The numbers on a
 GitHub-hosted runner differ (4 vCPU, shared); run the Bench-VPN workflow for the rows
 `chisel-rs vpn-tun`, `+offload` and `+jumbo`.
+
+## GitHub-hosted runners (2026-12-12)
+
+The Bench-VPN job (`nightly.yml`, job `vpn-bench`, profile `lan`, 5 s each way) dispatched three
+times on this branch, `ubuntu-24.04` runners (4 vCPU, shared); all three runs succeeded (runs
+48939466238, 48939472951 and 48939479524). The laptop's plain row (952) and the earlier runner
+profile's (about 1200) are not comparable with each other; compare rows within a column.
+
+| Row | Download Mbit/s (3 runs) | median | Upload Mbit/s (3 runs) | median |
+|---|---|---:|---|---:|
+| `vpn-tun` (plain, MTU 1400) | 529, 774, 737 | **737** | 1586, 2590, 2389 | **2389** |
+| `+offload` (MTU 1400) | 518, 667, 671 | **667** | 1891, 2872, 2705 | **2705** |
+| `+jumbo` (offload, MTU 9000) | 2729, 3960, 3608 | **3608** | 3246, 5247, 4759 | **4759** |
+
+On the runners the MTU is again the lever (about 5x download, 2x upload), while offload alone
+does not move download beyond the run-to-run noise (about +13% upload). Runner numbers are lower
+than the laptop's: the runner has 4 shared vCPUs for the client, server and peer.
 
 ## What was built
 
