@@ -146,6 +146,12 @@ pub struct Config {
     /// The node's admin limits file (decision 0015 §7): the scopes, ceilings and approvals
     /// that bound every admin; empty: the defaults. Reloaded when it changes. Needs `admin`.
     pub admin_limits: String,
+    /// The node's generation store (decision 0015 §8), a directory of applied bundles;
+    /// empty: beside the identities file, `<identities>.fleet.d`. Needs `admin`.
+    pub admin_store: String,
+    /// While this file exists the node refuses every apply (decision 0015 §7); empty: no
+    /// freeze file. Needs `admin`.
+    pub admin_freeze_file: String,
     /// The extensions this binary registers (decision 0016 §3). Registered ones are checked;
     /// only those named in `enabled_extensions` run. Needs the `ext` feature.
     #[cfg(feature = "ext")]
@@ -214,6 +220,8 @@ impl std::fmt::Debug for Config {
             .field("admin_max_grant", &self.admin_max_grant)
             .field("admin_audit", &self.admin_audit)
             .field("admin_limits", &self.admin_limits)
+            .field("admin_store", &self.admin_store)
+            .field("admin_freeze_file", &self.admin_freeze_file)
             .field("quic", &self.quic)
             .field("quic_advertise", &self.quic_advertise);
         #[cfg(feature = "ext")]
@@ -274,6 +282,8 @@ impl Default for Config {
             admin_max_grant: ADMIN_MAX_GRANT,
             admin_audit: String::new(),
             admin_limits: String::new(),
+            admin_store: String::new(),
+            admin_freeze_file: String::new(),
             #[cfg(feature = "ext")]
             extensions: Vec::new(),
             #[cfg(feature = "ext")]
@@ -869,7 +879,7 @@ impl Server {
         }
         let mappings = mappings_hub(&config, audit.clone());
         let joins = joins(&config, identities.as_ref(), &log)?;
-        let admin = admin_hub(&config, &key, identities.as_ref())?;
+        let admin = admin_hub(&config, &key, identities.as_ref(), &log)?;
         let backend = non_empty(&config.backend)
             .map(http::Backend::parse)
             .transpose()
@@ -1079,7 +1089,11 @@ impl Server {
             );
             let warnings = tokio::spawn(admin.clone().warn_hourly(self.log.clone()));
             let limits = tokio::spawn(admin.clone().watch_limits(self.log.clone()));
-            offer_tasks.lock().unwrap().extend([warnings, limits]);
+            let local = tokio::spawn(admin.clone().watch_local(self.log.clone()));
+            offer_tasks
+                .lock()
+                .unwrap()
+                .extend([warnings, limits, local]);
         }
         if let Some(quic) = &quic {
             info!(self.log, "QUIC listening on udp://{}", quic.local_addr());
@@ -1426,6 +1440,7 @@ fn admin_hub(
     config: &Config,
     key: &HostKey,
     identities: Option<&Arc<Identities>>,
+    log: &Logger,
 ) -> Result<Option<Arc<crate::admin::Hub>>, Error> {
     let Some(identities) = identities.filter(|_| config.admin) else {
         return Ok(None);
@@ -1440,6 +1455,12 @@ fn admin_hub(
         audit,
         domain: config.extension_domain.clone(),
         limits: non_empty(&config.admin_limits).map(str::to_owned),
+        store: match non_empty(&config.admin_store) {
+            Some(path) => path.to_owned(),
+            None => format!("{}.fleet.d", config.identities),
+        },
+        freeze: non_empty(&config.admin_freeze_file).map(str::to_owned),
+        log: log.clone(),
     };
     crate::admin::Hub::new(settings, identities.clone())
         .map(|hub| Some(Arc::new(hub)))
@@ -1454,6 +1475,8 @@ fn admin_settings(config: &Config) -> Vec<&'static str> {
         (config.admin_max_grant != ADMIN_MAX_GRANT, "admin_max_grant"),
         (!config.admin_audit.is_empty(), "admin_audit"),
         (!config.admin_limits.is_empty(), "admin_limits"),
+        (!config.admin_store.is_empty(), "admin_store"),
+        (!config.admin_freeze_file.is_empty(), "admin_freeze_file"),
     ]
     .into_iter()
     .filter_map(|(set, name)| set.then_some(name))
@@ -1901,6 +1924,22 @@ mod tests {
                 Config {
                     admin: false,
                     admin_limits: "limits.json".into(),
+                    ..extended.clone()
+                },
+            ),
+            (
+                "admin_store",
+                Config {
+                    admin: false,
+                    admin_store: "fleet.d".into(),
+                    ..extended.clone()
+                },
+            ),
+            (
+                "admin_freeze_file",
+                Config {
+                    admin: false,
+                    admin_freeze_file: "freeze".into(),
                     ..extended.clone()
                 },
             ),

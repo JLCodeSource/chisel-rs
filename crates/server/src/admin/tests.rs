@@ -38,11 +38,18 @@ struct Node {
     ids: Arc<Identities>,
     hub: Arc<Hub>,
     audit: String,
+    /// `--admin-store` and `--admin-freeze-file`.
+    store: String,
+    freeze: Option<String>,
 }
 
 impl Drop for Node {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.audit);
+        let _ = std::fs::remove_dir_all(&self.store);
+        if let Some(freeze) = &self.freeze {
+            let _ = std::fs::remove_file(freeze);
+        }
     }
 }
 
@@ -64,13 +71,21 @@ fn limited(tag: &str, identities: &Value, limits: Option<&Value>) -> Node {
     );
     let audit = format!("{}.admin-audit.jsonl", file.path());
     let _ = std::fs::remove_file(&audit);
-    let hub = Hub::new(settings(&audit, limits.as_ref()), ids.clone()).unwrap();
+    let mut settings = settings(&audit, limits.as_ref());
+    let _ = std::fs::remove_dir_all(&settings.store);
+    let freeze = format!("{}.freeze", file.path());
+    let _ = std::fs::remove_file(&freeze);
+    settings.freeze = Some(freeze);
+    let (store, freeze) = (settings.store.clone(), settings.freeze.clone());
+    let hub = Hub::new(settings, ids.clone()).unwrap();
     Node {
         file,
         limits,
         ids,
         hub: Arc::new(hub),
         audit,
+        store,
+        freeze,
     }
 }
 
@@ -81,6 +96,9 @@ fn settings(audit: &str, limits: Option<&File>) -> Settings {
         audit: audit.to_owned(),
         domain: DOMAIN.into(),
         limits: limits.map(|l| l.path().to_owned()),
+        store: audit.replace(".admin-audit.jsonl", ".fleet.d"),
+        freeze: None,
+        log: crate::log::stderr(),
     }
 }
 
@@ -725,4 +743,511 @@ async fn plans_are_rate_limited() {
     }
     let limited = admin.plan(&document).await;
     assert_eq!(limited["error"]["Code"], "rate-limited", "{limited}");
+}
+
+/// A bundle document of `config` for this node, at `seq` on `prev`, signed by `signers`.
+fn chained(config: Value, seq: u64, prev: Option<&str>, signers: &[&TestKey]) -> String {
+    let document = bundle(config, &node_id(), &[]);
+    let mut bundle = chisel_core::fleet::bundle::Bundle::parse(document.as_bytes()).unwrap();
+    bundle.body.seq = seq;
+    bundle.body.prev = prev.map(str::to_owned);
+    for key in signers {
+        bundle.sign(&key.private, DOMAIN).unwrap();
+    }
+    String::from_utf8(bundle.to_json().unwrap()).unwrap()
+}
+
+impl Admin {
+    async fn apply(&mut self, document: &str, confirm_secs: Option<u64>) -> Value {
+        let mut request = json!({"id": 11, "op": "apply", "bundle": document});
+        if let Some(secs) = confirm_secs {
+            request["confirm_secs"] = secs.into();
+        }
+        self.call(request).await
+    }
+}
+
+/// `bob`'s pushed `mappings.max` in force, if any.
+fn bob_max(ids: &Identities) -> Option<u16> {
+    ids.get("bob").unwrap().mappings.map(|m| m.max)
+}
+
+/// The audit file's entries.
+fn audit_entries(node: &Node) -> Vec<Value> {
+    std::fs::read_to_string(&node.audit)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// Wait up to five seconds for `done`.
+async fn eventually(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..50 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("not in time: {what}");
+}
+
+/// The node as a restart finds it: its files and its store read again.
+fn restart(node: &Node) -> (Arc<Identities>, Arc<Hub>) {
+    let ids = Arc::new(
+        Identities::load_admin(node.file.path(), Arc::default(), crate::log::stderr(), 30).unwrap(),
+    );
+    let mut settings = settings(&node.audit, node.limits.as_ref());
+    settings.store.clone_from(&node.store);
+    settings.freeze.clone_from(&node.freeze);
+    let hub = Hub::new(settings, ids.clone()).unwrap();
+    (ids, Arc::new(hub))
+}
+
+/// 0015 §8: `apply` puts a verified bundle in force at once, as a new generation the node's
+/// own file never sees, and a restart loads exactly what the apply put in force.
+#[tokio::test]
+async fn apply_puts_a_bundle_in_force_and_a_restart_loads_the_same() {
+    let node = node("apply", &fleet());
+    let before = std::fs::read(node.file.path()).unwrap();
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let document = bundle(mappings(2), &node_id(), &[alice()]);
+    let hash = hash_of(&document);
+    let reply = admin.apply(&document, None).await;
+    assert_eq!(
+        reply["ok"],
+        json!({
+            "seq": 1,
+            "hash": hash,
+            "generation": 1,
+            "diff": [{"path": "identities.bob.mappings", "from": null, "to": {"max": 2}}],
+            "effects": ["re-checks the live sessions of identity bob against its new policy"],
+            "confirm_secs": 0,
+        }),
+        "{reply}"
+    );
+    assert_eq!(bob_max(&node.ids), Some(2));
+    assert_eq!(std::fs::read(node.file.path()).unwrap(), before);
+
+    let config = admin.call(json!({"id": 2, "op": "config.get"})).await;
+    assert_eq!(config["ok"]["seq"], 1, "{config}");
+    assert_eq!(config["ok"]["applied"], hash);
+    assert_eq!(config["ok"]["generations"], json!([1]));
+    assert_eq!(config["ok"]["fleet"], mappings(2));
+    let describe = admin.call(json!({"id": 3, "op": "describe"})).await;
+    assert_eq!(describe["ok"]["config"]["seq"], 1, "{describe}");
+    assert!(describe["ok"]["config"]["applied"].is_string());
+
+    let entry = audit_entries(&node)
+        .into_iter()
+        .find(|e| e["op"] == "apply")
+        .unwrap();
+    assert_eq!(entry["result"], "ok", "{entry}");
+    assert_eq!(
+        entry["bundle"],
+        json!({
+            "seq": 1,
+            "hash": hash,
+            "signers": [alice().fingerprint],
+            "paths": ["identities.bob.mappings"],
+            "verdict": "applied",
+            "generation": 1,
+        })
+    );
+    let trail = std::fs::read_to_string(&node.audit).unwrap();
+    assert!(
+        !trail.contains("SSH SIGNATURE"),
+        "no bundle text in the audit"
+    );
+
+    let (ids, _hub) = restart(&node);
+    assert_eq!(bob_max(&ids), Some(2));
+}
+
+/// 0015 §5: each apply must be newer than the last and built on it.
+#[tokio::test]
+async fn applies_follow_the_chain_of_seq_and_prev() {
+    let node = node("apply-chain", &fleet());
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let first = chained(mappings(2), 1, None, &[alice()]);
+    assert_eq!(admin.apply(&first, None).await["ok"]["generation"], 1);
+    let replayed = admin.apply(&first, None).await;
+    assert_eq!(replayed["error"]["Code"], "stale", "{replayed}");
+    let unchained = admin
+        .apply(&chained(mappings(3), 2, None, &[alice()]), None)
+        .await;
+    assert_eq!(unchained["error"]["Code"], "conflict", "{unchained}");
+    let hash = hash_of(&first);
+    let next = admin
+        .apply(&chained(mappings(3), 2, Some(&hash), &[alice()]), None)
+        .await;
+    assert_eq!(next["ok"]["generation"], 2, "{next}");
+    assert_eq!(bob_max(&node.ids), Some(3));
+}
+
+/// 0015 §4, §8 step 1: an apply needs every approval, the operator role and a bundle the plan
+/// accepts whole.
+#[tokio::test]
+async fn an_apply_is_refused_what_a_plan_would_refuse() {
+    let limits = json!({"scopes": ["identities", "policy"], "approvals": 2,
+                        "ceiling": {"mappings_max": 5}});
+    let node = limited("apply-refused", &fleet(), Some(&limits));
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let short = admin
+        .apply(&bundle(mappings(2), &node_id(), &[alice()]), None)
+        .await;
+    assert_eq!(short["error"]["Code"], "need-approvals", "{short}");
+    let over = bundle(mappings(9), &node_id(), &[alice(), ci()]);
+    let reply = admin.apply(&over, None).await;
+    assert_eq!(reply["error"]["Code"], "limit", "{reply}");
+    assert_eq!(bob_max(&node.ids), None);
+
+    let (handle, _, _stop) = login(options(&node, true), phone()).await;
+    let mut reader = Admin::open(&handle).await.unwrap();
+    let reply = reader.apply(&over, None).await;
+    assert_eq!(
+        reply["error"]["Text"], "apply needs the operator role",
+        "{reply}"
+    );
+}
+
+/// 0015 §8 step 5, §13: a bundle that changes the admin's own access waits for a confirm, at
+/// least 60 seconds; when the window closes unconfirmed it undoes itself, and a late confirm is
+/// `stale`.
+#[tokio::test]
+async fn a_bundle_that_may_cut_the_admin_off_rolls_back_without_a_confirm() {
+    let node = node("apply-cut", &fleet());
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let own = json!({"identities": {"alice": {"mappings": {"max": 1}}}});
+    let reply = admin
+        .apply(&bundle(own, &node_id(), &[alice()]), Some(5))
+        .await;
+    assert_eq!(reply["ok"]["confirm_secs"], 60, "{reply}");
+    assert!(node.ids.get("alice").unwrap().mappings.is_some());
+
+    let other = admin
+        .apply(&chained(mappings(2), 2, None, &[alice()]), None)
+        .await;
+    assert_eq!(other["error"]["Code"], "conflict", "{other}");
+    assert_eq!(
+        other["error"]["Text"],
+        "an apply is waiting for its confirm"
+    );
+
+    node.hub.expire(1);
+    assert!(node.ids.get("alice").unwrap().mappings.is_none());
+    let late = admin.call(json!({"id": 4, "op": "confirm"})).await;
+    assert_eq!(late["error"]["Code"], "stale", "{late}");
+    let config = admin.call(json!({"id": 5, "op": "config.get"})).await;
+    assert_eq!(config["ok"]["seq"], 0, "{config}");
+    let rolled = audit_entries(&node)
+        .into_iter()
+        .find(|e| e["op"] == "auto-rollback")
+        .expect("audited");
+    assert_eq!(rolled["bundle"], json!({"from": 1, "to": 0}), "{rolled}");
+}
+
+/// The window's timer: an apply asked to wait for a confirm rolls back when it closes, and a
+/// confirm inside it keeps the generation.
+#[tokio::test]
+async fn the_confirm_window_closes_by_itself_and_a_confirm_keeps_the_generation() {
+    let node = node("apply-window", &fleet());
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let first = bundle(mappings(2), &node_id(), &[alice()]);
+    assert_eq!(admin.apply(&first, Some(1)).await["ok"]["confirm_secs"], 1);
+    assert_eq!(bob_max(&node.ids), Some(2));
+    eventually("the window closes", || bob_max(&node.ids).is_none()).await;
+
+    let again = chained(mappings(3), 2, None, &[alice()]);
+    assert_eq!(admin.apply(&again, Some(1)).await["ok"]["generation"], 2);
+    let confirmed = admin.call(json!({"id": 6, "op": "confirm"})).await;
+    assert_eq!(confirmed["ok"], json!({"generation": 2}), "{confirmed}");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(bob_max(&node.ids), Some(3));
+}
+
+/// 0015 §8: `rollback` re-applies the previous generation as a new one, so the trail never
+/// loses a step, and the next bundle builds on it.
+#[tokio::test]
+async fn rollback_reapplies_the_previous_generation_as_a_new_one() {
+    let node = node("rollback", &fleet());
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let nothing = admin.call(json!({"id": 1, "op": "rollback"})).await;
+    assert_eq!(nothing["error"]["Code"], "invalid", "{nothing}");
+    let first = chained(mappings(2), 1, None, &[alice()]);
+    admin.apply(&first, None).await;
+    let second = chained(mappings(3), 2, Some(&hash_of(&first)), &[alice()]);
+    admin.apply(&second, None).await;
+
+    let reply = admin.call(json!({"id": 2, "op": "rollback"})).await;
+    assert_eq!(reply["ok"]["generation"], 3, "{reply}");
+    assert_eq!(reply["ok"]["to"], 1);
+    assert_eq!(bob_max(&node.ids), Some(2));
+    let config = admin.call(json!({"id": 3, "op": "config.get"})).await;
+    assert_eq!(config["ok"]["generations"], json!([1, 2, 3]), "{config}");
+    let applied = config["ok"]["applied"].as_str().unwrap().to_owned();
+    let next = chained(mappings(4), 4, Some(&applied), &[alice()]);
+    assert_eq!(admin.apply(&next, None).await["ok"]["generation"], 4);
+    assert!(audit_entries(&node).iter().any(|e| e["op"] == "rollback"));
+}
+
+/// 0015 §8, §13: a node that restarts with a generation still waiting for its confirm comes
+/// back on the one before, and says so in the audit.
+#[tokio::test]
+async fn a_restart_rolls_back_an_unconfirmed_generation() {
+    let node = node("apply-restart", &fleet());
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let document = bundle(mappings(2), &node_id(), &[alice()]);
+    admin.apply(&document, Some(30)).await;
+    assert_eq!(bob_max(&node.ids), Some(2));
+
+    let (ids, _hub) = restart(&node);
+    assert_eq!(bob_max(&ids), None);
+    let rolled = audit_entries(&node)
+        .into_iter()
+        .find(|e| e["op"] == "auto-rollback")
+        .expect("audited");
+    assert_eq!(rolled["bundle"], json!({"from": 1, "to": 0}), "{rolled}");
+}
+
+/// 0015 §6: where a node listens is planned, but a move is not applied yet.
+#[tokio::test]
+async fn a_listen_change_is_not_applied_yet() {
+    let limits = json!({"scopes": ["listen"], "ceiling": {"listen_within": ["10.0.0.0/8"]}});
+    let node = limited("apply-listen", &fleet(), Some(&limits));
+    node.hub.serving(vec!["10.1.0.1:8080".into()], None, None);
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let moved = json!({"listen": {"host": "10.1.0.2", "port": 8443}});
+    let reply = admin
+        .apply(&bundle(moved, &node_id(), &[alice()]), None)
+        .await;
+    assert_eq!(reply["error"]["Code"], "invalid", "{reply}");
+    assert_eq!(
+        reply["error"]["Text"],
+        "a listen change is planned but not applied yet"
+    );
+}
+
+/// 0015 §7: the freeze file refuses every apply and leaves reads on; its coming and going is
+/// audited as the local acts they are.
+#[tokio::test]
+async fn a_frozen_node_refuses_applies_and_keeps_reads() {
+    let node = node("freeze", &fleet());
+    let watching = tokio::spawn(node.hub.clone().watch_local(crate::log::stderr()));
+    let freeze = node.freeze.clone().unwrap();
+    std::fs::write(&freeze, b"").unwrap();
+    eventually("the freeze is audited", || {
+        audit_entries(&node).iter().any(|e| e["op"] == "freeze")
+    })
+    .await;
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let document = bundle(mappings(2), &node_id(), &[alice()]);
+    let reply = admin.apply(&document, None).await;
+    assert_eq!(reply["error"]["Code"], "denied", "{reply}");
+    assert_eq!(reply["error"]["Text"], "the node is frozen");
+    let rollback = admin.call(json!({"id": 1, "op": "rollback"})).await;
+    assert_eq!(rollback["error"]["Text"], "the node is frozen");
+    assert_eq!(admin.plan(&document).await["ok"]["ok"], true);
+
+    std::fs::remove_file(&freeze).unwrap();
+    eventually("the thaw is audited", || {
+        audit_entries(&node).iter().any(|e| e["op"] == "thaw")
+    })
+    .await;
+    assert_eq!(admin.apply(&document, None).await["ok"]["generation"], 1);
+    watching.abort();
+}
+
+/// 0015 §7: under `apply: "local-approval"` a verified bundle is held until the node's own
+/// operator accepts that exact bundle, by writing its hash to the store's `accept` file.
+#[tokio::test]
+async fn local_approval_holds_a_bundle_until_the_operator_accepts_it() {
+    let limits = json!({"scopes": ["identities", "policy"], "apply": "local-approval"});
+    let node = limited("approval", &fleet(), Some(&limits));
+    let watching = tokio::spawn(node.hub.clone().watch_local(crate::log::stderr()));
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let document = bundle(mappings(2), &node_id(), &[alice()]);
+    let hash = hash_of(&document);
+    let reply = admin.apply(&document, None).await;
+    assert_eq!(reply["ok"]["pending"], true, "{reply}");
+    assert_eq!(reply["ok"]["hash"], hash);
+    assert_eq!(bob_max(&node.ids), None);
+    let config = admin.call(json!({"id": 1, "op": "config.get"})).await;
+    assert_eq!(
+        config["ok"]["pending"],
+        json!({"seq": 1, "hash": hash}),
+        "{config}"
+    );
+
+    let accept = format!("{}/accept", node.store);
+    std::fs::write(&accept, b"sha256:not-this-one\n").unwrap();
+    eventually("a wrong hash is refused", || {
+        audit_entries(&node)
+            .iter()
+            .any(|e| e["op"] == "accept" && e["result"] == "conflict")
+    })
+    .await;
+    assert_eq!(bob_max(&node.ids), None);
+    std::fs::write(&accept, format!("{hash}\n")).unwrap();
+    eventually("the bundle is accepted", || bob_max(&node.ids) == Some(2)).await;
+    let entry = audit_entries(&node)
+        .into_iter()
+        .find(|e| e["op"] == "accept" && e["result"] == "ok")
+        .unwrap();
+    assert_eq!(entry["identity"], "alice", "{entry}");
+    let config = admin.call(json!({"id": 2, "op": "config.get"})).await;
+    assert_eq!(config["ok"]["pending"], Value::Null, "{config}");
+    watching.abort();
+}
+
+/// 0015 §7, §9: a grant taken away by editing the identities file is audited as a revoke.
+#[tokio::test]
+async fn a_revoked_grant_is_audited() {
+    let node = node("revoke-audit", &fleet());
+    let watching = tokio::spawn(node.hub.clone().watch_local(crate::log::stderr()));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut people = fleet();
+    people["phone"].as_object_mut().unwrap().remove("admin");
+    node.file.rewrite(&people.to_string());
+    node.ids.reload().unwrap();
+    eventually("the revoke is audited", || {
+        audit_entries(&node)
+            .iter()
+            .any(|e| e["op"] == "revoke" && e["identity"] == "phone")
+    })
+    .await;
+    watching.abort();
+}
+
+/// What a forged generation in the store may push: never a key or an admin grant, and only
+/// the policy's `allow` and `deny`, whatever wrote it (the overlay takes only pushable fields,
+/// not just the plan).
+#[tokio::test]
+async fn a_forged_generation_cannot_grant_admin_or_add_a_key() {
+    use chisel_core::fleet::store::{Generation, Kind, Store};
+    let node = node("forged", &fleet());
+    let config = json!({
+        "identities": {"bob": {
+            "admin": {"role": "owner", "not_after": in_days(1)},
+            "keys": [phone().line],
+            "mappings": {"max": 2},
+        }},
+        "policy": {"deny": ["10.66.0.0/16"], "smuggled": {"allow": ["0.0.0.0/0"]}},
+    });
+    let (mut store, _) = Store::open(&node.store).unwrap();
+    store
+        .build(&Generation {
+            seq: 1,
+            hash: "sha256:forged".into(),
+            kind: Kind::Apply,
+            by: "nobody".into(),
+            signers: vec![],
+            applied: jiff::Timestamp::now(),
+            config: config.as_object().unwrap().clone(),
+            bundle: None,
+        })
+        .unwrap();
+    store.swap(1, jiff::Timestamp::now(), "nobody").unwrap();
+    store.confirm().unwrap();
+
+    let (ids, _hub) = restart(&node);
+    let bob = ids.get("bob").unwrap();
+    assert_eq!(bob.admin, None);
+    assert_eq!(bob.keys.len(), 1);
+    assert_eq!(bob_max(&ids), Some(2), "the pushable field is taken");
+    assert_eq!(
+        ids.global().deny.len(),
+        1,
+        "the pushable policy field is taken"
+    );
+}
+
+/// A generation the store names but cannot read stops the start: the node never starts on
+/// its own files alone in its place.
+#[tokio::test]
+async fn a_missing_generation_in_force_stops_the_start() {
+    let node = node("missing-gen", &fleet());
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    admin
+        .apply(&bundle(mappings(2), &node_id(), &[alice()]), None)
+        .await;
+    std::fs::remove_file(format!("{}/gen-1/generation.json", node.store)).unwrap();
+    let mut settings = settings(&node.audit, None);
+    settings.store.clone_from(&node.store);
+    let error = Hub::new(settings, node.ids.clone()).err().expect("refused");
+    assert!(error.contains("generation 1"), "{error}");
+}
+
+/// A rollback to a generation the store cannot read is refused, not a push of nothing.
+#[tokio::test]
+async fn a_rollback_to_a_missing_generation_is_refused() {
+    let node = node("rollback-missing", &fleet());
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let first = chained(mappings(2), 1, None, &[alice()]);
+    admin.apply(&first, None).await;
+    let second = chained(mappings(3), 2, Some(&hash_of(&first)), &[alice()]);
+    admin.apply(&second, None).await;
+    std::fs::remove_file(format!("{}/gen-1/generation.json", node.store)).unwrap();
+    let reply = admin.call(json!({"id": 1, "op": "rollback"})).await;
+    assert_eq!(reply["error"]["Code"], "invalid", "{reply}");
+    assert_eq!(bob_max(&node.ids), Some(3));
+}
+
+/// The freeze fails closed: a freeze file that is a dangling link still freezes.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dangling_freeze_link_still_freezes() {
+    let node = node("freeze-link", &fleet());
+    let freeze = node.freeze.clone().unwrap();
+    std::os::unix::fs::symlink(format!("{freeze}.nowhere"), &freeze).unwrap();
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let reply = admin
+        .apply(&bundle(mappings(2), &node_id(), &[alice()]), None)
+        .await;
+    assert_eq!(reply["error"]["Text"], "the node is frozen", "{reply}");
+}
+
+/// An apply whose confirm fails is undone, and the node takes the next apply: it is never
+/// left waiting for a confirm that nothing will send or time out.
+#[tokio::test]
+async fn an_apply_whose_confirm_fails_is_undone() {
+    let node = node("confirm-fails", &fleet());
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    node.hub.fail_confirm.store(true, Ordering::Release);
+    let reply = admin
+        .apply(&bundle(mappings(2), &node_id(), &[alice()]), None)
+        .await;
+    assert_eq!(reply["error"]["Code"], "invalid", "{reply}");
+    assert_eq!(bob_max(&node.ids), None);
+    node.hub.fail_confirm.store(false, Ordering::Release);
+    let again = chained(mappings(3), 2, None, &[alice()]);
+    let reply = admin.apply(&again, None).await;
+    assert_eq!(reply["ok"]["generation"], 2, "{reply}");
+}
+
+/// A held bundle's confirm window is bounded when it is held, not only when it is accepted.
+#[tokio::test]
+async fn a_held_bundle_asks_for_a_bounded_confirm_window() {
+    let limits = json!({"scopes": ["identities", "policy"], "apply": "local-approval"});
+    let node = limited("approval-window", &fleet(), Some(&limits));
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let reply = admin
+        .apply(&bundle(mappings(2), &node_id(), &[alice()]), Some(4000))
+        .await;
+    assert_eq!(reply["error"]["Code"], "invalid", "{reply}");
 }

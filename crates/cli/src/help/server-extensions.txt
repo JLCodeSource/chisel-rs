@@ -72,9 +72,10 @@
                  How long an offer stays owned after its client's last session ends
                  (default 10m). Its flows fail at once meanwhile.
 
-  --admin        Serve the node admin API (describe, config, audit, watch, and plan,
-                 which changes nothing) to key identities with an "admin" grant in the
-                 identities file, over their own session ($CHISEL_ADMIN).
+  --admin        Serve the node admin API (describe, config, audit, watch, plan, and
+                 apply, confirm and rollback of signed bundles) to key identities with an
+                 "admin" grant in the identities file, over their own session
+                 ($CHISEL_ADMIN).
                  Requires --identities and --extension-domain. Off by default.
   --admin-name LABEL
                  A label for this node in the admin API. Requires --admin.
@@ -88,6 +89,13 @@
                  This node's admin limits, which no bundle can change: the scopes an
                  admin may touch, ceilings, an approvals floor (default: the narrow
                  defaults). Reloaded when it changes. Requires --admin.
+  --admin-store DIR
+                 The node's generation store: each applied bundle, the one in force
+                 and what waits for local approval (default: <identities>.fleet.d).
+                 Write a held bundle's hash to DIR/accept to apply it. Requires --admin.
+  --admin-freeze-file FILE
+                 While FILE exists the node refuses every apply and rollback; reads go
+                 on. Requires --admin.
 
   --require-pq   Offer only hybrid post-quantum key exchange: in SSH
                  mlkem768x25519-sha256, in TLS (--tls-key, --tls-cert, --tls-domain)

@@ -169,6 +169,14 @@ pub struct ServerArgs {
     /// --admin.
     #[arg(long)]
     pub admin_limits: Option<String>,
+    /// The node's generation store of applied bundles (default beside --identities); requires
+    /// --admin.
+    #[arg(long)]
+    pub admin_store: Option<String>,
+    /// While this file exists, the node refuses every apply (decision 0015 §7); requires
+    /// --admin.
+    #[arg(long)]
+    pub admin_freeze_file: Option<String>,
     /// Serve a QUIC data path on the UDP port with the TCP port's number; requires --extended
     /// and --extension-domain.
     #[arg(long)]
@@ -220,6 +228,8 @@ impl ServerArgs {
             (self.admin_max_grant.is_some(), "--admin-max-grant"),
             (self.admin_audit.is_some(), "--admin-audit"),
             (self.admin_limits.is_some(), "--admin-limits"),
+            (self.admin_store.is_some(), "--admin-store"),
+            (self.admin_freeze_file.is_some(), "--admin-freeze-file"),
             (self.require_pq, "--require-pq"),
         ]);
         used.extend(self.quic_flags());
@@ -394,6 +404,8 @@ fn config(
     }
     config.admin_audit = args.admin_audit.clone().unwrap_or_default();
     config.admin_limits = args.admin_limits.clone().unwrap_or_default();
+    config.admin_store = args.admin_store.clone().unwrap_or_default();
+    config.admin_freeze_file = args.admin_freeze_file.clone().unwrap_or_default();
     config.quic = args.quic;
     config.quic_advertise = args.quic_advertise.clone().unwrap_or_default();
     config.vpn_pool = args.vpn_pool.clone();
@@ -782,6 +794,8 @@ mod tests {
             admin_max_grant: Some(7),
             admin_audit: Some("audit.jsonl".into()),
             admin_limits: Some("limits.json".into()),
+            admin_store: Some("fleet.d".into()),
+            admin_freeze_file: Some("freeze".into()),
             ..ServerArgs::default()
         };
         assert_eq!(
@@ -791,7 +805,9 @@ mod tests {
                 "--admin-name",
                 "--admin-max-grant",
                 "--admin-audit",
-                "--admin-limits"
+                "--admin-limits",
+                "--admin-store",
+                "--admin-freeze-file"
             ]
         );
         let config = config_of(&args);
@@ -800,6 +816,8 @@ mod tests {
         assert_eq!(config.admin_max_grant, 7);
         assert_eq!(config.admin_audit, "audit.jsonl");
         assert_eq!(config.admin_limits, "limits.json");
+        assert_eq!(config.admin_store, "fleet.d");
+        assert_eq!(config.admin_freeze_file, "freeze");
         let off = config_of(&ServerArgs::default());
         assert!(!off.admin);
         assert_eq!(off.admin_max_grant, 30);

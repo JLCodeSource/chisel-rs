@@ -4,9 +4,10 @@ Administering several chisel-rs nodes from one identity, as [decision 0015](deci
 designs it. It is a chisel-rs extension: Go chisel peers and sessions without `--extended` never see it.
 
 **What exists today:** a node can describe itself, show its pushable config and its admin audit, and
-stream events; it bounds every admin by its own limits file; and it can **plan** a signed bundle:
-verify it and answer the diff it would make, which changes nothing. `apply`, discovery, push and the
-GUI follow.
+stream events; it bounds every admin by its own limits file; it can **plan** a signed bundle (verify it
+and answer the diff it would make, which changes nothing) and **apply** it as a new generation, with a
+confirm window, rollback, a local freeze and local approval. Discovery, push from the admin's side and
+the GUI follow.
 
 ## Turning it on
 
@@ -25,6 +26,8 @@ chisel server --extended --extension-domain fleet.example --identities identitie
 | `--admin-max-grant <days>` | the longest `not_after` a grant may have (default 30) |
 | `--admin-audit <file>` | the audit file (default `<identities>.admin-audit.jsonl`) |
 | `--admin-limits <file>` | the node's limits (below); without it, the defaults |
+| `--admin-store <dir>` | the generation store of applied bundles (default `<identities>.fleet.d`) |
+| `--admin-freeze-file <file>` | while this file exists, every apply and rollback is refused |
 
 **The grant.** An `admin` object on a key identity in the identities file:
 
@@ -42,8 +45,8 @@ chisel server --extended --extension-domain fleet.example --identities identitie
 | `role` | `reader`, `operator` or `owner`; without a role the identity is no admin |
 | `scopes` | which parts of the config the identity may touch (0015 §6); none by default |
 | `not_after` | when the grant ends (RFC 3339); required above `reader` |
-| `signers` | `SHA256:` fingerprints of the keys whose bundle signatures count (used by `apply`, later) |
-| `approvals` | distinct signers a bundle needs (default 1; used later) |
+| `signers` | `SHA256:` fingerprints of the keys whose bundle signatures count |
+| `approvals` | distinct signers a bundle needs (default 1) |
 
 The identities file reloads while the server runs, so granting and revoking need no restart. A
 reload that removes a grant closes that identity's admin channels, and so does the grant's expiry.
@@ -149,13 +152,91 @@ place go through the same strict loader as a start; a result that does not load 
 of the identity the session signed in as. `plan` and `apply` share a token bucket of 10 a minute per
 session (`rate-limited`).
 
+## Apply, confirm and rollback
+
+`apply` takes a bundle as `plan` does, with an optional `confirm_secs`, and puts it in force on the node
+at once, as a new **generation**. It needs everything a plan reports as missing: every approval, a
+`seq` newer than every generation the node has had, and a `prev` naming the bundle in force (`hash` in
+`config.get` as `applied`; no `prev` for the node's first). A bundle the plan would refuse anywhere is
+refused whole, with the first refused path's code. Moving the listener is planned but not applied yet
+(`invalid`).
+
+```json
+{"id": 2, "op": "apply", "bundle": "{…}", "confirm_secs": 120}
+{"id": 2, "ok": {"seq": 4, "hash": "sha256:…", "generation": 4, "diff": […], "effects": […],
+                 "confirm_secs": 120}}
+```
+
+**The generation store.** The node writes each generation as a directory of its own in
+`--admin-store` (`gen-<seq>/generation.json`: the pushed config, the signed bundle, its signers, who
+applied it and when), under a temporary name renamed in when complete. The file `current` names the
+generation in force and is replaced by one rename at every step, so a node killed at any point
+restarts on a whole generation: what a cut-short step left is removed at start. The node's own
+identities and policy files are never written; the pushed fields are an overlay on them, loaded by the
+same loader as a start or a `SIGHUP`, so a restart loads exactly what the apply put in force. The last
+five generations are kept. The store is private to its owner (`0700`, `0600`), and the node refuses
+to start on a store directory its group or others can write, or that it does not own: whoever can
+write the store can put config in force. A stored generation is read for its pushable fields only,
+and one that `current` names but the store has lost stops the start.
+
+**The confirm window.** With `confirm_secs` (at most 3600), the new generation is in force but not yet
+kept: `confirm`, from a session of the identity that applied it, keeps it (`{"generation": 4}`), and
+when the window closes without one the node rolls back to the previous generation by itself. A push
+that may cut the admin off (a change to the policy of the identity the session signed in as) always
+gets at least 60 seconds, whatever the request asked. A confirm after the window is `stale`. A node
+that restarts while a generation waits for its confirm comes back on the previous one: an unconfirmed
+generation never survives a restart.
+
+**`rollback`** re-applies the previous generation's pushed config as a new generation (`{"generation":
+5, "to": 3, …}`), planned like an apply, so the trail never loses a step. The next bundle builds on it
+(`prev` is the rollback's `applied` hash from `config.get`). A generation the store no longer has
+cannot be rolled back to (`invalid`). Under `local-approval` a rollback applies at once, without the
+operator's accept: it only returns to a config that was applied, and so approved, before.
+
+**One at a time.** A second apply, rollback or accept while one runs, or while a generation waits for
+its confirm, is `conflict`. `rollback` shares the token bucket of `plan` and `apply`.
+
+`config.get` reports `seq` (the generation in force; 0 for none), `applied`, `generations` (those
+kept), `fleet` (the pushed config in force) and `pending`; `describe`'s `config` gives `seq` and when
+it was `applied`. `watch` streams `applied`, `confirmed`, `rolled-back` and `pending` events.
+
+## The node's last word
+
+These are local acts: they need no admin, and no admin can undo them.
+
+**Freeze.** While the file `--admin-freeze-file` names exists, the node refuses every `apply` and
+`rollback` (`denied`, "the node is frozen"); reads and plans go on. It fails closed: a dangling link
+there, or a file the node cannot look at, freezes too. Its coming and going is audited
+(`freeze`, `thaw`).
+
+```bash
+touch /etc/chisel/admin.freeze   # freeze
+rm /etc/chisel/admin.freeze      # thaw
+```
+
+**Local approval.** With `"apply": "local-approval"` in the limits file, a verified apply is not put in
+force: it is held in the store and answered `{"pending": true, "seq": …, "hash": …}`. The node's
+operator applies it by writing that hash to the store's `accept` file; the node re-verifies it then
+(the grant, the time, the chain, the plan) and applies it in the sender's name, or audits why not.
+
+```bash
+echo sha256:… > /etc/chisel/identities.json.fleet.d/accept
+```
+
+**Revoke.** Removing an identity's `admin` field from the identities file takes the grant away at the
+next reload; the node closes the identity's admin channels and audits a `revoke`.
+
 ## Audit
 
 Every admin session (its start and end) and every request, refused or not, is logged and appended to
 the audit file, readable by its owner only: `seq`, `time`, `session`, `identity`, `fingerprint`,
 `role`, `peer`, `pq` (the key exchange was post-quantum), `op`, `result` and, for a refusal,
 `reason`. A plan's entry adds `bundle`: its `seq`, `hash`, `signers`, the diff's `paths` and the
-`verdict` (`ok`, `refused` or `need-approvals`). The API cannot edit or clear it.
+`verdict` (`ok`, `refused` or `need-approvals`). An apply's entry adds the same with the verdict
+`applied` (and its `generation`) or `pending`; confirm and rollback name the generation. The node's own
+acts have entries without a session: `auto-rollback` (`from`, `to`), `freeze`, `thaw`, `accept` (in
+the sender's name) and `revoke`. No entry holds a bundle's text or signatures. The API cannot edit or
+clear it.
 
 With `--require-pq` the server offers only post-quantum key exchange, so every admin session uses
 it.
@@ -170,4 +251,5 @@ it. The two hops authenticate and pin independently, and the gateway only relays
 **A node that is only a client** cannot be administered yet. It will serve the same channel, with the
 same grant and audit, on a session it accepts or dials: [decision 0017](decisions/0017-role-symmetry.md)
 §3.8 and the beads after it. The wire types, the grant, the limits and the planner already live in the
-shared core crate (`chisel_core::fleet`), so a client node will bound and plan exactly as a server does.
+shared core crate (`chisel_core::fleet`, the generation store included), so a client node will bound,
+plan and apply exactly as a server does.

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use chisel_core::admin::AdminGrant;
+use chisel_core::fleet::plan::POLICY_FIELDS;
 use chisel_core::identities::{CertBinding, Identity, PeerCert, fingerprint};
 use chisel_core::log::Logger;
 use chisel_core::policy::{Consumer, Lists, parse_lists};
@@ -13,7 +14,7 @@ use russh::keys::PublicKey;
 use serde_json::{Map, Value};
 use tokio::sync::watch;
 
-use crate::admin::Pushable;
+use crate::admin::{Pushable, identity_policy, pick};
 use crate::log::{debug, info};
 use crate::users::{Users, unanchored};
 use crate::watch::watch_file;
@@ -131,6 +132,9 @@ pub struct Identities {
     /// With `--admin`, the longest an admin grant may last, in days; without it, `admin`
     /// fields fail the load (0015 §2).
     admin_max_days: Option<u32>,
+    /// The pushed config in force (decision 0015 §6, §8), overlaid on the node's files at
+    /// every load; empty until a bundle is applied.
+    fleet: RwLock<Arc<Map<String, Value>>>,
 }
 
 impl Identities {
@@ -193,6 +197,7 @@ impl Identities {
             policy_path: policy.map(str::to_owned),
             ext,
             admin_max_days,
+            fleet: RwLock::default(),
         };
         identities.reload()?;
         Ok(identities)
@@ -215,10 +220,16 @@ impl Identities {
     pub fn reload(&self) -> Result<(), String> {
         let content = std::fs::read_to_string(&self.path)
             .map_err(|e| format!("Failed to read identities file: {}, error: {e}", self.path))?;
-        let (identities, staged) = self.ext.parse(&content).map_err(|e| e.to_string())?;
+        let fleet = self.fleet.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let merged = overlay(&content, &fleet)?;
+        let (identities, staged) = self.ext.parse(&merged).map_err(|e| e.to_string())?;
         self.check_grants(&identities)?;
         self.log_admins(&identities);
         let (global, policy) = self.read_policy()?.unzip();
+        let global = match fleet.get("policy").and_then(Value::as_object) {
+            Some(pushed) => Some(overlay_policy(policy.as_ref(), pushed)?),
+            None => global,
+        };
         let pushable = self
             .admin_max_days
             .map(|_| Pushable::of(&content, policy))
@@ -272,21 +283,9 @@ impl Identities {
                 snapshot.pushable.config["policy"].clone(),
             )
         };
-        let mut entries: Map<String, Value> =
-            serde_json::from_str(&content).map_err(|e| e.to_string())?;
-        let pushed = fleet.get("identities").and_then(Value::as_object);
-        for (name, fields) in pushed.into_iter().flatten() {
-            let entry = entries.get_mut(name).and_then(Value::as_object_mut);
-            let fields = fields.as_object();
-            if let (Some(entry), Some(fields)) = (entry, fields) {
-                for (field, value) in fields {
-                    entry.entry(field).or_insert_with(|| value.clone());
-                }
-            }
-        }
         let (identities, _) = self
             .ext
-            .parse(&Value::Object(entries).to_string())
+            .parse(&overlay(&content, fleet)?)
             .map_err(|e| e.to_string())?;
         self.check_grants(&identities)?;
         if let Some(pool) = &self.vpn_pool {
@@ -294,14 +293,24 @@ impl Identities {
                 .map_err(|e| format!("Invalid identities file: {e}"))?;
         }
         if let Some(pushed) = fleet.get("policy").and_then(Value::as_object) {
-            let mut merged = policy.as_object().cloned().unwrap_or_default();
-            for (field, value) in pushed {
-                merged.entry(field).or_insert_with(|| value.clone());
-            }
-            parse_lists(&Value::Object(merged).to_string())
-                .map_err(|e| format!("Invalid policy file: {e}"))?;
+            overlay_policy(Some(&policy), pushed)?;
         }
         Ok(())
+    }
+
+    /// Put `fleet`, a generation's pushed config, in force over the node's files (decision
+    /// 0015 §8 step 4): the reload of a start or a `SIGHUP`, so a restart loads the same. On
+    /// error the index and the pushed config in force stay as they were.
+    pub(crate) fn set_fleet(&self, fleet: Map<String, Value>) -> Result<(), String> {
+        let previous = std::mem::replace(
+            &mut *self.fleet.write().unwrap_or_else(|e| e.into_inner()),
+            Arc::new(fleet),
+        );
+        let reloaded = self.reload();
+        if reloaded.is_err() {
+            *self.fleet.write().unwrap_or_else(|e| e.into_inner()) = previous;
+        }
+        reloaded
     }
 
     /// Refuse grants this node does not allow (0015 §2, §7).
@@ -576,6 +585,39 @@ impl Identities {
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Snapshot> {
         self.current.read().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+/// The identities file's `content` with `fleet`'s pushed fields in place (decision 0015 §6):
+/// only for identities the file has, only the pushable fields (never a key or an admin grant,
+/// whatever wrote the store), and a field the file sets keeps its local value.
+fn overlay(content: &str, fleet: &Map<String, Value>) -> Result<String, String> {
+    let Some(pushed) = fleet.get("identities").and_then(Value::as_object) else {
+        return Ok(content.to_owned());
+    };
+    let mut entries: Map<String, Value> =
+        serde_json::from_str(content).map_err(|e| e.to_string())?;
+    for (name, fields) in pushed {
+        let entry = entries.get_mut(name).and_then(Value::as_object_mut);
+        if let (Some(entry), Some(fields)) = (entry, fields.as_object()) {
+            for (field, value) in identity_policy(fields) {
+                entry.entry(field).or_insert(value);
+            }
+        }
+    }
+    Ok(Value::Object(entries).to_string())
+}
+
+/// The global policy file's JSON, `local` (if any), with the `pushed` fields it does not set,
+/// through the policy file's loader.
+fn overlay_policy(local: Option<&Value>, pushed: &Map<String, Value>) -> Result<Lists, String> {
+    let mut merged = local
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for (field, value) in pick(pushed, &POLICY_FIELDS) {
+        merged.entry(field).or_insert(value);
+    }
+    parse_lists(&Value::Object(merged).to_string()).map_err(|e| format!("Invalid policy file: {e}"))
 }
 
 /// The identity's remote patterns that are not anchored with `^…$`.
