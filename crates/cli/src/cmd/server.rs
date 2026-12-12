@@ -122,9 +122,14 @@ pub struct ServerArgs {
     pub vpn_offer: bool,
     /// Offer the L3 packet mode to VPN clients (decision 0019); an identity also needs
     /// `"l3": true` in its `vpn` entry, and the client `--vpn-l3`. Negotiation only for now: no
-    /// packet is carried in the mode yet. Requires --vpn.
+    /// packet is carried in the mode. Requires --vpn.
     #[arg(long)]
     pub vpn_l3: bool,
+    /// The L3 mode's device: the descriptor of an open TUN (without packet information) that
+    /// a launcher or the TUN helper's client passed down. Linux, built with the `vpn`
+    /// feature. Its addresses and routes are yours to set. Requires --vpn-l3.
+    #[arg(long)]
+    pub vpn_tun_fd: Option<i32>,
     /// Serve a SOCKS5 proxy into the offered networks on `[ADDR:]PORT`; requires --vpn-offer.
     #[arg(long)]
     pub vpn_offer_socks: Option<String>,
@@ -209,6 +214,7 @@ impl ServerArgs {
             (!self.vpn_dns.is_empty(), "--vpn-dns"),
             (self.vpn_policy.is_some(), "--vpn-policy"),
             (self.vpn_l3, "--vpn-l3"),
+            (self.vpn_tun_fd.is_some(), "--vpn-tun-fd"),
             (self.admin, "--admin"),
             (self.admin_name.is_some(), "--admin-name"),
             (self.admin_max_grant.is_some(), "--admin-max-grant"),
@@ -292,6 +298,9 @@ impl ServerArgs {
 
     /// `--vpn-pool` and `--vpn-dns` without `--vpn`: a usage error naming the first.
     pub fn vpn_flags_need_vpn(&self) -> Result<(), String> {
+        if self.vpn_tun_fd.is_some() && !self.vpn_l3 {
+            return Err("flag --vpn-tun-fd requires --vpn-l3".into());
+        }
         let given = [
             (!self.vpn_pool.is_empty(), "--vpn-pool"),
             (!self.vpn_dns.is_empty(), "--vpn-dns"),
@@ -430,16 +439,51 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
     if let Some(hold) = args.offer_hold()? {
         config.vpn_offer_hold = hold;
     }
-    let server = Server::new(config).map_err(|e| e.to_string())?;
     let (host, port) = listen_addr(&args);
-    if args.pid {
-        chisel_core::pid::write_pid_file()?;
-    }
     block_on(async {
-        server.start(&host, &port).await?;
+        // Held while the server runs: the tasks that carry the TUN's packets.
+        let _tun = tun_device(args.vpn_tun_fd, &mut config)?;
+        let server = Server::new(config).map_err(|e| e.to_string())?;
+        if args.pid {
+            chisel_core::pid::write_pid_file()?;
+        }
+        server
+            .start(&host, &port)
+            .await
+            .map_err(|e| e.to_string())?;
         let interrupt = chisel_core::signal::install();
-        wait_or_interrupt(interrupt, || server.wait(), || server.shutdown()).await
+        wait_or_interrupt(interrupt, || server.wait(), || server.shutdown())
+            .await
+            .map_err(|e| e.to_string())
     })
+}
+
+/// `--vpn-tun-fd`: the TUN as the server's L3 device, and the tasks that carry its packets.
+#[cfg(all(feature = "vpn", target_os = "linux"))]
+fn tun_device(
+    fd: Option<i32>,
+    config: &mut Config,
+) -> Result<Option<chisel_rs::client::vpn::TunTasks>, String> {
+    let Some(fd) = fd else {
+        return Ok(None);
+    };
+    let tun = chisel_rs::client::vpn::Tun::from_inherited_fd(fd).map_err(|e| e.to_string())?;
+    let (device, tasks) = tun
+        .into_device(1024)
+        .map_err(|e| format!("TUN fd {fd}: {e}"))?;
+    config.vpn_device = Some(device);
+    Ok(Some(tasks))
+}
+
+/// `--vpn-tun-fd` needs Linux and a build with the `vpn` feature.
+#[cfg(not(all(feature = "vpn", target_os = "linux")))]
+fn tun_device(fd: Option<i32>, _config: &mut Config) -> Result<Option<()>, String> {
+    match fd {
+        Some(_) => {
+            Err("flag --vpn-tun-fd needs Linux and a chisel built with the vpn feature".into())
+        }
+        None => Ok(None),
+    }
 }
 
 #[cfg(test)]

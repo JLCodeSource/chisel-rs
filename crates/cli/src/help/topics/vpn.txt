@@ -30,12 +30,12 @@
     --vpn-dns     a name server offered to clients
     --vpn-policy  a file of allow and deny rules that apply to everyone
 
-  L3 mode (negotiation only for now; no packet is carried in it yet). The identity's
-  "vpn" entry adds "l3": true:
+  L3 mode: raw IPv6 packets in QUIC datagrams, between a TUN at each end (Linux,
+  routing only for now). The identity's "vpn" entry adds "l3": true:
     chisel server --extended --extension-domain example.org --vpn --vpn-l3 --quic \
-      --identities identities.json
+      --identities identities.json --vpn-pool fd12:3456::/64 --vpn-tun-fd 3
     chisel client --extended --extension-domain example.org --quic --vpn-l3 auto \
-      --identity ~/.chisel/id_ed25519 --vpn-socks 1080 http://server.example.com:8080
+      --identity ~/.chisel/id_ed25519 --vpn-tun-fd 3 http://server.example.com:8080
 
   Linux, with a TUN (virtual network card) already opened by chisel-tun-helper,
   passed in as file descriptor 3:

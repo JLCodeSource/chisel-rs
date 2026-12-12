@@ -20,6 +20,7 @@ use chisel_core::offers::{
 };
 use chisel_core::vpn::pool::Addresses;
 use chisel_core::vpn::{Prefix, SetupReply, SetupRequest, VpnPolicy, grant, granted_mtu, inspect};
+use chisel_tunnel::l3::{self, Parsed};
 use chisel_tunnel::packets;
 use chisel_tunnel::udp::Limits;
 use chisel_tunnel::udp_flows::serve_connected;
@@ -374,6 +375,48 @@ impl LivePolicy {
             self.changed.mark_unchanged();
             self.current = self.ids.vpn_grant(&self.name);
         }
+    }
+
+    /// Whether the identity still has the L3 mode (0019 §6).
+    pub(crate) fn l3(&mut self) -> bool {
+        self.refresh();
+        self.current.as_ref().is_some_and(|g| g.policy.l3)
+    }
+
+    /// Waits for the next reload of the identities.
+    pub(crate) async fn reloaded(&mut self) {
+        if self.changed.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+        self.current = self.ids.vpn_grant(&self.name);
+    }
+
+    /// Whether an L3 packet's destination is one the identity may reach, on its port for TCP
+    /// and UDP (0019 §6 check 4), and not in an offered or offerable prefix (0013 §8).
+    pub(crate) fn admits_l3(&mut self, packet: &Parsed) -> bool {
+        if Offers::is_offered_in(self.offers.as_ref(), packet.dst) {
+            return false;
+        }
+        self.refresh();
+        let Some(grant) = &self.current else {
+            return false;
+        };
+        let consumer = grant.consumer(&self.name);
+        let proto = match packet.proto {
+            l3::header::TCP => Some(Proto::Tcp),
+            l3::header::UDP => Some(Proto::Udp),
+            _ => None,
+        };
+        match proto {
+            Some(proto) => {
+                let dst = SocketAddr::new(packet.dst, packet.dst_port);
+                grant.policy.decide(&consumer, &grant.global, dst, proto)
+            }
+            None => grant
+                .policy
+                .decide_host(&consumer, &grant.global, packet.dst),
+        }
+        .is_ok()
     }
 
     /// Whether `packet` may go to the egress: ICMP (the packet channel's only protocol in

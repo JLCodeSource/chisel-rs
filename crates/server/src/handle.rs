@@ -99,6 +99,10 @@ pub struct Config {
     /// `vpn-l3` is agreed with clients that ask, and granted to those whose identity has
     /// `vpn.l3`. An extension setting that needs `vpn`.
     pub vpn_l3: bool,
+    /// The device the L3 mode's packets leave and enter the server by (decision 0019 §4):
+    /// a TUN, or an embedder's own end of a [`packet_device`](crate::packet_device). Without
+    /// one the server grants no session the mode. Needs `vpn_l3`.
+    pub vpn_device: Option<crate::PacketDevice>,
     /// Path to the global policy file (0013 §10): `{"allow": [..], "deny": [..]}`, rules that
     /// apply to every identity's VPN flows and mappings on top of its own, read and reloaded
     /// with the identities file. An extension setting that needs `identities`. `""`: none.
@@ -203,6 +207,7 @@ impl std::fmt::Debug for Config {
             .field("vpn_pool", &self.vpn_pool)
             .field("vpn_dns", &self.vpn_dns)
             .field("vpn_l3", &self.vpn_l3)
+            .field("vpn_device", &self.vpn_device)
             .field("require_pq", &self.require_pq)
             .field("admin", &self.admin)
             .field("admin_name", &self.admin_name)
@@ -255,6 +260,7 @@ impl Default for Config {
             vpn_dns: Vec::new(),
             vpn_offer: false,
             vpn_l3: false,
+            vpn_device: None,
             vpn_policy: String::new(),
             vpn_offer_socks: String::new(),
             vpn_offer_http: String::new(),
@@ -660,6 +666,9 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
     if config.vpn_l3 {
         set.push("vpn_l3");
     }
+    if config.vpn_device.is_some() {
+        set.push("vpn_device");
+    }
     if !config.vpn_policy.is_empty() {
         set.push("vpn_policy");
     }
@@ -689,6 +698,9 @@ fn vpn_addressing(config: &Config, fingerprint: &str) -> Result<Option<VpnAddres
         && !config.vpn_offer
     {
         return Err(Error::Extension(format!("{name} requires vpn_offer")));
+    }
+    if config.vpn_device.is_some() && !config.vpn_l3 {
+        return Err(Error::Extension("vpn_device requires vpn_l3".into()));
     }
     if !config.vpn {
         return Ok(None);
@@ -1087,6 +1099,7 @@ impl Server {
             vpn_dns: self.vpn.as_ref().map(|v| v.dns.clone()).unwrap_or_default(),
             vpn_offers: offers.clone(),
             vpn_l3: self.config.vpn_l3,
+            vpn_l3_hub: self.config.vpn_device.clone().map(crate::l3::Hub::start),
             tls,
             backend: self.backend.clone(),
             extensions: self.extensions.clone(),

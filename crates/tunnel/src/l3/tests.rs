@@ -779,7 +779,10 @@ fn a_packet_over_the_budget_is_answered_with_packet_too_big() {
     let big = udp6("fd00::2", "2001:db8::1", 1400);
     let reply = too_big(&big, 1300).expect("an answer");
     let parsed = parse(&reply).expect("a valid packet");
-    assert_eq!(parsed.src, "2001:db8::1".parse::<std::net::IpAddr>().unwrap());
+    assert_eq!(
+        parsed.src,
+        "2001:db8::1".parse::<std::net::IpAddr>().unwrap()
+    );
     assert_eq!(parsed.dst, "fd00::2".parse::<std::net::IpAddr>().unwrap());
     assert_eq!(parsed.icmp, Some((2, 0)));
     assert_eq!(reply.len(), MIN_MTU);

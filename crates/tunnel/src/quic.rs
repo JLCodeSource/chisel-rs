@@ -1178,9 +1178,14 @@ mod tests {
         )
         .unwrap();
         let token = listener.issue(1);
-        let conn = connect(listener.local_addr(), &listener.cert_sha256(), &token, false)
-            .await
-            .unwrap();
+        let conn = connect(
+            listener.local_addr(),
+            &listener.cert_sha256(),
+            &token,
+            false,
+        )
+        .await
+        .unwrap();
         event(&mut rx).await;
         (listener, Path::new(conn))
     }

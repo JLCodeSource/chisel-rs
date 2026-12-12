@@ -18,6 +18,8 @@ pub mod l3;
 #[doc(hidden)]
 pub mod listen;
 #[doc(hidden)]
+pub mod packet_device;
+#[doc(hidden)]
 pub mod packets;
 mod prefixed;
 #[doc(hidden)]

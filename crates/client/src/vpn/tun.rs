@@ -709,16 +709,18 @@ mod tests {
         // From the "kernel" into the VPN.
         kernel.send(&packet(1, 60)).unwrap();
         kernel.send(&packet(2, 1400)).unwrap();
-        let first =
-            tokio::time::timeout(Duration::from_secs(5), device.to_tunnel.lock().await.recv())
-                .await
-                .unwrap()
-                .unwrap();
+        let first = tokio::time::timeout(
+            Duration::from_secs(5),
+            device.outgoing().lock().await.recv(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(first, packet(1, 60));
-        let second = device.to_tunnel.lock().await.recv().await.unwrap();
+        let second = device.outgoing().lock().await.recv().await.unwrap();
         assert_eq!(second, packet(2, 1400));
         // From the VPN to the "kernel".
-        device.from_tunnel.send(packet(3, 100)).await.unwrap();
+        device.incoming().send(packet(3, 100)).await.unwrap();
         kernel
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -757,11 +759,13 @@ mod tests {
         kernel.send(&tso_frame(1000 * 2 + 500, 1000)).unwrap();
         let mut lens = Vec::new();
         for _ in 0..3 {
-            let p =
-                tokio::time::timeout(Duration::from_secs(5), device.to_tunnel.lock().await.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
+            let p = tokio::time::timeout(
+                Duration::from_secs(5),
+                device.outgoing().lock().await.recv(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
             lens.push(p.len());
         }
         assert_eq!(lens, [1040, 1040, 540]);
@@ -779,7 +783,7 @@ mod tests {
         let (device, end) = packet_device(8);
         for i in 0..4u32 {
             device
-                .from_tunnel
+                .incoming()
                 .send(tcp4(1000 + i * 1000, ACK, &data(1000, i as u8)))
                 .await
                 .unwrap();
@@ -804,7 +808,7 @@ mod tests {
         let tun = Tun::from_vnet_fd("tun7", 1400, OwnedFd::from(ours)).unwrap();
         let (device, end) = packet_device(8);
         let _tasks = tun.pump(end).unwrap();
-        device.from_tunnel.send(packet(3, 100)).await.unwrap();
+        device.incoming().send(packet(3, 100)).await.unwrap();
         kernel
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -953,7 +957,7 @@ mod tests {
                     _ = resend.tick() => {
                         let _ = sock.send_to(b"ping", "10.77.0.2:9");
                     }
-                    packet = async { device.to_tunnel.lock().await.recv().await } => {
+                    packet = async { device.outgoing().lock().await.recv().await } => {
                         let packet = packet.unwrap();
                         if packet.len() >= 20 && packet[0] >> 4 == 4 && packet[16..20] == [10, 77, 0, 2] {
                             break packet;
@@ -968,7 +972,7 @@ mod tests {
         // A packet we write is delivered to the socket that is bound for it.
         let port = sock.local_addr().unwrap().port();
         let reply = ipv4_udp([10, 77, 0, 2], [10, 77, 0, 1], 9, port, b"pong");
-        device.from_tunnel.send(reply).await.unwrap();
+        device.incoming().send(reply).await.unwrap();
         sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut buf = [0u8; 64];
         let (n, from) = sock.recv_from(&mut buf).unwrap();
