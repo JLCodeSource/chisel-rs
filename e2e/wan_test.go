@@ -179,17 +179,9 @@ func goodput(t *testing.T, sender, receiver, dst string) int {
 	process(t, receiver, "sink", "probe sink 7200")
 	must(t, sender, "probe", "blast", "-d", "4s", dst)
 	// The sender is done once its socket buffers are, so the data takes a while to drain.
-	var log string
-	for i := 0; i < 150 && !strings.Contains(log, "kbit="); i++ {
-		time.Sleep(200 * time.Millisecond)
-		log = must(t, receiver, "cat", "/tmp/sink.log")
-	}
-	i := strings.Index(log, "kbit=")
-	if i < 0 {
-		t.Fatalf("the sink in %s reported no goodput:\n%s", receiver, log)
-	}
+	log := waitLog(t, receiver, "sink", "kbit=")
 	var kbit int
-	fmt.Sscanf(log[i:], "kbit=%d", &kbit)
+	fmt.Sscanf(log[strings.Index(log, "kbit="):], "kbit=%d", &kbit)
 	return kbit
 }
 
@@ -200,17 +192,7 @@ func hole(t *testing.T) map[string]string {
 	t.Helper()
 	process(t, "pub", "observe", "probe observe -push 1s 7101 7102")
 	process(t, "peer-a", "hole", fmt.Sprintf("probe hole -src %d -listen 4s %s:7101 %s:7102", holePort, pubIP, pubIP))
-	var log string
-	for i := 0; i < 50; i++ {
-		log = must(t, "peer-a", "cat", "/tmp/hole.log")
-		if strings.Contains(log, "READY") {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if !strings.Contains(log, "READY") {
-		t.Fatalf("the hellos were not answered:\n%s", log)
-	}
+	log := waitLog(t, "peer-a", "hole", "READY")
 	mapped := map[string]string{}
 	for _, line := range strings.Split(log, "\n") {
 		if f := strings.Fields(line); len(f) == 3 && f[0] == "mapped" {
