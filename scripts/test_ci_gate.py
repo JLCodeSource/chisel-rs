@@ -20,8 +20,8 @@ import unittest
 from contextlib import redirect_stdout
 
 from script_module import load_script
-from workflow_jobs import (ROOT, STATUS_FUNCTIONS, condition, gate_problems, jobs, needs, top,
-                           workflow)
+from workflow_jobs import (ROOT, STATUS_FUNCTIONS, condition, filter_env, gate_problems, jobs,
+                           needs, top, workflow)
 
 SCRIPT = ROOT / "scripts" / "ci-gate"
 ORCHESTRATION = ROOT / "docs" / "orchestration.md"
@@ -71,7 +71,7 @@ class Workflows(unittest.TestCase):
                 self.assertIn("fetch-depth: 2", changes)
                 self.assertIn("run: python3 scripts/ci-gate changes >> \"$GITHUB_OUTPUT\"", changes)
                 self.assertIn("run: ${{ steps.filter.outputs.run }}", changes)
-                self.assertRegex(changes, r"\n          PATHS(_IGNORE)?: '\[.+\]'\n")
+                self.assertEqual(len(filter_env(changes)), 1, "exactly one of PATHS, PATHS_IGNORE")
 
     def test_every_real_job_waits_for_the_filter(self):
         for name, c, _, check, real, text in self.each():

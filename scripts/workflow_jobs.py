@@ -79,6 +79,15 @@ def condition(job_text):
     return m.group(1) if m else ""
 
 
+FILTER = re.compile(r"\n          (PATHS|PATHS_IGNORE): '(\[.+\])'\n")
+
+
+def filter_env(changes_job):
+    """{PATHS or PATHS_IGNORE: its JSON list} that a path filter job hands `ci-gate changes`, as
+    written in its step's env."""
+    return dict(FILTER.findall(changes_job))
+
+
 def gate_problems(text, gate_needs, name="gate"):
     """What is wrong with a workflow's always-reporting gate job (crs-rgax); [] when it is right.
 
