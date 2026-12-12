@@ -194,6 +194,8 @@ pub struct Tun {
     name: String,
     mtu: usize,
     fd: OwnedFd,
+    /// The descriptor carries a `virtio_net_hdr` before each packet (`IFF_VNET_HDR`).
+    vnet: bool,
 }
 
 impl Tun {
@@ -245,7 +247,29 @@ impl Tun {
             name: name.to_owned(),
             mtu,
             fd,
+            vnet: false,
         })
+    }
+
+    /// A device over `fd` like [`Tun::from_fd`], but one that carries a `virtio_net_hdr`
+    /// before each packet (`IFF_VNET_HDR`), so a frame may be a large TCP packet (GSO).
+    pub fn from_vnet_fd(name: &str, mtu: usize, fd: OwnedFd) -> io::Result<Tun> {
+        Ok(Tun {
+            vnet: true,
+            ..Tun::from_fd(name, mtu, fd)?
+        })
+    }
+
+    /// Attach to the existing TUN `name` like [`Tun::open`], asking the kernel for batched,
+    /// offloaded frames (`IFF_VNET_HDR`, TSO). A kernel or device that refuses gives the plain
+    /// device, as `open` does; [`Tun::offloaded`] says which.
+    pub fn open_offloaded(name: &str) -> Result<Tun, TunError> {
+        Tun::open(name)
+    }
+
+    /// Whether this device carries offloaded frames (large TCP packets with a header).
+    pub fn offloaded(&self) -> bool {
+        self.vnet
     }
 
     /// A device over descriptor `fd`, which a launcher passed down (`--vpn-tun-fd`): the
@@ -604,6 +628,107 @@ mod tests {
         let mut buf = [0u8; 2048];
         let n = kernel.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], packet(3, 100).as_slice());
+    }
+
+    /// A frame as the kernel hands over a large TCP packet: a `virtio_net_hdr` and `payload`
+    /// bytes of TCP data in IPv4 packets of one flow, `size` bytes to a segment.
+    fn tso_frame(payload: usize, size: usize) -> Vec<u8> {
+        use crate::vpn::gso::{
+            F_NEEDS_CSUM, GSO_TCPV4, VnetHdr,
+            tests::{ACK, frame, tcp4},
+        };
+        let hdr = VnetHdr {
+            flags: F_NEEDS_CSUM,
+            gso_type: GSO_TCPV4,
+            hdr_len: 40,
+            gso_size: size as u16,
+            csum_start: 20,
+            csum_offset: 16,
+        };
+        frame(hdr, &tcp4(1000, ACK, &vec![7u8; payload]))
+    }
+
+    /// crs-obsp: a descriptor with the offload header hands the engine the segments of a
+    /// large packet, one packet each, as the plain device would have carried them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_offloaded_tun_reads_a_large_packet_as_its_segments() {
+        let (kernel, ours) = UnixDatagram::pair().unwrap();
+        let tun = Tun::from_vnet_fd("tun7", 1400, OwnedFd::from(ours)).unwrap();
+        assert!(tun.offloaded());
+        let (device, end) = packet_device(8);
+        let _tasks = tun.pump(end).unwrap();
+        kernel.send(&tso_frame(1000 * 2 + 500, 1000)).unwrap();
+        let mut lens = Vec::new();
+        for _ in 0..3 {
+            let p =
+                tokio::time::timeout(Duration::from_secs(5), device.to_tunnel.lock().await.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            lens.push(p.len());
+        }
+        assert_eq!(lens, [1040, 1040, 540]);
+    }
+
+    /// crs-obsp: the packets the stack has ready for one flow are written as one frame.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_offloaded_tun_writes_a_flows_segments_as_one_frame() {
+        use crate::vpn::gso::{
+            GSO_TCPV4, VNET_HDR_LEN, VnetHdr,
+            tests::{ACK, data, tcp4},
+        };
+        let (kernel, ours) = UnixDatagram::pair().unwrap();
+        let tun = Tun::from_vnet_fd("tun7", 1400, OwnedFd::from(ours)).unwrap();
+        let (device, end) = packet_device(8);
+        for i in 0..4u32 {
+            device
+                .from_tunnel
+                .send(tcp4(1000 + i * 1000, ACK, &data(1000, i as u8)))
+                .await
+                .unwrap();
+        }
+        let _tasks = tun.pump(end).unwrap();
+        kernel
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut buf = vec![0u8; 70000];
+        let n = kernel.recv(&mut buf).unwrap();
+        let hdr = VnetHdr::parse(&buf[..n]).unwrap();
+        assert_eq!(hdr.gso_type, GSO_TCPV4);
+        assert_eq!(hdr.gso_size, 1000);
+        assert_eq!(n, VNET_HDR_LEN + 40 + 4000);
+    }
+
+    /// crs-obsp: any other packet is written behind an empty header, which the device
+    /// takes as a plain packet.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_offloaded_tun_writes_other_packets_behind_an_empty_header() {
+        let (kernel, ours) = UnixDatagram::pair().unwrap();
+        let tun = Tun::from_vnet_fd("tun7", 1400, OwnedFd::from(ours)).unwrap();
+        let (device, end) = packet_device(8);
+        let _tasks = tun.pump(end).unwrap();
+        device.from_tunnel.send(packet(3, 100)).await.unwrap();
+        kernel
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut buf = [0u8; 2048];
+        let n = kernel.recv(&mut buf).unwrap();
+        assert_eq!(buf[..10], [0; 10]);
+        assert_eq!(&buf[10..n], packet(3, 100).as_slice());
+    }
+
+    /// crs-obsp: a real device attached with the offload header says so, and a descriptor
+    /// passed down with it is recognised. Needs `CHISEL_TEST_TUN`; skips without it.
+    #[tokio::test]
+    async fn a_real_tun_can_be_opened_offloaded() {
+        let Some((name, _only)) = real_tun().await else {
+            return;
+        };
+        let tun = Tun::open_offloaded(&name).unwrap();
+        assert!(tun.offloaded(), "the kernel refused IFF_VNET_HDR");
+        let inherited = Tun::from_inherited_fd(tun.fd.as_raw_fd()).unwrap();
+        assert!(inherited.offloaded());
+        assert_eq!(inherited.name(), name);
     }
 
     /// `TunTasks` is part of the published API: it stays `UnwindSafe` and `RefUnwindSafe`

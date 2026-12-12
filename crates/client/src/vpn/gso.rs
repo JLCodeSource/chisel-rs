@@ -393,7 +393,7 @@ pub(crate) fn coalesce(packets: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use smoltcp::wire::{
         IpAddress, IpProtocol, Ipv4Address, Ipv4Packet, Ipv6Address, Ipv6Packet, TcpPacket,
@@ -409,7 +409,7 @@ mod tests {
     );
 
     /// An IPv4 TCP packet with `payload`, at sequence number `seq`, with valid checksums.
-    fn tcp4(seq: u32, flags: u8, payload: &[u8]) -> Vec<u8> {
+    pub(crate) fn tcp4(seq: u32, flags: u8, payload: &[u8]) -> Vec<u8> {
         let total = 20 + 20 + payload.len();
         let mut p = vec![0u8; total];
         p[0] = 0x45;
@@ -452,15 +452,15 @@ mod tests {
         t[20..].copy_from_slice(payload);
     }
 
-    const ACK: u8 = 0x10;
-    const PSH: u8 = 0x08;
+    pub(crate) const ACK: u8 = 0x10;
+    pub(crate) const PSH: u8 = 0x08;
     const FIN: u8 = 0x01;
 
-    fn data(len: usize, seed: u8) -> Vec<u8> {
+    pub(crate) fn data(len: usize, seed: u8) -> Vec<u8> {
         (0..len).map(|i| seed.wrapping_add(i as u8)).collect()
     }
 
-    fn frame(hdr: VnetHdr, packet: &[u8]) -> Vec<u8> {
+    pub(crate) fn frame(hdr: VnetHdr, packet: &[u8]) -> Vec<u8> {
         let mut f = hdr.encode().to_vec();
         f.extend_from_slice(packet);
         f
@@ -531,7 +531,10 @@ mod tests {
             ..VnetHdr::default()
         };
         let packet = tcp4(1, ACK, &data(100, 1));
-        assert_eq!(split_frame(&frame(hdr, &packet)), Err(FrameError::Truncated));
+        assert_eq!(
+            split_frame(&frame(hdr, &packet)),
+            Err(FrameError::Truncated)
+        );
     }
 
     #[test]
@@ -728,10 +731,7 @@ mod tests {
 
     #[test]
     fn a_larger_segment_does_not_join_a_run() {
-        let p = vec![
-            tcp4(0, ACK, &data(500, 0)),
-            tcp4(500, ACK, &data(1000, 1)),
-        ];
+        let p = vec![tcp4(0, ACK, &data(500, 0)), tcp4(500, ACK, &data(1000, 1))];
         assert_eq!(coalesce(p).len(), 2);
     }
 
