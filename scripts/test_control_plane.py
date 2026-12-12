@@ -62,7 +62,8 @@ class Ci(unittest.TestCase):
         paths = re.search(r"PATHS: '(\[.+\])'", filt).group(1)
         for needed in ("apps/control-plane/**", ".github/workflows/rust.yml"):
             self.assertIn(f'"{needed}"', paths)
-        self.assertIn("BEFORE: ${{ github.event.before }}", filt, "a push is filtered too")
+        self.assertIn("BEFORE: ${{ github.event.before || github.event.merge_group.base_sha }}", filt,
+                      "a push and a merge group are filtered too")
         body = job(self.text, "control-plane")
         self.assertEqual(needs(body), ["control-plane-changes"])
         for command in ("cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "cargo test"):
