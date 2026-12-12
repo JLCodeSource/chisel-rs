@@ -120,6 +120,11 @@ pub struct ServerArgs {
     /// Accept network offers from VPN clients (decision 0013); requires --vpn.
     #[arg(long)]
     pub vpn_offer: bool,
+    /// Offer the L3 packet mode to VPN clients (decision 0019); an identity also needs
+    /// `"l3": true` in its `vpn` entry, and the client `--vpn-l3`. Negotiation only for now: no
+    /// packet is carried in the mode yet. Requires --vpn.
+    #[arg(long)]
+    pub vpn_l3: bool,
     /// Serve a SOCKS5 proxy into the offered networks on `[ADDR:]PORT`; requires --vpn-offer.
     #[arg(long)]
     pub vpn_offer_socks: Option<String>,
@@ -199,6 +204,7 @@ impl ServerArgs {
             (!self.vpn_pool.is_empty(), "--vpn-pool"),
             (!self.vpn_dns.is_empty(), "--vpn-dns"),
             (self.vpn_policy.is_some(), "--vpn-policy"),
+            (self.vpn_l3, "--vpn-l3"),
             (self.admin, "--admin"),
             (self.admin_name.is_some(), "--admin-name"),
             (self.admin_max_grant.is_some(), "--admin-max-grant"),
@@ -285,6 +291,7 @@ impl ServerArgs {
             (!self.vpn_pool.is_empty(), "--vpn-pool"),
             (!self.vpn_dns.is_empty(), "--vpn-dns"),
             (self.vpn_offer, "--vpn-offer"),
+            (self.vpn_l3, "--vpn-l3"),
         ];
         match given.iter().find(|(set, _)| *set) {
             Some((_, flag)) if !self.vpn => Err(format!("flag {flag} requires --vpn")),
@@ -378,6 +385,7 @@ fn config(
     config.vpn_dns = args.vpn_dns.clone();
     config.vpn_policy = args.vpn_policy.clone().unwrap_or_default();
     config.vpn_offer = args.vpn_offer;
+    config.vpn_l3 = args.vpn_l3;
     config.vpn_offer_socks = args.vpn_offer_socks.clone().unwrap_or_default();
     config.vpn_offer_http = args.vpn_offer_http.clone().unwrap_or_default();
     config.vpn_offer_local = args.vpn_offer_local.clone();

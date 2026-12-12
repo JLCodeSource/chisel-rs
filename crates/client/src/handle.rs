@@ -359,6 +359,10 @@ fn capabilities(config: &Config) -> Vec<Capability> {
         if !vpn.offers.is_empty() {
             offered.push(chisel_core::vpn::OFFER_CAPABILITY);
         }
+        // Decision 0019 §8: the L3 mode is asked for only with `--vpn-l3 auto|strict`.
+        if vpn.l3 != chisel_core::vpn::l3::Preference::Off {
+            offered.push(chisel_core::vpn::l3::CAPABILITY);
+        }
     }
     // Decision 0008, amendment 1: the QUIC data path is asked for, and used once attached.
     if config.quic {
