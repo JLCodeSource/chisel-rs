@@ -109,7 +109,8 @@ impl Hub {
         }
         if let Some(days) = self.limits().max_grant_days {
             let longest = now + jiff::SignedDuration::from_hours(i64::from(days) * 24);
-            if grant.not_after.is_some_and(|end| end > longest) {
+            // A grant that never ends is longer than any bound.
+            if grant.not_after.is_none_or(|end| end > longest) {
                 return Err("the grant is longer than the node's max_grant_days");
             }
         }

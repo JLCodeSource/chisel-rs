@@ -109,7 +109,7 @@ changes; a change that does not load is logged and the previous limits stay.
 | `ceiling.never_internal` | a pushed mapping may not forward to an internal address block | `true` |
 | `approvals` | a floor for distinct signers, raising the grant's | 1 |
 | `apply` | `auto` or `local-approval` (read now, acted on by `apply`) | `auto` |
-| `max_grant_days` | a grant ending later is not agreed | the `--admin-max-grant` bound only |
+| `max_grant_days` | a grant ending later, or never, is not agreed | the `--admin-max-grant` bound only |
 
 Unknown keys fail the load, as in the identities file; the keys of later steps (`pull`, `join_*`) are
 refused until a node acts on them.
