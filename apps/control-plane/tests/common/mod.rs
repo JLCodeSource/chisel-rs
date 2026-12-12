@@ -2,6 +2,8 @@
 //! network, and the CLI's half of sign-in.
 #![allow(dead_code)]
 
+use std::path::{Path, PathBuf};
+
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
@@ -13,6 +15,31 @@ use ssh_key::certificate::{Builder, CertType};
 use ssh_key::private::Ed25519Keypair;
 use ssh_key::{Certificate, PrivateKey};
 use tower::ServiceExt;
+
+/// A fresh directory under the system's temporary one, removed when dropped, so a failing test
+/// leaves nothing behind either.
+pub struct TempDir(PathBuf);
+
+impl TempDir {
+    pub fn new(label: &str) -> TempDir {
+        let path = std::env::temp_dir().join(format!(
+            "chisel-cp-{label}-{}",
+            chisel_control_plane::ids::secret()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        TempDir(path)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 pub const ORIGIN: &str = "https://control.test";
 pub const HOST: &str = "control.test";

@@ -2,21 +2,14 @@
 //! which often ends up in the journal or a container's log (0023 §3, bootstrap).
 #![cfg(unix)]
 
+mod common;
+
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
-/// A fresh directory for one test's database.
-fn data_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "chisel-control-plane-{name}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
+use common::TempDir;
 
 fn start(database: &Path) -> Child {
     Command::new(env!("CARGO_BIN_EXE_chisel-control-plane"))
@@ -54,7 +47,8 @@ fn output(mut child: Child) -> (String, String) {
 
 #[test]
 fn the_set_up_url_goes_to_an_owner_only_file_never_stdout() {
-    let dir = data_dir("setup-file");
+    let tmp = TempDir::new("setup-file");
+    let dir = tmp.path();
     let database = dir.join("control.sqlite");
     let (stdout, stderr) = output(start(&database));
     assert!(!stdout.contains("token="), "the set-up token is on stdout");
@@ -71,12 +65,12 @@ fn the_set_up_url_goes_to_an_owner_only_file_never_stdout() {
         .strip_prefix("https://control.test/setup#token=")
         .unwrap_or_else(|| panic!("the file holds the set-up URL"));
     assert_eq!(token.len(), 64);
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
 fn the_set_up_file_never_follows_a_link() {
-    let dir = data_dir("setup-link");
+    let tmp = TempDir::new("setup-link");
+    let dir = tmp.path();
     let database = dir.join("control.sqlite");
     let target = dir.join("elsewhere");
     std::fs::write(&target, "untouched").unwrap();
@@ -87,5 +81,4 @@ fn the_set_up_file_never_follows_a_link() {
         "untouched",
         "the URL was written through a link"
     );
-    std::fs::remove_dir_all(&dir).unwrap();
 }

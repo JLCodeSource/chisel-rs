@@ -234,10 +234,8 @@ async fn sign_out_and_sign_out_everywhere_revoke_server_side() {
 
 #[tokio::test]
 async fn a_session_token_is_stored_only_as_its_hash() {
-    let path = std::env::temp_dir().join(format!(
-        "chisel-cp-{}.sqlite",
-        chisel_control_plane::ids::secret()
-    ));
+    let tmp = TempDir::new("db");
+    let path = tmp.path().join("control.sqlite");
     let h = Harness::with(Some(path.clone()), None);
     h.setup("alpha", "ann", &key(1)).await;
     let token = h.login("alpha", "ann", &key(1)).await;
@@ -247,9 +245,7 @@ async fn a_session_token_is_stored_only_as_its_hash() {
         if let Ok(more) = std::fs::read(format!("{}{suffix}", path.display())) {
             bytes.extend(more);
         }
-        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
     }
-    std::fs::remove_file(&path).unwrap();
     let text = String::from_utf8_lossy(&bytes);
     assert!(!text.contains(&token), "the raw token is in the database");
     let hash = chisel_control_plane::ids::sha256_hex(token.as_bytes());

@@ -39,11 +39,9 @@ async fn the_api_says_what_it_is() {
     );
 }
 
-fn build() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "chisel-cp-ui-{}",
-        chisel_control_plane::ids::secret()
-    ));
+/// A frontend build in `root/ui`.
+fn build(root: &TempDir) -> std::path::PathBuf {
+    let dir = root.path().join("ui");
     std::fs::create_dir_all(dir.join("assets")).unwrap();
     std::fs::write(dir.join("index.html"), "<!doctype html><title>ui</title>").unwrap();
     std::fs::write(dir.join("assets/app.js"), "console.log(1)").unwrap();
@@ -53,7 +51,8 @@ fn build() -> std::path::PathBuf {
 
 #[test]
 fn a_build_serves_its_files_and_routes_to_index() {
-    let dir = build();
+    let tmp = TempDir::new("ui");
+    let dir = build(&tmp);
     let get = |p: &str| frontend::asset(Some(&dir), p);
     assert_eq!(
         get("assets/app.js"),
@@ -71,21 +70,18 @@ fn a_build_serves_its_files_and_routes_to_index() {
         "the frontend's own routes"
     );
     assert_eq!(get("assets"), Some(index), "a directory is not a file");
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
 fn a_path_never_leaves_the_build() {
-    let dir = build();
-    let outside = dir.parent().unwrap().join(format!(
-        "{}-secret",
-        dir.file_name().unwrap().to_str().unwrap()
-    ));
+    let tmp = TempDir::new("ui");
+    let dir = build(&tmp);
+    // Beside the build, not in it.
+    let outside = tmp.path().join("secret");
     std::fs::write(&outside, "secret").unwrap();
-    let name = outside.file_name().unwrap().to_str().unwrap().to_string();
     for path in [
-        format!("../{name}"),
-        format!("assets/../../{name}"),
+        "../secret".to_string(),
+        "assets/../../secret".to_string(),
         outside.display().to_string(),
     ] {
         let got = frontend::asset(Some(&dir), &path);
@@ -94,14 +90,12 @@ fn a_path_never_leaves_the_build() {
             "{path} leaked the secret"
         );
     }
-    std::fs::remove_file(&outside).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[tokio::test]
 async fn the_service_serves_the_build() {
-    let dir = build();
-    let h = Harness::with(None, Some(dir.clone()));
+    let tmp = TempDir::new("ui");
+    let h = Harness::with(None, Some(build(&tmp)));
     let reply = h.get("/assets/app.js", As::Nobody).await;
     assert_eq!(
         (reply.status, reply.body.as_str().unwrap()),
@@ -112,5 +106,4 @@ async fn the_service_serves_the_build() {
         route.body.as_str().unwrap(),
         "<!doctype html><title>ui</title>"
     );
-    std::fs::remove_dir_all(&dir).unwrap();
 }
