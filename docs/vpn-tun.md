@@ -46,9 +46,11 @@ without packet information (the helper's and `ip tuntap` devices are).
   and reads and writes frames of up to 64 KiB, so one read or write carries what took dozens, and
   each flow's acknowledgements come back per frame, not per segment. Nothing else changes: the
   engine still sees ordinary packets, and a descriptor opened without the flag behaves as before.
-  A larger MTU on the device (`ip link set dev NAME mtu 9000`) cuts packets per second further for
-  TCP, whose flows end in the client's stack; UDP and ICMP above the VPN's channel MTU are
-  answered with "too big", as before. Embedders: `Tun::open_offloaded(name)`, `Tun::offloaded()`.
+  The client's TCP follows the device's own MTU: `ip link set dev NAME mtu 9000` makes the
+  stack's segments up to 8960 bytes, which is the bigger lever (about 0.95 to 5.2 Gbit/s download
+  on the `lan` bench profile, [numbers](bench/vpn-tun-offload.md)). Only TCP, whose flows end in the
+  client's stack, gains; UDP and ICMP above the VPN's channel MTU (1400) are answered with "too
+  big", as before. Embedders: `Tun::open_offloaded(name)`, `Tun::offloaded()`.
 - Addresses, routes and the MTU are not the client's to apply: the helper's `add-addr` and
   `route-add` commands, or the `ip` lines of `Tun::setup_commands`, do it.
 
