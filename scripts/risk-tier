@@ -60,18 +60,20 @@ HIGH_RISK_SOURCES = [
     *sources("cli", "argv", "cmd", "cmd/**/*", "help", "main"),
 ]
 
-# The GUI frontend (decision 0010) and its own checks, run from the repo root.
-GUI = "apps/gui"
-GUI_CHECKS = [("ci", True), ("run lint", False), ("run check", False), ("test", False),
-              ("run build", True), ("run test:e2e", True)]
-
-# The control plane (decision 0023): its own Cargo workspace, excluded from the root one.
-CONTROL_PLANE = "apps/control-plane"
-CONTROL_PLANE_CHECKS = [
-    f"cargo fmt --check --manifest-path {CONTROL_PLANE}/Cargo.toml",
-    f"cargo clippy --manifest-path {CONTROL_PLANE}/Cargo.toml --all-targets -- -D warnings",
-    f"cargo test --manifest-path {CONTROL_PLANE}/Cargo.toml",
-]
+# The apps with a build of their own, outside the cargo workspace: a change in one runs its own
+# checks from the repo root, each (command, heavy); the heavy ones (install, build, browser)
+# take the lock as cargo does.
+GUI = "apps/gui"  # the GUI frontend (decision 0010), an npm package
+CONTROL_PLANE = "apps/control-plane"  # the control plane (decision 0023), a Cargo workspace
+APP_CHECKS = {
+    GUI: [(f"npm --prefix {GUI} {check}", heavy) for check, heavy in [
+        ("ci", True), ("run lint", False), ("run check", False), ("test", False),
+        ("run build", True), ("run test:e2e", True)]],
+    CONTROL_PLANE: [(f"cargo {check} --manifest-path {CONTROL_PLANE}/Cargo.toml{tail}", True)
+                    for check, tail in [("fmt --check", ""),
+                                        ("clippy", " --all-targets -- -D warnings"),
+                                        ("test", "")]],
+}
 
 # The first rule that matches a path gives its tier and the reason; no rule means T3.
 RULES = [
@@ -186,11 +188,9 @@ def commands(tier, crates, paths, lock):
             f"{lock}cargo test{only}",
             *(lock + build for build in feature_builds(packages)),
         ]
-    if tier >= 2 and any(path.startswith(f"{GUI}/") for path in paths):
-        # The heavy ones (install, build, browser) take the lock like cargo does.
-        run += [f"{lock if heavy else ''}npm --prefix {GUI} {check}" for check, heavy in GUI_CHECKS]
-    if tier >= 2 and any(path.startswith(f"{CONTROL_PLANE}/") for path in paths):
-        run += [lock + check for check in CONTROL_PLANE_CHECKS]
+    for app, checks in APP_CHECKS.items():
+        if tier >= 2 and any(path.startswith(f"{app}/") for path in paths):
+            run += [f"{lock if heavy else ''}{command}" for command, heavy in checks]
     if tier == 3:
         run.append(f"{lock}go -C conformance test ./...")
         # The suites outside the workspace, when what they cover changed.
