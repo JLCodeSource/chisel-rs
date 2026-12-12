@@ -2,7 +2,8 @@
 
 Status: proposed, with the maintainer's first answers of 2026-12-12 (bead crs-rdqf.10, under the fleet epic
 crs-rdqf). Six of the nine questions are decided; §12 (where the model is kept), §13 (which certificate
-tooling) and §14 (the static store, explained) answer the other three and wait for the maintainer. Design only: no code until the maintainer
+tooling) and §14 (the static store, explained) answer the other three and wait for the maintainer; X.509
+membership is decided against (§13). Design only: no code until the maintainer
 accepts it and the beads of "Implementation order" are taken. It extends [0015](0015-fleet-admin.md) (fleet
 admin) from a handful of nodes to tens of thousands, and changes none of 0015's rules: per-node opt-in, the
 node's own ceiling, atomic apply, the confirm window, the audit on the node.
@@ -510,6 +511,28 @@ The second is the better fit, and it is additive: nothing in chisel changes for 
 | **laptops and phones** | none needed: they dial | step-ca over the link they already hold; first issue by enrolment token |
 | **an isolated network** | files | `ssh-keygen`, or step-ca's CLI offline |
 
+**Issuing SSH certificates automatically in a cluster** (the maintainer's follow-up: is there an equivalent of
+cert-manager for SSH certificates?). There is no single controller that plays that part, but two existing tools
+cover it with the usual pod patterns, and neither needs anything from chisel:
+
+- **step-ca's SSH provisioners, with an init container and a sidecar.** An init container creates the node key
+  in the pod's volume, or finds it there, and asks step-ca for the first host certificate, proving what it is
+  with a one-time token or the pod's own service-account identity. A sidecar then renews the certificate before
+  it expires, using the certificate it holds. This is the same step-ca as recommended below, so a cluster and
+  the hosts outside it share one issuer and one recipe.
+- **A secrets manager's SSH signing engine, with its agent injector.** HashiCorp Vault's SSH secrets engine
+  signs a public key into an OpenSSH certificate under a role that fixes the principals and the lifetime. Its
+  agent injector adds an agent to the pod, which signs in with the pod's service-account identity and can
+  request the certificate and request it again before expiry. This suits an organisation that already runs
+  Vault; the certificate is the same format, so a node verifies it the same way.
+
+In both, the private key is made in the pod and never leaves it; only the public key travels. Chisel reads the
+certificate file and reloads it when it changes, like every other file it holds. **A small chisel-side helper
+is a possible later slice:** an init container image, or a controller that watches for chisel pods and keeps
+their membership certificates fresh from whichever issuer the fleet uses. It is not needed for D7 and is not
+proposed now; the two patterns above are documented as recipes first, and the helper is built only if they
+prove awkward in use.
+
 **Recommendation.**
 
 1. **Verification is ours and small; issuance is never ours.** A node verifies an OpenSSH certificate against
@@ -531,8 +554,9 @@ The second is the better fit, and it is additive: nothing in chisel changes for 
 6. **cert-manager where the fleet runs on Kubernetes, with step-ca underneath.** It manages the X.509
    certificates of whatever chisel runs in the cluster, through step-issuer, so the cluster and the fleet
    share one CA. It is documented as a deployment recipe, not a dependency, and it is not the membership
-   path: membership is an OpenSSH certificate for the node's own key on every platform. X.509 membership is
-   not proposed (open question 7).
+   path: membership is an OpenSSH certificate for the node's own key on every platform, and in a cluster it
+   is issued by the patterns above. X.509 membership is not built: the maintainer decided against it on
+   2026-12-12, until someone asks.
 
 To be confirmed by a spike before D7 is built: that step-ca's SSH templates issue host certificates with our
 principal form and an ed25519 node key as subject, and that its renewal flow works through a chisel mapping.
@@ -541,8 +565,10 @@ If either fails, item 2 still stands and renewal is scripted around `ssh-keygen`
 **Not verified.** This section is written from what we know of these tools, not from running them. Unverified,
 and to be checked in the same spike: step-ca's principal form, key type and renewal path as above; that no
 cert-manager issuer, built in or external, returns an OpenSSH certificate; that cert-manager leaves revocation
-entirely to the issuer; that Ed25519 keys work with step-issuer; and that step-issuer and step-ca's SSH
-issuance can share one CA instance as described.
+entirely to the issuer; that Ed25519 keys work with step-issuer; that step-issuer and step-ca's SSH
+issuance can share one CA instance as described; which of step-ca's provisioners can issue a host certificate
+against a pod's service-account identity (a one-time token is the fallback); and that Vault's agent can
+request and renew an SSH certificate from a template without a helper script.
 
 ### 14. The static store, in plain words
 
@@ -649,6 +675,10 @@ proposed.
 - **`max_release_days` defaults to 7** (was 6).
 - **A node does not learn its group path or labels** (was 7).
 - **Membership by certificate: yes** (was 8), with existing tooling; which tooling is question 3 below.
+- **No X.509 membership** (was the new question 7 of the cert-manager review): membership stays an OpenSSH
+  certificate on every platform, a Kubernetes-only fleet included, until someone asks for another form. The
+  reasons are in §13: it would certify a TLS key rather than the node key, is lost behind a TLS-terminating
+  proxy, and would be a second path beside the one every other node uses.
 
 **Open, with a recommendation each:**
 
@@ -664,11 +694,10 @@ proposed.
    It is the operator's service, not a dependency of the `chisel` binary, and the offline recipe needs
    nothing but OpenSSH. A control plane could later front it, so that an operator approves an enrolment in
    one place.
-5. **New: the model's file format** (JSON, as every other chisel file, or a format kinder to hand editing and
+5. **New: a chisel-side helper for SSH certificates in a cluster** (§13): an init container image or a small
+   controller. Recommended: not now; document the step-ca and Vault recipes first, and build a helper only if
+   they prove awkward.
+6. **New: the model's file format** (JSON, as every other chisel file, or a format kinder to hand editing and
    merging). Recommended: decide in D1, with JSON as the default, one object per file, one field per line.
-6. **New: live co-editing of one draft** by two operators. Recommended: not in the first version; drafts are
+7. **New: live co-editing of one draft** by two operators. Recommended: not in the first version; drafts are
    per operator and merge. §12 says how it could be added without changing where the model is kept.
-7. **New: X.509 membership as a second form,** for a fleet that lives wholly in Kubernetes and wants
-   cert-manager to issue everything. Recommended: no. It certifies a TLS key rather than the node key, is lost
-   behind a TLS-terminating proxy, and would be a second path beside the one every other node uses. Revisit
-   if such a fleet asks.
