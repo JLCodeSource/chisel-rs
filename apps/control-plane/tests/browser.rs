@@ -299,6 +299,19 @@ mod step_up {
     }
 
     #[tokio::test]
+    async fn a_stale_cli_session_cannot_approve_a_fresh_browser() {
+        let (h, cli) = alpha().await;
+        h.clock.advance(15 * 60);
+        let browser = h.browser_login(&cli).await;
+        let refused = browser_add_member(&h, &browser).await;
+        assert_eq!(
+            (refused.status, refused.code()),
+            (StatusCode::FORBIDDEN, "step-up-required"),
+            "a browser approved by an old CLI session is no fresher than it"
+        );
+    }
+
+    #[tokio::test]
     async fn an_old_cli_session_signs_in_again_to_change_members() {
         let (h, cli) = alpha().await;
         h.clock.advance(15 * 60);
