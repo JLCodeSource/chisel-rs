@@ -20,7 +20,8 @@ import unittest
 from contextlib import redirect_stdout
 
 from script_module import load_script
-from workflow_jobs import ROOT, condition, gate_problems, jobs, needs, top, workflow
+from workflow_jobs import (ROOT, STATUS_FUNCTIONS, condition, gate_problems, jobs, needs, top,
+                           workflow)
 
 SCRIPT = ROOT / "scripts" / "ci-gate"
 ORCHESTRATION = ROOT / "docs" / "orchestration.md"
@@ -38,7 +39,6 @@ PARTS = [
      {"unit", "build", "smoke", "suite"}),
     ("checks.yml", "deny-changes", "deny-gate", "Deny gate", {"deny"}),
 ]
-STATUS_FUNCTIONS = re.compile(r"always\(\)|cancelled\(\)|failure\(\)|success\(\)")
 
 _script = []
 

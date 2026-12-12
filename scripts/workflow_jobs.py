@@ -69,6 +69,8 @@ def needs(job_text):
 
 
 CONDITION = re.compile(r"(?m)^    if: (.+)$")
+# The status functions: in a job's `if:`, one makes it run even when a job it needs was skipped.
+STATUS_FUNCTIONS = re.compile(r"always\(\)|cancelled\(\)|failure\(\)|success\(\)")
 
 
 def condition(job_text):

@@ -18,11 +18,10 @@ the rulesets are satisfied with their names unchanged.
 import re
 import unittest
 
-from workflow_jobs import ROOT, condition, job, jobs, needs, top, workflow
+from workflow_jobs import ROOT, STATUS_FUNCTIONS, condition, job, jobs, needs, top, workflow
 from workflow_steps import steps
 
 SKIP_QUEUE = "github.event_name != 'merge_group'"
-STATUS_FUNCTIONS = re.compile(r"always\(\)|cancelled\(\)|failure\(\)|success\(\)")
 
 # The jobs a merge group starts, per workflow: the fast gate, its path filters and the gates
 # that report the required checks.
