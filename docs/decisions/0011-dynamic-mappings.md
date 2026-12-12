@@ -273,7 +273,7 @@ an explicit `mappings` object in a separate file; the capability version would n
 ### 8. Client control surface
 
 **Embedding API** (additive, 0004 §2; requires `extended` and an `identity`, 0006 §7). It builds on
-0010 §5's `Client::mappings() -> Vec<MappingStats>`, which lists static and dynamic mappings with
+0010 §4's `Client::mappings() -> Vec<MappingStats>`, which lists static and dynamic mappings with
 their counters. This design adds the dynamic operations and the fields they need:
 
 ```rust
@@ -293,13 +293,13 @@ impl Client {
 `Error` gains `Error::Mapping(MappingError)` (non-exhaustive), with `NotNegotiated(String)`,
 `Denied(String)`, `Duplicate`, `NotFound`, `Limit`, `RateLimited`, `Invalid(String)`,
 `BindFailed(String)`. That's additive under 0004's `#[non_exhaustive]`. Against a server without
-`mappings`, 0010 §5 already specifies the GUI's fallback: a mapping change reconnects with the new
+`mappings`, 0010 §7 already specifies the GUI's fallback: a mapping change reconnects with the new
 remote list, after telling the user.
 
 **Local control socket** (CLI): `chisel client --extended --identity … --control <path>` serves the
 same operations as newline-delimited JSON on a Unix socket (Windows: a named pipe).
 - The socket is created with mode `0600` in a directory the user owns, and every connection's peer
-  credentials are checked against the client's own user, as 0010 §3 requires for its local IPC.
+  credentials are checked against the client's own user, as 0010 §4 requires for its local IPC.
   There is no TCP control port: a local TCP port would let any local user reconfigure the tunnel.
 - The operations use 0010's control-API names and JSON shapes (`mapping.add`, `mapping.remove`,
   `mapping.list`), so the GUI can drive a CLI client and a daemon the same way.

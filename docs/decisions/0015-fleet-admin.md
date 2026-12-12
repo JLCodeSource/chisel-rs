@@ -499,7 +499,7 @@ on. A stolen **enrolment token** or **fleet CA key** (§14) adds two doors, boun
 ### 12. What the GUI needs from the API
 
 The GUI (0010, crs-10g.8) drives the **admin API through the embedding API**, like the rest of the
-app (0010 §3), not through a new server. The additions to `chisel_rs`:
+app (0010 §4), not through a new server. The additions to `chisel_rs`:
 
 ```rust
 pub struct Fleet { /* fleet file, pinned nodes, per-node client handles */ }
@@ -531,7 +531,7 @@ The GUI's **views**, each served by the above:
 4. **Risk**: grants (which identity is admin where, expiry, approvals), drift, unreachable nodes.
 
 The GUI never holds private keys: signing is a call to the platform key store, an SSH agent or a
-hardware token behind a small `Signer` trait (the same seam 0010 §4 uses for the client key).
+hardware token behind a small `Signer` trait (the same seam 0010 §5 uses for the client key).
 
 ### 13. Test plan
 
