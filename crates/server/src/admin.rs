@@ -700,20 +700,15 @@ impl Context {
             (true, false) => "need-approvals",
             (true, true) => "ok",
         };
-        let paths: Vec<_> = plan.diff.iter().map(|c| c.path.as_str()).collect();
-        *detail = Some(json!({
-            "seq": bundle.body.seq,
-            "hash": verified.hash,
-            "signers": verified.signers,
-            "paths": paths,
-            "verdict": verdict,
-        }));
+        let mut audited = audited(bundle.body.seq, &verified.hash, &verified.signers, &plan);
+        audited["verdict"] = verdict.into();
+        *detail = Some(audited);
         let mut answer = plan.to_json();
         answer["ok"] = (verdict == "ok").into();
         answer["seq"] = bundle.body.seq.into();
         answer["hash"] = verified.hash.as_str().into();
         answer["needs"] = json!({"approvals": need, "have": have});
-        answer["confirm_secs"] = (if plan.confirm { 60 } else { 0 }).into();
+        answer["confirm_secs"] = apply::confirm_secs(None, plan.confirm)?.into();
         Ok(answer)
     }
 
@@ -766,29 +761,28 @@ impl Context {
                 "session#{id}: admin {op} by {name} ({key}): {result}"
             ),
         }
-        let mut entry = json!({
+        let who = json!({
             "session": id,
             "identity": name,
             "fingerprint": key,
             "role": self.role,
             "peer": peer.address,
             "pq": peer.pq,
-            "op": op,
-            "result": result,
         });
-        if let Some(r) = refusal {
-            entry["reason"] = r.text.as_str().into();
-        }
-        if let Some(detail) = detail {
-            entry["bundle"] = detail;
-        }
-        if let Err(e) = self.hub.audit.append(entry) {
+        if let Err(e) = self.hub.audit.record(who, op, refusal, detail) {
             info!(
                 peer.log,
                 "session#{id}: cannot write the admin audit file: {e}"
             );
         }
     }
+}
+
+/// What the audit records of a bundle `plan` planned: its `seq`, `hash`, `signers` and the
+/// diff's paths, never a value or the bundle's text; the op adds its verdict.
+fn audited(seq: u64, hash: &str, signers: &[String], plan: &Plan) -> Value {
+    let paths: Vec<_> = plan.diff.iter().map(|c| c.path.as_str()).collect();
+    json!({"seq": seq, "hash": hash, "signers": signers, "paths": paths})
 }
 
 /// A bundle's refusal in the channel's shape: its code and its one-line reason.

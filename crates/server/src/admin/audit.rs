@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::sync::Mutex;
 
+use chisel_core::admin::Refusal;
 use serde_json::{Value, json};
 
 /// How many entries `audit.get` returns when it names no limit, and at most.
@@ -38,8 +39,28 @@ impl Log {
         })
     }
 
+    /// Append the entry of `op` by `who` (an object naming who did it: a session's identity,
+    /// or the node itself), with its result, a refusal's reason and the op's `detail`.
+    pub(super) fn record(
+        &self,
+        mut who: Value,
+        op: &str,
+        refusal: Option<&Refusal>,
+        detail: Option<Value>,
+    ) -> std::io::Result<()> {
+        who["op"] = op.into();
+        who["result"] = refusal.map_or("ok", |r| r.code.as_str()).into();
+        if let Some(r) = refusal {
+            who["reason"] = r.text.as_str().into();
+        }
+        if let Some(detail) = detail {
+            who["bundle"] = detail;
+        }
+        self.append(who)
+    }
+
     /// Append `entry`, giving it the next `seq` and the time.
-    pub(super) fn append(&self, mut entry: Value) -> std::io::Result<()> {
+    fn append(&self, mut entry: Value) -> std::io::Result<()> {
         let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
         file.1 += 1;
         entry["seq"] = file.1.into();

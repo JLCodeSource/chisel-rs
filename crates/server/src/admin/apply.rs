@@ -17,7 +17,7 @@ use chisel_core::fleet::store::{Generation, Kind, Pending, RolledBack, Store};
 use chisel_core::log::Logger;
 use serde_json::{Map, Value, json};
 
-use super::{Context, Hub, refusal};
+use super::{Context, Hub, audited, refusal};
 use crate::log::info;
 use crate::watch::watch_file;
 
@@ -242,15 +242,8 @@ impl Hub {
         refusal: Option<&Refusal>,
         detail: Option<Value>,
     ) {
-        let result = refusal.map_or("ok", |r| r.code.as_str());
-        let mut entry = json!({"identity": identity, "op": op, "result": result});
-        if let Some(r) = refusal {
-            entry["reason"] = r.text.as_str().into();
-        }
-        if let Some(detail) = detail {
-            entry["bundle"] = detail;
-        }
-        if let Err(e) = self.audit.append(entry) {
+        let who = json!({"identity": identity});
+        if let Err(e) = self.audit.record(who, op, refusal, detail) {
             info!(self.log, "admin: cannot write the admin audit file: {e}");
         }
     }
@@ -375,14 +368,8 @@ impl Context {
         let _applying = hub.begin()?;
         let login = &self.peer.principal.name;
         let Prepared { generation, plan } = hub.prepare(document, &grant, login)?;
-        let paths: Vec<_> = plan.diff.iter().map(|c| c.path.as_str()).collect();
         let (seq, hash) = (generation.seq, generation.hash.as_str());
-        let mut audited = json!({
-            "seq": seq,
-            "hash": hash,
-            "signers": generation.signers,
-            "paths": paths,
-        });
+        let mut audited = audited(seq, hash, &generation.signers, &plan);
         if hub.limits().apply == Apply::LocalApproval {
             let pending = Pending {
                 seq,
@@ -402,16 +389,10 @@ impl Context {
         audited["verdict"] = "applied".into();
         audited["generation"] = seq.into();
         *detail = Some(audited);
-        let mut answer = json!({
-            "seq": seq,
-            "hash": hash,
-            "generation": seq,
-            "confirm_secs": confirm_secs,
-        });
-        let planned = plan.to_json();
-        answer["diff"] = planned["diff"].clone();
-        answer["effects"] = planned["effects"].clone();
-        Ok(answer)
+        Ok(applied(
+            &plan,
+            json!({"seq": seq, "hash": hash, "generation": seq, "confirm_secs": confirm_secs}),
+        ))
     }
 
     /// `confirm` (0015 §8 step 5): keep the generation waiting for one, on a session of the
@@ -475,21 +456,25 @@ impl Context {
         hub.commit(&generation, confirm_secs)?;
         let paths: Vec<_> = plan.diff.iter().map(|c| c.path.as_str()).collect();
         *detail = Some(json!({"generation": seq, "to": to, "paths": paths}));
-        let planned = plan.to_json();
-        Ok(json!({
-            "generation": seq,
-            "to": to,
-            "hash": generation.hash,
-            "diff": planned["diff"],
-            "effects": planned["effects"],
-            "confirm_secs": confirm_secs,
-        }))
+        Ok(applied(
+            &plan,
+            json!({"generation": seq, "to": to, "hash": generation.hash,
+                   "confirm_secs": confirm_secs}),
+        ))
     }
+}
+
+/// The answer of a write that put `plan` in force: `fields` with the plan's diff and effects.
+fn applied(plan: &Plan, mut fields: Value) -> Value {
+    let planned = plan.to_json();
+    fields["diff"] = planned["diff"].clone();
+    fields["effects"] = planned["effects"].clone();
+    fields
 }
 
 /// The confirm window an apply gets: what the request asks, and at least
 /// [`MIN_CUTTING_CONFIRM_SECS`] when the push may cut the admin off.
-fn confirm_secs(asked: Option<u64>, cutting: bool) -> Result<u64, Refusal> {
+pub(super) fn confirm_secs(asked: Option<u64>, cutting: bool) -> Result<u64, Refusal> {
     let asked = asked.unwrap_or(0);
     if asked > MAX_CONFIRM_SECS {
         return Err(Refusal::new(
