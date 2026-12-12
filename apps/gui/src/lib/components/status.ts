@@ -1,5 +1,6 @@
 // The status vocabulary (decision 0010 section 10, "Never colour alone"): every status has a
-// shape and a word as well as a colour role.
+// shape and a word as well as a colour role. An element with the class `role-<role>` gets
+// that role's colour as `--mark` (base.css).
 import { t } from "../i18n/index.ts";
 
 export const STATUSES = ["up", "degraded", "down", "off", "pending", "unknown"] as const;
@@ -16,6 +17,11 @@ const LOOKS: Record<Status, { glyph: string; role: StatusRole }> = {
   pending: { glyph: "◔", role: "info" },
   unknown: { glyph: "◌", role: "unknown" },
 };
+
+/** The shape for a role on its own (a toast, a notice): the shape of its first status. */
+export function roleGlyph(role: StatusRole): string {
+  return Object.values(LOOKS).find((look) => look.role === role)!.glyph;
+}
 
 export interface StatusLook {
   glyph: string;

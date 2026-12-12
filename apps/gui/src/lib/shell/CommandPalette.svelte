@@ -2,7 +2,7 @@
   // Search and the command palette are one field (decision 0010 section 6.1): it finds any
   // object and runs any command. A combobox over a listbox, driven from the keyboard.
   import { filterCommands, type Command } from "./commands.ts";
-  import { focusFirst, rememberFocus, trapTab } from "../components/focus.ts";
+  import { focusFirst, modalKeydown, rememberFocus } from "../components/focus.ts";
   import { t } from "../i18n/index.ts";
 
   interface Props {
@@ -42,11 +42,7 @@
   }
 
   function onkeydown(event: KeyboardEvent) {
-    if (!open || !panel) return;
-    if (event.key === "Escape") {
-      event.preventDefault();
-      onclose?.();
-    } else trapTab(event, panel);
+    if (open && panel) modalKeydown(event, panel, onclose);
   }
 
   function oninputkey(event: KeyboardEvent) {

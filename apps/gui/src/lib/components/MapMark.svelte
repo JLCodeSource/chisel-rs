@@ -38,19 +38,4 @@
     fill: var(--color-text);
     font-size: var(--font-size-caption);
   }
-  .role-ok {
-    --mark: var(--color-ok);
-  }
-  .role-warn {
-    --mark: var(--color-warn);
-  }
-  .role-danger {
-    --mark: var(--color-danger);
-  }
-  .role-info {
-    --mark: var(--color-info);
-  }
-  .role-unknown {
-    --mark: var(--color-unknown);
-  }
 </style>

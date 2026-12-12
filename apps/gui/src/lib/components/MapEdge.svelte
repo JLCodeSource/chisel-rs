@@ -46,19 +46,4 @@
   .unknown {
     stroke-dasharray: 1 5;
   }
-  .role-ok {
-    --mark: var(--color-ok);
-  }
-  .role-warn {
-    --mark: var(--color-warn);
-  }
-  .role-danger {
-    --mark: var(--color-danger);
-  }
-  .role-info {
-    --mark: var(--color-info);
-  }
-  .role-unknown {
-    --mark: var(--color-unknown);
-  }
 </style>

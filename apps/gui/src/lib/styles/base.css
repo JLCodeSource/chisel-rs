@@ -69,6 +69,23 @@ pre,
   color: var(--color-text);
 }
 
+/* A status role's colour, as --mark, for whatever draws the mark (status.ts). */
+.role-ok {
+  --mark: var(--color-ok);
+}
+.role-warn {
+  --mark: var(--color-warn);
+}
+.role-danger {
+  --mark: var(--color-danger);
+}
+.role-info {
+  --mark: var(--color-info);
+}
+.role-unknown {
+  --mark: var(--color-unknown);
+}
+
 .visually-hidden {
   position: absolute !important;
   inline-size: var(--line-hairline);

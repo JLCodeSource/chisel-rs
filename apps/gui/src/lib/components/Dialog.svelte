@@ -3,7 +3,7 @@
   // is open, closed by Escape or its button, and given back to what opened it.
   import type { Snippet } from "svelte";
   import Button from "./Button.svelte";
-  import { focusFirst, rememberFocus, trapTab } from "./focus.ts";
+  import { focusFirst, modalKeydown, rememberFocus } from "./focus.ts";
   import { t } from "../i18n/index.ts";
 
   interface Props {
@@ -28,11 +28,7 @@
   });
 
   function onkeydown(event: KeyboardEvent) {
-    if (!open || !panel) return;
-    if (event.key === "Escape") {
-      event.preventDefault();
-      onclose?.();
-    } else trapTab(event, panel);
+    if (open && panel) modalKeydown(event, panel, onclose);
   }
 </script>
 

@@ -49,3 +49,11 @@ export function rememberFocus(): () => void {
     if (opener && opener.isConnected) opener.focus();
   };
 }
+
+/** A modal's keys: Escape closes it, Tab stays inside it. */
+export function modalKeydown(event: KeyboardEvent, root: HTMLElement, onclose?: () => void) {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    onclose?.();
+  } else trapTab(event, root);
+}

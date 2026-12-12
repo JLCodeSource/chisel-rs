@@ -2,6 +2,7 @@
   // A notice that something happened. News is polite; danger is an alert. An error offers its
   // next step as a control.
   import Button from "./Button.svelte";
+  import { roleGlyph } from "./status.ts";
   import { t } from "../i18n/index.ts";
 
   interface Props {
@@ -13,11 +14,10 @@
   }
 
   let { kind, message, actionLabel, onaction, ondismiss }: Props = $props();
-  const GLYPHS = { ok: "●", warn: "◐", danger: "○", info: "◔" } as const;
 </script>
 
-<div class="toast {kind}" role={kind === "danger" ? "alert" : "status"}>
-  <span class="glyph" aria-hidden="true">{GLYPHS[kind]}</span>
+<div class="toast role-{kind}" role={kind === "danger" ? "alert" : "status"}>
+  <span class="glyph" aria-hidden="true">{roleGlyph(kind)}</span>
   <p class="message">{message}</p>
   {#if actionLabel}
     <Button label={actionLabel} variant="quiet" onclick={onaction} />
@@ -47,18 +47,6 @@
   }
   .glyph {
     color: var(--mark);
-  }
-  .ok {
-    --mark: var(--color-ok);
-  }
-  .warn {
-    --mark: var(--color-warn);
-  }
-  .danger {
-    --mark: var(--color-danger);
-  }
-  .info {
-    --mark: var(--color-info);
   }
   @keyframes arrive {
     from {
