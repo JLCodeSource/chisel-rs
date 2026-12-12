@@ -1128,3 +1128,117 @@ async fn a_revoked_grant_is_audited() {
     .await;
     watching.abort();
 }
+
+/// What a forged generation in the store may push: never a key or an admin grant, whatever
+/// wrote it (the overlay takes only pushable fields, not just the plan).
+#[tokio::test]
+async fn a_forged_generation_cannot_grant_admin_or_add_a_key() {
+    use chisel_core::fleet::store::{Generation, Kind, Store};
+    let node = node("forged", &fleet());
+    let config = json!({"identities": {"bob": {
+        "admin": {"role": "owner", "not_after": in_days(1)},
+        "keys": [phone().line],
+        "mappings": {"max": 2},
+    }}});
+    let (mut store, _) = Store::open(&node.store).unwrap();
+    store
+        .build(&Generation {
+            seq: 1,
+            hash: "sha256:forged".into(),
+            kind: Kind::Apply,
+            by: "nobody".into(),
+            signers: vec![],
+            applied: jiff::Timestamp::now(),
+            config: config.as_object().unwrap().clone(),
+            bundle: None,
+        })
+        .unwrap();
+    store.swap(1, jiff::Timestamp::now(), "nobody").unwrap();
+    store.confirm().unwrap();
+
+    let (ids, _hub) = restart(&node);
+    let bob = ids.get("bob").unwrap();
+    assert_eq!(bob.admin, None);
+    assert_eq!(bob.keys.len(), 1);
+    assert_eq!(bob_max(&ids), Some(2), "the pushable field is taken");
+}
+
+/// A generation the store names but cannot read stops the start: the node never starts on
+/// its own files alone in its place.
+#[tokio::test]
+async fn a_missing_generation_in_force_stops_the_start() {
+    let node = node("missing-gen", &fleet());
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    admin
+        .apply(&bundle(mappings(2), &node_id(), &[alice()]), None)
+        .await;
+    std::fs::remove_file(format!("{}/gen-1/generation.json", node.store)).unwrap();
+    let mut settings = settings(&node.audit, None);
+    settings.store.clone_from(&node.store);
+    let error = Hub::new(settings, node.ids.clone()).err().expect("refused");
+    assert!(error.contains("generation 1"), "{error}");
+}
+
+/// A rollback to a generation the store cannot read is refused, not a push of nothing.
+#[tokio::test]
+async fn a_rollback_to_a_missing_generation_is_refused() {
+    let node = node("rollback-missing", &fleet());
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let first = chained(mappings(2), 1, None, &[alice()]);
+    admin.apply(&first, None).await;
+    let second = chained(mappings(3), 2, Some(&hash_of(&first)), &[alice()]);
+    admin.apply(&second, None).await;
+    std::fs::remove_file(format!("{}/gen-1/generation.json", node.store)).unwrap();
+    let reply = admin.call(json!({"id": 1, "op": "rollback"})).await;
+    assert_eq!(reply["error"]["Code"], "invalid", "{reply}");
+    assert_eq!(bob_max(&node.ids), Some(3));
+}
+
+/// The freeze fails closed: a freeze file that is a dangling link still freezes.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dangling_freeze_link_still_freezes() {
+    let node = node("freeze-link", &fleet());
+    let freeze = node.freeze.clone().unwrap();
+    std::os::unix::fs::symlink(format!("{freeze}.nowhere"), &freeze).unwrap();
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let reply = admin
+        .apply(&bundle(mappings(2), &node_id(), &[alice()]), None)
+        .await;
+    assert_eq!(reply["error"]["Text"], "the node is frozen", "{reply}");
+}
+
+/// An apply whose confirm fails is undone, and the node takes the next apply: it is never
+/// left waiting for a confirm that nothing will send or time out.
+#[tokio::test]
+async fn an_apply_whose_confirm_fails_is_undone() {
+    let node = node("confirm-fails", &fleet());
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    node.hub.fail_confirm.store(true, Ordering::Release);
+    let reply = admin
+        .apply(&bundle(mappings(2), &node_id(), &[alice()]), None)
+        .await;
+    assert_eq!(reply["error"]["Code"], "invalid", "{reply}");
+    assert_eq!(bob_max(&node.ids), None);
+    node.hub.fail_confirm.store(false, Ordering::Release);
+    let again = chained(mappings(3), 2, None, &[alice()]);
+    let reply = admin.apply(&again, None).await;
+    assert_eq!(reply["ok"]["generation"], 2, "{reply}");
+}
+
+/// A held bundle's confirm window is bounded when it is held, not only when it is accepted.
+#[tokio::test]
+async fn a_held_bundle_asks_for_a_bounded_confirm_window() {
+    let limits = json!({"scopes": ["identities", "policy"], "apply": "local-approval"});
+    let node = limited("approval-window", &fleet(), Some(&limits));
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let reply = admin
+        .apply(&bundle(mappings(2), &node_id(), &[alice()]), Some(4000))
+        .await;
+    assert_eq!(reply["error"]["Code"], "invalid", "{reply}");
+}

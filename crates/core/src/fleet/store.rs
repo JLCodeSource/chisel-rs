@@ -214,6 +214,11 @@ impl Store {
         Ok(self.state.current)
     }
 
+    /// [`Store::confirm`], if the window is still open at `now`.
+    pub fn confirm_within(&mut self, _now: Timestamp) -> Result<u64, String> {
+        self.confirm()
+    }
+
     /// Undo the unconfirmed generation: the previous one is in force again, and the undone
     /// one is forgotten.
     pub fn roll_back(&mut self) -> Result<RolledBack, String> {

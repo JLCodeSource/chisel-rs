@@ -307,3 +307,54 @@ fn the_store_is_private_to_its_owner() {
     assert_eq!(mode(dir.0.join("gen-1/generation.json")), 0o600);
     assert_eq!(mode(dir.0.join("current")), 0o600);
 }
+
+/// A generation `current` names must be there: one gone, or without its file, is an error,
+/// never "no generation", which would put the node on its own files alone.
+#[test]
+fn a_missing_generation_in_force_is_an_error() {
+    let dir = Dir::new("missing");
+    let (mut store, _) = dir.open();
+    apply(&mut store, 1);
+    std::fs::remove_file(dir.0.join("gen-1/generation.json")).unwrap();
+    assert!(store.get(1).is_err(), "a directory without its file");
+    assert!(store.current().is_err());
+    std::fs::remove_dir_all(dir.0.join("gen-1")).unwrap();
+    let error = store.current().unwrap_err();
+    assert!(error.contains("generation 1"), "{error}");
+    assert_eq!(
+        store.get(2).unwrap(),
+        None,
+        "one never kept is simply not there"
+    );
+}
+
+/// 0015 §13: a confirm after its window closed is refused, and the generation still waits.
+#[test]
+fn a_confirm_after_its_window_is_refused() {
+    let dir = Dir::new("late");
+    let (mut store, _) = dir.open();
+    store.build(&generation(1)).unwrap();
+    store.swap(1, at(60), "alice").unwrap();
+    assert!(store.confirm_within(at(61)).is_err());
+    assert!(store.state().unconfirmed.is_some());
+    assert_eq!(store.confirm_within(at(60)).unwrap(), 1);
+}
+
+/// Whoever can write the store can put config in force: a store directory that others can
+/// write is refused, whatever made it.
+#[cfg(unix)]
+#[test]
+fn a_store_others_can_write_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    for mode in [0o770, 0o707, 0o777] {
+        let dir = Dir::new(&format!("writable-{mode:o}"));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(mode)).unwrap();
+        let error = Store::open(&dir.0).unwrap_err();
+        assert!(error.contains("writable"), "{mode:o}: {error}");
+    }
+    let dir = Dir::new("readable");
+    std::fs::create_dir_all(&dir.0).unwrap();
+    std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+    Store::open(&dir.0).unwrap();
+}

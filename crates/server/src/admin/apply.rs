@@ -183,6 +183,10 @@ impl Hub {
             ));
         }
         if confirm_secs == 0 {
+            #[cfg(test)]
+            if self.fail_confirm.load(Ordering::Acquire) {
+                return Err(store_refusal("injected confirm failure".into()));
+            }
             store.confirm().map_err(store_refusal)?;
         } else {
             let hub = self.clone();

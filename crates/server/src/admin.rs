@@ -73,6 +73,9 @@ pub(crate) struct Hub {
     /// An apply, rollback or accept is running: one at a time (0015 §4).
     applying: AtomicBool,
     log: Logger,
+    /// Tests: the next confirm of an apply fails.
+    #[cfg(test)]
+    pub(crate) fail_confirm: AtomicBool,
     /// Configured sessions that agreed `vpn`, now.
     vpn_sessions: AtomicUsize,
     /// The hosts admin sessions have come from since the start.
@@ -117,6 +120,8 @@ impl Hub {
             freeze: settings.freeze,
             applying: AtomicBool::new(false),
             log: settings.log,
+            #[cfg(test)]
+            fail_confirm: AtomicBool::new(false),
             vpn_sessions: AtomicUsize::new(0),
             seen: Mutex::default(),
         };
