@@ -654,3 +654,11 @@ New in this record:
 | 8 | 5 | signing from a browser | as recommended: not now |
 | 9 | 9 | the CLI's command group | **open** at first (the maintainer asked what `cp` stands for); then `chisel control`, the spelled-out alternative, not `chisel cp` |
 | 10 | 10 | status report retention | as recommended: 30 days |
+
+**2026-12-12, the two questions carried from 0010** (its revision 2's 9 and 10), both as recommended:
+
+- **The MVP's exact scope:** slices C1 to C5 (§12), ending at a signed, staged rollout watched from a
+  browser, with signing in the CLI. C6 (the carrier) to C10 (the hosted variant) come after it.
+- **Where the candidate is compiled in the MVP:** by the service, for the preview and the checks (§2.5,
+  option B). Nothing trusts that compile: every approver's CLI compiles again, and refuses a root it cannot
+  reproduce, before it signs (§6.1).
