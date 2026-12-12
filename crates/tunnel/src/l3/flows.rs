@@ -13,7 +13,8 @@ pub struct Limits {
     pub max_flows: usize,
     /// Idle time after which a UDP or ICMP flow is forgotten (`CHISEL_UDP_DEADLINE`).
     pub udp_idle: Duration,
-    /// Idle time after which a TCP flow is forgotten.
+    /// Idle time after which a TCP flow is forgotten: two hours by default, the floor RFC 5382
+    /// sets for NAT, so an idle ssh or database connection keeps its replies.
     pub tcp_idle: Duration,
 }
 
@@ -22,7 +23,7 @@ impl Default for Limits {
         Limits {
             max_flows: 65_536,
             udp_idle: Duration::from_secs(15),
-            tcp_idle: Duration::from_secs(900),
+            tcp_idle: Duration::from_secs(7200),
         }
     }
 }
