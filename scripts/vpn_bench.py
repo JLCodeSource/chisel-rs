@@ -52,6 +52,7 @@ from typing import Callable
 
 import vpn_flame
 import vpn_tailscale as ts
+from generated_block import splice_text
 
 START = "<!-- VPNBENCH:START -->"
 END = "<!-- VPNBENCH:END -->"
@@ -1133,13 +1134,6 @@ def render_pq(rows):
     return out + [""]
 
 
-def splice_doc(doc, block):
-    i, j = doc.find(START), doc.find(END)
-    if i < 0 or j < i:
-        raise ValueError(f"the doc needs {START} and {END} markers")
-    return doc[: i + len(START)] + "\n" + block + "\n" + doc[j:]
-
-
 # ---- command line ------------------------------------------------------------------------
 
 
@@ -1229,7 +1223,7 @@ def main(argv=None):
         results = json.loads(Path(args.json).read_text())
         block = (args.note + "\n\n" if args.note else "") + render_markdown(results)
         path = Path(args.doc)
-        path.write_text(splice_doc(path.read_text(), block))
+        path.write_text(splice_text(path.read_text(), START, END, block))
     elif args.cmd == "run":
         if os.geteuid() != 0 and not args.in_userns:
             enter_rootless()
