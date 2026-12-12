@@ -1,0 +1,51 @@
+# The chisel-rs control plane
+
+A self-hostable, multi-tenant service that operators sign in to, that serves the GUI's frontend
+and a control API, and that **never holds a signing key**. The design is
+[decision 0023](../../docs/decisions/0023-control-plane.md); the threat model is
+[§4.19](../../docs/security/threat-model.md).
+
+It is its own Cargo workspace, with its own `Cargo.lock` and `deny.toml`, excluded from the root
+workspace, so nothing it depends on reaches the tunnel's lock file (0023 §2.2). Build and check
+it from this directory:
+
+```bash
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+```
+
+## What slice C1 holds
+
+| Piece | Where |
+|---|---|
+| the scoped data layer: the only SQL, every record under its tenant | `src/data/` |
+| tenants, operators, memberships and the six roles | `src/roles.rs`, `src/data/` |
+| bootstrap by a one-time set-up token | `POST /api/v1/setup` |
+| sign-in by SSH key or OpenSSH user certificate (SSHSIG, `chisel-control-login@<domain>`) | `src/login.rs`, `POST /api/v1/login/challenge`, `POST /api/v1/login` |
+| a browser signed in by the CLI's approval of its code | `/api/v1/browser/*` |
+| cookies, `Host` and `Origin` checks, the Content Security Policy | `src/guards.rs` |
+| step-up for members, roles, CAs and revocations | `POST /api/v1/stepup` |
+| the per-tenant hash-chained audit | `src/audit.rs`, `GET /api/v1/audit` |
+| the frontend (a placeholder until G1) | `src/frontend.rs` |
+
+Tenant isolation is tested against a hostile second tenant, in the data layer
+(`src/data/sqlite.rs`) and over the API (`tests/hostile_tenant.rs`).
+
+## Running it
+
+```bash
+cargo run -- --origin https://control.example --domain example.org --database control.sqlite
+```
+
+It serves plain HTTP on `--listen` (default `127.0.0.1:8443`) for a TLS-terminating proxy at
+`--origin`; in-binary TLS comes with packaging (C5). At first start, and with `--new-tenant`,
+it prints a one-time set-up URL.
+
+## The sign-in protocol, for a CLI
+
+1. `POST /api/v1/login/challenge` `{"tenant","operator"}` → `{"id","challenge","namespace"}`.
+2. Sign `challenge` with SSHSIG (SHA-512) in `namespace` (`ssh-keygen -Y sign -n <namespace>`
+   gives the same armored signature).
+3. `POST /api/v1/login` `{"id","signature"[,"certificate"]}` → `{"token","expires"}`; send the
+   token as `Authorization: Bearer <token>`.
+4. A browser shows a code: `GET /api/v1/browser/requests/<code>` shows who asked, and
+   `POST /api/v1/browser/approve` `{"code"}` signs it in (or refreshes its step-up).

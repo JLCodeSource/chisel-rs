@@ -11,6 +11,7 @@ A Rust port of [jpillora/chisel](https://github.com/jpillora/chisel), wire-compa
 - `conformance/expectations/<combo>.txt`: the ratchet, listing the tests expected to pass per combo (`go-go`, `rust-go`, `go-rust`, `rust-rust`, written client-server).
 - `fixtures/`: language-neutral golden data generated from Go (keys, remotes, users, UDP frames).
 - `apps/gui/`: the GUI frontend (decision 0010), an npm package with its own lock file and no tie to the cargo workspace: the design system, the shell and the component catalogue. Its README has the commands and the rules its build enforces. CI runs it only when it changes (the "GUI gate").
+- `apps/control-plane/`: the control plane (decision 0023), a service of its own with its own Cargo workspace, lock file and `deny.toml`, excluded from the root workspace. Check it with `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` run inside it (`scripts/risk-tier` lists them when it changes).
 - `docs/`: protocol.md (the wire), behaviour.md (every observable behaviour), decisions/ (design records), security/threat-model.md (the v0.3 threat model, update it when a trust boundary or a feature policy changes), orchestration.md.
 
 ## Designs follow role symmetry
